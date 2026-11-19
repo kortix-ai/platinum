@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/klauspost/compress/zstd"
@@ -66,7 +68,11 @@ var (
 
 func encoder() *zstd.Encoder {
 	encOnce.Do(func() {
-		e, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1), zstd.WithLowerEncoderMem(true))
+		// One encoder per CPU: EncodeAll takes one from a pool of this size,
+		// and a fast ack writes a commit's blocks to the L2 in parallel. With
+		// one, every L2 write of the host queued on a single core (about
+		// 1.5 s for a 300 MB commit, on its ack path).
+		e, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(runtime.GOMAXPROCS(0)), zstd.WithLowerEncoderMem(true))
 		if err != nil {
 			panic(err)
 		}
@@ -86,11 +92,35 @@ func decoder() *zstd.Decoder {
 	return dec
 }
 
-// EncodeEnvelope wraps raw bytes in the zstd envelope.
+// EncodeEnvelope wraps raw bytes in the zstd envelope, or returns them bare
+// when compression does not pay (random or already compressed data: a
+// sample says so before the whole block is compressed). Bare bytes that
+// start with the envelope magic are always wrapped: every reader
+// (DecodeVerify, the cache node's check) takes an unwrapped object for raw
+// bytes.
 func EncodeEnvelope(raw []byte) []byte {
+	framed := bytes.HasPrefix(raw, envelopeMagic[:])
+	if !framed && incompressible(raw) {
+		return raw
+	}
 	out := make([]byte, 0, 4+len(raw)/2)
 	out = append(out, envelopeMagic[:]...)
-	return encoder().EncodeAll(raw, out)
+	out = encoder().EncodeAll(raw, out)
+	if !framed && len(out) >= len(raw) {
+		return raw
+	}
+	return out
+}
+
+// incompressible samples 32 KiB from the middle of a block and reports
+// whether zstd saves under 3% on it.
+func incompressible(raw []byte) bool {
+	const sample = 32 << 10
+	if len(raw) < 4*sample {
+		return false
+	}
+	mid := raw[len(raw)/2-sample/2 : len(raw)/2+sample/2]
+	return len(encoder().EncodeAll(mid, make([]byte, 0, sample))) > sample*97/100
 }
 
 // DecodeEnvelope reverses EncodeEnvelope and passes raw v1 blobs through.
@@ -240,6 +270,9 @@ type ImageMap struct {
 	FS        ImageFS
 	Blocks    []Sha
 	segShas   []*string // the segment shas the blocks came from
+	// hint: the recipe bundle hint generation (+1) the store last had this
+	// map's blocks named under (Daemon.hintBase); 0 is never.
+	hint atomic.Uint64
 }
 
 // NBlocks is the number of 1 MiB blocks.
@@ -251,6 +284,30 @@ func (m *ImageMap) Clone() *ImageMap {
 	copy(c.Blocks, m.Blocks)
 	copy(c.segShas, m.segShas)
 	return c
+}
+
+// growTo extends the map to size bytes (rounded up to whole blocks) with
+// holes, and reports whether it grew. Only the last segment of the old size
+// can change (when the old size ended inside it): its sha is forgotten so
+// the next Describe encodes it again at its new length. Never shrinks.
+func (m *ImageMap) growTo(size int64) bool {
+	nb := (size + BlockSize - 1) / BlockSize
+	old := int64(len(m.Blocks))
+	if nb <= old {
+		return false
+	}
+	m.Blocks = append(m.Blocks, make([]Sha, nb-old)...)
+	m.SizeBytes = nb * BlockSize
+	nseg := int((nb + SegmentBlocks - 1) / SegmentBlocks)
+	if old%SegmentBlocks != 0 {
+		if last := int(old / SegmentBlocks); last < len(m.segShas) {
+			m.segShas[last] = nil
+		}
+	}
+	for len(m.segShas) < nseg {
+		m.segShas = append(m.segShas, nil)
+	}
+	return true
 }
 
 // EmptyImage is an all-hole image of size bytes.
@@ -328,6 +385,12 @@ func unmarshalImageMap(b []byte, d *ImageDesc) (*ImageMap, error) {
 	}
 	if d != nil {
 		m.FS = d.FS
+	}
+	// The descriptor's segment shas describe this map only at its size: a
+	// root disk's base.bin is grown past the image it was opened from
+	// (Daemon.create), and reusing that image's last, shorter segment would
+	// name the wrong blocks.
+	if d != nil && d.SizeBytes == size {
 		m.adoptSegments(d)
 	} else {
 		m.segShas = make([]*string, (nb+SegmentBlocks-1)/SegmentBlocks)

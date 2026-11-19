@@ -1,0 +1,24 @@
+{
+  "method": "Invoke unmodified exported purgeSoftDeletedSandboxes; capture its dbControl.execute SQL via production PgDialect. Capture has no database and no timing claim.",
+  "result": {
+    "purged": 0,
+    "held": 0
+  },
+  "captured": [
+    {
+      "sql": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket\n  ",
+      "params": [
+        90,
+        30
+      ],
+      "typings": [
+        "none",
+        "none"
+      ]
+    },
+    {
+      "sql": "\n    SELECT count(*)::int AS n,\n           COALESCE(SUM(COALESCE(backup_size_bytes, 0) + COALESCE(archived_size_bytes, 0)), 0)::bigint AS bytes\n      FROM \"sandboxes\" WHERE (\n  deleted_at IS NOT NULL\n  AND deleted_at < NOW() - INTERVAL '30 days'\n  AND ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived'))",
+      "params": []
+    }
+  ]
+}

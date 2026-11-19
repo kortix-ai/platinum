@@ -1,15 +1,15 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { rm, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { _resetBodyBudgetForTests, bodyBudgetStats } from './bodyBudget';
 import {
   _resetFileUploadSpoolForTests, _setFileUploadSpoolDirForTests, _setFileUploadSpoolFsForTests,
-  _setFileUploadSpoolLimitsForTests, _setFileUploadSpoolReceiveTimeoutForTests,
+  _setFileUploadSpoolLimitsForTests, _setFileUploadSpoolReceiveTimeoutForTests, _setFileUploadSpoolReceiveTimersForTests,
   acquireFileUploadSpool, fileUploadSpoolLimitsFromEnv, fileUploadSpoolStats,
   FILE_UPLOAD_SPOOL_CHUNK_BYTES, FileUploadLengthMismatch, FileUploadReceiveTimeout, FileUploadSpoolExhausted,
-  FileUploadTooLarge, spoolFileUpload,
+  FileUploadTooLarge, spoolFileUpload, type ReceiveTimers,
 } from './fileUploadSpool';
 
 const MiB = 1024 * 1024;
@@ -41,18 +41,69 @@ const stalledStream = (...chunks: Uint8Array[]) => new ReadableStream<Uint8Array
   start(controller) { for (const chunk of chunks) controller.enqueue(chunk); },
   pull() { return new Promise<void>(() => {}); },
 });
-/** Emits a one-byte chunk every `everyMs`, `count` times (Infinity: forever), then closes. */
-const dripStream = (everyMs: number, count: number) => {
+/**
+ * A virtual clock for the receive timers. Time moves only when a test (or a
+ * clocked stream) advances it, so a receive-timeout test gives the same
+ * answer on an idle laptop and on a loaded CI runner.
+ */
+function virtualClock() {
+  let now = 0;
+  let nextHandle = 0;
+  const due = new Map<number, { at: number; fn: () => void }>();
+  const timers: ReceiveTimers = {
+    set(fn, ms) { const handle = ++nextHandle; due.set(handle, { at: now + ms, fn }); return handle; },
+    clear(handle) { due.delete(handle as number); },
+  };
+  return {
+    timers,
+    get pending() { return due.size; },
+    /** Moves time forward by `ms`, firing every timer that falls due, earliest first. */
+    advance(ms: number) {
+      const until = now + ms;
+      for (;;) {
+        let first: [number, { at: number; fn: () => void }] | undefined;
+        for (const entry of due) if (entry[1].at <= until && (!first || entry[1].at < first[1].at)) first = entry;
+        if (!first) break;
+        due.delete(first[0]);
+        now = first[1].at;
+        first[1].fn();
+      }
+      now = until;
+    },
+  };
+}
+type VirtualClock = ReturnType<typeof virtualClock>;
+/** Emits a one-byte chunk `count` times (Infinity: forever), then closes; each chunk costs `everyMs` of virtual time, spent as the reader asks for it. */
+const clockedDripStream = (clock: VirtualClock, everyMs: number, count: number) => {
   let sent = 0;
   return new ReadableStream<Uint8Array>({
-    async pull(controller) {
+    pull(controller) {
       if (sent >= count) { controller.close(); return; }
-      await Bun.sleep(everyMs);
+      clock.advance(everyMs);
       sent++;
-      controller.enqueue(new Uint8Array([sent & 0xff]));
+      try { controller.enqueue(new Uint8Array([sent & 0xff])); } catch { /* cancelled by a timer that just fired */ }
     },
-  });
+  }, { highWaterMark: 0 });
 };
+/**
+ * Advances `clock` by `stepMs` per event-loop turn until `work` settles. Only a turn that moves time counts toward
+ * `maxSteps`: while no timer is armed, `work` is in real file I/O (statfs, mkdir, open, write, close, rm) and the
+ * loop waits for it on a real macrotask. It used to count every turn, and 10,000 setImmediate turns are ~20 ms:
+ * a staging deploy (2026-11-15, d0b8e5dae) hit an I/O stall longer than that before the receive timers were
+ * armed, the loop gave up, the clock never moved again, and the test hung to bun's 5 s timeout with its upload
+ * file still open. Out of steps now throws instead of handing back a promise that can never settle.
+ */
+async function advanceUntilSettled<T>(clock: VirtualClock, stepMs: number, work: Promise<T>, maxSteps = 10_000) {
+  let settled = false;
+  const result = work.then((v) => ({ v }), (e) => ({ e })).finally(() => { settled = true; });
+  for (let steps = 0; !settled;) {
+    if (clock.pending === 0) { await new Promise<void>((r) => setTimeout(r, 1)); continue; }
+    if (++steps > maxSteps) throw new Error(`still unsettled after ${maxSteps} steps of ${stepMs} ms virtual time`);
+    await new Promise<void>((r) => setImmediate(r));
+    if (clock.pending > 0) clock.advance(stepMs);
+  }
+  return result;
+}
 
 function uploadFiles(dir = root): string[] {
   const out: string[] = [];
@@ -192,25 +243,46 @@ test('a cancelled partial upload leaves no file and releases slot, envelope and 
 });
 
 test('the idle receive timeout resets on every chunk, so a slow but steady upload completes', async () => {
-  _setFileUploadSpoolReceiveTimeoutForTests(60, 5_000);
-  const spool = await spoolFileUpload(dripStream(15, 12), null);
-  try { expect(spool.size).toBe(12); } finally { await spool.dispose(); }
+  // 30 chunks 15 virtual ms apart take 450 ms, three times the 150 ms idle
+  // limit, so only a timer that resets on every chunk lets it finish. The
+  // clock is virtual: on real timers this flaked twice on loaded runners
+  // (deploy-cp 41783236926, then PR CI 41913629203 after #2623's 10x margin).
+  const clock = virtualClock();
+  _setFileUploadSpoolReceiveTimersForTests(clock.timers);
+  _setFileUploadSpoolReceiveTimeoutForTests(150, 5_000);
+  const spool = await spoolFileUpload(clockedDripStream(clock, 15, 30), null);
+  try { expect(spool.size).toBe(30); } finally { await spool.dispose(); }
+  expect(fileUploadSpoolStats().receiveTimeouts).toBe(0);
   expectNothingHeld();
 });
 
-test('an idle upload times out as idle and is not mistaken for EOF', async () => {
+async function expectIdleTimeout() {
+  const clock = virtualClock();
+  _setFileUploadSpoolReceiveTimersForTests(clock.timers);
   _setFileUploadSpoolReceiveTimeoutForTests(20, 5_000);
-  const error = await spoolFileUpload(stalledStream(new Uint8Array([1])), null).catch((e) => e);
+  const settled = await advanceUntilSettled(clock, 20, spoolFileUpload(stalledStream(new Uint8Array([1])), null));
+  if (!('e' in settled)) throw new Error('an idle upload completed');
+  const error = settled.e as FileUploadReceiveTimeout;
   expect(error).toBeInstanceOf(FileUploadReceiveTimeout);
-  expect(error.kind).toBe('idle');
-  expect(error.message).toContain('file upload receive timed out');
+  expect(error?.kind).toBe('idle');
+  expect(error?.message).toContain('file upload receive timed out');
   expect(uploadFiles()).toEqual([]);
   expectNothingHeld();
+}
+
+test('an idle upload times out as idle and is not mistaken for EOF', expectIdleTimeout);
+
+test('the idle timeout test holds on a slow disk: real I/O before the timers are armed spends no virtual time', async () => {
+  // A loaded runner's statfs, 60 ms of real time: three times what 10,000 event-loop turns took (advanceUntilSettled).
+  _setFileUploadSpoolFsForTests({ statfs: async (path) => { await new Promise((r) => setTimeout(r, 60)); return statfs(path); } });
+  await expectIdleTimeout();
 });
 
 test('the absolute receive timeout ends a trickle that never goes idle', async () => {
+  const clock = virtualClock();
+  _setFileUploadSpoolReceiveTimersForTests(clock.timers);
   _setFileUploadSpoolReceiveTimeoutForTests(60, 120);
-  const error = await spoolFileUpload(dripStream(10, Infinity), null).catch((e) => e);
+  const error = await spoolFileUpload(clockedDripStream(clock, 10, Infinity), null).catch((e) => e);
   expect(error).toBeInstanceOf(FileUploadReceiveTimeout);
   expect(error.kind).toBe('absolute');
   expect(uploadFiles()).toEqual([]);
@@ -500,4 +572,32 @@ test('transfer and memory refusals surface as a spool 503, never a raw budget er
   expect(error.reason).toBe('org-cap');
   for (const release of slots) release();
   expectNothingHeld();
+});
+
+test('splitBodyChunks re-cuts a large upstream chunk into views of it, in order, and passes a cancel through', async () => {
+  const { splitBodyChunks } = await import('./fileUploadSpool');
+  const big = new Uint8Array(5 * 1024 * 1024 + 7);
+  for (let i = 0; i < big.length; i++) big[i] = i % 251;
+  const small = new Uint8Array([1, 2, 3]);
+  const source = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(big); c.enqueue(new Uint8Array(0)); c.enqueue(small); c.close(); },
+  });
+  const out: Uint8Array[] = [];
+  for await (const chunk of splitBodyChunks(source, 1024 * 1024)) out.push(chunk);
+  expect(out.map((c) => c.byteLength)).toEqual([1048576, 1048576, 1048576, 1048576, 1048576, 7, 3]);
+  expect(out.slice(0, 6).every((c) => c.buffer === big.buffer)).toBe(true); // views, not copies
+  const joined = new Uint8Array(out.reduce((n, c) => n + c.byteLength, 0));
+  let at = 0; for (const c of out) { joined.set(c, at); at += c.byteLength; }
+  expect(joined.subarray(0, big.length)).toEqual(big);
+  expect([...joined.subarray(big.length)]).toEqual([1, 2, 3]);
+
+  let cancelled: unknown;
+  const endless = new ReadableStream<Uint8Array>({
+    pull(c) { c.enqueue(new Uint8Array(8)); },
+    cancel(reason) { cancelled = reason; },
+  });
+  const reader = splitBodyChunks(endless, 4).getReader();
+  expect((await reader.read()).value?.byteLength).toBe(4);
+  await reader.cancel('client went away');
+  expect(cancelled).toBe('client went away');
 });

@@ -1,0 +1,238 @@
+{
+  "actual_purge_smoke": [
+    {
+      "actualExport": "purgeSoftDeletedSandboxes",
+      "bucketQualifiedAuditRecords": [
+        {
+          "archive_s3_bucket": "owned-archive-fixture",
+          "backup_s3_bucket": "owned-backup-fixture",
+          "hard_deleted": false,
+          "org_id": "org_test_42_mvlm6ebk_0",
+          "sandbox_id": "sbx_test_42_mvlm6ebv_3",
+          "snap_refs_bucket": "owned-snapshot-fixture",
+          "snap_refs_descriptor_key": "vms/sbx_test_42_mvlm6ebv_3/generation-one/resume-v2.json"
+        },
+        {
+          "archive_s3_bucket": "owned-archive-fixture",
+          "backup_s3_bucket": "owned-backup-fixture",
+          "hard_deleted": true,
+          "org_id": "org_test_42_mvlm6ebk_0",
+          "sandbox_id": "sbx_test_42_mvlm6ebv_3",
+          "snap_refs_bucket": "owned-snapshot-fixture",
+          "snap_refs_descriptor_key": "vms/sbx_test_42_mvlm6ebv_3/generation-one/resume-v2.json"
+        }
+      ],
+      "objectCleanupClaimed": false,
+      "purge": {
+        "held": 0,
+        "purged": 1
+      },
+      "retainedChild": {
+        "otherFieldsExact": true,
+        "parentDetached": true
+      },
+      "scope": "real PostgreSQL retention, child FK, tombstone and hard-delete trigger; no object fixture configured"
+    },
+    {
+      "auditRetained": true,
+      "ownedModelCleanup": {
+        "audit": 4,
+        "organizations": 0,
+        "sandboxes": 0,
+        "templates": 0
+      }
+    }
+  ],
+  "base_main": "bd0e5aa7b4836f95038c19926cd28afdb2a152fd",
+  "base_tracked_journal": 152,
+  "canonical_guards": [
+    {
+      "check": "journal153",
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "check": "canonical-static-lint153",
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "check": "hot-index-lint153",
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "check": "schema-drift153",
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "check": "final-journal153",
+      "exit": 0,
+      "passed": true
+    }
+  ],
+  "cleanup": {
+    "audit_retained_until_database_destruction": true,
+    "no_s3_fixture_or_object_cleanup_claim": true,
+    "physical_absence": {
+      "container:pt-retention-bun-9a274018a7": true,
+      "container:pt-retention-pg-9a274018a7": true,
+      "network:pt-retention-9a274018a7": true
+    },
+    "private_envfiles_absent": 2,
+    "state_before_destruction": {
+      "api_keys": 0,
+      "hosts": 0,
+      "organizations": 0,
+      "parent_fk_candidate": 0,
+      "retained_audit_rows": 46,
+      "sandboxes": 0,
+      "server_version": "16.15 (Debian 16.15-1.pgdg13+2)",
+      "serving_indexes": [
+        {
+          "name": "sandboxes_cells_idx",
+          "ready": true,
+          "valid": true
+        },
+        {
+          "name": "sandboxes_worker_associations_idx",
+          "ready": true,
+          "valid": true
+        }
+      ],
+      "templates": 0
+    }
+  },
+  "historical_proof_note": "The retained bed06/154 proof is a genuine earlier unpublished source observation. Release regenerates audit153 from immutable main152, removes all untimed candidate code/metadata, and independently exercises fresh upgrade, actual purge,47API+12catalog checks and both migration lanes again. Neither proof awards performance credit.",
+  "legacy_null_readback": {
+    "archive_s3_bucket": null,
+    "backup_s3_bucket": null,
+    "org_id": "org_retention_legacy_9a274018a7",
+    "sandbox_id": "sbx_retention_legacy_9a274018a7",
+    "snap_refs_bucket": null,
+    "snap_refs_descriptor_key": null
+  },
+  "migration_source": "ALTER TABLE \"sandbox_deletions\" ADD COLUMN \"archive_s3_bucket\" text;--> statement-breakpoint\nALTER TABLE \"sandbox_deletions\" ADD COLUMN \"backup_s3_bucket\" text;--> statement-breakpoint\nALTER TABLE \"sandbox_deletions\" ADD COLUMN \"snap_refs_bucket\" text;--> statement-breakpoint\nALTER TABLE \"sandbox_deletions\" ADD COLUMN \"snap_refs_descriptor_key\" text;\n--> statement-breakpoint\n\n-- Preserve exact object ownership when asynchronous disposal fails. Do not\n-- backfill historical buckets from today's configuration: unknown stays NULL.\n-- Existing UPDATE-edge and DELETE triggers keep their original firing rules.\nCREATE OR REPLACE FUNCTION record_sandbox_deletion() RETURNS trigger AS $$\nDECLARE\n  r \"sandboxes\"%ROWTYPE;\nBEGIN\n  IF TG_OP = 'DELETE' THEN r := OLD; ELSE r := NEW; END IF;\n  INSERT INTO sandbox_deletions (\n    sandbox_id, org_id, deleted_at, prev_state, new_state, error_message,\n    had_backup, last_backup_at, hard_deleted,\n    archive_s3_key, backup_s3_key,\n    snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key,\n    archive_s3_bucket, backup_s3_bucket, snap_refs_bucket, snap_refs_descriptor_key,\n    db_user, application, client_addr, backend_pid, txid, statement_start, query\n  ) VALUES (\n    r.id, r.org_id,\n    COALESCE(r.deleted_at, statement_timestamp()),\n    OLD.state,\n    CASE WHEN TG_OP = 'DELETE' THEN NULL ELSE r.state END,\n    r.error_message,\n    (r.backup_s3_key IS NOT NULL AND r.backup_state = 'completed'),\n    r.last_backup_at,\n    (TG_OP = 'DELETE'),\n    r.archive_s3_key, r.backup_s3_key,\n    r.snap_refs_rootfs_key, r.snap_refs_mem_key, r.snap_refs_sidecar_key,\n    r.archive_s3_bucket, r.backup_s3_bucket, r.snap_refs_bucket, r.snap_refs_descriptor_key,\n    current_user,\n    current_setting('application_name', true),\n    inet_client_addr()::text,\n    pg_backend_pid(),\n    txid_current(),\n    statement_timestamp(),\n    left(current_query(), 2000)\n  );\n  RETURN NULL;\nEND;\n$$ LANGUAGE plpgsql;",
+  "migration_sql_identical_to_previously_exercised_audit_body": true,
+  "operational_migrations": {
+    "count": 37,
+    "files": [
+      "2026-05-28-host-family.sql",
+      "2026-05-28-sandbox-replicas.sql",
+      "2026-05-30-sbx-template-id-index.sql",
+      "2026-06-01-billing-events-sandbox-index.sql",
+      "2026-06-01-status-samples.sql",
+      "2026-06-07-template-stateful-capture.sql",
+      "2026-06-07-webhook-secret-enc.sql",
+      "2026-06-10-host-commands-acked-at.sql",
+      "2026-06-10-template-capture-env.sql",
+      "2026-06-13-template-last-used.sql",
+      "2026-07-23-admin-org-system-tag.sql",
+      "2026-07-23-host-commands-live-build-index.sql",
+      "2026-07-25-credit-ledger-indexes.sql",
+      "2026-07-26-cash-delta-index.sql",
+      "2026-07-26-sandbox-parent-index.sql",
+      "2026-07-27-credit-ledger-payments-index.sql",
+      "2026-08-24-cas-gc-coalesce.sql",
+      "2026-08-29-cell-peer-group-index.sql",
+      "2026-08-30-juicefs-driver-validate.sql",
+      "2026-09-03-sandbox-idempotency-expected.sql",
+      "2026-09-09-credit-ledger-purchase-session-index.sql",
+      "2026-09-09-watermark-hot-updates.sql",
+      "2026-09-16-request-watermarks-time-index.sql",
+      "2026-10-08-volumes-org-live-id-index.sql",
+      "2026-10-14-sandboxes-claimed-ip-index.sql",
+      "2026-10-14-sandboxes-internal-ip-index.sql",
+      "2026-10-14-sandboxes-lower-id-index.sql",
+      "2026-10-15-sandboxes-direct-tcp-index.sql",
+      "2026-10-16-sandbox-idempotency-replica-identity.sql",
+      "2026-10-16-sandboxes-env-var-keys-backfill.sql",
+      "2026-10-16-sandboxes-live-disk-indexes.sql",
+      "2026-10-18-sandboxes-org-list-index.sql",
+      "2026-10-22-billing-events-usage-read-indexes.sql",
+      "2026-10-23-sandboxes-cells-index.sql",
+      "2026-10-23-sandboxes-org-live-count-index.sql",
+      "2026-10-23-sandboxes-worker-associations-index.sql",
+      "bauth_initial.sql"
+    ],
+    "first_and_reapply_passed": true
+  },
+  "qualification": {
+    "darwin_native_framing_repaired": false,
+    "fleet_qualified": false,
+    "frozen_c8_rescored": false,
+    "metrics": [],
+    "performance_win": false,
+    "production_effect_measured": false
+  },
+  "release_kind": "correctness_only",
+  "release_tracked_journal": 153,
+  "schema_version": 1,
+  "selected_checks": [
+    {
+      "check": "api-types",
+      "exit": 0,
+      "passed": true,
+      "skipped": 0,
+      "summary": []
+    },
+    {
+      "check": "deletion-ledger",
+      "exit": 0,
+      "passed": true,
+      "skipped": 0,
+      "summary": [
+        "\n 32 pass",
+        " 0 fail"
+      ]
+    },
+    {
+      "check": "retention-boundaries",
+      "exit": 0,
+      "passed": true,
+      "skipped": 0,
+      "summary": [
+        "\n 11 pass",
+        " 0 fail"
+      ]
+    },
+    {
+      "check": "bucket-identity",
+      "exit": 0,
+      "passed": true,
+      "skipped": 0,
+      "summary": [
+        "\n 4 pass",
+        " 0 fail"
+      ]
+    },
+    {
+      "check": "flow-map",
+      "exit": 0,
+      "passed": true,
+      "skipped": 0,
+      "summary": []
+    },
+    {
+      "check": "catalog",
+      "exit": 0,
+      "passed": true,
+      "skipped": 0,
+      "summary": [
+        "\n 12 pass",
+        " 0 fail"
+      ]
+    }
+  ],
+  "source_commit": "070b5157b581c23b2d3ee60296cfd6274ab2fa66",
+  "source_files": {
+    "apps/api/drizzle/migrations/0153_sandbox_deletion_storage_audit.sql": "929b60b03a6fa64a4f5c0d2303fbee1ee0888276ab8fd6ce3ab1201c1cd778f1",
+    "apps/api/src/db/schema.ts": "71b62f5629de15052e90d4c5184ae507b26dee36d3ca681b94c3332d499eaad0",
+    "apps/api/src/purgeRestorable.int.test.ts": "9b28a9b6e33edcf6f532dbfe725a7a330deb3ca3874f0f528e6f3a5c58c8802a",
+    "apps/api/src/reconciler.reapBuckets.test.ts": "7a3c1b3e817650522f852ec2247a4f0d775e270835391ac8ee582d5ef4b24eb8",
+    "apps/api/src/reconciler.ts": "e1de16e4335017ec8cc45c09dfd6d6f70acb35f49e39a78a79a8655dbbdf8200",
+    "apps/api/src/sandboxDeletionLedger.int.test.ts": "97711875db835c7c1d3a5d620b18c2102331fa7182b67bed6573f3733521d033"
+  },
+  "unqualified_parent_fk_index_in_release": false
+}

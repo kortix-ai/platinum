@@ -1,124 +1,38 @@
 ---
 title: Git in Sandboxes
-description: Run git inside the guest via exec — the HTTP git API is not implemented.
+description: Run git inside the sandbox with exec.
 ---
 
-> **Status: not implemented.** The `/v1/sandboxes/:id/git/*` endpoints described
-> below are a planned convenience layer — the control plane does **not** serve
-> them today (no `git/*` routes exist in `apps/api/src`). Until they land, run
-> git directly inside the sandbox via `exec` / `run-code`; the `git` binary
-> ships in the base template:
->
-> ```ts
-> await sbx.exec(["git", "-C", "/workspace/repo", "clone", url, "."]);
-> await sbx.exec(["git", "-C", "/workspace/repo", "commit", "-am", "msg"]);
-> ```
+There is no git HTTP API. Run the `git` binary inside the sandbox with
+[exec](exec.md). The base template ships it; add it to a custom template with an
+`apt` step (`{"op": "apt", "packages": ["git"]}`).
 
-In-sandbox git, exposed as HTTP endpoints. Runs the `git` binary inside the guest (the base template has it; bring your own in custom templates).
-
-## Clone
-
-```bash
-POST /v1/sandboxes/:id/git/clone
-Content-Type: application/json
-
-{
-  "url":       "https://github.com/yourorg/repo.git",
-  "path":      "/workspace/repo",
-  "ref":       "main",                   // branch / tag / sha
-  "depth":     1,                        // shallow clone (omit for full history)
-  "auth_token": "ghp_…"                  // optional — sent as basic-auth user
+```ts
+await sbx.exec(["git", "clone", "--depth", "1", url, "/workspace/repo"]);
+await sbx.exec(["git", "-C", "/workspace/repo", "checkout", "-b", "fix/null-pointer"]);
+const r = await sbx.sh("cd /workspace/repo && pytest -q");
+if (r.exit_code === 0) {
+  await sbx.exec(["git", "-C", "/workspace/repo", "commit", "-am", "fix(npe): handle empty input"]);
+  await sbx.exec(["git", "-C", "/workspace/repo", "push", "origin", "fix/null-pointer"]);
 }
 ```
 
-For SSH URLs, push an SSH key into the sandbox first via `/v1/sandboxes/:id/ssh-keys` (it lands in `~/.ssh/authorized_keys` and `~/.ssh/id_ed25519` for git's use).
-
-## Add / commit / push / pull
-
-```bash
-POST /v1/sandboxes/:id/git/add         { "path": "/workspace/repo", "paths": [".", "src/"] }
-POST /v1/sandboxes/:id/git/commit      { "path": "/workspace/repo", "message": "agent: refactor", "author": { "name": "Platinum Agent", "email": "agent@aec" } }
-POST /v1/sandboxes/:id/git/push        { "path": "/workspace/repo", "remote": "origin", "branch": "main", "force": false }
-POST /v1/sandboxes/:id/git/pull        { "path": "/workspace/repo", "remote": "origin", "branch": "main" }
-POST /v1/sandboxes/:id/git/checkout    { "path": "/workspace/repo", "ref": "feat-x", "create": false }
+```python
+sbx.exec(["git", "clone", "--depth", "1", url, "/workspace/repo"])
+sbx.exec(["git", "-C", "/workspace/repo", "commit", "-am", "msg"]).check()
 ```
 
-All POST endpoints return `{ ok, stdout, stderr, exit_code }`.
-
-## Read operations
-
-```bash
-GET /v1/sandboxes/:id/git/status?path=/workspace/repo
-GET /v1/sandboxes/:id/git/branches?path=/workspace/repo
-GET /v1/sandboxes/:id/git/log?path=/workspace/repo&limit=10
-```
-
-`status` returns a parsed view:
-
-```jsonc
-{
-  "branch":   "main",
-  "ahead":    2,
-  "behind":   0,
-  "dirty":    true,
-  "staged":   ["src/foo.ts"],
-  "unstaged": ["src/bar.ts"],
-  "untracked":["TODO.md"]
-}
-```
+Each `exec` call has a ceiling of about 85 s. Run a long clone or a test
+suite as a [managed process](processes.md).
 
 ## Credentials
 
-Two patterns:
+An HTTPS token passed in the clone URL or through `env` is readable by anything in
+the sandbox. To keep a token out of the sandbox, store it as an org secret
+(`pt secret create`, see [CLI](cli.md#manage-secrets)), bind it to the sandbox for
+the git host, and let the egress proxy add the `authorization` header on HTTPS
+requests.
 
-**Token in URL (HTTPS)** — short-lived agent flow. Pass `auth_token` on `/clone` and `/push`. Server forwards as `Authorization: Basic`.
-
-**SSH key in guest** — set up once via:
-
-```bash
-POST /v1/sandboxes/:id/ssh-keys
-Content-Type: application/json
-
-{
-  "private_ed25519": "-----BEGIN OPENSSH PRIVATE KEY-----\n…",
-  "known_hosts":     "github.com ssh-ed25519 AAAA…"
-}
-```
-
-Lives at `~/.ssh/id_ed25519` (mode 600) and `~/.ssh/known_hosts`. Use SSH-style URLs (`git@github.com:org/repo.git`) for clone/push/pull.
-
-## Examples
-
-### "Open this PR, run tests, push the fix"
-
-```ts
-const sbx = await dn.sandboxes.create({ template: "py3-data", ram_mb: 1024 });
-await sbx.waitRunning();
-
-// install SSH key (or use HTTPS auth_token)
-await fetch(`${dn.apiUrl}/v1/sandboxes/${sbx.id}/ssh-keys`, {
-  method: "POST",
-  headers: { authorization: `Bearer ${dn.token}`, "content-type": "application/json" },
-  body: JSON.stringify({ private_ed25519: process.env.DEPLOY_KEY }),
-});
-
-const git = (op, body) => fetch(`${dn.apiUrl}/v1/sandboxes/${sbx.id}/git/${op}`, {
-  method: "POST",
-  headers: { authorization: `Bearer ${dn.token}`, "content-type": "application/json" },
-  body: JSON.stringify(body),
-}).then(r => r.json());
-
-await git("clone",    { url: "git@github.com:org/repo.git", path: "/w/repo" });
-await git("checkout", { path: "/w/repo", ref: "fix/null-pointer" });
-const { stdout } = await sbx.sh("cd /w/repo && pytest -q");
-if (stdout.includes("passed")) {
-  await git("add",    { path: "/w/repo", paths: ["src/"] });
-  await git("commit", { path: "/w/repo", message: "fix(npe): handle empty input" });
-  await git("push",   { path: "/w/repo", remote: "origin", branch: "fix/null-pointer" });
-}
-```
-
-## See also
-
-- **[Exec & files](exec-files.md)** — push code into the sandbox via `/files` if you don't want to clone a repo
-- **[Sessions](exec-files.md#persistent-shell-sessions)** — run `cd /workspace && git …` from a persistent shell
+For SSH remotes, write a deploy key into the guest yourself (for example with the
+[filesystem API](filesystem.md) to `~/.ssh/id_ed25519`, mode `600`) and use
+`git@host:org/repo.git` URLs.

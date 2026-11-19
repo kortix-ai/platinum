@@ -313,6 +313,7 @@ func volLogInline(ctx context.Context, img vold.ImageView, ops []volimg.EntryOp,
 		}
 	}
 	budget := uint64(vold.LogInlineCommitMax)
+	guard := volImageGuard(ctx, img)
 	for i := range changes {
 		c := &changes[i]
 		e := ents[c.Path]
@@ -323,7 +324,7 @@ func volLogInline(ctx context.Context, img vold.ImageView, ops []volimg.EntryOp,
 		case c.Op == "mkdir" && e.Type == volimg.TypeDir:
 			c.Inline, c.Mode, c.UID, c.GID, c.MtimeNs = true, e.Mode, e.UID, e.GID, e.MtimeNs
 		case c.Op == "put" && e.Type == volimg.TypeFile && e.Nlink <= 1 && e.Size <= vold.LogInlineMax && e.Size <= budget && uint64(c.Size) == e.Size:
-			data, holes, err := volReadSmall(ctx, img, e)
+			data, holes, err := volReadSmall(ctx, img, guard, e)
 			if err != nil || bytes.HasPrefix(data, []byte(volSQLiteMagic)) {
 				continue
 			}
@@ -335,10 +336,21 @@ func volLogInline(ctx context.Context, img vold.ImageView, ops []volimg.EntryOp,
 
 const volSQLiteMagic = "SQLite format 3\x00"
 
+// volImageGuard is the ext4 guard (volimg.Ext4Guard) of a frozen image.
+func volImageGuard(ctx context.Context, img vold.ImageView) *volimg.Ext4Guard {
+	return volimg.NewExt4Guard(func(off int64, p []byte) error { return img.ReadAt(ctx, p, off) }, img.Size())
+}
+
 // volReadSmall reads a small file's bytes from a frozen image by its
 // extents (a hole reads as zeros, as the gateway reads it). holes: some of
 // the file is unallocated.
-func volReadSmall(ctx context.Context, img vold.ImageView, e *volimg.Entry) (data []byte, holes bool, err error) {
+func volReadSmall(ctx context.Context, img vold.ImageView, guard *volimg.Ext4Guard, e *volimg.Entry) (data []byte, holes bool, err error) {
+	// A file kept inside its inode (inline_data) or as ciphertext (encrypt)
+	// is never published: its extents would give zeros or garbage. It goes
+	// through the commit, whose merge and readers refuse it by name.
+	if err := guard.Content(e); err != nil {
+		return nil, false, err
+	}
 	buf := make([]byte, e.Size)
 	var alloc uint64
 	for _, x := range e.Extents {
@@ -392,6 +404,10 @@ type volLogEntry struct {
 	Size    int64          `json:"size"`
 	MountID string         `json:"mountId"`
 	Commit  vold.CommitRef `json:"commit"`
+	// CommitSubPath: the writer is a sub_path mount, whose commit is indexed
+	// from that subdir down. Path and SrcPath are volume-absolute; look them
+	// up in the commit through commitPath.
+	CommitSubPath string `json:"commitSubPath,omitempty"`
 	// mv: where the file was, and its version there.
 	SrcPath    string `json:"srcPath,omitempty"`
 	SrcBaseVid string `json:"srcBaseVid,omitempty"`
@@ -408,6 +424,37 @@ type volLogEntry struct {
 	MtimeNs int64  `json:"mtimeNs,string,omitempty"` // a string: past 2^53
 	Holes   bool   `json:"holes,omitempty"`
 	Data    []byte `json:"data,omitempty"`
+	// StreamVid: a commit's entry that is a stream row of this version again
+	// (the sequencer stream, vol_seq.go): a mount holding that version
+	// exactly holds this one, and only relabels its copy.
+	StreamVid string `json:"streamVid,omitempty"`
+}
+
+// commitPath is where the writer's commit holds the log path p. A sub_path
+// writer's commit is rooted at its subdir: the subdir is cut off, so a path
+// is never looked up as it is in an index where a nested folder of the same
+// name could hold the same vid. ok is false for a path outside the subdir.
+func (e volLogEntry) commitPath(p string) (string, bool) {
+	if e.CommitSubPath == "" {
+		return p, true
+	}
+	rest, ok := strings.CutPrefix(p, e.CommitSubPath+"/")
+	return rest, ok && rest != ""
+}
+
+// volLogWriterEntry is the entry's version in its writer's commit index
+// (idx), found at commitPath; nil when the commit holds something else
+// there, or nothing.
+func volLogWriterEntry(ctx context.Context, idx *volimg.Index, e volLogEntry) *volimg.Entry {
+	at, under := e.commitPath(e.Path)
+	if !under {
+		return nil
+	}
+	we, ok, err := idx.Lookup(ctx, at)
+	if err != nil || !ok || volimg.VidString(we.Vid) != e.Vid {
+		return nil
+	}
+	return we
 }
 
 // inlineEntry is the writer's version an inline entry describes, as the
@@ -452,7 +499,12 @@ type volLogPage struct {
 func volGetDriveLog(ctx context.Context, mountID string, after int64) (volLogPage, error) {
 	var out volLogPage
 	p := volPath("mounts/%s/log", url.PathEscape(mountID)) + fmt.Sprintf("?after=%d&limit=%d", after, volLogPageSize)
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	if h := volLogAppliedHead(mountID); h != "" {
+		// The head this mount's newest sync applied: the control plane
+		// serves no row whose commit it holds (vol_logsettle.go).
+		p += "&applied=" + url.QueryEscape(h)
+	}
+	cctx, cancel := context.WithTimeout(ctx, volLogReadTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, http.MethodGet, cpURL+p, nil)
 	if err != nil {
@@ -464,14 +516,22 @@ func volGetDriveLog(ctx context.Context, mountID string, after int64) (volLogPag
 		return out, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if resp.StatusCode >= 300 {
 		return out, &httpStatusError{status: resp.StatusCode, body: string(b)}
+	}
+	if err != nil {
+		// A body cut off by the read's deadline is a read that timed out,
+		// not a malformed page.
+		return out, fmt.Errorf("read log page: %w", err)
 	}
 	return out, json.Unmarshal(b, &out)
 }
 
 const volLogPageSize = 500
+
+// volLogReadTimeout bounds one page read of the log (a variable for tests).
+var volLogReadTimeout = 15 * time.Second
 
 // volLogRunFor: a log-apply run starts no new round after this.
 const volLogRunFor = 30 * time.Second
@@ -499,9 +559,39 @@ var (
 	volLogRuns    = map[string]*volLogRun{}
 )
 
-type volLogRun struct{ again bool }
+// volLogRun is a mount's running volume.logapply. again: another command
+// arrived while it ran; carried: the rows its own command and those others
+// carried (vol_logapply.go volLogRun.keep), which a round applies instead of
+// reading the log when they follow on from its cursor. Under volLogMu.
+type volLogRun struct {
+	again    bool
+	carried  []volLogCarried
+	carriedN int // entries held in carried
+	carriedB int // inline bytes held in carried
+}
+
+// volLogCarried is one command's rows: every entry the log serves this mount
+// after prev, up to last.
+type volLogCarried struct {
+	prev, last int64
+	entries    []volLogEntry
+	bytes      int
+}
 
 var volLogHolds atomic.Uint64
+
+// volLogHoldClock is the time a sync judges the log's records by. Against an
+// earlier head's image (HeadResp.Behind: the head's own is still being
+// derived) a record never runs out: that image may predate the writer's
+// commit the log applied ahead of it, however long ago, and taking it would
+// roll the file back, or remove it, until the next sync. The record holds
+// until an image that has the version (or a newer one) is served.
+func volLogHoldClock(now time.Time, behind bool) time.Time {
+	if behind {
+		return time.Time{}
+	}
+	return now
+}
 
 // volLogHoldBack drops from a sync's changes (diff of the mount's commit
 // against head) the paths the log brought further than head has yet: head's
@@ -586,6 +676,31 @@ func volLogRestore(mi vold.MountInfo) {
 
 // volLogNote records what the log did at paths of a mount.
 func volLogNote(mountID string, recs map[string]volLogRec) {
+	if len(recs) == 0 {
+		return
+	}
+	for p, r := range recs {
+		if r.op == "del" {
+			volSeqHostGone(mountID, p, r.vid)
+		} else {
+			volSeqHostNoted(mountID, p, r.vid)
+		}
+	}
+	volLogNoteRecs(mountID, recs)
+}
+
+// volLogNoteRelabels records relabelled copies: recs as volLogNote, and
+// the stream's table relabels each copy it holds as the stream version
+// streamVid names (volSeqHostRelabeled) instead of dropping it.
+func volLogNoteRelabels(mountID string, recs map[string]volLogRec, streamVid map[string]string) {
+	for p, r := range recs {
+		volSeqHostRelabeled(mountID, p, r.vid, streamVid[p])
+	}
+	volLogNoteRecs(mountID, recs)
+}
+
+// volLogNoteRecs keeps the records (volLogNote without telling the stream).
+func volLogNoteRecs(mountID string, recs map[string]volLogRec) {
 	if len(recs) == 0 {
 		return
 	}

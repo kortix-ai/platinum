@@ -1,0 +1,66 @@
+{
+  "ownedVolumes": [
+    "8d5bc6ca1ab5caa221d4774f1c5577a0940450700d74e96eb9bebdf73efdeb8a"
+  ],
+  "receipts": [
+    {
+      "command": [
+        "docker",
+        "rm",
+        "--force",
+        "--volumes",
+        "pt-pfk-pg"
+      ],
+      "exit": 0,
+      "stdout": "pt-pfk-pg\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "docker",
+        "network",
+        "rm",
+        "pt-pfk-net"
+      ],
+      "exit": 0,
+      "stdout": "pt-pfk-net\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "docker",
+        "ps",
+        "-a",
+        "--filter",
+        "name=^/pt-pfk-",
+        "--format",
+        "{{.Names}}"
+      ],
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "docker",
+        "network",
+        "inspect",
+        "pt-pfk-net"
+      ],
+      "exit": 1,
+      "stdout": "[]\n",
+      "stderr": "Error response from daemon: network pt-pfk-net not found\n"
+    },
+    {
+      "command": [
+        "docker",
+        "volume",
+        "inspect",
+        "8d5bc6ca1ab5caa221d4774f1c5577a0940450700d74e96eb9bebdf73efdeb8a"
+      ],
+      "exit": 1,
+      "stdout": "[]\n",
+      "stderr": "Error response from daemon: get 8d5bc6ca1ab5caa221d4774f1c5577a0940450700d74e96eb9bebdf73efdeb8a: no such volume\n"
+    }
+  ]
+}

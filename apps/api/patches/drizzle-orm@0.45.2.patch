@@ -1,0 +1,114 @@
+Platinum patch revision 1. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch.
+drizzle-orm 0.44+ wraps every failed pg query in DrizzleQueryError (message = the SQL and its params, driver error on .cause). This rethrows the postgres.js error unchanged, as 0.36 did: the control plane classifies database failures by the driver error's own fields (code, constraint_name, message; db/pgErrors.ts, dbErrors.ts, apiOnError.ts), and query params must not reach error messages or logs.
+diff --git a/pg-core/session.cjs b/pg-core/session.cjs
+index 99dcd0002d050c309f05ffc14de58443139fca51..1f68d8514ecf89bf9cc1d8027230276795d528db 100644
+--- a/pg-core/session.cjs
++++ b/pg-core/session.cjs
+@@ -63,14 +63,14 @@ class PgPreparedQuery {
+       try {
+         return await query();
+       } catch (e) {
+-        throw new import_errors.DrizzleQueryError(queryString, params, e);
++        throw e;
+       }
+     }
+     if (this.cacheConfig && !this.cacheConfig.enable) {
+       try {
+         return await query();
+       } catch (e) {
+-        throw new import_errors.DrizzleQueryError(queryString, params, e);
++        throw e;
+       }
+     }
+     if ((this.queryMetadata.type === "insert" || this.queryMetadata.type === "update" || this.queryMetadata.type === "delete") && this.queryMetadata.tables.length > 0) {
+@@ -81,14 +81,14 @@ class PgPreparedQuery {
+         ]);
+         return res;
+       } catch (e) {
+-        throw new import_errors.DrizzleQueryError(queryString, params, e);
++        throw e;
+       }
+     }
+     if (!this.cacheConfig) {
+       try {
+         return await query();
+       } catch (e) {
+-        throw new import_errors.DrizzleQueryError(queryString, params, e);
++        throw e;
+       }
+     }
+     if (this.queryMetadata.type === "select") {
+@@ -103,7 +103,7 @@ class PgPreparedQuery {
+         try {
+           result = await query();
+         } catch (e) {
+-          throw new import_errors.DrizzleQueryError(queryString, params, e);
++          throw e;
+         }
+         await this.cache.put(
+           this.cacheConfig.tag ?? (await (0, import_cache.hashQuery)(queryString, params)),
+@@ -120,7 +120,7 @@ class PgPreparedQuery {
+     try {
+       return await query();
+     } catch (e) {
+-      throw new import_errors.DrizzleQueryError(queryString, params, e);
++      throw e;
+     }
+   }
+ }
+diff --git a/pg-core/session.js b/pg-core/session.js
+index 0c57e9eea869659239bc220c24da30d457eee394..93639a3c8a4e03a2769f3debf9d5a7899e3fea6e 100644
+--- a/pg-core/session.js
++++ b/pg-core/session.js
+@@ -38,14 +38,14 @@ class PgPreparedQuery {
+       try {
+         return await query();
+       } catch (e) {
+-        throw new DrizzleQueryError(queryString, params, e);
++        throw e;
+       }
+     }
+     if (this.cacheConfig && !this.cacheConfig.enable) {
+       try {
+         return await query();
+       } catch (e) {
+-        throw new DrizzleQueryError(queryString, params, e);
++        throw e;
+       }
+     }
+     if ((this.queryMetadata.type === "insert" || this.queryMetadata.type === "update" || this.queryMetadata.type === "delete") && this.queryMetadata.tables.length > 0) {
+@@ -56,14 +56,14 @@ class PgPreparedQuery {
+         ]);
+         return res;
+       } catch (e) {
+-        throw new DrizzleQueryError(queryString, params, e);
++        throw e;
+       }
+     }
+     if (!this.cacheConfig) {
+       try {
+         return await query();
+       } catch (e) {
+-        throw new DrizzleQueryError(queryString, params, e);
++        throw e;
+       }
+     }
+     if (this.queryMetadata.type === "select") {
+@@ -78,7 +78,7 @@ class PgPreparedQuery {
+         try {
+           result = await query();
+         } catch (e) {
+-          throw new DrizzleQueryError(queryString, params, e);
++          throw e;
+         }
+         await this.cache.put(
+           this.cacheConfig.tag ?? (await hashQuery(queryString, params)),
+@@ -95,7 +95,7 @@ class PgPreparedQuery {
+     try {
+       return await query();
+     } catch (e) {
+-      throw new DrizzleQueryError(queryString, params, e);
++      throw e;
+     }
+   }
+ }

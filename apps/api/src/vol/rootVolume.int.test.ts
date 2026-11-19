@@ -75,8 +75,10 @@ async function rootSandbox(vid: string, head: string, host: string, state = 'mou
   return { sbx, mount };
 }
 
+// A distinct image per commit (a random one of nine repeated one run in nine: a noop).
+let imageN = 0;
 const commitArgs = (vid: string, base: string, extra: Record<string, unknown>) => ({
-  volumeId: vid, commitId: newCommitId(), baseCommitId: base, imageSha: sha(String(Math.floor(Math.random() * 9) + 1)),
+  volumeId: vid, commitId: newCommitId(), baseCommitId: base, imageSha: (++imageN).toString(16).padStart(64, 'c'),
   indexSha: sha('a'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const, ...extra,
 });
 
@@ -229,4 +231,160 @@ dbTest('a root disk mount gets the root commit policy', async () => {
   expect(p.minIntervalMs).toBeGreaterThanOrEqual(ROOT_POLICY.minIntervalMs);
   expect([p.flushDebounceMs, p.syncBudgetMs, p.maxDeferMs]).toEqual([ROOT_POLICY.flushDebounceMs, ROOT_POLICY.syncBudgetMs, ROOT_POLICY.maxDeferMs]);
   expect(mountPolicy(orgId, 4, false).syncBudgetMs).toBeUndefined();
+});
+
+// A stop whose final commit could not index the tree (2026-10-27: a 4.2M-file
+// dev box) leaves the root mount degraded. The start says why and what is
+// unsaved, instead of "retry shortly" for good.
+dbTest('a root disk whose last session could not be saved refuses the start with what is unsaved', async () => {
+  const { repointRootMount } = await import('./rootVolume');
+  const { db } = await import('../db/client');
+  const v = await volume({ root: true });
+  const { sbx, mount } = await rootSandbox(v.id, v.head, hostA, 'unflushed', 3, 'stopped');
+  await pg`UPDATE volume_mounts SET dirty_bytes = 14600000000, last_commit_at = '2026-10-27T00:43:18Z', last_commit_id = ${v.head},
+             error = 'tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover): index: delta: volimg: over 256 MiB of paths'
+           WHERE id = ${mount}`;
+  const e: any = await db.transaction(async (tx: any) => repointRootMount(tx, sbx, hostB)).catch((x) => x);
+  expect(e?.code).toBe('root_volume_unsaved');
+  expect(e.message).toContain('14.6 GB');
+  expect(e.extra.host_id).toBe(hostA);
+  const [m] = await pg`SELECT state, generation, host_id FROM volume_mounts WHERE id = ${mount}`;
+  expect([m.state, m.generation, m.host_id]).toEqual(['unflushed', 3, hostA]);
+});
+
+// The incident's wedge: the stop's close never reached the control plane, so
+// the stopped sandbox's root mount read `mounted` for good and every start
+// answered root_volume_busy. Its host is asked; only a host that holds
+// nothing of the mount lets it go.
+dbTest('a stopped sandbox whose root mount reads busy long after the stop is settled with its host', async () => {
+  const { settleStrandedRootMount, repointRootMount, STRANDED_ROOT_GRACE_MS } = await import('./rootVolume');
+  const { db } = await import('../db/client');
+  const later = Date.now() + STRANDED_ROOT_GRACE_MS + 60_000;
+  const asked: string[] = [];
+  const answer = (st: any) => async (h: string, id: string) => { asked.push(`${h}/${id}`); return st; };
+
+  // Too soon after the last report: nobody is asked.
+  let v = await volume({ root: true });
+  let r = await rootSandbox(v.id, v.head, hostA, 'mounted', 2, 'stopped');
+  expect(await settleStrandedRootMount(r.sbx, { ask: answer({ known: false, onDisk: [] }) })).toBe('skipped');
+  expect(asked).toEqual([]);
+  // A running sandbox's mount is never settled.
+  const running = await rootSandbox((await volume({ root: true })).id, v.head, hostA, 'mounted', 2, 'running');
+  expect(await settleStrandedRootMount(running.sbx, { now: later, ask: answer({ known: false, onDisk: [] }) })).toBe('skipped');
+
+  // The host still holds the closed generation with writes: it stays held, and reads unflushed.
+  expect(await settleStrandedRootMount(r.sbx, { now: later, ask: answer({ known: true, closed: true, clean: false, dirtyBytes: 42, lastError: 'tree_too_large: x' }) })).toBe('held');
+  let [m] = await pg`SELECT state, dirty_bytes FROM volume_mounts WHERE id = ${r.mount}`;
+  expect([m.state, Number(m.dirty_bytes)]).toEqual(['unflushed', 42]);
+
+  // Nothing in memory but a generation on disk (a daemon still recovering): held.
+  v = await volume({ root: true });
+  r = await rootSandbox(v.id, v.head, hostA, 'mounted', 2, 'stopped');
+  expect(await settleStrandedRootMount(r.sbx, { now: later, ask: answer({ known: false, onDisk: ['g2'] }) })).toBe('held');
+  // No answer: nothing changes.
+  expect(await settleStrandedRootMount(r.sbx, { now: later, ask: answer(null) })).toBe('unknown');
+  [m] = await pg`SELECT state FROM volume_mounts WHERE id = ${r.mount}`;
+  expect(m.state).toBe('mounted');
+
+  // The start itself asks with the sandbox already claimed ('starting'):
+  // that is the path production takes (2026-10-27: a stopped-only check
+  // skipped it, and the start kept answering root_volume_unsaved).
+  await pg`UPDATE sandboxes SET state = 'starting' WHERE id = ${r.sbx}`;
+
+  // The host holds nothing of it: released, and the next start boots the head.
+  await pg`UPDATE volume_mounts SET error = 'tree_too_large: degraded: x', last_commit_id = ${v.head} WHERE id = ${r.mount}`;
+  expect(await settleStrandedRootMount(r.sbx, { now: later, ask: answer({ known: false, onDisk: [] }) })).toBe('released');
+  [m] = await pg`SELECT state, error, dirty_bytes FROM volume_mounts WHERE id = ${r.mount}`;
+  expect(m.state).toBe('parked');
+  expect(m.error).toContain('no longer holds this mount');
+  expect(Number(m.dirty_bytes)).toBe(0);
+  await db.transaction(async (tx: any) => repointRootMount(tx, r.sbx, hostB));
+  [m] = await pg`SELECT state, generation, host_id FROM volume_mounts WHERE id = ${r.mount}`;
+  expect([m.state, m.generation, m.host_id]).toEqual(['pending', 3, hostB]);
+});
+
+/** Poll until the volume is soft-deleted, or give up after `ms`. */
+async function deletedWithin(id: string, ms: number): Promise<boolean> {
+  const until = Date.now() + ms;
+  for (;;) {
+    const [v] = await pg`SELECT deleted_at FROM volumes WHERE id = ${id}`;
+    if (v?.deleted_at) return true;
+    if (Date.now() > until) return false;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+// A fork booted with delete_with_sandbox stayed listed for a reaper pass or
+// more after its sandbox was deleted (minutes). It goes when its last mount
+// ends, whichever way that end arrives.
+dbTest('a deleted sandbox\'s own root volume goes when its mount ends, not at the next reaper pass', async () => {
+  const { onSandboxState, reportMount } = await import('./mounts');
+  // The host's sandbox.delete completion ends the mount.
+  const a = await volume({ root: true });
+  const ra = await rootSandbox(a.id, a.head, hostA, 'mounted', 1, 'stopping');
+  await pg`UPDATE volumes SET attached_to = ${ra.sbx} WHERE id = ${a.id}`;
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${ra.sbx}`;
+  await onSandboxState(ra.sbx, 'deleted');
+  expect(await deletedWithin(a.id, 3000)).toBe(true);
+
+  // The host's close report ends it first (the sandbox is already marked
+  // deleted by the DELETE), before the completion lands.
+  const b = await volume({ root: true });
+  const rb = await rootSandbox(b.id, b.head, hostA, 'unmounting', 1, 'stopping');
+  await pg`UPDATE volumes SET attached_to = ${rb.sbx} WHERE id = ${b.id}`;
+  await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${rb.sbx}`;
+  expect(await reportMount(hostA, rb.mount, { state: 'unmounted', generation: 1 })).toBe(true);
+  expect(await deletedWithin(b.id, 3000)).toBe(true);
+
+  // A volume the deleted sandbox only mounted (not its own) stays.
+  const shared = await volume();
+  const sm = newMountId();
+  const rc = await rootSandbox((await volume({ root: true })).id, a.head, hostA, 'mounted', 1, 'stopping');
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${sm}, ${shared.id}, ${orgId}, ${rc.sbx}, ${hostA}, '/data', '', false, 1, ${shared.head}, ${shared.head}, 'unmounting')`;
+  await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${rc.sbx}`;
+  expect(await reportMount(hostA, sm, { state: 'unmounted', generation: 1 })).toBe(true);
+  expect(await deletedWithin(shared.id, 500)).toBe(false);
+});
+
+// The create's single-writer checks are pipelined as one batch. A drizzle
+// query runs again on every .then(), so a check that was sent with .catch()
+// and then awaited went out a second (and third) time, alone, inside the
+// create's transaction while it held the org's spawn lock.
+dbTest('the single-writer checks send each statement once', async () => {
+  const { assertSingleWriter } = await import('./rootVolume');
+  const { db } = await import('../db/client');
+  const root = await volume({ root: true });
+  const ro = await volume();
+  const rw = await volume();
+  const sbx = await makeSandbox(pg, { orgId, templateId, hostId: hostA }, { state: 'provisioning' });
+  sandboxesMade.push(sbx);
+  const rows: Array<[string, string, boolean]> = [[root.id, '/', false], [ro.id, '/data', true], [rw.id, '/work', false]];
+  for (const [vid, path, readOnly] of rows) {
+    const head = vid === root.id ? root.head : vid === ro.id ? ro.head : rw.head;
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, base_commit_id, mounted_commit_id, state)
+             VALUES (${newMountId()}, ${vid}, ${orgId}, ${sbx}, ${hostA}, ${path}, '', ${readOnly}, 1, ${head}, ${head}, 'pending')`;
+  }
+  const prepared = rows.map(([id, mountPath, readOnly]) => ({
+    vol: { id, name: id.toLowerCase(), deleteWithSandbox: false }, mountPath, readOnly, subPath: '',
+    commit: { commitId: '' }, baseCommitId: '', ...(mountPath === '/' ? { ownedRoot: false } : {}),
+  })) as any[];
+  let runs = 0;
+  await db.transaction(async (tx: any) => {
+    const counted = new Proxy(tx, {
+      get(t, p, r) {
+        if (p !== 'execute') return Reflect.get(t, p, r);
+        return (q: unknown) => {
+          const raw = t.execute(q);
+          const run = raw.execute;
+          raw.execute = (...args: unknown[]) => { runs++; return run.apply(raw, args); };
+          return raw;
+        };
+      },
+    });
+    await assertSingleWriter(counted, prepared, sbx);
+  });
+  // Three advisory locks, the root volume's row lock, and per volume its
+  // deleted_at and its live mounts: ten statements, each run once.
+  expect(runs).toBe(10);
 });

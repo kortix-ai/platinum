@@ -89,6 +89,14 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.expose':               { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.unexpose':             { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.grow_disk':            { visibilityTimeoutS: 120, maxAttempts: 1 }, // diskGrow.ts; re-sent by the reconciler
+  // liveResize.ts. The user IS waiting (LIVE_RESIZE_WAIT_MS), but the op is not
+  // idempotent from the control plane's side, so it is never redelivered: a
+  // retry is the caller's, with a fresh claim. 300 s clears the host's own
+  // budget: a memory shrink settles for up to 3 min (15 s + 1 s per GiB
+  // removed, live_resize.go liveResizeShrinkSettle) plus three 30 s ch-remote
+  // deadlines. Kept under LIVE_RESIZE_STALE_MIN so a claim is never declared
+  // abandoned while its command can still report.
+  'sandbox.resize_live':          { visibilityTimeoutS: 300, maxAttempts: 1 },
   'sandbox.ssh-keys':             { visibilityTimeoutS: 60,  maxAttempts: 2 },
 
   // ── template builds (user is NOT waiting; the HOST is the authority) ─
@@ -152,17 +160,57 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.pull':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
   // A drive-mode mount catching up with head (vol/driveSync.ts). The next
   // head move or the minute reconcile sends another.
-  'volume.sync':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  //
+  // sync and logapply get a second attempt: both die with the agent process,
+  // and a restarted agent should just run them again (releasePreviousAgentClaims
+  // re-queues while attempts remain) rather than fail them and leave the mount
+  // behind head until the minute reconcile. Re-running is safe: a sync reads
+  // the newest head when it runs, adopts each file before renaming it in, and a
+  // cut-short one is continued by the next; logapply applies an entry only where
+  // the guest still holds the version its chain started from, so entries
+  // already applied are left alone. A second copy arriving while one runs is
+  // coalesced on the host.
+  'volume.sync':                  { visibilityTimeoutS: 300,  maxAttempts: 2 },
   // A drive mount applying another writer's change log entries (vol/driveLog.ts).
   // Advisory: the next append, or volume.sync, covers one that never ran.
-  'volume.logapply':              { visibilityTimeoutS: 120,  maxAttempts: 1 },
+  'volume.logapply':              { visibilityTimeoutS: 120,  maxAttempts: 2 },
+  // A merge is not re-queued as sent: its payload pins the head it merges
+  // onto, and a second attempt would also have the visibility reaper re-run a
+  // merge past its deadline on the same deadline instead of failing it so the
+  // next dispatch doubles it (mergeVisibilityTimeoutS). One that died with the
+  // agent is failed, and its jobs go straight back to the FIFO
+  // (vol/hostApi.ts afterVolCommandsDiedWithAgent). A merge that is making
+  // progress extends its own deadline (vol/hostApi.ts hostExtendMerge), so
+  // this and mergeVisibilityTimeoutS bound how long one may go without any.
   'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
   'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
   'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },
+  // Format 1 to 2 (vol/convert.ts): re-chunks a head image, writing no
+  // commit. One attempt: a conversion that died is started again by the
+  // caller and resumes from what the host stored (volgw/convert.go).
+  'volume.gateway.convert':       { visibilityTimeoutS: 14400, maxAttempts: 1 },
   'volume.gateway.mkrootfs':      { visibilityTimeoutS: 1800, maxAttempts: 2 },
   // Copies a silent writer's fast-acked blocks from L2 to S3; the reconciler
   // sends another if this one never finishes.
   'volume.flush_l2':              { visibilityTimeoutS: 600,  maxAttempts: 1 },
+  // Node share (vol/nodeReplicas.ts). A replica close runs its final commit.
+  // share.attach waits for the replica's host mount before the guest mount.
+  'volume.replica.open':          { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  'volume.replica.close':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
+  'volume.share.attach':          { visibilityTimeoutS: 180,  maxAttempts: 1 },
+  'volume.share.detach':          { visibilityTimeoutS: 120,  maxAttempts: 1 },
+  // P4 prewarm (vol/prewarm.ts): advisory; the host bounds a run at 5 minutes.
+  'volume.prewarm':               { visibilityTimeoutS: 420,  maxAttempts: 1 },
+  'volume.index':                 { visibilityTimeoutS: 120,  maxAttempts: 1 },
+  // A live mount's bounded RPO changed (vol/rpoOverride.ts): one state write.
+  'volume.rpo':                   { visibilityTimeoutS: 60,   maxAttempts: 2 },
+  // A live mount of a volume flipped to format 2 commits format 2 from its
+  // next commit (vol/convert.ts): waits for the commit in flight, then one
+  // state write.
+  'volume.format':                { visibilityTimeoutS: 120,  maxAttempts: 3 },
+  // Read-only: does the host still hold a mount (vol/rootVolume.ts
+  // settleStrandedRootMount). The caller waits seconds, then decides alone.
+  'volume.status':                { visibilityTimeoutS: 60,   maxAttempts: 1 },
 };
 
 export function policyFor(op: string): OpPolicy {
@@ -366,7 +414,7 @@ export const PREFAULT_HOST_S_PER_GIB = 30;    // pause.go: 30s per GiB of guest 
 export const PREFAULT_HOST_CEILING_S = 900;   // pause.go: the cap, AND the unknown-size answer
 export const STOP_WORK_SLACK_S = 120;         // margin the CP holds on top of the host's budget
 export const STAGE_CLONE_S_PER_GIB = 4;       // 1 of 533 measured clones exceeds it; 5 and 6 exclude no more
-export const SANDBOX_MAX_DISK_GB = 100;       // api/sandboxes.ts: disk_gb is validated to <= 100
+export const SANDBOX_MAX_DISK_GB = 100;       // api/sandboxes.ts NON_ROOT_DISK_MAX_GB: a host-file disk is <= 100 (a root volume's leaves nothing on the host to clone)
 export const STAGE_CLONE_CEILING_S = STAGE_CLONE_S_PER_GIB * SANDBOX_MAX_DISK_GB;
 
 /** The host-agent's own prefault wait budget for a guest of `ramMb`, mirrored
@@ -588,6 +636,42 @@ export const S3_OFFLOAD_OPS = new Set(['sandbox.backup', 'sandbox.archive']);
 export const SPAWN_MATERIALIZE_BYTES_PER_S = 5 * 1024 * 1024;
 export const SPAWN_STARTUP_HEADROOM_S = 60;
 
+/** A merge's apply rate, from the dev rig's 2026-10-28 failures: each attempt
+ *  copied up 2 GiB (2048 blocks) in ~105 s of apply after ~55 s of loading the
+ *  side's index, ~20 blocks/s. 10 is half that: spilled blocks are PUT and the
+ *  hot ones read back. The path term covers a side of many tiny files, whose
+ *  cost is in the index walk and the plan rather than in blocks. */
+export const MERGE_BLOCKS_PER_S = 10;
+export const MERGE_PATHS_PER_S = 2000;
+/** Loading head and side indexes, publish and the completion POST. */
+export const MERGE_STARTUP_HEADROOM_S = 300;
+/** A merge holds its volume's FIFO (and every writer behind it) while it runs. */
+export const MERGE_VISIBILITY_MAX_S = 4 * 3600;
+
+/** Visibility timeout for a volume.gateway.merge batch: its side commits'
+ *  dirty_blocks and changed_paths (for a resubmission, those of the commits it
+ *  carries), never below the table's floor. Reaped at the flat 600 s, a large
+ *  side was failed while the gateway was still applying it, its late hand-off
+ *  refused, and every retry started over. The host cancels the run at the same
+ *  deadline (cmdExecDeadline), so a reaped merge does not keep the volume.
+ *
+ *  The estimate knows only the sides: a few small files merged onto a head of
+ *  millions can still run past it, and a deadline failure is never charged to
+ *  a job, so the same 600 s came back on every retry and the FIFO never moved.
+ *  Each retryable failure of the batch's jobs doubles the deadline instead.
+ *
+ *  Both still guessed too low for a healthy merge onto a large head: it was
+ *  killed mid-apply, started over, and the volume's next job began at 600 s
+ *  again. A merge now asks for more while it makes progress (hostExtendMerge),
+ *  so this is how long one may run without any, up to MERGE_VISIBILITY_MAX_S. */
+export function mergeVisibilityTimeoutS(dirtyBlocks: number, changedPaths: number, failures = 0): number {
+  const b = Number.isFinite(dirtyBlocks) && dirtyBlocks > 0 ? dirtyBlocks : 0;
+  const p = Number.isFinite(changedPaths) && changedPaths > 0 ? changedPaths : 0;
+  const f = Number.isFinite(failures) && failures > 0 ? Math.min(Math.floor(failures), 8) : 0;
+  const est = MERGE_STARTUP_HEADROOM_S + Math.ceil(b / MERGE_BLOCKS_PER_S) + Math.ceil(p / MERGE_PATHS_PER_S);
+  return Math.min(MERGE_VISIBILITY_MAX_S, Math.max(POLICIES['volume.gateway.merge'].visibilityTimeoutS, est) * 2 ** f);
+}
+
 /** Visibility timeout for a spawn command whose template carries CAS metadata.
  *  `undefined` when the template has none — the caller then leaves the op
  *  table's flat value in place, which is what legacy host-pinned templates
@@ -708,6 +792,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'sandbox.unexpose':             'no-tap',
   'sandbox.ssh-keys':             'no-tap',
   'sandbox.grow_disk':            'no-tap',
+  'sandbox.resize_live':          'no-tap',   // resizes the live VM; its TAP is untouched
 
   // ── host-scoped ops: no sandbox at all (sandboxId is null) ──
   'template.snapshot':            'no-tap',
@@ -733,8 +818,18 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.gateway.merge':         'no-tap',
   'volume.gateway.subimage':      'no-tap',
   'volume.gateway.mkempty':       'no-tap',
+  'volume.gateway.convert':       'no-tap',
   'volume.gateway.mkrootfs':      'no-tap',
   'volume.flush_l2':              'no-tap',
+  'volume.replica.open':          'no-tap',
+  'volume.replica.close':         'no-tap',
+  'volume.share.attach':          'no-tap',
+  'volume.share.detach':          'no-tap',
+  'volume.prewarm':               'no-tap',
+  'volume.index':                 'no-tap',
+  'volume.rpo':                   'no-tap',
+  'volume.format':                'no-tap',
+  'volume.status':                'no-tap',
 };
 
 // ── volume mounts ─────────────────────────────────────────────────────────
@@ -743,6 +838,11 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
  *  left out, the guest came back with empty directories at its mount paths
  *  while every mount still read `mounted`. */
 export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'sandbox.clone']);
+/** Boot ops that carry a scratch disk (scratchDisk.ts). A root-volume sandbox boots only by
+ *  sandbox.create (a start is a cold boot, sandbox.start is never used for it). */
+export const SCRATCH_BOOT_OPS = new Set(['sandbox.create']);
+/** Boot ops whose completion carries the boot's mounted reports (vol/hostApi.ts carriedMountReports). */
+export const VOL_CARRY_REPORT_OPS = new Set(['sandbox.create', 'sandbox.start']);
 /** Ops whose host-side run includes a final volume commit: more visibility when a read/write mount exists. */
 export const VOL_FLUSH_OPS = new Set(['sandbox.stop', 'sandbox.pause', 'sandbox.start', 'sandbox.restore', 'sandbox.delete']);
 export const VOL_FLUSH_EXTRA_S = 120;
@@ -758,9 +858,13 @@ export function isFreshTapOp(op: string): boolean {
 }
 
 import { ulid } from 'ulid';
-import { sql, type SQL } from 'drizzle-orm';
+import { getTableColumns, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
-import { hostCommands } from './db/schema';
+import type { CapacityReservation } from './scheduler';
+import type { ResidentReady } from './sandboxStartClaim';
+import { inOrder, type PipelinedTx } from './db/pipeline';
+import { hostCommands, sandboxes, hosts } from './db/schema';
+import { VOL_V_CHUNK_BEHIND } from './vol/meta';
 import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
@@ -865,6 +969,20 @@ export interface EnqueueArgs {
   // 'sandbox.delete'. Never read at runtime; it exists to force the author of a
   // destructive call to name a justification from apps/api/src/destruction.ts.
   destroys?: DestroyReason;
+  // What withEgressReplay would read back, when the caller already holds it:
+  // the create path inserted this sandbox's row, its secret bindings and its
+  // mount rows in the same transaction and has the host row in hand. Skips one
+  // sequential read on every create, inside the spawn transaction (which the
+  // status page's create time includes, host_commands.created_at being its
+  // start).
+  createBootSnapshot?: import('./vol/mounts').CreateBootSnapshot;
+  terminalMountPlan?: import('./vol/terminalCreateMounts').TerminalCreateMountPlan;
+  replayKnown?: { metadata: unknown; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null };
+  // Told how long each read and the INSERT took (ms), so the create path can
+  // break its enqueue down in [create-timing] (createPhaseClock charge()):
+  // enq_replay, enq_vol, enq_scratch, enq_insert. Prod 2026-11-04: a create
+  // with drive mounts spent p50 241 ms in its enqueue with nothing to say where.
+  phase?: (name: string, ms: number) => void;
 }
 
 /**
@@ -916,14 +1034,15 @@ type RequireDestroyProof<O extends string> =
  * not proceed as if there were none — the whole failure mode being fixed here
  * is "came back open, and nothing said so".
  */
-async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<{ payload: unknown; volMounts?: boolean }> {
+async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { row: EnqueueArgs['replayKnown'] }): Promise<{ payload: unknown; volMounts?: boolean }> {
   const payload = args.payload;
   if (!args.sandboxId) return { payload };                              // host-scoped op
   if (!isFreshTapOp(args.op)) return { payload };
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return { payload };
   // "Has volume mounts" rides on the same row read (an index probe), so a
-  // boot op learns whether to build volMounts without a query of its own.
-  const rows = await dbOrTx.execute(sql`
+  // boot op learns whether to build volMounts without a query of its own. A
+  // caller that holds the answers (args.replayKnown) skips the read.
+  const rows = lateReplay ? (lateReplay.row ? [lateReplay.row] : []) : args.replayKnown ? [args.replayKnown] : await dbOrTx.execute(sql`
     SELECT s.metadata,
            h.secret_policy_v AS "secretPolicyV",
            EXISTS (
@@ -1036,23 +1155,324 @@ function withStartShape(payload: unknown, row: any): unknown {
   return { ...shape, ...(payload as Record<string, unknown>) };
 }
 
+type EnqueueIn<O extends string> = Omit<EnqueueArgs, 'op' | 'destroys'> & { op: O } & RequireDestroyProof<O>;
+
 export async function enqueueHostCommand<O extends string>(
-  argsIn: Omit<EnqueueArgs, 'op' | 'destroys'> & { op: O } & RequireDestroyProof<O>,
+  argsIn: EnqueueIn<O>,
   tx?: any,
+  dispatchingSpawnCommit?: () => void,
 ): Promise<string> {
+  // Collapsed plain spawns have already dispatched their row writes in wire
+  // order. Their final enqueue uses the same terminal batch as mounted spawns,
+  // while keeping this entry point (and its retry/failure hooks) unchanged.
+  if (dispatchingSpawnCommit) {
+    if (!tx?.send || (argsIn.op !== 'sandbox.create' && argsIn.op !== 'sandbox.restore_clone')) {
+      throw new Error('committing enqueue requires a pipelined spawn transaction');
+    }
+    return enqueueSpawnAndCommit(argsIn as EnqueueIn<'sandbox.create' | 'sandbox.restore_clone'>, tx, dispatchingSpawnCommit);
+  }
   const args = argsIn as EnqueueArgs;
+  return insertCommand(args, await commandRow(args, tx), tx);
+}
+
+/**
+ * User DELETE admission whose unchanged tombstone is already built. The host
+ * comes from the sandbox AFTER that statement executes, not from a cached row
+ * or from a reply we must wait for. These remain TWO statements: the command's
+ * live-RW allowance must retain its ordinary post-tombstone snapshot.
+ *
+ * This is the terminal batch of a top-level pipelined transaction. No query or
+ * fallible work may follow it in the callback; the caller wakes only after the
+ * returned pre-transition facts and the command have committed together.
+ */
+export async function enqueueDeleteWithTombstone(
+  args: Omit<EnqueueIn<'sandbox.delete'>, 'hostId' | 'phase'> & { sandboxId: string; admission?: SQL; billingFacts?: boolean; terminalCapture?: SQL },
+  tx: PipelinedTx,
+  tombstone: SQL,
+): Promise<any[]> {
+  const baseline = policyFor(args.op).visibilityTimeoutS;
+  // Delete is a no-TAP op: commandRow does no replay or scratch work. An
+  // explicit timeout suppresses its mount probe; the INSERT takes that snapshot
+  // itself. The placeholder host never reaches the row sent to Postgres.
+  const command = await commandRow({ ...args, hostId: '', visibilityTimeoutS: args.visibilityTimeoutS ?? baseline }, tx);
+  const visibility = args.visibilityTimeoutS === undefined
+    ? sql`${baseline} + CASE WHEN EXISTS (
+        SELECT 1 FROM volume_mounts
+         WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL
+           AND read_only IS NOT TRUE
+      ) THEN ${VOL_FLUSH_EXTRA_S} ELSE 0 END`
+    : sql`${command.visibilityTimeoutS}`;
+  // Optional late handler admission sets a transaction-local ID fence. Both
+  // the caller's revoke/tombstone and this INSERT must check it. On refusal
+  // nothing is written; the handler receives the original admission response.
+  const payload = args.admission
+    ? sql`jsonb_build_object('sandboxId', s.id, 'vsockCid', s.vsock_cid)`
+    : sql`${JSON.stringify(command.payload)}::jsonb`;
+  const fence = args.admission
+    ? sql`AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}` : sql``;
+  const results = await tx.send([...(args.admission ? [args.admission] : []), tombstone, sql`
+    INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+    SELECT ${command.id}, s.host_id, s.id, ${command.op}, ${payload},
+           ${command.status}, ${visibility}, ${command.maxAttempts}
+      FROM ${sandboxes} s WHERE s.id = ${args.sandboxId} AND s.host_id IS NOT NULL ${fence}
+  `, ...(args.billingFacts ? [sql`
+    SELECT 1 AS ok, billable_since,
+      EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.mount_path = '/') AS root_volume
+      FROM sandboxes s WHERE s.id = ${args.sandboxId}
+        AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}
+  `] : []), ...(args.terminalCapture ? [args.terminalCapture] : [])], { commit: true });
+  if (!args.admission) return results[0];
+  return [{ ...results[1][0], ...results[0][0], ...(args.billingFacts ? { billing_alive: results[3] } : {}) }];
+}
+
+/**
+ * Terminal boot enqueue for a spawn whose other writes have finished. The
+ * normal policy/mount/scratch reads still run before the committing batch.
+ * `dispatchingCommit` fences connection-drop retries before COMMIT can reach
+ * the server: losing its answer must not create a second sandbox on retry.
+ * No wake here; the route signals only after the transaction resolves.
+ */
+export async function enqueueSpawnAndCommit(
+  args: EnqueueIn<'sandbox.create' | 'sandbox.restore_clone'>,
+  tx: PipelinedTx,
+  dispatchingCommit: () => void,
+): Promise<string> {
+  const plan = args.terminalMountPlan;
+  if (plan && (args.op !== 'sandbox.create' || plan.sandboxId !== args.sandboxId || !args.replayKnown
+    || args.replayKnown.hasLiveSecrets || args.createBootSnapshot)) throw new Error('invalid terminal mount command');
+  // The plan has no scratch and no secret replay. Its SQL validator is already
+  // queued on this checkout; capability and concrete host are selected below.
+  const command = await commandRow(plan ? { ...args, replayKnown: { ...args.replayKnown!, hasVolMounts: false } } : args as EnqueueArgs, tx);
+  const insert = plan ? sql`
+    INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+    SELECT ${command.id}, s.host_id, s.id, ${command.op},
+      ${JSON.stringify(command.payload)}::jsonb || jsonb_build_object('volMounts',
+        ${JSON.stringify(plan.variants)}::jsonb -> least(h.vol_v, ${VOL_V_CHUNK_BEHIND})::text, 'volReportsInDone', true),
+      ${command.status}, ${command.visibilityTimeoutS}, ${command.maxAttempts}
+    FROM ${sandboxes} s JOIN ${hosts} h ON h.id = s.host_id
+    WHERE s.id = ${args.sandboxId} AND current_setting('pt.mount_plan', true) = s.id
+    RETURNING id
+  ` : tx.insert(hostCommands).values(command);
+  const t = performance.now();
+  dispatchingCommit();
+  const results = await tx.send([insert], { commit: true });
+  if (plan && results[0].length !== 1) throw new Error('terminal mount command not inserted');
+  // The create clock's insert phase now includes the overlapped COMMIT.
+  // The only caller supplies a synchronous in-memory timing accumulator.
+  args.phase?.('enq_insert', performance.now() - t);
+  return command.id;
+}
+
+/**
+ * enqueueHostCommand in two halves, for a caller with a write of its own to make
+ * first: the reads that build the row (the egress replay, the size read, the
+ * mounts) go out NOW, beside that write, and the INSERT waits for insert().
+ * /start reads beside its claim re-check this way, instead of after it: one
+ * sequential database round trip fewer per start (scripts/cp-roundtrips.sh).
+ *
+ * Never transactional. A read failure surfaces from insert(), exactly as from
+ * enqueueHostCommand; a caller that returns without inserting leaves nothing
+ * written and no rejection unhandled.
+ */
+export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean; mountedStart?: boolean; speculativeHeldStart?: boolean; residentReady?: ResidentReady; heldReady?: ResidentReady } = {}) {
+  const args = argsIn as EnqueueArgs;
+  const snapshot = opts.residentReady ?? opts.heldReady;
+  const atomicHeld = opts.heldReady;
+  if (atomicHeld && (opts.residentReady || !opts.readOnlyStart || args.visibilityTimeoutS !== undefined
+      || !args.payload || typeof args.payload !== 'object' || 'volMounts' in args.payload)) throw new Error('invalid atomic held caller');
+  if (snapshot && (args.op !== 'sandbox.start' || snapshot.hasLiveSecrets || (snapshot.hasVolMounts && !atomicHeld) || snapshot.hostId !== args.hostId)) throw new Error('invalid resident preparation');
+  const buildArgs = snapshot ? { ...args,
+    replayKnown: { ...snapshot, hasLiveSecrets: false, hasVolMounts: false },
+    visibilityTimeoutS: startVisibilityTimeoutS(snapshot.diskGb),
+    payload: withStartShape(args.payload, snapshot),
+  } : args;
+  if (opts.readOnlyStart && args.op !== 'sandbox.start') throw new Error('read-only preparation requires sandbox.start');
+  if (opts.mountedStart && (opts.readOnlyStart || args.op !== 'sandbox.start' || args.replayKnown || args.createBootSnapshot)) throw new Error('mounted preparation requires a late sandbox.start');
+  if (opts.speculativeHeldStart && (!opts.readOnlyStart || args.op !== 'sandbox.start')) throw new Error('held speculation requires read-only start');
+  // Early resident preparation may only READ. A concurrently attached volume
+  // defers the entire build to admission rather than moving scratch or mounts
+  // while capacity/ownership can still refuse this start.
+  let heldStart: import('./vol/mounts').HeldStartRepoints | undefined;
+  let heldSnapshot: import('./vol/mounts').MountedStartContext | undefined;
+  const preparedAt = Date.now();
+  const row = atomicHeld ? (async (): Promise<CommandRow> => {
+    const mounts = await import('./vol/mounts');
+    const ctx = mounts.residentHeldStartContext(args.sandboxId!, atomicHeld);
+    if (!ctx) throw new Error('invalid held resident preparation');
+    heldSnapshot = ctx;
+    // All rows are held: no device descriptor, scratch write or metadata flush.
+    const vol = await mounts.volMountsForCommand(db, args.sandboxId!, args.hostId, args.op, true,
+      undefined, ctx, plan => { heldStart = plan; });
+    const replay = await withEgressReplay(db, buildArgs);
+    return { id: `cmd_${ulid()}`, hostId: args.hostId, sandboxId: args.sandboxId!, op: args.op,
+      payload: { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true },
+      visibilityTimeoutS: startVisibilityTimeoutS(atomicHeld.diskGb) + (vol.hasRw ? VOL_FLUSH_EXTRA_S : 0),
+      status: 'pending', maxAttempts: args.maxAttempts ?? policyFor(args.op).maxAttempts };
+  })() : commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
+    opts.speculativeHeldStart ? (ctx) => { heldSnapshot = ctx; } : undefined);
+  row.catch(() => {});
+  const rebuild = () => commandRow(args, undefined, false, !!opts.speculativeHeldStart, (plan) => { heldStart = plan; });
+  const ready = async () => (await row) ?? (await rebuild());
+  const publicationSQL = async (command: CommandRow, claimWhere: SQL, reserve?: CapacityReservation, context?: import('./vol/mounts').MountedStartContext, prefix?: SQL, terminal = false): Promise<SQL> => {
+  const mounts = heldStart || context ? await import('./vol/mounts') : null;
+  const heldWrite = heldStart ? mounts!.heldStartRepointSQL(heldStart, sql`EXISTS (SELECT 1 FROM claimed)`) : null;
+  if (reserve && (!snapshot || ((heldStart || context) && !atomicHeld))) throw new Error('atomic booking requires validated resident snapshot');
+  const booking = reserve ? (await import('./scheduler')).capacityReservationSQL(args.hostId, atomicHeld ? { ...reserve, minVolV: Math.max(reserve.minVolV ?? 0, (await import('./vol/meta')).VOL_V_INLINE_META) } : reserve, sql`EXISTS (SELECT 1 FROM eligible)`) : null;
+  return sql`
+  WITH ${prefix ? sql`${prefix},` : sql``} ${context ? sql`held_owner AS MATERIALIZED (
+      SELECT ${atomicHeld ? sql`*` : sql`id`} FROM ${sandboxes} WHERE id = ${args.sandboxId} AND ${claimWhere} FOR UPDATE ${atomicHeld ? sql`NOWAIT` : sql``}
+    ), ${mounts!.heldStartSnapshotCTE(context, !!atomicHeld)},` : sql``} eligible AS (
+    SELECT id FROM ${atomicHeld ? sql`held_owner` : sql`${sandboxes}`} WHERE id = ${args.sandboxId} AND ${claimWhere}
+    ${context ? sql`AND (SELECT ok FROM held_valid)` : sql``}
+    ${reserve ? sql`AND host_id = ${args.hostId}
+      AND metadata IS NOT DISTINCT FROM ${JSON.stringify(snapshot!.metadata)}::jsonb
+      ${atomicHeld ? sql`AND secrets_epoch = ${atomicHeld.secretsEpoch}
+        AND NOT EXISTS (SELECT 1 FROM sandbox_scratch_disks WHERE id = ${args.sandboxId} AND state <> 'deleted')` : sql``}
+      AND env_version = ${snapshot!.envVersion} AND cpu = ${snapshot!.cpu}
+      AND ram_mb = ${snapshot!.ramMb} AND disk_gb = ${snapshot!.diskGb}
+      AND coalesce(gpus, 0) = ${reserve.gpus ?? 0}
+      AND vsock_cid IS NOT DISTINCT FROM ${snapshot!.vsockCid}
+      ${atomicHeld ? sql`` : sql`AND NOT EXISTS (SELECT 1 FROM volume_mounts WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL)`}
+      AND NOT EXISTS (SELECT 1 FROM sandbox_secret_bindings WHERE sandbox_id = ${args.sandboxId} AND revoked_at IS NULL)` : sql``}
+    ${atomicHeld ? sql`` : sql`FOR UPDATE`}
+  )
+  ${reserve ? sql`, booked AS (${booking!})` : sql``}
+  , claimed AS (
+    UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
+     WHERE id IN (SELECT id FROM eligible) ${reserve ? sql`AND EXISTS (SELECT 1 FROM booked)` : sql``}
+    RETURNING id
+  )
+  ${heldWrite ? sql`, held_repointed AS (${heldWrite})` : sql``}
+  , inserted AS (
+  INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+  SELECT ${command.id}, ${command.hostId}, c.id, ${command.op},
+         ${JSON.stringify(command.payload)}::jsonb, ${command.status},
+         ${command.visibilityTimeoutS}, ${command.maxAttempts}
+    FROM claimed c
+  RETURNING id
+  ) SELECT id, false AS stale FROM inserted
+  ${context && !terminal ? sql`UNION ALL SELECT NULL, true WHERE EXISTS (SELECT 1 FROM held_owner) AND NOT (SELECT ok FROM held_valid)` : sql``}
+`;
+};
+  return {
+    // The caller supplies the post-COMMIT owner/pool/input guards. Held
+    // context uses the same NOWAIT layout validation and atomic repoints as
+    // insertStartIfClaim; preparing it never writes or wakes the host.
+    terminalStartSQL: async (claimWhere: SQL, reserve: CapacityReservation, prefix?: SQL): Promise<SQL> => {
+      if (!snapshot || !opts.readOnlyStart || args.op !== 'sandbox.start') throw new Error('invalid terminal START');
+      const command = (await ready())!;
+      return publicationSQL(command, claimWhere, reserve, atomicHeld ? heldSnapshot : undefined, prefix, true);
+    },
+    insert: async () => {
+      if (atomicHeld) throw new Error('atomic held preparation requires booking and claim');
+      // Unfenced callers cannot use a speculative snapshot.
+      await row;
+      if (opts.speculativeHeldStart) heldStart = undefined;
+      const command = opts.speculativeHeldStart ? await commandRow(args) : (await ready())!;
+      // Ordinary prepared insert retains the pre-enqueue repoint contract.
+      if (heldStart) await db.execute((await import('./vol/mounts')).heldStartRepointSQL(heldStart));
+      return insertCommand(args, command);
+    },
+    insertStartIfClaim: async (claimWhere: SQL, reserve?: CapacityReservation): Promise<boolean> => {
+      if (args.op !== 'sandbox.start' || !args.sandboxId) throw new Error('fenced enqueue requires a sandbox.start');
+      if (atomicHeld && !reserve) throw new Error('atomic held preparation requires booking');
+      let command = (await ready())!;
+      if (heldSnapshot && !atomicHeld && Date.now() - preparedAt >= 100) {
+        heldSnapshot = undefined; heldStart = undefined;
+        command = (await rebuild())!;
+      }
+      // The final claim and its command are ONE autocommitted statement. A
+      // stale token or tombstone produces no command; an INSERT failure also
+      // rolls back the claim refresh. No retry and no wake before durability.
+      const publish = async (context?: import('./vol/mounts').MountedStartContext) =>
+        await db.execute(await publicationSQL(command, claimWhere, reserve, context)) as Array<{ id: string | null; stale: boolean }>;
+      let rows: Array<{ id: string | null; stale: boolean }>;
+      try { rows = await publish(heldSnapshot); }
+      catch (e: any) {
+        // A blocked owner/mount could leave the statement snapshot behind a
+        // newly committed attach/policy edit. Never wait and reuse it. NOWAIT
+        // loses only this optimization; the ordinary ordered path retries.
+        if (atomicHeld && e?.code === '55P03') return false;
+        throw e;
+      }
+      if (atomicHeld && (!rows.length || rows[0]?.stale)) return false;
+      if (rows[0]?.stale) {
+        // A read-only snapshot lost its race. No claim, repoint or command was
+        // written; rebuild only now, with admission already owned.
+        heldStart = undefined;
+        command = (await commandRow(args, undefined, false, true, (plan) => { heldStart = plan; }))!;
+        rows = await publish();
+      }
+      if (!rows.length) return false;
+      wakeHost(args.hostId);
+      return true;
+    },
+  };
+}
+
+type CommandRow = { id: string; hostId: string; sandboxId: string | null; op: string; payload: unknown; status: string; visibilityTimeoutS: number; maxAttempts: number };
+
+/** The row enqueueHostCommand inserts, with the reads it takes to build it. */
+async function commandRow(args: EnqueueArgs, tx?: any): Promise<CommandRow>;
+async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined, mountedStart?: boolean, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void, speculativeHeld?: (ctx: import('./vol/mounts').MountedStartContext) => void): Promise<CommandRow | null>;
+async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mountedStart = false, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void, speculativeHeld?: (ctx: import('./vol/mounts').MountedStartContext) => void): Promise<CommandRow | null> {
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
-  const replay = await withEgressReplay(dbOrTx, args);
+  const sizeNeeded = args.visibilityTimeoutS === undefined && !!args.sandboxId
+    && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op) || S3_OFFLOAD_OPS.has(args.op));
+  // The egress replay and the size read are independent reads of one sandbox.
+  // Outside a caller's transaction they go out together: one round trip, not
+  // two. Prod 2026-11-01: a resume's enqueue was p50 61 ms, three to four
+  // sequential ~17 ms trips to the database. The replay is called first, so
+  // the order the two queries are issued in is unchanged. The size read never
+  // rejects (it degrades), so a replay refusal leaves nothing unhandled.
+  // Inside a transaction both stay in order on its one connection.
+  const t0 = performance.now();
+  const timed = <T>(name: string, p: Promise<T>): Promise<T> => {
+    if (!args.phase) return p;
+    const t = performance.now();
+    return p.then((v) => { args.phase!(name, performance.now() - t); return v; });
+  };
+  // Late mounted START takes the ordinary boot locks. Early held speculation
+  // shares its read but explicitly disables locks and rejects device work.
+  const startContextP = (mountedStart || speculativeHeld) && args.sandboxId
+    ? import('./vol/mounts').then((m) => m.mountedStartContext(dbOrTx, args.sandboxId!, args.hostId, !!speculativeHeld)) : null;
+  const replayP = startContextP
+    ? startContextP.then((ctx) => withEgressReplay(dbOrTx, args, { row: ctx.data.startReplay }))
+    : withEgressReplay(dbOrTx, args);
+  const sizedEarly = sizeNeeded && !tx ? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op) : null;
+  const replay = await replayP;
+  if (readOnlyStart && replay.volMounts) {
+    if (!speculativeHeld || !startContextP) return null;
+    const ctx = await startContextP;
+    if (!(await import('./vol/mounts')).canSpeculateHeldStart(ctx)) return null;
+    speculativeHeld(ctx);
+  }
+  args.phase?.('enq_replay', performance.now() - t0);
+  // Scratch disk (scratchDisk.ts): a boot of a sandbox that has one carries
+  // `scratch: {sizeGb}` so the host makes (or keeps) the file and attaches it,
+  // and the row moves to that host. Only sandboxes with volume mounts can have
+  // one (root volumes), so every other boot pays nothing.
+  const scratchWanted = !!args.sandboxId && !!replay.volMounts && SCRATCH_BOOT_OPS.has(args.op)
+    && replay.payload !== null && typeof replay.payload === 'object' && !Array.isArray(replay.payload);
+  const scratchMove = () => import('./scratchDisk').then((m) => m.scratchForCommand(dbOrTx, args.sandboxId!, args.hostId));
+  // The spawn transaction (the one caller that passes replayKnown) sends the
+  // move with the reads below, not after them: it reads nothing they answer,
+  // and waited for alone it was a round trip in every create with a mount
+  // (cp-roundtrips create_mounts, prod 2026-11-03). Every failure there rolls
+  // the whole spawn back, the move with it. Any other caller keeps the move
+  // after the reads that can refuse the command.
+  const scratchEarly = scratchWanted && tx && args.replayKnown
+    ? args.createBootSnapshot ? Promise.resolve(args.createBootSnapshot.scratch) : scratchMove()
+    : null;
+  scratchEarly?.catch(() => {}); // a refusal below wins; the transaction is rolled back either way
   let payload = replay.payload;
   // An explicit caller value always wins; only the table default is superseded.
   let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
   let volRw: boolean | undefined;
-  if (args.visibilityTimeoutS === undefined && args.sandboxId
-      && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op)
-          || S3_OFFLOAD_OPS.has(args.op))) {
-    const sized = await sizeAwareVisibilityS(dbOrTx, args.sandboxId, args.op);
+  if (sizeNeeded) {
+    const sized = await (sizedEarly ?? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op));
     visibilityTimeoutS = sized.s;
     volRw = sized.row ? sized.row.volRw === true : undefined;
     if (args.op === 'sandbox.start') payload = withStartShape(payload, sized.row);
@@ -1066,9 +1486,24 @@ export async function enqueueHostCommand<O extends string>(
   if (args.sandboxId && replay.volMounts && VOL_BOOT_OPS.has(args.op)
       && payload !== null && typeof payload === 'object' && !Array.isArray(payload)
       && (payload as Record<string, unknown>).volMounts === undefined) {
-    const vol = await volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true);
-    if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
+    const vol = await timed('enq_vol', volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true, tx ? args.createBootSnapshot : undefined, startContextP ? await startContextP : undefined, deferHeldStart));
+    // A create or start carries its mounted reports in its completion
+    // (applied before its waiters wake: api/hosts.ts), one host round trip
+    // fewer than each report sent first. An older host ignores the flag.
+    if (vol.volMounts) {
+      payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts,
+        ...(VOL_CARRY_REPORT_OPS.has(args.op) ? { volReportsInDone: true } : {}) };
+    }
     volRw ??= vol.hasRw;
+  }
+  // The scratch disk's size (above). A caller's `scratch.from` (a fork's first boot) is kept.
+  if (scratchWanted) {
+    const scratch = await timed('enq_scratch', scratchEarly ?? scratchMove());
+    if (scratch) {
+      const given = (payload as Record<string, unknown>).scratch;
+      const from = given && typeof given === 'object' ? (given as { from?: unknown }).from : undefined;
+      payload = { ...(payload as Record<string, unknown>), scratch: { sizeGb: scratch.sizeGb, ...(typeof from === 'string' ? { from } : {}) } };
+    }
   }
   if (args.sandboxId && args.visibilityTimeoutS === undefined && VOL_FLUSH_OPS.has(args.op)) {
     if (volRw === undefined && args.op === 'sandbox.delete') {
@@ -1076,7 +1511,7 @@ export async function enqueueHostCommand<O extends string>(
     }
     if (volRw) visibilityTimeoutS += VOL_FLUSH_EXTRA_S;
   }
-  const command = {
+  return {
     id,
     hostId: args.hostId,
     sandboxId: args.sandboxId ?? null,
@@ -1086,6 +1521,11 @@ export async function enqueueHostCommand<O extends string>(
     visibilityTimeoutS,
     maxAttempts:        args.maxAttempts        ?? policy.maxAttempts,
   };
+}
+
+async function insertCommand(args: EnqueueArgs, command: CommandRow, tx?: any): Promise<string> {
+  const dbOrTx = tx ?? db;
+  const id = command.id;
 
   // cas.gc is a host-wide idempotent sweep. The partial unique index on
   // (host_id) for pending/in_progress cas.gc rows is the authority here:
@@ -1128,7 +1568,9 @@ export async function enqueueHostCommand<O extends string>(
     return existingId;
   }
 
+  const ti = performance.now();
   await dbOrTx.insert(hostCommands).values(command);
+  args.phase?.('enq_insert', performance.now() - ti);
   // Wake any host long-polling for work — but ONLY when the row is already VISIBLE to
   // a reader. With no transaction the INSERT above autocommits, so a woken host will
   // find it. Inside a caller's transaction the row stays invisible until COMMIT, and a
@@ -1147,3 +1589,39 @@ export async function enqueueHostCommand<O extends string>(
   if (!tx) wakeHost(args.hostId);
   return id;
 }
+
+/**
+ * enqueueHostCommand, unless `existing` (a SELECT of one `id`) finds a row to
+ * join: one statement, so the check and the insert share one snapshot and
+ * cost one round trip. Inside the caller's transaction (who wakes the host
+ * after COMMIT, as for enqueueHostCommand with a tx). Returns the joined row's
+ * id, or the new one's. A lock the check relies on is sent before this is
+ * called (inOrder), so the statement runs once it is held.
+ */
+export async function enqueueHostCommandUnless<O extends string>(
+  argsIn: EnqueueIn<O>,
+  tx: any,
+  existing: SQL,
+): Promise<{ id: string; joined: boolean }> {
+  const args = argsIn as EnqueueArgs;
+  if (args.op === 'cas.gc') throw new Error('enqueueHostCommandUnless: cas.gc has its own unique index');
+  const command = await commandRow(args, tx);
+  const cols = getTableColumns(hostCommands) as Record<string, any>;
+  const keys = Object.keys(command);
+  const names = sql.join(keys.map((k) => sql.identifier(cols[k].name)), sql`, `);
+  const values = sql.join(keys.map((k) => sql`${cols[k].mapToDriverValue((command as Record<string, unknown>)[k])}::${sql.raw(cols[k].getSQLType())}`), sql`, `);
+  const [sent] = inOrder(tx, [sql`
+    WITH existing AS (${existing}),
+    ins AS (
+      INSERT INTO host_commands (${names})
+      SELECT ${values} WHERE NOT EXISTS (SELECT 1 FROM existing)
+      RETURNING id
+    )
+    SELECT (SELECT id FROM existing) AS joined, (SELECT id FROM ins) AS inserted`]);
+  const rows = await sent as Array<{ joined: string | null; inserted: string | null }>;
+  const row = rows[0];
+  if (row?.joined) return { id: row.joined, joined: true };
+  if (!row?.inserted) throw new Error(`enqueue of ${args.op} for ${args.sandboxId ?? args.hostId} inserted nothing`);
+  return { id: row.inserted, joined: false };
+}
+

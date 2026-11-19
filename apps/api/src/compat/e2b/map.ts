@@ -65,7 +65,14 @@ export function toE2bSandbox(sbx: NeutralSandbox): Record<string, unknown> {
     envdVersion: '0.6.4',
     startedAt,
     endAt,
+    ...restoreFields(sbx),
   };
+}
+
+// What a resume restored (present only on a resume/connect answer). e2b's SDKs
+// keep unknown response keys, so a client can see that its processes are gone.
+function restoreFields(sbx: NeutralSandbox): Record<string, unknown> {
+  return sbx.lastRestore ? { restore: sbx.lastRestore.restore, ramRestored: sbx.lastRestore.ramRestored } : {};
 }
 
 // e2b create response. `envdVersion` must clear the SDK's minimum-version gate;
@@ -81,5 +88,6 @@ export function toE2bCreateResponse(sbx: NeutralSandbox, domain: string, auth: A
     envdAccessToken: mintEnvdAccessToken(auth, sbx.id),
     trafficAccessToken: '',
     domain,
+    ...restoreFields(sbx),
   };
 }

@@ -1,7 +1,7 @@
 // The edge's WebSocket proxy against a fake upstream that counts its sockets.
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { makeWsProxyHandlers, prepareWsProxy, relayedClose, type ClientSocket, type WsProxyData } from './wsProxy';
+import { makeWsProxyHandlers, prepareWsProxy, relayedClose, WS_GUEST_MAX_MESSAGE_BYTES, WS_UPSTREAM_MAX_BUFFERED_BYTES, type ClientSocket, type WsProxyData } from './wsProxy';
 
 const seen = { open: 0, closed: 0, messages: [] as string[], closeCodes: [] as number[] };
 const upstream = Bun.serve<{ path: string }>({
@@ -18,6 +18,7 @@ const upstream = Bun.serve<{ path: string }>({
       if (ws.data.path === '/close-immediate') ws.close(4001, 'policy');
       if (ws.data.path === '/immediate') ws.send('guest-ready');
       if (ws.data.path === '/drop') setTimeout(() => ws.terminate(), 50);   // the guest dies: no close frame at all
+      if (ws.data.path === '/big') { ws.send('ok'); ws.send(new Uint8Array(WS_GUEST_MAX_MESSAGE_BYTES + 1)); }
     },
     message(ws, m) { seen.messages.push(String(m)); ws.send(`echo:${m}`); },
     close(_ws, code) { seen.closed++; seen.closeCodes.push(code); },
@@ -66,7 +67,17 @@ test('a client that leaves while the upstream is still connecting leaves nothing
   const before = { ...seen };
   const ws = client('/ok'); h.open(ws); h.close(ws, 1001, 'gone early'); await settle();
   expect(seen.open - before.open).toBe(seen.closed - before.closed);
-  expect(ws.data.upstream!.readyState).toBeGreaterThanOrEqual(WebSocket.CLOSING);
+  // The guest leg that finished connecting after the client left was closed, never attached.
+  expect(ws.data.upstream).toBeUndefined();
+  expect(seen.closeCodes.at(-1)).toBe(1001);
+});
+
+test('every way a connection ends releases its admission slot exactly once', async () => {
+  let released = 0;
+  const ws = client('/ok'); ws.data.release = () => { released++; };
+  h.open(ws); await settle();
+  h.close(ws, 1000, 'done'); h.close(ws, 1000, 'again');
+  expect(released).toBe(1);
 });
 
 test("the guest's close code reaches the client — 4001 stays 4001, a normal close stays 1000", async () => {
@@ -148,4 +159,30 @@ test('every code relayedClose can emit survives a real Bun server→client hop u
     });
     expect({ original, seen }).toEqual({ original, seen: relayed });
   }
+});
+
+test('a guest that stops reading closes both legs once 32 MiB are queued for it, instead of growing the edge', () => {
+  // Before: every client frame went to u.send() whatever the guest leg had buffered.
+  const sent: unknown[] = [];
+  const upstreamClosed: { code: number | null } = { code: null };
+  const fake = (buffered: number) => ({ readyState: WebSocket.OPEN, bufferedAmount: buffered,
+    send(m: unknown) { sent.push(m); }, close(code: number) { upstreamClosed.code = code; } });
+  const ok = client('/ok'); ok.data.upstream = fake(WS_UPSTREAM_MAX_BUFFERED_BYTES) as any;
+  h.message(ok, 'fits');
+  expect(sent).toEqual(['fits']);
+  expect(ok.closed).toBeNull();
+  const slow = client('/ok'); slow.data.upstream = fake(WS_UPSTREAM_MAX_BUFFERED_BYTES + 1) as any;
+  h.message(slow, 'one too many');
+  expect(sent).toEqual(['fits']);
+  expect(slow.closed?.[0]).toBe(1009);
+  expect(upstreamClosed.code).toBe(1001);
+});
+
+test('a guest message over 16 MiB closes both legs with 1009 instead of being queued to the client whole', async () => {
+  // Before: any size went to ws.send(), which queues the first oversized message whole (and the CP did it again).
+  const ws = client('/big'); h.open(ws);
+  await settle(); await settle();
+  expect(ws.sent).toContain('echo:ok'.slice(5));
+  expect(ws.sent.some((m) => m.startsWith('bin:'))).toBe(false);
+  expect(ws.closed?.[0]).toBe(1009);
 });

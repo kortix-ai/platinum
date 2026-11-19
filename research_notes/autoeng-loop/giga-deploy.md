@@ -1,0 +1,12 @@
+# giga eval: 24/7 deployment log (2026-10-16)
+
+- 12:56 UTC: bench CP 78.232.61.137. Static server `bench-suite-http.service` serves /var/lib/bench-suite on :8080. The twin lock is held by the kernel-validation fork (sleep 9000), so no twin runs until it frees. Timers use `flock -n` and skip while held.
+- 13:10: prod key minted for the giga synthetic: key_01M52CN49DGK7QRCM5YD42MSZZ (prefix pt_live_q5ke57wehn32w), scopes sandboxes:read,write + templates:read, expires in 90 days, org 'Vukasin Kubet's Workspace' (Kortix-owned; the CLI prod profile). Stored root:600 /etc/giga/prod.key on the bench CP; never printed.
+- 13:00: first prod synthetic (pt-base 1c/1G; parity-ubuntu needs 4 vCPU): 4/4 PASS. create->first exec 1713 ms, exec rtt 127 ms, stop/start keeps RAM+process+clock (resume->first exec 2803 ms), hot create ttfc 1677 ms, local fresh resume ttfc 885 ms.
+- 13:10: rate.py reserves giga slots (01/07/13/19:05) and runs giga correctness once per arm inside every rating; evalspec gates on checks that pass on A and fail on B (pre-existing failures noted, not charged). Tested on #1595-r2 rows: clean -> WIN, injected new failure -> FAIL naming the check.
+- 13:06: timers live. giga-prod.timer runs `*:02/15` (4 light checks, 4 sandboxes, pt-base 1c/1G). giga-bench.timer runs 01/07/13/19:05 under the twin lock (flock -w 1800). rate.py reserves those slots and counts 2 giga passes (2 × 10 min) in a rating's estimate.
+- 13:06: alerts. PT_ALERT_WEBHOOK_URL is EMPTY on prod; the live path is Better Stack via PT_SENTRY_DSN (alert-cron "raised N alert(s) in Better Stack"). The DSN was copied to the bench CP /etc/giga/alert.dsn (600, via stdin). A test event got HTTP 200. Two consecutive prod correctness failures raise one event per check, re-raised every 6 h. The watch line is served at :8080/giga-watch.txt, and `pae status` prints the GIGA lines.
+- 13:08: panel GIGA EVAL card deployed (board pid 152091); the live /data renders it (prod 4/4).
+- 13:12: catalog on /opt/giga: 73 checks (44 correctness light, 13 heavy, 2 destructive; perf 4 light, 8 heavy, 2 destructive). verify/giga/deploy/ committed (8beded894).
+- Open: GIGA_MIN (10 min per arm for the in-rating correctness pass) is an estimate. Measure it on the first twin run once the kernel fork releases the twin lock.
+- 13:06: stopped the 13:05 giga-bench run while it waited on the twin lock. The kernel-validation fork may release and re-take that lock to run the suite, and a waiting giga run could grab it mid-validation. The next slot is 19:05.

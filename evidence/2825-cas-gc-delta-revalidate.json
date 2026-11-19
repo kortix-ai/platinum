@@ -1,0 +1,83 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "cas-gc-delta-revalidate",
+ "pr": 2825,
+ "commit": "0b4a016eebf3f119be69d920e0be261cf2c1cfc3",
+ "claim": "The nightly sweep keeps revalidating before every batch but reads only snapshots published since its previous read, instead of scanning the sandboxes heap each time (75% of prod DB disk reads).",
+ "metrics": [
+  {
+   "name": "full sandboxes reads per sweep run (fixture: freeze + 4 batch revalidations)",
+   "unit": "reads",
+   "before": 5,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "window": "2026-11-05T13:33Z/2026-11-05T13:35Z",
+   "source": "casGC.streaming.test.ts 'the freeze reads in full...' with a read counter: main's casGC.ts full=5 delta=0, this change full=1 delta=4"
+  },
+  {
+   "name": "prod: sandboxes disk blocks read per minute while the sweep runs (before only)",
+   "unit": "blocks/min",
+   "before": 209393,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T13:14Z/2026-11-05T13:15Z",
+   "source": "pg_statio_user_tables 60 s delta, read-only: sandboxes 209,393 of ~280k blocks for the whole database; next table sandbox_billing_watermark 31,202"
+  },
+  {
+   "name": "prod: full live-set revalidations by platinum-cas-gc in 10 min (before only)",
+   "unit": "count",
+   "before": 28,
+   "n": 28,
+   "where": "prod",
+   "window": "2026-11-05T13:00Z/2026-11-05T13:10Z",
+   "source": "journalctl -u platinum-cas-gc 'revalidate:' lines; pg_stat_activity samples 1.4-5.3 s each in IO/AioIoCompletion, worst 8187 ms in the [db.background] summary"
+  }
+ ],
+ "tests": [
+  {
+   "id": "casGC.streaming.test.ts::the freeze reads in full; the revalidation before each batch reads only the delta",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/casGC.streaming.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's casGC.ts every sandboxes read of the run was a full read"
+  },
+  {
+   "id": "casGC.deltarevalidate.int.test.ts::a delta read has what was published since, within the slack, or unstamped; only older stamps are left out",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/casGC.deltarevalidate.int.test.ts (Postgres 16 with the migration)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main has no delta read (liveManifestKeysSince)"
+  },
+  {
+   "id": "casGC.deltarevalidate.int.test.ts::the delta query can use sandboxes_snap_refs_uploaded_idx",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/casGC.deltarevalidate.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "no such index on main"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "0b4a016eebf3f119be69d920e0be261cf2c1cfc3",
+   "result": "pass",
+   "detail": "casGC int 48/48 (deltarevalidate, pinlocal, quarantinegate, region, revalidate, sweeplease); casGC unit 14 files incl. lint-migrations; tsc clean; unit runner 506 files, 4 unrelated (filesWatch + installAddressAndBoot.guards fail on unmodified main locally; invmAgent.session + vol/files pass alone)",
+   "source": "local bun 1.4.2 + postgres:16"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: none is possible as a giga check",
+   "why": "the change is inside the out-of-process nightly S3 sweep (scripts/cas-sweep.ts); no public API surface. Proven by the sweep-level unit test and the Postgres int tests; measured on prod by pg_statio during the next 04:09 UTC sweep"
+  },
+  {
+   "what": "prod after-number",
+   "why": "the running sweep keeps its old code until 17:09 UTC; the first sweep on this code is the next 04:09 UTC run. Then: EXPLAIN of the delta query (index scan) and the pg_statio 60 s delta for sandboxes"
+  }
+ ],
+ "rollback": "Revert the PR: every revalidation reads the full live set again. The index can stay (unused)."
+}

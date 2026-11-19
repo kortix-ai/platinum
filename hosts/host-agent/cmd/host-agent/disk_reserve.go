@@ -56,10 +56,10 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 const (
@@ -83,15 +83,8 @@ func dataDiskReserveBytes(totalBytes int64) int64 {
 // dataDiskStatfs returns (avail, total) of the data filesystem, Bavail like
 // dataDiskUsedPct. ok is false when statfs fails.
 func dataDiskStatfs() (avail, total int64, ok bool) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
-		return 0, 0, false
-	}
-	total = int64(st.Blocks) * int64(st.Bsize)
-	if total <= 0 {
-		return 0, 0, false
-	}
-	return int64(st.Bavail) * int64(st.Bsize), total, true
+	total, avail, ok = dataDiskReal()
+	return avail, total, ok
 }
 
 // volumeCacheReserveBytes is where the VOLUME caches stop: half again the
@@ -111,7 +104,7 @@ type reserveGauge struct {
 	name    string
 	line    func(totalBytes int64) int64
 	mu      sync.Mutex
-	checked atomic.Int64 // unix nanos of the last statfs
+	checked atomic.Int64 // monoclock stamp of the last statfs
 	inside  atomic.Bool
 	refused atomic.Int64 // cache writes refused while inside
 }
@@ -127,13 +120,13 @@ var (
 // gauge's line. An unreadable disk reads as outside: refusing every cache
 // write on a statfs hiccup would be an outage of its own.
 func (g *reserveGauge) insideLine() bool {
-	if time.Now().UnixNano()-g.checked.Load() < int64(reserveGaugeTTL) {
+	if monoclock.Since(g.checked.Load()) < reserveGaugeTTL {
 		return g.inside.Load()
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := time.Now().UnixNano()
-	if now-g.checked.Load() < int64(reserveGaugeTTL) {
+	now := monoclock.Now()
+	if time.Duration(now-g.checked.Load()) < reserveGaugeTTL {
 		return g.inside.Load()
 	}
 	avail, total, ok := dataDiskStatfs()

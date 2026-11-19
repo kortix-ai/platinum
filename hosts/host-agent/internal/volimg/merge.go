@@ -1,6 +1,7 @@
 package volimg
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"regexp"
@@ -18,18 +19,14 @@ const (
 	ReasonDirKeptUnseen       = "dir_kept_unseen_children"
 	// ReasonConflictCopy: a drive-mode job and another commit both changed a
 	// file; the newer write keeps the path and the older version is kept
-	// beside it, at the reported path.
+	// beside it, at the reported path. Every version a conflict displaces
+	// gets one, however many the path has already: a merge runs long after
+	// the write was acknowledged, so there is no writer left to refuse, and
+	// a version dropped here was lost with no trace once its commit aged out
+	// of history. (Older commits may carry "conflict_copy_limit" skips from
+	// when a path kept at most 3 copies.)
 	ReasonConflictCopy = "conflict_copy"
-	// ReasonConflictLimit: the path already has MaxConflictCopies conflict
-	// copies beside it, so this job's older version was not kept (skipped).
-	ReasonConflictLimit = "conflict_copy_limit"
 )
-
-// MaxConflictCopies bounds the conflict copies one path collects. A file
-// several mounts keep rewriting (a shared log, a rename-over state file)
-// conflicts on every merge; past this many copies the older version of a
-// conflict is dropped instead of kept, as last-write-wins allows.
-const MaxConflictCopies = 3
 
 // MaxReports caps each report list; the count keeps going.
 const MaxReports = 1000
@@ -82,7 +79,13 @@ type Plan struct {
 	// to the job's subPath ("" when none). A folded job (PlanOpts.SideVids)
 	// hands each report to the commit that made that change.
 	OverwrittenKeys, SkippedKeys []string
-	key                          string
+	// OwnCount is how many of the job's writes carry one of its own vids
+	// (PlanOpts.SideVid, SideVids, OwnVids); ForeignCount how many were
+	// not applied as another version's copy (PlanOpts.SideVid). A side
+	// commit with foreign writes and no own one is not a mount's commit as
+	// made: see PlanOpts.own.
+	OwnCount, ForeignCount int
+	key                    string
 }
 
 func (p *Plan) over(path, reason string) {
@@ -108,12 +111,11 @@ type HeadView struct {
 	base    Tree
 	puts    map[string]*Entry
 	removed map[string]bool // subtree roots removed from base
-	copies  map[string]int  // conflict copies made, by dir+"\x00"+original name
 }
 
 // NewHeadView wraps the head index.
 func NewHeadView(base Tree) *HeadView {
-	return &HeadView{base: base, puts: map[string]*Entry{}, removed: map[string]bool{}, copies: map[string]int{}}
+	return &HeadView{base: base, puts: map[string]*Entry{}, removed: map[string]bool{}}
 }
 
 func (h *HeadView) baseHidden(p string) bool {
@@ -247,10 +249,16 @@ type PlanOpts struct {
 	// of their vids is the mount's own; any other vid is a copy. BaseVid is
 	// the first one's base, Given and Removed are the chain's.
 	SideVids [][16]byte
+	// OwnVids are more vids the side commit's own writes carry: the mount's
+	// earlier commits the side holds unmerged. A commit the mount resubmits
+	// after its merge job failed is a copy of an earlier commit's image
+	// under a new id, so its entries keep the vids they were written with.
+	// Read as copies, every file of it was dropped and the job still merged.
+	OwnVids [][16]byte
 	// KeepBoth (drive mode): a file both this job and another commit changed
 	// since the job's base keeps the newer write at its path (see
 	// writeTime), and the older version is kept beside it as one conflict
-	// copy (at most MaxConflictCopies per path).
+	// copy.
 	KeepBoth bool
 	// BaseVid is the vid of the commit the job was computed against: its
 	// writes all happened after it (the lower bound of writeTime).
@@ -316,16 +324,29 @@ func (o *PlanOpts) own(v [16]byte) bool {
 	if len(o.SideVids) > 0 {
 		return o.isSide(v)
 	}
-	return o.SideVid == ([16]byte{}) || v == o.SideVid
+	return o.SideVid == ([16]byte{}) || v == o.SideVid || o.ownExtra(v)
 }
 
 // isSide reports whether v is exactly a side vid of the job.
 func (o *PlanOpts) isSide(v [16]byte) bool {
+	if o.ownExtra(v) {
+		return true
+	}
 	if len(o.SideVids) == 0 {
 		return o.SideVid != ([16]byte{}) && v == o.SideVid
 	}
 	for _, s := range o.SideVids {
 		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
+// ownExtra reports whether v is one of OwnVids.
+func (o *PlanOpts) ownExtra(v [16]byte) bool {
+	for _, s := range o.OwnVids {
+		if s == v && v != ([16]byte{}) {
 			return true
 		}
 	}
@@ -391,6 +412,12 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		return nil, err
 	}
 	var dels, writes []Change
+	kidChanged := map[string]bool{} // folders (job paths) a change was made in
+	for _, c := range valid {
+		if c.Path != "" {
+			kidChanged[ParentOf(c.Path)] = true
+		}
+	}
 	for _, c := range valid {
 		if fams[c.Path] {
 			continue
@@ -468,7 +495,17 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			return nil, err
 		}
 		if len(kids) == 0 {
-			h.remove(p) // R10
+			// R10, as R7/R8 for a file: only the folder this writer removed.
+			// One made again (or changed) after its base is a newer change.
+			ok, err := dirUnchangedSince(ctx, o, p, cur, d.B)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				plan.skip(p, ReasonDeleteLost)
+				continue
+			}
+			h.remove(p)
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 			continue
 		}
@@ -523,18 +560,11 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 	}
 
 	// keepAside (drive mode) moves the head's non-dir at p to a conflict
-	// copy instead of dropping it for this job's version. limited: when p
-	// already has MaxConflictCopies copies, the version is dropped instead.
-	keepAside := func(p string, cur *Entry, limited bool) error {
-		cp, ok, err := conflictCopyPath(ctx, h, p, cur.Vid, nil, limited)
+	// copy instead of dropping it for this job's version.
+	keepAside := func(p string, cur *Entry) error {
+		cp, err := conflictCopyPath(ctx, h, p, cur.Vid, nil)
 		if err != nil {
 			return err
-		}
-		if !ok {
-			h.remove(p)
-			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
-			plan.over(p, ReasonNewerRemoteReplaced)
-			return nil
 		}
 		moved := *cur
 		moved.Path = cp
@@ -588,7 +618,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			}
 		} else if o.KeepBoth {
 			// R5, drive mode: the non-dir is kept beside the new dir.
-			if err := keepAside(a, cur, false); err != nil {
+			if err := keepAside(a, cur); err != nil {
 				return err
 			}
 		} else {
@@ -602,13 +632,25 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		return nil
 	}
 
-	for _, w := range writes {
+	for i, w := range writes {
+		if i%1024 == 1023 {
+			// A long plan over warm pages makes no storage request: its
+			// steps are progress too (a merge's lease, volgw/lease.go).
+			Progressed(ctx)
+		}
 		p := pre(w.Path)
 		plan.key = w.Path
+		if o.own(w.M.Vid) {
+			plan.OwnCount++
+		}
 		if (w.M.Type != TypeDir || o.KeepBoth) && !o.own(w.M.Vid) {
 			// A copy of someone else's version, not this job's change. In
 			// drive mode that includes a directory: the sync adopts the ones
 			// it makes, and every directory the mount changed carries SideVid.
+			// Counted: a side holding nothing but such copies is checked by
+			// the caller (it may be a commit renamed from the one that wrote
+			// them, whose versions were then never applied).
+			plan.ForeignCount++
 			continue
 		}
 		if o.KeepBoth && (w.M.Type == TypeDir || w.M.Type == TypeSymlink) {
@@ -629,6 +671,23 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 				if ok && !o.isSide(g.Vid) && sameCopy(g, w.M) {
 					continue
 				}
+			}
+		}
+		if !o.KeepBoth && w.B != nil && dirTimesOnly(w.B, w.M) {
+			// Git mode: the same folder as the base had, only its times
+			// moved. Nothing of its own to apply: head keeps its version
+			// (R12), so a folder's vid moves only when the folder itself
+			// changes, and a remover's R10 still finds the version it saw.
+			// Where head removed it and the job changed a child of it (the
+			// child's own rules decided that), it is not brought back; a
+			// child written under it does that (R4). Decided before the
+			// ancestors, which it would otherwise bring back too.
+			cur, ok, err := h.Lookup(ctx, p)
+			if err != nil {
+				return nil, err
+			}
+			if ok && cur.Type == TypeDir || !ok && kidChanged[w.Path] {
+				continue
 			}
 		}
 		// Ancestors, shallowest first (the root always exists).
@@ -659,7 +718,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		case me.Type != TypeDir && cur.Type == TypeDir && o.KeepBoth:
 			// R6, drive mode: the directory stays; this job's non-dir is
 			// written beside it as a conflict copy.
-			cp, _, err := conflictCopyPath(ctx, h, p, me.Vid, nil, false)
+			cp, err := conflictCopyPath(ctx, h, p, me.Vid, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -681,7 +740,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			h.remove(p)
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 		case me.Type == TypeDir && cur.Type != TypeDir && o.KeepBoth:
-			if err := keepAside(p, cur, false); err != nil {
+			if err := keepAside(p, cur); err != nil {
 				return nil, err
 			}
 		case me.Type == TypeDir && cur.Type != TypeDir:
@@ -699,8 +758,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 				}
 				if o.KeepBoth {
 					// Drive mode, last write wins: the newer version keeps
-					// the path and the older one is kept beside it, once
-					// and within MaxConflictCopies.
+					// the path and the older one is kept beside it, once.
 					newer := writeTime(&me, o.writeLo(me.Vid)) >= writeTime(cur, 0)
 					// The same bytes are no conflict: the newer write keeps
 					// the path (its mode and times), and nothing is copied.
@@ -721,7 +779,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 							plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 							break
 						}
-						if err := keepAside(p, cur, true); err != nil {
+						if err := keepAside(p, cur); err != nil {
 							return nil, err
 						}
 						break
@@ -731,13 +789,9 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 					} else if kept {
 						continue // this version is a copy already
 					}
-					cp, ok, err := conflictCopyPath(ctx, h, p, me.Vid, nil, true)
+					cp, err := conflictCopyPath(ctx, h, p, me.Vid, nil)
 					if err != nil {
 						return nil, err
-					}
-					if !ok {
-						plan.skip(p, ReasonConflictLimit)
-						continue
 					}
 					me.Path = cp
 					plan.over(cp, ReasonConflictCopy)
@@ -781,8 +835,55 @@ func sameLink(a, b *Entry) bool {
 // new one, which it never saw. A copy of head's link indexed with the
 // mount's own vid was taken after head's version, so it still matches.
 func madeAfter(cur, b *Entry) bool {
-	c, o := vidNs(cur.Vid), vidNs(b.Vid)
+	return VidAfter(cur.Vid, b.Vid)
+}
+
+// VidAfter reports whether vid a names a commit taken after the one b
+// names (their ULID times). A vid that is not a commit's decides nothing.
+func VidAfter(a, b [16]byte) bool {
+	c, o := vidNs(a), vidNs(b)
 	return c > 0 && o > 0 && c > o
+}
+
+// dirUnchangedSince reports whether head's empty folder cur at p is the one
+// a job's deletion removed (b, the job's base entry): the same version, or,
+// in drive mode, none newer. A folder's vid is the last commit that changed
+// its inode, so one made again after b has a newer vid.
+//
+// In git mode b is a head commit's entry: any other vid at head is a later
+// change. In drive mode b is the mount's previous commit's, whose folders
+// carry the mount's own vid once their times moved (and its merge skipped
+// that as no change, so head kept its own): only a head version made after
+// b, and not the one the mount was last given (Given), is newer.
+func dirUnchangedSince(ctx context.Context, o PlanOpts, p string, cur, b *Entry) (bool, error) {
+	if cur.Vid == b.Vid {
+		return true, nil
+	}
+	if !o.KeepBoth {
+		return false, nil
+	}
+	if o.Given != nil {
+		g, ok, err := o.Given.Lookup(ctx, p)
+		if err != nil {
+			return false, err
+		}
+		if ok && g.Type == TypeDir && g.Vid == cur.Vid {
+			return true, nil // the mount was given this version and removed it
+		}
+	}
+	return !madeAfter(cur, b), nil
+}
+
+// dirTimesOnly reports whether m is the folder b was, changed only in what
+// moves with its children (times, size, link count): the same object (inode
+// and generation: a folder removed and made again is a new one) with the
+// same mode, owner and extended attributes. b and m are a job's base and
+// side, entries of the same image's history, so an unchanged folder keeps
+// its inode; where they are not (another image's numbering), they differ
+// and the folder is applied as before.
+func dirTimesOnly(b, m *Entry) bool {
+	return b.Type == TypeDir && m.Type == TypeDir && b.Ino == m.Ino && b.Igen == m.Igen &&
+		b.Mode == m.Mode && b.UID == m.UID && b.GID == m.GID && bytes.Equal(b.Xattrs, m.Xattrs)
 }
 
 // conflictLabel is the " (conflict …)" label a copy's name carries, and
@@ -810,39 +911,12 @@ func conflictBase(name string) (stem, ext string) {
 	}
 }
 
-// countCopies counts the conflict copies of dir/stem+ext in the view: the
-// head's (read from its sorted listing, so a directory of any size costs one
-// page) and those this merge made.
-func (h *HeadView) countCopies(ctx context.Context, dir, stem, ext string) (int, error) {
-	n := h.copies[dir+"\x00"+stem+ext]
-	if h.baseHidden(dir) {
-		return n, nil
-	}
-	prefix := stem + " (conflict "
-	kids, err := h.base.Children(ctx, dir, Join(dir, prefix), 64)
-	if err != nil {
-		return 0, err
-	}
-	for _, k := range kids {
-		name := BaseOf(k.Path)
-		if !strings.HasPrefix(name, prefix) {
-			break
-		}
-		// "x (conflict …).db-wal" is a sidecar of a copy of x.db, not a copy.
-		if k.Type != TypeDir && !h.removed[k.Path] && strings.HasSuffix(name, ")"+ext) {
-			n++
-		}
-	}
-	return n, nil
-}
-
 // conflictCopyPath names the copy of a conflicting file: "notes (conflict
 // 2026-09-27 1412).md" next to the original, dated by the version's commit
 // (so a rerun picks the same name), numbered when that name is taken, and
 // never nested. With sidecars (a SQLite database's), the name plus each
-// suffix must be free too. ok is false when limited and p already has
-// MaxConflictCopies copies: the version is not to be kept.
-func conflictCopyPath(ctx context.Context, h *HeadView, p string, vid [16]byte, sidecars []string, limited bool) (cp string, ok bool, err error) {
+// suffix must be free too.
+func conflictCopyPath(ctx context.Context, h *HeadView, p string, vid [16]byte, sidecars []string) (cp string, err error) {
 	dir := ParentOf(p)
 	stem, ext := conflictBase(BaseOf(p))
 	tag := conflictTag(vid)
@@ -850,8 +924,13 @@ func conflictCopyPath(ctx context.Context, h *HeadView, p string, vid [16]byte, 
 		label := "conflict " + tag
 		switch {
 		case n > 1000:
-			// Never loop: past a thousand, the version id alone is unique.
+			// Past a thousand the version id names it, numbered only when
+			// a file not of this version already has that name: a copy is
+			// never written over another file.
 			label = "conflict " + VidString(vid)
+			if n > 1001 {
+				label += fmt.Sprintf(" %d", n-1000)
+			}
 		case n > 1:
 			label += fmt.Sprintf(" %d", n)
 		}
@@ -869,10 +948,10 @@ func conflictCopyPath(ctx context.Context, h *HeadView, p string, vid [16]byte, 
 		}
 		e, found, err := h.Lookup(ctx, cp)
 		if err != nil {
-			return "", false, err
+			return "", err
 		}
 		if found && e.Vid == vid {
-			return cp, true, nil // this version is kept there already
+			return cp, nil // this version is kept there already
 		}
 		free := !found
 		for _, s := range sidecars {
@@ -881,22 +960,12 @@ func conflictCopyPath(ctx context.Context, h *HeadView, p string, vid [16]byte, 
 			}
 			_, taken, err := h.Lookup(ctx, cp+s)
 			if err != nil {
-				return "", false, err
+				return "", err
 			}
 			free = !taken
 		}
-		if free || n > 1000 {
-			if limited {
-				c, err := h.countCopies(ctx, dir, stem, ext)
-				if err != nil {
-					return "", false, err
-				}
-				if c >= MaxConflictCopies {
-					return "", false, nil
-				}
-			}
-			h.copies[dir+"\x00"+stem+ext]++
-			return cp, true, nil
+		if free {
+			return cp, nil
 		}
 	}
 }
@@ -1189,13 +1258,9 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 	}
 	if remote && !hs.empty() && o.KeepBoth && ms.writeTime(&o, true) < hs.writeTime(&o, false) {
 		// Head's is the newer write: the job's version is the conflict copy.
-		cp, ok, err := conflictCopyPath(ctx, h, abs[0], ms.vid(), sqliteSidecars[:2], true)
+		cp, err := conflictCopyPath(ctx, h, abs[0], ms.vid(), sqliteSidecars[:2])
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			plan.skip(abs[0], ReasonConflictLimit)
-			return nil, nil
 		}
 		plan.over(cp, ReasonConflictCopy)
 		var puts []*Entry
@@ -1213,13 +1278,9 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 		plan.over(abs[0], ReasonResurrected) // R1
 	case remote && o.KeepBoth:
 		// The job's is the newer write: head's version moves aside whole.
-		cp, ok, err := conflictCopyPath(ctx, h, abs[0], hs.vid(), sqliteSidecars[:2], true)
+		cp, err := conflictCopyPath(ctx, h, abs[0], hs.vid(), sqliteSidecars[:2])
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			plan.over(abs[0], ReasonNewerRemoteReplaced)
-			break
 		}
 		for i := 0; i < 3; i++ {
 			if hs[i] == nil {

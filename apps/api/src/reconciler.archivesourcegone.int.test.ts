@@ -94,6 +94,19 @@ dbTest('source-gone archive WITH a complete CAS stop-snapshot → archived (rest
   expect(r.state).toBe('archived');
 });
 
+dbTest('source-gone archive WITH only an earlier archive tarball → kept (no deleted_at): /start unarchives it', async () => {
+  // storageLeakReap.ts deletes the backup of an archived box that holds a
+  // tarball, so a legacy-ref box can come back through here with the tarball as
+  // its only copy. Tombstoning it would hand that tarball to the 30-day purge.
+  await setup({ status: 'failed', err: 'archive tar: exit status 2: tar: sbx: Cannot stat: No such file or directory',
+    s3key: `prod/archives/${SBX}.tar.zst` });
+  await reconcileStuckArchive();
+  const r = await row();
+  expect(r.deleted_at).toBeNull();
+  expect(r.state).toBe('failed-start');
+  expect(String(r.error_message)).toContain('earlier archive tarball');
+});
+
 dbTest('source-gone archive WITH only a completed S3 backup → kept (no deleted_at), not looped', async () => {
   await setup({ status: 'failed', err: 'archive tar: exit status 2: tar: sbx: Cannot stat: No such file or directory' });
   await pg!`UPDATE sandboxes SET backup_s3_key = 's3://bucket/backup.tar', backup_state = 'completed' WHERE id = ${SBX}`;

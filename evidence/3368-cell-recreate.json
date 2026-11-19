@@ -1,0 +1,123 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cell-recreate",
+  "pr": 3368,
+  "commit": "b88111dc452adb5e87f5ae8f6c446a31fbcc3bf5",
+  "claim": "A stopped cell can be recreated under the same id from its org's current runner, and a runner template can be retired while cells run on it; microVMs still pin.",
+  "metrics": [
+    {
+      "name": "failing tests in sandboxes.cell-recreate.int.test.ts",
+      "unit": "tests",
+      "before": 8,
+      "after": 0,
+      "n": 9,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55433/platinum_test bun --no-env-file test src/api/sandboxes.cell-recreate.int.test.ts, on a migrated postgres:16 (db:migrate + migrations/*.sql), before = main's apps/api/src/api/sandboxes.ts swapped in"
+    },
+    {
+      "name": "failing tests: templates.cell-runner-delete + the retired-runner reconciler case",
+      "unit": "tests",
+      "before": 3,
+      "after": 0,
+      "n": 6,
+      "where": "local",
+      "source": "cd apps/api && bun --no-env-file test src/api/templates.cell-runner-delete.int.test.ts src/reconciler.cellrecreate.int.test.ts on a migrated postgres:16, before = main's templatePins.ts, api/templates.ts and reconciler.ts swapped in"
+    },
+    {
+      "name": "workers.cell_recreate_contract checks failing against a live API",
+      "unit": "checks",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where_before": "dev",
+      "where_after": "local",
+      "source": "before: GIGA_TARGETS=scratch giga-targets.json (dev) python3 verify/giga/giga.py run --target dev --check workers.cell_recreate_contract, run 20261114T140310-772def on Dev (main, no route): FAIL, unknown id -> 404 code='not_found'. after: the same refusals asserted at the route by the integration test"
+    },
+    {
+      "name": "failing tests in reconciler.cellrecreate.int.test.ts (host-loss recreate)",
+      "unit": "tests",
+      "before": 2,
+      "after": 0,
+      "n": 4,
+      "where": "local",
+      "source": "cd apps/api && bun --no-env-file test src/reconciler.cellrecreate.int.test.ts on a migrated postgres:16, before = main's apps/api/src/reconciler.ts swapped in: the retired-runner case and the env case fail"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.cell-recreate.int.test.ts::a stopped cell boots its org's current runner template under the same id, with its Worker and env",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.cell-recreate.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's sandboxes.ts (no route) 7 of 8 fail: every recreate gets the router's 404 (the cross-org 404 case passes either way). With the change 8 pass: org template over the newer global, same id, fleet-host pin, worker/org/env in sandbox.create, audit row, five refusals."
+    },
+    {
+      "id": "apps/api/src/api/templates.cell-runner-delete.int.test.ts::a runner template that only cells use, running and stopped, can be deleted",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/templates.cell-runner-delete.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's templatePins.ts and templates.ts: the delete answers 409 template_in_use (cells counted), and a cell + a microVM report in_use 2 instead of 1. The retention case passes on both: it guards that the sweep still counts cells."
+    },
+    {
+      "id": "apps/api/src/reconciler.cellrecreate.int.test.ts::a cell on a retired runner is recreated from the current one, and its row says so",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/reconciler.cellrecreate.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's reconciler.ts the reaped cell is re-created from its retired template: template_id stays the old id and the sandbox.create names the retired rootfs path, so the assertion on RUNNER fails."
+    },
+    {
+      "id": "verify/giga/checks_deep_account.py::workers.cell_recreate_contract",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check workers.cell_recreate_contract",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Dev runs main: run 20261114T140310-772def FAIL workers.cell_recreate_contract 0.1s, a recreate of a sandbox that does not exist -> 404 code='not_found', wanted 'sandbox_not_found'."
+    },
+    {
+      "id": "apps/api/src/dbEgress.guard.test.ts::no file reads more heavy whole rows than its frozen budget",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/dbEgress.guard.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/reconciler.cellrecreate.int.test.ts::a recreated cell boots with its own env, delivered from its row",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/reconciler.cellrecreate.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main's reconciler sends envVars: {} in the host-loss recreate, so the command carries no env reference and attachEnvByRef delivers an empty env: Expected 1, Received undefined. With the change the host receives the row's env."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.cell-recreate.int.test.ts::a recreate past the org's resource pool is refused like /start, and nothing is written",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.cell-recreate.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the pool check (this PR's previous head 37e44ffad) the recreate of a stopped cell in an org at its vCPU pool returns 200 and boots it: Expected 429, Received 200. A stopped cell holds no pool, so create, stop, recreate grew an org past any limit."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "b88111dc452adb5e87f5ae8f6c446a31fbcc3bf5",
+      "result": "pass",
+      "detail": "Local, on this commit: tsc --noEmit clean; API unit suite one file per process 566 of 569 files pass, the other 3 (db/connectTimeoutRetry, invmAgent.session, vol/files) fail the same way on main in this environment; dbEgress, runtimeGate, audit-coverage, destructivePaths and every source-scanning guard pass.",
+      "source": "cd apps/api && find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | bash scripts/test-files.sh /tmp/rebase-unit 8; node_modules/.bin/tsc --noEmit -p ."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of a real cell recreate on the lane",
+      "why": "The lane has no pt-celld template and cells are off there, so its check proves the refusal contract on a real microVM. The real-cell recreate (stop, recreate onto a new org template, same id and URL) runs on Dev after merge."
+    },
+    {
+      "what": "pre-production gate on the candidate",
+      "why": "Runs at release; the giga check ships in this PR, so the gate runs it from then on."
+    }
+  ],
+  "rollback": "Revert this PR. The recreate route is new and opt-in; the delete change only lets DELETE through for templates whose users are all cells. No host command, schema or retention change."
+}

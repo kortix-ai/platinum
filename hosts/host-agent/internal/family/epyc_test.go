@@ -50,6 +50,13 @@ func TestEpycMicroarch(t *testing.T) {
 		{"AMD EPYC 9355 32-Core Processor", "turin", ""},
 		{"AMD EPYC 9755 128-Core Processor", "turin", ""},
 
+		// AM5 parts: Zen 4 (4004 series, 4xx4) and Zen 5 (4005 series, 4xx5). Their own
+		// buckets, never Genoa or Turin.
+		{"AMD EPYC 4244P 6-Core Processor", "raphael", "was UNCLASSIFIED"},
+		{"AMD EPYC 4584PX 16-Core Processor", "raphael", ""},
+		{"AMD EPYC 4245P 6-Core Processor", "grado", "was UNCLASSIFIED"},
+		{"AMD EPYC 4565P 16-Core Processor", "grado", ""},
+
 		// Unknown stays unknown: "" is the safe legacy path (no cross-host migration),
 		// which is strictly better than guessing two chips are compatible.
 		{"AMD EPYC 1234 Fictional Processor", "", "unknown generation digit"},

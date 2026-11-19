@@ -1,0 +1,98 @@
+{
+  "status": "NO_QUALIFIED_OPTIMIZATION_EVIDENCE_ONLY",
+  "accepted": false,
+  "candidateRollout": false,
+  "packaging": "Three published files; bundle.tar.gz losslessly contains all12 original delivery files. Extract it into an empty directory before following its original bundle-manifest.json reconstruction commands. No original metadata, raw sample, source or failure changed.",
+  "sourceEvidenceOwnerCommit": {
+    "git_commit_oid": "909d607c825ba623d10b0bba04e38d94e7200935"
+  },
+  "archive": {
+    "path": "bundle.tar.gz",
+    "bytes": 45163292,
+    "sha256": "0bb0158c42ab374ed608916588854f0bff3a0d9c0a6bfa9a283ff6669b9393c1",
+    "members": [
+      {
+        "path": "archive-reconstruction-result.json",
+        "bytes": 236,
+        "sha256": "67c711956a68b566722a11f6a3b1f491d211b9b15b23be69540ff36f2b331bdb"
+      },
+      {
+        "path": "bundle-manifest.json",
+        "bytes": 3071,
+        "sha256": "40a663881b0a41cb8d46e4a6ff127fe5ed8753a5c844a6787d565517963df382"
+      },
+      {
+        "path": "epochs.json",
+        "bytes": 12732389,
+        "sha256": "f7e09a4e26712de441ed4459bf8d009327699e9c4e9c5938de50679b54e111a0"
+      },
+      {
+        "path": "full-raw.tar.gz",
+        "bytes": 34771391,
+        "sha256": "57db13e7fbd6556dedf20bcad66c6f9a7278612600f5647ecfeadb1d797e6840"
+      },
+      {
+        "path": "native-values.json",
+        "bytes": 71317774,
+        "sha256": "b4ffdad6dce72adac280f8f54b74e8b3cd6f162f755bc5988778dd7ca4048e73"
+      },
+      {
+        "path": "raw-input-manifest.json",
+        "bytes": 91503,
+        "sha256": "96edda1e4f23bd8b50d2f66c8b0380aa2aeffc3312c489ea9e2a0d55b19b40bf"
+      },
+      {
+        "path": "raw-reconstruction-manifest.json",
+        "bytes": 65118,
+        "sha256": "11e3eea3461a883f4672233a638174ab5d99d078c253648631750308543e5a42"
+      },
+      {
+        "path": "receipts.json",
+        "bytes": 2257950,
+        "sha256": "5f64278de305764514faeafa439b155184fbd0af95699b08eaa5cfce6db7ee46"
+      },
+      {
+        "path": "result.json",
+        "bytes": 65210,
+        "sha256": "c1c33f0a8e923ccdf583a6f8d96913cb878847075dad1220de8fc9c059fbe9d5"
+      },
+      {
+        "path": "roundtrip-result.json",
+        "bytes": 3294,
+        "sha256": "e3a9a9288efe404e5b0975c1a396ba04244abb22ff5fd0f0b6d8846bbef2ae3a"
+      },
+      {
+        "path": "secret-scan.json",
+        "bytes": 467,
+        "sha256": "8eb38acfebc8c0f2dc8892900f6888cb09d2ec408796345f5031f6013638ac23"
+      },
+      {
+        "path": "source.json",
+        "bytes": 129024,
+        "sha256": "07e8b0f4b61bd70d925985050e6b16ca5af736c3ec0c34f07cc2253cb814fef1"
+      }
+    ]
+  },
+  "result": {
+    "path": "result.json",
+    "bytes": 65210,
+    "sha256": "c1c33f0a8e923ccdf583a6f8d96913cb878847075dad1220de8fc9c059fbe9d5"
+  },
+  "originalLosslessProof": {
+    "rawMembers": 548,
+    "rawArchiveEveryOriginalByteVerified": true,
+    "epochSamples": 225,
+    "individualComparativeMutations": 9000,
+    "nativeStoreNodesVerified": 42012,
+    "receiptsAllFieldsVerified": 215,
+    "sourceContentHashesVerified": true
+  },
+  "parentIndependentVerification": {
+    "all12OriginalDeliveryHashes": true,
+    "all548OriginalRawMembersByteExact": true,
+    "all12ComparativeRawFilesMatchIndependentlyReplayedProducerFiles": true,
+    "individuallyReplayedMutations": 9000,
+    "accepted": false
+  },
+  "qualification": "V4 INVALID_EVALUATOR; V5 INVALID_COHORT at fifthA2window; no retries/rescore, no partial primary substitution, no candidate index or performance credit."
+}

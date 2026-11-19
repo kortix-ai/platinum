@@ -1,0 +1,15 @@
+[Unit]
+Description=Start the Platinum volume block sweep when it is due
+
+[Timer]
+# The control plane's in-process tick checked every 2 minutes. A oneshot is not
+# started again while it runs, so a run of days is never overlapped; between
+# runs each start reads region_state and exits unless the daily run (or the
+# retry of a stopped one) is due.
+OnBootSec=2min
+OnUnitInactiveSec=3min
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

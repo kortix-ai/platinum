@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -46,14 +47,42 @@ func dataExtents(fd int, size int64) (exts []fileExtent, dataBytes int64) {
 // report holes (SEEK_DATA answers EINVAL); the caller then reads the whole file.
 // A file that is all hole (SEEK_DATA answers ENXIO at 0) reads nothing.
 func warmDataExtents(f *os.File, size int64) (read int64, ok bool) {
+	return warmDataExtentsAdvised(f, size, unix.Fadvise)
+}
+
+// Advice applies only to this warm's private file description. It neither
+// substitutes for synchronous reads nor changes which extents must be resident.
+// Unsupported advice leaves the original sendfile/ReadAt path intact.
+func warmDataExtentsAdvised(f *os.File, size int64, advise func(int, int64, int64, int) error) (read int64, ok bool) {
 	fd := int(f.Fd())
 	if _, err := unix.Seek(fd, 0, unix.SEEK_DATA); err != nil && err != unix.ENXIO {
 		return 0, false
 	}
 	exts, _ := dataExtents(fd, size)
-	buf := make([]byte, 4<<20)
+	if len(exts) > 0 {
+		_ = advise(fd, 0, size, unix.FADV_SEQUENTIAL)
+	}
+	// sendfile obtains the source's pages synchronously, but passes them to
+	// /dev/null inside the kernel instead of copying every data byte into a
+	// userspace buffer. Keep this descriptor local to the warm: no shared file
+	// offset or reader survives the readiness boundary. Unsupported filesystems
+	// or kernels still take the original ReadAt path below.
+	sink, _ := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if sink != nil {
+		defer sink.Close()
+	}
+	var buf []byte
 	for _, e := range exts {
-		for off, end := e.off, e.off+e.length; off < end; {
+		off, end := e.off, e.off+e.length
+		if sink != nil {
+			n := warmExtentSendfile(int(sink.Fd()), fd, off, e.length, unix.Sendfile)
+			read += n
+			off += n
+		}
+		if off < end && buf == nil {
+			buf = make([]byte, 4<<20)
+		}
+		for off < end {
 			n := int64(len(buf))
 			if rem := end - off; rem < n {
 				n = rem
@@ -69,6 +98,32 @@ func warmDataExtents(f *os.File, size int64) (read int64, ok bool) {
 	return read, true
 }
 
+// warmExtentSendfile returns only completed bytes from [off, off+length).
+// A short transfer continues at the first incomplete byte; an unsupported
+// operation, EOF or any other failure leaves the remainder for ReadAt. The
+// explicit offset must not disturb SEEK_DATA/SEEK_HOLE's file position.
+func warmExtentSendfile(dstFD, srcFD int, off, length int64, send func(int, int, *int64, int) (int, error)) int64 {
+	var read int64
+	for read < length {
+		n := int64(4 << 20)
+		if rem := length - read; n > rem {
+			n = rem
+		}
+		pos := off + read
+		m, err := send(dstFD, srcFD, &pos, int(n))
+		if m > 0 {
+			read += int64(m)
+		}
+		if err == unix.EINTR {
+			continue
+		}
+		if m <= 0 || err != nil {
+			break
+		}
+	}
+	return read
+}
+
 // warmStopSnapMemoryAsync bulk-reads the resume memory image into the host page
 // cache in the background, so the UFFD restore faults the guest's working set
 // from warm cache instead of demand-paging it page-by-page off a cold disk.
@@ -79,8 +134,21 @@ func warmDataExtents(f *os.File, size int64) (read int64, ok bool) {
 // lands behind it. Everything here is best-effort: a missing image (disk-only
 // stop, or the fetch_snap case that already left pages hot), an unreadable file,
 // or a tight-memory skip all degrade silently to today's demand-paged resume.
+//
+// At the IDLE I/O class (PT_RESUME_WARM_IDLE_IO=0 keeps the default class). The
+// readahead runs while the guest is waking: its demand faults read the same
+// image through the UFFD handler, and they must not queue behind the bulk read.
+// That bulk read is the WHOLE image's data, and images grow with what a guest
+// ever touched: prod 2026-11-03, one tenant's 12 GiB boxes resumed with 11-12
+// GB images on hosts whose data array was 99.9% busy, and their guest_ready went
+// 199 -> 293 ms p50 within the hour (resume total 381 -> 475). The readahead is
+// queued by FADV_WILLNEED in this thread, so its bios carry this thread's class.
 func warmStopSnapMemoryAsync(sandboxID, snapDir string) {
 	go func() {
+		if resumeWarmIdleIO() {
+			_, unlock := ioprioSetIdleSelf()
+			defer unlock()
+		}
 		path := filepath.Join(snapDir, "memory-ranges")
 		f, err := os.Open(path)
 		if err != nil {
@@ -128,4 +196,10 @@ func warmStopSnapMemoryAsync(sandboxID, snapDir string) {
 		log.Printf("[perf] %s memWarm willneed=%dMiB (data=%dMiB extents=%d memAvail=%dMiB) issued in %dms",
 			sandboxID, warmed>>20, dataBytes>>20, len(exts), avail>>20, time.Since(t0).Milliseconds())
 	}()
+}
+
+// resumeWarmIdleIO: the resume readahead runs at the idle I/O class unless
+// PT_RESUME_WARM_IDLE_IO=0 (a per-host kill switch, no redeploy).
+func resumeWarmIdleIO() bool {
+	return strings.TrimSpace(os.Getenv("PT_RESUME_WARM_IDLE_IO")) != "0"
 }

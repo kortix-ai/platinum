@@ -109,7 +109,7 @@ func TestVolfsRejectsHostileNames(t *testing.T) {
 	if len(names) != 2 { // lost+found and sub
 		t.Errorf("readdir: %q", names)
 	}
-	ops, err := FullIndex(fs, [16]byte{1})
+	ops, err := FullIndex(context.Background(), fs, [16]byte{1})
 	if err != nil {
 		t.Fatal(err)
 	}

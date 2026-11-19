@@ -1,6 +1,9 @@
 import type { NextConfig } from "next";
 import { createMDX } from "fumadocs-mdx/next";
-import { AGENT_LINK_HEADER } from "./lib/agent-discovery";
+import { AGENT_LINK_HEADER, AUTOMATION_POLICY_HEADER } from "./lib/agent-discovery";
+import { SECURITY_HEADERS } from "./lib/security-headers";
+import { apiRewrites } from "./lib/api-proxy";
+import { BLOG_MD_REWRITE } from "./lib/blog-routes";
 
 // Every Vercel branch supplies its matching control-plane origin. Browser HTTP
 // stays same-origin while dev, staging, and production remain isolated.
@@ -15,6 +18,11 @@ const nextConfig: NextConfig = {
   // so we only override the turbopack root in local dev.
   ...(process.env.VERCEL ? {} : { turbopack: { root: __dirname } }),
 
+  // Skew Protection on Vercel. CI builds this app and uploads the output
+  // (infra/scripts/vercel-deploy-prebuilt.sh); Vercel supplies a deployment ID
+  // only to builds it runs, so that script sets a unique one. Unset elsewhere.
+  deploymentId: process.env.PLATINUM_VERCEL_DEPLOYMENT_ID || undefined,
+
   // The dashboard + admin pages are 1:1 ports from apps/web/*.html and are
   // marked @ts-nocheck on purpose — strict types come in the redesign pass.
   // We typecheck the rest of the app via `bun run typecheck` separately, so
@@ -26,6 +34,12 @@ const nextConfig: NextConfig = {
 
   async headers() {
     return [{
+      // Anti-framing + baseline CSP/nosniff/Referrer-Policy on EVERY route
+      // (security review M3/LM3). Why each one, and why there is no
+      // script-src or HSTS here: lib/security-headers.ts.
+      source: "/:path*",
+      headers: [...SECURITY_HEADERS, { key: "X-Automation-Policy", value: AUTOMATION_POLICY_HEADER }],
+    }, {
       source: "/",
       headers: [
         { key: "Link", value: AGENT_LINK_HEADER },
@@ -35,6 +49,18 @@ const nextConfig: NextConfig = {
         },
       ],
     }];
+  },
+
+  async redirects() {
+    return [
+      // The brand and design system live on one page (app/design-system). /brand was the logo page from
+      // 2026-10-21 (#1837) and is linked from outside; /designsystem is how people type it.
+      { source: "/brand", destination: "/design-system", permanent: true },
+      { source: "/designsystem", destination: "/design-system", permanent: true },
+      // Prices live in the home page's #pricing section and docs/billing.md; /pricing is how people type it
+      // (it was a 404). Not permanent: a pricing page of its own may come.
+      { source: "/pricing", destination: "/#pricing", permanent: false },
+    ];
   },
 
   async rewrites() {
@@ -52,21 +78,10 @@ const nextConfig: NextConfig = {
       // with no React, no hydration script and no bundle attached to it.
       { source: "/osx", destination: "/osx.html" },
 
-      { source: "/api/:path*", destination: `${API_ORIGIN}/api/:path*` },
-      { source: "/internal/:path*", destination: `${API_ORIGIN}/internal/:path*` },
-      { source: "/v1/:path*", destination: `${API_ORIGIN}/v1/:path*` },
-      { source: "/openapi.json", destination: `${API_ORIGIN}/openapi.json` },
-      // Authenticated Streamable HTTP MCP transport. Discovery metadata lives
-      // at /.well-known/mcp/server-card.json; the transport itself runs on the
-      // control plane and is also reachable same-origin for browser agents.
-      { source: "/mcp", destination: `${API_ORIGIN}/mcp` },
-      // Public status page lives on the control plane (computed from live fleet
-      // signals). Proxy it onto the apex so the human-typed URL works.
-      { source: "/status", destination: `${API_ORIGIN}/status` },
-      { source: "/status.json", destination: `${API_ORIGIN}/status.json` },
-      // The regex constraint only matches paths ending in .md; the captured
-      // :slug (e.g. "quickstart.md") passes through unchanged to the API.
-      { source: "/docs/:slug(.+\\.md)", destination: `${API_ORIGIN}/docs/:slug` },
+      // /blog/<slug>.md → the /md route: a post's Markdown twin, like a nested guide's /docs/<path>.md.
+      BLOG_MD_REWRITE,
+
+      ...apiRewrites(API_ORIGIN),
     ];
   },
 };

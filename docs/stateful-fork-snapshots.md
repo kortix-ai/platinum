@@ -29,6 +29,17 @@ every ready host, and every spawn forks that image (`restore_clone`,
 (`flags.stateful_templates`) is on by default; cold-boot is always the
 fallback.
 
+That includes a restore that fails. When the host reports a `restore_clone`
+broken after launch (guest unreachable over vsock, network reconfigure or IP
+verify failed), the control plane re-enqueues the same command once as a cold
+`sandbox.create` of the same sandbox on the same host, with the payload the
+cold path would have sent. The sandbox stays `provisioning`, comes up
+`running` without the warm memory, and goes `failed-start` only if the cold
+boot fails too. A deleted sandbox gets no fallback. Each fallback leaves
+`metadata.restore_fallback` on the sandbox, a `[restore_clone → cold-boot
+fallback]` prefix on the command's `error_message`, and a
+`restore_cold_fallback` host event (`apps/api/src/restoreColdFallback.ts`).
+
 What the shipped design settles:
 
 - **Per-project seeds.** `POST /v1/templates/:id/derive` creates an org-scoped

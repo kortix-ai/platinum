@@ -49,6 +49,12 @@ mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /tmp /run /var/log
+# Read the agent image beside the mandatory guest preparation, not after it.
+# Best-effort only: a read failure must not prevent the normal exec attempt.
+# The worker never runs the agent, so /tmp and all boot env are still ready
+# before anything can reach the sandbox. Joined before the agent starts.
+cat /usr/local/bin/invm-agent >/dev/null 2>&1 &
+PT_AGENT_READ_PID=$!
 # >>> pt-tmp — keep byte-identical in build-guest-rootfs.sh and
 # template-from-docker.sh (infra/test/guest-tmp-on-disk.test.sh enforces it).
 #
@@ -99,13 +105,19 @@ pt_tmp_on_disk() {
   mkdir -p "${pt_tmp_img%/*}" && rm -f "$pt_tmp_img" \
     && truncate -s "$(( pt_tmp_cap * 1024 ))" "$pt_tmp_img" \
     && mkfs.ext4 -q -F -m 0 -O ^has_journal -E lazy_itable_init=1,nodiscard "$pt_tmp_img" \
-    && mount -t ext4 -o loop,discard,relatime,nosuid,nodev "$pt_tmp_img" /tmp \
+    && mount -t ext4 -o loop,relatime,nosuid,nodev "$pt_tmp_img" /tmp \
     && chmod 1777 /tmp && return 0
   rm -f "$pt_tmp_img"
   return 1
 }
 pt_tmp_used() { df -Pk "$1" 2>/dev/null | awk 'NR==2 && $2 > 0 {print int($3 * 100 / $2)}'; }
 pt_tmp_sweep() {
+  # /tmp is mounted without discard: online discard on the loop device becomes
+  # fallocate(PUNCH_HOLE) on its image in /, issued without freeze protection,
+  # so it wrote into / while vold held it frozen for a commit (prod 2026-11-04,
+  # ext4_journal_check_start warning). The space of deleted files goes back to
+  # / here instead, once an hour.
+  command -v fstrim >/dev/null 2>&1 && fstrim "$1" >/dev/null 2>&1
   find --version 2>/dev/null | grep -q 'GNU findutils' || return 0
   command -v flock >/dev/null 2>&1 || return 0
   find "$1" -xdev -mindepth 1 -atime +10 -mtime +10 -ctime +10 \
@@ -120,8 +132,26 @@ pt_tmp_sweep() {
         {freed += $2 * 512; sub(/^[^\t]*\t[^\t]*\t/, ""); print}' \
     | while IFS= read -r f; do flock -n "$f" rm -f -- "$f"; done
 }
-pt_tmp_on_disk >/dev/null 2>&1 \
-  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
+# Built in the BACKGROUND: the image's mkfs + loop mount is ~100 ms that nothing
+# before invm-agent needs (measured in a dev guest 2026-10-28: truncate 5 ms,
+# mkfs 81 ms, loop mount 21 ms on a 10 GiB root, more on a larger one), so it
+# runs while the rest of boot does and is waited for just before invm-agent
+# starts -- the moment the sandbox can be reached at all (wait "$PT_TMP_PID").
+#
+# What the image itself shipped in /tmp is hidden by that mount, so
+# template-from-docker.sh moves it to /var/lib/pt-image-tmp at build time and it
+# is copied into the fresh /tmp here, as Docker would show it. Only onto a fresh
+# mount, never into the rootfs's own /tmp directory.
+pt_tmp_seed=${PT_TMP_SEED:-/var/lib/pt-image-tmp}
+pt_tmp_seed() {
+  [ -d "$pt_tmp_seed" ] || return 0
+  awk '$2 == "/tmp" {f = 1} END {exit !f}' "${PT_TMP_MOUNTS:-/proc/mounts}" 2>/dev/null || return 0
+  cp -a "$pt_tmp_seed/." /tmp/ 2>/dev/null
+  chmod 1777 /tmp
+}
+( { pt_tmp_on_disk >/dev/null 2>&1 \
+  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null; }; pt_tmp_seed ) &
+PT_TMP_PID=$!
 ( while sleep 3600; do pt_tmp_sweep /tmp; done ) >/dev/null 2>&1 &
 # <<< pt-tmp
 ip link set lo up 2>/dev/null
@@ -202,6 +232,9 @@ fi
 # <<< pt-vm-baseline
 
 # Hand off to invm-agent (it logs to its own file; no tee fork)
+# /tmp is ready before anything can reach the sandbox (pt-tmp block).
+wait "$PT_AGENT_READ_PID" 2>/dev/null || :
+wait "$PT_TMP_PID" 2>/dev/null
 exec /usr/local/bin/invm-agent
 EOF
 chmod +x "$WORK/sbin/pt-init"

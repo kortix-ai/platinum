@@ -34,11 +34,11 @@ import { ulid } from 'ulid';
 import {
   cfgBool, cfgNumber, cfgString, cfgJson, K,
   refreshAutoTierOrg, orgIsAutoManaged,
-  orgLimits, orgSpecLimits, orgPoolLimits,
+  orgLimits, orgSpecLimits, orgPoolLimits, rootDiskCapGb, tierPoolCap,
 } from './config';
 import { applyCreditAdjustment, type CreditExecutor } from './credits';
 
-export type TierWindow = 'cumulative' | 'rolling30d';
+type TierWindow = 'cumulative' | 'rolling30d';
 export interface Rung {
   tier: string;
   rank: number;
@@ -274,8 +274,8 @@ async function recordGrant(orgId: string, fromTier: string | null, toTier: strin
 
 // ── the evaluator (every decision made UNDER a per-org lock) ────────────────
 
-export type EvalStatus = 'changed' | 'unchanged' | 'skipped' | 'failed';
-export interface EvalResult { status: EvalStatus; reason?: string; tier?: string }
+type EvalStatus = 'changed' | 'unchanged' | 'skipped' | 'failed';
+interface EvalResult { status: EvalStatus; reason?: string; tier?: string }
 
 // Reconcile ONE org's TIER to what it currently qualifies for. Milestones are NOT
 // granted here (they're event-driven; see grantEmail/CardMilestone). The whole
@@ -427,7 +427,7 @@ export async function previewOrgTier(orgId: string): Promise<TierPreview> {
   }
 }
 
-export interface ReclaimResult {
+interface ReclaimResult {
   status: 'reclaimed' | 'nothing_to_reclaim' | 'skipped' | 'failed';
   fromTier?: string;
   toTier?: string;
@@ -548,17 +548,18 @@ export async function sweepTierUpgrades(): Promise<{ evaluated: number; upgraded
   }
   let upgraded = 0;
   for (const id of ids) { if (await evaluateOrg(id)) upgraded++; }
-  if (ids.length) console.log(`[tier] sweep evaluated=${ids.length} changed=${upgraded}`);
+  // Only a sweep that changed a tier is news: evaluated=N changed=0 printed ~5 times a minute (prod 2026-11-15).
+  if (upgraded) console.log(`[tier] sweep evaluated=${ids.length} changed=${upgraded}`);
   return { evaluated: ids.length, upgraded };
 }
 
 // ── status for the dashboard / admin (works whether the flag is on or off) ──
 
-export interface TierStatus {
+interface TierStatus {
   enabled: boolean;
   managed: boolean;                 // false ⇒ manual/internal (no auto progression)
   currentTier: string;
-  limits: { poolCpu: number; poolRamMb: number; poolDiskGb: number; maxCpu: number; maxRamMb: number; maxDiskGb: number; inflight: number; templates: number };
+  limits: { poolCpu: number; poolRamMb: number; poolDiskGb: number; maxCpu: number; maxRamMb: number; maxDiskGb: number; maxRootDiskGb?: number; inflight: number; templates: number };
   // Each rung carries its OWN resource bundle (same shape as the top-level `limits`
   // above) so the dashboard can show what that rung unlocks without a second call.
   // Resolved purely from limits.tiers[rung.tier] + global defaults (see
@@ -587,6 +588,7 @@ function limitsOf(orgId: string): TierStatus['limits'] {
   return {
     poolCpu: pool.maxTotalCpu, poolRamMb: pool.maxTotalRamMb, poolDiskGb: pool.maxTotalDiskGb,
     maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb,
+    maxRootDiskGb: rootDiskCapGb(orgId),
     inflight: lim.inflight, templates: lim.templates,
   };
 }
@@ -597,9 +599,8 @@ function limitsOf(orgId: string): TierStatus['limits'] {
 // answers "what does rung X unlock", not "what does org Y currently have".
 //
 // Per-field fallback MIRRORS those resolvers exactly:
-//   - POOL fields (poolCpu/poolRamMb/poolDiskGb): a finite value >= 0 on the tier
-//     bundle is authoritative — 0 means explicitly UNLIMITED, so it must survive
-//     and never be replaced by the default. Only an absent/NaN field falls through.
+//   - POOL fields (poolCpu/poolRamMb/poolDiskGb): config.ts tierPoolCap, the one
+//     resolver orgPoolLimits uses too. Always finite: there is no unlimited tier.
 //   - spec + count fields (maxCpu/maxRamMb/maxDiskGb/inflight/templates): only a
 //     finite value > 0 counts; 0/absent/NaN falls through to the default.
 // A tier with no entry in limits.tiers (or a malformed tiers map) degrades to the
@@ -615,10 +616,9 @@ export function limitsForTier(tier: string): TierStatus['limits'] {
   try {
     const tiers = cfgJson<Record<string, any>>(K.TIERS) || {};
     const base = (tier && tiers[tier] && typeof tiers[tier] === 'object') ? tiers[tier] : {};
-    const pool = (k: string, d: number): number => { const v = Number(base[k]); return (Number.isFinite(v) && v >= 0) ? v : d; };
     const spec = (k: string, d: number): number => { const v = Number(base[k]); return (Number.isFinite(v) && v > 0) ? v : d; };
     return {
-      poolCpu: pool('maxTotalCpu', def.poolCpu), poolRamMb: pool('maxTotalRamMb', def.poolRamMb), poolDiskGb: pool('maxTotalDiskGb', def.poolDiskGb),
+      poolCpu: tierPoolCap(tier, 'maxTotalCpu'), poolRamMb: tierPoolCap(tier, 'maxTotalRamMb'), poolDiskGb: tierPoolCap(tier, 'maxTotalDiskGb'),
       maxCpu: spec('maxCpu', def.maxCpu), maxRamMb: spec('maxRamMb', def.maxRamMb), maxDiskGb: spec('maxDiskGb', def.maxDiskGb),
       inflight: spec('inflight', def.inflight), templates: spec('templates', def.templates),
     };

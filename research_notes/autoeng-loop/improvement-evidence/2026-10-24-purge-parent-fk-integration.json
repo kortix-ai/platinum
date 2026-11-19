@@ -1,0 +1,659 @@
+{
+  "baseMain": "e6b2d26a7cc793b467bc2e929a91e48f987f8a42",
+  "catalogAndFlowMap": {
+    "catalogFailed": 0,
+    "catalogPassed": 12,
+    "catalogSkipped": 0,
+    "explicitGaps": 20,
+    "flowJourneys": 32,
+    "flowSuites": 43,
+    "hostBun": "1.3.14",
+    "notNativeRuntimeQualification": true
+  },
+  "checks": [
+    {
+      "check": "network",
+      "exit": 0
+    },
+    {
+      "check": "postgres-start",
+      "exit": 0
+    },
+    {
+      "check": "base153-migrate",
+      "exit": 0
+    },
+    {
+      "check": "bun-start",
+      "exit": 0
+    },
+    {
+      "check": "candidate154-migrate",
+      "exit": 0
+    },
+    {
+      "check": "journal154",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-00",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-01",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-02",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-03",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-04",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-05",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-06",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-07",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-08",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-09",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-10",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-11",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-12",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-13",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-14",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-15",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-16",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-17",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-18",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-19",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-20",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-21",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-22",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-23",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-24",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-25",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-26",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-27",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-28",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-29",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-30",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-31",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-32",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-33",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-34",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-35",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-36",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass1-37",
+      "exit": 0
+    },
+    {
+      "check": "tracked154-reapply",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-00",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-01",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-02",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-03",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-04",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-05",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-06",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-07",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-08",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-09",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-10",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-11",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-12",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-13",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-14",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-15",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-16",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-17",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-18",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-19",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-20",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-21",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-22",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-23",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-24",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-25",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-26",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-27",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-28",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-29",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-30",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-31",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-32",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-33",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-34",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-35",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-36",
+      "exit": 0
+    },
+    {
+      "check": "operational-pass2-37",
+      "exit": 0
+    },
+    {
+      "check": "actual-purge-smoke",
+      "exit": 0
+    },
+    {
+      "check": "index-valid-ready",
+      "exit": 0
+    },
+    {
+      "check": "api-types",
+      "exit": 0
+    },
+    {
+      "check": "deletion-ledger",
+      "exit": 0
+    },
+    {
+      "check": "retention-boundaries",
+      "exit": 0
+    },
+    {
+      "check": "bucket-identity",
+      "exit": 0
+    },
+    {
+      "check": "canonical-static-lint",
+      "exit": 0
+    },
+    {
+      "check": "hot-index-lint",
+      "exit": 0
+    },
+    {
+      "check": "final-journal154",
+      "exit": 0
+    },
+    {
+      "check": "final-owned-model-counts",
+      "exit": 3
+    },
+    {
+      "check": "final-owned-model-counts-correct-table",
+      "exit": 0
+    },
+    {
+      "check": "owned-fixture-mounts",
+      "exit": 0
+    },
+    {
+      "check": "owned-containers-destroy",
+      "exit": 0
+    },
+    {
+      "check": "owned-network-destroy",
+      "exit": 0
+    }
+  ],
+  "cleanup": {
+    "auditRetainedUntilWholeDatabaseDestroyed": true,
+    "beforeDestroy": {
+      "apiKeys": 0,
+      "hosts": 0,
+      "organizations": 0,
+      "retainedAuditRows": 45,
+      "sandboxes": 0,
+      "templates": 0
+    },
+    "independentPhysicalAbsence": [
+      {
+        "absent": true,
+        "kind": "container"
+      },
+      {
+        "absent": true,
+        "kind": "container"
+      },
+      {
+        "absent": true,
+        "kind": "network"
+      },
+      {
+        "absent": true,
+        "kind": "volume"
+      }
+    ],
+    "privateEnvFilesAbsent": true
+  },
+  "implementationCommit": "4ad2f6ac3",
+  "independentReplay": {
+    "aaP95Ratio": 1.050057367242353,
+    "acceptedScopedReplay": true,
+    "deletedParents": 2280,
+    "epochs": [
+      {
+        "deleteP95Ms": 1316.2354839999898,
+        "deletedParents": 380,
+        "independentDatabaseAbsenceReceipts": 20,
+        "label": "AA1",
+        "maxWriterDispatchLagMs": 10.306639999999788,
+        "samples": 20,
+        "verifiedMutations": 800,
+        "writerP95Ms": 10.55292199998803
+      },
+      {
+        "deleteP95Ms": 1382.1227669999935,
+        "deletedParents": 380,
+        "independentDatabaseAbsenceReceipts": 20,
+        "label": "AA2",
+        "maxWriterDispatchLagMs": 10.658982000022661,
+        "samples": 20,
+        "verifiedMutations": 800,
+        "writerP95Ms": 9.163135000009788
+      },
+      {
+        "deleteP95Ms": 1336.7288440000048,
+        "deletedParents": 380,
+        "independentDatabaseAbsenceReceipts": 20,
+        "label": "A1",
+        "maxWriterDispatchLagMs": 10.276188999999704,
+        "samples": 20,
+        "verifiedMutations": 800,
+        "writerP95Ms": 8.676928000000771
+      },
+      {
+        "deleteP95Ms": 247.71676299998944,
+        "deletedParents": 380,
+        "independentDatabaseAbsenceReceipts": 20,
+        "label": "B1",
+        "maxWriterDispatchLagMs": 12.975808999999572,
+        "samples": 20,
+        "verifiedMutations": 800,
+        "writerP95Ms": 10.084705999994185
+      },
+      {
+        "deleteP95Ms": 254.00297300000238,
+        "deletedParents": 380,
+        "independentDatabaseAbsenceReceipts": 20,
+        "label": "B2",
+        "maxWriterDispatchLagMs": 12.815807999999379,
+        "samples": 20,
+        "verifiedMutations": 800,
+        "writerP95Ms": 11.938177000003634
+      },
+      {
+        "deleteP95Ms": 1376.8815789999935,
+        "deletedParents": 380,
+        "independentDatabaseAbsenceReceipts": 20,
+        "label": "A2",
+        "maxWriterDispatchLagMs": 37.68666000000667,
+        "samples": 20,
+        "verifiedMutations": 800,
+        "writerP95Ms": 9.838815000010072
+      }
+    ],
+    "pairs": [
+      {
+        "candidate": "B1",
+        "lowerFraction": 0.8146843586776163,
+        "reference": "A1",
+        "writerGuardLimitMs": 20
+      },
+      {
+        "candidate": "B2",
+        "lowerFraction": 0.8155230072985067,
+        "reference": "A2",
+        "writerGuardLimitMs": 20
+      }
+    ],
+    "scope": "Independent data-only replay, native timestamp strings unchanged; DB DELETE component, isolated 5s windows, first 2s 20/s burst; no API/S3/fleet claim.",
+    "sourceRefs": [
+      {
+        "bytes": 12072917,
+        "file": "AA1.json",
+        "sha256": "aec98b25c475a8bbffb56497e4fea4b27d427eb70aae9ca63fafb31ee5339783"
+      },
+      {
+        "bytes": 12074134,
+        "file": "AA2.json",
+        "sha256": "394c4ca1de616ec905081c9f9de7b88fcf894c8ee4c48349d288901bb339a094"
+      },
+      {
+        "bytes": 12070857,
+        "file": "A1.json",
+        "sha256": "16be4d0abc0911aaba5f24b774ff6efa7f2064a86c7a1e554ee615a6cafddb8d"
+      },
+      {
+        "bytes": 12066299,
+        "file": "B1.json",
+        "sha256": "86715bb8895a2262804d0b5a5e82507f39827e8f693e1d8daa0ea66e4b75d56a"
+      },
+      {
+        "bytes": 12067351,
+        "file": "B2.json",
+        "sha256": "dbf750944c93d477683ed831c77eda86adbc7d2156ceb78be406199054628103"
+      },
+      {
+        "bytes": 12072398,
+        "file": "A2.json",
+        "sha256": "e7e9e958dc5159559146294ebd65a58dbdd43313595bc15ddddfec454a3d2d9f"
+      }
+    ],
+    "verifiedMutations": 4800,
+    "windows": 120
+  },
+  "independentReplaySource": "import json, math, hashlib\nfrom pathlib import Path\nR=Path('/tmp/pt-purge-fk-20261024-v3')\nload=lambda n:json.loads((R/n).read_text())\nmodel=load('baseline-state-main153-native.json'); pre=load('baseline-state-main153-native-preimages.json'); byid={x['id']:x for x in pre}\nprojection=[x.strip() for x in load('production-query-main153.json')['captured'][0]['sql'].split('RETURNING',1)[1].split(',')]\nexpected_return=sorted([{k:r[k] for k in projection} for r in pre],key=lambda x:x['id'])\nchildren=sorted([{**r,**({'parent_id':None} if r['id'].startswith('pfk-child-') else {})} for r in model['children']],key=lambda x:x['id'])\nretained=sorted([r for r in model['special'] if r['id'] in ['pfk-system45','pfk-young29']],key=lambda x:x['id'])\np95=lambda a:sorted(a)[math.ceil(.95*len(a))-1]\nresults=[]; seen=set(); all_writes=[]; total_deleted=0; refs=[]\nfor label in ['AA1','AA2','A1','B1','B2','A2']:\n raw=(R/(label+'.json')).read_bytes(); e=json.loads(raw); refs.append({'file':label+'.json','bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()})\n assert len(e['traces'])==len(e['cleanup'])==20\n assert {x['name'] for x in e['cleanup']}=={x['name'] for x in e['traces']} and all(x['absent'] is True for x in e['cleanup'])\n ds=[]; ws=[]; lag=[]\n for sample,t in enumerate(e['traces']):\n  assert t['sample']==sample and t['name'] not in seen; seen.add(t['name'])\n  assert t['cloneSnapshot']==model and t['cloneStrategy']=='FILE_COPY' and t['nativeClone']['nativePrePostCheckpointWait'] is True\n  assert t['nativeClone']['completed']<=t['readOnlyWarmup']['began']<=t['readOnlyWarmup']['completed']<=t['prepared']<=t['readinessBarrier']\n  assert t['readOnlyWarmup']['rows']==200000 and t['readOnlyWarmup']['digest']==model['counts'][0]['digest']\n  assert abs(t['start']-t['readinessBarrier']-100)<1e-6 and t['windowEnd']['scheduled']==t['start']+5000 and t['windowEnd']['observed']>=t['windowEnd']['scheduled']\n  assert len(t['telemetry'])==4 and all(z['completed']<=t['readinessBarrier'] for z in t['telemetry'][:3]) and t['telemetry'][3]['began']>=t['windowEnd']['observed']\n  assert len(t['writes'])==40; expected=[]; overlapping=[]\n  for i,w in enumerate(sorted(t['writes'],key=lambda x:x['i'])):\n   v={'id':f'pfk-{1000+i}','parent_id':'pfk-foreign-parent' if i%2 else None,'error_message':f'{label}:{sample}:{i}'}; expected.append(v)\n   assert w['i']==i and w['id']==v['id'] and w['parent']==v['parent_id'] and w['value']==v['error_message']\n   assert w['returned']==w['readback']==[v] and w['ok'] is True and w['returnOracle'] is True and w['readbackOracle'] is True\n   assert w['scheduled']==t['start']+i*50 and w['scheduled']<=w['began']<=w['updateCompleted']<=w['readbackBegan']<=w['completed']\n   assert w['began']-w['scheduled']<=100 and w['completed']-w['scheduled']<=4000\n   ws.append(w['completed']-w['began']); lag.append(w['began']-w['scheduled']); all_writes.append(w)\n   if w['began']<t['deletion']['completed'] and w['updateCompleted']>t['deletion']['began']: overlapping.append(i)\n  assert t['endState']==sorted(expected,key=lambda x:x['id']) and overlapping and sorted(overlapping)==sorted(t['overlapWrites'])\n  d=t['deletion']; assert d['ok'] is True and d['scheduled']==t['start']+500 and 0<=d['began']-d['scheduled']<=100 and d['completed']-d['scheduled']<=4000\n  assert sorted(d['returned'],key=lambda x:x['id'])==expected_return; ds.append(d['completed']-d['began']); total_deleted+=len(d['returned'])\n  o=t['oracle']; assert sorted(o['ids'])==sorted(byid) and not o['absent'] and o['children']==children and o['retained']==retained\n  legacy=[x for x in o['audit'] if not x['hard_deleted']]; hard=[x for x in o['audit'] if x['hard_deleted']]\n  assert legacy==model['audit'] and len(hard)==19 and {x['sandbox_id'] for x in hard}==set(byid)\n  for a in hard:\n   before=byid[a['sandbox_id']]\n   for k in ['org_id','deleted_at','error_message','last_backup_at','archive_s3_key','archive_s3_bucket','backup_s3_key','backup_s3_bucket','snap_refs_rootfs_key','snap_refs_mem_key','snap_refs_sidecar_key','snap_refs_descriptor_key','snap_refs_bucket']: assert a[k]==before[k],(label,sample,k)\n   assert a['prev_state']==before['state'] and a['new_state'] is None and a['had_backup']==(before['backup_s3_key'] is not None)\n  assert len({x['txid'] for x in hard})==1\n assert len(ds)==20 and len(ws)==800 and p95(ws)<=50\n results.append({'label':label,'samples':20,'verifiedMutations':800,'deletedParents':380,'deleteP95Ms':p95(ds),'writerP95Ms':p95(ws),'maxWriterDispatchLagMs':max(lag),'independentDatabaseAbsenceReceipts':20})\nv={x['label']:x for x in results}; aa=max(v['AA1']['deleteP95Ms'],v['AA2']['deleteP95Ms'])/min(v['AA1']['deleteP95Ms'],v['AA2']['deleteP95Ms']); assert aa<=1.25\npairs=[]\nfor a,b in [('A1','B1'),('A2','B2')]:\n improvement=1-v[b]['deleteP95Ms']/v[a]['deleteP95Ms']; assert improvement>=.5 and v[b]['writerP95Ms']<=max(20,v[a]['writerP95Ms']*1.25)\n pairs.append({'reference':a,'candidate':b,'lowerFraction':improvement,'writerGuardLimitMs':max(20,v[a]['writerP95Ms']*1.25)})\nassert len(seen)==120 and len(all_writes)==4800 and total_deleted==2280\nout={'scope':'Independent data-only replay, native timestamp strings unchanged; DB DELETE component, isolated 5s windows, first 2s 20/s burst; no API/S3/fleet claim.','epochs':results,'aaP95Ratio':aa,'pairs':pairs,'windows':len(seen),'verifiedMutations':len(all_writes),'deletedParents':total_deleted,'sourceRefs':refs,'acceptedScopedReplay':True}\nPath('/tmp/platinum-purge-v3-independent-replay.json').write_text(json.dumps(out,indent=2)+'\\n')\nprint(json.dumps(out,indent=2))\n",
+  "independentReplayVerifierCorrection": {
+    "correction": "sort by unique scheduled ordinal; compare overlapping event ordinal sets; no source event, guard, threshold or experiment changed",
+    "counterexample": {
+      "arrayPosition": 36,
+      "epoch": "AA1",
+      "eventOrdinal": 37,
+      "sample": 12
+    },
+    "initialAssumption": "raw writes array is dispatch order",
+    "initialFailureRetained": true
+  },
+  "index": {
+    "definition": "CREATE INDEX sandboxes_parent_fk_idx ON public.sandboxes USING btree (parent_id) WHERE (parent_id IS NOT NULL)",
+    "index": "sandboxes_parent_fk_idx",
+    "predicate": "(parent_id IS NOT NULL)",
+    "ready": true,
+    "sizeBytes": 16384,
+    "valid": true,
+    "version": "PostgreSQL 16.15 (Debian 16.15-1.pgdg13+2) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit"
+  },
+  "operationalMigrationCount": 38,
+  "operationalPasses": 2,
+  "productionExportSmoke": [
+    {
+      "actualExport": "purgeSoftDeletedSandboxes",
+      "bucketQualifiedAuditRecords": [
+        {
+          "archive_s3_bucket": "owned-archive-fixture",
+          "backup_s3_bucket": "owned-backup-fixture",
+          "hard_deleted": false,
+          "org_id": "org_test_73_mvlq2ehp_0",
+          "sandbox_id": "sbx_test_73_mvlq2ei6_3",
+          "snap_refs_bucket": "owned-snapshot-fixture",
+          "snap_refs_descriptor_key": "vms/sbx_test_73_mvlq2ei6_3/generation-one/resume-v2.json"
+        },
+        {
+          "archive_s3_bucket": "owned-archive-fixture",
+          "backup_s3_bucket": "owned-backup-fixture",
+          "hard_deleted": true,
+          "org_id": "org_test_73_mvlq2ehp_0",
+          "sandbox_id": "sbx_test_73_mvlq2ei6_3",
+          "snap_refs_bucket": "owned-snapshot-fixture",
+          "snap_refs_descriptor_key": "vms/sbx_test_73_mvlq2ei6_3/generation-one/resume-v2.json"
+        }
+      ],
+      "objectCleanupClaimed": false,
+      "purge": {
+        "held": 0,
+        "purged": 1
+      },
+      "retainedChild": {
+        "otherFieldsExact": true,
+        "parentDetached": true
+      },
+      "scope": "real PostgreSQL retention, child FK, tombstone and hard-delete trigger; no object fixture configured"
+    },
+    {
+      "auditRetained": true,
+      "ownedModelCleanup": {
+        "audit": 3,
+        "organizations": 0,
+        "sandboxes": 0,
+        "templates": 0
+      }
+    }
+  ],
+  "productionExportSmokeSource": "import assert from 'node:assert/strict';\nimport postgres from '/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/node_modules/postgres';\nimport {makeOrg,makeHost,makeTemplate,makeSandbox,cleanupOrg} from '/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/src/test/factories.ts';\nimport {purgeSoftDeletedSandboxes} from '/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/src/reconciler.ts';\nconst pg=postgres(process.env.DATABASE_URL,{max:3});\nlet org='',template='',host='';const ids=[];\ntry {\n  org=await makeOrg(pg);template=await makeTemplate(pg);host=await makeHost(pg,{state:'ready'});\n  const parent=await makeSandbox(pg,{orgId:org,templateId:template,hostId:host},{state:'stopped'});ids.push(parent);\n  const child=await makeSandbox(pg,{orgId:org,templateId:template,hostId:host},{state:'running'});ids.push(child);\n  await pg`UPDATE sandboxes SET parent_id=${parent},metadata='{\"sentinel\":\"retained-child-bytes\"}'::jsonb WHERE id=${child}`;\n  const [before]=await pg`SELECT to_jsonb(s)-'parent_id' AS value FROM sandboxes s WHERE id=${child}`;\n  const descriptor=`vms/${parent}/generation-one/resume-v2.json`;\n  await pg`UPDATE sandboxes SET archive_s3_key=${`archives/${parent}`},archive_s3_bucket='owned-archive-fixture',backup_s3_key=${`backups/${parent}`},backup_s3_bucket='owned-backup-fixture',backup_state='completed',snap_refs_rootfs_key=${`vms/${parent}/rootfs`},snap_refs_mem_key=${`vms/${parent}/memory`},snap_refs_sidecar_key=${`vms/${parent}/sidecar`},snap_refs_descriptor_key=${descriptor},snap_refs_bucket='owned-snapshot-fixture' WHERE id=${parent}`;\n  await pg`UPDATE sandboxes SET state='deleted',deleted_at=now()-interval '31 days',error_message=NULL WHERE id=${parent}`;\n  const outcome=await purgeSoftDeletedSandboxes();assert.equal(outcome.purged,1);assert.equal(outcome.held,0);\n  assert.equal((await pg`SELECT id FROM sandboxes WHERE id=${parent}`).length,0);\n  const records=await pg`SELECT sandbox_id,org_id,hard_deleted,archive_s3_bucket,backup_s3_bucket,snap_refs_bucket,snap_refs_descriptor_key FROM sandbox_deletions WHERE sandbox_id=${parent} ORDER BY id`;\n  assert.equal(records.length,2);\n  assert.deepEqual(records.map(r=>({...r})),[false,true].map(hard=>({sandbox_id:parent,org_id:org,hard_deleted:hard,archive_s3_bucket:'owned-archive-fixture',backup_s3_bucket:'owned-backup-fixture',snap_refs_bucket:'owned-snapshot-fixture',snap_refs_descriptor_key:descriptor})));\n  const [after]=await pg`SELECT parent_id,to_jsonb(s)-'parent_id' AS value FROM sandboxes s WHERE id=${child}`;\n  assert.equal(after.parent_id,null);assert.deepEqual(after.value,before.value);\n  console.log(JSON.stringify({actualExport:'purgeSoftDeletedSandboxes',purge:outcome,bucketQualifiedAuditRecords:records,retainedChild:{parentDetached:true,otherFieldsExact:true},objectCleanupClaimed:false,scope:'real PostgreSQL retention, child FK, tombstone and hard-delete trigger; no object fixture configured'}));\n} finally {\n  if(ids.length){await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg(ids)}`;await pg`DELETE FROM sandboxes WHERE id IN ${pg(ids)}`;}\n  if(template)await pg`DELETE FROM templates WHERE id=${template}`;\n  if(host)await pg`DELETE FROM hosts WHERE id=${host}`;\n  if(org)await cleanupOrg(pg,org);\n  const [remaining]=await pg`SELECT (SELECT count(*)::int FROM sandboxes) AS sandboxes,(SELECT count(*)::int FROM bauth_organization) AS organizations,(SELECT count(*)::int FROM templates) AS templates,(SELECT count(*)::int FROM sandbox_deletions) AS audit`;\n  assert.equal(remaining.sandboxes,0);assert.equal(remaining.organizations,0);assert.equal(remaining.templates,0);\n  console.log(JSON.stringify({ownedModelCleanup:remaining,auditRetained:true}));\n  await pg.end();\n}\nprocess.exit(0);\n",
+  "scope": "Linux arm64 pinned Bun1.4.2, PostgreSQL16.15; no public API/guest/S3 claim; Darwin native HTTP remains unqualified.",
+  "selectedBehavior": [
+    {
+      "check": "deletion-ledger",
+      "failed": 0,
+      "passed": 32,
+      "skipped": 0
+    },
+    {
+      "check": "retention-boundaries",
+      "failed": 0,
+      "passed": 11,
+      "skipped": 0
+    },
+    {
+      "check": "bucket-identity",
+      "failed": 0,
+      "passed": 4,
+      "skipped": 0
+    }
+  ],
+  "sourceBinding": {
+    "baselineMain": "e6b2d26a7cc793b467bc2e929a91e48f987f8a42",
+    "baselineRuntimeSourceUnchangedFromMeasured378": true,
+    "candidateAndIntegrationSubtree": {
+      "git_tree_oid": "3bf74c13a0a7462f5077d9e2fb3731d30362cbde",
+      "path": "apps/api"
+    },
+    "identical": true
+  },
+  "trackedJournal": {
+    "base": 153,
+    "candidate": 154
+  },
+  "verifierCorrection": {
+    "classification": "read-only verifier used nonexistent bauth_apikey; actual schema table api_keys",
+    "correctedReadback": "final-owned-model-counts-correct-table",
+    "databaseMutatedByFailedQuery": false,
+    "originalCheck": "final-owned-model-counts",
+    "originalFailureRetained": true
+  }
+}

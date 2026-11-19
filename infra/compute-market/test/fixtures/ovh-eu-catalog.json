@@ -1,0 +1,2736 @@
+{
+ "plans": [
+  {
+   "planCode": "24adv05-v3",
+   "invoiceName": "ADVANCE-5 | AMD EPYC 8224P",
+   "addonFamilies": [
+    {
+     "name": "storage",
+     "exclusive": true,
+     "mandatory": true,
+     "addons": [
+      "hybridsoftraid-2x960nvme-pcie-gen4-2x3840nvme-pcie-gen4-24adv05-v3",
+      "softraid-2x960nvme-pcie-gen4-24adv05-v3",
+      "hybridsoftraid-2x960nvme-pcie-gen4-6x7680nvme-pcie-gen4-24adv05-v3",
+      "hybridsoftraid-2x960nvme-pcie-gen4-2x1920nvme-pcie-gen4-24adv05-v3",
+      "hybridsoftraid-2x960nvme-pcie-gen4-2x7680nvme-pcie-gen4-24adv05-v3",
+      "hybridsoftraid-2x960nvme-pcie-gen4-4x1920nvme-pcie-gen4-24adv05-v3",
+      "hybridsoftraid-2x960nvme-pcie-gen4-4x3840nvme-pcie-gen4-24adv05-v3",
+      "hybridsoftraid-2x960nvme-pcie-gen4-4x7680nvme-pcie-gen4-24adv05-v3",
+      "softraid-4x960nvme-pcie-gen4-24adv05-v3",
+      "softraid-4x1920nvme-pcie-gen4-24adv05-v3",
+      "softraid-4x3840nvme-pcie-gen4-24adv05-v3",
+      "softraid-4x7680nvme-pcie-gen4-24adv05-v3",
+      "softraid-8x7680nvme-pcie-gen4-24adv05-v3"
+     ],
+     "default": "softraid-2x960nvme-pcie-gen4-24adv05-v3"
+    },
+    {
+     "name": "bandwidth",
+     "exclusive": true,
+     "mandatory": true,
+     "addons": [
+      "bandwidth-3000-adv-gen3",
+      "bandwidth-4000-adv-gen3",
+      "bandwidth-5000-adv-gen3"
+     ],
+     "default": "bandwidth-3000-adv-gen3"
+    },
+    {
+     "name": "memory",
+     "exclusive": true,
+     "mandatory": true,
+     "addons": [
+      "ram-96g-ecc-4800-24adv05-v3",
+      "ram-192g-ecc-4800-24adv05-v3",
+      "ram-384g-ecc-4800-24adv05-v3",
+      "ram-576g-ecc-4800-24adv05-v3"
+     ],
+     "default": "ram-96g-ecc-4800-24adv05-v3"
+    },
+    {
+     "name": "vrack",
+     "exclusive": true,
+     "mandatory": true,
+     "addons": [
+      "vrack-bandwidth-25000-adv-gen3"
+     ],
+     "default": "vrack-bandwidth-25000-adv-gen3"
+    }
+   ],
+   "product": "24adv05",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": 10
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 28999000000,
+     "formattedPrice": "289.99 \u20ac",
+     "tax": 5799800000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": 10
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 28999000000,
+     "formattedPrice": "289.99 \u20ac",
+     "tax": 5799800000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [
+    {
+     "name": "dedicated_datacenter",
+     "isCustom": false,
+     "isMandatory": false,
+     "values": [
+      "fra",
+      "gra",
+      "lon",
+      "rbx",
+      "waw",
+      "bhs",
+      "sbg"
+     ]
+    },
+    {
+     "name": "dedicated_os",
+     "isCustom": false,
+     "isMandatory": true,
+     "values": [
+      "none_64.en"
+     ]
+    },
+    {
+     "name": "region",
+     "isCustom": false,
+     "isMandatory": true,
+     "values": [
+      "europe",
+      "canada"
+     ]
+    },
+    {
+     "name": "enable-backup",
+     "isCustom": false,
+     "isMandatory": false,
+     "values": [
+      "true",
+      "false"
+     ]
+    }
+   ],
+   "family": null,
+   "blobs": {
+    "commercial": {
+     "features": [
+      {
+       "name": "release-year",
+       "value": "2024"
+      },
+      {
+       "name": "baremetal-server-usecases",
+       "value": "hosting,bdd,confidential-computing,vdi,virtualisation-containerisation-orchestration"
+      },
+      {
+       "name": "alternative-cpu",
+       "value": "26adv05-v2"
+      },
+      {
+       "name": "last-generation",
+       "value": "false"
+      }
+     ],
+     "name": "ADVANCE-5"
+    }
+   }
+  }
+ ],
+ "addons": [
+  {
+   "planCode": "hybridsoftraid-2x960nvme-pcie-gen4-2x1920nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 2x SSD NVMe 1.92TB Datacenter Class Soft RAID",
+   "addonFamilies": [],
+   "product": "hybridsoftraid-2x960nvme-pcie-gen4-2x1920nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 13200000000,
+     "formattedPrice": "132.00 \u20ac",
+     "tax": 2640000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "hybridsoftraid-2x960nvme-pcie-gen4-2x3840nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 2x SSD NVMe 3.84TB Datacenter Class Soft RAID",
+   "addonFamilies": [],
+   "product": "hybridsoftraid-2x960nvme-pcie-gen4-2x3840nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 22200000000,
+     "formattedPrice": "222.00 \u20ac",
+     "tax": 4440000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "hybridsoftraid-2x960nvme-pcie-gen4-2x7680nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 2x SSD NVMe 7.68TB Datacenter Class Soft RAID",
+   "addonFamilies": [],
+   "product": "hybridsoftraid-2x960nvme-pcie-gen4-2x7680nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 39600000000,
+     "formattedPrice": "396.00 \u20ac",
+     "tax": 7920000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "hybridsoftraid-2x960nvme-pcie-gen4-4x1920nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 4x SSD NVMe 1.92TB Datacenter Class Soft RAID",
+   "addonFamilies": [],
+   "product": "hybridsoftraid-2x960nvme-pcie-gen4-4x1920nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 26400000000,
+     "formattedPrice": "264.00 \u20ac",
+     "tax": 5280000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "hybridsoftraid-2x960nvme-pcie-gen4-4x3840nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 4x SSD NVMe 3.84TB Datacenter Class Soft RAID",
+   "addonFamilies": [],
+   "product": "hybridsoftraid-2x960nvme-pcie-gen4-4x3840nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 44400000000,
+     "formattedPrice": "444.00 \u20ac",
+     "tax": 8880000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "hybridsoftraid-2x960nvme-pcie-gen4-4x7680nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 4x SSD NVMe 7.68TB Datacenter Class Soft RAID",
+   "addonFamilies": [],
+   "product": "hybridsoftraid-2x960nvme-pcie-gen4-4x7680nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 79200000000,
+     "formattedPrice": "792.00 \u20ac",
+     "tax": 15840000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "hybridsoftraid-2x960nvme-pcie-gen4-6x7680nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 6x SSD NVMe 7.68TB Datacenter Class Soft RAID",
+   "addonFamilies": [],
+   "product": "hybridsoftraid-2x960nvme-pcie-gen4-6x7680nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 118800000000,
+     "formattedPrice": "1188.00 \u20ac",
+     "tax": 23760000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "ram-96g-ecc-4800-24adv05-v3",
+   "invoiceName": "96GB DDR5 ECC 4800MHz",
+   "addonFamilies": [],
+   "product": "ram-96g-ecc-4800",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "memory",
+   "blobs": null
+  },
+  {
+   "planCode": "ram-192g-ecc-4800-24adv05-v3",
+   "invoiceName": "192GB DDR5 ECC 4800MHz",
+   "addonFamilies": [],
+   "product": "ram-192g-ecc-4800",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 21000000000,
+     "formattedPrice": "210.00 \u20ac",
+     "tax": 4200000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "memory",
+   "blobs": null
+  },
+  {
+   "planCode": "ram-384g-ecc-4800-24adv05-v3",
+   "invoiceName": "384GB DDR5 ECC 4800MHz",
+   "addonFamilies": [],
+   "product": "ram-384g-ecc-4800",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 71800000000,
+     "formattedPrice": "718.00 \u20ac",
+     "tax": 14360000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "memory",
+   "blobs": null
+  },
+  {
+   "planCode": "ram-576g-ecc-4800-24adv05-v3",
+   "invoiceName": "576GB DDR5 ECC 4800MHz",
+   "addonFamilies": [],
+   "product": "ram-576g-ecc-4800",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 124800000000,
+     "formattedPrice": "1248.00 \u20ac",
+     "tax": 24960000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "memory",
+   "blobs": null
+  },
+  {
+   "planCode": "softraid-2x960nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "2x SSD NVMe 960GB Enterprise Class Soft RAID",
+   "addonFamilies": [],
+   "product": "softraid-2x960nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "softraid-4x960nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "4x SSD NVMe 960GB Enterprise Class Soft RAID",
+   "addonFamilies": [],
+   "product": "softraid-4x960nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 7800000000,
+     "formattedPrice": "78.00 \u20ac",
+     "tax": 1560000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "softraid-4x1920nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "4x SSD NVMe 1.92TB Enterprise Class Soft RAID",
+   "addonFamilies": [],
+   "product": "softraid-4x1920nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 18600000000,
+     "formattedPrice": "186.00 \u20ac",
+     "tax": 3720000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "softraid-4x3840nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "4x SSD NVMe 3.84TB Enterprise Class Soft RAID",
+   "addonFamilies": [],
+   "product": "softraid-4x3840nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 36600000000,
+     "formattedPrice": "366.00 \u20ac",
+     "tax": 7320000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "softraid-4x7680nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "4x SSD NVMe 7.68TB Enterprise Class Soft RAID",
+   "addonFamilies": [],
+   "product": "softraid-4x7680nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 71400000000,
+     "formattedPrice": "714.00 \u20ac",
+     "tax": 14280000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "softraid-8x7680nvme-pcie-gen4-24adv05-v3",
+   "invoiceName": "8x SSD NVMe 7.68TB Enterprise Class Soft RAID",
+   "addonFamilies": [],
+   "product": "softraid-8x7680nvme-pcie-gen4",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 150600000000,
+     "formattedPrice": "1506.00 \u20ac",
+     "tax": 30120000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "storage",
+   "blobs": null
+  },
+  {
+   "planCode": "vrack-bandwidth-25000-adv-gen3",
+   "invoiceName": "25Gbps guaranteed unmetered private bandwidth",
+   "addonFamilies": [],
+   "product": "vrack-bandwidth-25000",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "private-bandwidth",
+   "blobs": null
+  },
+  {
+   "planCode": "bandwidth-3000-adv-gen3",
+   "invoiceName": "3Gbps unmetered and guaranteed public bandwidth",
+   "addonFamilies": [],
+   "product": "bandwidth-3000",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "public-bandwidth",
+   "blobs": null
+  },
+  {
+   "planCode": "bandwidth-4000-adv-gen3",
+   "invoiceName": "4Gbps unmetered and guaranteed public bandwidth",
+   "addonFamilies": [],
+   "product": "bandwidth-4000",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 20000000000,
+     "formattedPrice": "200.00 \u20ac",
+     "tax": 4000000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "public-bandwidth",
+   "blobs": null
+  },
+  {
+   "planCode": "bandwidth-5000-adv-gen3",
+   "invoiceName": "5Gbps unmetered and guaranteed public bandwidth",
+   "addonFamilies": [],
+   "product": "bandwidth-5000",
+   "pricingType": "rental",
+   "consumptionConfiguration": null,
+   "pricings": [
+    {
+     "phase": 0,
+     "capacities": [
+      "upgrade"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 0,
+     "capacities": [
+      "installation"
+     ],
+     "commitment": 0,
+     "description": "rental (only applicable for 1 time)",
+     "interval": 0,
+     "intervalUnit": "none",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": 1
+     },
+     "price": 0,
+     "formattedPrice": "0.00 \u20ac",
+     "tax": 0,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    },
+    {
+     "phase": 1,
+     "capacities": [
+      "renew"
+     ],
+     "commitment": 0,
+     "description": "rental for 1 month",
+     "interval": 1,
+     "intervalUnit": "month",
+     "quantity": {
+      "min": 1,
+      "max": null
+     },
+     "repeat": {
+      "min": 1,
+      "max": null
+     },
+     "price": 25000000000,
+     "formattedPrice": "250.00 \u20ac",
+     "tax": 5000000000,
+     "mode": "default",
+     "strategy": "tiered",
+     "mustBeCompleted": false,
+     "type": "rental",
+     "promotions": [],
+     "engagementConfiguration": null
+    }
+   ],
+   "configurations": [],
+   "family": "public-bandwidth",
+   "blobs": null
+  }
+ ],
+ "products": [
+  {
+   "name": "bandwidth-3000",
+   "description": "3Gbps unmetered and guaranteed public bandwidth",
+   "blobs": {
+    "technical": {
+     "bandwidth": {
+      "burst": 0,
+      "level": 3000,
+      "limit": 0,
+      "guaranteed": true
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "hybridsoftraid-2x960nvme-pcie-gen4-2x1920nvme-pcie-gen4",
+   "description": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 2x SSD NVMe 1.92TB Datacenter Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 2,
+        "capacity": 960,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       },
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 2,
+        "capacity": 1920,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": false,
+      "raidDetails": {
+       "type": "Soft RAID"
+      }
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "hybridsoftraid-2x960nvme-pcie-gen4-2x3840nvme-pcie-gen4",
+   "description": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 2x SSD NVMe 3.84TB Datacenter Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 2,
+        "capacity": 960,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       },
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 2,
+        "capacity": 3840,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": false,
+      "raidDetails": {
+       "type": "Soft RAID"
+      }
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "hybridsoftraid-2x960nvme-pcie-gen4-2x7680nvme-pcie-gen4",
+   "description": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 2x SSD NVMe 7.68TB Datacenter Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 2,
+        "capacity": 960,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       },
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 2,
+        "capacity": 7680,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": false,
+      "raidDetails": {
+       "type": "Soft RAID"
+      }
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "softraid-2x960nvme-pcie-gen4",
+   "description": "2x SSD NVMe 960GB Enterprise Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "M.2 80",
+        "usage": "data",
+        "number": 2,
+        "capacity": 960,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": false,
+      "raidDetails": {
+       "type": "Soft RAID"
+      }
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "softraid-4x960nvme-pcie-gen4",
+   "description": "4x SSD NVMe 960GB Datacenter Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 4,
+        "capacity": 960,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": false,
+      "raidDetails": {
+       "type": "Soft RAID"
+      }
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "softraid-4x1920nvme-pcie-gen4",
+   "description": "4x SSD NVMe 1.92TB Enterprise Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "M.2 80",
+        "usage": "data",
+        "number": 4,
+        "capacity": 1920,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": false
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "softraid-4x3840nvme-pcie-gen4",
+   "description": "4x SSD NVMe 3.84TB Enterprise Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "M.2 80",
+        "usage": "data",
+        "number": 4,
+        "capacity": 3840,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": true,
+      "raidDetails": {
+       "type": "Soft RAID"
+      }
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "softraid-4x7680nvme-pcie-gen4",
+   "description": "4x SSD NVMe 7.68TB Enterprise Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "M.2 80",
+        "usage": "data",
+        "number": 4,
+        "capacity": 7680,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": true,
+      "raidDetails": {
+       "type": "Soft RAID"
+      }
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "hybridsoftraid-2x960nvme-pcie-gen4-4x1920nvme-pcie-gen4",
+   "description": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 4x SSD NVMe 1.92TB Datacenter Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 2,
+        "capacity": 960,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       },
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 4,
+        "capacity": 1920,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": false,
+      "raidDetails": {
+       "type": "Soft RAID"
+      }
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "hybridsoftraid-2x960nvme-pcie-gen4-4x3840nvme-pcie-gen4",
+   "description": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 4x SSD NVMe 3.84TB Datacenter Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 2,
+        "capacity": 960,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       },
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 4,
+        "capacity": 3840,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": false,
+      "raidDetails": {
+       "type": "Soft RAID"
+      }
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "hybridsoftraid-2x960nvme-pcie-gen4-4x7680nvme-pcie-gen4",
+   "description": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 4x SSD NVMe 7.68TB Datacenter Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 2,
+        "capacity": 960,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       },
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 4,
+        "capacity": 7680,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": false,
+      "raidDetails": {
+       "type": "Soft RAID"
+      }
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "hybridsoftraid-2x960nvme-pcie-gen4-6x7680nvme-pcie-gen4",
+   "description": "2x SSD NVMe 960GB Datacenter Class Soft RAID + 6x SSD NVMe 7.68TB Datacenter Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 2,
+        "capacity": 960,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       },
+       {
+        "specs": "2.5in 7mm",
+        "usage": "data",
+        "number": 6,
+        "capacity": 7680,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": false,
+      "raidDetails": {
+       "type": "Soft RAID"
+      }
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "ram-96g-ecc-4800",
+   "description": "96GB DDR5 ECC 4800MHz",
+   "blobs": {
+    "technical": {
+     "memory": {
+      "ecc": true,
+      "size": 96,
+      "ramType": "DDR5",
+      "frequency": 4800
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "ram-192g-ecc-4800",
+   "description": "RAM 192GB DDR5 ECC 4800MHz",
+   "blobs": {
+    "technical": {
+     "memory": {
+      "ecc": true,
+      "size": 192,
+      "ramType": "DDR5",
+      "frequency": 4800
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "ram-384g-ecc-4800",
+   "description": "384GB DDR5 ECC 4800MHz",
+   "blobs": {
+    "technical": {
+     "memory": {
+      "ecc": true,
+      "size": 384,
+      "ramType": "DDR5",
+      "frequency": 4800
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "ram-576g-ecc-4800",
+   "description": "576GB DDR5 ECC 4800MHz",
+   "blobs": {
+    "technical": {
+     "memory": {
+      "ecc": true,
+      "size": 576,
+      "ramType": "DDR5",
+      "frequency": 4800
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "softraid-8x7680nvme-pcie-gen4",
+   "description": "8x SSD NVMe 7.68TB Enterprise Class Soft RAID",
+   "blobs": {
+    "technical": {
+     "storage": {
+      "raid": "Soft RAID",
+      "disks": [
+       {
+        "specs": "M.2 80",
+        "usage": "data",
+        "number": 8,
+        "capacity": 7680,
+        "interface": "NVMe",
+        "technology": "SSD",
+        "physicalInterface": "pcie-gen4"
+       }
+      ],
+      "hotSwap": false,
+      "raidDetails": {
+       "type": "Soft RAID"
+      }
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "24adv05",
+   "description": "AMD EPYC 8224P",
+   "blobs": {
+    "technical": {
+     "server": {
+      "cpu": {
+       "boost": 3,
+       "brand": "AMD",
+       "cores": 24,
+       "model": "EPYC 8224P",
+       "score": 48600,
+       "number": 1,
+       "threads": 48,
+       "frequency": 2.55
+      },
+      "frame": {
+       "size": "1U",
+       "model": "OVH",
+       "dualPowerSupply": false
+      },
+      "range": "advance",
+      "services": {
+       "sla": 99.95,
+       "antiddos": "standard",
+       "includedBackup": 500
+      }
+     }
+    }
+   },
+   "configurations": [
+    {
+     "name": "extra_reservation",
+     "isCustom": true,
+     "isMandatory": false,
+     "values": null
+    }
+   ]
+  },
+  {
+   "name": "vrack-bandwidth-25000",
+   "description": "25Gbps guaranteed unmetered private bandwidth",
+   "blobs": {
+    "technical": {
+     "vrack": {
+      "burst": 0,
+      "level": 25000,
+      "limit": 0,
+      "guaranteed": false
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "bandwidth-4000",
+   "description": "4Gbps unmetered and guaranteed public bandwidth",
+   "blobs": {
+    "technical": {
+     "bandwidth": {
+      "burst": 0,
+      "level": 4000,
+      "limit": 0,
+      "guaranteed": true
+     }
+    }
+   },
+   "configurations": []
+  },
+  {
+   "name": "bandwidth-5000",
+   "description": "5Gbps unmetered and guaranteed public bandwidth",
+   "blobs": {
+    "technical": {
+     "bandwidth": {
+      "burst": 0,
+      "level": 5000,
+      "limit": 0,
+      "guaranteed": true
+     }
+    }
+   },
+   "configurations": []
+  }
+ ]
+}

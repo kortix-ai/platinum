@@ -35,6 +35,7 @@ const state: any = {
   queries: [] as { sql: string; params: any[] }[],
   order: null as any,
   markCalls: [] as any[],
+  alerts: [] as any[],
   captureCalls: [] as any[],
   setupCaptureCalls: [] as any[],
   topupSucceeded: [] as any[],
@@ -103,6 +104,14 @@ mock.module('../billingOrders', () => ({
   billingAudit: async (row: any) => { state.queries.push({ sql: `AUDIT ${row.action}`, params: [row.orgId, row.resourceId, row.status ?? 'ok'] }); },
 }));
 
+// The operator alert. SNAPSHOT the real module first (a factory reading back
+// through the mocked namespace would recurse into itself).
+const realObs = { ...(await import('../observability')) };
+mock.module('../observability', () => ({
+  ...realObs,
+  captureMessage: (msg: string, level: string, ctx: any) => { state.alerts.push({ msg, level, ...ctx }); },
+}));
+
 mock.module('../paymentMethods', () => ({
   captureCardFromCheckoutSession: async (s: any) => { state.captureCalls.push(s?.id); return null; },
   captureCardFromSetupSession: async (s: any) => { state.setupCaptureCalls.push(s?.id); return null; },
@@ -160,6 +169,7 @@ beforeEach(() => {
   state.queries = [];
   state.order = null;
   state.markCalls = [];
+  state.alerts = [];
   state.captureCalls = [];
   state.setupCaptureCalls = [];
   state.topupSucceeded = [];
@@ -344,10 +354,12 @@ test('amount_total ≠ quoted charge → NO grant, audit row, 200', async () => 
   expect(r.status).toBe(200);
   expect(state.adjustCalls).toHaveLength(0);
   expect(auditActions()).toContain('billing.order_mismatch');
-  // The refused order is closed out, so a later refund of this payment sees no
-  // grant owed instead of retrying for Stripe's 72h.
-  expect(state.markCalls).toHaveLength(1);
-  expect(JSON.stringify(state.markCalls[0])).toContain('canceled');
+  // The refused order is HELD, not left quoted: a later refund of this payment
+  // sees no grant owed instead of retrying for Stripe's 72h. And not canceled:
+  // the customer was charged, so an operator is paged to make them whole.
+  expect(state.markCalls).toEqual([['bo_1', 'held']]);
+  expect(state.alerts.map((a: any) => a.alertKey)).toEqual(['billing.order_held']);
+  expect(state.alerts[0]).toMatchObject({ level: 'error', orderId: 'bo_1', cause: 'order_mismatch' });
 });
 
 test('currency mismatch → NO grant, audit row', async () => {
@@ -752,6 +764,20 @@ test('permanent PG error (23503) → 200 + audit row, no retry storm', async () 
   expect(r.status).toBe(200);
   expect(((await r.json()) as any).error).toBe('permanent');
   expect(auditActions()).toContain("billing.webhook_permanent_error");
+  // Acked 200, so Stripe never redelivers: the order must not sit in 'paid'
+  // (grant pending) forever. It is held for an operator, who is paged.
+  expect(state.markCalls).toEqual([['bo_1', 'paid'], ['bo_1', 'held']]);
+  expect(state.alerts.map((a: any) => a.alertKey)).toEqual(['billing.order_held']);
+  expect(state.alerts[0].cause).toBe('grant_permanent_error');
+});
+
+test('a TRANSIENT grant error leaves the order paid for Stripe to retry, and pages nobody', async () => {
+  state.event = sessionEvent({}, 'evt_transient');
+  state.order = ORDER;
+  state.adjustImpl = async () => { throw new Error('connection reset'); };
+  expect((await post(makeApp(), '{}')).status).toBe(500);
+  expect(state.markCalls).toEqual([['bo_1', 'paid']]);
+  expect(state.alerts).toHaveLength(0);
 });
 
 test('an UnresolvedChargeError is NEVER classified permanent, even wrapped in a PG-ish shape', async () => {

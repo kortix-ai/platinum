@@ -20,4 +20,10 @@ describe('customer view of fleet rows', () => {
   test('an operator keeps the full row', () => {
     expect(publicTemplate({ role: 'admin' } as any, tpl)).toEqual(tpl);
   });
+  test('a template says whether it is global (no owning org)', () => {
+    for (const role of ['org', 'admin']) {
+      expect(publicTemplate({ role } as any, { ...tpl, orgId: null }).global).toBe(true);
+      expect(publicTemplate({ role } as any, { ...tpl, orgId: 'org_1' }).global).toBe(false);
+    }
+  });
 });

@@ -1,0 +1,66 @@
+{
+  "volumes": [
+    "76cbe8578b5ccdc8cfa4ce898868b9735f5075956f43d727de92a7f2c66c0cad"
+  ],
+  "receipts": [
+    {
+      "command": [
+        "docker",
+        "rm",
+        "--force",
+        "--volumes",
+        "pt-pfkd-pg"
+      ],
+      "exit": 0,
+      "stdout": "pt-pfkd-pg\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "docker",
+        "network",
+        "rm",
+        "pt-pfkd-net"
+      ],
+      "exit": 0,
+      "stdout": "pt-pfkd-net\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "docker",
+        "ps",
+        "-a",
+        "--filter",
+        "name=^/pt-pfkd-",
+        "--format",
+        "{{.Names}}"
+      ],
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "docker",
+        "network",
+        "inspect",
+        "pt-pfkd-net"
+      ],
+      "exit": 1,
+      "stdout": "[]\n",
+      "stderr": "Error response from daemon: network pt-pfkd-net not found\n"
+    },
+    {
+      "command": [
+        "docker",
+        "volume",
+        "inspect",
+        "76cbe8578b5ccdc8cfa4ce898868b9735f5075956f43d727de92a7f2c66c0cad"
+      ],
+      "exit": 1,
+      "stdout": "[]\n",
+      "stderr": "Error response from daemon: get 76cbe8578b5ccdc8cfa4ce898868b9735f5075956f43d727de92a7f2c66c0cad: no such volume\n"
+    }
+  ]
+}

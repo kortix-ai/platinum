@@ -16,6 +16,8 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() {
 } });
 const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
   const query = strings.join('?');
+  if (query.includes('SELECT now()::text AS t')) return [{ t: new Date().toISOString() }];   // readLiveSet's clock
+  if (query.includes('SET LOCAL')) return [];   // readLiveSet's own transaction (casGC.ts)
   if (query.includes('INSERT INTO leader_lease')) return [{ holder: values[1] }];
   if (query.includes('DELETE FROM leader_lease')) { releases++; return []; }
   if (query.includes('FROM templates')) {
@@ -26,6 +28,8 @@ const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
   if (query.includes('FROM hosts')) return [{ id: 'test-host', cas_trash_v: 1 }];
   throw new Error(`unexpected fixture query: ${query}`);
 };
+// sql.begin(fn) hands fn the transaction, which takes the same tagged queries.
+(sql as any).begin = async (fn: (tx: typeof sql) => unknown) => fn(sql);
 mock.module('./db/client', () => ({ sql, db: {} }));
 mock.module('./regions', () => ({ myDatacenters: () => null }));
 mock.module('./leader', () => ({ isLeader: () => true }));
@@ -40,7 +44,9 @@ mock.module('./s3', () => ({
     file: (key: string) => ({ presign: () => `http://127.0.0.1:${server.port}/${key}` }),
     list: async () => {
       lists++;
-      return { contents: revalidating ? [{ key: `test/chunks/${'b'.repeat(64)}`, size: 1, lastModified: new Date(0) }] : [] };
+      // A real chunk key: <prefix>/chunks/<sha[:2]>/<sha> (cas/upload.go). The
+      // chunk pass lists shard by shard, and only shard bb holds this one.
+      return { contents: revalidating ? [{ key: `test/chunks/bb/${'b'.repeat(64)}`, size: 1, lastModified: new Date(0) }] : [] };
     },
   }),
 }));
@@ -99,7 +105,8 @@ test('healthy sweep still reads every manifest and completes classification', as
   const result = await runCasChunkGc({ dryRun: false });
   expect(result.ran).toBe(true);
   expect(gets).toBe(2);
-  expect(lists).toBe(1);
+  // One LIST per two-hex shard: the chunk pass walks all 256, each empty here.
+  expect(lists).toBe(256);
   expect(result.liveChunks).toBe(1);
   expect(releases).toBe(1);
 });

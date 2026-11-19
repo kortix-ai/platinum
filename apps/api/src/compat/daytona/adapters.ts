@@ -9,12 +9,12 @@ import type { NeutralCreateSpec, NeutralSandbox, NeutralState } from '../core/ty
 import { callerMetadata } from '../core/userMetadata';
 
 /** The create spec as this surface builds it. */
-export type DaytonaCreateSpec = NeutralCreateSpec;
+type DaytonaCreateSpec = NeutralCreateSpec;
 
 /** What the response mapper reads: a neutral sandbox plus row columns the
  *  neutral DTO does not carry yet (see `gpus`). Optional, so a plain
  *  NeutralSandbox is still a valid argument. */
-export type DaytonaSandboxView = NeutralSandbox & {
+type DaytonaSandboxView = NeutralSandbox & {
   /** `sandboxes.gpus` — a real column (0-8, org-gated). Not on NeutralSandbox:
    *  core/sandboxService.rowToNeutral drops it. */
   gpus?: number | null;
@@ -229,5 +229,9 @@ export function toDaytonaSandbox(
     updatedAt: sbx.updatedAt,
     runnerDomain,
     toolboxProxyUrl,
+    // Only on a start's answer: whether the start restored the guest's memory or
+    // cold-booted its kept disk (startRestore.ts). Unknown keys are ignored by
+    // both Daytona SDKs' models.
+    ...(sbx.lastRestore ? { restore: sbx.lastRestore.restore, ramRestored: sbx.lastRestore.ramRestored } : {}),
   };
 }

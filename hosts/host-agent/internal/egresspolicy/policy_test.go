@@ -450,3 +450,54 @@ func TestFingerprintIsStableAndSensitive(t *testing.T) {
 		t.Fatal("a different policy must have a different fingerprint")
 	}
 }
+
+func TestUpstreamPolicy(t *testing.T) {
+	if _, err := Parse(Wire{V: 2, Upstream: true}); err == nil {
+		t.Fatal("upstream without proxy accepted: the redirect would never be installed")
+	}
+	if _, err := Parse(Wire{V: 2, Bypass: []string{"example.com"}}); err == nil {
+		t.Fatal("bypass without upstream accepted")
+	}
+	if _, err := Parse(Wire{V: 2, Proxy: true, Upstream: true, Bypass: []string{"https://example.com"}}); err == nil {
+		t.Fatal("a bypass entry with a scheme was accepted")
+	}
+	if _, err := Parse(Wire{V: 1, Mode: "allow", Upstream: true, Proxy: true}); err != nil {
+		t.Fatalf("v1 replay must ignore v2 fields: %v", err)
+	}
+
+	p, err := Parse(Wire{V: 2, Proxy: true, Upstream: true, Bypass: []string{"Registry.NPMJS.org.", "*.pythonhosted.org"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]bool{
+		"registry.npmjs.org":     false,
+		"files.pythonhosted.org": false,
+		"pythonhosted.org":       true, // *.x does not match x itself
+		"shop.example":           true,
+		"":                       true, // unnamed connections cannot match a bypass
+	} {
+		if got := p.ViaUpstream(host); got != want {
+			t.Errorf("ViaUpstream(%q) = %v, want %v", host, got, want)
+		}
+	}
+	if p.Unrestricted() {
+		t.Fatal("an upstream policy reads as unrestricted, which would leave guest IPv6 open around it")
+	}
+	if len(p.RedirectRules("10.42.0.9", 18050)) != 1 {
+		t.Fatal("an upstream policy installs no :80/:443 redirect")
+	}
+	rules := p.FilterRules()
+	if got := strings.Join(rules[1], " "); got != "udp dport != 53 drop" {
+		t.Fatalf("second filter rule = %q, want the UDP drop right after the cross-tenant drop", got)
+	}
+	open, _ := Parse(Wire{V: 2})
+	for _, r := range open.FilterRules() {
+		if strings.Contains(strings.Join(r, " "), "udp dport != 53") {
+			t.Fatal("a policy without upstream drops UDP")
+		}
+	}
+	q, _ := Parse(Wire{V: 2, Proxy: true, Upstream: true})
+	if p.Fingerprint() == q.Fingerprint() || q.Fingerprint() == open.Fingerprint() {
+		t.Fatal("fingerprint ignores upstream or bypass, so a change would be skipped as redundant")
+	}
+}

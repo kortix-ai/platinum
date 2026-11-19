@@ -1,0 +1,75 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "vol-reapers-sweep-client",
+ "pr": 2824,
+ "commit": "c18d721a3b37ef6811b367ee1e00b47ab274909e",
+ "claim": "The reapers' late-index read (460 ms cold) and drive-log compaction leave the shared request pool for the sweep client: on main both ran as platinum-cp-PID, here as platinum-cp-sweep-PID.",
+ "metrics": [
+  {
+   "name": "reaper statements waiting on the request pool (int, drive-log compaction + late-index read)",
+   "unit": "statements",
+   "before": 2,
+   "after": 0,
+   "n": 2,
+   "where": "local",
+   "window": "2026-11-05T13:02Z/2026-11-05T13:05Z",
+   "source": "reapers.pool.int.test.ts: pg_stat_activity application_name of the backend waiting on the held lock; gh/main both platinum-cp-PID, this change both platinum-cp-sweep-PID"
+  },
+  {
+   "name": "prod: late-index read own execution, cold",
+   "unit": "ms",
+   "before": 460,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T13:10Z/2026-11-05T13:12Z",
+   "source": "EXPLAIN (ANALYZE, BUFFERS) on prod: 892 pages read for 0 rows; 3.8 ms warm"
+  },
+  {
+   "name": "prod: reaper statements logged on the request pool, 3 h (before only; mostly queue time)",
+   "unit": "count",
+   "before": 37,
+   "n": 37,
+   "where": "prod",
+   "window": "2026-11-05T10:10Z/2026-11-05T13:10Z",
+   "source": "CP journal [db.background.slow] request-pool lines for these two statements, 1.0-4.0 s each, against 4-12 ms warm execution: the rest is queueing on a saturated pool"
+  }
+ ],
+ "tests": [
+  {
+   "id": "reapers.pool.int.test.ts::the drive-log compaction waits on the sweep client, not a request connection",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/reapers.pool.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's compactDriveLog() waited on the lock as platinum-cp-PID (the request pool)"
+  },
+  {
+   "id": "reapers.pool.int.test.ts::the late-index read waits on the sweep client, not a request connection",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/reapers.pool.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's reconcilePendingIndexes() waited on the lock as platinum-cp-PID"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "c18d721a3b37ef6811b367ee1e00b47ab274909e",
+   "result": "pass",
+   "detail": "vol int 36/36 (reapers.pool, asyncIndex, driveLog, driveLogDrain, driveLogFresh); vol unit 38 files (files.test.ts parallel-load flake, 5/5 alone); tsc clean",
+   "source": "local bun 1.4.2 + postgres:16"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: none is possible as a giga check",
+   "why": "which pool a once-a-minute reaper statement uses is invisible through the public API; the int test reads it from pg_stat_activity, and prod shows it as the [db.background.slow] request-pool lines going to zero after deploy"
+  },
+  {
+   "what": "prod after-number",
+   "why": "measured after deploy: [db.background.slow] request-pool lines for these two statements per hour"
+  }
+ ],
+ "rollback": "Revert the PR: both statements run on the shared request pool again."
+}

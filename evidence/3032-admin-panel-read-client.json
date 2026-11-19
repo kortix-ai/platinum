@@ -1,0 +1,100 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "admin-panel-read-client",
+  "pr": 3032,
+  "commit": "0106805d33dd1a2cd3c2c382ce7a4e4dcd067248",
+  "claim": "The profitability and inference admin panels read on the admin client and join overlapping polls, so one open panel no longer runs its aggregates on the request pool.",
+  "metrics": [
+    {
+      "name": "prod: overlapping profitability.json loads in one panel session",
+      "unit": "loads",
+      "before": 7,
+      "n": 7,
+      "where": "prod",
+      "window": "2026-11-07T12:04Z/2026-11-07T12:08Z",
+      "source": "[req] lines via pt-cp: 53-128 s each, 4 ended 503"
+    },
+    {
+      "name": "prod: reads hedged in that session",
+      "unit": "reads",
+      "before": 17,
+      "n": 17,
+      "where": "prod",
+      "window": "2026-11-07T12:04Z/2026-11-07T12:08Z",
+      "source": "[db.hedge] lines via pt-cp"
+    },
+    {
+      "name": "local: request-pool reads for three overlapping profitability loads",
+      "unit": "reads",
+      "before": 30,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "admin.profitability-cache.int.test.ts on Postgres 16; before = handlers from main"
+    },
+    {
+      "name": "local: request-pool reads for two overlapping inference polls",
+      "unit": "reads",
+      "before": 20,
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "admin.profitability-cache.int.test.ts on Postgres 16; before = handlers from main"
+    },
+    {
+      "name": "local: hedges of one slow read on a one-connection client",
+      "unit": "hedges",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "hedgeOneConnection.int.test.ts on Postgres 16; before = client.ts from main"
+    }
+  ],
+  "tests": [
+    {
+      "id": "admin.profitability-cache.int.test.ts::overlapping loads share one aggregate, on the admin client and never on the request pool",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/admin.profitability-cache.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Expected length: 0, Received length: 30"
+    },
+    {
+      "id": "admin.profitability-cache.int.test.ts::inference.json reads on the admin client and joins overlapping polls",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/admin.profitability-cache.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Expected length: 0, Received length: 20"
+    },
+    {
+      "id": "hedgeOneConnection.int.test.ts::a one-connection client sends a slow read once",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/db/hedgeOneConnection.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Expected: 0, Received: 1"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "0106805d33dd1a2cd3c2c382ce7a4e4dcd067248",
+      "result": "pass",
+      "detail": "24 of 24 across the new, capacity-shape and inference int suites; 129 unit test files touching these modules",
+      "source": "local run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no giga check is possible for this",
+      "why": "These are operator pages, and which pool ran a read is invisible through the API. The integration tests observe the client."
+    },
+    {
+      "what": "prod after-number",
+      "why": "It needs this on prod and an admin panel session to measure."
+    }
+  ],
+  "rollback": "Revert the PR: the panels read on the request pool again and one-connection clients hedge. No schema or config change."
+}

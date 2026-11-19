@@ -37,14 +37,14 @@ for lane in staging prod; do
   BODY=$(sed 's/[[:space:]]*#.*$//' "$WF")
   [ -n "${BODY//[[:space:]]/}" ] || { echo "  $WF stripped to nothing — guard would be vacuous"; exit 1; }
 
-  if printf '%s\n' "$BODY" | grep -qF 'gh run watch'; then
+  if grep -qF 'gh run watch' <<<"$BODY"; then
     fail "promote-$lane.yml still calls 'gh run watch' (403s on annotations, reddens a green deploy)"
   else
     pass "promote-$lane.yml does not depend on 'gh run watch'"
   fi
 
   # The verdict must come from the run's own conclusion field.
-  if printf '%s\n' "$BODY" | grep -q 'json conclusion'; then
+  if grep -q 'json conclusion' <<<"$BODY"; then
     pass "promote-$lane.yml reads the deploy run's conclusion"
   else
     fail "promote-$lane.yml never reads 'gh run view --json conclusion' — it cannot know the deploy passed"
@@ -52,7 +52,7 @@ for lane in staging prod; do
 
   # ...and it must FAIL the step when that conclusion is not success. Without
   # this, a promotion reports green over a failed deployment.
-  if printf '%s\n' "$BODY" | grep -qE '\[ "\$conclusion" = success \]'; then
+  if grep -qE '\[ "\$conclusion" = success \]' <<<"$BODY"; then
     pass "promote-$lane.yml fails the step unless the deploy concluded success"
   else
     fail "promote-$lane.yml does not assert conclusion == success — a red deploy would promote silently"

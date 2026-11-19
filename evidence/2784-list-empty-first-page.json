@@ -1,0 +1,62 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "list-empty-first-page",
+ "pr": 2784,
+ "commit": "408871f2c06b308baeab30514054c5dd0d67cba3",
+ "claim": "An empty first page of the paginated sandbox list answers total 0 from its page statement: 1 round trip instead of the 5 #2778 left it with.",
+ "metrics": [
+  {
+   "name": "local: empty org paginated list sequential DB round trips",
+   "unit": "count",
+   "before": 5,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "window": "2026-11-05T05:00Z/2026-11-05T05:05Z",
+   "source": "listRoundTrips.int.test.ts with test/roundTrips.ts (main 5, this PR 1)"
+  },
+  {
+   "name": "prod: GET /v1/sandboxes p50 for an org with no live sandbox (…GWZKBS)",
+   "unit": "ms",
+   "before": 60,
+   "n": 47,
+   "where": "prod",
+   "window": "2026-11-05T03:40Z/2026-11-05T04:52Z",
+   "source": "[req] lines on the EU CP: p50 60 (n=38, 03:40-04:20, before #2778) → 110 (n=9, 04:43-04:52, after #2778)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "listRoundTrips.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/listRoundTrips.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "an org with no live sandbox takes 5 round trips for its paginated list (expected 1)"
+  },
+  {
+   "id": "verify/giga/checks_lifecycle.py::lifecycle.get_and_list",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check lifecycle.get_and_list",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes either way: it checks a non-empty paginated page's total, has_more and row fields; the pre-prod gate runs it on this release"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "408871f2c06b308baeab30514054c5dd0d67cba3",
+   "result": "pass",
+   "detail": "listRoundTrips.int 4/4 (main 3/4), listsandboxes.snapshot.int 2/2, 15 list int suites 86/86, tsc --noEmit clean",
+   "source": "local bun 1.4.2 against a throwaway postgres:16 with both migration lanes"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod list p50 for the empty org after the deploy",
+   "why": "measured once live"
+  }
+ ],
+ "rollback": "Revert the PR: an empty first page takes the repeatable-read transaction again (5 round trips)."
+}

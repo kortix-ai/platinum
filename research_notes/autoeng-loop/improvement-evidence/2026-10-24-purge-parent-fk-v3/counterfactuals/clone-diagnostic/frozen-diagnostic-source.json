@@ -1,0 +1,14 @@
+{
+  "scope": "Bounded diagnostic only, no accepted timing, candidate, V3 or retries.",
+  "authority": "Main approved six distinct windows and diagnostic quiet.",
+  "hashes": {
+    "/tmp/pt-purge-fk-20261024-clone-diagnostic/harness.mjs": "e7ed83bb8e14bcbb637a550f8baca9c578efe0e165e0a4c3a9370ef51d3e8e12",
+    "/tmp/pt-purge-fk-20261024-clone-diagnostic/stats.mjs": "5f6002fb17a723e2351f0c21bf743a8fd3ae0f5e1e4068d4ae7f053eb85f79bb",
+    "/tmp/pt-purge-fk-20261024-clone-diagnostic/diagnostic-plan.json": "a6f89c5a1b5f2697d3b7155ec7b9ea7c55d0b247b3e11f4e7f6018e6a8112068",
+    "/tmp/pt-purge-fk-20261024-clone-diagnostic/capture.ts": "943b2353e52ffc46c60a270cfaa91fde20d2091fa7ba00724a9634f4719252c5",
+    "/tmp/pt-purge-fk-20261024-clone-diagnostic/production-query-audit154.json": "de4536fbd3c74fcc697d204939c87c26ead6d10ed19171f9a932bd4545caefca",
+    "/tmp/pt-purge-fk-20261024-clone-diagnostic/baseline-state-audit154.json": "20c7c638bee243ad515dccbb82e0910580b5450a25bd030dc8e5eec01271259e",
+    "/tmp/pt-purge-fk-20261024-clone-diagnostic/baseline-state-audit154-preimages.json": "c788a9e1582bddf28ecf61c18fe51c03f539e455bcd7857bcff1653f971bbf44",
+    "/tmp/pt-purge-fk-20261024-clone-diagnostic/unchanged-pg-settings.json": "c2d3c7218e7eafc976f087391df158d4e206968797b04182178bcbc75bf8a449"
+  }
+}

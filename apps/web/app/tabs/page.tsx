@@ -19,6 +19,7 @@ import { TabSwitcher } from '@/components/tabs/tab-switcher';
 import { MobileKeybar } from '@/components/tabs/mobile-keybar';
 import { PrefsMenu } from '@/components/tabs/prefs-menu';
 import { usePrefs, THEME_VARS } from '@/components/tabs/prefs';
+import { stateDotColour } from '@/lib/sandbox-state';
 
 const uid = () => Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-3);
 // A terminal tab labels itself by what's running in it (like iTerm/Warp): the foreground
@@ -35,8 +36,7 @@ function deriveTitle(cmd?: string, path?: string): string {
 }
 type LiveInfo = Record<string, { title: string; busy: boolean }>; // session → label + fg-not-a-shell
 type Auth = 'probing' | 'ok' | 'unauth' | 'denied' | 'notfound' | 'offline' | 'error';
-const stateDot = (s?: string) => 'inline-block h-1.5 w-1.5 shrink-0 rounded-full ' +
-  (s === 'running' ? 'bg-emerald-400' : s === 'stopped' ? 'bg-zinc-500' : ['starting', 'stopping', 'resuming', 'restoring', 'creating'].includes(s || '') ? 'bg-amber-400' : ['archived', 'archiving'].includes(s || '') ? 'bg-zinc-600' : 'bg-red-500');
+const stateDot = (s?: string) => 'inline-block h-1.5 w-1.5 shrink-0 rounded-full ' + stateDotColour(s, 400);
 
 // The mobile chrome (keybar, bottom bar, switcher) must survive LANDSCAPE: every
 // modern phone is wider than 768px rotated, so a width-only check strands the user

@@ -15,6 +15,8 @@
 // Each request is bounded by a 10s AbortSignal timeout so a slow/hung provider
 // can't stall the invite handler or pile up in-flight workers.
 
+import { configuredPublicAppOrigin, HOSTED_APP_ORIGIN } from '../publicUrl';
+
 const RESEND_SEND_URL = 'https://api.resend.com/emails';
 const MAILTRAP_SEND_URL = 'https://send.api.mailtrap.io/api/send';
 
@@ -73,7 +75,7 @@ export function emailEnabled(): boolean {
 // each configured provider for delivery to actually succeed. EMAIL_FROM_* is
 // the provider-neutral name; MAILTRAP_FROM_* is still read so existing deploys
 // keep their sender with no env change.
-export function emailFrom(): { email: string; name: string } {
+function emailFrom(): { email: string; name: string } {
   return {
     email: process.env.EMAIL_FROM_EMAIL || process.env.MAILTRAP_FROM_EMAIL || 'noreply@platinum.dev',
     name: process.env.EMAIL_FROM_NAME || process.env.MAILTRAP_FROM_NAME || 'Platinum',
@@ -84,10 +86,10 @@ export function emailFrom(): { email: string; name: string } {
 // (the invite accept URL). Prefers the existing PT_PUBLIC_APP_ORIGIN so the link
 // matches wherever the app actually runs (incl. localhost in dev).
 export function appBaseUrl(): string {
-  return (process.env.PT_PUBLIC_APP_ORIGIN || process.env.APP_BASE_URL || 'https://platinum.dev').replace(/\/+$/, '');
+  return (configuredPublicAppOrigin() || process.env.APP_BASE_URL || HOSTED_APP_ORIGIN).replace(/\/+$/, '');
 }
 
-export type SendArgs = {
+type SendArgs = {
   to: string;
   subject: string;
   html: string;
@@ -95,7 +97,7 @@ export type SendArgs = {
   category?: string;
 };
 
-export type SendResult = { sent: boolean; skipped?: boolean; status?: number; error?: string; provider?: string };
+type SendResult = { sent: boolean; skipped?: boolean; status?: number; error?: string; provider?: string };
 
 // Send one email. Never throws — returns { sent:false, ... } on any failure so
 // callers can degrade gracefully instead of failing the surrounding request.

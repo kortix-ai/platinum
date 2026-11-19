@@ -124,6 +124,8 @@ function volumeErrorMessage(e: unknown): string | null {
       }
       return `Volume is busy — it is mounted by a sandbox. Detach it or delete that sandbox first. ${e.message}`;
     }
+    case 'volume_locked':
+      return `A volume is locked by another operation right now; nothing was created. Wait a few seconds and retry the create. ${e.message}`;
     case 'path_exists':
       return `Something already exists at the destination. Check it with volume_ls before choosing: `
         + `overwrite: true REPLACES it, and if it is a directory the whole directory and everything in it `

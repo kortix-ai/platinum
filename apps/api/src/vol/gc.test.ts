@@ -3,7 +3,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { attributeUniqueBytes, computeRetained, loopDue, sweepCandidates, trashAction, type Listed, type RetentionCommit } from './gc';
+import { attributeUniqueBytes, computeRetained, loopDue, sweepCandidates, sweepRetryMs, trashAction, type Listed, type RetentionCommit } from './gc';
 
 const H = 3_600_000;
 const NOW = Date.UTC(2026, 8, 24, 12, 0, 0);
@@ -91,6 +91,19 @@ describe('loopDue', () => {
     { name: 'a run started 2 h ago never finished: retried', st: { lastRunAt: NOW - 2 * H, lastSuccessAt: NOW - 30 * H }, want: true },
   ];
   for (const t of cases) test(t.name, () => expect(loopDue(t.st, NOW, DAY, H)).toBe(t.want));
+});
+
+describe('sweepRetryMs', () => {
+  // A run a deploy stopped saved its shards and let its lease go: resumed at once.
+  test('stopped by a shutdown: no wait', () => {
+    const st = { lastRunAt: NOW - 5 * 60_000, interruptedAt: NOW - 60_000, lastSuccessAt: NOW - 30 * H };
+    expect(sweepRetryMs(st)).toBe(0);
+    expect(loopDue(st, NOW, 24 * H, sweepRetryMs(st))).toBe(true);
+  });
+  test('a later run that did not finish (crash, lost lease): the hour', () => {
+    expect(sweepRetryMs({ lastRunAt: NOW - 5 * 60_000, interruptedAt: NOW - 2 * H })).toBe(H);
+    expect(sweepRetryMs({ lastRunAt: NOW - 5 * 60_000 })).toBe(H);
+  });
 });
 
 describe('attributeUniqueBytes', () => {

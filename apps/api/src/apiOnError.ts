@@ -6,15 +6,21 @@
 // reached a Daytona/E2B caller as Hono's default 500 instead of native's 400
 // (giga C3, 2026-10-16).
 
+import { BodyBudgetExhausted } from './bodyBudget';
 import type { AuthCtx } from './auth';
 import { AuthOverloadedError, AuthUnavailableError } from './authSemaphore';
 import { brakeShed, shedRetryAfterSeconds } from './sheddingBrake';
 import { captureException } from './observability';
-import { isReadOnlyDbError, isDatabaseUnavailableError } from './dbErrors';
+import { isReadOnlyDbError, isDatabaseUnavailableError, isTransientDbConnectionError } from './dbErrors';
+import { maybeLogDbBlockers } from './dbBlockers';
+import { isRpcReplyTooLarge } from './api/guestFileErrors';
 
 // ASYNC. The overload branch below awaits the shed brake; Hono resolves a
 // promise returned from onError exactly as it does from a handler.
 export async function apiOnError(err: any, c: any): Promise<Response> {
+  // Statement timeout / lock timeout: snapshot what was blocking (background,
+  // rate-limited, never throws).
+  maybeLogDbBlockers(err);
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();
   if (err?.name === 'ZodError') {
     // All 400-class responses now share the same shape: {error, code, ...}.
@@ -26,6 +32,32 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
     const field = first?.path?.length ? first.path.join('.') : '';
     const msg = first ? (field ? `${field}: ${first.message}` : first.message) : 'invalid request body';
     return c.json({ error: msg, code: 'bad_request', issues: err.issues ?? null }, 400);
+  }
+  // The in-memory body budget (bodyBudget.ts) is full: a large guest reply or
+  // body could not be admitted in time. Nothing was buffered; retry shortly.
+  // (exec answers its own 504 first: its command already ran, so it must not
+  // invite a blind retry.)
+  if (err instanceof BodyBudgetExhausted) {
+    c.header('retry-after', String(err.retryAfterS));
+    return c.json({ error: 'control plane is at its in-memory body budget, retry shortly', code: err.code, retry_after_s: err.retryAfterS }, 503);
+  }
+  // A guest reply over the 16 MiB RPC frame cap (invmAgent.ts RpcReplyTooLarge)
+  // that its route did not answer itself (exec, run-code and files/list do):
+  // files/find, grep and replace. The guest answered and the answer does not
+  // fit, so this is the caller's request being too big for one call, never a
+  // 500 or a "retry". Matched by name or text (guestFileErrors.ts), so this
+  // module stays free of invmAgent's imports.
+  if (isRpcReplyTooLarge(err)) {
+    const maxBytes = Number.isSafeInteger(err?.maxBytes) ? err.maxBytes : 16 * 1024 * 1024;
+    return c.json({
+      error: `the sandbox's answer is larger than the ${maxBytes / (1024 * 1024)} MiB one call can return; narrow the request (a smaller path, a lower max)`,
+      code: 'reply_too_large',
+      max_bytes: maxBytes,
+    }, 413);
+  }
+  // An over-cap JSON body (jsonBodyCap.ts): refused before it was parsed.
+  if (err?.name === 'JsonBodyTooLargeError') {
+    return c.json({ error: 'request body too large', code: 'payload_too_large', max_bytes: err.maxBytes }, 413);
   }
   // Bun / SyntaxError from c.req.json() on bad payload — caller's bug, not ours.
   const m = String(err?.message || err);
@@ -85,8 +117,13 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
   // (Jul 28 18:44–00:10) surfaced 7 unhandled 500s on the host poll route as
   // `write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432` — same transient
   // class (fresh connection succeeds on retry), same correct answer: 503.
-  if (['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'].includes(err?.code)
-      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED|CONNECT_TIMEOUT)\b/.test(m)) {
+  // Bun's socket layer rejects a write on a connection the pooler already
+  // closed with a bare 'Socket is closed' and no code: prod 2026-10-29 sent
+  // these to hosts as 500 internal, which they do not retry. A socket reset
+  // (`read ECONNRESET`, `write EPIPE`) is the same class: prod 2026-11-02 sent
+  // GET /v1/volumes/:id and a host's meta-flushed to 500 on one. One list for
+  // both, in dbErrors.isTransientDbConnectionError.
+  if (isTransientDbConnectionError(err)) {
     console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
     return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
   }
@@ -140,6 +177,19 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
     } catch { /* enrichment must never mask the original error */ }
     c.header('Retry-After', String(shedRetryAfterSeconds()));
     return c.json({ error: 'database unavailable, retry', code: 'unavailable' }, 503);
+  }
+  // A deadlock (40P01) that outlived its retries (db/retry.ts withRetry): the
+  // transaction rolled back whole and the same request can succeed, so the
+  // caller retries it rather than reading a server bug. Still reported: a
+  // deadlock that escapes is a lock order to fix.
+  if (err?.code === '40P01') {
+    console.warn(`[server] ${c.req.method} ${path} deadlock detected → 503`);
+    try {
+      const auth = c.get('auth') as AuthCtx | undefined;
+      captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbDeadlock: true });
+    } catch { /* enrichment must never mask the original error */ }
+    c.header('Retry-After', '1');
+    return c.json({ error: 'deadlock detected, retry', code: 'unavailable' }, 503);
   }
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything

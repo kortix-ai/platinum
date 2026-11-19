@@ -1,0 +1,70 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "boot-mount-roundtrips",
+ "pr": 2638,
+ "commit": "35474755ac7c9dd2ad9aaddd68e0fd204aadea77",
+ "claim": "A start or create of a box with folder drives reads every drive's folder image in one round trip and re-points the drives together: start 5 to 2, create 3 to 1.",
+ "metrics": [
+  {
+   "name": "volMountsForCommand sandbox.start, two folder drives: sequential DB round trips",
+   "unit": "count",
+   "before": 5,
+   "after": 2,
+   "n": 1,
+   "where": "local",
+   "source": "src/vol/bootMountRoundTrips.int.test.ts with src/test/roundTrips.ts (cp-roundtrips clock, 10 ms held replies), Postgres 16, host vol_v 14; main 5 (subimage read + UPDATE per drive), this PR 2 (7 statements)"
+  },
+  {
+   "name": "volMountsForCommand sandbox.create, two folder drives: sequential DB round trips",
+   "unit": "count",
+   "before": 3,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "same test; main 3 (a subimageOf per drive after the first batch), this PR 1 (5 statements)"
+  },
+  {
+   "name": "prod Kortix [start-timing] enqueue p50 (boxes with two folder drives) vs boxes without mounts",
+   "unit": "ms",
+   "before": 121,
+   "n": 84,
+   "where": "prod",
+   "window": "2026-11-04T10:53Z/11:13Z",
+   "source": "pt-cp journal [start-timing] read-only: ETZ3FV enqueue 121 (n=84) vs 9SXKPT 33 / VKMF9C 32; 12:0x window 152-155 under DB I/O pressure"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/vol/bootMountRoundTrips.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/bootMountRoundTrips.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "start 5 round trips (expected <= 2), create 3 (expected 1): both cases fail"
+  },
+  {
+   "id": "77 mount-related int files (src/vol/*.int, api/sandboxes.*.int, api/volumes*.int, rootDiskGrow.int)",
+   "kind": "integration",
+   "command": "run-int.sh over the file list (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "584 pass, 0 fail: no behaviour change outside the round trips"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "35474755ac7c9dd2ad9aaddd68e0fd204aadea77",
+   "result": "pass",
+   "detail": "bootMountRoundTrips 2/2 (0/2 on main), 77 mount int files 584/584",
+   "source": "local run-int.sh (postgres:16)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod Kortix start enqueue and create writes after the deploy",
+   "why": "measured from [start-timing]/[create-timing] once live; expected ~3 round trips (~40 ms) off a two-drive start"
+  }
+ ],
+ "rollback": "Revert the PR: boots go back to one subimage read and one re-point per drive."
+}

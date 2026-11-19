@@ -109,7 +109,12 @@ sudo systemctl status platinum-control-plane platinum-host-agent platinum-edge-p
 curl http://127.0.0.1:3000/health
 ```
 
-### 6. Enable KSM (memory dedup across snapshot clones)
+### 6. Enable KSM
+
+KSM does not deduplicate guest RAM. Guest memory is mapped `shared=on` (required
+for snapshot/restore) and is never marked mergeable, so KSM merges none of it.
+The host agent also turns KSM on and sets its own scan rate at startup
+(`hosts/host-agent/cmd/host-agent/ksm.go`).
 
 ```sh
 echo 1    | sudo tee /sys/kernel/mm/ksm/run
@@ -580,7 +585,7 @@ sudo journalctl -u platinum-host-agent -f
 # DB
 sudo -u postgres psql platinum
 
-# KSM dedup status
+# KSM merged pages (host-wide; guest RAM is never mergeable, so this is not guest dedup)
 echo "$(($(cat /sys/kernel/mm/ksm/pages_sharing) * 4 / 1024)) MB merged"
 
 # Force snapshot template rebuild

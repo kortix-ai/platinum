@@ -20,7 +20,28 @@
 // forwardHeaders.test.ts. Anything that changes what a guest sees has to change
 // a test that says why.
 
+import { stripPlatformCookies } from './platformCookies';
+
 export type ForwardTarget = { port: number; shortId: string };
+
+// Headers the platform uses between its OWN hops (CP → host edge, and the raw
+// TCP ingress) that a guest app must never see. The route hint is the sharp one:
+// it carries a workload's internal IP, org id and exposure map, and a valid HMAC
+// over all of it — a copy a guest could read here is a signed credential, not
+// just metadata. x-pt-peer-ip is the real-client stamp the CP trusts; x-pt-tcp
+// /-client/-dst drive the raw-TCP tunnel; x-pt-token/-preview-token are the
+// preview credential that authorised THIS request. All of ours share the
+// `x-pt-` prefix, so stripping the prefix covers every one, present and future.
+// The Daytona-compat preview token is the one credential of ours that does not
+// wear the prefix (it mimics the Daytona SDK's header), so it is named.
+//
+// x-forwarded-* is deliberately NOT internal: it is the contract a guest reads
+// to learn the public scheme/host/client, set explicitly below.
+const INTERNAL_HEADER_EXACT = new Set(['x-daytona-preview-token']);
+export function isInternalEdgeHeader(name: string): boolean {
+  const n = name.toLowerCase();
+  return n.startsWith('x-pt-') || INTERNAL_HEADER_EXACT.has(n);
+}
 
 /**
  * Build the headers the edge sends upstream to the guest.
@@ -35,6 +56,22 @@ export function buildForwardHeaders(
   clientIp: string,
 ): Headers {
   const out = new Headers(incoming);
+
+  // Strip every platform-internal header BEFORE we set our own. A guest that
+  // read x-pt-route here would hold a signed route to its own internal IP — and
+  // once that IP is recycled to another tenant's workload on the host, a replay
+  // of it to the host edge reaches the new occupant. The leak and the replay are
+  // the same bug from two ends; this closes the leak end.
+  for (const name of [...out.keys()]) {
+    if (isInternalEdgeHeader(name)) out.delete(name);
+  }
+
+  // The dashboard's session cookie is Domain=.platinum.dev, so the browser sends
+  // it to every preview; a guest that could read it here owns that user's
+  // account (platformCookies.ts). Drop ours, keep the app's own byte-for-byte.
+  const cookie = stripPlatformCookies(out.get('cookie'));
+  if (cookie === null) out.delete('cookie');
+  else out.set('cookie', cookie);
 
   // The guest's own router keys off `<port>-<shortId>`, so the Host is rewritten
   // to an internal name it can parse. The PUBLIC hostname is preserved in
@@ -52,21 +89,44 @@ export function buildForwardHeaders(
   return out;
 }
 
+// What a WebSocket upgrade does NOT pass on: the hop-by-hop headers (RFC 7230,
+// the set rawHttpForward.ts drops on the HTTP path), Host, and the handshake
+// Bun's WebSocket client writes itself. The extensions header is the client's
+// offer to THIS hop: the edge terminates that socket and opens its own, so a
+// guest that accepted the client's permessage-deflate would compress frames the
+// edge's upstream socket never agreed to.
+const WS_NOT_FORWARDED = new Set([
+  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'content-length',
+  'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-accept',
+]);
+
 /**
- * The WebSocket path can only carry a plain object, and historically carried a
- * SMALLER set of headers than the HTTP path — it never sent x-forwarded-proto at
- * all. Same contract, same source of truth.
+ * The WebSocket path's headers for the guest: the same contract as the HTTP
+ * path (everything the client sent, minus platform-internal headers and the
+ * platform session, plus x-forwarded-*), as the plain object the path carries.
+ *
+ * Until 2026-11-16 it was an allowlist of cookie, origin, user-agent and
+ * sec-websocket-protocol. An app that authenticates its socket by header
+ * (Authorization: Basic in front of ttyd, a Jupyter kernel's
+ * `Authorization: token`, an API key from a server-side client) refused every
+ * upgrade through a preview URL while its HTTP routes worked with the same
+ * headers. Measured on Dev: an echo server behind a preview URL got
+ * Authorization, a custom header, Accept-Language and X-Request-Id on a GET and
+ * none of them on the upgrade.
  */
-export function buildForwardHeadersWs(
-  incoming: Headers,
-  host: string,
-  clientIp: string,
-  carry: readonly string[] = ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent'],
-): Record<string, string> {
+export function buildForwardHeadersWs(incoming: Headers, host: string, clientIp: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const h of carry) {
-    const v = incoming.get(h);
-    if (v) out[h] = v;
+  for (const [name, value] of incoming) {
+    const n = name.toLowerCase();
+    if (WS_NOT_FORWARDED.has(n) || isInternalEdgeHeader(n)) continue;
+    // Same rule as the HTTP path: never hand a guest the platform session.
+    if (n === 'cookie') {
+      const kept = stripPlatformCookies(value);
+      if (kept !== null) out[n] = kept;
+      continue;
+    }
+    out[n] = value;
   }
   out['x-forwarded-for'] = clientIp;
   out['x-forwarded-host'] = host;

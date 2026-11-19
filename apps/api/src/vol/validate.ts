@@ -34,7 +34,7 @@ export function parseModeValue(v: unknown, what: string): number {
 }
 
 /** The latest mtime (unix ms) the host can hold: it keeps nanoseconds in an int64. */
-export const MAX_MTIME_MS = 9_223_372_036_853;
+const MAX_MTIME_MS = 9_223_372_036_853;
 
 /** A modification time in a JSON body: unix milliseconds, an integer 0..MAX_MTIME_MS. */
 export function parseMtimeValue(v: unknown, what: string): number {
@@ -103,8 +103,24 @@ export function unpinCursor(raw: string | undefined): { commitId: string | null;
   return { commitId: null, cursor: raw };
 }
 
+/**
+ * diff cursors carry both commits the first page compared, so later pages
+ * compare the same two even when `from`/`to` name moving refs. Format
+ * `<from id>..<to id>:<gateway cursor>`.
+ */
+export function pinDiffCursor(fromId: string, toId: string, gwCursor: string | null | undefined): string | null {
+  return gwCursor ? `${fromId}..${toId}:${gwCursor}` : null;
+}
+
+export function unpinDiffCursor(raw: string | undefined): { from: string; to: string; cursor: string } | null {
+  if (!raw) return null;
+  const m = /^([^.:]+)\.\.([^.:]+):(\/.*)$/s.exec(raw);
+  if (!m || !COMMIT_ID_RE.test(m[1]!) || !COMMIT_ID_RE.test(m[2]!)) throw bad('cursor is not one this API returned');
+  return { from: m[1]!, to: m[2]!, cursor: m[3]! };
+}
+
 /** The mkfs directory every volume image carries at its root: kept on the image, never shown or written through the files API. */
-export const LOST_FOUND = 'lost+found';
+const LOST_FOUND = 'lost+found';
 
 /** Is this normalized (relative) path lost+found or inside it? */
 export const isLostFound = (rel: string) => rel === LOST_FOUND || rel.startsWith(`${LOST_FOUND}/`);

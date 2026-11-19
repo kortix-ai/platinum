@@ -186,7 +186,7 @@ dbTest('an uncapped cycle still settles through to the sample instant', async ()
 
 dbTest('arrears past billing.max_arrears_secs are written off, counted and named', async () => {
   // 30 minutes of tolerance against 2 hours of debt: 5,400 seconds must be
-  // written off, and the remaining 1,800 billed over two cycles.
+  // written off, and the remaining 1,800 billed in one cycle.
   await setArrears(1800);
   const { billingSamplerCounters, __resetBillingSamplerCounters } = await import('./billingSamplerCounters');
   const id = await seed(7200);
@@ -194,16 +194,16 @@ dbTest('arrears past billing.max_arrears_secs are written off, counted and named
 
   await cycle(id);
 
-  // The first cycle bills the clamp's worth, FROM the bound rather than from the
-  // true anchor.
-  expect(await cpuSecs(id)).toBe(MAX_SAMPLE_SECS);
+  // The first cycle bills everything inside the bound, FROM the bound rather
+  // than from the true anchor.
+  expect(await cpuSecs(id)).toBe(1800);
   const c1 = billingSamplerCounters();
   expect(c1.forgivenSandboxes).toBe(1);
   expect(c1.forgivenSecs).toBeGreaterThanOrEqual(7200 - 1800 - 30);
   expect(c1.forgivenSecs).toBeLessThanOrEqual(7200 - 1800 + 30);
 
-  // Second cycle drains the rest; nothing further is written off, because the
-  // sandbox is now inside the bound.
+  // A second cycle bills only the seconds since; nothing further is written
+  // off, because the sandbox is now inside the bound.
   await cycle(id);
   expect(await cpuSecs(id)).toBeGreaterThanOrEqual(1800);
   expect(await cpuSecs(id)).toBeLessThan(1800 + 30);

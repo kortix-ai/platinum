@@ -25,7 +25,7 @@ if (DB_READY) {
   await pg.unsafe(`
     CREATE TABLE billing_events (
       org_id text, sandbox_id text, user_id text, event_type text, size_class text,
-      quantity bigint, unit_price_micros bigint, ts timestamptz
+      quantity bigint, unit_price_micros bigint, ts timestamptz, storage_tier text
     );
     CREATE TABLE billing_request_watermarks (
       id text PRIMARY KEY, org_id text NOT NULL, sandbox_id text NOT NULL, user_id text,

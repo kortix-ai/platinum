@@ -12,10 +12,10 @@ import { residencyFor } from "./templateResidency";
 import { publicRegionForDatacenter } from "./regions";
 import { PT_REGION } from "./cpRegion";
 import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { schedule, scheduleOnHost, cpuAllocRatio } from "./scheduler";
-import { cfgNumber, K, orgGrantedPools } from "./config";
+import { schedule, scheduleOnHost } from "./scheduler";
+import { orgGrantedPools, orgSpecLimits } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 
 import { resolveRegionToDatacenters } from "./regions";
@@ -23,6 +23,7 @@ import { enqueueHostCommand } from "./hostCommandPolicy";
 import { regionScope } from "./regionSql";
 import { wakeHost } from "./commandWake";
 import { SANDBOX_PINS_TEMPLATE } from "./templatePins";
+import { creditGateBlockReason, type GateBlockReason } from "./billingGate";
 
 export const BUILDER_ORG_ID = "org_pool_warm_internal"; // value kept for existing DB rows
 
@@ -40,15 +41,29 @@ export function bakePoolsFor(orgId: string | null | undefined): string[] {
   return [GENERAL_POOL, ...orgGrantedPools(orgId).filter((p) => p !== GENERAL_POOL)];
 }
 
-/** The hosts (of `candidates`) the bake loop may build `templateName`'s snapshot
- *  on: those in bakePoolsFor(its owner). Resolves the template by name exactly
- *  as buildSnapshotTemplate does. */
+/** Which template row a bake boots. A stateful config names its template by
+ *  id. Before, the bake picked "the newest ready template with this NAME" across
+ *  every org: names are unique only per org, so another org that derived a
+ *  template under a victim's stateful template name had ITS image booted with
+ *  the victim's capture_env (readable by that image) and saved as the victim's
+ *  stateful-<id> snapshot, which the victim's spawns then restore. The static
+ *  and dynamic pools are platform configs: they bake only an org-less (global)
+ *  template of that name, which no tenant can create. */
+export function bakeSourceWhere(cfg: { template: string; templateId?: string }) {
+  return cfg.templateId
+    ? and(eq(templates.id, cfg.templateId), eq(templates.state, "ready"))
+    : and(eq(templates.name, cfg.template), eq(templates.state, "ready"), isNull(templates.orgId));
+}
+
+/** The hosts (of `candidates`) the bake loop may build `cfg`'s snapshot on:
+ *  those in bakePoolsFor(its owner). Resolves the template exactly as
+ *  buildSnapshotTemplate does (bakeSourceWhere). */
 export async function bakeHostIdsFor(
-  templateName: string,
+  cfg: { template: string; templateId?: string },
   candidates: Array<{ id: string; pool: string | null }>,
 ): Promise<string[]> {
   const [owner] = await db.select({ orgId: templates.orgId }).from(templates)
-    .where(and(eq(templates.name, templateName), eq(templates.state, "ready")))
+    .where(bakeSourceWhere(cfg))
     .orderBy(sql`created_at DESC`)
     .limit(1);
   const pools = bakePoolsFor(owner?.orgId);
@@ -74,6 +89,18 @@ type SnapshotConfig = {
   // Synthesized from a template with capture='stateful'; spawn-side
   // restore is gated on PT_STATEFUL_TEMPLATES (separate from ondemand_restore).
   stateful?: boolean;
+  // The id of the template this stateful snapshot belongs to. The resolution
+  // map AND the spawn-site restore gate key on THIS, never the shared template
+  // NAME: templates.name is only per-org unique (templates_org_name_live_idx), so
+  // two orgs' same-named ready stateful templates would otherwise alias in a
+  // by-name map and a spawn could restore the OTHER org's snapshot — its rootfs,
+  // guest RAM, and baked captureEnv (cross-org disclosure). Set for stateful
+  // configs only (statefulCfgFor); undefined for the static/dynamic pools.
+  templateId?: string;
+  // The org that owns the template (stateful configs only). Its credit and its
+  // share of the builders bound the bake (bakeOwner, takeOrgBuilder); null or
+  // undefined is a platform template, never held.
+  ownerOrgId?: string | null;
   // Optional capture condition expressed as a shell command (alternative to
   // readyHttp): the builder is snapshotted once this exits 0. e.g.
   // "test -f /run/ready". Polled via /exec.
@@ -86,7 +113,7 @@ type SnapshotConfig = {
 // the template itself (settable via /from-build and /derive) — any tenant
 // gets identical warm-bake behavior with zero platform changes. Remove these
 // once kortix's flows are confirmed off them.
-export const SNAPSHOT_CONFIGS: SnapshotConfig[] = [
+const SNAPSHOT_CONFIGS: SnapshotConfig[] = [
   // NOTE: no pt-base entry. The legacy one (1c/256M, "warm-base-256")
   // referenced a template generation that no longer exists; worse, a
   // SNAPSHOT_CONFIGS entry OVERRIDES the template's own defaults in the create
@@ -238,21 +265,36 @@ function effectiveSnapshotConfigs(): SnapshotConfig[] {
 // spawns restore_clone it. Resolved here so snapshotConfigForTemplate + the spawn
 // path treat it like any other snapshot template. Separate map from the
 // production pools so a bug here can't disturb the kortix warm pool.
-const statefulResolved = new Map<string, SnapshotConfig>(); // template name → cfg
+const statefulResolved = new Map<string, SnapshotConfig>(); // template ID → cfg (NOT name — see SnapshotConfig.templateId)
 // Consecutive aborted stateful captures per snapshot — 3 strikes marks the
 // template failed so a doomed capture condition can't churn builders forever.
 const captureAborts = new Map<string, number>();
 
-function statefulCfgFor(tpl: { id: string; name: string; defaultCpu: number; defaultRamMb: number; defaultDiskGb: number; captureCondition: any; captureEnv?: any }): SnapshotConfig {
+/**
+ * A capture waits at most this long for its ready check. The value is the
+ * tenant's (derive, from-build and register take it unbounded), and the wait
+ * holds one of the builder slots every tenant shares, so an hour-long or
+ * year-long timeout parked a slot. Clamped, never refused: callers keep working.
+ */
+export const MAX_CAPTURE_TIMEOUT_S = 1800;
+export function captureTimeoutSec(v: unknown): number {
+  const n = Math.floor(Number(v));
+  if (!Number.isFinite(n) || n < 1) return 180;
+  return Math.min(n, MAX_CAPTURE_TIMEOUT_S);
+}
+
+function statefulCfgFor(tpl: { id: string; name: string; orgId?: string | null; defaultCpu: number; defaultRamMb: number; defaultDiskGb: number; captureCondition: any; captureEnv?: any }): SnapshotConfig {
   const cc = tpl.captureCondition ?? {};
   return {
     template: tpl.name,
     cpu: tpl.defaultCpu, ramMb: tpl.defaultRamMb, diskGb: tpl.defaultDiskGb,
     snapshotName: `stateful-${tpl.id}`,
     stateful: true,
-    readyHttp: cc.http ? { port: cc.http.port, path: cc.http.path, timeoutSec: cc.http.timeoutSec ?? 180 } : undefined,
+    templateId: tpl.id,
+    ownerOrgId: tpl.orgId ?? null,
+    readyHttp: cc.http ? { port: cc.http.port, path: cc.http.path, timeoutSec: captureTimeoutSec(cc.http.timeoutSec ?? 180) } : undefined,
     readyCmd: cc.cmd,
-    readyCmdTimeoutSec: cc.timeoutSec,
+    readyCmdTimeoutSec: cc.timeoutSec == null ? cc.timeoutSec : captureTimeoutSec(cc.timeoutSec),
     // Capture-time builder env: bakes per-project state (repo, tokens) into
     // the warm snapshot so forks start with it already present.
     envVars: (tpl.captureEnv ?? undefined) as Record<string, string> | undefined,
@@ -280,7 +322,7 @@ export async function refreshStatefulTemplates(): Promise<void> {
     if (name.startsWith('stateful-') && !wanted.has(name)) snapshotsBuiltPerHost.delete(key);
   }
   statefulResolved.clear();
-  for (const t of rows) statefulResolved.set(t.name, statefulCfgFor(t as any));
+  for (const t of rows) statefulResolved.set(t.id, statefulCfgFor(t as any));
 }
 
 // invalidateStatefulSnapshot — a capture='stateful' template was REBUILT, so
@@ -321,14 +363,38 @@ export async function captureStatefulTemplate(tplId: string, targetHostId?: stri
     .where(and(eq(templates.id, tplId), eq(templates.state, 'ready'))).limit(1);
   if (!tpl || tpl.capture !== 'stateful') return false;
   const cfg = statefulCfgFor(tpl as any);
-  statefulResolved.set(tpl.name, cfg); // make spawn-side resolution immediate
-  return await buildSnapshotTemplate(cfg, targetHostId);
+  statefulResolved.set(tpl.id, cfg); // make spawn-side resolution immediate (keyed by id)
+  // The maintain loop's owner bounds (bakeOwner) hold here too: a rebuild's
+  // re-capture (invalidateStatefulSnapshot) is the tenant's doing and runs on
+  // whichever CP took the completion. The maintain loop bakes what is refused
+  // here once the owner may have a builder.
+  const owner = cfg.ownerOrgId ? await bakeOwner(cfg.ownerOrgId) : null;
+  if (owner && bakeHeld(cfg, owner)) return false;
+  const releaseOrg = takeOrgBuilder(cfg.ownerOrgId, owner?.internal ?? false);
+  if (!releaseOrg) {
+    console.log(`[seed-baker] ${cfg.snapshotName}: owner ${cfg.ownerOrgId} already has its builder — capture left to the maintain loop`);
+    return false;
+  }
+  try {
+    return await buildSnapshotTemplate(cfg, targetHostId);
+  } finally { releaseOrg(); }
 }
 
-export function snapshotConfigForTemplate(name: string): SnapshotConfig | undefined {
-  return SNAPSHOT_CONFIGS.find(c => c.template === name)
-      ?? [...dynamicResolved.values()].find(c => c.template === name)
-      ?? statefulResolved.get(name);
+// Resolve the warm-snapshot config for a spawn. Static + dynamic pools resolve
+// by template NAME (they are not per-org and carry no per-tenant state). The
+// stateful map resolves by template ID ONLY — passing the id is what keeps a
+// spawn off another org's same-named snapshot: templates.name is per-org unique
+// (templates_org_name_live_idx), ids are global and unforgeable. A caller that has
+// no id (older call site, a by-name probe) gets static/dynamic only, never a
+// by-name stateful guess. A static/dynamic pool snapshot is baked from a GLOBAL
+// template only (bakeSourceWhere), so a spawn whose template an org owns
+// (orgId given and not null) never restores one: an org's own template that
+// happens to share a pool's name boots its own image.
+export function snapshotConfigForTemplate(name: string, id?: string, orgId?: string | null): SnapshotConfig | undefined {
+  const pooled = orgId == null
+    ? SNAPSHOT_CONFIGS.find(c => c.template === name) ?? [...dynamicResolved.values()].find(c => c.template === name)
+    : undefined;
+  return pooled ?? (id !== undefined ? statefulResolved.get(id) : undefined);
 }
 
 // desiredSnapshotNames — the authoritative set of snapshot-template dir names
@@ -372,6 +438,20 @@ const snapshotsBuiltPerHost = new Map<string, boolean>();
 // the brief gap between a build's two cmds (create done → snapshot enqueue)
 // doesn't get reaped as orphan. If the CP dies the set evaporates with the
 // process and the next CP's reconciler can safely sweep what remained.
+//
+// The set only covers builds THIS process drives, and a capture can start on
+// any CP process (admin request, host heartbeat) while the reaper runs on the
+// region leader. So a live build also stamps metadata.builderAliveAt on its
+// row every BUILDER_HEARTBEAT_MS; the reaper leaves a row with a recent stamp
+// alone, and a build whose process died stops stamping and is swept as before.
+const BUILDER_HEARTBEAT_MS = 30_000;
+function stampBuilderAlive(builderId: string): Promise<unknown> {
+  return db.execute(sql`
+    UPDATE ${sandboxes}
+       SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{builderAliveAt}', to_jsonb(now()), true)
+     WHERE id = ${builderId} AND deleted_at IS NULL`)
+    .catch((e: any) => console.warn(`[seed-baker] builder ${builderId} heartbeat failed: ${e?.message ?? e}`));
+}
 export const inflightBuilders = new Set<string>();
 
 // Global concurrent-builder semaphore. Builders clone through the client's
@@ -386,6 +466,91 @@ const releaseBuilderSlot = (): void => {
   const next = builderWaiters.shift();
   if (next) next(); else builderSlots++;
 };
+
+// ── What a template's OWNER may get from the builders ────────────────────────
+// A bake boots a builder VM under BUILDER_ORG_ID: outside its owner's billing,
+// the reaper and its pool, at the template's size, running the tenant's image
+// and capture command for up to MAX_CAPTURE_TIMEOUT_S per condition. Nothing
+// asked about the owner, so an org with no credit got builders for free, and
+// one org's stateful templates (derive allows 200) could hold all four shared
+// builderSlots. Two bounds now, for org-owned templates only:
+//   - credit: an org the credit gate refuses new compute (no credit, deleted,
+//     suspended; creditGateBlockReason) gets no builder. The bake is deferred,
+//     not failed: no backoff, no capture strike, and it runs once the org may
+//     start compute again.
+//   - MAX_ORG_BUILDERS builder at a time per org. The rest wait for a later
+//     maintain tick, again with no failure counted.
+// Global templates (no owner: the platform's, the kortix-computer pool among
+// them) are never held, and internal orgs (bauth_organization
+// metadata.internal, the flag the credit gate already exempts) have no builder
+// cap. The answer is cached for OWNER_TTL_MS, so a held org with many templates
+// costs one lookup per window, not one per template per host per tick.
+const MAX_ORG_BUILDERS = 1;
+const OWNER_TTL_MS = 30_000;
+type BakeOwner = { hold: GateBlockReason | null; internal: boolean };
+const bakeOwners = new Map<string, { at: number; owner: BakeOwner }>();
+const heldLogged = new Map<string, string>();
+
+async function bakeOwner(orgId: string): Promise<BakeOwner> {
+  const hit = bakeOwners.get(orgId);
+  if (hit && Date.now() - hit.at < OWNER_TTL_MS) return hit.owner;
+  const [hold, rows] = await Promise.all([
+    creditGateBlockReason(orgId),
+    // A failed lookup reads as not internal: the cap applies, which only
+    // serializes the org's bakes.
+    db.execute(sql`
+      SELECT COALESCE(metadata->>'internal', '') = 'true' AS internal
+        FROM bauth_organization WHERE id = ${orgId} LIMIT 1`).catch(() => [] as any[]),
+  ]);
+  const owner: BakeOwner = { hold, internal: (rows as any[])[0]?.internal === true };
+  bakeOwners.set(orgId, { at: Date.now(), owner });
+  return owner;
+}
+
+/**
+ * The builder size past the owner's plan, or null. A builder boots at the
+ * template's default cpu and memory, which PATCH and the build routes take up
+ * to 16 vCPU / 32 GiB whatever the plan (a create at that size is refused, so
+ * the template is only usable smaller): a $0.01 org could bake 16 vCPU builders
+ * off its bill. Internal orgs are not held. Disk is not compute and not checked.
+ */
+function builderOverPlan(cfg: SnapshotConfig, owner: BakeOwner): string | null {
+  if (owner.internal || !cfg.ownerOrgId) return null;
+  const lim = orgSpecLimits(cfg.ownerOrgId);
+  if (cfg.cpu > lim.maxCpu) return `builder cpu ${cfg.cpu} over the plan's ${lim.maxCpu}`;
+  if (cfg.ramMb > lim.maxRamMb) return `builder memory ${cfg.ramMb} MiB over the plan's ${lim.maxRamMb}`;
+  return null;
+}
+
+/** True when `owner` may not have a builder now; says why once per template and reason. */
+function bakeHeld(cfg: SnapshotConfig, owner: BakeOwner): boolean {
+  const key = cfg.snapshotName;
+  const why = owner.hold ? `owner may not start compute (${owner.hold})` : builderOverPlan(cfg, owner);
+  if (!why) { heldLogged.delete(key); return false; }
+  if (heldLogged.get(key) !== why) {
+    heldLogged.set(key, why);
+    console.log(`[seed-baker] ${cfg.snapshotName}: ${why} — not baked until that changes; its sandboxes boot cold`);
+  }
+  return true;
+}
+
+const orgBuilders = new Map<string, number>();
+/** Take one of the owner's builders: a release function, or null while the org has its share. */
+function takeOrgBuilder(orgId: string | null | undefined, internal: boolean): (() => void) | null {
+  if (!orgId || internal) return () => {};
+  const n = orgBuilders.get(orgId) ?? 0;
+  if (n >= MAX_ORG_BUILDERS) return null;
+  orgBuilders.set(orgId, n + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const left = (orgBuilders.get(orgId) ?? 1) - 1;
+    if (left > 0) orgBuilders.set(orgId, left); else orgBuilders.delete(orgId);
+  };
+}
+
+export function __resetBakeOwnersForTests(): void { bakeOwners.clear(); heldLogged.clear(); }
 
 // Per-(host,snapshotName) last-failure timestamp + consecutive-failure count.
 // After each failed build, back off [10s, 30s, 2m, 5m] then 5m forever — fast
@@ -485,7 +650,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   // filter the unindexed scan can return a `deprecated` row first → silent
   // skip of the whole snapshot build → warm pool stays empty forever.
   const [tpl] = await db.select().from(templates)
-    .where(and(eq(templates.name, cfg.template), eq(templates.state, "ready")))
+    .where(bakeSourceWhere(cfg))
     .orderBy(sql`created_at DESC`)
     .limit(1);
   if (!tpl) return false;
@@ -522,6 +687,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
 
   const builderId = `sbx_${ulid()}`;
   inflightBuilders.add(builderId);
+  let aliveBeat: ReturnType<typeof setInterval> | undefined;
   try {
   // INSERT row + enqueue cmd in one tx so the reconciler can never observe
   // a builder row without its driving sandbox.create cmd (the causal
@@ -563,12 +729,18 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
         // across processes — a snapshot taken with --fs hangs on restore.
         // Builders boot without virtio-fs so restored clones come up clean.
         skipVirtiofs: true,
+        // The template snapshot is every clone's VM config: no live-resize
+        // headroom in it (host-agent live_resize.go refuses to capture one).
+        liveResize: false,
       },
     }, tx);
   });
   // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
   // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
   wakeHost(placement.hostId);
+  await stampBuilderAlive(builderId);
+  aliveBeat = setInterval(() => { void stampBuilderAlive(builderId); }, BUILDER_HEARTBEAT_MS);
+  aliveBeat.unref?.();
   console.log(`[seed-baker] building snapshot template '${cfg.snapshotName}' via builder ${builderId} on host=${placement.hostId}`);
 
   // Wait for the builder to reach 'running' OR 'failed-start' — whichever
@@ -704,7 +876,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
         .set({ capture: 'none', buildLogs: `stateful capture unmet ${aborts}x (${what}) — serving COLD (no warm snapshot, NOT failed)` })
         .where(eq(templates.id, tplId))
         .catch((e: any) => console.warn(`[seed-baker] failed to drop capture for ${tplId}: ${e?.message ?? e}`));
-      statefulResolved.delete(cfg.template);
+      statefulResolved.delete(tplId); // keyed by id, not cfg.template (name)
       captureAborts.delete(cfg.snapshotName);
       console.warn(`[seed-baker] stateful template ${tplId} → capture='none' (cold fallback) after ${aborts} unmet captures — NOT failed (would have poisoned session-start)`);
     }
@@ -771,6 +943,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   `).catch((e: any) => console.warn(`[seed-baker] presence update for ${cfg.snapshotName}@${placement.hostId}: ${e?.message}`));
   return true;
   } finally {
+    if (aliveBeat) clearInterval(aliveBeat);
     inflightBuilders.delete(builderId);
   }
 }
@@ -828,8 +1001,11 @@ async function maintainOnce(): Promise<void> {
 
   const maintainCfg = async (cfg: SnapshotConfig): Promise<void> => {
     try {
+      // An owner the credit gate refuses gets no builder: deferred, not failed.
+      const owner = cfg.ownerOrgId ? await bakeOwner(cfg.ownerOrgId) : null;
+      if (owner && bakeHeld(cfg, owner)) return;
       // Only the hosts in a pool this template's owner can be placed in.
-      const cfgHostIds = await bakeHostIdsFor(cfg.template, poolOfHost);
+      const cfgHostIds = await bakeHostIdsFor(cfg, poolOfHost);
       // Build the snapshot template on EVERY ready host the first time we
       // see it. Without this, only the first host that ran a builder has
       // the snapshot, and provisionPoolVM scheduling onto a different host
@@ -855,12 +1031,19 @@ async function maintainOnce(): Promise<void> {
         const fails    = buildFailCount.get(k) ?? 0;
         const cooldown = BUILD_BACKOFFS_MS[Math.min(fails, BUILD_BACKOFFS_MS.length) - 1] ?? 0;
         if (lastFail && Date.now() - lastFail < cooldown) return;
-        await acquireBuilderSlot();
+        // One builder at a time per owner org (takeOrgBuilder). Taken before a
+        // shared slot, so the org's other bakes skip this tick instead of
+        // queueing in front of other orgs, and no failure is counted.
+        const releaseOrg = takeOrgBuilder(cfg.ownerOrgId, owner?.internal ?? false);
+        if (!releaseOrg) return;
         try {
-          const ok = await buildSnapshotTemplate(cfg, hostId);
-          if (ok) { snapshotsBuiltPerHost.set(k, true); buildFailCount.delete(k); lastBuildFailure.delete(k); }
-          else    { lastBuildFailure.set(k, Date.now()); buildFailCount.set(k, fails + 1); }
-        } finally { releaseBuilderSlot(); }
+          await acquireBuilderSlot();
+          try {
+            const ok = await buildSnapshotTemplate(cfg, hostId);
+            if (ok) { snapshotsBuiltPerHost.set(k, true); buildFailCount.delete(k); lastBuildFailure.delete(k); }
+            else    { lastBuildFailure.set(k, Date.now()); buildFailCount.set(k, fails + 1); }
+          } finally { releaseBuilderSlot(); }
+        } finally { releaseOrg(); }
       }));
 
       // Don't provision until EVERY ready host has the template built. Otherwise
@@ -884,7 +1067,15 @@ async function maintainOnce(): Promise<void> {
   // rotted seed's 240s abort train plus a dead generation's rebake. Three
   // workers pull from a shared cursor; per-host order WITHIN one template
   // stays serial (one builder VM per host at a time, as before).
+  // Fewest hosts baked first. An owner gets one builder at a time, taken by
+  // whichever of its templates comes first. In catalogue order a new seed would
+  // wait behind every host still missing an older one, while one baked host is
+  // what makes a seed warm (forks go to the host that has it).
   const cfgs = effectiveSnapshotConfigs();
+  const bakedOn = (c: SnapshotConfig) => hostIds.filter((h) =>
+    snapshotsBuiltPerHost.get(`${h}|${c.snapshotName}`) || hostSnaps.get(h)?.has(c.snapshotName)).length;
+  const baked = new Map(cfgs.map((c) => [c, bakedOn(c)]));
+  cfgs.sort((a, b) => baked.get(a)! - baked.get(b)!);
   let nextCfg = 0;
   await Promise.all(
     Array.from({ length: Math.min(3, cfgs.length) }, async () => {

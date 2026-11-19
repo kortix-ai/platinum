@@ -191,12 +191,9 @@ func (s *Store) popVictimLocked() (*evictionItem, entry, bool) {
 				pinned = append(pinned, held{item})
 				continue
 			}
-			if until, ok := s.pins[item.sha]; ok {
-				if s.now().Before(until) {
-					pinned = append(pinned, held{item})
-					continue
-				}
-				delete(s.pins, item.sha)
+			if s.pinHeldLocked(item.sha, s.now()) {
+				pinned = append(pinned, held{item})
+				continue
 			}
 			s.rankStat.entries[r]--
 			s.rankStat.bytes[r] -= e.size

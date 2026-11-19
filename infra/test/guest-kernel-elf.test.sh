@@ -39,6 +39,19 @@ for s in get-vmlinux.sh build-guest-rootfs.sh template-from-docker.sh; do
   fi
 done
 
+# 2b. The roll reaches the guest kernel through sudo. It runs as the deploy user,
+#     and on a host whose /var/platinum is 0750 an unprivileged [ -f ] is false,
+#     so the bzImage-to-ELF conversion silently never ran (prod 2026-10-28: 3 of 5
+#     hosts still booted the bzImage, ~270 ms more per cold boot).
+if grep -nE '\[ +-[fe] +/var/platinum/data/templates/_kernel' deploy-hosts.sh >/dev/null; then
+  bad "deploy-hosts.sh tests the guest kernel path without sudo:
+$(grep -nE '\[ +-[fe] +/var/platinum/data/templates/_kernel' deploy-hosts.sh)"
+else
+  grep -q 'sudo test -f /var/platinum/data/templates/_kernel/vmlinux' deploy-hosts.sh \
+    && ok "deploy-hosts.sh checks the guest kernel with sudo test" \
+    || bad "deploy-hosts.sh no longer checks the guest kernel with sudo test"
+fi
+
 # 3. The reader accepts a bzImage-style version, accepts a banner-only ELF, and
 #    refuses ELF's "version 1".
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT

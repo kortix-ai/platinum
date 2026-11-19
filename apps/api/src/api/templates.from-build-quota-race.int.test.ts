@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import type { AuthCtx } from '../auth';
+import { flushAudit, stopAuditFlush } from '../audit';
 import { orgLimits } from '../config';
 import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
@@ -27,6 +28,10 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
+  // Route completion only enqueues audit rows. Join the real writer before
+  // cleanupOrg removes them, or its timer can recreate the NO ACTION FK.
+  stopAuditFlush();
+  await flushAudit();
   if (orgIds.length > 0) {
     await pg`DELETE FROM host_commands
       WHERE payload->>'templateId' IN (
@@ -264,8 +269,8 @@ dbTest('same-name admission rechecks under its lock after a prelude collision mi
     return (originalExecute as any)(...args);
   };
 
+  const delayed = fromBuild('coordinated-same-name');
   try {
-    const delayed = fromBuild('coordinated-same-name');
     await bReachedNextDbPromise;
     const creator = await fromSpec('coordinated-same-name');
     releaseB();
@@ -278,6 +283,8 @@ dbTest('same-name admission rechecks under its lock after a prelude collision mi
     expect(await buildCommandCount(orgId)).toBe(1);
   } finally {
     (db as any).execute = originalExecute;
+    releaseB();
+    await delayed;
   }
 });
 

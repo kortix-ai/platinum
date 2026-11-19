@@ -49,12 +49,12 @@ func TestStartVMResetsOndemandProvenanceBeforeLaunchingCH(t *testing.T) {
 			"this, a stop behind a cold boot waits out the whole prefault budget and DISCARDS " +
 			"THE GUEST'S RAM (prod 2026-08-20, sbx_01M0G4HXCM32BX5R1GPYZDYC1H).")
 	}
-	launch := strings.Index(body, "launchCH(")
+	launch := strings.Index(body, "startCH(")
 	if launch < 0 {
-		t.Fatal("startVM no longer calls launchCH — this test's ordering check is stale")
+		t.Fatal("startVM no longer calls startCH — this test's ordering check is stale")
 	}
 	if clear > launch {
-		t.Fatalf("startVM clears the ondemand marker AFTER launchCH (clear@%d launch@%d). "+
+		t.Fatalf("startVM clears the ondemand marker AFTER startCH (clear@%d launch@%d). "+
 			"Reset provenance before the VM exists, or a crash in between leaves a cold-booted "+
 			"guest wearing an ondemand marker — the state that throws its RAM away on stop.", clear, launch)
 	}
@@ -64,8 +64,16 @@ func TestStartVMResetsOndemandProvenanceBeforeLaunchingCH(t *testing.T) {
 // its RAM must still say so. A fix that stopped the marker ever being written
 // would make this test's sibling pass and silently disable the gate.
 func TestOndemandResumeStillRecordsItsProvenance(t *testing.T) {
-	body := funcBody(t, readSource(t, "pause.go"), "func loadAndResumeLocked(")
-	if !strings.Contains(body, "memory_restore_mode=ondemand") {
+	src := readSource(t, "pause.go")
+	body := funcBody(t, src, "func loadAndResumeLocked(")
+	// The restore argument is built by resumeRestoreArg (#3214: paused or not),
+	// so the ondemand mode is checked where it is written, in both of its forms.
+	ondemand := strings.Contains(body, "memory_restore_mode=ondemand")
+	if !ondemand && strings.Contains(body, "resumeRestoreArg(") {
+		arg := funcBody(t, src, "func resumeRestoreArg(")
+		ondemand = strings.Count(arg, "memory_restore_mode=ondemand") == 2
+	}
+	if !ondemand {
 		t.Fatal("loadAndResume no longer restores with memory_restore_mode=ondemand — stale test")
 	}
 	if !strings.Contains(body, "os.WriteFile(ondemandMarkerPath(jailDir)") {

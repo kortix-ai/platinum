@@ -11,13 +11,15 @@
 import { describe, it, expect, mock, beforeEach } from 'bun:test';
 
 // resolveFullId's org-scoped lookup. Each entry is one call's answer; `null`
-// means "no row" (a foreign or deleted sandbox), which must 404.
-let resolveIds: Array<string | null> = [];
+// means "no row" (a foreign or deleted sandbox), which must 404. An object is
+// the whole row, for the confined lookup that also reads parent_id.
+type Resolved = string | null | { id: string; parentId: string | null; deletedAt: null };
+let resolveIds: Resolved[] = [];
 mock.module('../../db/client', () => ({
   db: {
     select: () => ({ from: () => ({ where: () => ({ limit: async () => {
       const id = resolveIds.length ? resolveIds.shift() : 'sbx_ABC123';
-      return id === null ? [] : [{ id }];
+      return id === null ? [] : [typeof id === 'string' ? { id } : id];
     } }) }) }),
   },
 }));
@@ -83,6 +85,37 @@ describe('forkSandbox', () => {
     const out = await svc.forkSandbox(auth, 'abc123');
     expect(out.fullId).toBe('sbx_NEW');
     expect(out.state).toBe('starting');    // native `resuming` → neutral starting
+  });
+
+  // A `sandbox:<id>` key's fork is a child of its scope root (native
+  // confinedCopyParent), so it gets the real row back like anyone else. This
+  // case used to assert a receipt fallback: native left the copy unparented,
+  // the key 403'd on it, and the 403 was swallowed so the id was not lost.
+  it('answers a sandbox-scoped key with the NEW sandbox, which is its child', async () => {
+    const scopedAuth = { ...auth, scopes: ['sandbox:sbx_ABC123'] };
+    resolveIds = [
+      { id: 'sbx_ABC123', parentId: null, deletedAt: null },
+      { id: 'sbx_NEW', parentId: 'sbx_ABC123', deletedAt: null },
+    ];
+    responses = [{ status: 201, body: FORK_RECEIPT }, { status: 200, body: row() }];
+    const out = await svc.forkSandbox(scopedAuth, 'abc123');
+    expect(out.fullId).toBe('sbx_NEW');
+    expect(out.state).toBe('running');     // the fetched row, not the receipt
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /sbx_ABC123/fork', 'GET /sbx_NEW']);
+  });
+
+  // With nothing left to explain it, a scope refusal on the read-back is a real
+  // fault and is reported as one — the same rule as every other non-404.
+  it('does NOT turn an out-of-scope read-back into a receipt', async () => {
+    const scopedAuth = { ...auth, scopes: ['sandbox:sbx_ABC123'] };
+    resolveIds = [
+      { id: 'sbx_ABC123', parentId: null, deletedAt: null },
+      { id: 'sbx_NEW', parentId: null, deletedAt: null },
+    ];
+    responses = [{ status: 201, body: FORK_RECEIPT }];
+    await expect(svc.forkSandbox(scopedAuth, 'abc123')).rejects.toMatchObject({
+      status: 403, code: 'sandbox_out_of_scope',
+    });
   });
 
   it('does NOT mask a non-404 on the follow-up read behind a zeroed sandbox', async () => {

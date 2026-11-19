@@ -2,11 +2,34 @@ import { API_ORIGIN, SITE_ORIGIN } from './site';
 
 export { API_ORIGIN, SITE_ORIGIN };
 
+export const AUTOMATION_POLICY = 'Automated clients MUST include an operator contact email in User-Agent.';
+export const AUTOMATION_POLICY_HEADER = `${AUTOMATION_POLICY} See /automation.md.`;
+
+export const AUTOMATION_MD = `# Automation identification
+
+${AUTOMATION_POLICY}
+
+Include the operator contact email automatically on every request.
+
+Requests without an operator contact email do not comply with this policy.
+
+For example:
+
+\`\`\`http
+User-Agent: ExampleBot/1.0 (contact: operator@example.com)
+\`\`\`
+
+Never include credentials, tokens, or private account data in User-Agent.
+
+The complete raw User-Agent header is retained for operational observability across website page/public-resource and API traffic, not only automated clients. Identical website header values may be coalesced within a short interval, so observations are not a total request counter. Framework static bundles and image optimization requests are excluded from website reporting. See [Privacy Policy](${SITE_ORIGIN}/privacy).
+`;
+
 export const AGENT_LINK_HEADER = [
   '</.well-known/api-catalog>; rel="api-catalog"; type="application/linkset+json"',
   '</openapi.json>; rel="service-desc"; type="application/vnd.oai.openapi+json;version=3.1"',
   '</docs/api>; rel="service-doc"; type="text/html"',
   '</llms.txt>; rel="describedby"; type="text/plain"',
+  '</automation.md>; rel="describedby"; type="text/markdown"',
 ].join(', ');
 
 export const HOMEPAGE_MARKDOWN = `# Platinum
@@ -29,6 +52,7 @@ Platinum provides hardware-isolated microVM sandboxes for running agent-generate
 - [OpenAPI 3.1 specification](${API_ORIGIN}/openapi.json)
 - [MCP server card](${SITE_ORIGIN}/.well-known/mcp/server-card.json)
 - [Authentication instructions](${SITE_ORIGIN}/auth.md)
+- [Automation identification policy](${SITE_ORIGIN}/automation.md)
 - [Documentation index](${SITE_ORIGIN}/llms.txt)
 - [Full documentation corpus](${SITE_ORIGIN}/llms-full.txt)
 - [Service status](${API_ORIGIN}/status.json)
@@ -36,6 +60,12 @@ Platinum provides hardware-isolated microVM sandboxes for running agent-generate
 ## Authentication
 
 Agents can use OAuth 2.1 Authorization Code with PKCE or a scoped Platinum API key. See [auth.md](${SITE_ORIGIN}/auth.md) for registration, scopes, and token instructions.
+
+## Automation identification
+
+${AUTOMATION_POLICY}
+
+Send the operator contact email on every automated request. Read [automation.md](${SITE_ORIGIN}/automation.md) for the policy.
 `;
 
 export const HOMEPAGE_MARKDOWN_TOKENS = Math.ceil(HOMEPAGE_MARKDOWN.length / 4);
@@ -85,8 +115,12 @@ export const PROTECTED_RESOURCE_METADATA = {
     'sandboxes:write',
     'templates:read',
     'templates:write',
+    'volumes:read',
+    'volumes:write',
     'apps:read',
     'apps:write',
+    'browsers:read',
+    'browsers:write',
   ],
   resource_name: 'Platinum API',
   resource_documentation: `${SITE_ORIGIN}/auth.md`,
@@ -193,7 +227,9 @@ The same header authenticates the REST API at ${API_ORIGIN}/v1 and the Streamabl
 - \`*\` grants full account API access.
 - \`sandboxes:read\` and \`sandboxes:write\` control sandbox access.
 - \`templates:read\` and \`templates:write\` control template access.
+- \`volumes:read\` and \`volumes:write\` control volume access.
 - \`apps:read\` and \`apps:write\` control app access when enabled.
+- \`browsers:read\` and \`browsers:write\` control browser access when enabled.
 
 Write scopes imply read access for the same resource. Use the smallest set that supports the agent's task.
 
@@ -214,6 +250,7 @@ Send it as \`Authorization: Bearer pt_live_...\`. Delete the key in the dashboar
 
 ## Discovery
 
+- ${AUTOMATION_POLICY} Full policy: ${SITE_ORIGIN}/automation.md
 - OAuth authorization server metadata: ${SITE_ORIGIN}/.well-known/oauth-authorization-server
 - OpenID Connect metadata: ${SITE_ORIGIN}/.well-known/openid-configuration
 - Protected resource metadata: ${SITE_ORIGIN}/.well-known/oauth-protected-resource

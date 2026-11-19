@@ -1,0 +1,261 @@
+[
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-05-28-host-family.sql",
+    "sha256": "fc48b6419844ed93763fd630efdaa5b013f44ebbc657edf86c82db7fa537b545",
+    "exit": 0,
+    "stdout": "ALTER TABLE\nCREATE INDEX\n",
+    "stderr": "NOTICE:  column \"family\" of relation \"hosts\" already exists, skipping\nNOTICE:  relation \"hosts_family_idx\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-05-28-sandbox-replicas.sql",
+    "sha256": "f018e996a0ddd332cce4e2c5da26853449ea59130a8931e5467c706d85a6abd5",
+    "exit": 0,
+    "stdout": "ALTER TABLE\nCREATE TABLE\nCREATE INDEX\n",
+    "stderr": "NOTICE:  column \"snap_version\" of relation \"sandboxes\" already exists, skipping\nNOTICE:  relation \"sandbox_replicas\" already exists, skipping\nNOTICE:  relation \"replicas_sandbox_version_idx\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-05-30-sbx-template-id-index.sql",
+    "sha256": "13ee6d9f6ebd85b730455ff71f7a7e9e604bf135e7ff2dabee01945c728f9365",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": "NOTICE:  relation \"sbx_template_id_idx\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-06-01-billing-events-sandbox-index.sql",
+    "sha256": "174c243709fa2491a8d91c824f5b8279b2f4aaa0e01bab250d521f79e8173d66",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": "NOTICE:  relation \"bill_sbx_ts_idx\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-06-01-status-samples.sql",
+    "sha256": "59762b2b6e5893441c3d75f1dde1a985e5b68c1f3989380917d58289bcf7a73b",
+    "exit": 0,
+    "stdout": "CREATE TABLE\n",
+    "stderr": "NOTICE:  relation \"status_samples\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-06-07-template-stateful-capture.sql",
+    "sha256": "31c348ed67d47198c526e2e2f83907e398675f62068222fb0465e0289e3c882a",
+    "exit": 0,
+    "stdout": "ALTER TABLE\nALTER TABLE\n",
+    "stderr": "NOTICE:  column \"capture\" of relation \"templates\" already exists, skipping\nNOTICE:  column \"capture_condition\" of relation \"templates\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-06-07-webhook-secret-enc.sql",
+    "sha256": "49a8558c901f5de8866e8b16726a308eefba4b419dbf97f91c50d057f410e2fb",
+    "exit": 0,
+    "stdout": "ALTER TABLE\nALTER TABLE\n",
+    "stderr": "NOTICE:  column \"secret_enc\" of relation \"webhooks\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-06-10-host-commands-acked-at.sql",
+    "sha256": "977a643d822f106317ea985b6ef1ee75b4300f6dd4c17dd8ade4257d9b643f38",
+    "exit": 0,
+    "stdout": "ALTER TABLE\n",
+    "stderr": "NOTICE:  column \"acked_at\" of relation \"host_commands\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-06-10-template-capture-env.sql",
+    "sha256": "2f83b8035b2f7df88193313c53e939566c2d04072885ec7740d074c16b066780",
+    "exit": 0,
+    "stdout": "ALTER TABLE\n",
+    "stderr": "NOTICE:  column \"capture_env\" of relation \"templates\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-06-13-template-last-used.sql",
+    "sha256": "57fd168b4119e26144bae6ffb271fd8b6ced3352b0038a30654fd56acb99ef07",
+    "exit": 0,
+    "stdout": "ALTER TABLE\nUPDATE 1\nCREATE INDEX\n",
+    "stderr": "NOTICE:  column \"last_used_at\" of relation \"templates\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-07-23-admin-org-system-tag.sql",
+    "sha256": "b3653cf4e2c100af4f75923a4d30848980832a098ad1890ac18975a8dcaef52d",
+    "exit": 0,
+    "stdout": "UPDATE 0\nCREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-07-23-host-commands-live-build-index.sql",
+    "sha256": "30f0bae17988c073fac3ae1131380a6a27a5c57b60fcd00ff42b6c7c16452912",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-07-25-credit-ledger-indexes.sql",
+    "sha256": "5fd4baa62ed8b06d53caf404c22d9a260ae8d185180f24fb2b90581ec3bfa432",
+    "exit": 0,
+    "stdout": "CREATE INDEX\nDO\nCREATE INDEX\nALTER TABLE\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-07-26-cash-delta-index.sql",
+    "sha256": "bf284aa6cd460ed1eca4f2acf2d8eaa6a55e690c961856ae41ff6512baeca732",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-07-26-sandbox-parent-index.sql",
+    "sha256": "9915cfc5328f8bdbdf1f4be52a325f80fce6bb0619fe5920d94e9f2b8d2e15b9",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-07-27-credit-ledger-payments-index.sql",
+    "sha256": "5b8a3b86ad988a6a46be019c1e32a960828f063bcc0238dd258408f83d6ed4bf",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-08-24-cas-gc-coalesce.sql",
+    "sha256": "94a30c1e2375a3f4e5111d3f243ca27e5847abfa299eebe1e61546debb7cfd3b",
+    "exit": 0,
+    "stdout": "UPDATE 0\nCREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-08-29-cell-peer-group-index.sql",
+    "sha256": "cfb42d65dc4f767f7146f55084d83c917687de6fc997a360e6a33838da958a5a",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": "NOTICE:  relation \"sbx_cell_peers_idx\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-08-30-juicefs-driver-validate.sql",
+    "sha256": "e9d24b64dfcd47dc2be282285f925723e51face9c7e56482d6980c10d41d5e5c",
+    "exit": 0,
+    "stdout": "DO\nDO\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-09-03-sandbox-idempotency-expected.sql",
+    "sha256": "abd61326271bfc563760fb8280a8ea9329f7403006da88bf3ad3993f4c133a9d",
+    "exit": 0,
+    "stdout": "ALTER TABLE\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-09-09-credit-ledger-purchase-session-index.sql",
+    "sha256": "76efcae63e5deabd4d0a4a614fefd651822bef6294c6901aa30dc1c2037fce05",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-09-09-watermark-hot-updates.sql",
+    "sha256": "ef7f26cff33e0d725f2ece3768ec75d49445db7b6f84b93627efabc054f9c547",
+    "exit": 0,
+    "stdout": "ALTER TABLE\nALTER TABLE\nALTER TABLE\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-09-16-request-watermarks-time-index.sql",
+    "sha256": "171b76048ad6b5a8dcf7e50058381236822ea37fb7e779077c4ec41dd5e64dc6",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-08-volumes-org-live-id-index.sql",
+    "sha256": "15e64eb8cf4347946ffe9b05ce6394baa68d04b1f08c83a9882e29f1893fa320",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-14-sandboxes-claimed-ip-index.sql",
+    "sha256": "f0d24a739fd19ae3dfdae8568d1c03c7d6baf1937231dd043104d2cfee111fc6",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-14-sandboxes-internal-ip-index.sql",
+    "sha256": "ea31cecf3f9526ee8487a262bb9bc87c395ca994d1c9de681a426ce988fdedd4",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-14-sandboxes-lower-id-index.sql",
+    "sha256": "32108b9e59c9ba2a99a83fd3613975538fa5b995a5ab46efb0d349f8feb93138",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-15-sandboxes-direct-tcp-index.sql",
+    "sha256": "f2007fbdf0cff7c207d73f6dbcaacda1dc215619648611b74d117096d0a08cbb",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-16-sandbox-idempotency-replica-identity.sql",
+    "sha256": "01be81ee51fd040f2fe9e2ef45befa7c4db1d1a3086f077796889df6eaecd237",
+    "exit": 0,
+    "stdout": "SET\nALTER TABLE\nRESET\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-16-sandboxes-env-var-keys-backfill.sql",
+    "sha256": "66a03440a71b920a659e74b656a72c43df5dbc21278108b459c59f5c486338f6",
+    "exit": 0,
+    "stdout": "UPDATE 0\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-16-sandboxes-live-disk-indexes.sql",
+    "sha256": "8dc486999d62b743d01c8742550ceffe6a1bbf6b7bc9cba902b0f59d19d8f9a5",
+    "exit": 0,
+    "stdout": "CREATE INDEX\nCREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-18-sandboxes-org-list-index.sql",
+    "sha256": "aef5ac190300fd6828c3b1f6033bd53ff9b1754a21d227bda60fe95079cad844",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": ""
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-22-billing-events-usage-read-indexes.sql",
+    "sha256": "9c5988bae7c109186be84db434bb98f537ba523e75d21ffc27e5c064625d1b1f",
+    "exit": 0,
+    "stdout": "SET\nDROP INDEX\nCREATE INDEX\n",
+    "stderr": "NOTICE:  index \"billing_events_org_ts_cover_idx\" does not exist, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-23-sandboxes-cells-index.sql",
+    "sha256": "2f86bf545c0aab342ea92f5934225912b405141cd068ac340ea5902c9e49ed22",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": "NOTICE:  relation \"sandboxes_cells_idx\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-23-sandboxes-org-live-count-index.sql",
+    "sha256": "6e0c7b4a6e700ed0976b71421bcf71e53f85482f04b3fd0b5ce2e425ea517a52",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": "NOTICE:  relation \"sandboxes_org_live_count_idx\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-23-sandboxes-worker-associations-index.sql",
+    "sha256": "ec08aef004065ae0daebe2f2fef450c406e28b0d9de77e7a75a6237ed0c5358d",
+    "exit": 0,
+    "stdout": "CREATE INDEX\n",
+    "stderr": "NOTICE:  relation \"sandboxes_worker_associations_idx\" already exists, skipping\n"
+  },
+  {
+    "file": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/bauth_initial.sql",
+    "sha256": "58c4c7bf7e298b12311e12cd0344187284a49b9464ebf74504ff9e726126800d",
+    "exit": 0,
+    "stdout": "CREATE TABLE\nCREATE INDEX\nCREATE TABLE\nCREATE INDEX\nCREATE INDEX\nCREATE TABLE\nCREATE INDEX\nCREATE INDEX\nCREATE TABLE\nCREATE INDEX\nCREATE TABLE\nCREATE TABLE\nCREATE INDEX\nCREATE TABLE\nCREATE INDEX\n",
+    "stderr": "NOTICE:  relation \"bauth_user\" already exists, skipping\nNOTICE:  relation \"bauth_user_email_idx\" already exists, skipping\nNOTICE:  relation \"bauth_session\" already exists, skipping\nNOTICE:  relation \"bauth_session_user_idx\" already exists, skipping\nNOTICE:  relation \"bauth_session_token_idx\" already exists, skipping\nNOTICE:  relation \"bauth_account\" already exists, skipping\nNOTICE:  relation \"bauth_account_user_idx\" already exists, skipping\nNOTICE:  relation \"bauth_account_provider_idx\" already exists, skipping\nNOTICE:  relation \"bauth_verification\" already exists, skipping\nNOTICE:  relation \"bauth_verification_identifier_idx\" already exists, skipping\nNOTICE:  relation \"bauth_organization\" already exists, skipping\nNOTICE:  relation \"bauth_member\" already exists, skipping\nNOTICE:  relation \"bauth_member_org_user_idx\" already exists, skipping\nNOTICE:  relation \"bauth_invitation\" already exists, skipping\nNOTICE:  relation \"bauth_invitation_email_idx\" already exists, skipping\n"
+  }
+]

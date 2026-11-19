@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,11 +32,29 @@ func (o volObjects) GetMap(ctx context.Context, org, sha string) ([]byte, error)
 }
 
 func (o volObjects) PutCommitFile(ctx context.Context, org, volumeID, commitID, name string, body []byte) error {
-	return o.st.PutFile(ctx, volimg.CommitDir(org, volumeID, commitID)+"/"+name, body)
+	return volObjectErr(o.st.PutFile(ctx, volimg.CommitDir(org, volumeID, commitID)+"/"+name, body))
 }
 
 func (o volObjects) PutIdx(ctx context.Context, org string, raw []byte) error {
 	_, _, err := o.st.PutMeta(ctx, volimg.KindIdx, org, raw)
+	return volObjectErr(err)
+}
+
+// volObjectError carries the S3 status of a failed PUT to vold, which sends
+// an index object again on a transient one.
+type volObjectError struct {
+	err    error
+	status int
+}
+
+func (e *volObjectError) Error() string     { return e.err.Error() }
+func (e *volObjectError) Unwrap() error     { return e.err }
+func (e *volObjectError) ObjectStatus() int { return e.status }
+
+func volObjectErr(err error) error {
+	if st := volimg.HTTPStatus(err); st != 0 {
+		return &volObjectError{err: err, status: st}
+	}
 	return err
 }
 
@@ -79,22 +99,86 @@ func (v volImageIO) Size() int64 { return v.img.Size() }
 type volScratchIO struct {
 	ctx context.Context
 	sc  *vold.Scratch
+	// failed, when set, keeps the first error the image gave the helper: a
+	// replay that met one failed on the host's side, not on the journal.
+	failed *atomic.Pointer[error]
 }
 
 func (v volScratchIO) Size() int64 { return v.sc.Size() }
 
+// imageErr is the first error the image gave the helper, or nil.
+func (v volScratchIO) imageErr() error {
+	if p := v.failed.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (v volScratchIO) note(err error) error {
+	if v.failed != nil {
+		v.failed.CompareAndSwap(nil, &err)
+	}
+	return err
+}
+
 func (v volScratchIO) ReadAt(p []byte, off int64) (int, error) {
 	if err := v.sc.ReadAt(v.ctx, p, off); err != nil {
-		return 0, err
+		return 0, v.note(err)
 	}
 	return len(p), nil
 }
 
 func (v volScratchIO) WriteAt(p []byte, off int64) (int, error) {
 	if err := v.sc.WriteAt(v.ctx, p, off); err != nil {
-		return 0, err
+		return 0, v.note(err)
 	}
 	return len(p), nil
+}
+
+// volLogIndexStages logs how long a commit's index spent on the diff (the
+// delta, or a full index without a base) and on writing the pages, and what
+// the delta did: a commit that runs out its deadline shows which stage spent
+// it.
+func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Duration, st volimg.DeltaStats, err error) {
+	if !volIndexStagesWorthLogging(base != nil, diff, build, st, err) {
+		return
+	}
+	stage := "delta"
+	if base == nil {
+		stage = "full"
+	}
+	full := ""
+	if st.FullRescan {
+		// The full diff's split: image reads through pt-volfs, the rest
+		// mostly base index pages.
+		full = fmt.Sprintf(" full_diff=%s image_reads=%s", st.FullDiff.Round(time.Millisecond), st.FullImageReads.Round(time.Millisecond))
+	}
+	if st.DataUnmapped {
+		full += " data_unmapped=true"
+	}
+	if st.DataBlocks > 0 {
+		// Data written in place under an inode that did not change: the
+		// base was read for the files that own it.
+		full += fmt.Sprintf(" data_blocks=%d data_walk=%t data_owners=%d data_unowned=%d data_time=%s", st.DataBlocks, st.DataWalk, st.DataOwners, st.DataUnowned, st.DataTime.Round(time.Millisecond))
+	}
+	log.Printf("[vold] index %s/%s: %s %s (candidates=%d full_rescan=%t%s rescanned_dirs=%d dirent_blocks=%d changed=%d deleted=%d) build %s err=%v",
+		r.VolumeID, r.CommitID, stage, diff.Round(time.Millisecond), st.CandidateInodes, st.FullRescan, volRescanWhy(st)+full, st.RescannedDirs, st.DirentBlocks,
+		st.ChangedPaths, st.DeletedPaths, build.Round(time.Millisecond), err)
+}
+
+// volIndexStagesWorthLogging: the stage line is for an index that spent
+// time or did something other than a plain delta. A routine delta (32 ms on
+// prod, one per commit) is already the commit line's index= field.
+func volIndexStagesWorthLogging(hasBase bool, diff, build time.Duration, st volimg.DeltaStats, err error) bool {
+	return err != nil || !hasBase || st.FullRescan || st.DataUnmapped || st.DataBlocks > 0 || diff+build >= 500*time.Millisecond
+}
+
+// volRescanWhy is the full_rescan reason for the stage line.
+func volRescanWhy(st volimg.DeltaStats) string {
+	if st.Why == "" {
+		return ""
+	}
+	return " why=" + st.Why
 }
 
 // volIndexer builds a commit's file index: pt-volfs reads the changed inodes
@@ -103,6 +187,27 @@ func (v volScratchIO) WriteAt(p []byte, off int64) (int, error) {
 type volIndexer struct{ st volimg.BlockStore }
 
 func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResult, error) {
+	// What the walk keeps and the pages it writes count in the host's pool
+	// of index memory until the build returns: the commits of every mount
+	// and the late index share it. Under a commit's hold (vold
+	// Config.Hold) what the result keeps past the build stays charged to
+	// the commit (volKeptBytes).
+	outer := ctx
+	ctx, release := volimg.WithWalkHold(ctx)
+	defer release()
+	return x.build(ctx, outer, r)
+}
+
+func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold.IndexResult, err error) {
+	defer func() {
+		if err == nil {
+			// Kept before the walk is given back: the changed files go
+			// from the walk's charge to their chunk plan's (KeepPlan)
+			// with nothing that can refuse them in between.
+			volimg.KeepHeld(outer, volKeptBytes(res))
+			volimg.KeepPlan(outer, len(res.Files))
+		}
+	}()
 	// With no base index the delta has nothing to be relative to: it would
 	// list only the changed inodes and drop every unchanged path. Such a
 	// commit indexes the whole filesystem instead.
@@ -123,34 +228,41 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	if bs == 0 {
 		return vold.IndexResult{}, errors.New("pt-volfs reported no block size")
 	}
-	seen := map[uint64]bool{}
-	var blocks []uint64
-	for _, e := range r.Dirty {
-		for b := uint64(e.Off) / bs; b*bs < uint64(e.Off+e.Len); b++ {
-			if !seen[b] {
-				seen[b] = true
-				blocks = append(blocks, b)
-			}
-		}
-	}
-	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
 	var ops []volimg.EntryOp
 	var stats volimg.DeltaStats
+	var blocks []uint64
+	t0 := time.Now()
 	if base == nil {
-		if ops, err = volimg.FullIndex(fs, volimg.VidOf(r.CommitID)); err != nil {
+		if ops, err = volimg.FullIndex(ctx, fs, volimg.VidOf(r.CommitID)); err != nil {
 			return vold.IndexResult{}, fmt.Errorf("full index: %w", err)
 		}
 		stats.ChangedPaths = len(ops)
-	} else if ops, stats, err = volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID); err != nil {
-		return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
+	} else {
+		seen := map[uint64]bool{}
+		for _, e := range r.Dirty {
+			for b := uint64(e.Off) / bs; b*bs < uint64(e.Off+e.Len); b++ {
+				if !seen[b] {
+					seen[b] = true
+					blocks = append(blocks, b)
+				}
+			}
+		}
+		sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
+		if ops, stats, err = volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID); err != nil {
+			volLogIndexStages(r, base, time.Since(t0), 0, stats, err)
+			return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
+		}
 	}
+	tDiff := time.Since(t0)
 	ops = volDropTransient(ops)
-	adopted := volAdoptOps(ops, r.Adopt)
+	adopted := volAdoptOps(ops, r.Adopt, volOwnSinceBase(ctx, base, blocks, bs))
 	sfs, err := fs.StatFS()
 	if err != nil {
 		return vold.IndexResult{}, err
 	}
+	t1 := time.Now()
 	idx, ups, err := volimg.BuildIndex(ctx, x.st, r.Org, base, ops)
+	volLogIndexStages(r, base, tDiff, time.Since(t1), stats, err)
 	if err != nil {
 		return vold.IndexResult{}, fmt.Errorf("build index: %w", err)
 	}
@@ -166,10 +278,14 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	}
 	adopted = append(adopted, settled...)
 	_, lfErr := fs.Stat(volimg.LostFound)
-	res := vold.IndexResult{Adopted: adopted, Removed: removed, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
+	res = vold.IndexResult{Adopted: adopted, Removed: removed, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
-	if base != nil && len(r.Adopt) > 0 {
-		res.ForeignOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt)
+	if base != nil {
+		res.ForeignOnly, res.FoldersOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt, r.Drive)
+	}
+	res.Unchanged = base != nil && len(ops) == 0 && len(removed) == 0
+	if r.Files {
+		res.Files = volChangedFiles(ops)
 	}
 	if r.DriveLog {
 		gone := map[string]bool{}
@@ -198,6 +314,21 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	return res, nil
 }
 
+// volKeptBytes is about what an index result holds past its build: the
+// pages it hands back unstored, the changed files' extents a format 2 commit
+// chunks from, and the drive log's changes.
+func volKeptBytes(r vold.IndexResult) int64 {
+	n := int64(len(r.Root))
+	for _, p := range r.Pages {
+		n += int64(len(p))
+	}
+	for _, f := range r.Files {
+		n += 48 + 24*int64(len(f.Extents))
+	}
+	n += 256 * int64(len(r.LogChanges))
+	return n
+}
+
 // volJournal replays the ext4 journal of an epoch taken without a guest
 // freeze, into a scratch overlay the commit publishes with it. The journal is
 // guest-written: the replay is bounded in what it may rewrite (the scratch),
@@ -212,9 +343,10 @@ const (
 func (volJournal) Replay(ctx context.Context, sc *vold.Scratch, helper string) error {
 	ctx, cancel := context.WithTimeout(ctx, volReplayWall)
 	defer cancel()
-	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, ReplayJournal: true, CPUSeconds: volReplayCPU}, volScratchIO{ctx: ctx, sc: sc})
+	img := volScratchIO{ctx: ctx, sc: sc, failed: new(atomic.Pointer[error])}
+	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, ReplayJournal: true, CPUSeconds: volReplayCPU}, img)
 	if err != nil {
-		return err
+		return vold.ReplayVerdict(ctx, err, img.imageErr())
 	}
 	return fs.Close()
 }
@@ -240,8 +372,9 @@ func volDropTransient(ops []volimg.EntryOp) []volimg.EntryOp {
 // version's vid, while it is still exactly as the sync left it (same size,
 // same mtime to the millisecond, and the same inode when the sync knew it).
 // It returns every adopted path the ops
-// decided, adopted or not.
-func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
+// decided, adopted or not. An entry own reports true for is the mount's own
+// whatever its record says (see volOwnSinceBase); own may be nil.
+func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry, own func(*volimg.Entry) bool) []string {
 	if len(adopt) == 0 {
 		return nil
 	}
@@ -263,7 +396,7 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 		}
 		settled = append(settled, path)
 		e := op.Entry
-		if op.Del || e == nil {
+		if op.Del || e == nil || own != nil && own(e) {
 			continue
 		}
 		for _, a := range as {
@@ -277,6 +410,64 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 		}
 	}
 	return settled
+}
+
+// volOwnSinceBase reports an entry the commit's base already holds that a
+// record must not take as a copy: a file written since (volWrittenSinceBase),
+// or a folder the base holds as the same object (inode and generation). A
+// sync that only gave such a folder head's mode and owner, or wrote files
+// into it, made no copy of it: its record (volSyncedFolder) tells the drive
+// log's rmdir guard which version the guest holds, and the commit keeps the
+// folder as its own, its times moved. Taken as head's, a commit of synced-in
+// files carried no version of its own, and its merge refused it
+// (volgw checkOwnVersions). A guest's own change to the folder (its mode, an
+// owner) stays the mount's too. nil without a base.
+func volOwnSinceBase(ctx context.Context, base *volimg.Index, dirty []uint64, bs uint64) func(*volimg.Entry) bool {
+	if base == nil {
+		return nil
+	}
+	written := volWrittenSinceBase(ctx, base, dirty, bs)
+	return func(e *volimg.Entry) bool {
+		if e.Type != volimg.TypeDir {
+			return written != nil && written(e)
+		}
+		b, ok, err := base.Lookup(ctx, e.Path)
+		// A failed read leaves the record to decide, as before.
+		return err == nil && ok && b.Type == volimg.TypeDir && b.Ino == e.Ino && b.Igen == e.Igen
+	}
+}
+
+// volWrittenSinceBase reports a file the commit's base already holds, the
+// same inode at the same path, whose data blocks the commit wrote (dirty,
+// sorted fs blocks of bs bytes: the changes since base). A sync replaces a
+// file with a new inode, so the copy an adoption record names was in place
+// before the base was taken, and what was written into it since is the
+// guest's own write: a write in place whose inode did not change (a guest
+// killed after fdatasync, a lazytime mount) keeps the size, mtime, inode and
+// ctime the record matches. nil without a base or dirty blocks.
+func volWrittenSinceBase(ctx context.Context, base *volimg.Index, dirty []uint64, bs uint64) func(*volimg.Entry) bool {
+	if base == nil || len(dirty) == 0 || bs == 0 {
+		return nil
+	}
+	return func(e *volimg.Entry) bool {
+		if e.Type != volimg.TypeFile {
+			return false
+		}
+		wrote := false
+		for _, x := range e.Extents {
+			lo, hi := x.ImageOff/bs, (x.ImageOff+x.Len+bs-1)/bs
+			if i := sort.Search(len(dirty), func(i int) bool { return dirty[i] >= lo }); x.Len > 0 && i < len(dirty) && dirty[i] < hi {
+				wrote = true
+				break
+			}
+		}
+		if !wrote {
+			return false
+		}
+		b, ok, err := base.Lookup(ctx, e.Path)
+		// A failed read leaves the record to decide, as before.
+		return err == nil && ok && b.Type == volimg.TypeFile && b.Ino == e.Ino && b.Igen == e.Igen
+	}
 }
 
 // volRemovedCopies finds the placed copies (vold.AdoptEntry.PlacedAt) the
@@ -329,16 +520,30 @@ func volAdoptMatches(e *volimg.Entry, a vold.AdoptEntry) bool {
 		return e.Type == volimg.TypeDir && a.Ino != 0 && e.Ino == a.Ino
 	}
 	return (e.Type == volimg.TypeFile || e.Type == volimg.TypeSymlink) && int64(e.Size) == a.Size && e.MtimeNs/1_000_000 == a.MtimeMs &&
-		(a.Ino == 0 || e.Ino == a.Ino)
+		(a.Ino == 0 || e.Ino == a.Ino) && (a.CtimeNs == 0 || e.CtimeNs == a.CtimeNs)
 }
 
 // volForeignOnly reports whether a commit's delta (after volAdoptOps) holds
-// nothing of the mount's own: every file or link carries another commit's
-// vid (a copy a sync or the change log brought in, still as it was left), a
-// removal is one recorded as head's (Gone) or the old row of a path an
-// adopted copy replaced, and a directory changed only in its times, size or
-// link count (its children moved). Anything else, or no changes, is false.
-func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, adopt []vold.AdoptEntry) bool {
+// nothing of the mount's own: every file, link or directory carries another
+// commit's vid (a copy a sync or the change log brought in, still as it was
+// left; a folder a sync or the log made, adopted by its inode), a removal is
+// one recorded as head's (Gone) or the old row of a path an adopted copy
+// replaced, and a directory of the mount's own changed only in its times,
+// size or link count (its children moved). It needs at least one such copy
+// or removal; no changes is never foreign-only.
+//
+// A drive mount's delta of its own folders' times alone qualifies too
+// (foldersOnly): a sync or a change-log batch stages its copies beside their
+// paths before it records and renames them, so a commit taken in between
+// holds only the folders those temp files moved (the temp files are never
+// indexed). Merged, such a commit changes nothing at head (a drive merge
+// skips a folder whose times alone moved), yet as a queued job it held up
+// the mount's next foreign-only commit behind it. It holds no copy, though:
+// a guest's temp file made and removed between two commits looks the same,
+// so the control plane still takes it onto head when its base is head
+// (a lone writer stays on the fast path). A git-mode merge can bring such a
+// folder back where head removed it, so it is not foreign-only there.
+func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, adopt []vold.AdoptEntry, drive bool) (foreignOnly, foldersOnly bool) {
 	own := volimg.VidOf(commitID)
 	gone := map[string]bool{}
 	for _, a := range adopt {
@@ -352,34 +557,86 @@ func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryO
 			foreignPut[op.Entry.Path] = true
 		}
 	}
-	files := 0
+	foreign := 0
 	for _, op := range ops {
 		if op.Del {
 			if !gone[op.Path] && !foreignPut[op.Path] {
-				return false
+				return false, false
 			}
-			files++
+			foreign++
 			continue
 		}
 		e := op.Entry
 		if e == nil {
-			return false
-		}
-		if e.Type != volimg.TypeDir {
-			if e.Vid == own {
-				return false
-			}
-			files++
-			continue
+			return false, false
 		}
 		if e.Vid != own {
-			continue // a directory a copy brought in, adopted by its inode
+			foreign++ // a copy, or a folder a sync or the log made
+			continue
+		}
+		if e.Type != volimg.TypeDir {
+			return false, false
 		}
 		b, ok, err := base.Lookup(ctx, e.Path)
 		if err != nil || !ok || b.Type != volimg.TypeDir || b.Mode != e.Mode || b.UID != e.UID || b.GID != e.GID ||
 			b.Ino != e.Ino || b.Igen != e.Igen || !bytes.Equal(b.Xattrs, e.Xattrs) {
-			return false
+			return false, false
 		}
 	}
-	return files > 0
+	if foreign > 0 {
+		return true, false
+	}
+	if drive && len(ops) > 0 {
+		return true, true
+	}
+	return false, false
+}
+
+// volChangedFiles lists the regular files an index delta writes, with their
+// extents, once per inode (hard links share their data).
+func volChangedFiles(ops []volimg.EntryOp) []vold.FileExtents {
+	seen := map[uint64]bool{}
+	var out []vold.FileExtents
+	for _, op := range ops {
+		e := op.Entry
+		if op.Del || e == nil || e.Type != volimg.TypeFile || len(e.Extents) == 0 || seen[e.Ino] {
+			continue
+		}
+		seen[e.Ino] = true
+		fe := vold.FileExtents{Ino: e.Ino, Extents: make([]vold.FileExtent, len(e.Extents))}
+		for i, x := range e.Extents {
+			fe.Extents[i] = vold.FileExtent{FileOff: int64(x.FileOff), ImageOff: int64(x.ImageOff), Len: int64(x.Len)}
+		}
+		out = append(out, fe)
+	}
+	return out
+}
+
+// volWalkBudget sizes the index walk budget of this process (volimg) from
+// host.env and the host's memory, and returns it. Walks also stop at half
+// the memory the host can spare when they start (ErrWalkBusy, retried).
+func volWalkBudget() int64 {
+	n := volWalkBytes(parseEnvInt("PT_VOL_WALK_MAX_MIB", 0), parseEnvInt("PT_VOL_WALK_MAX_PATH_MIB", 0), memTotalBytes())
+	volimg.SetMaxWalkBytes(n)
+	volimg.SetWalkSpare(memAvailableBytes)
+	return n
+}
+
+// volWalkPathFactor maps PT_VOL_WALK_MAX_PATH_MIB, the cap in path bytes
+// the budget replaced, onto the budget: a kept path costs about 16 times its
+// bytes at 64-byte paths, less for longer ones.
+const volWalkPathFactor = 16
+
+// volWalkBytes is the walk budget: PT_VOL_WALK_MAX_MIB as set, else an
+// eighth of the host's memory (volimg.WalkMemoryBytes). An old
+// PT_VOL_WALK_MAX_PATH_MIB, set to save a large tree, only ever raises it.
+func volWalkBytes(walkMiB, pathMiB int, memTotal int64) int64 {
+	if walkMiB > 0 {
+		return int64(walkMiB) << 20
+	}
+	n := volimg.WalkMemoryBytes(memTotal)
+	if pathMiB > 0 {
+		n = max(n, volWalkPathFactor*int64(pathMiB)<<20)
+	}
+	return n
 }

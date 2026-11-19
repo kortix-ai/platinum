@@ -86,7 +86,12 @@ test('the standalone write sites (restore, clone, fork) go through writeWithVsoc
 });
 
 test('the create transaction opts into vsock-collision retries', () => {
-  expect(SBX.includes('alsoRetry: isVsockCidCollision')).toBe(true);
+  // Terminal admission adds a classified rollback-only fallback. CID and
+  // pre-COMMIT connection failures remain retryable after that classification.
+  const retry = SBX.match(/alsoRetry: \(e\) => \{([\s\S]*?)\n    \} \}/)?.[1];
+  expect(retry).toBeDefined();
+  expect(retry!).toContain("terminalGates && (e?.code === 'PTA01' || e?.code === 'PTA04')");
+  expect(retry!).toContain('return isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e))');
 });
 
 test('no raw allocVsockCid write site remains in the handlers', () => {

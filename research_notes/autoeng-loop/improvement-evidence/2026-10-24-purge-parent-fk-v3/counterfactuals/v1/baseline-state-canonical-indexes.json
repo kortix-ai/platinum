@@ -1,0 +1,90 @@
+[
+  {
+    "indexname": "sandboxes_cells_idx",
+    "indexdef": "CREATE INDEX sandboxes_cells_idx ON public.sandboxes USING btree (org_id, worker) WHERE ((runtime = 'cell'::text) AND (deleted_at IS NULL))"
+  },
+  {
+    "indexname": "sandboxes_created_idx",
+    "indexdef": "CREATE INDEX sandboxes_created_idx ON public.sandboxes USING btree (created_at DESC) WHERE (deleted_at IS NULL)"
+  },
+  {
+    "indexname": "sandboxes_direct_tcp_idx",
+    "indexdef": "CREATE INDEX sandboxes_direct_tcp_idx ON public.sandboxes USING btree (host_id) WHERE ((deleted_at IS NULL) AND ((metadata -> 'exposures'::text) @? '$.*?(@.\"direct\" == true && @.\"protocol\" == \"tcp\")'::jsonpath))"
+  },
+  {
+    "indexname": "sandboxes_host_claimed_ip_idx",
+    "indexdef": "CREATE INDEX sandboxes_host_claimed_ip_idx ON public.sandboxes USING btree (host_id, internal_ip) WHERE ((deleted_at IS NULL) AND (internal_ip IS NOT NULL) AND (state = ANY (ARRAY['running'::text, 'starting'::text, 'resuming'::text, 'restoring'::text, 'stopping'::text, 'migrating'::text, 'stopped'::text, 'failed-start'::text, 'archived'::text])))"
+  },
+  {
+    "indexname": "sandboxes_host_vsock_cid_uniq",
+    "indexdef": "CREATE UNIQUE INDEX sandboxes_host_vsock_cid_uniq ON public.sandboxes USING btree (host_id, vsock_cid) WHERE ((deleted_at IS NULL) AND (vsock_cid IS NOT NULL))"
+  },
+  {
+    "indexname": "sandboxes_internal_ip_idx",
+    "indexdef": "CREATE INDEX sandboxes_internal_ip_idx ON public.sandboxes USING btree (internal_ip, host_id) WHERE ((deleted_at IS NULL) AND (internal_ip IS NOT NULL))"
+  },
+  {
+    "indexname": "sandboxes_live_disk_host_idx",
+    "indexdef": "CREATE INDEX sandboxes_live_disk_host_idx ON public.sandboxes USING btree (host_id) WHERE ((deleted_at IS NULL) AND (state <> ALL (ARRAY['failed-start'::text, 'archived'::text, 'archiving'::text, 'stopped'::text, 'deleted'::text])))"
+  },
+  {
+    "indexname": "sandboxes_live_disk_org_idx",
+    "indexdef": "CREATE INDEX sandboxes_live_disk_org_idx ON public.sandboxes USING btree (org_id) WHERE ((deleted_at IS NULL) AND (state <> ALL (ARRAY['failed-start'::text, 'archived'::text, 'archiving'::text, 'stopped'::text, 'deleted'::text])))"
+  },
+  {
+    "indexname": "sandboxes_lower_id_idx",
+    "indexdef": "CREATE INDEX sandboxes_lower_id_idx ON public.sandboxes USING btree (lower(id))"
+  },
+  {
+    "indexname": "sandboxes_org_created_idx",
+    "indexdef": "CREATE INDEX sandboxes_org_created_idx ON public.sandboxes USING btree (org_id, created_at DESC, id DESC) WHERE (deleted_at IS NULL)"
+  },
+  {
+    "indexname": "sandboxes_org_live_count_idx",
+    "indexdef": "CREATE INDEX sandboxes_org_live_count_idx ON public.sandboxes USING btree (org_id) WHERE (deleted_at IS NULL)"
+  },
+  {
+    "indexname": "sandboxes_org_name_uniq",
+    "indexdef": "CREATE UNIQUE INDEX sandboxes_org_name_uniq ON public.sandboxes USING btree (org_id, name) WHERE ((deleted_at IS NULL) AND (name IS NOT NULL))"
+  },
+  {
+    "indexname": "sandboxes_parent_idx",
+    "indexdef": "CREATE INDEX sandboxes_parent_idx ON public.sandboxes USING btree (org_id, parent_id) WHERE ((deleted_at IS NULL) AND (parent_id IS NOT NULL))"
+  },
+  {
+    "indexname": "sandboxes_pkey",
+    "indexdef": "CREATE UNIQUE INDEX sandboxes_pkey ON public.sandboxes USING btree (id)"
+  },
+  {
+    "indexname": "sandboxes_region_idx",
+    "indexdef": "CREATE INDEX sandboxes_region_idx ON public.sandboxes USING btree (region) WHERE (region IS NOT NULL)"
+  },
+  {
+    "indexname": "sandboxes_worker_associations_idx",
+    "indexdef": "CREATE INDEX sandboxes_worker_associations_idx ON public.sandboxes USING btree (org_id, worker) WHERE ((deleted_at IS NULL) AND (worker IS NOT NULL))"
+  },
+  {
+    "indexname": "sbx_backup_due_idx",
+    "indexdef": "CREATE INDEX sbx_backup_due_idx ON public.sandboxes USING btree (backup_state, last_backup_at)"
+  },
+  {
+    "indexname": "sbx_cell_peers_idx",
+    "indexdef": "CREATE INDEX sbx_cell_peers_idx ON public.sandboxes USING btree (host_id, org_id, id) WHERE ((deleted_at IS NULL) AND (state = 'running'::text) AND (runtime = 'cell'::text))"
+  },
+  {
+    "indexname": "sbx_forked_from_idx",
+    "indexdef": "CREATE INDEX sbx_forked_from_idx ON public.sandboxes USING btree (forked_from_id)"
+  },
+  {
+    "indexname": "sbx_host_state_idx",
+    "indexdef": "CREATE INDEX sbx_host_state_idx ON public.sandboxes USING btree (host_id, state)"
+  },
+  {
+    "indexname": "sbx_org_state_idx",
+    "indexdef": "CREATE INDEX sbx_org_state_idx ON public.sandboxes USING btree (org_id, state)"
+  },
+  {
+    "indexname": "sbx_template_id_idx",
+    "indexdef": "CREATE INDEX sbx_template_id_idx ON public.sandboxes USING btree (template_id)"
+  }
+]

@@ -1,0 +1,21 @@
+[package]
+name = "ptxp-move"
+description = "Moving this computer onto Platinum: scan, home migration, repository moves, agent memory re-keying, the manifest."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ptxp-ui.workspace = true
+ptxp-api.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

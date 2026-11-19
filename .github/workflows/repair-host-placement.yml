@@ -23,9 +23,14 @@ concurrency:
   group: repair-host-placement-${{ inputs.environment }}-${{ inputs.host }}
   cancel-in-progress: false
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   repair:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
     steps:

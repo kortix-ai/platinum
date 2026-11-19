@@ -1,0 +1,98 @@
+{
+  "authority": "Main explicitly required frozen source hash verification before V2 timing",
+  "checks": [
+    {
+      "path": "/tmp/pt-purge-fk-20261024-v2/harness.mjs",
+      "expected": "0f300b406ffa6d59bc8a48ba5cfb00bc6e39368047a32856b9a600dc2dc44ab4",
+      "actual": "0f300b406ffa6d59bc8a48ba5cfb00bc6e39368047a32856b9a600dc2dc44ab4",
+      "match": true
+    },
+    {
+      "path": "/tmp/pt-purge-fk-20261024-v2/capture.ts",
+      "expected": "943b2353e52ffc46c60a270cfaa91fde20d2091fa7ba00724a9634f4719252c5",
+      "actual": "943b2353e52ffc46c60a270cfaa91fde20d2091fa7ba00724a9634f4719252c5",
+      "match": true
+    },
+    {
+      "path": "/tmp/pt-purge-fk-20261024-v2/preregistration.json",
+      "expected": "1b53f831b2e63c5669b6cd2b219975a4da45d4417d8d86db84a7db18dd85379f",
+      "actual": "1b53f831b2e63c5669b6cd2b219975a4da45d4417d8d86db84a7db18dd85379f",
+      "match": true
+    },
+    {
+      "path": "/tmp/pt-purge-fk-20261024-v2/preregistration-guard-scope-amendment.json",
+      "expected": "fa69152bead6a0425b65b9a72120f4da42f03950989f6521adf1a8962c7b044e",
+      "actual": "fa69152bead6a0425b65b9a72120f4da42f03950989f6521adf1a8962c7b044e",
+      "match": true
+    },
+    {
+      "path": "/tmp/pt-purge-fk-20261024-v2/analyze.py",
+      "expected": "a65a50f9919662e4d42ba6d376db6d180ec9e08b1bb233b4a6159534b3da1ec4",
+      "actual": "a65a50f9919662e4d42ba6d376db6d180ec9e08b1bb233b4a6159534b3da1ec4",
+      "match": true
+    },
+    {
+      "path": "/tmp/pt-purge-fk-20261024-v2/run-comparisons.py",
+      "expected": "027692a22226b12ee2ade215047dfe7a686b24c90fc496003fd79a599fccd818",
+      "actual": "027692a22226b12ee2ade215047dfe7a686b24c90fc496003fd79a599fccd818",
+      "match": true
+    },
+    {
+      "path": "/tmp/pt-purge-fk-20261024-v2/production-query-audit154.json",
+      "expected": "de4536fbd3c74fcc697d204939c87c26ead6d10ed19171f9a932bd4545caefca",
+      "actual": "de4536fbd3c74fcc697d204939c87c26ead6d10ed19171f9a932bd4545caefca",
+      "match": true
+    },
+    {
+      "path": "/tmp/pt-purge-fk-20261024-v2/baseline-state-audit154.json",
+      "expected": "5c417e84d3746c6a1dac7be2be9b67f42d70efe1e0c4797e341d1a0a96360541",
+      "actual": "5c417e84d3746c6a1dac7be2be9b67f42d70efe1e0c4797e341d1a0a96360541",
+      "match": true
+    },
+    {
+      "path": "/tmp/pt-purge-fk-20261024-v2/baseline-state-audit154-preimages.json",
+      "expected": "623e776e4fddee97f2d5b82f2bfa482d4448666afaa98d6882f30d86dce1ba0d",
+      "actual": "623e776e4fddee97f2d5b82f2bfa482d4448666afaa98d6882f30d86dce1ba0d",
+      "match": true
+    },
+    {
+      "path": "/tmp/pt-purge-fk-20261024-v2/baseline-state-audit154-indexes.json",
+      "expected": "5003e73fd69b3969d0bd95160914e3a5b497f7d534dbb09e8d7aeefd10b639ca",
+      "actual": "5003e73fd69b3969d0bd95160914e3a5b497f7d534dbb09e8d7aeefd10b639ca",
+      "match": true
+    },
+    {
+      "path": "/tmp/pt-purge-fk-20261024-v2/canonical-operational-baseline.json",
+      "expected": "8d94b0a4d5ef7533d06cb866cb63bb6521665bc7d671f17917c20fac760d0186",
+      "actual": "8d94b0a4d5ef7533d06cb866cb63bb6521665bc7d671f17917c20fac760d0186",
+      "match": true
+    },
+    {
+      "path": "/tmp/pt-purge-fk-20261024-v2/mandatory-delayed-readiness-fixed-result.json",
+      "expected": "c105abf14d8f7ba8afa43ea73d0b93d1bac2fbe48c7279fa974636044fc06fa1",
+      "actual": "c105abf14d8f7ba8afa43ea73d0b93d1bac2fbe48c7279fa974636044fc06fa1",
+      "match": true
+    },
+    {
+      "path": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/src/reconciler.ts",
+      "expected": "e1de16e4335017ec8cc45c09dfd6d6f70acb35f49e39a78a79a8655dbbdf8200",
+      "actual": "e1de16e4335017ec8cc45c09dfd6d6f70acb35f49e39a78a79a8655dbbdf8200",
+      "match": true
+    },
+    {
+      "path": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/src/db/schema.ts",
+      "expected": "631376e013e9a864d6ca649bface7eb2c16300fdf8c39dd9a20dc6d5cc274f96",
+      "actual": "631376e013e9a864d6ca649bface7eb2c16300fdf8c39dd9a20dc6d5cc274f96",
+      "match": true
+    },
+    {
+      "path": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/drizzle/migrations/0154_sandbox_deletion_storage_audit.sql",
+      "expected": "929b60b03a6fa64a4f5c0d2303fbee1ee0888276ab8fd6ce3ab1201c1cd778f1",
+      "actual": "929b60b03a6fa64a4f5c0d2303fbee1ee0888276ab8fd6ce3ab1201c1cd778f1",
+      "match": true
+    }
+  ],
+  "allMatch": true,
+  "analyzerClock": "Each trace readinessBarrier/start/windowEnd and fixed local slots; no old global cadence.",
+  "epochGuard": "Exactly20samples/800writes/20cleanup, unchanged writep95<=50ms, plus all original gates."
+}

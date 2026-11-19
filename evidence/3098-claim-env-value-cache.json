@@ -1,0 +1,61 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "claim-env-value-cache",
+ "pr": 3098,
+ "commit": "3ebfdbb22820794e0ae8c234a91d539e299fba62",
+ "claim": "A by-reference env's big values come back as hashes the CP has cached: a repeat delivery of Kortix's 179 KB env reads 293 bytes instead of 183,456.",
+ "metrics": [
+  {
+   "name": "bytes the env read returns for a box whose big values the control plane has seen",
+   "unit": "bytes",
+   "before": 183456,
+   "after": 293,
+   "n": 1,
+   "where": "local",
+   "source": "apps/api/src/hostCommandEnv.value-cache.int.test.ts, db.execute spied around attachEnvByRef; before = hosts.env_value_hash_min_bytes 0 (the whole read main does), after = default 16384"
+  },
+  {
+   "name": "prod Kortix start, claim (picked_at) to the host's receipt of the command",
+   "unit": "ms p50",
+   "before": 90,
+   "after": null,
+   "n": 64,
+   "where": "prod",
+   "source": "host_commands picked_at vs the host-agent log line 'cmd ... op=sandbox.start' on 6 EU hosts, 13:10-13:50 UTC 2026-11-08; every other tenant 14 ms. After: measured once deployed"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/hostCommandEnv.value-cache.int.test.ts::comes back whole, and the second box with the same big values reads hashes, not the values",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=local-migrated-db bun test src/hostCommandEnv.value-cache.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With the old whole-env read (hosts.env_value_hash_min_bytes default 0) the second box's delivery returns 183,456 bytes (Expected < 10000) and the unseen-value test 183,438 (Expected < 100352): 2 of 3 fail. With the change 3/3 pass; create-env-by-ref 3/3 and start-carries-env 11/11 still pass."
+  },
+  {
+   "id": "verify/giga/checks_keyed_create.py::lifecycle.large_env_repeat_values",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 giga.py run --target lane --check lifecycle.large_env_repeat_values --parallel 1",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "A correctness check of the cached path: it also passes on main (the whole read delivers the right env). Lane 2026-11-08 14:11 on d308a830a: PASS, creates 910/800 ms, start 183 ms, every value's md5 intact in both guests and after stop/start."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "d308a830a9809c4631a2d7652c9c0510ef6fa2b7",
+   "result": "pass",
+   "detail": "lifecycle.large_env_repeat_values on the lane before the change (the reference): PASS; the PR runner runs it on this head (Benchmaxxer / dynamic).",
+   "source": "bench run 20261108T141106-f600e4"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod start and create claim hop after the change",
+   "why": "needs the deploy; the lane's database sits on loopback (netem 14 ms RTT), where a cold socket's window is not the cost it is on PlanetScale"
+  }
+ ],
+ "rollback": "PUT /internal/admin/config/hosts.env_value_hash_min_bytes 0 (the old whole read), or revert #3098. No schema, host or guest change."
+}

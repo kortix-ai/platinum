@@ -1,0 +1,78 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "single-writer-live-probe",
+ "pr": 2690,
+ "commit": "46bc5010b20449441ae70c8dde5c707719564d51",
+ "claim": "A create checks each mounted volume for a live root or exclusive mount and a second live mount with two partial-index probes instead of reading every live mount row.",
+ "metrics": [
+  {
+   "name": "prod: the single-writer read for a shared Kortix drive (1,245 live of 17,157 mount rows)",
+   "unit": "ms",
+   "before": 15.5,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T17:5xZ",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) on pt-cp of SELECT mount_path, exclusive FROM volume_mounts WHERE volume_id = 'vol_01M4RBV9FXQYVVPF7ECHSPKQNE' AND unmounted_at IS NULL: BitmapAnd over volume_mounts_volume_state_idx (17,157) + host_idx, 1,245 rows, 15.482 ms"
+  },
+  {
+   "name": "prod: buffers that read touched",
+   "unit": "buffers",
+   "before": 782,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T17:5xZ",
+   "source": "same EXPLAIN: shared hit=761 read=21"
+  },
+  {
+   "name": "prod: Kortix create wm_writer (assertSingleWriter) phase",
+   "unit": "ms",
+   "before": 70,
+   "n": 25,
+   "where": "prod",
+   "window": "2026-11-04T15:28Z/15:48Z",
+   "source": "pt-cp journal (read-only) [create-timing] org \u2026ETZ3FV: wm_writer p50 70 / p90 102"
+  }
+ ],
+ "tests": [
+  {
+   "id": "stallReadIndexes.int.test.ts: a create checks a mounted volume through the live partial indexes",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/stallReadIndexes.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the migration the plan reads volume_mounts_volume_state_idx and the case fails (7/8)"
+  },
+  {
+   "id": "rootVolume / exclusiveMounts / exclusiveMountsRoutes / rootVolumeForkMounts / commitLocks / deleteRace / warmOnOpen int",
+   "kind": "integration",
+   "command": "cd apps/api && run-int.sh over the 7 files",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: the same refusals, 63 tests"
+  },
+  {
+   "id": "verify/giga/checks_deep_volumes.py::volume.deep.mounts_rw_ro_two_sandboxes",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check volume.deep.mounts_rw_ro_two_sandboxes",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes either way: it proves one volume still mounts read-write and read-only in two sandboxes through the new check"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "46bc5010b20449441ae70c8dde5c707719564d51",
+   "result": "pass",
+   "detail": "stallReadIndexes.int 8/8 with the migration (7/8 without), single-writer int files 63/63, lint-migrations 17/17, pinned Bun 1.4.2",
+   "source": "local run-int.sh (postgres:16 tmpfs)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "Kortix create wm_writer after the deploy",
+   "why": "measured from [create-timing] once the migration and code are live"
+  }
+ ],
+ "rollback": "Revert the PR: the read fetches every live mount row again; the two partial indexes can stay or be dropped CONCURRENTLY."
+}

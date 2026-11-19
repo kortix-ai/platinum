@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -331,9 +331,53 @@ describe('a Dockerfile that mentions a terminal phrase is still retryable', () =
     expect(isTerminalBuildFailure('podman build: no space left on device',
       'STEP 1/2: RUN echo hi')).toBe(true);
   });
+});
 
-  test('a hung build with a clean log stays retryable', () => {
-    expect(isTerminalBuildFailure(HUNG, 'STEP 1/2: RUN apt-get update\nGet:1 ...')).toBe(false);
+// ── a step that hangs past the active ceiling is the tenant's step failing ───
+//
+// The host kills a build after 45 minutes of unpaused work (buildio.go
+// buildActiveCeiling). That kill was never a tenant fault, so no attempt was
+// billed: 3 x 45 minutes of build-fleet compute per build start for a
+// Dockerfile that never finishes. It stays retried (an apt mirror stall is the
+// case the retry exists for); the attempt that ends the build bills. Same text, two kills that
+// are still ours: the 90-minute wall backstop (the host froze the build for
+// guest boots) and a kill of our own tooling outside `podman build`.
+describe('a podman build killed at the active-time ceiling', () => {
+  const kill = (active: string, wall: string, step = 'podman build') =>
+    `${step}: build killed: exceeded active-time ceiling 45m0s (active≈${active}, wall=${wall}, paused excluded) — treated as hung; signal: killed`;
+  const HUNG = kill('45m0s', '45m0s');   // the production text, 2026-08-05
+  const APT = 'STEP 1/2: RUN apt-get update\nGet:1 http://archive.ubuntu.com/ubuntu jammy InRelease';
+
+  test('is the tenant\'s (the attempt that ends the build is billed) and still retried, for the apt-stall case', () => {
+    for (const msg of [HUNG, kill('45m3s', '46m10s'), kill('1h0m5s', '1h31m0s'),
+      `${kill('45m4s', '45m9s')} — Error: building at STEP "RUN ./run-forever.sh"`]) {
+      expect(isTerminalBuildFailure(msg, APT), msg).toBe(false);
+      expect(isTenantBuildFault(msg, APT), msg).toBe(true);
+      expect(isTenantBuildFault(msg, null), msg).toBe(true);
+    }
+  });
+
+  test('the wall backstop with active time under the ceiling stays ours: retried, free', () => {
+    for (const msg of [kill('20m4s', '1h30m5s'), kill('44m59s', '1h30m1s')]) {
+      expect(isTerminalBuildFailure(msg, APT), msg).toBe(false);
+      expect(isTenantBuildFault(msg, APT), msg).toBe(false);
+    }
+  });
+
+  test('a kill of our tooling outside podman build stays ours', () => {
+    for (const step of ['template build failed', 'rootfs build', 'extract build context', 'nixpacks generate',
+      'git clone failed (private repo without/with a bad token, or ref missing)']) {
+      const msg = kill('45m2s', '45m9s', step);
+      expect(isTerminalBuildFailure(msg, ''), step).toBe(false);
+      expect(isTenantBuildFault(msg, ''), step).toBe(false);
+    }
+  });
+
+  test('tenant output cannot forge it, in the log or as a detail after the host\'s error', () => {
+    expect(isTenantBuildFault('podman: exit status 125', `RUN echo\n${HUNG}`)).toBe(false);
+    expect(isTerminalBuildFailure('podman: exit status 125', `RUN echo\n${HUNG}`)).toBe(false);
+    expect(isTenantBuildFault(`rootfs build: exit status 1 — ${HUNG}`, null)).toBe(false);
+    expect(isTenantBuildFault(`podman build: exit status 125 — ${HUNG}`, null)).toBe(false);
   });
 });
 
@@ -374,7 +418,7 @@ describe('no denylist pattern can be tripped by echoed Dockerfile source', () =>
         `STEP 2/9: RUN if [ -z "$OK" ]; then echo "${p.sample}" >&2; exit 1; fi`,
         'Get:1 http://archive.ubuntu.com/ubuntu jammy InRelease [270 kB]',
       ].join('\n');
-      expect(isTerminalBuildFailure('podman build: build killed: exceeded active-time ceiling', logs)).toBe(false);
+      expect(isTerminalBuildFailure('podman build: exit status 1', logs)).toBe(false);
     });
 
     test(`[${p.name}] is still CAUGHT in real builder output`, () => {
@@ -565,6 +609,24 @@ describe("a tenant's unusable image or repo is their problem, not a page", () =>
     }
   });
 
+  // PROD 2026-10-19/20, seven pages: a tenant's base image on ghcr.io that
+  // ghcr will not hand an anonymous pull token for (private or deleted). The
+  // registry answers 403 DENIED at the token endpoint, so podman never reaches
+  // the manifest and prints only the status, not the "requested access" body.
+  const GHCR_DENIED = [
+    'STEP 1/9: FROM ghcr.io/get-convex/convex-dashboard@sha256:f85cf0d0448b9c835ae3df5c7c1c6f0145dd4c8f0f92eb0245daf304efdd9f1a',
+    'Error: creating build container: initializing source docker://ghcr.io/get-convex/convex-dashboard@sha256:f85cf0d0448b9c835ae3df5c7c1c6f0145dd4c8f0f92eb0245daf304efdd9f1a: Requesting bearer token: invalid status code from registry 403 (Forbidden)',
+    '[build failed] podman build: exit status 125',
+  ].join('\n');
+
+  test('a registry that refuses the pull token is theirs, and terminal', () => {
+    expect(isTenantBuildFault('podman build: exit status 125', GHCR_DENIED)).toBe(true);
+    expect(isTerminalBuildFailure('podman build: exit status 125', GHCR_DENIED)).toBe(true);
+    // A token endpoint that is down or throttling is not their input.
+    const flaky = GHCR_DENIED.replace('403 (Forbidden)', '503 (Service Unavailable)');
+    expect(isTenantBuildFault('podman build: exit status 125', flaky)).toBe(false);
+  });
+
   test('but OUR missing registry config is still OURS and must page', () => {
     // #499: the host lacked unqualified-search-registries. Same exit 125, same
     // "creating build container" prefix — and entirely our fault. Misfiling this
@@ -625,4 +687,41 @@ describe('isTransientCasGcAbort', () => {
     expect(isTransientCasGcAbort('cas.gc', 'cas.gc: live set is empty after fetching 12 manifests — refusing to sweep')).toBe(false);
     expect(isTransientCasGcAbort('sandbox.backup', stall)).toBe(false);
   });
+});
+
+// A build context that is not a .tar.gz fails in `tar -xzf` before podman
+// runs (templates.go). The context object is immutable per upload, so every
+// retry downloads the same bytes and fails the same way: 3 attempts, then
+// "(retries exhausted)" paging as ours.
+describe('a corrupt build context is the tenant\'s input, and terminal', () => {
+  const CORRUPT = [
+    'extract build context: exit status 2: gzip: stdin: invalid compressed data--format violated\ntar: Child returned status 1\ntar: Error is not recoverable: exiting now',
+    'extract build context: exit status 2: gzip: stdin: not in gzip format\ntar: Child returned status 1',
+    'extract build context: exit status 2: tar: Unexpected EOF in archive\ngzip: stdin: unexpected end of file',
+    'extract build context: exit status 2: tar: This does not look like a tar archive\ntar: Exiting with failure status due to previous errors',
+  ];
+
+  test('not retried, and filed as theirs', () => {
+    for (const msg of CORRUPT) {
+      expect(isTerminalBuildFailure(msg, `[build failed] ${msg}`), msg.slice(0, 60)).toBe(true);
+      expect(isTenantBuildFault(msg, null), msg.slice(0, 60)).toBe(true);
+    }
+  });
+
+  test('a context that never arrived is still retried', () => {
+    const download = 'download build context build-contexts/01J.tar.gz: s3.download GET: connection reset by peer';
+    expect(isTerminalBuildFailure(download, null)).toBe(false);
+    expect(isTenantBuildFault(download, null)).toBe(false);
+  });
+});
+
+// Lineage health (buildScheduler.ts) holds a failure against the host it ran
+// on. A terminal failure of the input fails on every host and must not; one
+// that can be a single host's fault must.
+test('only terminal failures a host can cause count against the host', () => {
+  const hostCaused = TERMINAL_BUILD_PATTERNS.filter((p) => p.host).map((p) => p.name).sort();
+  expect(hostCaused).toEqual(['base_image_unusable', 'boot_test', 'disk_full', 'eperm_or_arch']);
+  for (const p of TERMINAL_BUILD_PATTERNS) expect(isDeterministicInputFailure(null, p.sample), p.name).toBe(!p.host);
+  // A RUN step exiting 1 is retried, and broken egress looks exactly like it.
+  expect(isDeterministicInputFailure(null, 'Error: building at STEP "RUN apt-get update": while running runtime: exit status 1')).toBe(false);
 });

@@ -1,0 +1,36 @@
+{
+  // One Worker that touches every binding and runtime API celld 0.6.2 ships.
+  // Each /t/<area> route runs its own checks and answers {ok, checks}; the
+  // runner (../run.mjs) only reads verdicts. Nothing here is Platinum-specific:
+  // the same project deploys to Cloudflare with `wrangler deploy`.
+  "name": "parity",
+  "main": "src/index.js",
+  "compatibility_date": "2026-08-18",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": { "PARITY_VAR": "parity-v1" },
+  "durable_objects": {
+    "bindings": [
+      { "name": "PROBE", "class_name": "Probe" },
+      { "name": "SOCK", "class_name": "Sock" },
+      { "name": "SUPERVISOR", "class_name": "Supervisor" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Probe", "Sock", "Supervisor"] }],
+  "kv_namespaces": [{ "binding": "KV", "id": "parity-kv" }],
+  "r2_buckets": [{ "binding": "R2", "bucket_name": "parity-r2" }],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "parity", "database_id": "7e0c1f2a-0000-4000-8000-000000000001" }
+  ],
+  "queues": {
+    "producers": [{ "binding": "Q", "queue": "parity-q" }],
+    "consumers": [
+      { "queue": "parity-q", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 2, "dead_letter_queue": "parity-dlq" },
+      { "queue": "parity-dlq", "max_batch_size": 10, "max_batch_timeout": 1 }
+    ]
+  },
+  "workflows": [{ "binding": "WF", "name": "parity-wf", "class_name": "ParityFlow" }],
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "services": [{ "binding": "SVC", "service": "parity-svc" }],
+  "triggers": { "crons": ["* * * * *"] },
+  "assets": { "directory": "./public", "binding": "ASSETS" }
+}

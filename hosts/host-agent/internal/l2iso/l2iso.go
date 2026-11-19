@@ -160,7 +160,15 @@ const (
 	// CounterSpoofND counts neighbour advertisements claiming an address the
 	// TAP does not own: the IPv6 form of a forged ARP reply.
 	CounterSpoofND = "c_spoof_nd"
+	// CounterSpoofEtherType counts frames from a TAP that are not IPv4, ARP
+	// or IPv6: VLAN-tagged ones above all (see AntispoofRules).
+	CounterSpoofEtherType = "c_spoof_etype"
 )
+
+// etherTypeCommentPrefix marks the anti-spoof chain's EtherType allowlist.
+// The rest of the comment is a hash of the rule text (EtherTypeTag), which
+// is how VerifyAntispoof tells this rule from an older chain without it.
+const etherTypeCommentPrefix = "pt-etype "
 
 // Guest IPv6 addressing (see the package comment).
 const (
@@ -432,15 +440,51 @@ func L3Ruleset(e IP6Egress) string {
 	return b.String()
 }
 
+// antispoofVerdict is the anti-spoof rules' verdict: none in audit mode, so
+// the rules only count.
+func antispoofVerdict(mode Mode) string {
+	if mode == ModeAudit {
+		return ""
+	}
+	return " drop"
+}
+
+// etherTypeRule is the anti-spoof chain's first rule, without its comment.
+func etherTypeRule(mode Mode) string {
+	return fmt.Sprintf("iifname %q ether type != { ip, arp, ip6 } counter name %s%s",
+		TapPrefix, CounterSpoofEtherType, antispoofVerdict(mode))
+}
+
+// EtherTypeTag is the comment the EtherType allowlist carries in mode: a hash
+// of its exact text, so a chain programmed for the other mode, or by an agent
+// that predates the rule, does not verify.
+func EtherTypeTag(mode Mode) string {
+	sum := sha256.Sum256([]byte(etherTypeRule(mode)))
+	return etherTypeCommentPrefix + hex.EncodeToString(sum[:4])
+}
+
 // AntispoofRules returns the bodies of the anti-spoof rules, i.e. everything
 // after `add rule bridge pt_l2_v1 antispoof`. In audit mode the verdict is
 // omitted so the rule only counts.
+//
+// THE ETHERTYPE ALLOWLIST IS FIRST, and it is what the others rest on. Each
+// address rule begins by matching its EtherType (`ether type ip`, `ether type
+// arp`, ...), and nft reads `ether type` as the frame carries it, so an
+// 802.1Q frame (0x8100, even VLAN 0, a bare priority tag) or an 802.1ad /
+// 0x9100 QinQ one matched none of them: only the MAC rule applied. The host
+// then strips a VLAN-0 tag and hands the inner packet to its own stack.
+// Proven on a Dev and a prod host (2026-11-16): an ICMP echo to 10.42.0.1
+// from a forged 10.42.255.254, sent over AF_PACKET, drew no ARP who-has for
+// the forged source untagged (dropped here) and one per packet with a VLAN-0
+// tag (it reached the host's IP stack). The ARP and IPv6 rules start with
+// the same match, so a tagged ARP reply claiming a neighbour's address was
+// not read by them either. Guests on the flat 10.42/16 network send IPv4,
+// ARP and IPv6 only; anything else from a TAP is dropped before any other
+// rule reads it, and counted as what it is.
 func AntispoofRules(mode Mode) []string {
-	verdict := " drop"
-	if mode == ModeAudit {
-		verdict = ""
-	}
+	verdict := antispoofVerdict(mode)
 	return []string{
+		fmt.Sprintf("%s comment %q", etherTypeRule(mode), EtherTypeTag(mode)),
 		fmt.Sprintf("iifname %q ether type ip meta iifname . ip saddr != @%s counter name %s%s",
 			TapPrefix, SetTapIP, CounterSpoofIP, verdict),
 		fmt.Sprintf("iifname %q ether type arp meta iifname . arp saddr ip != @%s counter name %s%s",
@@ -461,9 +505,15 @@ func AntispoofRules(mode Mode) []string {
 
 // AntispoofScript flushes the anti-spoof chain and re-adds the rules in ONE
 // transaction, so the chain is never partially populated.
+//
+// It declares the EtherType rule's counter itself, not L2Ruleset: on a
+// running host the bridge table verifies, so L2Ruleset is not re-applied, and
+// a rule naming a counter that does not exist fails the whole transaction.
+// `add counter` keeps an existing counter's count, as L2Ruleset relies on.
 func AntispoofScript(mode Mode) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "flush chain bridge %s %s\n", BridgeTable, AntispoofChain)
+	fmt.Fprintf(&b, "add counter bridge %s %s\n", BridgeTable, CounterSpoofEtherType)
 	for _, r := range AntispoofRules(mode) {
 		fmt.Fprintf(&b, "add rule bridge %s %s %s\n", BridgeTable, AntispoofChain, r)
 	}
@@ -562,11 +612,7 @@ func MACToIP(mac string) (ip string, ipNum int, ok bool) {
 // quarantine the fleet.
 type Doc struct {
 	Nftables []struct {
-		Set *struct {
-			Name string          `json:"name"`
-			Type json.RawMessage `json:"type"`
-			Elem []json.RawMessage
-		} `json:"set"`
+		Set   *docSet `json:"set"`
 		Chain *struct {
 			Name string `json:"name"`
 			Type string `json:"type"`
@@ -579,6 +625,28 @@ type Doc struct {
 			Comment string            `json:"comment"`
 		} `json:"rule"`
 	} `json:"nftables"`
+}
+
+// docSet is one set of the document. Size, Timeout (seconds) and Flags stay raw
+// so that a shape this package does not expect fails only the one check that
+// reads them (verifyBuildPeerSet), never Parse, which every guard depends on.
+type docSet struct {
+	Name    string          `json:"name"`
+	Type    json.RawMessage `json:"type"`
+	Elem    []json.RawMessage
+	Size    json.RawMessage `json:"size"`
+	Timeout json.RawMessage `json:"timeout"`
+	Flags   json.RawMessage `json:"flags"`
+}
+
+// set returns the named set, or nil.
+func (d *Doc) set(name string) *docSet {
+	for _, it := range d.Nftables {
+		if it.Set != nil && it.Set.Name == name {
+			return it.Set
+		}
+	}
+	return nil
 }
 
 // Parse decodes `nft -j list table ...` output.
@@ -668,6 +736,25 @@ func parseElem(raw json.RawMessage) (Elem, bool) {
 	return Elem{}, false
 }
 
+// HasChain reports whether a chain of this name exists in the document, base
+// chain or not. Used by the build-egress glue to tear down a stale chain on a
+// host that no longer has the build slice.
+func (d *Doc) HasChain(name string) bool {
+	for _, it := range d.Nftables {
+		if it.Chain != nil && it.Chain.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// HasSet reports whether a set of this name exists in the document. The
+// build-egress glue uses it to tear down the peer set with its chains.
+func (d *Doc) HasSet(name string) bool {
+	_, ok := d.setKeyType(name)
+	return ok
+}
+
 // chainSpec reports a base chain's hook and priority.
 func (d *Doc) chainSpec(name string) (hook string, prio int, exists, isBase bool) {
 	for _, it := range d.Nftables {
@@ -686,20 +773,63 @@ func (d *Doc) chainSpec(name string) (hook string, prio int, exists, isBase bool
 // expression list ends in a drop verdict.
 func (d *Doc) hasDropRule(chain string) bool {
 	for _, it := range d.Nftables {
-		if it.Rule == nil || it.Rule.Chain != chain {
-			continue
-		}
-		for _, e := range it.Rule.Expr {
-			var m map[string]json.RawMessage
-			if json.Unmarshal(e, &m) != nil {
-				continue
-			}
-			if _, ok := m["drop"]; ok {
-				return true
-			}
+		if it.Rule != nil && it.Rule.Chain == chain && exprDrops(it.Rule.Expr) {
+			return true
 		}
 	}
 	return false
+}
+
+// exprDrops reports whether a rule's expression list holds a drop verdict.
+func exprDrops(expr []json.RawMessage) bool {
+	for _, e := range expr {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(e, &m) != nil {
+			continue
+		}
+		if _, ok := m["drop"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// firstRule returns the expressions and comment of CHAIN's first rule.
+func (d *Doc) firstRule(chain string) (expr []json.RawMessage, comment string, ok bool) {
+	for _, it := range d.Nftables {
+		if it.Rule != nil && it.Rule.Chain == chain {
+			return it.Rule.Expr, it.Rule.Comment, true
+		}
+	}
+	return nil, "", false
+}
+
+// VerifyAntispoof reports whether the anti-spoof chain holds what
+// AntispoofScript(mode) programs: as many rules as AntispoofRules, the
+// EtherType allowlist FIRST and only once, and, enforcing, dropping. A rule
+// count alone passed a chain an older agent armed, which lacks the
+// allowlist. First, so a tagged frame is counted as one and no rule ever
+// placed ahead of it can let one through. ensureAntispoof re-applies the
+// chain while this fails, and reports anti-spoof armed only once the
+// read-back passes it.
+func VerifyAntispoof(d *Doc, mode Mode) error {
+	chain := fmt.Sprintf("chain bridge %s %s", BridgeTable, AntispoofChain)
+	if n, want := d.RuleCount(AntispoofChain), len(AntispoofRules(mode)); n != want {
+		return fmt.Errorf("%s holds %d rules, want %d", chain, n, want)
+	}
+	tag := EtherTypeTag(mode)
+	if err := d.verifyTaggedPrefix(AntispoofChain, etherTypeCommentPrefix, []string{etherTypeRule(mode)},
+		func([]string) string { return tag }); err != nil {
+		return fmt.Errorf("%s: EtherType allowlist: %w", chain, err)
+	}
+	expr, comment, _ := d.firstRule(AntispoofChain)
+	if comment != tag {
+		return fmt.Errorf("%s: the EtherType allowlist is not the first rule", chain)
+	}
+	if mode == ModeEnforce && !exprDrops(expr) {
+		return fmt.Errorf("%s: the EtherType allowlist does not drop", chain)
+	}
+	return nil
 }
 
 // hasSetAcceptBeforeDrop reports whether CHAIN holds a rule that matches

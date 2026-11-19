@@ -5,6 +5,12 @@ control plane. Only that control plane may dial the sandbox's host, so the
 handle pins itself to it, while the client object keeps using the global
 endpoint for everything region-agnostic. On a single-region deployment
 ``api_url`` is absent or equal to the client's URL and nothing changes.
+
+Fixture hosts mirror production (api.platinum.dev <-> us-east.api.platinum.dev)
+on the reserved .test TLD. They were https://api.platinum.test <-> https://us-east.api.platinum.test: a
+cleartext pin to an unrelated domain, which the SDK no longer hands a bearer
+to (security review 2026-10-22; rule in ``platinum._pinnable_origin``, pinned
+by tests/test_origin_pin.py). What each test asserts is unchanged.
 """
 import asyncio
 import json
@@ -14,7 +20,7 @@ import httpx
 from platinum import Platinum
 from platinum.aio import AsyncPlatinum
 
-US = "http://us-east.example"
+US = "https://us-east.api.platinum.test"
 
 
 def _row(**extra):
@@ -38,47 +44,47 @@ def _recording(api_url=None):
 
 def test_create_pins_the_handle_and_leaves_the_client_on_the_apex():
     handler, calls = _recording(api_url=US)
-    dn = Platinum(token="tok", api_url="http://apex", transport=httpx.MockTransport(handler))
+    dn = Platinum(token="tok", api_url="https://api.platinum.test", transport=httpx.MockTransport(handler))
     sbx = dn.sandboxes.create(template="t")
     sbx.pause()                       # per-sandbox → the owning region
     dn.sandboxes.list()               # region-agnostic → the apex
     assert [(m, u) for m, u, _ in calls] == [
-        ("POST", "http://apex/v1/sandboxes"),
+        ("POST", "https://api.platinum.test/v1/sandboxes"),
         ("POST", f"{US}/v1/sandboxes/sbx_01/pause"),
-        ("GET", "http://apex/v1/sandboxes"),
+        ("GET", "https://api.platinum.test/v1/sandboxes"),
     ]
     assert sbx._c.api_url == US
-    assert dn.api_url == "http://apex"
+    assert dn.api_url == "https://api.platinum.test"
     # the pinned view shares the session, so the bearer travels with it
     assert calls[1][2] == "Bearer tok"
 
 
 def test_connect_pins_the_same_way():
     handler, calls = _recording(api_url=US)
-    dn = Platinum(token="tok", api_url="http://apex", transport=httpx.MockTransport(handler))
+    dn = Platinum(token="tok", api_url="https://api.platinum.test", transport=httpx.MockTransport(handler))
     sbx = dn.sandboxes.connect("sbx_01")
     sbx.pause()
-    assert [u for _, u, _ in calls] == ["http://apex/v1/sandboxes/sbx_01", f"{US}/v1/sandboxes/sbx_01/pause"]
+    assert [u for _, u, _ in calls] == ["https://api.platinum.test/v1/sandboxes/sbx_01", f"{US}/v1/sandboxes/sbx_01/pause"]
 
 
 def test_single_region_is_untouched():
     handler, calls = _recording()
-    dn = Platinum(token="tok", api_url="http://apex", transport=httpx.MockTransport(handler))
+    dn = Platinum(token="tok", api_url="https://api.platinum.test", transport=httpx.MockTransport(handler))
     sbx = dn.sandboxes.create(template="t")
     sbx.pause()
     assert sbx._c is dn
-    assert all(u.startswith("http://apex/") for _, u, _ in calls)
+    assert all(u.startswith("https://api.platinum.test/") for _, u, _ in calls)
 
 
 def test_for_origin_is_a_view():
     handler, _ = _recording()
-    dn = Platinum(token="tok", api_url="http://apex", transport=httpx.MockTransport(handler))
+    dn = Platinum(token="tok", api_url="https://api.platinum.test", transport=httpx.MockTransport(handler))
     assert dn._for_origin(None) is dn
     assert dn._for_origin("") is dn
-    assert dn._for_origin("http://apex/") is dn
-    pinned = dn._for_origin("http://elsewhere/")
+    assert dn._for_origin("https://api.platinum.test/") is dn
+    pinned = dn._for_origin("https://elsewhere.platinum.test/")
     assert pinned is not dn
-    assert pinned.api_url == "http://elsewhere"
+    assert pinned.api_url == "https://elsewhere.platinum.test"
     assert pinned._http is dn._http
     assert pinned.token == dn.token
 
@@ -92,14 +98,14 @@ def test_async_create_pins_too():
         return httpx.Response(200, json=body)
 
     async def go():
-        async with AsyncPlatinum(token="tok", api_url="http://apex", transport=httpx.MockTransport(handler)) as dn:
+        async with AsyncPlatinum(token="tok", api_url="https://api.platinum.test", transport=httpx.MockTransport(handler)) as dn:
             sbx = await dn.sandboxes.create(template="t")
             await sbx.pause()
             assert sbx._c.api_url == US
-            assert dn.api_url == "http://apex"
+            assert dn.api_url == "https://api.platinum.test"
 
     asyncio.run(go())
-    assert calls == [("POST", "http://apex/v1/sandboxes"), ("POST", f"{US}/v1/sandboxes/sbx_01/pause")]
+    assert calls == [("POST", "https://api.platinum.test/v1/sandboxes"), ("POST", f"{US}/v1/sandboxes/sbx_01/pause")]
 
 
 def test_pause_waits_until_settled():
@@ -117,7 +123,7 @@ def test_pause_waits_until_settled():
             return httpx.Response(200, json=_row(state="stopping" if len(gets) < 2 else "stopped"))
         return httpx.Response(200, json=_row())
 
-    dn = Platinum(token="tok", api_url="http://apex", transport=httpx.MockTransport(handler))
+    dn = Platinum(token="tok", api_url="https://api.platinum.test", transport=httpx.MockTransport(handler))
     sbx = dn.sandboxes.create(template="t")
     sbx.pause()
     assert len(gets) == 2
@@ -134,7 +140,7 @@ def _lifecycle_handler(calls):
 
 
 _LIFECYCLE = [
-    "GET http://apex/v1/sandboxes/sbx_01",
+    "GET https://api.platinum.test/v1/sandboxes/sbx_01",
     f"GET {US}/v1/sandboxes/sbx_01",
     f"GET {US}/v1/sandboxes/sbx_01",
     f"POST {US}/v1/sandboxes/sbx_01/exec",
@@ -148,7 +154,7 @@ def test_every_call_through_the_handle_reaches_the_owning_region():
     # refresh / wait_running / wait_state / delete went to the global endpoint:
     # +120-200 ms per call for a US sandbox (measured on prod 2026-10-04).
     calls = []
-    dn = Platinum(token="tok", api_url="http://apex", transport=httpx.MockTransport(_lifecycle_handler(calls)))
+    dn = Platinum(token="tok", api_url="https://api.platinum.test", transport=httpx.MockTransport(_lifecycle_handler(calls)))
     sbx = dn.sandboxes.connect("sbx_01")
     sbx.refresh()
     sbx.wait_running(timeout=1)
@@ -156,14 +162,14 @@ def test_every_call_through_the_handle_reaches_the_owning_region():
     sbx.delete()
     assert calls == _LIFECYCLE
     assert sbx._c.sandboxes._c is sbx._c
-    assert dn.api_url == "http://apex"
+    assert dn.api_url == "https://api.platinum.test"
 
 
 def test_async_every_call_through_the_handle_reaches_the_owning_region():
     calls = []
 
     async def go():
-        async with AsyncPlatinum(token="tok", api_url="http://apex",
+        async with AsyncPlatinum(token="tok", api_url="https://api.platinum.test",
                                  transport=httpx.MockTransport(_lifecycle_handler(calls))) as dn:
             sbx = await dn.sandboxes.connect("sbx_01")
             await sbx.refresh()
@@ -178,7 +184,7 @@ def test_async_every_call_through_the_handle_reaches_the_owning_region():
 
 def test_one_pinned_client_per_origin():
     handler, _ = _recording(api_url=US)
-    dn = Platinum(token="tok", api_url="http://apex", transport=httpx.MockTransport(handler))
+    dn = Platinum(token="tok", api_url="https://api.platinum.test", transport=httpx.MockTransport(handler))
     a = dn.sandboxes.create(template="t")
     b = dn.sandboxes.connect("sbx_01")
     assert a._c is b._c

@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "scope": "Local Python request-evidence aggregation CPU/allocation, not product/API/guest/fleet/native-reference qualification",
+  "baselineCommit": "1dcbe66e830f1d2d8aa6498fdaa167e90720e720",
+  "preregistrationSHA256": "eaa4fa9133206b823315f2f2c5b915f6205d49819591bc4856197234cfffbc2e",
+  "archive": {
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-request-evidence-cpu.tar.xz",
+    "bytes": 24908,
+    "sha256": "a64bcf6dfb66c0e6353a3ec20e26a766d8afd73746c888392148f23d55cda598",
+    "regularMembers": 10,
+    "memberBytes": 225573
+  },
+  "members": [
+    {
+      "path": "baseline-loadlab_metrics.py",
+      "bytes": 41744,
+      "sha256": "94c00d5ee4fd75090e6cc47752c265480325e2128a4ccaa6b6e794ac60cd96c4"
+    },
+    {
+      "path": "baseline-output.json",
+      "bytes": 19182,
+      "sha256": "2b1aff0fd79291ff82201906a4f0a7ddcfb73d31c14a0e0ad911cccbc9058b04"
+    },
+    {
+      "path": "candidate-loadlab_metrics.py",
+      "bytes": 42026,
+      "sha256": "e78e39efe4cb3b04fd501ac55741dbaeeb8d0c45fc424999fb47a250388aafdf"
+    },
+    {
+      "path": "evidence-index.json",
+      "bytes": 1306,
+      "sha256": "88b63dc71f53a266ccf70fd96af9e468972485639b8b01d355257548947d0b2a"
+    },
+    {
+      "path": "independent-replay.json",
+      "bytes": 1401,
+      "sha256": "b064bae096429394d3e8321d9a1da399a1348fce5337f0f346f36ed70473a2e0"
+    },
+    {
+      "path": "preregistration.json",
+      "bytes": 3260,
+      "sha256": "eaa4fa9133206b823315f2f2c5b915f6205d49819591bc4856197234cfffbc2e"
+    },
+    {
+      "path": "real-http-final.json",
+      "bytes": 6971,
+      "sha256": "6da7a2bdd035e77901481497fa53f44ac7ca06b2accc1f6fd4824b050eb9993f"
+    },
+    {
+      "path": "result.json",
+      "bytes": 82554,
+      "sha256": "569cc348a092260dbbcd4e3b399d8f08e3de871b99cce0193c86ca640d52c664"
+    },
+    {
+      "path": "run-experiment.py",
+      "bytes": 9897,
+      "sha256": "7276c845fd8efdbe6a78999426827a0300357bd03cc8f4170367ae18e7f3eb0c"
+    },
+    {
+      "path": "timed-calls.jsonl",
+      "bytes": 17232,
+      "sha256": "cf30ce6232280274f58a3c491b564c87c464659b8b81e6fe92855e1a84c527ad"
+    }
+  ],
+  "localAggregationQualified": true,
+  "productPerformanceWin": false,
+  "score": null
+}

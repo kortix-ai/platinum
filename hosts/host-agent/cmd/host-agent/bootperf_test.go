@@ -90,9 +90,11 @@ func TestDiskSpecIsMultiQueue(t *testing.T) {
 // nothing rather than guess" reporting rule, and the shape of the probe itself.
 
 // The peer's authorized_keys entry for the migration key carries a forced
-// command that execs the client's command only when its first word is `rsync`
-// (host-install.sh step 5b) and refuses everything else with "pt-host-migrate:
-// rsync only". The probe ran `true` from 2026-07-25 to 2026-09-15: refused on
+// command (pt-migrate-rsync-guard, host-install.sh step 5b) that permits only
+// `rsync --version` and a confined receiver-side `rsync --server … .` into the
+// data root, and refuses everything else with "pt-host-migrate: …". The probe
+// is `rsync --version`, which the guard permits. The probe ran `true` from
+// 2026-07-25 to 2026-09-15: refused on
 // every prod host, so every cross-host transfer was reported as "rsync
 // unavailable on this fleet" while `rsync --dry-run` between the same hosts
 // worked. Pin the remote command so the probe can never drift off `rsync`.

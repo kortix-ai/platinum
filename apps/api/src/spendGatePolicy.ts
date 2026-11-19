@@ -49,7 +49,7 @@ export const GATE_MAX_AGE_MS = 10 * 60_000;
  * module keeps the property that made it exist: it imports nothing, and a route
  * suite that mock.module's ./spendLimits cannot break by loading it.
  */
-export type StaleGatePolicy = 'open' | 'last_known';
+type StaleGatePolicy = 'open' | 'last_known';
 
 let stalePolicy: StaleGatePolicy = 'open';
 
@@ -102,15 +102,53 @@ export function __resetStaleGateWarnings(): void { lastWarnAt.clear(); }
  *   sandboxes/:id/expose/revoke        revoke a leaked preview token
  *   sandboxes/sweep-failed             bulk delete of failed sandboxes
  *   apps/:id/stop                      stops the app's VM (native /stop)
+ *   browsers/:id/pause                 pauses the browser's sandbox; compute billing ends
  *   templates/:id/cancel               kills an in-flight build
  */
 const SPEND_REDUCING_WRITE_RE = new RegExp('^/v1/(?:' + [
   'sandboxes/[^/%]+/(?:stop|pause|archive|expose/revoke|processes/[^/%]+/signal)',
   'sandboxes/sweep-failed',
   'apps/[^/%]+/stop',
+  'browsers/[^/%]+/pause',
   'templates/[^/%]+/cancel',
 ].join('|') + ')$');
 
 export function spendReducingWrite(method: string, path: string): boolean {
   return method === 'POST' && SPEND_REDUCING_WRITE_RE.test(path);
 }
+
+/**
+ * A cached verdict: over or not, the period it was computed FOR, when, and the
+ * hard limit and spend it was computed from (absent on entries written before
+ * they were kept).
+ */
+export type GateVerdict = {
+  over: boolean;
+  periodStart: number;
+  at: number;
+  limit?: number;
+  spend?: number;
+};
+
+/**
+ * THE VERDICT WHEN THE SPEND COULD NOT BE READ — never "spend = 0".
+ *
+ * A timeout used to be caught as 0, which wrote a fresh `over: false` for the
+ * heaviest orgs (the ones whose month-to-date read times out) — the cap failing
+ * OPEN exactly where it matters. Spend never falls within a period, so what was
+ * known stays true: a verdict of over for this period under a limit no lower
+ * than this one stays over, and so does a known spend (the last one, or the
+ * cheap global row + pending) that reaches the limit. Anything else is unknown:
+ * the previous entry is left as it is (its age and the stale policy decide),
+ * and nothing new is invented.
+ */
+export function verdictWithoutRead(
+  prev: GateVerdict | undefined, limit: number, periodStartMs: number, lowerBound: number | null, now = Date.now(),
+): GateVerdict | undefined {
+  const same = prev && prev.periodStart === periodStartMs ? prev : undefined;
+  const known = Math.max(same?.spend ?? 0, lowerBound ?? 0);
+  const stillOver = !!same?.over && (same.limit == null || limit <= same.limit);
+  if (stillOver || (known > 0 && known >= limit)) return { over: true, periodStart: periodStartMs, at: now, limit, spend: known || same?.spend };
+  return prev;
+}
+

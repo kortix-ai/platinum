@@ -138,23 +138,23 @@ test('pool: pro is higher (128 vCPU / 256 GiB)', async () => {
   expect(p.maxTotalRamMb).toBe(262144);
 });
 
-test('pool: enterprise is UNLIMITED (0) — Kortix is never gated', async () => {
+test('pool: enterprise is FINITE — no tier is unlimited (prod 2026-11-02)', async () => {
   await seed([{ key: 'limits.org_overrides', value: { [POOL_ORG]: { tier: 'enterprise' } } }]);
   const p = orgPoolLimits(POOL_ORG);
-  expect(p.maxTotalCpu).toBe(0);
-  expect(p.maxTotalRamMb).toBe(0);
-  expect(p.maxTotalDiskGb).toBe(0);
+  expect(p.maxTotalCpu).toBe(512);
+  expect(p.maxTotalRamMb).toBe(1048576);
+  expect(p.maxTotalDiskGb).toBe(16000);
 });
 
-test('pool: a tier maxTotalCpu:0 stays 0 (unlimited), NOT the default — 0 is authoritative', async () => {
+test('pool: a tier maxTotalCpu:0 is NOT unlimited — it falls through to the default', async () => {
   await seed([
     { key: 'limits.org_max_total_cpu', value: 999 },
     { key: 'limits.tiers', value: { vip: { maxTotalCpu: 0, maxTotalRamMb: 0 } } },
     { key: 'limits.org_overrides', value: { [POOL_ORG]: { tier: 'vip' } } },
   ]);
   const p = orgPoolLimits(POOL_ORG);
-  expect(p.maxTotalCpu).toBe(0);
-  expect(p.maxTotalRamMb).toBe(0);
+  expect(p.maxTotalCpu).toBe(999);
+  expect(p.maxTotalRamMb).toBe(65536);
 });
 
 test('pool: an explicit per-org number overrides its tier', async () => {

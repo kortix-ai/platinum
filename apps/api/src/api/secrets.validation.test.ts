@@ -18,7 +18,8 @@ import { test, expect, mock } from 'bun:test';
 // secrets.ts imports ../db/client transitively. Nothing here touches it, but a
 // stub keeps the file DB-free and fast.
 mock.module('../db/client', () => ({ db: {}, sql: {}, url: '' }));
-mock.module('../audit', () => ({ audit: async () => {} }));
+mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }), audit: async () => {} }));
 
 const {
   parseAllow, parseHeaderNames, parseOnEcho, parseSecretValue, parseSecretName, parseEnvName,
@@ -244,6 +245,21 @@ test('hasSecretsUse: `secrets:write` alone does NOT confer `use`', () => {
   // Unscoped credentials (cookie session, ADMIN_TOKEN) are full access.
   expect(hasSecretsUse({ role: 'org' } as any)).toBe(true);
   expect(hasSecretsUse({ role: 'host', scopes: ['host:*'] } as any)).toBe(false);
+});
+
+test('hasSecretsUse: an OAuth-issued * does NOT confer secrets:use (API-key * still does)', () => {
+  // The sibling path the /v1 gate misses: the bind route is graded
+  // `sandboxes:write`, so this is the real secrets:use check for it. An OAuth
+  // '*' must be refused — `secrets` is never grantable over OAuth, even under
+  // '*' — or a consent-phished OAuth client could arm a sandbox with an org
+  // credential (irreversible disclosure).
+  expect(hasSecretsUse({ role: 'org', oauth: true, scopes: ['*'] } as any)).toBe(false);
+  // The dangerous caller is an OAuth token for an org owner/admin (it clears
+  // the manager gate); the scope narrowing is what still stops it.
+  expect(hasSecretsUse({ role: 'org', orgRole: 'owner', oauth: true, scopes: ['*'] } as any)).toBe(false);
+  // A real pt_live_ API key with '*' is a different, deliberately minted
+  // credential and is UNCHANGED.
+  expect(hasSecretsUse({ role: 'org', scopes: ['*'] } as any)).toBe(true);
 });
 
 test('touchesRouting keys on PRESENCE, so the 403 is not a "did it change?" oracle', () => {

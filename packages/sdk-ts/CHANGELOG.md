@@ -1,8 +1,56 @@
 # @platinum-dev/sdk changelog
 
-## Unreleased
+## 0.10.1
 
 ### Fixed
+- The npm page linked only to the source repository, which is private, so the link returned 404 for every visitor and the
+  page had no link to the docs. `homepage` now points at platinum.dev/docs/sdk/typescript, and the README links to platinum.dev.
+- The README gave the default API URL as `http://127.0.0.1:3000`; the client defaults to
+  `https://api.platinum.dev`. Its method table now lists `browsers`, `volumes`, `secrets` and `sandbox.events`.
+
+## 0.10.0
+
+### Added
+- `client.browsers`: `create`, `list`, `get`, `pause`, `resume`, `cdpUrl` (`{ ttlSeconds, rotate }`)
+  and `delete`. A browser is headless Chromium with a persistent profile; connect Playwright or
+  Puppeteer to its `cdp_url`, which is a credential.
+- `sandbox.events({ limit, before })` pages the sandbox's event timeline (failed starts,
+  retries, disk pressure), newest first.
+
+### Changed
+- The client retries a request the server refused before doing any work or asked to be
+  retried (429, 503, an answer with `Should-Retry: true` or `retryable: true`), with exponential
+  backoff and jitter within the request's timeout. `retries` (default 3, `0` disables) is the only knob.
+
+### Added
+- `network.residentialProxy` on create and `sbx.updateNetwork()`: `true`, or
+  `{ country?: 'us', bypass?: [...] }`. The sandbox's web traffic exits through a residential IP
+  of its own, kept while that residential device stays online. `NetworkView.residential_proxy`
+  reads it back.
+- `share_fallback` for a share `node` mount: `vol.share('node', 'refuse' | 'private')` and
+  `sbx.volumes.attach(path, vol, { share: 'node', shareFallback })`. `'refuse'` makes the API
+  answer 409 `share_unavailable` (a `ConflictError`) instead of mounting a private copy.
+- `VolumeMount.stale` (the volume has a commit the mount did not write and does not show) and
+  `VolumeMount.durability` (`'commit'` today).
+
+### Changed
+- `process.stream()` ends the same way as the Python SDK for the same frames. A spent reconnect
+  budget now throws `PlatinumConnectionError` ("kept dropping …") instead of yielding a quiet
+  `end` event; `end` is only the outcome of a `reconnect: false` stream. The default
+  `maxReconnects` is 5 (was 10), reset by a connection that delivered output or that the server
+  capped after at least 1 s; an instant, empty `end` now spends the budget. A server `error`
+  frame still throws `PlatinumError` `process_stream_error`.
+
+### Fixed
+- Managed-process `stream()` accepts SSE CRLF and CR line endings as well as LF,
+  including CRLF split across reads. Valid streams no longer lose stdout,
+  stderr and the terminal exit/error event solely because of their framing.
+- A sandbox handle pins itself, and your token, to the server-supplied `api_url` only when it is
+  https (http only for loopback or an `http://` API you configured), carries no credentials, and
+  sits under the configured API host's parent domain (`api.platinum.dev` ↔ `us-east.api.platinum.dev`).
+  Any other value keeps the handle on the configured API, which forwards the call to the owning region.
+  Before, a control plane without `PT_PUBLIC_API_URL` made a `http://localhost` client send its token to
+  `https://api.platinum.dev`.
 - `sandboxes.create(spec, { waitForRunning: true, waitTimeoutMs })` no longer resolves
   with a sandbox that is not `running`. The API holds a wait for at most 60 s; past
   that the SDK now polls until `running` or `waitTimeoutMs` elapses. On the deadline it

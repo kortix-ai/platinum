@@ -1,0 +1,76 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "status-reads-own-connection",
+ "pr": 2632,
+ "commit": "d3abd739d50b68a9ae0b2e197b7b48ce3c411edf",
+ "claim": "The status page's 7-day reads get their own connection, read host_commands once, and a failed load waits 10 min instead of re-running on the next request.",
+ "metrics": [
+  {
+   "name": "prod: status performance read, deployed query shape",
+   "unit": "ms",
+   "before": 30000,
+   "n": 39,
+   "where": "prod",
+   "window": "2026-11-04T04:00Z/2026-11-04T10:33Z",
+   "source": "pt-cp journal (read-only): 39 '[status] performance err: canceling statement due to statement timeout' (04h 13, 05h 6, 06h 9, 07h 6, 10h 5); pg_stat_activity: the statement 26 s into IO/AioIoCompletion on a platinum-cp-1159952 request connection"
+  },
+  {
+   "name": "prod: same rows read once in its own CTE (EXPLAIN ANALYZE, read-only)",
+   "unit": "ms",
+   "before": 6249,
+   "n": 1,
+   "where": "prod",
+   "source": "EXPLAIN (ANALYZE, BUFFERS) of the new performanceSql on pt-cp, 2026-11-04 10:5x: Seq Scan on host_commands once, 68,636 buffers read, 196,027 rows, hash semi/anti joins on the general-hosts and warm-pool CTEs. The deployed shape plans a Nested Loop over hosts with a Bitmap Heap Scan on host_commands per host."
+  },
+  {
+   "name": "test DB: request statements answered while the status read is stuck (3x pool size)",
+   "unit": "ms",
+   "before": 5007,
+   "n": 2,
+   "where": "local",
+   "source": "statusOwnConnection.int.test.ts on main's status.ts: the burst waits for the 5 s hedge (5,007 / 5,004 ms), reproducing prod 00:48 ([db.silent] backend 450693 busy=19); with this change < 2,000 ms (pass)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "statusOwnConnection.int.test.ts: the performance / volumes read waits on a connection of its own, and requests do not wait with it",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/statusOwnConnection.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "backend is platinum-cp-47131 (the request pool), not platinum-cp-status-47131; the request burst takes 5,007 ms"
+  },
+  {
+   "id": "statusRefresh.test.ts: a refresh that failed is not started again by the next request",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/statusRefresh.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "6 loads instead of 1; 3 instead of 2 after a failed refresh"
+  },
+  {
+   "id": "statusPerformance.int.test.ts: host_commands is read once, in its own CTE, never once per host",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/statusPerformance.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's performanceSql the scan of host_commands sits under a Nested Loop inside CTE cmds: 2/3 pass, this case fails"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "d3abd739d50b68a9ae0b2e197b7b48ce3c411edf",
+   "result": "pass",
+   "detail": "status int suites 7/7, status unit 21/21, migration lint 17/17, tsc clean for the changed files",
+   "source": "local run-int.sh (postgres:16) + bun test"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod status read time and DB read rate after the deploy",
+   "why": "measured once live: journal [status] errors per hour, pg_statio host_commands heap reads, and per-org create w_pending"
+  }
+ ],
+ "rollback": "Revert the PR: the reads go back to the request pool and the deployed query shape."
+}

@@ -40,7 +40,7 @@ import { orphanBackups } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { s3Cfg, makeClient } from './s3';
 
-export type BackupObject = { key: string; sizeBytes: number; modifiedAt: Date | null };
+type BackupObject = { key: string; sizeBytes: number; modifiedAt: Date | null };
 
 /** `prod/backups/sbx_01ABC.tar.zst` → `sbx_01ABC`. Null for anything else. */
 export function sandboxIdFromBackupKey(key: string): string | null {
@@ -48,7 +48,7 @@ export function sandboxIdFromBackupKey(key: string): string | null {
   return m ? m[1] : null;
 }
 
-export type Classified = {
+type Classified = {
   orphans: (BackupObject & { sandboxId: string })[];
   /** objects a live row claims, by id or by explicit backup_s3_key. */
   claimed: number;
@@ -101,7 +101,7 @@ export function classifyBackupObjects(
  */
 export const ORPHAN_RETENTION_DAYS = 30;
 
-export type ManifestRow = {
+type ManifestRow = {
   s3Key: string; sandboxId: string; sizeBytes: number; orgId: string | null;
   firstSeenAt: Date; adoptedAt: Date | null; reapedAt: Date | null;
 };
@@ -235,6 +235,26 @@ export async function listOrphanBackups(): Promise<any[]> {
   return rows.map(r => ({ ...r, size_bytes: Number(r.size_bytes), reapable: reapable.has(r.s3_key) }));
 }
 
+
+/** orphaned -> reaped, only while nothing owns the object. True when this call moved it. */
+async function claimForReap(tx: { execute: (q: any) => Promise<any> }, s3Key: string, sandboxId: string): Promise<boolean> {
+  const rows = await tx.execute(sql`
+    UPDATE ${orphanBackups} SET reaped_at = NOW()
+     WHERE s3_key = ${s3Key} AND reaped_at IS NULL AND adopted_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM sandboxes WHERE id = ${sandboxId} OR backup_s3_key = ${s3Key})
+     RETURNING s3_key`) as any[];
+  return rows.length > 0;
+}
+
+/** orphaned -> adopted. True when this call moved it. */
+async function claimForAdopt(tx: { execute: (q: any) => Promise<any> }, s3Key: string): Promise<boolean> {
+  const rows = await tx.execute(sql`
+    UPDATE ${orphanBackups} SET adopted_at = NOW()
+     WHERE s3_key = ${s3Key} AND reaped_at IS NULL AND adopted_at IS NULL
+     RETURNING s3_key`) as any[];
+  return rows.length > 0;
+}
+
 /**
  * Delete orphan objects. dryRun defaults TRUE at every caller.
  *
@@ -247,11 +267,14 @@ export async function listOrphanBackups(): Promise<any[]> {
  * manifest can be minutes stale, and in that window an adopt (or a restore that
  * re-created the row) may have given the object an owner.
  */
-export async function reapOrphanBackups(opts: { dryRun: boolean; limit?: number }): Promise<{
+export async function reapOrphanBackups(opts: { dryRun: boolean; limit?: number }, deps: {
+  /** Test seam: the object store. Defaults to the configured S3 bucket. */
+  client?: { delete(key: string): Promise<unknown> };
+} = {}): Promise<{
   deleted: number; bytes: number; skipped: number; failed: number; candidates: number;
 }> {
   const cfg = s3Cfg();
-  if (!cfg) throw new Error('S3 is not configured (PT_S3_BUCKET/ENDPOINT/ACCESS_KEY/SECRET_KEY)');
+  if (!cfg && !deps.client) throw new Error('S3 is not configured (PT_S3_BUCKET/ENDPOINT/ACCESS_KEY/SECRET_KEY)');
   const limit = Math.max(1, Math.min(1000, opts.limit ?? 100));
   const rows = await db.execute(sql`
     SELECT s3_key, sandbox_id, size_bytes, first_seen_at, adopted_at, reaped_at
@@ -262,20 +285,30 @@ export async function reapOrphanBackups(opts: { dryRun: boolean; limit?: number 
     firstSeenAt: new Date(r.first_seen_at), adoptedAt: null, reapedAt: null,
   })), Date.now());
 
-  const client = makeClient(cfg);
+  const client = deps.client ?? makeClient(cfg!);
   let deleted = 0, bytes = 0, skipped = 0, failed = 0;
   for (const cand of candidates) {
-    const claim = await db.execute(sql`
-      SELECT 1 FROM sandboxes WHERE id = ${cand.sandboxId} OR backup_s3_key = ${cand.s3Key} LIMIT 1`) as any[];
-    if (claim.length) { skipped++; continue; }
-    if (opts.dryRun) { deleted++; bytes += cand.sizeBytes; continue; }
+    if (opts.dryRun) {
+      const claim = await db.execute(sql`
+        SELECT 1 FROM sandboxes WHERE id = ${cand.sandboxId} OR backup_s3_key = ${cand.s3Key} LIMIT 1`) as any[];
+      if (claim.length) { skipped++; continue; }
+      deleted++; bytes += cand.sizeBytes; continue;
+    }
+    // Claim BEFORE the delete: the claim re-checks ownership (a row naming the
+    // object, or an adopt) in the same statement that takes the row, so an
+    // adopt cannot slip in between the check and the delete.
+    if (!await claimForReap(db, cand.s3Key, cand.sandboxId)) { skipped++; continue; }
     try {
       await client.delete(cand.s3Key);
-      await db.execute(sql`UPDATE ${orphanBackups} SET reaped_at = NOW() WHERE s3_key = ${cand.s3Key}`);
       deleted++; bytes += cand.sizeBytes;
     } catch (e: any) {
       failed++;
       console.warn(`[orphan-backups] reap ${cand.s3Key}: ${e?.message ?? e}`);
+      // The object is still there: give the row back so it can be adopted or
+      // reaped again. Failing that, the row reads reaped over a live object,
+      // which leaks bytes but never loses them.
+      await db.execute(sql`UPDATE ${orphanBackups} SET reaped_at = NULL
+                            WHERE s3_key = ${cand.s3Key} AND adopted_at IS NULL`).catch(() => {});
     }
   }
   console.log(`[orphan-backups] reap${opts.dryRun ? ' DRY-RUN' : ''}: ${candidates.length} past ${ORPHAN_RETENTION_DAYS}d retention, ` +
@@ -283,7 +316,7 @@ export async function reapOrphanBackups(opts: { dryRun: boolean; limit?: number 
   return { deleted, bytes, skipped, failed, candidates: candidates.length };
 }
 
-export type AdoptResult =
+type AdoptResult =
   | { ok: true; sandboxId: string; orgId: string; cpu: number; ramMb: number; diskGb: number; s3Key: string }
   | { ok: false; status: number; code: string; error: string };
 
@@ -364,14 +397,24 @@ export async function adoptOrphanBackup(args: {
 
   // region/host are left NULL: nothing proves them either, and both are inputs
   // the restore path re-derives (it re-schedules onto a fresh host by design).
-  await db.execute(sql`
-    INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb,
-                           backup_state, backup_s3_bucket, backup_s3_key, backup_size_bytes,
-                           deleted_at, error_message)
-    VALUES (${sandboxId}, ${orgId}, ${templateId}, 'stopped', ${spec.cpu}, ${spec.ramMb}, ${spec.diskGb},
-            'completed', ${row.bucket ?? null}, ${row.s3_key}, ${Number(row.size_bytes)},
-            NOW(), 'adopted orphan backup: row was hard-deleted by the failed-start purge')`);
-  await db.execute(sql`UPDATE ${orphanBackups} SET adopted_at = NOW() WHERE s3_key = ${row.s3_key}`);
+  // The claim and the insert commit together: a reap that claimed the row
+  // first (it may be deleting the object right now) makes this a refusal, and
+  // once this claim lands no reap can take the row.
+  const adopted = await db.transaction(async (tx) => {
+    if (!await claimForAdopt(tx, row.s3_key)) return false;
+    await tx.execute(sql`
+      INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb,
+                             backup_state, backup_s3_bucket, backup_s3_key, backup_size_bytes,
+                             deleted_at, error_message)
+      VALUES (${sandboxId}, ${orgId}, ${templateId}, 'stopped', ${spec.cpu}, ${spec.ramMb}, ${spec.diskGb},
+              'completed', ${row.bucket ?? null}, ${row.s3_key}, ${Number(row.size_bytes)},
+              NOW(), 'adopted orphan backup: row was hard-deleted by the failed-start purge')`);
+    return true;
+  });
+  if (!adopted) {
+    return { ok: false, status: 409, code: 'orphan_claimed',
+      error: `${row.s3_key} was reaped or adopted while this adopt ran — scan again before retrying` };
+  }
   console.log(`[orphan-backups] adopted ${sandboxId} for ${orgId} from ${row.s3_key}`);
   return { ok: true, sandboxId, orgId, cpu: spec.cpu, ramMb: spec.ramMb, diskGb: spec.diskGb, s3Key: row.s3_key };
 }

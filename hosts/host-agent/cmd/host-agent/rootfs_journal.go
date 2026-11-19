@@ -21,6 +21,9 @@ package main
 // the new one; a filesystem left unclean may already have the damage above,
 // and allocating a journal from its bitmaps could hand out a live block.
 //
+// Every tool here runs in the guestfs jail (guestfs_jail.go): before a cold
+// boot of a kept rootfs, the image is the guest's.
+//
 // The journal is 64 MB because a live disk grow (disk_grow.go) runs inside
 // it. The kernel adds each batch of new block groups in ONE journal handle of
 // about 5 + s_reserved_gdt_blocks credits (ext4_flex_group_add), and jbd2
@@ -41,7 +44,6 @@ import (
 	"errors"
 	"log"
 	"os"
-	"os/exec"
 	"strconv"
 	"time"
 )
@@ -66,7 +68,7 @@ func ensureRootfsJournal(sandboxID, img string) bool {
 			return false
 		}
 		if sb.needsRecovery() {
-			if out, err := exec.Command("e2fsck", "-E", "journal_only", "-p", img).CombinedOutput(); err != nil {
+			if out, err := guestFS(img, "e2fsck", "-E", "journal_only", "-p", img).combinedOutput(); err != nil {
 				log.Printf("[host-agent] %s rootfs journal: replaying the %d MB one: %v: %s (booting with it)", sandboxID, jb>>20, err, lastLine(string(out)))
 				return false
 			}
@@ -75,18 +77,18 @@ func ensureRootfsJournal(sandboxID, img string) bool {
 				return false
 			}
 		}
-		if out, err := exec.Command("tune2fs", "-O", "^has_journal", img).CombinedOutput(); err != nil {
+		if out, err := guestFS(img, "tune2fs", "-O", "^has_journal", img).combinedOutput(); err != nil {
 			log.Printf("[host-agent] %s rootfs journal: removing the %d MB one: %v: %s (booting with it)", sandboxID, jb>>20, err, lastLine(string(out)))
 			return false
 		}
-		if out, err := exec.Command("tune2fs", "-O", "has_journal", "-J", size, img).CombinedOutput(); err != nil {
+		if out, err := guestFS(img, "tune2fs", "-O", "has_journal", "-J", size, img).combinedOutput(); err != nil {
 			log.Printf("[host-agent] %s rootfs journal: tune2fs: %v: %s (booting without one)", sandboxID, err, lastLine(string(out)))
 			return false
 		}
 		log.Printf("[host-agent] %s rootfs journal replaced (%d -> %d MB, %dms)", sandboxID, jb>>20, rootfsJournalMB, time.Since(t).Milliseconds())
 		return true
 	}
-	if out, err := exec.Command("tune2fs", "-O", "has_journal", "-J", size, img).CombinedOutput(); err != nil {
+	if out, err := guestFS(img, "tune2fs", "-O", "has_journal", "-J", size, img).combinedOutput(); err != nil {
 		log.Printf("[host-agent] %s rootfs journal: tune2fs: %v: %s (booting without one)", sandboxID, err, lastLine(string(out)))
 		return false
 	}

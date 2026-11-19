@@ -1,0 +1,668 @@
+{
+  "schema_version": 1,
+  "release": {
+    "pr": "https://github.com/kortix-ai/platinum/pull/1914",
+    "main_sha": "4e8de62f10cdcb8b58bce4546d9cfb1162118fe4",
+    "pr_head": "bcb442b44777ed44fc08df94933db4efd11acdd6",
+    "receipt": "https://github.com/kortix-ai/platinum/pull/1914#issuecomment-6374651022",
+    "pr_checks": {
+      "Platinum / api-coverage": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / api-int": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / api-typecheck": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / api-unit": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / cli": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / edge": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / edge-typecheck": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / gitleaks": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / go (hosts/host-agent)": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / go (hosts/invm-agent)": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / go (hosts/pt-ka)": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / go-quality (hosts/host-agent)": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / go-quality (hosts/invm-agent)": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / go-quality (hosts/pt-ka)": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / infra-sh": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / mcp": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / native-runtime": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / nft-syntax": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / route-coverage": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / sdk": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / sdk-py-typecheck": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / test-guards": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / web": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Platinum / web-unit": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/e9c4c7fb923a396257678f5ec657040a",
+        "description": null
+      },
+      "Vercel": {
+        "state": "success",
+        "target_url": "https://vercel.com/kortixai/platinum/Ev84Mzz6dqQNYrPAZ7CiNmFcbNwy",
+        "description": null
+      },
+      "CheckRun / Vercel Preview Comments / 25": {
+        "state": "success",
+        "target_url": "https://vercel.com/github"
+      }
+    },
+    "main_checks": {
+      "Platinum / Deploy Control Plane @ main": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/19f35c6f5fc9b51adf9888cd67c29519",
+        "description": "success in 510s on Platinum"
+      },
+      "Platinum / api-coverage @ main": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/19f35c6f5fc9b51adf9888cd67c29519",
+        "description": "skipped: not run for this event (510s on Platinum)"
+      },
+      "Platinum / api-typecheck @ main": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/19f35c6f5fc9b51adf9888cd67c29519",
+        "description": "success in 510s on Platinum"
+      },
+      "Platinum / edge-typecheck @ main": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/19f35c6f5fc9b51adf9888cd67c29519",
+        "description": "success in 510s on Platinum"
+      },
+      "Platinum / gitleaks @ main": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/19f35c6f5fc9b51adf9888cd67c29519",
+        "description": "success in 510s on Platinum"
+      },
+      "Platinum / go-quality (hosts/host-agent) @ main": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/19f35c6f5fc9b51adf9888cd67c29519",
+        "description": "success in 510s on Platinum"
+      },
+      "Platinum / go-quality (hosts/invm-agent) @ main": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/19f35c6f5fc9b51adf9888cd67c29519",
+        "description": "success in 510s on Platinum"
+      },
+      "Platinum / go-quality (hosts/pt-ka) @ main": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/19f35c6f5fc9b51adf9888cd67c29519",
+        "description": "success in 510s on Platinum"
+      },
+      "Platinum / nft-syntax @ main": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/19f35c6f5fc9b51adf9888cd67c29519",
+        "description": "success in 510s on Platinum"
+      },
+      "Platinum / route-coverage @ main": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/19f35c6f5fc9b51adf9888cd67c29519",
+        "description": "success in 510s on Platinum"
+      },
+      "Platinum / sdk-py-typecheck @ main": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/19f35c6f5fc9b51adf9888cd67c29519",
+        "description": "success in 510s on Platinum"
+      },
+      "Platinum / web @ main": {
+        "state": "success",
+        "target_url": "https://ci.163.172.177.145.sslip.io/logs/19f35c6f5fc9b51adf9888cd67c29519",
+        "description": "success in 510s on Platinum"
+      },
+      "Vercel": {
+        "state": "success",
+        "target_url": "https://vercel.com/kortixai/platinum/BW67rtaQh297Kx4Yf1uDJJ3qe61V",
+        "description": "Deployment has completed"
+      }
+    },
+    "pr_runs": [
+      {
+        "id": "e9c4c7fb923a396257678f5ec657040a",
+        "sha": "bcb442b44777ed44fc08df94933db4efd11acdd6",
+        "status": "completed",
+        "conclusion": "success",
+        "workflows": [
+          ".github/workflows/quality.yml",
+          ".github/workflows/secret-scan.yml",
+          ".github/workflows/tests.yml"
+        ]
+      }
+    ],
+    "main_runs": [
+      {
+        "id": "19f35c6f5fc9b51adf9888cd67c29519",
+        "sha": "4e8de62f10cdcb8b58bce4546d9cfb1162118fe4",
+        "status": "completed",
+        "conclusion": "success",
+        "workflows": [
+          ".github/workflows/deploy-cp.yml",
+          ".github/workflows/quality.yml",
+          ".github/workflows/secret-scan.yml"
+        ]
+      }
+    ],
+    "source_deployment_scope": {
+      "control-plane": {
+        "workflow": ".github/workflows/deploy-cp.yml",
+        "workflow_blob": "cca49838e125d9c615636bb171504ab0fc93eacb",
+        "paths": [
+          "apps/api/**",
+          "packages/**",
+          "infra/deploy-bundle.sh",
+          "infra/cp-swap.sh",
+          "infra/caddy/**",
+          "infra/env.sh",
+          "infra/scripts/select-cp-targets.py",
+          "infra/systemd/platinum-control-plane@.service",
+          ".github/workflows/deploy-cp.yml"
+        ],
+        "matched_delta": [
+          "apps/api/src/api/sandboxes.ts",
+          "apps/api/src/api/workerStorage.ts",
+          "apps/api/src/api/workers.ts",
+          "apps/api/src/listsandboxes.precision.int.test.ts",
+          "apps/api/src/test/workerStorageLoad.ts",
+          "apps/api/src/workerStorage.load.int.test.ts",
+          "apps/api/src/workers.listcache.test.ts",
+          "apps/api/src/workers.pagination.int.test.ts"
+        ],
+        "required": true
+      },
+      "hosts": {
+        "workflow": ".github/workflows/deploy-hosts.yml",
+        "workflow_blob": "30acd0ba2c70870e6f5d8d7f29ba5d6e710d390b",
+        "paths": [
+          "hosts/**",
+          "apps/edge/**",
+          "infra/build-host-binaries.sh",
+          "infra/deploy-hosts.sh",
+          "infra/env.sh",
+          "infra/scripts/apply-host-cas-env.sh",
+          "infra/scripts/render-edge-env.sh",
+          "infra/scripts/verify-control-plane-manifest.sh",
+          "infra/scripts/verify-host-agent-readback.sh",
+          "infra/scripts/select-cp-targets.py",
+          "infra/scripts/read-cp-runtime.sh",
+          "infra/scripts/cp-runtime-read.py",
+          "infra/scripts/resolve-host-cp.sh",
+          "infra/test/regional-deployment.test.sh",
+          "infra/test/verify-host-agent-readback.test.sh",
+          "infra/scripts/cleanup-legacy-volume-units.sh",
+          "infra/test/cleanup-legacy-volume-units.test.sh",
+          "infra/test/deploy-hosts-cas-env.test.sh",
+          "infra/restart-edge-proxy.sh",
+          "infra/scripts/host-install.sh",
+          "infra/pt-migrate-rsync-guard.sh",
+          "infra/scripts/apply-migrate-rsync-guard.sh",
+          "infra/test/pt-migrate-rsync-guard.test.sh",
+          "infra/scripts/verify-fleet-list.sh",
+          "infra/test/verify-fleet-list.test.sh",
+          "infra/scripts/ensure-host-netfilter.sh",
+          "infra/test/ensure-host-netfilter.test.sh",
+          "infra/scripts/ensure-direct-tcp-firewall.sh",
+          "infra/test/ensure-direct-tcp-firewall.test.sh",
+          "infra/test/deploy-hosts-secret-carrier.test.sh",
+          "infra/scripts/promote-host-secret-carrier.sh",
+          "infra/test/promote-host-secret-carrier.test.sh",
+          "infra/scripts/template-from-docker.sh",
+          "infra/scripts/build-guest-rootfs.sh",
+          "infra/systemd/platinum-host-agent.service",
+          "infra/systemd/platinum-edge-proxy.service",
+          ".github/workflows/deploy-hosts.yml"
+        ],
+        "matched_delta": [],
+        "required": false
+      }
+    },
+    "development": {
+      "expected_version": "git:4e8de62f10cd",
+      "counts": {
+        "host_readbacks": 0,
+        "host_health_gates": 0,
+        "exact_cp_serving_markers": 2,
+        "exact_host_version_markers": 0,
+        "authenticated_smoke_200": 1,
+        "public_health_tls": 1,
+        "public_manifest": 1,
+        "public_auth_gate": 1,
+        "exact_cp_protocol_fences": 0
+      },
+      "raw_logs_not_exported": true,
+      "main_sha": "4e8de62f10cdcb8b58bce4546d9cfb1162118fe4",
+      "public_probes": [
+        {
+          "path": "/health",
+          "status": 200,
+          "tls_verified": true
+        },
+        {
+          "path": "/",
+          "status": 200,
+          "tls_verified": true,
+          "expected_source_marker_present": true
+        },
+        {
+          "path": "/v1/sandboxes",
+          "status": 401,
+          "tls_verified": true
+        }
+      ],
+      "authenticated_smoke_authority": "Exact-SHA canonical Development deployment log, not an invented local token",
+      "source_required_deployments": [
+        "control-plane"
+      ],
+      "hosts": "not_required",
+      "staging": "not_promoted",
+      "production": "not_promoted_or_measured"
+    }
+  },
+  "local_governing_checks": [
+    {
+      "check": "giga-all",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "Ran 455 tests in 163.975s"
+      ],
+      "passed": true,
+      "log": "final-giga-all.log"
+    },
+    {
+      "check": "api-types",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [],
+      "passed": true,
+      "log": "final-api-types.log"
+    },
+    {
+      "check": "worker-cache",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 6 pass",
+        " 0 fail",
+        "Ran 6 tests across 1 file. [124.00ms]"
+      ],
+      "passed": true,
+      "log": "final-worker-cache.log"
+    },
+    {
+      "check": "worker-pagination",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 4 pass",
+        " 0 fail",
+        "Ran 4 tests across 1 file. [5.24s]"
+      ],
+      "passed": true,
+      "log": "final-worker-pagination.log"
+    },
+    {
+      "check": "worker-api",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 20 pass",
+        " 0 fail",
+        "Ran 20 tests across 1 file. [497.00ms]"
+      ],
+      "passed": true,
+      "log": "final-worker-api.log"
+    },
+    {
+      "check": "worker-storage-load",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 1 pass",
+        " 0 fail",
+        "Ran 1 test across 1 file. [60.45s]"
+      ],
+      "passed": true,
+      "log": "final-worker-storage-load.log"
+    },
+    {
+      "check": "worker-storage-integration",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 15 pass",
+        " 0 fail",
+        "Ran 15 tests across 1 file. [2.63s]"
+      ],
+      "passed": true,
+      "log": "final-worker-storage-integration.log"
+    },
+    {
+      "check": "worker-storage-unit",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 13 pass",
+        " 0 fail",
+        "Ran 13 tests across 1 file. [24.00ms]"
+      ],
+      "passed": true,
+      "log": "final-worker-storage-unit.log"
+    },
+    {
+      "check": "inventory-precision",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 3 pass",
+        " 0 fail",
+        "Ran 3 tests across 1 file. [359.00ms]"
+      ],
+      "passed": true,
+      "log": "final-inventory-precision.log"
+    },
+    {
+      "check": "inventory-snapshot",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 2 pass",
+        " 0 fail",
+        "Ran 2 tests across 1 file. [303.00ms]"
+      ],
+      "passed": true,
+      "log": "final-inventory-snapshot.log"
+    },
+    {
+      "check": "inventory-children",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 7 pass",
+        " 0 fail",
+        "Ran 7 tests across 1 file. [275.00ms]"
+      ],
+      "passed": true,
+      "log": "final-inventory-children.log"
+    },
+    {
+      "check": "inventory-index",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 5 pass",
+        " 0 fail",
+        "Ran 5 tests across 1 file. [1.55s]"
+      ],
+      "passed": true,
+      "log": "final-inventory-index.log"
+    },
+    {
+      "check": "inventory-privacy",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 3 pass",
+        " 0 fail",
+        "Ran 3 tests across 1 file. [250.00ms]"
+      ],
+      "passed": true,
+      "log": "final-inventory-privacy.log"
+    },
+    {
+      "check": "inventory-runtime",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 3 pass",
+        " 0 fail",
+        "Ran 3 tests across 1 file. [246.00ms]"
+      ],
+      "passed": true,
+      "log": "final-inventory-runtime.log"
+    },
+    {
+      "check": "inventory-worker-filter",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 4 pass",
+        " 0 fail",
+        "Ran 4 tests across 1 file. [247.00ms]"
+      ],
+      "passed": true,
+      "log": "final-inventory-worker-filter.log"
+    },
+    {
+      "check": "regional-merge",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 16 pass",
+        " 0 fail",
+        "Ran 16 tests across 1 file. [2.83s]"
+      ],
+      "passed": true,
+      "log": "final-regional-merge.log"
+    },
+    {
+      "check": "flow-map",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [],
+      "passed": true,
+      "log": "final-flow-map.log"
+    },
+    {
+      "check": "catalog",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 12 pass",
+        " 0 fail",
+        "Ran 12 tests across 1 file. [260.00ms]"
+      ],
+      "passed": true,
+      "log": "final-catalog.log"
+    }
+  ],
+  "retained_failed_precision_fixture_checks": [
+    {
+      "check": "giga-all",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "Ran 455 tests in 163.975s"
+      ],
+      "passed": true,
+      "log": "final-giga-all.log"
+    },
+    {
+      "check": "api-types",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [],
+      "passed": true,
+      "log": "final-api-types.log"
+    },
+    {
+      "check": "worker-cache",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 6 pass",
+        " 0 fail",
+        "Ran 6 tests across 1 file. [124.00ms]"
+      ],
+      "passed": true,
+      "log": "final-worker-cache.log"
+    },
+    {
+      "check": "worker-pagination",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 4 pass",
+        " 0 fail",
+        "Ran 4 tests across 1 file. [5.24s]"
+      ],
+      "passed": true,
+      "log": "final-worker-pagination.log"
+    },
+    {
+      "check": "worker-api",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 20 pass",
+        " 0 fail",
+        "Ran 20 tests across 1 file. [497.00ms]"
+      ],
+      "passed": true,
+      "log": "final-worker-api.log"
+    },
+    {
+      "check": "worker-storage-load",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 1 pass",
+        " 0 fail",
+        "Ran 1 test across 1 file. [60.45s]"
+      ],
+      "passed": true,
+      "log": "final-worker-storage-load.log"
+    },
+    {
+      "check": "worker-storage-integration",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 15 pass",
+        " 0 fail",
+        "Ran 15 tests across 1 file. [2.63s]"
+      ],
+      "passed": true,
+      "log": "final-worker-storage-integration.log"
+    },
+    {
+      "check": "worker-storage-unit",
+      "exit": 0,
+      "skipped": 0,
+      "summary": [
+        "\n 13 pass",
+        " 0 fail",
+        "Ran 13 tests across 1 file. [24.00ms]"
+      ],
+      "passed": true,
+      "log": "final-worker-storage-unit.log"
+    },
+    {
+      "check": "inventory-precision",
+      "exit": 1,
+      "skipped": 0,
+      "summary": [
+        "\n 0 pass",
+        " 3 fail",
+        "Ran 3 tests across 1 file. [261.00ms]"
+      ],
+      "passed": false,
+      "log": "final-inventory-precision.log"
+    }
+  ],
+  "fixture_binding_diagnostic": {
+    "runtime": "Linux arm64 Bun 1.4.2",
+    "driver": "postgres 3.4.9, prepare:false",
+    "input": "2026-10-23T12:00:00.123002Z",
+    "direct_timestamptz_binding": "2026-10-23T12:00:00.123000Z",
+    "text_then_timestamptz_binding": "2026-10-23T12:00:00.123002Z",
+    "scope": "Real SELECT using installed driver against owned isolated PostgreSQL. No production access. Correct fixture binding instead of rounding expected values or weakening order checks. Original three failed assertions retained in pre-fixture-fix-checks.tar."
+  },
+  "limits": "Exact Development source deployment plus local scoped correctness, not production impact, guest/fleet qualification or recertification of frozen C8. Five unrelated verify/workers-parity source files landed on main and were preserved, not credited to this work."
+}

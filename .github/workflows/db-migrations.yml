@@ -32,6 +32,8 @@ on:
       - 'apps/api/drizzle.config.ts' # drift diffs the schema files listed here
       - 'apps/api/src/auth/schema.ts' # drizzle.config.ts diffs this file too
       - 'infra/deploy-bundle.sh' # production runner for both migration lanes
+      - 'infra/scripts/apply-hand-migrations.sh' # the hand lane's runner, deploy and CI
+      - 'infra/test/apply-hand-migrations.test.sh'
       - '.github/workflows/db-migrations.yml'
   push:
     branches: [main]
@@ -42,11 +44,18 @@ on:
       - 'apps/api/drizzle.config.ts' # drift diffs the schema files listed here
       - 'apps/api/src/auth/schema.ts'
       - 'infra/deploy-bundle.sh'
+      - 'infra/scripts/apply-hand-migrations.sh'
+      - 'infra/test/apply-hand-migrations.test.sh'
       - '.github/workflows/db-migrations.yml'
 
 concurrency:
   group: db-migrations-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
   cancel-in-progress: true
+
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
 
 jobs:
   # Static, no-DB checks on the migration FILES themselves.
@@ -55,10 +64,10 @@ jobs:
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
        github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: migration files are well-formed
         run: |
           set -euo pipefail
@@ -91,7 +100,7 @@ jobs:
       # writers for its whole duration, and CONCURRENTLY is illegal in there. This
       # routes hot-table indexes to apps/api/migrations/ instead. No DB needed:
       # the linter reads the .sql files and opens no connection.
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: hot-table index builds are routed correctly
         run: bun apps/api/src/db/lint-migrations.ts
@@ -104,10 +113,10 @@ jobs:
       github.event_name == 'pull_request' && !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
       github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test')
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { fetch-depth: 0 } # need the merge-base to diff against
       - name: merged migrations are immutable
         run: |
@@ -126,10 +135,10 @@ jobs:
 
   shadow-db:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum
@@ -146,13 +155,20 @@ jobs:
     env:
       DATABASE_URL: postgres://platinum:platinum@localhost:5432/pt_shadow
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { fetch-depth: 0 } # the base tree is checked out below
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: bun install
         working-directory: apps/api
         run: bun install
+      # Prod's role carries a 30 s statement_timeout (db/client.ts), and every
+      # migration session inherits it. An empty shadow database never runs long
+      # enough to hit it, so give the shadow role the same setting AND check that
+      # both runners report lifting it: a runner that stops lifting it is caught
+      # here instead of by a cancelled index build mid-deploy (2026-10-27).
+      - name: the shadow role carries prod's statement_timeout
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "ALTER ROLE platinum SET statement_timeout = '30s'"
       # PROD'S LEDGER IS NOT EMPTY, AND THAT IS THE WHOLE DIFFERENCE. drizzle
       # reads one watermark, once — `select … order by created_at desc limit 1`
       # — and applies an entry only when its `when` is strictly greater
@@ -176,37 +192,41 @@ jobs:
           git checkout HEAD -- drizzle
       - name: drizzle migrations on that ledger
         working-directory: apps/api
-        run: bun run db:migrate
+        run: |
+          set -o pipefail
+          bun run db:migrate 2>&1 | tee "$RUNNER_TEMP/migrate.log"
+          grep -q "statement_timeout=0 for this migration (the role's 30s lifted)" "$RUNNER_TEMP/migrate.log" \
+            || { echo "::error::src/db/migrate.ts did not lift the role's statement_timeout"; exit 1; }
       - name: every journal entry actually reached the ledger
         working-directory: apps/api
         run: bun src/db/assert-journal-applied.ts
-      - name: hand migrations, filename order
-        working-directory: apps/api
+      - name: hand migrations, filename order (the deploy's runner)
         run: |
-          for f in migrations/*.sql; do
-            case "$f" in migrations/bauth_cutover.sql) echo "skip $f (one-shot legacy cutover)"; continue;; esac
-            echo "== $f"
-            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
-          done
+          set -o pipefail
+          bash infra/scripts/apply-hand-migrations.sh apps/api/migrations psql "$DATABASE_URL" 2>&1 | tee "$RUNNER_TEMP/hand.log"
+          grep -q "statement_timeout=0 (the role's 30s lifted per session)" "$RUNNER_TEMP/hand.log" \
+            || { echo "::error::apply-hand-migrations.sh did not lift the role's statement_timeout"; exit 1; }
       - name: idempotency — both systems must re-apply cleanly
-        working-directory: apps/api
         run: |
-          bun run db:migrate
-          for f in migrations/*.sql; do
-            case "$f" in migrations/bauth_cutover.sql) continue;; esac
-            echo "== $f (re-apply)"
-            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f" || {
-              echo "::error file=apps/api/$f::hand migration is not idempotent — every file in apps/api/migrations/ must re-apply cleanly (IF NOT EXISTS / DO \$\$ guards)"
-              exit 1
-            }
-          done
+          (cd apps/api && bun run db:migrate)
+          bash infra/scripts/apply-hand-migrations.sh apps/api/migrations psql "$DATABASE_URL" || {
+            echo "::error::a hand migration is not idempotent — every file in apps/api/migrations/ must re-apply cleanly (IF NOT EXISTS / DO \$\$ guards); the failing file is named above"
+            exit 1
+          }
+      # A cancelled concurrent build, reproduced against this server: the runner
+      # lifts the role's timeout, drops the INVALID copy and rebuilds it, and any
+      # other invalid index refuses the deploy.
+      - name: hand-lane runner against a real server
+        env:
+          PT_TEST_HAND_MIGRATIONS_DB: ${{ env.DATABASE_URL }}
+        run: bash infra/test/apply-hand-migrations.test.sh
 
   drift:
     if: *pr_checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: schema.ts ↔ committed migrations drift
         working-directory: apps/api

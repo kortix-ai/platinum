@@ -50,7 +50,11 @@ async function sbx(o: { backup?: 'completed' | 'pending' | null; state?: string;
                  SET archive_s3_key        = ${`prod/archives/${id}.tar.zst`},
                      snap_refs_rootfs_key  = ${`vms/${id}/rootfs.manifest`},
                      snap_refs_mem_key     = ${`vms/${id}/memory.manifest`},
-                     snap_refs_sidecar_key = ${`vms/${id}/sidecar.tar`}
+                     snap_refs_sidecar_key = ${`vms/${id}/sidecar.tar`},
+                     snap_refs_descriptor_key = ${`vms/${id}/resume-v2.json`},
+                     archive_s3_bucket = ${`archive-${id}`},
+                     backup_s3_bucket = ${`backup-${id}`},
+                     snap_refs_bucket = ${`snapshots-${id}`}
                WHERE id = ${id}`;
   }
   return id;
@@ -261,6 +265,10 @@ describe('a HARD delete is recorded too — the unrecoverable case', () => {
     expect(row.snap_refs_rootfs_key).toBe(`vms/${id}/rootfs.manifest`);
     expect(row.snap_refs_mem_key).toBe(`vms/${id}/memory.manifest`);
     expect(row.snap_refs_sidecar_key).toBe(`vms/${id}/sidecar.tar`);
+    expect(row.snap_refs_descriptor_key).toBe(`vms/${id}/resume-v2.json`);
+    expect(row.archive_s3_bucket).toBe(`archive-${id}`);
+    expect(row.backup_s3_bucket).toBe(`backup-${id}`);
+    expect(row.snap_refs_bucket).toBe(`snapshots-${id}`);
   });
 
   dbTest('the UPDATE path captures the same keys — one INSERT, so they cannot drift', async () => {
@@ -270,6 +278,39 @@ describe('a HARD delete is recorded too — the unrecoverable case', () => {
     expect(row.hard_deleted, 'a tombstone is NOT a hard delete — it is still restorable').toBe(false);
     expect(row.backup_s3_key).toBe(`prod/backups/${id}.tar.zst`);
     expect(row.snap_refs_rootfs_key).toBe(`vms/${id}/rootfs.manifest`);
+    expect(row.snap_refs_descriptor_key).toBe(`vms/${id}/resume-v2.json`);
+    expect(row.archive_s3_bucket).toBe(`archive-${id}`);
+    expect(row.backup_s3_bucket).toBe(`backup-${id}`);
+    expect(row.snap_refs_bucket).toBe(`snapshots-${id}`);
+  });
+
+  dbTest('later pointer changes cannot rewrite the bucket-qualified tombstone history', async () => {
+    const id = await sbx({ keys: true });
+    await pg!`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${id}`;
+    await pg!`UPDATE sandboxes
+      SET snap_refs_descriptor_key = ${`vms/${id}/generation-two/resume-v2.json`},
+          snap_refs_bucket = 'relocated-snapshots',
+          archive_s3_bucket = NULL, backup_s3_bucket = NULL
+      WHERE id = ${id}`;
+    await hardDelete(`id = '${id}'`);
+    const rows = await ledger(id);
+    expect(rows.map((row) => ({
+      hard: row.hard_deleted,
+      descriptor: row.snap_refs_descriptor_key,
+      snapshotBucket: row.snap_refs_bucket,
+      archiveBucket: row.archive_s3_bucket,
+      backupBucket: row.backup_s3_bucket,
+    }))).toEqual([
+      {
+        hard: false, descriptor: `vms/${id}/resume-v2.json`,
+        snapshotBucket: `snapshots-${id}`,
+        archiveBucket: `archive-${id}`, backupBucket: `backup-${id}`,
+      },
+      {
+        hard: true, descriptor: `vms/${id}/generation-two/resume-v2.json`,
+        snapshotBucket: 'relocated-snapshots', archiveBucket: null, backupBucket: null,
+      },
+    ]);
   });
 
   dbTest('prev_state is the state it died in; new_state is NULL because there is no next state', async () => {

@@ -9,9 +9,18 @@
 #      node reaches its migrate step first,
 #   3. every line carries its region,
 #   4. a subscriber that fails before migrating releases the home node, which
-#      then migrates and swaps, and the run still fails,
-#   5. one region, or a node whose region cannot be read, rolls sequentially in
-#      CP_HOSTS order, exactly as before.
+#      then migrates — and NOTHING swaps, anywhere; the run fails,
+#   5. one region rolls sequentially in CP_HOSTS order, exactly as before; a
+#      node whose region cannot be read, or PT_DEPLOY_SEQUENTIAL=1, migrates
+#      EVERY node before the first swap,
+#   6. the 2026-10-27 incident: one region's migration fails after the other
+#      region has migrated, and the migrated region must not swap,
+#   7. no region swaps until every region has migrated,
+#   8. a region with two nodes: its first node migrates in phase 1, the second
+#      rolls end to end after the first one swapped,
+#   9. a run that fails puts the proven tree back (infra/cp-tree.sh restore) on
+#      every node it prepared, after every region has ended; a green run asks
+#      no node to.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -21,7 +30,7 @@ fail() { echo "FAIL: $1"; [ -f "$TMP/out" ] && sed 's/^/    /' "$TMP/out"; exit 
 
 # A repo root the script can run from: the script itself and stub host binaries.
 mkdir -p "$TMP/repo/infra" "$TMP/repo/dist" "$TMP/bin" "$TMP/fix"
-cp "$root/infra/deploy-bundle.sh" "$TMP/repo/infra/"
+cp "$root/infra/deploy-bundle.sh" "$root/infra/cp-tree.sh" "$TMP/repo/infra/"
 for b in host-agent invm-agent pt-ka; do printf 'stub\n' > "$TMP/repo/dist/$b"; done
 
 # ssh <host> <cmd>: the region probe answers from $TMP/fix/regions
@@ -35,6 +44,7 @@ case "$body" in
   *'v PT_HOME_REGION'*) grep "^$host|" "$FIX/regions" | cut -d'|' -f2- ; exit 0 ;;
   *'applying DB migrations (expand-only)'*) phase=migrate ;;
   *'cp-swap.sh; then'*) phase=swap ;;
+  *'putting the proven tree back'*) phase=restore ;;
   *'installing control-plane dependencies'*) phase=install ;;
   *) echo "stub ssh: unrecognised session for $host" >&2; exit 97 ;;
 esac
@@ -81,18 +91,23 @@ grep -q '^\[us-east\] .*deployed .* to us-node in ' "$TMP/out" || fail "us-node'
 grep -q '^\[eu-west\] .*deployed .* to eu-node in .*waited for subscribers' "$TMP/out" \
   || fail "eu-node's result line lacks its region prefix or its wait"
 grep -q 'migrate .*s, swap .*s)' "$TMP/out" || fail "per-phase timings missing"
+[ -z "$(grep ' restore ' "$TMP/events")" ] || fail "a green run must not restore any node's tree"
 
 echo "== 4. a subscriber that fails before migrating releases the home node; the run fails =="
 reset_fix
 echo 0.8 > "$TMP/fix/us-node.install.sleep"
 : > "$TMP/fix/us-node.install.fail"
 if run eu-node us-node; then fail "a failed region must fail the run"; fi
-grep -q 'deploy failed in region(s): us-east' "$TMP/out" || fail "the failed region was not named"
+grep -q 'deploy failed in region(s): us-east before migrating' "$TMP/out" || fail "the failed region was not named"
 before "us-node install fail" "eu-node migrate start"
-before "eu-node migrate end" "eu-node swap end"
+[ -n "$(at "eu-node migrate end")" ] || fail "the released home node should still migrate (additive, harmless)"
+[ -z "$(grep ' swap ' "$TMP/events")" ] || fail "a region failed before migrating, yet a swap ran"
+grep -q 'NO region was swapped' "$TMP/out" || fail "the run did not say that nothing swapped"
 grep -q 'WARNING: region us-east has not migrated' "$TMP/out" || fail "the home node did not say it migrated ahead of its subscriber"
 grep -q 'did not finish migrating within' "$TMP/out" && fail "the home node timed out instead of being released when the subscriber's roll ended"
 [ -z "$(at "us-node migrate start")" ] || fail "a node whose install failed must not migrate"
+before "eu-node migrate end" "eu-node restore start"
+before "us-node install fail" "us-node restore start"
 
 echo "== 5a. one region: sequential, CP_HOSTS order, no prefix =="
 printf 'eu-a|eu-west|\neu-b|eu-west|\n' > "$TMP/fix/regions"
@@ -102,17 +117,70 @@ before "eu-a swap end" "eu-b install start"
 grep -q '^\[' "$TMP/out" && fail "a sequential roll must not prefix lines"
 grep -q 'regions roll in parallel' "$TMP/out" && fail "one region must not roll in parallel"
 
-echo "== 5b. a node whose region cannot be read: sequential =="
+before "eu-a migrate end" "eu-a swap start"
+[ "$(grep -c ' migrate start' "$TMP/events")" = 2 ] || fail "each node of the region should run its (no-op) migrate"
+
+echo "== 5b. a node whose region cannot be read: sequential, every node migrates before the first swap =="
 printf 'eu-node|eu-west|\n' > "$TMP/fix/regions"   # us-node unknown
 reset_fix
 run eu-node us-node || fail "the fallback roll failed"
-before "eu-node swap end" "us-node install start"
+before "eu-node install start" "us-node install start"
+before "us-node migrate end" "eu-node swap start"
+before "eu-node swap end" "us-node swap start"
 grep -q "could not read us-node's region; rolling every node sequentially" "$TMP/out" || fail "the fallback was not announced"
+grep -q '^\[' "$TMP/out" && fail "a sequential roll must not prefix lines"
 
-echo "== 5c. PT_DEPLOY_SEQUENTIAL=1 forces the old roll =="
+echo "== 5c. PT_DEPLOY_SEQUENTIAL=1: CP_HOSTS order, every node migrates before the first swap =="
 printf 'eu-node|eu-west|\nus-node|us-east|eu-west\n' > "$TMP/fix/regions"
 reset_fix
 PT_DEPLOY_SEQUENTIAL=1 run eu-node us-node || fail "the forced sequential roll failed"
-before "eu-node swap end" "us-node install start"
+before "eu-node migrate end" "us-node install start"
+before "us-node migrate end" "eu-node swap start"
 
-echo "deploy-bundle regions: parallel across regions, subscribers migrate first, sequential fallback"
+echo "== 5d. sequential: a failed migrate on the second node leaves the first unswapped =="
+reset_fix
+: > "$TMP/fix/us-node.migrate.fail"
+if PT_DEPLOY_SEQUENTIAL=1 run eu-node us-node; then fail "a failed migrate must fail the run"; fi
+[ -z "$(grep ' swap ' "$TMP/events")" ] || fail "a node swapped although another node's database did not migrate"
+
+echo "== 6. 2026-10-27: home migrate fails after the subscriber migrated; the subscriber must not swap =="
+printf 'eu-node|eu-west|\nus-node|us-east|eu-west\n' > "$TMP/fix/regions"
+reset_fix
+echo 1.0 > "$TMP/fix/eu-node.migrate.sleep"
+: > "$TMP/fix/eu-node.migrate.fail"
+if run eu-node us-node; then fail "a failed migration must fail the run"; fi
+[ -n "$(at "us-node migrate end")" ] || fail "the subscriber should have migrated"
+[ -z "$(grep ' swap ' "$TMP/events")" ] || fail "us-node swapped while eu-west's migration was failing — the split-version incident"
+grep -q 'deploy failed in region(s): eu-west before migrating' "$TMP/out" || fail "the failed region was not named"
+grep -q 'NO region was swapped' "$TMP/out" || fail "the run did not say that nothing swapped"
+
+echo "== 7. no region swaps until every region has migrated =="
+reset_fix
+echo 1.0 > "$TMP/fix/eu-node.migrate.sleep"   # the home migrate is slow
+run eu-node us-node || fail "the two-region roll failed"
+before "eu-node migrate end" "us-node swap start"
+before "us-node migrate end" "eu-node swap start"
+grep -q 'every region migrated (eu-west us-east); swapping' "$TMP/out" || fail "the barrier was not announced"
+grep -q '^\[eu-west\] .*deployed .* to eu-node in .*migrate .*s, swap .*s)' "$TMP/out" || fail "eu-node's summary lost its phase timings"
+
+echo "== 8. a two-node region: the first node migrates in phase 1, the second rolls after it swapped =="
+printf 'eu-a|eu-west|\neu-b|eu-west|\nus-a|us-east|eu-west\n' > "$TMP/fix/regions"
+reset_fix
+run eu-a eu-b us-a || fail "the three-node roll failed"
+before "us-a migrate end" "eu-a swap start"
+before "eu-a migrate end" "us-a swap start"
+before "eu-a swap end" "eu-b install start"
+[ -n "$(at "eu-b swap end")" ] || fail "the region's second node never swapped"
+grep -q 'waited for subscribers' <(grep 'deployed .* to eu-b in' "$TMP/out") && fail "the second home node must not wait for subscribers again"
+
+echo "== 9. a swap that fails in one region: every prepared node is asked to restore, after both regions end =="
+printf 'eu-node|eu-west|\nus-node|us-east|eu-west\n' > "$TMP/fix/regions"
+reset_fix
+: > "$TMP/fix/us-node.swap.fail"
+echo 1.0 > "$TMP/fix/eu-node.swap.sleep"
+if run eu-node us-node; then fail "a failed swap must fail the run"; fi
+before "eu-node swap end" "eu-node restore start"
+before "eu-node swap end" "us-node restore start"
+grep -q "us-node: this run did not finish; putting back the tree" "$TMP/out" || fail "the restore was not announced"
+
+echo "deploy-bundle regions: every region migrates before any swaps, subscribers first, sequential fallback"

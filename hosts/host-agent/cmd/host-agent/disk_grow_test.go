@@ -122,3 +122,26 @@ func TestGrowDiskJournalCheckOnARealImage(t *testing.T) {
 	}
 	run("e2fsck", "-fn", img)
 }
+
+// A root disk grows to exactly the size asked, never to its whole (bigger)
+// device: resize2fs gets the size, in KiB.
+func TestRootDiskResize2fsGetsTheSize(t *testing.T) {
+	got := strings.Join(resize2fsTo(200<<30), " ")
+	if got != "resize2fs /dev/vda 209715200K" {
+		t.Fatalf("resize2fsTo(200 GiB) = %q", got)
+	}
+}
+
+func TestExt4FSBytesReadsTheSuperblock(t *testing.T) {
+	sb := syntheticSuperblock(80<<18, 1024, 64) // 80 GiB of 4 KiB blocks
+	if got := ext4FSBytes(sb); got != 80<<30 {
+		t.Fatalf("ext4FSBytes = %d, want %d", got, int64(80)<<30)
+	}
+}
+
+// A root disk waiting for its next start is not a failure anyone is paged for.
+func TestGrowDiskLaterDoesNotPage(t *testing.T) {
+	if !isSubjectGoneFailure("sandbox.grow_disk", growDiskLater+"the root disk started on a 80 GB device; it grows to 200 GB at its next start") {
+		t.Fatal("a grow that lands at the next start paged")
+	}
+}

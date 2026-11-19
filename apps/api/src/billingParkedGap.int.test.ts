@@ -150,11 +150,13 @@ dbTest('a sandbox back from 17 h in failed-start is billed from its return, not 
   expect(await storageSecs(id)).toBeLessThanOrEqual(billed + 5);
 });
 
-dbTest('without a stamp the sampler still catches up an ordinary backlog (the clamp is unchanged)', async () => {
+dbTest('without a stamp the sampler still catches up an ordinary backlog', async () => {
   const id = await seed('running', 3600);
   await sampleUptime(undefined, { sandboxId: id });
-  // No parked state: this is a genuine settlement lag, billed 900 s per cycle.
-  expect(await storageSecs(id)).toBe(900);
+  // No parked state: this is a genuine settlement lag, inside
+  // billing.max_arrears_secs, so one cycle bills all of it.
+  expect(await storageSecs(id)).toBeGreaterThanOrEqual(3598);
+  expect(await storageSecs(id)).toBeLessThanOrEqual(3602);
 });
 
 dbTest('a stopped sandbox keeps paying storage every cycle', async () => {

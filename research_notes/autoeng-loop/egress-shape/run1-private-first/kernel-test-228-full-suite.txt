@@ -1,0 +1,78 @@
+── shaping from host.env
+  ok   classful root on the default-route NIC: 2-band prio, every priority mapped to band 1
+  ok   band 2 is cake at 900mbit
+  ok   band 1 is fq_codel with no rate (the kernel default's discipline, unshaped)
+  ok   says what it did
+  ok   quoted value in host.env
+  ok   the unit's environment wins over a re-read of host.env
+  ok   already shaped: changed in place (never deleted first), filters rebuilt once, not stacked
+  ok   #1687's bare cake root is replaced by the classful tree in one step
+── the classifier: private never shaped, public always shaped (v4 and v6)
+  ok   802.1Q ip 172.16.4.2 -> unshaped (pn2832: agent -> CP (prod's CP talks to agents here))
+  ok   802.1Q ip 172.16.4.10 -> unshaped (pn2832: L2 cache pushes on :8082)
+  ok   802.1Q ip 172.16.0.5 -> unshaped (pn2832: Postgres)
+  ok   802.1Q ipv6 fd00:6249:96d6:377d::2 -> unshaped (pn2832 over IPv6)
+  ok   802.1Q ip 51.159.42.135 -> unshaped (tagged frame to an internet-looking address: the tag alone keeps it unshaped)
+  ok   802.1ad ip 172.16.4.2 -> unshaped (QinQ-tagged frame)
+  ok   ip 172.16.4.2 -> unshaped (untagged 172.16.0.0/12)
+  ok   ip 172.31.255.254 -> unshaped (top of 172.16.0.0/12)
+  ok   ip 10.42.0.7 -> unshaped (untagged 10.0.0.0/8)
+  ok   ip 192.168.1.1 -> unshaped (untagged 192.168.0.0/16)
+  ok   ip 100.64.0.1 -> unshaped (CGNAT)
+  ok   ip 169.254.169.254 -> unshaped (metadata / link-local)
+  ok   ip 127.0.0.1 -> unshaped (loopback)
+  ok   ip 224.0.0.251 -> unshaped (multicast)
+  ok   ipv6 fd00::1 -> unshaped (untagged fd00::/8)
+  ok   ipv6 fc00::1 -> unshaped (untagged fc00::/7)
+  ok   ipv6 fe80::1 -> unshaped (link-local (neighbour discovery to a router))
+  ok   ipv6 ff02::1:ff00:2 -> unshaped (solicited-node multicast (neighbour discovery))
+  ok   ipv6 ::1 -> unshaped (loopback)
+  ok   arp 51.158.248.1 -> unshaped (ARP (not IP: priomap default))
+  ok   ip 51.159.42.135 -> shaped (S3 fr-par over IPv4)
+  ok   ip 1.1.1.1 -> shaped (internet over IPv4 (also a guest's egress after masquerade))
+  ok   ip 51.158.248.1 -> shaped (the on-link public /24 and its gateway)
+  ok   ip 172.32.0.1 -> shaped (one past 172.16.0.0/12)
+  ok   ip 172.15.255.255 -> shaped (one before 172.16.0.0/12)
+  ok   ip 11.0.0.1 -> shaped (one past 10.0.0.0/8)
+  ok   ip 192.169.0.1 -> shaped (one past 192.168.0.0/16)
+  ok   ip 100.128.0.1 -> shaped (one past 100.64.0.0/10)
+  ok   ipv6 2001:bc8:1410::1 -> shaped (S3 nl-ams over IPv6 (where prod's snapshot pushes go))
+  ok   ipv6 2606:4700:4700::1111 -> shaped (internet over IPv6 (also a guest's egress after NAT66))
+  ok   ipv6 fbff:ffff::1 -> shaped (one before fc00::/7)
+  ok   ipv6 fe00::1 -> shaped (outside fe80::/10 and ff00::/8)
+  ok   every private rule is in place before the first public rule (a failure part-way under-shapes)
+  ok   PRIVATE4 matches the host-agent meter's meterInternal4 (10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 127.0.0.0/8 224.0.0.0/4)
+  ok   PRIVATE6 matches the host-agent meter's meterInternal6 (fc00::/7 fe80::/10 ::1/128 ff00::/8)
+── off
+  ok   unset: the NIC is not touched (default qdisc stays)
+  ok   0 after shaping: the whole tree is removed (kernel default returns)
+  ok   unset after shaping: the tree is removed on the next agent start
+  ok   unset: #1687's bare cake root is removed too
+  ok   unset: someone else's root qdisc is left alone
+  ok   unset: someone else's prio root is left alone
+── refuses nonsense without touching the NIC
+  ok   non-numeric refused
+  ok   below 100 Mbit/s refused
+  ok   no default route: nothing to shape, agent start not blocked
+── tc fails part-way: back to the kernel default, never half-shaped
+  ok   no sch_cake: the half-built root is removed and the failure is logged
+  ok   a private rule fails: no public rule was ever added, and the tree is removed
+  ok   the root replace fails: whatever root was there is not deleted
+── IPv6 on another NIC
+  ok   says so instead of silently leaving IPv6 unshaped
+── wired into every agent start
+  ok   platinum-host-agent.service runs it (failure-tolerant) before the agent
+── real kernel: two netns joined by a veth, a VLAN on top, packets counted per band
+  ok   installed on a real kernel (6.8.0-88-generic, tc utility, iproute2-6.1.0, libbpf 1.3.0): egress-shape: es0 public egress shaped to 500 Mbit/s (cake, e5:2); VLAN-tagged and private destinations unshaped (e5:1)
+  ok   15 filters, still 15 after a second run
+  ok   198.51.100.2 -> shaped, cake +20 pkts (untagged IPv4 to the internet)
+  ok   2001:db8:1::2 -> shaped, cake +20 pkts (untagged IPv6 to the internet)
+  ok   172.31.9.2 -> unshaped, fq_codel +23 pkts, cake +0 (untagged IPv4 to 172.16.0.0/12)
+  ok   fd00:9::2 -> unshaped, fq_codel +22 pkts, cake +0 (untagged IPv6 to fd00::/8)
+  ok   172.16.4.2 -> unshaped, fq_codel +21 pkts, cake +0 (IPv4 on the VLAN, like pn2832)
+  ok   fd00:2832::2 -> unshaped, fq_codel +21 pkts, cake +0 (IPv6 on the VLAN)
+  ok   203.0.113.2 -> unshaped, fq_codel +23 pkts, cake +0 (internet-looking address on the VLAN: the tag decides)
+  ok   PT_PUBLIC_EGRESS_MBIT=0: back to the kernel default (qdisc noqueue 0: root refcnt 2 )
+PASS egress-shape
+rc=0
+qdisc mq 0: root 

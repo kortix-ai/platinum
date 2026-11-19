@@ -1,0 +1,220 @@
+{
+  "schemaVersion": 1,
+  "id": "2026-10-25-native-reference-busy-lock",
+  "sourceCommit": "d29fa9a5f36c1492bc1ee2962e6490d959e46172",
+  "scope": "Fresh native Linux host-command component reference, not Platinum guest/API/fleet end-to-end qualification",
+  "referencePlanSHA256": "b9d22c38a6fd5631fc0aafc73914ffbd5c21b1e673edce8609ca7ddb0c8a8866",
+  "referenceDisposition": {
+    "firstFailure": "RuntimeError: reference epoch0: BlockingIOError: [Errno 11] Resource temporarily unavailable",
+    "firstFailureStage": "existing exclusive /run/bench-twin.lock nonblocking admission, after successful private native setup",
+    "plannedPairs": 8,
+    "plannedWindows": 16,
+    "plannedScoreDrainSlots": 24320,
+    "plannedScoredSlots": 24000,
+    "completedPairs": 0,
+    "completeWindows": 0,
+    "unexecutedWindows": 16,
+    "incompleteWindows": 0,
+    "completeScoreDrainSlots": 0,
+    "actualNativeHandoffReceipts": 0,
+    "referenceQualified": false,
+    "candidateAuthorized": false,
+    "metrics": [],
+    "score": null,
+    "performanceWin": false,
+    "retry": false,
+    "remainingWindowStates": [
+      {
+        "id": "rr-aa-00-mixed-A1",
+        "mode": "mixed-retained-history",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1840
+      },
+      {
+        "id": "rr-aa-01-mixed-A2",
+        "mode": "mixed-retained-history",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1840
+      },
+      {
+        "id": "rr-aa-02-quiet-A1",
+        "mode": "quiet-writer-control",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1200
+      },
+      {
+        "id": "rr-aa-03-quiet-A2",
+        "mode": "quiet-writer-control",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1200
+      },
+      {
+        "id": "rr-aa-04-quiet-A2",
+        "mode": "quiet-writer-control",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1200
+      },
+      {
+        "id": "rr-aa-05-quiet-A1",
+        "mode": "quiet-writer-control",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1200
+      },
+      {
+        "id": "rr-aa-06-mixed-A2",
+        "mode": "mixed-retained-history",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1840
+      },
+      {
+        "id": "rr-aa-07-mixed-A1",
+        "mode": "mixed-retained-history",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1840
+      },
+      {
+        "id": "rr-aa-08-mixed-A1",
+        "mode": "mixed-retained-history",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1840
+      },
+      {
+        "id": "rr-aa-09-mixed-A2",
+        "mode": "mixed-retained-history",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1840
+      },
+      {
+        "id": "rr-aa-10-quiet-A1",
+        "mode": "quiet-writer-control",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1200
+      },
+      {
+        "id": "rr-aa-11-quiet-A2",
+        "mode": "quiet-writer-control",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1200
+      },
+      {
+        "id": "rr-aa-12-quiet-A2",
+        "mode": "quiet-writer-control",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1200
+      },
+      {
+        "id": "rr-aa-13-quiet-A1",
+        "mode": "quiet-writer-control",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1200
+      },
+      {
+        "id": "rr-aa-14-mixed-A2",
+        "mode": "mixed-retained-history",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1840
+      },
+      {
+        "id": "rr-aa-15-mixed-A1",
+        "mode": "mixed-retained-history",
+        "state": "unexecuted",
+        "scoreLedgerStarted": false,
+        "rawParseErrors": 0,
+        "plannedScoreDrainSlots": 1840
+      }
+    ]
+  },
+  "nativeSetup": {
+    "passed": true,
+    "registeredLedgerRows": 146,
+    "canonicalRegisteredSQLCount": 146,
+    "operationalApplied": 38,
+    "operationalExcluded": [
+      {
+        "path": "apps/api/migrations/bauth_cutover.sql",
+        "sha256": "7e335970fa375b04845e34f92077fe11d04adf663677ed3430a80cc31725f5e0",
+        "bytes": 7320,
+        "applied": false,
+        "authority": "exact source .github/workflows/tests.yml one-shot legacy cutover exclusion"
+      }
+    ],
+    "productQualification": false
+  },
+  "runtime": {
+    "bun": "1.4.2",
+    "bunBinarySHA256": "a83d263767d839e4d2649ca8e35d07159c7afc99afdc96d731ced29e056dda0c",
+    "platform": "linux",
+    "arch": "x64",
+    "postgres": "16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)",
+    "postgresBinarySHA256": {
+      "postgres": "201d8daff9a5bd9df70b820471b965c39f5a776d677f395232c477d051270722",
+      "initdb": "df8c50fd508bb31db312a8519a2e7922c63b44f7d963c39d58dc107169078a0d",
+      "psql": "df8031178589c31c7bc20aa2adf902e1cc3f0aa9ea12428aa5db3d476cbcac1a",
+      "pg_controldata": "6a1e9ba10c7c484dafb57ccfdd7668acc130e4b862fa8cd3e730f097b519fd53"
+    },
+    "installedGlobalBunUnchanged": true,
+    "selectedCurrentMainSourceFiles": 580,
+    "selectedSourceSHA256AllEqualCurrentMain": true
+  },
+  "verification": {
+    "nativeCaptureFilesSHA256Verified": 188,
+    "independentReplayPassed": true,
+    "independentReplayCompleteWindows": 0,
+    "independentReplayUnexecutedWindows": 16,
+    "archiveAllMembersSHA256Verified": true,
+    "independentReplayArchiveMember": "parent/independent-reference-replay.json"
+  },
+  "cleanup": {
+    "registeredRemoteRootsAbsent": 17,
+    "capturedSourceRawFilesSHA256Reverified": 188,
+    "selectedCurrentMainSourceHashesReverified": 580,
+    "ownedUnitsRemaining": 0,
+    "canonicalTimerAndControlPlaneServicesActive": true,
+    "canonicalSchedulesOrGlobalRuntimeChanged": false,
+    "physicalReclaimedBytes": null
+  },
+  "limitations": [
+    "Private PostgreSQL migration, source, ledger, negative-guard and resource preflight passed; this is setup credit only. No fixed score ledger started.",
+    "The complete same-runtime reference did not qualify. Candidate SQL/index/timing remains unexecuted and unauthorized.",
+    "No product code, API, host, guest, panel, key, profile or canonical run changed. No deployment or fleet performance claim.",
+    "Earlier native component and older local/arm64 observations were not pooled into this reference. The first failure and all sixteen unexecuted windows are retained.",
+    "No safe existing isolated branch-selected native command-reference CI route was found without a separate real workflow/runner change; no dispatch or credentials fallback was attempted."
+  ],
+  "evidenceArchive": {
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-native-reference-evidence.tar.xz",
+    "bytes": 88368,
+    "sha256": "e9f4d0c33228bd5d3cf627324f7e08d21f6fd7b409e6e49ce5ae85d21d9d1e1f",
+    "regularMembers": 198,
+    "memberBytes": 1212881
+  }
+}

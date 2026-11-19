@@ -60,6 +60,12 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return nil, err
 	}
+	// Under PT_CH_UID_PER_VM only its owner reaches a snapshot (a disk image of
+	// this sandbox); other VMs' uids could otherwise read it by path.
+	chPerVMLockNewSnapshotDir(snapDir)
+	// The live CH writes the snapshot here (outside the jail), so the dir goes to
+	// the uid that CH runs as, not the one configured now (chOwnerForRunningCH).
+	chownForRunningCH(v.apiSock, snapDir)
 
 	start := time.Now()
 	// 0. Optional pre-pause secret scrub. Runs in the guest before we pause so
@@ -240,7 +246,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	stopVM(sandboxID) // safe even if not running
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
-	if err := os.MkdirAll(jailDir, 0755); err != nil {
+	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return "", err
 	}
 	apiSock := filepath.Join(jailDir, "api.sock")
@@ -257,6 +263,13 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		srcSandbox = sourceSandboxID
 	}
 	snapDir := filepath.Join(dataRoot, "snapshots", srcSandbox, snapshotID)
+	// CH (PT_CH_UID user) reads the memory image + state from here — directly on a
+	// restore-in-place, through the jail/snap symlinks on a clone — so it must be
+	// readable by that user. The source lives outside the jail. No-op when unset.
+	// Under PT_CH_UID_PER_VM it is never chowned: several VMs may restore from it
+	// at once, so the launch gives this VM's uid its own ACL entries instead
+	// (chPerVMPrepareLaunch → grantSourceLocked).
+	chownTreeForCH(snapDir)
 
 	// Snapshot-time DISK: snapshots taken since 2026-06-10 carry the rootfs
 	// (snapshotVM reflinks it under pause). Restoring/cloning from THAT is
@@ -546,11 +559,8 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		"--seccomp", "true",
 	}
 	_ = vsockCid
-	cmd := launchCH(sandboxID, snapCpu, snapRamMb, args)
-	chLog := openLogShared(jailDir, "ch.log")
-	cmd.Stdout, cmd.Stderr = chLog, chLog
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	cmd, err := startCH(sandboxID, snapCpu, snapRamMb, args, openLogShared(jailDir, "ch.log"))
+	if err != nil {
 		if tapName != "" {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
@@ -566,6 +576,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		cpu: snapCpu, ramMb: snapRamMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
+	wakePeerReconcileIfMember(sandboxID)
 	go watchCHExit(sandboxID, cmd, epoch)
 
 	// Wait for apiSock so we can talk to CH.
@@ -594,6 +605,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			log.Printf("[host-agent] restoreVM resume warn for %s: %s", sandboxID, out)
 		}
 	}
+	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
 
 	if clone {
 		// Ask invm-agent to flip its eth0 to the new IP. Retry while the
@@ -737,6 +749,16 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 			stopVM(sandboxID)
 		}
 	}()
+	defer noteLiveResizeOptOut(sandboxID, false)
+
+	// A template snapshot is every clone's config. One taken from a boot with
+	// live-resize headroom would hand a virtio-mem device and spare vCPU slots
+	// to the whole warm pool, which restores have never been validated with.
+	// Builders boot with liveResize:false (seedBaker); this is the fence for a
+	// control plane that predates that field on a host that has the flag on.
+	if c, cerr := chComputeOf(v.apiSock); cerr == nil && (c.MaxVcpus > c.BootVcpus || c.VirtioMem) {
+		return nil, fmt.Errorf("template snapshot refused: the builder booted with live-resize headroom (max %d vCPU, virtio-mem %v); boot it with liveResize:false", c.MaxVcpus, c.VirtioMem)
+	}
 
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	if err := os.RemoveAll(snapDir); err != nil {
@@ -745,6 +767,13 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return nil, err
 	}
+	// Under PT_CH_UID_PER_VM only the CH writing it reaches it while it is
+	// written; its clones later get per-uid ACL entries.
+	chPerVMLockNewSnapshotDir(snapDir)
+	// The live CH writes the template snapshot here (outside the jail), so the
+	// dir goes to the uid that CH runs as (chOwnerForRunningCH). A per-VM uid gets
+	// it through its record: its release hands the capture back to root.
+	chownForRunningCH(v.apiSock, snapDir)
 
 	// Pre-snapshot prep inside the guest: sync, drop_caches, zero-touch+madv free RAM.
 	// Drops the unique-per-clone byte count after restore because zeroed pages
@@ -979,7 +1008,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// not create is not cleanup.
 	_, jailStatErr := os.Stat(jailDir)
 	createdJail := os.IsNotExist(jailStatErr)
-	if err := os.MkdirAll(jailDir, 0755); err != nil {
+	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return "", err
 	}
 	// Named so the intent survives: "undo what we made", not "wipe the path".
@@ -1011,18 +1040,29 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
 	cloneSnapDir := filepath.Join(jailDir, "snap")
 	if err := os.MkdirAll(cloneSnapDir, 0755); err != nil {
+		cleanupJailIfOurs()
 		return "", err
 	}
+	// The clone's jail/snap holds symlinks to this shared template snapshot; CH
+	// (PT_CH_UID user) follows them, so the shared source must be readable by it.
+	// Every clone of this template runs as the same user, so sharing is fine.
+	// Under PT_CH_UID_PER_VM every clone is a different uid: the template is never
+	// chowned, and each clone's launch adds its own ACL entries to it (and removes
+	// them when that clone's uid is released), so no clone's grant can break
+	// another clone that is restoring from it at the same time.
+	chownTreeForCH(snapDir)
 
 	// reflink the template rootfs (CoW — instant on XFS reflink=1)
 	msClone, err := cloneForkRootfs(filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs)
 	if err != nil {
+		cleanupJailIfOurs()
 		return "", err
 	}
 
 	// Allocate fresh IP/TAP/MAC for this clone.
 	ipOct, newIP, newMac, err := allocIP()
 	if err != nil {
+		cleanupJailIfOurs()
 		return "", err
 	}
 	tapName := fmt.Sprintf("pt-clo-%d", ipOct)
@@ -1031,6 +1071,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// the baked-IP L2 collision that used to force per-template serialization.
 	if err := setupTAPDetached(tapName, newMac); err != nil {
 		releaseIP(ipOct)
+		cleanupJailIfOurs()
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 
@@ -1038,11 +1079,13 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if err != nil {
 		teardownTAP(tapName)
 		releaseIP(ipOct)
+		cleanupJailIfOurs()
 		return "", err
 	}
 	if err := os.WriteFile(filepath.Join(cloneSnapDir, "config.json"), patched, 0644); err != nil {
 		teardownTAP(tapName)
 		releaseIP(ipOct)
+		cleanupJailIfOurs()
 		return "", err
 	}
 	// Symlink the heavy shared files — memory-ranges is what gives us page-sharing across clones.
@@ -1051,6 +1094,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		if err := os.Symlink(filepath.Join(snapDir, f), filepath.Join(cloneSnapDir, f)); err != nil {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
+			cleanupJailIfOurs()
 			return "", fmt.Errorf("symlink %s: %w", f, err)
 		}
 	}
@@ -1070,32 +1114,47 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// clone is ever live at the snapshot's baked IP at a time. The post-restore
 	// virtio-net RX stall that originally forced prefault=on is covered by
 	// startGuestNetKeepalive() + the cgroup's ram*2 page-cache slack (launchCH).
+	// -v: the "UFFD handler: prefault done" line is info!(); without it a
+	// clone's kill could never confirm its prefault and every kill gate
+	// (chkill_prefault.go) would wait out its whole budget. The jail is fresh,
+	// so the extra log stays this session's.
 	args := []string{
+		"-v",
 		"--api-socket", apiSock,
 		"--restore", "source_url=file://" + cloneSnapDir + ",memory_restore_mode=ondemand",
 		"--seccomp", "true",
 	}
-	cmd := launchCH(sandboxID, cpu, ramMb, args)
-	chLog := openLogShared(jailDir, "ch.log")
-	cmd.Stdout, cmd.Stderr = chLog, chLog
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	// Provenance for the kill gate, written before the guest can fault.
+	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
+		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
+	}
+	cmd, err := startCH(sandboxID, cpu, ramMb, args, openLogShared(jailDir, "ch.log"))
+	if err != nil {
+		clearUFFDSessionMarker(jailDir)
 		teardownTAP(tapName)
 		releaseIP(ipOct)
+		cleanupJailIfOurs()
 		return "", fmt.Errorf("ch restore start: %w", err)
 	}
 	// Track in vms[] IMMEDIATELY so sweepOrphanCH (60s ticker) doesn't kill us
 	// during the api.sock-wait + template-mutex + resume window below (can be
 	// hundreds of ms for 8 GB Kortix snapshots). watchCHExit also needs this
 	// entry to publish failed-start if CH dies during setup.
+	//
+	// ip is the address allocIP reserved for THIS clone, not the snapshot's
+	// baked one, from the moment the entry exists. Every failure below tears
+	// down through stopVM, which releases v.ip: an entry naming the baked
+	// address freed the slot of whatever holds it on this host (the snapshot's
+	// source, or a neighbour since handed it) and leaked ipOct.
 	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
 		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
-		vsockCid: 0, tapName: tapName, ip: meta.GuestIP, mac: newMac,
+		vsockCid: 0, tapName: tapName, ip: newIP, mac: newMac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
+	wakePeerReconcileIfMember(sandboxID)
 	go watchCHExit(sandboxID, cmd, epoch)
 	tCh := time.Now()
 
@@ -1123,6 +1182,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 			log.Printf("[host-agent] resume warn: %s", out)
 		}
 	}
+	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
 	tResume := time.Now()
 
 	// Wait for invm-agent to be reachable on this clone's vsock socket.
@@ -1130,8 +1190,12 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// IP" race is gone — we just probe the socket the host owns.)
 	// Timeout scales with the snapshot size: 8 GiB Kortix snapshots can take
 	// several seconds to mmap on a cold page cache; the pt-base 256 MB
-	// snapshot was always sub-second.
-	postRestoreTimeout := 5 * time.Second
+	// snapshot was always sub-second. Under a burst of restores on one host
+	// (hundreds of guests resuming at once) a healthy guest's agent can take
+	// longer than 5 s to listen: one of 300 swarm restores on Development
+	// (2026-10-18) failed start on exactly that. A dead guest only costs the
+	// wait, so the default is 20 s.
+	postRestoreTimeout := 20 * time.Second
 	if v := os.Getenv("PT_POST_RESTORE_TIMEOUT_S"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 120 {
 			postRestoreTimeout = time.Duration(n) * time.Second
@@ -1144,6 +1208,23 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	}
 	conn.Close()
 	tReady := time.Now()
+
+	// Clone hygiene, FIRST: every clone of this snapshot resumed the same
+	// kernel CRNG, machine-id and host keys (clone_hygiene.go). Before the TAP
+	// joins the bridge and before anything else talks to the guest, so nothing
+	// it hands out is drawn from the shared state. Refused rather than served:
+	// a clone that cannot be reseeded would hand its user the same keys,
+	// tokens and UUIDs as every sibling, and nothing downstream could tell.
+	// The control plane falls back to a cold boot of the same sandbox
+	// (restoreColdFallback.ts), whose CRNG is its own.
+	// The new machine-id and host keys are made alongside the network steps
+	// below and waited for before the clone is reported running.
+	finishHygiene, err := startCloneHygiene(sandboxID, hygieneSharedImage)
+	if err != nil {
+		stopVM(sandboxID)
+		return "", fmt.Errorf("clone hygiene: CRNG reseed refused, not serving a clone of a shared memory image: %w", err)
+	}
+	tHygiene := time.Now()
 
 	// Trust installation is necessary before the credential can arm, but it is
 	// independent of the mandatory MAC/IP move and reachability gate below.
@@ -1163,7 +1244,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// Send reconfigure_net (host-agent reads only the OK reply; the actual ip flush+add
 	// runs in a goroutine on the guest side AFTER the reply is sent).
 	cfg := withGuestIP6(map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac}, newIP, egressRefusesIP6(egress))
-	if err := guestSendRaw(sandboxID, cfg, 2*time.Second); err != nil {
+	if err := guestSendRetry(sandboxID, cfg, reconfigureNetBudget); err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("reconfigure_net: %w", err)
 	}
@@ -1202,12 +1283,6 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		return "", fmt.Errorf("attach tap to bridge: %w", err)
 	}
 
-	// Update the in-memory IP to the new one. Routing-wise, the guest still answers on the old
-	// IP momentarily until its `ip addr flush` completes (microseconds).
-	vmsMu.Lock()
-	vms[sandboxID].ip = newIP
-	vmsMu.Unlock()
-
 	// HARD gate: confirm the guest actually owns newIP on the bridge before this
 	// spare can be claimed. reconfigure_net is fire-and-forget (replies before
 	// the guest's async flush+add); without this verify a silently-failed
@@ -1237,6 +1312,10 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		}
 		markGuestCAReady(sandboxID, guestCA)
 	}
+	// The identity half of the clone hygiene, started right after the reseed.
+	tIdentity := time.Now()
+	finishHygiene()
+	msIdentityWait := time.Since(tIdentity).Milliseconds()
 
 	// Fix the frozen guest clock on every warm-pool restore (see guestSyncClock)
 	// and start the net keepalive that works around the CH-v52 missed-RX-interrupt
@@ -1257,14 +1336,16 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// outside and one of them is the whole cost: ch=507791ms on node-1
 	// 2026-08-12 was the 50 GiB reflink, not the CH spawn, and every diagnosis of
 	// those commands had to assume which.
-	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms resume=%dms ready=%dms reconf=%dms (oldIp=%s newIp=%s tap=%s)",
+	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
 		time.Since(tStart).Milliseconds(),
 		tCh.Sub(tStart).Milliseconds(),
 		msClone,
 		tResume.Sub(tCh).Milliseconds(),
 		tReady.Sub(tResume).Milliseconds(),
-		tReconf.Sub(tReady).Milliseconds(),
+		tHygiene.Sub(tReady).Milliseconds(),
+		tReconf.Sub(tHygiene).Milliseconds(),
+		msIdentityWait,
 		meta.GuestIP, newIP, tapName,
 	)
 	return newIP, nil
@@ -1279,6 +1360,8 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 // Any virtio-fs device is dropped: no fs backend is ever running at restore
 // time, and CH aborts the whole restore on a device whose vhost-user socket
 // cannot be connected.
+// The NIC's and guest disks' rate limiters are set to this host's PT_VM_*
+// flags (applyVMRateLimitsToSnapConfig).
 func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string) ([]byte, error) {
 	var c map[string]any
 	if err := json.Unmarshal(cfg, &c); err != nil {
@@ -1315,6 +1398,12 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 	// whose socket points at a daemon that no longer exists; CH aborts the
 	// restore with CreateVirtioFs(VhostUserConnect(SocketConnect: NotFound)).
 	delete(c, "fs")
+	// This host's per-sandbox speed limits, not the ones the template or source
+	// was captured under (vm_ratelimit.go): a warm-pool create is this restore.
+	if lim := vmRateLimitsFromEnv(); applyVMRateLimitsToSnapConfig(c, lim) {
+		log.Printf("[host-agent] clone/restore config: rate limits net=%d Mb/s disk=%d MB/s %d IOPS (0 = unlimited)",
+			lim.NetMbps, lim.DiskMBps, lim.DiskIOPS)
+	}
 	// Serial / debug-console / console: snapshot carries the BUILDER's host
 	// paths (e.g. serial.file=.../sbx_builder/console.log when PT_SERIAL_LOG=1).
 	// On clone restore CH tries to open those paths and fails with NotFound.
@@ -1403,6 +1492,11 @@ func writeGuestEnv(sandboxID string, env map[string]string) error {
 	if len(env) == 0 {
 		return nil
 	}
+	if bootsFromVolume(sandboxID) {
+		kv, rejected := validBootEnv(env)
+		reportRejectedEnvKeys(sandboxID, "the host", rejected)
+		return runEnv(sandboxID, runEnvRequest{Env: kv, RunEnvSet: true}) // bootenv.go
+	}
 	// Multiline values (e.g. the Slack initial prompt) are base64-encoded into a
 	// single /etc/pt-env line via buildPtEnvFile so they survive intact instead of
 	// being silently dropped — pt-init / pt-apply-env decode the !b64! marker.
@@ -1419,7 +1513,7 @@ func writeGuestEnv(sandboxID string, env map[string]string) error {
 	defer conn.Close()
 	enc := base64.StdEncoding.EncodeToString([]byte(b.String()))
 	script := fmt.Sprintf("printf '%%s' '%s' | base64 -d > /etc/pt-env", enc)
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		return fmt.Errorf("exec write: %w", err)
 	}
 	var r guestResp
@@ -1697,7 +1791,7 @@ func setGuestMAC(sandboxID, mac string) {
 	script := fmt.Sprintf(`cur=$(cat /sys/class/net/eth0/address 2>/dev/null); `+
 		`if [ "$cur" != %q ]; then ip link set eth0 down && ip link set eth0 address %s && ip link set eth0 up; fi; `+
 		`printf '%%s' "$(cat /sys/class/net/eth0/address 2>/dev/null)"`, mac, mac)
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		log.Printf("[host-agent] %s set-mac write: %v", sandboxID, err)
 		return
 	}
@@ -1722,7 +1816,13 @@ func setGuestMAC(sandboxID, mac string) {
 // unrelated event forces a NAPI poll, then often resets ("Connection reset by
 // peer"). The capture shows github retransmitting the same segment with
 // exponential backoff and ZERO ACKs from the guest; rx_bytes is frozen for the
-// whole window. Cold-boot VMs never stall (the device inits clean); every
+// whole window. Cold boots were taken to be immune (the device inits clean,
+// 12/12 at the time) and got the keepalive only from the 30 s
+// ensureNetKeepalives sweep. They now start it the moment the guest answers:
+// Kortix's first download after a cold boot gets its headers and then no body
+// bytes for 12 s on 3-11% of boots, before the sweep reaches the new guest.
+// That this is the same stall is not proven (0 of 159 dev cold boots
+// reproduced it), but an earlier start costs nothing. Every
 // warm-pool spare is a restore and stalls ~20-30% of clones — which is exactly
 // the 70-96s "spawn error" users hit, and why container providers,
 // having no virtio-net, never do. A guest-side link/PCI reset only helps briefly
@@ -1753,20 +1853,29 @@ func startGuestNetKeepalive(sandboxID string) {
 	// Singleton via `flock -n` — NOT pgrep: a pgrep for a marker self-matches this
 	// launcher's OWN cmdline (the marker string is in the script), so it always
 	// thought a keepalive was already running and never launched (the ka=0-
-	// everywhere bug). flock holds /tmp/pt-ka.lock for the keepalive's whole
+	// everywhere bug). flock holds /run/pt/ka.lock for the keepalive's whole
 	// lifetime; a redundant launch (e.g. the 30s ensurer) fails to acquire it and
 	// exits without starting a duplicate. The `# pt-netkeepalive` marker is kept
 	// only for ps/verification visibility, no longer load-bearing.
-	script := `GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}'); [ -z "$GW" ] && GW=10.42.0.1; ` +
+	//
+	// The lock is on /run/pt, a tmpfs (guest_guard.go), not /tmp: /tmp is a
+	// loop file on the guest's root disk, and the 30 s ensurer's open of it
+	// blocked with everything else on that disk under a write storm (prod
+	// 2026-11-04 19:06, main2). A running pt-ka is found by its comm with
+	// shell builtins first, so a keepalive started under the old /tmp lock is
+	// not doubled.
+	script := strings.ReplaceAll(guestRunTmpfs, "\n", "; ") +
+		`for c in /proc/[0-9]*/comm; do n=; read -r n 2>/dev/null < "$c"; [ "$n" = pt-ka ] && { echo running-ka; exit 0; }; done; ` +
+		`GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}'); [ -z "$GW" ] && GW=10.42.0.1; ` +
 		// Prefer the static pt-ka binary (baked into templates by
 		// template-from-docker.sh) — it has no python3 dependency, which slim
 		// images (debian-slim, alpine) don't ship; their stateful forks used
 		// to run with NO keepalive. Same flock singleton + setsid escape as
 		// the python fallback below; ` + "`# pt-netkeepalive`" + ` marker kept for
 		// ps visibility.
-		`if [ -x /usr/local/bin/pt-ka ]; then setsid flock -n /tmp/pt-ka.lock /usr/local/bin/pt-ka "$GW" </dev/null >/dev/null 2>&1 & sleep 0.05; echo started-ka; exit 0; fi; ` +
+		`if [ -x /usr/local/bin/pt-ka ]; then setsid flock -n /run/pt/ka.lock /usr/local/bin/pt-ka "$GW" </dev/null >/dev/null 2>&1 & sleep 0.05; echo started-ka; exit 0; fi; ` +
 		`command -v python3 >/dev/null 2>&1 || exit 0; ` +
-		`setsid flock -n /tmp/pt-ka.lock python3 -c "import socket,struct,os,time # pt-netkeepalive
+		`setsid flock -n /run/pt/ka.lock python3 -c "import socket,struct,os,time # pt-netkeepalive
 def ck(d):
  s=0
  for i in range(0,len(d)-1,2): s+=(d[i]<<8)+d[i+1]
@@ -1789,7 +1898,7 @@ while 1:
 		// always wins, THEN report. (This is why an un-slept launch vanished ~half
 		// the time, leaving spares uncovered.)
 		`sleep 0.05; echo started`
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		log.Printf("[host-agent] %s net-keepalive write: %v", sandboxID, err)
 		return
 	}
@@ -1909,6 +2018,48 @@ func scrubSupportErr(caps []string, capsErr error) error {
 	return errors.New("snapshot refused: this sandbox's template was built with an agent whose scrub_env/clear_ssh_keys leave secrets on the disk; build a new template (for example 'pt template build my-template --image <image> --wait') and snapshot a sandbox created from it, or snapshot without those flags")
 }
 
+// reconfigureNetBudget bounds how long a restore keeps asking a resumed guest
+// for reconfigure_net. One 2 s attempt was the whole budget, and under a burst
+// of restores on one host (hundreds of guests resuming at once) a guest agent
+// can take longer than that to answer: 17 of 300 swarm restores on Development
+// (2026-10-18) failed start on "reconfigure_net: i/o timeout" although the
+// guest was fine. reconfigure_net is idempotent (the IP check below re-sends
+// it), so a slow answer is retried, not fatal.
+var reconfigureNetBudget = 30 * time.Second
+
+// guestSendRawFn is guestSendRaw; tests replace it.
+var guestSendRawFn = guestSendRaw
+
+// guestSendRetry sends an idempotent guest request until one attempt answers
+// or the budget is spent; each attempt's timeout doubles from 2 s.
+func guestSendRetry(sandboxID string, payload map[string]any, budget time.Duration) error {
+	deadline := time.Now().Add(budget)
+	timeout := 2 * time.Second
+	for attempt := 1; ; attempt++ {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return fmt.Errorf("no answer within %s", budget)
+		}
+		if timeout > left {
+			timeout = left
+		}
+		err := guestSendRawFn(sandboxID, payload, timeout)
+		if err == nil {
+			if attempt > 1 {
+				log.Printf("[host-agent] %s %v answered on attempt %d", sandboxID, payload["op"], attempt)
+			}
+			return nil
+		}
+		if time.Until(deadline) <= 0 {
+			return err
+		}
+		log.Printf("[host-agent] %s %v attempt %d: %v (retrying)", sandboxID, payload["op"], attempt, err)
+		if timeout < 8*time.Second {
+			timeout *= 2
+		}
+	}
+}
+
 func guestSendRaw(sandboxID string, payload map[string]any, timeout time.Duration) error {
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, timeout)
 	if err != nil {
@@ -1944,7 +2095,7 @@ func guestSendRaw(sandboxID string, payload map[string]any, timeout time.Duratio
 	}
 	if ok, _ := r["ok"].(bool); !ok {
 		errStr, _ := r["error"].(string)
-		return fmt.Errorf("guest err: %s", errStr)
+		return fmt.Errorf("guest err: %s", guestText(errStr))
 	}
 	return nil
 }

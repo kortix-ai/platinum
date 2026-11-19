@@ -6,7 +6,7 @@ import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } f
 //   const dn = new Platinum({ token: process.env.PT_TOKEN! });
 //   const sbx = await dn.sandboxes.create({
 //     template: 'kortix-computer',
-//     type:     'ephemeral',     // auto-stop 15m, archive 7d, delete 30d
+//     auto_stop_minutes: 15,
 //     region:   'fr-par',
 //     env:      { OPENAI_API_KEY: '…' },
 //   });
@@ -32,6 +32,7 @@ import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } f
 // ───────────────────────── types ─────────────────────────
 
 import { portSegment, resourceIdSegment } from './resource-id.js';
+import { pinnableOrigin } from './origin.js';
 
 /** The hosted control plane: what a client talks to when neither the options
  *  nor PLATINUM_API_URL / PT_API_URL name another one. */
@@ -43,7 +44,22 @@ export interface PlatinumOptions {
   token?: string;        // API key (pt_live_…) OR admin token; falls back to PT_TOKEN env
   fetch?: typeof fetch;  // override (for tests)
   timeoutMs?: number;    // per-request default; file I/O calls override per call
+  /** Retries of a request the server refused or asked to be retried (its
+   *  `Should-Retry` / `retryable` signal; else a 429 or 503, a 502/504 or a
+   *  dropped connection on GET/HEAD/OPTIONS/DELETE, or a connection that never
+   *  opened), with exponential backoff and jitter within the request's timeout.
+   *  Default 3; 0 disables. A streamed body is sent once. */
+  retries?: number;
 }
+
+/** Browser create and resume wait server-side for the sandbox (up to 120 s)
+ *  and then for CDP (up to 90 s), inside the API's 255 s request cap. The
+ *  client waits past that cap, or longer when its own timeout is longer. */
+const BROWSER_WAIT_MS = 260_000;
+
+/** @deprecated The API ignores `type`; set `auto_stop_minutes`,
+ *  `auto_archive_days` and `auto_delete_days` instead. Removed in the next
+ *  minor release. */
 
 export type SandboxType = 'persistent' | 'ephemeral';
 export type ExecLang    = 'python' | 'bash' | 'node' | 'sh';
@@ -85,7 +101,9 @@ export interface SandboxSpec {
    *  template on-demand, then boots the sandbox in one call. With
    *  `waitForRunning: true`, the create resolves when the VM is ready. */
   image?:             SandboxImageSpec | { toImageSpec(): Record<string, unknown> };
-  /** persistent (default) | ephemeral (auto-stop 15m, archive 7d, delete 30d). */
+  /** @deprecated Ignored by the API and no longer sent. Set
+   *  `auto_stop_minutes` / `auto_archive_days` / `auto_delete_days` instead.
+   *  Removed in the next minor release. */
   type?:              SandboxType;
   /** Pin to a specific region (must have at least one ready host). */
   region?:            string;
@@ -117,7 +135,7 @@ export interface SandboxSpec {
   ssh_keys?:          string[];
   /** Default language for `runCode` calls. */
   language?:          ExecLang;
-  /** Auto-lifecycle overrides — 0 = disabled. Defaults set by `type`. */
+  /** Auto-lifecycle overrides — 0 = disabled. Omitted = the server defaults. */
   auto_stop_minutes?:  number;
   auto_archive_days?:  number;
   auto_delete_days?:   number;
@@ -201,6 +219,14 @@ type NetworkList = string[] | ((ctx: NetworkSelectorCtx) => string[]);
  * Registering a rule grants no egress by itself — reference the host in
  * `allowOut` too (`allowOut: ({ rules }) => [...rules.keys()]`).
  *
+ * `residentialProxy: true` sends the sandbox's web traffic (:80/:443) out
+ * through a residential IP instead of the datacenter address. Each sandbox
+ * keeps its exit IP while that residential device stays online, and moves to
+ * another when it drops. Pass `{ country: 'us' }` to pick the exit country and
+ * `bypass` for hosts that must dial directly (package registries already do).
+ * UDP other than DNS is dropped while it is on, so HTTP/3 and WebRTC cannot
+ * reveal the real address. Billed per GiB moved through the proxy.
+ *
  * Domain matching reads the TLS SNI on :443 and the Host header on :80. Other
  * ports are filtered by address only. Header injection into HTTPS terminates
  * TLS at the host for THAT host alone, using a certificate authority generated
@@ -213,6 +239,15 @@ export interface NetworkConfig {
   rules?:    Record<string, NetworkRule[]> | Map<string, NetworkRule[]>;
   /** Also settable at the top level of the create options. */
   allowInternetAccess?: boolean;
+  /** Exit through a residential IP. `false` or absent = off. */
+  residentialProxy?: boolean | ResidentialProxyConfig;
+}
+
+export interface ResidentialProxyConfig {
+  /** ISO 3166-1 alpha-2 exit country, e.g. `'us'`. Absent = any country. */
+  country?: string;
+  /** Hosts dialed directly, exact or `*.wildcard`. Added to the defaults. */
+  bypass?: string[];
 }
 
 /** Resolve the selector callbacks and Map form into the plain JSON the API
@@ -229,6 +264,7 @@ export function serializeNetwork(net: NetworkConfig | undefined): Record<string,
   if (denyOut)  out.deny_out  = denyOut;
   if (net.rules) out.rules = rules;
   if (net.allowInternetAccess !== undefined) out.allow_internet_access = net.allowInternetAccess;
+  if (net.residentialProxy !== undefined) out.residential_proxy = net.residentialProxy;
   return out;
 }
 
@@ -243,6 +279,9 @@ export interface NetworkView {
   allow_out: string[];
   deny_out: string[];
   rules: Record<string, NetworkRule[]>;
+  /** Present only while the residential proxy is on. `bypass` lists your own
+   *  entries; the default registries are not repeated. */
+  residential_proxy?: { country: string | null; bypass: string[] };
   proxy: boolean;
   applied_at?: string;
   /** Your own policy — exactly what a POST to /:id/network replaces, in the
@@ -261,6 +300,7 @@ export interface NetworkView {
     allow_out: string[];
     deny_out: string[];
     rules: Record<string, NetworkRule[]>;
+    residential_proxy?: { country: string | null; bypass: string[] };
   };
   /** What the control plane added on your behalf, so a UI can say "this host is
    *  reachable BECAUSE a secret is bound" instead of showing rules the user did
@@ -651,8 +691,10 @@ export interface SandboxState {
   templateId: string;
   hostId: string | null;
   state: 'pending' | 'provisioning' | 'starting' | 'running' | 'stopping'
-       | 'stopped' | 'resuming' | 'restoring' | 'archiving' | 'archived' | 'unarchiving'
+       | 'stopped' | 'resuming' | 'restoring' | 'migrating' | 'archiving' | 'archived' | 'unarchiving'
        | 'failed-provision' | 'failed-start' | 'lost' | 'deleted';
+  /** @deprecated The API does not return `type`; this is always undefined.
+   *  Removed in the next minor release. */
   type?: SandboxType;
   region: string | null;
   /** The API origin that owns this sandbox (its region's control plane), e.g.
@@ -690,6 +732,10 @@ export interface SandboxState {
   createdAt: string;
   startedAt: string | null;
   stoppedAt: string | null;
+  /** Whether the latest stop saved memory. false: it saved only the disk, so the
+   *  next start cold-boots and every process is gone. null: unknown (not stopped
+   *  since it last ran, or its host does not report it). */
+  memory_saved?: boolean | null;
   deletedAt: string | null;
   /** Public region + datacenter labels the API derives per row. */
   datacenter?: string | null;
@@ -784,6 +830,27 @@ export interface SandboxSnapshotRow {
   [k: string]: unknown;
 }
 
+/** One entry of a sandbox's event timeline. */
+export interface SandboxEvent {
+  /** Opaque; pass the last one of a page as `before` to read older events. */
+  id: string;
+  /** ISO 8601. */
+  time: string;
+  /** e.g. `start_failed`, `memory_not_restored`, `disk_pressure`. New types may appear. */
+  type: string;
+  severity: 'info' | 'warn' | 'error';
+  message: string;
+  /** Numeric facts for some types (`used_pct`, `disk_gb`, ...); empty otherwise. */
+  detail: Record<string, number>;
+}
+
+export interface SandboxEventsPage {
+  /** Newest first. */
+  events: SandboxEvent[];
+  /** Pass as `before` for the next (older) page; null at the end. */
+  next_cursor: string | null;
+}
+
 export interface SandboxMetrics {
   ts: string;
   state: string;
@@ -821,6 +888,56 @@ export type WatchEvent =
   | { event: 'ready' | 'heartbeat'; data: string }
   | { event: 'change'; data: { ts: number; type: 'file' | 'dir' | 'link' | 'other'; path: string } };
 
+/** Lifecycle state of a {@link Browser}. */
+export type BrowserStatus = 'starting' | 'running' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
+
+/** A browser: one headless Chromium with its own persistent profile, inside
+ *  its own sandbox. Wire shape (snake_case). */
+export interface Browser {
+  id: string;
+  name: string | null;
+  status: BrowserStatus;
+  sandbox_id: string | null;
+  region: string | null;
+  /** 0 = never auto-pause. */
+  idle_timeout_minutes: number;
+  /** Set when `status` is `failed`. */
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** A CDP URL is a credential: it carries a token and expires. */
+export interface BrowserCdpUrl {
+  cdp_url: string;
+  expires_at: string;
+}
+
+/** What `create` and `resume` return: the browser plus a ready CDP URL. */
+export interface BrowserWithCdp extends Browser {
+  cdp_url: string;
+  cdp_url_expires_at: string;
+}
+
+export interface BrowserCreateOptions {
+  name?: string;
+  /** Minutes idle before the browser pauses itself. 0 = never. */
+  idle_timeout_minutes?: number;
+  region?: string;
+  /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+}
+
+export interface BrowserListOptions { limit?: number; offset?: number }
+
+export interface BrowserCdpUrlOptions {
+  /** Lifetime of the URL, 60..86400 seconds (server default 3600). */
+  ttlSeconds?: number;
+  /** Invalidate every earlier CDP URL for this browser. Needs a running browser. */
+  rotate?: boolean;
+}
+
 export interface RegionInfo {
   region: string;
   label?: string;
@@ -840,7 +957,7 @@ export {
   PlatinumTimeoutError, PlatinumConnectionError,
   AtomicReplaceUnsupportedError,
   VolumeNotFoundError, VolumeExistsError, VolumeBusyError, QuotaExceededError,
-  ReadOnlyMountError, CommitFailedError,
+  ReadOnlyMountError, CommitFailedError, VolumeLockedError,
 } from './errors.js';
 export type { VolumeHolder } from './errors.js';
 
@@ -849,6 +966,7 @@ export type { VolumeHolder } from './errors.js';
 // The value import is one-way: process.ts imports Platinum as a TYPE only, so
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
+import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
 export {
   Volume, Volumes, VolumeListing, VolumeMountSpec, VolumeUploader, SandboxVolume, SandboxVolumes,
@@ -856,9 +974,11 @@ export {
 } from './volumes.js';
 export type {
   VolumeData, SyncMode, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
-  VolumeMount, VolumeTag, VolumeLimits, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
+  VolumeMount, VolumeShareMode, VolumeShareFallback, VolumeDurability, VolumeTag, VolumeLimits, VolumeHealth, VolumeHealthReason, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
   VolumeUploadOptions, VolumeUploadInfo, VolumeFilePage, VolumeWriteData,
+  VolumeDiffSide, VolumeDiffChange, VolumeDiffPage, VolumeDiffOptions,
+  VolumeOwnLimits, VolumeMountedFolder, VolumeTransfer, VolumeFolderUsage,
 } from './volumes.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export type {
@@ -874,6 +994,7 @@ export class Platinum {
   readonly token: string;
   private readonly _fetch: typeof fetch;
   readonly timeoutMs: number;
+  readonly retries: number;
 
   constructor(opts: PlatinumOptions = {}) {
     // Accept both `apiUrl` and `url` — every doc/quickstart uses `url`, so
@@ -893,6 +1014,7 @@ export class Platinum {
     this.token = token;
     this._fetch = opts.fetch ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 60_000;
+    this.retries = retriesOption(opts.retries);
   }
 
   /**
@@ -909,13 +1031,20 @@ export class Platinum {
    * client that built them, so a prototype view still sent refresh, waitState
    * and delete to the global endpoint. One client per origin, shared by every
    * handle in that region.
+   *
+   * The origin is server-supplied, and pinning hands it this client's token,
+   * so it must pass pinnableOrigin() (https, no userinfo, under the configured
+   * host's parent domain). An origin that fails returns `this`, which leaves
+   * the handle on the endpoint the user configured (see origin.ts).
    */
   forOrigin(origin?: string | null): Platinum {
-    const o = (origin ?? '').trim().replace(/\/+$/, '');
+    const raw = (typeof origin === 'string' ? origin : '').trim().replace(/\/+$/, '');
+    if (!raw || raw === this.apiUrl) return this;
+    const o = pinnableOrigin(this.apiUrl, raw);
     if (!o || o === this.apiUrl) return this;
     let pinned = this._origins.get(o);
     if (!pinned) {
-      pinned = new Platinum({ apiUrl: o, token: this.token, fetch: this._fetch, timeoutMs: this.timeoutMs });
+      pinned = new Platinum({ apiUrl: o, token: this.token, fetch: this._fetch, timeoutMs: this.timeoutMs, retries: this.retries });
       this._origins.set(o, pinned);
     }
     return pinned;
@@ -928,15 +1057,35 @@ export class Platinum {
     body?: unknown,
     opts?: RequestOptions,
   ): Promise<T> {
-    try {
-      return await this.send<T>(method, path, body, opts);
-    } catch (e: unknown) {
-      // A failed call whose outcome may be unknown (lost response, timeout,
-      // 5xx) is recovered by resending the SAME key. Keep it on the error so a
-      // key the SDK minted is never lost with the response.
-      const key = opts?.headers?.['idempotency-key'];
-      if (key && e instanceof PlatinumError && e.idempotencyKey === undefined) e.idempotencyKey = key;
-      throw e;
+    return this.call<T>(method, path, body, opts, this.retries);
+  }
+
+  /** @internal One attempt, never retried: for the SDK's own loops that
+   *  already retry (volume uploads and commits, process streams), where the
+   *  client's retries on top would multiply the waits. */
+  requestOnce<T = unknown>(method: string, path: string, body?: unknown, opts?: RequestOptions): Promise<T> {
+    return this.call<T>(method, path, body, opts, 0);
+  }
+
+  private async call<T>(method: string, path: string, body: unknown, opts: RequestOptions | undefined, retries: number): Promise<T> {
+    if (!resendable(opts?.rawBody)) retries = 0;
+    // The waits between attempts stay inside the request's own timeout.
+    const deadline = retryRuntime.now() + (opts?.timeoutMs ?? (this.timeoutMs || 60_000));
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.send<T>(method, path, body, opts);
+      } catch (e: unknown) {
+        if (attempt < retries && shouldRetry(e, method)) {
+          const wait = retryDelayMs(e, attempt);
+          if (retryRuntime.now() + wait <= deadline && await retryRuntime.sleep(wait, opts?.signal)) continue;
+        }
+        // A failed call whose outcome may be unknown (lost response, timeout,
+        // 5xx) is recovered by resending the SAME key. Keep it on the error so a
+        // key the SDK minted is never lost with the response.
+        const key = opts?.headers?.['idempotency-key'];
+        if (key && e instanceof PlatinumError && e.idempotencyKey === undefined) e.idempotencyKey = key;
+        throw e;
+      }
     }
   }
 
@@ -982,8 +1131,8 @@ export class Platinum {
         const res = await this._fetch(url, requestInit(opts.signal) as RequestInit);
         if (!res.ok) {
           const raw = await res.text();
-          throw errorFromResponse(method, path, res.status, raw ? safeParse(raw) : null,
-            res.headers.get('retry-after') ? Number(res.headers.get('retry-after')) : undefined);
+          throw withRetryHints(errorFromResponse(method, path, res.status, raw ? safeParse(raw) : null,
+            res.headers.get('retry-after') ? Number(res.headers.get('retry-after')) : undefined), res.headers);
         }
         return res as unknown as T;
       } catch (e: unknown) {
@@ -1028,7 +1177,7 @@ export class Platinum {
           const raw = await res.text();
           const parsed = raw ? safeParse(raw) : null;
           const ra = res.headers?.get?.('retry-after');
-          throw errorFromResponse(method, path, res.status, parsed, ra ? Number(ra) : undefined);
+          throw withRetryHints(errorFromResponse(method, path, res.status, parsed, ra ? Number(ra) : undefined), res.headers);
         }
         return res as unknown as T;
       }
@@ -1048,7 +1197,7 @@ export class Platinum {
       if (!res.ok) {
         const ra = res.headers?.get?.('retry-after');
         const retryAfter = ra != null && /^\d+$/.test(ra) ? parseInt(ra, 10) : undefined;
-        throw errorFromResponse(method, path, res.status, parsed ?? text, retryAfter);
+        throw withRetryHints(errorFromResponse(method, path, res.status, parsed ?? text, retryAfter), res.headers);
       }
       return parsed as T;
     } finally {
@@ -1071,9 +1220,20 @@ export class Platinum {
       fd.append('manifest', JSON.stringify(input.manifest));
       return this.request('POST', `/v1/workers/${encodeURIComponent(name)}/versions`, undefined, { rawBody: fd });
     },
-    /** POST /v1/workers/:name/activate — point the worker at a version; cells named in the reply need a restart on celld 0.3.0. */
+    /** DELETE /v1/workers/:name — the whole folder: versions and everything its cells wrote. 409 while any cell serves it. */
+    delete: async (name: string): Promise<{ name: string; deleted_objects: number }> =>
+      this.request('DELETE', `/v1/workers/${encodeURIComponent(name)}`),
+    /** POST /v1/workers/:name/activate — point the worker at a version; running cells adopt it in place within 30 s. */
     activate: async (name: string, version: string): Promise<WorkerActivation> =>
       this.request('POST', `/v1/workers/${encodeURIComponent(name)}/activate`, { version }),
+    /**
+     * POST /v1/workers/:name/storage-credentials — a short-lived S3 credential
+     * for this worker's folder, for stock celld tooling (`celld deploy`,
+     * `celld r2`, `celld cell list`): `--bucket <bucket> --endpoint <endpoint>
+     * --region <region>` with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY.
+     */
+    storageCredentials: async (name: string, opts: { ttlSeconds?: number } = {}): Promise<WorkerStorageCredentials> =>
+      this.request('POST', `/v1/workers/${encodeURIComponent(name)}/storage-credentials`, opts.ttlSeconds ? { ttl_seconds: opts.ttlSeconds } : {}),
     /** Build the manifest from wrangler config, upload, activate. */
     deploy: async (name: string, input: { wrangler: WranglerConfig; bundle: Uint8Array | Blob }): Promise<WorkerActivation> => {
       const v = await this.workers.deployVersion(name, { bundle: input.bundle, manifest: manifestFromWrangler(input.wrangler) });
@@ -1103,6 +1263,8 @@ export class Platinum {
       opts?: { waitForRunning?: boolean; waitTimeoutMs?: number; signal?: AbortSignal },
     ): Promise<Sandbox> => {
       const body: Record<string, unknown> = { ...spec };
+      // `type` is deprecated and ignored by the API; never put it on the wire.
+      delete body.type;
       // Convert a Template builder into the wire shape Platinum expects.
       if (spec.image && typeof (spec.image as { toImageSpec?: unknown }).toImageSpec === 'function') {
         body.image = (spec.image as { toImageSpec(): Record<string, unknown> }).toImageSpec();
@@ -1128,7 +1290,7 @@ export class Platinum {
       const startedAt = Date.now();
       const rpcMs = wait ? waitMs + 30_000 : this.timeoutMs;
       const created = await this.request<{
-        id: string; name?: string | null; state: string; host_id: string; warm?: boolean;
+        id: string; name?: string | null; state: string; host_id: string;
         api_url?: string; placed_pool?: string | null;
         exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
       }>(
@@ -1137,7 +1299,7 @@ export class Platinum {
       // The handle talks to the control plane that OWNS the sandbox (its region);
       // the client object itself keeps talking to the global endpoint.
       const sbx = new Sandbox(this.forOrigin(created.api_url), created.id, {
-        state: created.state, name: created.name ?? null, hostId: created.host_id, warm: created.warm,
+        state: created.state, name: created.name ?? null, hostId: created.host_id,
         placedPool: created.placed_pool ?? null,
         exposed: created.exposed,
       });
@@ -1201,6 +1363,46 @@ export class Platinum {
   /** Volumes: named, versioned filesystems you mount into sandboxes or reach
    *  directly with `vol.files.*`. See `Volume`. */
   readonly volumes = new Volumes(this);
+
+  /** Browsers: headless Chromium with a persistent profile, driven over CDP
+   *  (`chromium.connectOverCDP(cdpUrl)`). Off until the operator enables it;
+   *  every call 404s while it is off. */
+  readonly browsers = {
+    /** POST /v1/browsers — returns once CDP is ready, with a `cdp_url`. */
+    create: async (opts?: BrowserCreateOptions): Promise<BrowserWithCdp> => {
+      const body: Record<string, unknown> = {};
+      if (opts?.name !== undefined) body.name = opts.name;
+      if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
+      if (opts?.region !== undefined) body.region = opts.region;
+      return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
+        timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
+        signal: opts?.signal,
+        headers: opts?.idempotencyKey ? { 'idempotency-key': opts.idempotencyKey } : undefined,
+      });
+    },
+    /** GET /v1/browsers — one page; rows carry no `cdp_url`. */
+    list: async (opts?: BrowserListOptions): Promise<{ rows: Browser[]; total: number; has_more: boolean }> =>
+      this.request('GET', '/v1/browsers', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+    get: async (id: string): Promise<Browser> =>
+      this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+    /** POST /v1/browsers/:id/pause — closes every CDP WebSocket. */
+    pause: async (id: string): Promise<Browser> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/pause`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
+    /** POST /v1/browsers/:id/resume — returns once CDP is ready again, with a fresh `cdp_url`. */
+    resume: async (id: string): Promise<BrowserWithCdp> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/resume`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
+    /** DELETE /v1/browsers/:id — deletes the profile permanently. */
+    delete: async (id: string): Promise<{ id: string; status: 'deleted' }> =>
+      this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+    /** POST /v1/browsers/:id/cdp-url — mint a CDP URL. Works while paused
+     *  (connecting then wakes the browser). */
+    cdpUrl: async (id: string, opts?: BrowserCdpUrlOptions): Promise<BrowserCdpUrl> => {
+      const body: Record<string, unknown> = {};
+      if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+      if (opts?.rotate !== undefined) body.rotate = opts.rotate;
+      return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/cdp-url`, body);
+    },
+  };
 
   readonly templates = {
     list: async (): Promise<Array<{ id: string; name: string; version: string; state: string; defaultCpu?: number; defaultRamMb?: number; defaultDiskGb?: number; region?: string | null }>> =>
@@ -1394,7 +1596,6 @@ export interface SandboxInit {
   state?: string;
   name?:  string | null;
   hostId?: string | null;
-  warm?:  boolean;
   /** Host pool it landed in (create's `placed_pool`). */
   placedPool?: string | null;
   /** Ports the create() call already exposed via the inline `expose:` field
@@ -1426,8 +1627,6 @@ export const MAX_EXEC_TIMEOUT_MS = 85_000;
 
 export class Sandbox {
   public readonly id: string;
-  /** True if the create() returned a warm-pool VM (claim, not spawn). */
-  readonly warm: boolean;
   /** Display label set at create (or via .rename()), or null if none. */
   name: string | null;
   /** Host that runs this sandbox — may change on cross-host resume. */
@@ -1465,7 +1664,6 @@ export class Sandbox {
 
   constructor(public readonly client: Platinum, id: string, init: SandboxInit = {}) {
     this.id = resourceIdSegment(id, 'sandbox id');
-    this.warm = !!init.warm;
     this.name = init.name ?? null;
     this.hostId = init.hostId ?? null;
     this.placedPool = init.placedPool ?? null;
@@ -1495,7 +1693,9 @@ export class Sandbox {
   }
 
   /** Block until the sandbox reaches `target` (e.g. 'stopped' after .stop()
-   *  or .pause()). Throws PlatinumError on a terminal failure state and
+   *  or .pause()). Throws PlatinumError on a terminal failure state, and when
+   *  waiting for 'running' on a sandbox that is settled `stopped` or
+   *  `archived` (it will not start on its own: call start() first), and
    *  PlatinumTimeoutError when the deadline expires. The whole wait — each
    *  poll's request included — is bounded by `timeoutMs`; an aborted `signal`
    *  rejects at once with PlatinumConnectionError. Always polls at least
@@ -1505,7 +1705,7 @@ export class Sandbox {
     opts?: { timeoutMs?: number; intervalMs?: number; signal?: AbortSignal },
   ): Promise<SandboxState> {
     return this._waitUntil(target, Date.now() + (opts?.timeoutMs ?? 30_000), {
-      intervalMs: opts?.intervalMs, signal: opts?.signal, pollPastDeadline: true,
+      intervalMs: opts?.intervalMs, signal: opts?.signal, pollPastDeadline: true, failFastSettled: true,
     });
   }
 
@@ -1519,7 +1719,7 @@ export class Sandbox {
   async _waitUntil(
     target: SandboxState['state'] | 'paused',
     deadline: number,
-    opts: { intervalMs?: number; signal?: AbortSignal; pollPastDeadline?: boolean; last?: { state: string } },
+    opts: { intervalMs?: number; signal?: AbortSignal; pollPastDeadline?: boolean; last?: { state: string }; failFastSettled?: boolean },
   ): Promise<SandboxState> {
     // A paused sandbox is reported as `stopped` (pause is an alias for stop).
     if (target === 'paused') target = 'stopped';
@@ -1562,6 +1762,11 @@ export class Sandbox {
       if (s.state.startsWith('failed') || s.state === 'lost' || s.state === 'deleted') {
         const detail = s.errorMessage ? `: ${s.errorMessage}` : '';
         throw new PlatinumError(0, s, `sandbox ${this.id} entered terminal state: ${s.state}${detail}`, 'terminal_state');
+      }
+      // A stopped or archived sandbox never becomes running by itself, so
+      // polling on would only spin to the deadline.
+      if (opts.failFastSettled && target === 'running' && (s.state === 'stopped' || s.state === 'archived')) {
+        throw new PlatinumError(0, s, `sandbox ${this.id} is ${s.state}, not starting: call start() before waiting for running`, 'not_running');
       }
       if (Date.now() + intervalMs >= deadline) throw timeout();
       if (!(await abortableSleep(intervalMs, signal))) throw aborted();
@@ -1640,18 +1845,20 @@ export class Sandbox {
   /** POST /:id/stop — stop the VM, keep identity + disk (restart later with
    *  .start()). `waitForStopped` holds the response server-side until the host
    *  confirms. The server caps that hold at 60 s; past it the SDK polls until
-   *  `stopped` or `waitTimeoutMs`, then throws PlatinumTimeoutError. */
-  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string }> {
+   *  `stopped` or `waitTimeoutMs`, then throws PlatinumTimeoutError.
+   *  A waited stop carries `memory_saved`: false when the host could save only
+   *  the disk (the next start cold-boots it), null when unknown. */
+  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string; memory_saved?: boolean | null }> {
     const wait = opts?.waitForStopped || opts?.waitTimeoutMs !== undefined;
     const waitMs = opts?.waitTimeoutMs ?? 30_000;
     const startedAt = Date.now();
-    const r = await this.client.request<{ id: string; state: string }>('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
+    const r = await this.client.request<{ id: string; state: string; memory_saved?: boolean | null }>('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
       query: wait ? { wait_for_state: 'stopped', wait_timeout_ms: waitMs } : undefined,
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });
     if (!wait || r?.state === 'stopped') return r;
     const s = await this._waitUntil('stopped', startedAt + waitMs, { intervalMs: WAIT_CONTINUE_INTERVAL_MS, last: r });
-    return { ...r, id: s.id ?? this.id, state: s.state };
+    return { ...r, id: s.id ?? this.id, state: s.state, ...(s.memory_saved !== undefined ? { memory_saved: s.memory_saved } : {}) };
   }
 
   /** POST /:id/start — start a stopped/archived sandbox (also retries a
@@ -1866,6 +2073,13 @@ export class Sandbox {
    *  (live values are null until the first heartbeat sample, ~30 s after start). */
   async metrics(): Promise<SandboxMetrics> {
     return this.client.request('GET', `/v1/sandboxes/${this.id}/metrics`);
+  }
+  /** GET /:id/events — what happened to this sandbox (failed starts, retries,
+   *  disk pressure, ...), newest first. `limit` defaults to 50 (max 200);
+   *  `before` is the previous page's `next_cursor`. */
+  async events(opts?: { limit?: number; before?: string }): Promise<SandboxEventsPage> {
+    return this.client.request('GET', `/v1/sandboxes/${this.id}/events`, undefined,
+      { query: { limit: opts?.limit, before: opts?.before } });
   }
   /** GET /:id/usage — cumulative billed usage (cpu-hours, ram-gb-hours, cost)
    *  plus live utilisation; `sinceMs` bounds the window (epoch millis). */
@@ -2156,3 +2370,4 @@ export type { WranglerConfig, WorkerManifestInput } from './workers.js';
 export type Worker = { name: string; script_name: string | null; version: string | null; prefix?: string | null; cells: number | Array<{ id: string; state: string }> };
 export type WorkerVersion = { name: string; script_name: string; version: string; prefix: string; bytes: number };
 export type WorkerActivation = { name: string; script_name: string; version: string; cells: Array<{ id: string; state: string }>; restart_required: boolean };
+export type WorkerStorageCredentials = { worker: string; access_key_id: string; secret_access_key: string; region: string; endpoint: string; bucket: string; expires_at: string };

@@ -229,12 +229,19 @@ test('the RESTORABLE predicate is defined exactly once', () => {
   // ON PURPOSE — that quote is what documents the two halves and pins them to
   // the SQL — and reading it as a second copy would make this guard demand the
   // deletion of an accurate comment. What must stay unique is executable SQL.
+  //
+  // Its backup half is backup_s3_key alone. backup_state is the LATEST attempt's
+  // status, so a copy that gates restorability on backup_state = 'completed'
+  // calls a box with a good older backup unrestorable while a newer attempt is
+  // pending or has failed. No executable code may read it that way.
   const copies = tsFiles(SRC_ROOT)
-    .filter((p) => /backup_s3_key IS NOT NULL AND .*backup_state = 'completed'/
+    .filter((p) => /backup_s3_key IS NOT NULL AND .*backup_state = 'completed'|backup_state\s*=\s*'completed'\s*(AND|\n)|backupState\s*===\s*'completed'/
       .test(stripComments(readFileSync(p, 'utf8'))))
     .map((p) => relative(SRC_ROOT, p));
-  expect(copies, `the RESTORABLE predicate must live only in destruction.ts, found: ${copies.join(', ')}`)
-    .toEqual(['destruction.ts']);
+  expect(copies, `restorability must not be gated on the latest backup attempt, found: ${copies.join(', ')}`)
+    .toEqual([]);
+  const def = stripComments(readFileSync(join(SRC_ROOT, 'destruction.ts'), 'utf8'));
+  expect(def).toContain('backup_s3_key IS NOT NULL');
 });
 
 test('neverHeldData reads columns the destroying query actually selected', () => {

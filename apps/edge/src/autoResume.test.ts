@@ -2,11 +2,11 @@
 // clock. Both claims below were only comments (and later source pins) while
 // they failed live on dev, 2026-09-05.
 import { test, expect } from 'bun:test';
-import { makeAutoResume, parseResumeMs, DEFAULT_RESUME_MS, type ResumeRoute } from './autoResume';
+import { makeAutoResume, parseResumeMs, DEFAULT_RESUME_MS, REFUSED_COOLDOWN_MS, type ResumeRoute } from './autoResume';
 
 const stopped: ResumeRoute = { fullId: 'sbx_A', internalIp: null, ports: [8080], orgId: 'org', state: 'stopped', deleted: false, exposures: {} };
 
-function harness(script: { resume: number; poll: Array<number | { running: true } | { deleted: true }> }, resumeMs = 30_000) {
+function harness(script: { resume: number; poll: Array<number | { running: true } | { deleted: true } | { state: string }> }, resumeMs = 30_000) {
   const calls: string[] = []; const logs: string[] = []; let t = 0; let pollIdx = 0;
   const fetchImpl = (async (url: string, init?: RequestInit) => {
     const u = String(url);
@@ -14,6 +14,7 @@ function harness(script: { resume: number; poll: Array<number | { running: true 
     calls.push('GET state');
     const step = script.poll[Math.min(pollIdx++, script.poll.length - 1)];
     if (typeof step === 'number') return new Response('{}', { status: step });
+    if ('state' in step) return Response.json({ id: 'sbx_A', state: step.state, internal_ip: null, exposed_ports: [8080], org_id: 'org', metadata: {} });
     if ('deleted' in step) return Response.json({ id: 'sbx_A', state: 'stopped', internal_ip: null, exposed_ports: [8080], org_id: 'org', metadata: {}, deleted_at: '2026-09-05T13:00:00Z' });
     return Response.json({ id: 'sbx_A', state: 'running', internal_ip: '10.42.1.9', exposed_ports: [8080], org_id: 'org', metadata: {} });
   }) as unknown as typeof fetch;
@@ -22,7 +23,7 @@ function harness(script: { resume: number; poll: Array<number | { running: true 
     cpBase: 'http://cp', cpToken: 't', resumeMs, pollMs: 500, fetchImpl,
     now: () => t, sleep: async (ms) => { t += ms; }, log: (l) => logs.push(l), onRunning: (id) => woke.push(id),
   });
-  return { ar, calls, logs, woke, clock: () => t };
+  return { ar, calls, logs, woke, clock: () => t, advance: (ms: number) => { t += ms; } };
 }
 
 test('a REFUSED resume (403) ends the wake at once — no state polls, no 30 s wait', async () => {
@@ -34,8 +35,8 @@ test('a REFUSED resume (403) ends the wake at once — no state polls, no 30 s w
   expect(h.logs.some((l) => l.includes('refused (403)'))).toBe(true);
 });
 
-test('402 (out of credits) and 404 are refusals too; 409 and 500 are not — the poll still runs for them', async () => {
-  for (const status of [402, 404]) {
+test('402 (out of credits), 404 and 429 (org pool full) are refusals too; 409 and 500 are not — the poll still runs for them', async () => {
+  for (const status of [402, 404, 429]) {
     const h = harness({ resume: status, poll: [200] });
     await h.ar.wakeIfNeeded('a', stopped);
     expect(h.calls, String(status)).toEqual(['POST resume']);
@@ -76,10 +77,12 @@ test('the wake returns the running route as soon as the poll sees running + an i
   expect(h.clock()).toBe(1000);                          // two refused ticks, then running
 });
 
-test('a running route needs no wake; provisioning/failed are not resumed; concurrent wakes of one sandbox share one resume', async () => {
+test('a running route needs no wake; dead states are not resumed or polled; concurrent wakes of one sandbox share one resume', async () => {
   const h = harness({ resume: 200, poll: [{ running: true }] });
   expect(await h.ar.wakeIfNeeded('a', { ...stopped, state: 'running', internalIp: '10.0.0.1' })).toMatchObject({ state: 'running' });
-  expect(await h.ar.wakeIfNeeded('a', { ...stopped, state: 'provisioning' })).toMatchObject({ state: 'provisioning' });
+  for (const dead of ['failed-start', 'failed-provision', 'lost', 'deleted']) {
+    expect(await h.ar.wakeIfNeeded('a', { ...stopped, state: dead })).toMatchObject({ state: dead });
+  }
   expect(h.calls).toEqual([]);
   const [x, y] = await Promise.all([h.ar.wakeIfNeeded('a', stopped), h.ar.wakeIfNeeded('a', stopped)]);
   expect(x?.state).toBe('running'); expect(y?.state).toBe('running');
@@ -125,4 +128,44 @@ test('the post-wake poll carries the owner\'s auto_resume setting through', asyn
   const h = harness({ resume: 200, poll: [{ running: true }] });
   const r = await h.ar.wakeIfNeeded('a', stopped);
   expect(r?.autoResume).toBe(true);
+});
+
+test('a box already coming up is joined — polled until running, never sent a second /resume', async () => {
+  for (const state of ['starting', 'resuming', 'provisioning', 'unarchiving', 'migrating']) {
+    const h = harness({ resume: 200, poll: [{ state }, { running: true }] });
+    const r = await h.ar.wakeIfNeeded('a', { ...stopped, state });
+    expect(r?.state, state).toBe('running');
+    expect(h.calls, state).toEqual(['GET state', 'GET state']);
+  }
+});
+
+test('a box stopping (its idle stop) is waited out, then resumed — not refused', async () => {
+  const h = harness({ resume: 200, poll: [{ state: 'stopping' }, { state: 'stopped' }, { running: true }] });
+  const r = await h.ar.wakeIfNeeded('a', { ...stopped, state: 'stopping' });
+  expect(r?.state).toBe('running');
+  expect(h.calls).toEqual(['GET state', 'GET state', 'POST resume', 'GET state']);
+});
+
+test('a resume that ends failed-start or lost ends the wake on that poll — not 30 s later', async () => {
+  for (const dead of ['failed-start', 'lost']) {
+    const h = harness({ resume: 200, poll: [{ state: 'starting' }, { state: dead }] });
+    const r = await h.ar.wakeIfNeeded('a', stopped);
+    expect(r?.state, dead).toBe(dead);
+    expect(h.calls.filter((c) => c === 'GET state').length, dead).toBe(2);
+    expect(h.clock(), dead).toBeLessThan(2_000);
+  }
+});
+
+test('a refused wake holds for the cooldown: repeat requests do not POST /resume again until it passes', async () => {
+  // Before: every request for a stopped preview whose wake was refused cost one POST /resume (and two log lines).
+  const h = harness({ resume: 402, poll: [200] });
+  for (let i = 0; i < 50; i++) expect(await h.ar.wakeIfNeeded('a', stopped)).toBeNull();
+  expect(h.calls).toEqual(['POST resume']);
+  expect(h.logs.filter((l) => l.includes('refused (402)')).length).toBe(1);
+  // Another sandbox is not held by it.
+  await h.ar.wakeIfNeeded('b', { ...stopped, fullId: 'sbx_B' });
+  expect(h.calls.length).toBe(2);
+  h.advance(REFUSED_COOLDOWN_MS);
+  await h.ar.wakeIfNeeded('a', stopped);
+  expect(h.calls.length).toBe(3);   // asked again once the cooldown passed (a top-up takes effect)
 });

@@ -16,6 +16,9 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/minio/minio-go/v7"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
+	pts3 "github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
 // Kind is a content-addressed namespace under P/vol/<org>/.
@@ -64,6 +67,12 @@ type S3Config struct {
 	Parallelism int    // in-flight requests across the host; default 64
 	CacheBytes  int64  // decoded meta cache (maps, idx, files); default 256 MiB
 	BlockCache  int64  // decoded block cache; default 256 MiB, 0 keeps the default, <0 disables
+	// MetaDiskDir / MetaDiskBytes: file index pages also on this disk,
+	// across restarts (metadisk.go). Empty dir or 0 bytes: memory only.
+	// MetaDiskAdmit, when set, may refuse a write (the host's disk reserve).
+	MetaDiskDir   string
+	MetaDiskBytes int64
+	MetaDiskAdmit func() bool
 }
 
 // S3Store implements BlockStore on S3 with the section 3 uploader rules.
@@ -77,13 +86,33 @@ type S3Store struct {
 	known   map[knownKey]time.Time
 
 	meta   *lru
+	disk   *metaDisk // index pages on disk, or nil
 	blocks *lru
+	frames *lru // decoded format 2 frames (chunkstore.go)
 
 	puts   atomic.Int64 // PUTs in flight
 	hedges atomic.Int64 // hedge requests in flight
+	// quietUntil: the monoclock stamp until which no hedge starts, set when the
+	// bucket last answered 503 SlowDown (noteThrottle).
+	quietUntil atomic.Int64
 
 	fallback atomic.Pointer[MetaFallback]
 	blockFB  atomic.Pointer[BlockFallback]
+
+	// chunkedOrgs: org -> when a read without a format last found a recipe.
+	chunkedOrgs sync.Map
+
+	// recipeDisk: the on-disk recipe cache (SetRecipeCache), nil when off.
+	recipeDisk   atomic.Pointer[recipeDisk]
+	recipeMu     sync.Mutex
+	recipeFlight map[string]*recipeFlight
+	recipeStripe [recipeStripes]sync.Mutex
+	// absent: recipes WarmRecipes found missing, and when.
+	absentMu sync.Mutex
+	absent   map[string]time.Time
+
+	// bundles: recipe bundles, a read accelerator over recipes/ (bundle.go).
+	bundles bundleState
 }
 
 // BlockFallback reads a block S3 does not have yet: one a fast-acked commit
@@ -128,6 +157,11 @@ func (s *S3Store) waitBlock(ctx context.Context, org string, sha SHA) ([]byte, e
 		raw, err := s.getObject(ctx, KindBlocks, org, sha)
 		if err == nil || !errors.Is(err, ErrNotFound) {
 			return raw, err
+		}
+		// A format 2 commit acknowledged before its chunk write: the block
+		// lands as a recipe, not as a whole block.
+		if raw, err = assembleBlock(ctx, s, org, sha.String()); err == nil {
+			return raw, nil
 		}
 	}
 }
@@ -181,6 +215,22 @@ func VolumeOf(ctx context.Context) string {
 	return v
 }
 
+type progressCtxKey struct{}
+
+// WithProgress has fn called each time a storage request under ctx gets its
+// answer (a PUT, GET, HEAD or copy that S3 completed, a missing key
+// included): a long job's watchdog tells a slow job from a stuck one by it.
+func WithProgress(ctx context.Context, fn func()) context.Context {
+	return context.WithValue(ctx, progressCtxKey{}, fn)
+}
+
+// Progressed reports progress to the WithProgress hook under ctx, if any.
+func Progressed(ctx context.Context) {
+	if fn, ok := ctx.Value(progressCtxKey{}).(func()); ok {
+		fn()
+	}
+}
+
 // GetFileSha reads a commit file (image.json or index.bin, kind "image" or
 // "index") whose bytes hash to sha. When S3 has no such object yet, a store
 // with a metadata fallback asks the control plane.
@@ -207,6 +257,13 @@ type knownKey struct {
 	org string
 	sha SHA
 }
+
+// PackTrustedFor is the longest a writer takes a pack for live without
+// asking S3: a claim that finds it touched within dedupRefreshAge does not
+// touch it again, and the known set then trusts it for knownTTL more. A
+// commit that reuses it lands up to its own time bound later, and the sum
+// must stay below the sweep's trash window (vold's commitCap check).
+const PackTrustedFor = dedupRefreshAge + knownTTL
 
 const (
 	dedupRefreshAge = 24 * time.Hour
@@ -285,6 +342,10 @@ func NewS3Store(cfg S3Config) *S3Store {
 		sem:    newFairSem(cfg.Parallelism),
 		known:  map[knownKey]time.Time{},
 		meta:   newLRU(cfg.CacheBytes),
+		// A frame is shared by the blocks around it: a cold read of a run of
+		// blocks fetches each once.
+		frames: newLRU(64 << 20),
+		disk:   newMetaDisk(cfg.MetaDiskDir, cfg.MetaDiskBytes, cfg.MetaDiskAdmit),
 	}
 	if bc > 0 {
 		s.blocks = newLRU(bc)
@@ -300,7 +361,7 @@ func (s *S3Store) key(rel string) string {
 }
 
 func (s *S3Store) acquire(ctx context.Context) error { return s.sem.acquire(ctx) }
-func (s *S3Store) release()                          { s.sem.release() }
+func (s *S3Store) release(ctx context.Context)       { s.sem.release(ctx) }
 
 // startHedge admits one hedge request, or says no. A hedge is optional: it
 // never waits for a slot, never runs while the store's share is lowered or
@@ -308,6 +369,9 @@ func (s *S3Store) release()                          { s.sem.release() }
 // would take a slot a guest read or a commit needs), and at most
 // maxHedges(size) run at once. endHedge gives the slot back.
 func (s *S3Store) startHedge() bool {
+	if monoclock.Now() < s.quietUntil.Load() {
+		return false
+	}
 	if s.hedges.Add(1) > int64(maxHedges(s.sem.size)) {
 		s.hedges.Add(-1)
 		return false
@@ -320,9 +384,23 @@ func (s *S3Store) startHedge() bool {
 }
 
 func (s *S3Store) endHedge() {
-	s.sem.release()
+	s.sem.releaseHedge()
 	s.hedges.Add(-1)
 }
+
+// noteThrottle stops new hedges for throttleQuiet when the bucket answered
+// err itself: a 503 SlowDown or 429 asking for fewer requests, or any other
+// 5xx. A hedge is for a request that stalls, not one the bucket refuses; it
+// only doubles the rate of the requests being refused.
+func (s *S3Store) noteThrottle(err error) {
+	var r minio.ErrorResponse
+	if err != nil && (pts3.Throttled(err) || errors.As(err, &r) && r.StatusCode >= 500) {
+		s.quietUntil.Store(monoclock.Now() + int64(throttleQuiet))
+	}
+}
+
+// throttleQuiet is how long one 5xx or 429 keeps hedging off store-wide.
+const throttleQuiet = 5 * time.Second
 
 // maxHedges bounds the hedge requests in flight across the store: an eighth
 // of its request budget, and never fewer than 2.
@@ -335,6 +413,14 @@ func (s *S3Store) SetShare(n int) { s.sem.setLimit(n) }
 
 // Parallelism is the store's full request budget.
 func (s *S3Store) Parallelism() int { return s.sem.size }
+
+// Share is the requests the store keeps in flight now: its Parallelism, or
+// less while SetShare has lowered it.
+func (s *S3Store) Share() int {
+	s.sem.mu.Lock()
+	defer s.sem.mu.Unlock()
+	return s.sem.limit
+}
 
 func isNoSuchKey(err error) bool {
 	if err == nil {
@@ -356,6 +442,11 @@ func (s *S3Store) getOnce(ctx context.Context, key string, timeout time.Duration
 // abandoned and reports errGetStalled, so the caller resends at once rather
 // than wait out timeout; a caller's last attempt passes cut=false.
 func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Duration, limit int64, cut bool) ([]byte, error) {
+	return s.getHedgedRange(ctx, key, timeout, limit, cut, 0, -1)
+}
+
+// getHedgedRange is getHedged for n bytes at off (n < 0: the whole object).
+func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.Duration, limit int64, cut bool, off, n int64) ([]byte, error) {
 	hedge := hedgeAfter
 	if !strings.Contains(key, "/"+string(KindBlocks)+"/") {
 		hedge = smallGetHedge
@@ -368,15 +459,25 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	fetch := func(hedge bool) {
-		if hedge {
-			defer s.endHedge()
-		} else {
+		held := hedge // startHedge already admitted the hedge
+		if !hedge {
 			if err := s.acquire(cctx); err != nil {
 				ch <- res{nil, err}
 				return
 			}
-			defer s.release()
+			held = true
 		}
+		release := func() {
+			if held {
+				if hedge {
+					s.endHedge()
+				} else {
+					s.release(cctx)
+				}
+				held = false
+			}
+		}
+		defer release()
 		rctx, rcancel := context.WithCancel(cctx)
 		defer rcancel()
 		var stalled atomic.Bool
@@ -386,10 +487,26 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 			wd = time.AfterFunc(getStallAfter(0), func() { stalled.Store(true); rcancel() })
 			defer wd.Stop()
 		}
-		b, err := func() ([]byte, error) {
-			obj, err := s.mc.GetObject(rctx, s.bucket, key, minio.GetObjectOptions{})
-			if err != nil {
-				return nil, err
+		read := func() ([]byte, error) {
+			var obj io.ReadCloser
+			if n >= 0 {
+				// A ranged read goes through Core, which sends the Range as
+				// given (the Object reader manages offsets of its own).
+				opts := minio.GetObjectOptions{}
+				if err := opts.SetRange(off, off+n-1); err != nil {
+					return nil, err
+				}
+				body, _, _, err := minio.Core{Client: s.mc}.GetObject(rctx, s.bucket, key, opts)
+				if err != nil {
+					return nil, err
+				}
+				obj = body
+			} else {
+				o, err := s.mc.GetObject(rctx, s.bucket, key, minio.GetObjectOptions{})
+				if err != nil {
+					return nil, err
+				}
+				obj = o
 			}
 			defer obj.Close()
 			var out bytes.Buffer
@@ -410,7 +527,45 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 					return nil, rerr
 				}
 			}
-		}()
+		}
+		var b []byte
+		var err error
+		for attempt := 0; ; attempt++ {
+			b, err = read()
+			s.noteThrottle(err)
+			// MinIO treats a response-header timeout as a context deadline
+			// and does not retry it. On the last, long round, resend only
+			// while this round still has time; never reset its deadline.
+			// Earlier rounds use their existing stall watchdog instead.
+			if cut || attempt >= 4 || !errors.Is(err, context.DeadlineExceeded) || rctx.Err() != nil {
+				break
+			}
+			release() // do not hold a scarce request slot during backoff
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-rctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				err = rctx.Err()
+			}
+			if rctx.Err() != nil {
+				break
+			}
+			if hedge {
+				if !s.startHedge() {
+					break
+				}
+			} else if aerr := s.acquire(rctx); aerr != nil {
+				err = aerr
+				break
+			}
+			held = true
+		}
 		if err != nil && stalled.Load() && cctx.Err() == nil {
 			err = fmt.Errorf("%w after %s: %v", errGetStalled, time.Since(start).Round(time.Millisecond), err)
 		}
@@ -431,9 +586,11 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 		case r := <-ch:
 			pending--
 			if r.err == nil {
+				Progressed(ctx)
 				return r.b, nil
 			}
 			if isNoSuchKey(r.err) {
+				Progressed(ctx)
 				return nil, ErrNotFound
 			}
 			lastErr = r.err
@@ -450,13 +607,13 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 // retry twice; a missing object returns ErrNotFound at once.
 func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte, error) {
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < pts3.Rounds(err, 3); attempt++ {
 		var blob []byte
 		// Each round waits longer. One object can stall for minutes at the
 		// provider while every other GET is fast (measured on the rig: 117 s
 		// for one block, 1.3 s for the same GET minutes later); a fixed
 		// 20 s cut turned that stall into EIO in every guest reading it.
-		blob, err = s.getOnce(ctx, key, getTimeout<<(2*attempt), attempt < 2)
+		blob, err = s.getOnce(ctx, key, getTimeout<<(2*min(attempt, 2)), attempt < 2)
 		if err == nil {
 			raw, derr := Decode(blob)
 			if derr == nil && Sum(raw) == want {
@@ -475,28 +632,77 @@ func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte
 		if errors.Is(err, errGetStalled) {
 			continue // the stall already cost the wait; ask again now
 		}
-		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+		if attempt+1 < pts3.Rounds(err, 3) && sleepCtx(ctx, getRetryWait(err, attempt)) != nil {
+			return nil, err
+		}
 	}
 	return nil, err
 }
 
+// getRetryWait is the pause before GET round attempt+2. A GET the bucket
+// refused (a 5xx, SlowDown, a dropped connection) gets pts3.ServerRounds with
+// pts3.ServerWait between them: the client sends each request at most twice,
+// so the patience its ten sends gave every round comes from here, and a
+// guest read rides out a short outage instead of failing with EIO.
+func getRetryWait(err error, attempt int) time.Duration {
+	if pts3.ServerFailure(err) {
+		return pts3.ServerWait(err, attempt+1)
+	}
+	return time.Duration(attempt+1) * 200 * time.Millisecond
+}
+
 func (s *S3Store) put(ctx context.Context, key string, body []byte) error {
+	// A winning hedge can return while a canceled request still reads its
+	// body. Encode may have returned the caller's buffer unchanged, and the
+	// caller may reuse it as soon as put returns. Own one immutable copy for
+	// every retry and hedge; those readers keep it alive until they finish.
+	body = bytes.Clone(body)
 	var err error
+	// Four rounds, or pts3.ServerRounds for a PUT the bucket refused.
 	const attempts = 4
-	for attempt := 0; attempt < attempts; attempt++ {
+	for attempt := 0; ; attempt++ {
 		stall := putStallAfter(len(body))
-		if attempt == attempts-1 {
+		if attempt >= attempts-1 {
 			stall = putTimeout
 		}
 		if err = s.putHedged(ctx, key, body, stall); err == nil || ctx.Err() != nil {
 			return err
 		}
-		if errors.Is(err, errPutStalled) {
-			continue // the stall already cost the wait; send it again now
+		if attempt+1 >= pts3.Rounds(err, attempts) {
+			return err
 		}
-		time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+		if sleepCtx(ctx, putRetryWait(err, attempt)) != nil {
+			return err
+		}
 	}
-	return err
+}
+
+// putRetryWait is the pause before PUT round attempt+2. A stalled request
+// already cost its wait, so the next round goes after a short jittered pause
+// rather than at once in step with every other stalled PUT. A PUT the bucket
+// refused (a 5xx, SlowDown, a dropped connection) waits pts3.ServerWait: the
+// client sends each request at most twice, so the patience its ten sends
+// gave every round comes from here, longest while the bucket is throttling.
+func putRetryWait(err error, attempt int) time.Duration {
+	switch {
+	case errors.Is(err, errPutStalled):
+		return pts3.Backoff(attempt + 1) // 125-250 ms, 250-500 ms, 0.5-1 s
+	case pts3.ServerFailure(err):
+		return pts3.ServerWait(err, attempt+1)
+	}
+	return time.Duration(attempt+1) * 500 * time.Millisecond
+}
+
+// sleepCtx waits d, or until ctx ends.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // putHedged is one PUT with hedges: a commit waits on its slowest object,
@@ -525,6 +731,7 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall 
 		rctx, rcancel := context.WithTimeout(cctx, stall)
 		_, err := s.mc.PutObject(rctx, s.bucket, key, bytes.NewReader(body), int64(len(body)),
 			minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true})
+		s.noteThrottle(err)
 		if err != nil && cctx.Err() == nil && errors.Is(rctx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("%w after %s: %v", errPutStalled, stall, err)
 		}
@@ -533,7 +740,7 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall 
 		if hedge {
 			s.endHedge()
 		} else {
-			s.release()
+			s.release(cctx)
 		}
 		ch <- err
 	}
@@ -563,6 +770,7 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall 
 		case err := <-ch:
 			pending--
 			if err == nil {
+				Progressed(ctx)
 				return nil
 			}
 			lastErr = err
@@ -577,14 +785,18 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall 
 // a failed or timed-out round is tried twice more: a HEAD can stall for
 // seconds, and one stall used to fail a whole upload.
 func (s *S3Store) stat(ctx context.Context, key string) (minio.ObjectInfo, bool, error) {
+	// A HEAD the bucket refused gets pts3.ServerRounds, waited like a GET:
+	// every block of a commit is HEADed, and a short outage must not fail it.
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < pts3.Rounds(lastErr, 3); attempt++ {
 		oi, ok, err := s.statHedged(ctx, key)
 		if err == nil || ctx.Err() != nil {
 			return oi, ok, err
 		}
 		lastErr = err
-		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+		if attempt+1 < pts3.Rounds(err, 3) && sleepCtx(ctx, getRetryWait(err, attempt)) != nil {
+			return minio.ObjectInfo{}, false, err
+		}
 	}
 	return minio.ObjectInfo{}, false, lastErr
 }
@@ -606,9 +818,10 @@ func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo,
 				ch <- res{err: err}
 				return
 			}
-			defer s.release()
+			defer s.release(cctx)
 		}
 		oi, err := s.mc.StatObject(cctx, s.bucket, key, minio.StatObjectOptions{})
+		s.noteThrottle(err)
 		switch {
 		case err == nil:
 			ch <- res{oi: oi, ok: true}
@@ -633,6 +846,7 @@ func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo,
 		case r := <-ch:
 			pending--
 			if r.err == nil {
+				Progressed(ctx)
 				return r.oi, r.ok, nil
 			}
 			lastErr = r.err
@@ -646,28 +860,42 @@ func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo,
 // refresh bumps LastModified with a metadata-replacing self-copy, the same
 // claim-on-dedup rule template CAS uses.
 func (s *S3Store) refresh(ctx context.Context, key string) error {
+	return pts3.Retry(ctx, 3, func(ctx context.Context) error { return s.refreshOnce(ctx, key) })
+}
+
+func (s *S3Store) refreshOnce(ctx context.Context, key string) error {
 	if err := s.acquire(ctx); err != nil {
 		return err
 	}
-	defer s.release()
+	defer s.release(ctx)
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	_, err := s.mc.CopyObject(cctx,
 		minio.CopyDestOptions{Bucket: s.bucket, Object: key, ReplaceMetadata: true,
 			UserMetadata: map[string]string{"Content-Type": "application/octet-stream"}},
 		minio.CopySrcOptions{Bucket: s.bucket, Object: key})
+	if err == nil {
+		Progressed(ctx)
+	}
 	return err
 }
 
 func (s *S3Store) copyObj(ctx context.Context, from, to string) error {
+	return pts3.Retry(ctx, 3, func(ctx context.Context) error { return s.copyOnce(ctx, from, to) })
+}
+
+func (s *S3Store) copyOnce(ctx context.Context, from, to string) error {
 	if err := s.acquire(ctx); err != nil {
 		return err
 	}
-	defer s.release()
+	defer s.release(ctx)
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	_, err := s.mc.CopyObject(cctx, minio.CopyDestOptions{Bucket: s.bucket, Object: to},
 		minio.CopySrcOptions{Bucket: s.bucket, Object: from})
+	if err == nil {
+		Progressed(ctx)
+	}
 	return err
 }
 
@@ -715,26 +943,20 @@ func (s *S3Store) putObject(ctx context.Context, kind Kind, org string, raw []by
 			s.markKnown(org, sha)
 			return sha, false, nil
 		}
-		rerr := s.refresh(ctx, key)
-		if rerr == nil {
+		if s.refresh(ctx, key) == nil {
 			s.markKnown(org, sha)
 			return sha, false, nil
 		}
-		if !isNoSuchKey(rerr) {
-			return sha, false, rerr
-		}
-		// Swept between the HEAD and the copy: fall through and PUT.
+		// Swept between the HEAD and the copy, or the copy failed (a
+		// self-copy has one 10 s try, and one that hangs on a single key
+		// failed every seed build that held the block): we hold the bytes,
+		// and a PUT is a claim too, so fall through and PUT.
 	}
 	if err := s.put(ctx, key, Encode(raw)); err != nil {
 		return sha, false, err
 	}
 	s.markKnown(org, sha)
 	return sha, true, nil
-}
-
-// PutBlock uploads one image block. See BlockStore.Put.
-func PutBlock(ctx context.Context, st BlockStore, org string, raw []byte) (string, bool, error) {
-	return st.Put(ctx, org, raw)
 }
 
 func (s *S3Store) Put(ctx context.Context, org string, raw []byte) (string, bool, error) {
@@ -781,11 +1003,19 @@ func (s *S3Store) PutMeta(ctx context.Context, kind Kind, org string, raw []byte
 		return "", false, err
 	}
 	s.meta.put(knownKey{org + "/" + string(kind), sha}, raw)
+	if kind == KindIdx && s.disk != nil {
+		// A commit's own pages are the next commit's base.
+		s.disk.put(kind, org, sha, raw)
+	}
 	return sha.String(), up, nil
 }
 
 // getObject reads org, then trash (resurrecting the object into org), then
-// _platform.
+// _platform. A read for _platform itself (the gateway's seeds and empty
+// images) then tries _platform's trash; an org's read does that only once
+// every other place missed (Get, GetMeta), so its usual miss paths (a
+// fast-acked block not landed yet, metadata the control plane still holds)
+// cost nothing more.
 func (s *S3Store) getObject(ctx context.Context, kind Kind, org string, sha SHA) ([]byte, error) {
 	hexSha := sha.String()
 	raw, err := s.getVerified(ctx, s.key(ObjectKey(org, kind, hexSha)), sha)
@@ -806,7 +1036,25 @@ func (s *S3Store) getObject(ctx context.Context, kind Kind, org string, sha SHA)
 		}
 		return s.getVerified(ctx, s.key(ObjectKey(PlatformOrg, kind, hexSha)), sha)
 	}
-	return nil, ErrNotFound
+	return s.getPlatformTrash(ctx, kind, sha)
+}
+
+// getPlatformTrash reads a seed's or an empty image's object the control
+// plane's _platform sweep quarantined (apps/api/src/vol/platformSweep.ts),
+// and copies it back so the next sweep sees a live, fresh object. The sweep
+// quarantines only what no retained commit names; this is the same safety
+// net the org trash has, for a read of anything else.
+func (s *S3Store) getPlatformTrash(ctx context.Context, kind Kind, sha SHA) ([]byte, error) {
+	hexSha := sha.String()
+	tk := s.key(TrashKey(PlatformOrg, kind, hexSha))
+	raw, err := s.getVerified(ctx, tk, sha)
+	if err != nil {
+		return nil, err
+	}
+	if cerr := s.copyObj(ctx, tk, s.key(ObjectKey(PlatformOrg, kind, hexSha))); cerr != nil {
+		_ = s.put(ctx, s.key(ObjectKey(PlatformOrg, kind, hexSha)), Encode(raw))
+	}
+	return raw, nil
 }
 
 func (s *S3Store) Get(ctx context.Context, org, shaHex string) ([]byte, error) {
@@ -819,7 +1067,42 @@ func (s *S3Store) Get(ctx context.Context, org, shaHex string) ([]byte, error) {
 			return b, nil
 		}
 	}
-	raw, err := s.getObject(ctx, KindBlocks, org, sha)
+	// A format 2 block is a recipe (chunkstore.go). A format 2 volume looks
+	// there first; anything else only when no format 1 copy exists, so a
+	// reader of either format reads both.
+	var raw []byte
+	err = ErrNotFound
+	first := s.recipeFirst(ctx, org)
+	// A chunked root disk (WithSeed): a block with no recipe in the org is
+	// almost always its template seed's, stored whole under _platform. It is
+	// looked up there next, before the trash and the org's whole blocks,
+	// which then come in the usual order.
+	seed := first && seedFirst(ctx)
+	if first {
+		rctx := ctx
+		if seed {
+			rctx = context.WithValue(ctx, orgRecipeOnlyKey{}, true)
+		}
+		raw, err = assembleBlock(rctx, s, org, shaHex)
+	}
+	if seed && errors.Is(err, ErrNotFound) {
+		if raw, err = s.getVerified(ctx, s.key(ObjectKey(PlatformOrg, KindBlocks, shaHex)), sha); errors.Is(err, ErrNotFound) {
+			raw, err = assembleBlock(ctx, s, org, shaHex)
+		}
+	}
+	if errors.Is(err, ErrNotFound) {
+		raw, err = s.getObject(ctx, KindBlocks, org, sha)
+		if errors.Is(err, ErrNotFound) && !first {
+			if raw, err = assembleBlock(ctx, s, org, shaHex); err == nil {
+				s.noteChunked(ctx, org)
+			}
+		}
+	}
+	if errors.Is(err, ErrNotFound) && org != PlatformOrg {
+		// One read before the fast-ack wait: a seed's block the _platform
+		// sweep quarantined is in _platform's trash, not pending anywhere.
+		raw, err = s.getPlatformTrash(ctx, KindBlocks, sha)
+	}
 	if errors.Is(err, ErrNotFound) {
 		raw, err = s.waitBlock(ctx, org, sha)
 	}
@@ -841,6 +1124,13 @@ func (s *S3Store) GetMeta(ctx context.Context, kind Kind, org, shaHex string) ([
 	if b, ok := s.meta.get(ck); ok {
 		return b, nil
 	}
+	onDisk := kind == KindIdx && s.disk != nil
+	if onDisk {
+		if b, ok := s.disk.get(kind, org, sha); ok {
+			s.meta.put(ck, b)
+			return b, nil
+		}
+	}
 	raw, err := s.getObject(ctx, kind, org, sha)
 	if errors.Is(err, ErrNotFound) && s.fallback.Load() != nil {
 		if fb, ferr := s.metaFallback(ctx, string(kind), org, shaHex); ferr == nil {
@@ -851,10 +1141,18 @@ func (s *S3Store) GetMeta(ctx context.Context, kind Kind, org, shaHex string) ([
 			raw, err = s.getObject(ctx, kind, org, sha)
 		}
 	}
+	if errors.Is(err, ErrNotFound) && org != PlatformOrg {
+		// Last: a seed's or an empty image's segment or page the _platform
+		// sweep quarantined.
+		raw, err = s.getPlatformTrash(ctx, kind, sha)
+	}
 	if err != nil {
 		return nil, err
 	}
 	s.meta.put(ck, raw)
+	if onDisk {
+		s.disk.put(kind, org, sha, raw)
+	}
 	return raw, nil
 }
 
@@ -889,7 +1187,7 @@ func (s *S3Store) BlockLen(ctx context.Context, org, shaHex string) (int64, bool
 	}
 	key := s.key(ObjectKey(org, KindBlocks, shaHex))
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < pts3.Rounds(lastErr, 3); attempt++ {
 		head, total, mod, ok, err := s.headBytes(ctx, key, 32)
 		if err == nil {
 			if !ok {
@@ -913,7 +1211,9 @@ func (s *S3Store) BlockLen(ctx context.Context, org, shaHex string) (int64, bool
 			return 0, false, err
 		}
 		lastErr = err
-		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+		if attempt+1 < pts3.Rounds(err, 3) && sleepCtx(ctx, getRetryWait(err, attempt)) != nil {
+			return 0, false, err
+		}
 	}
 	return 0, false, lastErr
 }
@@ -936,7 +1236,7 @@ func (s *S3Store) headBytes(ctx context.Context, key string, n int64) ([]byte, i
 	if err := s.acquire(ctx); err != nil {
 		return nil, 0, time.Time{}, false, err
 	}
-	defer s.release()
+	defer s.release(ctx)
 	cctx, cancel := context.WithTimeout(ctx, statTimeout)
 	defer cancel()
 	opts := minio.GetObjectOptions{}
@@ -944,6 +1244,7 @@ func (s *S3Store) headBytes(ctx context.Context, key string, n int64) ([]byte, i
 		return nil, 0, time.Time{}, false, err
 	}
 	body, oi, hdr, err := minio.Core{Client: s.mc}.GetObject(cctx, s.bucket, key, opts)
+	s.noteThrottle(err)
 	if err != nil {
 		if isNoSuchKey(err) {
 			return nil, 0, time.Time{}, false, nil
@@ -968,6 +1269,7 @@ func (s *S3Store) headBytes(ctx context.Context, key string, n int64) ([]byte, i
 	} else if oi.Size > total {
 		total = oi.Size
 	}
+	Progressed(ctx)
 	return b, total, oi.LastModified, true, nil
 }
 
@@ -986,12 +1288,11 @@ func (s *S3Store) Claim(ctx context.Context, org, shaHex string) error {
 	}
 	if ok {
 		if time.Since(oi.LastModified) > dedupRefreshAge {
-			if rerr := s.refresh(ctx, key); rerr == nil {
+			if s.refresh(ctx, key) == nil {
 				s.markKnown(org, sha)
 				return nil
-			} else if !isNoSuchKey(rerr) {
-				return rerr
 			}
+			// Swept, or the copy failed: store a fresh copy below.
 		} else {
 			s.markKnown(org, sha)
 			return nil
@@ -1012,11 +1313,11 @@ func (s *S3Store) Claim(ctx context.Context, org, shaHex string) error {
 
 func (s *S3Store) GetFile(ctx context.Context, key string) ([]byte, error) {
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < pts3.Rounds(err, 3); attempt++ {
 		var b []byte
 		// Retried like getVerified: a DNS or connection blip of a second
 		// or two otherwise fails a merge or a pull outright.
-		if b, err = s.getHedged(ctx, s.key(key), getTimeout<<(2*attempt), 64<<20, attempt < 2); err == nil {
+		if b, err = s.getHedged(ctx, s.key(key), getTimeout<<(2*min(attempt, 2)), 64<<20, attempt < 2); err == nil {
 			return b, nil
 		}
 		if errors.Is(err, ErrNotFound) || ctx.Err() != nil {
@@ -1025,7 +1326,9 @@ func (s *S3Store) GetFile(ctx context.Context, key string) ([]byte, error) {
 		if errors.Is(err, errGetStalled) {
 			continue
 		}
-		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+		if attempt+1 < pts3.Rounds(err, 3) && sleepCtx(ctx, getRetryWait(err, attempt)) != nil {
+			return nil, err
+		}
 	}
 	return nil, err
 }

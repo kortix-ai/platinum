@@ -59,7 +59,10 @@ func (g *Gateway) Write(ctx context.Context, r WriteReq, body io.Reader) (*Write
 		return nil, err
 	}
 	tChunks := time.Since(t0)
-	unlock := g.lock(r.Volume)
+	unlock, err := g.lockCtx(ctx, r.Volume, "write", MutateLockWait)
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 	s, err := g.open(ctx, r.Org, r.Volume, r.Base, r.CommitID)
 	if err != nil {
@@ -258,7 +261,10 @@ func (g *Gateway) Mutate(ctx context.Context, r MutateReq) (*CommitOut, error) {
 	if r.CommitID == "" {
 		r.CommitID = volimg.NewID("vc")
 	}
-	unlock := g.lock(r.Volume)
+	unlock, err := g.lockCtx(ctx, r.Volume, "mutate", MutateLockWait)
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 	s, err := g.open(ctx, r.Org, r.Volume, r.Base, r.CommitID)
 	if err != nil {

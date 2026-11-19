@@ -369,3 +369,37 @@ func TestTrashJailDirRefusesWhenMountinfoIsUnreadable(t *testing.T) {
 		t.Fatalf("vms-trash entries = %v, want none", got)
 	}
 }
+
+// A stop hands the previous memory image to the trash queue instead of freeing
+// its extents inline, and an fd already open on it keeps reading.
+func TestTrashStopSnapDirQueuesTheOldImage(t *testing.T) {
+	root := withJailTrashRoot(t)
+	snap := filepath.Join(root, "vms", "sbx_A", "stop-snap")
+	mustMkFile(t, filepath.Join(snap, "memory-ranges"), "old image")
+	held, err := os.Open(filepath.Join(snap, "memory-ranges"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+
+	if err := trashStopSnapDir("sbx_A", snap); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(snap); !os.IsNotExist(err) {
+		t.Fatalf("stop-snap still in the jail (err=%v)", err)
+	}
+	ents := trashEntries(t)
+	if len(ents) != 1 || !jailTombstoneRe.MatchString(ents[0]) || !strings.HasPrefix(ents[0], "sbx_A.") {
+		t.Fatalf("trash = %v, want one sbx_A tombstone the sweeper deletes", ents)
+	}
+	if b := make([]byte, 9); func() bool { n, _ := held.ReadAt(b, 0); return n != 9 || string(b) != "old image" }() {
+		t.Fatal("an fd open on the old image stopped reading it")
+	}
+	if n := sweepJailTrash(); n != 1 || len(trashEntries(t)) != 0 {
+		t.Fatalf("sweep deleted %d, trash left %v", n, trashEntries(t))
+	}
+	// Nothing to move: a first stop has no previous image.
+	if err := trashStopSnapDir("sbx_A", snap); err != nil {
+		t.Fatalf("missing stop-snap: %v", err)
+	}
+}

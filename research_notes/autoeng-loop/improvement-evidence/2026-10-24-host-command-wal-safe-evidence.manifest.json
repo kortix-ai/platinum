@@ -1,0 +1,1962 @@
+{
+  "schema_version": 1,
+  "scope": "Complete new independent WAL-bounded logical query-work cohort; original experiment remains NOTPASS. Explicit128/32MB WAL target, fixed checkpoints and64MiB resource guard at unchanged2CPU/1GiB/512MiBPGDATA. No timing/statistical/fleet/writer-latency credit.",
+  "uncompressed_tar_sha256": "436d7bf851ff9dc8bae49cbf69488da99d1b76a4abe7e411097211705601ee54",
+  "compressed_bytes": 2808164,
+  "compressed_sha256": "2161a73209e22cbb8db2e603ab2a55ea7131c39c5bb77c0407830e087af86a8f",
+  "regular_files": 390,
+  "directory_entries": 7,
+  "raw_member_bytes": 22700908,
+  "members": [
+    {
+      "path": "host-command-wal2-20261024/instrumentation-manifest.json",
+      "bytes": 2683,
+      "sha256": "ce2576b7130263aa60180dbdcbad087a24217045cffd50a48fc8f2e31226a7ce"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-bound-guards.json",
+      "bytes": 296,
+      "sha256": "462f12d318b10c0cf47f2d33626bb7e922e577742d168de24eb9b94dd799c5b6"
+    },
+    {
+      "path": "host-command-wal2-20261024/source-arms.tar",
+      "bytes": 17306112,
+      "sha256": "aa814f10867be0c971f77e9eb257aaadb19e8dd486f1a496396824af5a160b4e"
+    },
+    {
+      "path": "host-command-wal2-20261024/preflight-result.json",
+      "bytes": 860,
+      "sha256": "4a1b576ab759a562109d44be28e0ce6bf40846d71f82a8d684a76ceb8b2e69d9"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification.ts",
+      "bytes": 16913,
+      "sha256": "91f2c92c83e67fe752140a2fc07fae413164d78e075d1cde957238ea7779bbaa"
+    },
+    {
+      "path": "host-command-wal2-20261024/native-harnesses.tar",
+      "bytes": 24576,
+      "sha256": "959425b89eb78030a982b952047e67772b787e708dd90252e6936e466e32c960"
+    },
+    {
+      "path": "host-command-wal2-20261024/capacity-controller.py",
+      "bytes": 4989,
+      "sha256": "1fa2c7d717a7b80f904bde0c151516a388c0280f64fb6752fefe004c9619a2f5"
+    },
+    {
+      "path": "host-command-wal2-20261024/final-result.json",
+      "bytes": 1143,
+      "sha256": "0e7f0830ceaff42891674928f1350eb87995c0e294c5c48d9a34f1206f1ad9f5"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-controller-stdout.jsonl",
+      "bytes": 44137,
+      "sha256": "7eb12a1411a173c757ba04c3f1d183f34cb3d5b21d964d5284573b6124096b42"
+    },
+    {
+      "path": "host-command-wal2-20261024/artifact-manifest.json",
+      "bytes": 8250,
+      "sha256": "103f0484700a4c680dc7ea52a9c844150065aa08154ababd318609e048ca3495"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-command-receipt.json",
+      "bytes": 52577,
+      "sha256": "8cadcb1a76e1a143f4e1d059380c24065e45ca9deb6c039014bc26c692b637f3"
+    },
+    {
+      "path": "host-command-wal2-20261024/operational-source-manifest.json",
+      "bytes": 6965,
+      "sha256": "3f4bde0d07408f541b8c6fee194f1700206796a3624a60e37859d828b927c40a"
+    },
+    {
+      "path": "host-command-wal2-20261024/preregistration.json",
+      "bytes": 7309,
+      "sha256": "262a7f9892455ba212f363aae517273a14e8b368009687773a54d6b250f6390b"
+    },
+    {
+      "path": "host-command-wal2-20261024/parent-approval-receipt.json",
+      "bytes": 796,
+      "sha256": "effb3576bc13782ecb29c15f064a37f01152b4932b3214c8807d0c263708d4fe"
+    },
+    {
+      "path": "host-command-wal2-20261024/native-gates.json",
+      "bytes": 849,
+      "sha256": "89bf053571283577cce5c03c89a17338ae99d24f79f392a418a13f9d1b681f24"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-07-A-resources.json",
+      "bytes": 4202,
+      "sha256": "24e1a1a5752020ac061137493589548557779444ced4ae64707ae3d4b050546c"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-fixture.json",
+      "bytes": 8546,
+      "sha256": "95bdc37167387afd102def5f5d935f6795ec28a7ec45378ca716f638e3df72fe"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-06-B-resources.json",
+      "bytes": 4204,
+      "sha256": "47f83224a5767ba46c71a9f89f8d29ebf7b5c6d26b0cedf08b9a5f6741dd2cd8"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-06-B-plan.json",
+      "bytes": 29538,
+      "sha256": "590e7655ed6b8706c3c9a622d1e9446a4b6e2c0f605e95d2dfaa1b551d1d43bc"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-09-B-resources.json",
+      "bytes": 4213,
+      "sha256": "518633bb5d3889c2deda773e23c19b35154caf8252ff1c271d9edd55be26c4f5"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-08-A-resources.json",
+      "bytes": 4211,
+      "sha256": "a23f7fe9dc2a53c22b95f03895eff107189b76981e029ac5e161b100e3fbf69d"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/summary.json",
+      "bytes": 11913,
+      "sha256": "2c25a626af36b65caef36a5bd4b69127291bc6339834c8f3c307e17ea4b175cf"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-10-B-plan.json",
+      "bytes": 30628,
+      "sha256": "ea19b75b1c7214d7e1645fc887f78a1e54807d4ba82f674db79b5c573cb2ca35"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-04-A-plan.json",
+      "bytes": 29486,
+      "sha256": "f6b8b2a602121e87fd8f4ffb371d52f0a5e07b5dc2a355158bf81145768eca3d"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-05-B-plan.json",
+      "bytes": 30629,
+      "sha256": "ee9273b10a6e6968fd69fac4e85083edeebc9e9a92528a2fc743245329c13bb8"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-11-A-plan.json",
+      "bytes": 29484,
+      "sha256": "5df7f0a65b541fcee037e2e186584d616b9f5d6a0e51ece2a02252fb7be68851"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-08-A-plan.json",
+      "bytes": 34297,
+      "sha256": "cdecde0f9758360ff257695b86c7aad56efb026c711f3f650a4199edab1b24d7"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-06-B-resources.json",
+      "bytes": 4229,
+      "sha256": "b599ea5b81fab8a58cfdb7f09f74bc4c48c56231bf69829a4475f31ea7d13f40"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-09-B-plan.json",
+      "bytes": 33349,
+      "sha256": "242d27026100f5f820ce8924814a97a0b584860ef700a76185c0cf73efe4e3e1"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-07-A-resources.json",
+      "bytes": 4226,
+      "sha256": "eb62ead6418f22e2830e0222b957be48db1d14f25ee1b5846cb0b2851ec39f34"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-08-A-plan.json",
+      "bytes": 34401,
+      "sha256": "5210db80f0e232fcb73a5aef9184a232f22a47473df09f2c89b76c9091285859"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-07-A-plan.json",
+      "bytes": 30377,
+      "sha256": "1ade1103a684aee6a38d1f31a84abfd6ed108984d79174de5f5ed7035ec4aeeb"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-06-B-resources.json",
+      "bytes": 4220,
+      "sha256": "3e2ee393eb74e45ce6431ff8e2528fc950227cafdf42d27745788ea251798591"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-02-B-resources.json",
+      "bytes": 4209,
+      "sha256": "a8bae93462f78c66edca9302ac79496313401ef446d85edfb69df95bd6a403cc"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-07-A-resources.json",
+      "bytes": 4221,
+      "sha256": "9abecd395f0a22c42f73f0f1ef9b9b4818aec7e0b946aa332c194fd408a1ee8a"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-03-A-resources.json",
+      "bytes": 4212,
+      "sha256": "34939321465f1e62838ef04c01d1c3bb266df6595a91a860fb86a81821034106"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-11-A-plan.json",
+      "bytes": 34397,
+      "sha256": "e41e3473c6443e673c495819a8e8250ad9c3e45a2a80c6196b1b1b76a1914b9e"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-07-A-resources.json",
+      "bytes": 4209,
+      "sha256": "1fc5c1896f3ff8ed637cfe0f52ca8bfe87dd468d4b2c69db65f924fd62169c65"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-03-A-resources.json",
+      "bytes": 4220,
+      "sha256": "d2052582a7f109a9bda2f02f625619f965d80e59d1a62383621db910112028bb"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-03-A-plan.json",
+      "bytes": 33359,
+      "sha256": "fb9386376a90cbb93484990d6b2588bdcdbdd2845e2f38d3dd2704c0a70ac5b8"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-06-B-resources.json",
+      "bytes": 4211,
+      "sha256": "e5c1605eb5ef71732cb36a0eb3e3b7ecd5f499dadad9adf1c49198932366f031"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-02-B-resources.json",
+      "bytes": 4220,
+      "sha256": "28fa1305af3b11c0651b05febcd9c2da4a4754a3f2d01d3b2b5b9abf094cbb8c"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-08-A-plan.json",
+      "bytes": 29486,
+      "sha256": "b8463fc0b5ad5e6f5ed73748579db078b5032e950004decc5f3f05367308a0cc"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-09-B-resources.json",
+      "bytes": 4204,
+      "sha256": "7d31e728ca4edf65c2a4c0e9842f16a616830dc4fca80c3ed4080492f58e93c2"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-03-A-resources.json",
+      "bytes": 4227,
+      "sha256": "6871d3d3356c188d71e073d651d6ea75bca7e200d8c4628bf49bab3eaa503ef9"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-11-A-plan.json",
+      "bytes": 34300,
+      "sha256": "870aa56a1dc47348a321caac8d2285df2e14faa9774b40bec3d62853a31052e7"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-10-B-plan.json",
+      "bytes": 33351,
+      "sha256": "8eed8aa75516df41e2cac0f01e5f7d15af0006f1f443ca097fdf3a371b207e4f"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-11-A-resources.json",
+      "bytes": 4213,
+      "sha256": "88aaed44ee2406d2a5a0b5e6300ded1dac74c0ebc1b0d014b93c4b9e62605d3a"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-01-B-plan.json",
+      "bytes": 33409,
+      "sha256": "cfc8d435c42bb1c89615710c7f73a206f222f74c7539bd815275d39e998c26a0"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-11-A-resources.json",
+      "bytes": 4220,
+      "sha256": "1c6ed493d45ba57f056acdd7335e11ba7f24dd3738cd66c6bc35498ff26a3675"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-08-A-resources.json",
+      "bytes": 4202,
+      "sha256": "55e0b06882765b2e899c0f7a867038105488170dc8728151c916595f1643e170"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-02-B-resources.json",
+      "bytes": 4224,
+      "sha256": "009023ab6415b5d8bc42d8c416c7a2a4c25685f5195ecfafb07886c145560718"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/result.json",
+      "bytes": 496,
+      "sha256": "5b6b86c829b105e75a3a7f0c722fd1597c84cea37ebe3c798af1efce90caeeab"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-10-B-resources.json",
+      "bytes": 4211,
+      "sha256": "fffee5b8fe1074e99be49f5a5b235b77b2c3b711deae90e773fd897cb64c3161"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-10-B-resources.json",
+      "bytes": 4219,
+      "sha256": "4522164199ddafe896325227c8ea16d76cc75f1a91d44e813beae3cf7582892e"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-04-A-plan.json",
+      "bytes": 34299,
+      "sha256": "48bcb37b6968307791a2e96429a647d3151d8fd9a96cea278ba7ddac108c8913"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-05-B-plan.json",
+      "bytes": 33350,
+      "sha256": "0aa116eaf2ae33e9bb5e11e2ec39809cb8f4ee1300ebce395af12e997129253d"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-08-A-resources.json",
+      "bytes": 4220,
+      "sha256": "bd2584311b0ecee941390252b2c01adbfb35802f2505e465427fd0de108d647e"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-09-B-resources.json",
+      "bytes": 4219,
+      "sha256": "c7b3ee34dbd7ff25df1c6f117c0ccfb6c472f93abcb3a1af872b2caa7a980ed1"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-09-B-plan.json",
+      "bytes": 30633,
+      "sha256": "8d76438dd112a67af7baa0bf3b21ab3fa7886b770ae52ab8959eaf46b5f1b77b"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-06-B-plan.json",
+      "bytes": 34443,
+      "sha256": "bab7e6325e4cbd1272caff49081ef50fd23640969e0e9e924ac0ff25e497d82f"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-08-A-resources.json",
+      "bytes": 4228,
+      "sha256": "c22837a3ecf2d38a8ac761f64a34b6528da79353e46af76e08405ad5b189450a"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-02-B-resources.json",
+      "bytes": 4203,
+      "sha256": "fc663e27adc0a9e0a383dfe49d228d3f75e55c5ab88a2ec1feb2746b015b3b1b"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-09-B-resources.json",
+      "bytes": 4229,
+      "sha256": "dd18712cbe0743c3e5e1752df8e399b98c757f503162d8c0fe97bffc4b17c12b"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-07-A-plan.json",
+      "bytes": 33298,
+      "sha256": "bdb9c84d74f3ec63c302105a08ab2a01ef85430db4d86fbfc1774fdc79ae74b8"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-03-A-resources.json",
+      "bytes": 4204,
+      "sha256": "f4c7b8e3eb77ccff5e591b04e56df41ebd7de882ca4c118be6b717192506043c"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/resource-snapshots.json",
+      "bytes": 301954,
+      "sha256": "ea66f1446e3736b3a36033d4499758589eec4e9ac66a8b27927c12dbd1aba804"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-06-B-plan.json",
+      "bytes": 37562,
+      "sha256": "55428824e67b495476e80fffee681eeb7938231dcbeee600f16c2a062f2d6a3e"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-04-A-plan.json",
+      "bytes": 34399,
+      "sha256": "a0a6b384db2b41e064205e18db4ee48709c9b3beb38ecf4e6dfce86d49e7a9ca"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-08-A-plan.json",
+      "bytes": 30373,
+      "sha256": "22d79b2c3c7d8965ff44dcd6fec5bfd6d8062d85f3e66d2e66fb13e3076ea061"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-07-A-plan.json",
+      "bytes": 34396,
+      "sha256": "947e5b07a485616236910cdf4d2326b89fbce598b0c6905eaaa23bb5e8f9612a"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-01-B-resources.json",
+      "bytes": 4209,
+      "sha256": "48d95b31a5ea01601755b9ca4331a7405db31593fa58005c362f161ddcf52c22"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-01-B-resources.json",
+      "bytes": 4212,
+      "sha256": "d4eb60904ae8debaabaef318cb45d1d507459ba75dc83b26f2cc82981a03c8e3"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-00-A-resources.json",
+      "bytes": 4208,
+      "sha256": "2665ada487c63bd591b5711b39750737a110945eb5be8af34b9ee99690232cf2"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-00-A-resources.json",
+      "bytes": 4213,
+      "sha256": "34983793c6ad906ed7d95511547c0b8dc950ad1f3c7b204e58ab559b49574e93"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/native-state.json",
+      "bytes": 396,
+      "sha256": "64374443b9ec19d09b97b9ec3f6b7789da0fa224c38151e62a041d030874ef25"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-05-B-plan.json",
+      "bytes": 37562,
+      "sha256": "d543dbe7cddc5ecda3ebd67f57310e4b4d53772330b737b667431f6d2c31d81e"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-04-A-plan.json",
+      "bytes": 33297,
+      "sha256": "849ca209010d4bd3a03b44984a79a306b9305115585ecf0db562aa91f85e18c0"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-samples.json",
+      "bytes": 1252,
+      "sha256": "71c4585800c45610ea94a5181a1c55344492059d8423fd6c2151d48727b3794b"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-05-B-plan.json",
+      "bytes": 34444,
+      "sha256": "e2ad07a76f8059dd644251f9670fa3daea6040925a1383300c89a34d6bb9840c"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-06-B-plan.json",
+      "bytes": 33348,
+      "sha256": "5d3f1f35d169cf0b575fd1bf80c97b50f869d7c46202b0543ca43a0f442b2687"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-07-A-plan.json",
+      "bytes": 34296,
+      "sha256": "a50f4367404c8e8e1507c9af7d227436c4bc075f4459c6d0f16b7070b0d2c24d"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-02-B-plan.json",
+      "bytes": 33410,
+      "sha256": "27664c23e88a8c36a23c75a3f56308f72f9d7f0a43d55762f90b94d2efefd7b7"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-10-B-plan.json",
+      "bytes": 34449,
+      "sha256": "7a6e12f8dcd69da8884cc5dacb1cc5df775eb7d6db1fe479f836c8db7ca25945"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-10-B-plan.json",
+      "bytes": 37561,
+      "sha256": "37de6fc7f1e96109a3e3977849afcaee269d1775e6d9808ffed456474ff82e32"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-11-A-plan.json",
+      "bytes": 33299,
+      "sha256": "90c89a8348ace50888859055316a9d023a1380e0f63ceff1fc4816499da7cd4b"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-00-A-plan.json",
+      "bytes": 33363,
+      "sha256": "7b5a2fc2f56c611c6fac5a462db6fc9510b6f6f805c826249cfa18e7a411dbc6"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-09-B-plan.json",
+      "bytes": 29537,
+      "sha256": "e7489dd27412ef22e677f9813d79c1f2b7bb56ffab620fbaa24673ea97def026"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-09-B-plan.json",
+      "bytes": 37563,
+      "sha256": "447b05ed5d830c36129bceba30e39f489d1066cac23ecb11dbfd481d00858d8b"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-08-A-plan.json",
+      "bytes": 33300,
+      "sha256": "619dc49a876fe23d398e530328c42de63caef2d6a3a4e34570c84ea021d5efd7"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-04-A-plan.json",
+      "bytes": 30373,
+      "sha256": "a2360eb824c395235b339335b60a58aa2b087599c7fea8e9759bd147bffcecaa"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-10-B-plan.json",
+      "bytes": 29537,
+      "sha256": "a3430347d80a67efaa70b30d0dd31a12935d3e16ea330bb19d45db44f6e070ab"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-09-B-plan.json",
+      "bytes": 34449,
+      "sha256": "e24992eb8e7e14e2a1f1d67b81d221c76b3f5a5ef51de2999cd3ac30ab5904bc"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-06-B-plan.json",
+      "bytes": 30630,
+      "sha256": "cf5ac15bd94eb0c661286ea383e864f0e72500c064d1e5507cabb4492a3530ba"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-07-A-plan.json",
+      "bytes": 29484,
+      "sha256": "a31896eca400b0d6caa97f824550a7ff1ff6ae3a99ba0dc5789b01d0f45bb97d"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-11-A-plan.json",
+      "bytes": 30376,
+      "sha256": "65f4c9fdccf9810a2f742fa48a0bcd993516021a2fbc56b4cdd7448c36841288"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-04-A-resources.json",
+      "bytes": 4208,
+      "sha256": "0325e7219f66d322f4329c048aeaec6e3b9850a87d72d4a941253e89144072ac"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-04-A-resources.json",
+      "bytes": 4216,
+      "sha256": "904fe98e737bc0756b589a9ba425cdda6e35828566bb54a799f15ad6c9cb05d0"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-05-B-plan.json",
+      "bytes": 29535,
+      "sha256": "11b1383e424d644cd21ce7458fd308e00bf6d60d6fe1634f8705998c0c951f84"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-05-B-resources.json",
+      "bytes": 4208,
+      "sha256": "b5d44ae953658a28fd71e3b2d9fb2bb7d0bb568cacc52db6485411b0ade66e64"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-05-B-resources.json",
+      "bytes": 4217,
+      "sha256": "97bc640c8986466fa941cbca8c4e08cd7c711a835c88f7d50b9375a471b3b475"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-00-A-plan.json",
+      "bytes": 29481,
+      "sha256": "3c306ff21bbfa678bbec0b483f1afa08dd046480ac018e6bcc750ae0b60ddbe9"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/cleanup.json",
+      "bytes": 45,
+      "sha256": "b7e8f3dbc691e411e2ac1df850530a9aa934ced78c8b7e6f78df9cdd81469935"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-08-A-resources.json",
+      "bytes": 4215,
+      "sha256": "222021856f9fbfcd30d06ea403ae360920c31f22fb61076858e60991367b7fb2"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-08-A-resources.json",
+      "bytes": 4209,
+      "sha256": "4dfa83d2a2240de9fe757e0864ad7216ba544e3ca1046b2d796cf109461012b2"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-09-B-plan.json",
+      "bytes": 33415,
+      "sha256": "c2ae253724abd83a64784837968bb1c3058abce4d979c0d95b5f9aa3c310eae9"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-10-B-resources.json",
+      "bytes": 4208,
+      "sha256": "96afbe790575b6bedac146f93d00e1128b97503fe392aeaede98f314081648ac"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-09-B-resources.json",
+      "bytes": 4212,
+      "sha256": "487ed13112738b5fd7c233ad2fa29576665bd00af8171cce1cae39940f0258d9"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-09-B-resources.json",
+      "bytes": 4207,
+      "sha256": "f12a073d12fae2f05782d6882a5bb618a005352a0cb51df6379dc43830a4c534"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-11-A-resources.json",
+      "bytes": 4207,
+      "sha256": "0a821f2454bf3a11f7617087be9f88ff17890c561f30860a6e13fafdd4ea8fd4"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-02-B-plan.json",
+      "bytes": 29538,
+      "sha256": "72d1106261d3d111f5157e9cbb53acac260b9c7119d94bc648d74ae5d85efabf"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-03-A-resources.json",
+      "bytes": 4209,
+      "sha256": "d66ee9d66634b1c4931a3b3b96028c739f4b9382c29af90f4a75fa13425ff602"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-03-A-resources.json",
+      "bytes": 4217,
+      "sha256": "c88ed76893c045f285d79418c4e75f8d2a6b05475fd484f68aef873936c4a1dc"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-11-A-resources.json",
+      "bytes": 4232,
+      "sha256": "31376489b6ed7c76fbef14a94c5eb1ebb4f01a39713ceb03715e3578fc3fad55"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-fixture.json",
+      "bytes": 235394,
+      "sha256": "0ef3e23acc4dcfb3fcfba04ff4c5cf0bc67fa39e7d44c38fffae1dd9e5602a9a"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-02-B-resources.json",
+      "bytes": 4206,
+      "sha256": "ae5c0be5c672e22370f0655e153551a4bd9f121f3cada075897c99cc52a037d7"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-02-B-resources.json",
+      "bytes": 4216,
+      "sha256": "8f4f37a8c1d05f5db43083460e54b89c07d6332baa529a1125b331f463d5e093"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-10-B-resources.json",
+      "bytes": 4232,
+      "sha256": "0c9d42efd6b3ed0022884ce7efc91bca51f4a294c47e3589ce4b325ad97105d8"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-03-A-plan.json",
+      "bytes": 30377,
+      "sha256": "4e2e132d6f62db281fa2732f96bc399fde82c26a045c4dab365f967e633dd51c"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-11-A-resources.json",
+      "bytes": 4224,
+      "sha256": "d7c46c5158ea27621b6264aa88511730b76db6154f01c3693257b56cebd91c91"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-10-B-resources.json",
+      "bytes": 4224,
+      "sha256": "81ae12aa2b1943730a909015b7d866845145dd7475634d1f7c7328517aa01e6e"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-samples.json",
+      "bytes": 1252,
+      "sha256": "e78396a8b24f5f9b37220c6fe9dc0190293a1db559b7ef96cefbd2cb6cd12215"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-01-B-plan.json",
+      "bytes": 30630,
+      "sha256": "8804ffac9be40c84ea530dd432be7344ce9fe1723c36791cb71c4d2e0b1b19dd"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-10-B-resources.json",
+      "bytes": 4216,
+      "sha256": "f6b51fb2faf8342a36f1e1bbcba8b676b8edd135f6e5a6b6a6d08c1bc34e2c01"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-05-B-plan.json",
+      "bytes": 33414,
+      "sha256": "3e5f2153fa8193fb401faff4efb9a2f20dddd8fb0139c91734c309223d34f5b9"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-11-A-resources.json",
+      "bytes": 4216,
+      "sha256": "4668e0cfb8a521cfcebc40815666d04903ee4dd1f3adff8df449f6dc76c5bc60"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-06-B-resources.json",
+      "bytes": 4210,
+      "sha256": "27ec77e619c149276eb8856c46983ab3a7003d014bcf08689c1b00890e360473"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-06-B-resources.json",
+      "bytes": 4215,
+      "sha256": "680f2de64699001238a0b0c83644c84d5c06adec9c4217eeddb1d301bc2bdc93"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-fixture.json",
+      "bytes": 8549,
+      "sha256": "e7d1e0368d4fbf7181a632476167f4664f3756680096d0afcff4165bb9a9ebe8"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-07-A-plan.json",
+      "bytes": 33359,
+      "sha256": "b7912a5418a08785d244f31aae4295c5a814e6adebac45e0218a77a23fc2d934"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-07-A-resources.json",
+      "bytes": 4207,
+      "sha256": "90f2acd58cff6418f2f37802da9dd5f5f486b17bd60eb79df8015aa79b3bd1d9"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-07-A-resources.json",
+      "bytes": 4215,
+      "sha256": "3ffc5cb41a0d7d86f4597bbdd6ccb1d643ad86193c00eda62cddc32135992a9d"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-00-A-plan.json",
+      "bytes": 34400,
+      "sha256": "48e354af32f07096059b16b2ba635c1a891b9ca26cc5d64d5781c448c34dbbda"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-samples.json",
+      "bytes": 1276,
+      "sha256": "b9418fa959ebeaa2450b6548165fb61d254ffc0ca2f95f05568e444b45f51140"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-03-A-plan.json",
+      "bytes": 33296,
+      "sha256": "a7c48d454ed1c6fc95d2274b584be2491813e5b6470605a49f54414c3b838450"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-02-B-plan.json",
+      "bytes": 37561,
+      "sha256": "18a2eedc3fed8f2455dd970c13289c316890dba0bb0c07769cbb3b2a080b29c3"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-samples.json",
+      "bytes": 1252,
+      "sha256": "6595814bbe7fb467d543f6a32fdd394d71f91e9941dcf4675327101627489cfa"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-02-B-plan.json",
+      "bytes": 34449,
+      "sha256": "0f89a40065852efc43799eeffbd69ba4f1765e98b67d205c2af3799f3e7d0c53"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-00-A-plan.json",
+      "bytes": 34297,
+      "sha256": "7aab02374c8329740cd9ff2f4a515885f23bc6860157bb05299e704c8ff311c7"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-10-B-plan.json",
+      "bytes": 33410,
+      "sha256": "743ee78664663a7fa8d402304805f594c928046cca4988740b54c0521fb6f7ff"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-01-B-plan.json",
+      "bytes": 33350,
+      "sha256": "5c85e4f6e03d1fcc19a74509a7cd526a819b9816fd0d0e1f227c814180f01365"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-02-B-plan.json",
+      "bytes": 33348,
+      "sha256": "0308f8bea2c6a4d5e579ff8f411696d8df84e1fb25f1756c7c918b252ec23a1a"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-03-A-plan.json",
+      "bytes": 34297,
+      "sha256": "d2000c52389d919e5a8542e52d20415fccd1fe788959c753de08e5f375c9efeb"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-04-A-resources.json",
+      "bytes": 4227,
+      "sha256": "02eebc057b00ef62d36205de6f30b057836e71c4036fb7de4a193c009be5fc45"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-05-B-resources.json",
+      "bytes": 4226,
+      "sha256": "b677c7b5494189083dc92799dc470451d09e5e7c3fce0cd0f854ee530fc0ce59"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-01-B-plan.json",
+      "bytes": 34450,
+      "sha256": "6699f9319f67805a4902afe5b89b99d4debcb9f8dc564d3a5c31ad31e4d0ab34"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-01-B-plan.json",
+      "bytes": 37557,
+      "sha256": "b5416a8fdd15eb88738e2415890ca638d3372fc09fd503f9d56327fffb25ff05"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-11-A-plan.json",
+      "bytes": 33358,
+      "sha256": "f357ca288b3687e434b1de1bf1ca9c1f9ceb61d9fc2090e275fe05639e09a672"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-00-A-plan.json",
+      "bytes": 33299,
+      "sha256": "04ed5bd45d27cc67127bb14dad1e2174daac1e0ad670063aaef82447b8d5e6ba"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-00-A-resources.json",
+      "bytes": 4213,
+      "sha256": "f6f8810df39deca6b6c96dc858ce9c96791575f56e3255886839cde39bcc3905"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-04-A-resources.json",
+      "bytes": 4221,
+      "sha256": "b8379cbe32b8042e7c2c2189c78a4f9f8064151d77382bf380298693842ed74e"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-03-A-plan.json",
+      "bytes": 34400,
+      "sha256": "5401a2dc938dea88a1b9701f75de667943376a50d4d5da370f13858b2fc3013b"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-01-B-resources.json",
+      "bytes": 4212,
+      "sha256": "c068c3e36663c5747abbc9655f325eef6a00bf8fd25a7339d8883730b82150ee"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-05-B-resources.json",
+      "bytes": 4220,
+      "sha256": "401f1afe90276fc1a2c238d98d6807914bf488319502a11cfeb86fa1f235999b"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-05-B-resources.json",
+      "bytes": 4203,
+      "sha256": "c9fa6f5d8bf0cfe742a5bfb44a695607453970e19650734a21947fb97306ae54"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-04-A-resources.json",
+      "bytes": 4203,
+      "sha256": "aa4ff085ea0c4bbc0b3f8cbbe6f9529bb36592c8ff50077306ce41feef32dd0c"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-samples.json",
+      "bytes": 1264,
+      "sha256": "91b4a7acdcdee5dd22ef633f9849e37b962ad52ae3d242863f83de0853631226"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-04-A-plan.json",
+      "bytes": 33359,
+      "sha256": "3bef750406a1a94451dd3a8fd11d10cb44b95f9e4d31f33302bafe89e06df64f"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-fixture.json",
+      "bytes": 59679,
+      "sha256": "6a85c033fb4c9780fcdce03631913953014006c53ae3a75b809eb5cedf2135f3"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-06-B-plan.json",
+      "bytes": 33413,
+      "sha256": "bbd94384fd5ed4e12a351fdd25523f867143a4b579fd08dfb6c03dac6c2c4c9b"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/captures-instrumentation-not-execution.json",
+      "bytes": 8943,
+      "sha256": "bfcb3fd318c6d4bb2e07be33c57606048dad97ce38ee6e5518263b6f550d08d3"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-02-B-plan.json",
+      "bytes": 30631,
+      "sha256": "28d5c9c1e4c5b8c8c077de2e541f13c4728c57c39cdebcb639273071a5f6d5c8"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-00-A-plan.json",
+      "bytes": 30377,
+      "sha256": "29289abaf53ba262aa9215fda4839e03742e316c5f82f64a9f29e0638c274148"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-00-A-resources.json",
+      "bytes": 4204,
+      "sha256": "0f915017b77d8d0b54414299e97e14bec696d16f74bdcf280774c0ad22177ac0"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-01-B-resources.json",
+      "bytes": 4204,
+      "sha256": "c524dce8259450aead712da847c6ecc7febc98d037c68a90ade9b181886b381f"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-samples.json",
+      "bytes": 1252,
+      "sha256": "2d3c875fb0fea3d24e66eb631864da488f11f0e176866398b80a518d2a26637a"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h1024-u0-l0-fixture.json",
+      "bytes": 8544,
+      "sha256": "9e2e7e98b9601b876496cb6b58e7592b4ea48a8935ee837e0ea111a3e220d5b1"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q256-h0-u0-l0-08-A-plan.json",
+      "bytes": 33362,
+      "sha256": "9bc6bc0ba44e33279a8c14ce7dcdde64edd40275fcbc6f454bd2cd4d488e8199"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-01-B-plan.json",
+      "bytes": 29535,
+      "sha256": "192c79a5fbdc70f476e2699eaf0399426c645b9643250430c5c67375c8698553"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-01-B-resources.json",
+      "bytes": 4219,
+      "sha256": "acb8e344278e0c9df9c9be4740d74fea4468aa0420328aba49246ad1aa291f30"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-05-B-resources.json",
+      "bytes": 4213,
+      "sha256": "5e60968d2c95a54a3e90a4c7238859347b16eb3178dde868449a5334908ac03c"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l10000-00-A-resources.json",
+      "bytes": 4220,
+      "sha256": "4d4e0128dccf78159c222d635ed18c81358f8fac226c9d9f671a92cc196cd455"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q1024-h0-u0-l0-04-A-resources.json",
+      "bytes": 4209,
+      "sha256": "8385cb1d8494e2f5a883f3a77bf305b66df5ff8eed40fa7ffc9979fbbbd83253"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-01-B-resources.json",
+      "bytes": 4225,
+      "sha256": "d049913f0f4091de378b3acfe323f7c23e0cc31efab7c6c84ccf0224c190b331"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-fixture.json",
+      "bytes": 8535,
+      "sha256": "e5a3bac410239b479e7fef37cd317bea518c8246ba775f07fbfc501d5199bab3"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u100000-l0-00-A-resources.json",
+      "bytes": 4227,
+      "sha256": "67d6cb9d5e32c7921d2f0aa0cea3448f07bc93896d5a300cc296142309041741"
+    },
+    {
+      "path": "host-command-wal2-20261024/qualification-wal2-20261024/q32-h0-u0-l0-03-A-plan.json",
+      "bytes": 29485,
+      "sha256": "319f1329087b2fcddff492cccde95816249ba671c61145408b17751b2dc4b5c4"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-07-after.json",
+      "bytes": 1974,
+      "sha256": "0643502d5619e0ca5bb26018c71f1782352929d0700ab232831adb9db5fdf17e"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-01-before.json",
+      "bytes": 1977,
+      "sha256": "c1e41c3bbe1980123275405c8ac842cbd4cc487cfa14e72855b7575ef5cd78af"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-02-before.json",
+      "bytes": 1976,
+      "sha256": "9f6781ce0a1245dc63fe6079bd35af01fae2daa25799cb6dc2d65be6f14886b4"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-04-before.json",
+      "bytes": 1974,
+      "sha256": "a7e32aea51942f559a922d228bb5e6e2dd36a574065f2a258f8cbfa7ac54efff"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-10-after.json",
+      "bytes": 1974,
+      "sha256": "821d65613f1157bfc1f39f94fff88f4e799329dcf713c516ac13fa2177a949cd"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-08-after.json",
+      "bytes": 1977,
+      "sha256": "b3640994d6df1f75a0f27baae892d0e1051e40439bebb50201fce982bcf8e69c"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-01-before.json",
+      "bytes": 1984,
+      "sha256": "23796d31a7fb6ca050d300856833039a7e900fe5185a27462040927acf39671f"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-08-before.json",
+      "bytes": 1979,
+      "sha256": "24c201b0adf96f7735f40f4cd7ca6b95a8cad6563a379bf6268d7ccbcddf734c"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-07-before.json",
+      "bytes": 1983,
+      "sha256": "e2aaa7c779744c9328d6e0324359b2a88a9c3ff4c190643061268e03509a56b0"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-01-after.json",
+      "bytes": 1972,
+      "sha256": "05a75433accc617f8b48e2b3c8735c43c5f78868155543545495b347a75c3df9"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-06-before.json",
+      "bytes": 1977,
+      "sha256": "d7544dd8d58805664f21ed483b5deac7589151d96d59102d05ea75fc04b9e498"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-07-after.json",
+      "bytes": 1981,
+      "sha256": "30a1b7c842ae62bf92f79c81ccf38b1dfde67369d4f6ebe5796455b77fe256a6"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-11-before.json",
+      "bytes": 1977,
+      "sha256": "19533827f455cfc534e4f62ce052cc3190e59f99e94280a8d23edaa0bb9a668c"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-05-after.json",
+      "bytes": 1977,
+      "sha256": "7bf12eb0925dd78963ab20bbefa37d5dfeafa697803f29c43102c12b39a0631c"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-07-after.json",
+      "bytes": 1978,
+      "sha256": "2cf8d3edadbcf755e2e4ae790e564b2d3948a4c7c2c380da7303f7f52a8ce3bb"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-08-before.json",
+      "bytes": 1986,
+      "sha256": "a7e8eb97177ccdef19496265f84b33829bd494e5cc14cc61a9a14a201793d3fc"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-03-after.json",
+      "bytes": 1984,
+      "sha256": "bd564699f564e9d8b13f3a750c1e3dc869f73f46648572a57698ffe6b427423f"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-04-after.json",
+      "bytes": 1972,
+      "sha256": "c3e2b4fc8a4e09f57e29ac46bb9149b8adeb5efdbc11ed160a3b58b0077d1f17"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-08-before.json",
+      "bytes": 1974,
+      "sha256": "e0bf07717dae4440cbec06aa1a4c5f7d004f7d5f17d62fccf45671d6465e996e"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-11-before.json",
+      "bytes": 1988,
+      "sha256": "0ce339cc8e594075be2d5ee508af29e7911fdcfb29601bca2f96380890c38d55"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-02-before.json",
+      "bytes": 1983,
+      "sha256": "3f772928715178834efbbd6cff132ab04c0f1c189cf9b0119c446e31a637789d"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-11-before.json",
+      "bytes": 1982,
+      "sha256": "220f2b490d44e991c02074d8836bac13c930fcf71c465dbf2d73960d0217c056"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-02-after.json",
+      "bytes": 1979,
+      "sha256": "116a0011cfbea979a7885d92ddf53fa81cfc718895a6902d3c5a42de83bf4cec"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-06-after.json",
+      "bytes": 1985,
+      "sha256": "3135151aaf437f55e556edd1d3374cc309a73fbf3ead08be266c63d70638e27f"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-03-before.json",
+      "bytes": 1976,
+      "sha256": "6b27600c7371a8d9e3ce8c257e9f8e881cfd86b13d6434f52e8d48dbde22ac03"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-00-after.json",
+      "bytes": 1977,
+      "sha256": "aaa245c0b835d621b5c972cf046a86dbabdd0f98d5167a5ad283f03fa5f64fb2"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-02-after.json",
+      "bytes": 1980,
+      "sha256": "80de45342c9a28e6b2eeb86fbffc4f0f32b282fad2caed0604dcfbfc52902dbd"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-11-after.json",
+      "bytes": 1979,
+      "sha256": "b9a6c83ee841685b4080c12d1e23c35da97c41fd4e6c86fb627ae2a48744a53f"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-01-before.json",
+      "bytes": 1975,
+      "sha256": "f6d60b47fb969fcfb3876aaed7ec935e967aee146d18559aa5768673b6d01d8c"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-07-before.json",
+      "bytes": 1976,
+      "sha256": "b13084f54723b71c1b159f7209bd0067a257f9408ca8b6f3c255761c59419490"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-04-before.json",
+      "bytes": 1981,
+      "sha256": "46637b64495b2d0d14ed5b142852234bd59b705747e7dc9a3a09096406617840"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-02-after.json",
+      "bytes": 1973,
+      "sha256": "ca9559f5e3fe656e49913fb2c68235990c14f669d0433e5a901e3bdecfcbabca"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-09-after.json",
+      "bytes": 1972,
+      "sha256": "7cfcaa4402ac242a626f7e29541b581573f2ef1846d0afa462ccb9962151987c"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-04-before.json",
+      "bytes": 1986,
+      "sha256": "ce6124b1bc548ad50260c824bff88ec5b197c6b13d49ca1f9ea2192344ad11fe"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-09-before.json",
+      "bytes": 1976,
+      "sha256": "ca2e732fbe47d9ac239d331f3e18974b644cb2a9ccab59c7c22003750e17a0d0"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-08-after.json",
+      "bytes": 1979,
+      "sha256": "3eeb2f036e835ff9f90c50638629527ce3a3f8d415dc91120c0034952f26517e"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-08-after.json",
+      "bytes": 1981,
+      "sha256": "cd8243599eb545467d79c399d442f19fc069821f6a3bd042dea393b42a73535b"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-07-before.json",
+      "bytes": 1986,
+      "sha256": "e58c85470d92c89bee4e45adb539e94faa073f954983fad636bd4d9dbd5480d3"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-08-before.json",
+      "bytes": 1982,
+      "sha256": "37469f3e2d10f142b5090d945e06e8c6366a79258388f0a30324137a3cee424b"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-05-after.json",
+      "bytes": 1974,
+      "sha256": "3b31aac6e7242d0c71ddc4e62c1e915e3bf7a8b66f11ac1cb206f4d94b2c82ae"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-10-after.json",
+      "bytes": 1985,
+      "sha256": "b8337fc71e9f55c5e541afdc76aee7852f1da40f43b43eee72e4511a9af0b05c"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-07-before.json",
+      "bytes": 1980,
+      "sha256": "9a45257f78c1496503d7a8d0a12e276e5c878e00a30e050df7677aee7ea279f5"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-02-before.json",
+      "bytes": 1975,
+      "sha256": "57ba1d0bbfb8ea32a560a4a51548e871c18ae63dea1d24394d041dbb36ffb9e7"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-04-before.json",
+      "bytes": 1975,
+      "sha256": "70742105552123b5a09acd2095abd4f54635646d59631cad903e783d4377ec5a"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-05-after.json",
+      "bytes": 1981,
+      "sha256": "598dbf820d8a9df1861cea90da1e7de1d3a9183d4ec5f7d42747db0b474c0004"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-11-before.json",
+      "bytes": 1980,
+      "sha256": "b6f580ddf82ae78273f6ac220c88fc5e112f087556eb8ea4fcfec7128542e6cf"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-07-after.json",
+      "bytes": 1976,
+      "sha256": "177454c7102ca1d7a34822be9c81022d775bde175bb15f6c44d43787e5456026"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-00-before.json",
+      "bytes": 1977,
+      "sha256": "81e3fda1c3feb5e36337366b4049bca140cb9375f498ecc77d3d91732ff1ec5c"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-05-after.json",
+      "bytes": 1978,
+      "sha256": "652618a296a97b577248a65abb0fe08d6fba8d8a15128eecbdae430e78767063"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-01-after.json",
+      "bytes": 1984,
+      "sha256": "58c70c7156125e1bb3dbb546a0e7ba8d8d930f3b6697ab595b7dc9933b29934d"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-01-before.json",
+      "bytes": 1981,
+      "sha256": "6507889364ad71d12df1ba96527f2b58e08f1e971aa5bfbfa9a1503f04971767"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-03-after.json",
+      "bytes": 1973,
+      "sha256": "31a005d874cfe0492c61617277c50eef513ec1acecf89db85e60c173142d15cb"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-08-after.json",
+      "bytes": 1974,
+      "sha256": "b850706414af547fb6607d2eceace32695cd4ba362d1cf1a0bb3aa4e13051468"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-00-after.json",
+      "bytes": 1977,
+      "sha256": "6b8ff199eb5ad40613403af24c155182d4d5bc59e2822f71d6ebb6e0e27a8310"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-11-after.json",
+      "bytes": 1977,
+      "sha256": "090a8243ec52d64fbb311cf2fde3ab8e410f202be52294eb34f41f8abbd88cc0"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-04-after.json",
+      "bytes": 1984,
+      "sha256": "1f2f1fadd555ce80d5b9e7ff4d56b1a191afbb0163d01ab824d6cff21c25d1ad"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-05-before.json",
+      "bytes": 1977,
+      "sha256": "3b4d60242bcfd64323c26427047e5fd3a9ef868f230d6bf1e51180c7a362cf23"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-02-after.json",
+      "bytes": 1976,
+      "sha256": "f613b26aa5770b4388b6823fc724bbbb188af1359275281e478ab788ef31394b"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-00-after.json",
+      "bytes": 1980,
+      "sha256": "ceff08d3f1951c540fc9428a872e101044009b270c112ac06216e0d1f1ae9ad5"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-06-after.json",
+      "bytes": 1974,
+      "sha256": "978f26ecd4af6d206d85a61c6af3c2fdf7a989a2757f9d953f48681167f248d4"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-08-before.json",
+      "bytes": 1977,
+      "sha256": "99b34af2db964677aa4080c7f67d7e271add78d7ccaf25ac729a299fb25c6b96"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-04-before.json",
+      "bytes": 1983,
+      "sha256": "beb892edcf1404a5de0bbeaa3940e83a585928fe4e64f7aaf90571d486177ba4"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-11-before.json",
+      "bytes": 1985,
+      "sha256": "3bef5ae6555681865293bf1ec4367a5ec7a936f7f8937e692e31d64bc2a005f7"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-02-before.json",
+      "bytes": 1983,
+      "sha256": "8fa1fde705465463ef5ccfe247068559e130acce9d59425c285785bb714e3332"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-09-after.json",
+      "bytes": 1985,
+      "sha256": "c2afad14206daa96a2650f68ae64fa2777103c449a219f80492e28098db76393"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-01-before.json",
+      "bytes": 1979,
+      "sha256": "6549c7609b8f978ecd401667573ffb7d9aaeb3ff33fa4eb21e1fd5b5e2791bc8"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-10-before.json",
+      "bytes": 1978,
+      "sha256": "b012e07e5990249abe80f3eddf21fc2b482588563166046398f4dab3fce179fc"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-11-after.json",
+      "bytes": 1982,
+      "sha256": "d1ac639fd5afe73fe4acd7c928a933e56fcf9be9b952c4dd2e2639926ed022af"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-07-before.json",
+      "bytes": 1973,
+      "sha256": "452acac402c6f991a8006ccb761e804f00b9cff89659512ab08bac732cbaa8fd"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-00-after.json",
+      "bytes": 1974,
+      "sha256": "730db2a6d3a01b586a2d5c04aa4e917f1a680ffd88933f81a50420932c832040"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-02-before.json",
+      "bytes": 1980,
+      "sha256": "7313b8412ab387a4943c2b7e7f0cd350121bd9145a3a614b7b0cc354393220ed"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-11-after.json",
+      "bytes": 1981,
+      "sha256": "a16c0136ad178b5f2bf29725eb543e4cca12077152fc0f56872edfd59a63d8b5"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-05-before.json",
+      "bytes": 1985,
+      "sha256": "1218517f630f922b3e98946922ed650883de8b7b8980253e3a4855e1bb785b60"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-05-after.json",
+      "bytes": 1972,
+      "sha256": "b8b18a6c2cf08e653eb69ba679d5a6837e633be34f8ca608e0b1f4d750a9072c"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-06-before.json",
+      "bytes": 1979,
+      "sha256": "3f0ecce1ff6558a4eb791fab17744e3396f4de1f0d9b095e80ac89015f27c327"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-00-before.json",
+      "bytes": 1975,
+      "sha256": "f3842774a5fe92479aa4731ea1e95be059eda82b6a7c94eb4f601a6b5cb8b835"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-01-after.json",
+      "bytes": 1976,
+      "sha256": "2749b6788890085b68292a5994e507753e58d600867884083fb58d7e72c21a54"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-03-after.json",
+      "bytes": 1981,
+      "sha256": "2b0e7f58d9da2991a187e0b2918c1c6e9c9dba607c6ca8a766d95c7129f06e8e"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-03-after.json",
+      "bytes": 1979,
+      "sha256": "61f2a767f2ac21734dca6e6aff445373676db19bcbeded8f4ceb48ce3168128f"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-05-before.json",
+      "bytes": 1982,
+      "sha256": "cfbe74d7d3a25a036ef2e91568be632b75612622a8ecffbd8fadf81913de1421"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-07-after.json",
+      "bytes": 1983,
+      "sha256": "23b334c80700de5156e8126931c109ac1073f97af01a6c0a0c9ece9da4dcc87a"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-03-after.json",
+      "bytes": 1976,
+      "sha256": "b474e85f361a04839b09b5e21ea6afd9e5ad8e553694379db5ad1b48a40b4c85"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-08-after.json",
+      "bytes": 1971,
+      "sha256": "97fed6ba32012a2dc9ccef725b7135b63b2427bcb8b41eaf806782493247ddd6"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-10-before.json",
+      "bytes": 1982,
+      "sha256": "5050fcbf403e17756adb47c2f250709f960c12aa42b3dcb663638a52a805824b"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-10-after.json",
+      "bytes": 1977,
+      "sha256": "fa355b8cd1606f76692d7189beefcd41ba0476a23de13222d57537aec5d282ef"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-02-before.json",
+      "bytes": 1976,
+      "sha256": "277390ab4b4f2acbb25869a3f67e719d77c96e8de41479705700dffadfd11710"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-09-before.json",
+      "bytes": 1975,
+      "sha256": "12e6d1e3d233804592a583822dd3348f141de9826b290d7c272b1f7c84c3e445"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-03-before.json",
+      "bytes": 1982,
+      "sha256": "6278e86fe127353c2d6e3fc94aedcebb769ce402927f36bea0c033106b5448bb"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-10-before.json",
+      "bytes": 1990,
+      "sha256": "741caf19fc1d4ebb23988c140fa2df21cdf525be601b19fa557fa01d85ba7e02"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-10-before.json",
+      "bytes": 1977,
+      "sha256": "9b98e3ea08bba82a320fd39c3d867ca22b557e9283f01b204acf4d3d229d8204"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-07-before.json",
+      "bytes": 1976,
+      "sha256": "d0fb15d4aab0207adb9a7c41d10608cb9b898ff8b450afd19c503e9f4d8f8044"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-06-after.json",
+      "bytes": 1976,
+      "sha256": "00a88f6622c7c4057391408527de84da37c7bde44f73efe887a20cdd3ef55390"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-09-before.json",
+      "bytes": 1987,
+      "sha256": "549116e2efdd03925dba019e912d73d47fed366a271b41b461f4ba3c6f382abb"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-09-after.json",
+      "bytes": 1976,
+      "sha256": "f07cf4071fe5dc72a75e2170a0409e7b8c9163a38a7e81ed9f69a156eb5b172b"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-06-before.json",
+      "bytes": 1984,
+      "sha256": "cec01727c0242f3f221b786c477eabdcd200db78c2c4e3aa89922fb8d9df4f2c"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-09-before.json",
+      "bytes": 1975,
+      "sha256": "7e2c58c9fb1b5b0da3f90db8983eea7533b1d5980749ea9cb2a270d6efed6421"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-11-after.json",
+      "bytes": 1973,
+      "sha256": "2c60522e5dcd1a3bc1f67495dd969f07da132e32b1cb4afea728aea9f412ba4c"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-00-after.json",
+      "bytes": 1972,
+      "sha256": "430cf391176f6f901107f62ea19d6459d554c70e958520744a59808a1405d5b8"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-00-before.json",
+      "bytes": 1986,
+      "sha256": "b03db9102259bd94860e55170c559cd4ee5743434dcf2b1479cfc450b2b93c44"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-00-before.json",
+      "bytes": 1979,
+      "sha256": "db166d58d7e152058204268166b4a0e198291d0dc269880dc0b8ad79c7a7d61e"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-06-after.json",
+      "bytes": 1979,
+      "sha256": "677b8dd352fc6b3a64aef34c051dd73a51a10e8bded0fd6c347bbeec26c6fb1b"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-02-after.json",
+      "bytes": 1984,
+      "sha256": "0f9b3500c84200a9b7603ecd83fedeec339641d883a4a52c9a6e1860e7e0df55"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-05-before.json",
+      "bytes": 1974,
+      "sha256": "c5798e0335fdbe0797a95369cefbc542ccf2cd95875b3f7a72000b5fd7224721"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-03-before.json",
+      "bytes": 1978,
+      "sha256": "6e9a4b4560c70884d8341a3617f2dc49b55afa4597999c74511b1a37f998715f"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-06-after.json",
+      "bytes": 1979,
+      "sha256": "6cfaa01a8e9f1902f34df7f6c741350bf88aab08feb78182a89b52754c873b60"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-04-after.json",
+      "bytes": 1977,
+      "sha256": "2b847cfbca4b28c557849bee15dbdb924a998deccf8b72f2946a9f7a3de10f7a"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-06-before.json",
+      "bytes": 1973,
+      "sha256": "a17ee0286d985a907775bc337e55a45cb2a979d690d613a3b3b32aecd5754fae"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-03-after.json",
+      "bytes": 1977,
+      "sha256": "574ee3135307d20447c2bf4498c4e060eaa38fe8a907eef068bfd4bf0c9c46c9"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-01-after.json",
+      "bytes": 1981,
+      "sha256": "305c6f581147401862dfb940cd882674c820db8c2015979c047c7c5947c217d7"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-11-before.json",
+      "bytes": 1979,
+      "sha256": "5b80f9aed13af09a8b5f8299ad20c1c7a1aa88ef9fd83f28ed54a6045ebf3159"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-00-before.json",
+      "bytes": 1979,
+      "sha256": "f074fab810ee46e16fd3800e2a305ad038ab826d6cafad5b87a5884b24fa069d"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-01-after.json",
+      "bytes": 1978,
+      "sha256": "39187385da9d7aa05c9f0a600399305c754857ae0aa1a47f57177eb0e5150eb5"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-03-before.json",
+      "bytes": 1981,
+      "sha256": "35589db1bd130dc904e0d37174456de0928f2fe3d3aa75782f54a7352600403f"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-10-after.json",
+      "bytes": 1976,
+      "sha256": "f5f59bf981d7131f9871c2ae7c54e51faa4843b216b467aaafa10280a9c74a13"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-05-after.json",
+      "bytes": 1984,
+      "sha256": "b08b7ce142ab0c11f7f7fae3ba389175f19395a5d1ebf2cf3ca58d132ee9dc37"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-03-before.json",
+      "bytes": 1986,
+      "sha256": "c56bf9c044ca6b26e98f31cf239130d5168ab71ef380a3532cb091c9d9680aa2"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-10-before.json",
+      "bytes": 1984,
+      "sha256": "bd295d4b06004f8b0d916451216ab452ecb7db73247e3c3d1a58bae5b0ef10d4"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-07-after.json",
+      "bytes": 1972,
+      "sha256": "6fc0cc892825c968f705ef41a69e8bd148bdef71f5d174d4f3556d2a6441aae1"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-09-before.json",
+      "bytes": 1980,
+      "sha256": "c3e9794fe171c7415cca79c34e63a13b323c5275cc7bd1f4172a4eb4a6681734"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-08-after.json",
+      "bytes": 1985,
+      "sha256": "10b6293ad1f9921f66c5acd2a876fecfb22d1ab3909ab892c5dd3bd4fe7e2a04"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-05-before.json",
+      "bytes": 1982,
+      "sha256": "f01bdbdd89ff3a92a2ed316b9a97f4d7004891fc2ae401a9db7cad4f9848674c"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-01-after.json",
+      "bytes": 1975,
+      "sha256": "4ec8ddd6d53725e5bb11d682bfcab55a24a34a889b8465fbe4b9588d69a9f678"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-10-after.json",
+      "bytes": 1980,
+      "sha256": "3f40343527e56f25ee4e35d3d33bdeadc8b3834a8cc42b12e386c568eeab8de3"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-10-after.json",
+      "bytes": 1983,
+      "sha256": "dfa571eb81b04562b6999dfe6cbea845e4f524f1047e7abbfa392d28804b0c5e"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-04-before.json",
+      "bytes": 1977,
+      "sha256": "d845ba1aee00dcd9df3c8b84768c1340693e88b1ec9ae61f19cd0dce8fe49805"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-09-after.json",
+      "bytes": 1981,
+      "sha256": "bd2d4b92bc78e4d8a32dd238e62f073d3c88c9a088dff52a423baaf50d5d4536"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-00-before.json",
+      "bytes": 1983,
+      "sha256": "603fc64af6fca48cb7edf4f7b3eba6f773783e8093bd8752c994c460b482e7ea"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-09-after.json",
+      "bytes": 1980,
+      "sha256": "455c05b488581826447c9792356a5ed5273ab47845ff4cc7e784e9acecffe422"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-01-before.json",
+      "bytes": 1977,
+      "sha256": "85c0e648ceab1fcb5dcc629556a76d9a5368eeef1b283b7b01a4254405557d88"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-10-before.json",
+      "bytes": 1982,
+      "sha256": "94bb9af1ab52f69247af41ee14c4df1e6978c2065f24282f14c803d8ad543e94"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-04-after.json",
+      "bytes": 1974,
+      "sha256": "17fa4f8313042763fca200856bd05aca4f3927601d1660908a793c7f47c12303"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-11-after.json",
+      "bytes": 1987,
+      "sha256": "3ae0928bf6495a1423e2403f545018926fe60e6290718391e5686cf4dcd4ba9d"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-04-after.json",
+      "bytes": 1978,
+      "sha256": "1dfba570cac95a30c3b5a710c70db343a6105a542d2e436e06162e8becce3334"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h1024-u0-l0-06-before.json",
+      "bytes": 1979,
+      "sha256": "bb5f7f45f271147ac065e3d01a7a0127f01d04e82ba5c8b263fe0cefdabbb539"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-00-after.json",
+      "bytes": 1984,
+      "sha256": "65c6657e8a3688a075c39f822e6ceb2c18b1aa82a42ba0f62feb2d5012f471f8"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-09-before.json",
+      "bytes": 1981,
+      "sha256": "af6c49f11cb5373e8bdd4f707ddd0f960057ff2b7f34d5d49f78fb82047ea251"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-05-before.json",
+      "bytes": 1979,
+      "sha256": "7c0fe015237f079f4e4c43bcd5f1ef8175b72cfb6c44d93e8a7d674989c7e163"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l10000-04-after.json",
+      "bytes": 1981,
+      "sha256": "ec7ee767c782a3d1e7147f65697c4a6ed563d7b1faad68616d6099080247297d"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q1024-h0-u0-l0-06-after.json",
+      "bytes": 1975,
+      "sha256": "634e684e6477e01340a3d433f892d366768d9237e6394d4eca9bf58cee0101d2"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-03-before.json",
+      "bytes": 1974,
+      "sha256": "b888d89c39ad409d23ecfbe2d89f0fc7206290c91fcc07fbad86e01fafd682c1"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u0-l0-02-after.json",
+      "bytes": 1971,
+      "sha256": "d17275e75bde7869a0bec28a3bced135b8c5351db5fa187ccd30e6ca87aebb8e"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-09-after.json",
+      "bytes": 1974,
+      "sha256": "79b48fc60124fb1030a5d80810236f736c8f1d0d1d13272e3c2bbc05e41edfc5"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q256-h0-u0-l0-08-before.json",
+      "bytes": 1978,
+      "sha256": "39bcad843c6de9427dbe7f79b41df4055ade1f0b420c32b5157cd10c991fb2cf"
+    },
+    {
+      "path": "host-command-wal2-20261024/resource-receipts/q32-h0-u100000-l0-06-before.json",
+      "bytes": 1987,
+      "sha256": "c09335fa661996e181f06f453cbe47ffb01c1865d1252d3a11c7be43fb293ae9"
+    },
+    {
+      "path": "host-command-wal2-20261024/native/wal2-candidate-result.json",
+      "bytes": 5343,
+      "sha256": "5665e306b3a0822bf119584132a55115f81974d229bca6107245c7f5c1e630c2"
+    },
+    {
+      "path": "host-command-wal2-20261024/native/wal2-baseline-raw.jsonl",
+      "bytes": 756678,
+      "sha256": "3200d50fb5532242b3ade349727b4b5a00894b1233dd274905eea2b564a4c173"
+    },
+    {
+      "path": "host-command-wal2-20261024/native/wal2-candidate-raw.jsonl",
+      "bytes": 756679,
+      "sha256": "34ea51be336851238efd66508ed42efbc939039a3303c011da7d6b7c7ce1988c"
+    },
+    {
+      "path": "host-command-wal2-20261024/native/wal2-baseline-result.json",
+      "bytes": 5341,
+      "sha256": "7264000b1c73d52daf9df4479c6d54a79721d880fe7e3ab92c34f99123ef7365"
+    },
+    {
+      "path": "host-command-wal2-20261024/native/locked-baseline/fixture.json",
+      "bytes": 750,
+      "sha256": "c8f9afb4dfc3ed83c15b5159dd7d6f8c52df73bb1ad9b2c6a45ccd644e507537"
+    },
+    {
+      "path": "host-command-wal2-20261024/native/locked-baseline/result.json",
+      "bytes": 1147,
+      "sha256": "517f6c8b9c9b5501d1b95dc57be2d3de6eabba37da7b11922dc26ec5b5cbb5b1"
+    },
+    {
+      "path": "host-command-wal2-20261024/native/locked-baseline/cleanup.json",
+      "bytes": 65,
+      "sha256": "1ea579898ac961e763e916912b3738689c6ac369b734dd4c9cdf802921e12ec0"
+    },
+    {
+      "path": "host-command-wal2-20261024/native/locked-baseline/phases.json",
+      "bytes": 777,
+      "sha256": "ef17795449b4553e2e720a5c05a3be6a7bcb17c1b054ac05f8cf24908b6af123"
+    },
+    {
+      "path": "host-command-wal2-20261024/native/locked-candidate/fixture.json",
+      "bytes": 750,
+      "sha256": "d6f0fe721ad1708f38462f702299c3e2539291ed0f1f9182f376f6a748fcdada"
+    },
+    {
+      "path": "host-command-wal2-20261024/native/locked-candidate/result.json",
+      "bytes": 1147,
+      "sha256": "517f6c8b9c9b5501d1b95dc57be2d3de6eabba37da7b11922dc26ec5b5cbb5b1"
+    },
+    {
+      "path": "host-command-wal2-20261024/native/locked-candidate/cleanup.json",
+      "bytes": 65,
+      "sha256": "1ea579898ac961e763e916912b3738689c6ac369b734dd4c9cdf802921e12ec0"
+    },
+    {
+      "path": "host-command-wal2-20261024/native/locked-candidate/phases.json",
+      "bytes": 777,
+      "sha256": "ef17795449b4553e2e720a5c05a3be6a7bcb17c1b054ac05f8cf24908b6af123"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-13-2026-07-26-cash-delta-index.json",
+      "bytes": 427,
+      "sha256": "b0d8406d2944e59d3f7ceca7426d1365e607b7c865c0462932df26b2151c1e11"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-04-2026-06-01-status-samples.json",
+      "bytes": 487,
+      "sha256": "8827313fe4d22f80e528894fd2bd2f32ea8e490ae1833d620fcea917fdd071de"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-11-2026-07-23-host-commands-live-build-index.json",
+      "bytes": 441,
+      "sha256": "34a400cedaa32fa0fcba0973c5d5ca983003b77d8a1f48f3d6f578dcf77d6902"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-33-2026-10-23-sandboxes-cells-index.json",
+      "bytes": 431,
+      "sha256": "982df68e47cfedf8ce53cb8ecbe7ec1a4c7fdd3ac6929b198c5ae43f36e44a5f"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-28-2026-10-16-sandbox-idempotency-replica-identity.json",
+      "bytes": 457,
+      "sha256": "33544ee91bb76b2a87e900c5538305b43f25480936c93b76e7aed6a162fa096d"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-14-2026-07-26-sandbox-parent-index.json",
+      "bytes": 431,
+      "sha256": "464e785db35ee70f94505acc807a69a806a46f9e6afa5d6a44302616524b3b65"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/wal2-baseline-locked-overlap.json",
+      "bytes": 1220,
+      "sha256": "37b5ae5d9c53cc8fa1bd234110885030625acee9806ef1a78912f1317e25d47b"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-27-2026-10-15-sandboxes-direct-tcp-index.json",
+      "bytes": 436,
+      "sha256": "00022157ee1d8902f29be07aee533e1671e3e7b417374db4ebbda0f62b813a61"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-10-2026-07-23-admin-org-system-tag.json",
+      "bytes": 440,
+      "sha256": "0ef0d1dee41b602f27cb79cf934b469107973538ac4b0aa3a951be28c28d8948"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-22-2026-09-16-request-watermarks-time-index.json",
+      "bytes": 439,
+      "sha256": "eb2b48330ad9be4079a17508811d9cfb270dd1f444b8378c2b4bafcca87cf1f9"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-canonical-drizzle-migrate.json",
+      "bytes": 881,
+      "sha256": "e803e730710101a5929fe82fc455a6810993ab18171a5bb08e28246bb7ea49d7"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-35-2026-10-23-sandboxes-worker-associations-index.json",
+      "bytes": 445,
+      "sha256": "677a98237e44fbb6c58efcf94f8aa3d183a5dcf80e157228d5d1369371e0038f"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-20-2026-09-09-credit-ledger-purchase-session-index.json",
+      "bytes": 445,
+      "sha256": "17a2c8a4dbd7218108431e2e88df7f2167cac866ee92776f7feb1be03577e159"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-21-2026-09-09-watermark-hot-updates.json",
+      "bytes": 457,
+      "sha256": "f385d5e2d9599f39a75f062080925fcd6db048619ce653160ff44ef8a86b0b52"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-37-bauth_initial.json",
+      "bytes": 1640,
+      "sha256": "853e6d6fa06af1a67dac61e2f225f1668ecf09904e0271f0ad5f326a93a2a6bf"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-19-2026-09-03-sandbox-idempotency-expected.json",
+      "bytes": 437,
+      "sha256": "4b68e38d4430f4bab723e0197ba14ddf56f67e5b8776a4737d1b7601a3245a56"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/new-pg-version.json",
+      "bytes": 339,
+      "sha256": "d0112076405b40a8f51155590220528e0102ddfb5b6ccb6f432714f4d7d66aa8"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-09-2026-06-13-template-last-used.json",
+      "bytes": 537,
+      "sha256": "3b131dd5e8dd042e82b8f15ff787cab7a778493406cffb7d495ea150be5cd465"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-12-2026-07-25-credit-ledger-indexes.json",
+      "bytes": 462,
+      "sha256": "39e6bbf39b308491f277f4203567fe9f95b3f9b3d6bfaf4dc9619b07b4cea09f"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-00-2026-05-28-host-family.json",
+      "bytes": 573,
+      "sha256": "12ea6c9f9b6f94f24ce5060c2d67387f1ba37bad195602bfc679520a59135a52"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/new-network-isolation.json",
+      "bytes": 707,
+      "sha256": "4f03862dfdc08f8a3f00d12dc829c953d0599ce80cda6beb44cfd32f66135ed3"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-07-2026-06-10-host-commands-acked-at.json",
+      "bytes": 516,
+      "sha256": "fac0642b090e0a2c20f24bbaf8d504b6e115f023c4e626739a5cc64c757ea601"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/wal2-baseline-native66.json",
+      "bytes": 5192,
+      "sha256": "a00bff376333449849cf61c8a45c87549b06ee8278422b5f920cf2e14686a7b6"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-31-2026-10-18-sandboxes-org-list-index.json",
+      "bytes": 434,
+      "sha256": "26b7bca7bb57e0606302eb7f35e8b071032a85b40f10cc452530c9971fd452f0"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-15-2026-07-27-credit-ledger-payments-index.json",
+      "bytes": 439,
+      "sha256": "c135ad2b75067d74d0e7bc38e1a3a74a23f4caa5d817a56aeb54c9ee59b0b5cd"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-06-2026-06-07-webhook-secret-enc.json",
+      "bytes": 522,
+      "sha256": "5af94ba169d1df36c8aa09e5ddfae667230d797df037852ededeeb6fe6877969"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/new-pg-create.json",
+      "bytes": 1100,
+      "sha256": "76647c912ffa4669f5af63606bd33afdaaef436d5f791f7bdb23040143a2e505"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/new-fs-capacity-preflight.json",
+      "bytes": 443,
+      "sha256": "522f09c9be28846f3c498774bbc11e8dacb4cc8ca79375038a7f3e8a5593664c"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/frozen-source-identities.json",
+      "bytes": 982,
+      "sha256": "fd6cfcf11759177e361df7e7c4373a875b8fd3c1e538e2c5e88fa5aebbf52c22"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-08-2026-06-10-template-capture-env.json",
+      "bytes": 513,
+      "sha256": "5e9652463122365c717c89d54ec24ff89c36efbe9a03379de541a8e59567de23"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/native-daemon-architecture.json",
+      "bytes": 294,
+      "sha256": "0a23611454a0ff2981d3090ce9204b12b7bcd7aedc2485d66df5bfbb7faa1e9f"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-16-2026-08-24-cas-gc-coalesce.json",
+      "bytes": 435,
+      "sha256": "3d2d0d616e17d7e88e5c0d2c87829723a8105edef46a6cf0646a5e975f8987ae"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/new-bun-version.json",
+      "bytes": 477,
+      "sha256": "7a191d830a994fd2a9d0ec3b452a2b40565d463492cfc382a36a751b803181a9"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/final-readonly-fs-capacity.json",
+      "bytes": 446,
+      "sha256": "727893309fe66cf795ebb54d2681e3f8e2551e3c855e6ac79c38041ef8d3313d"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-25-2026-10-14-sandboxes-internal-ip-index.json",
+      "bytes": 437,
+      "sha256": "3d003c928ffdb706811f6ec01f78fef0d182e183d36f9a0b51e6ca80fc8c88b0"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-03-2026-06-01-billing-events-sandbox-index.json",
+      "bytes": 503,
+      "sha256": "185c7eac81f6efd897a5b70e66965cb6fb4b62a5fd568496cdf81fc19f0b357a"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/wal2-candidate-locked-overlap.json",
+      "bytes": 1223,
+      "sha256": "a4f12b08e062bd3b78fab7226875ebbaa91720fc2cbea6a75f314a9b44ae47dd"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-24-2026-10-14-sandboxes-claimed-ip-index.json",
+      "bytes": 436,
+      "sha256": "b6eeffd4dad9ecb884b223fe1e9730502e92535f116a368b7c8d7a0444943867"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-05-2026-06-07-template-stateful-capture.json",
+      "bytes": 617,
+      "sha256": "20d36570ed44f20fa7d32b9be8d1b5e857c0fc8c2cfb47b9d3b66101bac973bd"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-23-2026-10-08-volumes-org-live-id-index.json",
+      "bytes": 435,
+      "sha256": "46d96d3df84dcb926ba09bc49944d793927b6a07677671d1c54b59fd92f22a9c"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/admission-freeze-identities.json",
+      "bytes": 14846,
+      "sha256": "2c10e95b554cd4496d5ffb020cbfaffd2e30b23dbff764183109a283ee2711ab"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-18-2026-08-30-juicefs-driver-validate.json",
+      "bytes": 427,
+      "sha256": "41364465f3b95f941b89f322b2dc9dfdd7e2fef92e42e9c13fcb127ac81ee0ed"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-26-2026-10-14-sandboxes-lower-id-index.json",
+      "bytes": 434,
+      "sha256": "e68de92e7491bce1ba497f7f52412bc88b442d52ba01fb2955bca6b15ff3a6a4"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-36-2026-10-24-sandboxes-parent-fk-index.json",
+      "bytes": 435,
+      "sha256": "90ae90f04a96ecef94f68ce906bd4789f36b28ad75f306429e76fa79d9c0cdc5"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-29-2026-10-16-sandboxes-env-var-keys-backfill.json",
+      "bytes": 437,
+      "sha256": "8b5f26a974d4433a07755c6e59f2c3d5cfc84cabf8db7e6633a24f1f230e4d89"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/new-internal-network-create.json",
+      "bytes": 432,
+      "sha256": "82c76196714d9b69dd0b0c04123f5c9aec9187655954b5f7b4f7407ae127e0dc"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-17-2026-08-29-cell-peer-group-index.json",
+      "bytes": 432,
+      "sha256": "29b436b9c49415efa26460a8dc1f515c487a1898e1b1581abac2e790f7e275d2"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-32-2026-10-22-billing-events-usage-read-indexes.json",
+      "bytes": 537,
+      "sha256": "c4d5c43ef80e0d0857b70d86c63b81988b1b738540f9e6ff9e29a8668730c2c1"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-02-2026-05-30-sbx-template-id-index.json",
+      "bytes": 498,
+      "sha256": "261fb71e835f97bae0d2df07982b5a6f57775e79e3dc26e8ada703a246817ad4"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/final-readonly-cleanup-wal-metadata.json",
+      "bytes": 2990,
+      "sha256": "b3055a84ffb152e824d743ba0dd80d3c6c964d992f1428700dc1d149b2c20477"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-34-2026-10-23-sandboxes-org-live-count-index.json",
+      "bytes": 440,
+      "sha256": "54e9ed7675a00ab6f73f75c91cb4b4464e7677218dcde2c61965a8c2d4f67a14"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/new-container-resource-preflight.json",
+      "bytes": 757,
+      "sha256": "e1fcdfac17326f004077497c360d3dd8f8ed8d646e8d0a0fa5c56fddef2ed0ca"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/pinned-image-identities.json",
+      "bytes": 837,
+      "sha256": "34b4914ccaf6ceb48c2d418b1e7dd97570290bdc07afe59a81b5c2bfe26ae0c8"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-01-2026-05-28-sandbox-replicas.json",
+      "bytes": 680,
+      "sha256": "738923a8fc7d5568ec682b265e735cdf01a1929b8268b77d028624837c49577a"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/wal2-candidate-native66.json",
+      "bytes": 5197,
+      "sha256": "e38c9d9ca48280faebae2a142acc779eedee2fb6551fb36bb0d37b773a4d9e3d"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/new-schema-resource-preflight.json",
+      "bytes": 21657,
+      "sha256": "e2dcaeb82d1518b25c8d5914cdad54784d6bfab54960739dbddafa22b9a6c97b"
+    },
+    {
+      "path": "host-command-wal2-20261024/receipts/fresh-operational-30-2026-10-16-sandboxes-live-disk-indexes.json",
+      "bytes": 451,
+      "sha256": "0232fbc06f89d8326d44ca76269261ab4323c01476567b27ed8b416e86f11b95"
+    }
+  ]
+}

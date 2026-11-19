@@ -303,11 +303,17 @@ func PutEntry(fs *Volfs, path string, e *Entry) (*Entry, error) {
 
 // SameFileBytes reports whether two files hold the same bytes: a whole
 // image block both store is compared by its sha, the rest byte by byte.
-func SameFileBytes(a, b *ImageFile) (bool, error) {
+// maxRead bounds the bytes read from each file, not the file's size: the
+// shas are compared first, and a file whose unshared blocks come to more
+// than maxRead reads as different (false) without a byte read. A large file
+// whose blocks both sides share (a version only re-owned or touched) is
+// compared whole for the cost of its edges.
+func SameFileBytes(a, b *ImageFile, maxRead int64) (bool, error) {
 	if a.Size() != b.Size() {
 		return false, nil
 	}
-	ba, bb := make([]byte, BlockSize), make([]byte, BlockSize)
+	var reads []int64
+	var toRead int64
 	for off := int64(0); off < a.Size(); off += BlockSize {
 		if sa, ok := a.Share(off); ok {
 			if sb, ok := b.Share(off); ok {
@@ -317,6 +323,13 @@ func SameFileBytes(a, b *ImageFile) (bool, error) {
 				continue
 			}
 		}
+		reads = append(reads, off)
+		if toRead += min(BlockSize, a.Size()-off); toRead > maxRead {
+			return false, nil
+		}
+	}
+	ba, bb := make([]byte, BlockSize), make([]byte, BlockSize)
+	for _, off := range reads {
 		n := min(BlockSize, a.Size()-off)
 		if _, err := a.ReadAt(ba[:n], off); err != nil {
 			return false, err

@@ -113,3 +113,44 @@ dbTest('drizzle transactions still commit through the wrapper', async () => {
   const [row]: any = await pg.unsafe(`SELECT n FROM ${T} WHERE id = 1`);
   expect(Number(row.n)).toBe(100);
 });
+
+// Prod 2026-10-31: GET /v1/sandboxes?paginated=true answered 503 whenever its
+// read-only snapshot lost its connection. A real termination mid-body, waited
+// on (pg_terminate_backend's timeout) so the next statement cannot win the race.
+const terminatedMidBody = async (accessMode: 'read only' | 'read write', body: (tx: any) => Promise<unknown>) => {
+  const raw = intPg(1);
+  const tdb = drizzle(withReadOnlyRetry(raw) as any);
+  let bodies = 0;
+  const warn = console.warn; console.warn = () => {};
+  try {
+    const out = await tdb.transaction(async (tx) => {
+      bodies++;
+      const [{ pid }]: any = await tx.execute(dsql`SELECT pg_backend_pid() AS pid`);
+      const early = await body(tx);
+      if (bodies === 1) await pg.unsafe('SELECT pg_terminate_backend($1, 5000)', [pid]);
+      return [early, (await tx.execute(dsql`SELECT n FROM ${dsql.raw(T)} WHERE id = 1`)).length];
+    }, { isolationLevel: 'repeatable read', accessMode });
+    return { out, bodies };
+  } catch (e) {
+    return { err: e as any, bodies };
+  } finally {
+    console.warn = warn;
+    await raw.end({ timeout: 1 });
+  }
+};
+
+dbTest('a read-only drizzle transaction is re-run after its backend is terminated mid-body', async () => {
+  const r = await terminatedMidBody('read only', async () => 'read');
+  expect(r.err).toBeUndefined();
+  expect(r.out).toEqual(['read', 1]);
+  expect(r.bodies).toBe(2);
+});
+
+dbTest('a read-write transaction terminated mid-body is not re-run, and its write is gone', async () => {
+  const [before]: any = await pg.unsafe(`SELECT n FROM ${T} WHERE id = 1`);
+  const r = await terminatedMidBody('read write', (tx) => tx.execute(dsql`UPDATE ${dsql.raw(T)} SET n = n + 1 WHERE id = 1`));
+  expect(['57P01', 'CONNECTION_CLOSED', 'CONNECTION_ENDED']).toContain(r.err?.code);
+  expect(r.bodies).toBe(1);
+  const [after]: any = await pg.unsafe(`SELECT n FROM ${T} WHERE id = 1`);
+  expect(Number(after.n)).toBe(Number(before.n));
+});

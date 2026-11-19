@@ -1,0 +1,13 @@
+# Keep the SHA-pinned GitHub Actions current. Pins stop a moved tag from changing what
+# runs in jobs that hold prod keys; Dependabot proposes each bump as a reviewable PR.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels: [dependencies, ready-for-test]
+    groups:
+      github-actions:
+        patterns: ["*"]

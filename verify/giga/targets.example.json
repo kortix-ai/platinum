@@ -1,0 +1,39 @@
+{
+  "bench": {
+    "api": "http://78.232.61.137:3000",
+    "key_file": "/root/bench-api-key",
+    "allow": ["light", "heavy", "destructive"],
+    "template": "kortix-twin",
+    "shape": [2, 4096, 20],
+    "budget_sandboxes": 200,
+    "meta": {"host_ssh": "set TWIN_HOST/TWIN_KEY for host-side timings"}
+  },
+  "dev": {
+    "api": "https://api-dev.platinum.dev",
+    "key_env": "GIGA_DEV_KEY",
+    "allow": ["light", "heavy"],
+    "template": "pt-base",
+    "budget_sandboxes": 60
+  },
+  "staging": {
+    "api": "https://api-staging.platinum.dev",
+    "key_file": "/etc/giga/staging.key",
+    "allow": ["light"],
+    "template": "pt-base",
+    "budget_sandboxes": 0,
+    "meta": {
+      "fleet": "none: staging is a control plane with no hosts; sandbox checks run on the lane",
+      "token_scope": "org",
+      "compat": false
+    }
+  },
+  "prod": {
+    "api": "https://api.platinum.dev",
+    "key_file": "/etc/giga/prod.key",
+    "allow": ["light"],
+    "template": "pt-base",
+    "shape": [1, 1024, 10],
+    "budget_sandboxes": 12,
+    "meta": {"org": "a Kortix-owned eval org; every sandbox tagged giga_run"}
+  }
+}

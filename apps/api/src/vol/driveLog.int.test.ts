@@ -282,3 +282,107 @@ dbTest('the fan-out wakes a read-only drive view only on a host that applies the
     await pg`UPDATE hosts SET vol_v = 5 WHERE id = ${hostId}`;
   }
 });
+
+// A writable sub_path mount appends from vol_v 7: its paths go on the log
+// under its subdir, and a row that needs its commit (indexed from the subdir
+// down) is served only to a host that cuts the subdir off before looking the
+// path up. An older host's cursor still moves past it.
+dbTest('a sub_path writer appends volume-absolute paths, and an older reader gets only what it applies without the commit', async () => {
+  const { hostAppendDriveLog, hostReadDriveLog } = await import('./driveLog');
+  const { volMountPayload } = await import('./mounts');
+  if (!volumeId) {
+    volumeId = newVolumeId();
+    await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, sync_mode)
+             VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 'drive')`;
+  }
+  const child = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, generation, state)
+           VALUES (${child}, ${volumeId}, ${orgId}, ${'sbx_' + child.slice(3)}, ${hostId}, '/data', 'children/c1', 1, 'mounted')`;
+  const parent = await mount();
+  const reader = await mount();
+  const [row] = await pg`SELECT * FROM volume_mounts WHERE id = ${child}`;
+  const payload = (v: number) => volMountPayload({ ...row, orgId, volumeId, subPath: row.sub_path, readOnly: false, mountPath: '/data' } as any, { commitId: 'vc_x', imageSha: 'i', indexSha: 'x', sizeBytes: 1 }, v, 'drive');
+  try {
+    expect(payload(6).policy.driveLog).toBeUndefined();
+    expect(payload(7).policy.driveLog).toBe(true);
+
+    const meta = { inline: true, mode: 0o100644, uid: 0, gid: 0, mtimeNs: '1' };
+    const cc = await commit('sub');
+    const entries = [
+      { path: 'out/big.bin', op: 'put', vid: 'w1', baseVid: '', size: 1 << 20 },
+      { path: 'out/small.txt', op: 'put', vid: 'w1', baseVid: '', size: 2, ...meta, data: Buffer.from('hi').toString('base64') },
+      { path: 'gone.txt', op: 'del', vid: '', baseVid: 'w0', size: 0 },
+      { path: 'moved.txt', op: 'mv', vid: 'w1', baseVid: '', size: 1, srcPath: 'out/old.txt', srcBaseVid: 'w0' },
+    ];
+    await pg`UPDATE hosts SET vol_v = 6 WHERE id = ${hostId}`;
+    const old = await hostAppendDriveLog(hostId, child, { commit: cc, entries });
+    expect([old.status, old.body.code]).toEqual([409, 'not_drive_writer']);
+    await pg`UPDATE hosts SET vol_v = 7 WHERE id = ${hostId}`;
+    const r = await hostAppendDriveLog(hostId, child, { commit: cc, entries });
+    expect(r.status).toBe(200);
+    const seqs = r.body.seqs as number[];
+    const rows = await pg`SELECT path, src_path, commit_sub_path, contested FROM volume_drive_log WHERE commit_id = ${cc.commitId} ORDER BY seq`;
+    expect(rows.map((x: any) => [x.path, x.src_path, x.commit_sub_path, x.contested])).toEqual([
+      ['children/c1/out/big.bin', '', 'children/c1', false],
+      ['children/c1/out/small.txt', '', 'children/c1', false],
+      ['children/c1/gone.txt', '', 'children/c1', false],
+      ['children/c1/moved.txt', 'children/c1/out/old.txt', 'children/c1', false],
+    ]);
+
+    // The parent wrote the same file from the version the child replaced: contested.
+    const cp = await commit('par');
+    const race = await hostAppendDriveLog(hostId, parent, { commit: cp, entries: [{ path: 'children/c1/out/big.bin', op: 'put', vid: 'p1', baseVid: '', size: 1 }] });
+    expect(race.status).toBe(200);
+    expect((await pg`SELECT contested FROM volume_drive_log WHERE commit_id = ${cp.commitId}`)[0].contested).toBe(true);
+
+    const after = String(seqs[0] - 1);
+    const at7 = (await hostReadDriveLog(hostId, reader, { after })).body;
+    expect((at7.entries as any[]).map((e) => [e.path, e.op, e.commitSubPath, e.srcPath])).toEqual([
+      ['children/c1/out/big.bin', 'put', 'children/c1', undefined],
+      ['children/c1/out/small.txt', 'put', 'children/c1', undefined],
+      ['children/c1/gone.txt', 'del', 'children/c1', undefined],
+      ['children/c1/moved.txt', 'mv', 'children/c1', 'children/c1/out/old.txt'],
+    ]);
+    await pg`UPDATE hosts SET vol_v = 6 WHERE id = ${hostId}`;
+    const at6 = (await hostReadDriveLog(hostId, reader, { after })).body;
+    expect((at6.entries as any[]).map((e) => [e.path, e.op])).toEqual([['children/c1/out/small.txt', 'put'], ['children/c1/gone.txt', 'del']]);
+    expect(at6.last).toBe(at7.last);
+    // A whole-volume writer's rows carry no prefix.
+    const cw = await commit('whole');
+    await pg`UPDATE hosts SET vol_v = 7 WHERE id = ${hostId}`;
+    await hostAppendDriveLog(hostId, parent, { commit: cw, entries: [{ path: 'top.txt', op: 'put', vid: 'p2', baseVid: '', size: 1 }] });
+    const top = ((await hostReadDriveLog(hostId, reader, { after: String(at7.last) })).body.entries as any[]).find((e) => e.path === 'top.txt');
+    expect(top.commitSubPath).toBeUndefined();
+  } finally {
+    await pg`UPDATE hosts SET vol_v = 5 WHERE id = ${hostId}`;
+  }
+});
+
+// The flush-commit spacing is the control plane's to set: it rides in a
+// sub_path drive-log mount's policy when configured, and nowhere else.
+dbTest('vol.drive_log_flush_gap_* reach a sub_path drive-log mount\'s policy, and only when set', async () => {
+  const { volMountPayload } = await import('./mounts');
+  const { K, resetConfig, setConfig } = await import('../config');
+  const row = { id: newMountId(), orgId, volumeId: volumeId || newVolumeId(), subPath: '', readOnly: false, mountPath: '/data', generation: 1 } as any;
+  const ref = { commitId: 'vc_x', imageSha: 'i', indexSha: 'x', sizeBytes: 1 };
+  const by = 'driveLog.int flush gap';
+  try {
+    const unset = volMountPayload(row, ref, 7, 'drive').policy;
+    expect(unset.driveLog).toBe(true);
+    expect(unset.driveLogFlushGapMinMs).toBeUndefined();
+    expect(unset.driveLogFlushGapMaxMs).toBeUndefined();
+    await setConfig(K.VOL_DRIVE_LOG_FLUSH_GAP_MIN_MS, 100, by);
+    await setConfig(K.VOL_DRIVE_LOG_FLUSH_GAP_MAX_MS, 600, by);
+    const set = volMountPayload({ ...row, subPath: 'children/c1' }, ref, 7, 'drive').policy;
+    expect([set.driveLogFlushGapMinMs, set.driveLogFlushGapMaxMs]).toEqual([100, 600]);
+    // A whole-volume writer keeps the host's spacing: its merges sync every other mount.
+    expect(volMountPayload(row, ref, 7, 'drive').policy.driveLogFlushGapMinMs).toBeUndefined();
+    // Not a drive-log mount: a read-only view, a git-mode volume, an old host.
+    for (const p of [volMountPayload({ ...row, readOnly: true }, ref, 7, 'drive').policy, volMountPayload(row, ref, 7, 'git').policy, volMountPayload(row, ref, 4, 'drive').policy]) {
+      expect(p.driveLogFlushGapMinMs).toBeUndefined();
+    }
+  } finally {
+    await resetConfig(K.VOL_DRIVE_LOG_FLUSH_GAP_MIN_MS, by);
+    await resetConfig(K.VOL_DRIVE_LOG_FLUSH_GAP_MAX_MS, by);
+  }
+});

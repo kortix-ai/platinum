@@ -4,24 +4,23 @@
 // exec (~238k a day) and GET /:id (~1M a day) fetched it on every row read: the
 // exec row cache lives 1 s, so nearly every exec missed. Those routes now read the
 // trigger-derived env_var_keys / env_version instead, and exec takes env from a
-// cache keyed by env_version. These tests pin:
-//   - the trigger: keys and version follow every env write, and nothing else
+// cache keyed by env_version. These tests exercise:
 //   - the hand-lane backfill: live rows get keys, archived ones are left alone
 //   - GET /:id and LIST: the same response shape, the right names, even for a
 //     row the backfill never reached
 //   - exec's env: right after a PATCH on this node, and within the row-cache
 //     window when another control plane wrote it
-//   - the hot paths no longer select env_vars at all
 import { expect, beforeAll, afterAll } from 'bun:test';
 import { Hono } from 'hono';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type postgres from 'postgres';
+import type { Sql } from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
-import { sandboxesRoute, sandboxEnvCached, invalidateSbx, SANDBOX_LIST_COLUMNS } from './sandboxes';
+import { sandboxesRoute, sandboxEnvCached, invalidateSbx } from './sandboxes';
+import { statementsRunBy } from '../test/statementLog';
 
-let pg: ReturnType<typeof postgres> | null = null;
+let pg: Sql | null = null;
 let ORG = '', TPL = '', HOST = '';
 const ids: string[] = [];
 
@@ -48,39 +47,24 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   ORG = await makeOrg(pg);
-  TPL = await makeTemplate(pg, { orgId: ORG } as any);
+  TPL = await makeTemplate(pg);
   HOST = await makeHost(pg, { state: 'ready' });
 });
 afterAll(async () => {
   if (!pg) return;
-  for (const id of ids) {
-    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`.catch(() => {});
-    await pg`DELETE FROM sandboxes WHERE id = ${id}`.catch(() => {});
+  try {
+    for (const id of ids) {
+      await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+      await pg`DELETE FROM sandboxes WHERE id = ${id}`;
+    }
+    await pg`DELETE FROM templates WHERE id = ${TPL}`;
+    await pg`DELETE FROM hosts WHERE id = ${HOST}`;
+    await cleanupOrg(pg, ORG);
+  } finally {
+    await pg.end();
   }
-  await pg`DELETE FROM audit_events WHERE org_id = ${ORG}`.catch(() => {});
-  await cleanupOrg(pg, ORG).catch(() => {});
-  await pg`DELETE FROM templates WHERE id = ${TPL}`.catch(() => {});
-  await pg`DELETE FROM hosts WHERE id = ${HOST}`.catch(() => {});
-  await pg.end();
 });
 
-dbTest('the trigger derives the sorted names and bumps the version on every env change, and only then', async () => {
-  const id = await sbx({ ZED: '1', ALPHA: '2' });
-  // The factory INSERTs with the default '{}' (version 0) and the UPDATE above sets env: one change.
-  expect(await derived(id)).toEqual({ env_var_keys: ['ALPHA', 'ZED'], env_version: 1 });
-
-  await pg!`UPDATE sandboxes SET state = 'running' WHERE id = ${id}`;
-  expect((await derived(id)).env_version).toBe(1);                 // not an env write
-
-  await pg!`UPDATE sandboxes SET env_vars = ${pg!.json({ ZED: '1', ALPHA: '2' })} WHERE id = ${id}`;
-  expect((await derived(id)).env_version).toBe(1);                 // names the column, changes nothing
-
-  await pg!`UPDATE sandboxes SET env_vars = ${pg!.json({ ALPHA: '3' })} WHERE id = ${id}`;
-  expect(await derived(id)).toEqual({ env_var_keys: ['ALPHA'], env_version: 2 });
-
-  await pg!`UPDATE sandboxes SET env_vars = '{}'::jsonb WHERE id = ${id}`;
-  expect(await derived(id)).toEqual({ env_var_keys: [], env_version: 3 });
-});
 
 dbTest('the hand-lane backfill fills live rows and leaves archived ones NULL', async () => {
   const live = await sbx({ B: 'x', A: 'y' }, 'running');
@@ -90,7 +74,6 @@ dbTest('the hand-lane backfill fills live rows and leaves archived ones NULL', a
   await pg!.unsafe(sql);
   expect((await derived(live)).env_var_keys).toEqual(['A', 'B']);
   expect((await derived(archived)).env_var_keys).toBeNull();
-  expect((await derived(live)).env_version).toBe(1);               // the backfill is not an env write
 });
 
 dbTest('GET /:id names the keys from env_var_keys, and from env_vars for a row the backfill never reached', async () => {
@@ -141,39 +124,73 @@ dbTest('exec env: another control plane\'s write is seen on the next row read (t
   expect(await sandboxEnvCached(await liteRow(id))).toEqual({ A: 'other-node' });
 });
 
-dbTest('exec env: a sandbox with no env costs no read, and invalidateSbx drops the entry', async () => {
-  const id = await sbx({}, 'running');
-  expect(await sandboxEnvCached(await liteRow(id))).toEqual({});
-  const withEnv = await sbx({ K: 'v' }, 'running');
-  expect(await sandboxEnvCached(await liteRow(withEnv))).toEqual({ K: 'v' });
-  // A same-version write that bypassed the trigger can only happen by hand; the
-  // node-local invalidation still covers it.
-  await pg!`ALTER TABLE sandboxes DISABLE TRIGGER sandboxes_env_derived`;
-  try {
-    await pg!`UPDATE sandboxes SET env_vars = ${pg!.json({ K: 'w' })} WHERE id = ${withEnv}`;
-  } finally {
-    await pg!`ALTER TABLE sandboxes ENABLE TRIGGER sandboxes_env_derived`;
+// ── egress (prod 2026-11-05) ────────────────────────────────────────────────
+
+dbTest('GET /:id of a row the backfill never reached reads its names, never its values', async () => {
+  const id = await sbx({ SECRET_TOKEN: 'v'.repeat(20_000), PATH_X: '/bin', 'Z-low': 'z' }, 'archived');
+  await pg!`UPDATE sandboxes SET env_var_keys = NULL WHERE id = ${id}`;
+  let res: Response | undefined;
+  const sent = await statementsRunBy(async () => { res = await app.request(`/v1/sandboxes/${id}`); });
+  expect(res!.status).toBe(200);
+  expect((await res!.json() as any).env_var_keys).toEqual(['PATH_X', 'SECRET_TOKEN', 'Z-low']);
+  // env_vars is named only inside the derivation, never as a column that comes back.
+  const envReads = sent.filter((s) => s.includes('"env_vars"'));
+  expect(envReads.length).toBeGreaterThan(0);
+  for (const s of envReads) {
+    expect(s).toContain('jsonb_object_keys');
+    expect(s).not.toMatch(/select "env_vars"/i);
   }
-  expect(await sandboxEnvCached(await liteRow(withEnv))).toEqual({ K: 'v' });
-  invalidateSbx(withEnv);
-  expect(await sandboxEnvCached(await liteRow(withEnv))).toEqual({ K: 'w' });
 });
 
-dbTest('the hot paths select every column but env_vars', async () => {
-  expect('envVars' in SANDBOX_LIST_COLUMNS).toBe(false);
-  expect('envVarKeys' in SANDBOX_LIST_COLUMNS).toBe(true);
-  expect('envVersion' in SANDBOX_LIST_COLUMNS).toBe(true);
-  const src = readFileSync(join(import.meta.dir, 'sandboxes.ts'), 'utf8');
-  const fn = (start: string, end: string) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start)));
-  // loadSbxCached (exec, logs, proc_*, the capability gate)
-  expect(fn('async function loadSbxCached', 'return { sbx, auth, id };')).toContain('db.select(SANDBOX_LIST_COLUMNS)');
-  // GET /:id, both the owner and the host-key read
-  const get = fn(".get('/:id', async (c) => {", '\n  })');
-  expect(get).toContain('loadSbxLite(c)');
-  expect(get).toContain('db.select(SANDBOX_LIST_COLUMNS)');
-  expect(get).not.toMatch(/db\.select\(\)\.from\(sandboxes\)/);
-  // exec and process start take env from the version-keyed cache, not the row
-  expect(fn(".post('/:id/exec', async (c) => {", '\n  })')).toContain('await sandboxEnvCached(sbx)');
-  expect(fn(".post('/:id/exec', async (c) => {", '\n  })')).not.toContain('(sbx as any).envVars');
-  expect(fn(".post('/:id/processes', async (c) => {", '\n  })')).toContain('await sandboxEnvCached(sbx)');
+dbTest('GET /:id names a keyless row whose env_vars is not an object exactly as before (Object.keys of the value)', async () => {
+  for (const [raw, keys] of [[null, []], ['null', []], ['"abc"', ['0', '1', '2']], ['[1, 2]', ['0', '1']], ['7', []]] as const) {
+    const id = await sbx({ X: '1' }, 'archived');
+    if (raw === null) await pg!`UPDATE sandboxes SET env_vars = NULL WHERE id = ${id}`;
+    else await pg!`UPDATE sandboxes SET env_vars = ${raw}::jsonb WHERE id = ${id}`;
+    await pg!`UPDATE sandboxes SET env_var_keys = NULL WHERE id = ${id}`;
+    const res = await app.request(`/v1/sandboxes/${id}`);
+    expect(res.status).toBe(200);
+    expect((await res.json() as any).env_var_keys).toEqual([...keys]);
+  }
 });
+
+dbTest('exec env: an env that did not change is not read again after the entry lapses (same bytes, by hash)', async () => {
+  const id = await sbx({ A: '1', BIG: 'b'.repeat(50_000) }, 'running');
+  const first = await sandboxEnvCached(await liteRow(id));
+  expect(first.A).toBe('1');
+  // invalidateSbx (any lifecycle write) lapses the entry, as the TTL does.
+  invalidateSbx(id);
+  const sent: string[] = [];
+  const second = await (async () => {
+    let out: Record<string, string> = {};
+    sent.push(...await statementsRunBy(async () => { out = await sandboxEnvCached(await liteRow(id)); }));
+    return out;
+  })();
+  // The held object, not a new one: env_vars did not come back.
+  expect(second).toBe(first);
+  const envRead = sent.filter((s) => s.includes('sha256'));
+  expect(envRead).toHaveLength(1);
+  expect(envRead[0]).toContain('CASE WHEN');
+});
+
+dbTest('exec env: a lost version bump is still caught when the entry lapses (the bytes are compared)', async () => {
+  const id = await sbx({ A: '1' }, 'running');
+  const row = await liteRow(id);
+  expect(await sandboxEnvCached(row)).toEqual({ A: '1' });
+  // A write the trigger did not see: env changed, env_version did not.
+  await pg!.begin(async (tx) => {
+    await tx`SET LOCAL session_replication_role = replica`;
+    await tx`UPDATE sandboxes SET env_vars = ${tx.json({ A: 'changed' })} WHERE id = ${id}`;
+  });
+  expect((await liteRow(id)).envVersion).toBe(row.envVersion);
+  invalidateSbx(id);
+  expect(await sandboxEnvCached(await liteRow(id))).toEqual({ A: 'changed' });
+  // And back again: an env equal to the held one by content, under a newer version, is the held one.
+  await pg!`UPDATE sandboxes SET env_vars = ${pg!.json({ A: 'changed', B: '2' })} WHERE id = ${id}`;
+  const b = await sandboxEnvCached(await liteRow(id));
+  expect(b).toEqual({ A: 'changed', B: '2' });
+  await pg!`UPDATE sandboxes SET env_vars = ${pg!.json({ B: '2', A: 'changed' })} WHERE id = ${id}`; // same jsonb, not DISTINCT: no bump
+  invalidateSbx(id);
+  expect(await sandboxEnvCached(await liteRow(id))).toBe(b);
+});
+

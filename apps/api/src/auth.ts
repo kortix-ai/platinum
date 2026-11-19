@@ -4,8 +4,8 @@
 //                            Bearer <session-token>) — set by /api/auth/sign-in/*
 //   2. API key header       (`Authorization: Bearer pt_live_…`) — minted
 //                            via the api-keys route (programmatic clients)
-//   3. ADMIN_TOKEN env      — ops super-admin bypass; refuses to use the
-//                            dev default in PT_PRODUCTION mode.
+//   3. ADMIN_TOKEN env      — ops super-admin bypass; the CP refuses to
+//                            start with it unset or a published placeholder.
 //   4. Host bootstrap token (`htok_…`) — single-use, short-lived, lets a
 //                            fresh sandbox host self-register without
 //                            SSH-pasting ADMIN_TOKEN into systemd.
@@ -18,16 +18,26 @@
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { apiKeys, hostBootstrapTokens, cacheNodeBootstrapTokens, auditEvents } from './db/schema';
-import { bauthMember, bauthOAuthClient, bauthSession } from './auth/schema';
+import { bauthMember, bauthOAuthClient, bauthSession, bauthUser } from './auth/schema';
+import { plantedSessionCookies } from './auth/plantedSessionCookie';
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
 import { sha256Hex } from './crypto';
-import { cached, cachedPositive, evict, evictPrefix, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
+import { isOrgTombstoned } from './orgTombstone';
+import { getOrgSuspension } from './orgSuspension';
+import { prefetchSandboxRegion } from './crossRegionProxy';
+import { prefetchSandboxStartOpening } from './sandboxStartOpening';
+import { prefetchSandboxListOpening } from './sandboxListOpening';
+import { prefetchSandboxGetOpening } from './sandboxGetOpening';
+import { prefetchSandboxCreateOpening } from './sandboxCreateOpening';
+import { cached, cachedPositive, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemaphore';
 import { isInfrastructureDbError } from './dbErrors';
 import { oauthIssuer, oauthResource, platinumScopesFromOAuth } from './oauth';
+import { clientIp } from './rateLimit';
+import { resolveAdminToken } from './bootSecrets';
 
 // Constant-time string compare — avoids leaking how many leading bytes matched
 // via response timing (relevant for the static ADMIN_TOKEN, which is compared
@@ -38,11 +48,9 @@ function ctEq(a: string, b: string): boolean {
   return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
-const DEFAULT_ADMIN_TOKEN = 'dev_admin_token_change_me';
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? DEFAULT_ADMIN_TOKEN;
-if (process.env.PT_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
-  throw new Error('refusing to start: ADMIN_TOKEN is the dev default but PT_PRODUCTION=1 — generate a real token (openssl rand -hex 32) and set it in the systemd unit');
-}
+// Throws (the CP refuses to start) when ADMIN_TOKEN is unset or a published
+// placeholder, except on a local dev/test process (bootSecrets.ts).
+const ADMIN_TOKEN = resolveAdminToken();
 
 // The admin org owns the host-agent's api key (hosts.ts mints it there),
 // every ADMIN_TOKEN-created resource, and the admin-token audit trail — so
@@ -218,6 +226,15 @@ export type AuthCtx = {
   // during impersonation carry it in metadata so "who really did this" is
   // answerable per-row, not just by bracketing start/stop events.
   impersonatedBy?: string;
+  // True for a credential resolved from an OAuth-issued resource JWT
+  // (authenticateOAuthAccessToken). Such a credential's '*' is still full
+  // account access EXCEPT for OAUTH_EXCLUDED_SCOPE_RESOURCES (secrets,
+  // inference), which OAuth never grants even under '*' — the consent screen
+  // is the only barrier and client registration is anonymous. Enforced by
+  // passing the exclusion list to scopeAllows (server.ts /v1 gate,
+  // api/secrets.ts hasSecretsUse). Undefined (falsy) for API keys and cookie
+  // sessions, whose '*' stays total — no legacy key changes.
+  oauth?: boolean;
 };
 
 /**
@@ -236,11 +253,29 @@ export type AuthCtx = {
  * attacker-selectable path, so the reservation bounds accidental starvation
  * (a runaway SDK, a scanner) rather than a targeted attack.
  */
-export async function authenticate(token: string | undefined, laneHint: AuthLane = 'user'): Promise<AuthCtx | null> {
+export async function authenticate(token: string | undefined, laneHint: AuthLane = 'user', write = false, req?: Request): Promise<AuthCtx | null> {
   if (!token) return null;
   const lane: AuthLane = (token.startsWith('htok_') || token.startsWith('ctok_'))
     ? 'internal' : laneHint;
-  return withAuthSlot(lane, () => authenticateInner(token));
+  return authenticateInner(token, lane, write, req);
+}
+
+// THE SLOT WRAPS THE DATABASE READ, NOT THE WHOLE CHECK.
+//
+// The lane bounds how many auth lookups touch Postgres at once. It used to wrap
+// all of authenticateInner, so a request answered from the credential cache —
+// no database work at all — still queued for a slot. When a burst of dropped
+// connections stalled a few refreshes, those held every 'internal' slot, and
+// host agents whose keys were already cached waited out the 300 ms grace and
+// were shed as `503 overloaded` (prod, 2026-10-30). Only a loader that actually
+// reads takes a slot now; a cache hit takes none.
+function underSlot<T>(lane: AuthLane, fn: () => Promise<T>): () => Promise<T> {
+  return () => withAuthSlot(lane, fn);
+}
+
+/** The admin org id, taking a slot only when it has to be read. */
+function adminOrgIdIn(lane: AuthLane): Promise<string> {
+  return cachedAdminOrgId ? Promise.resolve(cachedAdminOrgId) : withAuthSlot(lane, getAdminOrgId);
 }
 
 /**
@@ -272,7 +307,7 @@ export async function authenticate(token: string | undefined, laneHint: AuthLane
  * Ordinary api keys are deliberately NOT described — those are guessable in a way
  * this is not, and they keep the generic 401.
  */
-export type BootstrapRejection = { reason: 'unknown' | 'used' | 'expired'; hint: string };
+type BootstrapRejection = { reason: 'unknown' | 'used' | 'expired'; hint: string };
 
 export async function classifyBootstrapToken(token: string): Promise<BootstrapRejection | null> {
   if (!token.startsWith('htok_')) return null;
@@ -298,19 +333,21 @@ export async function classifyBootstrapToken(token: string): Promise<BootstrapRe
   });
 }
 
-async function authenticateInner(token: string): Promise<AuthCtx | null> {
+async function authenticateInner(token: string, lane: AuthLane, write = false, req?: Request): Promise<AuthCtx | null> {
   // Host bootstrap tokens (`htok_…`). Single-use, short-lived, minted by an
   // admin so a new sandbox host can self-register without the operator
   // SSHing in to paste ADMIN_TOKEN into systemd.
   if (token.startsWith('htok_')) {
     const tokenHash = await sha256Hex(token);
-    const [row] = await db.select().from(hostBootstrapTokens).where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
-    if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
-    // role 'host', NOT 'admin': a bootstrap token only ever needs /register and
-    // /vsock-cert. It used to be a full super-admin for its TTL, so a token
-    // captured off the install command line (it rides in a curl|bash URL) was
-    // an operator credential. Confined by requireHostConfinement like any host.
-    return { orgId: await getAdminOrgId(), apiKeyId: `bootstrap:${row.id}`, role: 'host' };
+    return withAuthSlot(lane, async () => {
+      const [row] = await db.select().from(hostBootstrapTokens).where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
+      if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
+      // role 'host', NOT 'admin': a bootstrap token only ever needs /register and
+      // /vsock-cert. It used to be a full super-admin for its TTL, so a token
+      // captured off the install command line (it rides in a curl|bash URL) was
+      // an operator credential. Confined by requireHostConfinement like any host.
+      return { orgId: await getAdminOrgId(), apiKeyId: `bootstrap:${row.id}`, role: 'host' } as AuthCtx;
+    });
   }
   // Cache-node enrollment credentials are distinct from host bootstrap
   // credentials. They can call only the cache registration route (enforced by
@@ -320,19 +357,21 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // malformed/oversized attacker input before hashing or touching Postgres.
     if (!/^ctok_[0-9a-hjkmnp-tv-z]{39}$/i.test(token)) return null;
     const tokenHash = await sha256Hex(token);
-    const [row] = await db.select().from(cacheNodeBootstrapTokens)
-      .where(eq(cacheNodeBootstrapTokens.tokenHash, tokenHash)).limit(1);
-    if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
-    return {
-      orgId: await getAdminOrgId(),
-      apiKeyId: `bootstrap-cache:${row.id}`,
-      role: 'cache',
-      scopes: ['cache:*'],
-      cacheNodeId: row.nodeId,
-    };
+    return withAuthSlot(lane, async () => {
+      const [row] = await db.select().from(cacheNodeBootstrapTokens)
+        .where(eq(cacheNodeBootstrapTokens.tokenHash, tokenHash)).limit(1);
+      if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
+      return {
+        orgId: await getAdminOrgId(),
+        apiKeyId: `bootstrap-cache:${row.id}`,
+        role: 'cache',
+        scopes: ['cache:*'],
+        cacheNodeId: row.nodeId,
+      } as AuthCtx;
+    });
   }
   if (ctEq(token, ADMIN_TOKEN)) {
-    return { orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' };
+    return { orgId: await adminOrgIdIn(lane), apiKeyId: null, role: 'admin' };
   }
   // Token shape: `pt_live_<base32-public>_<base32-secret>`. Prefix is the
   // public part — split on the SECOND underscore to handle variable widths.
@@ -345,11 +384,11 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // still runs on every request, so a hit is a full credential check. See
     // authCache.ts note 1. Revocation evicts this key directly, so the TTL only
     // ever covers a change made by a DIFFERENT process.
-    const key = await cached(authCacheKey.apiKey(prefix), async () => {
+    const key = await cached(authCacheKey.apiKey(prefix), underSlot(lane, async () => {
       const [row] = await db.select().from(apiKeys)
         .where(and(eq(apiKeys.prefix, prefix), isNull(apiKeys.revokedAt))).limit(1);
       return row ?? null;
-    });
+    }));
     if (!key) return null;
     const hash = await sha256Hex(token);
     if (!ctEq(hash, key.hash)) return null;
@@ -361,15 +400,31 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // usable indefinitely; the optional orgRole below then failed open.
     let orgRole: AuthCtx['orgRole'];
     if (key.userId) {
-      const m = await cached(authCacheKey.member(key.orgId, key.userId), async () => {
+      const m = await cached(authCacheKey.member(key.orgId, key.userId), underSlot(lane, async () => {
         const [row] = await db.select().from(bauthMember).where(and(
           eq(bauthMember.organizationId, key.orgId!),
           eq(bauthMember.userId, key.userId!),
         )).limit(1);
         return row ?? null;
-      });
+      }));
       if (!m) return null;
       orgRole = m.role as AuthCtx['orgRole'];
+      // A banned user's keys authenticate as nobody. better-auth's ban deletes
+      // the user's sessions and refuses sign-in, but nothing on THIS path read
+      // bauth_user.banned, so every key the user had minted kept working. Same
+      // expiry rule better-auth applies at sign-in: a ban whose ban_expires has
+      // passed is no longer a ban. The row is cached, never the verdict, so an
+      // expiry is honoured on the next request; a ban or unban records
+      // authCacheKey.user (auth/index.ts) so it lands everywhere within a poll.
+      const u = await cached(authCacheKey.user(key.userId), underSlot(lane, async () => {
+        const [row] = await db.select({ banned: bauthUser.banned, banExpires: bauthUser.banExpires })
+          .from(bauthUser).where(eq(bauthUser.id, key.userId!)).limit(1);
+        // No row is not a ban: the member row above cascades from bauth_user,
+        // so a deleted user has already failed. Cached as "not banned" so the
+        // miss is not a query per request.
+        return row ?? { banned: false, banExpires: null };
+      }));
+      if (u?.banned && (!u.banExpires || new Date(u.banExpires).getTime() > Date.now())) return null;
     }
     if (shouldTouch('key:' + key.id)) {
       dbGlobal.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id))
@@ -419,6 +474,31 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
       ? (/^host:(.+)$/.exec(key.name ?? '')?.[1] || undefined)
       : undefined;
     const hostId = boundHostId ?? legacyHostId;
+    // A soft-deleted org's keys authenticate as nobody. The tombstone used to
+    // refuse writes only, so a deleted org's keys kept reading everything they
+    // could before. Machine keys (host, cache) belong to the platform's admin
+    // org and are not the tenant's to lose. Cached and fail-open like every
+    // other tombstone read (orgTombstone.ts); a dashboard session can still
+    // reach the org's read-only export paths.
+    //
+    // The reads that come next go out beside it, or each of them waits a round
+    // trip for it, ~14 ms on every request: the suspension gate of a write
+    // (server.ts), which then reads its answer from the memo, and the host-region
+    // read of a sandbox route, which the key has now earned and the gate's own
+    // prefetch finds in flight. START's org-scoped opening row can leave in
+    // that same flight; only this request's handler may consume it, after all
+    // gates and routing have allowed the request. The checks are still awaited.
+    if (!isHostKey && !isCacheKey) {
+      if (req) {
+        prefetchSandboxRegion(req);
+        prefetchSandboxStartOpening(req, key.orgId);
+        prefetchSandboxListOpening(req, key.orgId, scopes.length ? scopes : ['*']);
+        prefetchSandboxGetOpening(req, key.orgId);
+        prefetchSandboxCreateOpening(req, key.orgId, scopes.length ? scopes : ['*'], key.id);
+      }
+      const [tombstoned] = await Promise.all([isOrgTombstoned(key.orgId), write ? getOrgSuspension(key.orgId) : null]);
+      if (tombstoned) return null;
+    }
     return {
       orgId: key.orgId,
       apiKeyId: key.id,
@@ -465,10 +545,7 @@ setInterval(() => {
 }, ADMIN_TOKEN_AUDIT_TTL_MS).unref();
 function logAdminTokenUse(req: Request | undefined): void {
   if (!req) return;
-  const ip = req.headers.get('x-pt-peer-ip')
-    ?? req.headers.get('cf-connecting-ip')
-    ?? req.headers.get('x-real-ip')
-    ?? 'unknown';
+  const ip = clientIp(req.headers);
   // Route prefix only — `/v1/sandboxes/sbx_…/exec` collapses to
   // `/v1/sandboxes` so the audit bucket doesn't explode per sandbox id.
   let routePrefix = 'unknown';
@@ -520,7 +597,7 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
   if (token.split('.').length !== 3) return null;
   try {
     const { auth } = await import('./auth/index');
-    const verify = oauthProviderResourceClient(auth).getActions().verifyAccessToken;
+    const verify = oauthProviderResourceClient(auth).getActions().verifyBearerToken;
     const resource = oauthResource();
     const payload = await verify(token, {
       jwksUrl: `${oauthIssuer()}/api/auth/jwks`,
@@ -566,11 +643,19 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
       role: 'org',
       orgRole: membership.role as AuthCtx['orgRole'],
       scopes: platinumScopesFromOAuth(scope),
+      // Marks this '*' (and any future scope) as OAuth-issued: the scope gate
+      // and hasSecretsUse narrow an OAuth '*' away from secrets + inference.
+      oauth: true,
     };
   } catch (e: any) {
     if (process.env.PT_AUTH_DEBUG === '1') console.warn('[oauth] access token rejected:', e?.message);
     return null;
   }
+}
+
+/** An API key, host bootstrap or cache-node token by its prefix (never a session token). */
+export function isOwnKeyFormat(token: string): boolean {
+  return token.startsWith('pt_live_') || token.startsWith('htok_') || token.startsWith('ctok_');
 }
 
 // authenticateRequest is the single entry-point the middleware uses. It tries
@@ -588,7 +673,7 @@ export async function authenticateRequest(authHeader: string | undefined, _cooki
   // cookie is also present.
   const bearer = authHeader?.startsWith('Bearer ') ? authHeader.substring(7).trim() : undefined;
   if (bearer) {
-    const a = await authenticate(bearer, lane);
+    const a = await authenticate(bearer, lane, !!rawReq && rawReq.method !== 'GET' && rawReq.method !== 'HEAD', rawReq);
     if (a) {
       // ADMIN_TOKEN bypasses orgScope and has cross-tenant reach; record
       // its use so an incident responder can answer "which IP did what
@@ -600,6 +685,12 @@ export async function authenticateRequest(authHeader: string | undefined, _cooki
       const oauth = await withAuthSlot(lane, () => authenticateOAuthAccessToken(bearer));
       if (oauth) return oauth;
     }
+    // A bearer in one of our own key formats that did not authenticate is not a
+    // Better Auth session token: falling through made every junk `pt_live_…`
+    // cost a second database read (the session lookup Better Auth's bearer
+    // plugin makes of it) in the session lane, 12 slots that dashboard
+    // sign-ins share. With a cookie the session path still runs, as before.
+    if (isOwnKeyFormat(bearer) && !rawReq?.headers.get('cookie')) return null;
   }
   // Better Auth session (cookie). Falls through to the bearer path if the
   // header doesn't carry one we recognise.
@@ -622,58 +713,100 @@ async function authBetterAuth(req: Request): Promise<AuthCtx | null> {
   return withAuthSlot('session', () => authBetterAuthInner(req));
 }
 
+/** The longest an impersonation session authenticates /v1 (better-auth's impersonationSessionDuration default). */
+export const IMPERSONATION_MAX_MS = 60 * 60 * 1000;
+
 async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
+  // A session cookie name carried twice was planted by a sibling host (a
+  // sandbox preview page) and better-call would read the planted copy first:
+  // signed out (auth/plantedSessionCookie.ts). Ingress strips these already;
+  // this holds for any caller that hands in a request ingress never saw.
+  if (plantedSessionCookies(req.headers.get('cookie'))) return null;
   try {
     const { auth } = await import('./auth/index');
     const sess = await auth.api.getSession({ headers: req.headers });
     if (!sess?.user) return null;
     const user = sess.user as any;
     const session = sess.session as any;
+    // WHAT THE COOKIE SAYS IS ONLY AS TRUSTWORTHY AS PT_BAUTH_SECRET.
+    //
+    // getSession() serves the cookie cache (auth/index.ts, 30 s) straight from
+    // a payload HMAC'd with that one secret: whoever holds it can write any
+    // session and any user into it, no database involved. So nothing below may
+    // take identity or privilege from the payload. The bauth_session row is the
+    // authority: it must exist, its token must be the one the cookie carries,
+    // and the user id and platform role come from it and bauth_user. A payload
+    // with no session id or token used to skip the row check entirely and hand
+    // its own user id, role and active org straight to the scope below.
+    if (typeof session?.id !== 'string' || !session.id) return null;
+    if (typeof session.token !== 'string' || !session.token) return null;
     // getSession() can serve a cookie-cached session (cookieCache, 30s TTL in
     // auth/index.ts) whose activeOrganizationId is STALE for up to 30s after an
     // org switch — making the switcher look broken (the dropdown AND every
     // org-scoped read stay on the old org). Read the authoritative active org
     // straight from bauth_session, where /orgs/switch writes it synchronously,
     // so a switch reflects on the very next request. One indexed PK lookup.
-    let resolvedOrgId = session.activeOrganizationId as string | null;
-    let impersonatedBy: string | undefined = (session.impersonatedBy as string | null) ?? undefined;
-    if (session.id) {
-      // Remembered for TTL_SESSION_MS, positive only (authCache.ts explains why a
-      // missing row is never cached). Every write to active_organization_id in
-      // api/auth.ts evicts this key, so a switch made HERE is still visible on
-      // the very next request; one made on another control plane lands within
-      // the TTL. From a US control plane this is the difference between one
-      // transatlantic round trip per dashboard request and none.
-      const loadSession = async () => {
-        const [row] = await db.select({
-          activeOrganizationId: bauthSession.activeOrganizationId,
-          impersonatedBy: bauthSession.impersonatedBy,
-        }).from(bauthSession).where(eq(bauthSession.id, session.id)).limit(1);
-        return row ?? null;
-      };
-      const fresh = SESSION_CACHE_ENABLED
-        ? await cachedPositive(authCacheKey.session(session.id), TTL_SESSION_MS, loadSession)
-        : await loadSession();
-      // A session that names a row we cannot find is a session that has been
-      // REVOKED (signed out everywhere, admin-revoked, or deleted alongside a
-      // membership) — the cookie cache above will keep serving its signed
-      // payload for up to its 30 s TTL after the row is gone, so believing the
-      // cookie here is what makes revocation eventually-consistent instead of
-      // immediate. Fail closed; there is no legitimate flow that presents a
-      // session id with no backing row.
-      if (!fresh) return null;
-      resolvedOrgId = fresh.activeOrganizationId;
-      impersonatedBy = fresh.impersonatedBy ?? undefined;
-    }
+    // Remembered for TTL_SESSION_MS, positive only (authCache.ts explains why a
+    // missing row is never cached). Every write to active_organization_id in
+    // api/auth.ts evicts this key, so a switch made HERE is still visible on
+    // the very next request; one made on another control plane lands within
+    // the TTL. From a US control plane this is the difference between one
+    // transatlantic round trip per dashboard request and none. The user's
+    // platform role rides the same PK lookup (a join on bauth_user's PK), so
+    // a role change also lands within the TTL. The token is kept only as a
+    // hash: the cache never holds a live session credential.
+    const loadSession = async () => {
+      const [row] = await db.select({
+        activeOrganizationId: bauthSession.activeOrganizationId,
+        impersonatedBy: bauthSession.impersonatedBy,
+        createdAt: bauthSession.createdAt,
+        userId: bauthSession.userId,
+        token: bauthSession.token,
+        platformRole: bauthUser.role,
+      }).from(bauthSession)
+        .innerJoin(bauthUser, eq(bauthUser.id, bauthSession.userId))
+        .where(eq(bauthSession.id, session.id)).limit(1);
+      if (!row) return null;
+      const { token, ...rest } = row;
+      return { ...rest, tokenHash: await sha256Hex(String(token)) };
+    };
+    const fresh = SESSION_CACHE_ENABLED
+      ? await cachedPositive(authCacheKey.session(session.id), TTL_SESSION_MS, loadSession)
+      : await loadSession();
+    // A session that names a row we cannot find is a session that has been
+    // REVOKED (signed out everywhere, admin-revoked, or deleted alongside a
+    // membership) — the cookie cache above will keep serving its signed
+    // payload for up to its 30 s TTL after the row is gone, so believing the
+    // cookie here is what makes revocation eventually-consistent instead of
+    // immediate. Fail closed; there is no legitimate flow that presents a
+    // session id with no backing row.
+    if (!fresh) return null;
+    // The cookie must be FOR this row: its token is the row's token and its
+    // user is the row's user. A forged payload can name a real session id
+    // (they are not secret) but cannot know that session's token.
+    const presented = Buffer.from(await sha256Hex(session.token));
+    const stored = Buffer.from(fresh.tokenHash);
+    if (presented.length !== stored.length || !timingSafeEqual(presented, stored)) return null;
+    if (fresh.userId !== user.id) return null;
+    const userId: string = fresh.userId;
+    const platformRole = fresh.platformRole;
+    let resolvedOrgId: string | null = fresh.activeOrganizationId;
+    const impersonatedBy: string | undefined = fresh.impersonatedBy ?? undefined;
+    // An impersonation is one hour (better-auth's admin plugin), but that cap
+    // lives in the dont_remember COOKIE: the same token presented as a bearer
+    // (impersonate-user returns it in the body and set-auth-token) is slid
+    // forward by getSession to the normal 30 days. Counted from the row's
+    // creation here, however it is presented (review 2026-11-16).
+    if (impersonatedBy && Date.now() - new Date(fresh.createdAt as any).getTime() > IMPERSONATION_MAX_MS) return null;
     let orgRole: AuthCtx['orgRole'] | undefined;
     if (resolvedOrgId) {
       // Same key and same row shape as the API-key path above, so the member
       // removal / role change paths that evict it cover both credential kinds.
       const orgId = resolvedOrgId;
-      const m = await cached(authCacheKey.member(orgId, user.id), async () => {
+      const m = await cached(authCacheKey.member(orgId, userId), async () => {
         const [row] = await db.select().from(bauthMember).where(and(
           eq(bauthMember.organizationId, orgId),
-          eq(bauthMember.userId, user.id),
+          eq(bauthMember.userId, userId),
         )).limit(1);
         return row ?? null;
       });
@@ -683,7 +816,7 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
       // No active org OR user lost membership in their previously-active
       // org. Fall back to their first remaining membership so they don't
       // 401 the entire dashboard while we figure out which org to scope to.
-      const [m] = await db.select().from(bauthMember).where(eq(bauthMember.userId, user.id)).limit(1);
+      const [m] = await db.select().from(bauthMember).where(eq(bauthMember.userId, userId)).limit(1);
       if (m) { resolvedOrgId = m.organizationId; orgRole = m.role as AuthCtx['orgRole']; }
       else {
         // ZERO memberships anywhere. This used to fall through with
@@ -703,13 +836,13 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
         // here logs them out of the admin dashboard entirely. Scope them to
         // the admin org — exactly where the ADMIN_TOKEN path lands, and the
         // same reach they already had. Everyone else: null.
-        if (user.role !== 'admin') return null;
+        if (platformRole !== 'admin') return null;
         resolvedOrgId = await getAdminOrgId();
       }
     }
     if (!resolvedOrgId) return null;
-    const role: 'admin' | 'org' = user.role === 'admin' ? 'admin' : 'org';
-    return { orgId: resolvedOrgId, apiKeyId: null, userId: user.id, sessionId: session.id, role, orgRole, impersonatedBy };
+    const role: 'admin' | 'org' = platformRole === 'admin' ? 'admin' : 'org';
+    return { orgId: resolvedOrgId, apiKeyId: null, userId, sessionId: session.id, role, orgRole, impersonatedBy };
   } catch (e: any) {
     // AN INFRASTRUCTURE FAILURE IS NOT A BAD CREDENTIAL.
     //

@@ -1,0 +1,81 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "start-claim-survives-converge",
+  "pr": 3001,
+  "commit": "b286abfaca4636dad59060c67c4c3c709ca5ec7a",
+  "claim": "A start or resume of an archived box keeps its claim when the reconciler moves the finished restore to stopped during the inline wait, so a healthy box no longer answers 404.",
+  "metrics": [
+    {
+      "name": "lane: POST /start on a healthy archived box, before this change",
+      "unit": "status",
+      "before": 404,
+      "n": 1,
+      "where": "lane",
+      "window": "2026-11-07T00:25:42Z/2026-11-07T00:25:44Z",
+      "source": "lane CP journal for sbx_01M6SP83CBTMCKM9XT3XF9BR3R: reconciled stuck transitions 1 unarchiving at .543, claim lost at .596, /start 404 in 1,002 ms"
+    },
+    {
+      "name": "lane: gates in which archive.deep.unarchive_integrity_two_cycles failed this way",
+      "unit": "gates",
+      "before": 1,
+      "n": 11,
+      "where": "lane",
+      "window": "2026-11-06T12:45Z/2026-11-07T00:37Z",
+      "source": "giga-full.jsonl of the last 11 gate runs in ~/.cache/platinum-preprod"
+    },
+    {
+      "name": "prod: claim lost during unarchive lines, before this change",
+      "unit": "events",
+      "before": 0,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-06T15:28Z/2026-11-07T00:37Z",
+      "source": "grep of the prod CP journal via pt-cp; journald reaches about 9 h"
+    }
+  ],
+  "tests": [
+    {
+      "id": "sandboxes.delete-during-unarchive.int.test.ts::the ordinary path is untouched > /start: a restore the reconciler already moved to stopped is still this request's start",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/api/sandboxes.delete-during-unarchive.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with startClaimHeld reduced to state = claim.state: Expected 200, Received 404"
+    },
+    {
+      "id": "sandboxes.delete-during-unarchive.int.test.ts::the ordinary path is untouched > /resume: a restore the reconciler already moved to stopped is still this request's start",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/api/sandboxes.delete-during-unarchive.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with startClaimHeld reduced to state = claim.state: Expected 200, Received 404"
+    },
+    {
+      "id": "sandboxes.delete-during-unarchive.int.test.ts::the ordinary path is untouched > a stopped row under someone else's claim is not this request's: nothing is enqueued",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/api/sandboxes.delete-during-unarchive.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "b286abfaca4636dad59060c67c4c3c709ca5ec7a",
+      "result": "pass",
+      "detail": "delete-during-unarchive.int 11/11; start-lifecycle, resume-migrate, start-after-restore and archive-claim int 56/56, on Postgres 16 with bun 1.4.2",
+      "source": "local run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no new giga check for this",
+      "why": "The window is a 10 s reconciler tick landing between the restore finishing and the request looking, and the API cannot force it. The existing check archive.deep.unarchive_integrity_two_cycles is what caught it and runs in every gate."
+    },
+    {
+      "what": "the rate on prod over days",
+      "why": "Journald reaches about 9 h and held no such line. The lane failed 1 gate of 11, with 2 archive cycles per gate."
+    }
+  ],
+  "rollback": "Revert the PR: a claim on unarchiving again needs the row still unarchiving. No schema or config change."
+}

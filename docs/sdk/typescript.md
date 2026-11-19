@@ -53,7 +53,8 @@ Pass `template` or `image` ([declarative builder](../declarative-builder.md)), n
 const sbx = await client.sandboxes.create(
   {
     template: "pt-base",              // or image: <Template> for an inline build
-    type: "ephemeral",               // persistent (default) | ephemeral
+    auto_stop_minutes: 15,           // lifecycle timers; 0 disables one
+    auto_delete_days: 30,
     region: "fr-par",
     runtime: "microvm",              // see ../runtimes.md
     cpu: 2,
@@ -117,7 +118,7 @@ See [managed processes](../processes.md) for when to use this API and the
 
 ## Work with files
 
-Keep `write` bodies under 16 MiB. For bulk data, fetch it inside the guest with `exec`, or use a [volume](#volumes).
+One `write` body is at most 100 MiB through `api.platinum.dev` (the edge refuses a larger body with an HTML `413`); the API's own limit, 128 MiB less 4 KiB, gets `413 payload_too_large` with `max_bytes`. Either way nothing is written. For bulk data, fetch it inside the guest with `exec`, or use a [volume](#volumes).
 
 ```ts
 await sbx.files.write("/app/config.json", JSON.stringify({ debug: true }));
@@ -185,6 +186,7 @@ await sbx.restore();                        // roll back to the latest snapshot
 | `rename(name)` / `archive()` | Relabel, or archive to free resources |
 | `delete()` / `kill()` | Destroy (`kill` is an alias) |
 | `metrics()` / `usage({ sinceMs? })` | Live cpu/mem/disk, and billed usage |
+| `events({ limit?, before? })` | What happened to this sandbox, newest first: `{ events: [{ id, time, type, severity, message, detail }], next_cursor }`. Pass `next_cursor` as `before` for older events |
 
 | Snapshots | |
 |---|---|
@@ -233,8 +235,9 @@ console.log(r.commit_id, r.overwritten);
 | `history({ limit?, before? })` / `getCommit(ref)` | Commits, newest first; one commit by id, tag, or `head` |
 | `tag(name, commit?)` / `untag(name)` / `tags()` | Pin a commit by name |
 | `restore(ref)` / `fork(name, { at? })` | Make a version current again; start a new volume from one |
-| `subdir(path)` / `readOnly()` | Mount specs for `volumes` and `attach` |
+| `subdir(path)` / `readOnly()` / `optional()` | Mount specs for `volumes` and `attach`; `optional()` sends `required: false` ([Optional mounts](../volumes.md#optional-mounts)) |
 | `mounts()` / `refresh()` / `rename(name)` / `delete()` | Live mounts, re-read, rename, delete |
+| `health({ probe? })` | Why the volume is stuck: `status`, `reason`, `reasons` |
 
 | `sbx.volumes` | |
 |---|---|
@@ -242,6 +245,23 @@ console.log(r.commit_id, r.overwritten);
 | `get(path).commit()` | Commit now, durable on return (`ReadOnlyMountError` on a read-only mount) |
 | `get(path).pull()` | Commit, then switch to the latest version (`VolumeBusyError` with `holders` while files are open) |
 | `get(path).info()` | Mount state and uncommitted bytes |
+
+## Browsers
+
+`client.browsers` manages headless Chromium browsers with persistent profiles. `create` and `resume` wait until CDP is ready, so they allow up to 260 seconds, or the client timeout if that is longer. Return values keep the wire's snake_case fields. See [browsers](../browsers.md).
+
+```ts
+const browser = await client.browsers.create({ name: "checkout-bot", idempotencyKey: "checkout-bot-1" });
+const pw = await chromium.connectOverCDP(browser.cdp_url);
+```
+
+| `client.browsers` | |
+|---|---|
+| `create({ name?, idle_timeout_minutes?, region?, idempotencyKey? })` | Create a browser; returns it with `cdp_url` and `cdp_url_expires_at` |
+| `list({ limit?, offset? })` / `get(id)` | One page `{ rows, total, has_more }` / one browser; neither returns a CDP URL |
+| `pause(id)` / `resume(id)` | Pause (closes every CDP connection) / resume with a fresh `cdp_url` |
+| `cdpUrl(id, { ttlSeconds?, rotate? })` | Mint `{ cdp_url, expires_at }`; `rotate` invalidates every earlier URL |
+| `delete(id)` | Delete the browser and its profile permanently |
 
 ## Templates
 
@@ -356,12 +376,3 @@ type State = Schemas["schemas"]["SandboxState"];
 ```
 
 Some endpoints have no typed method: the interactive [terminal](../terminal.md) WebSocket, [API keys](../api-keys.md), [audit log](../audit.md), and [billing](../billing.md). For those, use `client.request()` or the [API reference](/docs/api). Every method has a Python equivalent: [Python SDK](python.md).
-## Workers
-
-```ts
-await pt.workers.deploy('pi-agent', { wrangler: parseJsonc(readFileSync('wrangler.jsonc', 'utf8')), bundle: readFileSync('dist/worker.js') });
-const { workers } = await pt.workers.list();            // name, script_name, version, cells
-await pt.workers.activate('pi-agent', version);         // { cells, restart_required }
-```
-
-`manifestFromWrangler(config)` is what `deploy` sends: celld's manifest fields, pinned against one celld wrote.

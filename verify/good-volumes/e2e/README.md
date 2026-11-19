@@ -43,7 +43,7 @@ Concurrency bars (API mix 50 to 500 VUs, commit storm, mount storm) are in `../k
 ## Host faults, and what still needs a hand
 
 - `lib/hostctl.ts` runs each fault over ssh with sudo on the dev hosts (`GV_SSH_KEY`, default `~/.ssh/id_ed25519`): SIGKILL of the agent (it returns once the CP would place on the host again), a 60-90 s drop of all outbound HTTPS (the S3 endpoint rotates over more v4 and v6 prefixes than lookups find), SIGKILL of the volume daemon, and journal matching by time. A hard reset is a real `sysrq b` and runs only with `GV_CHAOS_REBOOT=1`.
-- c11f posts to `/internal/admin/vol/gc/run` (`{org_id?, retention?, dry_run?, now_ms?}`), which runs retention and the block sweep on demand.
+- c11f posts to `/internal/admin/vol/gc/run` (`{org_id?, retention?, dry_run?, now_ms?, wait?}`), which runs retention and the block sweep on demand. It answers 202 with a `run_id` at once; poll `GET /internal/admin/vol/gc/run/:id` until `state` is `done`, or pass `wait: true` to hold the request for the result (the scenarios do).
 - The destructive half of c14 (drop PG rows in a scratch DB, rebuild, compare) needs a rebuild tool. Set `GV_REBUILD_CMD` once one exists.
 - Cross-host portable RAM resume (c08) needs a way to force the resume host.
 - Big uploads go through the driver's uplink: keep `GV_BIG_GIB` small from a laptop, or run from the load box.

@@ -270,9 +270,9 @@ func TestRelayWriteFileUploadCutsOffBodyThatExceedsDeadline(t *testing.T) {
 // review requirement that a client disconnecting mid-upload must not leave a
 // half-written guest file reported as a success. r.Body surfaces a
 // disconnect as a read error (not a clean EOF short of size), and
-// relayWriteFileUploadFrame must propagate that error and — critically —
-// never proceed to read (and thus never return) the guest's acknowledgement
-// frame once the payload copy has failed partway.
+// relayWriteFileUploadFrame must propagate that body-read error without reading
+// or returning a guest acknowledgement. A closed guest WRITE is different: it
+// may have queued a real refusal, but never earns success for an unsent payload.
 func TestRelayWriteFileUploadClientDisconnectNeverReportsSuccess(t *testing.T) {
 	guest, relay := net.Pipe()
 	defer guest.Close()

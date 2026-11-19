@@ -129,3 +129,18 @@ dbTest('region grant and revocation preserve EU access, other orgs and concurren
   expect(current()[OTHER]).toEqual(beforeOther);
   for (const invalid of ['us-east', ['unknown'], [null]]) expect((await patch(invalid)).status).toBe(400);
 });
+
+// Each writer awaits a reload of this node's cache after it commits. Two
+// reloads in flight at once used to race: whichever FINISHED last won, even
+// when it had read the older snapshot, so a writer could return with the cache
+// missing its own write (or a concurrent one) until the next refresh tick.
+dbTest('every writer returns with this node\'s cache holding its write and every write before it', async () => {
+  const mine = (field: string, value: number) =>
+    patchOrgOverride(ORG, { set: { [field]: value } }, `reload-order-${field}`)
+      .then(() => expect(current()[ORG]?.[field]).toBe(value));
+  for (let i = 1; i <= 25; i++) {
+    await Promise.all([mine('maxCpu', i), mine('maxTotalDiskGb', 100 + i), mine('maxTotalRamMb', 1000 + i)]);
+    expect(current()[ORG]).toMatchObject({ maxCpu: i, maxTotalDiskGb: 100 + i, maxTotalRamMb: 1000 + i });
+  }
+  await patchOrgOverride(ORG, { unset: ['maxTotalRamMb'] }, 'reload-order-cleanup');
+});

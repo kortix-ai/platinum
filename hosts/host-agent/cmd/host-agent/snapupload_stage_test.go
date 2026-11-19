@@ -295,8 +295,9 @@ func TestStagingClonesRatherThanCopies(t *testing.T) {
 	}
 	// The instrument's own control: a real copy of the same bytes must NOT look
 	// shared, or the assertion above would pass on anything.
+	// Plain cp may itself reflink, so explicitly forbid CoW in the control.
 	ctl := filepath.Join(dataRoot, "control-copy.ext4")
-	if out, cerr := exec.Command("cp", filepath.Join(jail, "rootfs.ext4"), ctl).CombinedOutput(); cerr != nil {
+	if out, cerr := exec.Command("cp", "--reflink=never", filepath.Join(jail, "rootfs.ext4"), ctl).CombinedOutput(); cerr != nil {
 		t.Fatalf("control byte copy: %v: %s", cerr, out)
 	}
 	defer os.Remove(ctl)

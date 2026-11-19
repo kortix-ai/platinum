@@ -69,6 +69,38 @@ The response carries the preview `url`. For private exposures, it also carries t
 | `public: true` | Drops the token; anyone with the URL can reach the port |
 | Re-expose a port | Mints a fresh token with a new expiry |
 
+## Serve a preview from the default template
+
+`pt-base` has Python, so `http.server` is enough to try a preview. Start it as a [managed process](processes.md), because `exec` ends the processes it started when the call returns.
+
+```ts
+await sbx.process.start({ cmd: ["python3", "-m", "http.server", "8000"] });
+const { url } = await sbx.expose(8000);
+console.log(url);
+```
+
+```python
+sbx.process.start(["python3", "-m", "http.server", "8000"])
+res = sbx.expose(8000)
+print(res["url"])
+```
+
+```bash
+pt api POST /v1/sandboxes/$ID/processes -d '{"cmd":["python3","-m","http.server","8000"]}'
+pt sandbox expose $ID 8000
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/processes" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"cmd":["python3","-m","http.server","8000"]}'
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"port": 8000}'
+```
+
+A private exposure's `url` already includes its token, so open it directly.
+
+Run any server behind a preview URL the same way: a managed process outlives the call, keeps its output to read later, and stops by handle.
+
 ## Use preview URLs
 
 ```
@@ -78,6 +110,7 @@ https://<port>-<sbxid-short>.sbx.platinum.dev/<path>?t=<hmac>
 - `<sbxid-short>` is the lowercase ULID tail of `sbx_<ULID>`. Drop the `sbx_` prefix.
 - Private exposures need the token, as `?t=` or the `x-pt-preview-token` header (the Daytona SDKs' `x-daytona-preview-token` works too). Public exposures need none.
 - The proxy passes WebSocket upgrades end-to-end.
+- Your app has 100 seconds from the last byte of a request to start its response (the status line and headers). Past that the proxy answers `504` with `response-header-timeout`. Once a response has started, it may go 100 seconds without sending a byte before the proxy closes it. To keep a longer answer open, stream it: send headers first, then the body as it is ready, with a keepalive (an SSE comment, say) inside every 100 seconds.
 - A request to a `stopped` or `archived` sandbox auto-resumes it, then forwards the request. The token is checked first, so a request without a valid token never starts a sandbox. A sandbox created with `auto_resume: false` is not started; see [Auto-resume](sandboxes.md#auto-resume).
 
 ## Expose a raw TCP port
@@ -96,14 +129,14 @@ print(f'{res["host"]}:{res["public_port"]}')
 
 ```bash
 pt sandbox expose $ID 25565 --tcp
-# 25565-01k0abc….sbx.platinum.dev:20001
+# 25565-01k0abc….eu-west.sbx.platinum.dev:20001
 ```
 
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" \
   -H "Authorization: Bearer $PT_TOKEN" \
   -d '{"port": 25565, "protocol": "tcp"}'
-# {"port":25565,"protocol":"tcp","public":true,"host":"25565-01k0abc….sbx.platinum.dev","public_port":20001,"url":"tcp://25565-01k0abc….sbx.platinum.dev:20001",…}
+# {"port":25565,"protocol":"tcp","public":true,"host":"25565-01k0abc….eu-west.sbx.platinum.dev","public_port":20001,"url":"tcp://25565-01k0abc….eu-west.sbx.platinum.dev:20001",…}
 ```
 
 `expose: [{ port: 25565, protocol: "tcp" }]` works at create too.
@@ -118,7 +151,7 @@ The region address goes through the control plane: player → control plane → 
 
 ```bash
 pt sandbox expose $ID 25565 --tcp --direct
-# 25565-01k0abc….sbx.platinum.dev:20001
+# 25565-01k0abc….eu-west.sbx.platinum.dev:20001
 # 203.0.113.10:20001  (direct, follows the host)
 ```
 
@@ -322,7 +355,45 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
   -d '{"deny_out": ["8.8.8.8"]}'
 ```
 
-The policy survives stop and start. Read it back with `GET /v1/sandboxes/$ID/network`.
+The policy survives stop and start, and a clone or fork of the sandbox starts with it. Read it back with `GET /v1/sandboxes/$ID/network`.
+
+## Exit through a residential IP
+
+A residential proxy sends the sandbox's web traffic (ports 80 and 443) out through a home-network IP address instead of the datacenter address. Use it when a site blocks or challenges datacenter traffic. Each sandbox gets its own exit IP and keeps it while that home connection stays online. When the connection drops, the sandbox moves to another residential IP (in the same country, when you set one). A request made during the switch can fail; it never leaves through the datacenter address.
+
+The residential proxy is available after your org has [bought credits](billing.md#add-credits). Trial and promotional credit do not count. Until then, a request that turns it on gets `402` with code `residential_proxy_requires_payment`.
+
+```ts
+const sbx = await client.sandboxes.create({ network: { residentialProxy: true } });
+await sbx.updateNetwork({ residentialProxy: { country: "us" } });
+```
+
+```python
+sbx = client.sandboxes.create(network={"residential_proxy": True})
+sbx.update_network({"residential_proxy": {"country": "us"}})
+```
+
+```bash
+pt sandbox create --residential-proxy on
+pt sandbox network $ID --residential-proxy us
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"template": "pt-base", "network": {"residential_proxy": {"country": "us"}}}'
+```
+
+| Option | Meaning |
+|---|---|
+| `true` | On. The exit can be in any country. |
+| `country` | ISO 3166-1 alpha-2 code of the exit country, for example `us` or `de`. |
+| `bypass` | Hosts that connect directly, exact or `*.wildcard`. Common package registries, GitHub and `*.platinum.dev` always connect directly. |
+| `false` | Off. |
+
+While it is on, the sandbox's UDP traffic is dropped, except DNS. Browsers fall back from HTTP/3 to TCP, and WebRTC cannot reveal the datacenter address. Traffic on other TCP ports leaves from the datacenter address.
+
+Traffic through the proxy is billed per GiB, in both directions, as **Residential proxy** on the [usage page](billing.md). A sandbox whose org runs out of credits, or whose purchases are all refunded, loses its web connections within 5 minutes. It never falls back to the datacenter address.
 
 ## Add headers to outbound requests
 
@@ -392,7 +463,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/egress-policy" \
   -d '{"mode": "allow", "cidrs": ["10.0.0.0/8", "169.254.169.254/32"]}'
 ```
 
-The mode names the list's role, not the default verdict.
+The mode names the default verdict, not the list's role.
 
 | `mode` | Listed CIDRs | Everything else |
 |---|---|---|

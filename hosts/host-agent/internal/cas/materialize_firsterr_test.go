@@ -158,7 +158,7 @@ func TestFirstErr_CancelDuringAChunkFailureDoesNotPanic(t *testing.T) {
 	// Cancel once the call is genuinely mid-flight, i.e. workers are holding
 	// host slots. Both stores are then live at the same time.
 	deadline := time.After(10 * time.Second)
-	for len(materializeInflight) == 0 {
+	for hostSlotsHeld() == 0 {
 		select {
 		case err := <-done:
 			t.Fatalf("materialize finished before it could be cancelled: %v", err)
@@ -185,10 +185,10 @@ func TestFirstErr_CancelDuringAChunkFailureDoesNotPanic(t *testing.T) {
 	// The budget must come back, or the next materialize on this host inherits
 	// a permanently smaller one.
 	waitForDrain := time.After(10 * time.Second)
-	for len(materializeInflight) != 0 {
+	for hostSlotsHeld() != 0 {
 		select {
 		case <-waitForDrain:
-			t.Fatalf("%d slot(s) leaked after a cancelled materialize", len(materializeInflight))
+			t.Fatalf("%d slot(s) leaked after a cancelled materialize", hostSlotsHeld())
 		default:
 			time.Sleep(time.Millisecond)
 		}

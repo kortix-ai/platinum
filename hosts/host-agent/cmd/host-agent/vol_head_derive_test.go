@@ -41,7 +41,7 @@ func volFakeHeadCP(t *testing.T, deriving int) *atomic.Int32 {
 
 func TestVolHeadWaitsOutTheSubPathDerive(t *testing.T) {
 	calls := volFakeHeadCP(t, 2)
-	hr, err := (volCP{}).AwaitSettledHead(context.Background(), "vm_1", 0)
+	hr, err := (volCP{}).AwaitSettledHead(context.Background(), "vm_1", "", 0)
 	if err != nil {
 		t.Fatalf("head read failed on a derive the CP finishes: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestVolHeadWaitsOutTheSubPathDerive(t *testing.T) {
 
 func TestVolHeadDeriveTimeoutDefersTheSync(t *testing.T) {
 	volFakeHeadCP(t, -1)
-	_, err := (volCP{}).AwaitSettledHead(context.Background(), "vm_1", 0)
+	_, err := (volCP{}).AwaitSettledHead(context.Background(), "vm_1", "", 0)
 	if !errors.Is(err, errVolHeadDeriving) {
 		t.Fatalf("err = %v, want errVolHeadDeriving", err)
 	}
@@ -63,7 +63,7 @@ func TestVolHeadDeriveTimeoutDefersTheSync(t *testing.T) {
 	// A cancel (stop, delete) ends the wait at once.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := (volCP{}).AwaitSettledHead(ctx, "vm_1", 0); !errors.Is(err, context.Canceled) {
+	if _, err := (volCP{}).AwaitSettledHead(ctx, "vm_1", "", 0); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }

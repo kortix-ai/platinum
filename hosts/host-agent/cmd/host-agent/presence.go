@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -115,20 +114,29 @@ var diskCategoryCache sync.Map // string (category name) → diskCategoryCacheEn
 func scanDiskUsage() diskUsageSnapshot {
 	out := diskUsageSnapshot{DataRoot: dataRoot}
 
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err == nil {
-		out.FsTotalBytes = int64(st.Blocks) * int64(st.Bsize)
-		out.FsAvailBytes = int64(st.Bavail) * int64(st.Bsize)
+	if total, avail, ok := dataDiskReal(); ok {
+		out.FsTotalBytes, out.FsAvailBytes = total, avail
 	}
 
 	now := time.Now().Unix()
 	// Stable order — dashboard relies on this for colour assignment.
-	for _, name := range []string{"templates", "cas-chunks", "vms", "snapshots", "volumes", "builds", "logs", "snapshot-templates"} {
+	for _, name := range []string{"templates", "cas-chunks", "vms", "snapshots", "volumes", "builds", "logs", "snapshot-templates", "scratch"} {
 		if name == "cas-chunks" {
 			// Never walked here: the chunk store is the one category with
 			// millions of files. currentDiskUsage fills it from the chunk
 			// totals at read time.
 			out.Categories = append(out.Categories, diskBreakdownCategory{Name: name})
+			continue
+		}
+		if name == "scratch" {
+			// Sparse files: walkSize's apparent size would report every
+			// scratch disk at its full cap. What they hold is st_blocks.
+			files, _ := scratchReport()
+			var held int64
+			for _, f := range files {
+				held += f.AllocatedBytes
+			}
+			out.Categories = append(out.Categories, diskBreakdownCategory{Name: name, Bytes: held, Count: len(files)})
 			continue
 		}
 		p := filepath.Join(dataRoot, name)

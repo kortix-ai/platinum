@@ -1,0 +1,294 @@
+{
+  "actual_purge_smoke": [
+    {
+      "actualExport": "purgeSoftDeletedSandboxes",
+      "bucketQualifiedAuditRecords": [
+        {
+          "archive_s3_bucket": "owned-archive-fixture",
+          "backup_s3_bucket": "owned-backup-fixture",
+          "hard_deleted": false,
+          "org_id": "org_test_58_mvll5w4u_0",
+          "sandbox_id": "sbx_test_58_mvll5w54_3",
+          "snap_refs_bucket": "owned-snapshot-fixture",
+          "snap_refs_descriptor_key": "vms/sbx_test_58_mvll5w54_3/generation-one/resume-v2.json"
+        },
+        {
+          "archive_s3_bucket": "owned-archive-fixture",
+          "backup_s3_bucket": "owned-backup-fixture",
+          "hard_deleted": true,
+          "org_id": "org_test_58_mvll5w4u_0",
+          "sandbox_id": "sbx_test_58_mvll5w54_3",
+          "snap_refs_bucket": "owned-snapshot-fixture",
+          "snap_refs_descriptor_key": "vms/sbx_test_58_mvll5w54_3/generation-one/resume-v2.json"
+        }
+      ],
+      "objectCleanupClaimed": false,
+      "purge": {
+        "held": 0,
+        "purged": 1
+      },
+      "retainedChild": {
+        "otherFieldsExact": true,
+        "parentDetached": true
+      },
+      "scope": "real PostgreSQL retention, child FK, tombstone and hard-delete trigger; no object fixture configured"
+    },
+    {
+      "auditRetained": true,
+      "ownedModelCleanup": {
+        "audit": 4,
+        "organizations": 0,
+        "sandboxes": 0,
+        "templates": 0
+      }
+    }
+  ],
+  "audit_upgrade": {
+    "base_journal": 152,
+    "base_main": "5ac887f2fb09566bf3be3aa8c6320f023ac3538f",
+    "both_lanes_reapplied": true,
+    "head_journal": 154,
+    "legacy_fixture": "Seeded preupgrade ledger record; unknown new locators must remain NULL, not a historical Production sample.",
+    "legacy_readback": {
+      "archive_s3_bucket": null,
+      "backup_s3_bucket": null,
+      "org_id": "org_retention_legacy_f35b257a11",
+      "sandbox_id": "sbx_retention_legacy_f35b257a11",
+      "snap_refs_bucket": null,
+      "snap_refs_descriptor_key": null
+    },
+    "migration_source": "ALTER TABLE \"sandbox_deletions\" ADD COLUMN \"archive_s3_bucket\" text;--> statement-breakpoint\nALTER TABLE \"sandbox_deletions\" ADD COLUMN \"backup_s3_bucket\" text;--> statement-breakpoint\nALTER TABLE \"sandbox_deletions\" ADD COLUMN \"snap_refs_bucket\" text;--> statement-breakpoint\nALTER TABLE \"sandbox_deletions\" ADD COLUMN \"snap_refs_descriptor_key\" text;\n--> statement-breakpoint\n\n-- Preserve exact object ownership when asynchronous disposal fails. Do not\n-- backfill historical buckets from today's configuration: unknown stays NULL.\n-- Existing UPDATE-edge and DELETE triggers keep their original firing rules.\nCREATE OR REPLACE FUNCTION record_sandbox_deletion() RETURNS trigger AS $$\nDECLARE\n  r \"sandboxes\"%ROWTYPE;\nBEGIN\n  IF TG_OP = 'DELETE' THEN r := OLD; ELSE r := NEW; END IF;\n  INSERT INTO sandbox_deletions (\n    sandbox_id, org_id, deleted_at, prev_state, new_state, error_message,\n    had_backup, last_backup_at, hard_deleted,\n    archive_s3_key, backup_s3_key,\n    snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key,\n    archive_s3_bucket, backup_s3_bucket, snap_refs_bucket, snap_refs_descriptor_key,\n    db_user, application, client_addr, backend_pid, txid, statement_start, query\n  ) VALUES (\n    r.id, r.org_id,\n    COALESCE(r.deleted_at, statement_timestamp()),\n    OLD.state,\n    CASE WHEN TG_OP = 'DELETE' THEN NULL ELSE r.state END,\n    r.error_message,\n    (r.backup_s3_key IS NOT NULL AND r.backup_state = 'completed'),\n    r.last_backup_at,\n    (TG_OP = 'DELETE'),\n    r.archive_s3_key, r.backup_s3_key,\n    r.snap_refs_rootfs_key, r.snap_refs_mem_key, r.snap_refs_sidecar_key,\n    r.archive_s3_bucket, r.backup_s3_bucket, r.snap_refs_bucket, r.snap_refs_descriptor_key,\n    current_user,\n    current_setting('application_name', true),\n    inet_client_addr()::text,\n    pg_backend_pid(),\n    txid_current(),\n    statement_timestamp(),\n    left(current_query(), 2000)\n  );\n  RETURN NULL;\nEND;\n$$ LANGUAGE plpgsql;",
+    "operational_files": [
+      "2026-05-28-host-family.sql",
+      "2026-05-28-sandbox-replicas.sql",
+      "2026-05-30-sbx-template-id-index.sql",
+      "2026-06-01-billing-events-sandbox-index.sql",
+      "2026-06-01-status-samples.sql",
+      "2026-06-07-template-stateful-capture.sql",
+      "2026-06-07-webhook-secret-enc.sql",
+      "2026-06-10-host-commands-acked-at.sql",
+      "2026-06-10-template-capture-env.sql",
+      "2026-06-13-template-last-used.sql",
+      "2026-07-23-admin-org-system-tag.sql",
+      "2026-07-23-host-commands-live-build-index.sql",
+      "2026-07-25-credit-ledger-indexes.sql",
+      "2026-07-26-cash-delta-index.sql",
+      "2026-07-26-sandbox-parent-index.sql",
+      "2026-07-27-credit-ledger-payments-index.sql",
+      "2026-08-24-cas-gc-coalesce.sql",
+      "2026-08-29-cell-peer-group-index.sql",
+      "2026-08-30-juicefs-driver-validate.sql",
+      "2026-09-03-sandbox-idempotency-expected.sql",
+      "2026-09-09-credit-ledger-purchase-session-index.sql",
+      "2026-09-09-watermark-hot-updates.sql",
+      "2026-09-16-request-watermarks-time-index.sql",
+      "2026-10-08-volumes-org-live-id-index.sql",
+      "2026-10-14-sandboxes-claimed-ip-index.sql",
+      "2026-10-14-sandboxes-internal-ip-index.sql",
+      "2026-10-14-sandboxes-lower-id-index.sql",
+      "2026-10-15-sandboxes-direct-tcp-index.sql",
+      "2026-10-16-sandbox-idempotency-replica-identity.sql",
+      "2026-10-16-sandboxes-env-var-keys-backfill.sql",
+      "2026-10-16-sandboxes-live-disk-indexes.sql",
+      "2026-10-18-sandboxes-org-list-index.sql",
+      "2026-10-22-billing-events-usage-read-indexes.sql",
+      "2026-10-23-sandboxes-cells-index.sql",
+      "2026-10-23-sandboxes-org-live-count-index.sql",
+      "2026-10-23-sandboxes-worker-associations-index.sql",
+      "2026-10-24-sandboxes-parent-fk-index.sql",
+      "bauth_initial.sql"
+    ]
+  },
+  "canonical_guards": [
+    {
+      "check": "assert-journal154",
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "check": "canonical-static-migration-lint",
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "check": "canonical-hot-index-lint",
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "check": "canonical-schema-drift",
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "check": "journal-after-two-lanes-reapplied",
+      "exit": 0,
+      "passed": true
+    }
+  ],
+  "cleanup": {
+    "audit_retained_until_owned_database_destruction": true,
+    "before_destruction": {
+      "api_keys": 0,
+      "hosts": 0,
+      "indexes": [
+        {
+          "definition": "CREATE INDEX sandboxes_cells_idx ON public.sandboxes USING btree (org_id, worker) WHERE ((runtime = 'cell'::text) AND (deleted_at IS NULL))",
+          "name": "sandboxes_cells_idx",
+          "ready": true,
+          "valid": true
+        },
+        {
+          "definition": "CREATE INDEX sandboxes_worker_associations_idx ON public.sandboxes USING btree (org_id, worker) WHERE ((deleted_at IS NULL) AND (worker IS NOT NULL))",
+          "name": "sandboxes_worker_associations_idx",
+          "ready": true,
+          "valid": true
+        },
+        {
+          "definition": "CREATE INDEX sandboxes_parent_fk_idx ON public.sandboxes USING btree (parent_id) WHERE (parent_id IS NOT NULL)",
+          "name": "sandboxes_parent_fk_idx",
+          "ready": true,
+          "valid": true
+        }
+      ],
+      "organizations": 0,
+      "retained_audit_rows": 46,
+      "sandboxes": 0,
+      "server_version": "16.15 (Debian 16.15-1.pgdg13+2)",
+      "templates": 0
+    },
+    "no_object_fixture_configured": true,
+    "owned_mounts": {
+      "pt-retention-bun-f35b257a11": [
+        {
+          "Destination": "/Users/vukasinkubet/dev",
+          "Mode": "",
+          "Propagation": "rprivate",
+          "RW": false,
+          "Source": "/Users/vukasinkubet/dev",
+          "Type": "bind"
+        },
+        {
+          "Destination": "/proof",
+          "Mode": "",
+          "Propagation": "rprivate",
+          "RW": true,
+          "Source": "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-retention-audit-fh1ed7nl",
+          "Type": "bind"
+        }
+      ],
+      "pt-retention-pg-f35b257a11": []
+    },
+    "physical_absence": {
+      "container:pt-retention-bun-f35b257a11": true,
+      "container:pt-retention-pg-f35b257a11": true,
+      "network:pt-retention-f35b257a11": true
+    },
+    "private_envfiles_absent": 2
+  },
+  "invalid_setup_attempts": [
+    {
+      "accepted": false,
+      "correction": "Explicit nonconnecting schema-only DATABASE_URL supplied through environment; no source-schema assertion weakened.",
+      "diagnostic": "No config path provided, using default 'drizzle.config.ts'\nReading config file '/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/drizzle.config.ts'\n[drizzle] DATABASE_URL is required. See apps/api/drizzle.config.ts for the format.\n\n$ bash scripts/db-gen.sh \"--name=sandbox_deletion_storage_audit\"\ndb:gen: drizzle-kit exited 2\n",
+      "kind": "generator_configuration"
+    },
+    {
+      "accepted": false,
+      "correction": "Actual pg_isready prerequisite added before the unapplied migration; original failure retained.",
+      "diagnostic": "\nSTDERR\n[migrate] FAILED: connect ECONNREFUSED 192.168.107.2:5432\n",
+      "kind": "fixture_service_readiness"
+    }
+  ],
+  "kind": "correctness_and_deletion_audit",
+  "metrics": [],
+  "qualification": {
+    "darwin_bun142_repaired": false,
+    "fleet_qualified": false,
+    "frozen_c8_rescored": false,
+    "object_cleanup_claimed_here": false,
+    "production_effect_measured": false,
+    "statistical_win": false
+  },
+  "runtime": {
+    "bun": "1.4.2",
+    "platform": "Linux arm64",
+    "postgres": "16.15 (Debian 16.15-1.pgdg13+2)",
+    "public_ports": false
+  },
+  "schema_version": 1,
+  "scope": "Owned PostgreSQL upgrade/retention/child/audit runtime; object disposal is covered separately by the retained private MinIO receipt, not this database-only smoke.",
+  "selected_checks": [
+    {
+      "check": "api-types",
+      "exit": 0,
+      "passed": true,
+      "skipped": 0,
+      "summary": []
+    },
+    {
+      "check": "deletion-ledger",
+      "exit": 0,
+      "passed": true,
+      "skipped": 0,
+      "summary": [
+        "\n 32 pass",
+        " 0 fail"
+      ]
+    },
+    {
+      "check": "retention-boundaries",
+      "exit": 0,
+      "passed": true,
+      "skipped": 0,
+      "summary": [
+        "\n 11 pass",
+        " 0 fail"
+      ]
+    },
+    {
+      "check": "bucket-identity",
+      "exit": 0,
+      "passed": true,
+      "skipped": 0,
+      "summary": [
+        "\n 4 pass",
+        " 0 fail"
+      ]
+    },
+    {
+      "check": "flow-map",
+      "exit": 0,
+      "passed": true,
+      "skipped": 0,
+      "summary": []
+    },
+    {
+      "check": "catalog",
+      "exit": 0,
+      "passed": true,
+      "skipped": 0,
+      "summary": [
+        "\n 12 pass",
+        " 0 fail"
+      ]
+    }
+  ],
+  "smoke_program": "import assert from 'node:assert/strict';\nimport postgres from '/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/node_modules/postgres';\nimport {makeOrg,makeHost,makeTemplate,makeSandbox,cleanupOrg} from '/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/src/test/factories.ts';\nimport {purgeSoftDeletedSandboxes} from '/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/src/reconciler.ts';\nconst pg=postgres(process.env.DATABASE_URL,{max:3});\nlet org='',template='',host='';const ids=[];\ntry {\n  org=await makeOrg(pg);template=await makeTemplate(pg);host=await makeHost(pg,{state:'ready'});\n  const parent=await makeSandbox(pg,{orgId:org,templateId:template,hostId:host},{state:'stopped'});ids.push(parent);\n  const child=await makeSandbox(pg,{orgId:org,templateId:template,hostId:host},{state:'running'});ids.push(child);\n  await pg`UPDATE sandboxes SET parent_id=${parent},metadata='{\"sentinel\":\"retained-child-bytes\"}'::jsonb WHERE id=${child}`;\n  const [before]=await pg`SELECT to_jsonb(s)-'parent_id'-'updated_at' AS value FROM sandboxes s WHERE id=${child}`;\n  const descriptor=`vms/${parent}/generation-one/resume-v2.json`;\n  await pg`UPDATE sandboxes SET archive_s3_key=${`archives/${parent}`},archive_s3_bucket='owned-archive-fixture',backup_s3_key=${`backups/${parent}`},backup_s3_bucket='owned-backup-fixture',backup_state='completed',snap_refs_rootfs_key=${`vms/${parent}/rootfs`},snap_refs_mem_key=${`vms/${parent}/memory`},snap_refs_sidecar_key=${`vms/${parent}/sidecar`},snap_refs_descriptor_key=${descriptor},snap_refs_bucket='owned-snapshot-fixture' WHERE id=${parent}`;\n  await pg`UPDATE sandboxes SET state='deleted',deleted_at=now()-interval '31 days',error_message=NULL WHERE id=${parent}`;\n  const outcome=await purgeSoftDeletedSandboxes();assert.equal(outcome.purged,1);assert.equal(outcome.held,0);\n  assert.equal((await pg`SELECT id FROM sandboxes WHERE id=${parent}`).length,0);\n  const records=await pg`SELECT sandbox_id,org_id,hard_deleted,archive_s3_bucket,backup_s3_bucket,snap_refs_bucket,snap_refs_descriptor_key FROM sandbox_deletions WHERE sandbox_id=${parent} ORDER BY id`;\n  assert.equal(records.length,2);\n  assert.deepEqual(records.map(r=>({...r})),[false,true].map(hard=>({sandbox_id:parent,org_id:org,hard_deleted:hard,archive_s3_bucket:'owned-archive-fixture',backup_s3_bucket:'owned-backup-fixture',snap_refs_bucket:'owned-snapshot-fixture',snap_refs_descriptor_key:descriptor})));\n  const [after]=await pg`SELECT parent_id,to_jsonb(s)-'parent_id'-'updated_at' AS value FROM sandboxes s WHERE id=${child}`;\n  assert.equal(after.parent_id,null);assert.deepEqual(after.value,before.value);\n  console.log(JSON.stringify({actualExport:'purgeSoftDeletedSandboxes',purge:outcome,bucketQualifiedAuditRecords:records,retainedChild:{parentDetached:true,otherFieldsExact:true},objectCleanupClaimed:false,scope:'real PostgreSQL retention, child FK, tombstone and hard-delete trigger; no object fixture configured'}));\n} finally {\n  if(ids.length){await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg(ids)}`;await pg`DELETE FROM sandboxes WHERE id IN ${pg(ids)}`;}\n  if(template)await pg`DELETE FROM templates WHERE id=${template}`;\n  if(host)await pg`DELETE FROM hosts WHERE id=${host}`;\n  if(org)await cleanupOrg(pg,org);\n  const [remaining]=await pg`SELECT (SELECT count(*)::int FROM sandboxes) AS sandboxes,(SELECT count(*)::int FROM bauth_organization) AS organizations,(SELECT count(*)::int FROM templates) AS templates,(SELECT count(*)::int FROM sandbox_deletions) AS audit`;\n  assert.equal(remaining.sandboxes,0);assert.equal(remaining.organizations,0);assert.equal(remaining.templates,0);\n  console.log(JSON.stringify({ownedModelCleanup:remaining,auditRetained:true}));\n  await pg.end();\n}\nprocess.exit(0);\n",
+  "source_commit": "bed06bdfb8548e8e41feb612365da3fd75d6e0e1",
+  "source_files": {
+    "apps/api/drizzle/migrations/0154_sandbox_deletion_storage_audit.sql": "929b60b03a6fa64a4f5c0d2303fbee1ee0888276ab8fd6ce3ab1201c1cd778f1",
+    "apps/api/drizzle/migrations/meta/0154_snapshot.json": "a2f7258e1e94e194c28d2733687dc50bd3a1ff81a2b1955e957f972d2f9f4736",
+    "apps/api/drizzle/migrations/meta/_journal.json": "f9357aec3fbfdc452d79b168cda39b6ab428a0486dc214a4c1d514660a22a58c",
+    "apps/api/src/db/schema.ts": "631376e013e9a864d6ca649bface7eb2c16300fdf8c39dd9a20dc6d5cc274f96",
+    "apps/api/src/purgeRestorable.int.test.ts": "9b28a9b6e33edcf6f532dbfe725a7a330deb3ca3874f0f528e6f3a5c58c8802a",
+    "apps/api/src/reconciler.reapBuckets.test.ts": "7a3c1b3e817650522f852ec2247a4f0d775e270835391ac8ee582d5ef4b24eb8",
+    "apps/api/src/sandboxDeletionLedger.int.test.ts": "97711875db835c7c1d3a5d620b18c2102331fa7182b67bed6573f3733521d033",
+    "docs/sandboxes.md": "d5154a8a7d8080dd3d7170d94536432d622a56db77db54eef3f1d5765eb80462",
+    "tests/test.ts": "6db145370b9889c7708f988503ca112d69a0a4a087201e5a96ed8375d01e3c38"
+  },
+  "test_quality": {
+    "removed": "Request-only forwarding capture and incidental deletion-order pin; native MinIO bytes/absence remain in the separate actual runtime receipt.",
+    "retained": "Actual PG retention/children, bucket separation and historical locator transitions."
+  }
+}

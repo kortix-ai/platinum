@@ -110,12 +110,19 @@ func scanProcs() ([]procInfo, error) {
 		if uptime > 0 {
 			age = int(uptime - startTicks/clkTck)
 		}
-		cmdline, _ := procCmdline(e.Name())
+		// The name comes from stat's comm field, never from /proc/<pid>/cmdline:
+		// this walks EVERY process on the host, and cmdline is read from the
+		// target's memory under its mmap_lock, which a process wedged in its own
+		// exit never releases (procread.go). cmd is only ever logged.
+		comm := ""
+		if open := strings.IndexByte(s, '('); open >= 0 && open < close {
+			comm = s[open+1 : close]
+		}
 		out = append(out, procInfo{
 			pid:    pid,
 			ppid:   ppid,
 			cgroup: string(cg),
-			cmd:    strings.ReplaceAll(string(cmdline), "\x00", " "),
+			cmd:    comm,
 			ageS:   age,
 		})
 	}
@@ -147,7 +154,7 @@ func reapOrphanedBuilds(reason string) int {
 		log.Printf("[build-orphan] scan failed (%s): %v", reason, err)
 		return 0
 	}
-	pids := orphanedBuildPids(ps)
+	pids := spareRootlessPause(orphanedBuildPids(ps), ps, rootlessPausePID())
 	if len(pids) == 0 {
 		return 0
 	}

@@ -17,13 +17,18 @@ import type { Socket, TCPSocketListener } from 'bun';
 import { sql } from './db/client';
 import { PT_REGION } from './cpRegion';
 import { publicRegionForDatacenter } from './regions';
-import { resolveSandboxTcpUpstream } from './sandboxProxy';
+import { resolveSandboxTcpUpstream, sandboxProxyWsBudget } from './sandboxProxy';
+import { prepareGuestWebSocket, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
+import type { WsBudget } from '../../edge/src/wsBudget';
 import { reserveRequest } from './requestMeter';
+import { previewTokenSecret } from './hmac';
+import { signProxyClaim, signTcpClaim } from '../../edge/src/tcpTunnel';
+import { TCP_EXPOSURE_JSONPATH } from './tcpExpose';
 
 export type TcpBinding = { sbxId: string; port: number; publicPort: number };
 type Upstream = Awaited<ReturnType<typeof resolveSandboxTcpUpstream>>;
 
-export type TcpIngressDeps = {
+type TcpIngressDeps = {
   listBindings(): Promise<TcpBinding[]>;
   resolve(sbxId: string, port: number, publicPort: number, clientIp: string): Promise<Upstream>;
   /** One connection is one metered request, like one WebSocket. */
@@ -34,17 +39,26 @@ export type TcpIngressDeps = {
   /** …and how many of them one client address may hold (PT_TCP_MAX_CONNS_PER_IP),
    *  so one source cannot fill a port and lock everyone else out. */
   maxConnsPerIp?: number;
+  /** Key for the signed claims (`x-pt-tcp-claim`, `x-pt-proxy-sig`); default
+   *  the CP's EDGE_HMAC_SECRET, which the edge verifies with (tcpTunnel.ts). */
+  proxyClaimSecret?: string;
+  /** What the edge legs hold is charged here; default the preview WebSockets' budget (sandboxProxy.ts). */
+  budget?: WsBudget;
   log?: (line: string) => void;
 };
 
-// Bytes queued toward one side before the other side is paused (socket) or the
-// connection is dropped (a WebSocket cannot be paused). 16 MiB covers a game
-// world's initial chunk burst to a slow client; beyond it a reader that does
-// not read is costing CP memory.
+// Bytes queued toward one side before that side's source is paused. The edge
+// leg is apps/edge/src/guestWebSocket.ts, which CAN be paused: past HIGH_WATER
+// for a player who is not reading, the edge leg stops reading (TCP pushes back
+// to the edge and on to the guest) instead of the CP queueing up to MAX_QUEUED
+// per connection. Until 2026-11-17 the leg was Bun's WebSocket client, so 256
+// connections on one port could hold 4 GiB of a 7G control plane. MAX_QUEUED
+// stays as the hard stop for one oversized burst.
 const HIGH_WATER = 1024 * 1024;
 const MAX_QUEUED = 16 * 1024 * 1024;
+const EDGE_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 
-type Conn = { binding: TcpBinding; socket: Socket<ConnState>; ws?: WebSocket };
+type Conn = { binding: TcpBinding; socket: Socket<ConnState>; ws?: WebSocket; leg?: PreparedGuestWebSocket };
 type ConnState = { conn?: Conn; queue: Uint8Array[]; queued: number; closed: boolean; paused?: boolean; ending?: boolean };
 
 /** `::ffff:1.2.3.4` → `1.2.3.4`: the address the guest's PROXY line names. */
@@ -68,7 +82,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     if (c.socket.data.closed) return;
     c.socket.data.closed = true;
     conns.delete(c);
-    try { c.ws?.close(1000, why.slice(0, 120)); } catch {}
+    try { c.leg ? c.leg.close(1000, why.slice(0, 120)) : c.ws?.close(1000, why.slice(0, 120)); } catch {}
     try { c.socket.end(); } catch {}
   };
   // The guest finished: deliver what is still queued for the client, then end.
@@ -99,7 +113,9 @@ export function createTcpIngress(deps: TcpIngressDeps) {
       if (n < head.byteLength) { st.queue[0] = head.subarray(Math.max(n, 0)); st.queued -= Math.max(n, 0); return; }
       st.queue.shift(); st.queued -= head.byteLength;
     }
-    if (st.ending) close(c, 'guest closed');
+    if (st.ending) return close(c, 'guest closed');
+    // The player caught up: let the edge leg read again.
+    c.leg?.drain();
   };
 
   // Client → guest: pause the client socket while the WebSocket is backed up.
@@ -118,21 +134,68 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     const u = await deps.resolve(c.binding.sbxId, c.binding.port, c.binding.publicPort, plainIp(s.remoteAddress)).catch((e) => ({ ok: false as const, reason: `resolve failed: ${e?.message ?? e}` }));
     if (c.socket.data.closed) return;
     if (!u.ok) { log(`[tcp-ingress] :${c.binding.publicPort} → ${c.binding.sbxId}:${c.binding.port} refused (${u.reason})`); return close(c, u.reason); }
+    // Who connected, and to which address: the edge writes them into a PROXY
+    // line for exposures that ask for one — and, since its :80 is reachable by
+    // anyone, only when this CP signed them for the Host it is dialling
+    // (tcpTunnel.ts trustedProxyV1Line). Signed before the meter is reserved so
+    // reserve → WebSocket stays one synchronous step.
+    //
+    // x-pt-tcp-claim is this tunnel's single-use pass: an edge with
+    // EDGE_TCP_REQUIRE_CLAIM=1 opens no tunnel without one, so only this CP —
+    // with its connection caps and its meter — can open one, and a claim read
+    // off this plain-HTTP leg opens nothing a second time (tcpTunnel.ts).
+    // x-pt-proxy-sig is the replayable v1 an edge older than that change reads;
+    // drop it once every edge carries the tunnel claim. A claim that cannot be
+    // signed is left off: the edge then sends PROXY UNKNOWN, and refuses only
+    // when told to.
+    const client = `${plainIp(s.remoteAddress)} ${s.remotePort}`, dst = `${plainIp(s.localAddress)} ${s.localPort}`;
+    // Inside the async body so a throw here (a URL that will not parse) is a
+    // missing claim, not an unhandled rejection out of connect().
+    const [claim, tunnelClaim] = await (async () => {
+      const secret = deps.proxyClaimSecret ?? previewTokenSecret(), edgeHost = u.headers.host ?? new URL(u.url).host;
+      if (!secret) return [null, null] as const;
+      return Promise.all([
+        signProxyClaim(secret, edgeHost, client, dst).catch(() => null),
+        signTcpClaim(secret, edgeHost, client, dst).catch(() => null),
+      ]);
+    })().catch(() => [null, null] as const);
+    if (c.socket.data.closed) return;
     let meter: { served(): void; release(): void } | undefined;
     try { meter = deps.reserve?.(u); } catch { return close(c, 'request meter overloaded'); }
-    let ws: WebSocket;
-    // Who connected, and to which address: the edge writes them into a PROXY
-    // line for exposures that ask for one (tcpTunnel.ts).
-    const headers = { ...u.headers, 'x-pt-client': `${plainIp(s.remoteAddress)} ${s.remotePort}`, 'x-pt-dst': `${plainIp(s.localAddress)} ${s.localPort}` };
-    try { ws = new WebSocket(u.url, { headers } as any); }
-    catch (e: any) { meter?.release(); return close(c, `edge unavailable: ${e?.message ?? e}`); }
-    ws.binaryType = 'arraybuffer';
-    c.ws = ws;
-    let opened = false;
-    ws.onopen = () => { opened = true; meter?.served(); if (!c.socket.data.closed) c.socket.resume(); };
-    ws.onmessage = (ev) => { if (typeof ev.data !== 'string') writeToClient(c, new Uint8Array(ev.data as ArrayBuffer)); };
-    ws.onclose = (ev) => { if (!opened) meter?.release(); endAfterFlush(c, `edge closed ${ev.code} ${ev.reason}`); };
-    ws.onerror = () => { if (!opened) meter?.release(); close(c, 'edge error'); };
+    const headers: Record<string, string> = {
+      ...u.headers, 'x-pt-client': client, 'x-pt-dst': dst,
+      ...(claim ? { 'x-pt-proxy-sig': claim } : {}),
+      ...(tunnelClaim ? { 'x-pt-tcp-claim': tunnelClaim } : {}),
+    };
+    let leg: PreparedGuestWebSocket;
+    try {
+      const url = new URL(u.url);
+      leg = await prepareGuestWebSocket(
+        { hostname: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port || 80), pathAndQs: (url.pathname || '/') + url.search, headers, host: headers.host },
+        { maxMessageBytes: EDGE_MAX_MESSAGE_BYTES, pendingBufferBytes: MAX_QUEUED },
+        { budget: deps.budget ?? sandboxProxyWsBudget, sandboxKey: c.binding.sbxId, log: (l) => log(l.replace('[edge-ws]', `[tcp-ingress] :${c.binding.publicPort}`)) },
+      );
+    } catch (e: any) {
+      meter?.release();
+      return close(c, `edge unavailable: ${e?.message ?? e}`);
+    }
+    if (c.socket.data.closed) { meter?.release(); try { leg.close(1000, 'client closed'); } catch {} return; }
+    meter?.served();
+    // The edge leg delivers into the player's socket. -1 tells it the player is
+    // backed up: it stops reading the edge until flushToClient drains it.
+    const sink: any = {
+      data: {},
+      send(d: string | Uint8Array) {
+        if (typeof d === 'string') return 1;   // a tunnel carries binary frames only
+        writeToClient(c, d);
+        return c.socket.data.queued > HIGH_WATER ? -1 : d.byteLength;
+      },
+      close(code: number, reason: string) { endAfterFlush(c, `edge closed ${code} ${reason}`); },
+    };
+    leg.attach(sink);
+    c.leg = leg;
+    c.ws = sink.data.upstream;
+    if (!c.socket.data.closed) c.socket.resume();
   }
 
   function listen(binding: TcpBinding) {
@@ -212,6 +275,12 @@ export function createTcpIngress(deps: TcpIngressDeps) {
 
 // ── the control plane's instance ─────────────────────────────────────────────
 
+/** The partial index predicate (tcpExpose.ts, shared with the allocator). It
+ *  is written into the query below as literal text, never a bind parameter:
+ *  the planner uses a partial index only when it can prove the query implies
+ *  the index predicate. */
+export { TCP_EXPOSURE_JSONPATH };
+
 /** The tcp exposures this control plane serves: its region's, or all of them
  *  on a single-region deployment (PT_REGION unset). */
 export async function listBindingsFromDb(): Promise<TcpBinding[]> {
@@ -219,6 +288,11 @@ export async function listBindingsFromDb(): Promise<TcpBinding[]> {
     SELECT s.id AS sbx_id, s.region AS region, e.key AS port, (e.value->>'public_port')::int AS public_port
       FROM sandboxes s, jsonb_each(coalesce(s.metadata->'exposures', '{}'::jsonb)) e
      WHERE s.deleted_at IS NULL
+       -- The partial index predicate, verbatim (TCP_EXPOSURE_JSONPATH). Without
+       -- it this was a full scan of every sandbox row every refresh: prod
+       -- 2026-10-28, 4,517 ms and 17,922 buffers read from disk to return the one
+       -- sandbox in the fleet with a tcp exposure.
+       AND (s.metadata -> 'exposures') @? '$.* ? (@.protocol == "tcp")'
        -- Skip archived/archiving BEFORE the LATERAL jsonb_each. An archived box
        -- has no VM on its host (its memory image is off-host in S3), so a
        -- connection to its public port cannot be served and cannot wake it:
@@ -235,10 +309,10 @@ export async function listBindingsFromDb(): Promise<TcpBinding[]> {
        -- same rows returned. 'stopped' stays (wake-on-connect at the host edge).
        --
        -- SCOPE: the LISTENER scan only. The public_port ALLOCATOR
-       -- (tcpExpose.ts) runs the same shape but MUST keep archived rows — an
-       -- archived box's port stays reserved so unarchive gets it back — so it is
-       -- deliberately left unchanged. Dropping archived here cannot free a port:
-       -- the allocator, not this query, owns reservation.
+       -- (tcpExpose.ts) states the same index predicate but MUST keep archived
+       -- rows — an archived box's port stays reserved so unarchive gets it
+       -- back — so it has no state clause. Dropping archived here cannot free a
+       -- port: the allocator, not this query, owns reservation.
        AND s.state NOT IN ('archived', 'archiving')
        AND e.value->>'protocol' = 'tcp'
      ORDER BY s.created_at, s.id` as Array<{ sbx_id: string; region: string | null; port: string; public_port: number | null }>;
@@ -275,4 +349,3 @@ export function refreshTcpIngress(): void {
 }
 
 export function stopTcpIngress(): void { instance?.stop(); }
-export const tcpIngressStats = () => instance?.stats() ?? { listeners: 0, connections: 0 };

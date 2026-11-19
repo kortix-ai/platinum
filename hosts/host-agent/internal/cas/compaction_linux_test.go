@@ -23,6 +23,7 @@ func TestMaterializeCompactsTemplateInBackgroundAtomically(t *testing.T) {
 	r := newRig(t, "tpl_compact_background")
 	blob, _ := zeroChunkContent()
 	r.publish(blob)
+	r.stub.fn = alwaysETag(r.fake.etagOf(r.manifest))
 
 	beforeRename := make(chan struct{})
 	releaseRename := make(chan struct{})
@@ -97,6 +98,13 @@ func TestMaterializeCompactsTemplateInBackgroundAtomically(t *testing.T) {
 	// must neither wait for this blocked background rewrite nor launch another.
 	if err := r.m.MaterializeFrom(ctx, r.bucket, r.tplID, r.manifest, r.rootfs, int64(len(blob))); err != nil {
 		t.Fatalf("fresh materialize while compaction is running: %v", err)
+	}
+	freshInfo, err := os.Stat(r.rootfs)
+	if err != nil {
+		t.Fatalf("stat rootfs after fresh materialize: %v", err)
+	}
+	if !os.SameFile(oldInfo, freshInfo) {
+		t.Fatal("fresh materialize replaced the inode while compaction was blocked")
 	}
 	if got := compactCalls.Load(); got != 1 {
 		t.Fatalf("compactions started = %d, want exactly 1", got)
@@ -222,5 +230,41 @@ func assertHoleAt(t *testing.T, path string, from, nextData int64) {
 	}
 	if got < nextData {
 		t.Fatalf("data begins at %d inside expected hole [%d,%d)", got, from, nextData)
+	}
+}
+
+// A compacted template leaves nothing in the page cache: sandboxes reflink it
+// into their own inodes, so its cache would only evict what they use.
+func TestCompactTemplateLeavesTheResultUncached(t *testing.T) {
+	if !holesSupported(t, t.TempDir()) {
+		t.Skip("filesystem under test does not report holes")
+	}
+	path := filepath.Join(t.TempDir(), "rootfs.ext4")
+	content := make([]byte, ChunkSize*4)
+	for i := range content[:ChunkSize*2] {
+		content[i] = byte(i%249 + 1)
+	}
+	if err := os.WriteFile(path, content[:ChunkSize*2], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, int64(len(content))); err != nil {
+		t.Fatal(err)
+	}
+	result, err := compactTemplateFile(context.Background(), path, nil)
+	if result.skipped != "" {
+		t.Skipf("compaction skipped on test filesystem: %s", result.skipped)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, all := residentPages(t, path), len(content)/os.Getpagesize(); got != 0 {
+		t.Fatalf("compacted template: %d of %d pages still cached", got, all)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatal("compacted template differs from the original")
 	}
 }

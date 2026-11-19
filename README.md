@@ -1,220 +1,198 @@
-<p align="center">
-  <img src="pt-cover.png" alt="Platinum" width="100%" />
-</p>
+<div align="center">
 
-<h1 align="center">Platinum</h1>
+<picture><source media="(prefers-color-scheme: dark)" srcset="apps/web/public/brand/platinum-mark-white.svg"><img src="apps/web/public/brand/platinum-mark-black.svg" alt="Platinum" width="48"></picture>
 
-<p align="center">
-  <b>Hardware-isolated sandboxes for developers and AI agents.</b><br/>
-  Bare-metal · self-hosted · one Cloud Hypervisor microVM per sandbox.<br/>
-  <i>CPU sandboxes spawn in ~98 ms (~22 ms warm). GPU sandboxes get a real NVIDIA card via VFIO — 882 imgs/s ResNet50 fp16 on T4 inside the microVM.</i>
-</p>
+<h1>Platinum</h1>
 
-<p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#performance">Performance</a> ·
-  <a href="#gpu-sandboxes-preview">GPU</a> ·
-  <a href="#architecture">Architecture</a> ·
-  <a href="DEPLOY.md">Deploy</a> ·
-  <a href="SECURITY.md">Security</a> ·
-  <a href="TESTED.md">Tested</a>
-</p>
+**Micro-VM sandboxes for untrusted code, on machines you run.**
 
----
+[![npm](https://img.shields.io/npm/v/@platinum-dev/sdk?label=npm&color=black)](https://www.npmjs.com/package/@platinum-dev/sdk)
+[![PyPI](https://img.shields.io/pypi/v/platinum-sdk?label=pypi&color=black)](https://pypi.org/project/platinum-sdk/)
+[![License](https://img.shields.io/badge/license-ELv2-black)](LICENSE)
 
-Drop-in for [E2B](https://e2b.dev/), [Daytona](https://daytona.io/) and [Modal](https://modal.com/), run on your own metal. Each sandbox is a [Cloud Hypervisor](https://www.cloudhypervisor.org/) microVM on stock KVM — the boundary is the hypervisor, not a container runtime.
+[Docs](https://sandbox.platinum.dev) · [Self-hosting](#self-hosting) · [Security](SECURITY.md)
 
-| Piece | Lines | Form |
-|---|---:|---|
-| Control plane (Bun + Hono + Drizzle + Postgres) | **12.7 k** TS | 1 process |
-| Host agent (Go, per sandbox host) | **7.9 k** Go | 1 binary, 24 files |
-| Edge proxy (HMAC preview URLs) | **0.7 k** TS | 1 binary |
-| In-VM agent (vsock RPC) | **0.5 k** Go | 1 binary, 2.8 MB static |
-| **Total product** | **≈ 21.8 k** | **4 binaries** |
+</div>
 
-Postgres is the queue. `cp --reflink=auto` is the storage layer. `systemd-run --scope` is the per-VM isolation. No broker, no service mesh, no Kubernetes.
+## What is Platinum?
 
-## Performance
+Platinum runs AI-generated and other untrusted code in sandboxes on hardware you control. Each sandbox is its own [Cloud Hypervisor](https://www.cloudhypervisor.org/) micro-VM on stock KVM, with its own kernel, so the isolation boundary is the hypervisor, not a kernel shared with other tenants. You drive it from the TypeScript or Python SDK, the `pt` CLI, the HTTP API, or an MCP server.
 
-Two topologies are measured against. Single-box (CP + sandbox host on the same machine) hits the original Cube-class numbers. Split-box (CP on its own box, N sandbox hosts) adds one ~0.3 ms intra-DC RTT + TLS-resumed handshake per guest-side RPC — `/exec` jumps from 4 → 14 ms but warm-claim is unchanged because claim is pure DB work.
+- **Sandboxes:** a full Linux machine per sandbox. Run commands, read and write files, run long-lived processes, open a terminal.
+- **State:** snapshot a sandbox's disk, fork it, or stop it and resume later, with its memory kept when the host can save it.
+- **Volumes:** named file stores that outlive any sandbox. Every change is a commit you can tag, fork or go back to, and many sandboxes can mount one volume at once.
+- **Templates:** build the starting image from a Linux container image (any image with `/bin/sh`) or a declarative spec.
+- **Networking:** signed preview URLs for ports a sandbox exposes, and per-sandbox egress rules.
+- **Secrets:** stored encrypted. The host adds them to outbound HTTPS requests for hosts you allow, so the sandbox never sees the value.
+- **Simple to run:** Postgres is the queue. No message broker, no service mesh, no Kubernetes.
 
-Server-side numbers from a `curl -w` run on the CP itself (Scaleway PAR2, `EM-B130E-NVMe-64G`, 6c AMD EPYC, 60 GB DDR5). Reproduce with `verify/perf-prod.sh` for split-box or `verify/perf-quick.sh` for single-box.
+## Run your first sandbox
 
-| Path | Single-box P50 | Split-box P50 (prod) |
-|---|---:|---:|
-| Warm allocation (DB UPDATE — no network) | **14 ms** | **10 ms** |
-| `/exec` roundtrip (CP → host vsock-rpc proxy → guest) | **4 ms** | **14 ms** |
-| Cold spawn (reflink · TAP · CH boot · vsock up) | 98 ms | 98 ms |
-| First exec, warm path end-to-end | 22 ms | 32 ms |
-| Resume from stop-snap (cold-boot origin) | 309 ms | ~1.2 s |
-| Snapshot (disk point-in-time) | ~0.2 s | ~0.2 s |
-| Fork / clone from snapshot (cold boot of snapshot disk) | ~3.5 s | ~3.5 s |
-| Sustained throughput | 26 sbx/s | 26 sbx/s |
-
-Suna `kortix/computer:0.8.44` (13.6 GB image): warm-claim → health 200 in **~860 ms** end-to-end. From a laptop add ~140 ms WAN RTT + TLS handshake.
-
-### Capacity model
-
-Two-layer cap, so the ticket inventory and the actual cabin pressure are independent levers:
-
-| Knob | Default | Job |
-|---|---:|---|
-| `PT_CPU_OVERCOMMIT` | `5` | ticket ceiling — `cpu_total = physical × 5`. How many `cpu=1` tickets we'll sell. (Was 20×; lowered to 5× after prod Kortix agents measured ~18% real CPU/sandbox.) |
-| `PT_HOST_CPU_REFUSE_PCT` | `85` | failsafe — scheduler refuses placement when host-agent-reported `cpu_used_pct` (from `/proc/stat`, sent every 5 s heartbeat) is above this. Fail-open if metadata missing. |
-
-Empirics from `verify/perf-realapp.sh` + `perf-saturate.sh` (12-core host, 30 sandboxes each running a Python `ThreadingHTTPServer` doing 50 KiB alloc + 200 SHA-256 rounds/req — representative of a "small API endpoint" workload):
-
-| Active fraction | host user-CPU% | p50 | p95 | p99 |
-|---|---:|---:|---:|---:|
-| 10 % (3 of 30 active) | 24 | 11 ms | 26 ms | 30 ms |
-| 33 % (10) | 31 | 12 ms | 28 ms | 35 ms |
-| 66 % (19) | 37 | 11 ms | 27 ms | **97 ms** |
-| 100 % (29) | 31 | 11 ms | 27 ms | 98 ms |
-
-The 5× ticket ceiling is conservative for the agent-sandbox workload (typical active ratio 1–10 %). For always-on web-service customers the soft cliff is around 5–8× active. The 85% real-CPU failsafe protects against runaway mixes without changing the ticket math. Live numbers from `/metrics`:
-
-```
-aec_host_cpu_used_pct{ip="51.159.214.43"} 34.7    # actual
-aec_host_cpu_alloc_ratio{ip="51.159.214.43"} 0.16 # tickets sold
-```
-
-
-### GPU sandboxes (preview)
-
-Spawn a sandbox with one or more passthrough GPUs by setting `gpus`:
-
-```ts
-const sbx = await dn.sandboxes.create({
-  template: "aec-cuda",
-  cpu: 8, ram_mb: 16384, disk_gb: 20,
-  gpus: 1,                        // claims one VFIO-bound GPU; scheduler bin-packs across hosts
-});
-```
-
-The scheduler exposes free capacity at `/v1/gpu/capacity` and `/v1/regions`, and the dashboard's spawn form gates the GPU input on this discovery (so users in regions without GPU hosts never see a knob that would 503). Each sandbox gets the GPU via Cloud Hypervisor's `--device path=/sys/bus/pci/devices/<bdf>,iommu=on` — real PCI passthrough with IOMMU isolation, not vGPU partitioning.
-
-**Verified end-to-end on AWS g4dn.metal** (8× Tesla T4, bare-metal x86, true IOMMU, PyTorch 2.5.1 + CUDA 12.1 baked into the `aec-cuda` template). Numbers from a single sandbox running [`verify/megabench.py`](verify/megabench.py); reproduce with `PT_GPU_TPL=aec-cuda verify/p1-wave12-gpu-real-ml.sh`.
-
-| Workload | Result | vs T4 spec |
-|---|---:|---|
-| Cold-boot incl. nvidia driver + CUDA init | **~66 s + 432 ms** | one-time |
-| `matmul 4096² fp16` (CUDA cores, not Tensor Cores) | **25.9 TFLOPS** | 40% of 65 TF TC peak |
-| `matmul 4096² fp32` | 4.5 TFLOPS | 55% of 8.1 TF peak |
-| `memcopy d2d 1 GiB` | **245 GB/s** | 76% of 320 GB/s peak |
-| **ResNet50 fp16 inference @ batch=64** | **883 imgs/s** (72 ms/batch) | matches A100-class throughput-per-$ |
-| ResNet50 fp16 @ batch=1 (latency) | 163 imgs/s (6.1 ms) | |
-| Attention `Q@Kᵀ + softmax + @V` seq=1024, batch=4, fp16 | 3.92 ms | |
-| Concurrent GPU-sandbox bin-packing | 8 × 1-GPU sandboxes (`verify/p1-wave11`: 9/9 pass) | |
-| Provisioning a fresh GPU host via CP | `POST /internal/admin/providers/:id/provision-host` → ready in ~10 min | |
-
-**Provider abstraction** — `cloud_providers` table holds AES-256-GCM-encrypted IAM creds; `infra/scripts/providers/{aws,scaleway,hetzner}.sh` are the per-cloud dispatchers. The unified `infra/scripts/host-install.sh` brings any provider's bare-metal box into the fleet with one command.
-
-**Spend tracking** — `GET /v1/admin/spend` returns per-host lifetime cost and the fleet's current $/hour and $/day burn rate, sampled every 60 s from each host's `price_per_hour_cents`. Recorded at provision time; for an AWS g4dn.metal box it's $7.82/hour ($187.68/day) on-demand.
-
-**Reaper interaction** — the CP's phantom-running reaper used to kill GPU sandboxes mid-CUDA-init when invm-agent took too long to answer a ping (cuBLAS/cuDNN loading hogs the guest vsock for 5–10 s). Fixed in `apps/api/src/reconciler.ts:198` + `apps/api/src/invmAgent.ts:103` — every in-flight `execInvm` short-circuits the phantom check to "alive", and `last_activity_at` bumps **before** the call so a hanging exec still counts as "user is here." Without this, the CUDA context never tore down cleanly and subsequent sandboxes hit NVRM Xid 140 on init.
-
-## Quick start
+### 1. Install the SDK
 
 ```bash
-npm i @platinum-dev/sdk          # or:  pip install platinum-sdk
+npm i @platinum-dev/sdk      # TypeScript / JavaScript
+pip install platinum-sdk     # Python
 ```
 
-```ts
-import { Platinum } from "@platinum-dev/sdk";
-const dn = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
+### 2. Point it at your control plane
 
-const sbx = await dn.sandboxes.create({ template: "pt-base", type: "ephemeral" });
-await sbx.exec(["uname", "-a"]);
-await sbx.fork();                                            // ~2.5 s (snapshot + clone)
+Platinum is self-hosted: set up a control plane and a sandbox host first ([Self-hosting](#self-hosting)). Then create a key on the dashboard's **API Keys** tab:
+
+```bash
+export PT_API_URL=https://api.example.com
+export PT_TOKEN=<your API key>
+```
+
+### 3. Start a sandbox and run a command
+
+```ts
+import { Platinum } from '@platinum-dev/sdk';
+
+const pt = new Platinum();  // reads PT_API_URL and PT_TOKEN
+// The first create on a new install also builds the default template, which takes a few minutes.
+const sbx = await pt.sandboxes.create({}, { waitForRunning: true, waitTimeoutMs: 600_000 });
+const res = await sbx.exec(['uname', '-r']);
+console.log(res.stdout);  // the guest's own kernel
 await sbx.delete();
 ```
 
-**E2B drop-in:** `E2B_API_URL=$PT_API_URL E2B_API_KEY=$PT_TOKEN` — upstream `@e2b/code-interpreter` works unchanged.
+```python
+from platinum import Platinum
 
-### Working on the control plane
+sbx = Platinum().sandboxes.create(wait_for_running=True, wait_timeout_ms=600_000)
+print(sbx.exec(["uname", "-r"]).stdout)  # the guest's own kernel
+sbx.delete()
+```
 
-Control-plane config is committed to the repo, encrypted with
-[dotenvx](https://dotenvx.com) — one profile per environment, each with its own
-Platinum keypair, shared through the team key vault
-([Dotenv Armor](https://dotenvx.com/armor)) — no key file on your disk:
+Files, processes, preview URLs, volumes, snapshots and forks each have a [guide](https://sandbox.platinum.dev/guides/), in TypeScript and Python.
+
+### 4. CLI and MCP
 
 ```bash
-curl -sfS https://dotenvx.sh/armor | sh   # once per machine
-dotenvx-armor login                       # grants this machine decryption
-cd apps/api && bun install
-bun run env:check        # every profile decrypts, keypairs distinct, no plaintext
-bun run env:pull dev     # .env.local ← the dev profile
-bun run dev              # run the control plane locally
+npm i -g @platinum-dev/cli
+pt mcp init claude     # or cursor / windsurf
 ```
 
-Change a value with `bun run env:set <dev|staging|prod> KEY value` and commit the
-ciphertext — the deploy renders it onto `/etc/platinum.env`, so nobody edits env
-files over SSH. Full runbook: [docs/env-management.md](docs/env-management.md).
-The internal development and promotion flow lives in
-[docs/development-release-runbook.md](docs/development-release-runbook.md).
+## Concepts
 
-## Architecture
+| | |
+|---|---|
+| **Template** | The starting disk for a sandbox, built from a container image or a declarative spec. |
+| **Sandbox** | A running VM made from a template, with its own writable disk, network and kernel. |
+| **Snapshot** | A point-in-time copy of a sandbox's disk. Forks boot from one. |
+| **Volume** | A named, versioned file store that sandboxes mount and that outlives them. |
+| **Host** | A Linux machine with KVM that runs sandboxes. A control plane schedules across many. |
 
-```
-┌──────────────── control plane ────────────────┐
-│  Caddy :443 → Bun :3000                       │
-│   scheduler · warm pool · reconciler          │
-│   billing · webhooks · snapshot signer        │
-│   Postgres (orgs · sandboxes · audit · queue) │
-└────┬──────────────────────────────────────────┘
-     │ mTLS · nft allowlist
-┌────▼────────────────────────── sandbox host ──┐
-│  edge-proxy :80 ⟵ <port>-<sbx>.sbx.<dom>      │
-│  host-agent (Go, root)                        │
-│   ├ cloud-hypervisor per sandbox              │
-│   ├ TAP on pt-br0 (10.42/16) · nft egress   │
-│   ├ XFS reflink rootfs · KSM · S3 archive     │
-│   └ vsock-rpc proxy :18048                    │
-│                                               │
-│  CH → AF_VSOCK :18047 → invm-agent (2.8 MB)   │
-└───────────────────────────────────────────────┘
-```
+## Self-hosting
 
-- **Guest plane:** `virtio-blk` rootfs + hot-attach volumes, `virtio-net` on `pt-br0`, `AF_VSOCK :18047` for control RPC.
-- **Storage:** XFS reflinks → O(1) per-VM rootfs; KSM dedupes guest pages.
-- **Scale:** per-host warm pools, per-region scheduler with two-layer cap (`PT_CPU_OVERCOMMIT=20` ticket ceiling + `PT_HOST_CPU_REFUSE_PCT=85` real-CPU failsafe — see Capacity above), S3-backed cross-host archive.
+A deployment has two parts: a **control plane** (the API, the scheduler and Postgres) on any Linux server, and one or more **sandbox hosts**, Linux machines with KVM that run the VMs. Add hosts to add capacity; the control plane schedules across all of them.
 
-## Deploy
+**1. Start the control plane.** On a fresh Ubuntu server with DNS for your API hostname pointing at it, one command installs Docker, starts the Docker Compose stack, creates your account, an API key and the storage bucket, and prints the command that enrolls a sandbox host:
 
 ```bash
-git clone https://github.com/kortix-ai/platinum /opt/platinum && cd /opt/platinum
-sudo bash infra/01-bootstrap.sh && sudo reboot                          # Postgres + KVM + Bun + hardening
-sudo bash infra/{02-verify,03-network,ch/install,migrate}.sh            # network + CH + schema
-sudo cp infra/systemd/*.service /etc/systemd/system/ && sudo systemctl daemon-reload
-sudo systemctl enable --now platinum-{network,control-plane,host-agent,edge-proxy}
+curl -fsSL https://raw.githubusercontent.com/kortix-ai/platinum/main/infra/compose/install.sh \
+  | bash -s -- --domain api.example.com --email you@example.com --console-domain app.example.com
 ```
 
-Add a sandbox host from the dashboard (super-admin → **Cluster → + add host**):
+Run the host command it prints as root on a KVM machine; the account and API key it prints replace steps 2 and 3 below. [Installation](docs/self-hosting/installation.md) lists the installer's options. By hand, the same stack is:
 
 ```bash
-TOK=htok_…   # mint from the dashboard, or POST /v1/admin/hosts/bootstrap-tokens
-curl -fsSL -H "Authorization: Bearer $TOK" $API/install.sh \
-  | sudo bash -s -- $TOK $API                                          # self-registers in ~5 s
+git clone --branch v0.1.0 https://github.com/kortix-ai/platinum.git && cd platinum/infra/compose
+./setup.sh --domain api.example.com --email you@example.com \
+  --console-domain app.example.com --version 0.1.0
+docker compose up -d
 ```
 
-Full guide + split-box topology + Caddy/TLS in [`DEPLOY.md`](DEPLOY.md).
+`setup.sh` writes `.env` and generates every secret once; `docker compose up -d` pulls the published images (`ghcr.io/kortix-ai/platinum-api` and `platinum-web`). Add `--sbx-domain sbx.example.com` (with wildcard DNS) to turn on preview URLs. Use the same version for the checkout and the images; `--version edge` follows `main` instead. [`infra/compose/README.md`](infra/compose/README.md) covers versions, upgrades, backups and building from source.
 
-## Security
+**2. Enroll a sandbox host.** Mint a one-time install command, then run the `install_command` it prints as root on the host:
 
-Hypervisor boundary (KVM), per-org isolation on every endpoint (21/21 verified), HMAC preview URLs, Ed25519-signed snapshots, mTLS + nft allowlist on CP↔host RPC, AF_VSOCK-only in-VM agent. Threat model in [`SECURITY.md`](SECURITY.md). Reproducible methodology in [`verify/`](verify/) — every script we run ourselves.
-
-## Repo
-
-```
-apps/api/          control plane            (33 files · 12.7 k TS)
-apps/edge/         per-host reverse proxy   (1 file  · 0.7 k TS)
-apps/web/          frontend — landing/dashboard/admin/docs (Next.js, on Vercel)
-hosts/host-agent/  CH lifecycle · vsock-rpc proxy · archive · volumes · GPU (24 files · 7.9 k Go)
-hosts/invm-agent/  in-VM RPC (exec · files · snapshot)                      (0.5 k Go)
-packages/          sdk-ts · sdk-py · cli · mcp
-infra/             bootstrap · network · CH install · systemd units
-verify/            e2e + perf + security scripts (9.1 k bash, all reproducible)
-docs/              quickstart · sandboxes · templates · networking · sdks · LIMITATIONS
+```bash
+source .env    # for ADMIN_TOKEN
+curl -s -X POST "https://api.example.com/v1/admin/hosts/bootstrap-tokens" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"label":"host-1","region":"eu-west"}'
 ```
 
-Apache 2.0. Upstream attribution preserved for Cloud Hypervisor, virtiofsd, and the Linux microVM kernel.
+**3. Sign up** at `https://app.example.com` with the email you gave `setup.sh`. That address can register even though sign-up is invite-only. Then create an API key on the **API Keys** tab.
+
+### Requirements
+
+| | Needs |
+|---|---|
+| Control plane | A Linux server with Docker for the Compose stack. A small VM is enough. |
+| Sandbox hosts | x86_64 Linux with hardware virtualization (`/dev/kvm`); bare metal is recommended. The installer is tested on Ubuntu 24.04 and sets up everything else. |
+| Postgres | Bundled with the Compose stack. |
+| Object storage | Optional. Any S3-compatible store, or the bundled one. Needed for volumes, archives, backups, moving sandboxes between hosts and sharing templates. |
+
+## How it works
+
+| Component | Path | What it does |
+|---|---|---|
+| Control plane | [`apps/api`](apps/api) | The API and scheduler, written in TypeScript on Bun. Postgres holds all state and is the work queue. |
+| Host agent | [`hosts/host-agent`](hosts/host-agent) | A Go service on each sandbox host. Pulls work from the control plane and runs one Cloud Hypervisor VM per sandbox. |
+| In-VM agent | [`hosts/invm-agent`](hosts/invm-agent) | A small static binary inside every sandbox. Serves exec and files to the host over vsock, never over the network. |
+| Edge proxy | [`apps/edge`](apps/edge) | Runs on each host and serves signed preview URLs for ports a sandbox exposes. |
+
+Under the hood:
+
+- **Disks** are copy-on-write clones of a template, so a new sandbox's disk costs almost nothing. Volumes attach as extra block devices.
+- **Networking** gives each VM its own virtual network interface on a host bridge, with egress rules per sandbox.
+- **Isolation** is the hypervisor. VMs run as an unprivileged user, each in its own cgroup. Hosts pull work from the control plane over HTTPS, and the control plane's calls to a host use TLS with a pinned certificate and a token, firewalled to the control plane's address.
+
+Clients and dashboards live in [`packages/`](packages) (TypeScript and Python SDKs, CLI, MCP server) and [`apps/web`](apps/web).
+
+### Repository layout
+
+```text
+apps/api/          control plane: API, scheduler, migrations
+apps/web/          dashboard and docs site
+apps/edge/         edge proxy for preview URLs (runs on each host)
+hosts/host-agent/  host agent (Go)
+hosts/invm-agent/  in-VM agent (Go, static)
+hosts/pt-ka/       guest keepalive baked into templates
+packages/          TypeScript and Python SDKs, CLI, MCP server
+infra/             host installer, systemd units, Docker Compose stack
+docs/              architecture, runbooks and limitations
+verify/            end-to-end checks and benchmarks
+```
+
+## Working on the code
+
+The control plane runs anywhere Bun and Postgres do, so you can develop and test it locally. The host and in-VM agents are Go, and running sandboxes needs a Linux machine with `/dev/kvm`.
+
+```bash
+# Control plane
+cd apps/api
+bun install
+cp .env.example .env.local   # then fill in DATABASE_URL and friends
+bun run db:migrate        # always db:migrate, never db:push
+bun run dev               # http://localhost:3000, hot reload
+bun test
+
+# Go agents
+cd hosts/host-agent && go build ./...
+cd hosts/invm-agent && go build ./...
+```
+
+Schema changes must be backward compatible and applied before the code that reads them. Hand-written SQL in `apps/api/migrations/` is applied separately with `psql -f`.
+
+## Documentation
+
+| Guide | What you will learn |
+|---|---|
+| [Self-hosting with Docker](infra/compose/README.md) | Versions, install, host enrollment, volumes, upgrades, migrations and backups. |
+| [Sandboxes](https://sandbox.platinum.dev/guides/sandboxes) | Create, exec, files, processes, stop and resume. |
+| [Snapshots](https://sandbox.platinum.dev/guides/snapshots) | Snapshots and forks, and what they keep. |
+| [Volumes](https://sandbox.platinum.dev/guides/volumes) | Mounts, sync modes, history, tags and forks. |
+| [Templates](https://sandbox.platinum.dev/guides/templates) | Building templates from images and specs. |
+| [Networking](https://sandbox.platinum.dev/guides/networking) | Preview URLs and egress rules. |
+| [Architecture](https://sandbox.platinum.dev/architecture/) | Components, lifecycle, storage, networking and security. |
+| [Upgrades](https://sandbox.platinum.dev/deployment/upgrades) and [backups](https://sandbox.platinum.dev/deployment/backups) | Running it in production. |
+| [Limitations](docs/LIMITATIONS.md) | What is not supported yet, and measured numbers with their caveats. |
+| [Security](SECURITY.md) | The threat model and how to report a vulnerability. |
+
+## License
+
+Platinum is available under the [Elastic License 2.0](LICENSE): you can read, modify and self-host it, but not offer it to others as a hosted service. The SDKs, CLI and MCP server in `packages/` are MIT.

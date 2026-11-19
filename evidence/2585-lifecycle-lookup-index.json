@@ -1,0 +1,76 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "lifecycle-lookup-index",
+ "pr": 2585,
+ "commit": "b3028ffb87144d31262868b83bbd4957b531e2ea",
+ "claim": "A start or archive completion finds the sandbox's newest one in one index descent (4 buffers) instead of walking the fleet's commands (306 ms, or a 40 s timeout) under a row lock.",
+ "metrics": [
+  {
+   "name": "prod: newest-start lookup for a sandbox whose last start is 1.7 h back, read-only EXPLAIN ANALYZE",
+   "unit": "ms",
+   "before": 306.7,
+   "after": null,
+   "n": 4108,
+   "where": "prod",
+   "window": "2026-11-03T16:05Z/2026-11-03T16:15Z",
+   "source": "ssh pt-cp psql BEGIN READ ONLY ($CLAUDE_JOB_DIR/tmp/sql/hcs2.sql): Index Scan using host_cmd_created_idx, Rows Removed by Filter 4,108, shared hit=5,085 read=418; the same query for a sandbox with 21,917 commands and no start was cancelled at the 40 s statement_timeout"
+  },
+  {
+   "name": "prod: active-session samples running this lookup",
+   "unit": "samples",
+   "before": 48,
+   "after": null,
+   "n": 240,
+   "where": "prod",
+   "window": "2026-11-03T15:59Z/2026-11-03T16:01Z",
+   "source": "pg_stat_activity sampled every 0.5 s for 120 s ($CLAUDE_JOB_DIR/tmp/sql/ash.sql): 48 samples, 45 on IO/DataFileRead"
+  },
+  {
+   "name": "local: lookup buffers under a generic plan at prod's shape, today vs this PR",
+   "unit": "buffers",
+   "before": 274,
+   "after": 4,
+   "n": 575000,
+   "where": "local",
+   "source": "$CLAUDE_JOB_DIR/tmp/sql/life-ab.sql on Postgres 16 (pt-pg16-int), random_page_cost 1.1, plan_cache_mode force_generic_plan: busy sandbox 274 -> 4, sandbox with no start 2,015 -> 3 (Index Only Scan on host_commands_sbx_lifecycle_idx); the index with op still a parameter is not used; index 3,576 kB"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/lifecycleLookup.int.test.ts: answers, literal op, and three generic-plan reads through host_commands_sbx_lifecycle_idx",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55432/platinum_test ~/.bun-142/bin/bun test src/lifecycleLookup.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the lookup's op bound as a parameter (eq(hostCommands.op, op), the old form): 1 pass, 4 fail; the plans read host_commands_sbx_idx (Expected host_commands_sbx_lifecycle_idx)"
+  },
+  {
+   "id": "start/archive/stop completion int suites (6 files)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/hosts.staleDuringStart.int.test.ts src/api/hosts.snapshot-start-retry.int.test.ts src/api/hosts.snapshot-start-completion.int.test.ts src/api/sandboxes.archive-claim.int.test.ts src/api/hosts.stop-causal.int.test.ts src/api/hosts.late-stop-completion.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: they guard the completion semantics the lookup feeds (70 tests)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "b3028ffb87144d31262868b83bbd4957b531e2ea",
+   "result": "pass",
+   "detail": "local: lifecycleLookup.int 5/5 and the six completion suites 70/70 on Postgres 16 and bun 1.4.2; tsc --noEmit reports nothing in src/api/hosts.ts or src/lifecycleLookup.ts",
+   "source": "$CLAUDE_JOB_DIR/tmp/bin/int1.sh apps/api src/lifecycleLookup.int.test.ts (then the six completion files listed in tests[1]); node_modules/.bin/tsc --noEmit -p . | grep -E 'hosts.ts|lifecycleLookup'"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate",
+   "why": "the lane's host_commands is small and young, so the old plan is cheap there; the cost needs prod's 575k-command history. The completion semantics are covered by the 70 int tests"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge, the hand-lane migration and promotion; then a read-only EXPLAIN of the lookup and an active-session sample without it"
+  }
+ ],
+ "rollback": "Revert the commit on main. The index is expand-only and 3.6 MB; drop it CONCURRENTLY in a later contract migration if wanted."
+}

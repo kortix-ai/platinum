@@ -109,9 +109,14 @@ test('SOURCE GUARD: /start and /resume use active states, prior refusal, and sou
     // The neighbour query plus the refusal check after it; not whatever code the
     // route happens to place next.
     const block = src.slice(i, src.indexOf('isGuestIpConflict(sbx.errorMessage)', i) + 40);
-    expect(block).toContain("'running'");
-    expect(block).not.toContain("'stopped'");
     expect(block).toContain('isGuestIpConflict(sbx.errorMessage)');
+    // /start builds the query in ipNeighbourActive, sent out beside its reads;
+    // /resume builds it inline. Either way, the states it counts are the guard.
+    const query = block.includes('ipNeighbourActive(')
+      ? src.slice(src.indexOf('const ipNeighbourActive'), src.indexOf('const earlyNeighbour'))
+      : block;
+    expect(query).toContain("'running'");
+    expect(query).not.toContain("'stopped'");
   }
   const startRelocate = src.slice(src.indexOf('if (mustRelocate)'), src.indexOf('// Re-load to pick up'));
   expect(startRelocate).toContain('excludeHostIds: [sbx.hostId!]');

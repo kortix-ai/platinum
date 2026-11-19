@@ -38,16 +38,17 @@
  * permanently forgave 1,106,212,767 µ$ — 9.5% of wall-clock revenue, about 86x
  * the sub-second floor this file's comments used to call the dominant loss.
  *
- * The sampler now advances the watermark only to the instant it actually
- * billed, so an interval longer than this is settled across consecutive cycles:
- * 900s of debt retired every 60s cycle, i.e. a backlog drains at ~15x
- * wall-clock. What this constant bounds today is the size of ONE settlement —
- * the blast radius of a single bad anchor, and the amount of catch-up any one
- * cycle can put on a customer's bill — not the total ever billed.
+ * What it bounds now is narrower still: an ORDINARY settlement, and the line
+ * past which a settlement counts as catch-up (the sampler's capped= counter).
+ * It no longer decides segment isolation; settlementTruncated does. Catch-up
+ * itself is bounded by billing.max_arrears_secs
+ * (see catchUpCapSecs), not by this. Retiring 900 s of debt per cycle assumed a
+ * 60 s cycle; prod 2026-10-28 had ~12 min cycles while 20 h behind, so the
+ * backlog drained at ~1.3x wall-clock, and every stop/archive/delete flush
+ * wrote off everything past 900 s though it was well inside the arrears bound.
  *
- * The total IS bounded, deliberately and separately, by billing.max_arrears_secs
- * (see MAX_ARREARS_SECS_DEFAULT): past that the excess is written off, counted
- * into platinum_billing_forgiven_secs_total and logged. Explicit and alarmed,
+ * Past billing.max_arrears_secs the excess is written off, counted into
+ * platinum_billing_forgiven_secs_total and logged. Explicit and alarmed,
  * rather than silent and structural.
  */
 export const MAX_SAMPLE_SECS = 900;
@@ -88,11 +89,46 @@ export type SamplePrices = {
  * Archived boxes outnumber live ones by two orders of magnitude and their shape
  * never changes, so settling each one every 60s cycle would multiply the
  * sampler's write load for nothing. They are picked up once their storage
- * watermark is this old instead. Must stay below MAX_SAMPLE_SECS: a settlement
- * that reaches the cap closes its segment as non-uniform, so a cadence at or
- * past it would close and reopen every archived segment on every settlement.
+ * watermark is this old instead.
+ *
+ * Hourly, the unit their price is quoted in. It was 600 s: prod 2026-11-05 had
+ * 66,981 archived candidates against 229 running and 1,523 stopped, so ~112
+ * archived settlements a second, ~97% of the sampler's candidate read (billed
+ * PlanetScale egress, Frankfurt -> Paris) and of its watermark and segment
+ * writes. Hourly is a sixth of that for the same total: every second is still
+ * settled, in one complete settlement (catchUpCapSecs is billing.max_arrears_secs,
+ * 24 h by default), and a delete or unarchive settles the tail since the last
+ * settlement itself (finalizeInterval fromArchived), so nothing waits for the
+ * next one. What moves is when an archived second is debited: within the hour
+ * instead of within ten minutes. The cadence a cycle actually uses is
+ * archivedSettleSecs(), which holds it under the arrears line.
+ *
+ * It no longer has to stay below MAX_SAMPLE_SECS. A settlement that reaches
+ * MAX_SAMPLE_SECS used to be isolated into its own segment, so a cycle that ran
+ * longer than 900 s (prod 2026-10-28: 400-760 s cycles plus the wait) closed and
+ * reopened every archived segment on every settlement, ~2.5 M rows a day. Only
+ * a TRUNCATED settlement (settlementTruncated) is isolated now, and a long but
+ * complete one extends its open segment like any other.
  */
-export const ARCHIVED_SETTLE_SECS = 600;
+export const ARCHIVED_SETTLE_SECS = 3_600;
+
+/** The old cadence, kept where catch-up is capped at MAX_SAMPLE_SECS (see archivedSettleSecs). */
+export const ARCHIVED_SETTLE_SECS_UNBOUNDED = 600;
+
+/**
+ * The archived cadence one sampler cycle uses, given billing.max_arrears_secs.
+ *
+ * An archived interval must never reach either line a settlement is cut at:
+ *   - write-off: past max_arrears_secs the excess is forgiven, so the cadence
+ *     is held to half of it (cycles have run 12 minutes late under load);
+ *   - catch-up cap: with the bound disabled (<= 0) one settlement bills at most
+ *     MAX_SAMPLE_SECS, and an hourly cadence would retire 900 s an hour and fall
+ *     behind for good, so the old 600 s applies there.
+ */
+export function archivedSettleSecs(maxArrearsSecs: number): number {
+  if (!Number.isFinite(maxArrearsSecs) || maxArrearsSecs <= 0) return ARCHIVED_SETTLE_SECS_UNBOUNDED;
+  return Math.max(60, Math.min(ARCHIVED_SETTLE_SECS, Math.floor(maxArrearsSecs / 2)));
+}
 
 /** The per-GB-hour price this state's disk is billed at. */
 export function storagePriceFor(state: string | null | undefined, prices: SamplePrices): number {
@@ -112,12 +148,49 @@ export const num = (v: unknown): number => {
   return Number.isFinite(n) ? n : 0;
 };
 
-/** Seconds between two instants, floored at 0 and capped at MAX_SAMPLE_SECS. */
-export function boundedSecs(fromMs: number, toMs: number): number {
+/** Seconds between two instants, floored at 0 and capped at `capSecs` (MAX_SAMPLE_SECS by default). */
+export function boundedSecs(fromMs: number, toMs: number, capSecs: number = MAX_SAMPLE_SECS): number {
   if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return 0;
   const secs = Math.floor((toMs - fromMs) / 1000);
   if (!Number.isFinite(secs)) return 0;
-  return Math.min(Math.max(secs, 0), MAX_SAMPLE_SECS);
+  return Math.min(Math.max(secs, 0), capSecs);
+}
+
+/**
+ * Did a settlement bill fewer whole seconds than the span it was asked to cover?
+ *
+ * `fromMs` is the base the seconds were billed from and `untilMs` the instant
+ * the settlement could have reached (the sample instant, or the flush's endAt).
+ * True exactly when the cap clipped `secs`: an unclipped settlement bills
+ * floor(span), so the two can only disagree when the cap fired. Whatever is past
+ * `secs` is then either carried into the next settlement or written off, and in
+ * both cases this settlement is not an ordinary continuation of the last one.
+ *
+ * This, and not `secs >= MAX_SAMPLE_SECS`, is what isolates a settlement into
+ * its own 'cap' segment. Since catch-up bills everything inside
+ * billing.max_arrears_secs in one settlement (catchUpCapSecs), a settlement of
+ * 960 s is usually complete: its span equals what it billed to within the
+ * sub-second the next settlement picks up, so it is uniform and apportionable
+ * like any other. Isolating it anyway cost prod two segment writes per archived
+ * box per sampler cycle whenever a cycle ran past 900 s.
+ */
+export function settlementTruncated(fromMs: number, untilMs: number, secs: number): boolean {
+  if (!Number.isFinite(fromMs) || !Number.isFinite(untilMs)) return false;
+  return Math.floor((untilMs - fromMs) / 1000) > secs;
+}
+
+/**
+ * The most ONE settlement may bill when it is catching up: everything inside
+ * billing.max_arrears_secs, so a sandbox that fell behind is current again
+ * after a single settlement instead of retiring MAX_SAMPLE_SECS per cycle.
+ *
+ * With the bound disabled (<= 0) catch-up is unbounded in total, so each
+ * settlement keeps the MAX_SAMPLE_SECS blast radius rather than taking an
+ * arbitrarily old anchor in one lump.
+ */
+export function catchUpCapSecs(maxArrearsSecs: number): number {
+  if (!Number.isFinite(maxArrearsSecs) || maxArrearsSecs <= 0) return MAX_SAMPLE_SECS;
+  return Math.max(MAX_SAMPLE_SECS, Math.floor(maxArrearsSecs));
 }
 
 /**
@@ -136,7 +209,7 @@ export function computeSampleSecs(args: MeterBaseArgs & { sampledAtMs: number })
   return boundedSecs(base, args.sampledAtMs);
 }
 
-export type MeterBaseArgs = {
+type MeterBaseArgs = {
   anchorMs: number | null;
   createdAtMs: number;
   startedAtMs: number | null;

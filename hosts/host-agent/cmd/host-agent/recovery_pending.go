@@ -27,6 +27,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -63,7 +64,8 @@ type pendingVM struct {
 	jailDir   string
 	tap       string
 	ip        string
-	ipOct     int // (hi<<8)|lo, 0 when the address could not be recovered
+	mac       string // the guest NIC's MAC; "" when ip is unknown
+	ipOct     int    // (hi<<8)|lo, 0 when the address could not be recovered
 	firstSeen time.Time
 	attempts  int
 }
@@ -175,12 +177,18 @@ func scanCHProcsWith(procRoot string, readFile func(string) ([]byte, error)) (ma
 		if err != nil {
 			continue
 		}
+		// comm first: it never takes the target's mmap_lock, and it rules out
+		// every process that cannot be a hypervisor before its cmdline is
+		// touched (procread.go).
+		if !procMayBeCH(procRoot, e.Name()) {
+			continue
+		}
 		b, err := readFile(filepath.Join(procRoot, e.Name(), "cmdline"))
 		if err != nil {
 			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
 				continue // exited during the scan
 			}
-			if errors.Is(err, errProcWedged) {
+			if errors.Is(err, errProcWedged) || errors.Is(err, errProcExiting) {
 				continue // inside its own exit: no vCPU runs, nothing to adopt (procread.go)
 			}
 			return nil, false // unreadable is not evidence of death
@@ -208,6 +216,11 @@ func isCHArgv0(argv0 string) bool {
 // chPidForSock reports the hypervisor PID serving apiSock. lookupOK is false
 // when /proc could not be read at all, i.e. pid==0 does NOT mean "dead".
 func chPidForSock(apiSock string) (pid int, lookupOK bool) {
+	if chScopeExact.Load() {
+		if pid, ok := chPidForSockInScope(chProcRoot, chScopeDir, apiSock, procReadFileBounded); ok {
+			return pid, true
+		}
+	}
 	idx, ok := scanCHProcs()
 	if !ok {
 		return 0, false
@@ -229,16 +242,76 @@ func newHeldVM(sandboxID string, pid int) *pendingVM {
 	if pid > 0 {
 		if b, err := procCmdline(strconv.Itoa(pid)); err == nil {
 			p.tap, p.ip = recovery.ParseCHArgvTapIP(string(b))
+			if p.tap == "" && p.ip == "" {
+				// A RESTORED hypervisor (stop-snap resume, restore, warm fork)
+				// has no --net or --cmdline in its argv: its NIC comes from the
+				// config.json it was restored from.
+				p.tap, p.ip = restoreConfigTapIP(strings.Split(strings.TrimRight(string(b), "\x00"), "\x00"))
+			}
 		}
 	}
 	if oct, ok := recovery.IPOct(p.ip); ok {
 		p.ipOct = oct
+		p.mac = guestMAC(oct)
 		ipMu.Lock()
 		usedIPs[oct] = true
 		ipMu.Unlock()
 	}
 	return p
 }
+
+// restoreConfigTapIP reads a restored hypervisor's TAP and guest address from
+// the config.json it was restored from (chRestoreSourceDir). The address is
+// decoded from the NIC's MAC, so only a NIC this host minted yields one
+// (guestMACToIP), the same rule ipFromRestoreConfig applies to reservations.
+func restoreConfigTapIP(fields []string) (tap, ip string) {
+	dir := chRestoreSourceDir(fields)
+	if dir == "" {
+		return "", ""
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return "", ""
+	}
+	var cfg struct {
+		Net []struct {
+			Tap string `json:"tap"`
+			Mac string `json:"mac"`
+		} `json:"net"`
+	}
+	if json.Unmarshal(b, &cfg) != nil {
+		return "", ""
+	}
+	for _, n := range cfg.Net {
+		if a := guestMACToIP(n.Mac); a != "" && n.Tap != "" {
+			return n.Tap, a
+		}
+	}
+	return "", ""
+}
+
+// pendingBindings is the anti-spoof truth for VMs held for recovery: alive and
+// on the bridge, but not in vms[]. Left out, each one's TAP read as an
+// unaccounted bridge port and ensureAntispoof disarmed the whole host, which
+// in turn failed the secrets health gate for every armed sandbox on it. Their
+// TAP and address come from the hypervisor itself (newHeldVM), and the address
+// is reserved for them, so binding it cannot hand another guest's address to
+// this TAP. One held without a known address is left out and still reads as
+// uncovered: arming over its TAP would blackhole it.
+func pendingBindings() []pendingBinding {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	out := make([]pendingBinding, 0, len(pendingVMs))
+	for id, p := range pendingVMs {
+		if p == nil || p.tap == "" || p.ip == "" || p.mac == "" {
+			continue
+		}
+		out = append(out, pendingBinding{id: id, tap: p.tap, ip: p.ip, mac: p.mac})
+	}
+	return out
+}
+
+type pendingBinding struct{ id, tap, ip, mac string }
 
 // handleRecoveryFailure decides what to do with one sandbox whose startup
 // probe failed, and returns 1 if it was held for retry. sockIdx is the
@@ -343,8 +416,10 @@ func adoptPending(id string, v *vmEntry) bool {
 		dropPending(id)
 		return false
 	}
+	markAdoptedUnhydrated(id)
 	trackVM(id, v)
 	dropPending(id)
+	rehydrateAdoptedVM(id)
 	return true
 }
 
@@ -540,3 +615,145 @@ func sandboxBusyElsewhere(id string) bool {
 	defer sbxBusyMu.Unlock()
 	return sbxBusy[id] > 1
 }
+
+// vmLifecycleOps are the commands that bring a sandbox's VM up: from the moment
+// one is dispatched until it returns, the VM it is building is not the control
+// plane's to kill. Kept in step with STALE_DEFER_OPS (apps/api, api/hosts.ts),
+// which holds the same ids back on the control plane's side.
+var vmLifecycleOps = map[string]bool{
+	"sandbox.create":              true,
+	"sandbox.start":               true,
+	"sandbox.resume":              true,
+	"sandbox.restore":             true,
+	"sandbox.restore_from_backup": true,
+	"sandbox.restore_clone":       true,
+	"sandbox.resize_boot":         true,
+	"sandbox.clone":               true,
+}
+
+// vmTeardownOps take a sandbox's VM down and save its volumes on the way: the
+// final commit of every mount, the VM stopped, the devices closed. A stale
+// reap of the same sandbox does that work again in parallel, and its commits,
+// begun with the guest still up, then freeze a guest the teardown has already
+// stopped (vsock gone: seconds per mount) while that mount's close waits, so
+// the control plane keeps the volume closed to new mounts (volume_flushing).
+// The teardown holds the reap off like a boot does. Kept in step with
+// STALE_DEFER_OPS (apps/api, api/hosts.ts).
+var vmTeardownOps = map[string]bool{
+	"sandbox.delete":  true,
+	"sandbox.stop":    true,
+	"sandbox.archive": true,
+}
+
+// bootHoldFallback bounds a boot hold whose command carries no deadline (an
+// older control plane, or a command that did not arrive through the poll loop).
+const bootHoldFallback = 10 * time.Minute
+
+var (
+	sbxBootingMu  sync.Mutex
+	sbxBootingSeq uint64
+	sbxBooting    = map[string]map[uint64]time.Time{} // sandboxID → hold token → held until
+)
+
+// bootHoldUntil is when c stops holding its sandbox against the stale reap: the
+// control plane's own deadline for the command (cmdExecDeadline). Past it the
+// control plane has failed the command and settled the row without this host,
+// so the VM it was building is the stale list's to reclaim again.
+//
+// The hold MUST end on its own. Commands run with no cancellation (dispatch-
+// HostCommand), so a handler wedged in a remount or a materialize returns only
+// once something kills its CH, and the stale reap is that something: a hold
+// that lasted as long as the handler would keep a VM, its TAP, IP, capacity and
+// open volume generation alive for good while another host boots the sandbox.
+func bootHoldUntil(c hostCommand) time.Time {
+	if d, ok := cmdExecDeadline(c); ok {
+		return d
+	}
+	return time.Now().Add(bootHoldFallback)
+}
+
+// holdBootAgainstStaleReap holds a sandbox against the heartbeat's stale reap
+// until `until` or until release is called, whichever comes first, while a
+// vmLifecycleOps command builds its VM. Holds stack: each is released on its own.
+func holdBootAgainstStaleReap(id string, until time.Time) (release func()) {
+	if id == "" {
+		return func() {}
+	}
+	sbxBootingMu.Lock()
+	sbxBootingSeq++
+	tok := sbxBootingSeq
+	if sbxBooting[id] == nil {
+		sbxBooting[id] = map[uint64]time.Time{}
+	}
+	sbxBooting[id][tok] = until
+	sbxBootingMu.Unlock()
+	return func() {
+		sbxBootingMu.Lock()
+		delete(sbxBooting[id], tok)
+		if len(sbxBooting[id]) == 0 {
+			delete(sbxBooting, id)
+		}
+		sbxBootingMu.Unlock()
+	}
+}
+
+// bootHold reports whether a command that brings this sandbox's VM up is
+// running here (held) and, if so, whether every such command is past its
+// deadline (expired). Like sandboxBusy a hold can only delay a reap, never
+// cancel one: the control plane names a stale sandbox on every beat until it is
+// gone, and an expired hold delays nothing.
+func bootHold(id string, now time.Time) (held, expired bool) {
+	sbxBootingMu.Lock()
+	defer sbxBootingMu.Unlock()
+	hs := sbxBooting[id]
+	if len(hs) == 0 {
+		return false, false
+	}
+	for _, until := range hs {
+		if now.Before(until) {
+			return true, false
+		}
+	}
+	return true, true
+}
+
+// sandboxBooting reports whether a live (unexpired) boot hold covers id.
+func sandboxBooting(id string) bool {
+	held, expired := bootHold(id, time.Now())
+	return held && !expired
+}
+
+// staleReap is volReapStaleVM; a variable so the stale-list guard can be tested
+// without a VM.
+var staleReap = volReapStaleVM
+
+// applyStaleList reaps the sandboxes the control plane says this host no longer
+// owns, except one this host is in the middle of booting.
+//
+// Prod node-5, 2026-10-29: sandbox.start resumed sbx_01M63SFM… at 13:07:51 and
+// was remounting its volumes when the 13:08:04 beat listed it as stale. The reap
+// committed its volumes and killed the VM under the start; the remount hit a
+// closed vsock and the start failed with volume_mount_failed. Whatever made the
+// row stale (a delete accepted mid-start, a failed-start flip) is answered after
+// the boot by the boot's own completion or the queued command, and the control
+// plane names the sandbox again on the next beat, so skipping is a deferral.
+func applyStaleList(ids []string) {
+	now := time.Now()
+	for _, sid := range ids {
+		switch held, expired := bootHold(sid, now); {
+		case held && !expired:
+			log.Printf("[host-agent] heartbeat: control plane says %s is stale — NOT reaping, a boot or teardown is in flight on it (re-checked next beat)", sid)
+			continue
+		case held:
+			log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping UNDER a boot still running past the control plane's deadline for it (wedged handler?)", sid)
+			captureErr(errStaleReapWedgedBoot,
+				"stale-reap-wedged-boot", map[string]string{"host": hostID, "sandbox": sid})
+		}
+		log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
+		staleReap(sid)
+	}
+}
+
+// errStaleReapWedgedBoot is the whole message on purpose (the page groups by
+// message); the sandbox goes in the tags.
+var errStaleReapWedgedBoot = errors.New("stale reap under a boot still running past the control plane's deadline for it")

@@ -72,6 +72,7 @@ func TestReshardKeepsLiveDataAndDeadGoesFirst(t *testing.T) {
 
 	// Before the reshard: two nodes.
 	host := ring(a, b)
+	ring2 := ring(a, b, c)
 	var templates, live, dead []string
 	write := func(class, name string, into *[]string) {
 		body := obj(name)
@@ -80,8 +81,16 @@ func TestReshardKeepsLiveDataAndDeadGoesFirst(t *testing.T) {
 		}
 		*into = append(*into, storeTestSHA(body))
 	}
-	for i := 0; i < 8; i++ {
-		write(chunkclass.Template, fmt.Sprintf("template-%d", i), &templates)
+	// Select content-derived keys for the actual endpoints, as in
+	// TestNodeJoinKeepsWarmChunksReachableAndMovesThem. Single-copy snapshots
+	// stay in the first two read nodes after this join, so only a template's
+	// old second copy can leave the read set and exercise a handoff.
+	for i := 0; len(templates) < 8; i++ {
+		name := fmt.Sprintf("template-%d", i)
+		if ring2.Order(storeTestSHA(obj(name)))[0] != c.url {
+			continue
+		}
+		write(chunkclass.Template, name, &templates)
 	}
 	for i := 0; i < 60; i++ {
 		write(chunkclass.SnapMem, fmt.Sprintf("live-%d", i), &live)
@@ -105,7 +114,12 @@ func TestReshardKeepsLiveDataAndDeadGoesFirst(t *testing.T) {
 	}
 
 	// Add node c: each old node hands what it no longer serves to its owner.
-	ring2 := ring(a, b, c)
+	if got := len(a.store.Has(templates)) + len(b.store.Has(templates)); got != 2*len(templates) {
+		t.Fatalf("seeded templates have %d copies, want %d", got, 2*len(templates))
+	}
+	if got := len(c.store.Has(templates)); got != 0 {
+		t.Fatalf("joining node already has %d templates before replication", got)
+	}
 	handed := 0
 	for _, n := range []node{a, b} {
 		res, err := n.store.Replicate(ctx, ring2, n.url)
@@ -127,6 +141,15 @@ func TestReshardKeepsLiveDataAndDeadGoesFirst(t *testing.T) {
 	}
 	if moved != handed {
 		t.Fatalf("handed off %d chunks but %d sit in the moved rank", handed, moved)
+	}
+	// A destination-only read cannot fall back to an old copy or repair it.
+	// Verify stored bytes, not just the ring's predicted placement or counters.
+	joined := ring(c)
+	for _, sha := range templates {
+		body, err := joined.Get(ctx, sha)
+		if err != nil || storeTestSHA(body) != sha {
+			t.Fatalf("template %s not migrated intact to the joining node: err=%v", sha[:12], err)
+		}
 	}
 
 	// Flood every node with read-path fills past its high watermark.

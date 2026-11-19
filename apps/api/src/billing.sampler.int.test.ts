@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
-import { sampleUptime, MAX_SAMPLE_SECS } from './billing';
+import { sampleUptime } from './billing';
 import { setConfig, cfgBool, K } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -98,10 +98,11 @@ dbTest('re-running immediately does not re-bill: the anchor advanced', async () 
   expect(delta).toBeLessThanOrEqual(5 * CPU);
 });
 
-dbTest('a 6h-stale anchor is capped, so an outage cannot retro-bill without bound', async () => {
+dbTest('a 6h-stale anchor is caught up in one cycle; billing.max_arrears_secs bounds it', async () => {
   const id = await seed({ anchorSecsAgo: 6 * 3600 });
   await sampleUptime();
-  expect(await cpuSecs(id)).toBe(MAX_SAMPLE_SECS * CPU);
+  expect(await cpuSecs(id)).toBeGreaterThanOrEqual((6 * 3600 - 2) * CPU);
+  expect(await cpuSecs(id)).toBeLessThanOrEqual((6 * 3600 + 2) * CPU);
 });
 
 dbTest('started_at newer than the anchor truncates the interval (stopped gap not billed as compute)', async () => {

@@ -1,0 +1,117 @@
+{
+  "schemaVersion": 1,
+  "id": "2026-10-25-request-evidence-cpu",
+  "baselineCommit": "1dcbe66e830f1d2d8aa6498fdaa167e90720e720",
+  "scope": "Offline request-evidence aggregation CPU and allocation only; no product/fleet/guest/query/native-reference qualification",
+  "preregistrationSHA256": "eaa4fa9133206b823315f2f2c5b915f6205d49819591bc4856197234cfffbc2e",
+  "source": {
+    "path": "verify/giga/loadlab_metrics.py",
+    "baselineSHA256": "94c00d5ee4fd75090e6cc47752c265480325e2128a4ccaa6b6e794ac60cd96c4",
+    "candidateSHA256": "e78e39efe4cb3b04fd501ac55741dbaeeb8d0c45fc424999fb47a250388aafdf",
+    "publicEvidenceSchemaChanged": false,
+    "inputOrderAndIndependentTimingDenominatorsPreserved": true
+  },
+  "correctness": {
+    "gate": "PASS_LOCAL_COMPONENT",
+    "canonicalOutputByteEquivalence": true,
+    "boundaryMatrixRows": 1296,
+    "randomizedCohorts": 256,
+    "realLoopbackHTTPRequests": 240,
+    "concurrentClients": 6,
+    "inFlightSnapshotComparisons": 8,
+    "attempts": 240,
+    "retryDecisions": 0,
+    "HTTP2xxOracleCorrectnessGoodput": null,
+    "wholeOfflineGigaSuite": {
+      "command": "bun --no-env-file tests/test.ts run giga-harness",
+      "testsRun": 465,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "reportedSeconds": 161.876,
+      "observedToolJob": "bg_819"
+    },
+    "flowContract": {
+      "command": "bun --no-env-file tests/test.ts validate",
+      "journeys": 32,
+      "suites": 44,
+      "explicitGaps": 21,
+      "observedToolJob": "bg_819"
+    },
+    "newPermanentRegression": "mixed outcomes retain independent wall/last-attempt/residual counts and sparse/unavailable tails; invalid durations never erase HTTP outcomes"
+  },
+  "measurement": {
+    "primary": "complete request_evidence processCPU per100000logicalcalls,8operations;fixture generation/imports/serialization excluded",
+    "runtime": "3.14.5 (main, May 10 2026, 10:21:34) [Clang 21.0.0 (clang-2100.0.123.102)]",
+    "platform": "macOS-26.5.1-arm64-arm-64bit-Mach-O",
+    "architecture": "arm64",
+    "normalGC": true,
+    "fixedCompletePairs": 36,
+    "fixedCompleteCalls": 72,
+    "warmupsExcludedFromTimings": 12,
+    "allPairsRetained": true,
+    "scenarios": [
+      {
+        "scenario": "all_success",
+        "completePairs": 12,
+        "medianPairedCpuRatio": 0.6337741475710906,
+        "allFixedPairsRetained": true,
+        "peakAllocationRatio": 0.8836176063583914,
+        "baselineMedianCpuMs": 493.9935,
+        "candidateMedianCpuMs": 312.7855
+      },
+      {
+        "scenario": "mixed",
+        "completePairs": 12,
+        "medianPairedCpuRatio": 0.6340860913317445,
+        "allFixedPairsRetained": true,
+        "peakAllocationRatio": 0.8852563308324022,
+        "baselineMedianCpuMs": 498.726,
+        "candidateMedianCpuMs": 316.722
+      },
+      {
+        "scenario": "refusal_heavy",
+        "completePairs": 12,
+        "medianPairedCpuRatio": 0.6380650859581196,
+        "allFixedPairsRetained": true,
+        "peakAllocationRatio": 0.885275855141021,
+        "baselineMedianCpuMs": 508.8175,
+        "candidateMedianCpuMs": 325.6295
+      }
+    ],
+    "allocator": "separate tracemalloc peaks after inputs exist; no timing credit from instrumented allocation runs",
+    "numberValidityCalls": {
+      "baseline": 2400004,
+      "candidate": 1000004
+    },
+    "rawLedgerSHA256": "cf30ce6232280274f58a3c491b564c87c464659b8b81e6fe92855e1a84c527ad",
+    "independentArithmeticReplayPassed": true
+  },
+  "qualification": {
+    "localAggregationCPUAndAllocationGatesPassed": true,
+    "CPUThreshold": "medianpairedratio<=0.90ineachofall3scenarios",
+    "allocationThreshold": "candidatepeak<=1.05referenceinevery scenario",
+    "score": null,
+    "statisticalWin": false,
+    "productPerformanceWin": false,
+    "nativeClaimReferenceQualified": false,
+    "candidateSQLTimingAuthorized": false,
+    "fleetQualified": false,
+    "guestExecution": false,
+    "liveDeploymentMeasured": false
+  },
+  "limitations": [
+    "Synthetic observation workloads measure only local Python evidence-aggregation CPU/allocation, not API latency, guest correctness, fleet capacity or full end-to-end performance.",
+    "Paired medians are retained point estimates under a fixed local acceptance gate, not a fleet confidence interval or certified statistical WIN.",
+    "Real localhost traffic proves the actual Ctx.req -> Tap -> evidence path, not Platinum guest lifecycle. HTTPsuccess still earns no oracle-correctness goodput.",
+    "No old native-reference failure or frozenC8 evidence was retried, rescored or healed. New acquisition still requires fresh complete pinned correctness and runtime/resource gates.",
+    "Authenticated Development dashboard/live QA remains unexercised without dedicated QA credentials. No personal or Production fallback is permitted."
+  ],
+  "archive": {
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-request-evidence-cpu.tar.xz",
+    "bytes": 24908,
+    "sha256": "a64bcf6dfb66c0e6353a3ec20e26a766d8afd73746c888392148f23d55cda598",
+    "regularMembers": 10,
+    "memberBytes": 225573
+  }
+}

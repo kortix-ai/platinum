@@ -103,7 +103,7 @@ func TestMaterializeContainsChunkWorkerPanic(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "worker panic") {
 		t.Fatalf("materialize error = %v, want contained worker panic", err)
 	}
-	if got := len(materializeInflight); got != 0 {
+	if got := hostSlotsHeld(); got != 0 {
 		t.Fatalf("materialize slots leaked after panic: %d", got)
 	}
 	if _, statErr := os.Stat(r.rootfs); !os.IsNotExist(statErr) {

@@ -22,9 +22,12 @@
 // (runnerKind / hostSupportsRuntime / capabilities) all resolve to today's
 // "every host runs microVMs" behaviour until a second backend lands.
 
-export type RuntimeStatus = 'available' | 'planned' | 'experimental';
+type RuntimeStatus = 'available' | 'planned' | 'experimental';
+// How finished an AVAILABLE runtime is, for people choosing one. Shown, never
+// gated on: status decides whether create boots it; stage only labels it.
+type RuntimeStage = 'beta';
 
-export type BilledUnit = 'cpu' | 'ram' | 'storage' | 'requests';
+type BilledUnit = 'cpu' | 'ram' | 'storage' | 'requests';
 
 // The units src/billing.ts can actually meter. It reads cpu, ram_mb and disk_gb
 // from the sandbox row and nothing else — there is no request counter anywhere
@@ -47,10 +50,10 @@ export const BILLED_UNITS_IMPLEMENTED: ReadonlyArray<BilledUnit> = ['cpu', 'ram'
 // list of these strings would drift, and drift means a host advertising a
 // runner the CP silently drops, or accepting one nothing can run.
 export const RUNNER_KINDS = ['microvm', 'wasm', 'isolate', 'container'] as const;
-export type RunnerKind = typeof RUNNER_KINDS[number];
+type RunnerKind = typeof RUNNER_KINDS[number];
 
 // Isolation boundary — the security/placement story per runtime.
-export type IsolationModel = 'kvm-microvm' | 'wasm-sandbox' | 'v8-isolate' | 'oci-container';
+type IsolationModel = 'kvm-microvm' | 'wasm-sandbox' | 'v8-isolate' | 'oci-container';
 
 // WHERE THE TENANT BOUNDARY ACTUALLY SITS, which is not the same question as
 // what the isolation technology is.
@@ -69,7 +72,7 @@ export type IsolationModel = 'kvm-microvm' | 'wasm-sandbox' | 'v8-isolate' | 'oc
 // below — but prose is not enforceable. Declared here, the scheduler can refuse
 // a placement instead of relying on whoever writes the next backend having read
 // the comment.
-export type TenantBoundary = 'workload' | 'runner';
+type TenantBoundary = 'workload' | 'runner';
 
 // WHERE A WORKLOAD'S DURABLE STATE LIVES WHEN IT IS NOT RUNNING, which decides
 // what stopping costs and whether scaling to zero is safe at all.
@@ -94,13 +97,13 @@ export type TenantBoundary = 'workload' | 'runner';
 // no snapshot of any kind, a replacement started against the same bucket, and
 // the first request rebuilt the cell from object storage in 104 ms with its
 // state intact.
-export type StatePersistence = 'snapshot' | 'replicated' | 'ephemeral';
+type StatePersistence = 'snapshot' | 'replicated' | 'ephemeral';
 
 // How a runtime meters resources. microVM = real vCPU + MiB RAM + GiB disk. A
 // WASM/isolate backend may meter CPU-ms + memory pages + per-request instead,
 // and pack many instances per host. The scheduler's capacity model and
 // billing.ts read this so a new backend doesn't inherit the microVM units.
-export interface ResourceModel {
+interface ResourceModel {
   cpuUnit: 'vcpu' | 'cpu-ms' | 'none';
   memoryUnit: 'mib' | 'pages' | 'none';
   hasPersistentDisk: boolean;                          // writable rootfs/volume that survives stop?
@@ -134,6 +137,7 @@ export interface RuntimeDef {
   key: string;
   label: string;
   status: RuntimeStatus;   // 'available' = bootable now; 'planned' = registered, backend not yet built
+  stage?: RuntimeStage;    // 'beta' = available, still maturing; shown next to the label
   isDefault?: boolean;
   description: string;
   runnerKind: RunnerKind;
@@ -217,13 +221,14 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
   // boundary stays the hypervisor; runnerKind 'isolate' keeps these off every
   // host until one explicitly advertises that runner.
   //
-  // Capabilities measured against celld v0.3.0, 2026-08-27:
+  // Capabilities measured against celld v0.3.0 (2026-08-27) and re-checked on
+  // v0.6.2 (2026-10-19, verify/workers-parity on dev):
   //   pauseResume  /stop keeps the disk, /start COLD-BOOTS: the host skips the
-  //                memory image for a cell (state is in the bucket, the Worker
-  //                version is read at boot). Measured on dev 2026-09-05: API
-  //                says running 1.5 s after /start, celld listening ≈ 2.9 s;
-  //                the "0.99 ms warm read" is celld's DO hibernation inside a
-  //                running node, not this transition.
+  //                memory image for a cell (state is in the bucket) and first
+  //                lets celld hand off (infra/celld/celld-stop.sh). Measured on
+  //                dev 2026-09-05: API says running 1.5 s after /start, celld
+  //                listening ≈ 2.9 s; the "0.99 ms warm read" is celld's DO
+  //                hibernation inside a running node, not this transition.
   //   snapshot     FALSE on purpose — LTX replication already IS a continuous
   //                snapshot; a second VM-level one would be a stale duplicate
   //   exec/pty     a cell is not a shell
@@ -232,7 +237,10 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     key: 'cell',
     label: 'Durable cell',
     status: 'available',
-    description: 'Stateful V8 isolate with a private SQLite database replicated to object storage — implemented, and gated OFF by default: create returns 501 until an operator enables flags.cell_runtime_enabled.',
+    stage: 'beta',
+    // Create answers 501 until an operator enables flags.cell_runtime_enabled.
+    // This text is what a customer reads (GET /v1/runtimes, the dashboard picker).
+    description: 'A stateful V8 isolate for a Worker, with a private SQLite database replicated to object storage. Platinum manages its runner.',
     runnerKind: 'isolate',
     isolation: 'v8-isolate',
     // ONE ORG PER RUNNER. Cells are isolates inside one celld process; an

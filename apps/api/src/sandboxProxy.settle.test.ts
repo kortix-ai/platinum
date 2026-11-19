@@ -65,7 +65,8 @@ bodyBudgetStatsRef = bodyBudgetStats;
 
 afterAll(() => { _resetBodyBudgetForTests(); edge.stop(true); });
 
-const host = '8080-01settle.eu-west.sbx-test.example';
+// A ULID-shaped preview id (sandboxProxy.isSandboxShortId).
+const host = `8080-${'01se77e'.padEnd(26, '0')}.eu-west.sbx-test.example`;
 
 function undeclaredBody(bytes: number): ReadableStream<Uint8Array> {
   let left = bytes;

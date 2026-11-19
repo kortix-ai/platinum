@@ -8,7 +8,7 @@ Run one-shot commands and code snippets inside a sandbox. Use `exec` for command
 
 ## Run a command
 
-`POST /v1/sandboxes/:id/exec` runs one process. The call returns when the process exits or `timeout_ms` fires. The default timeout is 30 s. The maximum is 300 s.
+`POST /v1/sandboxes/:id/exec` runs one process. The call returns when the process exits or `timeout_ms` fires. The default timeout is 30 s. One call can wait about 85 s at most: a larger `timeout_ms` (the field accepts up to 300000) is lowered to what the request can still deliver, and the response then carries `timeout_ms` with the value applied and `timeout_ms_clamped: true`.
 
 For a server, build, watcher, or other task that should outlive the request, use
 a [managed process](processes.md) instead.
@@ -48,14 +48,22 @@ For a working directory, use a shell string: `"cd /workspace && make"`.
 
 ### Background processes
 
-`exec` is for one-shot commands. To keep a server, build, or watcher running,
+`exec` is for one-shot commands, and a background job started with `cmd &` ends with the call. To keep a server, build, or watcher running,
 start a [managed process](processes.md) instead.
+
+To detach a job inside one `exec`, give it its own session and drop its output:
+
+```bash
+pt sandbox exec $ID 'setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &'
+```
+
+Redirect all three streams. The call does not wait on a detached job's open pipes, and drops anything the job writes to them after it returns. To keep the output, send it to a file: `setsid nohup cmd > /tmp/cmd.log 2>&1 < /dev/null &`. Use this form for a server you expose behind a [preview URL](networking.md#use-preview-urls). A [managed process](processes.md) does the same with less to get right: it outlives the call, keeps its output to read later, and stops by handle.
 
 ## Run code
 
 `POST /v1/sandboxes/:id/run-code` runs a code snippet in one call. `lang` is `python` (default), `node`, `bash`, or `sh`.
 
-The matching interpreter must be installed in the sandbox. A missing interpreter exits `127` with empty output and no error, so check `exit_code`. Combined `stdout` + `stderr` over 16 MiB fails the call. Redirect large output to a file and [download it](filesystem.md).
+The matching interpreter must be installed in the sandbox. A missing interpreter exits `127` with empty `stdout` and the reason in `stderr` and `error`, but the call itself succeeds, so check `exit_code`. Combined `stdout` + `stderr` over 16 MiB fails the call, for `exec` and `run-code` alike, with `413 output_too_large` and the limit in `max_bytes`. The command has already run, so sending the call again runs it again. Redirect large output to a file and [download it](filesystem.md).
 
 ```ts
 const r = await sbx.runCode("print(2+2)", { lang: "python" });

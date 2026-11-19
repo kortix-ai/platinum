@@ -57,13 +57,19 @@ func (x logIndex) Build(ctx context.Context, r IndexReq) (IndexResult, error) {
 
 // A drive mount's commits reach the change log after the control plane took
 // them, in commit order, retried through a lost answer; without the policy
-// nothing is appended.
+// nothing is appended. A sub_path mount is no different: the policy alone
+// decides (the control plane grants it from vol_v 7).
 func TestDriveLogAppendsEachCommitInOrder(t *testing.T) {
-	for _, on := range []bool{true, false} {
+	for _, c := range []struct {
+		on  bool
+		sub string
+	}{{true, ""}, {false, ""}, {true, "children/c1"}, {false, "children/c1"}} {
+		on := c.on
 		m, fcp, _ := newFastMount(t, 8*BlockSize, false)
 		cp := &logCP{fastCP: fcp, fail: 1}
 		m.d.cfg.CP, m.d.cfg.Index = cp, logIndex{fakeIndex{pageBytes: 64}}
 		m.st.Policy.DriveLog = on
+		m.st.SubPath = c.sub
 		driveLogRetry = []time.Duration{time.Millisecond, time.Millisecond}
 		ctx := context.Background()
 		var ids []string
@@ -85,12 +91,12 @@ func TestDriveLogAppendsEachCommitInOrder(t *testing.T) {
 		if !on {
 			time.Sleep(50 * time.Millisecond)
 			if got = cp.appended(); len(got) != 0 {
-				t.Fatalf("policy off: appended %d", len(got))
+				t.Fatalf("policy off (subPath %q): appended %d", c.sub, len(got))
 			}
 			continue
 		}
 		if len(got) != 3 {
-			t.Fatalf("appended %d commits, want 3", len(got))
+			t.Fatalf("subPath %q: appended %d commits, want 3", c.sub, len(got))
 		}
 		for i, r := range got {
 			if r.Commit.CommitID != ids[i] || len(r.Entries) != 1 || r.Entries[0].Vid != ids[i] {
@@ -168,12 +174,19 @@ func (c *earlyCP) SubmitCommit(ctx context.Context, r CommitReq) (CommitResp, er
 // A small file's bytes reach the log while the commit is still uploading,
 // before the control plane has answered it; a commit that failed and is
 // retried with the same image does not send them again, and once it lands
-// every entry goes again without data.
+// every entry goes again without data. The same for a sub_path mount.
 func TestDriveLogInlineAppendGoesBeforeTheCommit(t *testing.T) {
+	for _, sub := range []string{"", "children/c1"} {
+		t.Run("subPath="+sub, func(t *testing.T) { testDriveLogInlineEarly(t, sub) })
+	}
+}
+
+func testDriveLogInlineEarly(t *testing.T, sub string) {
 	m, fcp, _ := newFastMount(t, 8*BlockSize, false)
 	cp := &earlyCP{logCP: &logCP{fastCP: fcp}, submitFails: 1}
 	m.d.cfg.CP, m.d.cfg.Index = cp, inlineIndex{fakeIndex{pageBytes: 64}}
 	m.st.Policy.DriveLog = true
+	m.st.SubPath = sub
 	ctx := context.Background()
 	if err := m.writeAt(ctx, bytes.Repeat([]byte{'a'}, 4096), 0); err != nil {
 		t.Fatal(err)

@@ -37,6 +37,9 @@ const (
 // withHTTP2Health turns those checks on for t, which must not have carried a
 // request yet. A transport it cannot configure keeps working without them.
 func withHTTP2Health(t *http.Transport) *http.Transport {
+	// Every control-plane transport comes through here, so this is where they
+	// all learn the origin's direct address (cp_direct.go).
+	t = withCPDirectDial(t)
 	if err := configureHTTP2Health(t, h2ReadIdle, h2PingTimeout, h2WriteTimeout); err != nil {
 		log.Printf("[host-agent] http2 health checks off for a control-plane transport: %v", err)
 	}

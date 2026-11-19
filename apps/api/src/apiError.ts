@@ -83,6 +83,7 @@ export const ErrorCodes = {
   PATH_EXISTS: 'path_exists',
   NOT_A_DIRECTORY: 'not_a_directory',
   NOT_A_FILE: 'not_a_file',
+  DISK_FULL: 'disk_full',
   DIRECTORY_NOT_EMPTY: 'directory_not_empty',
   QUOTA_EXCEEDED: 'quota_exceeded',
   READ_ONLY_MOUNT: 'read_only_mount',
@@ -94,7 +95,7 @@ export const ErrorCodes = {
   INVALID_API_KEY: 'invalid_api_key',
 } as const;
 
-export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes] | string;
+type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes] | string;
 
 // err(c, status, code, message, extra?) — the explicit-code helper. Returns the
 // canonical envelope. Prefer this at call sites over a bare c.json({error}).

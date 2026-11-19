@@ -12,6 +12,7 @@ import {
   fleetCanReapArchives, reapArchiveTarballs, refsResolve,
   type ReapCandidate, type ReapGate,
 } from './archiveTarballReap';
+import { anyLeakReaperOn, storageLeakReapPass } from './storageLeakReap';
 
 // ── BACKUPS OF ARCHIVED SANDBOXES: THE THIRD COPY ────────────────────────────
 //
@@ -41,7 +42,7 @@ import {
 // the row carries complete, current refs that resolve in S3, so RESTORABLE
 // (destruction.ts) stays true through the refs arm and no other sweep ever
 // sees the row as destroyable. A row without refs keeps its backup.
-export type BackupReapCandidate = {
+type BackupReapCandidate = {
   id: string; backupS3Key: string; backupBucket: string | null; sizeBytes: number;
   refs: ReapCandidate['refs'];
 };
@@ -186,9 +187,9 @@ export async function reapArchivedBackups(opts: { dryRun: boolean; limit?: numbe
 // peak) is cleared every hour and a backlog is worked down without one pass
 // holding S3 for hours. Each reaper's own flag still gates it; OFF costs one
 // config read an hour.
-export const RECLAIM_INTERVAL_MS = 60 * 60 * 1000;
+const RECLAIM_INTERVAL_MS = 60 * 60 * 1000;
 export const RECLAIM_BATCH = 500;
-export const RECLAIM_PASS_BUDGET_MS = 20 * 60 * 1000;
+const RECLAIM_PASS_BUDGET_MS = 20 * 60 * 1000;
 
 let reclaimStarted = false;
 let reclaimRunning = false;
@@ -228,16 +229,28 @@ export function startStorageReclaimLoop(isLeader: () => boolean): void {
   reclaimStarted = true;
   const tick = async () => {
     if (reclaimRunning || !isLeader()) return;
-    if (!cfgBool(K.ARCHIVE_REAP) && !cfgBool(K.ARCHIVED_BACKUP_REAP)) return;
+    const redundant = cfgBool(K.ARCHIVE_REAP) || cfgBool(K.ARCHIVED_BACKUP_REAP);
+    const leaks = anyLeakReaperOn();
+    if (!redundant && !leaks) return;
     reclaimRunning = true;
     try {
-      const r = await storageReclaimPass();
-      if (r.tarballs || r.backups) {
-        console.log(`[storage-reclaim] pass: ${r.tarballs} tarball(s), ${r.backups} backup(s), `
-          + `${(r.bytes / 1024 ** 4).toFixed(2)} TiB`);
+      if (redundant) {
+        try {
+          const r = await storageReclaimPass();
+          if (r.tarballs || r.backups) {
+            console.log(`[storage-reclaim] pass: ${r.tarballs} tarball(s), ${r.backups} backup(s), `
+              + `${(r.bytes / 1024 ** 4).toFixed(2)} TiB`);
+          }
+        } catch (e: any) {
+          console.warn(`[storage-reclaim] pass failed: ${e?.message ?? e}`);
+        }
       }
-    } catch (e: any) {
-      console.warn(`[storage-reclaim] pass failed: ${e?.message ?? e}`);
+      // The storage-leak reapers (storageLeakReap.ts): each one's own mode
+      // knob gates it, all OFF as shipped. Its own budget, after the above.
+      if (leaks) {
+        try { await storageLeakReapPass(); }
+        catch (e: any) { console.warn(`[storage-reclaim] leak pass failed: ${e?.message ?? e}`); }
+      }
     } finally {
       reclaimRunning = false;
     }

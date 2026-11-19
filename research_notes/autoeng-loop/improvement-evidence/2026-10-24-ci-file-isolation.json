@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "baseline_main": "96be179c4587eecc353b6beb164351848a3125ad",
+  "integration_base_main": "2eb7449ae18520e6956b9e77a6fac25ff3c77afb",
+  "latest_main_adaptation": {
+    "intervening_runtime_or_schema_changes": [],
+    "intervening_workflow_changes": [".github/workflows/tests.yml"],
+    "preserved_user_commits": [
+      "69cfbb35b7d6fc819fcb8988b3eee8e4471ea556",
+      "2eb7449ae18520e6956b9e77a6fac25ff3c77afb"
+    ],
+    "source_snapshot_scope": "Archive integrated-source records the tested working tree before rebasing. User runner and deadline edits are preserved; exact publication SHA requires fresh native CI."
+  },
+  "prior_release_receipt": "https://github.com/kortix-ai/platinum/pull/1926#issuecomment-6383822910",
+  "purpose": "Per-file test DB isolation; no product billing, charge, retention, cutover or performance change",
+  "captured_failure": {
+    "workflow_run": 40087712620,
+    "job": 120853923260,
+    "file": "apps/api/src/billingCutoverBoundary.int.test.ts",
+    "line": 196,
+    "native_global_straddlers": 2,
+    "own_filter": 0,
+    "original_offending_ids": "NOT_CAPTURED",
+    "original_attribution": "NOT_DEFINITIVELY_PROVABLE_WITHOUT_ORIGINAL_DB"
+  },
+  "mechanism": {
+    "clean": {
+      "native_own": 0,
+      "native_global": 0
+    },
+    "controlled_retained_foreign": {
+      "native_own": 0,
+      "native_global": 2,
+      "foreign_rows_retained": true
+    },
+    "financial_exact_decimal_rows_independently_replayed": [
+      {
+        "scenario": "clean",
+        "org_id": "org_probe_clean_own",
+        "native_cpu_secs": "240",
+        "native_ram_gib_secs": "240",
+        "native_storage_gib_secs": "960",
+        "native_raw_micros": "2899.2000000000000000",
+        "native_segment_micros": "2899.200000",
+        "native_delta_micros": "0.0000000000000000",
+        "exact_quantities_equal": true,
+        "exact_micros_equal": true,
+        "period_org_micros": "2900.000000",
+        "period_user_micros": "2900.000000",
+        "wallet_zero": true,
+        "ledger_rows": "0",
+        "audit_rows": "0"
+      },
+      {
+        "scenario": "ambient",
+        "org_id": "org_probe_ambient_own",
+        "native_cpu_secs": "240",
+        "native_ram_gib_secs": "240",
+        "native_storage_gib_secs": "960",
+        "native_raw_micros": "2899.2000000000000000",
+        "native_segment_micros": "2899.200000",
+        "native_delta_micros": "0.0000000000000000",
+        "exact_quantities_equal": true,
+        "exact_micros_equal": true,
+        "period_org_micros": "2900.000000",
+        "period_user_micros": "2900.000000",
+        "wallet_zero": true,
+        "ledger_rows": "0",
+        "audit_rows": "0"
+      },
+      {
+        "scenario": "ambient",
+        "org_id": "org_probe_ambient_prior_file",
+        "native_cpu_secs": "240",
+        "native_ram_gib_secs": "240",
+        "native_storage_gib_secs": "960",
+        "native_raw_micros": "2899.2000000000000000",
+        "native_segment_micros": "2899.200000",
+        "native_delta_micros": "0.0000000000000000",
+        "exact_quantities_equal": true,
+        "exact_micros_equal": true,
+        "period_org_micros": "2900.000000",
+        "period_user_micros": "2900.000000",
+        "wallet_zero": true,
+        "ledger_rows": "0",
+        "audit_rows": "0"
+      }
+    ],
+    "policy_and_global_verifier": "UNCHANGED"
+  },
+  "runtime": {
+    "os": "Linux",
+    "arch": "arm64",
+    "bun": "1.4.2",
+    "postgres": "16.15",
+    "schema": {
+      "drizzle": 146,
+      "ops": 38,
+      "ledger_dedup": "unique_valid_ready_validated"
+    }
+  },
+  "final_permanent_tests": {
+    "guard": {
+      "passed": 7,
+      "failed": 0,
+      "skipped": 0
+    },
+    "unmodified_billing_boundary": {
+      "passed": 10,
+      "failed": 0,
+      "skipped": 0
+    },
+    "runner": "actual test-files.sh with per-file fresh clone",
+    "log": "complete-native/parent-canonical-targeted.log"
+  },
+  "real_socket_database_scenarios": {
+    "old_runner_sequential": "FAIL_EXPECTED_RETAINED_GLOBAL_MARKER",
+    "fresh_sequential": "2_FILE_PASSES",
+    "fresh_parallel_reuse": "3_FILE_PASSES_2_CONCURRENT_DATABASES_WITH_VERIFIED_OWN_STATE",
+    "fixed_target_alias": "REFUSED_BEFORE_TEST_OR_DDL_DATA_PRESERVED_LEASE_RELEASED",
+    "logs": [
+      "complete-native/parent-slot-isolation.json",
+      "complete-native/parent-alias-refusal.json"
+    ]
+  },
+  "typecheck": {
+    "complete_host_workspace": "completed_without_diagnostics_bun1.3.14_tool_bg622",
+    "initial_native_container": "INVALID_DEPENDENCIES_missing_MCP_SDK_workspace_resolution_239_diagnostics_no_changed_helper_errors",
+    "canonical_native_ci": "PENDING_EXACT_HEAD"
+  },
+  "invalid_or_partial_observations_preserved": {
+    "partial_native_schema": "INVALID_SCHEMA_missing38ops_and_ledger_dedup",
+    "initial_probe_math": "INVALID_EVALUATOR_wrong_CPU_RAM_divisor_preserved_then_fresh_corrected_scenarios",
+    "parent_first_targeted": "17_pass_but_INCOMPLETE_SCHEMA_not_final_qualification",
+    "parent_first_complete_invocation": "INVALID_INVOCATION_duplicate_runner_argument_no_tests_executed",
+    "no_original_failed_sha_rerun": true
+  },
+  "ownership": {
+    "explicit_template_required": true,
+    "namespace": "platinum_test[_lowercase_alphanumeric_segments]",
+    "slot_limit": 4,
+    "target": "same_connection_exact_template_w{slot}",
+    "reset_failure": "file_failed_child_not_started_lease_released",
+    "credentials": "env_only_never_args_or_diagnostics",
+    "dotenv": "not_loaded"
+  },
+  "bundle": {
+    "path": "2026-10-24-ci-file-isolation.tar.gz",
+    "bytes": 14108065,
+    "sha256": "f540f7d708ff195569b220f2b805b77a7261b9d6a1d9dc65c116c75e00dae13c",
+    "manifest": "2026-10-24-ci-file-isolation.tar.manifest.json",
+    "members_byte_verified": 125
+  },
+  "cleanup": {
+    "owned_containers_removed": [
+      "pt-native-boundary-lw89j2i8-pg",
+      "pt-native-boundary-lw89j2i8-bun"
+    ],
+    "owned_network_removed": "pt-native-boundary-lw89j2i8",
+    "owned_temp_root_removed": "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-native-boundary-lw89j2i8",
+    "private_existing_state": "UNTOUCHED"
+  },
+  "qualification_limits": [
+    "Original failed job DB was not captured; controlled reproduction does not identify its original offending rows.",
+    "No dedicated live QA fixture or guest access; no live E2E qualification.",
+    "Linux native proof does not erase captured Darwin Bun1.4.2 framing failure.",
+    "Frozen C8 unchanged; no timing, score, statistical WIN or full-platform pass claim.",
+    "Main host rollout for1926 was blocked; current CP rollout succeeded separately."
+  ],
+  "metrics": []
+}

@@ -1,0 +1,45 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "capacity-planner-ctl-pool",
+ "pr": 2821,
+ "commit": "6fe3c32887a0991f3a01100df08c7096bb7584e2",
+ "claim": "The capacity planner tick runs on the control pool, so user queries never queue behind its multi-second pool_exceeded audit count on a request connection.",
+ "metrics": [
+  {
+   "name": "prod: planner statements on the request pool, 1 s or slower, 24 h",
+   "unit": "runs",
+   "before": 15,
+   "after": 0,
+   "n": 15,
+   "where": "prod",
+   "window": "2026-11-04T11:55Z/2026-11-05T11:55Z",
+   "source": "[db.background.slow] 'on the request pool, outside any request' for the audit_events pool_exceeded count: p50 2,065 ms, max 5,657, 34 s total; after = control pool by construction (int test)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "capacitySampler.int.test.ts::the planner tick waits on the control pool, not on a request connection",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/capacitySampler.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the request-pool default the waiting backend is platinum-cp-{pid}, not platinum-cp-ctl-{pid}"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "6fe3c32887a0991f3a01100df08c7096bb7584e2",
+   "result": "pass",
+   "detail": "capacitySampler.int 8/8; the negative control fails exactly the new test; tsc --noEmit clean",
+   "source": "local bun 1.4.2 against a throwaway postgres:16 with both migration lanes"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: none is possible as a giga check",
+   "why": "the planner is a leader background loop with no API surface; its pool is pinned by the int test, and prod shows it as the absence of its request-pool [db.background.slow] lines after deploy"
+  }
+ ],
+ "rollback": "Revert the PR: the planner tick runs on the request pool again."
+}

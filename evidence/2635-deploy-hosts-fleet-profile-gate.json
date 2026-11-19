@@ -1,0 +1,62 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "deploy-hosts-fleet-profile-gate",
+ "pr": 2635,
+ "commit": "073840dda0524542b2c0c462fbe6e4421cc16e23",
+ "claim": "deploy-hosts refuses a Production host that lacks the fleet's host.env profile before touching it; node-7 rolled four times without any.",
+ "metrics": [
+  {
+   "name": "prod node-7: waitGuestReady p50 while it lacked the profile",
+   "unit": "ms",
+   "before": 617,
+   "after": 363,
+   "n": 78,
+   "where": "prod",
+   "window": "2026-11-04T07:40Z/10:40Z before; 10:44Z/11:07Z after the hand fix",
+   "source": "host-agent [perf] journal on 51.158.248.138 (read-only); fleet hosts 393-413 same window"
+  },
+  {
+   "name": "Production hosts the enforcing gate passes today",
+   "unit": "count",
+   "before": 8,
+   "n": 8,
+   "where": "prod",
+   "window": "2026-11-04T12:0xZ",
+   "source": "dry run of the extracted gate with real read-only ssh to all 8 HOSTS of the Production environment: 6 carry every key, 23.29.127.142 and 45.81.254.124 pass through their exceptions"
+  }
+ ],
+ "tests": [
+  {
+   "id": "infra/test/deploy-hosts-fleet-profile-gate.test.sh",
+   "kind": "unit",
+   "command": "bash infra/test/deploy-hosts-fleet-profile-gate.test.sh",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the gate block does not exist: the test stops at its first check (no gate in deploy-hosts.sh), and node-7's fixture would roll"
+  },
+  {
+   "id": "infra/test/deploy-hosts-secret-carrier.test.sh",
+   "kind": "unit",
+   "command": "bash infra/test/deploy-hosts-secret-carrier.test.sh",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes on main too: the gate writes nothing to the local stderr when the installer is absent"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "073840dda0524542b2c0c462fbe6e4421cc16e23",
+   "result": "pass",
+   "detail": "gate 13/13, every deploy-hosts-*.test.sh and the carry test pass",
+   "source": "local bash run"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "a real Production roll through the gate",
+   "why": "the next deploy-hosts Production dispatch runs it; the dry run above used the same commands"
+  }
+ ],
+ "rollback": "Revert the PR, or set PT_FLEET_PROFILE_GATE=warn for one dispatch."
+}

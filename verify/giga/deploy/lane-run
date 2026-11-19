@@ -1,0 +1,44 @@
+#!/bin/bash
+# lane-run <label> [--wait SECONDS] -- <command...>
+# The ONLY way to use the giga load lane (CP 78.232.61.154 + 2 hosts) exclusively: takes
+# /run/giga-lane.lock and writes who holds it to /run/giga-lane.owner (label, pid, since).
+# Mirrors twin-run; the lane is separate from the twin, so the two never wait for each other.
+#   cat /run/giga-lane.owner        # who has the lane right now
+#   ls /run/giga-lane.waiters/      # who is waiting (one file per waiter: label)
+# Priority (2026-10-17): background scenario PLANS (labels more-*, storm-*, loadcp-*, time-*,
+# continuity-*, cont-*) yield to any other waiter — fix proofs, A/Bs and Load Lab runs a person
+# started — so a 6-hour plan queue can no longer starve a fix proof. Nobody is ever preempted.
+set -u
+label=$1; shift
+wait=1800
+if [ "${1:-}" = "--wait" ]; then wait=$2; shift 2; fi
+[ "${1:-}" = "--" ] && shift
+W=/run/giga-lane.waiters; mkdir -p "$W"
+is_plan() { case "$1" in more-*|storm-*|loadcp-*|time-*|continuity-*|cont-*) return 0;; *) return 1;; esac; }
+echo "$label" > "$W/$$"
+trap 'rm -f "$W/$$"' EXIT
+deadline=$(( $(date +%s) + wait ))
+exec 9>/run/giga-lane.lock
+while :; do
+  left=$(( deadline - $(date +%s) ))
+  if [ "$left" -le 0 ]; then
+    echo "lane busy (held by: $(cat /run/giga-lane.owner 2>/dev/null || echo unknown)); gave up after ${wait}s" >&2
+    exit 75
+  fi
+  if is_plan "$label"; then
+    # yield while a non-plan waiter (alive) is queued
+    higher=""
+    for f in "$W"/*; do
+      [ -e "$f" ] || continue
+      p=${f##*/}; [ "$p" = "$$" ] && continue
+      kill -0 "$p" 2>/dev/null || { rm -f "$f"; continue; }
+      is_plan "$(cat "$f" 2>/dev/null)" || { higher=$(cat "$f"); break; }
+    done
+    if [ -n "$higher" ]; then sleep 20; continue; fi
+  fi
+  if flock -w 20 9; then break; fi
+done
+rm -f "$W/$$"
+printf "%s pid=%s since=%s\n" "$label" "$$" "$(date -u +%FT%TZ)" > /run/giga-lane.owner
+trap "rm -f /run/giga-lane.owner" EXIT
+"$@"

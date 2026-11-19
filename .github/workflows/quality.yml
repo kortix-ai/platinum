@@ -1,7 +1,9 @@
 name: Quality
 
-# Engineering-quality gates — typecheck, lint, vet, fmt, coverage. Everything
-# runs on opted-in PRs and main pushes. PR results are advisory for merging.
+# Engineering-quality gates — typecheck, lint, vet, fmt, coverage. Each job
+# runs on opted-in PRs and main pushes that change what it checks (the
+# `changes` job), and all of them on the nightly schedule and on dispatch.
+# PR results are advisory for merging.
 # Typecheck/lint/vet/fmt failures still report red. Only coverage jobs
 # (api-coverage, route-coverage)
 # stay continue-on-error (informational; ratchet via their MIN_* envs).
@@ -18,41 +20,84 @@ on:
   workflow_dispatch: {}
 
 concurrency:
-  group: quality-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
+  # A late unadmitted opening event must not cancel the labelled admission.
+  group: >-
+    quality-${{ github.ref }}-${{
+      (((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test') ||
+       (github.event.action == 'opened' && !contains(github.event.pull_request.labels.*.name, 'ready-for-test'))) &&
+      github.run_id || 'checks' }}
   cancel-in-progress: true
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
-  api-typecheck:
-    if: &pr_checks >-
+  # Path lanes (infra/ci/test_lanes.py, suite quality): a job runs when a file it
+  # reads changed against the pull request's base or the push's previous head.
+  # These checks are advisory, so the plain path rule; every lane runs when the
+  # base is unknown (schedule, dispatch) or this workflow, the lane table or a
+  # lockfile changed.
+  changes:
+    if: >-
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
        github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    outputs:
+      api: ${{ steps.plan.outputs.api }}
+      edge: ${{ steps.plan.outputs.edge }}
+      sdkpy: ${{ steps.plan.outputs.sdkpy }}
+      web: ${{ steps.plan.outputs.web }}
+      go: ${{ steps.plan.outputs.go }}
+      nft: ${{ steps.plan.outputs.nft }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: plan the lanes
+        id: plan
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'push' && github.event.before || '' }}
+        run: python3 infra/ci/test_lanes.py diff --suite quality --base "$BASE"
+
+  api-typecheck:
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: tsc --noEmit (apps/api)
         working-directory: apps/api
+        # The API check needs ~2.0-2.1 GB of heap (2.24 GB "memory used" in
+        # --extendedDiagnostics); node's default limit here is ~2 GB, so main sat
+        # at the edge and the 2026-11-15 security batch (+3% instantiations) went
+        # over it: "Ineffective mark-compacts near heap limit".
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: bun install && bunx tsc --noEmit
 
   edge-typecheck:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.edge == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: tsc --noEmit (apps/edge)
         working-directory: apps/edge
         run: bun install && bunx tsc --noEmit
 
   sdk-py-typecheck:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.sdkpy == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: { python-version: '3.12' }
       # pyproject.toml claims both modules are `mypy --strict` clean. Nothing
       # enforced that, so the claim had already gone stale once: a `list[...]`
@@ -67,11 +112,12 @@ jobs:
           python -m mypy platinum/__init__.py platinum/aio.py
 
   web:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
       - name: lint + typecheck (apps/web)
         working-directory: apps/web
@@ -88,19 +134,17 @@ jobs:
     # for this report. It runs where the report is read: on ready pull
     # requests (the sticky comment), nightly on main (the lcov artifact) and
     # on demand.
-    if: >-
-      github.event_name != 'push' && (
-      github.event_name != 'pull_request' ||
-      (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
-       github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test')))
-    runs-on: ubuntu-latest
+    # Admission is `changes`'s (skipped unless admitted, and so is this job).
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.api == 'true'
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     continue-on-error: true # informational; ratchet via MIN_COVERAGE below
     permissions:
       contents: read
       pull-requests: write # sticky coverage comment
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum
@@ -116,8 +160,8 @@ jobs:
       DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
       MIN_COVERAGE: '0' # raise to ratchet total line coverage %
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: install + migrate the test DB
         working-directory: apps/api
@@ -132,39 +176,37 @@ jobs:
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
-          # One copy of the migrated database per integration worker, as in
-          # tests.yml's api-int (four: each process may open 17 connections and
-          # the service allows 100).
-          for k in 1 2 3 4; do
-            psql "${DATABASE_URL%/*}/postgres" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE platinum_test_w$k TEMPLATE platinum_test"
-          done
       - name: apps/api per-file coverage
         working-directory: apps/api
-        # The two blocking lanes of tests.yml, run side by side with coverage
-        # on: one bun process per file (mock.module is process-global and leaks
-        # across files), unit files with no database like api-unit, integration
-        # files on their own database copy like api-int. Serially this took
-        # 523 s, the longest job of a pull request. One lcov.info per test file;
-        # a failing file only warns — tests.yml is the correctness gate.
+        # Keep the two blocking lanes and every per-file process/LCOV report,
+        # but share one CPU budget. The old 2-unit/4-integration admission
+        # oversubscribed a 2-CPU runner while setup watchdogs expired.
+        # Run banks in sequence, each bounded by the same CPU count. Integration
+        # files still clone the migrated template; failures remain informational.
         run: |
           cov="$RUNNER_TEMP/cov"
           jobs=$(nproc); [ "$jobs" -le 8 ] || jobs=8
+          int_jobs=$jobs; [ "$int_jobs" -le 4 ] || int_jobs=4
           find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | \
             env -u DATABASE_URL TEST_COVERAGE_DIR="$cov" \
-            bash scripts/test-files.sh "$RUNNER_TEMP/unit" "$jobs" > "$RUNNER_TEMP/unit.log" 2>&1 &
-          unit=$!
+            bash scripts/test-files.sh "$RUNNER_TEMP/unit" "$jobs" > "$RUNNER_TEMP/unit.log" 2>&1 || true
           find src scripts -name '*.int.test.ts' | sort | \
             TEST_COVERAGE_DIR="$cov" \
+            TEST_DATABASE_TEMPLATE_URL="$DATABASE_URL" \
             TEST_SLOT_DATABASE_URL="${DATABASE_URL%/*}/platinum_test_w{slot}" \
             TEST_SERIAL_FILES="src/selfHeal.reuseport.int.test.ts" \
-            bash scripts/test-files.sh "$RUNNER_TEMP/int" 4 > "$RUNNER_TEMP/int.log" 2>&1 || true
-          wait "$unit" || true
+            bash scripts/test-files.sh "$RUNNER_TEMP/int" "$int_jobs" > "$RUNNER_TEMP/int.log" 2>&1 || true
           cat "$RUNNER_TEMP/unit.log" "$RUNNER_TEMP/int.log"
           grep -h '^  FAIL ' "$RUNNER_TEMP/unit.log" "$RUNNER_TEMP/int.log" | sed 's/^  FAIL /::warning::tests failed in /' || true
       - name: merge lcov + check MIN_COVERAGE
         # Runs from apps/api so --all-sources src matches the cwd-relative
         # SF: paths bun wrote during the sweep above.
         working-directory: apps/api
+        # Step-level, not only the job's: a job-level continue-on-error still leaves the job's check RED, and a
+        # red non-required check makes GitHub call the PR 'unstable', which both merge bots refuse (#3141,
+        # 2026-11-09: after an infra rerun of api-int this step found no input and stalled the merge). With
+        # MIN_* at 0 a failure here is a missing input, never a verdict. Drop this when the threshold is raised.
+        continue-on-error: true
         run: |
           bun ../../scripts/merge-lcov.ts \
             --out "$RUNNER_TEMP/cov/merged.info" \
@@ -174,7 +216,7 @@ jobs:
           cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: upload merged lcov
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: api-coverage-lcov
           path: |
@@ -183,7 +225,7 @@ jobs:
           retention-days: 14
       - name: sticky PR coverage comment
         if: always() && github.event_name == 'pull_request'
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         env:
           SUMMARY_PATH: ${{ runner.temp }}/cov/summary.md
         with:
@@ -217,13 +259,14 @@ jobs:
             }
 
   route-coverage:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 15
     continue-on-error: true # report-only; ratchet via MIN_ROUTE_COVERAGE below
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum
@@ -238,16 +281,22 @@ jobs:
     env:
       DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: emit the full route spec (boot the CP — openapi.json is a boot artifact, gitignored)
         working-directory: apps/api
+        # Step-level, not only the job's: a job-level continue-on-error still leaves the job's check RED, and a
+        # red non-required check makes GitHub call the PR 'unstable', which both merge bots refuse (#3141,
+        # 2026-11-09: after an infra rerun of api-int this step found no input and stalled the merge). With
+        # MIN_* at 0 a failure here is a missing input, never a verdict. Drop this when the threshold is raised.
+        continue-on-error: true
         run: |
           set -euo pipefail
           bun install
           bun run db:migrate
-          PORT=3112 bun src/server.ts > "$RUNNER_TEMP/route-cov-boot.log" 2>&1 &
+          # The CP refuses to start without a real ADMIN_TOKEN.
+          ADMIN_TOKEN="$(openssl rand -hex 32)" PORT=3112 bun src/server.ts > "$RUNNER_TEMP/route-cov-boot.log" 2>&1 &
           CP_PID=$!
           cleanup() {
             status=$?
@@ -272,10 +321,11 @@ jobs:
           curl -sf localhost:3112/openapi.json -o openapi.json
       - name: route coverage (apps/api)
         working-directory: apps/api
+        continue-on-error: true # report-only, as above
         run: bun scripts/route-coverage.ts --out route-coverage.json
         env:
           MIN_ROUTE_COVERAGE: "0" # raise to make the gate blocking
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: route-coverage
@@ -283,15 +333,16 @@ jobs:
           retention-days: 14
 
   go-quality:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
         module: [hosts/host-agent, hosts/invm-agent, hosts/pt-ka]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: ${{ matrix.module }}/go.mod
           cache: ${{ matrix.module != 'hosts/pt-ka' }} # pt-ka has no go.sum
@@ -312,11 +363,12 @@ jobs:
   # box. Informational for its first release: promote to blocking (drop
   # continue-on-error) once it has been observed green.
   nft-syntax:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.nft == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: install nftables
         run: sudo apt-get -o DPkg::Lock::Timeout=300 update -qq && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables
       - name: check the agent-generated guard ruleset
@@ -325,9 +377,28 @@ jobs:
         run: sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/l2iso.nft
       - name: check the agent-generated guest-to-host input ruleset
         run: sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/guestinput.nft
-      - name: check the /etc/nftables.conf template from 01-bootstrap.sh
+      - name: check the agent-generated template-build egress ruleset
+        # pt_build_out matches `socket cgroupv2 ... "pt.slice/pt-builds.slice"`,
+        # which nft resolves to a cgroup id even under --check, so the slice
+        # cgroup has to exist on the runner. On a live host it is the cgroup of the
+        # systemd-managed build slice (infra/systemd/pt-builds.slice); here we
+        # just make the directory.
         run: |
-          awk "/^cat > \/etc\/nftables.conf << 'EOF'\$/{flag=1;next} /^EOF\$/{flag=0} flag" \
-            infra/01-bootstrap.sh > /tmp/nftables.conf
-          test -s /tmp/nftables.conf
+          sudo mkdir -p /sys/fs/cgroup/pt.slice/pt-builds.slice
+          sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/buildguard.nft
+      - name: check the /etc/nftables.conf base ruleset and the file setup-vsock-rpc.sh persists
+        # The base ruleset 01-bootstrap.sh installs, then the same file after
+        # setup-vsock-rpc.sh prepends its :18048 block. The script runs with a
+        # stub nft (it only needs `list chain` to report the base default-deny);
+        # the real nft checks the result.
+        run: |
+          sudo nft --check -f infra/scripts/nftables-base.nft
+          stub=$(mktemp -d)
+          printf '#!/bin/sh\ncase "$*" in *"list chain inet platinum_filter input"*) echo "ct state new drop";; esac\nexit 0\n' > "$stub/nft"
+          printf '#!/bin/sh\necho 0\n' > "$stub/id"
+          chmod +x "$stub/nft" "$stub/id"
+          cp infra/scripts/nftables-base.nft /tmp/nftables.conf
+          PATH="$stub:$PATH" PT_VSOCK_RPC_TOKEN=t PT_CP_IP=100.64.0.1 PT_VSOCK_TLS_DIR="$stub/tls" \
+            PT_NFTABLES_CONF=/tmp/nftables.conf PUBLIC_IP=203.0.113.5 bash infra/scripts/setup-vsock-rpc.sh
+          grep -q '^# BEGIN pt-vsock-rpc' /tmp/nftables.conf
           sudo nft --check -f /tmp/nftables.conf

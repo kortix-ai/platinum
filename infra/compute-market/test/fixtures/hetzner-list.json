@@ -1,0 +1,190 @@
+{
+ "server": [
+  {
+   "name": "AX162",
+   "product": {
+    "id": 168971,
+    "key": 168971,
+    "productKey": "ROBOT_1724+ROBOT_1266",
+    "category": "Dedicated Root Server AX",
+    "matrixName": "AX Servers",
+    "link": "https://www.hetzner.com/dedicated-rootserver/ax162/configurator/",
+    "instantAvailable": true,
+    "variationCount": 4
+   },
+   "variations": [
+    {
+     "ram": [
+      {
+       "RealSize": 128,
+       "Size": 128,
+       "SizeUnit": "GB",
+       "Amount": 1,
+       "Generation": "DDR5",
+       "Type": "ECC reg."
+      }
+     ],
+     "drive": [
+      {
+       "RealSize": 3840,
+       "Size": 3.84,
+       "SizeUnit": "TB",
+       "Amount": 2,
+       "Generation": null,
+       "Type": "NVMe",
+       "DCEdition": 1
+      }
+     ]
+    },
+    {
+     "ram": [
+      {
+       "RealSize": 256,
+       "Size": 256,
+       "SizeUnit": "GB",
+       "Amount": 1,
+       "Generation": "DDR5",
+       "Type": "ECC reg."
+      }
+     ],
+     "drive": [
+      {
+       "RealSize": 1920,
+       "Size": 1.92,
+       "SizeUnit": "TB",
+       "Amount": 2,
+       "Generation": null,
+       "Type": "NVMe",
+       "DCEdition": 1
+      }
+     ]
+    },
+    {
+     "ram": [
+      {
+       "RealSize": 256,
+       "Size": 256,
+       "SizeUnit": "GB",
+       "Amount": 1,
+       "Generation": "DDR5",
+       "Type": "ECC reg."
+      }
+     ],
+     "drive": [
+      {
+       "RealSize": 1920,
+       "Size": 1.92,
+       "SizeUnit": "TB",
+       "Amount": 2,
+       "Generation": "Gen4",
+       "Type": "NVMe",
+       "DCEdition": 1
+      },
+      {
+       "RealSize": 15360,
+       "Size": 15.36,
+       "SizeUnit": "TB",
+       "Amount": 2,
+       "Generation": "Gen4",
+       "Type": "NVMe",
+       "DCEdition": 1
+      }
+     ]
+    },
+    {
+     "ram": [
+      {
+       "RealSize": 512,
+       "Size": 512,
+       "SizeUnit": "GB",
+       "Amount": 1,
+       "Generation": "DDR5",
+       "Type": "ECC reg."
+      }
+     ],
+     "drive": [
+      {
+       "RealSize": 3840,
+       "Size": 3.84,
+       "SizeUnit": "TB",
+       "Amount": 4,
+       "Generation": null,
+       "Type": "NVMe",
+       "DCEdition": 1
+      }
+     ]
+    }
+   ],
+   "priceData": {
+    "price": 614,
+    "hourPrice": 0.984,
+    "setupPrice": 304,
+    "maxPrice": 614,
+    "ipPrice": {
+     "Monthly": 1.7,
+     "Hourly": 0.0027,
+     "Amount": 1
+    }
+   },
+   "cpuData": {
+    "cpu": "AMD EPYC\u2122 9454P",
+    "cpuName": "AMD EPYC\u2122 9454P 48-Core Genoa (Zen4) incl. Simultaneous Multithreading",
+    "cores": 48,
+    "threads": 96,
+    "cpuBenchmark": 0,
+    "cpuGeneration": "Genoa (Zen4)",
+    "frequency": 2.75
+   },
+   "gpuData": null,
+   "details": {
+    "traffic": "Unlimited",
+    "bandwidth": 1000,
+    "bandwidthMax": 1000,
+    "countries": [
+     {
+      "name": "Germany",
+      "shortcode": "de"
+     },
+     {
+      "name": "Finland",
+      "shortcode": "fi"
+     }
+    ],
+    "datacenter": {
+     "FSN1": {
+      "datacenter": "FSN1",
+      "countryShortCode": "de",
+      "locationId": 2
+     },
+     "HEL1": {
+      "datacenter": "HEL1",
+      "countryShortCode": "fi",
+      "locationId": 5
+     }
+    }
+   },
+   "filterData": {
+    "ramMin": 128,
+    "ramMax": 512,
+    "ramEcc": true,
+    "driveMin": 1920,
+    "driveMax": 15360,
+    "driveAmount": 4,
+    "driveCountDetailed": {
+     "HDD": 0,
+     "SATA": 0,
+     "NVMe": 4
+    },
+    "driveSizeDetailed": {
+     "HDD": 0,
+     "SATA": 0,
+     "NVMe": 3840
+    }
+   },
+   "specials": [
+    "IPv4",
+    "ECC"
+   ]
+  }
+ ]
+}

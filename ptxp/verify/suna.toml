@@ -1,0 +1,25 @@
+# ptxp verify recipe: kortix-ai/suna (docs/internal/ptxp-devflow-kortix.md, suna).
+# Every command runs as dev in a login shell in the repo's folder on the box;
+# exit 0 is a pass, the last line it prints is the detail. `repair` runs once
+# when the check failed (ptxp verify --fix), then the check runs again.
+match = ["kortix-ai/suna", "suna"]
+
+[[check]]
+name = "worktree preflight"
+run = "pnpm worktree doctor"
+repair = "pnpm worktree doctor --yes"
+timeout = 180
+
+[[check]]
+name = "services"
+run = "docker info >/dev/null 2>&1 && echo Docker answers || { echo Docker does not answer; exit 1; }"
+action = "ptxp upgrade   (an image without Docker's kernel modules needs a new box: ptxp image --rebuild)"
+
+[dev]
+start = "pnpm dev"
+url = "http://127.0.0.1:8008/v1/health"
+timeout = 420
+
+[test]
+run = "bun test scripts/worktree/__tests__"
+timeout = 300

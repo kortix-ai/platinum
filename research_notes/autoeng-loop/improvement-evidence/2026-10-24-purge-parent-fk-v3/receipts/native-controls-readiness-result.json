@@ -1,0 +1,85 @@
+{
+  "status": "PASS_CORRECTNESS_ONLY_PENDING_PARENT_COMPARISON_APPROVAL",
+  "acceptedPerformanceWin": false,
+  "base": "378248fa9e384da155f1d551fca3ba6c84228aca",
+  "unpublishedCandidateCommit": "53d2db8fd",
+  "nativeControl": {
+    "firstActualPurgeAndSharedNativeValidatorPass": true,
+    "returnedParents": 19,
+    "actualMutationRows": 1,
+    "separateReadbackRows": 1,
+    "beforeNativeText": "2026-10-24 00:28:51.958732+00",
+    "afterNativeText": "2026-10-24 00:28:51.958733+00",
+    "beforeNativeJSON": "2026-10-24T00:28:51.958732+00:00",
+    "afterNativeJSON": "2026-10-24T00:28:51.958733+00:00",
+    "exactlyOneMicrosecond": true,
+    "sameNativeMillisecond": true,
+    "sameValidatorRejected": "child/foreign row mismatch",
+    "expectedRejection": "child/foreign row mismatch",
+    "auditUnchanged": true,
+    "cleanup": {
+      "name": "pfkv3_precision_control_native_text",
+      "absent": true
+    }
+  },
+  "mandatoryWindow": {
+    "actualPrepMs": 9260.699306999999,
+    "deliberateDelayMs": 6002.041286000001,
+    "nativeClone": {
+      "sql": "CREATE DATABASE \"pfkv3_native_delayed_readiness_fixed_0\" TEMPLATE pfkv3_template STRATEGY FILE_COPY",
+      "strategy": "FILE_COPY",
+      "began": 30.108785,
+      "completed": 1617.015672,
+      "nativePrePostCheckpointWait": true
+    },
+    "nativeCheckpointCountDeltaBeforeWarmup": 2,
+    "nativeCheckpointBeforeWarmup": true,
+    "allBeforeWindowTelemetryOutsideClock": true,
+    "afterWindowTelemetryOutsideClock": true,
+    "windowMs": 5006.6513350000005,
+    "writes": 40,
+    "parents": 19,
+    "allExactOracles": true,
+    "overlappingActualWrites": [
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34
+    ],
+    "early": 0,
+    "late": 0,
+    "completionLate": 0,
+    "diagnosticWriteP95Ms": 10.897467000000688,
+    "latencyQualification": "UNQUALIFIED_DIAGNOSTIC_CORRECTNESS_ONLY",
+    "sampleCleanup": [
+      {
+        "name": "pfkv3_native_delayed_readiness_fixed_0",
+        "absent": true
+      }
+    ]
+  },
+  "oldControlUnchanged": "SETUP_INVALID zero-row timestampCAS, originalarraysmissing; badcommittedmutationclaimcorrected in native-text-bind-source-amendment.json; no oldrescore.",
+  "candidatePhysicallyBuilt": false,
+  "comparativeTimingApproved": false
+}

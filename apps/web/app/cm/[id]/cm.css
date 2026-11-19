@@ -1,0 +1,64 @@
+/* platinum.dev/cm/<id>: a card's page in the landing's own language (README band, h1, body, code block, tokens
+   --pt-*, --pt-hair; square like the rest of the site), on one quiet column: owner, "nothing distracting".
+   Two choices with the quickstart right under them (owner: "flow"); the card's photo on desktop.
+   Only the column, the action cells and the footer are styled here. */
+.landing-root.pt-cm { min-height: 100svh; display: flex; flex-direction: column; background: var(--pt-950); }
+.landing-root .pt-cm-top, .landing-root .pt-cm-col, .landing-root .pt-cm-foot {
+  width: 100%; max-width: 1168px; margin: 0 auto; padding-left: 24px; padding-right: 24px;
+}
+.landing-root .pt-cm-top { height: 60px; display: flex; align-items: center; }
+.landing-root .pt-cm-col { flex: 1 0 auto; padding-top: 48px; padding-bottom: 32px; }
+.landing-root .pt-cm-h1 span { text-wrap: balance; }   /* "Your longest / Function call.", never a lone "call." */
+.landing-root .pt-cm-h1.long { font-size: clamp(30px, 4.2vw, 52px); }
+.landing-root .pt-cm-actions { display: grid; grid-template-columns: 1fr; gap: 12px; }
+/* page line -> 32 px -> the three choices -> 24 px -> the quickstart -> Open the dashboard: one flow. */
+.landing-root .pt-cm-line { margin: -24px 0 32px; }
+/* One column up to 1023 px (720 px wide, photo hidden); from 1024 px a 560 px column with the card's photo on
+   the right, its top on the h1's top. Book and Email side by side from 768 px, the quickstart always open below. */
+.landing-root .pt-cm-grid { display: grid; grid-template-columns: minmax(0, 720px); }
+.landing-root .pt-cm-photo { display: none; margin: 0; }
+@media (min-width: 1024px) {
+  .landing-root .pt-cm-grid { grid-template-columns: minmax(0, 560px) minmax(0, 1fr); gap: 72px; align-items: start; }
+  .landing-root .pt-cm-h1, .landing-root .pt-cm-h1.long { font-size: clamp(32px, 3.1vw, 44px); }
+  .landing-root .pt-cm-photo { display: grid; gap: 12px; justify-items: end; }
+  .landing-root .pt-cm-addr { display: none; }   /* two even cells in 560 px: the address stays in the drafted email */
+  .landing-root .pt-cm-photo img {
+    display: block; width: 100%; max-width: 480px; height: auto; aspect-ratio: 1320 / 1580; object-fit: cover;
+    border: var(--pt-hair); filter: grayscale(1) contrast(1.05);
+  }
+  .landing-root .pt-cm-photo figcaption {
+    width: 100%; max-width: 480px;
+    font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+    font-size: 10px; letter-spacing: .22em; text-transform: uppercase; color: var(--pt-500);
+  }
+}
+.landing-root .pt-cm-or { margin: 28px 0 12px; }
+@media (min-width: 768px) { .landing-root .pt-cm-actions:has(> :nth-child(2)) { grid-template-columns: 1fr 1fr; } }
+.landing-root .pt-cm-act {
+  display: grid; gap: 8px; align-content: center; min-height: 72px; padding: 16px 18px;
+  border: var(--pt-hair); color: var(--pt-100); background: transparent; text-decoration: none;
+  transition: border-color .16s ease, background .16s ease;
+}
+.landing-root .pt-cm-act:hover { border-color: var(--pt-machined); }
+.landing-root .pt-cm-act:focus-visible { outline: 1px solid var(--pt-100); outline-offset: 3px; }
+.landing-root .pt-cm-act.primary { background: var(--pt-100); color: var(--pt-950); border-color: var(--pt-100); }
+.landing-root .pt-cm-act.primary:hover { background: var(--pt-50); }
+.landing-root .pt-cm-act-t {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 12px; font-weight: 500; letter-spacing: .18em; text-transform: uppercase;
+}
+.landing-root .pt-cm-act-t span { margin-left: 8px; }
+.landing-root .pt-cm-act-s {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 11px; letter-spacing: .06em; opacity: .68;
+}
+.landing-root .pt-cm-dash { display: inline-block; margin-top: 20px; }
+.landing-root .pt-cm-foot {
+  position: relative; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding-top: 24px; padding-bottom: 32px;
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--pt-400);
+}
+.landing-root .pt-cm-foot::before { content: ''; position: absolute; top: 0; left: 24px; right: 24px; border-top: var(--pt-hair); }
+.landing-root .pt-cm-foot a { color: var(--pt-400); text-decoration: none; }
+.landing-root .pt-cm-foot a:hover { color: var(--pt-100); }

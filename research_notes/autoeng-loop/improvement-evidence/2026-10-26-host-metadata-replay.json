@@ -1,0 +1,56 @@
+{
+  "archive_sha256": "c24d1afdf35d0cfd601c2bb33ecb095da5b1bc3e14e97963a9978c4bf915ff25",
+  "raw_member_sha256": "e09b0d24f6fc1a26464f0facfe0d9e860984325cb72a91f82223c4ddd6595ea8",
+  "method": "jq independent raw-sample sorting, nearest-rank p50/p95 indices149/284 at n300, no new database queries",
+  "query": "{raw_n:(.samples|length),unique_keys:(.samples|unique_by(.scenario,.pair,.arm)|length),groups:(.samples|group_by(.scenario,.arm)|map({scenario:.[0].scenario,arm:.[0].arm,n:length,p50_ms:(map(.wall_ms)|sort|.[149]),p95_ms:(map(.wall_ms)|sort|.[284])}))}",
+  "result": {
+    "raw_n": 1800,
+    "unique_keys": 1800,
+    "groups": [
+      {
+        "scenario": 1024,
+        "arm": "candidate",
+        "n": 300,
+        "p50_ms": 0.20620800000000372,
+        "p95_ms": 0.24170799999996007
+      },
+      {
+        "scenario": 1024,
+        "arm": "reference",
+        "n": 300,
+        "p50_ms": 0.20524999999997817,
+        "p95_ms": 0.23995800000000145
+      },
+      {
+        "scenario": 16384,
+        "arm": "candidate",
+        "n": 300,
+        "p50_ms": 0.2526250000000232,
+        "p95_ms": 0.2844159999999647
+      },
+      {
+        "scenario": 16384,
+        "arm": "reference",
+        "n": 300,
+        "p50_ms": 0.2990419999999858,
+        "p95_ms": 0.34550000000001546
+      },
+      {
+        "scenario": 65536,
+        "arm": "candidate",
+        "n": 300,
+        "p50_ms": 0.2762920000000122,
+        "p95_ms": 0.31208299999991596
+      },
+      {
+        "scenario": 65536,
+        "arm": "reference",
+        "n": 300,
+        "p50_ms": 0.47345899999993435,
+        "p95_ms": 0.5292500000000473
+      }
+    ]
+  },
+  "all_six_distributions_match_producer": true,
+  "payload_equivalence_scope": "producer assertions per paired query plus actual route and HTTP consumer proofs; no independent reconstruction of unretained per-query returned rows"
+}

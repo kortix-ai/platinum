@@ -904,6 +904,384 @@
       "when": 1792152651662,
       "tag": "0137_sandbox_env_derived",
       "breakpoints": true
+    },
+    {
+      "idx": 138,
+      "version": "7",
+      "when": 1792198101198,
+      "tag": "0138_vol_drive_log_subdir",
+      "breakpoints": true
+    },
+    {
+      "idx": 139,
+      "version": "7",
+      "when": 1792200407774,
+      "tag": "0139_vol_sub_current",
+      "breakpoints": true
+    },
+    {
+      "idx": 140,
+      "version": "7",
+      "when": 1792268614953,
+      "tag": "0140_vol_node_replicas",
+      "breakpoints": true
+    },
+    {
+      "idx": 141,
+      "version": "7",
+      "when": 1792305149570,
+      "tag": "0141_volume_directory",
+      "breakpoints": true
+    },
+    {
+      "idx": 142,
+      "version": "7",
+      "when": 1792320124440,
+      "tag": "0142_sandbox_spawn_admissions",
+      "breakpoints": true
+    },
+    {
+      "idx": 143,
+      "version": "7",
+      "when": 1792331108952,
+      "tag": "0143_vol_seq_stream",
+      "breakpoints": true
+    },
+    {
+      "idx": 144,
+      "version": "7",
+      "when": 1792340481875,
+      "tag": "0144_vol_chunk_catalog",
+      "breakpoints": true
+    },
+    {
+      "idx": 145,
+      "version": "7",
+      "when": 1792618408825,
+      "tag": "0145_inference_requests",
+      "breakpoints": true
+    },
+    {
+      "idx": 146,
+      "version": "7",
+      "when": 1792622314707,
+      "tag": "0146_inference_request_phases",
+      "breakpoints": true
+    },
+    {
+      "idx": 147,
+      "version": "7",
+      "when": 1792705703200,
+      "tag": "0147_auth_invalidations",
+      "breakpoints": true
+    },
+    {
+      "idx": 148,
+      "version": "7",
+      "when": 1792719097621,
+      "tag": "0148_bauth_invitation_created_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 149,
+      "version": "7",
+      "when": 1792720860279,
+      "tag": "0149_sandbox_org_live_count",
+      "breakpoints": true
+    },
+    {
+      "idx": 150,
+      "version": "7",
+      "when": 1792773270640,
+      "tag": "0150_cell_states",
+      "breakpoints": true
+    },
+    {
+      "idx": 151,
+      "version": "7",
+      "when": 1792780086556,
+      "tag": "0151_sandbox_cells",
+      "breakpoints": true
+    },
+    {
+      "idx": 152,
+      "version": "7",
+      "when": 1792780086557,
+      "tag": "0152_sandbox_worker_associations",
+      "breakpoints": true
+    },
+    {
+      "idx": 153,
+      "version": "7",
+      "when": 1792798792590,
+      "tag": "0153_sandbox_deletion_storage_audit",
+      "breakpoints": true
+    },
+    {
+      "idx": 154,
+      "version": "7",
+      "when": 1792801315120,
+      "tag": "0154_sandbox_parent_fk",
+      "breakpoints": true
+    },
+    {
+      "idx": 155,
+      "version": "7",
+      "when": 1792980000000,
+      "tag": "0155_vol_mount_given",
+      "breakpoints": true
+    },
+    {
+      "idx": 156,
+      "version": "7",
+      "when": 1793000000000,
+      "tag": "0156_vol_replica_given",
+      "breakpoints": true
+    },
+    {
+      "idx": 157,
+      "version": "7",
+      "when": 1793137385094,
+      "tag": "0157_vol_async_index_rpo",
+      "breakpoints": true
+    },
+    {
+      "idx": 158,
+      "version": "7",
+      "when": 1793137445094,
+      "tag": "0158_vol_exclusive_mounts",
+      "breakpoints": true
+    },
+    {
+      "idx": 159,
+      "version": "7",
+      "when": 1793141461898,
+      "tag": "0159_sandbox_scratch_disks",
+      "breakpoints": true
+    },
+    {
+      "idx": 160,
+      "version": "7",
+      "when": 1793304000000,
+      "tag": "0160_volume_billing_record_noop_unlocked",
+      "breakpoints": true
+    },
+    {
+      "idx": 161,
+      "version": "7",
+      "when": 1793308076825,
+      "tag": "0161_residential_proxy_meter",
+      "breakpoints": true
+    },
+    {
+      "idx": 162,
+      "version": "7",
+      "when": 1793317080356,
+      "tag": "0162_volume_create_ms",
+      "breakpoints": true
+    },
+    {
+      "idx": 163,
+      "version": "7",
+      "when": 1793386366684,
+      "tag": "0163_volume_billing_close_unlocked",
+      "breakpoints": true
+    },
+    {
+      "idx": 164,
+      "version": "7",
+      "when": 1793547549548,
+      "tag": "0164_volume_mounts_optional",
+      "breakpoints": true
+    },
+    {
+      "idx": 165,
+      "version": "7",
+      "when": 1793558847771,
+      "tag": "0165_billing_feed_storage_internal_costs",
+      "breakpoints": true
+    },
+    {
+      "idx": 166,
+      "version": "7",
+      "when": 1793604850940,
+      "tag": "0166_volume_commit_uploads",
+      "breakpoints": true
+    },
+    {
+      "idx": 167,
+      "version": "7",
+      "when": 1793659224317,
+      "tag": "0167_sandbox_relocation_origin",
+      "breakpoints": true
+    },
+    {
+      "idx": 168,
+      "version": "7",
+      "when": 1793663188014,
+      "tag": "0168_capacity_plan",
+      "breakpoints": true
+    },
+    {
+      "idx": 169,
+      "version": "7",
+      "when": 1793669450586,
+      "tag": "0169_pool_admit_one_snapshot",
+      "breakpoints": true
+    },
+    {
+      "idx": 170,
+      "version": "7",
+      "when": 1793802995535,
+      "tag": "0170_sandboxes_autovacuum",
+      "breakpoints": true
+    },
+    {
+      "idx": 171,
+      "version": "7",
+      "when": 1793825225510,
+      "tag": "0171_vol_durability",
+      "breakpoints": true
+    },
+    {
+      "idx": 172,
+      "version": "7",
+      "when": 1793895154740,
+      "tag": "0172_volume_mounts_rpo_override",
+      "breakpoints": true
+    },
+    {
+      "idx": 173,
+      "version": "7",
+      "when": 1793898753210,
+      "tag": "0173_archive_drop_memory",
+      "breakpoints": true
+    },
+    {
+      "idx": 174,
+      "version": "7",
+      "when": 1793903496948,
+      "tag": "0174_promo_claim",
+      "breakpoints": true
+    },
+    {
+      "idx": 175,
+      "version": "7",
+      "when": 1793973654587,
+      "tag": "0175_billing_state_checks",
+      "breakpoints": true
+    },
+    {
+      "idx": 176,
+      "version": "7",
+      "when": 1793978791750,
+      "tag": "0176_vol_state_checks",
+      "breakpoints": true
+    },
+    {
+      "idx": 177,
+      "version": "7",
+      "when": 1793982450763,
+      "tag": "0177_retire_juicefs_triggers",
+      "breakpoints": true
+    },
+    {
+      "idx": 178,
+      "version": "7",
+      "when": 1793984860213,
+      "tag": "0178_billing_orders_state_check",
+      "breakpoints": true
+    },
+    {
+      "idx": 179,
+      "version": "7",
+      "when": 1794009987712,
+      "tag": "0179_promo_expiry_warned",
+      "breakpoints": true
+    },
+    {
+      "idx": 180,
+      "version": "7",
+      "when": 1794024552694,
+      "tag": "0180_vol_mount_dirty_seq",
+      "breakpoints": true
+    },
+    {
+      "idx": 181,
+      "version": "7",
+      "when": 1794182519054,
+      "tag": "0181_admin_rollups",
+      "breakpoints": true
+    },
+    {
+      "idx": 182,
+      "version": "7",
+      "when": 1794188098878,
+      "tag": "0182_user_agents",
+      "breakpoints": true
+    },
+    {
+      "idx": 183,
+      "version": "7",
+      "when": 1794192172051,
+      "tag": "0183_vol_retention_marks",
+      "breakpoints": true
+    },
+    {
+      "idx": 184,
+      "version": "7",
+      "when": 1794230351318,
+      "tag": "0184_bauth_oauth_provider_1_7",
+      "breakpoints": true
+    },
+    {
+      "idx": 185,
+      "version": "7",
+      "when": 1794413645023,
+      "tag": "0185_terminal_create_admission",
+      "breakpoints": true
+    },
+    {
+      "idx": 186,
+      "version": "7",
+      "when": 1794433000000,
+      "tag": "0186_terminal_create_key_miss",
+      "breakpoints": true
+    },
+    {
+      "idx": 187,
+      "version": "7",
+      "when": 1794520521402,
+      "tag": "0187_card_links",
+      "breakpoints": true
+    },
+    {
+      "idx": 188,
+      "version": "7",
+      "when": 1794610003903,
+      "tag": "0188_volume_mounts_opened_durability",
+      "breakpoints": true
+    },
+    {
+      "idx": 189,
+      "version": "7",
+      "when": 1794665721823,
+      "tag": "0189_browsers",
+      "breakpoints": true
+    },
+    {
+      "idx": 190,
+      "version": "7",
+      "when": 1794665721824,
+      "tag": "0190_terminal_create_mount_plan",
+      "breakpoints": true
+    },
+    {
+      "idx": 191,
+      "version": "7",
+      "when": 1794725703921,
+      "tag": "0191_vol_ext4_features",
+      "breakpoints": true
     }
   ]
 }

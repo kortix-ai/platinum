@@ -10,7 +10,7 @@
 //
 // Run: `bun test src/hostHealth.edgeaddress.test.ts`
 import { test, expect, describe } from 'bun:test';
-import { probeHostEdgeAddresses, edgeViaTransition, __resetProxyDebounce } from './hostHealth';
+import { probeHostEdgeAddresses, edgeViaTransition, edgeAnswerIsAlive, __resetProxyDebounce } from './hostHealth';
 
 const probeThatAnswers = (...alive: string[]) =>
   async (address: string) => alive.includes(address);
@@ -49,6 +49,34 @@ describe('edge probe address selection', () => {
     const seen: string[] = [];
     await probeHostEdgeAddresses('203.0.113.10', '203.0.113.10', 100, async (a) => { seen.push(a); return false; });
     expect(seen).toEqual(['203.0.113.10']);
+  });
+});
+
+// An edge that refuses this control plane (EDGE_PEER_GATE=enforce without this
+// CP in EDGE_TRUSTED_PEERS) refuses every preview proxied from here, so it is
+// down, not "answering 404". Every other answer, 404 included, stays alive.
+describe('edge refusing this control plane is a dead edge', () => {
+  test('the verdict decides, not the status', () => {
+    expect(edgeAnswerIsAlive(404, 'peer-not-trusted')).toBe(false);
+    expect(edgeAnswerIsAlive(404, 'host-format')).toBe(true);
+    expect(edgeAnswerIsAlive(404, 'token-required')).toBe(true);
+    expect(edgeAnswerIsAlive(404, null)).toBe(true);
+    expect(edgeAnswerIsAlive(502, null)).toBe(true);
+    expect(edgeAnswerIsAlive(0, null)).toBe(false);
+  });
+
+  test('a real edge answering peer-not-trusted fails the probe; a routed 404 passes', async () => {
+    let verdict = 'peer-not-trusted';
+    const srv = Bun.serve({ port: 0, hostname: '127.0.0.1',
+      fetch: () => new Response('404', { status: 404, headers: { 'x-pt-edge-verdict': verdict } }) });
+    try {
+      const at = `127.0.0.1:${srv.port}`;
+      expect(await probeHostEdgeAddresses(at, null, 2000)).toEqual({ ok: false, via: null });
+      verdict = 'host-format';
+      expect(await probeHostEdgeAddresses(at, null, 2000)).toEqual({ ok: true, via: 'public' });
+    } finally {
+      srv.stop(true);
+    }
   });
 });
 

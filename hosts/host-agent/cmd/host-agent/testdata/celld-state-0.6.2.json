@@ -1,0 +1,132 @@
+{
+ "activating": 0,
+ "activation_waiting": 0,
+ "adopting": 0,
+ "allocator": {
+  "active_bytes": 14835712,
+  "allocated_bytes": 10783456,
+  "mapped_bytes": 42156032,
+  "resident_bytes": 20549632,
+  "retained_bytes": 21807104
+ },
+ "capacity_waiting": 0,
+ "cgroup_current_bytes": null,
+ "cgroup_working_set_bytes": null,
+ "deployment": {
+  "cells": {},
+  "draining": [
+   {
+    "generation": 1,
+    "version": "old"
+   }
+  ],
+  "generation": 1,
+  "isolates": {
+   "cells": {
+    "parity": {
+     "cells": 0,
+     "external_bytes": 0,
+     "freed": 4,
+     "heap_bytes": 0,
+     "live": 0,
+     "live_empty": 0,
+     "requests": 0,
+     "retiring": 0,
+     "turns": 0
+    }
+   },
+   "services": {
+    "parity": {
+     "cells": 0,
+     "external_bytes": 0,
+     "freed": 3,
+     "heap_bytes": 0,
+     "live": 0,
+     "live_empty": 0,
+     "requests": 0,
+     "retiring": 0,
+     "turns": 0
+    },
+    "parity-svc": {
+     "cells": 0,
+     "external_bytes": 0,
+     "freed": 1,
+     "heap_bytes": 0,
+     "live": 0,
+     "live_empty": 0,
+     "requests": 0,
+     "retiring": 0,
+     "turns": 0
+    }
+   },
+   "stateless": {
+    "cells": 0,
+    "external_bytes": 0,
+    "freed": 3,
+    "heap_bytes": 0,
+    "live": 0,
+    "live_empty": 0,
+    "requests": 0,
+    "retiring": 0,
+    "turns": 0
+   }
+  },
+  "prefix": "deploy/parity/69031951f8c90bd7",
+  "swapping": 0,
+  "version": "69031951f8c90bd7"
+ },
+ "evicting": 0,
+ "handed_off": 22,
+ "handoff_failed": 0,
+ "in_use_bytes": 60412640,
+ "libc_malloc": {
+  "arena_bytes": 39718912,
+  "free_bytes": 38643248,
+  "in_use_bytes": 1075664,
+  "mmap_bytes": 0
+ },
+ "node_load": {
+  "bucket_format": 2,
+  "cgroup_current_bytes": null,
+  "cgroup_working_set_bytes": null,
+  "cpu_percent_x100": 99,
+  "draining": false,
+  "fd_limit": 8192,
+  "host_websockets": 0,
+  "in_use_bytes": 60412640,
+  "memory_headroom": true,
+  "open_fds": 164,
+  "owned_cells": 76,
+  "placement_weight": 2,
+  "pressured": false,
+  "rebalance_paused": false,
+  "resident_cells": 0,
+  "restoring": 0,
+  "rss_bytes": 70193152,
+  "sampled_ms": 1792773134781,
+  "shed_cells": 140
+ },
+ "occupied": 0,
+ "owned_cells": 76,
+ "ownership": "s3",
+ "phases": {
+  "dormant": 76,
+  "remote": 225
+ },
+ "published": [],
+ "publishes": 140,
+ "quiescing": 0,
+ "rebalance_failed": 0,
+ "rebalanced": 22,
+ "releasing": 0,
+ "remote_route_refreshes": 0,
+ "residents": [
+  "Probe:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "Probe:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  ".cron:parity"
+ ],
+ "restoring": 0,
+ "rss_bytes": 70193152,
+ "shedding": null,
+ "stops": 140
+}

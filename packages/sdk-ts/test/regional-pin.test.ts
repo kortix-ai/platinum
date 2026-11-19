@@ -6,6 +6,12 @@
 // to it. The client object itself keeps using the global endpoint for everything
 // region-agnostic (create, list, templates, billing). On a single-region
 // deployment `api_url` is absent or equal to the client's URL and nothing changes.
+//
+// Fixture hosts mirror production (api.platinum.dev ↔ us-east.api.platinum.dev)
+// on the reserved .test TLD. They were https://api.platinum.test ↔ https://us-east.api.platinum.test: a
+// cleartext pin to an unrelated domain, which the SDK no longer hands a bearer
+// to (security review 2026-10-22; rule in src/origin.ts, pinned by
+// test/origin-pin.test.ts). What each test asserts is unchanged.
 
 import { describe, test, expect } from 'bun:test';
 import { Platinum } from '../src/index';
@@ -19,11 +25,11 @@ function client(routes: (call: Call) => Response) {
     calls.push(call);
     return routes(call);
   }) as typeof fetch;
-  return { dn: new Platinum({ token: 'tok', apiUrl: 'http://apex', fetch: f }), calls };
+  return { dn: new Platinum({ token: 'tok', apiUrl: 'https://api.platinum.test', fetch: f }), calls };
 }
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
 
-const US = 'http://us-east.example';
+const US = 'https://us-east.api.platinum.test';
 const row = (extra: Record<string, unknown> = {}) => ({ id: 'sbx_01', name: null, state: 'running', host_id: 'h1', hostId: 'h1', region: 'us-east', ...extra });
 
 describe('create()', () => {
@@ -34,12 +40,12 @@ describe('create()', () => {
     await dn.sandboxes.list();                   // region-agnostic → the apex
 
     expect(calls.map((c) => `${c.method} ${c.url.origin}${c.url.pathname}`)).toEqual([
-      'POST http://apex/v1/sandboxes',
-      'PATCH http://us-east.example/v1/sandboxes/sbx_01',
-      'GET http://apex/v1/sandboxes',
+      'POST https://api.platinum.test/v1/sandboxes',
+      'PATCH https://us-east.api.platinum.test/v1/sandboxes/sbx_01',
+      'GET https://api.platinum.test/v1/sandboxes',
     ]);
     expect(sbx.client.apiUrl).toBe(US);
-    expect(dn.apiUrl).toBe('http://apex');
+    expect(dn.apiUrl).toBe('https://api.platinum.test');
   });
 
   test('the pinned handle keeps the token and the injected fetch', async () => {
@@ -50,7 +56,7 @@ describe('create()', () => {
       auth = new Headers(init?.headers).get('authorization') ?? '';
       return json(row({ api_url: US }));
     }) as typeof fetch;
-    const dn = new Platinum({ token: 'secret-tok', apiUrl: 'http://apex', fetch: f });
+    const dn = new Platinum({ token: 'secret-tok', apiUrl: 'https://api.platinum.test', fetch: f });
     const sbx = await dn.sandboxes.create({ template: 't' });
     await sbx.rename('x');
     expect(calls[1].url.origin).toBe(US);
@@ -82,11 +88,11 @@ describe('every call made through the handle', () => {
     await sbx.exec('echo hi');
     await sbx.delete();
     expect(calls.map((c) => `${c.method} ${c.url.origin}${c.url.pathname}`)).toEqual([
-      'GET http://apex/v1/sandboxes/sbx_01',
-      'GET http://us-east.example/v1/sandboxes/sbx_01',
-      'GET http://us-east.example/v1/sandboxes/sbx_01',
-      'POST http://us-east.example/v1/sandboxes/sbx_01/exec',
-      'DELETE http://us-east.example/v1/sandboxes/sbx_01',
+      'GET https://api.platinum.test/v1/sandboxes/sbx_01',
+      'GET https://us-east.api.platinum.test/v1/sandboxes/sbx_01',
+      'GET https://us-east.api.platinum.test/v1/sandboxes/sbx_01',
+      'POST https://us-east.api.platinum.test/v1/sandboxes/sbx_01/exec',
+      'DELETE https://us-east.api.platinum.test/v1/sandboxes/sbx_01',
     ]);
   });
 
@@ -96,7 +102,7 @@ describe('every call made through the handle', () => {
     await sbx.client.sandboxes.get('sbx_01');
     await sbx.client.templates.list();
     expect(calls.slice(1).map((c) => c.url.origin)).toEqual([US, US]);
-    expect(dn.apiUrl).toBe('http://apex');
+    expect(dn.apiUrl).toBe('https://api.platinum.test');
   });
 
   test('one client per origin: handles of the same region share it', async () => {
@@ -112,7 +118,7 @@ describe('connect()', () => {
     const { dn, calls } = client(() => json(row({ api_url: US })));
     const sbx = await dn.sandboxes.connect('sbx_01');
     await sbx.rename('x');
-    expect(calls.map((c) => c.url.origin)).toEqual(['http://apex', US]);
+    expect(calls.map((c) => c.url.origin)).toEqual(['https://api.platinum.test', US]);
   });
 });
 
@@ -122,11 +128,11 @@ describe('single-region deployments are untouched', () => {
     const sbx = await dn.sandboxes.create({ template: 't' });
     await sbx.rename('x');
     expect(sbx.client).toBe(dn);
-    expect(calls.every((c) => c.url.origin === 'http://apex')).toBe(true);
+    expect(calls.every((c) => c.url.origin === 'https://api.platinum.test')).toBe(true);
   });
 
   test('api_url equal to the client URL (trailing slash tolerated) → no clone', async () => {
-    const { dn } = client(() => json(row({ api_url: 'http://apex/' })));
+    const { dn } = client(() => json(row({ api_url: 'https://api.platinum.test/' })));
     const sbx = await dn.sandboxes.create({ template: 't' });
     expect(sbx.client).toBe(dn);
   });
@@ -135,9 +141,9 @@ describe('single-region deployments are untouched', () => {
 describe('forOrigin()', () => {
   test('token, timeout and fetch carry over; only the origin differs', () => {
     const { dn } = client(() => json({}));
-    const pinned = dn.forOrigin('http://elsewhere/');
+    const pinned = dn.forOrigin('https://elsewhere.platinum.test/');
     expect(pinned).not.toBe(dn);
-    expect(pinned.apiUrl).toBe('http://elsewhere');
+    expect(pinned.apiUrl).toBe('https://elsewhere.platinum.test');
     expect(pinned.token).toBe(dn.token);
     expect(pinned.timeoutMs).toBe(dn.timeoutMs);
     expect(dn.forOrigin(null)).toBe(dn);

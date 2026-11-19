@@ -1,0 +1,7 @@
+[Unit]
+Description=giga eval: the continuity matrix plan (CONTINUITY.md) on the twin (same host) and the load lane (fleet)
+After=network-online.target
+[Service]
+Type=simple
+ExecStart=/bin/bash /opt/giga/deploy/continuity-plan.sh
+Nice=5

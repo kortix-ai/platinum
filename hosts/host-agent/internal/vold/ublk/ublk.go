@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"runtime"
 	"strconv"
@@ -64,6 +65,12 @@ const (
 	OpDiscard     = 3
 	OpWriteSame   = 4
 	OpWriteZeroes = 5
+
+	// FlagFUA is UBLK_IO_F_FUA in Request.Flags (op_flags >> 8): the write
+	// must be durable before it completes. The kernel sends it only to a
+	// device that advertises FUA; without it, it follows the write with a
+	// FLUSH instead.
+	FlagFUA = 1 << 5
 
 	attrReadOnly      = 1 << 0
 	attrVolatileCache = 1 << 2
@@ -187,6 +194,17 @@ type Device struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	Ready  time.Duration // time to START_DEV or END_USER_RECOVERY
+
+	// ctl sends a control command for this device; nil is d.ctrl.cmd. A
+	// test swaps it to model a STOP_DEV the kernel never finishes.
+	ctl func(op uint32, h ctrlCmd) error
+}
+
+func (d *Device) ctlCmd(op uint32, h ctrlCmd) error {
+	if d.ctl != nil {
+		return d.ctl(op, h)
+	}
+	return d.ctrl.cmd(op, h)
 }
 
 type ctrl struct {
@@ -244,19 +262,6 @@ func (c *ctrl) cmd(op uint32, h ctrlCmd) error {
 func Available() bool {
 	_, err := os.Stat("/dev/ublk-control")
 	return err == nil
-}
-
-// Features returns the kernel's supported UBLK_F_* bits.
-func Features() (uint64, error) {
-	c, err := openCtrl()
-	if err != nil {
-		return 0, err
-	}
-	defer c.close()
-	var f uint64
-	err = c.cmd(iorCtrl(cmdGetFeatures), ctrlCmd{DevID: ^uint32(0), QueueID: 0xffff, Len: 8, Addr: uint64(uintptr(unsafe.Pointer(&f)))})
-	runtime.KeepAlive(&f)
-	return f, err
 }
 
 // GetInfo reads a device's info. A missing device returns ErrNoDevice.
@@ -321,6 +326,42 @@ func DeleteWithin(id int, d time.Duration) error {
 		return err
 	case <-t.C:
 		return fmt.Errorf("dev %d: %w", id, ErrDeleteTimeout)
+	}
+}
+
+// StopDev sends STOP_DEV alone. On a recovery device that no server serves
+// (QUIESCED) the kernel aborts the requests it holds with EIO before it
+// deletes the disk (ublk_unquiesce_dev sets force_abort), which is what
+// frees an opener stuck on them. It is idempotent: a stopped device answers
+// at once.
+func StopDev(id int) error {
+	c, err := openCtrl()
+	if err != nil {
+		return err
+	}
+	defer c.close()
+	err = c.cmd(iowrCtrl(cmdStopDev), ctrlCmd{DevID: uint32(id), QueueID: 0xffff})
+	if errors.Is(err, syscall.ENODEV) || errors.Is(err, syscall.ENOENT) {
+		return ErrNoDevice
+	}
+	return err
+}
+
+// GetInfoWithin is GetInfo bounded by d.
+func GetInfoWithin(id int, d time.Duration) (DevInfo, error) {
+	type res struct {
+		info DevInfo
+		err  error
+	}
+	done := make(chan res, 1)
+	go func() { i, err := GetInfo(id); done <- res{i, err} }()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case r := <-done:
+		return r.info, r.err
+	case <-t.C:
+		return DevInfo{}, fmt.Errorf("dev %d: GET_DEV_INFO did not answer within %s", id, d)
 	}
 }
 
@@ -394,31 +435,30 @@ func Create(cfg Config, h Handler) (*Device, error) {
 	return d, nil
 }
 
+// ErrNotQuiesced is returned by Recover when the device is still served by
+// its previous server (or not yet quiesced by the kernel) when the wait ends.
+var ErrNotQuiesced = errors.New("ublk: device not quiesced")
+
+// ErrDeviceDead is returned by Recover for a device the kernel has stopped:
+// it cannot be recovered.
+var ErrDeviceDead = errors.New("ublk: device is dead")
+
 // Recover re-attaches this process to a device whose previous server died.
-// The device must have been created with Recovery. The kernel reports
-// QUIESCED asynchronously after the old server exits, and START_USER_RECOVERY
-// answers EBUSY until the old char device is released, so both are polled.
+// The device must have been created with Recovery. The kernel quiesces it only
+// once the previous server is gone, which under load can take minutes: a
+// daemon killed while its threads sit in uninterruptible I/O exits only when
+// that I/O ends. START_USER_RECOVERY then answers EBUSY until the old char
+// device is released. Both are polled until wait runs out.
 func Recover(id int, h Handler, wait time.Duration) (*Device, error) {
 	c, err := openCtrl()
 	if err != nil {
 		return nil, err
 	}
-	var info DevInfo
 	deadline := time.Now().Add(wait)
-	for {
-		info, err = c.getInfo(id)
-		if err != nil {
-			c.close()
-			return nil, err
-		}
-		if info.State == StateQuiesced {
-			break
-		}
-		if info.State == StateDead || time.Now().After(deadline) {
-			c.close()
-			return nil, fmt.Errorf("ublk device %d state=%d, not quiesced", id, info.State)
-		}
-		time.Sleep(20 * time.Millisecond)
+	info, err := awaitQuiesced(id, c.getInfo, pidAlive, deadline)
+	if err != nil {
+		c.close()
+		return nil, err
 	}
 	d := &Device{ID: id, ctrl: c, h: h, cfg: Config{DevID: id, Queues: int(info.NrHwQueues), Depth: int(info.QueueDepth), MaxIO: int(info.MaxIOBufBytes), Recovery: true}}
 	t0 := time.Now()
@@ -440,6 +480,61 @@ func Recover(id int, h Handler, wait time.Duration) (*Device, error) {
 	}
 	d.Ready = time.Since(t0)
 	return d, nil
+}
+
+// recoverPoll spaces the polls of awaitQuiesced; recoverLogEvery spaces its
+// progress lines. (Variables for tests.)
+var (
+	recoverPoll     = 20 * time.Millisecond
+	recoverLogEvery = 10 * time.Second
+)
+
+// awaitQuiesced polls a device until the kernel reports it QUIESCED, it is
+// DEAD, or deadline passes. The previous server's pid (SrvPid) says whether
+// that server is still exiting; a LIVE device whose server is still there is
+// waited for, not given up on.
+func awaitQuiesced(id int, get func(int) (DevInfo, error), alive func(int32) bool, deadline time.Time) (DevInfo, error) {
+	start, nextLog := time.Now(), time.Now().Add(recoverLogEvery)
+	for {
+		info, err := get(id)
+		if err != nil {
+			return info, err
+		}
+		switch {
+		case info.State == StateQuiesced:
+			return info, nil
+		case info.State == StateDead:
+			return info, fmt.Errorf("ublk device %d: %w", id, ErrDeviceDead)
+		}
+		now := time.Now()
+		if now.After(deadline) {
+			return info, fmt.Errorf("ublk device %d state=%d after %s, previous server pid %d %s: %w",
+				id, info.State, now.Sub(start).Round(time.Millisecond), info.SrvPid, srvLiveness(alive, info.SrvPid), ErrNotQuiesced)
+		}
+		if now.After(nextLog) {
+			log.Printf("[ublk] dev %d: waiting %s for it to quiesce (state=%d, previous server pid %d %s)",
+				id, now.Sub(start).Round(time.Second), info.State, info.SrvPid, srvLiveness(alive, info.SrvPid))
+			nextLog = now.Add(recoverLogEvery)
+		}
+		time.Sleep(recoverPoll)
+	}
+}
+
+func srvLiveness(alive func(int32) bool, pid int32) string {
+	if alive(pid) {
+		return "still running"
+	}
+	return "gone"
+}
+
+// pidAlive reports whether a process exists (a zombie counts: its threads may
+// still hold the device).
+func pidAlive(pid int32) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(int(pid), 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func (d *Device) attach(recovery bool) error {
@@ -519,19 +614,91 @@ func BlockDevT(id int) (uint32, uint32, error) {
 	return uint32(a), uint32(c), nil
 }
 
-// Stop removes the device (STOP_DEV then DEL_DEV) and waits for the queues.
+// The bounds of Device.Stop. (Variables for tests.)
+var (
+	// stopGrace is how long STOP_DEV may wait for the requests in flight to
+	// finish on their own once their context is cancelled. Past it, every
+	// tag still held is failed with EIO, so the kernel's wait ends whatever
+	// a handler is stuck on.
+	stopGrace = 5 * time.Second
+	// stopDevTimeout bounds STOP_DEV as a whole.
+	stopDevTimeout = 30 * time.Second
+	// queueExitWait bounds the wait for the queue threads to exit.
+	queueExitWait = 15 * time.Second
+	// delDevTimeout bounds DEL_DEV.
+	delDevTimeout = 10 * time.Second
+)
+
+// ErrStopTimeout is returned by Stop when the kernel has not
+// finished STOP_DEV in time. The command is left to finish on its own; the
+// device still exists and its opener's I/O may still be held. The caller
+// must not forget the device: vold's orphan reaper retries it.
+var ErrStopTimeout = errors.New("ublk: STOP_DEV did not finish in time")
+
+// Stop removes the device (STOP_DEV then DEL_DEV) and waits for the queues,
+// never for good.
+//
+// On a recovery device (UBLK_F_USER_RECOVERY) the kernel's STOP_DEV of a
+// LIVE device quiesces it and waits, uninterruptibly and without a bound,
+// for every request this server has taken to be committed back
+// (ublk_wait_tagset_rqs_idle, kernel 6.8). So the requests' context is
+// cancelled FIRST: a handler waiting on it returns and its tag is
+// committed. A tag still held after stopGrace is failed with EIO by the
+// queue itself (the handler's late answer is dropped), so the wait ends
+// whatever a handler is stuck on. Each control command has a deadline: a
+// device whose STOP_DEV or DEL_DEV does not finish comes back as
+// ErrStopTimeout or ErrDeleteTimeout, never as a caller that does not return
+// (prod 51.158.248.126, 2026-10-30: a close hung in STOP_DEV, the device was
+// abandoned after a daemon restart, and the Cloud Hypervisor holding it was
+// stuck exiting for days, its io_uring fsync never answered).
 func (d *Device) Stop() error {
-	err1 := d.ctrl.cmd(iowrCtrl(cmdStopDev), ctrlCmd{DevID: uint32(d.ID), QueueID: 0xffff})
-	d.cancel()
+	if d.cancel != nil {
+		d.cancel()
+	}
+	h := ctrlCmd{DevID: uint32(d.ID), QueueID: 0xffff}
+	stopped := make(chan error, 1)
+	go func() { stopped <- d.ctlCmd(iowrCtrl(cmdStopDev), h) }()
+	var err1 error
+	select {
+	case err1 = <-stopped:
+	case <-time.After(stopGrace):
+		if n := d.failPending(); n > 0 {
+			log.Printf("[ublk] dev %d: STOP_DEV still waiting after %s: failed %d request(s) still held with EIO", d.ID, stopGrace, n)
+		}
+		select {
+		case err1 = <-stopped:
+		case <-time.After(max(stopDevTimeout-stopGrace, 0)):
+			// The control ring belongs to the stuck command: it is not
+			// closed under it. Nor is the char device: its queues still
+			// commit what is answered.
+			return fmt.Errorf("dev %d: %w", d.ID, ErrStopTimeout)
+		}
+	}
 	done := make(chan struct{})
 	go func() { d.wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(15 * time.Second):
+	case <-time.After(queueExitWait):
+		log.Printf("[ublk] dev %d: queues still running %s after STOP_DEV; closing the device anyway", d.ID, queueExitWait)
 	}
-	d.cdev.Close()
-	err2 := d.ctrl.cmd(iowrCtrl(cmdDelDev), ctrlCmd{DevID: uint32(d.ID), QueueID: 0xffff})
-	d.ctrl.close()
+	if d.cdev != nil {
+		d.cdev.Close()
+	}
+	deleted := make(chan error, 1)
+	go func() {
+		deleted <- d.ctlCmd(iowrCtrl(cmdDelDev), h)
+		// Closed by the command's goroutine: one that outlives the
+		// deadline below still owns the ring.
+		if d.ctrl != nil {
+			d.ctrl.close()
+		}
+	}()
+	var err2 error
+	select {
+	case err2 = <-deleted:
+	case <-time.After(delDevTimeout):
+		err2 = fmt.Errorf("dev %d: %w", d.ID, ErrDeleteTimeout)
+	}
 	if err1 != nil && !errors.Is(err1, syscall.ENODEV) {
 		return err1
 	}
@@ -539,6 +706,15 @@ func (d *Device) Stop() error {
 		return nil
 	}
 	return err2
+}
+
+// failPending fails every request the device's queues still hold with EIO.
+func (d *Device) failPending() int {
+	n := 0
+	for _, q := range d.queues {
+		n += q.failPending()
+	}
+	return n
 }
 
 type completion struct {
@@ -563,6 +739,11 @@ type queue struct {
 	closed   bool
 	wake     atomic.Bool
 	inflight sync.WaitGroup
+	// pending: the tags a handler holds, each with the sequence of its
+	// dispatch, so failPending can answer them and a handler's late answer
+	// to a tag already failed is dropped.
+	pending map[int]uint64
+	seq     uint64
 }
 
 const efdTag = ^uint64(0)
@@ -612,6 +793,13 @@ func (q *queue) run(ready chan<- error) {
 		syscall.Munmap(q.bufs)
 	}()
 
+	// Before the first FETCH: the kernel reads this thread's credentials
+	// then, and a queue daemon without CAP_SYS_ADMIN keeps the host from
+	// scanning the tenant's disk for partitions (partscan.go). Failing to
+	// drop it only leaves the scan on, as it always was.
+	if err := dropQueueThreadAdmin(); err != nil {
+		log.Printf("[ublk] dev %d q%d: %v; the host will scan this disk for partitions", q.dev.ID, q.id, err)
+	}
 	for tag := 0; tag < q.depth; tag++ {
 		q.prepIO(ioFetchReq, tag, 0)
 	}
@@ -624,8 +812,18 @@ func (q *queue) run(ready chan<- error) {
 
 	live := q.depth
 	for live > 0 {
-		if _, err := q.ring.Submit(1); err != nil {
+		// Submit, then sleep in poll(2) rather than in io_uring_enter (see
+		// uring.Ring.WaitReady). The FETCH commands are always in flight, and
+		// on kernel 6.8 an enter wait made every queue thread of every mounted
+		// volume read as a task stalled on I/O: /proc/pressure/io sat at
+		// 72-99 % with idle disks (prod 2026-10-28, 80 queue threads =
+		// procs_blocked 80), and placement de-rates hosts by that number.
+		if _, err := q.ring.Submit(0); err != nil {
 			fmt.Fprintf(os.Stderr, "ublk dev%d q%d: submit: %v\n", q.dev.ID, q.id, err)
+			return
+		}
+		if err := q.ring.WaitReady(); err != nil {
+			fmt.Fprintf(os.Stderr, "ublk dev%d q%d: wait: %v\n", q.dev.ID, q.id, err)
 			return
 		}
 		for {
@@ -690,18 +888,61 @@ func (q *queue) drain() {
 	}
 }
 
-func (q *queue) complete(tag int, res int32) {
+// complete hands a request's answer to the queue thread. seq 0 answers a
+// request no handler took; any other seq must still be the tag's dispatch,
+// or the answer is late (failPending already answered the tag) and dropped.
+func (q *queue) complete(tag int, res int32, seq uint64) {
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	if q.closed {
-		q.mu.Unlock()
 		return
 	}
+	if seq != 0 {
+		if q.pending[tag] != seq {
+			return
+		}
+		delete(q.pending, tag)
+	}
+	q.pushLocked(tag, res)
+}
+
+// pushLocked queues an answer and wakes the queue thread. Callers hold mu.
+func (q *queue) pushLocked(tag int, res int32) {
 	q.done = append(q.done, completion{tag, res})
-	if !q.wake.Swap(true) {
+	if !q.wake.Swap(true) && q.efd > 0 {
 		one := [8]byte{1}
 		syscall.Write(q.efd, one[:])
 	}
-	q.mu.Unlock()
+}
+
+// take records that a handler holds tag and returns the dispatch's sequence.
+func (q *queue) take(tag int) uint64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.pending == nil {
+		q.pending = map[int]uint64{}
+	}
+	q.seq++
+	q.pending[tag] = q.seq
+	return q.seq
+}
+
+// failPending answers every tag a handler still holds with EIO, so a
+// STOP_DEV waiting for the device's requests to finish is never held by a
+// handler that does not return. The handlers' late answers are dropped.
+func (q *queue) failPending() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return 0
+	}
+	n := 0
+	for tag := range q.pending {
+		delete(q.pending, tag)
+		q.pushLocked(tag, -int32(syscall.EIO))
+		n++
+	}
+	return n
 }
 
 func (q *queue) dispatch(tag int) {
@@ -712,14 +953,15 @@ func (q *queue) dispatch(tag int) {
 	r := &Request{Ctx: q.dev.ctx, Op: uint8(opFlags & 0xff), Flags: opFlags >> 8, Off: int64(start) << 9, Len: int(nr) << 9, Queue: q.id, Tag: tag}
 	if r.Op == OpRead || r.Op == OpWrite {
 		if r.Len > q.maxIO {
-			q.complete(tag, -int32(syscall.EIO))
+			q.complete(tag, -int32(syscall.EIO), 0)
 			return
 		}
 		r.Buf = q.buf(tag)[:r.Len]
 	}
+	seq := q.take(tag)
 	q.inflight.Add(1)
 	go func() {
 		defer q.inflight.Done()
-		q.complete(tag, q.dev.h(r))
+		q.complete(tag, q.dev.h(r), seq)
 	}()
 }

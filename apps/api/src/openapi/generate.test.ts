@@ -152,3 +152,18 @@ test('clone and fork advertise their receipts', () => {
   expect(clone.responses['201'].content['application/json'].schema.$ref).toBe('#/components/schemas/SandboxCloneResult');
   expect(fork.responses['201'].content['application/json'].schema.$ref).toBe('#/components/schemas/SandboxForkResult');
 });
+
+test('a wildcard handler emits the operations the registry names for it, with their bodies', () => {
+  const inference = new Hono().get('/models', (c) => c.text('m')).all('/*', (c) => c.text('proxy'));
+  const spec = generateOpenApi(new Hono().route('/v1/inference', inference)) as any;
+  const op = spec.paths['/v1/inference/chat/completions']?.post;
+  expect(op).toBeDefined();
+  expect(op.tags).toEqual(['inference']);
+  expect(op.requestBody.content['application/json'].schema).toEqual({ $ref: '#/components/schemas/ChatCompletionRequest' });
+  expect(op.responses['200'].content['application/json'].schema).toEqual({ $ref: '#/components/schemas/ChatCompletion' });
+  // Without the wildcard route the operation is not emitted.
+  const bare = generateOpenApi(new Hono().route('/v1/inference', new Hono().get('/models', (c) => c.text('m')))) as any;
+  expect(bare.paths['/v1/inference/chat/completions']).toBeUndefined();
+  // Hidden prefixes still hide it.
+  expect((generateOpenApi(new Hono().route('/v1/inference', inference), ['/v1/inference']) as any).paths['/v1/inference/chat/completions']).toBeUndefined();
+});

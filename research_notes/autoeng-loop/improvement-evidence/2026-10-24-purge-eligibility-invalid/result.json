@@ -1,0 +1,1935 @@
+{
+  "status": "NO_QUALIFIED_OPTIMIZATION",
+  "accepted": false,
+  "candidateRollout": false,
+  "candidate": "sandboxes_deleted_at_idx ON sandboxes(deleted_at) WHERE deleted_at IS NOT NULL",
+  "scope": "Owned local native PostgreSQL16.15/Linuxarm64 Bun1.4.2 fixed four-class isolated windows; registered runs use --no-env-file. No Production/personal/liveQA/S3/fullAPI/global/fleet/statistical claim. See privateStateDisclosure for earlier unadmitted setup history.",
+  "qualification": "Neither cohort is admissible: V4INVALID_EVALUATOR remainsunchanged; freshV5 delivery/incompleteA2 fails. Diagnostic plan mechanism and observed DELETEp95 values never override all-case/native/delivery/cleanup admission. No speedup recorded.",
+  "cohorts": {
+    "v4": {
+      "status": "INVALID_EVALUATOR",
+      "accepted": false,
+      "intended": {
+        "epochs": 6,
+        "samples": 120,
+        "writes": 4800,
+        "writesPerClass": 1200
+      },
+      "actual": {
+        "completedEpochs": 6,
+        "recordedEpochs": 6,
+        "samples": 120,
+        "writes": 4800,
+        "writesPerClass": {
+          "live_error": 1200,
+          "live_parent_error": 1200,
+          "tombstone": 1200,
+          "restore": 1200
+        },
+        "hardDeleteReturnedParents": 2280,
+        "newTombstoneEvents": 1200,
+        "nativeRestorePreclocks": 1200
+      },
+      "epochs": [
+        {
+          "label": "AA1",
+          "samples": 20,
+          "writes": 800,
+          "classCounts": {
+            "live_error": 200,
+            "live_parent_error": 200,
+            "tombstone": 200,
+            "restore": 200
+          },
+          "observedDeleteP95Ms": 246.63931500000763,
+          "observedWriterP95Ms": 12.329152999998769,
+          "observedPerClassP95Ms": {
+            "live_error": 18.247889000002033,
+            "live_parent_error": 10.694065999996383,
+            "tombstone": 9.824988000000303,
+            "restore": 11.454901000019163
+          },
+          "publishedCompleteEpochSummary": true,
+          "partialEpochNotRegisteredP95": false,
+          "guards": {
+            "20samples": true,
+            "800writes": true,
+            "200eachClass": true,
+            "nativeEveryRecordedWindow": true,
+            "noDispatchLate": true,
+            "writerAggregate50ms": true,
+            "writerEveryClass50ms": true,
+            "allDatabaseCleanup": true
+          },
+          "deliveryFailures": [],
+          "originalWindowErrors": []
+        },
+        {
+          "label": "AA2",
+          "samples": 20,
+          "writes": 800,
+          "classCounts": {
+            "live_error": 200,
+            "live_parent_error": 200,
+            "tombstone": 200,
+            "restore": 200
+          },
+          "observedDeleteP95Ms": 247.07564799999818,
+          "observedWriterP95Ms": 13.283598999998503,
+          "observedPerClassP95Ms": {
+            "live_error": 19.495042000009562,
+            "live_parent_error": 11.983384999999544,
+            "tombstone": 10.97233899999992,
+            "restore": 12.574720999997226
+          },
+          "publishedCompleteEpochSummary": true,
+          "partialEpochNotRegisteredP95": false,
+          "guards": {
+            "20samples": true,
+            "800writes": true,
+            "200eachClass": true,
+            "nativeEveryRecordedWindow": true,
+            "noDispatchLate": true,
+            "writerAggregate50ms": true,
+            "writerEveryClass50ms": true,
+            "allDatabaseCleanup": true
+          },
+          "deliveryFailures": [],
+          "originalWindowErrors": []
+        },
+        {
+          "label": "A1",
+          "samples": 20,
+          "writes": 800,
+          "classCounts": {
+            "live_error": 200,
+            "live_parent_error": 200,
+            "tombstone": 200,
+            "restore": 200
+          },
+          "observedDeleteP95Ms": 256.204442000002,
+          "observedWriterP95Ms": 11.257007000000158,
+          "observedPerClassP95Ms": {
+            "live_error": 17.968036000005668,
+            "live_parent_error": 10.550795999995898,
+            "tombstone": 10.634963000000425,
+            "restore": 10.881797000000006
+          },
+          "publishedCompleteEpochSummary": true,
+          "partialEpochNotRegisteredP95": false,
+          "guards": {
+            "20samples": true,
+            "800writes": true,
+            "200eachClass": true,
+            "nativeEveryRecordedWindow": true,
+            "noDispatchLate": true,
+            "writerAggregate50ms": true,
+            "writerEveryClass50ms": true,
+            "allDatabaseCleanup": true
+          },
+          "deliveryFailures": [],
+          "originalWindowErrors": []
+        },
+        {
+          "label": "B1",
+          "samples": 20,
+          "writes": 800,
+          "classCounts": {
+            "live_error": 200,
+            "live_parent_error": 200,
+            "tombstone": 200,
+            "restore": 200
+          },
+          "observedDeleteP95Ms": 37.62632899999153,
+          "observedWriterP95Ms": 13.091764999997395,
+          "observedPerClassP95Ms": {
+            "live_error": 17.698618000024,
+            "live_parent_error": 11.568884000000253,
+            "tombstone": 11.020838999997068,
+            "restore": 12.644471000006888
+          },
+          "publishedCompleteEpochSummary": true,
+          "partialEpochNotRegisteredP95": false,
+          "guards": {
+            "20samples": true,
+            "800writes": true,
+            "200eachClass": true,
+            "nativeEveryRecordedWindow": true,
+            "noDispatchLate": true,
+            "writerAggregate50ms": true,
+            "writerEveryClass50ms": true,
+            "allDatabaseCleanup": true
+          },
+          "deliveryFailures": [],
+          "originalWindowErrors": []
+        },
+        {
+          "label": "B2",
+          "samples": 20,
+          "writes": 800,
+          "classCounts": {
+            "live_error": 200,
+            "live_parent_error": 200,
+            "tombstone": 200,
+            "restore": 200
+          },
+          "observedDeleteP95Ms": 38.361591999993834,
+          "observedWriterP95Ms": 12.766304999997374,
+          "observedPerClassP95Ms": {
+            "live_error": 17.585516000006464,
+            "live_parent_error": 11.844443000001775,
+            "tombstone": 10.77700499999628,
+            "restore": 12.753097000007983
+          },
+          "publishedCompleteEpochSummary": true,
+          "partialEpochNotRegisteredP95": false,
+          "guards": {
+            "20samples": true,
+            "800writes": true,
+            "200eachClass": true,
+            "nativeEveryRecordedWindow": true,
+            "noDispatchLate": true,
+            "writerAggregate50ms": true,
+            "writerEveryClass50ms": true,
+            "allDatabaseCleanup": true
+          },
+          "deliveryFailures": [],
+          "originalWindowErrors": []
+        },
+        {
+          "label": "A2",
+          "samples": 20,
+          "writes": 800,
+          "classCounts": {
+            "live_error": 200,
+            "live_parent_error": 200,
+            "tombstone": 200,
+            "restore": 200
+          },
+          "observedDeleteP95Ms": 250.70262699999876,
+          "observedWriterP95Ms": 12.482855999995081,
+          "observedPerClassP95Ms": {
+            "live_error": 18.663220999995247,
+            "live_parent_error": 10.752842000001692,
+            "tombstone": 11.083844000007957,
+            "restore": 12.894399999997404
+          },
+          "publishedCompleteEpochSummary": true,
+          "partialEpochNotRegisteredP95": false,
+          "guards": {
+            "20samples": true,
+            "800writes": true,
+            "200eachClass": true,
+            "nativeEveryRecordedWindow": true,
+            "noDispatchLate": true,
+            "writerAggregate50ms": true,
+            "writerEveryClass50ms": true,
+            "allDatabaseCleanup": true
+          },
+          "deliveryFailures": [],
+          "originalWindowErrors": []
+        }
+      ],
+      "maxDispatch": {
+        "epoch": "AA1",
+        "sample": 15,
+        "class": "live_error",
+        "i": 32,
+        "scheduled": 142174.584294,
+        "began": 142230.230901,
+        "lagMs": 55.646607000002405
+      },
+      "allRecordedNativeRowsAuditsReturnReadbackFinalStateReplayed": true,
+      "noMissingOfferedWritesInRecordedWindows": true,
+      "allPhysicalCleanup": {
+        "pt-pe-qta1rb-pg": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: No such container: pt-pe-qta1rb-pg\n"
+        },
+        "pt-pe-qta1rb-bun": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: No such container: pt-pe-qta1rb-bun\n"
+        },
+        "pt-pe-qta1rb-net": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: network pt-pe-qta1rb-net not found\n"
+        },
+        "pt-pe-qta1rb-data": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: get pt-pe-qta1rb-data: no such volume\n"
+        },
+        "databases": {
+          "absent": true,
+          "receipt": "database-cleanup.json"
+        },
+        "privateEnvfiles": {
+          "created": [],
+          "absent": true
+        },
+        "complete": true
+      },
+      "reason": "Frozen evaluator fails on subtraction of native bigint strings before emitting final verdict; its original error/source preserved unchanged."
+    },
+    "v5": {
+      "status": "INVALID_DELIVERY_INCOMPLETE_COHORT",
+      "accepted": false,
+      "intended": {
+        "epochs": 6,
+        "samples": 120,
+        "writes": 4800,
+        "writesPerClass": 1200
+      },
+      "actual": {
+        "completedEpochs": 5,
+        "recordedEpochs": 6,
+        "samples": 105,
+        "writes": 4200,
+        "writesPerClass": {
+          "live_error": 1050,
+          "live_parent_error": 1050,
+          "tombstone": 1050,
+          "restore": 1050
+        },
+        "hardDeleteReturnedParents": 1995,
+        "newTombstoneEvents": 1050,
+        "nativeRestorePreclocks": 1050
+      },
+      "epochs": [
+        {
+          "label": "AA1",
+          "samples": 20,
+          "writes": 800,
+          "classCounts": {
+            "live_error": 200,
+            "live_parent_error": 200,
+            "tombstone": 200,
+            "restore": 200
+          },
+          "observedDeleteP95Ms": 246.8029600000009,
+          "observedWriterP95Ms": 14.283864999990328,
+          "observedPerClassP95Ms": {
+            "live_error": 18.965611999999965,
+            "live_parent_error": 11.932034000004933,
+            "tombstone": 10.520825999999943,
+            "restore": 12.569155999983195
+          },
+          "publishedCompleteEpochSummary": true,
+          "partialEpochNotRegisteredP95": false,
+          "guards": {
+            "20samples": true,
+            "800writes": true,
+            "200eachClass": true,
+            "nativeEveryRecordedWindow": true,
+            "noDispatchLate": true,
+            "writerAggregate50ms": true,
+            "writerEveryClass50ms": true,
+            "allDatabaseCleanup": true
+          },
+          "deliveryFailures": [],
+          "originalWindowErrors": []
+        },
+        {
+          "label": "AA2",
+          "samples": 20,
+          "writes": 800,
+          "classCounts": {
+            "live_error": 200,
+            "live_parent_error": 200,
+            "tombstone": 200,
+            "restore": 200
+          },
+          "observedDeleteP95Ms": 255.1867080000011,
+          "observedWriterP95Ms": 14.610618999999133,
+          "observedPerClassP95Ms": {
+            "live_error": 18.957909999997355,
+            "live_parent_error": 12.05871599999955,
+            "tombstone": 10.694751000002725,
+            "restore": 12.889074000000619
+          },
+          "publishedCompleteEpochSummary": true,
+          "partialEpochNotRegisteredP95": false,
+          "guards": {
+            "20samples": true,
+            "800writes": true,
+            "200eachClass": true,
+            "nativeEveryRecordedWindow": true,
+            "noDispatchLate": true,
+            "writerAggregate50ms": true,
+            "writerEveryClass50ms": true,
+            "allDatabaseCleanup": true
+          },
+          "deliveryFailures": [],
+          "originalWindowErrors": []
+        },
+        {
+          "label": "A1",
+          "samples": 20,
+          "writes": 800,
+          "classCounts": {
+            "live_error": 200,
+            "live_parent_error": 200,
+            "tombstone": 200,
+            "restore": 200
+          },
+          "observedDeleteP95Ms": 257.3702029999986,
+          "observedWriterP95Ms": 13.550049000004947,
+          "observedPerClassP95Ms": {
+            "live_error": 18.08427500000107,
+            "live_parent_error": 11.489209000006667,
+            "tombstone": 11.060666000004858,
+            "restore": 13.124756999997771
+          },
+          "publishedCompleteEpochSummary": true,
+          "partialEpochNotRegisteredP95": false,
+          "guards": {
+            "20samples": true,
+            "800writes": true,
+            "200eachClass": true,
+            "nativeEveryRecordedWindow": true,
+            "noDispatchLate": true,
+            "writerAggregate50ms": true,
+            "writerEveryClass50ms": true,
+            "allDatabaseCleanup": true
+          },
+          "deliveryFailures": [],
+          "originalWindowErrors": []
+        },
+        {
+          "label": "B1",
+          "samples": 20,
+          "writes": 800,
+          "classCounts": {
+            "live_error": 200,
+            "live_parent_error": 200,
+            "tombstone": 200,
+            "restore": 200
+          },
+          "observedDeleteP95Ms": 37.925015000015264,
+          "observedWriterP95Ms": 13.277174000017112,
+          "observedPerClassP95Ms": {
+            "live_error": 19.316571000003023,
+            "live_parent_error": 10.948749000002863,
+            "tombstone": 10.96812299999874,
+            "restore": 13.623382999998285
+          },
+          "publishedCompleteEpochSummary": true,
+          "partialEpochNotRegisteredP95": false,
+          "guards": {
+            "20samples": true,
+            "800writes": true,
+            "200eachClass": true,
+            "nativeEveryRecordedWindow": true,
+            "noDispatchLate": true,
+            "writerAggregate50ms": true,
+            "writerEveryClass50ms": true,
+            "allDatabaseCleanup": true
+          },
+          "deliveryFailures": [],
+          "originalWindowErrors": []
+        },
+        {
+          "label": "B2",
+          "samples": 20,
+          "writes": 800,
+          "classCounts": {
+            "live_error": 200,
+            "live_parent_error": 200,
+            "tombstone": 200,
+            "restore": 200
+          },
+          "observedDeleteP95Ms": 39.10114300000714,
+          "observedWriterP95Ms": 13.053463999996893,
+          "observedPerClassP95Ms": {
+            "live_error": 18.28719199999614,
+            "live_parent_error": 11.14774899999611,
+            "tombstone": 12.07829400000628,
+            "restore": 12.24792000000889
+          },
+          "publishedCompleteEpochSummary": true,
+          "partialEpochNotRegisteredP95": false,
+          "guards": {
+            "20samples": true,
+            "800writes": true,
+            "200eachClass": true,
+            "nativeEveryRecordedWindow": true,
+            "noDispatchLate": true,
+            "writerAggregate50ms": true,
+            "writerEveryClass50ms": true,
+            "allDatabaseCleanup": true
+          },
+          "deliveryFailures": [],
+          "originalWindowErrors": []
+        },
+        {
+          "label": "A2",
+          "samples": 5,
+          "writes": 200,
+          "classCounts": {
+            "live_error": 50,
+            "live_parent_error": 50,
+            "tombstone": 50,
+            "restore": 50
+          },
+          "observedDeleteP95Ms": 244.75023399999918,
+          "observedWriterP95Ms": 14.09884299999976,
+          "observedPerClassP95Ms": {
+            "live_error": 17.75344100000075,
+            "live_parent_error": 11.338958999996976,
+            "tombstone": 11.648126000000047,
+            "restore": 14.09884299999976
+          },
+          "publishedCompleteEpochSummary": false,
+          "partialEpochNotRegisteredP95": true,
+          "guards": {
+            "20samples": false,
+            "800writes": false,
+            "200eachClass": false,
+            "nativeEveryRecordedWindow": true,
+            "noDispatchLate": false,
+            "writerAggregate50ms": true,
+            "writerEveryClass50ms": true,
+            "allDatabaseCleanup": true
+          },
+          "deliveryFailures": [
+            {
+              "cohort": "v5",
+              "epoch": "A2",
+              "sample": 4,
+              "class": "tombstone",
+              "i": 26,
+              "lagMs": 121.47592799999984,
+              "scheduled": 37568.311629,
+              "began": 37689.787557
+            }
+          ],
+          "originalWindowErrors": [
+            {
+              "sample": 4,
+              "error": "Error: dispatch >100ms"
+            }
+          ]
+        }
+      ],
+      "maxDispatch": {
+        "epoch": "A2",
+        "sample": 4,
+        "class": "tombstone",
+        "i": 26,
+        "scheduled": 37568.311629,
+        "began": 37689.787557,
+        "lagMs": 121.47592799999984
+      },
+      "allRecordedNativeRowsAuditsReturnReadbackFinalStateReplayed": true,
+      "noMissingOfferedWritesInRecordedWindows": true,
+      "allPhysicalCleanup": {
+        "pt-pe5-yk8m47-pg": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: No such container: pt-pe5-yk8m47-pg\n"
+        },
+        "pt-pe5-yk8m47-bun": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: No such container: pt-pe5-yk8m47-bun\n"
+        },
+        "pt-pe5-yk8m47-net": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: network pt-pe5-yk8m47-net not found\n"
+        },
+        "pt-pe5-yk8m47-data": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: get pt-pe5-yk8m47-data: no such volume\n"
+        },
+        "databases": {
+          "absent": true,
+          "receipt": "database-cleanup.json"
+        },
+        "privateEnvfiles": {
+          "created": [],
+          "absent": true
+        },
+        "complete": true
+      },
+      "reason": "A2 sample4 tombstonei26 dispatch121.47592799999984ms >100ms; stop5/20A2samples, keepall40writes+nativeoracles infailedwindow; no fullA2 or second matchedpair."
+    }
+  },
+  "writerRegressionsExplicitUnqualifiedObservations": [
+    {
+      "cohort": "v4",
+      "reference": "A1",
+      "candidate": "B1",
+      "completePair": true,
+      "qualifiedTimingCredit": false,
+      "observedWriterRegressionsPositiveFractionIsWorse": {
+        "aggregate": {
+          "referenceMs": 11.257007000000158,
+          "candidateMs": 13.091764999997395,
+          "fractionChange": 0.16298808377726082
+        },
+        "live_error": {
+          "referenceMs": 17.968036000005668,
+          "candidateMs": 17.698618000024,
+          "fractionChange": -0.014994293198298592
+        },
+        "live_parent_error": {
+          "referenceMs": 10.550795999995898,
+          "candidateMs": 11.568884000000253,
+          "fractionChange": 0.09649395173641406
+        },
+        "tombstone": {
+          "referenceMs": 10.634963000000425,
+          "candidateMs": 11.020838999997068,
+          "fractionChange": 0.03628371814708031
+        },
+        "restore": {
+          "referenceMs": 10.881797000000006,
+          "candidateMs": 12.644471000006888,
+          "fractionChange": 0.16198372382859927
+        }
+      }
+    },
+    {
+      "cohort": "v4",
+      "reference": "A2",
+      "candidate": "B2",
+      "completePair": true,
+      "qualifiedTimingCredit": false,
+      "observedWriterRegressionsPositiveFractionIsWorse": {
+        "aggregate": {
+          "referenceMs": 12.482855999995081,
+          "candidateMs": 12.766304999997374,
+          "fractionChange": 0.02270706319150073
+        },
+        "live_error": {
+          "referenceMs": 18.663220999995247,
+          "candidateMs": 17.585516000006464,
+          "fractionChange": -0.05774485550961739
+        },
+        "live_parent_error": {
+          "referenceMs": 10.752842000001692,
+          "candidateMs": 11.844443000001775,
+          "fractionChange": 0.10151744069148516
+        },
+        "tombstone": {
+          "referenceMs": 11.083844000007957,
+          "candidateMs": 10.77700499999628,
+          "fractionChange": -0.027683446285553748
+        },
+        "restore": {
+          "referenceMs": 12.894399999997404,
+          "candidateMs": 12.753097000007983,
+          "fractionChange": -0.010958478098201496
+        }
+      }
+    },
+    {
+      "cohort": "v5",
+      "reference": "A1",
+      "candidate": "B1",
+      "completePair": true,
+      "qualifiedTimingCredit": false,
+      "observedWriterRegressionsPositiveFractionIsWorse": {
+        "aggregate": {
+          "referenceMs": 13.550049000004947,
+          "candidateMs": 13.277174000017112,
+          "fractionChange": -0.02013830355799706
+        },
+        "live_error": {
+          "referenceMs": 18.08427500000107,
+          "candidateMs": 19.316571000003023,
+          "fractionChange": 0.06814185252114768
+        },
+        "live_parent_error": {
+          "referenceMs": 11.489209000006667,
+          "candidateMs": 10.948749000002863,
+          "fractionChange": -0.04704066224258696
+        },
+        "tombstone": {
+          "referenceMs": 11.060666000004858,
+          "candidateMs": 10.96812299999874,
+          "fractionChange": -0.008366856028929615
+        },
+        "restore": {
+          "referenceMs": 13.124756999997771,
+          "candidateMs": 13.623382999998285,
+          "fractionChange": 0.03799125576196172
+        }
+      }
+    },
+    {
+      "cohort": "v5",
+      "reference": "A2",
+      "candidate": "B2",
+      "completePair": false,
+      "qualifiedTimingCredit": false,
+      "reason": "ReferenceA2 incomplete; never substitute partialp95 for registered20samplep95."
+    }
+  ],
+  "diagnosticVsPrimary": "EXPLAIN ANALYZE+BUFFERS+WAL actualDELETE/trigger and separate lookup plans diagnose remaining SeqScan versus sparse index only. Registered primary is client/DB DELETE+RETURNING nearest-rankp95 from scheduled full native windows. Both are unqualified for optimization credit after originalinvalidities.",
+  "diagnosticPlans": {
+    "v4": {
+      "plan-baseline": {
+        "diagnosticOnlyNoSpeedupCredit": true,
+        "executionMs": 243.73,
+        "eligibilityNodes": [
+          {
+            "Node Type": "ModifyTable",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Actual Total Time": 236.813,
+            "Shared Hit Blocks": 15810,
+            "Shared Read Blocks": 17598
+          },
+          {
+            "Node Type": "Seq Scan",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Rows Removed by Filter": 199981,
+            "Actual Total Time": 236.634,
+            "Shared Hit Blocks": 15739,
+            "Shared Read Blocks": 17589
+          }
+        ],
+        "actualDeleteTriggers": [
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19755",
+            "Constraint Name": "sandbox_replicas_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.335,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19780",
+            "Constraint Name": "snapshots_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.241,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19805",
+            "Constraint Name": "volumes_attached_to_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.706,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_20358",
+            "Constraint Name": "sandboxes_parent_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 2.895,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_20644",
+            "Constraint Name": "volume_attachments_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.437,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_21102",
+            "Constraint Name": "juicefs_git_workspaces_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.246,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "trg_record_sandbox_hard_delete",
+            "Relation": "sandboxes",
+            "Time": 0.969,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "volume_org_usage_upd",
+            "Relation": "volumes",
+            "Time": 0.426,
+            "Calls": 1
+          }
+        ],
+        "candidateIndexes": [
+          {
+            "relname": "sandboxes_parent_fk_idx",
+            "definition": "CREATE INDEX sandboxes_parent_fk_idx ON public.sandboxes USING btree (parent_id) WHERE (parent_id IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          }
+        ],
+        "cleanup": {
+          "name": "pe_qta1rb_plan_baseline",
+          "readback": [],
+          "absent": true
+        }
+      },
+      "plan-candidate": {
+        "diagnosticOnlyNoSpeedupCredit": true,
+        "executionMs": 6.028,
+        "eligibilityNodes": [
+          {
+            "Node Type": "ModifyTable",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Actual Total Time": 0.124,
+            "Shared Hit Blocks": 92,
+            "Shared Read Blocks": 10
+          },
+          {
+            "Node Type": "Index Scan",
+            "Relation Name": "sandboxes",
+            "Index Name": "sandboxes_deleted_at_idx",
+            "Actual Rows": 19,
+            "Rows Removed by Filter": 28,
+            "Actual Total Time": 0.035,
+            "Shared Hit Blocks": 21,
+            "Shared Read Blocks": 1
+          }
+        ],
+        "actualDeleteTriggers": [
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19755",
+            "Constraint Name": "sandbox_replicas_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.219,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19780",
+            "Constraint Name": "snapshots_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.195,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19805",
+            "Constraint Name": "volumes_attached_to_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.6,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_20358",
+            "Constraint Name": "sandboxes_parent_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 2.899,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_20644",
+            "Constraint Name": "volume_attachments_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.387,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_21102",
+            "Constraint Name": "juicefs_git_workspaces_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.233,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "trg_record_sandbox_hard_delete",
+            "Relation": "sandboxes",
+            "Time": 0.895,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "volume_org_usage_upd",
+            "Relation": "volumes",
+            "Time": 0.429,
+            "Calls": 1
+          }
+        ],
+        "candidateIndexes": [
+          {
+            "relname": "sandboxes_deleted_at_idx",
+            "definition": "CREATE INDEX sandboxes_deleted_at_idx ON public.sandboxes USING btree (deleted_at) WHERE (deleted_at IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          },
+          {
+            "relname": "sandboxes_parent_fk_idx",
+            "definition": "CREATE INDEX sandboxes_parent_fk_idx ON public.sandboxes USING btree (parent_id) WHERE (parent_id IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          }
+        ],
+        "cleanup": {
+          "name": "pe_qta1rb_plan_candidate",
+          "readback": [],
+          "absent": true
+        }
+      },
+      "plan-mechanism": {
+        "diagnosticOnlyNoSpeedupCredit": true,
+        "executionMs": 6.625,
+        "eligibilityNodes": [
+          {
+            "Node Type": "ModifyTable",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Actual Total Time": 0.148,
+            "Shared Hit Blocks": 94,
+            "Shared Read Blocks": 8
+          },
+          {
+            "Node Type": "Index Scan",
+            "Relation Name": "sandboxes",
+            "Index Name": "sandboxes_deleted_at_idx",
+            "Actual Rows": 19,
+            "Rows Removed by Filter": 28,
+            "Actual Total Time": 0.052,
+            "Shared Hit Blocks": 22,
+            "Shared Read Blocks": 0
+          }
+        ],
+        "actualDeleteTriggers": [
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19755",
+            "Constraint Name": "sandbox_replicas_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.249,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19780",
+            "Constraint Name": "snapshots_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.225,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19805",
+            "Constraint Name": "volumes_attached_to_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.639,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_20358",
+            "Constraint Name": "sandboxes_parent_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 3.082,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_20644",
+            "Constraint Name": "volume_attachments_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.628,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_21102",
+            "Constraint Name": "juicefs_git_workspaces_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.249,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "trg_record_sandbox_hard_delete",
+            "Relation": "sandboxes",
+            "Time": 0.931,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "volume_org_usage_upd",
+            "Relation": "volumes",
+            "Time": 0.422,
+            "Calls": 1
+          }
+        ],
+        "candidateIndexes": [
+          {
+            "relname": "sandboxes_deleted_at_idx",
+            "definition": "CREATE INDEX sandboxes_deleted_at_idx ON public.sandboxes USING btree (deleted_at) WHERE (deleted_at IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          },
+          {
+            "relname": "sandboxes_parent_fk_idx",
+            "definition": "CREATE INDEX sandboxes_parent_fk_idx ON public.sandboxes USING btree (parent_id) WHERE (parent_id IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          }
+        ],
+        "cleanup": {
+          "name": "pe_qta1rb_plan_mechanism",
+          "readback": [],
+          "absent": true
+        }
+      },
+      "plan-referencev4": {
+        "diagnosticOnlyNoSpeedupCredit": true,
+        "executionMs": 186.051,
+        "eligibilityNodes": [
+          {
+            "Node Type": "ModifyTable",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Actual Total Time": 178.828,
+            "Shared Hit Blocks": 15881,
+            "Shared Read Blocks": 17527
+          },
+          {
+            "Node Type": "Seq Scan",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Rows Removed by Filter": 199981,
+            "Actual Total Time": 178.644,
+            "Shared Hit Blocks": 15810,
+            "Shared Read Blocks": 17518
+          }
+        ],
+        "actualDeleteTriggers": [
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19755",
+            "Constraint Name": "sandbox_replicas_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.371,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19780",
+            "Constraint Name": "snapshots_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.24,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19805",
+            "Constraint Name": "volumes_attached_to_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.668,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_20358",
+            "Constraint Name": "sandboxes_parent_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 3.176,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_20644",
+            "Constraint Name": "volume_attachments_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.455,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_21102",
+            "Constraint Name": "juicefs_git_workspaces_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.265,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "trg_record_sandbox_hard_delete",
+            "Relation": "sandboxes",
+            "Time": 1.036,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "volume_org_usage_upd",
+            "Relation": "volumes",
+            "Time": 0.382,
+            "Calls": 1
+          }
+        ],
+        "candidateIndexes": [
+          {
+            "relname": "sandboxes_parent_fk_idx",
+            "definition": "CREATE INDEX sandboxes_parent_fk_idx ON public.sandboxes USING btree (parent_id) WHERE (parent_id IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          }
+        ],
+        "cleanup": {
+          "name": "pe_qta1rb_plan_referencev4",
+          "readback": [],
+          "absent": true
+        }
+      },
+      "plan-reversal": {
+        "diagnosticOnlyNoSpeedupCredit": true,
+        "executionMs": 246.971,
+        "eligibilityNodes": [
+          {
+            "Node Type": "ModifyTable",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Actual Total Time": 240.515,
+            "Shared Hit Blocks": 15825,
+            "Shared Read Blocks": 17583
+          },
+          {
+            "Node Type": "Seq Scan",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Rows Removed by Filter": 199981,
+            "Actual Total Time": 240.36,
+            "Shared Hit Blocks": 15754,
+            "Shared Read Blocks": 17574
+          }
+        ],
+        "actualDeleteTriggers": [
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19755",
+            "Constraint Name": "sandbox_replicas_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.296,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19780",
+            "Constraint Name": "snapshots_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.216,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_19805",
+            "Constraint Name": "volumes_attached_to_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.588,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_20358",
+            "Constraint Name": "sandboxes_parent_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 2.846,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_20644",
+            "Constraint Name": "volume_attachments_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.382,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_21102",
+            "Constraint Name": "juicefs_git_workspaces_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.226,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "trg_record_sandbox_hard_delete",
+            "Relation": "sandboxes",
+            "Time": 0.862,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "volume_org_usage_upd",
+            "Relation": "volumes",
+            "Time": 0.4,
+            "Calls": 1
+          }
+        ],
+        "candidateIndexes": [
+          {
+            "relname": "sandboxes_parent_fk_idx",
+            "definition": "CREATE INDEX sandboxes_parent_fk_idx ON public.sandboxes USING btree (parent_id) WHERE (parent_id IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          }
+        ],
+        "cleanup": {
+          "name": "pe_qta1rb_plan_reversal",
+          "readback": [],
+          "absent": true
+        }
+      }
+    },
+    "v5": {
+      "plan-baseline": {
+        "diagnosticOnlyNoSpeedupCredit": true,
+        "executionMs": 193.155,
+        "eligibilityNodes": [
+          {
+            "Node Type": "ModifyTable",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Actual Total Time": 186.455,
+            "Shared Hit Blocks": 15625,
+            "Shared Read Blocks": 17783
+          },
+          {
+            "Node Type": "Seq Scan",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Rows Removed by Filter": 199981,
+            "Actual Total Time": 186.305,
+            "Shared Hit Blocks": 15554,
+            "Shared Read Blocks": 17774
+          }
+        ],
+        "actualDeleteTriggers": [
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_16668",
+            "Constraint Name": "sandbox_replicas_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.309,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_16693",
+            "Constraint Name": "snapshots_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.226,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_16718",
+            "Constraint Name": "volumes_attached_to_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.607,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_17271",
+            "Constraint Name": "sandboxes_parent_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 3.033,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_17557",
+            "Constraint Name": "volume_attachments_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.4,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_18015",
+            "Constraint Name": "juicefs_git_workspaces_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.227,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "trg_record_sandbox_hard_delete",
+            "Relation": "sandboxes",
+            "Time": 0.857,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "volume_org_usage_upd",
+            "Relation": "volumes",
+            "Time": 0.401,
+            "Calls": 1
+          }
+        ],
+        "candidateIndexes": [
+          {
+            "relname": "sandboxes_parent_fk_idx",
+            "definition": "CREATE INDEX sandboxes_parent_fk_idx ON public.sandboxes USING btree (parent_id) WHERE (parent_id IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          }
+        ],
+        "cleanup": {
+          "name": "pe5_yk8m47_plan_baseline",
+          "readback": [],
+          "absent": true
+        }
+      },
+      "plan-candidate": {
+        "diagnosticOnlyNoSpeedupCredit": true,
+        "executionMs": 6.887,
+        "eligibilityNodes": [
+          {
+            "Node Type": "ModifyTable",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Actual Total Time": 0.145,
+            "Shared Hit Blocks": 92,
+            "Shared Read Blocks": 10
+          },
+          {
+            "Node Type": "Index Scan",
+            "Relation Name": "sandboxes",
+            "Index Name": "sandboxes_deleted_at_idx",
+            "Actual Rows": 19,
+            "Rows Removed by Filter": 28,
+            "Actual Total Time": 0.04,
+            "Shared Hit Blocks": 21,
+            "Shared Read Blocks": 1
+          }
+        ],
+        "actualDeleteTriggers": [
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_16668",
+            "Constraint Name": "sandbox_replicas_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.239,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_16693",
+            "Constraint Name": "snapshots_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.223,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_16718",
+            "Constraint Name": "volumes_attached_to_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.708,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_17271",
+            "Constraint Name": "sandboxes_parent_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 3.385,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_17557",
+            "Constraint Name": "volume_attachments_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.426,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_18015",
+            "Constraint Name": "juicefs_git_workspaces_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.248,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "trg_record_sandbox_hard_delete",
+            "Relation": "sandboxes",
+            "Time": 0.979,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "volume_org_usage_upd",
+            "Relation": "volumes",
+            "Time": 0.477,
+            "Calls": 1
+          }
+        ],
+        "candidateIndexes": [
+          {
+            "relname": "sandboxes_deleted_at_idx",
+            "definition": "CREATE INDEX sandboxes_deleted_at_idx ON public.sandboxes USING btree (deleted_at) WHERE (deleted_at IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          },
+          {
+            "relname": "sandboxes_parent_fk_idx",
+            "definition": "CREATE INDEX sandboxes_parent_fk_idx ON public.sandboxes USING btree (parent_id) WHERE (parent_id IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          }
+        ],
+        "cleanup": {
+          "name": "pe5_yk8m47_plan_candidate",
+          "readback": [],
+          "absent": true
+        }
+      },
+      "plan-mechanism": {
+        "diagnosticOnlyNoSpeedupCredit": true,
+        "executionMs": 6.134,
+        "eligibilityNodes": [
+          {
+            "Node Type": "ModifyTable",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Actual Total Time": 0.124,
+            "Shared Hit Blocks": 94,
+            "Shared Read Blocks": 8
+          },
+          {
+            "Node Type": "Index Scan",
+            "Relation Name": "sandboxes",
+            "Index Name": "sandboxes_deleted_at_idx",
+            "Actual Rows": 19,
+            "Rows Removed by Filter": 28,
+            "Actual Total Time": 0.04,
+            "Shared Hit Blocks": 22,
+            "Shared Read Blocks": 0
+          }
+        ],
+        "actualDeleteTriggers": [
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_16668",
+            "Constraint Name": "sandbox_replicas_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.205,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_16693",
+            "Constraint Name": "snapshots_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.192,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_16718",
+            "Constraint Name": "volumes_attached_to_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.637,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_17271",
+            "Constraint Name": "sandboxes_parent_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 3.069,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_17557",
+            "Constraint Name": "volume_attachments_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.395,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_18015",
+            "Constraint Name": "juicefs_git_workspaces_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.233,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "trg_record_sandbox_hard_delete",
+            "Relation": "sandboxes",
+            "Time": 0.833,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "volume_org_usage_upd",
+            "Relation": "volumes",
+            "Time": 0.393,
+            "Calls": 1
+          }
+        ],
+        "candidateIndexes": [
+          {
+            "relname": "sandboxes_deleted_at_idx",
+            "definition": "CREATE INDEX sandboxes_deleted_at_idx ON public.sandboxes USING btree (deleted_at) WHERE (deleted_at IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          },
+          {
+            "relname": "sandboxes_parent_fk_idx",
+            "definition": "CREATE INDEX sandboxes_parent_fk_idx ON public.sandboxes USING btree (parent_id) WHERE (parent_id IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          }
+        ],
+        "cleanup": {
+          "name": "pe5_yk8m47_plan_mechanism",
+          "readback": [],
+          "absent": true
+        }
+      },
+      "plan-reversal": {
+        "diagnosticOnlyNoSpeedupCredit": true,
+        "executionMs": 255.332,
+        "eligibilityNodes": [
+          {
+            "Node Type": "ModifyTable",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Actual Total Time": 248.434,
+            "Shared Hit Blocks": 15825,
+            "Shared Read Blocks": 17583
+          },
+          {
+            "Node Type": "Seq Scan",
+            "Relation Name": "sandboxes",
+            "Actual Rows": 19,
+            "Rows Removed by Filter": 199981,
+            "Actual Total Time": 248.28,
+            "Shared Hit Blocks": 15754,
+            "Shared Read Blocks": 17574
+          }
+        ],
+        "actualDeleteTriggers": [
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_16668",
+            "Constraint Name": "sandbox_replicas_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.317,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_16693",
+            "Constraint Name": "snapshots_sandbox_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.24,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_16718",
+            "Constraint Name": "volumes_attached_to_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 0.624,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_17271",
+            "Constraint Name": "sandboxes_parent_id_sandboxes_id_fk",
+            "Relation": "sandboxes",
+            "Time": 3.15,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_17557",
+            "Constraint Name": "volume_attachments_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.405,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "RI_ConstraintTrigger_a_18015",
+            "Constraint Name": "juicefs_git_workspaces_sandbox_id_fkey",
+            "Relation": "sandboxes",
+            "Time": 0.238,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "trg_record_sandbox_hard_delete",
+            "Relation": "sandboxes",
+            "Time": 0.903,
+            "Calls": 19
+          },
+          {
+            "Trigger Name": "volume_org_usage_upd",
+            "Relation": "volumes",
+            "Time": 0.423,
+            "Calls": 1
+          }
+        ],
+        "candidateIndexes": [
+          {
+            "relname": "sandboxes_parent_fk_idx",
+            "definition": "CREATE INDEX sandboxes_parent_fk_idx ON public.sandboxes USING btree (parent_id) WHERE (parent_id IS NOT NULL)",
+            "indisready": true,
+            "indisvalid": true,
+            "bytes": "16384"
+          }
+        ],
+        "cleanup": {
+          "name": "pe5_yk8m47_plan_reversal",
+          "readback": [],
+          "absent": true
+        }
+      }
+    }
+  },
+  "v5NumericFixAndControls": {
+    "sameFinalValidator": "byte_budget.py",
+    "nativeIntegerArithmetic": "int(nativebytevalues) before arithmetic; delta*100<=base*2, candidate<=2097152; ratios displayonly",
+    "actualNativeControlCases": {
+      "status": "ALL_NATIVE_INTEGER_BYTE_BOUNDARIES_PASS",
+      "sameRealValidator": "byte_budget.py imported by final evaluate.py",
+      "cases": [
+        {
+          "id": "above_2pow53_exact_floor",
+          "native": {
+            "id": "above_2pow53_exact_floor",
+            "candidate_bytes": "16384",
+            "reference_total_bytes": "9007199254740993",
+            "total_bytes": "9187343239835812",
+            "index_expected": true,
+            "growth_expected": true,
+            "native_delta": "180143985094819"
+          },
+          "actual": {
+            "nativeInputs": {
+              "candidateBytes": "16384",
+              "referenceTotalBytes": "9007199254740993",
+              "totalBytes": "9187343239835812"
+            },
+            "integerBytesDecimal": {
+              "candidate": "16384",
+              "reference": "9007199254740993",
+              "total": "9187343239835812",
+              "growth": "180143985094819"
+            },
+            "growthFractionDisplayOnly": "0.01999999999999990452081988224",
+            "exactGrowthInequality": {
+              "leftGrowthTimes100": "18014398509481900",
+              "rightReferenceTimes2": "18014398509481986"
+            },
+            "indexBudgetPass": true,
+            "relationGrowthPass": true,
+            "pass": true
+          },
+          "expected": {
+            "indexBudgetPass": true,
+            "relationGrowthPass": true
+          }
+        },
+        {
+          "id": "above_2pow53_floor_plus1byte",
+          "native": {
+            "id": "above_2pow53_floor_plus1byte",
+            "candidate_bytes": "16384",
+            "reference_total_bytes": "9007199254740993",
+            "total_bytes": "9187343239835813",
+            "index_expected": true,
+            "growth_expected": false,
+            "native_delta": "180143985094820"
+          },
+          "actual": {
+            "nativeInputs": {
+              "candidateBytes": "16384",
+              "referenceTotalBytes": "9007199254740993",
+              "totalBytes": "9187343239835813"
+            },
+            "integerBytesDecimal": {
+              "candidate": "16384",
+              "reference": "9007199254740993",
+              "total": "9187343239835813",
+              "growth": "180143985094820"
+            },
+            "growthFractionDisplayOnly": "0.02000000000000001554312234475",
+            "exactGrowthInequality": {
+              "leftGrowthTimes100": "18014398509482000",
+              "rightReferenceTimes2": "18014398509481986"
+            },
+            "indexBudgetPass": true,
+            "relationGrowthPass": false,
+            "pass": false
+          },
+          "expected": {
+            "indexBudgetPass": true,
+            "relationGrowthPass": false
+          }
+        },
+        {
+          "id": "actual_reference_sizes",
+          "native": {
+            "id": "actual_reference_sizes",
+            "candidate_bytes": "16384",
+            "reference_total_bytes": "324288512",
+            "total_bytes": "324288512",
+            "index_expected": true,
+            "growth_expected": true,
+            "native_delta": "0"
+          },
+          "actual": {
+            "nativeInputs": {
+              "candidateBytes": "16384",
+              "referenceTotalBytes": "324288512",
+              "totalBytes": "324288512"
+            },
+            "integerBytesDecimal": {
+              "candidate": "16384",
+              "reference": "324288512",
+              "total": "324288512",
+              "growth": "0"
+            },
+            "growthFractionDisplayOnly": "0",
+            "exactGrowthInequality": {
+              "leftGrowthTimes100": "0",
+              "rightReferenceTimes2": "648577024"
+            },
+            "indexBudgetPass": true,
+            "relationGrowthPass": true,
+            "pass": true
+          },
+          "expected": {
+            "indexBudgetPass": true,
+            "relationGrowthPass": true
+          }
+        },
+        {
+          "id": "growth_2percent_plus1byte",
+          "native": {
+            "id": "growth_2percent_plus1byte",
+            "candidate_bytes": "16384",
+            "reference_total_bytes": "100000000",
+            "total_bytes": "102000001",
+            "index_expected": true,
+            "growth_expected": false,
+            "native_delta": "2000001"
+          },
+          "actual": {
+            "nativeInputs": {
+              "candidateBytes": "16384",
+              "referenceTotalBytes": "100000000",
+              "totalBytes": "102000001"
+            },
+            "integerBytesDecimal": {
+              "candidate": "16384",
+              "reference": "100000000",
+              "total": "102000001",
+              "growth": "2000001"
+            },
+            "growthFractionDisplayOnly": "0.02000001",
+            "exactGrowthInequality": {
+              "leftGrowthTimes100": "200000100",
+              "rightReferenceTimes2": "200000000"
+            },
+            "indexBudgetPass": true,
+            "relationGrowthPass": false,
+            "pass": false
+          },
+          "expected": {
+            "indexBudgetPass": true,
+            "relationGrowthPass": false
+          }
+        },
+        {
+          "id": "growth_exact_2percent",
+          "native": {
+            "id": "growth_exact_2percent",
+            "candidate_bytes": "16384",
+            "reference_total_bytes": "100000000",
+            "total_bytes": "102000000",
+            "index_expected": true,
+            "growth_expected": true,
+            "native_delta": "2000000"
+          },
+          "actual": {
+            "nativeInputs": {
+              "candidateBytes": "16384",
+              "referenceTotalBytes": "100000000",
+              "totalBytes": "102000000"
+            },
+            "integerBytesDecimal": {
+              "candidate": "16384",
+              "reference": "100000000",
+              "total": "102000000",
+              "growth": "2000000"
+            },
+            "growthFractionDisplayOnly": "0.02",
+            "exactGrowthInequality": {
+              "leftGrowthTimes100": "200000000",
+              "rightReferenceTimes2": "200000000"
+            },
+            "indexBudgetPass": true,
+            "relationGrowthPass": true,
+            "pass": true
+          },
+          "expected": {
+            "indexBudgetPass": true,
+            "relationGrowthPass": true
+          }
+        },
+        {
+          "id": "index_2MiB_plus1",
+          "native": {
+            "id": "index_2MiB_plus1",
+            "candidate_bytes": "2097153",
+            "reference_total_bytes": "200000000",
+            "total_bytes": "200000000",
+            "index_expected": false,
+            "growth_expected": true,
+            "native_delta": "0"
+          },
+          "actual": {
+            "nativeInputs": {
+              "candidateBytes": "2097153",
+              "referenceTotalBytes": "200000000",
+              "totalBytes": "200000000"
+            },
+            "integerBytesDecimal": {
+              "candidate": "2097153",
+              "reference": "200000000",
+              "total": "200000000",
+              "growth": "0"
+            },
+            "growthFractionDisplayOnly": "0",
+            "exactGrowthInequality": {
+              "leftGrowthTimes100": "0",
+              "rightReferenceTimes2": "400000000"
+            },
+            "indexBudgetPass": false,
+            "relationGrowthPass": true,
+            "pass": false
+          },
+          "expected": {
+            "indexBudgetPass": false,
+            "relationGrowthPass": true
+          }
+        },
+        {
+          "id": "index_above_2pow53",
+          "native": {
+            "id": "index_above_2pow53",
+            "candidate_bytes": "9007199254740993",
+            "reference_total_bytes": "4611686018427387904",
+            "total_bytes": "4611686018427387904",
+            "index_expected": false,
+            "growth_expected": true,
+            "native_delta": "0"
+          },
+          "actual": {
+            "nativeInputs": {
+              "candidateBytes": "9007199254740993",
+              "referenceTotalBytes": "4611686018427387904",
+              "totalBytes": "4611686018427387904"
+            },
+            "integerBytesDecimal": {
+              "candidate": "9007199254740993",
+              "reference": "4611686018427387904",
+              "total": "4611686018427387904",
+              "growth": "0"
+            },
+            "growthFractionDisplayOnly": "0",
+            "exactGrowthInequality": {
+              "leftGrowthTimes100": "0",
+              "rightReferenceTimes2": "9223372036854775808"
+            },
+            "indexBudgetPass": false,
+            "relationGrowthPass": true,
+            "pass": false
+          },
+          "expected": {
+            "indexBudgetPass": false,
+            "relationGrowthPass": true
+          }
+        },
+        {
+          "id": "index_exact_2MiB",
+          "native": {
+            "id": "index_exact_2MiB",
+            "candidate_bytes": "2097152",
+            "reference_total_bytes": "200000000",
+            "total_bytes": "200000000",
+            "index_expected": true,
+            "growth_expected": true,
+            "native_delta": "0"
+          },
+          "actual": {
+            "nativeInputs": {
+              "candidateBytes": "2097152",
+              "referenceTotalBytes": "200000000",
+              "totalBytes": "200000000"
+            },
+            "integerBytesDecimal": {
+              "candidate": "2097152",
+              "reference": "200000000",
+              "total": "200000000",
+              "growth": "0"
+            },
+            "growthFractionDisplayOnly": "0",
+            "exactGrowthInequality": {
+              "leftGrowthTimes100": "0",
+              "rightReferenceTimes2": "400000000"
+            },
+            "indexBudgetPass": true,
+            "relationGrowthPass": true,
+            "pass": true
+          },
+          "expected": {
+            "indexBudgetPass": true,
+            "relationGrowthPass": true
+          }
+        }
+      ],
+      "noThresholdChanges": true,
+      "displayRatiosNeverGate": true,
+      "ok": true
+    },
+    "noV4RetroactiveAcceptance": true
+  },
+  "completeEvidenceTotals": {
+    "intendedBothCohortsSamples": 240,
+    "actualRecordedSamples": 225,
+    "intendedBothCohortsMutations": 9600,
+    "actualIndividualComparativeMutations": 9000,
+    "nativeRestorePreclocks": 2250,
+    "missingNeverOfferedAfterFirstFailure": {
+      "A2samples": 15,
+      "A2writes": 600,
+      "A2writesPerClass": 150
+    },
+    "allInvalidSetupControlAndScanAttemptsRetained": true
+  },
+  "nativeOfflineReplay": {
+    "source": "replay-native.py",
+    "receipt": "full-native-offline-replay.json",
+    "status": "ALL_RECORDED_NATIVE_VALUES_REPLAYED_ORIGINAL_INVALIDITY_PRESERVED",
+    "accepted": false
+  },
+  "sourceRollback": {
+    "status": "UNQUALIFIED_CANDIDATE_REVERTED_NO_ROLLOUT",
+    "revertCommit": {
+      "git_commit_oid": "9794bc3650228a76273ad3212d86a9cd52905e67"
+    },
+    "revertedCandidate": {
+      "git_commit_oid": "907b24c3bdf130a1e91a12e7cb668754acd12e0e"
+    },
+    "currentSourceIdentity": {
+      "path": "apps/api",
+      "git_tree_oid": "83c141b9586b069c2b37fa7f8a765bfd5d237a7c"
+    },
+    "measuredSourceIdentity": {
+      "path": "apps/api",
+      "git_tree_oid": "42c3d102eb0d7130ff6066172b083c0a6810ce36"
+    },
+    "measuredSourceRetained": "measured-source-map.json",
+    "onlyCandidateFiveFilesReverted": [
+      "apps/api/src/db/schema.ts",
+      "apps/api/drizzle/migrations/0155_sandbox_deleted_at.sql",
+      "apps/api/drizzle/migrations/meta/0155_snapshot.json",
+      "apps/api/drizzle/migrations/meta/_journal.json",
+      "apps/api/migrations/2026-10-24-sandboxes-deleted-at-index.sql"
+    ],
+    "parentCorrectnessTestsRetained": true,
+    "upgradeRolloutNote": "Intentionally unchanged because no qualified optimization ships.",
+    "workerPermanentTestsBuildLintFormatter": "Not run"
+  },
+  "cleanupExplicitlyReportedBeforePostprocessing": true,
+  "workerChecks": "Real isolated DB/profile/control/cohort paths and offline raw/native reconstruction only. No permanenttests/build/lint/formatter run by worker; parent owns canonical verification/publication.",
+  "upgradeNote": "UPGRADE.md intentionally unchanged: indexcandidate not qualified and reverted; parent correctnessregression retained.",
+  "privateStateDisclosure": {
+    "registeredV4V5": "Every fixture Bun invocation explicitly --no-env-file; only owned nonsecret Docker env forwarded. No private profiles explicitly inspected/copied/printed.",
+    "earlierUnadmittedAttempts": "Preflag setup/controls remain superseded/unadmitted; implicit Bun autoload was not ruled out before source review. No private values were inspected or printed. Their raw/source receipts are retained, not retroactively qualified."
+  },
+  "scannerDisclosure": {
+    "originalPublicGitIdentityFalsePositivesRetained": [
+      "public-git-identity-scan-classification.json",
+      "v4-public-git-identity-scan-classification.json"
+    ],
+    "typedSourceIdentityNormalizationOnly": true,
+    "credentialAllowlistAdded": false,
+    "latestCompleteOwnedRawSourceScanExits": {
+      "v4": 0,
+      "v5": 0
+    },
+    "noIgnoredPrivateProfilesScanned": true
+  }
+}

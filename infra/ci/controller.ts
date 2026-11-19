@@ -36,9 +36,9 @@ import { randomBytes } from 'node:crypto';
 import { GitHub } from './github.ts';
 import { workflowTriggered, type CiEvent } from './triggers.ts';
 import { evaluate, interpolate } from './expr.ts';
-import { matrixLegs, matchesResult, runUnit, suiteProven, unitsFor, type JobResult, type Unit } from './run.ts';
+import { contextStatus, matrixLegs, matchesResult, runUnit, suiteProven, unitsFor, type JobResult, type Unit } from './run.ts';
 import { SandboxJournal } from './lifecycle.ts';
-import { RunLedger, TESTS_RECEIPT_VAR, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, testsReceiptFor, type RunReceipt } from './runs.ts';
+import { RunLedger, TESTS_RECEIPT_SHA_VAR, TESTS_RECEIPT_VAR, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, scheduleEnvironment, testsReceiptFor, type RunReceipt } from './runs.ts';
 import { ConcurrencyGroups, type GroupRun } from './groups.ts';
 import { GuestBudget } from './guests.ts';
 
@@ -46,7 +46,9 @@ const need = (k: string) => { const v = process.env[k]; if (!v) throw new Error(
 const REPO = need('GH_REPO');
 const gh = new GitHub(REPO, need('GH_TOKEN'));
 const CLONE_TOKEN = process.env.CLONE_TOKEN ?? need('GH_TOKEN');
-const pt = new Platinum();
+// The runner owns its retries (the sandbox journal, the fan-out's create
+// backoff), so the client makes single attempts.
+const pt = new Platinum({ retries: 0 });
 const CONFIG_DIR = process.env.CI_CONFIG_DIR;
 const DATA_DIR = process.env.CI_DATA_DIR ?? '.ci-data';
 const PUBLIC_URL = process.env.CI_PUBLIC_URL?.replace(/\/+$/, '');
@@ -119,6 +121,7 @@ function configFor(environment: string | null) {
   // Only the ledger may vouch for a SHA's tests (runPlanned). A receipt typed
   // into a config file would skip the suite on every deploy.
   delete vars[TESTS_RECEIPT_VAR];
+  delete vars[TESTS_RECEIPT_SHA_VAR];
   return {
     vars,
     secrets: { ...readEnvFile('secrets.env'), ...(environment ? readEnvFile(`${environment}.secrets.env`) : {}) },
@@ -352,7 +355,7 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
     const res = await runUnit(pt, {
       repo: REPO, sha, ref: r.ref, event: r.ev.name, payload: r.payload, unit: p.unit, cloneToken: CLONE_TOKEN,
       secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets, ...(r.ev.name !== 'pull_request' && PUBLIC_URL && process.env.CI_DISPATCH_TOKEN ? { PLATINUM_CI_TOKEN: process.env.CI_DISPATCH_TOKEN } : {}) },
-      vars: { ...vars, ...(PUBLIC_URL ? { PLATINUM_CI_URL: PUBLIC_URL } : {}), ...(reused ? { [TESTS_RECEIPT_VAR]: reused.id } : {}) },
+      vars: { ...vars, ...(PUBLIC_URL ? { PLATINUM_CI_URL: PUBLIC_URL } : {}), ...(reused ? { [TESTS_RECEIPT_VAR]: reused.id, [TESTS_RECEIPT_SHA_VAR]: reused.sha } : {}) },
       size: runSize(p.unit.workflows, SIZE), signal, journal, lanes: LANES, jobSeconds, testsFirst,
       guests: GUESTS, guestBudget,
       onProgress: progress => {
@@ -373,14 +376,7 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
       // A per-job unit is one job (one matrix leg); a coupled unit reports
       // the workflow as a whole.
       const mine = res.jobs.filter(j => matchesResult(j, c.job, c.workflowName ?? '', c.name ?? '', c.matrix));
-      const result = c.job === '*' ? (res.ok ? 'success' : 'failure')
-        : mine.some(j => j.result === 'failure') ? 'failure'
-        : mine.some(j => j.result === 'success') ? 'success'
-        : mine.length ? mine[0].result : null;
-      const state = res.cleanupError || res.cancelled ? 'error' : result === 'success' || result === 'skipped' ? 'success' : result ? 'failure' : 'error';
-      const desc = res.cleanupError ? 'Cleanup failed; sandbox retained in retry ledger'
-        : res.cancelled ? 'Cancelled: superseded, closed, or controller shutting down'
-        : state === 'error' ? `Did not run: ${res.error ?? 'no result'}` : `${result} in ${secs}s on Platinum${note}`;
+      const { state, desc } = contextStatus(res, c.job, mine, secs, note);
       await gh.setStatus(sha, c.context, state, desc, url);
     }
     log('finished', { ...label, ok: res.ok, secs, error: res.error });
@@ -505,7 +501,7 @@ async function pollSchedule() {
   const wfs = await workflowsAt(sha);
   for (const wf of wfs) {
     if (!workflowTriggered(wf.doc.on, { name: 'schedule', at: now })) continue;
-    await schedule({ name: 'schedule', at: now }, sha, `refs/heads/${branch}`, { schedule: minute, repository: { full_name: REPO } }, null, wf.path);
+    await schedule({ name: 'schedule', at: now }, sha, `refs/heads/${branch}`, { schedule: minute, repository: { full_name: REPO } }, scheduleEnvironment(branch, wf.doc.jobs), wf.path);
   }
 }
 

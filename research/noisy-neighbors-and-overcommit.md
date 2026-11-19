@@ -94,6 +94,10 @@ IOWeight=100). So:
 
 ### What KSM gives us (the hidden lever)
 
+> **Superseded.** Guest RAM is now mapped `shared=on` and never marked mergeable
+> (Cloud Hypervisor v52 rejects `mergeable` with `shared=on`), so KSM merges no
+> guest memory. The sharing below was measured before that change. See OPS.md §1.
+
 KSM is on (`/sys/kernel/mm/ksm/run = 1`, scanning 2000 pages every 20ms):
 
 ```

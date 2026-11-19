@@ -1,0 +1,89 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "durability-fsync",
+ "pr": 2725,
+ "commit": "778b85705e7754c477df80cbcf277ac0816824b3",
+ "claim": "A volume with durability fsync keeps every acknowledged fsync across a host loss: in the replay test generation 2 held 3 of 3 acknowledged blocks and 0 unacknowledged ones.",
+ "metrics": [
+  {
+   "name": "acknowledged blocks a replay restores after a host loss (vold test)",
+   "unit": "blocks",
+   "before": 0,
+   "after": 3,
+   "n": 3,
+   "where": "ci",
+   "source": "go test -race ./internal/vold/ -run TestReplayAfterHostLossKeepsEveryAckedFlush (before: origin/main has no replay; a new generation opens at head without the flushes after it)"
+  },
+  {
+   "name": "create-only chain link PUT on Scaleway, warm",
+   "unit": "ms",
+   "after": 40.2,
+   "n": 2,
+   "where": "dev",
+   "source": "throwaway Go probe of S3Store.PutFlushLink against the Development bucket s3.fr-par.scw.cloud (links 2 and 3: 40.1 ms, 40.4 ms; link 1 500.8 ms with the TLS handshake), objects deleted afterwards"
+  },
+  {
+   "name": "a zombie flush after the seal is refused on Scaleway",
+   "unit": "refusals",
+   "after": 1,
+   "n": 1,
+   "where": "dev",
+   "source": "the same probe: SealFlushChain, then PutFlushLink at seq 4 answered ErrFlushLinkExists (412)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_deep_volumes.py::volume.deep.durability_fsync_setting",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check volume.deep.durability_fsync_setting",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on prod without this change (run 20261104T210955-884a20): a new volume had durability None and PATCH durability=fsync answered 400 nothing to update"
+  },
+  {
+   "id": "hosts/host-agent/internal/vold/replay_test.go: TestReplayAfterHostLossKeepsEveryAckedFlush",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test -race ./internal/vold/ -run TestReplay",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "origin/main has no VolMount.Replay or replay: generation 2 opens at head and loses blocks 0, 2 and 3 that generation 1 acknowledged"
+  },
+  {
+   "id": "hosts/host-agent/internal/vold/flushchain_test.go: TestFlushChainReplaySealsTheOldWriter",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test -race ./internal/vold/ -run TestFlushChain",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "origin/main's flush keeps its head only in the flushmf directory on the host; nothing can seal it, so the old host's later flush is acknowledged"
+  },
+  {
+   "id": "apps/api/src/vol/fsyncPolicy.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/vol/fsyncPolicy.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "origin/main has no fsyncMount and never sends policy.durability"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "c94c0a32b384257f98bedec6a830d8b969a07ac6",
+   "detail": "S3Store's create-only links, the seal and the zombie refusal against the Scaleway Development bucket; 0 objects left after cleanup",
+   "source": "throwaway probe cmd/_flushchainprobe (not committed) run in golang:1.26 with the Development PT_S3_* profile",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the host-kill drill on Development: an fsync writer log on a root volume with durability fsync, the VM killed and its host-side mount discarded, zero acknowledged fsyncs lost",
+   "why": "it needs hosts at vol_v 15, which only exist after this PR deploys to Development; it runs then and is added here before promotion"
+  },
+  {
+   "what": "the pre-prod gate",
+   "why": "it runs on promotion; the behaviour is opt-in per volume and every existing volume stays async"
+  }
+ ],
+ "rollback": "Revert this PR. The column is expand-only (default async); a host below vol_v 15 never gets durability peer or replay; PATCH durability back to async turns a volume off from its next start.",
+ "links": ["docs/internal/shared-volumes.md", "docs/internal/vold-flush-durability.md"]
+}

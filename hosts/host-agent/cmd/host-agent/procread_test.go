@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -124,5 +125,124 @@ func TestNoUnboundedCmdlineReads(t *testing.T) {
 					name, i+1, strings.TrimSpace(line))
 			}
 		}
+	}
+}
+
+// The 2026-10-19 shape: the wedged hypervisor's main thread is in exit_mm, so
+// /proc/<pid>/stat shows PF_EXITING. Such a process is never read at all: no
+// host-agent thread is left in __access_remote_vm for it.
+func TestProcCmdlineNeverReadsAnExitingProcess(t *testing.T) {
+	pid := strconv.Itoa(os.Getpid())
+	prevStat, prevRead := procStatusOf, procReadFile
+	var reads atomic.Int32
+	procReadFile = func(path string) ([]byte, error) { reads.Add(1); return os.ReadFile(path) }
+	t.Cleanup(func() { procStatusOf, procReadFile = prevStat, prevRead })
+
+	for _, tc := range []struct {
+		state byte
+		flags uint64
+	}{{'D', pfExiting | 0x400000}, {'Z', 0}, {'X', 0}} {
+		procStatusOf = func(string) (byte, uint64, bool) { return tc.state, tc.flags, true }
+		if _, err := procCmdline(pid); !errors.Is(err, errProcExiting) {
+			t.Fatalf("state=%c flags=%#x: got %v, want errProcExiting", tc.state, tc.flags, err)
+		}
+	}
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("cmdline was read %d time(s) for an exiting process", n)
+	}
+}
+
+func TestParseProcStatHandlesHostileComm(t *testing.T) {
+	line := "1234 (a) b (c) R) D 1 1234 1234 0 -1 4194372 0 0 0 0 1 2 0 0 20 0 17 0 100 0 0"
+	state, flags, ok := parseProcStat(line)
+	if !ok || state != 'D' || flags != 4194372 || flags&pfExiting == 0 {
+		t.Fatalf("parsed state=%c flags=%d ok=%v", state, flags, ok)
+	}
+	own, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		t.Skip("no /proc here")
+	}
+	if s, f, ok := parseProcStat(string(own)); !ok || s == 'Z' || f&pfExiting != 0 {
+		t.Fatalf("own stat parsed as state=%c flags=%#x ok=%v", s, f, ok)
+	}
+}
+
+// Concurrent scans of one wedged pid share ONE read: one parked thread per
+// wedged process, not one per scanner.
+func TestProcCmdlineParksOneThreadPerWedgedPid(t *testing.T) {
+	pid := strconv.Itoa(os.Getpid())
+	// An earlier test's released reader may still be unregistering itself.
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		cmdlineInflightMu.Lock()
+		_, busy := cmdlineInflight[pid]
+		cmdlineInflightMu.Unlock()
+		if !busy {
+			break
+		}
+	}
+	withWedgedPID(t, pid)
+	inner := procReadFile
+	var started atomic.Int32
+	procReadFile = func(path string) ([]byte, error) { started.Add(1); return inner(path) }
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); _, _ = procCmdline(pid) }()
+	}
+	wg.Wait()
+	if n := started.Load(); n != 1 {
+		t.Fatalf("%d reads started for one wedged pid, want 1", n)
+	}
+}
+
+// The process inventories never touch cmdline of a process that cannot be a
+// hypervisor, and the build-orphan inventory never touches cmdline at all.
+func TestInventoriesDoNotReadCmdlineOfOtherProcesses(t *testing.T) {
+	if _, err := os.Stat("/proc/self/comm"); err != nil {
+		t.Skip("no /proc here")
+	}
+	prev := procReadFile
+	var mu sync.Mutex
+	var read []string
+	procReadFile = func(path string) ([]byte, error) {
+		mu.Lock()
+		read = append(read, path)
+		mu.Unlock()
+		return os.ReadFile(path)
+	}
+	t.Cleanup(func() { procReadFile = prev })
+
+	if _, err := scanProcs(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(read) != 0 {
+		t.Fatalf("scanProcs read cmdline: %v", read)
+	}
+	mu.Unlock()
+
+	_ = liveCHPidsForJail("/nonexistent/jail")
+	_, _ = scanCHProcs()
+	reserveIPsFromLiveCH()
+	_ = voldPids()
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range read {
+		pid := strings.Split(strings.TrimPrefix(p, "/proc/"), "/")[0]
+		comm, ok := procCommAt("/proc", pid)
+		if ok && !commMayBeCH(comm) && !strings.HasPrefix(comm, "host-agent") && comm != "exe" && !strings.HasSuffix(os.Args[0], comm) {
+			t.Errorf("read %s of %q, which no CH or volume-daemon scan has any business reading", p, comm)
+		}
+	}
+}
+
+func TestCommMayBeCH(t *testing.T) {
+	for comm, want := range map[string]bool{"cloud-hyperviso": true, "systemd-run": false, "kworker/3:1": false, "": false} {
+		if got := commMayBeCH(comm); got != want {
+			t.Errorf("commMayBeCH(%q) = %v, want %v", comm, got, want)
+		}
+	}
+	if !procMayBeCH(t.TempDir(), "1") {
+		t.Error("an unreadable comm must fall through to the bounded cmdline read, not rule the process out")
 	}
 }

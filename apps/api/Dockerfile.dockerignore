@@ -1,0 +1,24 @@
+# Build context is the repository root (docker build -f apps/api/Dockerfile .).
+# Allow-list: only what the image needs is sent, so local secrets, worktrees and
+# the rest of the repo never reach an image layer.
+*
+!apps/api
+!apps/edge
+!hosts/host-agent
+!hosts/invm-agent
+!hosts/pt-ka
+!packages/sdk-ts
+!packages/mcp
+!infra
+
+**/node_modules
+**/dist
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+**/.DS_Store
+# Control-plane deployment files are not needed in the image, and an operator's
+# .env or override file dropped beside them must never be baked into it.
+infra/compose

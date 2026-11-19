@@ -16,9 +16,17 @@ package main
 // commit, handed over), or exits 5 after --timeout seconds (default 30).
 // Exit codes: 0 ok, 2 busy, 3 failed, 4 not a volume, 5 timed out. 1 is a
 // usage error.
+//
+// --timeout on a commit or pull asks the host for that long instead of its
+// default (5 minutes); a host agent older than this helper ignores it and
+// keeps the default, which the helper notes on a failure. The host waits out
+// its volume daemon being away (a restart or a handoff). A request that lost
+// its connection to the host is sent again with backoff for up to two
+// minutes, except a pull that reached the host.
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -49,7 +57,7 @@ const (
 	volExitNotAVol = 4
 	volExitTimeout = 5
 	volBusyWording = "there are open files preventing the operation"
-	volHelperUsage = "usage: pt vol commit|pull|status [--json] [path]\n       pt vol wait [--json] [--timeout SECONDS] COMMIT [path]"
+	volHelperUsage = "usage: pt vol commit|pull [--json] [--timeout SECONDS] [path]\n       pt vol status [--json] [path]\n       pt vol wait [--json] [--timeout SECONDS] COMMIT [path]"
 )
 
 type volHelperReq struct {
@@ -73,6 +81,8 @@ type volHelperResp struct {
 	Skipped      []volPathReason `json:"skipped,omitempty"`
 	Error        string          `json:"error,omitempty"`
 	Code         string          `json:"code,omitempty"`
+	Retryable    bool            `json:"retryable,omitempty"`
+	TimeoutMs    int64           `json:"timeout_ms,omitempty"`
 	Holders      []holder        `json:"holders,omitempty"`
 }
 
@@ -112,7 +122,7 @@ func runVolHelper(args []string, stdout, stderr io.Writer) int {
 	}
 	var op, path, commit string
 	asJSON := false
-	timeout := 30 * time.Second
+	timeout, timeoutSet := 30*time.Second, false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -133,10 +143,10 @@ func runVolHelper(args []string, stdout, stderr io.Writer) int {
 			}
 			secs, err := strconv.ParseFloat(v, 64)
 			if err != nil || secs < 0 {
-				fmt.Fprintln(stderr, "pt vol wait: --timeout is a number of seconds")
+				fmt.Fprintln(stderr, "pt vol: --timeout is a number of seconds")
 				return volExitUsage
 			}
-			timeout = time.Duration(secs * float64(time.Second))
+			timeout, timeoutSet = time.Duration(secs*float64(time.Second)), true
 		case op == "":
 			op = a
 		case op == "wait" && commit == "":
@@ -173,10 +183,17 @@ func runVolHelper(args []string, stdout, stderr io.Writer) int {
 	_ = os.Chdir("/")
 
 	req := volHelperReq{Op: "vol." + op, Serial: serial}
-	if op == "wait" {
+	switch {
+	case op == "wait":
 		req.Commit, req.TimeoutMs = commit, max(timeout.Milliseconds(), 1)
+	case timeoutSet && (op == "commit" || op == "pull"):
+		req.TimeoutMs = max(timeout.Milliseconds(), 1)
 	}
-	out, err := volHelperCall(req)
+	window := volHelperRetryWindow
+	if op == "wait" && timeout < window {
+		window = timeout
+	}
+	out, err := volHelperRetry(req, volHelperCall, window)
 	if err != nil {
 		fmt.Fprintf(stderr, "pt vol %s: %v\n", op, err)
 		return volExitFailed
@@ -184,6 +201,9 @@ func runVolHelper(args []string, stdout, stderr io.Writer) int {
 	if asJSON {
 		b, _ := json.Marshal(out)
 		fmt.Fprintln(stdout, string(b))
+	}
+	if !out.OK && !asJSON && timeoutSet && (op == "commit" || op == "pull") && out.TimeoutMs == 0 {
+		fmt.Fprintf(stderr, "pt vol %s: note: this host does not take --timeout; the request ran under its 5-minute default\n", op)
 	}
 	if !out.OK {
 		if out.Code == "volume_busy" || out.Code == "busy" || out.Error == "busy" {
@@ -265,7 +285,7 @@ func volSerialForPath(path string) (string, error) {
 func volHelperCall(r volHelperReq) (volHelperResp, error) {
 	c, err := vsock.Dial(vsock.Host, volHelperPort, nil)
 	if err != nil {
-		return volHelperResp{}, fmt.Errorf("connect to host: %w", err)
+		return volHelperResp{}, volNotSentError{err}
 	}
 	defer c.Close()
 	if err := writeJSON(c, r); err != nil {
@@ -276,6 +296,53 @@ func volHelperCall(r volHelperReq) (volHelperResp, error) {
 		return volHelperResp{}, fmt.Errorf("read reply: %w", err)
 	}
 	return out, nil
+}
+
+// volHelperRetryWindow bounds how long a request is sent again after its
+// connection to the host was lost (the host agent restarting), counted from
+// the first loss, so a commit that ran for minutes before it gets the whole
+// window too.
+const volHelperRetryWindow = 2 * time.Minute
+
+var volHelperBackoffMin = 500 * time.Millisecond
+
+// volNotSentError: the request never reached the host (the connection to it
+// could not be made).
+type volNotSentError struct{ err error }
+
+func (e volNotSentError) Error() string { return "connect to host: " + e.err.Error() }
+func (e volNotSentError) Unwrap() error { return e.err }
+
+// volHelperRetry sends r with call until it gets an answer, rate limiting
+// aside, or window has passed since the connection was first lost. A commit
+// sent again holds every write the lost one would have, and a status or a
+// wait asked again answers the same question. A pull is sent again only when
+// it never reached the host: one whose connection broke may still be
+// unmounting and remounting the guest's filesystem. An answer the host calls
+// retryable is not sent again: the host already waited out its daemon.
+// The last answer (or error) is the one returned.
+func volHelperRetry(r volHelperReq, call func(volHelperReq) (volHelperResp, error), window time.Duration) (volHelperResp, error) {
+	var first time.Time
+	backoff := volHelperBackoffMin
+	for {
+		out, err := call(r)
+		var notSent volNotSentError
+		retry := (err == nil && !out.OK && out.Code == "rate_limited") ||
+			(err != nil && (r.Op != "vol.pull" || errors.As(err, &notSent)))
+		if !retry {
+			return out, err
+		}
+		if first.IsZero() {
+			first = time.Now()
+		}
+		if time.Since(first)+backoff > window {
+			return out, err
+		}
+		time.Sleep(backoff)
+		if backoff *= 2; backoff > 8*time.Second {
+			backoff = 8 * time.Second
+		}
+	}
 }
 
 // installVolHelper links the helper names to this binary and drops the marker

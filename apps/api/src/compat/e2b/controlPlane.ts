@@ -5,6 +5,7 @@
 // and the UNMODIFIED e2b SDK's control calls land here. Per-sandbox filesystem/
 // process/pty traffic goes to the envd host instead (see envd.ts, P2/P3).
 
+import { getOrgSuspension } from '../../orgSuspension';
 import { Hono } from 'hono';
 import { authenticateCompat } from '../core/auth';
 import { isOrgTombstoned } from '../../orgTombstone';
@@ -52,6 +53,13 @@ e2bControlPlane.use('*', async (c, next) => {
   if (auth && auth.role !== 'admin' && await isOrgTombstoned(auth.orgId)) {
     return c.json({ code: 410, message: 'this organization has been deleted' }, 410);
   }
+  // Suspension too, as server.ts compatTombstoneGate applies on the /api/e2b
+  // mount: the vendor host never passed through that gate, so a suspended org
+  // still drove its sandboxes (network, timeouts, creates) through it.
+  if (auth && auth.role !== 'admin') {
+    const susp = await getOrgSuspension(auth.orgId);
+    if (susp) return c.json({ code: 403, message: `this organization is suspended: ${susp.reason}` }, 403);
+  }
   return next();
 });
 
@@ -83,11 +91,19 @@ const createHandler = async (c: any) => {
   try {
     const body = await c.req.json().catch(() => ({}));
     created = await svc.createSandbox(auth, toNeutralCreate(body));
+    // e2b's Sandbox.create() hands back a sandbox the caller uses at once, and every
+    // non-running state maps to "paused" (map.ts). A create whose native wait ran out
+    // before running is a retryable refusal, never a ready-looking 201; the catch below
+    // destroys the box, so nothing the caller cannot name outlives the request.
+    if (created.state !== 'running') {
+      throw new CompatError(503, `the sandbox was not ready before the create's wait ran out (state ${created.state}); nothing was kept — retry`, 'sandbox_not_ready');
+    }
     return c.json(toE2bCreateResponse(created, e2bDomainConfigured(), auth), 201);
   } catch (e) {
     // The caller gets an error and no id, so nothing it owns may outlive this
     // request: destroy what was made before answering.
     if (created) await svc.deleteSandbox(auth, created.id).catch(() => {});
+    if (e instanceof CompatError && e.code === 'sandbox_not_ready') c.header('Retry-After', '5');
     return fail(c, e);
   }
 };

@@ -22,14 +22,17 @@
 // buffer on every blue-green deploy.
 
 import { db } from './db/client';
+import { sql } from 'drizzle-orm';
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
 import { auditEvents, auditOutbox } from './db/schema';
 import { ulid } from 'ulid';
-import { clientIpFromHeaders } from './rateLimit';
+import { retryIdempotentWrite } from './db/retry';
+import { connectionAgeFields } from './dbErrors';
+import { clientIp } from './rateLimit';
 import type { AuthCtx } from './auth';
 
-export type AuditStatus = 'ok' | 'denied' | 'error';
-export type ActorType = 'user' | 'api_key' | 'admin_token' | 'system';
+type AuditStatus = 'ok' | 'denied' | 'error';
+type ActorType = 'user' | 'api_key' | 'admin_token' | 'system';
 
 export type AuditRow = {
   orgId: string | null;
@@ -72,10 +75,30 @@ function ensureTimer() {
 // the batch (up to 499 unrelated rows) — an unauthenticated attacker can force
 // this via a NUL in a failed-login email. Strip NUL at the boundary.
 const stripNul = (s: string) => (s.indexOf('\0') === -1 ? s : s.replace(/\0/g, ''));
-function sanitizeMeta(m: Record<string, unknown> | undefined): Record<string, unknown> {
+
+// Largest metadata one audit row stores, as UTF-8 JSON. Prod's largest over a
+// day was 1,394 B; a caller-sized value (a key list, a long name) has no other
+// bound, and every row is buffered in process and shipped to the global DB.
+export const AUDIT_META_MAX_BYTES = 16 * 1024;
+const AUDIT_META_SUMMARY_KEYS = 20;
+const AUDIT_META_SUMMARY_KEY_CHARS = 128;
+
+export function sanitizeMeta(m: Record<string, unknown> | undefined): Record<string, unknown> {
   if (!m) return {};
   try {
-    return JSON.parse(JSON.stringify(m, (_k, v) => (typeof v === 'string' ? stripNul(v) : v)));
+    const json = JSON.stringify(m, (_k, v) => (typeof v === 'string' ? stripNul(v) : v));
+    const bytes = Buffer.byteLength(json, 'utf8');
+    if (bytes <= AUDIT_META_MAX_BYTES) return JSON.parse(json);
+    // Over the cap: say so and keep the shape, never the contents. Keys are
+    // trimmed too (one key can be as large as the value it names), and the
+    // impersonation stamp audit() adds survives: it is who acted, not payload.
+    const summary: Record<string, unknown> = {
+      truncated: true,
+      bytes,
+      keys: Object.keys(m).slice(0, AUDIT_META_SUMMARY_KEYS).map((k) => stripNul(k).slice(0, AUDIT_META_SUMMARY_KEY_CHARS)),
+    };
+    if (typeof m.impersonated_by === 'string') summary.impersonated_by = stripNul(m.impersonated_by).slice(0, AUDIT_META_SUMMARY_KEY_CHARS);
+    return summary;
   } catch { return {}; }
 }
 
@@ -182,11 +205,78 @@ export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promis
         console.warn('[audit] regional outbox write failed, trying the global database:', e?.message);
       }
     }
-    try { await dbGlobal.insert(auditEvents).values(insert); }
-    catch (e: any) { console.warn('[audit] sync write failed:', e?.message); }
+    // The id was minted in toInsert, before the first attempt, so a repeat after
+    // a dropped connection (the first may have committed) lands one row.
+    try {
+      await retryIdempotentWrite(() => dbGlobal.insert(auditEvents).values(insert).onConflictDoNothing({ target: auditEvents.id }));
+    } catch (e: any) { console.warn(`[audit] sync write failed:${connectionAgeFields(e)}`, e?.message); }
     return;
   }
   enqueue(insert);
+}
+
+/** A synchronous create audit that can follow COMMIT on its owned connection.
+ * The unpredictable marker is set inside the creation transaction. PostgreSQL
+ * rolls it back on every failed/aborted COMMIT; a previous checkout's marker
+ * cannot authorize this row. The same row ID is used by the idempotent fallback.
+ * This never buffers and is only completed by the route AFTER creation commits. */
+export function createAuditTail(c: any, resourceId: string) {
+  return lifecycleAuditTail(c, resourceId, 'sandbox.create');
+}
+
+/** DELETE uses the identical post-COMMIT event contract, outside its independent
+ * financial transaction so either tail can fail without erasing the other. */
+export function deleteAuditTail(c: any, resourceId: string) {
+  return lifecycleAuditTail(c, resourceId, 'sandbox.delete', sql`nullif(current_setting('pt.delete_terminal_facts',true),'')::jsonb->>'id'=${resourceId}`);
+}
+
+function lifecycleAuditTail(c: any, resourceId: string, action: string, admitted = sql`true`) {
+  const auth = c.get('auth') as AuthCtx;
+  const actor = ctxActor(c);
+  const row = toInsert({
+    orgId: auth.orgId, apiKeyId: auth.apiKeyId, action,
+    resourceType: 'sandbox', resourceId, status: 'ok',
+    metadata: auth.impersonatedBy ? { impersonated_by: auth.impersonatedBy } : {},
+    ip: actor.ip, actorUserId: actor.actorUserId, actorType: actor.actorType, source: actor.source,
+  });
+  const token = crypto.randomUUID();
+  const guard = sql`current_setting('pt.committed_audit', true) = ${token} AND ${admitted}`;
+  const query = GLOBAL_DB_IS_SEPARATE
+    ? sql`INSERT INTO ${auditOutbox} (id, payload)
+        SELECT ${row.id}, ${JSON.stringify(row)}::jsonb WHERE ${guard}
+        ON CONFLICT (id) DO NOTHING`
+    : sql`INSERT INTO ${auditEvents}
+        (id, org_id, api_key_id, action, resource_type, resource_id, metadata, ip,
+         actor_user_id, actor_type, status, source, created_at)
+        SELECT ${row.id}, ${row.orgId}, ${row.apiKeyId}, ${row.action}, ${row.resourceType},
+          ${row.resourceId}, ${JSON.stringify(row.metadata)}::jsonb, ${row.ip},
+          ${row.actorUserId}, ${row.actorType}, ${row.status}, ${row.source}, ${row.createdAt!.toISOString()}
+        WHERE ${guard} ON CONFLICT (id) DO NOTHING`;
+  return {
+    token, query,
+    async finish(replies: Promise<PromiseSettledResult<any>[]>) {
+      c.set('audited', true);
+      const [reply] = await replies;
+      if (reply?.status === 'fulfilled' && reply.value.count === 1) {
+        if (GLOBAL_DB_IS_SEPARATE) nudgeAuditShipper();
+        return;
+      }
+      // Tail failure does not undo success. Retry exactly the same event ID,
+      // including when its acknowledgement went away after the INSERT landed.
+      if (GLOBAL_DB_IS_SEPARATE) {
+        try {
+          await retryIdempotentWrite(() => db.insert(auditOutbox).values({
+            id: row.id as string, payload: row as unknown as Record<string, unknown>,
+          }).onConflictDoNothing({ target: auditOutbox.id }));
+          nudgeAuditShipper();
+          return;
+        } catch (e: any) { console.warn('[audit] regional outbox write failed, trying the global database:', e?.message); }
+      }
+      try {
+        await retryIdempotentWrite(() => dbGlobal.insert(auditEvents).values(row).onConflictDoNothing({ target: auditEvents.id }));
+      } catch (e: any) { console.warn(`[audit] sync write failed:${connectionAgeFields(e)}`, e?.message); }
+    },
+  };
 }
 
 // Set by auditOutboxShip.startAuditOutboxShipper() so a sync audit can wake the
@@ -235,13 +325,13 @@ export function ctxActor(c: any): {
     actorUserId: auth.userId ?? null,
     actorType: actorTypeOf(auth),
     source: sourceOf(auth, headers),
-    ip: clientIpFromHeaders(headers),
+    ip: clientIp(headers),
     apiKeyId: auth.apiKeyId,
     impersonatedBy: auth.impersonatedBy,
   };
 }
 
-export type AuditOpts = {
+type AuditOpts = {
   /** Owner-org override for internal admin operations on another org's resource. */
   orgId?: string;
   resourceType?: string;
@@ -273,7 +363,7 @@ export async function audit(c: any, action: string, opts: AuditOpts = {}): Promi
       resourceType: opts.resourceType ?? null,
       resourceId: opts.resourceId ?? null,
       metadata,
-      ip: clientIpFromHeaders(headers),
+      ip: clientIp(headers),
       actorUserId: auth.userId ?? null,
       actorType: actorTypeOf(auth),
       status: opts.status ?? 'ok',
@@ -300,7 +390,8 @@ const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 // unaudited_mutation. At kortix's rate that was ~88% of the audit log and
 // crushed real retention to ~90 min. Skipping the net here keeps every genuine
 // lifecycle/expose event (handler-audited) and drops only the duplicate no-ops.
-const NET_SKIP = /^\/v1\/sandboxes\/[^/]+\/(files|watch|fs|expose|start|stop|pause|resume)\b/;
+// /v1/inference: one row per model call would drown the log; usage is in billing_events.
+const NET_SKIP = /^\/v1\/(sandboxes\/[^/]+\/(files|watch|fs|expose|start|stop|pause|resume)\b|inference\/)/;
 
 /**
  * Safety net: any mutating /v1/* request that completes without an audit()
@@ -367,7 +458,7 @@ export async function auditSafetyNet(c: any, next: any): Promise<void> {
       resourceType: 'http',
       resourceId: `${c.req.method} ${path}`,
       metadata,
-      ip: clientIpFromHeaders(headers),
+      ip: clientIp(headers),
       actorUserId: auth.userId ?? null,
       actorType: actorTypeOf(auth),
       status: status < 400 ? 'ok' : (status === 401 || status === 402 || status === 403 ? 'denied' : 'error'),

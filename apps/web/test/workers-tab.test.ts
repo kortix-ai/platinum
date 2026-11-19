@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { orderVersions, activationHint, filterWorkers, detailTabs, defaultDetailTab } from '../app/dashboard/WorkersTab';
+import { orderVersions, activationHint, filterWorkers, detailTabs, defaultDetailTab, resolveDetailTab } from '../app/dashboard/WorkersTab';
 
 // THE DRAWER DOES NOT OFFER A CELL WHAT ANSWERS 501. A cell has no terminal,
 // files or snapshots (runtimeGate.int.test.ts pins the 501s); until
@@ -23,6 +23,21 @@ test('a cell\'s drawer opens on Logs and lists nothing that 501s; a microVM keep
   assert.equal(defaultDetailTab({ isCell: true, mobile: false }), 'logs');
   assert.equal(defaultDetailTab({ isCell: false, mobile: false }), 'terminal');
   assert.equal(defaultDetailTab({ isCell: true, mobile: true }), 'overview');
+});
+
+// A QUICK ACTION OPENS THE DRAWER ON ITS OWN TAB. Terminal, logs and the ⋯ menu's
+// Files, Snapshots and Network all land on that tab; a tab this box does not
+// have falls back to the default instead of rendering nothing.
+test('a quick action preselects its tab, and only a tab the box has', () => {
+  const vm = { isCell: false, mobile: false };
+  const cell = { isCell: true, mobile: false };
+  for (const tab of ['terminal', 'files', 'ports', 'snapshots']) assert.equal(resolveDetailTab(tab, vm), tab);
+  assert.equal(resolveDetailTab(null, vm), 'terminal');
+  assert.equal(resolveDetailTab('logs', cell), 'logs');
+  assert.equal(resolveDetailTab('files', cell), 'logs');
+  assert.equal(resolveDetailTab('terminal', { isCell: false, mobile: true }), 'terminal');
+  assert.equal(resolveDetailTab(null, { isCell: false, mobile: true }), 'overview');
+  assert.equal(resolveDetailTab('overview', vm), 'terminal');
 });
 
 // COPY IS NOT MARKDOWN. The tab once wrote 'deploy with `pt worker deploy` — no
@@ -85,11 +100,15 @@ test('versions list newest first; on equal timestamps the active version comes f
   assert.deepEqual(out.map((v) => v.version), ['cccccccccccccccc', 'bbbbbbbbbbbbbbbb', 'aaaaaaaaaaaaaaaa', 'dddddddddddddddd']);
 });
 
-test('an activation with running cells says how many to restart; without any, just the version', () => {
+test('an activation says what running cells will do; without any, just the version', () => {
+  // celld 0.6: cells adopt the pointer in place.
+  assert.equal(activationHint('shop', { version: '5e515fcb2b5f8958', restart_required: false, cells: [{ id: 'a' }, { id: 'b' }] }),
+    'shop → 5e515fcb2b5f8958 — 2 running cells adopt it within 30 s');
+  assert.match(activationHint('shop', { version: '5e515fcb2b5f8958', restart_required: false, cells: [{ id: 'a' }] }), /1 running cell adopts it/);
+  assert.equal(activationHint('shop', { version: '5e515fcb2b5f8958', restart_required: false, cells: [] }), 'shop → 5e515fcb2b5f8958');
+  // An older control plane still says restart, and the page still passes that on.
   assert.equal(activationHint('shop', { version: '5e515fcb2b5f8958', restart_required: true, cells: [{ id: 'a' }, { id: 'b' }] }),
     'shop → 5e515fcb2b5f8958 — restart 2 cells to load it (celld reads the version at boot)');
-  assert.match(activationHint('shop', { version: '5e515fcb2b5f8958', restart_required: true, cells: [{ id: 'a' }] }), /restart 1 cell to/);
-  assert.equal(activationHint('shop', { version: '5e515fcb2b5f8958', restart_required: false, cells: [] }), 'shop → 5e515fcb2b5f8958');
 });
 
 const rows = [

@@ -52,7 +52,8 @@ test('bytes arrive intact in chunks of at most 64 KiB, and release runs once, af
   // Odd boundaries, an empty chunk, and a chunk larger than the slice size.
   const src = recordingSource([data.subarray(0, 5), new Uint8Array(0), data.subarray(5, RESPONSE_STREAM_CHUNK_BYTES * 2 + 1), data.subarray(RESPONSE_STREAM_CHUNK_BYTES * 2 + 1)]);
   let released = 0;
-  const reader = releaseOnSettle(src.stream, () => { released++; }).getReader();
+  const outcomes: boolean[] = [];
+  const reader = releaseOnSettle(src.stream, (failed) => { released++; outcomes.push(failed); }).getReader();
   const parts: Uint8Array[] = [];
   const first = await reader.read();
   parts.push(first.value!);
@@ -67,6 +68,7 @@ test('bytes arrive intact in chunks of at most 64 KiB, and release runs once, af
   expect(Math.max(...parts.map((p) => p.byteLength))).toBeLessThanOrEqual(RESPONSE_STREAM_CHUNK_BYTES);
   expect(parts.every((p) => p.byteLength > 0)).toBe(true);
   expect(released).toBe(1);
+  expect(outcomes).toEqual([false]);
   expect(responseStreamDiagnostics()).toMatchObject({ active: 0, closed: 1, errored: 0, cancelled: 0 });
   await reader.cancel().catch(() => {});
   expect(released).toBe(1);
@@ -91,23 +93,27 @@ test('a zero-byte source closes and releases', async () => {
 test('a source error mid-stream errors the response and releases once', async () => {
   const src = recordingSource([pattern(100), pattern(100)], { errorAfter: 1 });
   let released = 0;
-  const reader = releaseOnSettle(src.stream, () => { released++; }).getReader();
+  const outcomes: boolean[] = [];
+  const reader = releaseOnSettle(src.stream, (failed) => { released++; outcomes.push(failed); }).getReader();
   expect((await reader.read()).value!.byteLength).toBe(100);
   await expect(reader.read()).rejects.toThrow('source broke');
   expect(released).toBe(1);
   await reader.cancel().catch(() => {});
   expect(released).toBe(1);
+  expect(outcomes).toEqual([true]);
   expect(responseStreamDiagnostics()).toMatchObject({ active: 0, errored: 1, cancelled: 0 });
 });
 
 test('a consumer cancel mid-stream cancels the source with the reason and releases once', async () => {
   const src = recordingSource([pattern(100), pattern(100), pattern(100)]);
   let released = 0;
-  const reader = releaseOnSettle(src.stream, () => { released++; }).getReader();
+  const outcomes: boolean[] = [];
+  const reader = releaseOnSettle(src.stream, (failed) => { released++; outcomes.push(failed); }).getReader();
   await reader.read();
   await reader.cancel('client went away');
   await reader.cancel('again').catch(() => {});
   expect(released).toBe(1);
+  expect(outcomes).toEqual([true]);
   expect(src.log.cancels).toBe(1);
   expect(src.log.cancelReason).toBe('client went away');
   expect(responseStreamDiagnostics()).toMatchObject({ active: 0, cancelled: 1, closed: 0 });
@@ -154,21 +160,25 @@ test('a source that cannot be read releases at once and reports the failure', as
   const src = recordingSource([pattern(10)]);
   src.stream.getReader();                              // locked by someone else
   let released = 0;
-  const wrapped = releaseOnSettle(src.stream, () => { released++; });
+  const outcomes: boolean[] = [];
+  const wrapped = releaseOnSettle(src.stream, (failed) => { released++; outcomes.push(failed); });
   expect(released).toBe(1);
+  expect(outcomes).toEqual([true]);
   await expect(wrapped.getReader().read()).rejects.toThrow();
   expect(responseStreamDiagnostics().active).toBe(0);
 });
 
 test('a response body that is built and dropped unread is released when collected', async () => {
   let released = 0;
+  const outcomes: boolean[] = [];
   const src = recordingSource([pattern(10)]);
-  (() => { new Response(releaseOnSettle(src.stream, () => { released++; })); })();
+  (() => { new Response(releaseOnSettle(src.stream, (failed) => { released++; outcomes.push(failed); })); })();
   for (let i = 0; i < 50 && released === 0; i++) {
     Bun.gc(true);
     await Bun.sleep(10);
   }
   expect(released).toBe(1);
+  expect(outcomes).toEqual([true]);
   expect(src.log.cancels).toBe(1);
   expect(responseStreamDiagnostics()).toMatchObject({ active: 0, collected: 1 });
 });

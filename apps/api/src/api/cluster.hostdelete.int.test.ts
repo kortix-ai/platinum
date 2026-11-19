@@ -143,6 +143,11 @@ describe('DELETE /v1/cluster/hosts/:id', () => {
     // The claim that matters: the decommissioned box's credential is dead, so
     // its next /register cannot re-create the host row.
     expect(await authenticate(key.token, 'internal')).toBeNull();
+    // And dead on every OTHER control-plane process too: the revoke wrote the
+    // row they poll in the same transaction (authInvalidation.ts).
+    const told = await pg`SELECT 1 FROM auth_invalidations WHERE cache_key = ${'apikey:' + key.prefix}`;
+    expect(told.length).toBe(1);
+    await pg`DELETE FROM auth_invalidations WHERE cache_key = ${'apikey:' + key.prefix}`;
   });
 
   dbTest('the revoke is durable, not just cache-deep', async () => {

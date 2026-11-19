@@ -14,6 +14,9 @@ package main
 // The kernel runs /init with the command line's unknown arguments as argv and
 // its unknown key=value pairs as the environment; both pass through unchanged
 // to the disk's init, which also reads /proc/cmdline itself as before.
+//
+// Before the hand-off it also gives the root a clean /run and drops the last
+// boot's pid and lock files (platformboot_cleanroot.go).
 
 import (
 	"bytes"
@@ -84,6 +87,16 @@ func runPlatformBoot() {
 	} else if changed {
 		platformBootLog("installed agent %s", agentVersion)
 	}
+	// A clean /run and no stale pid files (platformboot_cleanroot.go). The
+	// tmpfs is mounted under /newroot and moves to / with it.
+	cr := prepareCleanRoot(cleanRootEnv{
+		root:       platformBootNewRoot,
+		bootID:     readBootID(platformBootIDPath),
+		readOnly:   opts.readOnly,
+		mountTmpfs: mountRunTmpfs,
+		logf:       platformBootLog,
+	})
+	platformBootLog("clean root: %s, /run tmpfs %v, %d stale files removed", cr.Reason, cr.RunTmpfs, len(cr.Removed))
 
 	_ = unix.Unmount("/proc", unix.MNT_DETACH)
 	_ = unix.Unmount("/dev", unix.MNT_DETACH)

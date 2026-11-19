@@ -606,8 +606,12 @@ describe('the host formula this test mirrors has not moved', () => {
   test('the largest disk the API accepts is still what the ceiling assumes', () => {
     // The unknown-size answer and the clamp are both SANDBOX_MAX_DISK_GB. Raising
     // the API cap without raising this hands a 200 GiB box a 100 GiB budget.
+    // Only a disk that is a host file is cloned: a root-volume sandbox's disk
+    // (up to ROOT_DISK_SCHEMA_MAX_GB) leaves nothing on the host to clone.
     const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
-    expect(src).toMatch(new RegExp(`diskGb:\\s*z\\.number\\(\\)\\.int\\(\\)\\.min\\(1\\)\\.max\\(${SANDBOX_MAX_DISK_GB}\\)`));
+    expect(src).toMatch(new RegExp(`const NON_ROOT_DISK_MAX_GB = ${SANDBOX_MAX_DISK_GB};`));
+    expect(src).toMatch(/const diskMax = overDiskSchemaMax\(body\.disk_gb, !!raw\.root_volume\);/);
+    expect(src).toMatch(/const diskMax = overDiskSchemaMax\(body\.disk_gb, rootVol\);/);
   });
 
   test('every gated op is one the host can actually block in', () => {

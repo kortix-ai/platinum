@@ -36,12 +36,20 @@ const cases: Case[] = [
   { name: 'R9 delete of what they already deleted', B: { a: 'file:b0' }, M: {}, H: {}, want: {} },
   { name: 'R10 rm -rf never removes children I never saw', B: { d: 'dir:b0', 'd/old': 'file:b0' }, M: {}, H: { d: 'dir:b0', 'd/old': 'file:b0', 'd/new': 'file:h1' },
     want: { d: 'dir:b0', 'd/new': 'file:h1' }, skipped: [['d', 'dir_kept_unseen_children']] },
+  { name: 'R10 an empty folder made again after my base is not mine to remove', B: { d: 'dir:b0' }, M: {}, H: { d: 'dir:h1' },
+    want: { d: 'dir:h1' }, skipped: [['d', 'delete_lost_to_newer_remote']] },
+  { name: 'R12 a folder whose times alone moved keeps head\'s version', B: { d: 'dir:b0', 'd/x': 'file:b0' }, M: { d: 'dir:m' }, H: { d: 'dir:b0', 'd/x': 'file:b0' },
+    want: { d: 'dir:b0' } },
+  { name: 'R1 a folder whose times alone moved (nested) does not bring back their delete', B: { d: 'dir:b0', 'd/e': 'dir:b0', 'd/e/x': 'file:b0' }, M: { d: 'dir:b0', 'd/e': 'dir:m' }, H: {},
+    want: {} },
+  { name: 'R1 a folder made again brings back their delete', B: { d: 'dir:b0', 'd/x': 'file:b0' }, M: { d: 'dir:m:new' }, H: {},
+    want: { d: 'dir:m' }, overwritten: [['d', 'resurrected']] },
   { name: 'R10 rm -rf of a tree nobody touched', B: { d: 'dir:b0', 'd/e': 'dir:b0', 'd/e/f': 'file:b0' }, M: {}, H: { d: 'dir:b0', 'd/e': 'dir:b0', 'd/e/f': 'file:b0' }, want: {} },
   { name: 'R11 their rename vs my stale write: both names exist', B: { a: 'file:b0' }, M: { a: 'file:m' }, H: { c: 'file:h1' },
     want: { a: 'file:m', c: 'file:h1' }, overwritten: [['a', 'resurrected']] },
   { name: 'R11 my rename vs their edit: both names exist', B: { a: 'file:b0' }, M: { b: 'file:m' }, H: { a: 'file:h1' },
     want: { a: 'file:h1', b: 'file:m' }, skipped: [['a', 'delete_lost_to_newer_remote']] },
-  { name: 'R12 a directory chmod replaces only its own metadata', B: { d: 'dir:b0', 'd/x': 'file:b0' }, M: { d: 'dir:m', 'd/x': 'file:b0' }, H: { d: 'dir:b0', 'd/x': 'file:b0', 'd/y': 'file:h1' },
+  { name: 'R12 a directory chmod replaces only its own metadata', B: { d: 'dir:b0', 'd/x': 'file:b0' }, M: { d: 'dir:m:700', 'd/x': 'file:b0' }, H: { d: 'dir:b0', 'd/x': 'file:b0', 'd/y': 'file:h1' },
     want: { d: 'dir:m', 'd/x': 'file:b0', 'd/y': 'file:h1' } },
   { name: 'R12 metadata change on a file they edited', B: { a: 'file:b0' }, M: { a: 'file:m' }, H: { a: 'file:h1' },
     want: { a: 'file:m' }, overwritten: [['a', 'newer_remote_replaced']] },
@@ -90,6 +98,23 @@ describe('merge rules (contract 8.2)', () => {
     const r = mergeOne(s1, tree({}), tree({ a: 'file:s1' }));
     expect(treeSpec(r.head)).toEqual({});
     expect(r.skipped).toEqual([]);
+  });
+
+  test('a mount that never pulled keeps every file the API added after its base (2026-10-25 incident)', () => {
+    // B: what the mount opened at. H: B plus N files the files API uploaded
+    // (some in folders the mount also has). M: the mount's commit, B plus one
+    // small edit and one new file, never pulled. The merge must apply only
+    // M's change against B: every upload stays, and nothing B lacked is
+    // deleted however much smaller M is than H.
+    const N = 1200;
+    const base: Record<string, string> = { '.config': 'dir:b', '.config/a.json': 'file:b', 'notes.md': 'file:b', src: 'dir:b', 'src/x.ts': 'file:b' };
+    const head: Record<string, string> = { ...base, uploads: 'dir:api' };
+    for (let i = 0; i < N; i++) head[i % 2 ? `uploads/f${i}` : `src/up${i}.ts`] = 'file:api';
+    const side = { ...base, 'notes.md': 'file:m', 'src/new.ts': 'file:m' };
+    const r = mergeOne(tree(base), tree(side), tree(head));
+    expect(treeSpec(r.head)).toEqual(treeSpec(tree({ ...head, 'notes.md': 'file:m', 'src/new.ts': 'file:m' })));
+    expect(r.skipped).toEqual([]);
+    expect(r.overwrittenCount).toBe(0);
   });
 
   test('the overwritten list is capped; the count is not', () => {

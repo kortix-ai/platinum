@@ -19,8 +19,8 @@
 //
 // Mirror of the counterpart `socketWrite.ts` in the other app (`apps/api` /
 // `apps/edge`) — the two forwarders are deliberate twins (see the "Mirror the
-// CP fix" note in `apps/edge/src/server.ts`). Keep them identical
-// (apps/edge/src/mirror.test.ts asserts this file-for-file).
+// CP fix" note in `apps/edge/src/server.ts`). Keep their behavior aligned;
+// each gateway's transport suite exercises backpressure and buffer release.
 export interface BackpressuredWriter {
   /**
    * Flush as much of the remaining buffer as the socket will take. Returns

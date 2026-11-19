@@ -44,6 +44,21 @@ func TestTheKortixTagThatPagedUsElevenTimes(t *testing.T) {
 	}
 }
 
+// PROD 2026-10-19/20, seven pages: ghcr.io refused the anonymous pull token for
+// a tenant's private or deleted base image. podman prints only the token
+// endpoint's status, never the "requested access" body.
+func TestARegistryRefusingThePullTokenIsTheTenants(t *testing.T) {
+	logs := `STEP 1/9: FROM ghcr.io/get-convex/convex-backend@sha256:d715e9ec088784407ca4ba2d3db592702cd328d02c76cdca3852c0018f2a76b4
+Error: creating build container: initializing source docker://ghcr.io/get-convex/convex-backend@sha256:d715e9ec088784407ca4ba2d3db592702cd328d02c76cdca3852c0018f2a76b4: Requesting bearer token: invalid status code from registry 403 (Forbidden)`
+	if !isTenantBuildInputFault("template.build_from_context", "podman build: exit status 125", res(logs)) {
+		t.Fatal("a 403 from the registry's token endpoint still pages")
+	}
+	if isTenantBuildInputFault("template.build_from_context", "podman build: exit status 125",
+		res(strings.Replace(logs, "403 (Forbidden)", "503 (Service Unavailable)", 1))) {
+		t.Fatal("a token endpoint that is down is not the tenant's input")
+	}
+}
+
 func TestOurOwnFailuresStillPage(t *testing.T) {
 	// The call site exists because real infra failures once festered invisibly
 	// (the 2026-07-21 archive storm). Narrowing it must not blind us.
@@ -256,6 +271,11 @@ func TestAnEarlierStepsNetworkChatterDoesNotMakeATenantFailurePage(t *testing.T)
 // prod 2026-10-09 21:36: a caller mounted a volume at a path another volume
 // already occupied; the guest's mount_path_in_use refusal paged.
 func TestVolumeMountPathRefusalIsTheCallersFault(t *testing.T) {
+	// prod 2026-11-01: a folder too large for its sub_path mount paged as a
+	// host-command failure on every derivation the control plane asked for.
+	if !isVolumeCallerRefusal("volume.gateway.subimage", map[string]any{"code": "sub_path_too_large"}) {
+		t.Error("sub_path_too_large on volume.gateway.subimage should not page")
+	}
 	for _, code := range []string{"mount_path_in_use", "mount_path_not_directory", "mount_path_invalid"} {
 		if !isVolumeCallerRefusal("volume.mount", map[string]any{"code": code}) {
 			t.Errorf("%s on volume.mount should not page", code)

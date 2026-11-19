@@ -31,10 +31,13 @@
 //   - amount_micros is SIGNED. Positive credits, negative debits. Zero is refused.
 
 import { db } from './db/client';
+import { dbGlobal } from './db/global';
 import { creditAccounts } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
+import { createHash } from 'node:crypto';
 import { cfgNumber, K } from './config';
+import { isDisposableEmail } from './promoAbuse';
 
 // 'dispute' and 'admin_adjustment' are new. Both are debits in practice but the
 // type is what the customer's ledger and any accounting export will show, so it
@@ -48,7 +51,7 @@ export type LedgerType =
 // spend-based tier (the anti-gaming invariant the tier engine depends on).
 const CASH_LEDGER_TYPES = new Set<LedgerType>(['purchase', 'topup', 'refund', 'dispute']);
 
-export type ActorType = 'system' | 'admin' | 'stripe' | 'user';
+type ActorType = 'system' | 'admin' | 'stripe' | 'user';
 
 /**
  * An open drizzle transaction (or `db` itself). Structural — `execute` only —
@@ -57,7 +60,7 @@ export type ActorType = 'system' | 'admin' | 'stripe' | 'user';
  */
 export type CreditExecutor = { execute: (q: any) => Promise<any> };
 
-export interface CreditAccount {
+interface CreditAccount {
   orgId: string;
   balanceMicros: number;
   autoTopupEnabled: boolean;
@@ -99,7 +102,7 @@ export async function getAccount(orgId: string): Promise<CreditAccount> {
   };
 }
 
-export interface AdjustmentArgs {
+interface AdjustmentArgs {
   orgId: string;
   /** SIGNED µ$. Positive credits the org, negative debits it. Zero is refused. */
   amountMicros: number;
@@ -148,7 +151,7 @@ export interface AdjustmentArgs {
   tx?: CreditExecutor;
 }
 
-export interface AdjustmentResult {
+interface AdjustmentResult {
   /** false == this exact key was already applied; the balance was NOT moved. */
   applied: boolean;
   balanceMicros: number;
@@ -232,7 +235,7 @@ export async function applyCreditAdjustment(args: AdjustmentArgs): Promise<Adjus
 
 // ── typed wrappers ────────────────────────────────────────────────────────
 
-export interface AddCreditsArgs {
+interface AddCreditsArgs {
   orgId: string;
   amountMicros: number;       // positive
   type: LedgerType;
@@ -262,7 +265,7 @@ export async function addCredits(args: AddCreditsArgs): Promise<{ applied: boole
   return { applied: res.applied, balanceMicros: res.balanceMicros };
 }
 
-export interface UseCreditsResult {
+interface UseCreditsResult {
   /**
    * false == this exact key was ALREADY applied (or the amount rounded to zero);
    * no ledger row was written and the balance did NOT move.
@@ -368,25 +371,61 @@ export async function getLedger(
   }));
 }
 
+// The mailbox behind an address, as the trial counts it: lowercase, no +tag,
+// and for Gmail no dots (Gmail ignores both). Hashed so the ledger's key never
+// holds the address itself. Without the folding, one inbox is endless trials:
+// a+1@, a+2@, a.b@ all verify into the same mailbox.
+export function trialEmailKey(email: string): string {
+  return 'trial-email:' + mailboxHash(email);
+}
+
+/** sha256 hex of the folded mailbox (see trialEmailKey). Promotions key one-per-person on it too. */
+export function mailboxHash(email: string): string {
+  const e = email.trim().toLowerCase();
+  const at = e.lastIndexOf('@');
+  let local = e.slice(0, at).split('+')[0];
+  let domain = e.slice(at + 1);
+  if (domain === 'googlemail.com') domain = 'gmail.com';
+  if (domain === 'gmail.com') local = local.replace(/\./g, '');
+  return createHash('sha256').update(`${local}@${domain}`).digest('hex');
+}
+
 // One-time trial credit for a freshly created org. Idempotent per org via the
 // synthetic `trial:<orgId>` key. That exact key string is LOAD-BEARING: rows in
 // production were written with it under stripe_event_id, and the targetless
 // ON CONFLICT above dedups against both columns, so re-calling this for an org
 // that was granted by the old code path is still a no-op.
+//
+// With `email`, it is also once per MAILBOX (trialEmailKey as the idempotency
+// key): delete the account, sign up again with the same address, and the new
+// org gets nothing. The caller grants only to a verified address (auth/index.ts).
 // Never throws — org creation must not fail because the grant hiccuped.
-export async function grantTrialCredits(orgId: string): Promise<void> {
+export async function grantTrialCredits(orgId: string, email?: string | null): Promise<void> {
   try {
     const usd = cfgNumber(K.TRIAL_CREDIT_USD);
     if (!(usd > 0)) return;
-    const res = await addCredits({
+    // A disposable mailbox verifies as easily as a real one and is free to
+    // mint by the thousand, each a fresh trial. The promo path already refuses
+    // them (promotions.ts); the trial does too. The account itself is not
+    // touched: it signs in, verifies and can buy credit like any other.
+    if (email && isDisposableEmail(email)) {
+      console.log(`[credits] trial skipped org=${orgId}: disposable mailbox domain`);
+      return;
+    }
+    // Through dbGlobal: credit_ledger is a GLOBAL table (db/ownership.ts), and
+    // every control plane serves /api/auth/*. On us-east `db` is the regional
+    // database, whose replicated credit_ledger the app cannot write, so a
+    // signup there got its org and never its trial.
+    const res = await dbGlobal.transaction((tx) => applyCreditAdjustment({
       orgId,
       amountMicros: Math.round(usd * 1_000_000),
       type: 'grant',
       description: 'Trial credits',
       stripeEventId: `trial:${orgId}`,
-      idempotencyKey: `trial:${orgId}`,
+      idempotencyKey: email ? trialEmailKey(email) : `trial:${orgId}`,
       metadata: { trial: true },
-    });
+      tx,
+    }));
     if (res.applied) console.log(`[credits] trial grant org=${orgId} $${usd}`);
   } catch (e: any) {
     console.warn(`[credits] trial grant failed org=${orgId}: ${e?.message ?? e}`);
@@ -416,13 +455,6 @@ export async function grantLegacyTrialCredits(
   });
 }
 
-// ── auto top-up settings ──────────────────────────────────────────────────
-
-export interface AutoTopupSettings {
-  enabled: boolean;
-  thresholdMicros: number | null;
-  amountMicros: number | null;
-}
 
 /**
  * Persist auto top-up settings. Writes ONLY the three settings columns and
@@ -488,8 +520,39 @@ export function isAutoTopupHold(reason: string | null | undefined): boolean {
   return typeof reason === 'string' && (reason.startsWith('admin:') || reason.startsWith('dispute:'));
 }
 
-/** Re-arm after the customer fixes the card or completes authentication. */
-export async function clearAutoTopupSuspension(orgId: string): Promise<void> {
+/**
+ * Re-arm after the customer fixes the card or completes authentication.
+ *
+ * NEVER lifts a HOLD. The customer route checks isAutoTopupHold() first, but on
+ * a read taken before this statement: a chargeback or an operator pause landing
+ * in between used to be erased by the customer's re-enable, and the next sweep
+ * charged a disputed card. So the predicate lives in the same statement as the
+ * clear. Returns false when a hold is in place (nothing was cleared), true when
+ * the breaker is now open (cleared, or never tripped).
+ */
+export async function clearAutoTopupSuspension(orgId: string): Promise<boolean> {
+  await db.execute(sql`
+    UPDATE credit_accounts
+       SET auto_topup_suspended_at = NULL,
+           auto_topup_suspended_reason = NULL,
+           updated_at = now()
+     WHERE org_id = ${orgId}
+       AND auto_topup_suspended_at IS NOT NULL
+       AND NOT (COALESCE(auto_topup_suspended_reason, '') LIKE 'admin:%'
+                OR COALESCE(auto_topup_suspended_reason, '') LIKE 'dispute:%')
+  `);
+  const rows = await db.execute(sql`
+    SELECT auto_topup_suspended_reason AS reason FROM credit_accounts
+     WHERE org_id = ${orgId} AND auto_topup_suspended_at IS NOT NULL
+  `) as any[];
+  return !(rows.length && isAutoTopupHold(rows[0].reason));
+}
+
+/**
+ * The operator's resume: clears any suspension, a HOLD included. Only the admin
+ * route (POST /internal/admin/orgs/:id/auto-topup/resume) calls this.
+ */
+export async function liftAutoTopupHold(orgId: string): Promise<void> {
   await db.execute(sql`
     UPDATE credit_accounts
        SET auto_topup_suspended_at = NULL,

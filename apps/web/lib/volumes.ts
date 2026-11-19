@@ -23,8 +23,10 @@ const ID_RE = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
 export function volumeNameError(raw: string): string | null {
   const name = String(raw ?? '').trim();
   if (!name) return 'Enter a name.';
-  if (!NAME_RE.test(name)) return 'Use letters, digits, dot, dash or underscore (max 63), starting with a letter or digit.';
-  if (/^(vol_|tmp-)/i.test(name)) return 'Names cannot start with vol_ or tmp-.';
+  if (!NAME_RE.test(name)) return 'Use up to 63 letters, numbers, dots, dashes or underscores, starting with a letter or number.';
+  if (/^vol_/i.test(name)) return 'Names starting with vol_ are volume ids.';
+  if (/^tmp-/i.test(name)) return 'Names starting with tmp- are reserved for temporary volumes.';
+  if (name.toLowerCase() === 'limits') return '"limits" is reserved.';
   return null;
 }
 

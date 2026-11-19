@@ -8,7 +8,7 @@ import { TEMPLATE_NAME } from './template.ts';
 import { SandboxJournal, type Lease } from './lifecycle.ts';
 import { checkLanes, checkUnits, laneCommand, planGuests, planLanes, unitKey } from './lanes.ts';
 import { deploysAny, planPhases, type WorkflowDoc } from './phases.ts';
-import { TESTS_RECEIPT_VAR } from './runs.ts';
+import { TESTS_RECEIPT_SHA_VAR, TESTS_RECEIPT_VAR } from './runs.ts';
 
 export interface Unit {
   workflow: string; // path in the repo, e.g. .github/workflows/tests.yml
@@ -86,6 +86,24 @@ export function matchesResult(result: JobResult, job: string, workflowName: stri
     result.name.startsWith(`${workflowName}/`) && Object.keys(matrix).length === Object.keys(result.matrix).length
     && Object.entries(matrix).every(([key, value]) => result.matrix[key] === value)
   );
+}
+
+/**
+ * The commit status one context gets from its unit's run. A job the run left
+ * out on purpose (its `if` excludes this event, as api-coverage on a push)
+ * has no result in a run that otherwise passed: that is a skip, not an error.
+ */
+export function contextStatus(res: Pick<RunOutput, 'ok' | 'error' | 'cancelled' | 'cleanupError'>, job: string, mine: JobResult[], secs: number, note = ''):
+  { state: 'success' | 'failure' | 'error'; desc: string } {
+  if (res.cleanupError) return { state: 'error', desc: 'Cleanup failed; sandbox retained in retry ledger' };
+  if (res.cancelled) return { state: 'error', desc: 'Cancelled: superseded, closed, or controller shutting down' };
+  const result = job === '*' ? (res.ok ? 'success' : 'failure')
+    : mine.some(j => j.result === 'failure') ? 'failure'
+    : mine.some(j => j.result === 'success') ? 'success'
+    : mine.length ? mine[0].result : null;
+  if (result === null && res.ok && !res.error) return { state: 'success', desc: `skipped: not run for this event (${secs}s on Platinum${note})` };
+  if (result === null) return { state: 'error', desc: `No completed job result: ${res.error ?? 'no result'}` };
+  return { state: result === 'success' || result === 'skipped' ? 'success' : 'failure', desc: `${result} in ${secs}s on Platinum${note}` };
 }
 
 const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -582,7 +600,7 @@ export async function runUnit(pt: Platinum, input: RunInput): Promise<RunOutput>
         // decided earlier has already aborted `signal`.
         progress('deploy');
         signal.throwIfAborted();
-        await sbx.files.write('/work/ci/vars.env', dotenv({ ...input.vars, [TESTS_RECEIPT_VAR]: input.testsFirst!.receiptId }), { signal });
+        await sbx.files.write('/work/ci/vars.env', dotenv({ ...input.vars, [TESTS_RECEIPT_VAR]: input.testsFirst!.receiptId, [TESTS_RECEIPT_SHA_VAR]: input.sha }), { signal });
         logPaths = phases.deploys.map((_, i) => `/work/ci/p2-${i}.log`);
         const two = await execute(`cd /work/repo || exit 1
 chmod 600 /work/ci/*.env || exit 1

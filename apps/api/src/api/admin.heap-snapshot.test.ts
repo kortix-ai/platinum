@@ -18,6 +18,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { adminRoute } from './admin';
 
+// A heap walk is ~0.6 s on a laptop and passed 5 s on a loaded CI box (main,
+// 2026-10-20); one overrun then held the single-walk lock into the next test,
+// which saw 409/409. Every test here walks the heap.
+const WALK_MS = 60_000;
+
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
   c.set('auth', { role: 'admin', orgId: 'org_test', apiKeyId: null });
@@ -54,7 +59,7 @@ test('it writes a snapshot and says where it landed', async () => {
   // event loop, so an operator deciding whether to call it again needs both.
   expect(typeof body.ms).toBe('number');
   expect(body.analyse).toContain('heap-holders.ts');
-});
+}, WALK_MS);
 
 test('the directory is read per request, not frozen at boot', async () => {
   // This is the whole reason heapSnapshotDir() exists rather than the module
@@ -67,7 +72,7 @@ test('the directory is read per request, not frozen at boot', async () => {
 
   expect(first.path.startsWith(a)).toBe(true);
   expect(second.path.startsWith(b)).toBe(true);
-});
+}, WALK_MS);
 
 test('a second concurrent walk is refused, not queued', async () => {
   // Two heap walks at once double an event-loop pause that is already the
@@ -88,7 +93,7 @@ test('a second concurrent walk is refused, not queued', async () => {
   // And the flag clears: the next call succeeds.
   const after = await app.request('/a/heap-snapshot', { method: 'POST' });
   expect(after.status).toBe(200);
-});
+}, WALK_MS);
 
 test('an unwritable directory reports 503 rather than throwing', async () => {
   // A snapshot that cannot be written must not take the admin route down with
@@ -102,4 +107,4 @@ test('an unwritable directory reports 503 rather than throwing', async () => {
     expect(body.error).toContain('did not produce');
     expect(body.dir).toBe('/proc/pt-heap-snapshot-must-not-exist');
   }
-});
+}, WALK_MS);

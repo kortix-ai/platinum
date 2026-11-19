@@ -46,7 +46,7 @@ import { sendEmail, appBaseUrl } from './email/client';
 import { renderBalanceEmail } from './email/templates/balance';
 import { fireWebhook } from './webhookEmitter';
 
-export type BalanceNotifyKind = 'balance_low' | 'credits_exhausted';
+type BalanceNotifyKind = 'balance_low' | 'credits_exhausted';
 
 /**
  * Webhook event names for the two kinds.
@@ -77,7 +77,7 @@ const SEND_CONCURRENCY = 5;
 // (5, 10, 20, 40 … minutes: about nine attempts). Notices retried per sweep:
 const MAX_RETRIES_PER_SWEEP = 50;
 
-export interface BalanceStateInput {
+interface BalanceStateInput {
   balanceMicros: number;
   /** billing.low_balance_warn_usd in µ$. 0 = warn only at exhaustion. */
   warnMicros: number;
@@ -87,7 +87,7 @@ export interface BalanceStateInput {
   exhaustedActive: boolean;
 }
 
-export interface BalanceActions {
+interface BalanceActions {
   /** The kind to notify on, or null when the org is in no notifiable state (or already notified). */
   notify: BalanceNotifyKind | null;
   /** Kinds whose condition has RECOVERED and whose row should be re-armed. */
@@ -134,7 +134,7 @@ export interface BalanceNotification {
   negativeSince: Date | null;
 }
 
-export interface SweepDeps {
+interface SweepDeps {
   /** Restrict the sweep to these org ids (tests; also usable for a targeted re-run). */
   only?: string[];
   /**
@@ -158,7 +158,7 @@ export interface SweepDeps {
   notify?: (n: BalanceNotification) => Promise<void>;
 }
 
-export interface SweepResult {
+interface SweepResult {
   /** Orgs examined this cycle. */
   candidates: number;
   /** Notifications claimed (and therefore dispatched). */
@@ -271,8 +271,14 @@ export async function sweepBalanceNotifications(deps: SweepDeps = {}): Promise<S
  * purchased is precisely the org that gets blocked the instant enforcement goes
  * live, and it is the population with no other signal at all.
  *
+ * Except when no owner has verified their address. That is a fresh email
+ * signup: its trial waits for verification (auth/index.ts), so it would be
+ * told "credits exhausted" minutes after signing up, at an address nobody has
+ * shown is theirs. An org that ever held credit keeps every notice.
+ *
  * Excluded, matching the gate's own exemptions: the warm pool, orgs flagged
- * internal, and soft-deleted tenants (org_tombstones). Scoped to
+ * internal or postpaid (neither is blocked or stopped at $0, so both emails
+ * would threaten what never happens), and soft-deleted tenants (org_tombstones). Scoped to
  * billing.enforce_org_allowlist when that pilot list is non-empty, which also
  * keeps this query small during a staged rollout.
  */
@@ -297,7 +303,13 @@ async function loadCandidates(warnMicros: number, only?: string[]): Promise<any[
       LEFT JOIN n ON n.org_id = o.id
      WHERE o.id <> 'org_pool_warm_internal'
        AND COALESCE(o.metadata->>'internal', '') <> 'true'
+       AND COALESCE(o.metadata->>'postpaid', '') <> 'true'
        AND NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = o.id)
+       AND (
+             ca.org_id IS NOT NULL
+          OR EXISTS (SELECT 1 FROM bauth_member m JOIN bauth_user u ON u.id = m.user_id
+                      WHERE m.organization_id = o.id AND m.role = 'owner' AND u.email_verified)
+           )
        AND (
              COALESCE(ca.balance_micros, 0) <= ${warnMicros}
           OR COALESCE(n.low_active, false)
@@ -412,6 +424,7 @@ async function retryBalanceNotices(
             FROM billing_notifications b
             JOIN bauth_organization o ON o.id = b.org_id
            WHERE b.kind IN ('balance_low', 'credits_exhausted')
+             AND COALESCE(o.metadata->>'postpaid', '') <> 'true'
              AND b.cleared_at IS NULL AND b.delivered_at IS NULL
              AND b.delivery_attempted_at IS NOT NULL
              AND b.delivery_attempted_at < ${cutoff.toISOString()}::timestamptz
@@ -467,7 +480,7 @@ async function clearNotification(orgId: string, kind: BalanceNotifyKind): Promis
 // ── delivery ────────────────────────────────────────────────────────────────
 
 // The dashboard hash-routes its tabs; the balance/top-up panel is under Billing.
-const manageUrl = () => `${appBaseUrl()}/dashboard#billing`;
+export const manageUrl = () => `${appBaseUrl()}/dashboard#billing`;
 
 /**
  * Owner/admin emails for an org. Deliberately NOT every member: this mail asks

@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "classification": "NATIVE_HOST_COMMAND_COVERAGE_PASS_ORIGINAL_QUERY_TRIAL_NOT_QUALIFIED",
+  "baseline_commit": "7f61c744810e60fdfc313d4c1c919c4c0f1cd5bd",
+  "runtime_implementation_unchanged_for_coverage": {
+    "path": "apps/api/src/hostCommandClaim.ts",
+    "sha256": "4c41a4eed83d6346159a5754634b26b440cfae5c8f473bbd58fb86d366a30a87"
+  },
+  "coverage_change": {
+    "path": "apps/api/src/hostCommandClaim.int.test.ts",
+    "sha256": "a4c1c8494262e8ef29b52abd4c9d55cba2316ec5aaa6f5f343edc1cb60c87e51",
+    "behavior": "Two pending poll calls while another real transaction locks oldest archives; released-row delivery, cap saturation, unique handoff, backup/delete/post-delete ordering"
+  },
+  "parent_verification": {
+    "native_suites": [
+      {
+        "suite": "host-command-claims",
+        "pass": 4,
+        "fail": 0,
+        "skip": 0
+      },
+      {
+        "suite": "command-long-poll",
+        "pass": 15,
+        "fail": 0,
+        "skip": 0
+      }
+    ],
+    "expect_calls": 78,
+    "runtime": "Bun1.4.2/nativeLinuxarm64/PostgreSQL16.15",
+    "schema": {
+      "drizzle_hash_timestamp_matches": 146,
+      "operational_migrations": 38,
+      "cutover_excluded": true,
+      "credit_ledger_idempotency_index_unique_valid_ready": true
+    },
+    "direct_source_raw_replay": {
+      "observed_at": "2026-10-24T19:22:06.388239+00:00",
+      "verified_artifacts": 70,
+      "verified_bytes": 9770235,
+      "assertions_passed": 66,
+      "actual_claim_calls": 11,
+      "deliveries": 19,
+      "unique_commands": 18,
+      "overlap_pairs": 3,
+      "db_state_snapshots": 7,
+      "history_rows_preserved": 128,
+      "foreign_rows_preserved": 68,
+      "all_cleanup_counts_zero": true,
+      "scope": "Independent raw native-consumer receipt replay, not a new runtime execution or full-product E2E"
+    },
+    "flow_contract": {
+      "journeys": 32,
+      "suites": 44,
+      "explicit_gaps": 21
+    },
+    "qa_recording": {
+      "observed_at": "2026-10-24T19:29:42.034078+00:00",
+      "presence": {
+        "PT_QA_API_KEY": false,
+        "PT_QA_VERCEL_BYPASS": false,
+        "QA_USER": false,
+        "QA_PASS": false
+      },
+      "slack_cli_available": false,
+      "flowcheck_verdict": "BLOCKED_PREREQUISITES",
+      "qa_resources_created": 0,
+      "private_profiles_read": false,
+      "personal_fallback_used": false
+    },
+    "owned_final_fixture_counts": {
+      "hosts": 0,
+      "commands": 0,
+      "sandboxes": 0,
+      "organizations": 0,
+      "templates": 0
+    },
+    "original_runtime_removed": true
+  },
+  "negative_control": {
+    "kind": "Separate cap-eligibility-removed source mutant",
+    "expected_consumer_failure": "archive held6 exceedsCAP4",
+    "product_bug_claim": false,
+    "source_diff_verified_only_owning_file": true
+  },
+  "original_query_trial": {
+    "status": "NOT_QUALIFIED_STORAGE_EXHAUSTION",
+    "completed_samples": 66,
+    "planned_samples": 72,
+    "completed_conditions": 5,
+    "planned_conditions": 6,
+    "sqlstate": "53100",
+    "pgdata_tmpfs_bytes": 536870912,
+    "max_wal_size_bytes": 1073741824,
+    "wal_bytes_after_failure": 436207616,
+    "candidate_withdrawn": true,
+    "score": null,
+    "statistical_win": false,
+    "optimization_credit": false,
+    "partial_primary_values_are_not_a_win": true,
+    "housekeeping_checkpoint_count": 1,
+    "housekeeping_did_not_reclaim_meaningful_capacity": true
+  },
+  "archives": [
+    {
+      "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-host-command-native-evidence.tar.xz",
+      "compressed_bytes": 5464240,
+      "compressed_sha256": "458a1e7d402f2a352ae4d584cf251a04fffaa831b094764ca90313c807f56469",
+      "regular_files": 231,
+      "raw_member_bytes": 31792278
+    },
+    {
+      "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-host-command-parent-evidence.tar.xz",
+      "compressed_bytes": 36492,
+      "compressed_sha256": "c896c9be84de12c870591dbfcebcf68614623d9f3bbfcf2321b0c2fb1e002788",
+      "regular_files": 17,
+      "raw_member_bytes": 125054
+    }
+  ],
+  "scope_limits": {
+    "timing_score": null,
+    "certified_win": false,
+    "full_549_bank": false,
+    "live_guest_e2e": false,
+    "fleet_certification": false,
+    "production_access_or_mutation": false,
+    "panel_or_password_change": false
+  },
+  "prospective_environment_followup": "Separately preregistered WAL-safe runtime and new data are not results of this permanently stopped original trial; original outcome will never be rewritten."
+}

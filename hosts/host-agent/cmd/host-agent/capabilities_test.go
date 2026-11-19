@@ -239,6 +239,38 @@ func TestCoreCharNodePolicy(t *testing.T) {
 // auto-repairable mid-flight and quarantine-flapping helps no one). Any regression
 // that drops the check, reverts to statfs magic, or turns it into a readiness gate
 // tips this red.
+// TestCoreCharNodesHealBeforeAnyExec fences the ordering. Every other check
+// shells out, and os/exec opens /dev/null for a nil stdin, so with /dev/null
+// gone the TAP probe failed with "open /dev/null: no such file or directory"
+// and returned before the heal ran: the host never recovered. The heal must
+// come before the first exec in the guard, and before the launch-mode probe
+// in the watcher.
+func TestCoreCharNodesHealBeforeAnyExec(t *testing.T) {
+	src := capabilitiesSrc(t)
+	start := strings.Index(src, "func verifyRuntimeCapabilities() error {")
+	if start < 0 {
+		t.Fatal("verifyRuntimeCapabilities not found")
+	}
+	body := src[start:]
+	heal := strings.Index(body, "ensureCoreCharNodes()")
+	if heal < 0 {
+		t.Fatal("verifyRuntimeCapabilities must call ensureCoreCharNodes()")
+	}
+	for _, first := range []string{"ensureKVM()", "ensureTAPCapability()", "exec.Command("} {
+		if i := strings.Index(body, first); i >= 0 && i < heal {
+			t.Fatalf("%s runs before ensureCoreCharNodes(); with /dev/null missing it fails before the heal is reached", first)
+		}
+	}
+	w := strings.Index(src, "func capabilityWatcher(")
+	if w < 0 {
+		t.Fatal("capabilityWatcher not found")
+	}
+	watch := src[w:]
+	if v, r := strings.Index(watch, "verifyRuntimeCapabilities()"), strings.Index(watch, "refreshLaunchMode()"); v < 0 || r < 0 || r < v {
+		t.Fatal("capabilityWatcher must run verifyRuntimeCapabilities (which heals /dev/null) before refreshLaunchMode execs systemctl")
+	}
+}
+
 func TestDevIsDevtmpfsGuard(t *testing.T) {
 	src := capabilitiesSrc(t)
 	if !strings.Contains(src, "assertDevIsDevtmpfs()") {

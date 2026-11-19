@@ -1,0 +1,7 @@
+[Unit]
+Description=giga eval: prod user journey (light, 10 sandboxes max, Kortix-owned key) against api.platinum.dev
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/opt/giga/run.sh prod-journey
+TimeoutStartSec=1200

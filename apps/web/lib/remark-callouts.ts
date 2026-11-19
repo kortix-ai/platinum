@@ -9,6 +9,7 @@ import { visit } from 'unist-util-visit'
  *   > **Status: not implemented.** ...
  *   > **What's in the guest?** ...
  *   > **Warning:** ...
+ *   > **Check out [X](…)**, …   (one line, accent color, no title)
  * into a Fumadocs `<Callout type='...' title='...'>`. The bold lead-in is
  * lifted into the `title` prop; the remaining blockquote content becomes the
  * callout children. Blockquotes with no bold lead-in are left untouched.
@@ -17,10 +18,11 @@ import { visit } from 'unist-util-visit'
  * attributes, so no estree is required.
  */
 
-type CalloutType = 'info' | 'warn' | 'error'
+type CalloutType = 'info' | 'warn' | 'error' | 'idea'
 
 function calloutType(title: string): CalloutType {
   const t = title.toLowerCase()
+  if (t.startsWith('check out')) return 'idea'
   if (/\b(danger|broken)\b/.test(t)) return 'error'
   if (/(not implemented|warning|caution|deprecated|error)/.test(t)) return 'warn'
   return 'info'
@@ -58,6 +60,16 @@ function convert(node: Blockquote): MdxJsxFlowElement | null {
   title = title.replace(/[:：]\s*$/, '').trim()
 
   const type = calloutType(title)
+
+  // A pointer ("**Check out [X](…)**, …") stays one inline line: no title.
+  if (type === 'idea') {
+    return {
+      type: 'mdxJsxFlowElement',
+      name: 'Callout',
+      attributes: [attr('type', type)],
+      children: node.children as MdxJsxFlowElement['children'],
+    }
+  }
 
   // Strip the bold lead-in from the first paragraph.
   para.children.shift()

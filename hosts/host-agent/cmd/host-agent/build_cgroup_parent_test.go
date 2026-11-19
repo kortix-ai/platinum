@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 // TestBuildCgroupParentIsLeafChild fences the 2026-07-22 root cause that was breaking
@@ -15,10 +17,11 @@ import (
 // EBUSY ("Device or resource busy") and the build dies — as `exit status 1` at
 // container creation or `container exited on killed` mid-build.
 //
-// The invariant: the parent MUST be a LEAF CHILD one level under pt-builds.slice
+// The invariant: the parent MUST be a LEAF CHILD one level under the slice
 // (never the bare slice), so crun can hold processes there AND the build stays under
-// pt-builds.slice's CPU/IO cap (verified live: build proc host cgroup =
-// 0::/pt-builds.slice/b-<n>).
+// pt-builds.slice's CPU/IO cap and the build egress guard. The slice is systemd's
+// pt.slice/pt-builds.slice (l2iso.BuildSlice): the "pt-builds.slice/b-<n>" this used
+// until 2026-10-29 was a top-level cgroup of crun's own, outside both.
 //
 // 2026-07-23: the leaf must ALSO be UNIQUE PER BUILD. A shared fixed leaf let two
 // concurrent builds land in the same cgroup, so one build's crun teardown
@@ -44,13 +47,13 @@ func TestBuildCgroupParentIsLeafChild(t *testing.T) {
 	if parent == "" {
 		t.Fatal("expected a --cgroup-parent= arg when useBuildSlice is true")
 	}
-	if parent == "pt-builds.slice" {
+	if parent == l2iso.BuildSlice {
 		t.Fatalf("REGRESSION: cgroup-parent is the BARE slice %q — crun EBUSY on the non-leaf slice breaks all builds", parent)
 	}
-	if !strings.HasPrefix(parent, "pt-builds.slice/") {
-		t.Fatalf("cgroup-parent %q must be a leaf CHILD under pt-builds.slice so the CPU/IO cap is preserved", parent)
+	if !strings.HasPrefix(parent, l2iso.BuildSlice+"/") {
+		t.Fatalf("cgroup-parent %q must be a leaf CHILD under %s so the CPU/IO cap and the egress guard apply", parent, l2iso.BuildSlice)
 	}
-	leaf := strings.TrimPrefix(parent, "pt-builds.slice/")
+	leaf := strings.TrimPrefix(parent, l2iso.BuildSlice+"/")
 	if leaf == "" || strings.Contains(leaf, "/") {
 		t.Fatalf("cgroup-parent %q must be exactly ONE leaf level below the slice, got leaf %q", parent, leaf)
 	}

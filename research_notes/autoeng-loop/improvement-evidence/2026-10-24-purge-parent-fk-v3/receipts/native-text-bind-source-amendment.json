@@ -1,0 +1,22 @@
+{
+  "authority": "Main explicitSOURCErepair + oneNEWcontrol/window briefquiet approval",
+  "originalControlStatus": "SETUP_INVALID zero-affected timestampCAS / unqualified. OriginalRETURNING/readback arrays missing before assertion; never fabricated or relabeled.",
+  "classificationCorrection": "Earlier message incorrectly implied a committed+1\u00b5s change. Retained nativebefore/poststate +SQLintervaldelta prove0\u00b5s; read-only driverbindprobe proves inferredtimestampbind truncates native\u00b5s whereasexplicittextbind preservesit. Originalbadclaim/rawgap remain recorded.",
+  "readOnlyRootEvidence": "native-bind-precision-diagnosis.json + invalid-control-native-delta-proof.json; postgres/src/types.js28-32 andconnection.js649-653,971-984.",
+  "sourceRepair": "CAS+witness use native oldtimestamp as::text::timestamptz; RETURNING andindependentSELECT useIDENTICAL to_jsonb(s)ASdata shape. Rawarrays andwitness saved BEFOREassertions. No productquery/index/rate/pool/GUC/cap/fsync/threshold change.",
+  "newOwnedControl": "precision-control-native-text / pfkv3_precision_control_native_text; ONEactual+1\u00b5s committedmutation, within same native millisecond, samefullrowvalidator mustreject; rawbefore/after/native witness/audit/cleanup retained.",
+  "newMandatoryWindow": "Distinct native_delayed_readiness_fixed, freshFILE_COPY +6000msdeliberateprep +all40writes/19purge/full5s/exactoracles/delivery/cleanup; no performancecredit.",
+  "oldSourceRetained": "harness.native-json-before-text-bind.mjs",
+  "hashes": {
+    "/tmp/pt-purge-fk-20261024-v3/harness.mjs": "f523660fc012b2110239085514dfba7787fafd5beaa86e130957c601a1a6332a",
+    "/tmp/pt-purge-fk-20261024-v3/harness.native-json-before-text-bind.mjs": "1f9dc4bf6f0571b7f1fb33ece221231397d5c8610361b40d68fb081381de53d5",
+    "/tmp/pt-purge-fk-20261024-v3/native-precision-source-amendment.json": "13f98c3a6c16fe49db5411a0f33380bc9d938f4401ad7771e16b958f4d4a80f7",
+    "/tmp/pt-purge-fk-20261024-v3/baseline-state-main153-native.json": "d20fce25b65948acdb3cc9939dddac2228a3d375a9653b68352ec4903496c447",
+    "/tmp/pt-purge-fk-20261024-v3/baseline-state-main153-native-preimages.json": "b71bfd414f4a054fb1bd36debb25c0f86cf8e2d0fdd4f81c1d7867a37588941f",
+    "/tmp/pt-purge-fk-20261024-v3/preregistration.json": "2f580e60d9285f9544fdb80153cc657c4723e4511fb246afa863fc1c440d1e8c",
+    "/tmp/pt-purge-fk-20261024-v3/analyze.py": "aa9b032502c4912c251f97112e8d39c0b63af3934b9af2a75bd02ffc22b4244a",
+    "/tmp/pt-purge-fk-20261024-v3/stats.mjs": "c527d8c081b6e018eb73da9627ee5ca541a07846b934f6eda6fae9b73146b987",
+    "/tmp/pt-purge-fk-20261024-v3/native-bind-precision-diagnosis.json": "dddedbec4b8ef2c9b0809efa95cbf723713baf54e8cd493ab9c67f7e1c178f50",
+    "/tmp/pt-purge-fk-20261024-v3/invalid-control-native-delta-proof.json": "957f0d1d594c23096202d7b7df397d870a5ff6a38598291fe1d6d65c75c246de"
+  }
+}

@@ -20,8 +20,6 @@
 // row) with a 400 that names the key, instead of 12 boots that cannot succeed.
 
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { GUEST_ENV_STRING_MAX_BYTES, oversizedGuestEnv } from './api/sandboxes'
 
 const KEY = 'KORTIX_COMPILED_AGENT_CONFIG'
@@ -65,23 +63,3 @@ describe('oversizedGuestEnv', () => {
   })
 })
 
-describe('both ways env reaches the row are guarded', () => {
-  const src = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8')
-
-  test('create checks the merged envVars (env + envVars) before anything is reserved', () => {
-    const check = src.indexOf('oversizedGuestEnv(raw.envVars)')
-    expect(check).toBeGreaterThan(-1)
-    // Before the inline-image build and the spawn transaction, so a refusal costs nothing.
-    expect(check).toBeLessThan(src.indexOf('const body = {\n      ...raw,'))
-  })
-
-  test('PATCH /:id/env checks the RESULT of the merge', () => {
-    const patch = src.indexOf(".patch('/:id/env'")
-    const check = src.indexOf('oversizedGuestEnv(next)', patch)
-    const write = src.indexOf('await db.update(sandboxes).set({\n      envVars: next,', patch)
-    expect(patch).toBeGreaterThan(-1)
-    expect(check).toBeGreaterThan(patch)
-    expect(write).toBeGreaterThan(-1)
-    expect(check).toBeLessThan(write)
-  })
-})

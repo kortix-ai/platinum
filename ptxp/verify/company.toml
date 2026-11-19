@@ -1,0 +1,12 @@
+# ptxp verify recipe: kortix-ai/company (docs/internal/ptxp-devflow-kortix.md, company).
+# Runs as dev in the repo's folder; see suna.toml for the fields.
+match = ["kortix-ai/company", "company"]
+
+[[check]]
+name = "kortix CLI"
+run = "kortix --version"
+action = "ptxp move <company>   (installs the Linux kortix CLI)"
+
+[test]
+run = "kortix validate"
+timeout = 300

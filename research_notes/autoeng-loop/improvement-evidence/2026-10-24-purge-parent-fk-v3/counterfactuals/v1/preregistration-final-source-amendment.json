@@ -1,0 +1,32 @@
+{
+  "base": "5ac887f2fb09566bf3be3aa8c6320f023ac3538f",
+  "durabilityPrerequisite": "452d73a41",
+  "localCherryPick": "91c442bbc",
+  "parentApproval": "Use final descriptor-disposal projection BEFORE A/A; preserve predicate/rates/counts/objective/guards.",
+  "amendmentsBeforeAnyComparisons": [
+    "SQL recaptured by executing the unmodified final exported production function; only RETURNING adds snap_refs_descriptor_key; WHERE and parameter arrays independently compared equal.",
+    "All 37 canonical operational migrations applied (skip one-shot bauth_cutover and new candidate); original snapshot-only setup and correctness attempts retained. Existing live-child inventory index present.",
+    "Every clone has all-column sandbox row digest, full child/foreign/retained rows, full audit identities and full eligible preimages. Exact clone oracle unchanged by canonical lane."
+  ],
+  "unchanged": [
+    "19 eligible parent model / 200000 rows",
+    "20 samples per epoch / 5000ms sample intervals",
+    "40 mutations per sample / 50ms writer intervals",
+    "p95 objective and AA/ABBA/write/space/delivery/cleanup gates"
+  ],
+  "priorPlanRetained": "preregistration.json",
+  "hashes": {
+    "/tmp/pt-purge-fk-20261024/harness.ts": "d4ae2c2814796cb79289b13ca5b17529f035720f1175af93d56f4b4a9f6a0327",
+    "/tmp/pt-purge-fk-20261024/capture.ts": "7c3829ae6e307c5b8e18a475ebf109ff2c4a7decb10e8852b2722ddab8418ec0",
+    "/tmp/pt-purge-fk-20261024/preregistration.json": "c6039560f3cfca6ef1be923fe59e889fc7ae47cc7b77846a0ac30e33d9501d60",
+    "/tmp/pt-purge-fk-20261024/production-query-final.json": "8efc96081a00de89aa0ae3885d63726588453ebfa443a29580f657df74cc1b15",
+    "/tmp/pt-purge-fk-20261024/baseline-state-canonical.json": "255517ac0333ea307632abaae7292335b8793f795c8757e7a4c2b5d59f5613d0",
+    "/tmp/pt-purge-fk-20261024/baseline-state-canonical-indexes.json": "5003e73fd69b3969d0bd95160914e3a5b497f7d534dbb09e8d7aeefd10b639ca",
+    "/tmp/pt-purge-fk-20261024/baseline-state-canonical-preimages.json": "9ea222322303b729269f4f09a664859e5b90cb012fedee71377806828c5dd553",
+    "/tmp/pt-purge-fk-20261024/canonical-operational-baseline.json": "5cbb7878bfb3d19d8254724010b6e5c022487a5c3e7bebd81b759a6b948a92c8",
+    "/tmp/pt-purge-fk-20261024/analyze.py": "60b62b392e54267be3943496c0fa117680e0e9a0ad26eef1eac6c29ea51f80be",
+    "/tmp/pt-purge-fk-20261024/run-comparisons.py": "599ac5d1ee802e3c87f75e76fbba70e1871a1fee68ab2e248afcecf771219216",
+    "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/src/reconciler.ts": "e1de16e4335017ec8cc45c09dfd6d6f70acb35f49e39a78a79a8655dbbdf8200"
+  },
+  "comparisonsStarted": false
+}

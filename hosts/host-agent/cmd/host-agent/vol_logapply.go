@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -81,39 +82,76 @@ var volLogPending = map[string][]*volLogEff{}
 
 // volCmdLogApply (volume.logapply): bring the entries other mounts appended
 // into this mount. A second one arriving while one runs asks it for another
-// round and returns at once; the running one takes the new entries before
-// its next batch.
+// round, hands it the rows it carries, and returns at once; the running one
+// takes the new entries before its next batch.
 func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
-	var p struct {
-		SandboxID string `json:"sandboxId"`
-		MountID   string `json:"mountId"`
-		From      int64  `json:"from"`
+	p, err := volParseApplyTarget("volume.logapply", payload)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil || p.MountID == "" {
-		return nil, fmt.Errorf("volume.logapply: invalid payload")
+	if p.replica() {
+		// A node replica (vol_replica_sync.go): applied into its host
+		// filesystem, at the epoch the control plane sent it for.
+		rctx, release, skip := volReplicaApplyBegin(ctx, p)
+		defer release()
+		if skip != "" {
+			return map[string]any{"skipped": skip}, nil
+		}
+		ctx = rctx
 	}
+	volLogCursorLoad(p.MountID)
 	volLogMu.Lock()
-	if _, ok := volLogCursors[p.MountID]; !ok && p.From > 0 {
-		volLogCursors[p.MountID] = p.From - 1
+	if _, ok := volLogCursors[p.MountID]; !ok {
+		// No cursor of this host's: where the control plane last saw this
+		// replica, else just before the append that sent this.
+		switch {
+		case p.Cursor > 0:
+			volLogCursors[p.MountID] = p.Cursor
+		case p.From > 0:
+			volLogCursors[p.MountID] = p.From - 1
+		}
 	}
 	if r := volLogRuns[p.MountID]; r != nil {
+		// The running run takes this command's rows at its next round when
+		// they follow on from its cursor; it never reads them again.
 		r.again = true
+		kept := r.keep(p, volLogCursors[p.MountID])
 		volLogMu.Unlock()
-		return map[string]any{"coalesced": true}, nil
+		return map[string]any{"coalesced": true, "carried": kept}, nil
 	}
 	run := &volLogRun{}
+	run.keep(p, volLogCursors[p.MountID])
 	volLogRuns[p.MountID] = run
 	volLogMu.Unlock()
-	handoff := false
+	handoff, deferred, gone := false, false, false
+	total := map[string]int{}
 	defer func() {
 		volLogMu.Lock()
-		delete(volLogRuns, p.MountID)
+		if volLogRuns[p.MountID] == run {
+			delete(volLogRuns, p.MountID)
+		}
+		// A command that arrived after the last round looked found this run
+		// still registered and coalesced into it: nothing would take its
+		// entries until the next append. A fresh run does.
+		late := run.again
 		volLogMu.Unlock()
-		if handoff {
-			go func() {
-				b, _ := json.Marshal(map[string]any{"sandboxId": p.SandboxID, "mountId": p.MountID})
-				_, _ = volCmdLogApply(context.Background(), b)
-			}()
+		if !deferred {
+			// Ended any other way (applied, or the mount ended): no
+			// follow-up holds on to the mount.
+			volLogFollowUp(p.MountID, nil, nil)
+		}
+		if handoff || late && !deferred && !gone {
+			go func() { _, _ = volCmdLogApply(context.Background(), p.plain()) }()
+		}
+		// A run that changed the guest, or left entries to the merge, owes
+		// the mount a sync once its log goes quiet (vol_logsettle.go). A
+		// node replica's catch-ups are the control plane's.
+		switch {
+		case gone:
+			volLogSettle(p.SandboxID, p.MountID, false)
+		case p.replica():
+		case volLogRunOwesSettle(total):
+			volLogSettle(p.SandboxID, p.MountID, true)
 		}
 	}()
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -123,8 +161,8 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		defer volLogMu.Unlock()
 		return run.again
 	}
-	total := map[string]int{}
 	started := time.Now()
+	lastRead := started // the command's own rows go first
 	st := &volLogRunState{gate: volLogGate{mountID: p.MountID}}
 	defer st.gate.drop()
 	for round := 0; ; round++ {
@@ -141,47 +179,287 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		after := volLogCursors[p.MountID]
 		pending := volLogPending[p.MountID]
 		delete(volLogPending, p.MountID)
+		// The rows the commands carried (this one's, and those that arrived
+		// while it ran), when they follow on from the cursor. After them the
+		// run reads the log once more: a command can sit pending while later
+		// appends find it there and queue none of their own (any control
+		// plane does), so nothing says its rows are the last. It also reads
+		// at least every volLogReadEvery: a read records what the control
+		// plane handed this mount (its hand-over mark, which a carried row
+		// does not move), and until it does, a copy the guest removes is not
+		// one its commit may take out of head.
+		var entries []volLogEntry
+		var last int64
+		inl := false
+		if time.Since(lastRead) < volLogReadEvery {
+			entries, last, inl = run.take(after)
+		}
 		volLogMu.Unlock()
-		entries, last, more, err := volReadDriveLog(ctx, p.MountID, after)
+		var more bool
+		var err error
+		if !inl {
+			entries, last, more, err = volReadDriveLog(ctx, p.MountID, after)
+			lastRead = time.Now()
+		}
 		if err != nil {
-			volLogDefer(p.MountID, pending)
-			return nil, fmt.Errorf("volume.logapply: read log: %w", err)
+			if volLogReadBusy(err) {
+				total["dropped"] += volLogDefer(p.MountID, pending)
+				deferred = true
+				return volLogDeferRun(p.SandboxID, p.MountID, p.plain(), "cp_busy", total, fmt.Errorf("read log: %w", err)), nil
+			}
+			gen := 0
+			if st.a != nil {
+				gen = st.a.gen
+			}
+			if volMountEnded(p.SandboxID, p.MountID, gen) {
+				// The mount ended (its sandbox deleted, say): nothing it had
+				// pending will be applied.
+				gone = true
+				volLogCursorDrop(p.MountID)
+				return nil, fmt.Errorf("%w (volume.logapply: read log: %v)", errVolMountGone, err)
+			}
+			total["dropped"] += volLogDefer(p.MountID, pending)
+			deferred = true
+			return nil, volLogFailRun(p.SandboxID, p.MountID, p.plain(), fmt.Errorf("volume.logapply: read log: %w", err))
 		}
 		effs := volLogFold(pending, entries)
 		rest, n, err := volLogApply(ctx, st, p.SandboxID, p.MountID, effs, after, stop)
 		for k, v := range n {
 			total[k] += v
 		}
+		if err != nil && !errors.Is(err, errVolMountGone) {
+			// A failure of a mount that ended under the run (its sandbox
+			// stopped, deleted or reaped, so the guest's vsock socket went with
+			// the VM; or the mount was detached or moved to a new generation)
+			// is not one: the close committed what the mount held, and whatever
+			// serves the volume next mounts at head. As volSync does.
+			gen := 0
+			if st.a != nil {
+				gen = st.a.gen
+			}
+			if volMountEnded(p.SandboxID, p.MountID, gen) {
+				err = fmt.Errorf("%w (%v)", errVolMountGone, err)
+			}
+		}
 		if errors.Is(err, errVolMountGone) {
+			gone = true
 			volLogMu.Lock()
 			delete(volLogPending, p.MountID)
 			volLogMu.Unlock()
+			volLogCursorDrop(p.MountID)
 			return nil, err
 		}
 		// What was not applied stays in memory: the cursor moves past it,
 		// and the next round (or the next append's run) goes on with it.
-		volLogDefer(p.MountID, rest)
+		total["dropped"] += volLogDefer(p.MountID, rest)
 		volLogMu.Lock()
 		if last > volLogCursors[p.MountID] {
 			volLogCursors[p.MountID] = last
 		}
-		again := run.again || more || len(rest) > 0
+		again := run.again || more || len(rest) > 0 || inl
 		volLogMu.Unlock()
+		volLogCursorSave(p.MountID)
+		if errors.Is(err, errVolLogHoldBusy) {
+			deferred = true
+			return volLogDeferRun(p.SandboxID, p.MountID, p.plain(), "commit_in_flight", total, err), nil
+		}
 		if err != nil {
-			return nil, err
+			deferred = true
+			return nil, volLogFailRun(p.SandboxID, p.MountID, p.plain(), err)
 		}
 		if !again {
 			break
 		}
 	}
-	return map[string]any{"applied": total["applied"], "kept": total["kept"], "skipped": total["skipped"]}, nil
+	return map[string]any{"applied": total["applied"], "kept": total["kept"], "skipped": total["skipped"], "cursor": volLogCursorSave(p.MountID)}, nil
+}
+
+// errVolLogHoldBusy is a batch's commit hold that the daemon did not grant
+// inside volLogHoldWait: a hold waits out the commit in flight, and a
+// control plane whose database stalled keeps that commit in flight.
+var errVolLogHoldBusy = &vold.CodedError{Code: "unavailable", Msg: "logapply: a commit in flight outlasted the batch's hold wait; retrying", Retryable: true}
+
+// volLogHoldWait bounds how long a batch waits for its commit hold (a
+// variable for tests).
+var volLogHoldWait = 20 * time.Second
+
+// volLogReadBusy reports a log read the control plane did not answer in
+// time, or shed (502, 503, 504): transient, unlike any other failure.
+func volLogReadBusy(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var se *httpStatusError
+	return errors.As(err, &se) && (se.status == http.StatusBadGateway || se.status == http.StatusServiceUnavailable || se.status == http.StatusGatewayTimeout)
+}
+
+// A deferred or failed run's follow-ups: the first after volLogRetryMin,
+// doubling to volLogRetryMax; past volLogRetryTries in a row, one every
+// volLogRetrySlow, and past twice that, one every volLogRetryRare, with an
+// alert, until a run ends undeferred or the mount ends. Never none: the
+// cursor is past what a run read, so an entry it kept for later (in memory)
+// is applied by a later run of this mount or not at all. A failure that
+// does not clear (a guest that refuses every batch) costs a log read every
+// volLogRetryRare. (Variables for tests.)
+var (
+	volLogRetryMu    sync.Mutex
+	volLogRetries    = map[string]*volLogRetry{}
+	volLogRetryMin   = 2 * time.Second
+	volLogRetryMax   = 30 * time.Second
+	volLogRetryTries = 8
+	volLogRetrySlow  = 2 * time.Minute
+	volLogRetryRare  = 15 * time.Minute
+)
+
+// volLogRetryRun runs a follow-up (a variable for tests).
+var volLogRetryRun func(payload json.RawMessage)
+
+func init() {
+	volLogRetryRun = func(payload json.RawMessage) { _, _ = volCmdLogApply(context.Background(), payload) }
+}
+
+type volLogRetry struct {
+	timer *time.Timer
+	delay time.Duration
+	tries int
+}
+
+// volLogDeferRun ends a run that gave up on a stalled control plane or
+// commit: what it did not apply stays deferred, the host runs it again
+// itself, and the command ends done (a failed volume.logapply pages).
+func volLogDeferRun(sandboxID, mountID string, payload json.RawMessage, why string, total map[string]int, err error) map[string]any {
+	log.Printf("[host-agent] %s: volume.logapply %s deferred (%s): %v", sandboxID, mountID, why, err)
+	volLogFollowUp(mountID, payload, err)
+	return map[string]any{"deferred": why, "applied": total["applied"], "kept": total["kept"], "skipped": total["skipped"], "cursor": volLogCursorSave(mountID)}
+}
+
+// volLogFailRun ends a run that failed (a guest call or a daemon call that
+// errored, a log read refused): the command fails as before, and the host
+// runs the mount again itself, backing off, as after a deferral. What the
+// run did not apply stays deferred in memory behind a cursor past it, so
+// without a next run it would wait for the next append (and with the
+// writers quiet, for good).
+func volLogFailRun(sandboxID, mountID string, payload json.RawMessage, err error) error {
+	log.Printf("[host-agent] %s: volume.logapply %s failed; running it again: %v", sandboxID, mountID, err)
+	volLogFollowUp(mountID, payload, err)
+	return err
+}
+
+// volLogFollowUp schedules the mount's next run after a deferral or a
+// failure (payload set; why, what ended the run), or ends its follow-ups
+// (nil).
+func volLogFollowUp(mountID string, payload json.RawMessage, why error) {
+	volLogRetryMu.Lock()
+	defer volLogRetryMu.Unlock()
+	r := volLogRetries[mountID]
+	if r != nil {
+		r.timer.Stop()
+	}
+	if payload == nil {
+		delete(volLogRetries, mountID)
+		return
+	}
+	if r == nil {
+		r = &volLogRetry{delay: volLogRetryMin}
+		volLogRetries[mountID] = r
+	} else {
+		if r.delay *= 2; r.delay > volLogRetryMax {
+			r.delay = volLogRetryMax
+		}
+	}
+	switch r.tries++; {
+	case r.tries > 2*volLogRetryTries:
+		if r.tries == 2*volLogRetryTries+1 {
+			captureErr(fmt.Errorf("volume.logapply %s: deferred or failed %d times in a row, the last: %v; running it every %s",
+				mountID, r.tries-1, why, volLogRetryRare), "vol-logapply-stuck", map[string]string{"mount": mountID})
+		}
+		r.delay = volLogRetryRare
+	case r.tries > volLogRetryTries:
+		if r.tries == volLogRetryTries+1 {
+			log.Printf("[host-agent] volume.logapply %s: deferred or failed %d times in a row; running it every %s until one goes through",
+				mountID, volLogRetryTries, volLogRetrySlow)
+		}
+		r.delay = volLogRetrySlow
+	}
+	r.timer = time.AfterFunc(r.delay, func() { volLogRetryRun(payload) })
+}
+
+// volLogReadEvery: a run that applies carried rows round after round reads
+// the log at least this often (volCmdLogApply).
+const volLogReadEvery = 5 * time.Second
+
+// Rows of commands that arrived while a run went on, kept for its next
+// rounds, at most (past them a command's rows are dropped: the log has them).
+const (
+	volLogCarriedMaxEntries = volLogReadMax
+	volLogCarriedMaxBytes   = volLogReadDataMax
+)
+
+// keep holds on to a command's rows for the run's next round, unless the
+// cursor is already past them or the run holds as many as it may. Under
+// volLogMu.
+func (r *volLogRun) keep(p volApplyTarget, cursor int64) bool {
+	if len(p.Entries) == 0 || p.Last <= p.Prev || p.Last <= cursor {
+		return false
+	}
+	n := 0
+	for _, e := range p.Entries {
+		n += len(e.Data)
+	}
+	if r.carriedN+len(p.Entries) > volLogCarriedMaxEntries || r.carriedB+n > volLogCarriedMaxBytes {
+		return false
+	}
+	r.carried = append(r.carried, volLogCarried{prev: p.Prev, last: p.Last, entries: p.Entries, bytes: n})
+	r.carriedN += len(p.Entries)
+	r.carriedB += n
+	return true
+}
+
+// take is the kept rows that follow on from the cursor after: those of the
+// command whose range holds it, then of each kept command that starts at or
+// before where the one before ended, and where the cursor goes after them.
+// ok is false when none follows on (a gap, or none kept): the round reads
+// the log. Kept rows the cursor is then past are dropped; rows past a gap
+// stay, for a round after the log read that fills it. Under volLogMu.
+func (r *volLogRun) take(after int64) (entries []volLogEntry, last int64, ok bool) {
+	last = after
+	if len(r.carried) == 0 {
+		return nil, last, false
+	}
+	slices.SortFunc(r.carried, func(a, b volLogCarried) int { return cmp.Or(cmp.Compare(a.prev, b.prev), cmp.Compare(a.last, b.last)) })
+	for _, c := range r.carried {
+		if c.last <= last {
+			continue
+		}
+		if c.prev > last {
+			break
+		}
+		for _, e := range c.entries {
+			if e.Seq > last && e.Seq <= c.last {
+				entries = append(entries, e)
+			}
+		}
+		last, ok = c.last, true
+	}
+	rest := r.carried[:0]
+	r.carriedN, r.carriedB = 0, 0
+	for _, c := range r.carried {
+		if c.last > last {
+			rest = append(rest, c)
+			r.carriedN += len(c.entries)
+			r.carriedB += c.bytes
+		}
+	}
+	clear(r.carried[len(rest):])
+	r.carried = rest
+	return entries, last, ok
 }
 
 // volLogDefer keeps effs for the mount's next round, before anything a round
 // deferred meanwhile.
-func volLogDefer(mountID string, effs []*volLogEff) {
+func volLogDefer(mountID string, effs []*volLogEff) (dropped int) {
 	if len(effs) == 0 {
-		return
+		return 0
 	}
 	volLogMu.Lock()
 	defer volLogMu.Unlock()
@@ -201,6 +479,7 @@ func volLogDefer(mountID string, effs []*volLogEff) {
 				kept = append(kept, e)
 			}
 		}
+		dropped = len(all) - len(kept)
 		all = kept
 	}
 	var data int
@@ -213,6 +492,7 @@ func volLogDefer(mountID string, effs []*volLogEff) {
 		}
 	}
 	volLogPending[mountID] = all
+	return dropped
 }
 
 // volReadDriveLog reads the entries after seq `after`, page by page, up to
@@ -252,6 +532,7 @@ type volLogEff struct {
 	bases map[string]bool
 	skip  bool  // entries the run cannot fold (two writers): left to the merge
 	last  int64 // seq of the latest entry folded in
+	first int64 // seq of the first entry folded in (the durable cursor stays below it)
 }
 
 // volLogFold folds entries (in seq order) per path, onto prev (a deferred
@@ -283,7 +564,7 @@ func volLogFold(prev []*volLogEff, entries []volLogEntry) []*volLogEff {
 		if volLogNamespaceOp(e.Op) {
 			if !f.nsSeen[e.Seq] {
 				f.nsSeen[e.Seq] = true
-				f.push(&volLogEff{volLogEntry: e, last: e.Seq})
+				f.push(&volLogEff{volLogEntry: e, last: e.Seq, first: e.Seq})
 			}
 			continue
 		}
@@ -295,7 +576,7 @@ func volLogFold(prev []*volLogEff, entries []volLogEntry) []*volLogEff {
 			continue
 		}
 		if !ok || f.crossed(e.Path, i) {
-			f.push(&volLogEff{volLogEntry: e, bases: map[string]bool{e.BaseVid: true}, last: e.Seq})
+			f.push(&volLogEff{volLogEntry: e, bases: map[string]bool{e.BaseVid: true}, last: e.Seq, first: e.Seq})
 			continue
 		}
 		cur := f.order[i]
@@ -598,6 +879,7 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 	}
 	if mi.SandboxID != sandboxID || mi.Closed || mi.SubPath != "" || (mi.ReadOnly || mi.View) && !view || root == "" {
 		n["skipped"] += len(effs) - skipped
+		n["notLive"] += len(effs) - skipped
 		return nil, n, nil // not a live drive mount here the log applies to: nothing to do
 	}
 	a := st.a
@@ -793,12 +1075,15 @@ func (a *volLogApplier) leftovers() {
 // vold's full MaxHold.
 func (a *volLogApplier) hold(ctx context.Context) (func(), error) {
 	holder := fmt.Sprintf("%s%d", vold.StepHolderPrefix, volLogHolds.Add(1))
-	hctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	hctx, cancel := context.WithTimeout(context.Background(), volLogHoldWait)
 	defer cancel()
 	if err := a.c.HoldAs(hctx, a.mountID, a.gen, holder, volLogHoldLease); err != nil {
 		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = a.c.HoldAs(rctx, a.mountID, a.gen, holder, 0)
 		rcancel()
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return nil, fmt.Errorf("%w (%v)", errVolLogHoldBusy, err)
+		}
 		return nil, fmt.Errorf("logapply: hold commits: %w", err)
 	}
 	return func() {
@@ -889,8 +1174,8 @@ func (a *volLogApplier) prepare(ctx context.Context, puts []*volLogEff) []*volLo
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			we, ok, err := s.idx.Lookup(ctx, e.Path)
-			if err != nil || !ok || we.Type != volimg.TypeFile || volimg.VidString(we.Vid) != e.Vid || we.Nlink > 1 {
+			we := volLogWriterEntry(ctx, s.idx, e.volLogEntry)
+			if we == nil || we.Type != volimg.TypeFile || we.Nlink > 1 {
 				return
 			}
 			p := &volLogPut{eff: e, we: we, src: s}
@@ -968,11 +1253,19 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 
 	// over reports whether the guest holds a version the entry applies over
 	// (false: it holds the latest already, or a version the merge decides).
+	// relabels: copies the guest holds as the stream version an entry is
+	// again (StreamVid): the same bytes, recorded under the entry's vid.
+	var relabels []vold.AdoptEntry
+	relabelOf := map[string]string{} // path -> the stream version relabelled
 	over := func(e *volLogEff, local volLocal) bool {
 		cur, known := volLogCurOf(ctx, a.mountID, mIdx, done, e.Path, local)
 		switch {
 		case known && e.Op == "put" && cur == e.Vid, known && e.Op == "del" && cur == "" && !local.exists:
 			return false // already there
+		case known && e.Op == "put" && e.StreamVid != "" && cur == e.StreamVid && local.exists && !local.isDir && local.raw != "":
+			relabels = append(relabels, vold.AdoptEntry{Path: e.Path, Vid: e.Vid, Size: local.size, MtimeMs: local.mtimeMs, Ino: local.ino, LogAt: time.Now().UnixMilli()})
+			relabelOf[e.Path] = e.StreamVid
+			return false
 		case !known || !e.bases[cur]:
 			n["kept"]++ // the guest's own version, or another base: the merge decides
 			return false
@@ -993,7 +1286,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 			continue
 		}
 		bv, _ := volimg.ParseULID(e.BaseVid)
-		dels = append(dels, volGuardOp{del: true, path: e.Path, expect: local.raw})
+		dels = append(dels, volGuardOp{del: true, path: e.Path, expect: local.guard()})
 		delRec[e.Path] = volLogRec{op: "del", vid: bv}
 		delEff[e.Path] = e
 	}
@@ -1016,7 +1309,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 		}
 		expect := "MISSING"
 		if local.exists {
-			expect = local.raw
+			expect = local.guard()
 		}
 		items = append(items, volStageItem{path: e.Path, e: p.we, expect: expect})
 		byEntry[p.we] = p
@@ -1056,6 +1349,28 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 		}
 		volLogNote(a.mountID, applied)
 	}
+	if len(relabels) > 0 {
+		release, err := a.hold(ctx)
+		if err != nil {
+			return err
+		}
+		err = c.Adopt(ctx, a.mountID, a.gen, relabels)
+		release()
+		if err != nil {
+			return fmt.Errorf("logapply: record relabelled copies: %w", err)
+		}
+		recs := map[string]volLogRec{}
+		for _, r := range relabels {
+			vid, perr := volimg.ParseULID(r.Vid)
+			if perr != nil {
+				continue
+			}
+			done[r.Path] = volSyncedFile{vid: vid, raw: locals[r.Path].raw}
+			recs[r.Path] = volLogRec{op: "put", vid: vid, at: time.Now()}
+			n["applied"]++
+		}
+		volLogNoteRelabels(a.mountID, recs, relabelOf)
+	}
 	if len(items) == 0 {
 		return nil
 	}
@@ -1065,6 +1380,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 			_, err := w.Write(p.body)
 			return err
 		}
+		volFromHead(ctx, c, mi, p.src.img, e)
 		return a.gw.Read(ctx, a.org, p.src.img, e, 0, int64(e.Size), w)
 	}, done)
 	n["applied"], n["kept"] = n["applied"]+cn.applied, n["kept"]+cn.kept

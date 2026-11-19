@@ -33,10 +33,16 @@ import (
 //     wall_ms - fetch_occupied_ms - slot_occupied_ms is the floor spent on
 //     local clone/assembly work with no worker blocked on either.
 //
-// Deliberately NOT recorded: averages, decode/verify/publish CPU time, trash
-// GET latency (the quarantine path is rare and diagnostic, not a tier to
-// optimize), and the intra-materialize `sem` wait — that throttles the
-// producer loop that hands out chunk indices, not a worker doing tier work.
+// decode (codec decode + sha256 verify), publish (the L1 cache-file write) and
+// place (the clone-or-pwrite into the assembled file) ARE recorded, per chunk
+// that did that work: on prod a remote memory chunk's GET took 25-50 ms while
+// its whole fetch took 100-200 ms (2026-10-17, .122), and the difference is
+// time a host-wide budget slot was held for — invisible until these existed.
+//
+// Deliberately NOT recorded: averages, trash GET latency (the quarantine path
+// is rare and diagnostic, not a tier to optimize), and the intra-materialize
+// `sem` wait — that throttles the producer loop that hands out chunk indices,
+// not a worker doing tier work.
 
 // LatencyBuckets is the fixed histogram width shared by every latency field in
 // MaterializeStats. Bucket LatencyBuckets-1 is the +Inf overflow bucket.
@@ -260,15 +266,19 @@ func classifyFillErr(err error) fillOutcome {
 // edge) and sets coalesced=true; it never repeats the leader's L2/S3 work, so
 // it must never repeat the leader's samples either.
 type fetchTrace struct {
-	l1Read     bool
-	l2         l2Outcome
-	l2Wait     time.Duration
-	s3Attempts uint8
-	s3Errors   uint8
-	s3Wait     [chunkFetchTries]time.Duration
-	trash      bool
-	fill       fillOutcome
-	coalesced  bool
+	l1Read      bool
+	l2          l2Outcome
+	l2Wait      time.Duration
+	s3Attempts  uint8
+	s3Errors    uint8
+	s3Hedges    uint8 // hedged duplicate GETs started (hedge.go)
+	s3HedgeWins uint8 // of those, how many answered first
+	s3Wait      [chunkFetchTries]time.Duration
+	trash       bool
+	fill        fillOutcome
+	coalesced   bool
+	decodeWait  time.Duration // codec decode + sha256 verify of the bytes that served the chunk
+	publishWait time.Duration // writing them into the local (L1) chunk cache
 }
 
 // Fixed outcome labels for MaterializeStats.Outcome. "fresh" and "coalesced"
@@ -341,6 +351,10 @@ type MaterializeStats struct {
 	// diagnostic, not a tier whose latency this exists to track).
 	S3Attempts int64 `json:"s3_attempts"`
 	S3Errors   int64 `json:"s3_errors"`
+	// S3Hedges counts hedged duplicate chunk GETs (hedge.go); S3HedgeWins how
+	// many of them answered before the original.
+	S3Hedges    int64 `json:"s3_hedges"`
+	S3HedgeWins int64 `json:"s3_hedge_wins"`
 
 	FillOffered  int64 `json:"fill_offered"`
 	FillAccepted int64 `json:"fill_accepted"`
@@ -351,6 +365,12 @@ type MaterializeStats struct {
 	L2Get    TierLatency `json:"l2_get"`
 	S3Get    TierLatency `json:"s3_get"`
 	Fetch    TierLatency `json:"fetch"`
+	// Decode/Publish: per remote-served chunk, recorded by the leader only (a
+	// coalesced follower did neither). Place: per chunk assembled from fetched
+	// bytes (clone from the just-published cache file, else pwrite).
+	Decode  TierLatency `json:"decode"`
+	Publish TierLatency `json:"publish"`
+	Place   TierLatency `json:"place"`
 
 	SlotOccupiedMS  int64 `json:"slot_occupied_ms"`
 	FetchOccupiedMS int64 `json:"fetch_occupied_ms"`
@@ -371,9 +391,11 @@ type materializeCounters struct {
 
 	l2Attempts, l2Misses, l2Timeouts, l2Errors, l2Disabled atomic.Int64
 	s3Attempts, s3Errors                                   atomic.Int64
+	s3Hedges, s3HedgeWins                                  atomic.Int64
 	fillOffered, fillAccepted, fillDeclined, fillDisabled  atomic.Int64
 
 	slotWait, l2Get, s3Get, fetch latencyHist
+	decode, publish, place        latencyHist
 	slotOcc, fetchOcc             occupancy
 }
 
@@ -450,6 +472,14 @@ func (c *materializeCounters) consume(source ChunkSource, tr fetchTrace, n int, 
 		c.s3Get.observe(tr.s3Wait[i])
 	}
 	c.s3Errors.Add(int64(tr.s3Errors))
+	if tr.decodeWait > 0 {
+		c.decode.observe(tr.decodeWait)
+	}
+	if tr.publishWait > 0 {
+		c.publish.observe(tr.publishWait)
+	}
+	c.s3Hedges.Add(int64(tr.s3Hedges))
+	c.s3HedgeWins.Add(int64(tr.s3HedgeWins))
 
 	switch tr.fill {
 	case fillAccepted:
@@ -496,8 +526,10 @@ func (c *materializeCounters) snapshot(outcome string, wall time.Duration) Mater
 		L2Errors:   c.l2Errors.Load(),
 		L2Disabled: c.l2Disabled.Load(),
 
-		S3Attempts: c.s3Attempts.Load(),
-		S3Errors:   c.s3Errors.Load(),
+		S3Attempts:  c.s3Attempts.Load(),
+		S3Errors:    c.s3Errors.Load(),
+		S3Hedges:    c.s3Hedges.Load(),
+		S3HedgeWins: c.s3HedgeWins.Load(),
 
 		FillOffered:  c.fillOffered.Load(),
 		FillAccepted: c.fillAccepted.Load(),
@@ -508,6 +540,9 @@ func (c *materializeCounters) snapshot(outcome string, wall time.Duration) Mater
 		L2Get:    c.l2Get.snapshot(),
 		S3Get:    c.s3Get.snapshot(),
 		Fetch:    c.fetch.snapshot(),
+		Decode:   c.decode.snapshot(),
+		Publish:  c.publish.snapshot(),
+		Place:    c.place.snapshot(),
 
 		SlotOccupiedMS:  c.slotOcc.totalMS(),
 		FetchOccupiedMS: c.fetchOcc.totalMS(),

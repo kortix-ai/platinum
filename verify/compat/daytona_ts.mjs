@@ -103,6 +103,9 @@ async function assertGap(op, method, path, init = {}) {
  * reason, because no TypeScript runtime exists here and running it as JavaScript
  * would die on the first type annotation with the blame landing on the caller.
  */
+// A missing interpreter, however the guest or the platform words it.
+const NO_RUNTIME = /not found|No such file|is not installed in this sandbox/i;
+
 async function checkCodeLanguages() {
   const snapshot = process.env.PT_TEMPLATE ?? 'pt-base';
   for (const [language, source, expect] of [
@@ -120,7 +123,7 @@ async function checkCodeLanguages() {
       const r = await box.process.codeRun(source);
       if (expect === 'refuse') {
         record(`process.codeRun ${language} refused (documented GAP)`, false, `accepted → ${JSON.stringify(r.result)}`);
-      } else if (/not found|No such file/i.test(String(r.result))) {
+      } else if (NO_RUNTIME.test(String(r.result))) {
         // A missing interpreter is an image property, not an incompatibility.
         warn(`process.codeRun ${language}`, `no runtime in ${snapshot} → ${JSON.stringify(r.result)}`);
       } else {
@@ -130,6 +133,11 @@ async function checkCodeLanguages() {
       const msg = e?.message ?? String(e);
       if (expect === 'refuse') {
         record(`process.codeRun ${language} refused (documented GAP)`, /runtime|not supported|501/i.test(msg), msg);
+      } else if (NO_RUNTIME.test(msg)) {
+        // The platform's typed refusal for an image without the interpreter ("node is not
+        // installed in this sandbox's template", Dev's python:3.12-slim pt-base) is the same
+        // image property, said clearly: not an incompatibility. Anything else still FAILs.
+        warn(`process.codeRun ${language}`, `no runtime in ${snapshot} → ${msg}`);
       } else {
         record(`process.codeRun ${language}`, false, msg);
       }

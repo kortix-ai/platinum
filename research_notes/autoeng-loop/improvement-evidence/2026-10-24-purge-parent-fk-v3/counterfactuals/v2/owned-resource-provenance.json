@@ -1,0 +1,43 @@
+[
+  {
+    "container": "/pt-pfk2-pg",
+    "id": "b8fd5860a5b6931a0055955c3812a5956cb70bf1bd8e141919b0182661c509d0",
+    "image": "sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d",
+    "network": {
+      "pt-pfk2-net": {
+        "IPAMConfig": null,
+        "Links": null,
+        "Aliases": null,
+        "DriverOpts": null,
+        "GwPriority": 0,
+        "NetworkID": "fd25fe9fa3ef9c3acdc0cdea6385e22eb7132ffa9802bd2f4fdebdcfd779abb1",
+        "EndpointID": "30d733f893bbec7cfc6768e221dc566347d228950f8a83754c0bb2fdb8dc1caa",
+        "Gateway": "",
+        "IPAddress": "192.168.97.2",
+        "MacAddress": "ae:c7:b5:79:9a:de",
+        "IPPrefixLen": 24,
+        "IPv6Gateway": "",
+        "GlobalIPv6Address": "",
+        "GlobalIPv6PrefixLen": 0,
+        "DNSNames": [
+          "pt-pfk2-pg",
+          "b8fd5860a5b6"
+        ]
+      }
+    },
+    "mounts": [
+      {
+        "Type": "volume",
+        "Name": "82328e052d6f44ea5862c7d6ac2134c3d0b652a0dce0546bfc29a29baa162ca1",
+        "Source": "/var/lib/docker/volumes/82328e052d6f44ea5862c7d6ac2134c3d0b652a0dce0546bfc29a29baa162ca1/_data",
+        "Destination": "/var/lib/postgresql/data",
+        "Driver": "local",
+        "Mode": "",
+        "RW": true,
+        "Propagation": ""
+      }
+    ],
+    "cpu": 2000000000,
+    "memory": 3221225472
+  }
+]

@@ -11,6 +11,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, cleanupOrg } from './test/factories';
 import { addCredits, useCredits, grantTrialCredits, getAccount } from './credits';
+import { K, loadConfig, setConfig, resetConfig } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '';
@@ -22,11 +23,16 @@ const negSince = async (): Promise<Date | null> => {
 
 beforeAll(async () => {
   if (!DB_READY) return; // local/opt-out skip — dbTest() skips too; don't connect
+  // The trial ships OFF ($0; users pay, promo codes give credit). This file
+  // proves the grant itself, which an operator can switch on.
+  await loadConfig();
+  await setConfig(K.TRIAL_CREDIT_USD, 10, 'credits.negative.int.test.ts');
   pg = intPg();
   ORG = await makeOrg(pg); // credits.* create the credit_accounts row on first write
 });
 
 afterAll(async () => {
+  await resetConfig(K.TRIAL_CREDIT_USD, 'credits.negative.int.test.ts').catch(() => {});
   if (!pg) return;
   await cleanupOrg(pg, ORG);
   await pg.end();
@@ -68,4 +74,20 @@ dbTest('trial grant is exactly-once per org (second call is a no-op)', async () 
   const rows = await pg!`SELECT count(*)::int AS n FROM credit_ledger
                           WHERE org_id = ${ORG} AND stripe_event_id = ${'trial:' + ORG}`;
   expect(rows[0].n).toBe(1);
+});
+
+dbTest('a disposable mailbox gets no trial; a real one still does', async () => {
+  const throwaway = await makeOrg(pg!);
+  const real = await makeOrg(pg!);
+  try {
+    await grantTrialCredits(throwaway, `farm${Date.now()}@mailinator.com`);
+    await grantTrialCredits(real, `person${Date.now()}@example.com`);
+    const n = async (org: string) => (await pg!`SELECT count(*)::int AS n FROM credit_ledger
+                                                WHERE org_id = ${org} AND stripe_event_id = ${'trial:' + org}`)[0].n;
+    expect(await n(throwaway)).toBe(0);
+    expect(await n(real)).toBe(1);
+  } finally {
+    await cleanupOrg(pg!, throwaway);
+    await cleanupOrg(pg!, real);
+  }
 });

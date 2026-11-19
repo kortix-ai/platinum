@@ -52,7 +52,7 @@ func headTree(r *mergeRig, out *MergeComplete) string {
 // mergeBoth merges the batch at once and one job at a time, and requires
 // the same head from both, every job reported, and the expected fold.
 func mergeBoth(t *testing.T, r *mergeRig, c foldCase) string {
-	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
+	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf, IndexCheckEvery: 1})
 	r.must(err)
 	batch, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: c.head, NewCommitID: r.commitID(), Jobs: c.jobs})
 	r.must(err)
@@ -182,7 +182,7 @@ func TestMergeFoldNeverAppliesCopies(t *testing.T) {
 	z := r.side(h0, func(fs *volimg.Volfs, img *volimg.Layered) {
 		writeBench(r, fs, img, "b/z", benchBytes(10, 3000))
 	})
-	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
+	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf, IndexCheckEvery: 1})
 	r.must(err)
 	zm, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: h0, NewCommitID: r.commitID(),
 		Jobs: []MergeJob{driveJob("z", "mZ", z, h0, false)}})

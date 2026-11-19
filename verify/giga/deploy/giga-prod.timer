@@ -1,0 +1,8 @@
+[Unit]
+Description=giga eval prod synthetic every 15 min
+[Timer]
+OnCalendar=*:02/15
+RandomizedDelaySec=45
+Persistent=false
+[Install]
+WantedBy=timers.target

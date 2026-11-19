@@ -1,0 +1,1147 @@
+{
+  "scope": "CI environment and real-socket fixture measurement repairs; not product backpressure or performance changes",
+  "baseMain": {
+    "git_commit_oid": "8f337229a6ec5df9036fb83a05547ddb9d4dc366"
+  },
+  "originalFailure": {
+    "head": "7589515f9082672a4923dd1cf3c367837067e1a3",
+    "run": "https://github.com/kortix-ai/platinum/actions/runs/40079562638",
+    "conclusion": "failure",
+    "failedJobs": [
+      {
+        "name": "api-int",
+        "state": "FAILURE",
+        "url": "https://github.com/kortix-ai/platinum/actions/runs/40079562638/job/120830084516"
+      },
+      {
+        "name": "edge",
+        "state": "FAILURE",
+        "url": "https://github.com/kortix-ai/platinum/actions/runs/40079562638/job/120830084581"
+      },
+      {
+        "name": "sdk",
+        "state": "FAILURE",
+        "url": "https://github.com/kortix-ai/platinum/actions/runs/40079562638/job/120830084682"
+      }
+    ],
+    "rerun": false,
+    "apiExcerpt": "2026-10-24T08:54:01.5832351Z   routine: \"reportDependentObjects\",\n2026-10-24T08:54:01.5832450Z }\n2026-10-24T08:54:01.5832455Z \n2026-10-24T08:54:01.5832734Z ##[endgroup]\n2026-10-24T08:54:01.5832931Z \n2026-10-24T08:54:01.5833041Z  1 pass\n2026-10-24T08:54:01.5833135Z  0 fail\n2026-10-24T08:54:01.5833247Z  12 expect() calls\n2026-10-24T08:54:01.5833364Z Ran 1 test across 1 file. [848.00ms]\n2026-10-24T08:54:01.5861633Z bun test v1.4.2 (744846f84)\n2026-10-24T08:54:01.5861916Z \n2026-10-24T08:54:01.5862591Z ##[group]src/responseStream.stall.int.test.ts:\n2026-10-24T08:54:01.5862842Z 21 |       checksumBytes: number; checksum: number; expectedChecksum: number;\n2026-10-24T08:54:01.5862962Z 22 |     };\n2026-10-24T08:54:01.5863082Z 23 |     const MiB = 1024 * 1024;\n2026-10-24T08:54:01.5863299Z 24 |     // Bun 1.3.14 pulled all 256 MiB into native memory here. On the floor\n2026-10-24T08:54:01.5863551Z 25 |     // runtime production stops at the socket's writable edge (~7.5 MiB).\n2026-10-24T08:54:01.5863797Z 26 |     expect(result.stalled.producedBytes).toBeLessThanOrEqual(16 * MiB);\n2026-10-24T08:54:01.5863912Z                                               ^\n2026-10-24T08:54:01.5864088Z error: expect(received).toBeLessThanOrEqual(expected)\n2026-10-24T08:54:01.5864108Z \n2026-10-24T08:54:01.5864222Z Expected: <= 16777216\n2026-10-24T08:54:01.5864330Z Received: 28311552\n2026-10-24T08:54:01.5864336Z \n2026-10-24T08:54:01.5864739Z       at <anonymous> (/home/runner/work/platinum/platinum/apps/api/src/responseStream.stall.int.test.ts:26:42)\n2026-10-24T08:54:01.5864744Z \n2026-10-24T08:54:01.5888057Z ##[error]Expected: <= 16777216\nReceived: 28311552\n\n      at <anonymous> (/home/runner/work/platinum/platinum/apps/api/src/responseStream.stall.int.test.ts:26:42)\n2026-10-24T08:54:01.5896290Z (fail) a streamed response stops pulling when the TCP client stops reading, and releases on disconnect [1790.87ms]\n2026-10-24T08:54:01.5896300Z \n2026-10-24T08:54:01.5896878Z ##[endgroup]\n2026-10-24T08:54:01.5896885Z \n2026-10-24T08:54:01.5897007Z  0 pass\n2026-10-24T08:54:01.6303255Z ##[group]src/sandboxProxy.idle.int.test.ts:\n2026-10-24T08:54:01.6303589Z (pass) gateway failures close downstream transport without cutting healthy buffered drains [6982.91ms]\n2026-10-24T08:54:01.6303598Z \n2026-10-24T08:54:01.6303844Z ##[endgroup]\n2026-10-24T08:54:01.6303853Z \n2026-10-24T08:54:01.6303954Z  1 pass\n2026-10-24T08:54:01.6304051Z  0 fail\n2026-10-24T08:54:01.6304150Z  24 expect() calls\n2026-10-24T08:54:01.6304268Z Ran 1 test across 1 file. [6.99s]\n2026-10-24T08:54:01.6304369Z bun test v1.4.2 (744846f84)\n2026-10-24T08:54:01.6304373Z \n2026-10-24T08:54:01.6304664Z ##[group]src/sandboxProxy.stall.int.test.ts:\n2026-10-24T08:54:01.6304906Z 15 |     const [stdout, stderr] = await Promise.all([stdoutPromise, stderrPromise]);\n2026-10-24T08:54:01.6305024Z 16 |     expect(code, stderr).toBe(0);\n2026-10-24T08:54:01.6305221Z 17 |     const r = JSON.parse(stdout.trim().split('\\n').at(-1)!);\n2026-10-24T08:54:01.6305326Z 18 |     const MiB = 1024 * 1024;\n2026-10-24T08:54:01.6305648Z 19 |     // Without the pause the upstream is read as fast as it writes: all 256 MiB.\n2026-10-24T08:54:01.6305867Z 20 |     expect(r.stalled.producedBytes).toBeLessThanOrEqual(32 * MiB);\n2026-10-24T08:54:01.6305982Z                                          ^\n2026-10-24T08:54:01.6306288Z error: expect(received).toBeLessThanOrEqual(expected)\n2026-10-24T08:54:01.6306294Z \n2026-10-24T08:54:01.6306400Z Expected: <= 33554432\n2026-10-24T08:54:01.6306628Z Received: 63235470\n2026-10-24T08:54:01.6306633Z \n2026-10-24T08:54:01.6307008Z       at <anonymous> (/home/runner/work/platinum/platinum/apps/api/src/sandboxProxy.stall.int.test.ts:20:37)\n2026-10-24T08:54:01.6307014Z \n2026-10-24T08:54:01.6309157Z ##[error]Expected: <= 33554432\nReceived: 63235470\n\n      at <anonymous> (/home/runner/work/platinum/platinum/apps/api/src/sandboxProxy.stall.int.test.ts:20:37)\n2026-10-24T08:54:01.6310384Z (fail) a proxied response pauses the upstream when the client stops reading, and settles once on disconnect [3488.92ms]\n2026-10-24T08:54:01.6310390Z \n2026-10-24T08:54:01.6310666Z ##[endgroup]\n2026-10-24T08:54:01.6310675Z \n2026-10-24T08:54:01.6310773Z  0 pass\n",
+    "edgeExcerpt": "2026-10-24T08:50:12.0627952Z ##[endgroup]\n2026-10-24T08:50:12.0628038Z \n2026-10-24T08:50:12.0628231Z ##[group]src/verdict.test.ts:\n2026-10-24T08:50:12.0646046Z (pass) an edge verdict carries the reason in the contract header, with the status and headers it was given [0.26ms]\n2026-10-24T08:50:12.0646965Z (pass) every response server.ts generates itself is a verdict \u2014 a bare `new Response(` there is a rejection the meter would bill [0.29ms]\n2026-10-24T08:50:12.0647657Z (pass) every response the raw guest forward generates itself is a verdict; only the guest's own responses are bare [0.21ms]\n2026-10-24T08:50:12.0648148Z (pass) reserved edge headers are stripped from guest responses before the edge stamps its own positive proof [0.09ms]\n2026-10-24T08:50:12.0648687Z (pass) a refused post-wake state poll is logged, not swallowed \u2014 the 30 s wait that ends in a 404 must say why [0.05ms]\n2026-10-24T08:50:12.0648945Z \n2026-10-24T08:50:12.0649261Z ##[endgroup]\n2026-10-24T08:50:12.0649350Z \n2026-10-24T08:50:12.0649548Z ##[group]src/rawHttpForward.admission.test.ts:\n2026-10-24T08:50:12.4832850Z 163 |   await waitActive(0);\n2026-10-24T08:50:12.4833415Z 164 |   expect(edgeTransportDiagnostics().sandboxes).toBe(0);\n2026-10-24T08:50:12.4834198Z 165 |   // The producer itself must have put the full responses on the wire. Header\n2026-10-24T08:50:12.4834672Z 166 |   // fragmentation cannot be \"fixed\" by ignoring a failed victim download.\n2026-10-24T08:50:12.4834991Z 167 |   const complete = responses.filter((response) => response.ended);\n2026-10-24T08:50:12.4835339Z 168 |   expect(complete).toHaveLength(3);\n2026-10-24T08:50:12.4835531Z                          ^\n2026-10-24T08:50:12.4835732Z error: expect(received).toHaveLength(expected)\n2026-10-24T08:50:12.4835868Z \n2026-10-24T08:50:12.4835943Z Expected length: 3\n2026-10-24T08:50:12.4836098Z Received length: 4\n2026-10-24T08:50:12.4836192Z \n2026-10-24T08:50:12.4836439Z       at <anonymous> (/home/runner/work/platinum/platinum/apps/edge/src/rawHttpForward.admission.test.ts:168:20)\n2026-10-24T08:50:12.4836715Z \n2026-10-24T08:50:12.4852395Z ##[error]Expected length: 3\nReceived length: 4\n\n      at <anonymous> (/home/runner/work/platinum/platinum/apps/edge/src/rawHttpForward.admission.test.ts:168:20)\n2026-10-24T08:50:12.4861161Z (fail) a guest stalling streams on its own sandbox cannot exhaust admission for the others [413.24ms]\n2026-10-24T08:50:12.4862016Z \n2026-10-24T08:50:12.4862451Z ##[endgroup]\n2026-10-24T08:50:12.4862530Z \n2026-10-24T08:50:12.4862730Z ##[group]src/peerGate.test.ts:\n      at <anonymous> (/home/runner/work/platinum/platinum/apps/edge/src/rawHttpForward.test.ts:94:110)\n2026-10-24T08:50:12.7756912Z (pass) edge rejects a truncated declared response instead of reporting clean EOF [2.82ms]\n2026-10-24T08:50:12.7759296Z (pass) edge releases transport admission after a normal streamed response and HEAD [0.97ms]\n2026-10-24T08:50:12.7766933Z (pass) edge releases admission for pre-header errors and an aborted stalled reader [0.56ms]\n2026-10-24T08:50:12.8383022Z (pass) settles once after content-length and chunked bodies are read [61.63ms]\n2026-10-24T08:50:12.8394193Z (pass) HEAD, 204, 304 and content-length 0 settle at the headers even when the guest never closes [1.23ms]\n2026-10-24T08:50:13.0429792Z (pass) a guest closing mid-body, a bad head, a 101 and a client abort each settle once [203.39ms]\n2026-10-24T08:50:13.0737068Z (pass) an interim 100 Continue is skipped and the final response is served [30.82ms]\n2026-10-24T08:50:13.0737331Z \n2026-10-24T08:50:13.0737981Z ##[endgroup]\n2026-10-24T08:50:13.0738079Z \n2026-10-24T08:50:13.0738302Z ##[group]src/rawHttpForward.stall.test.ts:\n2026-10-24T08:50:15.8061204Z 15 |     const [stdout, stderr] = await Promise.all([stdoutPromise, stderrPromise]);\n2026-10-24T08:50:15.8061726Z 16 |     expect(code, stderr).toBe(0);\n2026-10-24T08:50:15.8062131Z 17 |     const r = JSON.parse(stdout.trim().split('\\n').at(-1)!);\n2026-10-24T08:50:15.8062382Z 18 |     const MiB = 1024 * 1024;\n2026-10-24T08:50:15.8062644Z 19 |     // Without the pause the guest is read as fast as it writes: all 256 MiB.\n2026-10-24T08:50:15.8062983Z 20 |     expect(r.stalled.producedBytes).toBeLessThanOrEqual(32 * MiB);\n2026-10-24T08:50:15.8063276Z                                          ^\n2026-10-24T08:50:15.8063492Z error: expect(received).toBeLessThanOrEqual(expected)\n2026-10-24T08:50:15.8063643Z \n2026-10-24T08:50:15.8063711Z Expected: <= 33554432\n2026-10-24T08:50:15.8063861Z Received: 78229381\n2026-10-24T08:50:15.8063981Z \n2026-10-24T08:50:15.8064243Z       at <anonymous> (/home/runner/work/platinum/platinum/apps/edge/src/rawHttpForward.stall.test.ts:20:37)\n2026-10-24T08:50:15.8064515Z \n2026-10-24T08:50:15.8067300Z ##[error]Expected: <= 33554432\nReceived: 78229381\n\n      at <anonymous> (/home/runner/work/platinum/platinum/apps/edge/src/rawHttpForward.stall.test.ts:20:37)\n2026-10-24T08:50:15.8068904Z (fail) a guest response pauses the guest socket when the client stops reading, and releases admission on disconnect [2731.27ms]\n2026-10-24T08:50:15.8069204Z \n2026-10-24T08:50:15.8069433Z ##[endgroup]\n2026-10-24T08:50:15.8069511Z \n2026-10-24T08:50:15.8069702Z ##[group]src/server.guards.test.ts:\n2026-10-24T08:50:53.6111407Z (pass) strict mode (EDGE_HINT_REQUIRE_IAT=1) > an unstamped hint is refused [0.08ms]\n2026-10-24T08:50:53.6111832Z (pass) strict mode (EDGE_HINT_REQUIRE_IAT=1) > a stamped, current hint is still accepted [0.10ms]\n2026-10-24T08:50:53.6113084Z (pass) strict mode (EDGE_HINT_REQUIRE_IAT=1) > it is off by default, so an edge ahead of its CP keeps serving [0.11ms]\n2026-10-24T08:50:53.6114156Z (pass) garbage never throws > a non-JSON payload that happens to be validly signed is null [0.11ms]\n2026-10-24T08:50:53.6114825Z (pass) garbage never throws > a payload missing internalIp is null [0.07ms]\n2026-10-24T08:50:53.6114993Z \n2026-10-24T08:50:53.6139432Z ##[endgroup]\n2026-10-24T08:50:53.6139542Z \n2026-10-24T08:50:53.6139787Z ##[group]src/server.tcpclaim.test.ts:\n2026-10-24T08:50:53.7662009Z (pass) an unsigned tunnel straight to the edge is refused before the route, and wakes nothing [101.59ms]\n2026-10-24T08:50:53.7680524Z (pass) the CP-signed claim gets a tunnel past the claim \u2014 once [1.88ms]\n2026-10-24T08:50:53.7687628Z (pass) a stale claim, or one under another key, opens nothing [0.73ms]\n2026-10-24T08:50:53.7702923Z (pass) ROLLOUT: without EDGE_TCP_REQUIRE_CLAIM an unsigned tunnel is served as before, and logged [1.52ms]\n2026-10-24T08:50:53.7706468Z (pass) previews are not tunnels: a WebSocket or HTTP request with no claim is judged as before [0.36ms]\n2026-10-24T08:50:53.7707112Z \n2026-10-24T08:50:53.7707387Z ##[endgroup]\n2026-10-24T08:50:53.7707490Z \n2026-10-24T08:50:53.7707674Z ##[group]src/directTcp.test.ts:\n2026-10-24T08:50:54.0735044Z (pass) a client on the public port reaches the guest and back, with the control plane only asked for bindings [301.83ms]\n2026-10-24T08:50:54.3751686Z (pass) proxy_protocol: the guest reads a PROXY v1 line with the client address before the client bytes [301.63ms]\n2026-10-24T08:50:54.6764624Z (pass) a failed bindings poll keeps the listener: a control-plane outage does not drop players [301.36ms]\n2026-10-24T08:50:54.6767868Z (pass) an exposure the control plane stops listing is closed, and its port refuses new clients [0.38ms]\n2026-10-24T08:50:54.9776451Z (pass) a stopped sandbox with auto_resume is woken by the first connection, then reached [300.73ms]\n2026-10-24T08:50:55.1785424Z (pass) a stopped sandbox WITHOUT auto_resume is refused, and nothing is woken [200.82ms]\n2026-10-24T08:50:55.4799521Z (pass) one client address cannot hold more than maxConnsPerIp connections on a port [301.42ms]\n2026-10-24T08:50:55.8712285Z (pass) a large guest burst reaches a slow client intact (backpressure, not loss) [391.27ms]\n2026-10-24T08:50:55.8712845Z \n2026-10-24T08:50:55.8736473Z ##[endgroup]\n2026-10-24T08:50:55.8736705Z \n2026-10-24T08:50:55.8736879Z 2 tests failed:\n2026-10-24T08:50:55.8737433Z (fail) a guest stalling streams on its own sandbox cannot exhaust admission for the others [413.24ms]\n2026-10-24T08:50:55.8738669Z (fail) a guest response pauses the guest socket when the client stops reading, and releases admission on disconnect [2731.27ms]\n2026-10-24T08:50:55.8739225Z \n2026-10-24T08:50:55.8739340Z  209 pass\n2026-10-24T08:50:55.8739623Z  2 fail\n2026-10-24T08:50:55.8739935Z  911 expect() calls\n",
+    "sdkExcerpt": "2026-10-24T08:50:26.8404649Z   Python3_ROOT_DIR: /opt/hostedtoolcache/Python/3.12.15/x64\n2026-10-24T08:50:26.8405096Z   LD_LIBRARY_PATH: /opt/hostedtoolcache/Python/3.12.15/x64/lib\n2026-10-24T08:50:26.8405477Z ##[endgroup]\n2026-10-24T08:50:27.2917040Z error: externally-managed-environment\n2026-10-24T08:50:27.2922251Z \n2026-10-24T08:50:27.2923096Z \u00d7 This environment is externally managed\n2026-10-24T08:50:27.2923904Z \u2570\u2500> To install Python packages system-wide, try apt install\n2026-10-24T08:50:27.2924532Z     python3-xyz, where xyz is the package you are trying to\n2026-10-24T08:50:27.2925062Z     install.\n2026-10-24T08:50:27.2925425Z     \n2026-10-24T08:50:27.2926019Z     If you wish to install a non-Debian-packaged Python package,\n2026-10-24T08:50:27.2926743Z     create a virtual environment using python3 -m venv path/to/venv.\n2026-10-24T08:50:27.2927723Z     Then use path/to/venv/bin/python and path/to/venv/bin/pip. Make\n2026-10-24T08:50:27.2928221Z     sure you have python3-full installed.\n2026-10-24T08:50:27.2928584Z     \n2026-10-24T08:50:27.2928930Z     If you wish to install a non-Debian packaged Python application,\n2026-10-24T08:50:27.2929437Z     it may be easiest to use pipx install xyz, which will manage a\n2026-10-24T08:50:27.2929943Z     virtual environment for you. Make sure you have pipx installed.\n2026-10-24T08:50:27.2930343Z     \n2026-10-24T08:50:27.2930665Z     See /usr/share/doc/python3.12/README.venv for more information.\n2026-10-24T08:50:27.2930972Z "
+  },
+  "owningFindings": {
+    "python": "Bare pip selected externally managed runner Python. Use a temporary venv of selected Python and invoke its python -m pip/pytest; no PEP668 bypass.",
+    "tcp": "JavaScript pause does not constrain kernel receive autotuning. Correctly paused product can exceed producer bounds while bytes sit in client OS queues. Fix fixture transport before requesting HTTP, not product algorithms or limits.",
+    "sharedHelper": "One tests/socket-receive-buffer.fixture.ts bounds and verifies64KiB native receive window (Linux reports128KiB). Unsupported/native/descriptor failures throw. Private node:net fd is a pinned-runtime fixture risk."
+  },
+  "unchangedProductionBlobs": [
+    {
+      "path": "apps/api/src/responseStream.ts",
+      "baseline_git_blob_oid": "66e2f21f3ff57ab85ef4ae028881585cd8140cb3",
+      "current_git_blob_oid": "66e2f21f3ff57ab85ef4ae028881585cd8140cb3",
+      "equal": true
+    },
+    {
+      "path": "apps/api/src/sandboxProxy.ts",
+      "baseline_git_blob_oid": "4676839943ceae8f4b2c6513771e4f74d681a5f4",
+      "current_git_blob_oid": "4676839943ceae8f4b2c6513771e4f74d681a5f4",
+      "equal": true
+    },
+    {
+      "path": "apps/edge/src/rawHttpForward.ts",
+      "baseline_git_blob_oid": "4c2b7a01f4bea52dbc61bdd85b41e1d0361ebb50",
+      "current_git_blob_oid": "4c2b7a01f4bea52dbc61bdd85b41e1d0361ebb50",
+      "equal": true
+    },
+    {
+      "path": "apps/edge/src/socketWrite.ts",
+      "baseline_git_blob_oid": "74673cb25b6fb7cd17f3f73efd3fc5dff7ca48f0",
+      "current_git_blob_oid": "74673cb25b6fb7cd17f3f73efd3fc5dff7ca48f0",
+      "equal": true
+    },
+    {
+      "path": "apps/edge/src/transportAdmission.ts",
+      "baseline_git_blob_oid": "95b8cd5e4839549e32a2dcb9e835f5c884f4c572",
+      "current_git_blob_oid": "95b8cd5e4839549e32a2dcb9e835f5c884f4c572",
+      "equal": true
+    }
+  ],
+  "agentEvidence": {
+    "api": "API stall fixture repair evidence (no permanent test suites run)\nBase: 8f337229a6ec5df9036fb83a05547ddb9d4dc366\nAssigned worktree: /Users/vukasinkubet/dev/platinum-worker-index-history\nBranch: fix/api-stall-receive-window-20261024\nOriginal CI ground truth preserved, not rerun: run40079562638 job120830084516 responseStream.stall.int.test.ts produced28311552 >16777216; sandboxProxy.stall.int.test.ts produced63235470 >33554432. Original captured excerpts: local://ci-1926-api-int-failures.txt.\nRuntime: Linux arm64/aarch64, Bun1.4.2 (744846f84), kernel7.0.14-orbstack-00380-ga7e0a2dc9535. Docker image sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895.\nLinux tcp_rmem:4096 131072 33554432; tcp_wmem:4096 16384 4194304; rmem_max/wmem_max7500000.\nAll Bun own programs use --no-env-file. Only API/edge source and installed API runtime dependency directories mounted readonly; no dotenv/profile/private ignored state read/copied/sourced/scanned. For sandboxProxy's import-time DB probe, explicit owned non-listening loopback URL postgres://fixture:fixture@127.0.0.1:1/fixture and PT_DB_POOL_MONITOR=0; no database service or live endpoint.\n\nIndependent minimal native raw socket producer, no HTTP response contract. SO_RCVBUF fixed before requesting bytes; net client pauses on its first data event. Counters at1s and1.5s:\n{\"runtime\":\"1.4.2\",\"kernel\":\"7.0.14-orbstack-00380-ga7e0a2dc9535\",\"originalBuffer\":131072,\"receiveBuffer\":15000000,\"firstProduced\":19849988,\"produced\":19849988,\"clientBytes\":524288,\"userReadableBytes\":524288,\"kernelQueuedBytes\":14675930,\"memory\":{\"rss\":27856896,\"heapTotal\":3858432,\"heapUsed\":1711109,\"external\":1060597,\"arrayBuffers\":0}}\n{\"closed\":1,\"produced\":19849988}\n{\"runtime\":\"1.4.2\",\"kernel\":\"7.0.14-orbstack-00380-ga7e0a2dc9535\",\"originalBuffer\":131072,\"receiveBuffer\":131072,\"firstProduced\":2598912,\"produced\":2598912,\"clientBytes\":112640,\"userReadableBytes\":94208,\"kernelQueuedBytes\":94208,\"memory\":{\"rss\":26398720,\"heapTotal\":3858432,\"heapUsed\":1278075,\"external\":627979,\"arrayBuffers\":0}}\n{\"closed\":1,\"produced\":2598912}\nThe large-buffer producer exceeds16MiB while remaining stable and holding14.676MB in the OS receive queue, demonstrating why pause() alone does not specify a cross-host producer byte budget.\n\nFinal fixed direct-program smoke (not bun:test):\n{\"bun\":\"1.4.2\",\"kernel\":\"7.0.14-orbstack-00380-ga7e0a2dc9535\",\"greedy\":false,\"stalled\":{\"producedBeforeStall\":3145728,\"producedBytes\":3145728,\"clientBytes\":98444,\"descriptor\":8,\"socketLevel\":1,\"receiveBufferOption\":8,\"receiveBufferBytes\":131072,\"readableBytes\":65545,\"kernelQueuedBytes\":94208,\"rssBytes\":33325056,\"active\":1,\"released\":0},\"producedAtCancel\":3145728,\"producedAfterCancel\":3145728,\"sourceCancels\":1,\"released\":2,\"diagnostics\":{\"active\":0,\"closed\":1,\"errored\":0,\"cancelled\":1,\"collected\":0,\"releaseErrors\":0},\"checksumBytes\":2097171,\"checksum\":262145890,\"expectedChecksum\":262145890}\n[db] prepared statements ON (direct endpoint)\n{\"bun\":\"1.4.2\",\"kernel\":\"7.0.14-orbstack-00380-ga7e0a2dc9535\",\"greedy\":false,\"stalled\":{\"producedBeforeStall\":6943318,\"producedBytes\":6943318,\"clientBytes\":127088,\"descriptor\":10,\"socketLevel\":1,\"receiveBufferOption\":8,\"receiveBufferBytes\":131072,\"readableBytes\":94208,\"kernelQueuedBytes\":94208,\"rssGrowthBytes\":-6963200,\"pausedTcpForwards\":1,\"settled\":0},\"producedAtCancel\":6943318,\"producedAfterCancel\":6943318,\"upstreamClosed\":1,\"settled\":2,\"diagnostics\":{\"ambiguousLegacyEdgeResponses\":0,\"activeTcpForwards\":0,\"pausedTcpForwards\":0,\"routeCacheEntries\":0,\"activityEntries\":0},\"checksumBytes\":33554451,\"checksum\":3892322000,\"expected\":3892322000}\nThe healthy proxy producer can vary with scheduling (earlier7696346), but both independent plateau samples and post-cancel counters match, remain below unchanged32MiB, and retain exact body checksum.\n\nGreedy controls use the identical calibrated transport and production wrapper/proxy, then deliberately drain the body into an unbounded ReadableStream queue. Both produce268435456 bytes, with response RSS307179520 and proxy RSS growth260263936, while normal capped transport remains bounded. A separate actual child assert probe applied the original bounds to their observed output and emitted these raw failures (each exit1; command explicitly required both failures):\nAssertionError: unchanged production bound rejected greedy sink: 268435456 > 16777216\n generatedMessage: false,\n     actual: false,\n   expected: true,\n   operator: \"==\",\n       diff: \"simple\",\n       code: \"ERR_ASSERTION\"\n      at /tmp/negative.ts:15:8\nBun v1.4.2 (Linux arm64)\nAssertionError: unchanged production bound rejected greedy sink: 268435456 > 33554432\n generatedMessage: false,\n     actual: false,\n   expected: true,\n   operator: \"==\",\n       diff: \"simple\",\n       code: \"ERR_ASSERTION\"\n      at /tmp/negative.ts:15:8\nBun v1.4.2 (Linux arm64)\ngreedy original-bound exit statuses: response=1 proxy=1\n\nNo product algorithm/schema/runtime pin/workflow changes. Helper explicitly flags private node:net _handle.fd compatibility risk on pinned Bun1.4.2, rejects absent/invalid fd, unsupported platform, setsockopt/getsockopt/ioctl failures and mismatched readback. Linux requested65536/readback131072; Darwin constants provided but not exercised or qualified; Darwin framing remains unqualified.\nEach owned Docker run used --rm and completed; socket clients destroyed once and fixture servers stopped. Throwaway source paths /tmp/api-socket-calibration-20261024.ts and /tmp/api-stall-negative-control-20261024.ts removed after evidence capture. Parent owns final focused suite/docs/integration and possible shared-helper unification.\n",
+    "edge": "EDGE CI1926 SOCKET DIAGNOSIS AND OWNED SMOKE\nBase: 8f337229a6ec5df9036fb83a05547ddb9d4dc366\nWorktree: /Users/vukasinkubet/dev/platinum-worker-association\nBranch: fix/ci-1926-edge-streams-20261024\nOriginal failure preserved unchanged at local://ci-1926-edge-failures.txt. No failed permanent suite was rerun.\nRuntime: oven/bun:1.4.2, image sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895, linux/arm64, Bun1.4.2. Docker --rm --network none. No repo/env mounts: only an owned temporary directory containing explicitly copied public source modules and programs. All own Bun invocations use --no-env-file. Original Docker probes and setup failures (missing copied platformCookies dependency) remain in agent transcript; dependency was then copied explicitly.\nPublic product modules copied: rawHttpForward.ts, socketWrite.ts, transportAdmission.ts, verdict.ts, platformCookies.ts. No product algorithm was changed.\nStandalone source preserved: local://ci-1926-edge-buffer-diagnose.ts, local://ci-1926-edge-fair-smoke.ts.\n\nBEFORE/DIFFERENTIAL MINIMAL PROGRAMS (diagnose.ts mode; real TCP/Bun.serve/proxy)\nDefault client:\n{\"mode\":\"unclamped\",\"bun\":\"1.4.2\",\"platform\":\"linux\",\"arch\":\"arm64\",\"recvBefore\":131072,\"recvAfter\":131072,\"stalled\":{\"sent\":7696346,\"clientBytes\":127088,\"shortWrites\":2,\"pausedForwards\":1,\"admission\":{\"active\":1,\"sandboxes\":1,\"busiestSandbox\":1,\"refused\":0,\"refusedSandboxCap\":0,\"maxActive\":8,\"maxPerSandbox\":3}},\"sentAtCancel\":7696346,\"sentAfterCancel\":7696346,\"closed\":1,\"final\":{\"active\":0,\"sandboxes\":0,\"busiestSandbox\":0,\"refused\":0,\"refusedSandboxCap\":0,\"maxActive\":8,\"maxPerSandbox\":3,\"pausedForwards\":0}}\nClient64KiB explicit SO_RCVBUF:\n{\"mode\":\"clamped\",\"bun\":\"1.4.2\",\"platform\":\"linux\",\"arch\":\"arm64\",\"recvBefore\":131072,\"recvAfter\":131072,\"stalled\":{\"sent\":7696346,\"clientBytes\":127088,\"shortWrites\":2,\"pausedForwards\":1,\"admission\":{\"active\":1,\"sandboxes\":1,\"busiestSandbox\":1,\"refused\":0,\"refusedSandboxCap\":0,\"maxActive\":8,\"maxPerSandbox\":3}},\"sentAtCancel\":7696346,\"sentAfterCancel\":7696346,\"closed\":1,\"final\":{\"active\":0,\"sandboxes\":0,\"busiestSandbox\":0,\"refused\":0,\"refusedSandboxCap\":0,\"maxActive\":8,\"maxPerSandbox\":3,\"pausedForwards\":0}}\nLarge-window calibration (only this owned container has --cap-add NET_ADMIN; SO_RCVBUFFORCE requested64MiB, readback128MiB):\n{\"mode\":\"large-window\",\"bun\":\"1.4.2\",\"platform\":\"linux\",\"arch\":\"arm64\",\"recvBefore\":131072,\"recvAfter\":134217728,\"stalled\":{\"sent\":141226995,\"clientBytes\":389243,\"shortWrites\":48,\"pausedForwards\":1,\"admission\":{\"active\":1,\"sandboxes\":1,\"busiestSandbox\":1,\"refused\":0,\"refusedSandboxCap\":0,\"maxActive\":8,\"maxPerSandbox\":3}},\"sentAtCancel\":141226995,\"sentAfterCancel\":141226995,\"closed\":1,\"final\":{\"active\":0,\"sandboxes\":0,\"busiestSandbox\":0,\"refused\":0,\"refusedSandboxCap\":0,\"maxActive\":8,\"maxPerSandbox\":3,\"pausedForwards\":0}}\nGreedy whole-body negative, same constrained client:\n{\"mode\":\"greedy\",\"bun\":\"1.4.2\",\"platform\":\"linux\",\"arch\":\"arm64\",\"recvBefore\":131072,\"recvAfter\":131072,\"stalled\":{\"sent\":268435456,\"clientBytes\":125072,\"shortWrites\":64,\"pausedForwards\":0,\"admission\":{\"active\":0,\"sandboxes\":0,\"busiestSandbox\":0,\"refused\":0,\"refusedSandboxCap\":0,\"maxActive\":8,\"maxPerSandbox\":3}},\"sentAtCancel\":268435456,\"sentAfterCancel\":268435456,\"closed\":1,\"final\":{\"active\":0,\"sandboxes\":0,\"busiestSandbox\":0,\"refused\":0,\"refusedSandboxCap\":0,\"maxActive\":8,\"maxPerSandbox\":3,\"pausedForwards\":0}}\nInference limited to owning fixture: produced bytes include kernel queues; unbounded-window production is not evidence of unbounded application consumption. Captured original admission failure was complete producer count4 vs3 after the3 full victim lengths had already passed, not a victim failure.\n\nAFTER REAL SOCKET SMOKE (not bun test / no permanent suites)\n1. fairSmoke.ts (node assertions, real native guest + Bun.serve proxy, helper matching final source):\n{\"bun\":\"1.4.2\",\"platform\":\"linux\",\"arch\":\"arm64\",\"receiveBuffers\":[131072,131072,131072],\"victims\":[{\"key\":\"a\",\"status\":200,\"bytes\":67108864,\"exactContent\":true},{\"key\":\"b\",\"status\":200,\"bytes\":67108864,\"exactContent\":true},{\"key\":\"c\",\"status\":200,\"bytes\":67108864,\"exactContent\":true}],\"wire\":[{\"key\":\"stalled\",\"sent\":7696346,\"headBytes\":45,\"headWrites\":7,\"shortWrites\":2,\"ended\":false,\"closed\":1},{\"key\":\"stalled\",\"sent\":7696346,\"headBytes\":45,\"headWrites\":7,\"shortWrites\":2,\"ended\":false,\"closed\":1},{\"key\":\"stalled\",\"sent\":6878471,\"headBytes\":45,\"headWrites\":7,\"shortWrites\":1,\"ended\":false,\"closed\":1},{\"key\":\"a\",\"sent\":67108864,\"headBytes\":45,\"headWrites\":7,\"shortWrites\":15,\"ended\":true,\"closed\":1},{\"key\":\"b\",\"sent\":67108864,\"headBytes\":45,\"headWrites\":7,\"shortWrites\":16,\"ended\":true,\"closed\":1},{\"key\":\"c\",\"sent\":67108864,\"headBytes\":45,\"headWrites\":7,\"shortWrites\":16,\"ended\":true,\"closed\":1}],\"releases\":[\"a\",\"c\",\"b\",\"stalled\",\"stalled\",\"stalled\"],\"final\":{\"active\":0,\"sandboxes\":0,\"busiestSandbox\":0,\"refused\":20,\"refusedSandboxCap\":20,\"maxActive\":8,\"maxPerSandbox\":3,\"pausedForwards\":0}}\n2. Copied repaired rawHttpForward.stall.fixture.ts direct process smoke:\n{\"bun\":\"1.4.2\",\"greedyNegativeControl\":false,\"stalled\":{\"producedBytes\":6943318,\"clientBytes\":127088,\"receiveBufferBytes\":131072,\"rssGrowthBytes\":19931136,\"pausedForwards\":1,\"active\":1},\"producedAtCancel\":6943318,\"producedAfterCancel\":6943318,\"activeAfterCancel\":0,\"guestClosed\":1,\"final\":{\"active\":0,\"sandboxes\":0,\"busiestSandbox\":0,\"refused\":0,\"refusedSandboxCap\":0,\"maxActive\":1024,\"maxPerSandbox\":256,\"pausedForwards\":0},\"checksumBytes\":33554451,\"checksum\":3892322000,\"expected\":3892322000}\n3. Same copied fixture --greedy-negative-control:\n{\"bun\":\"1.4.2\",\"greedyNegativeControl\":true,\"stalled\":{\"producedBytes\":268435456,\"clientBytes\":125072,\"receiveBufferBytes\":131072,\"rssGrowthBytes\":290721792,\"pausedForwards\":0,\"active\":0},\"producedAtCancel\":268435456,\"producedAfterCancel\":268435456,\"activeAfterCancel\":0,\"guestClosed\":1,\"final\":{\"active\":0,\"sandboxes\":0,\"busiestSandbox\":0,\"refused\":0,\"refusedSandboxCap\":0,\"maxActive\":1024,\"maxPerSandbox\":256,\"pausedForwards\":0},\"checksumBytes\":33554451,\"checksum\":3892322000,\"expected\":3892322000}\nNegative demonstrably exceeds unchanged32MiB bound; full checksum healthy route remains in both fixture modes. No runtime pins or Darwin qualification changes.\n\nFINAL EDGE SOURCE SHA256\n8c0095f7e035ba97c915e51d5a848ffd548c88e9c3153b4387cd70b550572f6e apps/edge/src/rawHttpForward.admission.test.ts\n4018fb121f286ee6f5515dbe6ec88dd2cbe4f102fff830bc9edc99480f3a0513 apps/edge/src/rawHttpForward.stall.fixture.ts\nc2d71d932f0b7f3a662d71c57bbe09ec7497c6f727b92104ef5ce3e2c63379a4 apps/edge/src/rawHttpForward.stall.test.ts\na2ba35cc4ed1174d990a24be5a337557f4b13cb1339a9352b5715fcc42d05f4d apps/edge/src/socketReceiveBuffer.fixture.ts\n",
+    "edgeDifferentialSource": "import net from 'node:net';\nimport { dlopen, FFIType, ptr } from 'bun:ffi';\nimport { forwardViaRawSocket, rawHttpForwardDiagnostics } from './rawHttpForward';\nimport { createEdgeTransportAdmission } from './transportAdmission';\nconst lib=dlopen('libc.so.6', {\n  setsockopt:{args:[FFIType.i32,FFIType.i32,FFIType.i32,FFIType.ptr,FFIType.i32],returns:FFIType.i32},\n  getsockopt:{args:[FFIType.i32,FFIType.i32,FFIType.i32,FFIType.ptr,FFIType.ptr],returns:FFIType.i32},\n});\nconst mode=process.argv[2];\nconst MiB=1024*1024, total=256*MiB, block=new Uint8Array(256*1024).fill(71);\nconst admission=createEdgeTransportAdmission({maxActive:8,maxPerSandbox:3});\nlet sent=0, closed=0, shortWrites=0;\nconst pump=(s:Bun.Socket<number>)=>{while(s.data<total){const bytes=block.subarray(0,Math.min(block.length,total-s.data));const n=s.write(bytes);if(n<=0)return;s.data+=n;sent+=n;if(n<bytes.length){shortWrites++;return;}}s.end();};\nconst guest=Bun.listen<number>({hostname:'127.0.0.1',port:0,socket:{data(s){if(s.data!==undefined)return;s.data=0;s.write(`HTTP/1.1 200 OK\\r\\ncontent-length: ${total}\\r\\n\\r\\n`);pump(s);},drain:pump,close(){closed++;},error(s,e){console.error(String(e));}}});\nconst edge=Bun.serve({hostname:'127.0.0.1',port:0,idleTimeout:60,async fetch(req){const response=await forwardViaRawSocket({hostname:'127.0.0.1',port:guest.port,method:'GET',pathAndQs:'/',headers:new Headers(),body:null,signal:req.signal,sandboxKey:'owned',admission});return mode==='greedy'?new Response(await response.arrayBuffer(),{status:response.status,headers:response.headers}):response;}});\nconst client=net.createConnection({host:'127.0.0.1',port:edge.port!});\nlet clientBytes=0, recvBefore=0, recvAfter=0;\nclient.on('error',()=>{});\nconst handle=Reflect.get(client,'_handle') as {fd:number};\nconst socketOption=(option:number)=>{const out=new Int32Array(1),len=new Uint32Array([4]);if(lib.symbols.getsockopt(handle.fd,1,option,ptr(out),ptr(len))!==0)throw Error('getsockopt');return out[0];};\nclient.once('connect',()=>{recvBefore=socketOption(8);if(mode!=='unclamped'){const size=new Int32Array([mode==='large-window'?64*MiB:64*1024]);if(lib.symbols.setsockopt(handle.fd,1,mode==='large-window'?33:8,ptr(size),4)!==0)throw Error('setsockopt');}recvAfter=socketOption(8);client.write('GET / HTTP/1.1\\r\\nHost: owned\\r\\nConnection: close\\r\\n\\r\\n');});\nclient.once('data',d=>{clientBytes+=d.length;client.pause();});\nawait Bun.sleep(2000);\nconst stalled={sent,clientBytes,shortWrites,...rawHttpForwardDiagnostics(),admission:admission.diagnostics()};\nclient.destroy();\nconst deadline=Date.now()+3000;\nwhile((admission.diagnostics().active||closed!==1)&&Date.now()<deadline)await Bun.sleep(10);\nconst sentAtCancel=sent;\nawait Bun.sleep(300);\nconsole.log(JSON.stringify({mode,bun:Bun.version,platform:process.platform,arch:process.arch,recvBefore,recvAfter,stalled,sentAtCancel,sentAfterCancel:sent,closed,final:{...admission.diagnostics(),...rawHttpForwardDiagnostics()}}));\nedge.stop(true);guest.stop(true);lib.close();\n",
+    "edgeFairSmokeSource": "import assert from 'node:assert/strict';\nimport net from 'node:net';\nimport { once } from 'node:events';\nimport { forwardViaRawSocket, rawHttpForwardDiagnostics } from './rawHttpForward';\nimport { createEdgeTransportAdmission } from './transportAdmission';\nimport { createBackpressuredWriter, type BackpressuredWriter } from './socketWrite';\nimport { constrainClientReceiveBuffer } from './socketReceiveBuffer.fixture';\nconst MiB=1024*1024,total=64*MiB;\nconst chunk=new Uint8Array(256*1024);for(let i=0;i<chunk.length;i++)chunk[i]=(i*13+7)%251;\nconst expected=Buffer.from(chunk.buffer);\nconst head=new TextEncoder().encode(`HTTP/1.1 200 OK\\r\\ncontent-length: ${total}\\r\\n\\r\\n`);\ntype State={key:string,sent:number,head:BackpressuredWriter,headBytes:number,headWrites:number,shortWrites:number,ended:boolean,closed:number,closedSignal:ReturnType<typeof Promise.withResolvers<void>>};\nconst responses:State[]=[],requests=new WeakMap<Bun.Socket<State|undefined>,string>();\nconst owner=createEdgeTransportAdmission({maxActive:8,maxPerSandbox:3}),releases:string[]=[];\nconst admission={acquire(key:string){const release=owner.acquire(key);return()=>{releases.push(key);release();}}};\nfunction pump(s:Bun.Socket<State|undefined>){const st=s.data;if(!st||st.ended)return;if(!st.head.pump(bytes=>{const n=s.write(bytes.subarray(0,7));st.headWrites++;if(n>0)st.headBytes+=n;return n;}))return;while(st.sent<total){const offset=st.sent%chunk.length,bytes=chunk.subarray(offset,Math.min(chunk.length,offset+total-st.sent));const n=s.write(bytes);if(n<=0)return;st.sent+=n;if(n<bytes.length){st.shortWrites++;return;}}st.ended=true;s.end();}\nconst guest=Bun.listen<State|undefined>({hostname:'127.0.0.1',port:0,socket:{data(s,bytes){if(s.data)return;const request=(requests.get(s)??'')+Buffer.from(bytes).toString('latin1');if(!request.includes('\\r\\n\\r\\n')){requests.set(s,request);return;}requests.delete(s);s.data={key:/GET \\/([^ ]+)/.exec(request)![1],sent:0,head:createBackpressuredWriter([head]),headBytes:0,headWrites:0,shortWrites:0,ended:false,closed:0,closedSignal:Promise.withResolvers<void>()};responses.push(s.data);pump(s);},drain:pump,close(s){if(s.data){s.data.closed++;s.data.closedSignal.resolve();}},error(s,error){console.error('guest error',String(error));}}});\nconst edge=Bun.serve({hostname:'127.0.0.1',port:0,idleTimeout:60,fetch(req){const key=req.headers.get('x-sandbox')!;return forwardViaRawSocket({method:req.method,hostname:'127.0.0.1',port:guest.port,pathAndQs:`/${key}`,headers:new Headers(),body:null,signal:req.signal,sandboxKey:key,admission});}});\nconst clients:net.Socket[]=[],receiveBuffers:number[]=[];\nasync function active(n:number){const deadline=Date.now()+3000;while(owner.diagnostics().active!==n&&Date.now()<deadline)await Bun.sleep(10);assert.equal(owner.diagnostics().active,n);}\ntry{\nfor(let i=0;i<3;i++){const c=net.createConnection({host:'127.0.0.1',port:edge.port!});clients.push(c);c.on('error',()=>{});await once(c,'connect');receiveBuffers.push(constrainClientReceiveBuffer(c));const first=once(c,'data');c.write('GET / HTTP/1.1\\r\\nHost: owned\\r\\nx-sandbox: stalled\\r\\n\\r\\n');await first;c.pause();}\nawait active(3);\nfor(let i=0;i<20;i++){const r=await fetch(`http://127.0.0.1:${edge.port}/`,{headers:{'x-sandbox':'stalled'}});assert.equal(r.status,503);assert.equal(r.headers.get('x-pt-edge-verdict'),'edge-transport-overloaded');assert.equal(r.headers.get('retry-after'),'1');await r.arrayBuffer();}\nconst victims=await Promise.all(['a','b','c'].map(async key=>{const r=await fetch(`http://127.0.0.1:${edge.port}/`,{headers:{'x-sandbox':key}});assert.equal(r.status,200);const bytes=Buffer.from(await r.arrayBuffer());assert.equal(bytes.length,total);for(let off=0;off<bytes.length;off+=expected.length)assert(bytes.subarray(off,off+expected.length).equals(expected),`${key} mismatch at ${off}`);return{key,status:r.status,bytes:bytes.length,exactContent:true};}));\nassert.equal(owner.diagnostics().active,3);assert.equal(owner.diagnostics().refusedSandboxCap,20);assert.equal(responses.length,6);\nconst held=responses.filter(st=>st.key==='stalled');for(const st of held){assert.equal(st.ended,false);assert(st.sent<=32*MiB);}\nassert.deepEqual(responses.filter(st=>st.ended).map(st=>st.key).sort(),['a','b','c']);\nconst beforeCancel=held.map(st=>st.sent);for(const c of clients)c.destroy();await active(0);await Promise.all(responses.map(st=>st.closedSignal.promise));const releaseSnapshot=releases.slice();await Bun.sleep(300);\nassert.deepEqual(held.map(st=>st.sent),beforeCancel);assert.equal(owner.diagnostics().sandboxes,0);assert.equal(releases.length,6);assert.deepEqual(releases,releaseSnapshot);for(const st of responses){assert.equal(st.closed,1);assert.equal(st.headBytes,head.length);assert(st.headWrites>1);}\nconsole.log(JSON.stringify({bun:Bun.version,platform:process.platform,arch:process.arch,receiveBuffers,victims,wire:responses.map(({key,sent,headBytes,headWrites,shortWrites,ended,closed})=>({key,sent,headBytes,headWrites,shortWrites,ended,closed})),releases,final:{...owner.diagnostics(),...rawHttpForwardDiagnostics()}}));\n}finally{for(const c of clients)c.destroy();edge.stop(true);guest.stop(true);}\n"
+  },
+  "parentIntegratedSourceProof": {
+    "sourceSnapshot": {
+      "git_tree_oid": "807cdae77e4ab0c1042e3109e497a3f740ce095e"
+    },
+    "runtimeImage": "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+    "directPrograms": {
+      "response": {
+        "bun": "1.4.2",
+        "kernel": "7.0.14-orbstack-00380-ga7e0a2dc9535",
+        "greedy": false,
+        "stalled": {
+          "producedBeforeStall": 3145728,
+          "producedBytes": 3145728,
+          "clientBytes": 98444,
+          "receiveBufferBytes": 131072,
+          "readableBytes": 65545,
+          "rssBytes": 32632832,
+          "active": 1,
+          "released": 0
+        },
+        "producedAtCancel": 3145728,
+        "producedAfterCancel": 3145728,
+        "sourceCancels": 1,
+        "released": 2,
+        "diagnostics": {
+          "active": 0,
+          "closed": 1,
+          "errored": 0,
+          "cancelled": 1,
+          "collected": 0,
+          "releaseErrors": 0
+        },
+        "checksumBytes": 2097171,
+        "checksum": 262145890,
+        "expectedChecksum": 262145890
+      },
+      "proxy": {
+        "bun": "1.4.2",
+        "kernel": "7.0.14-orbstack-00380-ga7e0a2dc9535",
+        "greedy": false,
+        "stalled": {
+          "producedBeforeStall": 7696346,
+          "producedBytes": 7696346,
+          "clientBytes": 127088,
+          "receiveBufferBytes": 131072,
+          "readableBytes": 94208,
+          "rssGrowthBytes": -1339392,
+          "pausedTcpForwards": 1,
+          "settled": 0
+        },
+        "producedAtCancel": 7696346,
+        "producedAfterCancel": 7696346,
+        "upstreamClosed": 1,
+        "settled": 2,
+        "diagnostics": {
+          "ambiguousLegacyEdgeResponses": 0,
+          "activeTcpForwards": 0,
+          "pausedTcpForwards": 0,
+          "routeCacheEntries": 0,
+          "activityEntries": 0
+        },
+        "checksumBytes": 33554451,
+        "checksum": 3892322000,
+        "expected": 3892322000
+      },
+      "edge": {
+        "bun": "1.4.2",
+        "greedyNegativeControl": false,
+        "stalled": {
+          "producedBytes": 7696346,
+          "clientBytes": 127088,
+          "receiveBufferBytes": 131072,
+          "rssGrowthBytes": 19349504,
+          "pausedForwards": 1,
+          "active": 1
+        },
+        "producedAtCancel": 7696346,
+        "producedAfterCancel": 7696346,
+        "activeAfterCancel": 0,
+        "guestClosed": 1,
+        "final": {
+          "active": 0,
+          "sandboxes": 0,
+          "busiestSandbox": 0,
+          "refused": 0,
+          "refusedSandboxCap": 0,
+          "maxActive": 1024,
+          "maxPerSandbox": 256,
+          "pausedForwards": 0
+        },
+        "checksumBytes": 33554451,
+        "checksum": 3892322000,
+        "expected": 3892322000
+      },
+      "response-greedy": {
+        "bun": "1.4.2",
+        "kernel": "7.0.14-orbstack-00380-ga7e0a2dc9535",
+        "greedy": true,
+        "stalled": {
+          "producedBeforeStall": 268435456,
+          "producedBytes": 268435456,
+          "clientBytes": 98444,
+          "receiveBufferBytes": 131072,
+          "readableBytes": 65545,
+          "rssBytes": 305119232,
+          "active": 0,
+          "released": 1
+        },
+        "producedAtCancel": 268435456,
+        "producedAfterCancel": 268435456,
+        "sourceCancels": 0,
+        "released": 2,
+        "diagnostics": {
+          "active": 0,
+          "closed": 2,
+          "errored": 0,
+          "cancelled": 0,
+          "collected": 0,
+          "releaseErrors": 0
+        },
+        "checksumBytes": 2097171,
+        "checksum": 262145890,
+        "expectedChecksum": 262145890
+      },
+      "proxy-greedy": {
+        "bun": "1.4.2",
+        "kernel": "7.0.14-orbstack-00380-ga7e0a2dc9535",
+        "greedy": true,
+        "stalled": {
+          "producedBeforeStall": 268435456,
+          "producedBytes": 268435456,
+          "clientBytes": 98424,
+          "receiveBufferBytes": 131072,
+          "readableBytes": 94208,
+          "rssGrowthBytes": 262860800,
+          "pausedTcpForwards": 0,
+          "settled": 1
+        },
+        "producedAtCancel": 268435456,
+        "producedAfterCancel": 268435456,
+        "upstreamClosed": 1,
+        "settled": 2,
+        "diagnostics": {
+          "ambiguousLegacyEdgeResponses": 0,
+          "activeTcpForwards": 0,
+          "pausedTcpForwards": 0,
+          "routeCacheEntries": 0,
+          "activityEntries": 0
+        },
+        "checksumBytes": 33554451,
+        "checksum": 3892322000,
+        "expected": 3892322000
+      },
+      "edge-greedy": {
+        "bun": "1.4.2",
+        "greedyNegativeControl": true,
+        "stalled": {
+          "producedBytes": 268435456,
+          "clientBytes": 125072,
+          "receiveBufferBytes": 131072,
+          "rssGrowthBytes": 289771520,
+          "pausedForwards": 0,
+          "active": 0
+        },
+        "producedAtCancel": 268435456,
+        "producedAfterCancel": 268435456,
+        "activeAfterCancel": 0,
+        "guestClosed": 1,
+        "final": {
+          "active": 0,
+          "sandboxes": 0,
+          "busiestSandbox": 0,
+          "refused": 0,
+          "refusedSandboxCap": 0,
+          "maxActive": 1024,
+          "maxPerSandbox": 256,
+          "pausedForwards": 0
+        },
+        "checksumBytes": 33554451,
+        "checksum": 3892322000,
+        "expected": 3892322000
+      }
+    },
+    "permanentSuiteCounts": {
+      "api": {
+        "pass": 16,
+        "fail": 0,
+        "skip": 0
+      },
+      "edge": {
+        "pass": 28,
+        "fail": 0,
+        "skip": 0
+      }
+    },
+    "fixtureProgramCommands": [
+      {
+        "label": "response-positive",
+        "command": [
+          "docker",
+          "run",
+          "--rm",
+          "--network",
+          "none",
+          "--name",
+          "pt-parent-stream-d2d81c55",
+          "--cpus=2",
+          "--memory=1g",
+          "-v",
+          "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-shared-stall-smoke-glu_klls:/repo:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/node_modules:/repo/apps/api/node_modules:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/edge/node_modules:/repo/apps/edge/node_modules:ro",
+          "-w",
+          "/repo",
+          "-e",
+          "DATABASE_URL=postgres://fixture:fixture@127.0.0.1:1/fixture",
+          "-e",
+          "PT_DB_POOL_MONITOR=0",
+          "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+          "bun",
+          "--no-env-file",
+          "run",
+          "apps/api/src/responseStream.stall.fixture.ts"
+        ],
+        "exit": 125,
+        "stdout": "",
+        "stderr": "docker: Error response from daemon: failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: error mounting \"/Users/vukasinkubet/dev/platinum-retention-integrity/apps/edge/node_modules\" to rootfs at \"/repo/apps/edge/node_modules\": create mountpoint for /repo/apps/edge/node_modules mount: make mountpoint \"/repo/apps/edge/node_modules\": mkdirat /var/lib/docker/rootfs/overlayfs/b5c83e4ddecdd0e934fff33b9a773b4c8c7777ba91dfb0acdd72eccce355c311/repo/apps/edge/node_modules: read-only file system\n\nRun 'docker run --help' for more information\n"
+      },
+      {
+        "label": "response-positive-calibrated",
+        "command": [
+          "docker",
+          "run",
+          "--rm",
+          "--network",
+          "none",
+          "--name",
+          "pt-parent-stream-66029a55",
+          "--cpus=2",
+          "--memory=1g",
+          "-v",
+          "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-shared-stall-smoke-glu_klls:/repo:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/node_modules:/repo/apps/api/node_modules:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/edge/node_modules:/repo/apps/edge/node_modules:ro",
+          "-w",
+          "/repo",
+          "-e",
+          "DATABASE_URL=postgres://fixture:fixture@127.0.0.1:1/fixture",
+          "-e",
+          "PT_DB_POOL_MONITOR=0",
+          "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+          "bun",
+          "--no-env-file",
+          "run",
+          "apps/api/src/responseStream.stall.fixture.ts"
+        ],
+        "exit": 0,
+        "stdout": "{\"bun\":\"1.4.2\",\"kernel\":\"7.0.14-orbstack-00380-ga7e0a2dc9535\",\"greedy\":false,\"stalled\":{\"producedBeforeStall\":3145728,\"producedBytes\":3145728,\"clientBytes\":98444,\"receiveBufferBytes\":131072,\"readableBytes\":65545,\"rssBytes\":32632832,\"active\":1,\"released\":0},\"producedAtCancel\":3145728,\"producedAfterCancel\":3145728,\"sourceCancels\":1,\"released\":2,\"diagnostics\":{\"active\":0,\"closed\":1,\"errored\":0,\"cancelled\":1,\"collected\":0,\"releaseErrors\":0},\"checksumBytes\":2097171,\"checksum\":262145890,\"expectedChecksum\":262145890}\n",
+        "stderr": ""
+      },
+      {
+        "label": "proxy",
+        "command": [
+          "docker",
+          "run",
+          "--rm",
+          "--network",
+          "none",
+          "--name",
+          "pt-parent-stream-b2934e2d",
+          "--cpus=2",
+          "--memory=1g",
+          "-v",
+          "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-shared-stall-smoke-glu_klls:/repo:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/node_modules:/repo/apps/api/node_modules:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/edge/node_modules:/repo/apps/edge/node_modules:ro",
+          "-w",
+          "/repo",
+          "-e",
+          "DATABASE_URL=postgres://fixture:fixture@127.0.0.1:1/fixture",
+          "-e",
+          "PT_DB_POOL_MONITOR=0",
+          "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+          "bun",
+          "--no-env-file",
+          "run",
+          "apps/api/src/sandboxProxy.stall.fixture.ts"
+        ],
+        "exit": 0,
+        "stdout": "[db] prepared statements ON (direct endpoint)\n{\"bun\":\"1.4.2\",\"kernel\":\"7.0.14-orbstack-00380-ga7e0a2dc9535\",\"greedy\":false,\"stalled\":{\"producedBeforeStall\":7696346,\"producedBytes\":7696346,\"clientBytes\":127088,\"receiveBufferBytes\":131072,\"readableBytes\":94208,\"rssGrowthBytes\":-1339392,\"pausedTcpForwards\":1,\"settled\":0},\"producedAtCancel\":7696346,\"producedAfterCancel\":7696346,\"upstreamClosed\":1,\"settled\":2,\"diagnostics\":{\"ambiguousLegacyEdgeResponses\":0,\"activeTcpForwards\":0,\"pausedTcpForwards\":0,\"routeCacheEntries\":0,\"activityEntries\":0},\"checksumBytes\":33554451,\"checksum\":3892322000,\"expected\":3892322000}\n",
+        "stderr": ""
+      },
+      {
+        "label": "edge",
+        "command": [
+          "docker",
+          "run",
+          "--rm",
+          "--network",
+          "none",
+          "--name",
+          "pt-parent-stream-153d81d8",
+          "--cpus=2",
+          "--memory=1g",
+          "-v",
+          "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-shared-stall-smoke-glu_klls:/repo:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/node_modules:/repo/apps/api/node_modules:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/edge/node_modules:/repo/apps/edge/node_modules:ro",
+          "-w",
+          "/repo",
+          "-e",
+          "DATABASE_URL=postgres://fixture:fixture@127.0.0.1:1/fixture",
+          "-e",
+          "PT_DB_POOL_MONITOR=0",
+          "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+          "bun",
+          "--no-env-file",
+          "run",
+          "apps/edge/src/rawHttpForward.stall.fixture.ts"
+        ],
+        "exit": 0,
+        "stdout": "{\"bun\":\"1.4.2\",\"greedyNegativeControl\":false,\"stalled\":{\"producedBytes\":7696346,\"clientBytes\":127088,\"receiveBufferBytes\":131072,\"rssGrowthBytes\":19349504,\"pausedForwards\":1,\"active\":1},\"producedAtCancel\":7696346,\"producedAfterCancel\":7696346,\"activeAfterCancel\":0,\"guestClosed\":1,\"final\":{\"active\":0,\"sandboxes\":0,\"busiestSandbox\":0,\"refused\":0,\"refusedSandboxCap\":0,\"maxActive\":1024,\"maxPerSandbox\":256,\"pausedForwards\":0},\"checksumBytes\":33554451,\"checksum\":3892322000,\"expected\":3892322000}\n",
+        "stderr": ""
+      },
+      {
+        "label": "response-greedy",
+        "command": [
+          "docker",
+          "run",
+          "--rm",
+          "--network",
+          "none",
+          "--name",
+          "pt-parent-stream-508b180a",
+          "--cpus=2",
+          "--memory=1g",
+          "-v",
+          "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-shared-stall-smoke-glu_klls:/repo:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/node_modules:/repo/apps/api/node_modules:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/edge/node_modules:/repo/apps/edge/node_modules:ro",
+          "-w",
+          "/repo",
+          "-e",
+          "DATABASE_URL=postgres://fixture:fixture@127.0.0.1:1/fixture",
+          "-e",
+          "PT_DB_POOL_MONITOR=0",
+          "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+          "bun",
+          "--no-env-file",
+          "run",
+          "apps/api/src/responseStream.stall.fixture.ts",
+          "--greedy"
+        ],
+        "exit": 0,
+        "stdout": "{\"bun\":\"1.4.2\",\"kernel\":\"7.0.14-orbstack-00380-ga7e0a2dc9535\",\"greedy\":true,\"stalled\":{\"producedBeforeStall\":268435456,\"producedBytes\":268435456,\"clientBytes\":98444,\"receiveBufferBytes\":131072,\"readableBytes\":65545,\"rssBytes\":305119232,\"active\":0,\"released\":1},\"producedAtCancel\":268435456,\"producedAfterCancel\":268435456,\"sourceCancels\":0,\"released\":2,\"diagnostics\":{\"active\":0,\"closed\":2,\"errored\":0,\"cancelled\":0,\"collected\":0,\"releaseErrors\":0},\"checksumBytes\":2097171,\"checksum\":262145890,\"expectedChecksum\":262145890}\n",
+        "stderr": ""
+      },
+      {
+        "label": "proxy-greedy",
+        "command": [
+          "docker",
+          "run",
+          "--rm",
+          "--network",
+          "none",
+          "--name",
+          "pt-parent-stream-cbc199f9",
+          "--cpus=2",
+          "--memory=1g",
+          "-v",
+          "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-shared-stall-smoke-glu_klls:/repo:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/node_modules:/repo/apps/api/node_modules:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/edge/node_modules:/repo/apps/edge/node_modules:ro",
+          "-w",
+          "/repo",
+          "-e",
+          "DATABASE_URL=postgres://fixture:fixture@127.0.0.1:1/fixture",
+          "-e",
+          "PT_DB_POOL_MONITOR=0",
+          "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+          "bun",
+          "--no-env-file",
+          "run",
+          "apps/api/src/sandboxProxy.stall.fixture.ts",
+          "--greedy"
+        ],
+        "exit": 0,
+        "stdout": "[db] prepared statements ON (direct endpoint)\n{\"bun\":\"1.4.2\",\"kernel\":\"7.0.14-orbstack-00380-ga7e0a2dc9535\",\"greedy\":true,\"stalled\":{\"producedBeforeStall\":268435456,\"producedBytes\":268435456,\"clientBytes\":98424,\"receiveBufferBytes\":131072,\"readableBytes\":94208,\"rssGrowthBytes\":262860800,\"pausedTcpForwards\":0,\"settled\":1},\"producedAtCancel\":268435456,\"producedAfterCancel\":268435456,\"upstreamClosed\":1,\"settled\":2,\"diagnostics\":{\"ambiguousLegacyEdgeResponses\":0,\"activeTcpForwards\":0,\"pausedTcpForwards\":0,\"routeCacheEntries\":0,\"activityEntries\":0},\"checksumBytes\":33554451,\"checksum\":3892322000,\"expected\":3892322000}\n",
+        "stderr": ""
+      },
+      {
+        "label": "edge-greedy",
+        "command": [
+          "docker",
+          "run",
+          "--rm",
+          "--network",
+          "none",
+          "--name",
+          "pt-parent-stream-d3aac52f",
+          "--cpus=2",
+          "--memory=1g",
+          "-v",
+          "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-shared-stall-smoke-glu_klls:/repo:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/node_modules:/repo/apps/api/node_modules:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/edge/node_modules:/repo/apps/edge/node_modules:ro",
+          "-w",
+          "/repo",
+          "-e",
+          "DATABASE_URL=postgres://fixture:fixture@127.0.0.1:1/fixture",
+          "-e",
+          "PT_DB_POOL_MONITOR=0",
+          "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+          "bun",
+          "--no-env-file",
+          "run",
+          "apps/edge/src/rawHttpForward.stall.fixture.ts",
+          "--greedy-negative-control"
+        ],
+        "exit": 0,
+        "stdout": "{\"bun\":\"1.4.2\",\"greedyNegativeControl\":true,\"stalled\":{\"producedBytes\":268435456,\"clientBytes\":125072,\"receiveBufferBytes\":131072,\"rssGrowthBytes\":289771520,\"pausedForwards\":0,\"active\":0},\"producedAtCancel\":268435456,\"producedAfterCancel\":268435456,\"activeAfterCancel\":0,\"guestClosed\":1,\"final\":{\"active\":0,\"sandboxes\":0,\"busiestSandbox\":0,\"refused\":0,\"refusedSandboxCap\":0,\"maxActive\":1024,\"maxPerSandbox\":256,\"pausedForwards\":0},\"checksumBytes\":33554451,\"checksum\":3892322000,\"expected\":3892322000}\n",
+        "stderr": ""
+      },
+      {
+        "label": "api-focused-permanent-suites",
+        "command": [
+          "docker",
+          "run",
+          "--rm",
+          "--network",
+          "none",
+          "--name",
+          "pt-parent-stream-44fc4da1",
+          "--cpus=2",
+          "--memory=1g",
+          "-v",
+          "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-shared-stall-smoke-glu_klls:/repo:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/node_modules:/repo/apps/api/node_modules:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/edge/node_modules:/repo/apps/edge/node_modules:ro",
+          "-w",
+          "/repo",
+          "-e",
+          "DATABASE_URL=postgres://fixture:fixture@127.0.0.1:1/fixture",
+          "-e",
+          "PT_DB_POOL_MONITOR=0",
+          "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+          "bun",
+          "--no-env-file",
+          "tests/proxy-streams.ts"
+        ],
+        "exit": 1,
+        "stdout": "bun test v1.4.2 (744846f84)\n",
+        "stderr": "\napps/api/src/sandboxProxy.idle.int.test.ts:\n12 |   const stderrPromise = new Response(proc.stderr).text();\n13 |   const watchdog = setTimeout(() => { try { proc.kill(); } catch {} }, 20_000);\n14 |   try {\n15 |     const code = await proc.exited;\n16 |     const [stdout, stderr] = await Promise.all([stdoutPromise, stderrPromise]);\n17 |     expect(code, stderr).toBe(0);\n                              ^\nerror: 103 |   const result = { beforeDeadline, clientClosed: closed, settled: settled[name] ?? 0, restored: restored[name] ?? 0 };\n104 |   socket.destroy();\n105 |   return result;\n106 | }\n107 | async function slow() {\n108 |   const proc = Bun.spawn(['curl', '--silent', '--show-error', '--output', '/dev/null', '--limit-rate', '256k', '--max-time', '15', '--write-out', '%{size_download}', url('slow')], { stdout: 'pipe', stderr: 'pipe' });\n                         ^\nerror: Executable not found in $PATH: \"curl\"\n  path: \"curl\",\n errno: -2,\n  code: \"ENOENT\"\n\n      at slow (/repo/apps/api/src/sandboxProxy.idle.fixture.ts:108:20)\n      at /repo/apps/api/src/sandboxProxy.idle.fixture.ts:114:108\n\nBun v1.4.2 (Linux arm64)\n\n\nExpected: 0\nReceived: 1\n\n      at <anonymous> (/repo/apps/api/src/sandboxProxy.idle.int.test.ts:17:26)\n(fail) gateway failures close downstream transport without cutting healthy buffered drains [196.00ms]\n\n 0 pass\n 1 fail\n 1 expect() calls\nRan 1 test across 1 file. [204.00ms]\n"
+      }
+    ],
+    "finalSuiteEnvironmentCommands": [
+      {
+        "label": "create-complete-fixture",
+        "command": [
+          "docker",
+          "run",
+          "-d",
+          "--name",
+          "pt-final-stream-tests-d1043163",
+          "--user",
+          "0:0",
+          "--cpus=2",
+          "--memory=1g",
+          "-v",
+          "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-shared-stall-smoke-glu_klls:/repo:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/api/node_modules:/repo/apps/api/node_modules:ro",
+          "-v",
+          "/Users/vukasinkubet/dev/platinum-retention-integrity/apps/edge/node_modules:/repo/apps/edge/node_modules:ro",
+          "-w",
+          "/repo",
+          "-e",
+          "DATABASE_URL=postgres://fixture:fixture@127.0.0.1:1/fixture",
+          "-e",
+          "PT_DB_POOL_MONITOR=0",
+          "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+          "sleep",
+          "900"
+        ],
+        "exit": 0,
+        "stdout": "c2dc5b246ee529d499a3535c1bf5d847815bfe08cbd8c877558828a90448afe4\n",
+        "stderr": ""
+      },
+      {
+        "label": "install-existing-idle-test-curl-dependency",
+        "command": [
+          "docker",
+          "exec",
+          "pt-final-stream-tests-d1043163",
+          "sh",
+          "-lc",
+          "apt-get update -qq && apt-get install -y --no-install-recommends curl"
+        ],
+        "exit": 0,
+        "stdout": "Reading package lists...\nBuilding dependency tree...\nReading state information...\nThe following additional packages will be installed:\n  libbrotli1 libcom-err2 libcurl4t64 libffi8 libgnutls30t64 libgssapi-krb5-2\n  libidn2-0 libk5crypto3 libkeyutils1 libkrb5-3 libkrb5support0 libldap2\n  libnghttp2-14 libnghttp3-9 libp11-kit0 libpsl5t64 librtmp1 libsasl2-2\n  libsasl2-modules-db libssh2-1t64 libtasn1-6 libunistring5\nSuggested packages:\n  gnutls-bin krb5-doc krb5-user\nRecommended packages:\n  bash-completion krb5-locales libldap-common publicsuffix libsasl2-modules\nThe following NEW packages will be installed:\n  curl libbrotli1 libcom-err2 libcurl4t64 libffi8 libgnutls30t64\n  libgssapi-krb5-2 libidn2-0 libk5crypto3 libkeyutils1 libkrb5-3\n  libkrb5support0 libldap2 libnghttp2-14 libnghttp3-9 libp11-kit0 libpsl5t64\n  librtmp1 libsasl2-2 libsasl2-modules-db libssh2-1t64 libtasn1-6\n  libunistring5\n0 upgraded, 23 newly installed, 0 to remove and 17 not upgraded.\nNeed to get 4659 kB of archives.\nAfter this operation, 15.7 MB of additional disk space will be used.\nGet:1 http://deb.debian.org/debian-security trixie-security/main arm64 libbrotli1 arm64 1.1.0-2+deb13u1 [294 kB]\nGet:2 http://deb.debian.org/debian trixie/main arm64 libkrb5support0 arm64 1.21.3-5+deb13u1 [32.5 kB]\nGet:3 http://deb.debian.org/debian trixie/main arm64 libcom-err2 arm64 1.47.2-3+b12 [24.9 kB]\nGet:4 http://deb.debian.org/debian trixie/main arm64 libk5crypto3 arm64 1.21.3-5+deb13u1 [81.4 kB]\nGet:5 http://deb.debian.org/debian trixie/main arm64 libkeyutils1 arm64 1.6.3-6 [9716 B]\nGet:6 http://deb.debian.org/debian trixie/main arm64 libkrb5-3 arm64 1.21.3-5+deb13u1 [308 kB]\nGet:7 http://deb.debian.org/debian trixie/main arm64 libgssapi-krb5-2 arm64 1.21.3-5+deb13u1 [128 kB]\nGet:8 http://deb.debian.org/debian trixie/main arm64 libunistring5 arm64 1.3-2 [453 kB]\nGet:9 http://deb.debian.org/debian trixie/main arm64 libidn2-0 arm64 2.3.8-2 [107 kB]\nGet:10 http://deb.debian.org/debian trixie/main arm64 libsasl2-modules-db arm64 2.1.28+dfsg1-9 [20.1 kB]\nGet:11 http://deb.debian.org/debian trixie/main arm64 libsasl2-2 arm64 2.1.28+dfsg1-9 [55.6 kB]\nGet:12 http://deb.debian.org/debian trixie/main arm64 libldap2 arm64 2.6.10+dfsg-1 [179 kB]\nGet:13 http://deb.debian.org/debian trixie/main arm64 libnghttp2-14 arm64 1.64.0-1.1+deb13u1 [71.6 kB]\nGet:14 http://deb.debian.org/debian trixie/main arm64 libnghttp3-9 arm64 1.8.0-1 [63.2 kB]\nGet:15 http://deb.debian.org/debian trixie/main arm64 libpsl5t64 arm64 0.21.2-1.1+b1 [57.1 kB]\nGet:16 http://deb.debian.org/debian trixie/main arm64 libffi8 arm64 3.4.8-2 [21.3 kB]\nGet:17 http://deb.debian.org/debian trixie/main arm64 libp11-kit0 arm64 0.25.5-3 [409 kB]\nGet:18 http://deb.debian.org/debian trixie/main arm64 libtasn1-6 arm64 4.20.0-2+deb13u1 [47.3 kB]\nGet:19 http://deb.debian.org/debian trixie/main arm64 libgnutls30t64 arm64 3.8.9-3+deb13u4 [1379 kB]\nGet:20 http://deb.debian.org/debian trixie/main arm64 librtmp1 arm64 2.4+20151223.gitfa8646d.1-2+b5 [56.8 kB]\nGet:21 http://deb.debian.org/debian trixie/main arm64 libssh2-1t64 arm64 1.11.1-1+deb13u2 [236 kB]\nGet:22 http://deb.debian.org/debian-security trixie-security/main arm64 libcurl4t64 arm64 8.14.1-2+deb13u7 [361 kB]\nGet:23 http://deb.debian.org/debian-security trixie-security/main arm64 curl arm64 8.14.1-2+deb13u7 [263 kB]\nFetched 4659 kB in 30s (153 kB/s)\nSelecting previously unselected package libbrotli1:arm64.\n(Reading database ... \n(Reading database ... 5%\n(Reading database ... 10%\n(Reading database ... 15%\n(Reading database ... 20%\n(Reading database ... 25%\n(Reading database ... 30%\n(Reading database ... 35%\n(Reading database ... 40%\n(Reading database ... 45%\n(Reading database ... 50%\n(Reading database ... 55%\n(Reading database ... 60%\n(Reading database ... 65%\n(Reading database ... 70%\n(Reading database ... 75%\n(Reading database ... 80%\n(Reading database ... 85%\n(Reading database ... 90%\n(Reading database ... 95%\n(Reading database ... 100%\n(Reading database ... 5504 files and directories currently installed.)\nPreparing to unpack .../00-libbrotli1_1.1.0-2+deb13u1_arm64.deb ...\nUnpacking libbrotli1:arm64 (1.1.0-2+deb13u1) ...\nSelecting previously unselected package libkrb5support0:arm64.\nPreparing to unpack .../01-libkrb5support0_1.21.3-5+deb13u1_arm64.deb ...\nUnpacking libkrb5support0:arm64 (1.21.3-5+deb13u1) ...\nSelecting previously unselected package libcom-err2:arm64.\nPreparing to unpack .../02-libcom-err2_1.47.2-3+b12_arm64.deb ...\nUnpacking libcom-err2:arm64 (1.47.2-3+b12) ...\nSelecting previously unselected package libk5crypto3:arm64.\nPreparing to unpack .../03-libk5crypto3_1.21.3-5+deb13u1_arm64.deb ...\nUnpacking libk5crypto3:arm64 (1.21.3-5+deb13u1) ...\nSelecting previously unselected package libkeyutils1:arm64.\nPreparing to unpack .../04-libkeyutils1_1.6.3-6_arm64.deb ...\nUnpacking libkeyutils1:arm64 (1.6.3-6) ...\nSelecting previously unselected package libkrb5-3:arm64.\nPreparing to unpack .../05-libkrb5-3_1.21.3-5+deb13u1_arm64.deb ...\nUnpacking libkrb5-3:arm64 (1.21.3-5+deb13u1) ...\nSelecting previously unselected package libgssapi-krb5-2:arm64.\nPreparing to unpack .../06-libgssapi-krb5-2_1.21.3-5+deb13u1_arm64.deb ...\nUnpacking libgssapi-krb5-2:arm64 (1.21.3-5+deb13u1) ...\nSelecting previously unselected package libunistring5:arm64.\nPreparing to unpack .../07-libunistring5_1.3-2_arm64.deb ...\nUnpacking libunistring5:arm64 (1.3-2) ...\nSelecting previously unselected package libidn2-0:arm64.\nPreparing to unpack .../08-libidn2-0_2.3.8-2_arm64.deb ...\nUnpacking libidn2-0:arm64 (2.3.8-2) ...\nSelecting previously unselected package libsasl2-modules-db:arm64.\nPreparing to unpack .../09-libsasl2-modules-db_2.1.28+dfsg1-9_arm64.deb ...\nUnpacking libsasl2-modules-db:arm64 (2.1.28+dfsg1-9) ...\nSelecting previously unselected package libsasl2-2:arm64.\nPreparing to unpack .../10-libsasl2-2_2.1.28+dfsg1-9_arm64.deb ...\nUnpacking libsasl2-2:arm64 (2.1.28+dfsg1-9) ...\nSelecting previously unselected package libldap2:arm64.\nPreparing to unpack .../11-libldap2_2.6.10+dfsg-1_arm64.deb ...\nUnpacking libldap2:arm64 (2.6.10+dfsg-1) ...\nSelecting previously unselected package libnghttp2-14:arm64.\nPreparing to unpack .../12-libnghttp2-14_1.64.0-1.1+deb13u1_arm64.deb ...\nUnpacking libnghttp2-14:arm64 (1.64.0-1.1+deb13u1) ...\nSelecting previously unselected package libnghttp3-9:arm64.\nPreparing to unpack .../13-libnghttp3-9_1.8.0-1_arm64.deb ...\nUnpacking libnghttp3-9:arm64 (1.8.0-1) ...\nSelecting previously unselected package libpsl5t64:arm64.\nPreparing to unpack .../14-libpsl5t64_0.21.2-1.1+b1_arm64.deb ...\nUnpacking libpsl5t64:arm64 (0.21.2-1.1+b1) ...\nSelecting previously unselected package libffi8:arm64.\nPreparing to unpack .../15-libffi8_3.4.8-2_arm64.deb ...\nUnpacking libffi8:arm64 (3.4.8-2) ...\nSelecting previously unselected package libp11-kit0:arm64.\nPreparing to unpack .../16-libp11-kit0_0.25.5-3_arm64.deb ...\nUnpacking libp11-kit0:arm64 (0.25.5-3) ...\nSelecting previously unselected package libtasn1-6:arm64.\nPreparing to unpack .../17-libtasn1-6_4.20.0-2+deb13u1_arm64.deb ...\nUnpacking libtasn1-6:arm64 (4.20.0-2+deb13u1) ...\nSelecting previously unselected package libgnutls30t64:arm64.\nPreparing to unpack .../18-libgnutls30t64_3.8.9-3+deb13u4_arm64.deb ...\nUnpacking libgnutls30t64:arm64 (3.8.9-3+deb13u4) ...\nSelecting previously unselected package librtmp1:arm64.\nPreparing to unpack .../19-librtmp1_2.4+20151223.gitfa8646d.1-2+b5_arm64.deb ...\nUnpacking librtmp1:arm64 (2.4+20151223.gitfa8646d.1-2+b5) ...\nSelecting previously unselected package libssh2-1t64:arm64.\nPreparing to unpack .../20-libssh2-1t64_1.11.1-1+deb13u2_arm64.deb ...\nUnpacking libssh2-1t64:arm64 (1.11.1-1+deb13u2) ...\nSelecting previously unselected package libcurl4t64:arm64.\nPreparing to unpack .../21-libcurl4t64_8.14.1-2+deb13u7_arm64.deb ...\nUnpacking libcurl4t64:arm64 (8.14.1-2+deb13u7) ...\nSelecting previously unselected package curl.\nPreparing to unpack .../22-curl_8.14.1-2+deb13u7_arm64.deb ...\nUnpacking curl (8.14.1-2+deb13u7) ...\nSetting up libkeyutils1:arm64 (1.6.3-6) ...\nSetting up libbrotli1:arm64 (1.1.0-2+deb13u1) ...\nSetting up libnghttp2-14:arm64 (1.64.0-1.1+deb13u1) ...\nSetting up libcom-err2:arm64 (1.47.2-3+b12) ...\nSetting up libkrb5support0:arm64 (1.21.3-5+deb13u1) ...\nSetting up libsasl2-modules-db:arm64 (2.1.28+dfsg1-9) ...\nSetting up libunistring5:arm64 (1.3-2) ...\nSetting up libk5crypto3:arm64 (1.21.3-5+deb13u1) ...\nSetting up libsasl2-2:arm64 (2.1.28+dfsg1-9) ...\nSetting up libnghttp3-9:arm64 (1.8.0-1) ...\nSetting up libffi8:arm64 (3.4.8-2) ...\nSetting up libtasn1-6:arm64 (4.20.0-2+deb13u1) ...\nSetting up libkrb5-3:arm64 (1.21.3-5+deb13u1) ...\nSetting up libssh2-1t64:arm64 (1.11.1-1+deb13u2) ...\nSetting up libldap2:arm64 (2.6.10+dfsg-1) ...\nSetting up libidn2-0:arm64 (2.3.8-2) ...\nSetting up libp11-kit0:arm64 (0.25.5-3) ...\nSetting up libgssapi-krb5-2:arm64 (1.21.3-5+deb13u1) ...\nSetting up libgnutls30t64:arm64 (3.8.9-3+deb13u4) ...\nSetting up libpsl5t64:arm64 (0.21.2-1.1+b1) ...\nSetting up librtmp1:arm64 (2.4+20151223.gitfa8646d.1-2+b5) ...\nSetting up libcurl4t64:arm64 (8.14.1-2+deb13u7) ...\nSetting up curl (8.14.1-2+deb13u7) ...\nProcessing triggers for libc-bin (2.41-12+deb13u3) ...\n",
+        "stderr": "debconf: unable to initialize frontend: Dialog\ndebconf: (TERM is not set, so the dialog frontend is not usable.)\ndebconf: falling back to frontend: Readline\ndebconf: unable to initialize frontend: Readline\ndebconf: (Can't locate Term/ReadLine.pm in @INC (you may need to install the Term::ReadLine module) (@INC entries checked: /etc/perl /usr/local/lib/aarch64-linux-gnu/perl/5.40.1 /usr/local/share/perl/5.40.1 /usr/lib/aarch64-linux-gnu/perl5/5.40 /usr/share/perl5 /usr/lib/aarch64-linux-gnu/perl-base /usr/lib/aarch64-linux-gnu/perl/5.40 /usr/share/perl/5.40 /usr/local/lib/site_perl) at /usr/share/perl5/Debconf/FrontEnd/Readline.pm line 8, <STDIN> line 23.)\ndebconf: falling back to frontend: Teletype\ndebconf: unable to initialize frontend: Teletype\ndebconf: (This frontend requires a controlling tty.)\ndebconf: falling back to frontend: Noninteractive\n"
+      },
+      {
+        "label": "detach-runtime-network",
+        "command": [
+          "docker",
+          "network",
+          "disconnect",
+          "bridge",
+          "pt-final-stream-tests-d1043163"
+        ],
+        "exit": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "label": "api-focused-permanent-suites",
+        "command": [
+          "docker",
+          "exec",
+          "pt-final-stream-tests-d1043163",
+          "bun",
+          "--no-env-file",
+          "tests/proxy-streams.ts"
+        ],
+        "exit": 0,
+        "stdout": "bun test v1.4.2 (744846f84)\nbun test v1.4.2 (744846f84)\nbun test v1.4.2 (744846f84)\nbun test v1.4.2 (744846f84)\nbun test v1.4.2 (744846f84)\n[db] prepared statements ON (direct endpoint)\n",
+        "stderr": "\napps/api/src/sandboxProxy.idle.int.test.ts:\n(pass) gateway failures close downstream transport without cutting healthy buffered drains [8017.82ms]\n\n 1 pass\n 0 fail\n 24 expect() calls\nRan 1 test across 1 file. [8.03s]\n\napps/api/src/responseStream.test.ts:\n(pass) bytes arrive intact in chunks of at most 64 KiB, and release runs once, after the last byte [4.27ms]\n(pass) an enqueued chunk never shares a backing store with a large source chunk [2.30ms]\n(pass) a zero-byte source closes and releases [0.11ms]\n(pass) a source error mid-stream errors the response and releases once [0.27ms]\n(pass) a consumer cancel mid-stream cancels the source with the reason and releases once [0.20ms]\n(pass) a cancel before the first pull still releases and cancels the source [0.08ms]\n(pass) a cancel while the source read is still pending releases without waiting for the source [7.77ms]\n(pass) a release that throws is contained and counted [0.25ms]\n(pass) a source that cannot be read releases at once and reports the failure [0.10ms]\n(pass) a response body that is built and dropped unread is released when collected [26.64ms]\n(pass) over HTTP: a full download releases once, and a client abort mid-download releases once [33.53ms]\n\n 11 pass\n 0 fail\n 56 expect() calls\nRan 11 tests across 1 file. [89.00ms]\n\napps/api/src/responseStream.stall.int.test.ts:\n(pass) a streamed response stops pulling when the TCP client stops reading, and releases on disconnect [3560.90ms]\n\n 1 pass\n 0 fail\n 16 expect() calls\nRan 1 test across 1 file. [3.57s]\n\napps/api/src/sandboxProxy.stall.int.test.ts:\n(pass) a proxied response pauses the upstream when the client stops reading, and settles once on disconnect [5778.28ms]\n\n 1 pass\n 0 fail\n 16 expect() calls\nRan 1 test across 1 file. [5.79s]\n\napps/api/src/sandboxProxy.admission.test.ts:\n(pass) one sandbox at its cap is refused immediately; other sandboxes are still served [136.57ms]\n(pass) the process cap refuses a flood spread across many sandboxes [183.20ms]\n\n 2 pass\n 0 fail\n 39 expect() calls\nRan 2 tests across 1 file. [463.00ms]\n"
+      },
+      {
+        "label": "edge-focused-permanent-suites",
+        "command": [
+          "docker",
+          "exec",
+          "pt-final-stream-tests-d1043163",
+          "bun",
+          "--no-env-file",
+          "test",
+          "apps/edge/src/rawHttpForward.admission.test.ts",
+          "apps/edge/src/rawHttpForward.stall.test.ts",
+          "apps/edge/src/rawHttpForward.idle.test.ts",
+          "apps/edge/src/rawHttpForward.platformcookie.test.ts",
+          "apps/edge/src/transportAdmission.test.ts",
+          "apps/edge/src/socketWrite.test.ts",
+          "apps/edge/src/rawHttpForward.test.ts"
+        ],
+        "exit": 0,
+        "stdout": "bun test v1.4.2 (744846f84)\n",
+        "stderr": "\napps/edge/src/rawHttpForward.platformcookie.test.ts:\n(pass) the guest receives the app's cookie and never the platform session [5.06ms]\n(pass) a request with only platform cookies reaches the guest with no Cookie header at all [1.48ms]\n(pass) a guest cannot set a platform cookie; every one of its own Set-Cookie still arrives [1.41ms]\n\napps/edge/src/rawHttpForward.idle.test.ts:\n(pass) a slow guest download outlives the server idle timeout, a client that stops reading is cut at the stall limit, and a silent upstream at the idle limit [33915.14ms]\n\napps/edge/src/transportAdmission.test.ts:\n(pass) defaults: 1024 per process, 256 per sandbox [0.08ms]\n(pass) env overrides are clamped: garbage falls back, the ceiling holds, per-sandbox never exceeds the process cap [0.17ms]\n(pass) a sandbox at its cap is refused at once; another sandbox still gets a slot [0.51ms]\n(pass) the process cap refuses without waiting, and releases are idempotent [0.15ms]\n(pass) every refusal reaches the reporter with its scope and the totals [0.25ms]\n(pass) the refusal log writes at most one line per interval and says how many it folded [0.43ms]\n\napps/edge/src/rawHttpForward.admission.test.ts:\n(pass) a guest stalling streams on its own sandbox cannot exhaust admission for the others [215.93ms]\n\napps/edge/src/rawHttpForward.test.ts:\n(pass) edge streams an unknown-length upload with exact chunked framing [103.45ms]\n(pass) edge stops pulling a request when the guest socket is backpressured and cancels on abort [154.69ms]\n491 |           cancelUpload(new Error('guest socket closed'));\n492 |           if (body === 'open') {\n493 |             // Every byte the socket delivered was parsed in data(), so a body\n494 |             // still open here is either close-delimited (done) or truncated.\n495 |             if (chunked) errorBody(new Error('upstream-truncated-chunked-body'));\n496 |             else if (identityRemaining > 0) errorBody(new Error('upstream-truncated-content-length-body'));\n                                                                ^\nerror: upstream-truncated-content-length-body\n      at close (/repo/apps/edge/src/rawHttpForward.ts:496:59)\n      at <anonymous> (/repo/apps/edge/src/rawHttpForward.test.ts:94:110)\n(pass) edge rejects a truncated declared response instead of reporting clean EOF [3.95ms]\n(pass) edge releases transport admission after a normal streamed response and HEAD [1.64ms]\n(pass) edge releases admission for pre-header errors and an aborted stalled reader [0.88ms]\n(pass) settles once after content-length and chunked bodies are read [82.25ms]\n(pass) HEAD, 204, 304 and content-length 0 settle at the headers even when the guest never closes [2.11ms]\n(pass) a guest closing mid-body, a bad head, a 101 and a client abort each settle once [234.74ms]\n(pass) an interim 100 Continue is skipped and the final response is served [42.57ms]\n\napps/edge/src/rawHttpForward.stall.test.ts:\n(pass) a guest response pauses the guest socket when the client stops reading, and releases admission on disconnect [2765.63ms]\n(pass) the stalled-producer bound rejects an eager whole-body consumer [2721.85ms]\n\napps/edge/src/socketWrite.test.ts:\n(pass) a body larger than the send buffer is delivered in full across drains [0.56ms]\n(pass) a body that fits in one write completes without needing a drain [0.04ms]\n(pass) a zero-length or missing body writes only the preamble [0.04ms]\n(pass) pump is idempotent once complete \u2014 a late drain does not re-send [0.03ms]\n(pass) does not concatenate the request body into a second full-size allocation [0.12ms]\n(pass) a write() that returns 0 (buffer full) pauses without dropping bytes [0.06ms]\n\n 28 pass\n 0 fail\n 1013 expect() calls\nRan 28 tests across 7 files. [40.29s]\n"
+      },
+      {
+        "label": "remove-final-fixture",
+        "command": [
+          "docker",
+          "rm",
+          "-f",
+          "pt-final-stream-tests-d1043163"
+        ],
+        "exit": 0,
+        "stdout": "pt-final-stream-tests-d1043163\n",
+        "stderr": ""
+      },
+      {
+        "label": "verify-final-fixture-absent",
+        "command": [
+          "docker",
+          "container",
+          "inspect",
+          "pt-final-stream-tests-d1043163"
+        ],
+        "exit": 1,
+        "stdout": "[]\n",
+        "stderr": "Error response from daemon: No such container: pt-final-stream-tests-d1043163\n"
+      }
+    ],
+    "setupCounterfactuals": [
+      "First readonly-source Docker setup lacked nestedmountpoint directories, consumerneverstarted",
+      "First APIfixture suite environment lacked curl required byexistingidlefixture; originalfailure retained, then complete environment supplied curl before networkdetach"
+    ],
+    "unchangedProducerBoundsMiB": {
+      "response": 16,
+      "proxy": 32,
+      "edge": 32
+    },
+    "sameTransportGreedyProducedBytes": 268435456,
+    "types": {
+      "apiExit": 0,
+      "edgeExit": 0
+    },
+    "runtimeNetwork": "none/bridge detached afterdependencyinstall; no publishedports",
+    "cleanup": {
+      "ownedContainerCount": 9,
+      "allOwnedContainersAbsent": true,
+      "temporaryPublicSourceCopyAbsent": true,
+      "privateProfilesRead": false
+    },
+    "productionTransportAlgorithmsChanged": false,
+    "runtimePinsChanged": false,
+    "darwinNativeHttpQualified": false
+  },
+  "pythonIsolationProof": {
+    "source": {
+      "git_commit_oid": "7589515f9082672a4923dd1cf3c367837067e1a3",
+      "paths": [
+        "packages/sdk-py",
+        "packages/sdk-ts/test/fixtures",
+        "packages/sdk-parity.json"
+      ]
+    },
+    "runtimeImage": "python@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704",
+    "commands": [
+      {
+        "argv": [
+          "docker",
+          "run",
+          "-d",
+          "--name",
+          "pt-sdk-ci-full-fcc44c7f",
+          "--cpus=2",
+          "--memory=1g",
+          "--pids-limit=256",
+          "-v",
+          "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-sdk-ci-full-4c3c0x91:/work",
+          "-w",
+          "/work/packages/sdk-py",
+          "-e",
+          "RUNNER_TEMP=/tmp",
+          "python@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704",
+          "sleep",
+          "900"
+        ],
+        "exit": 0,
+        "stdout": "d3e9095cbf92aba6baeacb5b7f79d4d2e65cb60fbc84ce681f92b43df68e2030\n",
+        "stderr": ""
+      },
+      {
+        "argv": [
+          "docker",
+          "exec",
+          "pt-sdk-ci-full-fcc44c7f",
+          "python",
+          "-c",
+          "import sysconfig,pathlib; pathlib.Path(sysconfig.get_path('stdlib'),'EXTERNALLY-MANAGED').write_text(chr(10).join(['[externally-managed]','Error=Owned managed-Python CI fixture','']))"
+        ],
+        "exit": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv": [
+          "docker",
+          "exec",
+          "pt-sdk-ci-full-fcc44c7f",
+          "python",
+          "-c",
+          "import json,sys,sysconfig,pathlib,importlib.metadata as m; paths=list(dict.fromkeys([sysconfig.get_path('purelib'),sysconfig.get_path('platlib')])); print(json.dumps({'version':sys.version,'managed':pathlib.Path(sysconfig.get_path('stdlib'),'EXTERNALLY-MANAGED').exists(),'systemPaths':paths,'systemPackages':sorted((d.metadata['Name'],d.version) for d in m.distributions(path=paths))}))"
+        ],
+        "exit": 0,
+        "stdout": "{\"version\": \"3.12.15 (main, Oct 21 2026, 01:13:23) [GCC 14.2.0]\", \"managed\": true, \"systemPaths\": [\"/usr/local/lib/python3.12/site-packages\"], \"systemPackages\": [[\"pip\", \"25.0.1\"]]}\n",
+        "stderr": ""
+      },
+      {
+        "argv": [
+          "docker",
+          "exec",
+          "pt-sdk-ci-full-fcc44c7f",
+          "sh",
+          "-lc",
+          "python -m venv \"$RUNNER_TEMP/sdk-py-tests\" && \"$RUNNER_TEMP/sdk-py-tests/bin/python\" -m pip install -e \".[test]\""
+        ],
+        "exit": 0,
+        "stdout": "Obtaining file:///work/packages/sdk-py\n  Installing build dependencies: started\n  Installing build dependencies: finished with status 'done'\n  Checking if build backend supports build_editable: started\n  Checking if build backend supports build_editable: finished with status 'done'\n  Getting requirements to build editable: started\n  Getting requirements to build editable: finished with status 'done'\n  Preparing editable metadata (pyproject.toml): started\n  Preparing editable metadata (pyproject.toml): finished with status 'done'\nCollecting httpx>=0.25 (from platinum-sdk==0.6.0)\n  Downloading httpx-0.28.1-py3-none-any.whl.metadata (7.1 kB)\nCollecting pytest>=7 (from platinum-sdk==0.6.0)\n  Downloading pytest-9.1.1-py3-none-any.whl.metadata (7.6 kB)\nCollecting anyio (from httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading anyio-4.15.1-py3-none-any.whl.metadata (4.7 kB)\nCollecting certifi (from httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading certifi-2026.10.23-py3-none-any.whl.metadata (2.5 kB)\nCollecting httpcore==1.* (from httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading httpcore-1.0.9-py3-none-any.whl.metadata (21 kB)\nCollecting idna (from httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading idna-3.20-py3-none-any.whl.metadata (7.2 kB)\nCollecting h11>=0.16 (from httpcore==1.*->httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading h11-0.16.0-py3-none-any.whl.metadata (8.3 kB)\nCollecting iniconfig>=1.0.1 (from pytest>=7->platinum-sdk==0.6.0)\n  Downloading iniconfig-2.3.1-py3-none-any.whl.metadata (2.8 kB)\nCollecting packaging>=22 (from pytest>=7->platinum-sdk==0.6.0)\n  Downloading packaging-26.3-py3-none-any.whl.metadata (3.5 kB)\nCollecting pluggy<2,>=1.5 (from pytest>=7->platinum-sdk==0.6.0)\n  Downloading pluggy-1.7.0-py3-none-any.whl.metadata (5.0 kB)\nCollecting pygments>=2.7.2 (from pytest>=7->platinum-sdk==0.6.0)\n  Downloading pygments-2.21.0-py3-none-any.whl.metadata (2.5 kB)\nCollecting typing_extensions>=4.16.0 (from anyio->httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading typing_extensions-4.16.0-py3-none-any.whl.metadata (3.3 kB)\nDownloading httpx-0.28.1-py3-none-any.whl (73 kB)\nDownloading httpcore-1.0.9-py3-none-any.whl (78 kB)\nDownloading pytest-9.1.1-py3-none-any.whl (386 kB)\nDownloading iniconfig-2.3.1-py3-none-any.whl (7.6 kB)\nDownloading packaging-26.3-py3-none-any.whl (129 kB)\nDownloading pluggy-1.7.0-py3-none-any.whl (27 kB)\nDownloading pygments-2.21.0-py3-none-any.whl (1.3 MB)\n   \u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501 1.3/1.3 MB 24.4 MB/s eta 0:00:00\nDownloading anyio-4.15.1-py3-none-any.whl (132 kB)\nDownloading idna-3.20-py3-none-any.whl (69 kB)\nDownloading certifi-2026.10.23-py3-none-any.whl (135 kB)\nDownloading h11-0.16.0-py3-none-any.whl (37 kB)\nDownloading typing_extensions-4.16.0-py3-none-any.whl (45 kB)\nBuilding wheels for collected packages: platinum-sdk\n  Building editable for platinum-sdk (pyproject.toml): started\n  Building editable for platinum-sdk (pyproject.toml): finished with status 'done'\n  Created wheel for platinum-sdk: filename=platinum_sdk-0.6.0-0.editable-py3-none-any.whl size=7984 sha256=2cac41bdf89381f2dbfba58fbda1b5404e42e34a9c136f4ec905cb1242e0018c\n  Stored in directory: /tmp/pip-ephem-wheel-cache-s8buqrd9/wheels/34/fb/14/76a04a64589e9fd7e2763db0c4c023776caa068944a3b47d01\nSuccessfully built platinum-sdk\nInstalling collected packages: typing_extensions, pygments, pluggy, packaging, iniconfig, idna, h11, certifi, pytest, httpcore, anyio, httpx, platinum-sdk\nSuccessfully installed anyio-4.15.1 certifi-2026.10.23 h11-0.16.0 httpcore-1.0.9 httpx-0.28.1 idna-3.20 iniconfig-2.3.1 packaging-26.3 platinum-sdk-0.6.0 pluggy-1.7.0 pygments-2.21.0 pytest-9.1.1 typing_extensions-4.16.0\n",
+        "stderr": "\n[notice] A new release of pip is available: 25.0.1 -> 26.2.2\n[notice] To update, run: python -m pip install --upgrade pip\n"
+      },
+      {
+        "argv": [
+          "docker",
+          "network",
+          "disconnect",
+          "bridge",
+          "pt-sdk-ci-full-fcc44c7f"
+        ],
+        "exit": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      {
+        "argv": [
+          "docker",
+          "exec",
+          "-e",
+          "PIP_REQUIRE_VIRTUALENV=1",
+          "pt-sdk-ci-full-fcc44c7f",
+          "/tmp/sdk-py-tests/bin/python",
+          "-m",
+          "pytest",
+          "-ra"
+        ],
+        "exit": 0,
+        "stdout": "============================= test session starts ==============================\nplatform linux -- Python 3.12.15, pytest-9.1.1, pluggy-1.7.0\nrootdir: /work/packages/sdk-py\nconfigfile: pyproject.toml\nplugins: anyio-4.15.1\ncollected 211 items\n\ntest_e2e.py s                                                            [  0%]\ntests/test_origin_pin.py ........................                        [ 11%]\ntests/test_process_transport.py ......                                   [ 14%]\ntests/test_read_truncation.py ...                                        [ 16%]\ntests/test_regional_pin.py .........                                     [ 20%]\ntests/test_unit.py ..................................................... [ 45%]\n........................................................................ [ 79%]\n................                                                         [ 87%]\ntests/test_volumes.py ....................                               [ 96%]\ntests/test_volumes_scope.py ..                                           [ 97%]\ntests/test_workers.py .....                                              [100%]\n\n=========================== short test summary info ============================\nSKIPPED [1] test_e2e.py:44: live e2e \u2014 set PT_E2E=1 to run\n======================= 210 passed, 1 skipped in 10.90s ========================\n",
+        "stderr": ""
+      },
+      {
+        "argv": [
+          "docker",
+          "exec",
+          "pt-sdk-ci-full-fcc44c7f",
+          "/tmp/sdk-py-tests/bin/python",
+          "-c",
+          "import json,sys; print(json.dumps({'prefix':sys.prefix,'basePrefix':sys.base_prefix,'isolated':sys.prefix!=sys.base_prefix}))"
+        ],
+        "exit": 0,
+        "stdout": "{\"prefix\": \"/tmp/sdk-py-tests\", \"basePrefix\": \"/usr/local\", \"isolated\": true}\n",
+        "stderr": ""
+      },
+      {
+        "argv": [
+          "docker",
+          "exec",
+          "pt-sdk-ci-full-fcc44c7f",
+          "python",
+          "-c",
+          "import json,sys,sysconfig,pathlib,importlib.metadata as m; paths=list(dict.fromkeys([sysconfig.get_path('purelib'),sysconfig.get_path('platlib')])); print(json.dumps({'version':sys.version,'managed':pathlib.Path(sysconfig.get_path('stdlib'),'EXTERNALLY-MANAGED').exists(),'systemPaths':paths,'systemPackages':sorted((d.metadata['Name'],d.version) for d in m.distributions(path=paths))}))"
+        ],
+        "exit": 0,
+        "stdout": "{\"version\": \"3.12.15 (main, Oct 21 2026, 01:13:23) [GCC 14.2.0]\", \"managed\": true, \"systemPaths\": [\"/usr/local/lib/python3.12/site-packages\"], \"systemPackages\": [[\"pip\", \"25.0.1\"]]}\n",
+        "stderr": ""
+      },
+      {
+        "argv": [
+          "docker",
+          "rm",
+          "-f",
+          "pt-sdk-ci-full-fcc44c7f"
+        ],
+        "exit": 0,
+        "stdout": "pt-sdk-ci-full-fcc44c7f\n",
+        "stderr": ""
+      },
+      {
+        "argv": [
+          "docker",
+          "container",
+          "inspect",
+          "pt-sdk-ci-full-fcc44c7f"
+        ],
+        "exit": 1,
+        "stdout": "[]\n",
+        "stderr": "Error response from daemon: No such container: pt-sdk-ci-full-fcc44c7f\n"
+      }
+    ],
+    "suiteSummary": "======================= 210 passed, 1 skipped in 10.90s ========================",
+    "skipReasons": [
+      "SKIPPED [1] test_e2e.py:44: live e2e \u2014 set PT_E2E=1 to run"
+    ],
+    "venv": {
+      "prefix": "/tmp/sdk-py-tests",
+      "basePrefix": "/usr/local",
+      "isolated": true
+    },
+    "baseManagedPythonUntouched": true,
+    "systemInventoryBeforeAfter": {
+      "version": "3.12.15 (main, Oct 21 2026, 01:13:23) [GCC 14.2.0]",
+      "managed": true,
+      "systemPaths": [
+        "/usr/local/lib/python3.12/site-packages"
+      ],
+      "systemPackages": [
+        [
+          "pip",
+          "25.0.1"
+        ]
+      ]
+    },
+    "status": "OFFLINE_UNIT_SCOPE_PASS_LIVE_QA_BLOCKED",
+    "containerAbsent": true,
+    "temporarySourceCopyAbsent": true
+  },
+  "privateSetupCounterfactuals": {
+    "missingSharedWorkerFixtures": {
+      "source": "packages/sdk-py at7589515f9082672a4923dd1cf3c367837067e1a3",
+      "runtimeImage": "python@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704",
+      "originalCiFailure": "PEP668 externally-managed-environment from barepip onjob120830084682; no rerun",
+      "commands": [
+        {
+          "argv": [
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            "pt-sdk-ci-venv-b0514e67",
+            "--cpus=2",
+            "--memory=1g",
+            "--pids-limit=256",
+            "-v",
+            "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-sdk-ci-venv-ntny7euk:/work",
+            "-w",
+            "/work/packages/sdk-py",
+            "-e",
+            "RUNNER_TEMP=/tmp",
+            "python@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704",
+            "sleep",
+            "900"
+          ],
+          "exit": 0,
+          "stdout": "10471aa375294b3b75d1425b5c5327b3fb0d4a877f385876c0e7ec059152774b\n",
+          "stderr": ""
+        },
+        {
+          "argv": [
+            "docker",
+            "exec",
+            "pt-sdk-ci-venv-b0514e67",
+            "python",
+            "-c",
+            "import json,sys,sysconfig,pathlib,importlib.metadata as m; pathlib.Path(sysconfig.get_path('stdlib'),'EXTERNALLY-MANAGED').write_text('[externally-managed]\\nError=Owned managed-Python CI fixture\\n'); print(json.dumps({'version':sys.version,'basePrefix':sys.base_prefix,'prefix':sys.prefix,'managed':pathlib.Path(sysconfig.get_path('stdlib'),'EXTERNALLY-MANAGED').exists(),'packages':sorted((d.metadata['Name'],d.version) for d in m.distributions())}))"
+          ],
+          "exit": 0,
+          "stdout": "{\"version\": \"3.12.15 (main, Oct 21 2026, 01:13:23) [GCC 14.2.0]\", \"basePrefix\": \"/usr/local\", \"prefix\": \"/usr/local\", \"managed\": true, \"packages\": [[\"pip\", \"25.0.1\"]]}\n",
+          "stderr": ""
+        },
+        {
+          "argv": [
+            "docker",
+            "exec",
+            "pt-sdk-ci-venv-b0514e67",
+            "sh",
+            "-lc",
+            "python -m venv \"$RUNNER_TEMP/sdk-py-tests\" && \"$RUNNER_TEMP/sdk-py-tests/bin/python\" -m pip install -e \".[test]\""
+          ],
+          "exit": 0,
+          "stdout": "Obtaining file:///work/packages/sdk-py\n  Installing build dependencies: started\n  Installing build dependencies: finished with status 'done'\n  Checking if build backend supports build_editable: started\n  Checking if build backend supports build_editable: finished with status 'done'\n  Getting requirements to build editable: started\n  Getting requirements to build editable: finished with status 'done'\n  Preparing editable metadata (pyproject.toml): started\n  Preparing editable metadata (pyproject.toml): finished with status 'done'\nCollecting httpx>=0.25 (from platinum-sdk==0.6.0)\n  Downloading httpx-0.28.1-py3-none-any.whl.metadata (7.1 kB)\nCollecting pytest>=7 (from platinum-sdk==0.6.0)\n  Downloading pytest-9.1.1-py3-none-any.whl.metadata (7.6 kB)\nCollecting anyio (from httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading anyio-4.15.1-py3-none-any.whl.metadata (4.7 kB)\nCollecting certifi (from httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading certifi-2026.10.23-py3-none-any.whl.metadata (2.5 kB)\nCollecting httpcore==1.* (from httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading httpcore-1.0.9-py3-none-any.whl.metadata (21 kB)\nCollecting idna (from httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading idna-3.20-py3-none-any.whl.metadata (7.2 kB)\nCollecting h11>=0.16 (from httpcore==1.*->httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading h11-0.16.0-py3-none-any.whl.metadata (8.3 kB)\nCollecting iniconfig>=1.0.1 (from pytest>=7->platinum-sdk==0.6.0)\n  Downloading iniconfig-2.3.1-py3-none-any.whl.metadata (2.8 kB)\nCollecting packaging>=22 (from pytest>=7->platinum-sdk==0.6.0)\n  Downloading packaging-26.3-py3-none-any.whl.metadata (3.5 kB)\nCollecting pluggy<2,>=1.5 (from pytest>=7->platinum-sdk==0.6.0)\n  Downloading pluggy-1.7.0-py3-none-any.whl.metadata (5.0 kB)\nCollecting pygments>=2.7.2 (from pytest>=7->platinum-sdk==0.6.0)\n  Downloading pygments-2.21.0-py3-none-any.whl.metadata (2.5 kB)\nCollecting typing_extensions>=4.16.0 (from anyio->httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading typing_extensions-4.16.0-py3-none-any.whl.metadata (3.3 kB)\nDownloading httpx-0.28.1-py3-none-any.whl (73 kB)\nDownloading httpcore-1.0.9-py3-none-any.whl (78 kB)\nDownloading pytest-9.1.1-py3-none-any.whl (386 kB)\nDownloading iniconfig-2.3.1-py3-none-any.whl (7.6 kB)\nDownloading packaging-26.3-py3-none-any.whl (129 kB)\nDownloading pluggy-1.7.0-py3-none-any.whl (27 kB)\nDownloading pygments-2.21.0-py3-none-any.whl (1.3 MB)\n   \u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501 1.3/1.3 MB 19.1 MB/s eta 0:00:00\nDownloading anyio-4.15.1-py3-none-any.whl (132 kB)\nDownloading idna-3.20-py3-none-any.whl (69 kB)\nDownloading certifi-2026.10.23-py3-none-any.whl (135 kB)\nDownloading h11-0.16.0-py3-none-any.whl (37 kB)\nDownloading typing_extensions-4.16.0-py3-none-any.whl (45 kB)\nBuilding wheels for collected packages: platinum-sdk\n  Building editable for platinum-sdk (pyproject.toml): started\n  Building editable for platinum-sdk (pyproject.toml): finished with status 'done'\n  Created wheel for platinum-sdk: filename=platinum_sdk-0.6.0-0.editable-py3-none-any.whl size=7984 sha256=fc54a1576cb49a3e7cf493926bd8e65eba1de176a412d89ecfde6e0e22cb554e\n  Stored in directory: /tmp/pip-ephem-wheel-cache-y8s1_4mb/wheels/34/fb/14/76a04a64589e9fd7e2763db0c4c023776caa068944a3b47d01\nSuccessfully built platinum-sdk\nInstalling collected packages: typing_extensions, pygments, pluggy, packaging, iniconfig, idna, h11, certifi, pytest, httpcore, anyio, httpx, platinum-sdk\nSuccessfully installed anyio-4.15.1 certifi-2026.10.23 h11-0.16.0 httpcore-1.0.9 httpx-0.28.1 idna-3.20 iniconfig-2.3.1 packaging-26.3 platinum-sdk-0.6.0 pluggy-1.7.0 pygments-2.21.0 pytest-9.1.1 typing_extensions-4.16.0\n",
+          "stderr": "\n[notice] A new release of pip is available: 25.0.1 -> 26.2.2\n[notice] To update, run: python -m pip install --upgrade pip\n"
+        },
+        {
+          "argv": [
+            "docker",
+            "network",
+            "disconnect",
+            "bridge",
+            "pt-sdk-ci-venv-b0514e67"
+          ],
+          "exit": 0,
+          "stdout": "",
+          "stderr": ""
+        },
+        {
+          "argv": [
+            "docker",
+            "exec",
+            "-e",
+            "PIP_REQUIRE_VIRTUALENV=1",
+            "pt-sdk-ci-venv-b0514e67",
+            "/tmp/sdk-py-tests/bin/python",
+            "-m",
+            "pytest"
+          ],
+          "exit": 1,
+          "stdout": "============================= test session starts ==============================\nplatform linux -- Python 3.12.15, pytest-9.1.1, pluggy-1.7.0\nrootdir: /work/packages/sdk-py\nconfigfile: pyproject.toml\nplugins: anyio-4.15.1\ncollected 211 items\n\ntest_e2e.py s                                                            [  0%]\ntests/test_origin_pin.py ........................                        [ 11%]\ntests/test_process_transport.py ......                                   [ 14%]\ntests/test_read_truncation.py ...                                        [ 16%]\ntests/test_regional_pin.py .........                                     [ 20%]\ntests/test_unit.py ..................................................... [ 45%]\n........................................................................ [ 79%]\n.............s..                                                         [ 87%]\ntests/test_volumes.py ....................                               [ 96%]\ntests/test_volumes_scope.py ..                                           [ 97%]\ntests/test_workers.py FF...                                              [100%]\n\n=================================== FAILURES ===================================\n____________________ test_manifest_matches_what_celld_wrote ____________________\n\n    def test_manifest_matches_what_celld_wrote() -> None:\n        # The fixture is a manifest celld 0.6.2 itself produced for this wrangler.json.\n>       wrangler = json.loads((FIX / \"wrangler.pi-agent.json\").read_text())\n                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\ntests/test_workers.py:11: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n/usr/local/lib/python3.12/pathlib.py:1027: in read_text\n    with self.open(mode='r', encoding=encoding, errors=errors) as f:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\nself = PosixPath('/work/packages/sdk-ts/test/fixtures/wrangler.pi-agent.json')\nmode = 'r', buffering = -1, encoding = 'locale', errors = None, newline = None\n\n    def open(self, mode='r', buffering=-1, encoding=None,\n             errors=None, newline=None):\n        \"\"\"\n        Open the file pointed to by this path and return a file object, as\n        the built-in open() function does.\n        \"\"\"\n        if \"b\" not in mode:\n            encoding = io.text_encoding(encoding)\n>       return io.open(self, mode, buffering, encoding, errors, newline)\n               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE       FileNotFoundError: [Errno 2] No such file or directory: '/work/packages/sdk-ts/test/fixtures/wrangler.pi-agent.json'\n\n/usr/local/lib/python3.12/pathlib.py:1013: FileNotFoundError\n_____________ test_services_and_vars_match_celld_order_and_shapes ______________\n\n    def test_services_and_vars_match_celld_order_and_shapes() -> None:\n>       cfg = json.loads((FIX / \"wrangler.services.json\").read_text())\n                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\ntests/test_workers.py:22: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n/usr/local/lib/python3.12/pathlib.py:1027: in read_text\n    with self.open(mode='r', encoding=encoding, errors=errors) as f:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\nself = PosixPath('/work/packages/sdk-ts/test/fixtures/wrangler.services.json')\nmode = 'r', buffering = -1, encoding = 'locale', errors = None, newline = None\n\n    def open(self, mode='r', buffering=-1, encoding=None,\n             errors=None, newline=None):\n        \"\"\"\n        Open the file pointed to by this path and return a file object, as\n        the built-in open() function does.\n        \"\"\"\n        if \"b\" not in mode:\n            encoding = io.text_encoding(encoding)\n>       return io.open(self, mode, buffering, encoding, errors, newline)\n               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE       FileNotFoundError: [Errno 2] No such file or directory: '/work/packages/sdk-ts/test/fixtures/wrangler.services.json'\n\n/usr/local/lib/python3.12/pathlib.py:1013: FileNotFoundError\n=========================== short test summary info ============================\nFAILED tests/test_workers.py::test_manifest_matches_what_celld_wrote - FileNo...\nFAILED tests/test_workers.py::test_services_and_vars_match_celld_order_and_shapes\n================== 2 failed, 207 passed, 2 skipped in 11.16s ===================\n",
+          "stderr": ""
+        },
+        {
+          "argv": [
+            "docker",
+            "rm",
+            "-f",
+            "pt-sdk-ci-venv-b0514e67"
+          ],
+          "exit": 0,
+          "stdout": "pt-sdk-ci-venv-b0514e67\n",
+          "stderr": ""
+        },
+        {
+          "argv": [
+            "docker",
+            "container",
+            "inspect",
+            "pt-sdk-ci-venv-b0514e67"
+          ],
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: No such container: pt-sdk-ci-venv-b0514e67\n"
+        }
+      ],
+      "containerAbsent": true,
+      "temporarySourceCopyAbsent": true,
+      "status": "INVALID_SETUP_MISSING_SHARED_MONOREPO_FIXTURES",
+      "accepted": false,
+      "failure": "SDK tests depend on committed packages/sdk-ts/test/fixtures; initial private smoke copied only sdk-py. Preserve original207pass/2fail/2skip without reinterpretation; project CI checkout already contains fixtures."
+    },
+    "workingDirectoryPackageInventoryAndParityManifest": {
+      "source": {
+        "git_commit_oid": "7589515f9082672a4923dd1cf3c367837067e1a3",
+        "paths": [
+          "packages/sdk-py",
+          "packages/sdk-ts/test/fixtures"
+        ]
+      },
+      "runtimeImage": "python@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704",
+      "status": "PRIVATE_SMOKE_PACKAGE_INVENTORY_ORACLE_INCOMPLETE",
+      "commands": [
+        {
+          "argv": [
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            "pt-sdk-ci-complete-978cb551",
+            "--cpus=2",
+            "--memory=1g",
+            "--pids-limit=256",
+            "-v",
+            "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/pt-sdk-ci-complete-bgo2fq7a:/work",
+            "-w",
+            "/work/packages/sdk-py",
+            "-e",
+            "RUNNER_TEMP=/tmp",
+            "python@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704",
+            "sleep",
+            "900"
+          ],
+          "exit": 0,
+          "stdout": "65c054b3df7617135825a8e64e93a0f7d50e58eed343f1452b04a4cf2884939b\n",
+          "stderr": ""
+        },
+        {
+          "argv": [
+            "docker",
+            "exec",
+            "pt-sdk-ci-complete-978cb551",
+            "python",
+            "-c",
+            "import json,sys,sysconfig,pathlib,importlib.metadata as m; pathlib.Path(sysconfig.get_path('stdlib'),'EXTERNALLY-MANAGED').write_text(chr(10).join(['[externally-managed]','Error=Owned managed-Python CI fixture',''])); print(json.dumps({'version':sys.version,'basePrefix':sys.base_prefix,'prefix':sys.prefix,'managed':pathlib.Path(sysconfig.get_path('stdlib'),'EXTERNALLY-MANAGED').exists(),'packages':sorted((d.metadata['Name'],d.version) for d in m.distributions())}))"
+          ],
+          "exit": 0,
+          "stdout": "{\"version\": \"3.12.15 (main, Oct 21 2026, 01:13:23) [GCC 14.2.0]\", \"basePrefix\": \"/usr/local\", \"prefix\": \"/usr/local\", \"managed\": true, \"packages\": [[\"pip\", \"25.0.1\"]]}\n",
+          "stderr": ""
+        },
+        {
+          "argv": [
+            "docker",
+            "exec",
+            "pt-sdk-ci-complete-978cb551",
+            "sh",
+            "-lc",
+            "python -m venv \"$RUNNER_TEMP/sdk-py-tests\" && \"$RUNNER_TEMP/sdk-py-tests/bin/python\" -m pip install -e \".[test]\""
+          ],
+          "exit": 0,
+          "stdout": "Obtaining file:///work/packages/sdk-py\n  Installing build dependencies: started\n  Installing build dependencies: finished with status 'done'\n  Checking if build backend supports build_editable: started\n  Checking if build backend supports build_editable: finished with status 'done'\n  Getting requirements to build editable: started\n  Getting requirements to build editable: finished with status 'done'\n  Preparing editable metadata (pyproject.toml): started\n  Preparing editable metadata (pyproject.toml): finished with status 'done'\nCollecting httpx>=0.25 (from platinum-sdk==0.6.0)\n  Downloading httpx-0.28.1-py3-none-any.whl.metadata (7.1 kB)\nCollecting pytest>=7 (from platinum-sdk==0.6.0)\n  Downloading pytest-9.1.1-py3-none-any.whl.metadata (7.6 kB)\nCollecting anyio (from httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading anyio-4.15.1-py3-none-any.whl.metadata (4.7 kB)\nCollecting certifi (from httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading certifi-2026.10.23-py3-none-any.whl.metadata (2.5 kB)\nCollecting httpcore==1.* (from httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading httpcore-1.0.9-py3-none-any.whl.metadata (21 kB)\nCollecting idna (from httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading idna-3.20-py3-none-any.whl.metadata (7.2 kB)\nCollecting h11>=0.16 (from httpcore==1.*->httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading h11-0.16.0-py3-none-any.whl.metadata (8.3 kB)\nCollecting iniconfig>=1.0.1 (from pytest>=7->platinum-sdk==0.6.0)\n  Downloading iniconfig-2.3.1-py3-none-any.whl.metadata (2.8 kB)\nCollecting packaging>=22 (from pytest>=7->platinum-sdk==0.6.0)\n  Downloading packaging-26.3-py3-none-any.whl.metadata (3.5 kB)\nCollecting pluggy<2,>=1.5 (from pytest>=7->platinum-sdk==0.6.0)\n  Downloading pluggy-1.7.0-py3-none-any.whl.metadata (5.0 kB)\nCollecting pygments>=2.7.2 (from pytest>=7->platinum-sdk==0.6.0)\n  Downloading pygments-2.21.0-py3-none-any.whl.metadata (2.5 kB)\nCollecting typing_extensions>=4.16.0 (from anyio->httpx>=0.25->platinum-sdk==0.6.0)\n  Downloading typing_extensions-4.16.0-py3-none-any.whl.metadata (3.3 kB)\nDownloading httpx-0.28.1-py3-none-any.whl (73 kB)\nDownloading httpcore-1.0.9-py3-none-any.whl (78 kB)\nDownloading pytest-9.1.1-py3-none-any.whl (386 kB)\nDownloading iniconfig-2.3.1-py3-none-any.whl (7.6 kB)\nDownloading packaging-26.3-py3-none-any.whl (129 kB)\nDownloading pluggy-1.7.0-py3-none-any.whl (27 kB)\nDownloading pygments-2.21.0-py3-none-any.whl (1.3 MB)\n   \u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501 1.3/1.3 MB 25.5 MB/s eta 0:00:00\nDownloading anyio-4.15.1-py3-none-any.whl (132 kB)\nDownloading idna-3.20-py3-none-any.whl (69 kB)\nDownloading certifi-2026.10.23-py3-none-any.whl (135 kB)\nDownloading h11-0.16.0-py3-none-any.whl (37 kB)\nDownloading typing_extensions-4.16.0-py3-none-any.whl (45 kB)\nBuilding wheels for collected packages: platinum-sdk\n  Building editable for platinum-sdk (pyproject.toml): started\n  Building editable for platinum-sdk (pyproject.toml): finished with status 'done'\n  Created wheel for platinum-sdk: filename=platinum_sdk-0.6.0-0.editable-py3-none-any.whl size=7984 sha256=f35d034fc136c5f34126a4af5f245c60578abaecb144beba86b336aee5fe8272\n  Stored in directory: /tmp/pip-ephem-wheel-cache-8l7ahoam/wheels/34/fb/14/76a04a64589e9fd7e2763db0c4c023776caa068944a3b47d01\nSuccessfully built platinum-sdk\nInstalling collected packages: typing_extensions, pygments, pluggy, packaging, iniconfig, idna, h11, certifi, pytest, httpcore, anyio, httpx, platinum-sdk\nSuccessfully installed anyio-4.15.1 certifi-2026.10.23 h11-0.16.0 httpcore-1.0.9 httpx-0.28.1 idna-3.20 iniconfig-2.3.1 packaging-26.3 platinum-sdk-0.6.0 pluggy-1.7.0 pygments-2.21.0 pytest-9.1.1 typing_extensions-4.16.0\n",
+          "stderr": "\n[notice] A new release of pip is available: 25.0.1 -> 26.2.2\n[notice] To update, run: python -m pip install --upgrade pip\n"
+        },
+        {
+          "argv": [
+            "docker",
+            "network",
+            "disconnect",
+            "bridge",
+            "pt-sdk-ci-complete-978cb551"
+          ],
+          "exit": 0,
+          "stdout": "",
+          "stderr": ""
+        },
+        {
+          "argv": [
+            "docker",
+            "exec",
+            "-e",
+            "PIP_REQUIRE_VIRTUALENV=1",
+            "pt-sdk-ci-complete-978cb551",
+            "/tmp/sdk-py-tests/bin/python",
+            "-m",
+            "pytest",
+            "-ra"
+          ],
+          "exit": 0,
+          "stdout": "============================= test session starts ==============================\nplatform linux -- Python 3.12.15, pytest-9.1.1, pluggy-1.7.0\nrootdir: /work/packages/sdk-py\nconfigfile: pyproject.toml\nplugins: anyio-4.15.1\ncollected 211 items\n\ntest_e2e.py s                                                            [  0%]\ntests/test_origin_pin.py ........................                        [ 11%]\ntests/test_process_transport.py ......                                   [ 14%]\ntests/test_read_truncation.py ...                                        [ 16%]\ntests/test_regional_pin.py .........                                     [ 20%]\ntests/test_unit.py ..................................................... [ 45%]\n........................................................................ [ 79%]\n.............s..                                                         [ 87%]\ntests/test_volumes.py ....................                               [ 96%]\ntests/test_volumes_scope.py ..                                           [ 97%]\ntests/test_workers.py .....                                              [100%]\n\n=========================== short test summary info ============================\nSKIPPED [1] test_e2e.py:44: live e2e \u2014 set PT_E2E=1 to run\nSKIPPED [1] tests/test_unit.py:2309: sdk-parity.json not present (installed-package run)\n======================= 209 passed, 2 skipped in 11.09s ========================\n",
+          "stderr": ""
+        },
+        {
+          "argv": [
+            "docker",
+            "exec",
+            "pt-sdk-ci-complete-978cb551",
+            "/tmp/sdk-py-tests/bin/python",
+            "-c",
+            "import json,sys; print(json.dumps({'prefix':sys.prefix,'basePrefix':sys.base_prefix,'isolated':sys.prefix!=sys.base_prefix}))"
+          ],
+          "exit": 0,
+          "stdout": "{\"prefix\": \"/tmp/sdk-py-tests\", \"basePrefix\": \"/usr/local\", \"isolated\": true}\n",
+          "stderr": ""
+        },
+        {
+          "argv": [
+            "docker",
+            "exec",
+            "pt-sdk-ci-complete-978cb551",
+            "python",
+            "-c",
+            "import json,sysconfig,pathlib,importlib.metadata as m; print(json.dumps({'managed':pathlib.Path(sysconfig.get_path('stdlib'),'EXTERNALLY-MANAGED').exists(),'packages':sorted((d.metadata['Name'],d.version) for d in m.distributions())}))"
+          ],
+          "exit": 0,
+          "stdout": "{\"managed\": true, \"packages\": [[\"pip\", \"25.0.1\"], [\"platinum-sdk\", \"0.6.0\"]]}\n",
+          "stderr": ""
+        },
+        {
+          "argv": [
+            "docker",
+            "rm",
+            "-f",
+            "pt-sdk-ci-complete-978cb551"
+          ],
+          "exit": 0,
+          "stdout": "pt-sdk-ci-complete-978cb551\n",
+          "stderr": ""
+        },
+        {
+          "argv": [
+            "docker",
+            "container",
+            "inspect",
+            "pt-sdk-ci-complete-978cb551"
+          ],
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: No such container: pt-sdk-ci-complete-978cb551\n"
+        }
+      ],
+      "suiteSummary": "======================= 209 passed, 2 skipped in 11.09s ========================",
+      "skipReasons": [
+        "SKIPPED [1] test_e2e.py:44: live e2e \u2014 set PT_E2E=1 to run",
+        "SKIPPED [1] tests/test_unit.py:2309: sdk-parity.json not present (installed-package run)"
+      ],
+      "venv": {
+        "prefix": "/tmp/sdk-py-tests",
+        "basePrefix": "/usr/local",
+        "isolated": true
+      },
+      "containerAbsent": true,
+      "temporarySourceCopyAbsent": true,
+      "failure": "209passed/2skipped; default importlib.metadata search included editable egg-info in working directory, not a global install. Package-only source copy also omitted packages/sdk-parity.json. Preserve unchanged; next fresh control inventories explicit system site-packages and includes all declared shared resources."
+    }
+  },
+  "qualification": {
+    "performanceWin": false,
+    "globalScore": null,
+    "liveQA": "Blocked; SDK live E2E remains one explicit existingskip, not passingevidence",
+    "DarwinNativeBun142": "Unresolved framing; no runtime pin or qualification change",
+    "originalV4V5AndC8": "Unchanged; no retry, rescore, candidate index or passingglobalclaim"
+  },
+  "cleanup": {
+    "socketContainersAbsent": true,
+    "sdkContainersAbsent": true,
+    "ownedTemporarySourceCopiesRemoved": true,
+    "privateProfilesReadCopiedOrScanned": false
+  }
+}

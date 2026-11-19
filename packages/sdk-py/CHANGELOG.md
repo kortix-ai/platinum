@@ -1,8 +1,46 @@
 # platinum-sdk changelog
 
-## Unreleased
+## 0.7.1
 
 ### Fixed
+- The PyPI page's "Homepage" pointed at the source repository, which is private, so it returned 404 for every
+  visitor. It now points at platinum.dev, with a "Documentation" link to platinum.dev/docs/sdk/python.
+- The README gave the default `api_url` as `http://127.0.0.1:3000`; the client defaults to `https://api.platinum.dev`.
+  Its method table now lists `browsers`, `volumes`, `secrets` and `sandbox.events`.
+
+## 0.7.0
+
+Released 2026-11-14, the first release on PyPI since 0.5.0. It carries everything in 0.6.0 below, which was tagged
+on 2026-10-03 but never reached PyPI.
+
+### Changed
+- The client retries a request the server refused before doing any work or asked to be
+  retried (429, 503, an answer with `Should-Retry: true` or `retryable: true`), with exponential
+  backoff and jitter within the request's timeout. `retries` (default 3, `0` disables) is the only knob.
+
+### Added
+- `residential_proxy` in the network config (create and `update_network`): `True`, or
+  `{"country": "us", "bypass": [...]}`. The sandbox's web traffic exits through a residential IP
+  of its own, kept while that residential device stays online.
+- `share_fallback` for a share `node` mount: `vol.share("node", "refuse" | "private")` and
+  `sbx.volumes.attach(path, vol, share="node", share_fallback=...)`. `"refuse"` makes the API answer
+  409 `share_unavailable` instead of mounting a private copy.
+- Mount reads carry `stale` (the volume has a commit the mount did not write and does not show) and
+  `durability` (`"commit"` today).
+
+### Changed
+- `Process.stream()` (sync and async) raises `PlatinumError` with code `process_stream_error` on
+  the control plane's `error` frame, as the TS SDK does, instead of reconnecting: the control
+  plane already retried its guest before sending it. A spent reconnect budget still raises
+  `PlatinumConnectionError`.
+
+### Fixed
+- A sandbox handle pins itself, and your token, to the server-supplied `api_url` only when it is
+  https (http only for loopback or an `http://` API you configured), carries no credentials, and
+  sits under the configured API host's parent domain (`api.platinum.dev` <-> `us-east.api.platinum.dev`).
+  Any other value keeps the handle on the configured API, which forwards the call to the owning region.
+  Before, a control plane without `PT_PUBLIC_API_URL` made a `http://localhost` client send its token to
+  `https://api.platinum.dev`. Same on `AsyncPlatinum`.
 - `sandboxes.create(..., wait_for_running=True, wait_timeout_ms=...)` no longer returns
   a sandbox that is not `running`. The API holds a wait for at most 60 s; past that
   the SDK now polls until `running` or `wait_timeout_ms` elapses. On the deadline it
@@ -23,7 +61,7 @@
   sandbox's host and returns `direct_host` / `direct_url`: one hop, no control plane
   in the path. The direct address changes if the sandbox moves to another host.
 
-## 0.6.0
+## 0.6.0 (tagged 2026-10-03, never published to PyPI; shipped in 0.7.0)
 
 ### Changed
 - The default `api_url` is `https://api.platinum.dev` (was `http://127.0.0.1:3000`).

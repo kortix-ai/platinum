@@ -74,6 +74,12 @@ function stripEchoedDockerfile(logs: string): string {
     .join('\n');
 }
 
+// A build context that is not a .tar.gz: tar -xzf fails before podman runs
+// (host-agent templates.go). Terminal (bad_build_context) and the tenant's
+// input (isTenantBuildFault).
+const BAD_BUILD_CONTEXT =
+  /extract build context:[\s\S]{0,400}?(invalid compressed data|not in gzip format|unexpected end of file|unexpected eof in archive|does not look like a tar archive)/i;
+
 /**
  * The denylist, as DATA rather than a wall of `||`.
  *
@@ -94,16 +100,16 @@ function stripEchoedDockerfile(logs: string): string {
  * Adding an entry without a sample fails to compile; adding one whose sample is
  * matchable from echoed source fails the test. Neither can be forgotten.
  */
-export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; sample: string }> = [
-  { name: 'boot_test', re: /failed boot test|\[boot-test\] failed/, sample: 'failed boot test' },
-  { name: 'bad_image_ref', re: /invalid reference format|manifest unknown|name unknown|unauthorized: authentication required|requested access to the resource is denied|repository name must be lowercase/, sample: 'invalid reference format' },
-  { name: 'eperm_or_arch', re: /operation not permitted|unsupported architecture|unsupported .* arch/, sample: 'operation not permitted' },
-  { name: 'disk_full', re: /no space left on device|enospc/, sample: 'no space left on device' },
+export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; sample: string; host?: true }> = [
+  { name: 'boot_test', re: /failed boot test|\[boot-test\] failed/, sample: 'failed boot test', host: true },
+  { name: 'bad_image_ref', re: /invalid reference format|manifest unknown|name unknown|unauthorized: authentication required|requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|repository name must be lowercase/, sample: 'invalid reference format' },
+  { name: 'eperm_or_arch', re: /operation not permitted|unsupported architecture|unsupported .* arch/, sample: 'operation not permitted', host: true },
+  { name: 'disk_full', re: /no space left on device|enospc/, sample: 'no space left on device', host: true },
   { name: 'rootfs_size_cap', re: /built image needs \d+ mb[^\n]*template size cap is \d+ mb/, sample: 'ERROR: built image needs 27620 MB (image 19546 MB + headroom) but the template size cap is 20480 MB. Shrink the image or raise the cap.' },
   { name: 'git_auth', re: /repository not found|could not read username|authentication failed|access denied|permission denied \(publickey\)|invalid username or password/, sample: 'repository not found' },
   { name: 'missing_copy_source', re: /copier: stat:[^\n]*no such file or directory/, sample: 'copier: stat: /x/y: no such file or directory' },
   { name: 'dockerfile_syntax', re: /dockerfile parse error|unknown instruction|unknown flag:/, sample: 'dockerfile parse error' },
-  { name: 'base_image_unusable', re: /did not resolve to an alias|unsupported image-specific operation on artifact/, sample: 'did not resolve to an alias' },
+  { name: 'base_image_unusable', re: /did not resolve to an alias|unsupported image-specific operation on artifact/, sample: 'did not resolve to an alias', host: true },
   { name: 'esm_missing_export', re: /does not provide an export named/, sample: "does not provide an export named 'getOAuthApiKey'" },
   { name: 'pip_no_record', re: /record file not found/, sample: 'record file not found' },
   // A RUN step in the TENANT'S Dockerfile exiting 127/126 is command-not-found /
@@ -117,6 +123,10 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // Matched on the BUILDER'S OWN error line, never on bare "not found", which
   // appears constantly in ordinary package-manager chatter.
   { name: 'run_step_not_found', re: /while running runtime: exit status 12[67]\b/, sample: 'while running runtime: exit status 127' },
+  // The context object is immutable per upload, so every retry downloads the
+  // same bytes and fails the same way. gzip and tar print in either order,
+  // hence the bounded window rather than one line.
+  { name: 'bad_build_context', re: BAD_BUILD_CONTEXT, sample: 'extract build context: exit status 2: gzip: stdin: invalid compressed data' },
 ];
 
 /**
@@ -251,18 +261,76 @@ export const TENANT_RUN_STEP_FAILURE =/while running runtime: exit status/;
  * reference and their credentials; we own the host's registry configuration.
  */
 const TENANT_INPUT_UNUSABLE =
-  /requested access to the resource is denied|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository name must be lowercase|repository .{0,200}?not found|could not read username|invalid username or password|permission denied \(publickey\)/i;
+  /requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository name must be lowercase|repository .{0,200}?not found|could not read username|invalid username or password|permission denied \(publickey\)/i;
+
+/**
+ * The host killed the tenant's `podman build` because it ran past the
+ * active-time ceiling (buildio.go buildActiveCeiling, 45 minutes of unpaused
+ * work; time the host froze the build for a guest boot is not counted):
+ *
+ *   podman build: build killed: exceeded active-time ceiling 45m0s (active≈45m3s, wall=46m10s, paused excluded) — treated as hung; signal: killed
+ *
+ * What ran for those 45 minutes is a RUN step of the tenant's Dockerfile, so it
+ * is their step failing, like one that exits non-zero. It was never the
+ * tenant's: no attempt was billed, so a Dockerfile that never finishes bought
+ * 3 x 45 minutes of build-fleet compute per build start, free, although
+ * buildMetering.ts says "a hang is not free either". It is now a tenant fault:
+ * the attempt that ends the build is billed like any failed step. It is still
+ * RETRIED (not terminal): a step hung on someone else's server (an apt mirror
+ * for 45 minutes, prod 2026-08-05, a Kortix build) is exactly what the retry
+ * exists for. Prod had no such kill in the 30 days before this change.
+ *
+ * Two kills with the same words stay ours, retried and free:
+ *  - the wall backstop (buildWallCeiling, 90 min). With active below the
+ *    ceiling, the build spent that time frozen by the host for guest boots;
+ *  - a kill outside `podman build` (the pull, extract and mkfs of
+ *    template-from-docker.sh, a git clone, a context extract) ran our tooling.
+ *
+ * Matched only at the start of the error text, which the host writes. Tenant
+ * output can reach the error only as a " — " detail after it, and the logs are
+ * not read at all.
+ */
+const ACTIVE_CEILING_KILL = /^podman build: build killed: exceeded active-time ceiling (\S+) \(active≈(\S+), wall=/;
+
+/** A Go time.Duration as the host prints it (45m0s, 1h2m3s, 59s), in ms; null if it is not one. */
+function goDurationMs(s: string): number | null {
+  const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?$/.exec(s);
+  if (!m || (m[1] == null && m[2] == null && m[3] == null)) return null;
+  return ((Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60 + Number(m[3] ?? 0)) * 1000;
+}
+
+export function isTenantBuildTimeout(errorMessage?: string | null): boolean {
+  const m = ACTIVE_CEILING_KILL.exec(errorMessage ?? '');
+  if (!m) return false;
+  const ceiling = goDurationMs(m[1]!), active = goDurationMs(m[2]!);
+  return ceiling != null && active != null && active >= ceiling;
+}
 
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');
   const both = `${errorMessage ?? ''}\n${logs}`;
-  // Their RUN step exited non-zero, or their image/repo reference was unusable.
-  return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both);
+  // Their RUN step exited non-zero or hung past the active ceiling, their
+  // image/repo reference was unusable, or the build context they uploaded is
+  // not a .tar.gz.
+  return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
+    || isTenantBuildTimeout(errorMessage);
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
+  // A step hung past the active ceiling is retried (isTenantBuildTimeout says why).
   const s = `${errorMessage ?? ''}\n${stripEchoedDockerfile(buildLogs ?? '')}`.toLowerCase();
   return TERMINAL_BUILD_PATTERNS.some((p) => p.re.test(s));
+}
+
+/**
+ * Terminal because of what was built, not where: it fails the same on every
+ * host. Lineage health (buildScheduler.ts) must not hold these against a host.
+ * The `host` entries (a failed boot, EPERM, a full disk, our registry config)
+ * can be one host's fault and still count.
+ */
+export function isDeterministicInputFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
+  const s = `${errorMessage ?? ''}\n${stripEchoedDockerfile(buildLogs ?? '')}`.toLowerCase();
+  return TERMINAL_BUILD_PATTERNS.some((p) => !p.host && p.re.test(s));
 }
 
 /**
@@ -292,6 +360,12 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // The drive change log is advisory: the block merge and volume.sync still
   // carry every change, so a log apply that failed is never an incident.
   if (op === 'volume.logapply') return true;
+  // A prewarm only warms a cache the mount fills on demand anyway (vol/prewarm.ts).
+  if (op === 'volume.prewarm') return true;
+  // A late index (vol/lateIndex.ts) is retried by its reconciler.
+  if (op === 'volume.index') return true;
+  // A conversion that failed is reported to whoever asked for it, and started again by them.
+  if (op === 'volume.gateway.convert') return true;
   if (!op || !errorMessage) return false;
   const msg = errorMessage.toLowerCase();
 
@@ -386,10 +460,13 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // sits there, it is a file, or it is not a usable path). The caller gets a
   // 409/400 naming the path; prod 2026-10-09 21:36 paged on one of these.
   //
+  // sub_path_too_large: a host before the folder cap left mounts reported a
+  // folder over its old limit (a volume.gateway.subimage result).
+  //
   // Narrow on purpose: only these codes, only on volume ops. commit_failed and
   // anything else a volume op reports is still a real failure.
   if (op.startsWith('volume.')
-    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid)\b/.test(msg)) return true;
+    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid|sub_path_too_large)\b/.test(msg)) return true;
 
   // The same refusal at create time: a sandbox created WITH a volume on such a
   // template fails its create, and that one refusal was filed twice as paging
@@ -416,12 +493,30 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // the list, so the same race paged on one op and was silent on the other.
   // A live disk grow the guest cannot take is final for that box (diskGrow.ts
   // stops asking), and one whose box stopped first is the same race as above.
-  if (op === 'sandbox.grow_disk' && msg.startsWith('grow_disk unsupported: ')) return true;
-  if (op !== 'sandbox.backup' && op !== 'sandbox.egress_policy' && op !== 'sandbox.grow_disk') return false;
+  if (op === 'sandbox.grow_disk' && (msg.startsWith('grow_disk unsupported: ') || msg.startsWith('grow_disk later: '))) return true;
+  // A live resize the VM cannot take is answered by /resize's stop-and-resize
+  // fallback, a busy one by the caller's retry (liveResize.ts).
+  if (op === 'sandbox.resize_live' && (msg.startsWith('resize_live unsupported: ') || msg.startsWith('resize_live busy: '))) return true;
+  if (op !== 'sandbox.backup' && op !== 'sandbox.egress_policy' && op !== 'sandbox.grow_disk' && op !== 'sandbox.resize_live') return false;
   return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);
 }
 
 /** Volume ops that act on a running sandbox's live mount. */
+/**
+ * An attach of a mount its caller marked required: false (volume.mount,
+ * volume.share.attach). Its failure is a state the caller sees, not an
+ * incident: the mount is held pending with the failure's code and attached
+ * again with backoff (vol/optionalMounts.ts). Filed warn (cmd_failed_benign),
+ * so one broken folder does not page once per retry. The host-agent mirrors it
+ * (buildfault.go isOptionalVolumeAttach).
+ */
+export function isOptionalMountAttach(op?: string | null, payload?: unknown): boolean {
+  const p = (payload ?? {}) as Record<string, any>;
+  if (op === 'volume.mount') return p.mount?.optional === true;
+  if (op === 'volume.share.attach') return p.optional === true;
+  return false;
+}
+
 export const VOL_OPS_ON_A_LIVE_MOUNT = new Set(['volume.sync', 'volume.pull', 'volume.commit', 'volume.mount']);
 
 /**
@@ -472,7 +567,7 @@ export function isDeferredDeleteFailure(op?: string | null, errorMessage?: strin
  * isDeferredNotFailed. pageGateMirror.test.ts pins this text in all three
  * places (here, the throw, and the host), so a reworded 409 cannot page again.
  */
-export const MERGE_REQUEUED_CONFLICT = 'the head moved while the merge ran; the jobs were requeued';
+const MERGE_REQUEUED_CONFLICT = 'the head moved while the merge ran; the jobs were requeued';
 export function isRequeuedMergeConflict(op?: string | null, errorMessage?: string | null): boolean {
   return op === 'volume.gateway.merge' && (errorMessage ?? '').includes(MERGE_REQUEUED_CONFLICT);
 }

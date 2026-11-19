@@ -10,7 +10,7 @@ export const MERGE_BATCH_MAX = 64;
 /** A job the gateway blamed this many times is parked as failed (kept pinned, alerted on, retryable). */
 export const MERGE_MAX_ATTEMPTS = 5;
 /** Retry delays in ms, by the number of failures so far (the last one repeats). */
-export const MERGE_BACKOFF_MS = [1_000, 5_000, 30_000, 120_000, 300_000] as const;
+const MERGE_BACKOFF_MS = [1_000, 5_000, 30_000, 120_000, 300_000] as const;
 
 export function mergeBackoffMs(failures: number): number {
   if (failures <= 0) return 0;
@@ -73,11 +73,23 @@ const TRANSIENT = new RegExp([
 export const MERGE_MAX_UNATTRIBUTED = 16;
 
 /**
+ * A run past the deadline is nobody's fault until the deadline stops growing
+ * (mergeVisibilityTimeoutS doubles it per failure): at this many failures it is
+ * at its 4 h cap and the batch is down to one job. A lone job that runs past
+ * that one is parked and alerted on, never retried at 4 h a try forever while
+ * it holds the volume's FIFO and its gateway lock.
+ */
+export const MERGE_MAX_DEADLINE_FAILURES = 6;
+const DEADLINE = /past visibility_timeout|past the control plane's \d+s deadline/i;
+
+/**
  * failedJobId: the job at fault, when known. transient: nobody is charged for
  * this failure now. guessed: `transient` rests only on the error text (no
  * structured classification), so it is bounded by MERGE_MAX_UNATTRIBUTED.
  */
-export type MergeFailure = { failedJobId: string | null; transient: boolean; guessed?: boolean };
+type MergeFailure = { failedJobId: string | null; transient: boolean; guessed?: boolean; deadline?: boolean;
+  /** The failed try already ran at MERGE_VISIBILITY_MAX_S (doubled or extended there). */
+  atCap?: boolean };
 
 /**
  * What a failed merge command says. The gateway's own classification wins:
@@ -90,6 +102,12 @@ export function classifyMergeFailure(error: string | null | undefined, result: u
   const named = typeof r.failedJobId === 'string' ? r.failedJobId : typeof r.jobId === 'string' ? r.jobId : null;
   const msg = `${error ?? ''} ${typeof r.error === 'string' ? r.error : ''}`;
   const failedJobId = named ?? msg.match(JOB_IN_ERROR)?.[1] ?? null;
+  if (r.reason === 'deadline' || DEADLINE.test(msg)) return { failedJobId, transient: true, deadline: true };
+  // The head carries an ext4 feature the gateway cannot write (it names no
+  // job): the volume's condition, not a job's. No job is charged or parked
+  // one after another; the queue backs off whole, and the volume's health
+  // names the feature (vol/ext4Features.ts).
+  if (r.code === 'ext4_feature_unsupported' && !named) return { failedJobId: null, transient: true };
   if (r.retryable === true || r.code === 'unavailable') return { failedJobId, transient: true };
   if (r.retryable === false || r.code === 'merge_job_failed') return { failedJobId, transient: false };
   if (OUTAGE.test(msg)) return { failedJobId, transient: true };
@@ -97,7 +115,22 @@ export function classifyMergeFailure(error: string | null | undefined, result: u
   return { failedJobId, transient: false };
 }
 
-export type JobUpdate =
+/**
+ * The failures count at which selectMergeBatch's next batch is at most half
+ * of a batch of n that ran past its deadline. The batch size halves from
+ * MERGE_BATCH_MAX per failure, so a batch of 16 that timed out came back as
+ * 16 (64 >> 2) and timed out again, its deadline doubling each time while
+ * the volume's FIFO stood still. A lone job is not split further.
+ */
+export function halvingFailures(n: number): number {
+  if (n <= 1) return 0;
+  const target = Math.max(1, Math.floor(n / 2));
+  let f = 0;
+  while ((MERGE_BATCH_MAX >> f) > target) f++;
+  return f;
+}
+
+type JobUpdate =
   | { id: string; state: 'pending'; attempts: number; failures: number; notBefore: number | null; error: string | null }
   | { id: string; state: 'failed'; attempts: number; failures: number; error: string };
 
@@ -114,6 +147,12 @@ export function planMergeFailure(jobs: Array<Omit<QueuedJob, 'notBefore'>>, f: M
   // A job that keeps failing alone on errors that only read like an outage
   // has had its hour: from now on those failures are its own.
   const exhausted = f.transient && f.guessed === true && lone !== null && lone.failures + 1 >= MERGE_MAX_UNATTRIBUTED;
+  // A lone job whose try already had the whole 4 h cap (doubled there, or
+  // extended there while it made progress) gets no more time from another:
+  // parked now, not after more 4 h tries holding the volume's lock and FIFO.
+  if (f.deadline && lone !== null && (f.atCap || lone.failures >= MERGE_MAX_DEADLINE_FAILURES)) {
+    return [{ id: lone.id, state: 'failed', attempts: lone.attempts + 1, failures: lone.failures + 1, error }];
+  }
   const culprit = exhausted ? lone!.id
     : f.transient ? null
       : f.failedJobId && ids.has(f.failedJobId) ? f.failedJobId
@@ -125,7 +164,7 @@ export function planMergeFailure(jobs: Array<Omit<QueuedJob, 'notBefore'>>, f: M
       return { id: j.id, state: 'pending', attempts, failures: j.failures, notBefore: now + mergeBackoffMs(attempts), error };
     }
     if (culprit) return { id: j.id, state: 'pending', attempts: j.attempts, failures: 0, notBefore: null, error: null };
-    const failures = j.failures + 1;
+    const failures = f.deadline ? Math.max(j.failures + 1, halvingFailures(jobs.length)) : j.failures + 1;
     return { id: j.id, state: 'pending', attempts: j.attempts, failures, notBefore: now + mergeBackoffMs(failures), error };
   });
 }

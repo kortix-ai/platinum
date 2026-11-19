@@ -11,6 +11,9 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 import { gather, readConfig } from '../scripts/alert-cron';
+import { objectStorageForFile } from './test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const ACTOR = 'volumeBilling.int';
 let pg: ReturnType<typeof postgres> | null = null;
@@ -21,8 +24,7 @@ const RUN = `${process.pid}_${Date.now().toString(36)}`;
 let configSnapshot: Array<{ key: string; value: unknown; updated_by: string; updated_at: string }> = [];
 const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_RESUME_AT, K.COMPACT_READ_FROM, K.STORAGE_PRICE,
                   K.BILL_STORAGE, K.BILLING_ENFORCED, 'billing.max_arrears_secs',
-                  K.BILL_VOLUMES, K.VOLUME_PRICE, K.ENFORCE_ORG_ALLOWLIST,
-                  K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
+                  K.BILL_VOLUMES, K.VOLUME_PRICE, K.ENFORCE_ORG_ALLOWLIST] as const;
 const GIB = 1024 ** 3;
 const HOUR = 3_600_000;
 
@@ -462,6 +464,100 @@ dbTest('a compressible upload is billed at what the sweep measured, from when it
   expect(billed).toBeCloseTo(256 * ((end - landed) / HOUR), 3);
 }, 60_000);
 
+// ── a catch-up read in windows (recordSweep windowed) ─────────────────────
+// A volume whose catch-up is too long to read in one statement is read six
+// hours of commits a statement (prod 2026-11-18: 13 days of commits, past
+// statement_timeout on every try). It must bill exactly what the whole read bills.
+
+/** A commit that uploaded `bytes` and landed at `at` (text: exact to the microsecond). */
+async function commitAtText(vol: string, bytes: number, at: string, kind = 'fast'): Promise<void> {
+  const id = `c_${vol}_${Math.random().toString(36).slice(2, 10)}`;
+  await pg!`INSERT INTO volume_commits (id, volume_id, org_id, kind, author_kind, image_sha, index_sha, size_bytes, stats, created_at)
+            VALUES (${id}, ${vol}, ${ORG}, ${kind}, 'mount', 'x', 'x', ${bytes},
+                    ${pg!.json(kind === 'fork' ? {} : { uploadedBytes: bytes })}, ${at}::text::timestamptz)`;
+}
+
+/** What a sweep billed back for `vol`, exact: each catch-up slice's bytes, start and end. */
+const catchUps = async (vol: string) => (await pg!`
+  SELECT billable_bytes::text AS bytes, started_at::text AS from_at, ended_at::text AS to_at FROM volume_billing_intervals
+   WHERE resource_id = ${vol} AND ended_at IS NOT NULL AND billable_bytes > 0 ORDER BY started_at, billable_bytes` as any[])
+  .map((r) => ({ bytes: r.bytes as string, from_at: r.from_at as string, to_at: r.to_at as string }));
+const starts = (xs: Array<{ bytes: string; from_at: string }>) => xs.map(({ bytes, from_at }) => ({ bytes, from_at }));
+
+/** `setup` applied to two new volumes; one recorded whole, one in windows, at `sweptAt` measuring `bytes`. */
+async function bothWays(make: () => Promise<string>, setup: (vol: string) => Promise<void>, bytes: number, sweptAt: Date) {
+  const { recordSweep } = await import('./vol/service');
+  const whole = await make();
+  const windowed = await make();
+  for (const v of [whole, windowed]) await setup(v);
+  expect(await recordSweep([{ id: whole, bytes }], sweptAt)).toEqual([]);
+  expect(await recordSweep([{ id: windowed, bytes }], sweptAt, { windowed: true })).toEqual([]);
+  return { whole, windowed, w: await catchUps(whole), d: await catchUps(windowed) };
+}
+
+dbTest('a catch-up read in windows bills exactly what the whole read bills', async () => {
+  const { recordSweep } = await import('./vol/service');
+  const sweptAt = new Date('2026-10-03T06:00:00Z');
+  const commits: Array<[number, string]> = [
+    [7 * GIB, '2026-10-01 09:00:00+00'],              // before the last sweep: not this catch-up
+    [3 * GIB, '2026-10-01 12:00:00.123456+00'],
+    [GIB, '2026-10-01 23:59:59.999999+00'],           // a day's last microsecond
+    [2 * GIB, '2026-10-02 00:00:00+00'],              // the next day's first
+    [GIB, '2026-10-02 06:00:00+00'],                  // on a window's edge: read once
+    [0, '2026-10-02 08:00:00+00'],                    // uploaded nothing: no weight
+    [5 * GIB + 7, '2026-10-03 05:00:00.5+00'],
+    [9 * GIB, '2026-10-03 07:00:00+00'],              // after the sweep's clock
+  ];
+  // 12 GiB + 7 uploaded, 6 GiB measured: the rise is shared out and rounded down.
+  const { windowed, w, d } = await bothWays(() => sweptVolume(0, new Date('2026-10-01T10:00:00Z')),
+    async (v) => { for (const [b, at] of commits) await commitAtText(v, b, at); }, 6 * GIB, sweptAt);
+  expect(w.length).toBeGreaterThanOrEqual(3);   // a slice a UTC day at least
+  expect(starts(d)).toEqual(starts(w));
+  expect(w.reduce((a, x) => a + Number(x.bytes), 0)).toBeLessThanOrEqual(6 * GIB);
+  expect(await billedBytes(windowed)).toBe(6 * GIB);
+  // Recorded at this clock: the same run again bills nothing more.
+  const n = await intervals(windowed);
+  expect(await recordSweep([{ id: windowed, bytes: 6 * GIB }], sweptAt, { windowed: true })).toEqual([]);
+  expect(await intervals(windowed)).toBe(n);
+}, 60_000);
+
+dbTest('in windows: a never-swept fork lands its inherited bytes where the whole read does', async () => {
+  const sweptAt = new Date('2026-10-06T00:30:00Z');
+  const gone = await sweptVolume(GIB, new Date('2026-10-01T00:00:00Z'));
+  await pg!`UPDATE volumes SET deleted_at = '2026-10-03 13:14:15.161718+00'::text::timestamptz WHERE id = ${gone}`;
+  for (const parent of [gone, null]) {
+    const fork = async () => {
+      await billVolumes();
+      const vol = `vol_vb_${RUN}_${VOLS.length}`;
+      VOLS.push(vol);
+      await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes, swept_bytes, forked_from_volume_id, created_at)
+                VALUES (${vol}, ${ORG}, ${'fork-' + vol.slice(-12)}, 10, 'available', 'vol', 'vold', 0, 0, ${parent}, '2026-10-02 10:00:00+00')`;
+      return vol;
+    };
+    const { w, d } = await bothWays(fork, async (v) => {
+      await commitAtText(v, GIB, '2026-10-02 10:00:00+00', 'fork');
+      await commitAtText(v, GIB, '2026-10-04 01:00:00+00');
+      await commitAtText(v, GIB / 2, '2026-10-05 22:00:00.000001+00');
+    }, 2 * GIB, sweptAt);
+    expect(w.length).toBeGreaterThanOrEqual(3);
+    expect(starts(d)).toEqual(starts(w));
+    // From the parent's delete when it had one, else from the fork itself.
+    expect(w.some((x) => x.from_at.startsWith(parent ? '2026-10-03' : '2026-10-02'))).toBe(true);
+  }
+}, 60_000);
+
+dbTest('in windows: a volume deleted between sweeps is billed to its delete, as by the whole read', async () => {
+  const { w, d } = await bothWays(() => sweptVolume(0, new Date('2026-10-01T00:00:00Z')), async (v) => {
+    await commitAtText(v, GIB, '2026-10-01 06:00:00+00');
+    await commitAtText(v, 2 * GIB, '2026-10-02 06:00:00+00');
+    await commitAtText(v, 4 * GIB, '2026-10-03 06:00:00+00');   // after its delete: not billed
+    await pg!`UPDATE volumes SET deleted_at = '2026-10-02 15:00:00.25+00'::text::timestamptz WHERE id = ${v}`;
+  }, 2 * GIB, new Date('2026-10-04T00:00:00Z'));
+  expect(w.length).toBe(2);
+  expect(w.every((x) => x.to_at.startsWith('2026-10-02 15:00:00.25'))).toBe(true);
+  expect(d).toEqual(w);
+}, 60_000);
+
 // ── through the real sweep ────────────────────────────────────────────────
 
 /** An in-process S3 holding `store`, enough for the block sweep. */
@@ -583,8 +679,6 @@ dbTest('an empty wallet adds no volume bytes once billing is live; reads and del
   app.route('/v1/volumes', volumesRoute);
   const json = (method: string, body: unknown) => ({ method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   try {
-    await setConfig(K.VOLUMES_ENABLED, true, ACTOR);
-    await setConfig(K.VOL_V1_ENABLED, true, ACTOR);
     await setConfig(K.BILLING_ENFORCED, true, ACTOR);
     await loadConfig();
     const refused = [
@@ -678,6 +772,86 @@ dbTest('a volume debit counts once after a lost ack, and is pending, not debited
     expect(await findings()).toEqual([]);
   } finally {
     unlock();
+    await pg!`DELETE FROM volume_billing_usage WHERE org_id = ${org}`;
+    await pg!`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`;
+    await pg!`DELETE FROM volumes WHERE org_id = ${org}`;
+    await cleanupOrg(pg!, org);
+  }
+}, 60_000);
+
+// A head move must not wait for the meter. Every UPDATE of a volumes row fires
+// volume_billing_record, and a settlement pass holds its intervals FOR UPDATE
+// until it commits. Prod 2026-10-29: commits waited 26 s behind a 34 s pass and
+// hit the 30 s statement_timeout. A row whose billing inputs did not change has
+// nothing to record, so it must not take the interval lock at all.
+dbTest('a head move does not wait on a settlement pass holding the volume interval', async () => {
+  const { sampleVolumeBilling } = await import('./volumeMetering');
+  const org = await makeOrg(pg!);
+  await makeCreditAccount(pg!, org, 100_000_000);
+  const vol = `vol_vb_head_${RUN}`;
+  let blocker: any = null;
+  let pass: Promise<unknown> = Promise.resolve();
+  const release = async () => {
+    if (!blocker) return;
+    const b = blocker; blocker = null;
+    await b`ROLLBACK`; b.release();
+  };
+  try {
+    await billVolumes();
+    await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes, swept_bytes, swept_at)
+              VALUES (${vol}, ${org}, ${'head-' + RUN.slice(-8)}, 10, 'available', 'vol', 'vold', ${GIB}, ${GIB}, now())`;
+    const [open] = await pg!`SELECT id::text, settled_through FROM volume_billing_intervals
+                              WHERE resource_id = ${vol} AND ended_at IS NULL` as any[];
+    expect(open).toBeTruthy();
+
+    // Stall the pass mid-way: it has locked the interval and waits on our
+    // uncommitted receipt for the same day, as a slow pass sits in prod.
+    blocker = await pg!.reserve();
+    await blocker`BEGIN`;
+    await blocker`INSERT INTO volume_billing_usage (org_id, resource_kind, resource_id, usage_day, started_at, settled_through)
+                  VALUES (${org}, 'volume', ${vol}, ${new Date(open.settled_through).toISOString().slice(0, 10)}, now(), now())`;
+    // An hour ahead, but never past this UTC day: a pass that crosses midnight
+    // settles two days and writes two receipts (CI ran this at 23:09 UTC).
+    const dayEnd = new Date(new Date().toISOString().slice(0, 10) + 'T23:59:00Z').getTime();
+    pass = sampleVolumeBilling({ now: new Date(Math.min(Date.now() + HOUR, dayEnd)) });
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      const [w] = await pg!`SELECT count(*)::int AS n FROM pg_stat_activity
+                             WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO volume_billing_usage%'` as any[];
+      if (w.n > 0) break;
+      if (Date.now() > deadline) throw new Error('the settlement pass never reached the receipt');
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    // A commit's head move, bounded so main's behaviour fails fast instead of hanging.
+    const t0 = Date.now();
+    await pg!.begin(async (t) => {
+      await t`SET LOCAL lock_timeout = '5s'`;
+      await t`UPDATE volumes SET commit_seq = commit_seq + 1, durable_seq = commit_seq + 1 WHERE id = ${vol}`;
+    });
+    expect(Date.now() - t0).toBeLessThan(2_000);
+
+    // The pass then settles as it always did: one receipt, the interval still open.
+    await release();
+    await pass;
+    const [u] = await pg!`SELECT count(*)::int AS n, COALESCE(SUM(amount_micros), 0)::bigint AS m
+                            FROM volume_billing_usage WHERE resource_id = ${vol}` as any[];
+    expect(u.n).toBe(1);
+    expect(Number(u.m)).toBeGreaterThan(0);
+    const intervals = await pg!`SELECT ended_at FROM volume_billing_intervals WHERE resource_id = ${vol}` as any[];
+    expect(intervals.length).toBe(1);
+    expect(intervals[0].ended_at).toBeNull();
+
+    // A change that does move the bill still records under the lock.
+    await pg!`UPDATE volumes SET unique_bytes = ${2 * GIB} WHERE id = ${vol}`;
+    const after = await pg!`SELECT billable_bytes::text AS b, ended_at FROM volume_billing_intervals
+                             WHERE resource_id = ${vol} ORDER BY id` as any[];
+    expect(after.length).toBe(2);
+    expect(after[0].ended_at).not.toBeNull();
+    expect(after[1]).toMatchObject({ b: String(2 * GIB), ended_at: null });
+  } finally {
+    await release();
+    await pass.catch(() => {});
     await pg!`DELETE FROM volume_billing_usage WHERE org_id = ${org}`;
     await pg!`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`;
     await pg!`DELETE FROM volumes WHERE org_id = ${org}`;

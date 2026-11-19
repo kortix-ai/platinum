@@ -15,7 +15,8 @@
 // it, and the CP already owns the live-manifest set that backs
 // /internal/gc/chunk-manifests. A chunk is an orphan iff NO live manifest
 // references its SHA. Live = active templates (ready/building, not the
-// __deleted rebuild leftovers) + every non-deleted sandbox's stop-snap
+// __deleted rebuild leftovers) built in this region or copied into its bucket
+// (liveTemplates) + every non-deleted sandbox's stop-snap
 // rootfs+memory manifest. Identical predicate to the route at server.ts.
 //
 // ── SAFETY ──────────────────────────────────────────────────────────────────
@@ -60,7 +61,13 @@ import { myDatacenters } from './regions';
 import { classifyCacheNodeSamples } from './cacheNodeInsight';
 import { publishCacheLiveset } from './cacheLiveset';
 import { s3Cfg, makeClient, type S3Cfg } from './s3';
+import { sameLastModified } from './lastModified';
 import { templateHotHours } from './templateHot';
+import {
+  SWEEP_REPORT_KEY, keyspaceSpan, medianCopyMs, newCopyThrottle, nextCopyThrottle, nextSweepReport,
+  s3ThrottleSignal, sweepBehindAlertDue, sweepBehindMessage, sweepBehindReasons,
+  type CopyThrottle, type SweepPassProgress, type SweepReport, type SweepRun, type SweepRunOutcome,
+} from './casSweepAutopilot';
 
 // Mirror the host GC's 24h, doubled for the S3 path because the stakes are
 // permanent loss rather than a re-fetch. No env knob — this is a safety floor,
@@ -102,12 +109,6 @@ export function sweepDurationAbort(startedAt: number, now: number = Date.now()):
   return `${SWEEP_DURATION_ABORT}: ${Math.floor(elapsed / 60_000)}m >= ${
     Math.floor(MAX_SWEEP_DURATION_MS / 60_000)}m; stopping before any more objects are moved`;
 }
-// Bounded delete fan-out. Scaleway Object Storage rate-limits per-bucket
-// request rate; 64-wide tripped "You're being rate limited!" on the initial
-// 320k-object cleanup. 24-wide stays under the throttle while still draining a
-// large backlog in a couple of minutes. Steady-state daily runs delete only a
-// handful, so this is never the bottleneck.
-const DELETE_CONCURRENCY = 24;
 // A quarantine costs four requests where a delete cost one, so it gets its own,
 // lower bound against the same per-bucket throttle.
 const QUARANTINE_CONCURRENCY = 8;
@@ -231,7 +232,7 @@ const QUARANTINE_BATCH = 500;
 // How many classified orphans the listing holds before it stops to quarantine
 // them. The only per-orphan memory the sweep keeps: ~100 B of key plus two
 // numbers each, so ~10 MB here regardless of how large the bucket grows.
-export const ORPHAN_FLUSH_AT = 50_000;
+const ORPHAN_FLUSH_AT = 50_000;
 let orphanFlushAt = ORPHAN_FLUSH_AT;
 /** Test seam: flush after N orphans instead of 50,000. */
 export function __setOrphanFlushAt(n: number | null): void { orphanFlushAt = n ?? ORPHAN_FLUSH_AT; }
@@ -239,27 +240,106 @@ export function __setOrphanFlushAt(n: number | null): void { orphanFlushAt = n ?
 // Where a stopped sweep resumes. An object in the bucket rather than a table:
 // it belongs to this bucket's keyspace, and a missing or unreadable cursor
 // only means "start at the top", which is always safe.
-export function sweepCursorKey(cfg: { prefix?: string | null }): string {
+function sweepCursorKey(cfg: { prefix?: string | null }): string {
   return cfg.prefix ? `${cfg.prefix}/gc-state/cas-sweep-cursor.json` : 'gc-state/cas-sweep-cursor.json';
 }
 
-async function readSweepCursor(client: any, cfg: { prefix?: string | null }): Promise<string | null> {
+// The 256 two-hex shards of the chunk keyspace (<prefix>/chunks/<sha[:2]>/<sha>),
+// in key order. The chunk pass walks them in parallel, like the trash purge.
+export const CHUNK_SHARDS: readonly string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+
+/** Per-shard progress: true = swept this pass; a key = swept up to and including it. Absent = not started. */
+type SweepCursorState = Map<string, string | true>;
+
+/**
+ * Read a stored cursor. Version 2 records each shard; a version-1 cursor
+ * (`{startAfter}`, one sequential listing) becomes "every shard before its
+ * shard is done, its shard resumes after the key". Anything unreadable is an
+ * empty state, i.e. the top of the keyspace, which is always safe.
+ */
+export function parseSweepCursor(text: string | null, chunkPrefix: string): SweepCursorState {
+  const state: SweepCursorState = new Map();
+  if (!text) return state;
+  let j: any;
+  try { j = JSON.parse(text); } catch { return state; }
+  if (j?.v === 2 && j.shards && typeof j.shards === 'object') {
+    for (const [shard, v] of Object.entries(j.shards)) {
+      if (!CHUNK_SHARDS.includes(shard)) continue;
+      if (v === true) state.set(shard, true);
+      else if (typeof v === 'string' && v.startsWith(`${chunkPrefix}${shard}/`)) state.set(shard, v);
+    }
+    return state;
+  }
+  const after = j?.startAfter;
+  if (typeof after !== 'string' || !after.startsWith(chunkPrefix)) return state;
+  const shard = after.slice(chunkPrefix.length, chunkPrefix.length + 2);
+  if (!CHUNK_SHARDS.includes(shard)) return state;
+  for (const s of CHUNK_SHARDS) { if (s < shard) state.set(s, true); }
+  if (after.startsWith(`${chunkPrefix}${shard}/`)) state.set(shard, after);
+  return state;
+}
+
+/**
+ * The version-1 `startAfter` this state is equivalent to, or null at the top:
+ * written beside the shards so a binary that predates them (a rollback)
+ * resumes no LATER than this one would. It can only re-list swept ranges.
+ */
+export function legacyStartAfter(state: SweepCursorState, chunkPrefix: string): string | null {
+  for (const s of CHUNK_SHARDS) {
+    const v = state.get(s);
+    if (v === true) continue;
+    if (typeof v === 'string') return v;
+    return s === '00' ? null : `${chunkPrefix}${s}`;
+  }
+  return null;
+}
+
+export function encodeSweepCursor(state: SweepCursorState | null, chunkPrefix: string): string {
+  const at = new Date().toISOString();
+  if (!state) return JSON.stringify({ startAfter: null, at });
+  return JSON.stringify({ startAfter: legacyStartAfter(state, chunkPrefix), v: 2, shards: Object.fromEntries(state), at });
+}
+
+async function readSweepCursor(client: any, cfg: { prefix?: string | null }, chunkPrefix: string): Promise<SweepCursorState> {
   try {
-    const text = await client.file(sweepCursorKey(cfg)).text();
-    const after = JSON.parse(text)?.startAfter;
-    return typeof after === 'string' && after.length ? after : null;
+    return parseSweepCursor(await client.file(sweepCursorKey(cfg)).text(), chunkPrefix);
   } catch {
-    return null; // absent, unreadable or corrupt: start at the top
+    return new Map(); // absent, unreadable or corrupt: start at the top
   }
 }
 
-async function writeSweepCursor(client: any, cfg: { prefix?: string | null }, startAfter: string | null): Promise<void> {
+async function writeSweepCursor(client: any, cfg: { prefix?: string | null }, state: SweepCursorState | null, chunkPrefix: string): Promise<void> {
   try {
-    await client.write(sweepCursorKey(cfg), JSON.stringify({ startAfter, at: new Date().toISOString() }));
+    await client.write(sweepCursorKey(cfg), encodeSweepCursor(state, chunkPrefix));
   } catch (e: any) {
     console.warn(`[cas-gc-s3] could not persist the sweep cursor (next run re-lists from the last saved point): ${e?.message ?? e}`);
   }
 }
+
+// The two chunk-pass throughput knobs (config.ts storage.cas_*), with the
+// constants as the fallback wherever config cannot be read.
+async function sweepKnob(key: 'CAS_SWEEP_SHARD_WORKERS' | 'CAS_QUARANTINE_COPY_CONCURRENCY' | 'CAS_TRASH_PURGE_MIN_AGE_DAYS' | 'CAS_SWEEP_MAX_PASS_DAYS', fallback: number, max: number): Promise<number> {
+  try {
+    const { cfgNumber, K } = await import('./config');
+    const v = Math.floor(Number(cfgNumber(K[key])));
+    return Number.isFinite(v) && v >= 1 ? Math.min(v, max) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/** Off wherever config cannot be read: both of these only ever add behaviour. */
+async function sweepFlag(key: 'CAS_SWEEP_AUTOTHROTTLE' | 'CAS_SWEEP_CATCHUP'): Promise<boolean> {
+  try {
+    const { cfgBool, K } = await import('./config');
+    return cfgBool(K[key]);
+  } catch {
+    return false;
+  }
+}
+
+/** The fallback for storage.cas_sweep_max_pass_days. */
+const SWEEP_MAX_PASS_DAYS = 7;
 
 // ── The sweep's own memory ceiling ──────────────────────────────────────────
 // A CONTINGENCY, not the fix. readManifestText removes the growth; this bounds
@@ -434,7 +514,7 @@ async function serverSideCopy(cfg: S3Cfg, srcKey: string, dstKey: string): Promi
 }
 
 /** Test seam: swap the batch delete without reaching S3. */
-export type BatchDeleteFn = (bucket: string, keys: string[]) => Promise<{ deleted: number; errors: string[] }>;
+type BatchDeleteFn = (bucket: string, keys: string[]) => Promise<{ deleted: number; errors: string[] }>;
 let batchDeleteImpl: BatchDeleteFn | null = null;
 export function __setBatchDeleteImpl(fn: BatchDeleteFn | null): void { batchDeleteImpl = fn; }
 
@@ -496,11 +576,17 @@ async function deleteObjectsBatch(cfg: S3Cfg, keys: string[]): Promise<{ deleted
 // storage, so 14 days would have kept ~20 TiB in trash permanently.
 // OFF by default: flags.cas_trash_purge_enabled (or PT_CAS_TRASH_PURGE=1).
 export const TRASH_PURGE_MIN_AGE_DAYS = 7;
+/** The least storage.cas_trash_purge_min_age_days can say: past any upload or restore in flight. */
+export const TRASH_PURGE_MIN_AGE_FLOOR_DAYS = 2;
+/** The age floor one purge applies. Never below the floor, whatever config says. */
+export function clampTrashMinAgeDays(days: number): number {
+  return Number.isFinite(days) ? Math.max(TRASH_PURGE_MIN_AGE_FLOOR_DAYS, Math.min(30, Math.floor(days))) : TRASH_PURGE_MIN_AGE_DAYS;
+}
 const TRASH_PURGE_BATCH = 1000;
-export const TRASH_PURGE_REVALIDATE_MS = 60_000;
+const TRASH_PURGE_REVALIDATE_MS = 60_000;
 // Trash shards listed and purged at once. Each holds one listing and at most
 // one DeleteObjects in flight, inside the per-bucket request budget.
-export const TRASH_PURGE_CONCURRENCY = 16;
+const TRASH_PURGE_CONCURRENCY = 16;
 
 async function trashPurgeEnabled(): Promise<boolean> {
   if (process.env.PT_CAS_TRASH_PURGE === '1') return true;
@@ -516,9 +602,12 @@ async function trashPurgeEnabled(): Promise<boolean> {
 }
 
 /** Pure: may this trash object be purged? Exported so the rule is tested directly. */
-export function trashPurgeable(o: { sha: string; lastModifiedMs: number }, isLive: (sha: string) => boolean, nowMs: number): boolean {
+export function trashPurgeable(
+  o: { sha: string; lastModifiedMs: number }, isLive: (sha: string) => boolean, nowMs: number,
+  minAgeDays: number = TRASH_PURGE_MIN_AGE_DAYS,
+): boolean {
   if (!Number.isFinite(o.lastModifiedMs)) return false; // unknown age: keep
-  if (nowMs - o.lastModifiedMs < TRASH_PURGE_MIN_AGE_DAYS * 24 * 60 * 60 * 1000) return false;
+  if (nowMs - o.lastModifiedMs < minAgeDays * 24 * 60 * 60 * 1000) return false;
   return !isLive(o.sha);
 }
 
@@ -685,12 +774,17 @@ export async function readManifestText(client: any, key: string, timeoutMs = MAN
 export const MANIFEST_READ_ATTEMPTS = 6;
 // Live-manifest reads in flight during the fill. Each is a bounded (64 MiB cap,
 // typically 1-4 MB) body, and memory is checked before every one.
-export const MANIFEST_FILL_CONCURRENCY = 16;
+const MANIFEST_FILL_CONCURRENCY = 16;
+/** New manifests one revalidation reads at once (the chunk pass's batches all wait on it). */
+export const REVALIDATE_READ_CONCURRENCY = 8;
+let revalidateReadConcurrency = REVALIDATE_READ_CONCURRENCY;
+/** Test seam (null = the default). */
+export function __setRevalidateReadConcurrency(n: number | null): void { revalidateReadConcurrency = n ?? REVALIDATE_READ_CONCURRENCY; }
 let manifestFillConcurrency = MANIFEST_FILL_CONCURRENCY;
 // Manifests the fill may set aside after exhausting their retries, to re-read
 // one at a time once it drains. One more failure than this aborts on the spot,
 // so a bucket-wide outage still stops in minutes, not after 80 k timeouts.
-export const MANIFEST_DEFER_MAX = 32;
+const MANIFEST_DEFER_MAX = 32;
 /** Test seam: how many manifest reads the fill keeps in flight. */
 export function __setManifestFillConcurrency(n: number | null): void { manifestFillConcurrency = n ?? MANIFEST_FILL_CONCURRENCY; }
 
@@ -769,7 +863,7 @@ export async function readManifestTextWithRetry(
 // Templates are written once per id (a rebuild mints a new id and renames the
 // old row `__deleted_`), so for them a new key IS the new reference and this
 // stays null.
-export type LiveManifest = {
+type LiveManifest = {
   bucket: string | null; key: string; pinLocal: boolean;
   // 'template' is written ONCE per id — a rebuild mints a new id and renames
   // the old row `__deleted_` — so for it the key IS the identity and a key
@@ -809,7 +903,7 @@ export function localGcHostId(auth: {
  * evictor, the re-push and the rebalancer could only shuffle bytes. A resume
  * of an unpinned box re-fetches through the regional cache — slower, correct.
  */
-export const DISK_PRESSURE_UNPIN_IDLE_HOURS = 2;
+const DISK_PRESSURE_UNPIN_IDLE_HOURS = 2;
 
 export async function liveManifestKeys(requestingHostId?: string | null): Promise<LiveManifest[]> {
   const hostId = requestingHostId?.trim() || null;
@@ -855,12 +949,15 @@ type LiveSetRows = {
   tpls: Array<{ key: string; hot: boolean | null }>;
   snaps: LiveSnapRow[];
   diskPressureHosts: Set<string>;
+  /** The database's now() in the transaction that read `snaps` (see liveManifestKeysSince). */
+  readAt: string;
 };
 
-async function readLiveSet(): Promise<LiveSetRows> {
+async function readLiveSet(since: string | null = null): Promise<LiveSetRows> {
   // Region-scoped. A template built in another region has its manifest in THAT
   // region's bucket, so this CP can neither read it nor is it responsible for
-  // the chunks it references. Without this filter the sweep tries to fetch a
+  // the chunks it references (unless a ready copy of it lives in this CP's
+  // bucket: see liveTemplates). Without this filter the sweep tries to fetch a
   // US manifest key out of the EU bucket, 404s, and — being fail-closed —
   // ABORTS THE ENTIRE FLEET-WIDE SWEEP, permanently, from the day the first US
   // template exists. No-op today: regionScope() is `true` until PT_REGION is set.
@@ -880,23 +977,38 @@ async function readLiveSet(): Promise<LiveSetRows> {
   // the same discipline the rest of the module already applies (the non-empty
   // guard, the 48h safety window, the abort on any unreadable manifest).
   const dcs = myDatacenters();
+  // The read's clock, on the database, taken BEFORE it: the sweep's next delta
+  // read starts from here (liveSnapsSince), and an earlier start only reads more.
+  const [clock] = (await sql`SELECT now()::text AS t`) as any[];
+  const readAt = String(clock?.t ?? '');
   // null is intentionally the compatibility/fail-closed mode. S3 callers omit
   // the argument and therefore keep the global live set exactly as before;
   // hosts whose authenticated identity is unavailable also over-pin rather
   // than risk sweeping chunks they may still be serving.
-  const tpls = (await sql`
-    SELECT manifest_s3_key AS key,
-           (state = 'building'
-            OR COALESCE(last_used_at, created_at) >= now() - make_interval(hours => ${templateHotHours()})) AS hot
-      FROM templates
-     WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
-       AND name NOT LIKE '%__deleted%'
-       AND (${dcs === null} OR region IS NULL OR region = ''
-            OR region = ANY(${dcs ?? []}::text[]))`) as any[];
+  const tpls = (await liveTemplates(sql, dcs, s3Cfg()?.bucket ?? null)) as any[];
   // Host-independent on purpose, so one read can serve every host
   // (liveManifestKeysForHost). Whether a row pins on a GIVEN host is decided
   // in snapPinsLocal() from the facts selected here.
-  const snaps = (await sql`
+  //
+  // In physical order, not through an index. This reads every live snapshotted
+  // sandbox (prod 2026-11-03: 66,849 of 221k rows), and with random_page_cost
+  // 1.1 the planner walks sandboxes_created_idx instead, fetching the heap in
+  // created_at order, page after page out of order: ~29 s, so a host's
+  // POST /internal/gc/chunk-manifests answered 503 at ~35 s on 15 of 34 calls
+  // in a day, each re-sent by the read hedge at 5 s. The same read in heap
+  // order (sequential or bitmap scan) took 3.4 s (read-only EXPLAIN ANALYZE).
+  // SET LOCAL holds for this one transaction only.
+  const pressuredHosts = async () => new Set(((await sql`
+    SELECT id FROM hosts
+     WHERE (metadata->>'cordoned') = 'true'
+       AND (metadata->>'cordonReason') = 'disk_pressure'`) as any[]).map((h) => h.id as string));
+  if (since !== null) {
+    const delta = (await liveSnapsSince(sql, since, dcs)) as any[];
+    return { tpls, snaps: delta, diskPressureHosts: await pressuredHosts(), readAt };
+  }
+  const snaps = (await sql.begin(async (tx: any) => {
+    await tx`SET LOCAL enable_indexscan = off`;
+    return tx`
     SELECT s.id, s.host_id, s.state, s.snap_version::text AS snap_version,
            snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
            (s.state = 'stopped'
@@ -908,12 +1020,128 @@ async function readLiveSet(): Promise<LiveSetRows> {
      WHERE s.deleted_at IS NULL
        AND (s.snap_refs_rootfs_key IS NOT NULL OR s.snap_refs_mem_key IS NOT NULL)
        AND (${dcs === null} OR s.region IS NULL OR s.region = ''
-            OR s.region = ANY(${dcs ?? []}::text[]))`) as any[];
-  const pressured = (await sql`
-    SELECT id FROM hosts
-     WHERE (metadata->>'cordoned') = 'true'
-       AND (metadata->>'cordonReason') = 'disk_pressure'`) as any[];
-  return { tpls, snaps, diskPressureHosts: new Set(pressured.map((h) => h.id)) };
+            OR s.region = ANY(${dcs ?? []}::text[]))`;
+  })) as any[];
+  return { tpls, snaps, diskPressureHosts: await pressuredHosts(), readAt };
+}
+
+/**
+ * The live set's templates, as seen by the control plane that sweeps `bucket`
+ * for the datacenters `dcs` (null = every region, as on a single-region CP).
+ *
+ * Two kinds of template keep their chunks in that bucket, and both are roots:
+ *
+ *   - one BUILT here: its region is one of `dcs` (or unset, which fails open);
+ *   - a COPY of one built elsewhere: replicateTemplate() wrote its manifest and
+ *     chunks into this bucket at the same keys and marked its template_regions
+ *     row `ready` with `bucket` naming where they went. Leaving these out let
+ *     the sweep of that bucket quarantine, and the purge then delete, chunks a
+ *     ready copy needed. Only `ready`: a copy in flight has no manifest here to
+ *     read yet, and its chunks are young (written or claimed by the copy).
+ *
+ * The soft-delete rename appends `__deleted_<id>` (api/templates.ts). The
+ * match is literal: under LIKE, `_` is any one character, so `NOT LIKE
+ * '%__deleted%'` also dropped every live template named like `app-deleted-x`.
+ *
+ * Exported with its scope as arguments so the tests run this exact query.
+ */
+export function liveTemplates(q: any, dcs: string[] | null, bucket: string | null) {
+  return q`
+    SELECT t.manifest_s3_key AS key,
+           (t.state = 'building'
+            OR COALESCE(t.last_used_at, t.created_at) >= now() - make_interval(hours => ${templateHotHours()})) AS hot
+      FROM templates t
+     WHERE t.manifest_s3_key IS NOT NULL AND t.state IN ('ready','building')
+       AND strpos(t.name, '__deleted') = 0
+       AND (${dcs === null} OR t.region IS NULL OR t.region = ''
+            OR t.region = ANY(${dcs ?? []}::text[])
+            OR EXISTS (SELECT 1 FROM template_regions tr
+                        WHERE tr.template_id = t.id AND tr.state = 'ready'
+                          AND tr.bucket = ${bucket}::text))`;
+}
+
+/**
+ * The sweep's revalidation, between its full reads: only the snapshots
+ * published since its previous read. Its select list and every filter are the
+ * full read's (readLiveSet); the one addition is the stamp, served by
+ * sandboxes_snap_refs_uploaded_idx, whose predicate this WHERE repeats
+ * literally so the planner can use it.
+ *
+ * Why it is safe to skip a row stamped earlier. The only writer of the snap-ref
+ * keys (POST /internal/hosts/:id/sandboxes/:sbx/snap-refs, api/hosts.ts) sets
+ * snap_refs_uploaded_at = NOW() in the same UPDATE, on the database's clock,
+ * and nothing un-deletes a sandbox or moves its region. So a row stamped before
+ * `since` was visible, with those keys, to the read that set `since` - unless
+ * its transaction began before that read and committed after it, which the
+ * REVALIDATE_DELTA_SLACK_MIN look-back covers. A row with keys and NO stamp is
+ * always read (prod has none; isNewReference treats them as new anyway).
+ * The sweep still reads in full every REVALIDATE_FULL_EVERY_MS, so a writer
+ * added later that breaks this rule is caught within that bound.
+ */
+export function liveSnapsSince(q: any, since: string, dcs: string[] | null) {
+  return q`
+    SELECT s.id, s.host_id, s.state, s.snap_version::text AS snap_version,
+           snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
+           (s.state = 'stopped'
+            AND s.stopped_at IS NOT NULL AND s.snap_refs_uploaded_at >= s.stopped_at
+            AND COALESCE(s.last_activity_at, s.stopped_at) < now() - make_interval(hours => ${DISK_PRESSURE_UNPIN_IDLE_HOURS})
+           ) IS TRUE AS idle_in_s3,
+           snap_refs_uploaded_at AS published_at
+      FROM sandboxes s
+     WHERE s.deleted_at IS NULL
+       AND (s.snap_refs_rootfs_key IS NOT NULL OR s.snap_refs_mem_key IS NOT NULL)
+       AND (s.snap_refs_uploaded_at >= ${since}::timestamptz - make_interval(mins => ${REVALIDATE_DELTA_SLACK_MIN})
+            OR s.snap_refs_uploaded_at IS NULL)
+       AND (${dcs === null} OR s.region IS NULL OR s.region = ''
+            OR s.region = ANY(${dcs ?? []}::text[]))`;
+}
+
+/**
+ * How often the S3 sweep's revalidation reads the whole live set; between
+ * those it reads only what was published since its previous read
+ * (liveSnapsSince).
+ *
+ * Prod 2026-11-05: the sweep revalidates before every 500-key batch (~21 s)
+ * and every revalidation was a full read - a sequential scan of the 381 MB
+ * sandboxes heap, 1.5-8 s each, 28 in ten minutes. That was 209k of the
+ * database's ~280k disk block reads a minute (pg_statio, 60 s delta), for the
+ * sweep's whole 04:09-17:09 UTC window. The per-batch cadence stays: it is what
+ * keeps a manifest published mid-sweep from losing its chunks to the
+ * quarantine (casGC.revalidate.test.ts, 2026-08-08). Only its cost changes.
+ */
+export const REVALIDATE_FULL_EVERY_MS = 10 * 60_000;
+/** How far before the previous read a delta read starts: covers a publish whose transaction straddled it. */
+export const REVALIDATE_DELTA_SLACK_MIN = 10;
+/** How long the chunk pass's shard workers share one finished revalidation before a batch asks for a new one. */
+const REVALIDATE_REUSE_MS = 5_000;
+let revalidateReuseMs = REVALIDATE_REUSE_MS;
+/** Test seam: how long shard workers share a finished revalidation (null = the default). */
+export function __setRevalidateReuseMs(n: number | null): void { revalidateReuseMs = n ?? REVALIDATE_REUSE_MS; }
+let shardWorkersOverride: number | null = null;
+/** Test seam: shard workers regardless of storage.cas_sweep_shard_workers (null = read the knob). */
+export function __setSweepShardWorkers(n: number | null): void { shardWorkersOverride = n; }
+let copyCeilingOverride: (() => number) | null = null;
+/** Test seam: the copy concurrency each batch reads (null = read the knob). */
+export function __setCopyCeilingRead(fn: (() => number) | null): void { copyCeilingOverride = fn; }
+let autothrottleOverride: boolean | null = null;
+/** Test seam: the self-throttle regardless of storage.cas_sweep_autothrottle (null = read the knob). */
+export function __setSweepAutothrottle(v: boolean | null): void { autothrottleOverride = v; }
+
+/** Full or delta, for the sweep's next revalidation. Pure, for the tests. */
+export function revalidationMode(lastFullMs: number, nowMs: number): 'full' | 'delta' {
+  return nowMs - lastFullMs >= REVALIDATE_FULL_EVERY_MS ? 'full' : 'delta';
+}
+
+/** liveManifestKeys() for the S3 sweep, with the database time of the read. */
+export async function liveManifestKeysClocked(): Promise<{ manifests: LiveManifest[]; readAt: string }> {
+  const rows = await readLiveSet();
+  return { manifests: buildLiveSet(rows, null, new Map()), readAt: rows.readAt };
+}
+
+/** The snapshots published since `since` (a previous read's readAt) plus every template. */
+export async function liveManifestKeysSince(since: string): Promise<{ manifests: LiveManifest[]; readAt: string }> {
+  const rows = await readLiveSet(since);
+  return { manifests: buildLiveSet(rows, null, new Map()), readAt: rows.readAt };
 }
 
 /** sandbox id → snap_version of every replica the host holds. Empty for an unidentified host. */
@@ -1032,8 +1260,8 @@ export async function fleetCanReadQuarantine(): Promise<QuarantineGate> {
 }
 
 /** Exactly the columns the decision needs — nothing else is read. */
-export type QuarantineReaderRow = { id: string; agentVersion: string | null; casTrashV: number | null };
-export type QuarantineGate = { ok: boolean; reason?: string };
+type QuarantineReaderRow = { id: string; agentVersion: string | null; casTrashV: number | null };
+type QuarantineGate = { ok: boolean; reason?: string };
 
 /**
  * The policy half, pure, over the rows fleetCanReadQuarantine() fetched. Split
@@ -1061,6 +1289,21 @@ export function quarantineGate(rows: QuarantineReaderRow[]): QuarantineGate {
 }
 
 /** Where a chunk key's quarantined twin lives. */
+// Release a large typed array's memory now rather than whenever the collector
+// next runs: the sweep's memory guard reads the cgroup, which counts a dead
+// 2 GiB buffer exactly like a live one. No-op where transfer() is missing.
+function detach(a: BigUint64Array): void {
+  try { (a.buffer as any).transfer?.(0); } catch { /* already detached */ }
+}
+
+// ShaPrefixSet keeps u64 prefixes as (hi, lo) u32 pairs in a little-endian view.
+if (new Uint8Array(new Uint32Array([1]).buffer)[0] !== 1) {
+  throw new Error('ShaPrefixSet assumes a little-endian host');
+}
+let PREFIX_HI = 0, PREFIX_LO = 0;
+const cmp = (ah: number, al: number, bh: number, bl: number): number =>
+  ah !== bh ? (ah < bh ? -1 : 1) : al !== bl ? (al < bl ? -1 : 1) : 0;
+
 /**
  * Membership set for hex chunk SHAs, held as sorted 64-bit prefixes.
  *
@@ -1095,31 +1338,47 @@ export function quarantineGate(rows: QuarantineReaderRow[]): QuarantineGate {
  * malformed input instead of risking a live chunk being unmatched.
  */
 export class ShaPrefixSet {
+  // [0, n) of buf is the set: sorted, distinct. New prefixes queue in `pend`
+  // and are merged in by flush(); see flush() for why the buffer never doubles.
+  //
+  // Every loop here reads the arrays through Uint32 views, never as BigInt: a
+  // u64 above 2^53 read out of a BigUint64Array is a fresh heap BigInt, so one
+  // merge pass over 150 M entries allocated gigabytes of them, and the old
+  // prefix() built ~32 per SHA added. Element i is (lo = u32[2i], hi = u32[2i+1])
+  // on the little-endian hosts this runs on; only sort() and sortedPrefixes()
+  // see the u64s, and sort() is native.
   private buf = new BigUint64Array(1 << 16);
+  private w = new Uint32Array(this.buf.buffer);
   private n = 0;
+  private pend = new BigUint64Array(1 << 16);
+  private pw = new Uint32Array(this.pend.buffer);
+  private k = 0;
   private sealedAt = -1;
   /** Non-hex or wrong-length SHAs — expected empty; keeps exact Set parity. */
   private readonly odd = new Set<string>();
 
   /** Bytes this structure holds for its entries — the number the sweep's memory
-   *  budget actually pays. Deterministic (the backing array's length), unlike an
+   *  budget actually pays. Deterministic (the backing arrays' lengths), unlike an
    *  RSS delta, which is whatever the allocator and the collector were doing at
    *  the moment of measurement. */
-  get byteLength(): number { return this.buf.byteLength; }
+  get byteLength(): number { return this.buf.byteLength + this.pend.byteLength; }
 
-  private static prefix(sha: string): bigint | null {
-    if (sha.length !== 64) return null;
-    let v = 0n;
+  // The first 16 hex chars as two u32s, into PREFIX_HI / PREFIX_LO; false for
+  // anything that is not 64 hex chars.
+  private static prefix(sha: string): boolean {
+    if (sha.length !== 64) return false;
+    let hi = 0, lo = 0;
     for (let i = 0; i < 16; i++) {
       const c = sha.charCodeAt(i);
       let d: number;
       if (c >= 48 && c <= 57) d = c - 48;            // 0-9
       else if (c >= 97 && c <= 102) d = c - 87;      // a-f
       else if (c >= 65 && c <= 70) d = c - 55;       // A-F
-      else return null;
-      v = (v << 4n) | BigInt(d);
+      else return false;
+      if (i < 8) hi = ((hi << 4) | d) >>> 0; else lo = ((lo << 4) | d) >>> 0;
     }
-    return v;
+    PREFIX_HI = hi; PREFIX_LO = lo;
+    return true;
   }
 
   add(sha: string): void {
@@ -1128,33 +1387,88 @@ export class ShaPrefixSet {
     // strictly needed — but "any add requires a re-seal" is one invariant to
     // hold in your head instead of two, and the cost is one extra sort.
     this.sealedAt = -1;
-    const p = ShaPrefixSet.prefix(sha);
-    if (p === null) { this.odd.add(sha); return; }
-    if (this.n === this.buf.length) this.compact();
-    this.buf[this.n++] = p;
+    if (!ShaPrefixSet.prefix(sha)) { this.odd.add(sha); return; }
+    if (this.k === this.pend.length) this.flush();
+    this.pw[2 * this.k] = PREFIX_LO;
+    this.pw[2 * this.k + 1] = PREFIX_HI;
+    this.k++;
   }
 
   /**
-   * Sort + dedupe in place. Called on overflow as well as by seal(), so a
-   * manifest set whose chunk REFERENCES far exceed its distinct chunks (the
-   * normal case for CAS — that is the point of it) never grows the buffer past
-   * what the distinct count needs.
+   * Sort + dedupe the pending prefixes and merge them into the set.
+   *
+   * PROD 2026-10-20: the fill used to grow ONE buffer by doubling whenever a
+   * compaction left it over half full. At 149,359 manifests the live set
+   * crossed 2^27 distinct SHAs, the next compaction asked for a 4 GiB array
+   * while the 2 GiB one it was copying from was still alive, and the cgroup
+   * read 7.58 GiB of a 10 GiB limit: five nights of stand-downs at 90% of the
+   * fill, nothing reclaimed. Replayed at that size on Bun 1.4.2 the old code
+   * peaked at 9.74 GiB rss.
+   *
+   * So the set is kept nearly exact. Pending prefixes are merged in place from
+   * the back when the slack holds them, and only when it does not is a new
+   * array allocated, 1/8 larger than needed; the old one is detached on the
+   * spot rather than left for the collector.
+   *
+   * The pending batch scales with the set (1/8 of it, 64 Ki..16 Mi entries),
+   * so the number of merges stays near 8 x references / distinct whatever the
+   * fleet's size.
    */
-  private compact(): void {
-    const a = this.buf.subarray(0, this.n);
-    a.sort();
-    let w = 0;
-    for (let r = 0; r < a.length; r++) if (r === 0 || a[r] !== a[r - 1]) a[w++] = a[r]!;
-    this.n = w;
-    // Still nearly full after deduping → genuinely that many distinct SHAs.
-    if (this.n > (this.buf.length >>> 1)) {
-      const bigger = new BigUint64Array(this.buf.length * 2);
-      bigger.set(this.buf.subarray(0, this.n));
-      this.buf = bigger;
+  private flush(): void {
+    const k = this.k;
+    this.k = 0;
+    if (k > 0) {
+      this.pend.subarray(0, k).sort();
+      const p = this.pw;
+      let u = 0;
+      for (let r = 0; r < k; r++) {
+        if (u > 0 && p[2 * r] === p[2 * u - 2] && p[2 * r + 1] === p[2 * u - 1]) continue;
+        p[2 * u] = p[2 * r]!; p[2 * u + 1] = p[2 * r + 1]!; u++;
+      }
+      const n = this.n, b = this.w;
+      // How many pending prefixes are not already in the set.
+      let m = 0;
+      for (let i = 0, j = 0; j < u;) {
+        const c = i < n ? cmp(b[2 * i + 1]!, b[2 * i]!, p[2 * j + 1]!, p[2 * j]!) : 1;
+        if (c < 0) i++;
+        else { if (c > 0) m++; else i++; j++; }
+      }
+      if (m > 0) {
+        let dbuf = this.buf, d = b;
+        if (n + m > this.buf.length) {
+          dbuf = new BigUint64Array(n + m + Math.max((n + m) >>> 3, 1 << 16));
+          d = new Uint32Array(dbuf.buffer);
+        }
+        // Merge from the back: the write cursor never overtakes the read one,
+        // so this is safe in place and equally right into a fresh array.
+        let i = n - 1, j = u - 1, w = n + m - 1;
+        while (j >= 0) {
+          const c = i >= 0 ? cmp(b[2 * i + 1]!, b[2 * i]!, p[2 * j + 1]!, p[2 * j]!) : -1;
+          if (c >= 0) {
+            d[2 * w] = b[2 * i]!; d[2 * w + 1] = b[2 * i + 1]!; w--; i--;
+            if (c === 0) j--;
+          } else {
+            d[2 * w] = p[2 * j]!; d[2 * w + 1] = p[2 * j + 1]!; w--; j--;
+          }
+        }
+        if (dbuf !== this.buf) {
+          d.set(b.subarray(0, 2 * (i + 1)));
+          const old = this.buf;
+          this.buf = dbuf; this.w = d;
+          detach(old);
+        }
+        this.n = n + m;
+      }
+    }
+    const want = Math.min(1 << 24, Math.max(1 << 16, 2 ** Math.ceil(Math.log2(Math.max(1, this.n >>> 3)))));
+    if (want !== this.pend.length) {
+      detach(this.pend);
+      this.pend = new BigUint64Array(want);
+      this.pw = new Uint32Array(this.pend.buffer);
     }
   }
 
-  seal(): void { this.compact(); this.sealedAt = this.n; }
+  seal(): void { this.flush(); this.sealedAt = this.n; }
 
   /** The sealed set's prefixes, ascending and distinct — a view, not a copy.
    *  The L2 liveset is exactly this array (cacheLiveset.ts). */
@@ -1170,14 +1484,14 @@ export class ShaPrefixSet {
       throw new Error('ShaPrefixSet.has() before seal() — the live set is not sorted, every chunk would read as an orphan');
     }
     if (this.odd.size && this.odd.has(sha)) return true;
-    const p = ShaPrefixSet.prefix(sha);
-    if (p === null) return false;
-    let lo = 0, hi = this.n - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1;
-      const v = this.buf[mid]!;
-      if (v === p) return true;
-      if (v < p) lo = mid + 1; else hi = mid - 1;
+    if (!ShaPrefixSet.prefix(sha)) return false;
+    const hi = PREFIX_HI, lo = PREFIX_LO, b = this.w;
+    let l = 0, h = this.n - 1;
+    while (l <= h) {
+      const mid = (l + h) >>> 1;
+      const c = cmp(b[2 * mid + 1]!, b[2 * mid]!, hi, lo);
+      if (c === 0) return true;
+      if (c < 0) l = mid + 1; else h = mid - 1;
     }
     return false;
   }
@@ -1194,8 +1508,8 @@ export class ShaPrefixSet {
  * LIST and HEAD are compared against each other, so the parse has to be the
  * same on both: `lastModified` arrives as a Date from one and an RFC-1123
  * string from the other depending on the client, and `new Date(...)` folds
- * both. Second-resolution on the wire is fine — this asks "did it change?",
- * never "by how much?".
+ * both. The wire precision may differ between them (milliseconds listed,
+ * whole seconds on HEAD), so callers compare with sameLastModified, never ===.
  */
 export async function statMtimeMs(client: any, key: string): Promise<number | null> {
   const st = await client.file(key).stat().catch(() => null);
@@ -1204,7 +1518,7 @@ export async function statMtimeMs(client: any, key: string): Promise<number | nu
   return Number.isFinite(ms) ? ms : null;
 }
 
-export function trashKeyFor(chunkKey: string, trashPrefix: string): string {
+function trashKeyFor(chunkKey: string, trashPrefix: string): string {
   const sha = chunkKey.slice(chunkKey.lastIndexOf('/') + 1);
   return `${trashPrefix}${sha.slice(0, 2)}/${sha}`;
 }
@@ -1299,7 +1613,7 @@ export async function quarantineChunk(
           console.warn(`[cas-gc-s3] ${key}: source stat failed before delete — not deleting`);
           return false;
         }
-        if (now !== classifiedMtimeMs) {
+        if (!sameLastModified(now, classifiedMtimeMs)) {
           console.warn(`[cas-gc-s3] ${key}: touched since classification (${
             new Date(classifiedMtimeMs).toISOString()} -> ${new Date(now).toISOString()}) — not deleting`);
           // Keep the trash copy even when THIS call made it. A stale run can
@@ -1329,6 +1643,9 @@ export async function quarantineChunk(
   return false;
 }
 
+/** What one batch's copies saw, for the self-throttle. Observes only: no decision reads it here. */
+type CopyMeter = { copyMs: number[]; throttled: number };
+
 /**
  * The quarantine at scale: COPY to trash and re-check the source's mtime; the
  * caller deletes sources afterwards in DeleteObjects batches of up to 1,000.
@@ -1351,20 +1668,23 @@ export async function quarantineChunk(
  */
 export async function quarantineChunkCopyOnly(
   client: any, key: string, trashPrefix: string, cfg: S3Cfg,
-  classifiedMtimeMs: number | null, allowDelete?: () => string | undefined,
+  classifiedMtimeMs: number | null, allowDelete?: () => string | undefined, meter?: CopyMeter,
 ): Promise<boolean> {
   const trashKey = trashKeyFor(key, trashPrefix);
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
+      const copyT0 = meter ? performance.now() : 0;
       await serverSideCopy(cfg, key, trashKey);
+      meter?.copyMs.push(performance.now() - copyT0);
       if (classifiedMtimeMs != null) {
         const now = await statMtimeMs(client, key);
-        if (now === null || now !== classifiedMtimeMs) return false; // touched since classification
+        if (now === null || !sameLastModified(now, classifiedMtimeMs)) return false; // touched since classification
       }
       if (allowDelete?.()) return false;
       return true;
     } catch (e: any) {
       const msg = String(e?.message ?? e);
+      if (meter && s3ThrottleSignal(msg)) meter.throttled++;
       if (!transientS3Err(msg) || attempt === 2) {
         if (!/NoSuchKey|404/.test(msg)) console.warn(`[cas-gc-s3] quarantine ${key} (attempt ${attempt + 1}): ${msg}`);
         if (!transientS3Err(msg)) return false;
@@ -1378,12 +1698,12 @@ export async function quarantineChunkCopyOnly(
 // Concurrent copy+check workers for the batched quarantine. Two requests per
 // chunk where quarantineChunk spent five, so this fits the same per-bucket
 // throttle budget as DELETE_CONCURRENCY's 24.
-export const QUARANTINE_COPY_CONCURRENCY = 24;
+const QUARANTINE_COPY_CONCURRENCY = 24;
 // Chunks per gate/revalidate/delete cycle in the batched quarantine: exactly one
 // DeleteObjects call.
-export const QUARANTINE_COPY_BATCH = 1000;
+const QUARANTINE_COPY_BATCH = 1000;
 
-export type CasGcResult = {
+type CasGcResult = {
   ran: boolean;
   reason?: string; // set when ran=false (aborted)
   dryRun: boolean;
@@ -1410,6 +1730,11 @@ export type CasGcResult = {
   trashPurged?: number;
   trashPurgedBytes?: number;
   trashStop?: string;
+  // Why a run that moved chunks stopped short of the end of the pass. Unset when
+  // it reached the end, or when ran=false (see `reason`).
+  stop?: string;
+  // How far the chunk pass got. Absent when the run never reached it.
+  pass?: SweepPassProgress;
   ms: number;
 };
 
@@ -1468,11 +1793,24 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
   // Set only for a real sweep. A dry run classifies without moving anything and
   // holds no lease, so cp-swap would not refuse a swap during one either.
   if (!opts.dryRun) sweepActive = true;
+  // A side effect of the run, never a part of it: a sweep that finished must not
+  // become a failed unit and a page because its report could not be built.
+  const report = (r: Partial<CasGcResult> & { ran: boolean }) => reportSweepRun(t0, r)
+    .catch((e: any) => console.warn(`[cas-gc-s3] could not report this run: ${e?.message ?? e}`));
   try {
-    const res = await runCasChunkGcInner(opts, t0, leaseGuard);
+    let res: CasGcResult;
+    try {
+      res = await runCasChunkGcInner(opts, t0, leaseGuard);
+    } catch (e: any) {
+      if (!opts.dryRun) await report({ ran: false, reason: `run threw: ${e?.message ?? e}` });
+      throw e;
+    }
     // Dry runs classify without moving anything and are operator-triggered, so
     // they are not evidence about the nightly sweep's health either way.
-    if (!opts.dryRun) memAbort = memAbortPolicy(memAbort.streak, res);
+    if (!opts.dryRun) {
+      memAbort = memAbortPolicy(memAbort.streak, res);
+      await report(res);
+    }
     return res;
   } finally {
     sweepActive = false;
@@ -1484,6 +1822,68 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
         .catch((e: any) => console.warn(`[cas-gc-s3] lease release failed (expires in ${
           Math.round(SWEEP_LEASE_MS / 1000)}s regardless): ${e?.message ?? e}`));
     }
+  }
+}
+
+/** The latest report, one primary-key read. Null before the first run. */
+export async function readSweepReport(): Promise<SweepReport | null> {
+  const [row] = await sql<{ value: SweepReport }[]>`SELECT value FROM region_state WHERE key = ${SWEEP_REPORT_KEY}`;
+  return row?.value ?? null;
+}
+
+/**
+ * One row per run, and the only place anything compares the sweep to the garbage.
+ *
+ * Inside the lease, so a report has one writer, and after the run, so it adds no
+ * load to the run itself: one primary-key read and one upsert. Neither can cost
+ * the run anything: a report that cannot be read starts a fresh one, and a report
+ * that cannot be written is logged, and the alert still goes out.
+ */
+async function reportSweepRun(startedAtMs: number, res: Partial<CasGcResult> & { ran: boolean }): Promise<void> {
+  const run: SweepRun = {
+    startedAtMs, finishedAtMs: Date.now(), ran: res.ran, stopReason: res.reason ?? res.stop ?? null,
+    scanned: res.scanned ?? 0, orphans: res.orphans ?? 0, skippedFresh: res.skippedFresh ?? 0,
+    freed: res.freed ?? 0, bytesOrphan: res.bytesOrphan ?? 0, bytesFreed: res.bytesFreed ?? 0,
+    trashPurged: res.trashPurged ?? 0, trashPurgedBytes: res.trashPurgedBytes ?? 0,
+    liveChunks: res.liveChunks ?? 0, pass: res.pass ?? null,
+  };
+  let prev: SweepReport | null = null;
+  try {
+    prev = await readSweepReport();
+    // A row this code did not write starts a fresh report. Building on it could
+    // throw on every run, and the row would then never be replaced.
+    if (prev?.v !== 1) prev = null;
+  } catch (e: any) {
+    console.warn(`[cas-gc-s3] could not read the last sweep report (this one starts fresh): ${e?.message ?? e}`);
+  }
+  const report = nextSweepReport(prev, run, SAFETY_WINDOW_MS);
+  // An empty namespace has no pass to finish, on any run, for ever, so a fresh
+  // dev or staging store would age past the limit and page about nothing: the
+  // daily page this file already removed once (EMPTY_NAMESPACE_REASON).
+  const reasons = sweepRunOutcome(res) === 'benign' ? []
+    : sweepBehindReasons(report, await sweepKnob('CAS_SWEEP_MAX_PASS_DAYS', SWEEP_MAX_PASS_DAYS, 365));
+  const alert = reasons.length > 0 && sweepBehindAlertDue(report);
+  if (alert) report.behindAlertAt = report.finishedAt;
+  try {
+    await sql`
+      INSERT INTO region_state (key, value, updated_by, updated_at)
+      VALUES (${SWEEP_REPORT_KEY}, ${JSON.stringify(report)}::jsonb, ${hostname()}, now())
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()
+    `;
+  } catch (e: any) {
+    console.warn(`[cas-gc-s3] could not write the sweep report: ${e?.message ?? e}`);
+  }
+  const rate = (n: number | null) => (n === null ? '?' : Math.round(n));
+  console.log(`[cas-gc-s3] report: pass ${report.shardsDone}/256 started ${report.passStartedAt}, `
+    + `moved ${report.freed} at ${rate(report.chunksPerSec)}/s (${rate(report.effectiveChunksPerSec)}/s over the cycle), `
+    + `new garbage ~${rate(report.arrivalChunksPerSec)}/s, ${
+      report.garbageFraction === null ? '?' : Math.round(report.garbageFraction * 100)}% of listed chunks garbage`);
+  if (alert) {
+    capabilityLost('cas.gc.behind', sweepBehindMessage(report, reasons), {
+      reasons, shardsDone: report.shardsDone, passStartedAt: report.passStartedAt,
+      passCompletedAt: report.passCompletedAt, effectiveChunksPerSec: report.effectiveChunksPerSec,
+      arrivalChunksPerSec: report.arrivalChunksPerSec,
+    });
   }
 }
 
@@ -1511,9 +1911,9 @@ export const SWEEP_LEASE_SCOPE = 'cas-sweep';
 const SWEEP_LEASE_MS = 10 * 60 * 1000;
 const SWEEP_LEASE_RENEW_MS = 2 * 60 * 1000; // 5× headroom against the TTL
 export const SWEEP_LEASE_ABORT = 'sweep lease no longer held';
-export type SweepLeaseStatus = 'held' | 'lost' | 'unknown';
+type SweepLeaseStatus = 'held' | 'lost' | 'unknown';
 
-export type SweepLeaseGuard = {
+type SweepLeaseGuard = {
   renew(): Promise<boolean>;
   stopReason(): string | undefined;
 };
@@ -1597,7 +1997,7 @@ export function newSweepLeaseGuard(
  * `holder` is minted per RUN rather than per process, so two sweeps started in
  * one CP contend with each other exactly as two CPs would.
  */
-export async function sweepLeaseRequest(holder: string): Promise<SweepLeaseStatus> {
+async function sweepLeaseRequest(holder: string): Promise<SweepLeaseStatus> {
   const ttl = `${Math.round(SWEEP_LEASE_MS / 1000)} seconds`;
   try {
     const rows = await sql<{ holder: string }[]>`
@@ -1663,10 +2063,12 @@ export async function quarantineInBatches(args: {
   // stops the run like a closed gate.
   afterBatch?: () => Promise<string | undefined>;
   batchSize?: number;
-  concurrency?: number;
+  // A function is asked before each batch, so the self-throttle reaches a flush
+  // already under way. A number is the same width for the whole call.
+  concurrency?: number | (() => number);
 }): Promise<{ moved: number; skippedRelive: number; stoppedBy?: string }> {
   const batchSize = args.batchSize ?? QUARANTINE_BATCH;
-  const concurrency = args.concurrency ?? QUARANTINE_CONCURRENCY;
+  const width = args.concurrency ?? QUARANTINE_CONCURRENCY;
   let moved = 0, skippedRelive = 0;
   let relive: { has(sha: string): boolean } | null = null;
   for (let start = 0; start < args.keys.length; start += batchSize) {
@@ -1703,6 +2105,7 @@ export async function quarantineInBatches(args: {
     // Lower than the delete concurrency: a quarantine is a GET + PUT + stat +
     // DELETE rather than one DELETE, and 64-wide already tripped Scaleway's
     // per-bucket throttle on the original cleanup.
+    const concurrency = typeof width === 'function' ? width() : width;
     await Promise.all(Array.from({ length: Math.min(concurrency, end - start) }, worker));
     if (args.afterBatch) {
       const stop = await args.afterBatch();
@@ -1721,7 +2124,7 @@ export function mergeQuarantineStop(
   return finalDeleteStop ?? stoppedBy;
 }
 
-export type QuarantineStopKind = 'duration' | 'lease' | 'memory' | 'gate' | undefined;
+type QuarantineStopKind = 'duration' | 'lease' | 'memory' | 'gate' | undefined;
 export function quarantineStopKind(stop: string | undefined): QuarantineStopKind {
   if (!stop) return undefined;
   if (stop.startsWith(SWEEP_DURATION_ABORT)) return 'duration';
@@ -1742,8 +2145,9 @@ async function runCasChunkGcInner(
 
   // 1) Live manifest keys.
   let manifests: LiveManifest[];
+  let liveSetReadAt: string;
   try {
-    manifests = await liveManifestKeys();
+    ({ manifests, readAt: liveSetReadAt } = await liveManifestKeysClocked());
   } catch (e: any) {
     return { ...base, reason: `live-manifest query failed (abort): ${e?.message ?? e}`, ms: Date.now() - t0 };
   }
@@ -1895,8 +2299,16 @@ async function runCasChunkGcInner(
   const cutoff = Date.now() - SAFETY_WINDOW_MS;
   const relive = new ShaPrefixSet();
   relive.seal();
+  // The freeze above was a full read. Between full reads a revalidation reads
+  // only what was published since the previous one (REVALIDATE_FULL_EVERY_MS).
+  let lastFullReadMs = Date.now();
+  let lastReadAt = liveSetReadAt;
   const revalidate = async () => {
-    const now = await liveManifestKeys();
+    const startedMs = Date.now();
+    const mode = revalidationMode(lastFullReadMs, startedMs);
+    const { manifests: now, readAt } = mode === 'full'
+      ? await liveManifestKeysClocked()
+      : await liveManifestKeysSince(lastReadAt);
     // READ everything first, APPLY it in one synchronous block. relive is read
     // concurrently — the trash purge's shard workers look SHAs up while one of
     // them revalidates — and ShaPrefixSet refuses has() between add() and
@@ -1906,21 +2318,45 @@ async function runCasChunkGcInner(
     // seal(), no other task can observe the set half-built. ingestedAt moves in
     // the same block, so a revalidation that fails part way records nothing and
     // the next one re-reads every manifest it did not finish.
+    // The new manifests are READ concurrently, REVALIDATE_READ_CONCURRENCY at a
+    // time; nothing is applied until every one has arrived (below). Prod
+    // 2026-11-05: one at a time, a revalidation read 4-27 new ~0.8 MB memory
+    // manifests serially, and every shard worker's next batch waited on it, so
+    // the chunk pass held at ~40 objects/s per worker whatever the copy
+    // concurrency. Any failure stops the other readers and throws, exactly as
+    // the serial loop did; the memory guard still runs before every read.
+    const todo = now.filter((m) => !(m.bucket && m.bucket !== cfg.bucket) && isNewReference(m, ingestedAt));
     const fresh: Array<{ key: string; publishedAt: number | null; shas: string[] }> = [];
-    for (const m of now) {
-      if (m.bucket && m.bucket !== cfg.bucket) continue;
-      if (!isNewReference(m, ingestedAt)) continue;
-      const memoryStop = sweepMemoryAbort(await readOwnMemory());
-      if (memoryStop) throw new Error(memoryStop);
-      const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
-      if (!Array.isArray(chunks)) throw new Error(`manifest ${m.key} has no chunks[]`);
-      fresh.push({ key: m.key, publishedAt: m.publishedAt, shas: chunks.filter((x: unknown): x is string => typeof x === 'string') });
-    }
+    let nextRead = 0;
+    let readFailure: unknown = null;
+    const reader = async () => {
+      while (readFailure === null) {
+        const i = nextRead++;
+        if (i >= todo.length) return;
+        const m = todo[i]!;
+        try {
+          const memoryStop = sweepMemoryAbort(await readOwnMemory());
+          if (memoryStop) throw new Error(memoryStop);
+          const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
+          if (!Array.isArray(chunks)) throw new Error(`manifest ${m.key} has no chunks[]`);
+          fresh.push({ key: m.key, publishedAt: m.publishedAt, shas: chunks.filter((x: unknown): x is string => typeof x === 'string') });
+        } catch (e) {
+          readFailure ??= e;
+          return;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(revalidateReadConcurrency, todo.length) }, reader));
+    if (readFailure !== null) throw readFailure;
     let added = 0;
     for (const f of fresh) { for (const sha of f.shas) relive.add(sha); added += f.shas.length; }
     if (added) relive.seal();
     for (const f of fresh) ingestedAt.set(f.key, f.publishedAt);
-    if (added) console.log(`[cas-gc-s3] revalidate: +${added} chunk refs published since the live set was frozen`);
+    // Only a revalidation that got this far moves the clock: one that failed
+    // part way leaves the next to read from the older point again.
+    lastReadAt = readAt;
+    if (mode === 'full') lastFullReadMs = startedMs;
+    if (added) console.log(`[cas-gc-s3] revalidate (${mode}, ${now.length} manifests read): +${added} chunk refs published since the live set was frozen`);
     return relive;
   };
   // 2b) TRASH PURGE, BEFORE the chunk pass. Same live set, same revalidation,
@@ -1932,6 +2368,7 @@ async function runCasChunkGcInner(
   const trash: Partial<CasGcResult> = {};
   if (opts.dryRun || await trashPurgeEnabled()) {
     let tScanned = 0, tPurgeable = 0, tPurgeableBytes = 0, tPurged = 0, tPurgedBytes = 0;
+    const trashMinAgeDays = clampTrashMinAgeDays(await sweepKnob('CAS_TRASH_PURGE_MIN_AGE_DAYS', TRASH_PURGE_MIN_AGE_DAYS, 30));
     let tStop: string | undefined;
     const now = Date.now();
     let lastPurgeRevalidateAt = 0;
@@ -1996,7 +2433,7 @@ async function runCasChunkGcInner(
             tScanned++;
             const sha = key.slice(key.lastIndexOf('/') + 1);
             const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
-            if (!trashPurgeable({ sha, lastModifiedMs: lm }, (x) => live.has(x) || relive.has(x), now)) continue;
+            if (!trashPurgeable({ sha, lastModifiedMs: lm }, (x) => live.has(x) || relive.has(x), now, trashMinAgeDays)) continue;
             const size = typeof obj.size === 'number' ? obj.size : 0;
             tPurgeable++; tPurgeableBytes += size;
             pending.push({ key, sha, size });
@@ -2021,7 +2458,7 @@ async function runCasChunkGcInner(
       trashScanned: tScanned, trashPurgeable: tPurgeable, trashPurgeableBytes: tPurgeableBytes,
       trashPurged: tPurged, trashPurgedBytes: tPurgedBytes, ...(tStop ? { trashStop: tStop } : {}),
     });
-    console.log(`[cas-gc-s3] trash ${opts.dryRun ? 'DRY-RUN' : 'purge'}: scanned=${tScanned} purgeable=${tPurgeable} `
+    console.log(`[cas-gc-s3] trash ${opts.dryRun ? 'DRY-RUN' : 'purge'}: min_age=${trashMinAgeDays}d scanned=${tScanned} purgeable=${tPurgeable} `
       + `(${(tPurgeableBytes / (1 << 30)).toFixed(2)} GiB) purged=${tPurged} (${(tPurgedBytes / (1 << 30)).toFixed(2)} GiB)`
       + (tStop ? ` | STOPPED: ${tStop}` : ''));
   }
@@ -2035,12 +2472,11 @@ async function runCasChunkGcInner(
   // could never reach phase 4 at all, and nothing had been reclaimed since
   // ~09-20. A flush holds at most ORPHAN_FLUSH_AT keys; memory no longer scales
   // with the bucket.
-  const orphanKeys: string[] = [];
-  const orphanSizes: number[] = [];
   // The mtime each orphan had WHEN IT WAS JUDGED. quarantineChunk re-reads the
   // object's mtime in the instant before it deletes and refuses on any change,
-  // so this array is what turns "was an orphan hours ago" into "still is".
-  const orphanMtimes: number[] = [];
+  // so the per-worker `mtimes` array is what turns "was an orphan hours ago"
+  // into "still is".
+  type OrphanBuf = { keys: string[]; sizes: number[]; mtimes: number[] };
   let scanned = 0, skippedFresh = 0, bytesOrphan = 0, orphansTotal = 0;
 
   // 4) QUARANTINE (unless dry-run), bounded concurrency.
@@ -2106,146 +2542,254 @@ async function runCasChunkGcInner(
     if (stop) finalDeleteStop ??= stop;
     return stop;
   };
-  // Quarantine what the listing has classified so far, then forget it.
-  const flush = async (): Promise<string | undefined> => {
-    if (!orphanKeys.length) return undefined;
+  // ONE revalidation at a time, shared by every shard worker. Each batch still
+  // revalidates before it moves anything (casGC.revalidate.test.ts): it joins
+  // the read in flight, or reuses one that finished under REVALIDATE_REUSE_MS
+  // ago, which is fresher than the single-worker sweep ever was (a batch moved
+  // for ~25 s after its own read). N workers do not mean N reads: the full read
+  // stays once per REVALIDATE_FULL_EVERY_MS and the rest are deltas.
+  // One worker (the default) revalidates before every batch exactly as the
+  // sequential pass did: sharing only exists between workers.
+  const shardWorkers = shardWorkersOverride ?? await sweepKnob('CAS_SWEEP_SHARD_WORKERS', 1, 32);
+  const reuseMs = shardWorkers > 1 ? revalidateReuseMs : 0;
+  let revalidating: Promise<{ has(sha: string): boolean }> | null = null;
+  let revalidatedAt = 0;
+  const batchRevalidate = (): Promise<{ has(sha: string): boolean }> => {
+    if (revalidating) return revalidating;
+    if (Date.now() - revalidatedAt < reuseMs) return Promise.resolve(relive);
+    revalidating = revalidate()
+      .then((r) => { revalidatedAt = Date.now(); return r; })
+      .finally(() => { revalidating = null; });
+    return revalidating;
+  };
+  // storage.cas_quarantine_copy_concurrency, as this process has it: the oneshot
+  // loads config once, so a change reaches the next run, not this one. With
+  // storage.cas_sweep_autothrottle on it is a ceiling under one controller that
+  // every shard worker shares: the throttle belongs to the bucket, not to a
+  // worker, so one SlowDown slows them all. Off, nothing below reads a clock.
+  const readCopyCeiling = async (): Promise<number> => copyCeilingOverride?.()
+    ?? sweepKnob('CAS_QUARANTINE_COPY_CONCURRENCY', QUARANTINE_COPY_CONCURRENCY, 128);
+  let copyCeiling = await readCopyCeiling();
+  const copyThrottle: { state: CopyThrottle } | null = (autothrottleOverride ?? await sweepFlag('CAS_SWEEP_AUTOTHROTTLE'))
+    ? { state: newCopyThrottle(copyCeiling) } : null;
+  // Quarantine what one worker's listing has classified so far, then forget it.
+  const flush = async (buf: OrphanBuf): Promise<string | undefined> => {
+    if (!buf.keys.length) return undefined;
     // Copied-and-checked sources, deleted once per batch in one DeleteObjects.
     const toDelete: Array<{ key: string; size: number }> = [];
-    let deletedHere = 0, deletedBytesHere = 0;
+    let ceiling = copyCeiling = await readCopyCeiling();
+    const meter: CopyMeter | undefined = copyThrottle ? { copyMs: [], throttled: 0 } : undefined;
+    let batchEpoch = 0;
     const res = await quarantineInBatches({
-      keys: orphanKeys, sizes: orphanSizes,
+      keys: buf.keys, sizes: buf.sizes,
       gate: async () => {
+        // Per batch, not per flush: a 50,000-key flush lasts ~16 min at 50/s, too
+        // slow to be a brake. A lowered knob reaches every worker within a batch.
+        ceiling = copyCeiling = await readCopyCeiling();
         const durationStop = sweepDurationAbort(t0);
         if (durationStop) return { ok: false, reason: durationStop };
         const leaseStop = leaseGuard?.stopReason();
         if (leaseStop) return { ok: false, reason: leaseStop };
         return fleetCanReadQuarantine();
       },
-      revalidate,
+      revalidate: batchRevalidate,
       move: async (key, size, idx) => {
         const ok = await quarantineChunkCopyOnly(defClient, key, trashPrefix, cfg,
-          orphanMtimes[idx] ?? null, finalDeleteFence);
+          buf.mtimes[idx] ?? null, finalDeleteFence, meter);
         if (ok) toDelete.push({ key, size });
         return ok;
       },
       afterBatch: async () => {
-        if (!toDelete.length) return undefined;
-        // The final fence, once per batch: a sweep past its duration or without
-        // its lease deletes nothing more (the copies in trash are harmless).
-        const fence = finalDeleteFence();
-        if (fence) { toDelete.length = 0; return fence; }
-        for (let i = 0; i < toDelete.length; i += 1000) {
-          const slice = toDelete.slice(i, i + 1000);
-          try {
-            const r = await deleteObjectsBatch(cfg, slice.map((d) => d.key));
-            const failed = new Set(r.errors.map((e) => e.slice(0, e.lastIndexOf(': '))));
-            for (const d of slice) if (!failed.has(d.key)) { deletedHere++; deletedBytesHere += d.size; }
-            if (r.errors.length) console.warn(`[cas-gc-s3] quarantine delete: ${r.errors.length} refused, e.g. ${r.errors[0]}`);
-          } catch (e: any) {
-            // Sources stay in chunks/ with a copy in trash: a duplicate, not a
-            // loss. The next sweep classifies them again.
-            console.warn(`[cas-gc-s3] quarantine delete batch failed: ${e?.message ?? e}`);
+        try {
+          if (!toDelete.length) return undefined;
+          // The final fence, once per batch: a sweep past its duration or without
+          // its lease deletes nothing more (the copies in trash are harmless).
+          const fence = finalDeleteFence();
+          if (fence) { toDelete.length = 0; return fence; }
+          for (let i = 0; i < toDelete.length; i += 1000) {
+            const slice = toDelete.slice(i, i + 1000);
+            try {
+              const r = await deleteObjectsBatch(cfg, slice.map((d) => d.key));
+              const failed = new Set(r.errors.map((e) => e.slice(0, e.lastIndexOf(': '))));
+              // Per batch, not per flush: a flush is 50,000 orphans, so counting
+              // here is what stops the shard line's rate reading low mid-flush.
+              for (const d of slice) if (!failed.has(d.key)) { freed++; bytesFreed += d.size; }
+              if (r.errors.length) console.warn(`[cas-gc-s3] quarantine delete: ${r.errors.length} refused, e.g. ${r.errors[0]}`);
+              if (meter) meter.throttled += r.errors.filter(s3ThrottleSignal).length;
+            } catch (e: any) {
+              // Sources stay in chunks/ with a copy in trash: a duplicate, not a
+              // loss. The next sweep classifies them again.
+              console.warn(`[cas-gc-s3] quarantine delete batch failed: ${e?.message ?? e}`);
+              if (meter && s3ThrottleSignal(String(e?.message ?? e))) meter.throttled++;
+            }
+          }
+          toDelete.length = 0;
+          return undefined;
+        } finally {
+          if (copyThrottle && meter) {
+            copyThrottle.state = nextCopyThrottle(copyThrottle.state, {
+              epoch: batchEpoch, copies: meter.copyMs.length, throttled: meter.throttled,
+              medianCopyMs: medianCopyMs(meter.copyMs),
+            }, ceiling);
+            meter.copyMs.length = 0; meter.throttled = 0;
           }
         }
-        toDelete.length = 0;
-        return undefined;
       },
       batchSize: QUARANTINE_COPY_BATCH,
-      concurrency: QUARANTINE_COPY_CONCURRENCY,
+      concurrency: copyThrottle
+        ? () => { batchEpoch = copyThrottle.state.epoch; return Math.min(copyThrottle.state.concurrency, ceiling); }
+        : () => ceiling,
     });
-    freed += deletedHere;
     skippedRelive += res.skippedRelive;
-    bytesFreed += deletedBytesHere;
-    orphanKeys.length = 0; orphanSizes.length = 0; orphanMtimes.length = 0;
+    buf.keys.length = 0; buf.sizes.length = 0; buf.mtimes.length = 0;
     return mergeQuarantineStop(res.stoppedBy, finalDeleteStop);
   };
 
-  // RESUMABLE. A night that stops on its duration budget, its lease or memory
-  // keeps what it moved, and the next night starts after the last key whose
-  // flush completed instead of at the top of a keyspace it already cleaned.
-  // The cursor only advances after a flush SUCCEEDS, so a stop between flushes
-  // re-lists (and re-judges) the unflushed tail. Skipping a range can only
-  // delay reclaim; it can never mark a live chunk.
-  let startAfter: string | undefined = opts.dryRun ? undefined : (await readSweepCursor(defClient, cfg)) ?? undefined;
-  if (startAfter) console.log(`[cas-gc-s3] resuming after ${startAfter}`);
-  let lastKey: string | undefined;
-  let reachedEnd = false;
-  // Nothing moved yet: the pre-streaming contract, a clean "nothing deleted"
-  // abort. Something moved: a partial run, reported like a phase-4 stop.
-  const stopListing = (stop: string): CasGcResult | null => {
-    if (freed === 0) {
-      return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, ...trash,
+  // SHARDED AND RESUMABLE. Chunk keys are <prefix>/chunks/<sha[:2]>/<sha>, so
+  // the 256 two-hex shards partition the store exactly, and storage.
+  // cas_sweep_shard_workers of them are listed and quarantined at once. Prod
+  // 2026-11-05: ONE sequential listing with one 24-wide quarantine moved ~35
+  // objects/s, the cursor crossed 1/256 of the keyspace in 8.5 h, and 308 M
+  // orphans (~86 TB of a 145 TB chunk store) had piled up behind it while
+  // stop-snapshots added ~170/s. Every decision is unchanged: the same
+  // classification, the same per-batch gate, revalidation, mtime re-check and
+  // final fence; only how many shards move at once.
+  //
+  // A night that stops on its duration budget, its lease or memory keeps what
+  // it moved, and the next night resumes each shard after its last completed
+  // flush (and skips the shards it finished). A shard's position only advances
+  // after a flush SUCCEEDS, so a stop between flushes re-lists (and re-judges)
+  // the unflushed tail. Skipping a range can only delay reclaim; it can never
+  // mark a live chunk.
+  const cursor: SweepCursorState = opts.dryRun ? new Map() : await readSweepCursor(defClient, cfg, chunkPrefix);
+  const partial = CHUNK_SHARDS.filter((x) => typeof cursor.get(x) === 'string');
+  const queue = [...partial, ...CHUNK_SHARDS.filter((x) => !cursor.has(x))];
+  const doneAtStart = CHUNK_SHARDS.length - queue.length;
+  // Where each shard began and how far this run listed it: how much of the
+  // keyspace the run's counts stand for, which is what lets the report scale
+  // skippedFresh up to the whole store.
+  const passFrom = new Map(cursor);
+  const passTo = new Map<string, string | true>();
+  if (doneAtStart || partial.length) {
+    console.log(`[cas-gc-s3] resuming: ${doneAtStart} of 256 shards already swept this pass, ${partial.length} part way (${partial.join(',')})`);
+  }
+  let cursorWrite: Promise<void> = Promise.resolve();
+  const saveCursor = (): Promise<void> => {
+    cursorWrite = cursorWrite.then(() => writeSweepCursor(defClient, cfg, cursor, chunkPrefix));
+    return cursorWrite;
+  };
+  // The first stop wins and every worker stands down at its next check. Where
+  // it came from decides how a run that moved nothing reports it (below).
+  let stop: string | undefined;
+  let stopFrom: 'listing' | 'list-error' | 'flush' | undefined;
+  const halt = (why: string, from: 'listing' | 'list-error' | 'flush') => { if (!stop) { stop = why; stopFrom = from; } };
+  const passT0 = Date.now();
+  let shardsDone = doneAtStart;
+  let nextShard = 0;
+  const shardWorker = async () => {
+    const buf: OrphanBuf = { keys: [], sizes: [], mtimes: [] };
+    while (!stop) {
+      const i = nextShard++;
+      if (i >= queue.length) return;
+      const shard = queue[i]!;
+      const shardKeys = `${chunkPrefix}${shard}/`;
+      const resumeAt = cursor.get(shard);
+      // Listed under chunkPrefix itself (vol/gc.test.ts pins every LIST in this
+      // file to chunkPrefix or trashPrefix), starting just before this shard's
+      // first key, or after its last completed flush, and stopping at the first
+      // key past it. startAfter, not a continuation token: a flush can pause
+      // the listing for minutes, and a key survives that where a token may not.
+      let after: string = typeof resumeAt === 'string' ? resumeAt : `${chunkPrefix}${shard}`;
+      let lastKey: string | undefined;
+      try {
+        for (;;) {
+          if (stop) return;
+          const durationStop = sweepDurationAbort(t0);
+          if (durationStop) { halt(durationStop, 'listing'); return; }
+          // The listing holds almost nothing, so this guards against the REST
+          // of the CP walking toward the limit while the sweep holds its lease.
+          const mem = sweepMemoryAbort(await readOwnMemory());
+          if (mem) { halt(mem, 'listing'); return; }
+          const page: any = await defClient.list({ prefix: chunkPrefix, maxKeys: 1000, startAfter: after });
+          const contents: any[] = page?.contents ?? [];
+          let leftShard = false;
+          for (const obj of contents) {
+            const key: string = obj.key;
+            if (!key.startsWith(shardKeys)) { leftShard = true; break; }
+            scanned++;
+            lastKey = key;
+            const sha = key.slice(key.lastIndexOf('/') + 1);
+            if (live.has(sha)) continue; // referenced — keep
+            const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
+            // Unknown/parse-failed mtime → treat as fresh (keep). Never delete on
+            // missing metadata.
+            if (!Number.isFinite(lm) || lm > cutoff) { skippedFresh++; continue; }
+            const size = typeof obj.size === 'number' ? obj.size : 0;
+            orphansTotal++;
+            bytesOrphan += size;
+            if (opts.dryRun) continue; // a dry run counts; it holds nothing
+            buf.keys.push(key);
+            buf.sizes.push(size);
+            buf.mtimes.push(lm);
+          }
+          if (lastKey) passTo.set(shard, lastKey);
+          if (!opts.dryRun && buf.keys.length >= orphanFlushAt) {
+            const fstop = await flush(buf);
+            if (fstop) { halt(fstop, 'flush'); return; }
+            if (lastKey) { cursor.set(shard, lastKey); await saveCursor(); }
+          }
+          if (leftShard || !page?.isTruncated || !contents.length) break;
+          after = contents[contents.length - 1].key;
+        }
+      } catch (e: any) {
+        halt(`bucket LIST failed (abort, fail-closed): ${e?.message ?? e}`, 'list-error');
+        return;
+      }
+      if (opts.dryRun) { shardsDone++; continue; }
+      if (stop) return;
+      const fstop = await flush(buf);
+      if (fstop) { halt(fstop, 'flush'); return; }
+      cursor.set(shard, true);
+      passTo.set(shard, true);
+      await saveCursor();
+      shardsDone++;
+      const s = (Date.now() - passT0) / 1000;
+      console.log(`[cas-gc-s3] shard ${shard} swept: pass ${shardsDone}/256 | this run scanned=${scanned} moved=${freed} `
+        + `(${(bytesFreed / (1 << 30)).toFixed(1)} GiB, ${s > 0 ? Math.round(freed / s) : 0}/s) `
+        + `copy=${copyThrottle ? copyThrottle.state.concurrency : copyCeiling}/${copyCeiling}`);
+    }
+  };
+  const workers = Math.max(1, Math.min(queue.length, shardWorkers));
+  if (queue.length) console.log(`[cas-gc-s3] chunk pass: ${queue.length} shard(s) to sweep, ${workers} at a time`);
+  await Promise.all(Array.from({ length: workers }, shardWorker));
+  await cursorWrite;
+  const reachedEnd = !stop && CHUNK_SHARDS.every((x) => cursor.get(x) === true);
+  // A clean end restarts the next run at the top of the keyspace.
+  if (!opts.dryRun && reachedEnd) await writeSweepCursor(defClient, cfg, null, chunkPrefix);
+  const pass: SweepPassProgress = {
+    resumed: passFrom.size > 0, shardsDone, complete: reachedEnd,
+    keyspaceSwept: CHUNK_SHARDS.reduce((n, x) => n + keyspaceSpan(passFrom.get(x), passTo.get(x)), 0),
+    moveMs: Date.now() - passT0,
+  };
+  if (stop) {
+    if (freed === 0 && stopFrom === 'listing') {
+      // Nothing moved yet: the pre-streaming contract, a clean "nothing deleted" abort.
+      return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, skippedFresh, ...trash, pass,
         reason: `${stop} — stopped after ${scanned} objects listed, nothing deleted; next run retries`,
         ms: Date.now() - t0 };
     }
+    if (freed === 0 && stopFrom === 'list-error') {
+      return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, skippedFresh, ...trash, pass, reason: stop, ms: Date.now() - t0 };
+    }
+    // Something moved: a partial run, reported like a phase-4 stop.
     gateStop = stop;
-    return null;
-  };
-  try {
-    for (;;) {
-      const durationStop = sweepDurationAbort(t0);
-      if (durationStop) {
-        const r = stopListing(durationStop);
-        if (r) return r;
-        break;
-      }
-      // The listing holds almost nothing now, so this guards against the REST
-      // of the CP walking toward the limit while the sweep holds its lease.
-      const stop = sweepMemoryAbort(await readOwnMemory());
-      if (stop) {
-        const r = stopListing(stop);
-        if (r) return r;
-        break;
-      }
-      // startAfter, not a continuation token: a flush can pause the listing
-      // for minutes, and a key survives that where an opaque token may not.
-      const page: any = await defClient.list({ prefix: chunkPrefix, maxKeys: 1000, ...(startAfter ? { startAfter } : {}) });
-      const contents: any[] = page?.contents ?? [];
-      for (const obj of contents) {
-        const key: string = obj.key;
-        scanned++;
-        const sha = key.slice(key.lastIndexOf('/') + 1);
-        if (live.has(sha)) continue; // referenced — keep
-        const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
-        // Unknown/parse-failed mtime → treat as fresh (keep). Never delete on
-        // missing metadata.
-        if (!Number.isFinite(lm) || lm > cutoff) { skippedFresh++; continue; }
-        const size = typeof obj.size === 'number' ? obj.size : 0;
-        orphansTotal++;
-        bytesOrphan += size;
-        if (opts.dryRun) continue; // a dry run counts; it holds nothing
-        orphanKeys.push(key);
-        orphanSizes.push(size);
-        orphanMtimes.push(lm);
-      }
-      if (contents.length) lastKey = contents[contents.length - 1].key;
-      if (!opts.dryRun && orphanKeys.length >= orphanFlushAt) {
-        const fstop = await flush();
-        if (fstop) { gateStop = fstop; break; }
-        if (lastKey) await writeSweepCursor(defClient, cfg, lastKey);
-      }
-      if (!page?.isTruncated || !contents.length) { reachedEnd = true; break; }
-      startAfter = lastKey;
-    }
-  } catch (e: any) {
-    const why = `bucket LIST failed (abort, fail-closed): ${e?.message ?? e}`;
-    if (freed === 0) {
-      return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, ...trash, reason: why, ms: Date.now() - t0 };
-    }
-    gateStop = why;
-  }
-  if (!opts.dryRun && !gateStop) {
-    const fstop = await flush();
-    if (fstop) gateStop = fstop;
-    // A clean end restarts the next run at the top of the keyspace.
-    else if (reachedEnd) await writeSweepCursor(defClient, cfg, null);
   }
   if (!opts.dryRun && gateStop && freed === 0) {
     const stopKind = quarantineStopKind(gateStop);
     return {
       ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
       orphans: orphansTotal, skippedFresh, skippedRelive, bytesOrphan,
-      otherBuckets: [...otherBuckets], ...trash,
+      otherBuckets: [...otherBuckets], ...trash, pass,
       reason: stopKind === 'duration' || stopKind === 'lease' || stopKind === 'memory'
         ? gateStop : `quarantine gate closed: ${gateStop}`,
       ms: Date.now() - t0,
@@ -2266,6 +2810,8 @@ async function runCasChunkGcInner(
     bytesFreed,
     otherBuckets: [...otherBuckets],
     ...trash,
+    ...(gateStop ? { stop: gateStop } : {}),
+    pass,
     ms: Date.now() - t0,
   };
   console.log(
@@ -2281,11 +2827,16 @@ async function runCasChunkGcInner(
   // to go fix. Reported here because the ran=true path never reaches reportAbort.
   if (gateStop) {
     if (quarantineStopKind(gateStop) === 'duration') {
+      // With catch-up on, the cap is how a long pass hands over to the next run,
+      // twice a day for as long as the backlog lasts: a mitigation doing its job
+      // reports a warning (capabilityLoss.ts). Whether it is keeping up is what
+      // cas.gc.behind answers, and that one pages.
       capabilityLost('cas.gc.duration',
         `the S3 chunk sweep exceeded its safe runtime and stopped part way (${freed} of ${orphansTotal} moved): `
         + `${gateStop}. A run beyond this deadline outlives the LastModified refresh safety budget; investigate `
         + 'bucket LIST latency or backlog before increasing any limit.',
-        { reason: gateStop, moved: freed, planned: orphansTotal });
+        { reason: gateStop, moved: freed, planned: orphansTotal },
+        await sweepFlag('CAS_SWEEP_CATCHUP') ? 'warning' : 'error');
     } else if (quarantineStopKind(gateStop) === 'lease') {
       capabilityLost('cas.gc.lease',
         `the S3 chunk sweep stopped after losing its database lease (${freed} of ${orphansTotal} moved): `
@@ -2409,6 +2960,25 @@ async function chunkStoreIsEmpty(cfg: S3Cfg): Promise<boolean | null> {
 const BENIGN_ABORT = new RegExp(
   `another cas sweep is already running|${EMPTY_NAMESPACE_REASON.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
 );
+
+/** How a run ended, for the catch-up backoff (casSweepAutopilot.ts). Null = it threw. */
+export function sweepRunOutcome(res: Pick<CasGcResult, 'ran' | 'reason' | 'stop'> | null): SweepRunOutcome {
+  if (!res) return 'failed';
+  if (!res.ran) return BENIGN_ABORT.test(res.reason ?? '') ? 'benign' : 'failed';
+  return !res.stop || quarantineStopKind(res.stop) === 'duration' ? 'clean' : 'failed';
+}
+
+/**
+ * Is a pass part way? One GET of the cursor object. A clean end clears the
+ * cursor, so progress in it means unfinished work; a cursor that cannot be read
+ * answers no, and the worst that costs is waiting for the daily run.
+ */
+export async function sweepPassIncomplete(): Promise<boolean> {
+  const cfg = s3Cfg();
+  if (!cfg) return false;
+  const chunkPrefix = cfg.prefix ? `${cfg.prefix}/chunks/` : 'chunks/';
+  return (await readSweepCursor(makeClient(cfg), cfg, chunkPrefix)).size > 0;
+}
 
 /**
  * One scheduled sweep, reported exactly as the in-process tick reports it.

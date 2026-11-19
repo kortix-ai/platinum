@@ -1,0 +1,185 @@
+{
+  "id": "2026-10-24-host-command-fence-native-coverage",
+  "result": "PASS",
+  "qualification": "native_component_correctness_only",
+  "score": null,
+  "timing_credit": false,
+  "production_code_changed": false,
+  "source_baseline": "cf382a79f7b071e4fe887af63aeb3d0804366a9e",
+  "source_sha256": {
+    "apps/api/src/commandLongPoll.int.test.ts": "35cc84ca39c8640bb73b4add921ec60d9d8981f17308e2365070461e3d283e67",
+    "apps/api/src/hostCommandClaim.int.test.ts": "8a43ec41aa1dba64d06d807466111dd8c6f9a20aed9908e40e3c657403689573"
+  },
+  "claim_source_sha256": "d70cbd31f8e3be3be220e9ed6397a82a75227c75c52f706cc51fe8fb89cff9ab",
+  "owning_suites": {
+    "command": [
+      "bash",
+      "--noprofile",
+      "--norc",
+      "-c",
+      "bun --no-env-file test src/hostCommandClaim.int.test.ts && bun --no-env-file test src/commandLongPoll.int.test.ts"
+    ],
+    "runtime": "Linux arm64 Bun1.4.2, PostgreSQL16.15; locked images inarchive",
+    "test_cases_passed": 20,
+    "test_cases_failed": 0,
+    "test_cases_skipped": 0,
+    "separate_bun_processes": true,
+    "before": {
+      "commands": 0,
+      "hosts": 0,
+      "sandboxes": 0,
+      "templates": 0,
+      "orgs": 0,
+      "watermarks": 0,
+      "deletions": 0
+    },
+    "after": {
+      "commands": 0,
+      "hosts": 0,
+      "sandboxes": 0,
+      "templates": 0,
+      "orgs": 0,
+      "watermarks": 0,
+      "deletions": 0
+    },
+    "receipt_member": "parent-owning-after-cleanup/result.json"
+  },
+  "consumer_boundary": {
+    "behavior": [
+      "tied backup/delete/post-delete commands ordered byID",
+      "same-sandbox previous-host delete cannot fence current-host work",
+      "host-wide CAS collection withNULLsandbox bypasses sandbox fence"
+    ],
+    "positive_native_phases": 3,
+    "pre_ack_persisted_readbacks": 5,
+    "wrong_host_barrier_mutant": "EXPECTED_CONSUMER_ASSERTION_FAIL",
+    "receipt_member": "consumer-boundary-native/result.json",
+    "regression_assertion_body_unchanged_after_teardown_fix": true
+  },
+  "fixture_cleanup_bug": {
+    "before": "native20casespassed butindependent cleanupassertionFAILED:52retained sandbox_deletions across2fixtureorgs",
+    "first_receipt_member": "parent-owning/result.json",
+    "first_history_rows_member": "parent-owning/residual-ledger-52.json",
+    "fix": "Both owning suites delete onlytheir organization-owned sandbox_deletions AFTER all sandbox deletes and cleanupOrg; production retention untouched",
+    "after": "separate native rununderchanged teardown:20pass/0skip/all7fixturecounts0",
+    "original_failure_retained": true
+  },
+  "reference_calibration": {
+    "result": "TIMING_UNQUALIFIED",
+    "score": null,
+    "controller_runs": 1,
+    "planned_windows": 16,
+    "executed_windows": 2,
+    "complete_windows": 1,
+    "complete_pairs": 0,
+    "quiet_control_windows": 0,
+    "candidate_windows": 0,
+    "retries": 0,
+    "first_failure": {
+      "slot": "score/claim/161/1",
+      "dispatch_lag_us": 61980,
+      "fixed_guard_us": 50000,
+      "native_claim_issued_for_failed_slot": false
+    },
+    "window2_metric_slots": {
+      "claim": {
+        "planned": 600,
+        "done": 323,
+        "errors": 1,
+        "missing": 276,
+        "p95ScheduledUs": null
+      },
+      "enqueue": {
+        "planned": 600,
+        "done": 322,
+        "errors": 0,
+        "missing": 278,
+        "p95ScheduledUs": null
+      },
+      "completion": {
+        "planned": 600,
+        "done": 309,
+        "errors": 0,
+        "missing": 291,
+        "p95ScheduledUs": null
+      }
+    },
+    "reference_window1_observations_only": {
+      "claim": {
+        "planned": 600,
+        "attempted": 600,
+        "done": 600,
+        "errors": 0,
+        "missing": 0,
+        "p95ScheduledUs": 27225,
+        "p95ServiceUs": 22696,
+        "p95DispatchLagUs": 6643
+      },
+      "enqueue": {
+        "planned": 600,
+        "attempted": 600,
+        "done": 600,
+        "errors": 0,
+        "missing": 0,
+        "p95ScheduledUs": 14267,
+        "p95ServiceUs": 7669,
+        "p95DispatchLagUs": 7589
+      },
+      "completion": {
+        "planned": 600,
+        "attempted": 600,
+        "done": 600,
+        "errors": 0,
+        "missing": 0,
+        "p95ScheduledUs": 13040,
+        "p95ServiceUs": 7198,
+        "p95DispatchLagUs": 7135
+      }
+    },
+    "unscored_drain_polls_still_required": 40,
+    "min_pgdata_free_bytes": 415633408,
+    "first_failure_stops_candidates": true,
+    "claims_withheld": [
+      "A/A precision",
+      "enqueue nonregression",
+      "completion nonregression",
+      "latency win",
+      "live host/fleet or guest completion"
+    ],
+    "receipt_member": "load-rig/calibration-outcome.json"
+  },
+  "diagnostic_index_decision": {
+    "decision": "WITHHELD_NO_QUALIFIED_TIMING",
+    "candidate": "partial unfinished host/sandbox/created_at/id index; nonunique, noINCLUDE",
+    "query_schema_migration_changes": false,
+    "buffers_and_writer_WAL": "diagnostic only, notlatency ornonregression proof",
+    "receipt_member": "fence-index-diagnostic/decision-report.json"
+  },
+  "registry": {
+    "journeys": 32,
+    "focused_suites": 44,
+    "explicit_gaps": 21,
+    "receipt_member": "parent-flow-contract.json"
+  },
+  "runtime_cleanup": {
+    "remaining_owned_resources": 0,
+    "all_final_fixture_counts_zero": true,
+    "receipt_member": "parent-runtime-cleanup.json"
+  },
+  "scope_limits": [
+    "No full native definition bank or eight-load matrix executed orqualified.",
+    "No product index/query/schema/migration edit or candidate timing.",
+    "Native direct claims do not prove guest/fleet execution.",
+    "First parser failure cause remainsUNKNOWN; subsequent readbacks are notfailure-time captures.",
+    "Human dashboard QA blocked bymissing dedicatedcredentials andbypass; no QA resources orpersonalCLI fallback.",
+    "No historical C8rescore, runtime pin/profile changes, sharedDev/Production load orweb/panel/password changes."
+  ],
+  "evidence": {
+    "archive": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-host-command-fence-evidence.tar.xz",
+    "sha256": "5b775d44f81bfcc8099ba4fe439fe6561a5f6623eba1ddce928fc184080cd495",
+    "bytes": 10766540,
+    "member_files": 760,
+    "member_bytes": 65139682,
+    "manifest": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-host-command-fence-evidence.manifest.json"
+  }
+}

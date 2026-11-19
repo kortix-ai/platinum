@@ -1,0 +1,298 @@
+{
+  "schema_version": 1,
+  "observed_at": "2026-10-25T23:58:35Z",
+  "scope": "Local source-bound capture/report/image validation and isolated SDK TLS prerequisites; not a passing live cohort or Platinum speed improvement",
+  "source": {
+    "timing_code": "aa8e24fcd4ebaffc8baa43684037663c355af822",
+    "retry_counter_test_fix": "f86830a2efc37f46c71e00df314712bd5b45e905",
+    "latest_main_at_validation": "cd8e1ffdca34e0e358c2a1489f68918a9a3cd662",
+    "new_code_merged": false,
+    "new_producer_or_SUT_installed": false
+  },
+  "validation": {
+    "giga_harness": {
+      "command": "python3 -m unittest discover -s verify/giga -p 'test_*.py'",
+      "tests": 592,
+      "seconds": 240.155,
+      "exit": 0
+    },
+    "affected_api_retry_file": {
+      "command": "bun --no-env-file test src/hostAgentRestartRetry.test.ts",
+      "runtime": "Bun1.3.14",
+      "tests": 28,
+      "failed": 0,
+      "seconds": 2.44,
+      "dotenv_loaded": false,
+      "production_retry_budget_ms_unchanged": 12000,
+      "production_retry_delay_ms_unchanged": 500
+    },
+    "focused_timing_publication": {
+      "tests": 90,
+      "seconds": 10.614,
+      "exit": 0
+    },
+    "real_retained_capture_to_report": {
+      "run_id": "ll-20261025T181504-a313",
+      "candidate_sha": "06582a35aa2b0dec1c5d9f9bba5d90b7bfd23d39",
+      "producer_archive_sha256": "201aa9435f6f4a84fc35985a5656a0ec11bf3855c84643c54c0dea92bca1acda",
+      "requested_instrument_sha256": "ce5e442ebd44e80c88b164fbcf1e101e290874abc032999a78ebb3feb94dc849",
+      "capture_sha256": "fc2c833c0cc040bf1f88c50ae59db00a3b4f0112893b44c825afdb5032c40ba2",
+      "recorded_jobs": 65,
+      "cohort_after_snapshot_present": false,
+      "native_verdict": "FAIL",
+      "report_status": "FAIL",
+      "performance_eligible": false,
+      "score": null,
+      "network_disabled_during_replay": true,
+      "timings": {
+        "unit": "ms",
+        "journey_id": "W1",
+        "comparison_eligible": false,
+        "loads": [
+          {
+            "load_id": "api-read-pressure",
+            "candidate": {
+              "n": 20,
+              "p50_ms": 3474.1089900489897,
+              "p95_ms": 4100.740270107053,
+              "qualified": false
+            },
+            "reference": null
+          },
+          {
+            "load_id": "file-io-pressure",
+            "candidate": null,
+            "reference": null
+          },
+          {
+            "load_id": "stop-snapshot-churn",
+            "candidate": null,
+            "reference": null
+          },
+          {
+            "load_id": "create-burst",
+            "candidate": null,
+            "reference": null
+          },
+          {
+            "load_id": "resume-burst",
+            "candidate": null,
+            "reference": null
+          },
+          {
+            "load_id": "cpu-contention",
+            "candidate": null,
+            "reference": null
+          },
+          {
+            "load_id": "tenant-contention",
+            "candidate": null,
+            "reference": null
+          },
+          {
+            "load_id": "mixed-arrivals-read-file",
+            "candidate": null,
+            "reference": null
+          }
+        ],
+        "operations": [
+          {
+            "load_id": "api-read-pressure",
+            "operation": "create",
+            "source": "case",
+            "n": 633,
+            "p50_ms": 807.845,
+            "p95_ms": 895.062
+          },
+          {
+            "load_id": "api-read-pressure",
+            "operation": "delete",
+            "source": "case",
+            "n": 633,
+            "p50_ms": 46.458,
+            "p95_ms": 106.058
+          },
+          {
+            "load_id": "api-read-pressure",
+            "operation": "exec",
+            "source": "case",
+            "n": 13339,
+            "p50_ms": 10.886,
+            "p95_ms": 58.84
+          },
+          {
+            "load_id": "api-read-pressure",
+            "operation": "fork",
+            "source": "case",
+            "n": 6,
+            "p50_ms": 40.732,
+            "p95_ms": 157.681
+          },
+          {
+            "load_id": "api-read-pressure",
+            "operation": "get",
+            "source": "case",
+            "n": 1996,
+            "p50_ms": 14.227,
+            "p95_ms": 47.062
+          },
+          {
+            "load_id": "api-read-pressure",
+            "operation": "list",
+            "source": "case",
+            "n": 12,
+            "p50_ms": 43.445,
+            "p95_ms": 147.543
+          },
+          {
+            "load_id": "api-read-pressure",
+            "operation": "start",
+            "source": "case",
+            "n": 313,
+            "p50_ms": 59.729,
+            "p95_ms": 125.515
+          },
+          {
+            "load_id": "api-read-pressure",
+            "operation": "stop",
+            "source": "case",
+            "n": 313,
+            "p50_ms": 381.677,
+            "p95_ms": 456.084
+          },
+          {
+            "load_id": "api-read-pressure",
+            "operation": "get",
+            "source": "load",
+            "n": 44803,
+            "p50_ms": 13.631,
+            "p95_ms": 42.117
+          },
+          {
+            "load_id": "api-read-pressure",
+            "operation": "list",
+            "source": "load",
+            "n": 44815,
+            "p50_ms": 13.17,
+            "p95_ms": 41.726
+          },
+          {
+            "load_id": "api-read-pressure",
+            "operation": "read",
+            "source": "load",
+            "n": 89588,
+            "p50_ms": 13.687,
+            "p95_ms": 40.327
+          },
+          {
+            "load_id": "api-read-pressure",
+            "operation": "process",
+            "source": "victim",
+            "n": 8978,
+            "p50_ms": 11.834,
+            "p95_ms": 33.178
+          }
+        ]
+      }
+    },
+    "actual_image_render": {
+      "github_markdown_api_succeeded": true,
+      "renderer": "Mermaid12.2.0",
+      "native_XY_charts": 4,
+      "font": "monospace",
+      "desktop": {
+        "viewport": 920,
+        "document_width": 920,
+        "heading": "Benchmaxxer \u00b7 FAIL",
+        "default_visible_charts": 1,
+        "raw_mermaid_nodes": 0,
+        "loading_placeholders": 0
+      },
+      "narrow_expanded": {
+        "viewport": 480,
+        "documentWidth": 480,
+        "charts": [
+          {
+            "title": "W1 E2E client journey p95 - diagnostic",
+            "painted": true,
+            "overflowText": []
+          },
+          {
+            "title": "API / case - API wall p95",
+            "painted": true,
+            "overflowText": []
+          },
+          {
+            "title": "API / load - API wall p95",
+            "painted": true,
+            "overflowText": []
+          },
+          {
+            "title": "API / victim - API wall p95",
+            "painted": true,
+            "overflowText": []
+          }
+        ]
+      },
+      "authenticated_private_github_UI_verified": false
+    },
+    "controlled_renderer_boundaries": {
+      "controlled_renderer_inputs_only": true,
+      "real_product_measurements": false,
+      "valid_measured_regression_stays_visible": true,
+      "benchmark_regression_status_stays_failure": true,
+      "correctness_failure_blocks_comparison": true,
+      "stale_source_blocks_comparison": true,
+      "boolean_metric_cannot_qualify": true
+    }
+  },
+  "first_native_CI_failures_retained": [
+    {
+      "pr": 1975,
+      "head": "e36c3a93a780012cfec7b798160b9b0bba8eb13f",
+      "job": "https://github.com/kortix-ai/platinum/actions/runs/40241858545/job/121315166276",
+      "suite": "test-guards",
+      "tests": 578,
+      "errors": 2,
+      "cause": "two implementation-forwarding fixtures were not real Run instances; deleted rather than adding production fake-object fallbacks",
+      "failed_head_rerun": false
+    },
+    {
+      "pr": 1976,
+      "head": "3c229dd9e4e209183e152ad011edcfcbfef90e9f",
+      "job": "https://github.com/kortix-ai/platinum/actions/runs/40242980565/job/121318565386",
+      "suite": "api-unit",
+      "affected_file": "src/hostAgentRestartRetry.test.ts",
+      "file_passed": 27,
+      "file_failed": 1,
+      "observed_wall_ms": 107,
+      "attempts_before_test_budget_exhaustion": 2,
+      "cause": "60ms test budget raced shared-runner scheduling; recovery counter test now isolates clock, without changing production retry semantics",
+      "failed_head_rerun": false
+    }
+  ],
+  "isolated_sdk_tls": {
+    "first_pinned_python_HTTPX_probe": "FAIL: certificate verification",
+    "Bun_TLS_probe": "401 with certificate validation enabled",
+    "after_private_trust_bundle_python_HTTPX_probe": "401 with certificate validation enabled",
+    "private_bundle_before_sha256": "9cc2a774b5198dcff14d9be1e66091f538975d867ce029a96bce15a55dfd730f",
+    "private_bundle_after_sha256": "e66030664a21463071871a9370b85821f4e3b56ffe44299011d56f38118127ed",
+    "global_or_canonical_sdk_modified": false,
+    "package_pins_changed": false,
+    "sandbox_creates": 0,
+    "production_mutations": 0
+  },
+  "qualification": {
+    "score": null,
+    "statistical_win": false,
+    "performance_win": false,
+    "fleet_qualified": false,
+    "production_effect_measured": false,
+    "guest_execution": false,
+    "code_shipped": false,
+    "local_component_qualified": false,
+    "native_reference_qualified": false,
+    "all_live_correctness_passed": false
+  },
+  "visibility": "Numeric/canonical timing projection and public source/digest metadata only; no private captures, credentials, guest bodies or provider secrets."
+}

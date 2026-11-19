@@ -20,7 +20,7 @@
 //
 // Real Postgres; owns its fixtures; cleaned after.
 
-import { expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll, afterEach } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeHost } from './test/factories';
@@ -61,26 +61,52 @@ async function reset() {
   await pg!`UPDATE hosts SET state = 'lost' WHERE state NOT IN ('lost','gone')`;
 }
 
-/** Place n sandboxes-worth of 4 GiB requests, counting winners per host. */
-async function lottery(n: number): Promise<Record<string, number>> {
+// A bun test timeout does NOT cancel the async body: the draws keep running and
+// keep reserving against whatever hosts exist, which is how a timed-out case once
+// leaked placements into the NEXT case ("Expected 0 Received 19"). Every draw
+// loop checks `aborted` and registers itself in `running`, so afterEach can stop
+// and drain it before the next case builds its fixture.
+let aborted = false;
+let running: Promise<unknown> | null = null;
+const DRAW_CONCURRENCY = 12;
+
+/** Place n sandboxes-worth of 4 GiB requests, counting winners per host.
+ *  Draws run DRAW_CONCURRENCY at a time: each one is several round trips, and
+ *  against a remote CI database 700 sequential draws exceeded the test timeout.
+ *  Every draw is reserved and then undone, so concurrent draws only perturb a
+ *  host by a few draws' worth of RAM (<0.02% of its total), far below the
+ *  margins the assertions are sized for. */
+function lottery(n: number): Promise<Record<string, number>> {
   const won: Record<string, number> = {};
-  for (let i = 0; i < n; i++) {
-    const p = await schedule({ cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0 });
-    if (p) {
-      won[p.hostId] = (won[p.hostId] ?? 0) + 1;
-      // schedule() reserves; undo it so each draw sees the same fixture state.
-      await pg!`UPDATE hosts SET cpu_allocated = cpu_allocated - 2,
-                  ram_allocated_mb = ram_allocated_mb - 4096,
-                  disk_allocated_gb = disk_allocated_gb - 20 WHERE id = ${p.hostId}`;
+  let next = 0;
+  const worker = async () => {
+    while (!aborted && next < n) {
+      next++;
+      const p = await schedule({ cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0 });
+      if (p) {
+        won[p.hostId] = (won[p.hostId] ?? 0) + 1;
+        // schedule() reserves; undo it so each draw sees the same fixture state.
+        await pg!`UPDATE hosts SET cpu_allocated = cpu_allocated - 2,
+                    ram_allocated_mb = ram_allocated_mb - 4096,
+                    disk_allocated_gb = disk_allocated_gb - 20 WHERE id = ${p.hostId}`;
+      }
     }
-  }
-  return won;
+  };
+  const run = Promise.all(Array.from({ length: Math.min(DRAW_CONCURRENCY, n) }, worker)).then(() => won);
+  running = run;
+  return run;
 }
 
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   await pg`UPDATE hosts SET state = 'lost' WHERE state NOT IN ('lost','gone')`;
+});
+afterEach(async () => {
+  if (!pg) return;
+  aborted = true;
+  try { await running?.catch(() => {}); } finally { aborted = false; running = null; }
+  for (const id of hostIds.splice(0)) await pg`DELETE FROM hosts WHERE id = ${id}`;
 });
 afterAll(async () => {
   if (!pg) return;
@@ -111,7 +137,7 @@ dbTest('THE PROD CASE: the RAM-freer host wins, even though it is busier on CPU'
   // so n=700 puts a tie 3.7 sd away (~1 in 10,000) and still runs in ~1.5s.
   const won = await lottery(700);
   expect((won[B] ?? 0)).toBeGreaterThan(won[A] ?? 0);
-});
+}, 60_000);
 
 dbTest('CPU still breaks ties when RAM is equal', async () => {
   await reset();

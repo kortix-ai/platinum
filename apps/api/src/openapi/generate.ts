@@ -19,6 +19,7 @@ import {
   RESPONSES,
   QUERY_PARAMS,
   HEADER_PARAMS,
+  WILDCARD_OPERATIONS,
 } from './registry';
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -68,6 +69,11 @@ function tagFor(path: string): string {
 // "METHOD /path" summary, so this can go stale but never wrong. Only routes
 // whose behavior has been verified end-to-end get an entry.
 const SUMMARIES: Record<string, string> = {
+  'POST /v1/inference/chat/completions': 'Create a chat completion (OpenAI-compatible)',
+  'GET /v1/inference/models':             'List models, with prices and capabilities',
+  'GET /v1/inference/usage':              'Inference usage: tokens, requests and cost',
+  'GET /v1/billing/events':               'Every charge, oldest first, on a resumable cursor (sandboxes and stored resources)',
+  'GET /v1/billing/volume-usage':         'Stored-resource usage: volumes, scratch disks, Worker storage, mount image pins',
   'POST /v1/sandboxes/{id}/exec':          'Run a command (argv, no shell)',
   'POST /v1/sandboxes/{id}/run-code':      'Run a code snippet (python | bash | node | sh)',
   'POST /v1/sandboxes/{id}/processes':                  'Start a managed process (outlives the request)',
@@ -79,6 +85,7 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/sandboxes/{id}/processes/{handle}/resize':  'Resize a PTY process’s window',
   'DELETE /v1/sandboxes/{id}/processes/{handle}':       'Kill a process (record retained)',
   'GET /v1/sandboxes/{id}/processes/{handle}/stream':   'Stream process output (SSE)',
+  'GET /v1/sandboxes/{id}/events':         'What happened to a sandbox (failed starts, retries, disk pressure), newest first',
   'GET /v1/sandboxes/{id}/terminal':       'Interactive terminal (WebSocket PTY)',
   'GET /v1/sandboxes/{id}/files':          'Download a file (raw bytes)',
   'PUT /v1/sandboxes/{id}/files':          'Upload a file (raw body, ?path= & ?mode=)',
@@ -111,6 +118,16 @@ export function liveOps(app: Hono<any>, hidden: string[] = []): LiveOp[] {
   const out: LiveOp[] = [];
   for (const r of (app as any).routes as Array<{ method: string; path: string }>) {
     const method = r.method.toUpperCase();
+    if (method === 'ALL') {
+      // A wildcard handler serving operations the registry names.
+      for (const op of WILDCARD_OPERATIONS[toOpenApiPath(r.path).path] ?? []) {
+        const [m, p] = op.split(' ');
+        if (seen.has(op) || hidden.some((h) => p === h || p.startsWith(h + '/'))) continue;
+        seen.add(op);
+        out.push({ method: m, path: p, params: [] });
+      }
+      continue;
+    }
     if (!HTTP_METHODS.has(method)) continue;
     const { path, params } = toOpenApiPath(r.path);
     if (!isApiRoute(path)) continue;

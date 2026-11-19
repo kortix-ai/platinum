@@ -59,29 +59,53 @@ func readHostTrust(path string) map[string]string {
 }
 
 // childEnv is base (the agent's environment) with the host-managed trust keys
-// brought up to date.
+// brought up to date, then a volume root's run env on top (runenv.go): the
+// create-time env from /run/pt/env, then the trust variables from
+// /run/pt/trust.env, which win over a caller's own value as they do on a
+// template clone.
 func childEnv(base []string) []string {
 	current := readHostTrust(hostEnvFile)
-	out := make([]string, 0, len(base)+len(current))
+	run := append(readRunEnv(runEnvFile()), readRunEnv(runTrustFile())...)
+	inRun := map[string]bool{}
+	for _, kv := range run {
+		inRun[kv[0]] = true
+	}
+	out := make([]string, 0, len(base)+len(current)+len(run))
 	for _, kv := range base {
 		k, v, _ := strings.Cut(kv, "=")
+		if inRun[k] {
+			continue // replaced below
+		}
 		if isHostTrustKey(k) {
 			if _, set := current[k]; set {
 				continue // replaced below
 			}
-			if hostTrustPaths[v] {
+			if hostTrustPaths[v] || isRunTrustPath(v) {
 				continue // the host revoked it
 			}
 		}
 		out = append(out, kv)
 	}
 	for _, k := range hostTrustKeys {
-		if v, ok := current[k]; ok {
+		if v, ok := current[k]; ok && !inRun[k] {
 			out = append(out, k+"="+v)
+		}
+	}
+	// The last assignment of a key wins: trust.env was read after env.
+	last := map[string]int{}
+	for i, kv := range run {
+		last[kv[0]] = i
+	}
+	for i, kv := range run {
+		if last[kv[0]] == i {
+			out = append(out, kv[0]+"="+kv[1])
 		}
 	}
 	return out
 }
+
+// isRunTrustPath reports a path the run_env CA install writes.
+func isRunTrustPath(v string) bool { return v == runCAPath() || v == runBundlePath() }
 
 func isHostTrustKey(k string) bool {
 	for _, t := range hostTrustKeys {

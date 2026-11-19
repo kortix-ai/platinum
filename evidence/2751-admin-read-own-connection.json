@@ -1,0 +1,66 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "admin-read-own-connection",
+ "pr": 2751,
+ "commit": "1e41e7269c77b4b9723246ce07ac4974c13d3260",
+ "claim": "The admin panel's cached aggregates (capacity.json states/rejections/hourly, capacity-plan.json, top-orgs.json, billing.json) refresh on a one-connection client of their own, not on the request pool.",
+ "metrics": [
+  {
+   "name": "prod: GET /v1/sandboxes/:id over 5 s in 20 min with the admin panel open",
+   "unit": "count",
+   "before": 56,
+   "n": 9120,
+   "where": "prod",
+   "window": "2026-11-04T22:26Z/22:46Z",
+   "source": "pt-cp journal (read-only) via regress/tick-scan.py: 56 of 9,120 GET /v1/sandboxes/:id over 5 s, 51 of them 5.03-5.2 s (the 5 s read hedge)"
+  },
+  {
+   "name": "prod: [db.silent] reports per hour",
+   "unit": "count",
+   "before": 106,
+   "n": 6,
+   "where": "prod",
+   "window": "2026-11-04T17:00Z/23:00Z",
+   "source": "pt-cp journal (read-only): 4, 11, 10, 21, 11 per hour 17:00-21:59, then 106 in the 22:00 hour; the 22:28-22:44 clusters every ~2.5 min name capacity.json's date_trunc('hour', created_at) histogram, 5-6.5 s into it, IO/AioIoCompletion"
+  },
+  {
+   "name": "prod: capacity.json 24-hour creation histogram",
+   "unit": "ms",
+   "before": 3980,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T22:52Z",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) on prod: 14,750 rows via sandboxes_template_created_pool_idx, each fetched from the heap for org_id, 7,015 pages read from disk"
+  }
+ ],
+ "tests": [
+  {
+   "id": "adminReadOwnConnection.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/adminReadOwnConnection.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the old admin.ts, capacity.json's waiting aggregates are platinum-cp-7763 twice (the request pool, side by side) and top-orgs.json's is platinum-cp-7763: 2 of 3 cases fail"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "1e41e7269c77b4b9723246ce07ac4974c13d3260",
+   "result": "pass",
+   "detail": "adminReadOwnConnection.int 3/3, capacitySampler.int 7/7, billingReadOwnConnection.int 2/2, admin.regions 10/10, adminAnalyticsCache 3/3, analyticsCache 12/12, admin-ui-guards 11/11 (one file per process, as CI runs them); tsc --noEmit clean",
+   "source": "local bun test against pt-pg16-int (Postgres 16), Bun 1.3.14"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod db.silent / db.hedge per hour and GET /v1/sandboxes/:id over 5 s after the deploy",
+   "why": "measured from the pt-cp journal once live, with the panel open"
+  },
+  {
+   "what": "dynamic test (giga) for the admin panel's connection",
+   "why": "the change moves which connection a background read uses; it has no user-visible behaviour a giga check can drive, and the lane has no admin panel polling"
+  }
+ ],
+ "rollback": "Revert the PR: the aggregates read on the request pool again."
+}

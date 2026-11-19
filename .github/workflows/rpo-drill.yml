@@ -1,0 +1,123 @@
+name: RPO drill (Development, Staging)
+
+# The bounded RPO (M0, docs/internal/vol-rpo.md), live, on ONE throwaway box:
+# verify/rpo/drill.py creates `e2e-rpo-<id>` with its own work and home
+# volumes and runs
+#   storm     pnpm install + a Linux clone + a cargo build + a 3.5 GB
+#             small-file storm at once on /, /work and /home/dev; every disk's
+#             unsaved age must stay within the target, and an in-guest fsync
+#             probe must never wait 10 s (the guest is never frozen);
+#   hostloss  a timestamped fsync writer log under a storm; at random
+#             moments, each volume's head (what a restore on another host
+#             gets) must hold every line older than the target. With a fault
+#             it also kills Cloud Hypervisor or restarts host-agent under the
+#             box at that moment (over SSH to the box's host) and checks that
+#             nothing committed is lost when the box comes back.
+# The box and its volumes are deleted at the end, also on failure.
+#
+# Never Production: faults break a host's daemons on purpose. A production
+# run (storm and the head-read hostloss, no fault) is drill.py --allow-prod
+# from an operator's machine, on a throwaway e2e box the founder approved.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Fleet environment
+        type: choice
+        options: [Development, Staging]
+        default: Development
+        required: true
+      mode:
+        description: Drills (comma-separated)
+        required: false
+        default: storm,hostloss
+      fault:
+        description: Host fault at each loss instant (blank for none)
+        type: choice
+        options: ['', ch_kill, host_agent_restart]
+        default: ''
+      rounds:
+        description: Loss instants in the hostloss drill
+        required: false
+        default: '5'
+
+concurrency:
+  group: rpo-drill-${{ inputs.environment }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Validate and configure host access
+        env:
+          MODE_INPUT: ${{ inputs.mode }}
+          ROUNDS_INPUT: ${{ inputs.rounds }}
+          FAULT_INPUT: ${{ inputs.fault }}
+          ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+        run: |
+          [[ "$MODE_INPUT" =~ ^(storm|hostloss)(,(storm|hostloss))?$ ]] || { echo "::error::mode is storm, hostloss or both"; exit 1; }
+          [[ "$ROUNDS_INPUT" =~ ^[0-9]{1,2}$ ]] && [ "$ROUNDS_INPUT" -ge 1 ] || { echo "::error::rounds must be 1..99"; exit 1; }
+          [ -z "$FAULT_INPUT" ] && exit 0
+          [ -n "$(printf %s "$ENVIRONMENT_HOSTS" | tr -d ' ')" ] || { echo "::error::HOSTS is empty in this environment"; exit 1; }
+          [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || { echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf 'Host *\n  User ubuntu\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  ConnectTimeout 10\n  ServerAliveInterval 10\n' > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+          for h in $ENVIRONMENT_HOSTS; do ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts || true; done
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Run the drill
+        env:
+          ENVIRONMENT_INPUT: ${{ inputs.environment }}
+          MODE_INPUT: ${{ inputs.mode }}
+          ROUNDS_INPUT: ${{ inputs.rounds }}
+          FAULT_INPUT: ${{ inputs.fault }}
+          ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
+          # A key of an org with root volumes in this environment; read by
+          # drill.py from the environment only, never printed or put in argv.
+          # The drill makes a box and two volumes, so it needs a key with
+          # sandboxes:write and volumes:write: RPO_DRILL_TOKEN (environment),
+          # else the repo's e2e key when its API is this lane's, else the
+          # smoke key (Development's is read-only: the drill then says so).
+          DRILL_TOKEN: ${{ secrets.RPO_DRILL_TOKEN }}
+          E2E_TOKEN: ${{ secrets.PT_E2E_TOKEN }}
+          E2E_API_URL: ${{ secrets.PT_E2E_API_URL }}
+          SMOKE_TOKEN: ${{ secrets.PT_SMOKE_TOKEN }}
+        run: |
+          set -euo pipefail
+          case "$ENVIRONMENT_INPUT" in
+            Development) api=https://api-dev.platinum.dev ;;
+            Staging) api=https://api-staging.platinum.dev ;;
+          esac
+          if [ -n "$DRILL_TOKEN" ]; then RPO_DRILL_KEY=$DRILL_TOKEN; src=RPO_DRILL_TOKEN
+          elif [ -n "$E2E_TOKEN" ] && [ "${E2E_API_URL%/}" = "$api" ]; then RPO_DRILL_KEY=$E2E_TOKEN; src=PT_E2E_TOKEN
+          else RPO_DRILL_KEY=$SMOKE_TOKEN; src=PT_SMOKE_TOKEN; fi
+          unset DRILL_TOKEN E2E_TOKEN SMOKE_TOKEN
+          [ -n "$RPO_DRILL_KEY" ] || { echo "::error::no drill key in $ENVIRONMENT_INPUT (RPO_DRILL_TOKEN)"; exit 1; }
+          echo "drill key: $src"
+          export RPO_DRILL_KEY
+          python3 -I verify/rpo/drill.py --api "$api" --key-env RPO_DRILL_KEY --mode "$MODE_INPUT" --rounds "$ROUNDS_INPUT" \
+            --fault "$FAULT_INPUT" --ssh-hosts "$ENVIRONMENT_HOSTS" --out "$RUNNER_TEMP/rpo-evidence.json"
+
+      - name: Evidence
+        if: always()
+        run: |
+          # The evidence without the per-sample poll (that is in the artifact).
+          [ -f "$RUNNER_TEMP/rpo-evidence.json" ] && python3 -c 'import json,sys; e=json.load(open(sys.argv[1])); e.get("storm",{}).pop("samples",None); print(json.dumps(e, indent=1))' "$RUNNER_TEMP/rpo-evidence.json" || echo "no evidence file"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: rpo-evidence-${{ inputs.environment }}
+          path: ${{ runner.temp }}/rpo-evidence.json
+          if-no-files-found: ignore

@@ -1,0 +1,11 @@
+{
+  "scope": "Strengthened all-column sandbox clone digest and full-row child/retention oracles before all comparisons; original setup artifacts retained. No schedule/rate/gate changed.",
+  "hashes": {
+    "/tmp/pt-purge-fk-20261024/harness.ts": "f2df2d54d251a58e6104a2bc10f3a8f3002200c09e2f2d8165b84608be386adb",
+    "/tmp/pt-purge-fk-20261024/capture.ts": "775ba313e5cc19838f5a6291e76317237379ea19f805859d1ca5f5fcaad87641",
+    "/tmp/pt-purge-fk-20261024/preregistration.json": "c6039560f3cfca6ef1be923fe59e889fc7ae47cc7b77846a0ac30e33d9501d60",
+    "/tmp/pt-purge-fk-20261024/production-query.json": "7f2d4418013e499ace2ae0d161108998469193cea699c8b9ce26cf38488a578f",
+    "/tmp/pt-purge-fk-20261024/baseline-state-full.json": "255517ac0333ea307632abaae7292335b8793f795c8757e7a4c2b5d59f5613d0",
+    "/tmp/pt-purge-fk-20261024/analyze.py": "60b62b392e54267be3943496c0fa117680e0e9a0ad26eef1eac6c29ea51f80be"
+  }
+}

@@ -11,7 +11,24 @@ import { appendGuestResponseHeader, edgeVerdict, stampGuestResponse } from './ve
 // PT_EDGE_MAX_HEADERS_BYTES if a future workload needs more.
 const EDGE_MAX_HEADER_BYTES = Number.parseInt(process.env.PT_EDGE_MAX_HEADERS_BYTES ?? String(1024 * 1024));
 const EDGE_MAX_REQUEST_BODY_BYTES = Number.parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(128 * 1024 * 1024));
-const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
+// A chunk-size line or a trailer block is re-joined and re-scanned on every
+// socket read until its CRLF arrives, so a guest trickling one byte per segment
+// costs each read up to this many bytes. 64 KiB made that ~2 GiB of copying per
+// line; no real server sends chunk extensions or trailers anywhere near 8 KiB.
+const MAX_CHUNK_METADATA_BYTES = 8 * 1024;
+// Interim responses (100 Continue, 103 Early Hints) a guest may send before its
+// final one. Real apps send one or two; the host egress proxy allows the same 8.
+// Unbounded, a guest packing thousands into each read kept the edge's event loop
+// copying the rest of the buffer once per interim response.
+export const MAX_INTERIM_RESPONSES = 8;
+// Distinct response header names (set-cookie aside) a guest may send. Bun's
+// Headers.append scans the names it already holds, so N distinct names cost
+// O(N^2) on the event loop: 20,000 took 1.1 s on Bun 1.4.2, 60,000 ~15 s, all
+// inside a 1 MiB head. Real apps send a few dozen.
+export const MAX_RESPONSE_HEADER_NAMES = 256;
+// Header lines in all, set-cookie aside: one name repeated is quadratic too (Bun
+// joins the values into one growing string), 200,000 "x: v" lines took 1.3 s.
+export const MAX_RESPONSE_HEADER_LINES = 1024;
 /**
  * Guest responses are pull-coupled to the client: once this many bytes are
  * queued for a client that is not reading, the guest socket is paused until
@@ -19,6 +36,16 @@ const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
  * writable edge (bunRuntime.ts), so a stalled reader holds this queue, one
  * socket read beyond it and the kernel buffers; never the rest of the response.
  */
+// A streamed response body is aborted with a one-line string, not the Error: Bun.serve prints a
+// body stream's error itself (its error() handler is not called), and an Error prints with a source
+// excerpt, nine log lines per truncated response (prod 2026-11-15: 24 in 6 h at
+// sandboxProxy.ts:1575, each a block of code lines in Better Stack). The client sees the same abort
+// (ECONNRESET) either way.
+export function bodyAbortReason(tag: string, reason: unknown, upstream: string): string {
+  const why = reason instanceof Error ? reason.message : String(reason);
+  return `[${tag}] response body aborted: ${why.replace(/\s+/g, ' ').slice(0, 200)} (upstream ${upstream})`;
+}
+
 export const EDGE_RESPONSE_HIGH_WATER_BYTES = 256 * 1024;
 /** Each enqueued chunk is a fresh allocation of at most this size. */
 export const EDGE_RESPONSE_MAX_CHUNK_BYTES = 64 * 1024;
@@ -27,8 +54,8 @@ const HOP_BY_HOP = new Set([
   'te', 'trailer', 'transfer-encoding', 'upgrade',
 ]);
 
-function indexOfCRLFCRLF(buf: Uint8Array): number {
-  for (let i = 0; i + 3 < buf.length; i++) {
+function indexOfCRLFCRLF(buf: Uint8Array, from = 0): number {
+  for (let i = from; i + 3 < buf.length; i++) {
     if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) return i;
   }
   return -1;
@@ -42,47 +69,73 @@ function indexOfCRLF(buf: Uint8Array): number {
 /**
  * Bun.serve's idleTimeout counts only the server's own reads and writes, so a
  * response write-blocked on a slow but progressing reader looks idle: with the
- * kernel and client buffers full (~1 MiB on loopback), Bun neither writes nor
- * pulls until the reader drains most of them, ~100 s at 8 KiB/s, and the timer
- * closed the download silently. A forward given `idle` holds the server timer
+ * kernel and client buffers full, Bun neither writes nor pulls until the
+ * reader drains most of them. That can exceed the server timer even for a
+ * progressing download. A forward given `idle` holds the server timer
  * at EDGE_DRAIN_IDLE_TIMEOUT_S (never off) while its body is open and bounds
  * the body itself:
  *  - paused (EDGE_RESPONSE_HIGH_WATER_BYTES queued, guest paused): the client
  *    must pull within `clientStallMs`. A live reader pulls each time it has
- *    drained its buffers, so this is the slowest reader served
- *    (~1 MiB / 300 s, ~3.5 KiB/s, on loopback-sized buffers);
+ *    drained its buffers. The allowed minimum rate depends on those buffers,
+ *    which may span several MiB; a stalled pull is not proof of zero wire reads.
  *  - otherwise: guest bytes or a pull within `upstreamIdleMs`, the bound the
  *    server timer gave a silent guest before.
- * Once the body settles the server timer is re-armed (the suspend callback's
- * restore) so what is still buffered must drain.
+ * Once the body completes the server timer is re-armed for a healthy drain.
+ * A failed body instead gets a short timeout: erroring its stream drops the
+ * guest socket, but Bun may still hold client output behind a stalled reader.
  */
 export const EDGE_CLIENT_STALL_MS = 300_000;
 /** Bun caps a per-request timeout at 255 s. */
 export const EDGE_DRAIN_IDLE_TIMEOUT_S = 255;
+/**
+ * How long a guest may take to start its response (the status line and
+ * headers) once the edge has handed it the request. Past it the edge answers
+ * 504 `response-header-timeout` itself.
+ *
+ * Before this existed nobody chose the number: the wait was bounded only by
+ * Bun's idle timer on the CP's connection (EDGE_IDLE_TIMEOUT_S, 35 s), which a
+ * request waiting on a guest's first byte does not reset. Every preview whose
+ * app took longer than about 34 s to answer (a non-streaming LLM call, a slow
+ * report, a Worker awaiting a slow upstream) came back as a 502 "this sandbox
+ * URL is not active", measured on Dev 2026-11-16. 100 s is Cloudflare's
+ * origin limit (its 524), the bound most HTTP apps are already written for.
+ * Once headers arrive the body has its own limits (EdgeIdleControl), so a
+ * streaming response is never cut by this.
+ */
+export const EDGE_RESPONSE_HEAD_TIMEOUT_MS = 100_000;
+/**
+ * How long a started response body may send nothing before the edge closes it
+ * (EdgeIdleControl.upstreamIdleMs in production). It was the server idle
+ * timer's 35 s. Measured on Dev 2026-11-16: a response that sent its headers
+ * and then nothing for 45, 70 or 110 s was cut at 35.06 s (curl exit 92). That
+ * is the shape of a reasoning model's stream before its first token, or of a
+ * job reporting only when done. 100 s, like the head: Cloudflare's limit
+ * between two reads from an origin.
+ */
+export const EDGE_RESPONSE_IDLE_MS = 100_000;
 export type EdgeIdleControl = {
-  /** Suspend the server idle timeout; returns the restore, called once on settle. */
-  suspend: () => () => void;
+  /** Returns the once-only restore: healthy drains stay long, failures are cut. */
+  suspend: () => (failed: boolean) => void;
   upstreamIdleMs: number;
   clientStallMs?: number;
 };
 
 /**
- * Put `request` (the Request Bun.serve gave fetch()) under an idle timeout of
- * `restoreSeconds` instead of the server's; the returned function re-arms it
- * once the body settles. Idempotent. Never 0, so a client that stops reading is
- * cut by the timer even if the body's own stall check never fires. A no-op when
- * `server` has no timeout().
+ * Put `request` (the Request Bun.serve gave fetch()) under a finite drain
+ * timeout while its body is open. On normal completion re-arm that timeout so
+ * buffered output can drain; on failure give Bun's client connection a 1 s
+ * idle timeout instead. Stream errors alone do not close write-blocked output.
+ * Idempotent, and never 0 (which would disable the timeout).
  */
-export function suspendServerIdleTimeout(server: unknown, request: Request, restoreSeconds = EDGE_DRAIN_IDLE_TIMEOUT_S): () => void {
-  const timeout = (server as { timeout?: (r: Request, s: number) => void } | null | undefined)?.timeout;
-  if (typeof timeout !== 'function') return () => {};
-  const set = (seconds: number) => { try { timeout.call(server, request, seconds); } catch {} };
+export function suspendServerIdleTimeout(server: { timeout: (request: Request, seconds: number) => void }, request: Request, restoreSeconds = EDGE_DRAIN_IDLE_TIMEOUT_S): (failed: boolean) => void {
+  // The client may already have disconnected when the body settles.
+  const set = (seconds: number) => { try { server.timeout(request, seconds); } catch {} };
   set(restoreSeconds);
   let restored = false;
-  return () => {
+  return (failed) => {
     if (restored) return;
     restored = true;
-    set(restoreSeconds);
+    set(failed ? 1 : restoreSeconds);
   };
 }
 
@@ -105,10 +158,12 @@ export const rawHttpForwardDiagnostics = () => ({ pausedForwards });
  * without a body, otherwise when the response body closes, errors or is
  * cancelled.
  *
- * No wall-clock dial or first-byte timeout: an app-level deadline only biases
- * against slow-but-legit guests under host CPU pressure. The client's own
- * AbortSignal, the kernel TCP retransmit budget (~75 s) and the guest closing
- * are what bound the wait.
+ * No wall-clock dial timeout: a short app-level deadline only biases against
+ * slow-but-legit guests under host CPU pressure. The client's own AbortSignal,
+ * the kernel TCP retransmit budget (~75 s) and the guest closing bound the
+ * connect. The guest's time to start its response is bounded only when
+ * `headTimeoutMs` is given (EDGE_RESPONSE_HEAD_TIMEOUT_MS, 100 s, in
+ * production), counted from the last request byte.
  */
 export function forwardViaRawSocketInner(opts: {
   method: string;
@@ -121,6 +176,12 @@ export function forwardViaRawSocketInner(opts: {
   onSettled?: () => void;
   /** Replace the server idle timeout with body-level limits while the body is open. */
   idle?: EdgeIdleControl;
+  /**
+   * Answer 504 `response-header-timeout` when the guest has not finished its
+   * response head this long after the forward began (EDGE_RESPONSE_HEAD_TIMEOUT_MS
+   * in production). Absent: no limit of its own.
+   */
+  headTimeoutMs?: number;
 }): Promise<Response> {
   let settled = false;
   const settle = () => {
@@ -181,7 +242,15 @@ export function forwardViaRawSocketInner(opts: {
     let body: 'none' | 'open' | 'settled' = 'none';
     let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
     let socketPaused = false;
+    // The response head accumulates in a buffer that grows by doubling, and the
+    // CRLFCRLF search resumes where the last read's search stopped. Before, each
+    // socket read copied the whole head so far and re-scanned it from byte 0: a
+    // guest trickling a 1 MiB head in small segments cost the edge's single event
+    // loop O(n^2) (hundreds of GB of copying), stalling every preview on the host.
     let headerBuf: Uint8Array = new Uint8Array(0);
+    let headerLen = 0;
+    let headerScan = 0;
+    let interim = 0;
     let chunked = false;
     let identityRemaining = -1;
     let chunkBuf: Uint8Array = new Uint8Array(0);
@@ -189,15 +258,33 @@ export function forwardViaRawSocketInner(opts: {
     let chunkExpectSize = true;
     let readingTrailers = false;
     // Body-level idle limits (EdgeIdleControl); armed only while the body is open.
-    let restoreIdle: (() => void) | undefined;
+    let restoreIdle: ((failed: boolean) => void) | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let lastProgressAt = 0;
     let pausedAt = 0;
+    let headTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearHeadTimer = () => { if (headTimer) { clearTimeout(headTimer); headTimer = undefined; } };
+    // The guest's time to start answering, counted from the moment the whole
+    // request has been written to it (Cloudflare counts its 524 the same way).
+    // Counting from the connect would cut a large upload that is still
+    // arriving: the guest cannot answer it before the last byte.
+    const armHeadTimer = () => {
+      const limitMs = opts.headTimeoutMs;
+      if (limitMs === undefined || !(limitMs > 0) || headTimer || headersDone || resolved || dead) return;
+      headTimer = setTimeout(() => {
+        headTimer = undefined;
+        if (headersDone || resolved || dead) return;
+        console.warn(`[edge] no response head from ${opts.hostname}:${opts.port} within ${limitMs} ms of the request; answering 504`);
+        fail('response-header-timeout', 504, new Error('response-header-timeout'),
+          `The app in this sandbox did not start its response within ${Math.round(limitMs / 1000)} s (response-header-timeout).`);
+      }, limitMs);
+    };
 
-    const finish = () => {
+    const finish = (failed = false) => {
+      clearHeadTimer();
       if (socketPaused) { socketPaused = false; pausedForwards--; }
       if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
-      try { settle(); } finally { const restore = restoreIdle; restoreIdle = undefined; try { restore?.(); } catch {} }
+      try { settle(); } finally { const restore = restoreIdle; restoreIdle = undefined; try { restore?.(failed); } catch {} }
     };
     const cleanup = () => { try { opts.signal?.removeEventListener('abort', onAbort); } catch {} };
     const closeSocket = (abrupt = false) => {
@@ -218,18 +305,18 @@ export function forwardViaRawSocketInner(opts: {
     const errorBody = (reason: unknown) => {
       if (body !== 'open') return;
       body = 'settled';
-      try { controller!.error(reason); } catch {}
-      finish();
+      try { controller!.error(bodyAbortReason('edge', reason, `${opts.hostname}:${opts.port}`)); } catch {}
+      finish(true);
     };
     // Every terminal failure: settle whatever exists, then drop the socket.
     // Resolve BEFORE ending the socket: Bun can deliver `close` synchronously.
-    const fail = (reason: string, status = 502, error: unknown = new Error(reason)) => {
+    const fail = (reason: string, status = 502, error: unknown = new Error(reason), message = reason) => {
       dead = true;
       cleanup();
       cancelUpload(error);
       errorBody(error);
-      if (!resolved) { resolved = true; resolve(edgeVerdict(reason, status, reason)); }
-      finish();
+      if (!resolved) { resolved = true; resolve(edgeVerdict(message, status, reason)); }
+      finish(true);
       closeSocket(true);
     };
     const pumpUpload = async (socket: any) => {
@@ -243,6 +330,7 @@ export function forwardViaRawSocketInner(opts: {
           }
           if (requestEndRead || !requestReader) {
             uploadFinished = true;
+            armHeadTimer();
             return;
           }
           let read;
@@ -357,9 +445,11 @@ export function forwardViaRawSocketInner(opts: {
       // A leftover view would pin the whole socket read it came from.
       if (chunkBuf.length && chunkBuf.byteLength !== chunkBuf.buffer.byteLength) chunkBuf = chunkBuf.slice();
     };
-    const finishHeaders = (raw: Uint8Array): boolean => {
-      const end = indexOfCRLFCRLF(raw);
-      if (end < 0) return false;
+    const finishHeaders = (): boolean => {
+      const raw = headerBuf.subarray(0, headerLen);
+      const end = indexOfCRLFCRLF(raw, headerScan);
+      // A terminator can straddle two reads: resume 3 bytes back.
+      if (end < 0) { headerScan = Math.max(0, headerLen - 3); return false; }
       const rest = raw.subarray(end + 4);
       const lines = new TextDecoder('windows-1252').decode(raw.subarray(0, end)).split('\r\n');
       const status = Number.parseInt((lines[0].split(' ')[1] ?? '502').trim()) || 502;
@@ -370,18 +460,26 @@ export function forwardViaRawSocketInner(opts: {
       if (status >= 100 && status < 200) {
         // Interim response (100 Continue, 103 Early Hints): not forwarded; the
         // final response follows on the same socket.
-        headerBuf = new Uint8Array(rest);
-        return finishHeaders(headerBuf);
+        if (++interim > MAX_INTERIM_RESPONSES) return fail('upstream-too-many-interim-responses'), true;
+        headerBuf.copyWithin(0, end + 4, headerLen);
+        headerLen -= end + 4;
+        headerScan = 0;
+        return finishHeaders();
       }
       if (!Number.isSafeInteger(status) || status < 200 || status > 599) {
         return fail('upstream-invalid-status'), true;
       }
       const headers = new Headers();
       let upstreamLength = -1;
+      const names = new Set<string>();
+      let headerLines = 0;
       for (let i = 1; i < lines.length; i++) {
         const colon = lines[i].indexOf(':');
         if (colon < 0) continue;
         const key = lines[i].slice(0, colon).trim().toLowerCase();
+        if (key !== 'set-cookie' && (names.add(key).size > MAX_RESPONSE_HEADER_NAMES || ++headerLines > MAX_RESPONSE_HEADER_LINES)) {
+          return fail('upstream-too-many-headers'), true;
+        }
         const value = lines[i].slice(colon + 1).trim();
         if (key === 'transfer-encoding' && value.toLowerCase().includes('chunked')) { chunked = true; continue; }
         if (key === 'content-length') {
@@ -399,7 +497,9 @@ export function forwardViaRawSocketInner(opts: {
       else if (upstreamLength >= 0) identityRemaining = upstreamLength;
       headersDone = true;
       resolved = true;
+      clearHeadTimer();
       headerBuf = new Uint8Array(0);
+      headerLen = 0;
       cancelUpload(new Error('guest responded before upload completed'));
       // Only this proxy has established that the response came from the guest.
       // Strip any guest forgery above, then stamp the reserved protocol marker.
@@ -443,7 +543,7 @@ export function forwardViaRawSocketInner(opts: {
           dead = true;
           cleanup();
           cancelUpload(reason);
-          finish();
+          finish(true);
           closeSocket(true);
         },
       }, { highWaterMark: EDGE_RESPONSE_HIGH_WATER_BYTES, size: (chunk) => chunk?.byteLength ?? 0 });
@@ -475,11 +575,17 @@ export function forwardViaRawSocketInner(opts: {
           try {
             const bytes = new Uint8Array(data);
             if (headersDone) { lastProgressAt = Date.now(); return feed(bytes); }
-            const joined = new Uint8Array(headerBuf.length + bytes.length);
-            joined.set(headerBuf); joined.set(bytes, headerBuf.length);
-            headerBuf = joined;
-            if (headerBuf.length > EDGE_MAX_HEADER_BYTES) return fail('upstream-headers-too-large');
-            finishHeaders(headerBuf);
+            const total = headerLen + bytes.length;
+            if (total > EDGE_MAX_HEADER_BYTES) return fail('upstream-headers-too-large');
+            if (total > headerBuf.length) {
+              const want = Math.max(total, headerBuf.length * 2, 4096);
+              const grown = new Uint8Array(total <= EDGE_MAX_HEADER_BYTES ? Math.min(want, EDGE_MAX_HEADER_BYTES) : want);
+              grown.set(headerBuf.subarray(0, headerLen));
+              headerBuf = grown;
+            }
+            headerBuf.set(bytes, headerLen);
+            headerLen = total;
+            finishHeaders();
           } catch (error) {
             // A response head Headers refuses, or a body the consumer already
             // tore down: either way this forward is over and must settle.
@@ -553,6 +659,7 @@ export async function forwardViaRawSocket(opts: {
   body: ReadableStream<Uint8Array> | null;
   signal?: AbortSignal;
   idle?: EdgeIdleControl;
+  headTimeoutMs?: number;
   /** Admission key: the sandbox this request is for. */
   sandboxKey?: string;
   /** The process-wide admission unless a test supplies its own. */

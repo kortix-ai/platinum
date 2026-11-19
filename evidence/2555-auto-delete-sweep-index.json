@@ -1,0 +1,67 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "auto-delete-sweep-index",
+ "pr": 2555,
+ "commit": "b1e91afb572d53cd0b37b9ff2789333888b72f2c",
+ "claim": "The 10 s auto-delete sweep on the control pool read 30,121 heap blocks per run for 0 eligible rows; a partial index on its predicate makes it 6 buffers (local A/B).",
+ "metrics": [
+  {
+   "name": "prod: heap blocks the auto-delete candidate scan reads, 0 rows returned",
+   "unit": "blocks",
+   "before": 30121,
+   "after": null,
+   "n": 66102,
+   "where": "prod",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) on pt-cp (regress/q-adel.sql): Bitmap Heap Scan, 28,559 read, 4,092 ms; 66,102 archived live sandboxes, 0 with auto_delete_days > 0 (q-adel2.sql)"
+  },
+  {
+   "name": "prod: sweep runs over 2 s on the control pool",
+   "unit": "runs",
+   "before": 43,
+   "after": null,
+   "n": 43,
+   "where": "prod",
+   "window": "2026-11-03T07:35Z/2026-11-03T09:35Z",
+   "source": "read-only pg_stat_activity sampler (regress/q-locks.sql, \\watch 1): 43 backends running the WITH inflight ... op = 'sandbox.delete' sweep for >2 s on application_name platinum-cp-ctl, the longest 16,871 ms"
+  },
+  {
+   "name": "local: buffers for the candidate scan, 66,102 archived + 20 opted in",
+   "unit": "buffers",
+   "before": 16526,
+   "after": 6,
+   "n": 66122,
+   "where": "local",
+   "source": "scratchpad scanbench/adel-ab.sql in one rolled-back transaction on Postgres 16: Bitmap Index Scan on sandboxes_auto_delete_due_idx, 0.062 ms; both return the same 13 due rows"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/autoDeleteSweepIndex.test.ts: the auto-delete candidate scan names the predicate sandboxes_auto_delete_due_idx is built on",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/autoDeleteSweepIndex.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the migration file the read throws ENOENT and the test fails"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "b1e91afb572d53cd0b37b9ff2789333888b72f2c",
+   "result": "pass",
+   "detail": "the migration builds on Postgres 16 and is idempotent; lint-migrations clean (219 files); the guard passes",
+   "source": "psql -v ON_ERROR_STOP=1 -f migrations/2026-11-03-sandboxes-auto-delete-due-index.sql; bun src/db/lint-migrations.ts; bun test src/autoDeleteSweepIndex.test.ts"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate",
+   "why": "the change is one index and no runtime code; the lane holds no archived population for the sweep to scan"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge and promotion; then the sampler shows no sandbox.delete sweep over 2 s on platinum-cp-ctl"
+  }
+ ],
+ "rollback": "DROP INDEX CONCURRENTLY sandboxes_auto_delete_due_idx in a hand-lane migration; nothing reads it but the planner."
+}

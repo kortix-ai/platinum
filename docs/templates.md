@@ -8,6 +8,8 @@ A template is a reusable image with your packages, files, and default CPU/RAM/di
 
 Builds run in the background: `building` → `ready` or `failed`. You can also manage templates in the [dashboard](https://platinum.dev/dashboard#templates).
 
+While a build is `building`, `buildPhase` says where it is. `queued` means it waits for a free build slot: each build host runs a fixed number of builds at once, and Platinum starts a queued build on the first host in its region that frees a slot. Once it starts, `buildPhase` follows the build's progress.
+
 ## Build from an image
 
 This turns an existing Docker image into a named template.
@@ -67,6 +69,11 @@ Copies claim the target region's shared SQL row atomically. A concurrent control
 plane cannot start a second copy or reset a ready copy, and delayed attempts
 cannot overwrite the current attempt's progress, success, or failure.
 
+You do not always need to call prepare. When your org created a sandbox in a
+region within the last 7 days, that region copies each new template built in
+the last 24 hours as soon as it is `ready`. Prepare is still the proof that the
+copy has finished.
+
 Preparation requires ownership, template-write permission, regional access, and a
 ready chunked template. Foreign, tenant-inaccessible global, missing, and deleted
 templates return `404`; unsupported regions or invalid bodies return `400`.
@@ -97,7 +104,9 @@ When the **apps** feature is enabled for your org, `POST /v1/templates/from-git`
 
 ## List and get
 
-`get` returns the template's current `state` and, after a build finishes, its `buildLogs`.
+`list` returns every template your org can see, newest first, global templates included. To read one page, pass `limit` (at most 200) and `offset`, or `paginated=true` for `{ rows, total, has_more }`.
+
+`get` returns the template's current `state` and, after a build finishes, its `buildLogs`. `pt template get` prints the last lines of the logs, and `pt template build --wait` prints them when a build fails.
 
 ```ts
 const all = await client.templates.list();
@@ -128,7 +137,7 @@ The image and rootfs are baked in. To change them, rebuild. `PATCH` updates the 
 ```
 
 ```python
-# no typed method — use client.request("PATCH", "/v1/templates/tpl_01K…", ...)
+# no typed method — use client.request("PATCH", "/v1/templates/tpl_01K…", json={"version": "1.1.0", "default_ram_mb": 2048})
 ```
 
 ```bash

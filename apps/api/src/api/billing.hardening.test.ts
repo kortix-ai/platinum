@@ -27,6 +27,7 @@ const state: any = {
   createOrderCalls: [] as any[],
   createOrderImpl: null as null | ((a: any) => Promise<any>),
   sessionCreate: [] as any[],
+  customerUpdates: [] as any[],
   sessionCreateImpl: null as null | ((a: any) => Promise<any>),
   sessionRetrieve: null as null | ((id: string, params?: any) => Promise<any>),
   executed: [] as any[],
@@ -37,6 +38,7 @@ const state: any = {
   setAutoTopupCalls: [] as any[],
   setPmCalls: [] as any[],
   recoverCalls: [] as string[],
+  recoverResult: null as any,
   detachCalls: [] as any[],
   defaultCalls: [] as any[],
   syncCalls: [] as any[],
@@ -46,6 +48,8 @@ const state: any = {
   pageCalls: [] as any[],
   billingConfigured: true,
   orderBySession: {} as Record<string, any>,
+  enforced: false,
+  postpaid: false,
 };
 
 mock.module('../db/client', () => {
@@ -66,7 +70,10 @@ mock.module('../config', () => ({
   cfgJson: (k: string) => (k === 'billing.credit_packs' ? state.packs : (k === 'billing.custom_amount' ? state.custom : cfg.cfgJson(k))),
 }));
 
-mock.module('../billingGate', () => ({ billingEnforcedFor: async () => false }));
+mock.module('../billingGate', () => ({
+  billingEnforcedFor: async () => state.enforced,
+  orgIsPostpaid: async () => state.postpaid,
+}));
 
 // The real allowlist is read from PT_DASHBOARD_ORIGINS at import time, which a
 // test cannot set after the fact. Pin one dashboard origin instead.
@@ -79,7 +86,10 @@ mock.module('../dashboardOrigins', () => ({
 mock.module('../stripe', () => ({
   billingConfigured: () => state.billingConfigured,
   getStripe: () => ({
-    customers: { create: async () => ({ id: 'cus_1' }) },
+    customers: {
+      create: async () => ({ id: 'cus_1' }),
+      update: async (id: string, a: any) => { state.customerUpdates.push({ id, ...a }); return { id }; },
+    },
     checkout: {
       sessions: {
         create: async (a: any) => {
@@ -187,7 +197,7 @@ mock.module('../paymentMethods', () => ({
 
 mock.module('../autoTopup', () => ({
   topupBoundsUsd: () => ({ min_usd: 5, max_usd: 2000, min_gap_usd: 10 }),
-  recoverAutoTopup: async (o: string) => { state.recoverCalls.push(o); return { cleared: true, canceled: 0 }; },
+  recoverAutoTopup: async (o: string) => { state.recoverCalls.push(o); return state.recoverResult ?? { cleared: true, canceled: 0 }; },
   autoTopupStatus: async () => {
     if (state.statusThrows) throw new Error('topup_attempts unavailable');
     return { available: true, dailyCapUsd: 500, charged24hUsd: 0, capPausedUntil: null };
@@ -235,6 +245,7 @@ beforeEach(() => {
   state.createOrderCalls = [];
   state.createOrderImpl = null;
   state.sessionCreate = [];
+  state.customerUpdates = [];
   state.sessionCreateImpl = null;
   state.sessionRetrieve = null;
   state.retrieveCount = 0;
@@ -245,6 +256,7 @@ beforeEach(() => {
   state.setAutoTopupCalls = [];
   state.setPmCalls = [];
   state.recoverCalls = [];
+  state.recoverResult = null;
   state.detachCalls = [];
   state.defaultCalls = [];
   state.syncCalls = [];
@@ -254,6 +266,8 @@ beforeEach(() => {
   state.pageCalls = [];
   state.billingConfigured = true;
   state.orderBySession = {};
+  state.enforced = false;
+  state.postpaid = false;
 });
 
 // ── finiteInt ─────────────────────────────────────────────────────────────
@@ -318,6 +332,45 @@ test('GET /usage?series=hour&since_ms=-5 → 200 (negative clamps to 0)', async 
   expect(state.usageCalls[0]).toEqual(['series', 0]);
 });
 
+// since_ms=1 read an org's whole usage history. Clamped silently: hourly series
+// to 93 days back, everything else to 400; 0 / absent keep the default window.
+const DAY = 86_400_000;
+const near = (got: number, want: number) => expect(Math.abs(got - want)).toBeLessThan(5_000);
+
+test('GET /usage?series=hour&since_ms=1 → since clamped to 93 days ago, still 200', async () => {
+  const r = await get('/usage?series=hour&since_ms=1');
+  expect(r.status).toBe(200);
+  const [kind, since] = state.usageCalls[0];
+  expect(kind).toBe('series');
+  near(since, Date.now() - 93 * DAY);
+});
+
+test('GET /usage?series=day / group=sandbox / plain with an ancient since_ms → clamped to 400 days ago', async () => {
+  for (const q of ['?series=day&since_ms=1', '?group=sandbox&since_ms=1000', '?since_ms=1']) {
+    state.usageCalls = [];
+    expect((await get(`/usage${q}`)).status).toBe(200);
+    near(state.usageCalls[0][1], Date.now() - 400 * DAY);
+  }
+});
+
+test('GET /usage within the window is untouched (the dashboard asks <= 30 days)', async () => {
+  const thirty = Date.now() - 30 * DAY;
+  expect((await get(`/usage?series=hour&since_ms=${thirty}`)).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['series', thirty]);
+  state.usageCalls = [];
+  const year = Date.now() - 365 * DAY;
+  expect((await get(`/usage?series=day&since_ms=${year}`)).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['series', year]);
+  state.usageCalls = [];
+  // 100 days is inside the 400-day window for the roll-up, outside the hourly one.
+  const hundred = Date.now() - 100 * DAY;
+  expect((await get(`/usage?since_ms=${hundred}`)).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['usage', hundred]);
+  state.usageCalls = [];
+  expect((await get(`/usage?series=hour&since_ms=${hundred}`)).status).toBe(200);
+  near(state.usageCalls[0][1], Date.now() - 93 * DAY);
+});
+
 // ── checkout: the money gate ──────────────────────────────────────────────
 
 test('a pack with bonus_pct:"oops" is REFUSED with a 400 and NEVER reaches Stripe', async () => {
@@ -361,6 +414,24 @@ test('a VALID bonus pack (credit > charge) is allowed through — bonuses are le
   expect(order.quotedChargeCents).toBe(5000);
   expect(order.quotedCreditMicros).toBe(60_000_000);      // $60 credit on a $50 charge
   expect(order.packSnapshot).toEqual({ id: 'pro', usd: 50, bonus_pct: 20 });
+});
+
+// Stripe mails receipts and invoices to the customer's email. The customer was
+// made without one, so nobody ever got a receipt; an existing customer gets the
+// buyer's address the next time the org pays.
+test('a customer with no email gets the buyer\'s address before checkout', async () => {
+  state.ledgerRows = [{ email: 'buyer@example.com', pref: 0 }];   // the billingEmail lookup
+  const r = await post('/checkout', { pack_id: 'starter' });
+  expect(r.status).toBe(200);
+  expect(state.customerUpdates).toEqual([{ id: 'cus_1', email: 'buyer@example.com' }]);
+  expect(state.executed.some((q: any) => String(q?.queryChunks?.map?.((c: any) => c?.value ?? '').join('') ?? q).includes('UPDATE billing_customers SET email'))).toBe(true);
+});
+
+test('no address found means no Stripe update, and checkout still works', async () => {
+  state.ledgerRows = [];
+  const r = await post('/checkout', { pack_id: 'starter' });
+  expect(r.status).toBe(200);
+  expect(state.customerUpdates).toEqual([]);
 });
 
 test('the quote is frozen BEFORE the Stripe session is created', async () => {
@@ -548,11 +619,30 @@ test('GET /account returns the full contract the dashboard codes against', async
     negative_since: '2026-07-24T12:00:00.000Z',
     grace_minutes: 60,
     enforced: false,
+    postpaid: false,
     low_balance_warn_usd: 5,
     // Shadow by default: metered, nothing debited, no promo redemption.
     billing_live: false,
     promotions_available: false,
+    // Not a personal org awaiting its trial (the mocked DB has no such row).
+    trial_on_verify_usd: 0,
   });
+});
+
+// A postpaid org is debited but never refused or stopped, so the dashboard must
+// show what it owes, not threaten a stop that never comes.
+test('GET /account: a postpaid org is not "enforced" even where enforcement is live', async () => {
+  state.account = { orgId: 'org_a', balanceMicros: -465_260_000, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null, autoTopupPaymentMethodId: null, autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, negativeSince: new Date('2026-10-28T12:00:00Z') };
+  state.enforced = true;
+  state.postpaid = true;
+  const b: any = await (await get('/account')).json();
+  expect(b.balance_usd).toBe(-465.26);
+  expect(b.postpaid).toBe(true);
+  expect(b.enforced).toBe(false);
+  state.postpaid = false;
+  const prepaid: any = await (await get('/account')).json();
+  expect(prepaid.postpaid).toBe(false);
+  expect(prepaid.enforced).toBe(true);
 });
 
 test('GET /account with no card and no auto-topup returns nulls, not undefined', async () => {
@@ -916,6 +1006,23 @@ test('an explicit enable on a SUSPENDED account clears the breaker and frees the
   const r = await post('/auto-topup', { enabled: true });
   expect(r.status).toBe(200);
   expect(state.recoverCalls).toEqual(['org_a']);
+});
+
+test('a hold that lands after the route read the account is refused, not reported as re-armed', async () => {
+  state.cards = [CARD];
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: 10_000_000, autoTopupAmountMicros: 50_000_000, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: new Date(), autoTopupSuspendedReason: 'card declined', negativeSince: null };
+  state.recoverResult = { cleared: false, canceled: 0, reason: 'hold' };
+  const r = await post('/auto-topup', { enabled: true });
+  expect(r.status).toBe(409);
+  expect(((await r.json()) as any).code).toBe('auto_topup_on_hold');
+});
+
+test('a stuck charge Stripe would not cancel keeps the breaker tripped and says so', async () => {
+  state.cards = [CARD];
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: 10_000_000, autoTopupAmountMicros: 50_000_000, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: new Date(), autoTopupSuspendedReason: 'authentication required', negativeSince: null };
+  state.recoverResult = { cleared: false, canceled: 0, reason: 'stripe_unresolved' };
+  const r = await post('/auto-topup', { enabled: true });
+  expect(r.status).toBe(502);
 });
 
 test('disabling does NOT clear a suspension (only an explicit enable is the customer saying "fixed")', async () => {

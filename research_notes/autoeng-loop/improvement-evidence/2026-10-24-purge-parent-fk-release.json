@@ -1,0 +1,585 @@
+{
+  "publication_dispositions": {
+    "first_canonical_admission": {
+      "failedHeadNotRerun": "bd21df737a3de6f29216e8e430c27c18e3b98070",
+      "firstCanonicalAdmission": true,
+      "head": "19b0f27fc84e8265df2425f38e92a7128bf9d84f",
+      "labelToggled": false,
+      "pr": 1922,
+      "priorCanonicalContexts": 0,
+      "publishedPreviewSuccesses": 1,
+      "reason": "Controller requires ready-for-test label; PR previously had none. Observer deadline was missing execution, not a canonical test failure."
+    },
+    "observer_deadline": "Missing ready-for-test label caused observation-only deadline; first canonical run admitted once on new-source head; no failed run retry.",
+    "original_preview_failure": {
+      "new_source_fix": "19b0f27fc84e8265df2425f38e92a7128bf9d84f",
+      "rerun": false,
+      "retainedIn": "2026-10-24-web-inter-local.json",
+      "sha": "bd21df737a3de6f29216e8e430c27c18e3b98070"
+    }
+  },
+  "qualification": {
+    "all_latencies_lower": false,
+    "darwin_native_bun_1_4_2": "blocked_unqualified",
+    "direct_live_web_visual": "Unavailable: Development Vercel SSO302; no personal/Production QA fallback; the same tracked font/layout source was production-built and exercised locally. No byte-identical whole-build or live visual equivalence claim.",
+    "fleet_qualified": false,
+    "frozen_c8": {
+      "failed": 59,
+      "qualified": 0,
+      "rescored": false,
+      "saved_ids": 242,
+      "score": null,
+      "selected": 528
+    },
+    "frozen_files": {
+      "files": 89,
+      "sha256": "1e6070c76e2b64de9dddd853342c6439f787ff6fc8ad01a8e43d87aaf1863966"
+    },
+    "global_score_claimed": false,
+    "guest_execution": false,
+    "production_effect_measured": false,
+    "statistical_win": false,
+    "web_performance_win": false,
+    "writer_p95_increased_within_registered_guards": true
+  },
+  "release": {
+    "main_sha": "7b5f8145e1605a104d119ac45ee8c9afa75dec78",
+    "pr": "https://github.com/kortix-ai/platinum/pull/1922",
+    "production_promoted": false,
+    "receipt": "https://github.com/kortix-ai/platinum/pull/1922#issuecomment-6379497005",
+    "staging_promoted": false,
+    "tested_head": "19b0f27fc84e8265df2425f38e92a7128bf9d84f"
+  },
+  "schema_version": 1,
+  "source_binding": {
+    "subtrees": [
+      {
+        "actual_main": {
+          "git_tree_oid": "3bf74c13a0a7462f5077d9e2fb3731d30362cbde"
+        },
+        "identical": true,
+        "path": "apps/api",
+        "tested": {
+          "git_tree_oid": "3bf74c13a0a7462f5077d9e2fb3731d30362cbde"
+        }
+      },
+      {
+        "actual_main": {
+          "git_tree_oid": "53ef2d12f837a3a1788d8f25e15f49ca34894204"
+        },
+        "identical": true,
+        "path": "apps/web",
+        "tested": {
+          "git_tree_oid": "53ef2d12f837a3a1788d8f25e15f49ca34894204"
+        }
+      }
+    ]
+  },
+  "verification": {
+    "canonical_secret_scans": [
+      {
+        "exit": 0,
+        "findings": 0,
+        "mode": "tracked",
+        "scanner": "gitleaks",
+        "sha": "19b0f27fc84e8265df2425f38e92a7128bf9d84f",
+        "version": "8.30.1"
+      },
+      {
+        "exit": 0,
+        "findings": 0,
+        "mode": "new-range",
+        "scanner": "gitleaks",
+        "sha": "19b0f27fc84e8265df2425f38e92a7128bf9d84f",
+        "version": "8.30.1"
+      }
+    ],
+    "control_plane": {
+      "counts": {
+        "authenticated_smoke_200": 1,
+        "exact_cp_protocol_fences": 12,
+        "exact_cp_serving_markers": 2,
+        "exact_host_version_markers": 7,
+        "host_health_gates": 3,
+        "host_readbacks": 3,
+        "public_auth_gate": 1,
+        "public_health_tls": 1,
+        "public_manifest": 1
+      },
+      "expected_version": "git:7b5f8145e160",
+      "raw_logs_not_exported": true
+    },
+    "fresh_public_api": [
+      {
+        "exactMainManifest": false,
+        "path": "/health",
+        "status": 200,
+        "tlsVerified": true
+      },
+      {
+        "exactMainManifest": true,
+        "path": "/",
+        "status": 200,
+        "tlsVerified": true
+      },
+      {
+        "exactMainManifest": false,
+        "path": "/v1/sandboxes",
+        "status": 401,
+        "tlsVerified": true
+      }
+    ],
+    "independent_lossless_replay": {
+      "epochBytes": 72423956,
+      "filesHashVerified": 291,
+      "mutationRecords": 4800,
+      "nativeValuesVerified": 8960,
+      "purgedParents": 2280,
+      "reconstructedReplayIdenticalToOriginal": true,
+      "windows": 120
+    },
+    "local_index_integration": {
+      "actualPurgeExportExercised": true,
+      "apiBehaviorPassed": 47,
+      "apiBehaviorSkipped": 0,
+      "catalogPassed": 12,
+      "nativeChildExact": true,
+      "operationalMigrations": 38,
+      "passes": 2,
+      "privateFilesAndOwnedFixturesAbsent": true,
+      "proof": "2026-10-24-purge-parent-fk-integration.json"
+    },
+    "main": {
+      "allPublishedSuccessful": true,
+      "publishedChecks": 31,
+      "runs": [
+        {
+          "conclusion": "success",
+          "event": "push",
+          "id": "4304d64ff2a7a3bca58cb9a13ab3998c",
+          "ref": "refs/heads/main",
+          "sha": "7b5f8145e1605a104d119ac45ee8c9afa75dec78",
+          "status": "completed",
+          "testsPassed": true,
+          "workflows": [
+            ".github/workflows/db-migrations.yml",
+            ".github/workflows/deploy-cp.yml",
+            ".github/workflows/deploy-hosts.yml",
+            ".github/workflows/openapi-codegen.yml",
+            ".github/workflows/quality.yml",
+            ".github/workflows/sdk-ci.yml",
+            ".github/workflows/secret-scan.yml"
+          ]
+        },
+        {
+          "conclusion": "success",
+          "event": "schedule",
+          "id": "8f368b54d0003d816ef1cb6b66063ccc",
+          "ref": "refs/heads/main",
+          "sha": "7b5f8145e1605a104d119ac45ee8c9afa75dec78",
+          "status": "completed",
+          "workflows": [
+            ".github/workflows/quality.yml"
+          ]
+        }
+      ],
+      "sha": "7b5f8145e1605a104d119ac45ee8c9afa75dec78",
+      "statuses": {
+        "Platinum / Deploy Control Plane @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / Deploy Hosts @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / api-coverage (schedule)": {
+          "description": "success in 214s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/8f368b54d0003d816ef1cb6b66063ccc"
+        },
+        "Platinum / api-coverage @ main": {
+          "description": "skipped: not run for this event (937s on Platinum)",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / api-typecheck (schedule)": {
+          "description": "success in 214s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/8f368b54d0003d816ef1cb6b66063ccc"
+        },
+        "Platinum / api-typecheck @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / build @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / codegen @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / drift @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / edge-typecheck (schedule)": {
+          "description": "success in 214s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/8f368b54d0003d816ef1cb6b66063ccc"
+        },
+        "Platinum / edge-typecheck @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / gitleaks @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / go-quality (hosts/host-agent) (schedule)": {
+          "description": "success in 214s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/8f368b54d0003d816ef1cb6b66063ccc"
+        },
+        "Platinum / go-quality (hosts/host-agent) @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / go-quality (hosts/invm-agent) (schedule)": {
+          "description": "success in 214s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/8f368b54d0003d816ef1cb6b66063ccc"
+        },
+        "Platinum / go-quality (hosts/invm-agent) @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / go-quality (hosts/pt-ka) (schedule)": {
+          "description": "success in 214s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/8f368b54d0003d816ef1cb6b66063ccc"
+        },
+        "Platinum / go-quality (hosts/pt-ka) @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / immutability @ main": {
+          "description": "skipped: not run for this event (937s on Platinum)",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / lint @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / nft-syntax (schedule)": {
+          "description": "success in 214s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/8f368b54d0003d816ef1cb6b66063ccc"
+        },
+        "Platinum / nft-syntax @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / parity @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / route-coverage (schedule)": {
+          "description": "success in 214s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/8f368b54d0003d816ef1cb6b66063ccc"
+        },
+        "Platinum / route-coverage @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / sdk-py-typecheck (schedule)": {
+          "description": "success in 214s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/8f368b54d0003d816ef1cb6b66063ccc"
+        },
+        "Platinum / sdk-py-typecheck @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / shadow-db @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Platinum / web (schedule)": {
+          "description": "success in 214s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/8f368b54d0003d816ef1cb6b66063ccc"
+        },
+        "Platinum / web @ main": {
+          "description": "success in 937s on Platinum",
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/4304d64ff2a7a3bca58cb9a13ab3998c"
+        },
+        "Vercel": {
+          "description": "Deployment has completed",
+          "state": "success",
+          "target_url": "https://vercel.com/kortixai/platinum/CnvKLZAoJFyzWJr92QJRPJzweb5L"
+        }
+      }
+    },
+    "pr": {
+      "allPublishedSuccessful": true,
+      "publishedChecks": 33,
+      "runs": [
+        {
+          "conclusion": "success",
+          "event": "pull_request",
+          "id": "c020d26fd0bba3bf0cb9222ef3501933",
+          "ref": "refs/pull/1922/head",
+          "sha": "19b0f27fc84e8265df2425f38e92a7128bf9d84f",
+          "status": "completed",
+          "testsPassed": true,
+          "workflows": [
+            ".github/workflows/db-migrations.yml",
+            ".github/workflows/openapi-codegen.yml",
+            ".github/workflows/quality.yml",
+            ".github/workflows/sdk-ci.yml",
+            ".github/workflows/secret-scan.yml",
+            ".github/workflows/tests.yml"
+          ]
+        }
+      ],
+      "sha": "19b0f27fc84e8265df2425f38e92a7128bf9d84f",
+      "statuses": {
+        "CheckRun / Vercel Preview Comments / 32": {
+          "state": "success",
+          "target_url": "https://vercel.com/github"
+        },
+        "Platinum / api-coverage": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / api-int": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / api-typecheck": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / api-unit": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / build": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / cli": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / codegen": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / drift": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / edge": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / edge-typecheck": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / gitleaks": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / go (hosts/host-agent)": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / go (hosts/invm-agent)": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / go (hosts/pt-ka)": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / go-quality (hosts/host-agent)": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / go-quality (hosts/invm-agent)": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / go-quality (hosts/pt-ka)": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / immutability": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / infra-sh": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / lint": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / mcp": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / native-runtime": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / nft-syntax": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / parity": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / route-coverage": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / sdk": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / sdk-py-typecheck": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / shadow-db": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / test-guards": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / web": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Platinum / web-unit": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/c020d26fd0bba3bf0cb9222ef3501933"
+        },
+        "Vercel": {
+          "description": null,
+          "state": "success",
+          "target_url": "https://vercel.com/kortixai/platinum/4xtFvVEXTDc2jKkq21QZf6fFkvv1"
+        }
+      }
+    },
+    "rollout_scope": {
+      "actualPlannedWorkflows": [
+        ".github/workflows/db-migrations.yml",
+        ".github/workflows/deploy-cp.yml",
+        ".github/workflows/deploy-hosts.yml",
+        ".github/workflows/openapi-codegen.yml",
+        ".github/workflows/quality.yml",
+        ".github/workflows/sdk-ci.yml",
+        ".github/workflows/secret-scan.yml"
+      ],
+      "additionalDevelopmentHostsRollout": {
+        "exactVersionMarkers": 7,
+        "healthGates": 3,
+        "publishedContext": "Platinum / Deploy Hosts @ main",
+        "readbacks": 3,
+        "status": "verified"
+      },
+      "controllerBehavior": "changedFiles returns null at >=300; workflow path filters conservatively fail open",
+      "controllerComparisonLimit": 300,
+      "immediateDeltaFileCount": 305,
+      "manualWorkflowDispatchUsed": false,
+      "productionPromoted": false,
+      "sourceOnlyRequired": {
+        "control-plane": true,
+        "hosts": false
+      }
+    },
+    "web": {
+      "aliases": [
+        "dev.platinum.dev",
+        "preview.platinum.dev",
+        "platinum-git-main-kortixai.vercel.app"
+      ],
+      "developmentAliasBoundToExactMainStatus": true,
+      "directBrowser": {
+        "developmentRootHttp": 302,
+        "localProductionSurfaceVerified": true,
+        "navigationError": "ERR_BLOCKED_BY_CLIENT under explicit allowed-domain scope",
+        "observed": false,
+        "productionOrPersonalQaFallbackUsed": false,
+        "queryNotExported": true,
+        "redirectOrigin": "https://vercel.com",
+        "redirectPath": "/sso-api"
+      },
+      "id": "dpl_CnvKLZAoJFyzWJr92QJRPJzweb5L",
+      "main": "7b5f8145e1605a104d119ac45ee8c9afa75dec78",
+      "readyState": "READY",
+      "vercelSuccessTarget": "https://vercel.com/kortixai/platinum/CnvKLZAoJFyzWJr92QJRPJzweb5L"
+    }
+  }
+}

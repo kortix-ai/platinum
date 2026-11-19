@@ -17,7 +17,8 @@ import { test, expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeHostCommand, makeOrg, makeSandbox, cleanupOrg } from './test/factories';
-import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAnnounced } from '../scripts/alert-cron';
+import { newCommitId, newMountId, newVolumeId } from './vol/paths';
+import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAnnounced, trackGuestDiskFull } from '../scripts/alert-cron';
 
 let pg: ReturnType<typeof postgres> | null = null;
 
@@ -31,6 +32,21 @@ afterAll(async () => {
   if (rdTpl) await pg`DELETE FROM templates WHERE id = ${rdTpl}`;
   if (rdOrg) await cleanupOrg(pg, rdOrg);
   await pg.end();
+});
+
+dbTest('a CAS sweep gone quiet reads from its report row; no row at all is quiet', async () => {
+  const key = 'cas.gc.sweep_report';
+  await pg!`DELETE FROM region_state WHERE key = ${key}`;
+  const cfg = readConfig({});
+  expect((await gather(pg!, cfg)).metrics.casSweepStaleSec).toBe(0);
+  await pg!`INSERT INTO region_state (key, value, updated_at) VALUES (${key}, '{"v":1}'::jsonb, now() - interval '3 days')`;
+  try {
+    const { metrics } = await gather(pg!, cfg);
+    expect(metrics.casSweepStaleSec).toBeGreaterThan(71 * 3600);
+    expect(evaluate(metrics, cfg).map((a) => a.key)).toContain('cas_sweep_stale');
+  } finally {
+    await pg!`DELETE FROM region_state WHERE key = ${key}`;
+  }
 });
 
 dbTest('every check executes against real Postgres', async () => {
@@ -720,6 +736,66 @@ dbTest('sandboxes the platform never backs up are not counted as unprotected', a
   }
 });
 
+/** A volume mounted on `sandboxId` at `path`, as the vold attach writes it. */
+async function volumeMount(f: { orgId: string; hostId: string }, sandboxId: string, path: string): Promise<{ volumeId: string; mountId: string }> {
+  const volumeId = newVolumeId();
+  const head = newCommitId();
+  const mountId = newMountId();
+  const sha = (c: string) => c.repeat(64);
+  await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+              gateway_host_id, vol_format, commit_seq, mount_path, attached_to)
+            VALUES (${volumeId}, ${f.orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 10, ${10 * 1024 ** 3}, ${'f'.repeat(64)},
+                    ${f.hostId}, 1, 1, ${path}, ${sandboxId})`;
+  await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+            VALUES (${head}, ${volumeId}, ${f.orgId}, 1, true, 'init', 'system', ${sha('a')}, ${sha('b')}, ${10 * 1024 ** 3}, true)`;
+  await pg!`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volumeId}`;
+  await pg!`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, state, base_commit_id, mounted_commit_id)
+            VALUES (${mountId}, ${volumeId}, ${f.orgId}, ${sandboxId}, ${f.hostId}, ${path}, 'mounted', ${head}, ${head})`;
+  return { volumeId, mountId };
+}
+
+async function dropVolumes(orgId: string): Promise<void> {
+  await pg!`DELETE FROM volume_mounts WHERE org_id = ${orgId}`;
+  await pg!`UPDATE volumes SET head_commit_id = NULL WHERE org_id = ${orgId}`;
+  await pg!`DELETE FROM volume_commits WHERE org_id = ${orgId}`;
+  await pg!`DELETE FROM volumes WHERE org_id = ${orgId}`;
+}
+
+dbTest('a sandbox whose root disk is a live volume is not counted as unprotected', async () => {
+  // claimDueBackups never backs one up: its root volume commits continuously
+  // and is the off-host copy. Prod 2026-11-05: the only "stale" sandbox was
+  // one, paging hourly, and its detail query read all 27,569 of its commands
+  // every 2 minutes. The guard is the scheduler's own clause: a LIVE mount at
+  // '/'. A data volume elsewhere does not protect the rootfs, and a root mount
+  // that has been unmounted no longer does either.
+  const f = await backupFixture();
+  const old = Math.round(4.81 * 24 * 60);
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+
+    const rootBox = await staleSbx(f, { ageMin: old, never: true });
+    const root = await volumeMount(f, rootBox, '/');
+    let g = await gather(pg!, readConfig({}));
+    expect(g.failed).toEqual([]);
+    expect(g.metrics.staleBackups).toBe(before);
+    expect(g.staleBackupDetail).not.toContain(rootBox);
+
+    const dataBox = await staleSbx(f, { ageMin: old, never: true });
+    await volumeMount(f, dataBox, '/work');
+    g = await gather(pg!, readConfig({}));
+    expect(g.metrics.staleBackups).toBe(before + 1);
+    expect(g.staleBackupDetail).toContain(dataBox);
+
+    await pg!`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${root.mountId}`;
+    g = await gather(pg!, readConfig({}));
+    expect(g.metrics.staleBackups).toBe(before + 2);
+    expect(g.staleBackupDetail).toContain(rootBox);
+  } finally {
+    await dropVolumes(f.orgId);
+    await dropFixture(f);
+  }
+});
+
 // ── 2026-08-17: the clock charged a sandbox for the hours it spent STOPPED ────
 //
 // 12:02:02Z, one RUNNING sandbox reported unprotected. sbx_01KY6DGQ… had
@@ -1274,5 +1350,74 @@ dbTest('a system-destroyed sandbox with NO backup does not page — there was no
     expect((await gather(pg!, readConfig({}))).metrics.restorableDestroyed).toBe(before);
   } finally {
     await rdCleanup();
+  }
+});
+
+// guest_disk_full: a running box at >=95% of its own disk for over 10 minutes.
+// The cron is stateless between runs, so the first sighting is kept in
+// region_state and the page waits until the box has stayed full that long.
+dbTest('guest_disk_full counts a box only once it has stayed full for the window, by its bytes', async () => {
+  const GIB = 1024 ** 3;
+  const org = await makeOrg(pg!);
+  const tpl = await makeTemplate(pg!);
+  const host = await makeHost(pg!, { state: 'ready' });
+  try {
+    const full = await makeSandbox(pg!, { orgId: org, templateId: tpl, hostId: host }, { state: 'running', diskGb: 500 });
+    const fine = await makeSandbox(pg!, { orgId: org, templateId: tpl, hostId: host }, { state: 'running', diskGb: 500 });
+    const vm = (used: number, avail: number) => pg!.json({ usedPct: used, totalBytes: 500 * GIB, availBytes: avail * GIB, at: new Date().toISOString() });
+    // Reported 63%, but only 10 GB of 500 left: full by its bytes.
+    await pg!`UPDATE sandboxes SET metadata = jsonb_build_object('vmDisk', ${vm(63, 10)}::jsonb) WHERE id = ${full}`;
+    await pg!`UPDATE sandboxes SET metadata = jsonb_build_object('vmDisk', ${vm(50, 250)}::jsonb) WHERE id = ${fine}`;
+    await pg!`DELETE FROM region_state WHERE key = 'alert.guest_disk_full_since'`;
+    const cfg = readConfig({});
+    const t0 = Date.now();
+    const first = await trackGuestDiskFull(pg!, cfg, t0);
+    expect(first.ids, 'just seen full: not yet').not.toContain(full);
+    const later = await trackGuestDiskFull(pg!, cfg, t0 + 11 * 60_000);
+    expect(later.ids).toContain(full);
+    expect(later.ids).not.toContain(fine);
+    expect(later.detail).toContain(full);
+    // No app_config row: limits.disk_autogrow_max_gb is its default 0, so the page says why.
+    expect(later.detail).toContain(`${full} 98% of 500 GB [autogrow off: limits.disk_autogrow_max_gb is 0`);
+    expect(evaluate({ ...(await gather(pg!, cfg)).metrics, guestDiskFull: later.count }, cfg, 0, '', '', '', '', later.detail)
+      .some((a) => a.key === 'guest_disk_full')).toBe(true);
+    // It frees space: it leaves the map, and a new fill starts the window again.
+    await pg!`UPDATE sandboxes SET metadata = jsonb_build_object('vmDisk', ${vm(40, 300)}::jsonb) WHERE id = ${full}`;
+    expect((await trackGuestDiskFull(pg!, cfg, t0 + 12 * 60_000)).ids).not.toContain(full);
+    await pg!`UPDATE sandboxes SET metadata = jsonb_build_object('vmDisk', ${vm(96, 5)}::jsonb) WHERE id = ${full}`;
+    expect((await trackGuestDiskFull(pg!, cfg, t0 + 13 * 60_000)).ids).not.toContain(full);
+    expect((await trackGuestDiskFull(pg!, cfg, t0 + 24 * 60_000)).ids).toContain(full);
+    // A stopped box is not paged.
+    await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${full}`;
+    expect((await trackGuestDiskFull(pg!, cfg, t0 + 30 * 60_000)).ids).not.toContain(full);
+  } finally {
+    await pg!`DELETE FROM region_state WHERE key = 'alert.guest_disk_full_since'`;
+    await pg!`DELETE FROM sandboxes WHERE org_id = ${org}`;
+    await pg!`DELETE FROM templates WHERE id = ${tpl}`;
+    await pg!`DELETE FROM hosts WHERE id = ${host}`;
+    await cleanupOrg(pg!, org);
+  }
+});
+
+// fleet_capacity_low counts whole boxes: a host with all the RAM in the world
+// and no CPU left has room for none.
+dbTest('fleetSlots counts the fewest boxes any of CPU, RAM and disk can still take', async () => {
+  const cfg = { ...readConfig({}), boxCpu: 16, boxRamMb: 65536, boxDiskGb: 100 };
+  const base = (await gather(pg!, cfg)).metrics.fleetSlots as number;
+  const host = await makeHost(pg!, { state: 'ready' });
+  try {
+    // RAM never the limit here (room for hundreds of boxes at any sane ratio);
+    // the CPU ratio is whatever app_config says, 1.0 when it says nothing.
+    const [r] = await pg!`SELECT COALESCE((SELECT (value #>> '{}')::float8 FROM app_config
+                            WHERE key = 'overcommit.cpu_alloc_ratio' AND jsonb_typeof(value) = 'number'), 1.0) AS ratio` as any[];
+    const set = (cpuTotal: number, diskFreeGb: number) => pg!`UPDATE hosts
+        SET pool = 'general', cpu_total = ${cpuTotal}, cpu_allocated = 0, ram_total_mb = ${65536 * 1000}, ram_allocated_mb = 0,
+            disk_total_gb = ${diskFreeGb}, disk_allocated_gb = 0, last_heartbeat = now(), metadata = '{}'::jsonb WHERE id = ${host}`;
+    await set(32, 10_000);
+    expect((await gather(pg!, cfg)).metrics.fleetSlots, 'CPU for two boxes: two').toBe(base + Math.floor(32 * Number(r.ratio) / 16));
+    await set(32 * 16, 150);
+    expect((await gather(pg!, cfg)).metrics.fleetSlots, 'disk for one 100 GB box: one').toBe(base + 1);
+  } finally {
+    await pg!`DELETE FROM hosts WHERE id = ${host}`;
   }
 });

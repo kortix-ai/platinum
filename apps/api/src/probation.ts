@@ -54,7 +54,7 @@ import { guestKernelMatchSql } from './guestKernel';
 // Same internal org the seed baker uses, so a probe is excluded from billing,
 // from /status' user-facing counts, and from org quota — everything already
 // filters on this id.
-export const PROBATION_ORG_ID = 'org_pool_warm_internal';
+const PROBATION_ORG_ID = 'org_pool_warm_internal';
 
 // A probe is sized to be the CHEAPEST thing that still proves the real path:
 // it must pull the rootfs out of S3/CAS onto local disk and boot a guest.
@@ -207,6 +207,13 @@ async function discardTemplateFault(p: ProbeRow): Promise<void> {
        AND COALESCE(metadata->>'cordonReason', '') = 'probation'`);
 }
 
+/** The row test "this sandbox is a probation probe". It is the predicate of the
+ *  partial index sandboxes_probation_probe_idx
+ *  (migrations/2026-10-28-sandboxes-probation-probe-index.sql) and both queries
+ *  below state it verbatim: without the index the in-flight scan read every live
+ *  sandbox's metadata and did not finish inside prod's 30 s statement_timeout. */
+export const PROBATION_PROBE_SQL = `(s.metadata ->> 'probationProbe') = 'true'`;
+
 // Evaluate probes already in flight.
 async function evaluateInFlight(): Promise<void> {
   const probes = await db.execute(sql`
@@ -214,7 +221,7 @@ async function evaluateInFlight(): Promise<void> {
            (extract(epoch from now() - s.created_at) * 1000)::bigint AS age_ms
       FROM ${sandboxes} s
      WHERE s.deleted_at IS NULL
-       AND COALESCE(s.metadata->>'probationProbe', '') = 'true'`);
+       AND (s.metadata ->> 'probationProbe') = 'true'`);
 
   for (const raw of probes as any[]) {
     const p: ProbeRow = {
@@ -332,7 +339,7 @@ async function startVerifications(): Promise<void> {
        AND NOT EXISTS (
          SELECT 1 FROM ${sandboxes} s
           WHERE s.host_id = h.id AND s.deleted_at IS NULL
-            AND COALESCE(s.metadata->>'probationProbe', '') = 'true'
+            AND (s.metadata ->> 'probationProbe') = 'true'
        )
        -- and past the backoff since the last attempt
        AND (h.metadata->>'probationAttemptAt' IS NULL

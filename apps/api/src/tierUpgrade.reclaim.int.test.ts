@@ -153,7 +153,7 @@ dbTest('with reclaim DISABLED the engine holds the rung — and preview says so'
 
   const preview = await previewOrgTier(id);
   expect(preview.currentTier).toBe('t2');
-  expect(preview.qualifiesTier).toBe('t1');    // email still verified, cash gone
+  expect(preview.qualifiesTier).toBe('free');  // email still verified, deposit gone: never paid means free
   expect(preview.overTier).toBe(true);
   expect(preview.reclaimEnabled).toBe(false);
   expect(preview.wouldAutoReclaim).toBe(false);  // nothing will fix this on its own
@@ -163,7 +163,7 @@ dbTest('with reclaim DISABLED the engine holds the rung — and preview says so'
 dbTest('reclaim closes the gap even with billing.tier_reclaim OFF', async () => {
   const id = await orgOnT2();
   await setCfg(K.TIER_RECLAIM, false);
-  await cash(id, -5_000, 'refund');
+  await cash(id, -4_500, 'refund');   // $5 of the $50 stays: t1, not free
 
   const res = await reclaimOrgTier(id, { id: 'usr_admin', reason: 'refund issued' });
   expect(res.status).toBe('reclaimed');
@@ -184,7 +184,7 @@ dbTest('reclaim closes the gap even with billing.tier_reclaim OFF', async () => 
 
 dbTest('reclaim works with the whole feature flag OFF — an inert row is still a live liability', async () => {
   const id = await orgOnT2();
-  await cash(id, -5_000, 'refund');
+  await cash(id, -4_500, 'refund');
   // The kill switch stops config.ts APPLYING the auto tier, but the row survives
   // and re-grants the unearned rung the moment the flag comes back on.
   await setCfg(K.TIER_AUTO_UPGRADE, false);

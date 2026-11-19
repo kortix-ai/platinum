@@ -1,0 +1,3 @@
+-- Metadata records sandboxes_parent_fk_idx; the hot-table index is
+-- built CONCURRENTLY outside this transaction by
+-- migrations/2026-10-24-sandboxes-parent-fk-index.sql.

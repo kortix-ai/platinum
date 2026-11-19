@@ -1,0 +1,31 @@
+# ptxp verify recipe: kortix-ai/platinum (docs/internal/ptxp-devflow-kortix.md, platinum).
+# Runs as dev in the repo's folder; see suna.toml for the fields.
+match = ["kortix-ai/platinum", "platinum"]
+
+[[check]]
+name = "install apps/api"
+run = "cd apps/api && bun install --frozen-lockfile"
+timeout = 600
+
+[[check]]
+name = "env check"
+run = "cd apps/api && PT_ENV_NO_ARMOR=1 bun run env:check"
+action = "ptxp move <platinum> --secrets dev   (moves the dev key: apps/api/.env.keys)"
+timeout = 120
+
+[[check]]
+name = "local Postgres"
+run = "[ -f apps/api/.env.local ] || { echo no apps/api/.env.local: no local database to check; exit 0; }; grep -Eq '^DATABASE_URL=.*(127\\.0\\.0\\.1|localhost)' apps/api/.env.local || { echo DATABASE_URL is not local; exit 0; }; pg_isready -h 127.0.0.1 -p 5432"
+repair = "pt-postgres up --env-file apps/api/.env.local && (cd apps/api && bun run db:migrate)"
+timeout = 180
+
+# Its own port: verify proves one dev server at a time, but suna's web takes
+# :3000 (the API's default) whenever suna is on the same box.
+[dev]
+start = "cd apps/api && PORT=3100 bun run dev"
+url = "http://127.0.0.1:3100/health"
+timeout = 120
+
+[test]
+run = "cd apps/api && bun test src/archiveSkip.test.ts"
+timeout = 300

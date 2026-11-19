@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "expose-noop-no-audit",
+  "pr": 2482,
+  "commit": "95141eb2e3e85e513490074b4df36160769f86b1",
+  "claim": "A re-expose that changes nothing writes no audit row; on prod those no-ops were 84% of audit writes and cut the busiest org's audit history to 1.0 h.",
+  "metrics": [
+    {
+      "name": "sandbox.expose rows among all audit_events rows, one 20 min window",
+      "unit": "rows",
+      "before": 16749,
+      "after": null,
+      "n": 20131,
+      "where": "prod",
+      "window": "2026-11-02T14:13Z/PT20M",
+      "source": "SELECT action, count(*) FROM audit_events WHERE created_at > now() - interval '20 minutes' GROUP BY 1 (read-only, pt-cp)"
+    },
+    {
+      "name": "oldest audit row kept for org ETZ3FV (per-org retention)",
+      "unit": "h",
+      "before": 1.0,
+      "after": null,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-02T14:37Z",
+      "source": "SELECT min(created_at) FROM audit_events WHERE org_id = 'org_01KVE121TXMT2H3JW4RAETZ3FV' (audit_org_time_idx)"
+    },
+    {
+      "name": "sandbox.expose audit rows written for 7 expose calls (6 no-op, 1 public flip) on one box",
+      "unit": "rows",
+      "before": 7,
+      "after": 2,
+      "n_before": 7,
+      "n_after": 7,
+      "where_before": "local",
+      "where_after": "dev",
+      "source": "before: expose.unchanged.int.test.ts on the unfixed route; after: /root/expose-dev-check.py on the bench CP against api-dev at git:95141eb2e3e8, then GET /v1/audit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/expose.unchanged.int.test.ts: a no-op re-expose writes no audit row, and the safety net writes none in its place",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/expose.unchanged.int.test.ts (Postgres 16, bun 1.4.2, CI migration recipe)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "received 6 extra sandbox.expose rows for the 6 no-op re-exposes (expected 0)"
+    },
+    {
+      "id": "apps/api/src/expose.unchanged.int.test.ts: a re-expose after a revoke is a new grant and is recorded",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/expose.unchanged.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/expose.publicflip.int.test.ts, expose.race.int.test.ts, audit.test.ts, sandboxProxy.wsauth.test.ts, api/preview-url-region.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/expose.publicflip.int.test.ts src/expose.race.int.test.ts src/audit.test.ts src/sandboxProxy.wsauth.test.ts src/api/preview-url-region.test.ts, one file per process (4/4, 8/8, 27/27, 4/4, 10/10)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "95141eb2e3e85e513490074b4df36160769f86b1",
+      "result": "pass",
+      "detail": "7 expose calls on sbx_01M6ED39A659S9C2VBNEXR0FFP wrote 2 sandbox.expose rows (grant + public flip) and 0 unaudited_mutation rows",
+      "source": "python3 -I /root/expose-dev-check.py (bench CP, giga dev target) and GET /v1/audit?limit=200 filtered by resourceId"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "prod audit_events per minute by action after the change",
+      "why": "the change reaches prod with the next promotion; measure every action for ETZ3FV, not only sandbox.expose (#1704 trap)"
+    }
+  ],
+  "rollback": "git revert 95141eb2e3e8 (no migration, no config); the route goes back to auditing every expose",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/2482"
+  ]
+}

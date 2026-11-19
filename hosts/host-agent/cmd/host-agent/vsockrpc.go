@@ -32,6 +32,8 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -406,41 +408,16 @@ func startVsockRPCProxy(addr string) {
 		// brw.Reader come from the CLIENT, not the vsock. So nothing extra
 		// to drain here. Move on to bidi copy.
 
-		// Bidi pipe. One direction in a goroutine, the other inline. When
-		// Bidi pump with HALF-close semantics: when one side stops sending,
-		// half-close that direction so the other end can flush trailing
-		// output (e.g. shell prompt + last few PTY bytes after the user
-		// closes their terminal tab). Full close on either side dropped
-		// in-flight output. Both sides are *net.UnixConn / *net.TCPConn
-		// (or hijacked TLS conn) and CloseWrite is supported by both.
-		halfCloseWrite := func(c net.Conn) {
-			if cw, ok := c.(interface{ CloseWrite() error }); ok {
-				_ = cw.CloseWrite()
-			} else {
-				_ = c.Close()
-			}
-		}
-		done := make(chan struct{}, 2)
-		go func() {
-			_, _ = io.Copy(vsockConn, brw.Reader)
-			halfCloseWrite(vsockConn)
-			done <- struct{}{}
-		}()
-		go func() {
-			_, _ = io.Copy(clientConn, vsockConn)
-			halfCloseWrite(clientConn)
-			done <- struct{}{}
-		}()
-		// Wait for BOTH directions to terminate before returning. Otherwise
-		// the deferred vsockConn.Close()/clientConn.Close() at the
-		// HandlerFunc tail kicks the survivor mid-stream.
-		<-done
-		<-done
+		relayPTY(clientConn, brw.Reader, vsockConn)
 	})
 
 	// Volume gateway (vol_gateway.go): file access to volumes with no
 	// sandbox, same bearer, plus a per-request signed grant.
 	mux.HandleFunc("/v1/vol-gw/", volGatewayHTTP(expectedHeader))
+
+	// The node replicas' sequencer stream (vol_seq.go): the control plane's
+	// long poll for their ops, and its push of the ordered stream.
+	mux.HandleFunc("/v1/vol-seq/", volSeqHTTP(expectedHeader))
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -460,6 +437,60 @@ func startVsockRPCProxy(addr string) {
 	if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("[vsock-rpc] ListenAndServeTLS: %v", err)
 	}
+}
+
+// ptyRelayDrain is how long the direction still open may run once the other
+// has finished. The invm-agent ends its side of a PTY the moment either
+// direction does, so trailing output (the last prompt after the user closes the
+// tab) arrives in milliseconds. A guest that ignores the EOF and never closes,
+// or a client that never closes after the guest did, used to hold the handler,
+// two descriptors and two goroutines until the VM stopped, one set per terminal
+// opened. Atomic (nanoseconds) only so a test can change it while an earlier
+// relay goroutine is still winding down; production never writes it.
+var ptyRelayDrainNs atomic.Int64
+
+func init() { ptyRelayDrainNs.Store(int64(10 * time.Second)) }
+
+func ptyRelayDrain() time.Duration { return time.Duration(ptyRelayDrainNs.Load()) }
+
+// relayPTY pumps raw bytes between the hijacked client and the guest's PTY with
+// HALF-close semantics: when one side stops sending, that direction is
+// half-closed so the other end can flush trailing output (e.g. shell prompt +
+// last few PTY bytes after the user closes their terminal tab). Full close on
+// either side dropped in-flight output. Both sides are *net.UnixConn /
+// *net.TCPConn (or hijacked TLS conn) and CloseWrite is supported by both.
+//
+// It returns once both directions have ended, and the survivor gets
+// ptyRelayDrain to do so: then both conns are past their deadline, its copy
+// fails, and the caller closes both.
+func relayPTY(clientConn net.Conn, fromClient io.Reader, vsockConn net.Conn) {
+	halfCloseWrite := func(c net.Conn) {
+		if cw, ok := c.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = c.Close()
+		}
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(vsockConn, fromClient)
+		halfCloseWrite(vsockConn)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(clientConn, vsockConn)
+		halfCloseWrite(clientConn)
+		done <- struct{}{}
+	}()
+	// Wait for BOTH directions to terminate before returning. Otherwise the
+	// deferred vsockConn.Close()/clientConn.Close() at the HandlerFunc tail
+	// kicks the survivor mid-stream. The survivor's reads and writes, on both
+	// conns, are bounded from the moment the first one ends.
+	<-done
+	drain := time.Now().Add(ptyRelayDrain())
+	_ = vsockConn.SetDeadline(drain)
+	_ = clientConn.SetDeadline(drain)
+	<-done
 }
 
 type writeFileUploadHeader struct {
@@ -517,9 +548,31 @@ func relayWriteFileUploadFrame(conn net.Conn, frame []byte, request writeFileUpl
 	if err := writeAll(conn, frame); err != nil {
 		return nil, fmt.Errorf("write guest header: %w", err)
 	}
-	if copied, err := io.CopyN(conn, body, request.Size); err != nil {
-		return nil, fmt.Errorf("copy write_file payload (%d/%d): %w", copied, request.Size, err)
+	copied, copyErr := io.CopyN(conn, body, request.Size)
+	if copyErr == nil {
+		return readWriteFileUploadReply(conn)
 	}
+	// A guest can reject the destination and close before our payload write.
+	// Its queued refusal is more useful than EPIPE, but cannot turn an unsent
+	// payload into success. Body-read failures still return immediately.
+	var writeErr *net.OpError
+	if errors.As(copyErr, &writeErr) && writeErr.Op == "write" &&
+		(errors.Is(copyErr, syscall.EPIPE) || errors.Is(copyErr, syscall.ECONNRESET)) {
+		reply, err := readWriteFileUploadReply(conn)
+		ack := struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}{OK: true} // Missing/null ok must not rescue a failed upload.
+		if err == nil && json.Unmarshal(reply[4:], &ack) == nil && !ack.OK && ack.Error != "" {
+			return reply, nil
+		}
+	}
+	return nil, fmt.Errorf("copy write_file payload (%d/%d): %w", copied, request.Size, copyErr)
+}
+
+// Uses the connection's existing deadline and the same bounded frame on both
+// the successful upload and early-refusal paths.
+func readWriteFileUploadReply(conn net.Conn) ([]byte, error) {
 	var replyPrefix [4]byte
 	if _, err := io.ReadFull(conn, replyPrefix[:]); err != nil {
 		return nil, fmt.Errorf("read guest acknowledgement length: %w", err)

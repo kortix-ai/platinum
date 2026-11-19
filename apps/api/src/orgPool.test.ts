@@ -1,0 +1,66 @@
+// The effective org pool: min(configured pool, the org's share of the region),
+// never below one host. Prod 2026-11-02: one org's pool, sized in isolation,
+// filled the shared eu-west fleet; the share ceiling bounds any org to
+// limits.org_max_fleet_share_pct of the hardware whatever its tier says.
+
+import { test, expect, mock, beforeAll } from 'bun:test';
+
+let cfgRows: Array<{ key: string; value: unknown }> = [];
+let hostRows: any[] = [];
+mock.module('./db/client', () => {
+  const chain: any = { from() { return Promise.resolve(cfgRows); } };
+  return { db: { select: () => chain, execute: async () => hostRows }, sql: (s: any) => s, url: '' };
+});
+
+const { loadConfig } = await import('./config');
+const { regionSupply, resetRegionSupplyCache, shareCeiling, effectiveOrgPool, poolExceededBody } = await import('./orgPool');
+
+const ORG = 'org_pool_share_test';
+const host = (pool = 'general') => ({ pool, cpu_total: 240, ram_total_mb: 386303, disk_total_gb: 3500 });
+
+beforeAll(async () => {
+  cfgRows = [
+    { key: 'overcommit.ram_alloc_ratio', value: 1.3 },
+    { key: 'limits.org_overrides', value: { [ORG]: { tier: 'ultra' } } },
+  ];
+  await loadConfig();
+});
+
+test('the 2026-11-02 region: an ultra org (2 TB pool) is held to 40% of 5 hosts', async () => {
+  hostRows = Array.from({ length: 5 }, () => host());
+  resetRegionSupplyCache();
+  const supply = await regionSupply();
+  expect(supply!.ramMb).toBe(5 * Math.floor(386303 * 1.3));
+  const p = effectiveOrgPool(ORG, supply);
+  expect(p.configured.maxTotalRamMb).toBe(2097152);
+  expect(p.maxTotalRamMb).toBe(Math.floor((5 * Math.floor(386303 * 1.3) * 40) / 100));   // 1004 GB, not 2 TB
+  expect(p.maxTotalCpu).toBe(480);                                                       // 40% of 1200 vCPU
+});
+
+test('never below one host; in a one-host region the ceiling is the whole region, so it does not bind', () => {
+  const one = { cpu: 240, ramMb: 502193, diskGb: 3500, maxHost: { cpu: 240, ramMb: 502193, diskGb: 3500 }, hosts: 1 };
+  expect(shareCeiling(one, 'ramMb', 40)).toBeNull();
+  const two = { cpu: 480, ramMb: 1004386, diskGb: 7000, maxHost: { cpu: 240, ramMb: 502193, diskGb: 3500 }, hosts: 2 };
+  expect(shareCeiling(two, 'ramMb', 40)).toBe(502193);
+});
+
+test('a configured pool below the ceiling is enforced as written', () => {
+  const supply = { cpu: 1200, ramMb: 2510965, diskGb: 17500, maxHost: { cpu: 240, ramMb: 502193, diskGb: 3500 }, hosts: 5 };
+  cfgRows = [{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'pro' } } }];
+  return loadConfig().then(() => {
+    const p = effectiveOrgPool(ORG, supply);
+    expect(p).toMatchObject({ maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 });
+  });
+});
+
+test('no supply known (no ready host, or the read failed): the configured pool still applies, still finite', () => {
+  expect(shareCeiling(null, 'cpu')).toBeNull();
+  const p = effectiveOrgPool(ORG, null);
+  expect(p.maxTotalCpu).toBeGreaterThan(0);
+});
+
+test('the 429 body names the share ceiling when it is what binds', () => {
+  const b = poolExceededBody({ resource: 'ram_mb', used: 1_000_000, adding: 12288, cap: 1_004_386, configured: 2_097_152, share_ceiling: 1_004_386 });
+  expect(b.code).toBe('pool_exceeded');
+  expect(b.error).toContain("this org's share of the region");
+});

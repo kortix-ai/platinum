@@ -195,6 +195,14 @@ export async function saveLayout(sandboxId: string, tabs: TabDesc[], opts?: { ke
     method: 'PUT', credentials: 'include', body: JSON.stringify(tabs), keepalive: opts?.keepalive,
   }).catch(() => {});
 }
+// A Platinum Experience box runs its shells as an unprivileged user (`dev`), whose
+// tmux server is not root's. exec runs as root, so every tmux call that must reach
+// THAT server names its socket (/tmp/tmux-<uid>/default), the same way `pt box
+// attach` does. No user = root's own tmux (Tabs, plain sandboxes).
+const USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
+export const safeUser = (user?: string) => (user && USER_RE.test(user) ? user : '');
+export const tmuxAs = (user?: string) => (safeUser(user) ? `tmux -S /tmp/tmux-$(id -u ${safeUser(user)})/default` : 'tmux');
+
 // Does this tmux session still exist? Used before a RE-attach: another device may have
 // ✕-killed it, and blindly running `new-session -A` would resurrect it as an empty
 // impostor shell. Returns null when the probe itself failed (box stopped, exec down) —
@@ -203,26 +211,28 @@ export async function saveLayout(sandboxId: string, tabs: TabDesc[], opts?: { ke
 // the select/scroll escape hatch: the alt screen has no native scrollback at a shell
 // prompt, and mobile can't drag-select a canvas — a selectable text overlay can do
 // both. Capped at 5000 lines.
-export async function capturePane(sandboxId: string, session: string): Promise<string | null> {
+export async function capturePane(sandboxId: string, session: string, user?: string): Promise<string | null> {
   const s = session.replace(/[^A-Za-z0-9_-]/g, '');
+  const tmux = tmuxAs(user);
   try {
     // exec's `ok` is only "didn't time out" — a failed capture (no tmux, no server,
     // session gone) completes ok:true with a nonzero exit. Gate on the EXIT CODE or
     // the caller's xterm-buffer fallback never runs.
-    const { ok, exit_code, stdout } = await exec(sandboxId, `tmux capture-pane -pJt ${s} -S -5000 2>/dev/null`);
+    const { ok, exit_code, stdout } = await exec(sandboxId, `${tmux} capture-pane -pJt ${s} -S -5000 2>/dev/null`);
     return ok && exit_code === 0 ? stdout : null;
   } catch { return null; }
 }
 
-export async function hasTmuxSession(sandboxId: string, session: string): Promise<boolean | null> {
+export async function hasTmuxSession(sandboxId: string, session: string, user?: string): Promise<boolean | null> {
   const s = session.replace(/[^A-Za-z0-9_-]/g, '');
+  const tmux = tmuxAs(user);
   // Only "tmux server up AND this session absent" is a definite no. No tmux binary
   // (plain-bash fallback boxes) and no server at all (cold boot lost it; or the killed
   // session was the server's last, taking the server down) must read as UNKNOWN —
   // `new-session -A` recreating there is the settled restore behavior, not a bug.
   try {
     const { stdout } = await exec(sandboxId,
-      `if ! command -v tmux >/dev/null 2>&1; then echo notmux; elif ! tmux ls >/dev/null 2>&1; then echo noserver; elif tmux has-session -t ${s} 2>/dev/null; then echo yes; else echo no; fi`);
+      `if ! command -v tmux >/dev/null 2>&1; then echo notmux; elif ! ${tmux} ls >/dev/null 2>&1; then echo noserver; elif ${tmux} has-session -t ${s} 2>/dev/null; then echo yes; else echo no; fi`);
     if (stdout.includes('yes')) return true;
     if (stdout.includes('notmux') || stdout.includes('noserver')) return null;
     return stdout.includes('no') ? false : null;

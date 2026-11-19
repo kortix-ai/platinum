@@ -76,6 +76,29 @@ describe('waitForCommand on the bus', () => {
     expect(selects()).toBe(2);                 // the old loop at 25 ms would have done ~5
   });
 
+  test('a completion that hands over its committed row: the waiter returns it, no read after the event', async () => {
+    const { waitForCommand } = await import('./api/_helpers');
+    const row = { status: 'in_progress' };
+    const { handle, selects } = fakeHandle(row);
+    setTimeout(() => notifyCommand('cmd_x', { id: 'cmd_x', status: 'done', result: { commitId: 'vc_1' } }), 60);
+    const cmd = await waitForCommand('cmd_x', 5_000, 25, handle);
+    expect(cmd?.status).toBe('done');
+    expect((cmd?.result as any)?.commitId).toBe('vc_1');
+    expect(selects()).toBe(1);                 // the read before the wait only
+  });
+
+  test('a handed-over row that is not terminal, or not this command, is not taken: the waiter reads', async () => {
+    const { waitForCommand } = await import('./api/_helpers');
+    const row = { status: 'in_progress' };
+    const { handle, selects } = fakeHandle(row);
+    setTimeout(() => notifyCommand('cmd_x', { id: 'cmd_x', status: 'pending' }), 40);
+    setTimeout(() => { row.status = 'done'; notifyCommand('cmd_x', { id: 'cmd_other', status: 'done' }); }, 100);
+    const cmd = await waitForCommand('cmd_x', 5_000, 25, handle);
+    expect(cmd?.status).toBe('done');
+    expect(cmd?.id).toBe('cmd_x');             // read, not the foreign row
+    expect(selects()).toBeGreaterThanOrEqual(2);
+  });
+
   test('no event at all: the backstop still finds the completion', async () => {
     const { waitForCommand } = await import('./api/_helpers');
     const row = { status: 'in_progress' };

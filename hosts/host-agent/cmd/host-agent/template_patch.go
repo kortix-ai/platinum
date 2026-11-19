@@ -19,16 +19,16 @@ package main
 // client can patch any files (a daemon, a config, …) at any absolute guest paths.
 
 import (
-	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
@@ -91,7 +91,7 @@ func patchTemplateFiles(ctx context.Context, newTemplateID, sourceTemplateID, so
 	// 2. Replace each file inside the raw ext4 via debugfs (no mount).
 	for i, f := range files {
 		local := filepath.Join(work, fmt.Sprintf("patch-%d", i))
-		if err := downloadAndGunzip(ctx, f.S3Key, local); err != nil {
+		if err := downloadAndGunzip(ctx, f.S3Key, local, sourceTotalSize); err != nil {
 			return nil, fmt.Errorf("template.patch: stage files[%d] (%s): %w", i, f.S3Key, err)
 		}
 		// A 0-byte payload (e.g. an interrupted build) gzips/gunzips cleanly, and a
@@ -162,9 +162,10 @@ func debugfsReplaceScript(guestPath, hostSrc string, mode uint32) string {
 // replaceFileInExt4 swaps a single file inside a raw ext4 image via debugfs (no
 // mount; debugfs ships with e2fsprogs and operates on the raw image).
 func replaceFileInExt4(ext4Path, guestPath, hostSrc string, mode uint32) error {
-	cmd := exec.Command("debugfs", "-w", "-f", "-", ext4Path)
-	cmd.Stdin = strings.NewReader(debugfsReplaceScript(guestPath, hostSrc, mode))
-	if out, err := cmd.CombinedOutput(); err != nil {
+	t := guestFS(ext4Path, "debugfs", "-w", "-f", "-", ext4Path) // guestfs_jail.go
+	t.Reads = []string{hostSrc}
+	t.Stdin = []byte(debugfsReplaceScript(guestPath, hostSrc, mode))
+	if out, err := t.combinedOutput(); err != nil {
 		return fmt.Errorf("debugfs replace %s in %s: %w: %s", guestPath, ext4Path, err, out)
 	}
 	return nil
@@ -281,30 +282,70 @@ func fsckExt4(ext4Path string) (fsckOutcome, error) {
 // priority. Restore uses fsckExt4 directly because a user is waiting; a backup
 // is hourly maintenance and must yield to foreground VM work.
 func fsckExt4Idle(ext4Path string) (fsckOutcome, error) {
-	return fsckExt4Command(ext4Path, "nice", "-n", "19", "ionice", "-c", "3", "e2fsck", "-fy", "-E", "no_optimize_extents", ext4Path)
+	return fsckExt4CommandWithin(ext4Path, backupFsckTimeout, "nice", "-n", "19", "ionice", "-c", "3", "e2fsck", "-fy", "-E", "no_optimize_extents", ext4Path)
 }
 
+// backupFsckTimeout bounds each e2fsck pass of the backup integrity gate. The
+// pass parses a clone of the guest's own rootfs while holding the host's
+// background reflink slot and backupPauseGate, so an image that kept e2fsck
+// busy (crafted to, or just vast) held every other backup on the host for as
+// long as it ran. A pass killed at the bound fails that sandbox's backup only,
+// with errFsckTimedOut: not a verdict on the image.
+var backupFsckTimeout = 30 * time.Minute
+
+// errFsckTimedOut is an e2fsck run killed at its timeout.
+var errFsckTimedOut = errors.New("e2fsck timed out")
+
+// fsckExt4Command runs the check in the guestfs jail (guestfs_jail.go): the
+// image is the guest's, and so is every byte e2fsck parses. The jail hands back
+// e2fsck's own exit status, so the bitmask below reads exactly as before.
 func fsckExt4Command(ext4Path, program string, args ...string) (fsckOutcome, error) {
-	cmd := exec.Command(program, args...)
-	// structuralFsckFindings deliberately matches e2fsck's stable English
+	return fsckExt4CommandWithin(ext4Path, 0, program, args...)
+}
+
+// fsckExt4CommandWithin is fsckExt4Command with a timeout (0: none).
+func fsckExt4CommandWithin(ext4Path string, timeout time.Duration, program string, args ...string) (fsckOutcome, error) {
+	t := guestFS(ext4Path, append([]string{program}, args...)...)
+	// structuralFsckLine deliberately matches e2fsck's stable English
 	// diagnostics; do not let an operator locale turn a structural repair into
 	// an unclassified/benign-looking line.
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
-	out, cerr := cmd.CombinedOutput()
-	if cmd.ProcessState == nil {
-		return fsckOutcome{}, fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, cerr)
+	t.Env = []string{"LC_ALL=C"}
+	t.Timeout = timeout
+	// Every line is classified as it streams past, so the verdict reads the
+	// FULL output even though combinedOutput returns only its two ends.
+	var structural []string
+	t.Lines = func(line []byte, cut bool) {
+		if len(structural) < fsckStructuralMax {
+			if f, ok := structuralFsckLine(string(line), cut); ok {
+				structural = append(structural, f)
+			}
+		}
 	}
-	code := cmd.ProcessState.ExitCode()
+	start := time.Now()
+	out, cerr := t.combinedOutput()
+	code := 0
+	if cerr != nil {
+		var ee *exec.ExitError
+		if !errors.As(cerr, &ee) {
+			return fsckOutcome{}, fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, cerr)
+		}
+		code = ee.ExitCode()
+		// Killed by its timeout (a signal death, at or past it): the check did
+		// not finish, which says nothing about the image either way.
+		if timeout > 0 && code < 0 && time.Since(start) >= timeout {
+			return fsckOutcome{}, fmt.Errorf("%w after %s on %s: %s", errFsckTimedOut, timeout, ext4Path, truncateBytes(out, 400))
+		}
+	}
 	if code < 0 || code > 2 {
 		return fsckOutcome{}, fmt.Errorf("e2fsck exit=%d (uncorrected corruption / operational error) on %s: %s", code, ext4Path, truncateBytes(out, 400))
 	}
 	o := fsckOutcome{Repaired: code != 0, Output: truncateBytes(out, 400)}
 	if o.Repaired {
-		// Classify against the FULL output, never the truncated copy: the bound
-		// exists so an alert cannot carry a whole fsck log, and classifying the
-		// truncated text would let a structural finding past simply by being the
-		// 401st byte.
-		o.Structural = structuralFsckFindings(string(out))
+		// Classified against the FULL output (t.Lines above), never the
+		// truncated copy: the bound exists so an alert cannot carry a whole fsck
+		// log, and classifying the truncated text would let a structural finding
+		// past simply by being the 401st byte.
+		o.Structural = structural
 	}
 	return o, nil
 }
@@ -500,17 +541,32 @@ var fsckNoiseLine = regexp.MustCompile(`^(` +
 func structuralFsckFindings(full string) []string {
 	var found []string
 	for _, line := range strings.Split(full, "\n") {
-		l := strings.TrimSpace(line)
-		if l == "" || fsckNoiseLine.MatchString(l) || benignFsckFix.MatchString(l) {
-			continue
-		}
-		found = append(found, l)
-		if len(found) >= 20 {
-			// Enough to identify the failure; the host journal keeps the rest.
-			break
+		if f, ok := structuralFsckLine(line, false); ok {
+			found = append(found, f)
+			if len(found) >= fsckStructuralMax {
+				break
+			}
 		}
 	}
 	return found
+}
+
+// fsckStructuralMax is how many findings are kept: enough to identify the
+// failure; the host journal keeps the rest.
+const fsckStructuralMax = 20
+
+// structuralFsckLine judges one line of e2fsck output, returning the finding
+// when it is one. A line cut at guestFSLineMax is one: the allowlist judges
+// whole lines, and no correction a live capture explains is that long.
+func structuralFsckLine(line string, cut bool) (string, bool) {
+	if cut {
+		return fmt.Sprintf("%s (a line of more than %d bytes)", truncateBytes([]byte(strings.TrimSpace(line)), 200), guestFSLineMax), true
+	}
+	l := strings.TrimSpace(line)
+	if l == "" || fsckNoiseLine.MatchString(l) || benignFsckFix.MatchString(l) {
+		return "", false
+	}
+	return l, true
 }
 
 var debugfsSizeRe = regexp.MustCompile(`Size:\s+(\d+)`)
@@ -519,7 +575,14 @@ var debugfsSizeRe = regexp.MustCompile(`Size:\s+(\d+)`)
 // used to confirm the patch wrote the FULL file (debugfs script mode hides an
 // inner write failure behind a 0 exit code).
 func ext4FileSize(ext4Path, guestPath string) (int64, error) {
-	out, err := exec.Command("debugfs", "-R", "stat "+guestPath, ext4Path).CombinedOutput()
+	return ext4FileSizeWithin(ext4Path, guestPath, 0)
+}
+
+// ext4FileSizeWithin is ext4FileSize with a timeout (0: none).
+func ext4FileSizeWithin(ext4Path, guestPath string, timeout time.Duration) (int64, error) {
+	t := guestFS(ext4Path, "debugfs", "-R", "stat "+guestPath, ext4Path).readOnly()
+	t.Timeout = timeout
+	out, err := t.combinedOutput()
 	if err != nil {
 		return 0, fmt.Errorf("debugfs stat %s: %w: %s", guestPath, err, truncateBytes(out, 200))
 	}
@@ -540,7 +603,7 @@ func truncateBytes(b []byte, n int) string {
 // downloadAndGunzip fetches a gzip-compressed S3 object and writes the
 // decompressed bytes to destPath. Patched files are shipped as .gz to keep the
 // upload small over the cross-cloud link.
-func downloadAndGunzip(ctx context.Context, s3Key, destPath string) error {
+func downloadAndGunzip(ctx context.Context, s3Key, destPath string, limit int64) error {
 	gzPath := destPath + ".gz"
 	if _, err := s3Client.Download(ctx, s3Key, gzPath); err != nil {
 		return fmt.Errorf("download %s: %w", s3Key, err)
@@ -552,19 +615,13 @@ func downloadAndGunzip(ctx context.Context, s3Key, destPath string) error {
 		return err
 	}
 	defer gzf.Close()
-	zr, err := gzip.NewReader(gzf)
-	if err != nil {
-		return fmt.Errorf("gunzip %s: %w", s3Key, err)
-	}
-	defer zr.Close()
 
 	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
 		return err
 	}
 	defer out.Close()
-	if _, err := io.Copy(out, zr); err != nil {
-		return fmt.Errorf("decompress %s: %w", s3Key, err)
-	}
-	return nil
+	// No patched file can be larger than the rootfs it is written into
+	// (decompresscap.go); limit 0 (size unknown) leaves it unbounded as before.
+	return gunzipCapped(out, gzf, limit, s3Key)
 }

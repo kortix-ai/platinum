@@ -1,0 +1,21 @@
+[
+  {
+    "container": "/pt-pfkd-pg",
+    "id": "f74166fd081ad09f9360476c8537dd05d613223aa9d2ad6464f8f73646c44eb7",
+    "image": "sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d",
+    "mounts": [
+      {
+        "Type": "volume",
+        "Name": "76cbe8578b5ccdc8cfa4ce898868b9735f5075956f43d727de92a7f2c66c0cad",
+        "Source": "/var/lib/docker/volumes/76cbe8578b5ccdc8cfa4ce898868b9735f5075956f43d727de92a7f2c66c0cad/_data",
+        "Destination": "/var/lib/postgresql/data",
+        "Driver": "local",
+        "Mode": "",
+        "RW": true,
+        "Propagation": ""
+      }
+    ],
+    "cpu": 2000000000,
+    "memory": 3221225472
+  }
+]

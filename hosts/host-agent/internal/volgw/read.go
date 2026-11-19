@@ -15,6 +15,13 @@ type FileEntry struct {
 	Type  string `json:"type"`
 	Size  uint64 `json:"size"`
 	Mtime int64  `json:"mtime"` // unix ms
+	// Listings also carry what a mount needs to show an entry without a
+	// stat per file (clients/ptfs). Stat sets its own fields of the same
+	// names, which take precedence in its JSON.
+	Mode          uint32  `json:"mode,omitempty"`
+	UID           uint32  `json:"uid"`
+	GID           uint32  `json:"gid"`
+	SymlinkTarget *string `json:"symlinkTarget,omitempty"`
 }
 
 // Stat is the API Stat.
@@ -40,7 +47,13 @@ func fileEntry(e *volimg.Entry) FileEntry {
 	if e.Type == volimg.TypeDir {
 		size = 0
 	}
-	return FileEntry{Path: "/" + e.Path, Type: typeName(e.Type), Size: size, Mtime: e.MtimeNs / 1_000_000}
+	fe := FileEntry{Path: "/" + e.Path, Type: typeName(e.Type), Size: size, Mtime: e.MtimeNs / 1_000_000,
+		Mode: e.Mode & 0o7777, UID: e.UID, GID: e.GID}
+	if e.Type == volimg.TypeSymlink {
+		t := e.Target
+		fe.SymlinkTarget = &t
+	}
+	return fe
 }
 
 func (g *Gateway) index(ctx context.Context, org, vol string, ref volimg.CommitRef) (*volimg.Index, error) {
@@ -173,9 +186,46 @@ func (g *Gateway) Lookup(ctx context.Context, org, vol string, ref volimg.Commit
 // readAhead is how many image blocks a read keeps in flight.
 const readAhead = 16
 
+// io.Writer must not modify or retain its input. Every read can share these
+// immutable zeros, including allocated file extents in all-hole image blocks.
+var readZeros [volimg.BlockSize]byte
+
+// contentRefusal is why e's bytes must not be answered from img by its
+// extents, or nil: an inode that keeps its bytes inside itself (inline_data)
+// or holds ciphertext (encrypt) would read as zeros or as ciphertext
+// (volimg.Ext4Guard). Every content read of the gateway (Read, and through it
+// the host's sync and log apply) checks here, and so do putFromSide's copies
+// (merges, sub_path images).
+func (g *Gateway) contentRefusal(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry) error {
+	guard, err := volimg.ImageGuard(ctx, g.cfg.Store, org, img)
+	if err != nil {
+		return err
+	}
+	return guardRefusal(guard.Content(e), e)
+}
+
+// ContentRefusal is contentRefusal for the host's own readers (the sync):
+// asked before a file is written, so a refused one is skipped, not failed
+// half way.
+func (g *Gateway) ContentRefusal(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry) error {
+	return g.contentRefusal(ctx, org, img, e)
+}
+
+// guardRefusal is a guard's answer as the gateway's: a refusal (volimg.Refused)
+// is a final 409 naming the path; an I/O error stays itself, retryable.
+func guardRefusal(err error, e *volimg.Entry) error {
+	if err == nil || !volimg.Refused(err) {
+		return err
+	}
+	return ext4Refused(err, map[string]any{"path": e.Path})
+}
+
 // Read streams file bytes [off, off+n) of e straight from image blocks,
 // fetching up to readAhead blocks ahead in parallel.
 func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry, off, n int64, w io.Writer) error {
+	if err := g.contentRefusal(ctx, org, img, e); err != nil {
+		return err
+	}
 	end := min(off+n, int64(e.Size))
 	if off >= end {
 		return nil
@@ -251,7 +301,7 @@ func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e 
 		}()
 		return ch
 	}
-	zero := make([]byte, 64<<10)
+	zero := readZeros[:64<<10]
 	next := 0 // next piece to prefetch
 	for i, p := range pieces {
 		for next = max(next, i); next < len(pieces) && len(inflight) < readAhead; next++ {
@@ -279,14 +329,20 @@ func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e 
 		}
 		var chunk []byte
 		if f.b == nil {
-			chunk = make([]byte, p.n)
+			chunk = readZeros[:p.n]
 		} else {
 			chunk = f.b[p.boff : p.boff+p.n]
 		}
 		if _, err := w.Write(chunk); err != nil {
 			return err
 		}
-		if i+1 < len(pieces) && pieces[i+1].blk != p.blk {
+		// A file hole has no image block. Retain the fetched block when
+		// the next mapped piece still uses it, even across a hole.
+		nextMapped := i + 1
+		for nextMapped < len(pieces) && pieces[nextMapped].img < 0 {
+			nextMapped++
+		}
+		if nextMapped == len(pieces) || pieces[nextMapped].blk != p.blk {
 			delete(inflight, p.blk)
 		}
 	}

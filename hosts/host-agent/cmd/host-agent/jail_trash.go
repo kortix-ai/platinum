@@ -70,7 +70,7 @@ func trashJailDir(sid string) (moved bool, err error) {
 		return false, fmt.Errorf("%s may have a mount under it; not reaping", sid)
 	}
 	trash := filepath.Join(dataRoot, jailTrashDirName)
-	if err := os.MkdirAll(trash, 0o755); err != nil {
+	if err := os.MkdirAll(trash, chPerVMPrivateDirPerm()); err != nil {
 		return false, err
 	}
 	dst := filepath.Join(trash, sid+"."+strconv.FormatInt(time.Now().UnixNano(), 10))
@@ -85,25 +85,41 @@ func trashJailDir(sid string) (moved bool, err error) {
 	return true, nil
 }
 
+// trashStopSnapDir moves a sandbox's previous stop-snap dir into vms-trash, for
+// a stop about to write a fresh one. Deleting it inline sat on every stop: the
+// old memory image's extents (reflink-shared with an upload clone while one is
+// in flight) took 61-465 ms to free on prod (bpftrace on unlinkat, node-4,
+// 2026-10-29), and one stop's whole 486 ms prepare phase was that unlink. Nothing
+// reads the old image by path after this point; an fd held on it (an on-demand
+// restore) keeps working, as it did across the unlink. Deleted inline when the
+// rename cannot be made.
+func trashStopSnapDir(sid, snapDir string) error {
+	if _, err := os.Lstat(snapDir); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	trash := filepath.Join(dataRoot, jailTrashDirName)
+	if err := os.MkdirAll(trash, chPerVMPrivateDirPerm()); err == nil {
+		dst := filepath.Join(trash, sid+"."+strconv.FormatInt(time.Now().UnixNano(), 10))
+		if err := os.Rename(snapDir, dst); err == nil {
+			kickJailTrash()
+			return nil
+		}
+	}
+	return os.RemoveAll(snapDir)
+}
+
 // mountedUnder reports whether any mount target is dir or lies beneath it, so a
 // bind mount is never carried into the trash and recursively deleted there.
 // ok is false when mountinfo cannot be read.
 func mountedUnder(dir string) (mounted, ok bool) {
-	b, err := os.ReadFile(jailTrashMountInfo)
+	targets, err := mountTargetsUnder(jailTrashMountInfo, dir)
 	if err != nil {
 		return false, false
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 5 {
-			continue
-		}
-		target := unescapeMountInfo(f[4])
-		if target == dir || strings.HasPrefix(target, dir+"/") {
-			return true, true
-		}
-	}
-	return false, true
+	return len(targets) > 0, true
 }
 
 // unescapeMountInfo decodes the \NNN octal escapes mountinfo uses for space,

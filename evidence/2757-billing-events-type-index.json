@@ -1,0 +1,57 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "billing-events-type-index",
+ "pr": 2757,
+ "commit": "8099782d1ac0701bf52f24be89bbeb3004cbfedf",
+ "claim": "A type-filtered GET /v1/billing/events reads only that type's rows through an index (a new partial one, or inference's own), not the org's every event off the heap.",
+ "metrics": [
+  {
+   "name": "prod: first page (101 rows) of org 9SXKPT's feed, event_type=sandbox.snapshot",
+   "unit": "ms",
+   "before": 44575,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T23:45Z",
+   "source": "read-only on prod: SELECT be.id FROM billing_events be WHERE org_id = '…9SXKPT' AND ts < now() - 2 min AND event_type = 't' ORDER BY ts, id LIMIT 101, timed with clock_timestamp(); sandbox.requests 28,920 ms, template.build 12,175 ms, sandbox.egress 11,243 ms; none/uptime/inference/create 33-272 ms"
+  },
+  {
+   "name": "prod: GET /v1/billing/events for org 9SXKPT, p50 over 6 h",
+   "unit": "ms",
+   "before": 5025,
+   "n": 79,
+   "where": "prod",
+   "window": "2026-11-04T17:45Z/23:45Z",
+   "source": "pt-cp journal (read-only) [req] lines: p90 14,005 ms, max 23,665 ms, 523 s of database time"
+  }
+ ],
+ "tests": [
+  {
+   "id": "billingEventsTypeIndex.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/billingEventsTypeIndex.int.test.ts (Postgres 16, the real migration applied)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the old filter (event_type = $1) the generic plan reads bill_org_ts_idx for sandbox.snapshot/requests/egress and for inference.tokens: 3 of 4 cases fail"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "8099782d1ac0701bf52f24be89bbeb3004cbfedf",
+   "result": "pass",
+   "detail": "billingEventsTypeIndex.int 4/4, residentialProxy.int 3/3, volumeBillingEvents.int 5/5, usageReaderConsistency.int 4/4; tsc --noEmit clean; migration lint clean (238 files)",
+   "source": "local bun test against pt-pg16-int (Postgres 16), Bun 1.3.14"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod first-page timings and 9SXKPT feed latency after the index is built",
+   "why": "the hand lane builds it CONCURRENTLY at deploy; measured on prod then"
+  },
+  {
+   "what": "dynamic test (giga) for the type-filtered feed",
+   "why": "the lane's orgs hold a few hundred billing events, so a type filter is fast with or without the index; the change is a plan change, proven by the generic-plan test above"
+  }
+ ],
+ "rollback": "Revert the PR (the feed filters by a bound type again); DROP INDEX CONCURRENTLY billing_events_org_type_ts_idx to reclaim its space."
+}

@@ -1,0 +1,57 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "db-silent-name-the-blocker",
+ "pr": 2546,
+ "commit": "c3939c424d7564e7d36eb38b6401eff738ea97bb",
+ "claim": "A hedge's left-alone line now names what the busy backend waits on and runs; prod logged 43 'reports it active' lines 03:00-06:20 with no statement named.",
+ "metrics": [
+  {
+   "name": "prod: left-alone lines 'the server reports it active', statement not named",
+   "unit": "lines",
+   "before": 43,
+   "after": null,
+   "n": 86,
+   "where": "prod",
+   "window": "2026-11-03T03:00Z/2026-11-03T06:20Z",
+   "source": "ssh pt-cp journalctl -u 'platinum-control-plane@*' (read-only) | grep '[db.silent]' | grep 'left alone': 43 'the server reports it active', 43 'it answered' (that one reason covered two cases, now split)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/db/readOnlyRetry.test.ts: active on the server: the left-alone line names what it waits on and runs",
+   "kind": "unit",
+   "command": "cd apps/api && PT_SKIP_INT_TESTS=1 bun test src/db/readOnlyRetry.test.ts (52 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with readOnlyRetry.ts from a355e059b: Received '[db.silent] backend 4242 left alone: the server reports it active (quiet 5127ms, ...)', no wait event or statement; 51 pass 1 fail"
+  },
+  {
+   "id": "src/db/readOnlyRetry.test.ts: active on the server (a slow statement ahead): left alone",
+   "kind": "unit",
+   "command": "cd apps/api && PT_SKIP_INT_TESTS=1 bun test src/db/readOnlyRetry.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: the connection is still left alone, only the line changes"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "c3939c424d7564e7d36eb38b6401eff738ea97bb",
+   "result": "pass",
+   "detail": "api unit file 52/52 on this head; the change is the log line and one wider pg_stat_activity select on the hedge path only",
+   "source": "cd apps/api && PT_SKIP_INT_TESTS=1 bun test src/db/readOnlyRetry.test.ts"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the lane is gating #2547; the change runs only after a hedge fires, which the gate's light/heavy tiers do not provoke"
+  },
+  {
+   "what": "prod lines naming the statement",
+   "why": "needs merge and promotion; then group the statement text after 'into:' of left-alone lines per hour"
+  }
+ ],
+ "rollback": "Revert the commit on main; the select and the line return to their previous form."
+}

@@ -1,0 +1,48 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "status-from-sampler",
+  "pr": 2980,
+  "commit": "0985fb3c0b628c4e706524edd34f01f3e720d137",
+  "claim": "The public status page answers from the 60 s sampler's reading and a 10-minute uptime refresh, so a visitor no longer pays for those reads.",
+  "metrics": [
+    {
+      "name": "prod: GET /status.json p50, before this change",
+      "unit": "ms",
+      "before": 1297,
+      "n": 27,
+      "where": "prod",
+      "window": "2026-11-06T13:00Z/2026-11-06T19:00Z",
+      "source": "[req] lines via pt-cp; p95 4,398 ms, max 8,917 ms, 19 of 27 over 1 s"
+    }
+  ],
+  "tests": [
+    {
+      "id": "statusFromSampler.test.ts::a visitor gets the sampler's reading, with no component or uptime read of its own",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/statusFromSampler.test.ts (bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sampler's reading ignored the page reads for itself: expected partial_outage, received operational"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "0985fb3c0b628c4e706524edd34f01f3e720d137",
+      "result": "pass",
+      "detail": "statusFromSampler, statusRefresh and status unit 28/28, statusOwnConnection.int 4/4 on Postgres 16 with bun 1.4.2, tsc clean for these files",
+      "source": "local run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no giga check is possible for this",
+      "why": "The cost is a cold cache on a page opened a few times an hour, which a suite calling the page repeatedly would not see. Which reads a visitor runs is pinned by statusFromSampler.test.ts."
+    },
+    {
+      "what": "prod after-number",
+      "why": "It needs this on prod. Compare GET /status.json p50 and p95 against the before-numbers."
+    }
+  ],
+  "rollback": "Revert the PR: a visitor reads the components and uptime again. No schema or config change."
+}

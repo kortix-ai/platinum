@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "scope": "Real loopback finite-window probe admission only; not Platinum live correctness or performance qualification",
+  "source": {
+    "baseline_head": "f48e1f7f18ca2ef9dfb5442eae860740f5435105",
+    "repair_commit": "e3888821d97ef800c53fadd9596d0d0f63a33e68",
+    "superseded_unmerged_PR": 1974,
+    "superseded_exact_head_native_checks_passed": 25,
+    "CI_green_did_not_override_runtime_defect": true
+  },
+  "before": {
+    "case_result_counts": {
+      "pass": 3,
+      "fail": 0,
+      "skip": 0,
+      "error": 1
+    },
+    "last_error": "Incomplete: deadline | e-check-window-smoke.py\", line 14, in probe\n    code,body,_=ctx.req('POST','/probe',{},timeout=2,retry_429=False,retry_503=False)\n                ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/vukasinkubet/dev/platinum-retention-integrity/",
+    "actual_HTTP_requests": 6,
+    "all_actual_HTTP_responses": 200,
+    "completed_in_window_passes": 3,
+    "window_seconds": 0.7,
+    "purpose": "local finite-window protocol smoke, not platform qualification",
+    "resource_cleanup_pending": false
+  },
+  "after": {
+    "case_result_counts": {
+      "pass": 2,
+      "fail": 0,
+      "skip": 0,
+      "error": 0
+    },
+    "last_error": null,
+    "actual_HTTP_requests": 4,
+    "all_actual_HTTP_responses": 200,
+    "completed_in_window_passes": 2,
+    "window_seconds": 0.7,
+    "purpose": "local finite-window protocol smoke, not platform qualification",
+    "resource_cleanup_pending": false
+  },
+  "final_targeted_verification": {
+    "tests": 97,
+    "seconds": 91.688,
+    "result": "PASS",
+    "suite": "test_dynamic_cases + test_loadlab_recovery"
+  },
+  "decision": {
+    "fix": "Before repeating a correctness check, leave twice its longest observed monotonic elapsed span; record admission stop when unavailable.",
+    "observation_or_exception_filtered": false,
+    "error_or_refusal_forgiven": false,
+    "check_ids_or_required_coverage_reduced": false,
+    "load_or_recovery_duration_shortened": false,
+    "load_performance_W1_clients_paced": false,
+    "headroom_is_estimate_not_timeout_guarantee": true,
+    "first_missing_check_or_actual_overrun_remains_unqualified": true
+  },
+  "qualification": {
+    "full_live_correctness_passed": false,
+    "native_reference_qualified": false,
+    "performance_win": false,
+    "statistical_win": false,
+    "score": null,
+    "production_mutated": false
+  }
+}

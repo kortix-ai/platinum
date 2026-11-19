@@ -25,6 +25,25 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// The fake Cloud Hypervisor vsock muxer of ch_nofile_linux_test.go.
+	if fakeMuxerChild() {
+		return
+	}
+	// The daemon holding its lock in vol_daemon_lock_test.go.
+	if volLockChild() {
+		return
+	}
+	// A node replica's jailed exec re-runs this binary (vol_replica_local.go):
+	// the test binary must be the jail too.
+	if len(os.Args) > 1 && os.Args[1] == volJailSubcommand {
+		runVolJailChild()
+		return
+	}
+	// So does every e2fsprogs run over a guest's filesystem (guestfs_jail.go).
+	if len(os.Args) > 1 && os.Args[1] == guestFSJailSubcommand {
+		runGuestFSJailChild()
+		return
+	}
 	// /proc/self is a file-backed directory: no component of this can be
 	// created, as root or otherwise.
 	cellS3HostSecretPath = "/proc/self/cell-s3-host-secret-must-be-redirected-in-tests"

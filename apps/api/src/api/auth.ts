@@ -5,11 +5,21 @@
 // surface the dashboard expects in the legacy shape. All reads/writes hit
 // bauth_* tables; nothing here touches a legacy users/orgs/etc. table.
 
+import { publicAppOrigin } from '../publicUrl';
 import { Hono } from 'hono';
-import { evict, evictPrefix, authCacheKey } from '../authCache';
+import { evict, authCacheKey } from '../authCache';
+import { recordAuthInvalidations } from '../authInvalidation';
 import { isOrgTombstoned } from '../orgTombstone';
 import { z } from 'zod';
 import { db } from '../db/client';
+// Every table this router writes (bauth_* and api_keys) is GLOBAL
+// (db/ownership.ts): writes and the last-owner row lock go through dbGlobal,
+// reads stay on db. On a regional control plane db is a read-only copy, and
+// member removal, leave, role change, org create, invites, avatar and key
+// mint/revoke all died there with 42501 (security review M7,
+// api/auth.regional.int.test.ts).
+import { dbGlobal } from '../db/global';
+import { moveInvitation } from '../inviteState';
 import { apiKeys } from '../db/schema';
 import { audit, auditRaw, ctxActor } from '../audit';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
@@ -17,38 +27,33 @@ import { eq, and, desc, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
+import { refuseOAuth } from './_helpers';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
-import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
+import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
+import { residentialProxyConfigured } from '../residentialProxy';
+import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
+// Count an org's owners behind a row lock on every owner row, inside the
+// caller's transaction. Shared with better-auth's own organization routes
+// (auth/ownerGuard.ts), so both surfaces hold the last owner the same way.
+import { lockOwnersAndCount } from '../auth/ownerGuard';
+
+
+/**
+ * True when this caller may only see and revoke API keys they minted: an
+ * org member (a session, or a key minted by a member). Owners, admins,
+ * platform admins and legacy unattributed org keys manage every org key.
+ */
+export function onlyOwnKeys(auth: { role?: string; orgRole?: string; userId?: string | null }): boolean {
+  return auth.role !== 'admin' && auth.orgRole === 'member' && !!auth.userId;
+}
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
 });
-
-/**
- * Count an org's owners while holding a row lock on every owner row, inside the
- * caller's transaction.
- *
- * The plain `SELECT count(*)` this replaces is only correct single-threaded:
- * two owners leaving (or being removed, or demoting each other) at the same
- * moment each read a count of 2, each conclude they are not the last, and each
- * commit — leaving an org with zero owners, which nothing in the product can
- * undo. `FOR UPDATE` serializes those transactions on the owner rows, so the
- * second one re-reads after the first commits and sees the truth.
- *
- * Must be called inside a transaction: outside one, the lock is released the
- * moment the statement returns and the race is exactly as wide as before.
- */
-async function lockOwnersAndCount(tx: any, orgId: string): Promise<number> {
-  const rows = await tx.execute(sql`
-    SELECT id FROM bauth_member
-     WHERE organization_id = ${orgId} AND role = 'owner'
-     FOR UPDATE`);
-  return (rows as any[]).length;
-}
 
 /**
  * How many LIVE organizations this user OWNS, and the ceiling that applies.
@@ -100,6 +105,37 @@ export function isPersonalOrg(
   return new RegExp(`^${local.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-[a-z0-9]{6}$`).test(slug);
 }
 
+// API key mint bounds (POST /api-keys). Prod (2026-11-15): at most 28 live keys
+// in any org and 3 scopes on any key, so these never meet real use; they bound
+// what one caller can make every authenticate() and key listing carry.
+export const API_KEY_SCOPES_MAX = 64;
+export const API_KEY_SCOPE_CHARS_MAX = 128;
+// The raw request list, before deduplication: generous, only so canonicalizing
+// never walks an arbitrarily long array.
+const API_KEY_SCOPES_RAW_MAX = 1024;
+export const API_KEYS_PER_ORG_DEFAULT = 200;
+
+/** Live (not revoked, not expired) keys one org may hold. PT_API_KEYS_PER_ORG_MAX
+ *  overrides; a junk, zero or negative value falls back to the default. */
+export function apiKeysPerOrgMax(): number {
+  const v = Math.floor(Number(process.env.PT_API_KEYS_PER_ORG_MAX ?? ''));
+  return Number.isFinite(v) && v > 0 ? v : API_KEYS_PER_ORG_DEFAULT;
+}
+
+/**
+ * The shape of an invitation id. Both mint paths make `inv_<ulid>` (invites.ts
+ * createInvite since the 2026-05-22 cutover; the better-auth
+ * beforeCreateInvitation hook since #1888, before which that route could not
+ * create a row), and the dashboard opens only codes matching
+ * /^inv_[A-Za-z0-9]+$/. This is that dashboard rule with the length capped at
+ * 128, so it is looser than the ulid shape and no id the dashboard can open is
+ * ever turned away by it.
+ */
+export const INVITE_ID_SHAPE = /^inv_[A-Za-z0-9]{1,124}$/;
+
+/** A better-auth role string ('admin', or a comma list) names `role`. */
+const hasRole = (roles: unknown, role: string) => String(roles ?? '').split(',').map((r) => r.trim()).includes(role);
+
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Public — drives the login form's signup gating + OAuth button rendering.
@@ -122,19 +158,25 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const signupDomains = (process.env.PT_SIGNUP_DOMAIN_ALLOWLIST ?? '')
       .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
     const modeAllows = mode === 'open' || mode === 'allowlist';
+    // flags.signups_paused: the live brake (auth/index.ts) refuses every stranger.
+    const paused = signupsPaused();
     return c.json({
       signupMode: mode,
-      signupsOpen: modeAllows && signupDomains.length === 0,
+      signupsOpen: modeAllows && signupDomains.length === 0 && !paused,
+      signupsPaused: paused,
       // Empty = anyone. Non-empty = only these email domains are accepted, and
       // signupsOpen is false because it is not open to the public.
       signupDomains,
       // No SMTP wired → no password reset codes can be delivered. Dashboard
       // hides "Forgot password?" when this is false.
-      passwordResetEnabled: !!process.env.PT_SMTP_URL,
+      // Reset mails go through the same provider as every other mail.
+      passwordResetEnabled: emailEnabled(),
       // An email provider configured → invites are emailed. When false, the dashboard
       // shows the copy-link fallback instead of promising "we emailed them".
       emailEnabled: emailEnabled(),
       oauthProviders,
+      // Who to ask for access when signups are closed. Null = the sign-in page names no one.
+      accessEmail: process.env.PT_ACCESS_EMAIL?.trim() || null,
     });
   })
 
@@ -152,7 +194,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgName: c.req.query('org') ?? 'Kortix',
       inviterName: c.req.query('inviter') ?? 'Allen',
       role: (c.req.query('role') === 'admin' ? 'admin' : 'member'),
-      acceptUrl: (process.env.PT_PUBLIC_APP_ORIGIN ?? 'http://localhost:3011') + '/dashboard?invite=inv_PREVIEW',
+      acceptUrl: publicAppOrigin('http://localhost:3011') + '/dashboard?invite=inv_PREVIEW',
       recipientEmail: c.req.query('email') ?? 'friend@gmail.com',
       expiresAt: new Date(Date.now() + daysLeft * 24 * 60 * 60 * 1000),
     });
@@ -207,21 +249,35 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // EXPERIMENTAL on-demand app deployments. Gates the dashboard Apps tab
       // (flags.apps_enabled). Removable with the feature — delete this line.
       appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
-      // Volumes v1 (flags.volumes_enabled + flags.vol_v1_enabled / the org's
-      // volV1 override) — gates the dashboard Volumes tab. The same predicate
-      // every /v1/volumes route answers 404 behind.
-      volV1Enabled: volV1Enabled(auth.orgId),
-      // The `cell` runtime (flags.cell_runtime_enabled) — gates the dashboard
-      // Workers tab. Read with the SAME cfgBool the create path refuses on
-      // (api/sandboxes.ts), so the tab and the 501 cannot disagree: before this,
-      // the tab rendered on every deployment while creating a cell answered
-      // runtime_not_enabled, which reads as a broken product rather than an
-      // unreleased one. No per-org override: the refusal has none either.
-      cellRuntimeEnabled: cfgBool(K.CELL_RUNTIME),
+      // Platinum Browsers (flags.browsers_enabled): the same predicate the
+      // /v1/browsers namespace 404s behind, so the tab and the API agree.
+      browsersEnabled: browsersEnabled(auth.orgId, auth.role === 'admin'),
+      // Volumes: object storage on this control plane and no volV1: false
+      // opt-out for the org. Gates the dashboard Volumes tab; the same
+      // predicate every /v1/volumes route answers behind. volV1Enabled is the
+      // same value under its earlier name, for dashboards built before it.
+      volumes: orgVolumesEnabled(auth.orgId),
+      volV1Enabled: orgVolumesEnabled(auth.orgId),
+      // The `cell` runtime (flags.cell_runtime_enabled / the org's `cell`
+      // override) — gates the dashboard Workers tab. The SAME predicate the
+      // create path refuses on and /v1/workers answers 404 behind, so the tab
+      // and the API cannot disagree.
+      cellRuntimeEnabled: cellRuntimeEnabled(auth.orgId),
       // LLM inference proxy (flags.inference_enabled) — gates the dashboard
       // Inference tab. Same cfgBool the /v1/inference namespace 404s behind, so
       // the tab and the route cannot disagree.
-      inferenceEnabled: cfgBool(K.INFERENCE_ENABLED),
+      inferenceEnabled: inferenceEnabled(auth.orgId),
+      // Named models are on for every org; false only for an org switched off
+      // (override inference: false) or with the global kill switch off.
+      namedInferenceEnabled: auth.role === 'admin' || (inferenceEnabled(auth.orgId) && namedInferenceAllowed(auth.orgId)),
+      // PTXP, the Platinum Experience (flags.ptxp_enabled / the org's `ptxp`
+      // override). The one answer the web's /ptxp pages, installer and releases
+      // routes, `ptxp` and `pt box` all check before showing or doing anything.
+      ptxpEnabled: ptxpEnabled(auth.orgId),
+      // Residential proxy (network.residential_proxy): a provider credential is
+      // configured and flags.residential_proxy_enabled is on. The create modal
+      // offers the exit choice only then, so it never offers what create refuses.
+      residentialProxyEnabled: residentialProxyConfigured() && cfgBool(K.RESIDENTIAL_PROXY),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a
@@ -264,6 +320,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // user-scoped sessions only — an API key has no single "owner" to attach a
     // face to, and we don't want a leaked key able to rewrite a human's avatar.
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    // Not an OAuth client's to change (review 2026-11-16). A user-scoped key
+    // still may: giga's avatar round trip drives it that way, and only an
+    // uploaded data: image is accepted here.
+    { const no = refuseOAuth(c as any, 'changing the profile'); if (no) return no; }
     const parsed = z.object({
       // data:image/<png|jpeg|webp|gif>;base64,<payload> — nothing else. We
       // deliberately DON'T accept arbitrary remote URLs: a user-supplied
@@ -282,8 +342,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Clear → drop the avatar row and null the reference.
     if (!dataUrl) {
-      await db.delete(bauthUserAvatar).where(eq(bauthUserAvatar.userId, auth.userId));
-      await db.update(bauthUser).set({ image: null, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
+      await dbGlobal.delete(bauthUserAvatar).where(eq(bauthUserAvatar.userId, auth.userId));
+      await dbGlobal.update(bauthUser).set({ image: null, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
       await audit(c, 'auth.profile_updated', { resourceType: 'user', resourceId: auth.userId,
         metadata: { field: 'image', cleared: true } });
       return c.json({ ok: true, image: null });
@@ -304,11 +364,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Upsert the bytes, then point bauth_user.image at the serving URL with a
     // cache-busting ?v= so a new upload is fetched immediately (the old URL is
     // cached hard). The URL is short → cookie-cache safe.
-    await db.insert(bauthUserAvatar)
+    await dbGlobal.insert(bauthUserAvatar)
       .values({ userId: auth.userId, contentType, data: bytes, updatedAt: now })
       .onConflictDoUpdate({ target: bauthUserAvatar.userId, set: { contentType, data: bytes, updatedAt: now } });
     const url = `/v1/auth/users/${auth.userId}/avatar?v=${now.getTime()}`;
-    await db.update(bauthUser).set({ image: url, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
+    await dbGlobal.update(bauthUser).set({ image: url, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
     await audit(c, 'auth.profile_updated', { resourceType: 'user', resourceId: auth.userId,
       metadata: { field: 'image', cleared: false } });
     return c.json({ ok: true, image: url });
@@ -316,14 +376,29 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Serve an uploaded avatar's bytes. bauth_user.image points here (with a ?v=
   // cache-buster) for users who uploaded a picture; OAuth users' image is the
-  // provider URL and never hits this route. Any authenticated caller may fetch
-  // any user's avatar so member rosters render — the same exposure as the
-  // name/email already returned by /orgs/members.
+  // provider URL and never hits this route.
+  //
+  // Visible to exactly the people who can already see this user's name and
+  // email in a roster: themselves, members of the caller's org (/orgs/members
+  // is `WHERE organization_id = auth.orgId`, and it is the only list that
+  // renders other people's avatars), and operators. It used to be ANY
+  // authenticated caller — so anyone with an account could pull the photo of
+  // any user in any org by id (security review, avatar IDOR). Out of scope
+  // answers the same 404 as "no avatar", so it is not a membership oracle.
+  // One query (the membership test rides in the WHERE, served by
+  // bauth_member_org_user_idx), so a member grid still costs one round trip
+  // per tile.
   .get('/users/:userId/avatar', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId && !auth.apiKeyId) return c.json({ error: 'unauthenticated' }, 401);
     const userId = c.req.param('userId');
-    const [row] = await db.select().from(bauthUserAvatar).where(eq(bauthUserAvatar.userId, userId)).limit(1);
+    const visible = auth.role === 'admin' || (!!auth.userId && auth.userId === userId)
+      ? sql`true`
+      : sql`exists (select 1 from ${bauthMember}
+                     where ${bauthMember.organizationId} = ${auth.orgId}
+                       and ${bauthMember.userId} = ${bauthUserAvatar.userId})`;
+    const [row] = await db.select().from(bauthUserAvatar)
+      .where(and(eq(bauthUserAvatar.userId, userId), visible)).limit(1);
     if (!row) return c.json({ error: 'no avatar' }, 404);
 
     // ETag derived from updated_at — the same value drives the ?v= cache-buster,
@@ -367,6 +442,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/orgs', async (c) => {
+    { const no = refuseOAuth(c as any, 'creating an organization'); if (no) return no; }
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
     const body = z.object({ name: z.string().min(2).max(80) }).parse(await c.req.json());
@@ -383,7 +459,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // invariant is per-user; it does not contend with the per-ORG spend-cap lock.
     const cap = cfgNumber(K.MAX_ORGS_PER_USER);
     const exempt = auth.role === 'admin';
-    const overCap = await db.transaction(async (tx) => {
+    const overCap = await dbGlobal.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'org-create:' + auth.userId}))`);
       if (!exempt) {
         const owned = await ownedOrgCount(auth.userId!, tx as any);
@@ -447,7 +523,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (await isOrgTombstoned(body.orgId)) {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     }
-    await db.update(bauthSession).set({ activeOrganizationId: body.orgId })
+    await dbGlobal.update(bauthSession).set({ activeOrganizationId: body.orgId })
       .where(eq(bauthSession.id, auth.sessionId));
     // The session row is remembered for a few seconds by authenticate(); drop
     // it so THIS control plane reflects the switch on the very next request.
@@ -527,7 +603,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cap: caps.templates,
         ...TEMPLATE_QUOTA_CAPABILITIES,
       },
-      perSandbox: { maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb },
+      // maxRootDiskGb: a sandbox whose root disk is a volume (rootDiskCapGb).
+      perSandbox: { maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb, maxRootDiskGb: rootDiskCapGb(auth.orgId) },
       pool: {
         cpu:    { used: used.cpu,    cap: pool.maxTotalCpu    > 0 ? pool.maxTotalCpu    : null },
         ramMb:  { used: used.ramMb,  cap: pool.maxTotalRamMb  > 0 ? pool.maxTotalRamMb  : null },
@@ -555,6 +632,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Remove a member from the active org. Caller must be owner/admin AND not
   // be removing the last owner (would orphan the org).
   .delete('/orgs/members/:userId', async (c) => {
+    { const no = refuseOAuth(c as any, 'removing a member'); if (no) return no; }
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
     const target = c.req.param('userId');
@@ -566,6 +644,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Only an owner may remove another owner — an admin must not be able to
       // evict owners (privilege escalation: admin clears owners to seize the org).
       if (auth.orgRole !== 'owner') return c.json({ error: 'only an owner can remove an owner' }, 403);
+    }
+    // Who is an admin is an owner's call, as a role change is (PATCH
+    // /orgs/members/:userId, owner only): an admin removing another admin is
+    // the demotion that route refuses them. Leaving is POST /orgs/leave.
+    if (hasRole(m.role, 'admin') && auth.orgRole !== 'owner' && target !== auth.userId) {
+      return c.json({ error: 'only an owner can remove an admin', code: 'owner_required' }, 403);
     }
     // Revoke every active user-attributed key for this org in the same
     // transaction that removes membership. authenticate() independently
@@ -586,7 +670,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The last-owner count moved INSIDE this transaction, behind the same row
     // lock POST /orgs/leave uses: two owners removing each other concurrently
     // could each read a count of 2 and each commit, orphaning the org.
-    const outcome = await db.transaction(async (tx) => {
+    const outcome = await dbGlobal.transaction(async (tx) => {
       if (m.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) {
         return { blocked: true as const };
       }
@@ -606,8 +690,17 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         eq(bauthSession.userId, target),
         sql`(${bauthSession.activeOrganizationId} = ${auth.orgId} OR ${bauthSession.activeOrganizationId} IS NULL)`,
       )).returning({ id: bauthSession.id });
+      // Every other control-plane process holds its own copy of these rows
+      // (authInvalidation.ts). Written in THIS transaction, so no process can
+      // see the invalidation without also seeing the removal.
+      const cacheKeys = [
+        ...revoked.map((r) => authCacheKey.apiKey(r.prefix)),
+        authCacheKey.member(auth.orgId, target),
+        ...killed.map((k) => authCacheKey.session(k.id)),
+      ];
+      await recordAuthInvalidations(tx, cacheKeys);
       return { blocked: false as const, revokedKeyCount: revoked.length, killedSessionCount: killed.length,
-               revokedPrefixes: revoked.map((r) => r.prefix) };
+               cacheKeys };
     });
     if (outcome.blocked) {
       return c.json({ error: "can't remove the last owner — transfer ownership first" }, 409);
@@ -617,9 +710,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // concurrent request re-populate the cache from the pre-commit row and
     // leave a revoked key working for the full TTL. Evicting after a rollback
     // would merely cost a cache miss, so this ordering is safe in both
-    // directions.
-    for (const pfx of outcome.revokedPrefixes) evict(authCacheKey.apiKey(pfx));
-    evict(authCacheKey.member(auth.orgId, target));
+    // directions. The same set the transaction recorded for other processes.
+    for (const k of outcome.cacheKeys) evict(k);
     await audit(c, 'org.member_removed', {
       resourceType: 'user', resourceId: target, sync: true,
       metadata: {
@@ -633,6 +725,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Change a member's role within the active org.
   .patch('/orgs/members/:userId', async (c) => {
+    { const no = refuseOAuth(c as any, 'changing a member role'); if (no) return no; }
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner') return c.json({ error: 'owner only' }, 403);
     const target = c.req.param('userId');
@@ -642,7 +735,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ever manage roles/members/billing again. Mirror the DELETE last-owner guard.
     // Count + write in ONE transaction behind the shared owner-row lock, so two
     // owners demoting each other at the same moment can't both pass the guard.
-    const outcome = await db.transaction(async (tx) => {
+    const outcome = await dbGlobal.transaction(async (tx) => {
       if (body.role !== 'owner') {
         const [cur] = await tx.select({ role: bauthMember.role }).from(bauthMember).where(and(
           eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
@@ -654,7 +747,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const updated = await tx.update(bauthMember).set({ role: body.role }).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
       )).returning({ userId: bauthMember.userId });
-      return updated.length ? 'ok' as const : 'not_member' as const;
+      if (!updated.length) return 'not_member' as const;
+      // A demoted admin must not stay admin on another control plane for the TTL.
+      await recordAuthInvalidations(tx, [authCacheKey.member(auth.orgId, target)]);
+      return 'ok' as const;
     });
     if (outcome === 'last_owner') {
       return c.json({ error: "can't demote the last owner — transfer ownership first" }, 409);
@@ -680,6 +776,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // route is owner/admin-gated, and threading a self-exemption through a
   // privilege check is exactly how privilege checks acquire holes.
   .post('/orgs/leave', async (c) => {
+    // Not an OAuth client acting for its user: leaving also revokes every key
+    // the user minted there (review 2026-11-16). A user's own key still may.
+    { const no = refuseOAuth(c as any, 'leaving an organization'); if (no) return no; }
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
     const me = auth.userId;
@@ -700,7 +799,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // prevent and one nobody can undo from inside the product. The lock
     // serializes them: the loser re-reads after the winner commits, sees 1, and
     // gets the 409.
-    const outcome = await db.transaction(async (tx) => {
+    const outcome = await dbGlobal.transaction(async (tx) => {
       if (m.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) {
         return { blocked: true as const };
       }
@@ -712,8 +811,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await tx.delete(bauthMember).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, me),
       ));
-      return { blocked: false as const, revokedKeyCount: revoked.length,
-               revokedPrefixes: revoked.map((r) => r.prefix) };
+      const cacheKeys = [
+        ...revoked.map((r) => authCacheKey.apiKey(r.prefix)),
+        authCacheKey.member(auth.orgId, me),
+      ];
+      await recordAuthInvalidations(tx, cacheKeys);
+      return { blocked: false as const, revokedKeyCount: revoked.length, cacheKeys };
     });
     if (outcome.blocked) {
       return c.json({
@@ -722,8 +825,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 409);
     }
     const revokedKeyCount = outcome.revokedKeyCount;
-    for (const pfx of outcome.revokedPrefixes) evict(authCacheKey.apiKey(pfx));
-    evict(authCacheKey.member(auth.orgId, me));
+    for (const k of outcome.cacheKeys) evict(k);
     // Repoint the session at some org the user is still in. Leaving this to the
     // resolver in auth/index.ts would also work (it self-heals an active org the
     // user is no longer a member of), but doing it here means the response can
@@ -733,7 +835,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       .from(bauthMember).where(eq(bauthMember.userId, me)).limit(1);
     activeOrgId = next?.organizationId ?? null;
     if (auth.sessionId && activeOrgId) {
-      await db.update(bauthSession).set({ activeOrganizationId: activeOrgId })
+      await dbGlobal.update(bauthSession).set({ activeOrganizationId: activeOrgId })
         .where(eq(bauthSession.id, auth.sessionId));
       evict(authCacheKey.session(auth.sessionId));
     }
@@ -757,8 +859,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // All invites for the active org (pending AND accepted) so the dashboard can
   // render the "pending / past" list. Revoked ones are deleted, so they drop off.
+  //
+  // Owner/admin only, like revoke and edit below: an invitation's id IS its
+  // accept code, so listing them to any member let a member read a pending
+  // admin invite's code, sign up as the invited address (sign-up does not
+  // wait for verification) and accept it: an attacker-held admin account.
+  // The dashboard only asks for this list as an owner or admin.
   .get('/orgs/invites', async (c) => {
     const auth = c.get('auth');
+    if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
     const rows = await db.select().from(bauthInvitation)
       .where(eq(bauthInvitation.organizationId, auth.orgId))
       .orderBy(desc(bauthInvitation.expiresAt));
@@ -823,6 +932,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/orgs/members/invite', async (c) => {
+    { const no = refuseOAuth(c as any, 'inviting a member'); if (no) return no; }
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
@@ -830,6 +940,13 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       email: z.string().email().transform(s => s.toLowerCase().trim()),
       role:  z.enum(['admin', 'member']).default('member'),
     }).parse(await c.req.json());
+    // Inviting someone as an admin is making an admin: an owner's call, as a
+    // role change is. An admin can still invite members.
+    if (body.role === 'admin' && auth.orgRole !== 'owner') {
+      return c.json({ error: 'only an owner can invite an admin', code: 'owner_required' }, 403);
+    }
+    // After the body check, so a malformed request is still a 400 for anyone.
+    if (!await inviterEmailVerified(auth.userId)) return c.json({ ...INVITE_EMAIL_UNVERIFIED }, 403);
 
     const res = await createInvite(c, {
       orgId: auth.orgId, email: body.email, role: body.role, inviterUserId: auth.userId,
@@ -837,6 +954,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!res.ok) {
       if (res.code === 'already_member') {
         return c.json({ error: `${res.email} is already a member of this org`, code: 'already_member' }, 409);
+      }
+      if (res.code === 'rate_limited') {
+        c.header('retry-after', String(res.retryAfterS));
+        return c.json({ error: 'too many invitations sent, try again later', code: 'invite_rate_limited' }, 429);
       }
       // cap_reached
       return c.json({ error: `too many pending invites (max ${res.cap}) — revoke some first`, code: 'invite_cap_reached' }, 429);
@@ -851,9 +972,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .delete('/orgs/invites/:id', async (c) => {
+    { const no = refuseOAuth(c as any, 'revoking an invite'); if (no) return no; }
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
-    const deleted = await db.delete(bauthInvitation).where(and(
+    const deleted = await dbGlobal.delete(bauthInvitation).where(and(
       eq(bauthInvitation.id, c.req.param('id')),
       eq(bauthInvitation.organizationId, auth.orgId),
     )).returning({ id: bauthInvitation.id });
@@ -871,6 +993,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // The accept URL is unchanged by an edit, so nothing is re-sent here. An admin
   // who does want the recipient re-notified has /internal/admin/invites/:id/resend.
   .patch('/orgs/invites/:id', async (c) => {
+    { const no = refuseOAuth(c as any, 'changing an invite'); if (no) return no; }
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
     const id = c.req.param('id');
@@ -888,6 +1011,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(bauthInvitation.organizationId, auth.orgId),
     )).limit(1);
     if (!inv) return c.json({ error: 'invite not found' }, 404);
+    // Granting admin through an invite, or editing an admin invite, is an
+    // owner's call, as on POST /orgs/members/invite.
+    if ((body.role === 'admin' || hasRole(inv.role, 'admin')) && auth.orgRole !== 'owner') {
+      return c.json({ error: 'only an owner can change an admin invite', code: 'owner_required' }, 403);
+    }
     // Only pending invites are editable. Re-roling an already-ACCEPTED invite
     // would change nothing about the membership it produced, so silently
     // accepting the edit would be a lie; role changes for a member who has
@@ -921,7 +1049,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // granted role and whose invite record disagree — and the record is what an
     // audit reads. Losing that race is not an error, it just means the edit
     // arrived too late, so it reports the same 409 as an up-front non-pending.
-    const updated = await db.update(bauthInvitation).set({
+    const updated = await dbGlobal.update(bauthInvitation).set({
       ...(body.role !== undefined ? { role: body.role } : {}),
       ...(expiresAt ? { expiresAt } : {}),
     }).where(and(
@@ -956,8 +1084,30 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // are returned: their own email + the org name they're being invited to.
   // Absent/expired/consumed invites return valid=false with no side data so a
   // stale/leaked link doesn't leak org existence.
+  // The claim page's read of a PRINTED promo code (platinum.dev/<code>), before
+  // the visitor signs in. Only is_public campaigns answer; any other code is the
+  // same 404 as one that does not exist, so a private code stays unfindable.
+  // Never the campaign's name, cap or count. Throttled per IP.
+  .get('/promotions/:code/preview', async (c) => {
+    const ip = rateIpKey(clientIp(c.req.raw.headers)) || 'noip';
+    if (!rateAllow(`promo-preview:ip:${ip}`, 1, 20)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
+    if (!cfgBool(K.PROMOTIONS)) return c.json({ error: 'not found', code: 'not_found' }, 404);
+    const { publicPromotionPreview } = await import('../promotions');
+    const p = await publicPromotionPreview(c.req.param('code'));
+    if (!p) return c.json({ error: 'not found', code: 'not_found' }, 404);
+    c.header('cache-control', 'public, max-age=30');
+    return c.json(p);
+  })
+
+  // Public, so throttled per IP like the promo preview above: an unauthenticated
+  // id probe was otherwise a free primary-key read at any rate. An id that is not
+  // an invitation id's shape is answered as not found WITHOUT a query, with the
+  // exact body a well-formed unknown id gets, so nothing tells the two apart.
   .get('/orgs/invites/:id/preview', async (c) => {
+    const ip = rateIpKey(clientIp(c.req.raw.headers)) || 'noip';
+    if (!rateAllow(`invite-preview:ip:${ip}`, 1, 20)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
     const id = c.req.param('id');
+    if (!INVITE_ID_SHAPE.test(id)) return c.json({ valid: false, status: 'not_found', expired: false });
     const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);
     if (!inv || inv.status !== 'pending' || inv.expiresAt.getTime() < Date.now()) {
       return c.json({
@@ -984,6 +1134,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/orgs/invites/accept', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    // Joining an org is the person's decision, made signed in (prod: never by key).
+    if (!auth.sessionId) return c.json({ error: 'session-scoped tokens only', code: 'session_required' }, 403);
     const body = z.object({ code: z.string().min(1) }).parse(await c.req.json());
     const code = body.code.trim();
     const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, code)).limit(1);
@@ -1025,23 +1177,53 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         currentEmail: u?.email ?? null,
       }, 403);
     }
-    // Idempotent: if already a member, skip the insert and just mark accepted.
-    const [existing] = await db.select().from(bauthMember).where(and(
-      eq(bauthMember.organizationId, inv.organizationId),
-      eq(bauthMember.userId, auth.userId),
-    )).limit(1);
-    if (!existing) {
-      await db.insert(bauthMember).values({
-        id: `mem_${ulid()}`, organizationId: inv.organizationId,
-        userId: auth.userId, role: inv.role ?? 'member',
-      });
+    // The match above binds the invite to an ADDRESS, which only means
+    // something once the account has proven it owns that address: sign-up
+    // hands out a session before verification, so anyone holding an invite
+    // code could register the invited address and accept it. Only when this
+    // deployment sends mail; otherwise nobody could ever verify.
+    if (!u.emailVerified && emailEnabled()) {
+      return c.json({
+        error: `Verify ${inv.email} first: open the link we emailed to that address, then accept this invite.`,
+        code: 'email_unverified',
+        invitedEmail: inv.email,
+      }, 403);
     }
-    await db.update(bauthInvitation).set({ status: 'accepted' }).where(eq(bauthInvitation.id, inv.id));
-    if (auth.sessionId) {
-      await db.update(bauthSession).set({ activeOrganizationId: inv.organizationId })
-        .where(eq(bauthSession.id, auth.sessionId));
-      evict(authCacheKey.session(auth.sessionId));
+    // One transaction, two guards. The invite moves pending -> accepted only if
+    // it is still pending and unexpired (moveInvitation), so of N concurrent
+    // accepts exactly one proceeds and an accept racing a cancel or decline
+    // loses instead of overwriting it. The member insert runs behind a lock on
+    // (org, user), because bauth_member has no unique key and two DIFFERENT
+    // pending invites for the same person would otherwise each insert a row.
+    // Idempotent: a user who is already a member just consumes the invite.
+    const userId = auth.userId;
+    const moved = await dbGlobal.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`member:${inv.organizationId}:${userId}`}))`);
+      if (!await moveInvitation(tx, inv.id, 'accepted')) return false;
+      const [existing] = await tx.select({ id: bauthMember.id }).from(bauthMember).where(and(
+        eq(bauthMember.organizationId, inv.organizationId),
+        eq(bauthMember.userId, userId),
+      )).limit(1);
+      if (!existing) {
+        await tx.insert(bauthMember).values({
+          id: `mem_${ulid()}`, organizationId: inv.organizationId,
+          userId, role: inv.role ?? 'member',
+        });
+      }
+      if (auth.sessionId) {
+        await tx.update(bauthSession).set({ activeOrganizationId: inv.organizationId })
+          .where(eq(bauthSession.id, auth.sessionId));
+      }
+      return true;
+    });
+    if (!moved) {
+      const [now] = await dbGlobal.select({ status: bauthInvitation.status, expiresAt: bauthInvitation.expiresAt })
+        .from(bauthInvitation).where(eq(bauthInvitation.id, inv.id)).limit(1);
+      if (!now) return c.json({ error: 'invite not found — check the link/code' }, 404);
+      if (now.status === 'pending') return c.json({ error: 'invite expired — ask for a new one' }, 410);
+      return c.json({ error: `invite already ${now.status}` }, 409);
     }
+    if (auth.sessionId) evict(authCacheKey.session(auth.sessionId));
     // Attribute to the JOINED org, not the accepter's previously-active org —
     // audit(c,...) would stamp auth.orgId, which is the wrong org here. Derive
     // actor fields (an API-key or impersonated accept must not read as a plain
@@ -1067,6 +1249,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/orgs/invites/:id/decline', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    if (!auth.sessionId) return c.json({ error: 'session-scoped tokens only', code: 'session_required' }, 403);
     const id = c.req.param('id');
     const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);
     if (!inv) return c.json({ error: 'invite not found' }, 404);
@@ -1075,7 +1258,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!u || u.email.toLowerCase() !== inv.email.toLowerCase()) {
       return c.json({ error: `this invite is for ${inv.email} — sign in as that user to decline` }, 403);
     }
-    await db.update(bauthInvitation).set({ status: 'rejected' }).where(eq(bauthInvitation.id, inv.id));
+    // Guarded: a decline that lost to an accept (or a cancel) must not rewrite it.
+    if (!await dbGlobal.transaction((tx) => moveInvitation(tx, inv.id, 'rejected'))) {
+      return c.json({ error: 'invite is no longer pending', code: 'invite_not_pending' }, 409);
+    }
     await audit(c, 'org.invite_declined', { resourceType: 'invite', resourceId: inv.id,
       metadata: { email: inv.email, role: inv.role } });
     return c.json({ ok: true });
@@ -1092,7 +1278,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       scopes: apiKeys.scopes, createdAt: apiKeys.createdAt,
       lastUsedAt: apiKeys.lastUsedAt, revokedAt: apiKeys.revokedAt,
       expiresAt: apiKeys.expiresAt,
-    }).from(apiKeys).where(eq(apiKeys.orgId, auth.orgId))
+    }).from(apiKeys).where(and(
+      eq(apiKeys.orgId, auth.orgId),
+      // A member sees the keys they minted; owners and admins see the org's.
+      onlyOwnKeys(auth) ? eq(apiKeys.userId, auth.userId!) : undefined,
+    ))
       .orderBy(desc(apiKeys.createdAt));
     return c.json(rows);
   })
@@ -1104,7 +1294,13 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/api-keys', async (c) => {
+    { const no = refuseOAuth(c as any, 'minting an API key'); if (no) return no; }
     const auth = c.get('auth');
+    // An impersonation is a bounded look at a user's account, never a way to
+    // leave a lasting credential behind as them (review 2026-11-16).
+    if (auth.impersonatedBy) {
+      return c.json({ error: 'an impersonation session cannot mint API keys', code: 'impersonated_session' }, 403);
+    }
     const body = z.object({
       name:   z.string().min(1).max(120),
       scopes: z.array(z.string()).default(['*']),
@@ -1125,9 +1321,22 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // check and then get stored as the canonical "host:*" — a self-service
     // escalation to cluster super-admin (authenticate() promotes host:* →
     // role='admin'). Always gate on `scopes`, never on `body.scopes`.
+    // Bounded before AND after canonicalizing: the raw list so normalizeScopes
+    // never walks an arbitrarily long array, the canonical one (deduplicated)
+    // for what is stored and checked on every request. Prod: at most 3 scopes on
+    // any key; a sandbox:<id> scope is ~38 characters.
+    if (body.scopes.length > API_KEY_SCOPES_RAW_MAX) {
+      return c.json({ error: `at most ${API_KEY_SCOPES_MAX} scopes per key`, code: 'bad_scope' }, 400);
+    }
     let scopes: string[];
     try { scopes = normalizeScopes(body.scopes); }
     catch (e: any) { return c.json({ error: String(e?.message ?? e), code: 'bad_scope' }, 400); }
+    if (scopes.length > API_KEY_SCOPES_MAX) {
+      return c.json({ error: `at most ${API_KEY_SCOPES_MAX} scopes per key`, code: 'bad_scope' }, 400);
+    }
+    if (scopes.some((s) => s.length > API_KEY_SCOPE_CHARS_MAX)) {
+      return c.json({ error: `a scope may be at most ${API_KEY_SCOPE_CHARS_MAX} characters`, code: 'bad_scope' }, 400);
+    }
     // Privileged scopes ('host', 'host:*') are promoted to role='admin' in
     // authenticate() — they grant cross-tenant reach (orgScope→true) AND pass
     // the /internal/* role gate. Legit host keys are minted ONLY by the host
@@ -1148,10 +1357,32 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const token = `pt_live_${pub}_${sec}`;
     const prefix = `pt_live_${pub}`;
     const hash = await sha256Hex(token);
-    await db.insert(apiKeys).values({
-      id, orgId: auth.orgId, userId: auth.userId ?? null,
-      prefix, hash, scopes, name: body.name, expiresAt,
+    // Per-org ceiling on LIVE keys (not revoked, not expired), counted and
+    // inserted in ONE transaction under a per-org advisory lock, as POST /orgs
+    // does, so two concurrent mints cannot both see room under the cap.
+    const keyCap = apiKeysPerOrgMax();
+    const overKeyCap = await dbGlobal.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'apikey-create:' + auth.orgId}))`);
+      const live = await tx.execute(sql`
+        SELECT count(*)::int AS n FROM api_keys
+         WHERE org_id = ${auth.orgId} AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > now())`);
+      const used = Number((live as any[])[0]?.n ?? 0);
+      if (used >= keyCap) return { used };
+      await tx.insert(apiKeys).values({
+        id, orgId: auth.orgId, userId: auth.userId ?? null,
+        prefix, hash, scopes, name: body.name, expiresAt,
+      });
+      return null;
     });
+    if (overKeyCap) {
+      return c.json({
+        error: `This organization has ${overKeyCap.used} live API keys, the most it may hold (${keyCap}). Revoke one to mint another.`,
+        code: 'api_key_limit',
+        limit: keyCap,
+        used: overKeyCap.used,
+      }, 409);
+    }
     // Audit credential MINT — who created which key with which scopes. The most
     // sensitive self-service action (a key is a bearer credential); committed
     // before the response (sync) so issuance can never outrun its trail.
@@ -1164,14 +1395,25 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .delete('/api-keys/:id', async (c) => {
+    { const no = refuseOAuth(c as any, 'revoking an API key'); if (no) return no; }
     const auth = c.get('auth');
     const keyId = c.req.param('id');
-    const revokedRows = await db.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-      eq(apiKeys.id, keyId),
-      eq(apiKeys.orgId, auth.orgId),
-    )).returning({ prefix: apiKeys.prefix });
+    // One transaction with the invalidation row, so every other control-plane
+    // process drops its cached copy too (authInvalidation.ts) — and no replica
+    // can show them the invalidation before the revoke.
+    const revokedRows = await dbGlobal.transaction(async (tx) => {
+      const rows = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+        eq(apiKeys.id, keyId),
+        eq(apiKeys.orgId, auth.orgId),
+        // A member revokes only their own keys: revoking the owner's would lock
+        // the org's services out (and a member key reads as "not found" here).
+        onlyOwnKeys(auth) ? eq(apiKeys.userId, auth.userId!) : undefined,
+      )).returning({ prefix: apiKeys.prefix });
+      await recordAuthInvalidations(tx, rows.map((r) => authCacheKey.apiKey(r.prefix)));
+      return rows;
+    });
     // Evict immediately so THIS control plane never serves the revoked row
-    // again — the cache TTL is a backstop for other processes, not for us.
+    // again; the other processes learn it from the row above.
     for (const r of revokedRows) evict(authCacheKey.apiKey(r.prefix));
     // No row: the id is unknown or another org's. Answering 200 here told the
     // caller a typo'd id was revoked, and wrote an audit row claiming this org

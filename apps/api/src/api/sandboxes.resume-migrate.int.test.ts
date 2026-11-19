@@ -24,16 +24,20 @@
 // by migrateSandbox's claim, so its presence PROVES the migrate got past the
 // state guard that used to reject it), and hosts.*_allocated.
 
-import { expect, beforeAll, afterAll, describe } from 'bun:test';
+import { expect, beforeAll, afterAll, describe, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
+import { db } from '../db/client';
+import { warmPinned } from '../db/warmOnOpen';
 import { K, resetConfig, setConfig } from '../config';
 
 let pg: ReturnType<typeof postgres> | null = null;
-let ORG = '', TPL = '';
+// NEIGHBOUR owns the boxes that fill a host: another tenant, so the resumed
+// org's own pool (apps/api/src/orgPool.ts) never decides these placements.
+let ORG = '', NEIGHBOUR = '', TPL = '';
 const hostIds: string[] = [];
 const sbxIds: string[] = [];
 
@@ -126,7 +130,7 @@ const arm = (hostId: string) => pg!`
  * floor mid-test.
  */
 async function neighbour(hostId: string, cpu: number, ram: number, disk: number): Promise<void> {
-  const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId }, { state: 'running' });
+  const id = await makeSandbox(pg!, { orgId: NEIGHBOUR, templateId: TPL, hostId }, { state: 'running' });
   sbxIds.push(id);
   await pg!`UPDATE sandboxes SET cpu = ${cpu}, ram_mb = ${ram}, disk_gb = ${disk} WHERE id = ${id}`;
   await pg!`UPDATE hosts SET cpu_allocated = cpu_allocated + ${cpu},
@@ -164,7 +168,7 @@ async function waitUntil(what: string, fn: () => Promise<boolean>, ms = 4000): P
 }
 
 const sbxRow = async (id: string) =>
-  (await pg!`SELECT state, host_id, metadata FROM sandboxes WHERE id = ${id}`)[0] as any;
+  (await pg!`SELECT state, host_id, metadata, relocation_origin_host_id FROM sandboxes WHERE id = ${id}`)[0] as any;
 
 const hostAlloc = async (id: string) =>
   (await pg!`SELECT cpu_allocated AS cpu, ram_allocated_mb AS ram, disk_allocated_gb AS disk,
@@ -182,6 +186,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg(8);
   ORG = await makeOrg(pg);
+  NEIGHBOUR = await makeOrg(pg);
   TPL = await makeTemplate(pg);
 });
 
@@ -199,6 +204,7 @@ afterAll(async () => {
   }
   if (TPL) await pg`DELETE FROM templates WHERE id = ${TPL}`;
   if (ORG) await cleanupOrg(pg, ORG);
+  if (NEIGHBOUR) await cleanupOrg(pg, NEIGHBOUR);
   await pg.end();
 });
 
@@ -228,8 +234,15 @@ describe('cross-host resume: the migrate actually runs', () => {
           && (await cmdOps(tgt)).includes('sandbox.start');
       });
       expect(await cmdOps(tgt)).toContain('sandbox.fetch_snap');
-      await waitUntil('source cleanup command with incarnation fence', async () =>
-        (await cmdOps(src)).includes('sandbox.delete_dir'));
+      // The source keeps its copy until the target has resumed the box
+      // (relocationOrigin.ts): no cleanup yet, and the row names where it came from.
+      expect(await cmdOps(src)).not.toContain('sandbox.delete_dir');
+      expect((await sbxRow(id)).relocation_origin_host_id).toBe(src);
+      // The target reports it running: now the source's copy is released.
+      await pg!`UPDATE sandboxes SET state = 'running' WHERE id = ${id}`;
+      const { releaseRelocationOrigin } = await import('../relocationOrigin');
+      expect(await releaseRelocationOrigin(id, tgt)).toBe(src);
+      expect((await sbxRow(id)).relocation_origin_host_id).toBeNull();
       expect(await commandPayload(src, 'sandbox.delete_dir')).toMatchObject({
         sandboxId: id,
         expectedCaptureToken: `cmd_capture_${id}`,
@@ -661,10 +674,62 @@ describe('cross-host resume: concurrency', () => {
     });
   }
 
+  // The order CI hit on 2026-11-06, which failed a prod deploy: this resume read
+  // the winner's `starting`, then the winner failed and gave the row back before
+  // joinOrRefuseStart looked. Nothing to join, and the box is stopped: it must be
+  // resumed, not told it is "not paused" from the row it read first.
+  dbTest('a resume whose start gave its claim back goes on from the fresh row', async () => {
+    const src = await readyHost(uniqFamily());
+    const id = await stoppedSbx(src);
+    await pg!`UPDATE sandboxes SET state = 'starting' WHERE id = ${id}`;
+    const select = db.select.bind(db) as any;
+    const spy = spyOn(db, 'select').mockImplementation(((fields: any) => {
+      const builder = select(fields);
+      if (!fields?.startedAt) return builder; // only joinOrRefuseStart's fresh read
+      spy.mockRestore();
+      const from = builder.from.bind(builder);
+      builder.from = (table: any) => {
+        const query = from(table);
+        const run = query.then.bind(query);
+        query.then = (ok: any, no: any) => pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`.then(() => run(ok, no));
+        return query;
+      };
+      return builder;
+    }) as any);
+
+    const response = await resume(id);
+    spy.mockRestore();
+    const body = (await response.json()) as any;
+    expect(body.code).toBeUndefined();
+    expect(response.status).toBeLessThan(300);
+    expect(['starting', 'running']).toContain(body.state);
+  });
+
+  // warm-on-open pins what a caller is blocked on (db/warmOnOpen.ts): the route
+  // must reach the driver with the pin on.
+  dbTest('a resume runs its statements pinned for warm-on-open', async () => {
+    const src = await readyHost(uniqFamily());
+    const id = await stoppedSbx(src);
+    await pg!`UPDATE sandboxes SET state = 'starting' WHERE id = ${id}`;
+    const seen: boolean[] = [];
+    const select = db.select.bind(db) as any;
+    const spy = spyOn(db, 'select').mockImplementation(((fields: any) => {
+      seen.push(warmPinned());
+      return select(fields);
+    }) as any);
+    await resume(id);
+    spy.mockRestore();
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every(Boolean)).toBe(true);
+    expect(warmPinned()).toBe(false);
+  });
+
   dbTest('two simultaneous no-target resumes are serialized and book nothing', async () => {
     // The claim at the top of /resume is the serializer. One caller owns the
-    // fail-closed decision; the other joins it (202) or, if the winner already
-    // gave the claim back, is refused (409), and neither books the invalid
+    // fail-closed decision; the other joins it (202), is refused while the
+    // winner still holds the claim (409), or, when the winner gave the claim
+    // back before it asked, takes the claim itself and fails closed the same
+    // way (503: CI 2026-11-01 ran that order). Neither books the invalid
     // non-S3 target.
     const fam = uniqFamily();
     const src = await readyHost(fam, { alive: false, s3: false });
@@ -678,8 +743,9 @@ describe('cross-host resume: concurrency', () => {
     const winner = a.status === 503 ? a : b;
     const loser = winner === a ? b : a;
     expect(winner.status).toBe(503);
-    expect([202, 409]).toContain(loser.status);
+    expect([202, 409, 503]).toContain(loser.status);
     if (loser.status === 409) expect((await loser.json() as any).code).toBe('in_progress');
+    if (loser.status === 503) expect(await loser.json()).toMatchObject({ code: 'relocation_unavailable', state: 'stopped' });
 
     expect(await winner.json()).toMatchObject({ code: 'relocation_unavailable', state: 'stopped' });
     expect(await hostAlloc(tgt)).toMatchObject(before);

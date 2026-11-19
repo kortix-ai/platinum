@@ -226,8 +226,16 @@ test('only the recurring selector expands path presence, once per host', () => {
 
   const exactStart = src.indexOf('export async function requestTemplateMaterialization');
   const recurringStart = src.indexOf('export async function prewarmTemplates');
+  // The publish pass (prewarmFreshTemplates) follows and carries its own
+  // presence set; it is held to the same shape below.
+  const freshStart = src.indexOf('export async function prewarmFreshTemplates');
+  expect(freshStart).toBeGreaterThan(recurringStart);
   const exact = src.slice(exactStart, recurringStart);
-  const recurring = src.slice(recurringStart);
+  const recurring = src.slice(recurringStart, freshStart);
+  const fresh = src.slice(freshStart);
+  expect((fresh.match(/jsonb_array_elements/g) ?? []).length).toBe(1);
+  expect(fresh.indexOf('jsonb_array_elements')).toBeGreaterThan(fresh.indexOf('presence AS MATERIALIZED'));
+  expect(fresh).toMatch(/NOT EXISTS\s*\(\s*SELECT 1 FROM presence p WHERE p\.host_id = rh\.id AND p\.dir = f\.dir\s*\)/);
 
   expect((exact.match(/jsonb_array_elements/g) ?? []).length).toBe(0);
   expect(exact).not.toContain('templatePresence');
@@ -244,7 +252,8 @@ test('MATERIALIZED is present on all three CTEs — it is the fix, not decoratio
   // quadratic loop count returns. This is the single line that separates
   // 17 ms from 1278 ms.
   const src = readFileSync(join(import.meta.dir, 'templatePrewarm.ts'), 'utf8');
-  for (const cte of ['ready_hosts AS MATERIALIZED', 'presence AS MATERIALIZED', 'hot AS MATERIALIZED']) {
+  for (const cte of ['ready_hosts AS MATERIALIZED', 'presence AS MATERIALIZED', 'hot AS MATERIALIZED',
+                     'recent_cmds AS MATERIALIZED', 'fresh AS MATERIALIZED', 'touched AS MATERIALIZED']) {
     expect(src, `${cte} lost its MATERIALIZED — the planner will inline it and the 1512-loop plan returns`)
       .toContain(cte);
   }

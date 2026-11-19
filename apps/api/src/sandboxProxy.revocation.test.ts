@@ -17,6 +17,7 @@ mock.module('./db/client', () => ({
   },
 }));
 const { proxySandboxRequest, resolveSandboxWebSocketUpgrade } = await import('./sandboxProxy');
+const { mintHmacToken } = await import('./hmac');
 const { previewRevocationDenial } = await import('./previewRevocation');
 beforeEach(() => { revoked = unavailable = stalled = cancelled = false; seen = []; });
 const request = (query = '', headers: Record<string, string> = {}) => new Request(`http://${host}/${query}`, { headers: { host, ...headers } });
@@ -24,45 +25,105 @@ const request = (query = '', headers: Record<string, string> = {}) => new Reques
 for (const carrier of ['query', 'x-pt-token', 'x-pt-preview-token']) {
   test(`revoked ${carrier} token never reaches HTTP upstream or WS admission`, async () => {
     revoked = true;
-    const req = carrier === 'query' ? request('?t=fixture-revoked') : request('', { [carrier]: 'fixture-revoked' });
+    const t = await mintHmacToken(id, 8080, 600);
+    const req = carrier === 'query' ? request('?t=' + t) : request('', { [carrier]: t });
     const http = await proxySandboxRequest(req);
     expect(http.status).toBe(404);
     expect(http.headers.get('x-pt-edge-verdict')).toBe('bad-token');
     const ws = await resolveSandboxWebSocketUpgrade(req);
     expect(ws.kind).toBe('response');
     if (ws.kind === 'response') expect(ws.response.status).toBe(404);
-    expect(seen).toEqual([['fixture-revoked'], ['fixture-revoked']]);
+    expect(seen).toEqual([[t], [t]]);
   });
 }
+test('a token this CP did not sign for this sandbox, or an expired one, never touches the database', async () => {
+  revoked = true; // would deny, were it looked up
+  const junk = ['fixture', 'not.a-token', 'a'.repeat(4000),
+    await mintHmacToken('sbx_01OTHEROTHEROTHEROTHEROTHE', 8080, 600), await mintHmacToken(id, 8080, -10)];
+  for (const t of junk) expect(await previewRevocationDenial(request('?t=' + encodeURIComponent(t)), false, id)).toBeNull();
+  expect(seen).toHaveLength(0);
+  // A re-spelled signed token (non-canonical base64url) is not looked up either; the verifier refuses it.
+  // Padding is a re-spelling every token admits (a '-' -> '+' swap is a no-op for a token without '-').
+  const t = await mintHmacToken(id, 8080, 600);
+  for (const respelled of [t + '=', t.replace('.', '=.'), ' ' + t]) {
+    expect(await previewRevocationDenial(request('?t=' + encodeURIComponent(respelled)), false, id)).toBeNull();
+  }
+  // The WS path still answers the junk with the verifier's 404 bad-token, before any upgrade.
+  const ws = await resolveSandboxWebSocketUpgrade(request('?t=fixture'));
+  expect(ws.kind).toBe('response');
+  if (ws.kind === 'response') expect(ws.response.status).toBe(404);
+  expect(seen).toHaveLength(0);
+});
+test('a signed token on another port or generation is still looked up (revocation is by token)', async () => {
+  for (const t of [await mintHmacToken(id, 9090, 600), await mintHmacToken(id, 8080, 600, 3)]) {
+    seen = [];
+    await previewRevocationDenial(request('?t=' + t), false, id);
+    expect(seen).toEqual([[t]]);
+  }
+});
 test('a previously allowed token is refused after revocation, without stale allow caching', async () => {
-  const req = request('?t=fixture');
+  const req = request('?t=' + await mintHmacToken(id, 8080, 600));
   expect((await resolveSandboxWebSocketUpgrade(req)).kind).toBe('upgrade');
   revoked = true;
   expect((await resolveSandboxWebSocketUpgrade(req)).kind).toBe('response');
 });
 test('query carrier takes precedence and public/missing-token checks leave HMAC to edge', async () => {
-  expect(await previewRevocationDenial(request('?t=query', { 'x-pt-token': 'header' }), false)).toBeNull();
-  expect(seen).toEqual([['query']]);
+  const q = await mintHmacToken(id, 8080, 600), h = await mintHmacToken(id, 8080, 601);
+  expect(await previewRevocationDenial(request('?t=' + q, { 'x-pt-token': h }), false, id)).toBeNull();
+  expect(seen).toEqual([[q]]);
   unavailable = true;
-  expect(await previewRevocationDenial(request('?t=query'), true)).toBeNull();
-  expect(await previewRevocationDenial(request(), false)).toBeNull();
+  expect(await previewRevocationDenial(request('?t=' + q), true, id)).toBeNull();
+  expect(await previewRevocationDenial(request(), false, id)).toBeNull();
   expect(seen).toHaveLength(1);
 });
 test('catalogue failure refuses HTTP and WS rather than forwarding', async () => {
   unavailable = true;
-  expect((await proxySandboxRequest(request('?t=fixture'))).status).toBe(503);
-  const ws = await resolveSandboxWebSocketUpgrade(request('?t=fixture'));
+  const t = await mintHmacToken(id, 8080, 600);
+  expect((await proxySandboxRequest(request('?t=' + t))).status).toBe(503);
+  const ws = await resolveSandboxWebSocketUpgrade(request('?t=' + t));
   expect(ws.kind).toBe('response');
   if (ws.kind === 'response') expect(ws.response.status).toBe(503);
 });
 test('oversized tokens do not touch the database', async () => {
-  expect((await previewRevocationDenial(request('?t=' + 'a'.repeat(8193)), false))?.status).toBe(404);
+  expect((await previewRevocationDenial(request('?t=' + 'a'.repeat(8193)), false, id))?.status).toBe(404);
   expect(seen).toHaveLength(0);
 });
 test('a stalled catalogue is cancelled and denied within a bounded deadline', async () => {
   stalled = true;
   const start = Date.now();
-  expect((await previewRevocationDenial(request('?t=fixture'), false))?.status).toBe(503);
+  expect((await previewRevocationDenial(request('?t=' + await mintHmacToken(id, 8080, 600)), false, id))?.status).toBe(503);
   expect(cancelled).toBe(true);
   expect(Date.now() - start).toBeLessThan(3000);
+});
+
+// The CP judges a private port's token BEFORE the 101 (giga network.edge_websocket,
+// 2026-10-16: no token got a 101 then close 1011 "upstream error", which a browser
+// reads as a crash). Same verdicts as the edge, same verifier.
+const verdictOf = async (req: Request) => {
+  const r = await resolveSandboxWebSocketUpgrade(req);
+  if (r.kind === 'upgrade') return 'upgrade';
+  return `${r.response.status} ${(await r.response.text()).match(/(token-required|bad-token|port-not-exposed)/)?.[1] ?? '?'}`;
+};
+test('a private port without a token is a 404 token-required, never a 101', async () => {
+  expect(await verdictOf(request())).toBe('404 token-required');
+});
+test('a forged, expired, foreign or stale-generation token is a 404 bad-token before the upgrade', async () => {
+  expect(await verdictOf(request('?t=not.a-token'))).toBe('404 bad-token');
+  expect(await verdictOf(request('?t=' + await mintHmacToken(id, 8080, -10)))).toBe('404 bad-token');
+  expect(await verdictOf(request('?t=' + await mintHmacToken('sbx_01OTHEROTHEROTHEROTHEROTHE', 8080, 600)))).toBe('404 bad-token');
+  expect(await verdictOf(request('?t=' + await mintHmacToken(id, 9090, 600)))).toBe('404 bad-token');
+  expect(await verdictOf(request('?t=' + await mintHmacToken(id, 8080, 600, 3)))).toBe('404 bad-token');
+});
+test('a valid token on any carrier upgrades', async () => {
+  const t = await mintHmacToken(id, 8080, 600);
+  expect(await verdictOf(request('?t=' + t))).toBe('upgrade');
+  expect(await verdictOf(request('', { 'x-pt-preview-token': t }))).toBe('upgrade');
+  expect(await verdictOf(request('', { 'x-daytona-preview-token': t }))).toBe('upgrade');
+});
+test('a public port needs no token, and a port that is not exposed is refused', async () => {
+  const saved = row.metadata.exposures['8080'];
+  row.metadata.exposures['8080'] = { public: true, has_token: false } as any;
+  try { expect(await verdictOf(request())).toBe('upgrade'); } finally { row.metadata.exposures['8080'] = saved; }
+  const other = new Request(`http://9090-${id.slice(4).toLowerCase()}.sbx.test/`, { headers: { host: `9090-${id.slice(4).toLowerCase()}.sbx.test` } });
+  expect(await verdictOf(other)).toBe('404 port-not-exposed');
 });

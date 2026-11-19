@@ -202,6 +202,12 @@ func microarchFor(vendor, model string) string {
 //	8xxx Siena  (Zen 4c)   8024P, 8224P, 8324P, 8434P          — AVX-512
 //	9xx4 Genoa  (Zen 4)    9124, 9354, 9654                    — AVX-512
 //	9xx5 Turin  (Zen 5)    9135, 9355, 9755                    — AVX-512
+//	4xx4 Raphael (Zen 4)   4124P, 4244P, 4464P, 4584PX         — AVX-512, AM5 socket
+//	4xx5 Grado  (Zen 5)    4245P, 4345P, 4465P, 4585PX         — AVX-512, AM5 socket
+//
+// The 4004 and 4005 series use the desktop (AM5) dies, not the server dies of
+// Genoa and Turin, so they get their own buckets: the same core generation does
+// not make the CPUID leaves CH compares identical.
 //
 // AVX-512 is called out because it is the feature most likely to make a restore
 // refuse: a guest that saw it on Zen 4 cannot be restored onto Zen 2/3.
@@ -233,11 +239,18 @@ func epycMicroarch(model string) string {
 		case '5':
 			return "turin"
 		}
+	case '4':
+		switch sku[3] {
+		case '4':
+			return "raphael"
+		case '5':
+			return "grado"
+		}
 	}
 	return ""
 }
 
-// epycSkuRe captures the full 4-digit EPYC SKU (7452, 8434, 9354) — the whole
+// epycSkuRe captures the full 4-digit EPYC SKU (7452, 8434, 9354, 4245) — the whole
 // number is needed because the FIRST digit selects the family and the LAST digit
 // selects the generation within it.
 var epycSkuRe = regexp.MustCompile(`epyc (\d{4})`)

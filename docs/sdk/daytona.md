@@ -42,7 +42,7 @@ The machine-readable version lives in `packages/compat-matrix.json`.
 |---|---|---|
 | Create, get, list, delete | Supported | List returns `{ items, nextCursor, total }` |
 | Start / stop / pause / archive | Supported | |
-| Fork | Supported | Disk only — the fork cold-boots, so files survive and processes do not ([details](../stateful-fork-snapshots.md)) |
+| Fork | Supported | Disk only — the fork cold-boots, so files survive and processes do not ([details](../snapshots.md#compare-what-survives-what)) |
 | Resize (CPU / memory / disk) | Supported | |
 | Auto-stop timer | Supported | Minute granularity |
 | Auto-archive / auto-delete timers | Supported | Rounded up to Platinum's day granularity |

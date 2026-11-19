@@ -1,0 +1,173 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "db-silent-quiet-window",
+ "pr": 2533,
+ "commit": "4af18155aa305d4139659fbe61143fc1f5042417",
+ "claim": "A socket that goes silent after a late reply is ended after 5 s of quiet (old check: 0 ended, this: 1, real Postgres). Prod ended 0 sockets on 64 hedges; its new log lines will name each outcome.",
+ "metrics": [
+  {
+   "name": "sockets ended, socket silent after a reply arrived behind the send (integration test)",
+   "unit": "sockets",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "bun test src/db/silentConnection.int.test.ts with the 'no byte since the send' check restored (before) and on this commit (after): silentStats.recycled"
+  },
+  {
+   "name": "lane: reads answered in the 40 s silent phase, 5 of 29 sockets silenced",
+   "unit": "requests",
+   "before": 33842,
+   "after": 36658,
+   "n": 1,
+   "where": "lane",
+   "window": "2026-11-02T20:41Z/2026-11-03T00:06Z",
+   "source": "research_notes/autoeng-loop/preprod/hedge_e2e.py (bench/main 96b7c51e7) under lane-run on the bench CP: 16 clients GET /v1/sandboxes/:id, 40 s, 5 established CP DB sockets dropped both ways by iptables; before 8af4b0cbd (/root/hedge-recycle2.json), after 4af18155a (/root/hedge-2533.json); the same lane with no fault answered 35,482"
+  },
+  {
+   "name": "lane: clients hung at the 90 s client timeout in the silent phase",
+   "unit": "clients",
+   "before": 0,
+   "after": 0,
+   "n": 1,
+   "where": "lane",
+   "window": "2026-11-02T20:41Z/2026-11-03T00:06Z",
+   "source": "research_notes/autoeng-loop/preprod/hedge_e2e.py (bench/main 96b7c51e7) under lane-run on the bench CP: 16 clients GET /v1/sandboxes/:id, 40 s, 5 established CP DB sockets dropped both ways by iptables; /root/hedge-recycle2.json and /root/hedge-2533.json: 0 of 16 on both, max answer 5,117 ms after"
+  },
+  {
+   "name": "lane: silenced sockets still established when the fault ends",
+   "unit": "sockets",
+   "before": 0,
+   "after": 0,
+   "n": 5,
+   "where": "lane",
+   "window": "2026-11-02T20:41Z/2026-11-03T00:06Z",
+   "source": "hedge_e2e.py silenced_still_established before the iptables rules are deleted, same two runs"
+  },
+  {
+   "name": "prod: hedges won with no socket ended, first 19 min on 5612afa08",
+   "unit": "hedges",
+   "before": 64,
+   "after": null,
+   "n": 64,
+   "where": "prod",
+   "window": "2026-11-02T23:14Z/2026-11-02T23:33Z",
+   "source": "journalctl -u platinum-control-plane@* (pt-cp, read-only): grep -c '[db.hedge]' 64, grep -c '[db.silent]' 0; fired=73, won=64, skipped=7"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/db/silentConnection.int.test.ts: a socket that goes silent after a reply arrived behind the send is still ended",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/db/silentConnection.int.test.ts (Postgres 16, patched postgres.js 3.4.9), 3 of 3 runs",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the 'no byte since the send' check restored, silentStats.recycled never reached 1: Expected true, Received false"
+  },
+  {
+   "id": "src/db/readOnlyRetry.test.ts: a byte just after the send, then silence: the prod case, the socket is ended",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/db/readOnlyRetry.test.ts (51 pass; the recycle cases 25 of 25 runs)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the old check restored 1 of the 11 recycle cases failed: this one"
+  },
+  {
+   "id": "src/db/silentConnection.int.test.ts: reads stuck on a silent connection; a busy connection is not ended",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/db/silentConnection.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass with the old check too: they guard the behaviour #2495 proved"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "preprod-gate",
+   "commit": "4af18155aa305d4139659fbe61143fc1f5042417",
+   "run_id": "4af18155aa30-20261102T233851Z",
+   "verdict": "PASS",
+   "reference": "5612afa087be-20261102T223431Z",
+   "giga": "96b7c51e7bb5",
+   "tests": {
+    "pass": 213,
+    "fail": 0,
+    "not_run": 0,
+    "skipped": 1,
+    "total": 214,
+    "tiers": {
+     "light": {
+      "checks": 142,
+      "pass": 142,
+      "fail": 0,
+      "skip": 0
+     },
+     "heavy": {
+      "checks": 68,
+      "pass": 67,
+      "fail": 0,
+      "skip": 1
+     },
+     "destructive": {
+      "checks": 4,
+      "pass": 4,
+      "fail": 0,
+      "skip": 0
+     }
+    }
+   },
+   "latency_p50_ms": {
+    "client.create": {
+     "candidate": 1177,
+     "reference": 1179,
+     "state": "steady"
+    },
+    "client.start": {
+     "candidate": 115,
+     "reference": 116,
+     "state": "steady"
+    },
+    "client.stop": {
+     "candidate": 396,
+     "reference": 387,
+     "state": "steady"
+    },
+    "host.create": {
+     "candidate": 1165,
+     "reference": 1171,
+     "state": "steady"
+    },
+    "host.start": {
+     "candidate": 100,
+     "reference": 100,
+     "state": "steady"
+    },
+    "boot.waitGuestReady": {
+     "candidate": 1103,
+     "reference": 1110,
+     "state": "steady"
+    }
+   },
+   "detail": "213/214 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against 5612afa087be-20261102T223431Z",
+   "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh 4af18155aa305d4139659fbe61143fc1f5042417 (bench CP: /var/lib/giga/preprod/4af18155aa30-20261102T233851Z/metrics.json)"
+  },
+  {
+   "kind": "load",
+   "commit": "4af18155aa305d4139659fbe61143fc1f5042417",
+   "result": "pass",
+   "detail": "lane, 5 of 29 CP DB sockets silenced under 16 clients: 36,658 reads in 40 s (35,482 with no fault), 0 hung, max 5,117 ms, 0 of 5 sockets left established",
+   "source": "research_notes/autoeng-loop/preprod/hedge_e2e.py (bench/main 96b7c51e7) under lane-run on the bench CP: 16 clients GET /v1/sandboxes/:id, 40 s, 5 established CP DB sockets dropped both ways by iptables; bench CP /root/hedge-2533.json"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod sockets ended after the change",
+   "why": "needs merge and promotion; then count [db.silent] closed lines against [db.hedge] per hour, and the new 'left alone' reasons"
+  },
+  {
+   "what": "the gate and the lane e2e on the PR head",
+   "why": "both ran on 4af18155a; the head adds only the wait's rounding (e955bec18, Math.ceil + 1 ms) and this file, covered by the unit suite"
+  }
+ ],
+ "rollback": "git revert the squash commit: the recycle goes back to 'no byte since the send'; the hedge is untouched"
+}

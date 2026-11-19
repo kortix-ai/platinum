@@ -1,0 +1,212 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-10-25T04:14:17.320116+00:00",
+  "scope": "THIS_CYCLE_OWNED_SCRATCH_ONLY_AFTER_ALL_312_ARCHIVE_MEMBERS_VERIFIED",
+  "root": "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/dispatch-floor-20261025-fvfacpfd",
+  "rootAbsent": true,
+  "removedFiles": 313,
+  "removedLogicalBytes": 3413621,
+  "physicalFreeSpaceGainClaimed": false,
+  "archive": {
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-native-dispatch-evidence.tar.xz",
+    "sha256": "bc7440c8e1ebd2695cf92e574f5f78f775bc8cb902e421ed3d88467f4dedc62e",
+    "memberCount": 312,
+    "allMembersVerified": true
+  },
+  "nativeResources": {
+    "ownerLabels": [
+      {
+        "owner": "dispatch-floor-20261025-fvfacpfd",
+        "checks": {
+          "containers": {
+            "argv": [
+              "docker",
+              "ps",
+              "-a",
+              "--filter",
+              "label=platinum.owner=dispatch-floor-20261025-fvfacpfd",
+              "--format",
+              "{{.ID}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          },
+          "volumes": {
+            "argv": [
+              "docker",
+              "volume",
+              "ls",
+              "--filter",
+              "label=platinum.owner=dispatch-floor-20261025-fvfacpfd",
+              "--format",
+              "{{.Name}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          },
+          "networks": {
+            "argv": [
+              "docker",
+              "network",
+              "ls",
+              "--filter",
+              "label=platinum.owner=dispatch-floor-20261025-fvfacpfd",
+              "--format",
+              "{{.Name}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          }
+        }
+      },
+      {
+        "owner": "dispatch-worker-20261025-529405f4",
+        "checks": {
+          "containers": {
+            "argv": [
+              "docker",
+              "ps",
+              "-a",
+              "--filter",
+              "label=platinum.owner=dispatch-worker-20261025-529405f4",
+              "--format",
+              "{{.ID}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          },
+          "volumes": {
+            "argv": [
+              "docker",
+              "volume",
+              "ls",
+              "--filter",
+              "label=platinum.owner=dispatch-worker-20261025-529405f4",
+              "--format",
+              "{{.Name}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          },
+          "networks": {
+            "argv": [
+              "docker",
+              "network",
+              "ls",
+              "--filter",
+              "label=platinum.owner=dispatch-worker-20261025-529405f4",
+              "--format",
+              "{{.Name}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          }
+        }
+      },
+      {
+        "owner": "dispatch-relative-20261025-78588853",
+        "checks": {
+          "containers": {
+            "argv": [
+              "docker",
+              "ps",
+              "-a",
+              "--filter",
+              "label=platinum.owner=dispatch-relative-20261025-78588853",
+              "--format",
+              "{{.ID}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          },
+          "volumes": {
+            "argv": [
+              "docker",
+              "volume",
+              "ls",
+              "--filter",
+              "label=platinum.owner=dispatch-relative-20261025-78588853",
+              "--format",
+              "{{.Name}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          },
+          "networks": {
+            "argv": [
+              "docker",
+              "network",
+              "ls",
+              "--filter",
+              "label=platinum.owner=dispatch-relative-20261025-78588853",
+              "--format",
+              "{{.Name}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          }
+        }
+      },
+      {
+        "owner": "dispatch-native-sleep-20261025-cd38e77a",
+        "checks": {
+          "containers": {
+            "argv": [
+              "docker",
+              "ps",
+              "-a",
+              "--filter",
+              "label=platinum.owner=dispatch-native-sleep-20261025-cd38e77a",
+              "--format",
+              "{{.ID}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          },
+          "volumes": {
+            "argv": [
+              "docker",
+              "volume",
+              "ls",
+              "--filter",
+              "label=platinum.owner=dispatch-native-sleep-20261025-cd38e77a",
+              "--format",
+              "{{.Name}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          },
+          "networks": {
+            "argv": [
+              "docker",
+              "network",
+              "ls",
+              "--filter",
+              "label=platinum.owner=dispatch-native-sleep-20261025-cd38e77a",
+              "--format",
+              "{{.Name}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          }
+        }
+      }
+    ],
+    "scope": "ONLY_THIS_CYCLE_OWNED_NATIVE_TIMER_RESOURCES",
+    "at": "2026-10-25T04:09:21.871483+00:00"
+  },
+  "protectedOriginalWorktreesProfilesKeysPanelAndFrozenC8": "UNCHANGED_NOT_ACCESSED",
+  "excludedReadOnlyContextCopy": "frozen-acquire.py removedwithownedroot;originalisretainedinpriorarchive"
+}

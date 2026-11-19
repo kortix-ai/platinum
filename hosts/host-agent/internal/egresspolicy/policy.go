@@ -54,6 +54,10 @@ type Wire struct {
 	AllowDNS []string `json:"allowDns"`
 	Rules    []Rule   `json:"rules"`
 	Proxy    bool     `json:"proxy"`
+	// Upstream sends this sandbox's :80/:443 out through the residential proxy
+	// the control plane hands out (upstream.go), except for Bypass hosts.
+	Upstream bool     `json:"upstream"`
+	Bypass   []string `json:"bypass"`
 }
 
 // Rule is a per-host request transform.
@@ -74,6 +78,10 @@ type Policy struct {
 	Rules []Rule
 	// Proxy is true when :80/:443 must be redirected into the egress proxy.
 	Proxy bool
+	// Upstream: proxied connections leave through the residential proxy, except
+	// to a host matching Bypass (same domain syntax as Domains).
+	Upstream bool
+	Bypass   []string
 
 	// raw copies, kept so the nft builder emits exactly the strings that were
 	// validated rather than re-formatting a netip.Prefix into something subtly
@@ -199,9 +207,10 @@ func Parse(w Wire) (*Policy, error) {
 			return nil, fmt.Errorf("mode must be allow|deny")
 		}
 		w.Domains, w.AllowDNS, w.Rules, w.Proxy = nil, nil, nil, false
+		w.Upstream, w.Bypass = false, nil
 	}
 
-	p := &Policy{Proxy: w.Proxy}
+	p := &Policy{Proxy: w.Proxy, Upstream: w.Upstream}
 	var err error
 	if p.Allow, p.allowRaw, err = parseCIDRList(w.Allow, "allow"); err != nil {
 		return nil, err
@@ -260,6 +269,19 @@ func Parse(w Wire) (*Policy, error) {
 		}
 		p.Rules = append(p.Rules, Rule{Host: host, Headers: hdrs})
 	}
+	if len(w.Bypass) > maxList {
+		return nil, fmt.Errorf("bypass: too many entries (%d max)", maxList)
+	}
+	if len(w.Bypass) > 0 && !w.Upstream {
+		return nil, fmt.Errorf("bypass requires upstream")
+	}
+	for _, d := range w.Bypass {
+		n, err := NormalizeDomain(d)
+		if err != nil {
+			return nil, fmt.Errorf("bypass: %w", err)
+		}
+		p.Bypass = append(p.Bypass, n)
+	}
 	// Domain filtering without a default-deny is a no-op that READS like a
 	// restriction. The CP rejects it; refuse it here too rather than install a
 	// policy whose author is certainly mistaken about what it does.
@@ -269,8 +291,8 @@ func Parse(w Wire) (*Policy, error) {
 	// Proxy must be armed whenever anything needs it, and must not be armed for
 	// a pure-CIDR policy (that path stays entirely in nft: no proxy in the
 	// datapath, no TLS termination, no added latency).
-	if want := len(p.Domains) > 0 || len(p.Rules) > 0; want != p.Proxy {
-		return nil, fmt.Errorf("proxy=%v contradicts domains=%d rules=%d", p.Proxy, len(p.Domains), len(p.Rules))
+	if want := len(p.Domains) > 0 || len(p.Rules) > 0 || p.Upstream; want != p.Proxy {
+		return nil, fmt.Errorf("proxy=%v contradicts domains=%d rules=%d upstream=%v", p.Proxy, len(p.Domains), len(p.Rules), p.Upstream)
 	}
 	return p, nil
 }
@@ -460,6 +482,22 @@ func MatchOne(pattern, host string) bool {
 	return host == pattern
 }
 
+// ViaUpstream reports whether a proxied connection to host leaves through the
+// residential upstream. An unnamed connection (no SNI, no Host) goes through it
+// too: only a named host can match a bypass entry.
+func (p *Policy) ViaUpstream(host string) bool {
+	if p == nil || !p.Upstream {
+		return false
+	}
+	h := NormalizeHost(host)
+	for _, d := range p.Bypass {
+		if h != "" && MatchOne(d, h) {
+			return false
+		}
+	}
+	return true
+}
+
 // ExactRuleFor returns the headers on a rule declared for exactly host, or nil.
 // Secret arming uses this stricter lookup so a wildcard transform can never be
 // mistaken for an exact credential-destination grant.
@@ -560,6 +598,13 @@ func (p *Policy) FilterRules() [][]string {
 	rules := [][]string{
 		{"ip", "daddr", BridgeSubnet.String(), "drop"},
 	}
+	// Under an upstream only TCP :80/:443 is re-originated from the residential
+	// address. UDP would leave from the host's own address: QUIC (HTTP/3) and
+	// WebRTC STUN are exactly how a site learns the real IP behind a proxy.
+	// Dropping it makes browsers fall back to TCP. DNS stays open.
+	if p.Upstream {
+		rules = append(rules, []string{"udp", "dport", "!=", "53", "drop"})
+	}
 	// DNS carve-out, port 53 only. Domain filtering runs under default-deny, so
 	// without this the resolver is unreachable and no allowed domain could ever
 	// be looked up. Scoped to :53 rather than the whole address (which is what
@@ -651,7 +696,8 @@ func (p *Policy) Fingerprint() string {
 		rs = append(rs, r.Host+"["+strings.Join(parts, "|")+"]")
 	}
 	w("r=", rs)
-	fmt.Fprintf(&b, "p=%v", p.Proxy)
+	w("b=", p.Bypass)
+	fmt.Fprintf(&b, "u=%v;p=%v", p.Upstream, p.Proxy)
 	return b.String()
 }
 

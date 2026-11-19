@@ -82,12 +82,13 @@ func TestSourceGuardTheGateReadsTheGraphroot(t *testing.T) {
 		code.WriteByte('\n')
 	}
 	src := code.String()
-	if strings.Contains(src, "if free := dataDiskFreePct(); shouldEvictLayerCache(free)") {
+	if strings.Contains(src, "free := dataDiskFreePct()") {
 		t.Fatal("the layer-cache gate reads the DATA root again — on a host whose graphroot is " +
 			"elsewhere it can never fire, which is how ams-2 reached 99% on its OS root")
 	}
-	if !strings.Contains(src, "if free := layerCacheFreePct(); shouldEvictLayerCache(free)") {
-		t.Fatal("the gate no longer measures the layer cache's own filesystem")
+	if !strings.Contains(src, "free := layerCacheFreePct()") || !strings.Contains(src, "shouldEvictLayerCache(free)") ||
+		!strings.Contains(src, "shouldYieldRootfulCache(free)") {
+		t.Fatal("the gates no longer measure the layer cache's own filesystem")
 	}
 	if !strings.Contains(src, "podmanGraphRoot()") {
 		t.Fatal("the graphroot is no longer resolved from podman's running config — the whole " +

@@ -75,11 +75,17 @@ function apiAdvertisedMaxMs(): number {
   return Number(m![1]);
 }
 
-/** What the public docs promise. */
+/** What the public docs promise: the ceiling one call can actually wait for,
+ *  and the field limit `timeout_ms` accepts (clamped down to that ceiling). */
 function docsAdvertisedMaxMs(): number {
-  const m = read('docs/exec.md').match(/The maximum is (\d+)\s*s\./);
-  expect(m, 'docs/exec.md must still state an exec maximum').toBeTruthy();
+  const m = read('docs/exec.md').match(/One call can wait about (\d+)\s*s at most/);
+  expect(m, 'docs/exec.md must still state the exec ceiling').toBeTruthy();
   return Number(m![1]) * 1000;
+}
+function docsAdvertisedFieldMaxMs(): number {
+  const m = read('docs/exec.md').match(/the field accepts up to (\d+)\)/);
+  expect(m, 'docs/exec.md must still state the timeout_ms field limit').toBeTruthy();
+  return Number(m![1]);
 }
 
 /** The slack execInvm adds to the guest RPC dial on top of the command's own
@@ -122,7 +128,9 @@ describe('#336 the advertised exec timeout must be one the transport can honour'
     console.log(`[#336] docs/exec.md max      = ${docsAdvertisedMaxMs()} ms  (docs/exec.md)`);
     console.log(`[#336] host-agent vsock cap  = ${hostAgentVsockDeadlineMs()} ms  (vsockrpc.go)`);
     expect(apiAdvertisedMaxMs()).toBe(300000);
-    expect(docsAdvertisedMaxMs()).toBe(300000);
+    // The docs state the field limit AND the clamp it is lowered to.
+    expect(docsAdvertisedFieldMaxMs()).toBe(apiAdvertisedMaxMs());
+    expect(docsAdvertisedMaxMs()).toBe(MAX_EXEC_TIMEOUT_MS);
   });
 
   test('the transport must be able to wait as long as the API admits', () => {

@@ -2,7 +2,7 @@
 // writes from the head (a job parked for someone else's failure) or reorders
 // them (a later commit merged before an earlier one).
 import { describe, expect, test } from 'bun:test';
-import { classifyMergeFailure, mergeBackoffMs, MERGE_MAX_ATTEMPTS, MERGE_MAX_UNATTRIBUTED, planMergeFailure, selectMergeBatch, type QueuedJob } from './mergeQueue';
+import { classifyMergeFailure, halvingFailures, mergeBackoffMs, MERGE_MAX_ATTEMPTS, MERGE_MAX_DEADLINE_FAILURES, MERGE_MAX_UNATTRIBUTED, planMergeFailure, selectMergeBatch, type QueuedJob } from './mergeQueue';
 
 const NOW = 1_000_000;
 const J = (i: number, o: Partial<QueuedJob> = {}): QueuedJob => ({ id: `j${i}`, seq: i, attempts: 0, failures: 0, notBefore: null, ...o });
@@ -20,6 +20,13 @@ describe('classifyMergeFailure', () => {
       { code: 'merge_job_failed', failedJobId: VJ, retryable: false }, { failedJobId: VJ, transient: false }],
     ['retryable:false wins over "internal error" and 500', `merge job ${VJ}: internal error 500`,
       { failedJobId: VJ, retryable: false }, { failedJobId: VJ, transient: false }],
+    // A side (or head) whose guest turned on an ext4 feature the files path
+    // cannot handle: the gateway's 409 is the job's, charged and parked, never
+    // retried as an outage.
+    ['an unhandled ext4 feature on the side is that job\'s', `ext4_feature_unsupported: merge job ${VJ}: side image: ext4 feature the host does not handle: casefold`,
+      { code: 'ext4_feature_unsupported', failedJobId: VJ, retryable: false }, { failedJobId: VJ, transient: false }],
+    ['an unhandled ext4 feature on the head charges no job: the queue backs off whole', 'ext4_feature_unsupported: volfs: ext4 feature the host does not handle: encrypt',
+      { code: 'ext4_feature_unsupported', retryable: false }, { failedJobId: null, transient: true }],
     ['the gateway marks an outage retryable', 'volgw: merge job x: GET blocks/ab: connection reset', { code: 'unavailable', retryable: true }, { failedJobId: null, transient: true }],
     ['no gateway on the host yet', 'this host serves no volume gateway', null, { failedJobId: null, transient: true }],
     ['the hand-off to the CP failed', 'volgw: merge complete: connection refused', null, { failedJobId: null, transient: true, guessed: true }],
@@ -99,6 +106,13 @@ describe('selectMergeBatch', () => {
   test('the batch stops short of a blamed job so the jobs before it still merge', () => {
     expect(ids(selectMergeBatch([J(1), J(2), J(3, { attempts: 2 }), J(4)], NOW))).toEqual(['j1', 'j2']);
   });
+  test('a later job that must still wait ends the batch: the jobs before it go, none after it overtakes it', () => {
+    // A fast-acked side commit whose blocks are not in S3 yet waits like a
+    // job backing off (commits.ts dispatchMerge), so FIFO holds.
+    const r = selectMergeBatch([J(1), J(2), J(3, { notBefore: NOW + 4_000 }), J(4), J(5)], NOW);
+    expect(ids(r)).toEqual(['j1', 'j2']);
+    expect(r.retryAt).toBeNull();
+  });
   test('each unattributed failure halves the batch until the culprit is alone', () => {
     expect(selectMergeBatch(range(64, { failures: 1 }), NOW).batch.length).toBe(32);
     expect(selectMergeBatch(range(64, { failures: 3 }), NOW).batch.length).toBe(8);
@@ -108,4 +122,91 @@ describe('selectMergeBatch', () => {
 
 test('a merge whose gateway agent restarted under it is an outage', () => {
   expect(classifyMergeFailure('host agent restarted while this was running', null)).toEqual({ failedJobId: null, transient: true });
+});
+
+// Prod 2026-10-28: a merge killed at its 600 s deadline ("volfs remove: helper
+// gone: write |1: broken pipe") was retried at the same 600 s forever. Its
+// deadline now doubles per failure (mergeVisibilityTimeoutS), and a lone job
+// that still runs past the capped one is parked instead of retried at 4 h a try.
+describe('a merge past its deadline', () => {
+  const host = `volgw: merge job ${VJ}: remove a.json: volfs remove: helper stopped: merge ran past the control plane's 600s deadline: context deadline exceeded`;
+  test('is recognised from the gateway and from the reaper', () => {
+    expect(classifyMergeFailure(host, { code: 'unavailable', retryable: true, reason: 'deadline' })).toEqual({ failedJobId: VJ, transient: true, deadline: true });
+    expect(classifyMergeFailure('x [reconcile: in_progress past visibility_timeout, host-agent crash?]', null).deadline).toBe(true);
+    expect(classifyMergeFailure('gateway host lost before the merge finished', null).deadline).toBeUndefined();
+  });
+  test('charges no one while the deadline can still grow', () => {
+    const f = classifyMergeFailure(host, { code: 'unavailable', retryable: true, reason: 'deadline' });
+    for (let k = 0; k < MERGE_MAX_DEADLINE_FAILURES; k++) {
+      const [u] = planMergeFailure([J(1, { failures: k })], f, 'x', NOW);
+      expect(u).toMatchObject({ state: 'pending', attempts: 0, failures: k + 1 });
+    }
+    expect(planMergeFailure(range(4, { failures: MERGE_MAX_DEADLINE_FAILURES }), f, 'x', NOW).every((u) => u.state === 'pending')).toBe(true);
+  });
+  test('parks a lone job that ran past the largest deadline', () => {
+    const f = classifyMergeFailure(host, { code: 'unavailable', retryable: true, reason: 'deadline' });
+    expect(planMergeFailure([J(1, { failures: MERGE_MAX_DEADLINE_FAILURES })], f, 'x', NOW)).toEqual([
+      { id: 'j1', state: 'failed', attempts: 1, failures: MERGE_MAX_DEADLINE_FAILURES + 1, error: 'x' },
+    ]);
+  });
+  test('parks a lone job at once when its try already had the whole 4 h cap', () => {
+    // An extended merge reaches the cap on its first try: six more 4 h tries
+    // would hold the volume's lock and FIFO for a day before it parked.
+    const f = { ...classifyMergeFailure(host, { code: 'unavailable', retryable: true, reason: 'deadline' }), atCap: true };
+    expect(planMergeFailure([J(1, { failures: 0 })], f, 'x', NOW)).toEqual([
+      { id: 'j1', state: 'failed', attempts: 1, failures: 1, error: 'x' },
+    ]);
+    // A batch at the cap is still split first, and below it a lone job retries.
+    expect(planMergeFailure(range(4), f, 'x', NOW).every((u) => u.state === 'pending')).toBe(true);
+    expect(planMergeFailure([J(1, { failures: 0 })], { ...f, atCap: false }, 'x', NOW)[0]!.state).toBe('pending');
+  });
+  test('the batch is down to one job by then', () => {
+    expect(selectMergeBatch(range(64, { failures: MERGE_MAX_DEADLINE_FAILURES }), NOW).batch).toHaveLength(1);
+  });
+});
+
+// Prod 2026-10-30: a busy drive's 16-job batch ran past its 600 s deadline,
+// came back as 16 jobs (64 >> 2) with 1200 s, then 2400 s, and its volume's
+// FIFO stood still for an hour. A batch past its deadline is halved from its
+// own size, down to one job.
+describe('a batch past its deadline is split', () => {
+  const f = classifyMergeFailure('merge ran past the control plane\'s 600s deadline', { code: 'unavailable', retryable: true, reason: 'deadline' });
+  const resend = (q: QueuedJob[], n: number) => {
+    const batch = selectMergeBatch(q, NOW).batch.slice(0, n);
+    const ups = planMergeFailure(batch, f, 'x', NOW);
+    return q.map((j) => {
+      const u = ups.find((x) => x.id === j.id);
+      return u && u.state === 'pending' ? { ...j, failures: u.failures, attempts: u.attempts, notBefore: null } : j;
+    });
+  };
+  test('16 then 8, 4, 2, 1', () => {
+    let q = range(30);
+    q = resend(q, 16);
+    const sizes: number[] = [];
+    for (let k = 0; k < 4; k++) {
+      const n = selectMergeBatch(q, NOW).batch.length;
+      sizes.push(n);
+      q = resend(q, n);
+    }
+    expect(sizes).toEqual([8, 4, 2, 1]);
+  });
+  test('halvingFailures', () => {
+    expect([1, 2, 3, 16, 64].map(halvingFailures)).toEqual([0, 6, 6, 3, 1]);
+  });
+  test('an outage is not a reason to split', () => {
+    const outage = classifyMergeFailure('gateway host lost before the merge finished', null);
+    expect(planMergeFailure(range(16), outage, 'x', NOW).every((u) => u.failures === 1)).toBe(true);
+  });
+});
+
+describe('an ext4 refusal of the head', () => {
+  test('charges and parks no job, however often it repeats: the whole queue backs off', () => {
+    const f = classifyMergeFailure('ext4_feature_unsupported: volfs: ext4 feature the host does not handle: casefold', { code: 'ext4_feature_unsupported', retryable: false });
+    let jobs = range(3).map(({ notBefore: _n, ...j }) => j);
+    for (let i = 0; i < 20; i++) {
+      const up = planMergeFailure(jobs, f, 'ext4', NOW);
+      expect(up.every((u) => u.state === 'pending' && u.attempts === 0 && u.notBefore !== null)).toBe(true);
+      jobs = jobs.map((j, k) => ({ ...j, failures: up[k]!.failures }));
+    }
+  });
 });

@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "db-warm-cwnd-primer",
+  "pr": 3073,
+  "commit": "01d18d04fed3eb042b6328734d71d49fb9f1a7cb",
+  "claim": "A new database socket opens its TCP window during the warm-up, so its first big statement (Kortix's 125-200 KB sandbox INSERT) goes out in one round trip, not slow start.",
+  "metrics": [
+    {
+      "name": "prod: 180 KB statement on a fresh database connection, first send vs after one like it",
+      "unit": "ms",
+      "before": 51,
+      "after": 14,
+      "n": 3,
+      "where": "prod",
+      "source": "Read-only from pt-cp, 3 fresh psql connections to the prod database: SELECT 1 13-17 ms; SELECT octet_length(<180 KB literal>) first 77/54/51 ms, second 19/15/14, third 18/15/15. The primer makes every new socket's first big statement the warm case. Script: SET default_transaction_read_only = on; \\set v from a 180 KB base64 file; \\timing; SELECT 1; SELECT octet_length(:'v') x3."
+    },
+    {
+      "name": "prod: Kortix mounted create mount write p50, >160 KB env vs <64 KB env",
+      "unit": "ms",
+      "before": 185,
+      "after": 52,
+      "n": 23,
+      "where": "prod",
+      "source": "[create-wm] spawn= (#3071) on Kortix (org ETZ3FV) creates 2026-11-08 02:49-03:10, joined with octet_length(env_vars::text): <64 KB p50 52 ms (n=3), 64-160 KB 140 (n=8), >160 KB 185 (n=12). The after value is the small-env bucket the large-env one should approach once its socket is warm; the release read compares the same buckets."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/db/warmOnOpen.int.test.ts::the warm-up carries the TCP window primer: a padded SET the server accepts, before the first query",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<local postgres 16> bun test src/db/warmOnOpen.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the pad removed in the driver (const pad = ''), the test fails: Expected pad 65541, Received 0 (- Expected - 1, + Received + 6). Restored, all 18 warm-on-open integration tests pass."
+    },
+    {
+      "id": "apps/api/src/db/warmOnOpen.test.ts::PT_DB_WARM_PAD_BYTES: unset is the 192 KiB primer, 0 or junk is off, a number sizes it up to 1 MiB",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/db/warmOnOpen.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "warmPadFor and warm_pad_bytes do not exist without the change; 16/16 pass with it."
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::lifecycle.keyed_create_large_env",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check lifecycle.keyed_create_large_env",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "01d18d04fed3eb042b6328734d71d49fb9f1a7cb",
+      "result": "pass",
+      "detail": "The new giga check against the load lane (CP and hosts on 60755b6b4, i.e. without the primer: it proves the check, which the release gate then runs on the candidate): 1 pass, keyed create 800 ms, both ~90 KB values md5-identical inside the box, the key replayed to the same box.",
+      "source": "lane run 20261108T032039-f80784"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production effect on Kortix creates",
+      "why": "Only prod's PlanetScale link has the cold-window cost: the lane's database sits beside its control plane (0 to 200 KB of env is 1 to 5 ms there), so the lane can prove the path, not the effect. Measured after the release with the same [create-wm] spawn= read by env bucket."
+    }
+  ],
+  "rollback": "Set PT_DB_WARM_PAD_BYTES=0 (no primer, warm-up unchanged), or revert the PR. No schema, host or guest change."
+}

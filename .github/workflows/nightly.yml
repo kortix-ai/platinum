@@ -27,12 +27,28 @@ concurrency:
   group: nightly-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   # Re-run the entire blocking correctness suite on a schedule. Reuses the exact
   # same definition PRs and deploys gate on — no drift between "nightly" and
   # "real" tests.
   tests:
     uses: ./.github/workflows/tests.yml
+    with:
+      all: true # every lane, whatever proofs exist: the point of a nightly
+    # tests.yml's changes/gate jobs read the proof artifacts and this run's jobs
+    # (actions: read) and post the PR report on pull requests (write, unused on
+    # a push); a called job cannot hold more than its caller grants.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      issues: write
+      statuses: read # tests.yml's gate reads a feature PR's head status (#3093); without it the call fails to start
 
   # Turn on the TOCTOU stress demonstrator that self-skips everywhere else.
   # `-run TestShare` targets the whole adversarial share suite in
@@ -47,11 +63,11 @@ jobs:
   # a fail means an escape was actually proven — exactly the nightly signal we
   # want. Output is uploaded so a rare escape is inspectable after the fact.
   race-stress:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: hosts/host-agent/go.mod
           cache: true
@@ -64,7 +80,7 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/race-stress.log"
       - name: Upload race-stress output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: race-stress-log
           path: ${{ runner.temp }}/race-stress.log
@@ -73,11 +89,11 @@ jobs:
   # Cold-boot the CP against a fresh migrated Postgres, prove /health answers,
   # then take an advisory latency reading. Boot failure => job fails (the point).
   cp-boot-perf:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 30 # a hanging CP would otherwise ride each request's 10s abort for ~17min, then the 6h job default
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum
@@ -91,8 +107,8 @@ jobs:
     env:
       DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: bun install
         working-directory: apps/api
@@ -104,7 +120,8 @@ jobs:
         working-directory: apps/api
         run: |
           set -euo pipefail
-          PORT=3111 bun src/server.ts > "$RUNNER_TEMP/cp-boot.log" 2>&1 &
+          # The CP refuses to start without a real ADMIN_TOKEN.
+          ADMIN_TOKEN="$(openssl rand -hex 32)" PORT=3111 bun src/server.ts > "$RUNNER_TEMP/cp-boot.log" 2>&1 &
           CP_PID=$!
           echo "CP_PID=$CP_PID" >> "$GITHUB_ENV"
           echo "booted CP pid=$CP_PID, waiting for /health..."
@@ -146,7 +163,7 @@ jobs:
         run: kill "$CP_PID" 2>/dev/null || true
       - name: Upload perf results + boot log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cp-boot-perf
           path: |
@@ -159,7 +176,7 @@ jobs:
   # subsequent step keys off it, so with no secrets the job goes green with a
   # notice instead of failing on missing config.
   sdk-e2e:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     env:
       PT_E2E_TOKEN: ${{ secrets.PT_E2E_TOKEN }}
       PT_E2E_API_URL: ${{ secrets.PT_E2E_API_URL }}
@@ -173,12 +190,12 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "::notice::PT_E2E_TOKEN / PT_E2E_API_URL not set — skipping live SDK e2e."
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.gate.outputs.run == 'true'
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         if: steps.gate.outputs.run == 'true'
         with: { bun-version: 1.3.14 }
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         if: steps.gate.outputs.run == 'true'
         with: { python-version: '3.12' }
       - name: sdk-ts live e2e

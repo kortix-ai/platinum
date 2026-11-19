@@ -92,9 +92,21 @@ describe('a resident /start may use the overcommit headroom new placement gets',
     expect(await reserveCapacity(id, box)).toBe(true);
   });
 
-  dbTest('new placement (clone/fork) keeps the raw line', async () => {
+  // A fork can only land on its parent's host. Held to the raw line it was stricter
+  // than a create of the same shape there: load lane 2026-10-17, 36 forks of a
+  // 1c/2 GB parent, 6 shed 503 "host saturated" at the raw line on a host creates
+  // could still fill to 1.3x.
+  dbTest('new placement (clone/fork) gets the headroom a create gets', async () => {
     await setConfig(K.RAM_ALLOC_RATIO, 1.3, 'scheduler.resumeOvercommit.int');
     const id = await host(62_000, 45);
-    expect(await reserveCapacity(id, { ...box, newPlacement: true })).toBe(false);
+    expect(await reserveCapacity(id, { ...box, newPlacement: true })).toBe(true);
+    expect(await ramOf(id)).toBe(62_000 + 8192);
+  });
+
+  dbTest('…under the same measured guard, failing closed, and never past the ceiling', async () => {
+    await setConfig(K.RAM_ALLOC_RATIO, 1.3, 'scheduler.resumeOvercommit.int');
+    expect(await reserveCapacity(await host(62_000, 95), { ...box, newPlacement: true })).toBe(false);
+    expect(await reserveCapacity(await host(62_000, null), { ...box, newPlacement: true })).toBe(false);
+    expect(await reserveCapacity(await host(80_000, 45), { ...box, newPlacement: true })).toBe(false);
   });
 });

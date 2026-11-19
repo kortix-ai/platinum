@@ -38,12 +38,32 @@ export const orgPrefix = (cfg: S3Cfg, org: string) => `${volRoot(cfg)}${org}/`;
 export const commitDir = (cfg: S3Cfg, org: string, volumeId: string, commitId: string) =>
   `${orgPrefix(cfg, org)}${volumeId}/commits/${commitId}/`;
 export const tagsKey = (cfg: S3Cfg, org: string, volumeId: string) => `${orgPrefix(cfg, org)}${volumeId}/tags.json`;
+/** Where an unlanded commit's files wait (a day-stamped copy) before they are purged. Outside every org's prefix, so no sweep lists it. */
+export const commitTrashRoot = (cfg: S3Cfg) => `${volRoot(cfg)}_trash/commits/`;
+/**
+ * One copy per pass (pass is unique per run): two passes over the same commit,
+ * in this process or another, never delete or restore each other's copy.
+ * Entries from before passes had an id have no pass segment.
+ */
+export const commitTrashKey = (cfg: S3Cfg, day: string, org: string, volumeId: string, commitId: string, pass: string, file: string) =>
+  `${commitTrashRoot(cfg)}${day}/${org}/${volumeId}/${commitId}/${pass}/${file}`;
 export const platformEmptyDir = (cfg: S3Cfg, sizeGiB: number) => `${volRoot(cfg)}_platform/empty/${sizeGiB}/`;
-export type ObjKind = 'blocks' | 'maps' | 'idx';
+/**
+ * Content-addressed namespaces: blocks, map segments and index pages, and
+ * format 2's recipes (keyed by their block's sha) and packs.
+ */
+export type ObjKind = 'blocks' | 'maps' | 'idx' | 'recipes' | 'packs';
 export const objKey = (cfg: S3Cfg, org: string, kind: ObjKind, sha: string) =>
   `${orgPrefix(cfg, org)}${kind}/${sha.slice(0, 2)}/${sha}`;
 export const platformObjKey = (cfg: S3Cfg, kind: ObjKind, sha: string) =>
   `${volRoot(cfg)}_platform/${kind}/${sha.slice(0, 2)}/${sha}`;
+/** The pseudo-org that holds the empty images and the root-volume seeds (host-agent volimg.PlatformOrg). */
+export const PLATFORM_ORG = '_platform';
+/** Where the _platform sweep quarantines one of its objects (host-agent volimg.TrashKey(PlatformOrg, ...)). */
+export const platformTrashKey = (cfg: S3Cfg, kind: ObjKind, sha: string) =>
+  `${volRoot(cfg)}_platform/trash/${kind}/${sha}`;
+/** A root-volume seed's image.json and index.bin (host-agent volgw.RootfsDir). */
+export const platformRootfsDir = (cfg: S3Cfg, key: string) => `${volRoot(cfg)}_platform/rootfs/${key}/`;
 export const trashKey = (cfg: S3Cfg, org: string, kind: ObjKind, sha: string) =>
   `${orgPrefix(cfg, org)}trash/${kind}/${sha}`;
 
@@ -80,6 +100,23 @@ export async function getObjectRange(s3: VolS3, key: string, start: number, end:
   }
 }
 
+/**
+ * True when `key` is listed with a size but its bytes do not come back: HEAD answers and a one-byte read
+ * breaks off (Bun: S3Error ConnectionClosed) after withS3Retry's tries. Scaleway lost bytes this way twice
+ * (2026-10-15 a CAS chunk, 2026-11-09 a Kortix index page). False when the object is absent, empty or reads.
+ * Throws when the HEAD itself fails.
+ */
+export async function objectBytesLost(s3: VolS3, key: string): Promise<boolean> {
+  const st = await statObject(s3, key);
+  if (!st || st.size === 0) return false;
+  try {
+    await getObjectRange(s3, key, 0, 1);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** LastModified in epoch ms and size, or null when absent. Throws on anything but a clean absence. */
 /** An S3 failure worth another try: throttling, a 5xx, or the network. */
 export class S3Transient extends Error {}
@@ -89,18 +126,36 @@ export class S3Transient extends Error {}
  * backoff. A sweep makes tens of thousands of these; one SlowDown or reset
  * connection used to abort the whole pass.
  */
+/** Throttling: the provider asks for a back-off. */
+function isS3Throttle(e: any): boolean {
+  return !isNotFound(e) && /SlowDown|rate ?limit|too many requests|\b429\b/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`);
+}
+
+/**
+ * An S3 failure that says "not now" rather than "no": throttling, a 5xx, a
+ * timeout (Scaleway's 408 RequestTimeout) or the network. withS3Retry retries
+ * these; the sweep leaves a candidate whose copy still fails this way for its
+ * next pass (sweep.ts SweepIO.transient).
+ */
+export function isTransientS3Error(e: any): boolean {
+  if (isS3Throttle(e) || e instanceof S3Transient) return true;
+  // Bun's client turns an error answer without an XML body (Scaleway's
+  // 5xx: the bare phrase "an unexpected error has occurred", or nothing)
+  // into code UnknownError with that phrase and no status. A refusal with
+  // a body (AccessDenied, NoSuchKey) keeps its own code and is not retried.
+  return !isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|UnknownError|unexpected error|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`);
+}
+
 export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: number; baseMs?: number } = {}): Promise<T> {
   const attempts = o.attempts ?? 4;
   for (let i = 1; ; i++) {
     try {
       return await fn();
     } catch (e: any) {
-      const text = `${e?.code ?? ''} ${e?.message ?? ''}`;
       // Throttling gets more patience than a blip: the provider asks for it
       // back off, and a sweep that gives up aborts the whole org's pass.
-      const throttled = !isNotFound(e) && /SlowDown|rate ?limit|too many requests|\b429\b/i.test(text);
-      const transient = throttled || e instanceof S3Transient || (!isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(text));
-      if (!transient || i >= (throttled ? Math.max(attempts, 8) : attempts)) throw e;
+      const throttled = isS3Throttle(e);
+      if (!isTransientS3Error(e) || i >= (throttled ? Math.max(attempts, 8) : attempts)) throw e;
       await Bun.sleep(Math.min((o.baseMs ?? 250) * 2 ** (i - 1), 8_000));
     }
   }
@@ -121,7 +176,8 @@ export async function deleteObject(s3: VolS3, key: string): Promise<void> {
   await withS3Retry(() => s3.client.delete(key));
 }
 
-export type ListedObject = { key: string; size: number; mtimeMs: number };
+/** etag: as the store lists it, quotes removed; absent when it lists none. */
+export type ListedObject = { key: string; size: number; mtimeMs: number; etag?: string };
 /** Every object under `prefix`, page by page. A page error throws; callers fail closed. */
 export async function* listObjects(s3: VolS3, prefix: string): AsyncGenerator<ListedObject> {
   let token: string | undefined;
@@ -129,13 +185,19 @@ export async function* listObjects(s3: VolS3, prefix: string): AsyncGenerator<Li
     const page: any = await withS3Retry(() => s3.client.list({ prefix, maxKeys: 1000, continuationToken: token }));
     for (const obj of page?.contents ?? []) {
       const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
-      yield { key: String(obj.key), size: typeof obj.size === 'number' ? obj.size : 0, mtimeMs: lm };
+      const etag = typeof obj.eTag === 'string' && obj.eTag ? obj.eTag.replace(/^"|"$/g, '') : undefined;
+      yield { key: String(obj.key), size: typeof obj.size === 'number' ? obj.size : 0, mtimeMs: lm, ...(etag ? { etag } : {}) };
     }
-    token = page?.isTruncated ? page?.nextContinuationToken : undefined;
+    // A truncated page with no token would end the listing early. Callers treat
+    // a listing as complete (a sweep's live set, its candidates), so fail closed.
+    if (page?.isTruncated && !page?.nextContinuationToken) {
+      throw new Error(`s3 list under "${prefix}" is truncated but returned no continuation token; refusing a partial listing`);
+    }
+    token = page?.isTruncated ? page.nextContinuationToken : undefined;
   } while (token);
 }
 
-function isNotFound(e: any): boolean {
+export function isNotFound(e: any): boolean {
   const code = String(e?.code ?? e?.name ?? '');
   const msg = String(e?.message ?? '');
   return code === 'NoSuchKey' || code === 'ENOENT' || code === 'NotFound' || /404|NoSuchKey|not found/i.test(msg);
@@ -159,7 +221,7 @@ function awsClient(cfg: S3Cfg): Promise<any> {
 }
 
 /** Test seam: replace server-side copy without reaching S3. */
-export type VolCopyFn = (srcKey: string, dstKey: string, opts?: { refresh?: boolean }) => Promise<void>;
+type VolCopyFn = (srcKey: string, dstKey: string, opts?: { refresh?: boolean }) => Promise<void>;
 let copyImpl: VolCopyFn | null = null;
 export function __setVolCopyImpl(fn: VolCopyFn | null): void { copyImpl = fn; }
 
@@ -185,7 +247,7 @@ export async function copyObject(s3: VolS3, srcKey: string, dstKey: string, opts
     const body = await res.text();
     if (!res.ok) {
       const msg = `CopyObject ${srcKey} -> ${dstKey}: HTTP ${res.status}: ${body.slice(0, 200)}`;
-      throw res.status >= 500 || res.status === 429 ? new S3Transient(msg) : new Error(msg);
+      throw res.status >= 500 || res.status === 429 || res.status === 408 ? new S3Transient(msg) : new Error(msg);
     }
     // A copy can fail after the status line was sent: an <Error> inside a 200.
     if (!body.includes('<CopyObjectResult')) throw new S3Transient(`CopyObject ${srcKey} -> ${dstKey}: 200 without CopyObjectResult: ${body.slice(0, 200)}`);

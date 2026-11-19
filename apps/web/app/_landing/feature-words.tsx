@@ -7,7 +7,7 @@ import FeatureArt, { HallmarkArt, type FeatureArtKind } from './feature-art';
 
 const CARDS: { w: string; d: string; a: FeatureArtKind }[] = [
   { w: 'Isolate', a: 'isolate', d: 'Every sandbox is a microVM. Own kernel, own disk, own network.' },
-  { w: 'Pause',   a: 'pause',   d: 'Suspend to disk mid-process. Resume in under a second.' },
+  { w: 'Pause',   a: 'pause',   d: 'Suspend to disk mid-process. Resume in seconds, fastest while its state is still on its host.' },
   { w: 'Fork',    a: 'fork',    d: 'Snapshot a running box. Fork copies on demand.' },
   { w: 'Boot',    a: 'migrate', d: '400 ms cold starts. From create call to running code.' },
   { w: 'Scale',   a: 'scale',   d: 'Thousands of concurrent sandboxes. Capacity-aware placement.' },

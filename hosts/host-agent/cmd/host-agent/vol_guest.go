@@ -21,16 +21,25 @@ type volGuestReq struct {
 	Root string       `json:"root,omitempty"`
 	Ops  []volApplyOp `json:"ops,omitempty"`
 
-	Op              string `json:"op"`
-	Serial          string `json:"serial,omitempty"`
-	MountPath       string `json:"mount_path,omitempty"`
-	ReadOnly        bool   `json:"read_only,omitempty"`
-	FreezeTimeoutMs int    `json:"freeze_timeout_ms,omitempty"`
+	Op        string `json:"op"`
+	Serial    string `json:"serial,omitempty"`
+	MountPath string `json:"mount_path,omitempty"`
+	ReadOnly  bool   `json:"read_only,omitempty"`
+	// vol_unmount: leave a read-only placeholder at MountPath (UnmountHold).
+	Hold            bool `json:"hold,omitempty"`
+	FreezeTimeoutMs int  `json:"freeze_timeout_ms,omitempty"`
+	// vol_freeze: tag the freeze FreezeID, and keep a freeze of the volume
+	// the guest already holds under that id (cap vol1.refreeze, see
+	// Refreeze).
+	Refreeze bool   `json:"refreeze,omitempty"`
+	FreezeID string `json:"freeze_id,omitempty"`
 	// agent_upgrade: the staged binary and its digest (platform_boot.go).
 	// vol_rename (exec path): from Path to MountPath, chmod'ed to Mode.
 	Mode   uint32 `json:"mode,omitempty"`
 	Path   string `json:"path,omitempty"`
 	SHA256 string `json:"sha256,omitempty"`
+	// vol_share_mount / vol_share_unmount: the node attachment (vol_share.go).
+	AttachmentID string `json:"attachment_id,omitempty"`
 }
 
 // volApplyOp is one file change vol_apply makes under a view path (see the
@@ -117,6 +126,11 @@ func (g volGuest) Caps(ctx context.Context, sandboxID string) ([]string, error) 
 
 // nativeCaps is what the guest's agent itself reports.
 func (volGuest) nativeCaps(ctx context.Context, sandboxID string) ([]string, error) {
+	if vold.IsReplicaOwner(sandboxID) {
+		// A node replica's verbs run on this host (vol_replica_local.go),
+		// replace_file and stage_files included.
+		return []string{vold.GuestCap, volGuestStageCap}, nil
+	}
 	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "agent_info"}, 3*time.Second)
 	if err != nil {
 		return nil, err
@@ -137,7 +151,18 @@ func (volGuest) nativeCaps(ctx context.Context, sandboxID string) ([]string, err
 }
 
 func (volGuest) Freeze(ctx context.Context, sandboxID, serial string, hold time.Duration) error {
-	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: int(hold.Milliseconds())}, 10*time.Second)
+	return volGuestFreeze(ctx, sandboxID, volGuestReq{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: int(hold.Milliseconds())})
+}
+
+// Refreeze is Freeze tagged id that keeps a freeze the guest already holds
+// of the volume under id, its watchdog re-armed for hold (cap
+// vol1.refreeze).
+func (volGuest) Refreeze(ctx context.Context, sandboxID, serial string, hold time.Duration, id string) error {
+	return volGuestFreeze(ctx, sandboxID, volGuestReq{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: int(hold.Milliseconds()), Refreeze: true, FreezeID: id})
+}
+
+func volGuestFreeze(ctx context.Context, sandboxID string, req volGuestReq) error {
+	r, err := volGuestVerb(ctx, sandboxID, req, vold.GuestFreezeTimeout)
 	if err != nil {
 		return err
 	}
@@ -147,8 +172,14 @@ func (volGuest) Freeze(ctx context.Context, sandboxID, serial string, hold time.
 	return nil
 }
 
+// Thaw waits 5 s for the guest, or until ctx's deadline when that is later:
+// a thaw after a freeze that timed out waits in the guest for that freeze.
 func (volGuest) Thaw(ctx context.Context, sandboxID, serial string) error {
-	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_thaw", Serial: serial}, 5*time.Second)
+	timeout := 5 * time.Second
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) > timeout {
+		timeout = time.Until(dl)
+	}
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_thaw", Serial: serial}, timeout)
 	if err != nil {
 		return err
 	}
@@ -191,8 +222,21 @@ func volMountPathErr(r volGuestResp) *vold.CodedError {
 	return nil
 }
 
-func (volGuest) Unmount(ctx context.Context, sandboxID, serial, mountPath string) ([]vold.Holder, error) {
-	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_unmount", Serial: serial, MountPath: mountPath}, 30*time.Second)
+func (g volGuest) Unmount(ctx context.Context, sandboxID, serial, mountPath string) ([]vold.Holder, error) {
+	return g.unmount(ctx, volGuestReq{Op: "vol_unmount", Serial: serial, MountPath: mountPath}, sandboxID)
+}
+
+// UnmountHold is Unmount for a pull: the volume comes back at mountPath, so
+// the guest leaves a read-only placeholder there meanwhile. A write to the
+// path then fails instead of landing on the root disk under the mount
+// point, where the remount would hide it from every commit. A guest agent
+// that predates holds ignores the field and unmounts as before.
+func (g volGuest) UnmountHold(ctx context.Context, sandboxID, serial, mountPath string) ([]vold.Holder, error) {
+	return g.unmount(ctx, volGuestReq{Op: "vol_unmount", Serial: serial, MountPath: mountPath, Hold: true}, sandboxID)
+}
+
+func (volGuest) unmount(ctx context.Context, req volGuestReq, sandboxID string) ([]vold.Holder, error) {
+	r, err := volGuestVerb(ctx, sandboxID, req, 30*time.Second)
 	if err != nil {
 		return nil, err
 	}

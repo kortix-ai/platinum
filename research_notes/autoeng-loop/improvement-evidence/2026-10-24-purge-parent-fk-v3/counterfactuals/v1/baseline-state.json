@@ -1,0 +1,1144 @@
+{
+  "counts": [
+    {
+      "n": 200000,
+      "digest": "d7cb6ecfb571edc1780da714ae43e675"
+    }
+  ],
+  "children": [
+    {
+      "id": "pfk-child-foreign-0",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-1",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-1",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-2",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-10",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-11",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-11",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-12",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-12",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-13",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-13",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-14",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-14",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-15",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-15",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-16",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-2",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-3",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-3",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-4",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-4",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-5",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-5",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-6",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-6",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-7",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-7",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-8",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-8",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-9",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-foreign-9",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-10",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-0",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-1",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-1",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-2",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-10",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-11",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-11",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-12",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-12",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-13",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-13",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-14",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-14",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-15",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-15",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-16",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-2",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-3",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-3",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-4",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-4",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-5",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-5",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-6",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-6",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-7",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-7",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-8",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-8",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-9",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-live-9",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-10",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-0",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-1",
+      "deleted_at": "2026-10-03T22:02:51.729Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-1",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-2",
+      "deleted_at": "2026-10-03T22:02:51.734Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-10",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-11",
+      "deleted_at": "2026-10-03T22:02:51.776Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-11",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-12",
+      "deleted_at": "2026-10-03T22:02:51.780Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-12",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-13",
+      "deleted_at": "2026-10-03T22:02:51.785Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-13",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-14",
+      "deleted_at": "2026-10-03T22:02:51.789Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-14",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-15",
+      "deleted_at": "2026-10-03T22:02:51.794Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-15",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-16",
+      "deleted_at": "2026-10-03T22:02:51.800Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-2",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-3",
+      "deleted_at": "2026-10-03T22:02:51.740Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-3",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-4",
+      "deleted_at": "2026-10-03T22:02:51.745Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-4",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-5",
+      "deleted_at": "2026-10-03T22:02:51.749Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-5",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-6",
+      "deleted_at": "2026-10-03T22:02:51.755Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-6",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-7",
+      "deleted_at": "2026-10-03T22:02:51.760Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-7",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-8",
+      "deleted_at": "2026-10-03T22:02:51.764Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-8",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-9",
+      "deleted_at": "2026-10-03T22:02:51.769Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-child-soft-9",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-10",
+      "deleted_at": "2026-10-03T22:02:51.772Z",
+      "error_message": null
+    },
+    {
+      "id": "pfk-foreign-child",
+      "org_id": "pfk-foreign",
+      "state": "stopped",
+      "parent_id": "pfk-foreign-parent",
+      "deleted_at": null,
+      "error_message": null
+    },
+    {
+      "id": "pfk-foreign-parent",
+      "org_id": "pfk-foreign",
+      "state": "stopped",
+      "parent_id": null,
+      "deleted_at": null,
+      "error_message": null
+    }
+  ],
+  "special": [
+    {
+      "id": "pfk-archived31",
+      "org_id": "pfk-target",
+      "state": "archived",
+      "parent_id": null,
+      "deleted_at": "2026-09-22T22:02:51.829Z",
+      "error_message": "platform failure",
+      "archive_s3_key": null,
+      "backup_s3_key": "owned/archived31",
+      "backup_state": "completed"
+    },
+    {
+      "id": "pfk-child-foreign-0",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-1",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-1",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-2",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-10",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-11",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-11",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-12",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-12",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-13",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-13",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-14",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-14",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-15",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-15",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-16",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-2",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-3",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-3",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-4",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-4",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-5",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-5",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-6",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-6",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-7",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-7",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-8",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-8",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-9",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-foreign-9",
+      "org_id": "pfk-foreign",
+      "state": "running",
+      "parent_id": "pfk-10",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-0",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-1",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-1",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-2",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-10",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-11",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-11",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-12",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-12",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-13",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-13",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-14",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-14",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-15",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-15",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-16",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-2",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-3",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-3",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-4",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-4",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-5",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-5",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-6",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-6",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-7",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-7",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-8",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-8",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-9",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-live-9",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-10",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-0",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-1",
+      "deleted_at": "2026-10-03T22:02:51.729Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-1",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-2",
+      "deleted_at": "2026-10-03T22:02:51.734Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-10",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-11",
+      "deleted_at": "2026-10-03T22:02:51.776Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-11",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-12",
+      "deleted_at": "2026-10-03T22:02:51.780Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-12",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-13",
+      "deleted_at": "2026-10-03T22:02:51.785Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-13",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-14",
+      "deleted_at": "2026-10-03T22:02:51.789Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-14",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-15",
+      "deleted_at": "2026-10-03T22:02:51.794Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-15",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-16",
+      "deleted_at": "2026-10-03T22:02:51.800Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-2",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-3",
+      "deleted_at": "2026-10-03T22:02:51.740Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-3",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-4",
+      "deleted_at": "2026-10-03T22:02:51.745Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-4",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-5",
+      "deleted_at": "2026-10-03T22:02:51.749Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-5",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-6",
+      "deleted_at": "2026-10-03T22:02:51.755Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-6",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-7",
+      "deleted_at": "2026-10-03T22:02:51.760Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-7",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-8",
+      "deleted_at": "2026-10-03T22:02:51.764Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-8",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-9",
+      "deleted_at": "2026-10-03T22:02:51.769Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-child-soft-9",
+      "org_id": "pfk-target",
+      "state": "running",
+      "parent_id": "pfk-10",
+      "deleted_at": "2026-10-03T22:02:51.772Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": "none"
+    },
+    {
+      "id": "pfk-foreign-child",
+      "org_id": "pfk-foreign",
+      "state": "stopped",
+      "parent_id": "pfk-foreign-parent",
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": null
+    },
+    {
+      "id": "pfk-foreign-parent",
+      "org_id": "pfk-foreign",
+      "state": "stopped",
+      "parent_id": null,
+      "deleted_at": null,
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": null
+    },
+    {
+      "id": "pfk-system45",
+      "org_id": "pfk-target",
+      "state": "stopped",
+      "parent_id": null,
+      "deleted_at": "2026-09-08T22:02:51.826Z",
+      "error_message": "platform failure",
+      "archive_s3_key": null,
+      "backup_s3_key": "owned/system45",
+      "backup_state": "completed"
+    },
+    {
+      "id": "pfk-system91",
+      "org_id": "pfk-target",
+      "state": "stopped",
+      "parent_id": null,
+      "deleted_at": "2026-07-24T22:02:51.824Z",
+      "error_message": "platform failure",
+      "archive_s3_key": null,
+      "backup_s3_key": "owned/system91",
+      "backup_state": "completed"
+    },
+    {
+      "id": "pfk-user31",
+      "org_id": "pfk-target",
+      "state": "stopped",
+      "parent_id": null,
+      "deleted_at": "2026-09-22T22:02:51.821Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": "owned/user31",
+      "backup_state": "completed"
+    },
+    {
+      "id": "pfk-young29",
+      "org_id": "pfk-target",
+      "state": "stopped",
+      "parent_id": null,
+      "deleted_at": "2026-09-24T22:02:51.828Z",
+      "error_message": null,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "backup_state": null
+    }
+  ],
+  "audit": [
+    {
+      "id": "1",
+      "sandbox_id": "pfk-user31",
+      "org_id": "pfk-target",
+      "deleted_at": "2026-09-22T22:02:51.821Z",
+      "prev_state": "stopped",
+      "new_state": "stopped",
+      "error_message": null,
+      "had_backup": true,
+      "last_backup_at": null,
+      "db_user": "postgres",
+      "application": "pfk-owned-producer",
+      "client_addr": "192.168.97.3/32",
+      "backend_pid": 75,
+      "txid": "898",
+      "statement_start": "2026-10-23T22:02:51.821Z",
+      "query": "UPDATE sandboxes SET deleted_at=now()-interval '31 days' WHERE id='pfk-user31'",
+      "recorded_at": "2026-10-23T22:02:51.821Z",
+      "hard_deleted": false,
+      "archive_s3_key": null,
+      "backup_s3_key": "owned/user31",
+      "snap_refs_rootfs_key": null,
+      "snap_refs_mem_key": null,
+      "snap_refs_sidecar_key": null
+    },
+    {
+      "id": "2",
+      "sandbox_id": "pfk-system91",
+      "org_id": "pfk-target",
+      "deleted_at": "2026-07-24T22:02:51.824Z",
+      "prev_state": "stopped",
+      "new_state": "stopped",
+      "error_message": "platform failure",
+      "had_backup": true,
+      "last_backup_at": null,
+      "db_user": "postgres",
+      "application": "pfk-owned-producer",
+      "client_addr": "192.168.97.3/32",
+      "backend_pid": 75,
+      "txid": "899",
+      "statement_start": "2026-10-23T22:02:51.824Z",
+      "query": "UPDATE sandboxes SET deleted_at=now()-interval '91 days' WHERE id='pfk-system91'",
+      "recorded_at": "2026-10-23T22:02:51.824Z",
+      "hard_deleted": false,
+      "archive_s3_key": null,
+      "backup_s3_key": "owned/system91",
+      "snap_refs_rootfs_key": null,
+      "snap_refs_mem_key": null,
+      "snap_refs_sidecar_key": null
+    },
+    {
+      "id": "3",
+      "sandbox_id": "pfk-system45",
+      "org_id": "pfk-target",
+      "deleted_at": "2026-09-08T22:02:51.826Z",
+      "prev_state": "stopped",
+      "new_state": "stopped",
+      "error_message": "platform failure",
+      "had_backup": true,
+      "last_backup_at": null,
+      "db_user": "postgres",
+      "application": "pfk-owned-producer",
+      "client_addr": "192.168.97.3/32",
+      "backend_pid": 75,
+      "txid": "900",
+      "statement_start": "2026-10-23T22:02:51.826Z",
+      "query": "UPDATE sandboxes SET deleted_at=now()-interval '45 days' WHERE id='pfk-system45'",
+      "recorded_at": "2026-10-23T22:02:51.826Z",
+      "hard_deleted": false,
+      "archive_s3_key": null,
+      "backup_s3_key": "owned/system45",
+      "snap_refs_rootfs_key": null,
+      "snap_refs_mem_key": null,
+      "snap_refs_sidecar_key": null
+    },
+    {
+      "id": "4",
+      "sandbox_id": "pfk-young29",
+      "org_id": "pfk-target",
+      "deleted_at": "2026-09-24T22:02:51.828Z",
+      "prev_state": "stopped",
+      "new_state": "stopped",
+      "error_message": null,
+      "had_backup": false,
+      "last_backup_at": null,
+      "db_user": "postgres",
+      "application": "pfk-owned-producer",
+      "client_addr": "192.168.97.3/32",
+      "backend_pid": 75,
+      "txid": "901",
+      "statement_start": "2026-10-23T22:02:51.828Z",
+      "query": "UPDATE sandboxes SET deleted_at=now()-interval '29 days' WHERE id='pfk-young29'",
+      "recorded_at": "2026-10-23T22:02:51.828Z",
+      "hard_deleted": false,
+      "archive_s3_key": null,
+      "backup_s3_key": null,
+      "snap_refs_rootfs_key": null,
+      "snap_refs_mem_key": null,
+      "snap_refs_sidecar_key": null
+    },
+    {
+      "id": "5",
+      "sandbox_id": "pfk-archived31",
+      "org_id": "pfk-target",
+      "deleted_at": "2026-09-22T22:02:51.829Z",
+      "prev_state": "archived",
+      "new_state": "archived",
+      "error_message": "platform failure",
+      "had_backup": true,
+      "last_backup_at": null,
+      "db_user": "postgres",
+      "application": "pfk-owned-producer",
+      "client_addr": "192.168.97.3/32",
+      "backend_pid": 75,
+      "txid": "902",
+      "statement_start": "2026-10-23T22:02:51.829Z",
+      "query": "UPDATE sandboxes SET deleted_at=now()-interval '31 days' WHERE id='pfk-archived31'",
+      "recorded_at": "2026-10-23T22:02:51.829Z",
+      "hard_deleted": false,
+      "archive_s3_key": null,
+      "backup_s3_key": "owned/archived31",
+      "snap_refs_rootfs_key": null,
+      "snap_refs_mem_key": null,
+      "snap_refs_sidecar_key": null
+    }
+  ]
+}

@@ -27,6 +27,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"log"
 	"os"
 	"path/filepath"
@@ -50,16 +51,18 @@ const diskPressureHighWaterPct = 85
 // so a transient statfs error can never trigger an aggressive delete). Used =
 // (total - available)/total, using Bavail (space usable by an unprivileged
 // writer) to match what actually ENOSPCs a materialize/archive.
-func dataDiskUsedPct() (int, bool) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+func dataDiskUsedPct() (int, bool) { return dataDiskUsage() }
+
+// dataDiskUsage is dataDiskUsedPct's reading of the disk. A variable so a test
+// decides the fill level instead of inheriting its runner's: the "no-op below
+// the mark" test failed every run on a CI runner whose /tmp was 85% full.
+var dataDiskUsage = statDataDiskUsedPct
+
+func statDataDiskUsedPct() (int, bool) {
+	total, avail, ok := dataDiskReal()
+	if !ok {
 		return 0, false
 	}
-	total := int64(st.Blocks) * int64(st.Bsize)
-	if total <= 0 {
-		return 0, false
-	}
-	avail := int64(st.Bavail) * int64(st.Bsize)
 	used := total - avail
 	if used < 0 {
 		used = 0
@@ -114,18 +117,13 @@ var dataDiskHeadroomStatfsLogOnce sync.Once
 // the write: an unknown disk is not evidence of pressure, and refusing every
 // backup on a statfs hiccup would be a worse outage than the one this prevents.
 func dataDiskHeadroomErr(needBytes int64, what string) error {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	total, avail, ok := dataDiskReal()
+	if !ok {
 		dataDiskHeadroomStatfsLogOnce.Do(func() {
-			log.Printf("[disk-headroom] statfs %s: %v — headroom floor not enforced while unreadable", dataRoot, err)
+			log.Printf("[disk-headroom] statfs %s failed — headroom floor not enforced while unreadable", dataRoot)
 		})
 		return nil
 	}
-	total := int64(st.Blocks) * int64(st.Bsize)
-	if total <= 0 {
-		return nil
-	}
-	avail := int64(st.Bavail) * int64(st.Bsize)
 	if dataDiskHeadroomShortfall(avail, total, needBytes) == 0 {
 		return nil
 	}
@@ -284,6 +282,7 @@ func evictDeprecatedTemplateRootfs() int {
 			continue
 		}
 		_ = os.Remove(rootfsPath + ".manifest-etag")
+		cas.RemoveTemplateSeed(rootfsPath)
 		removeTemplateVariants(rootfsPath) // template_pregrow.go
 		evicted++
 		log.Printf("[template-evict] %s DEPRECATED (absent from CP live-set) → rootfs.ext4 removed immediately (chunks kept for re-materialize)", name)
@@ -370,6 +369,15 @@ func reclaimUnderDiskPressure() {
 		log.Printf("[disk-reclaim] S3 not configured — skipping casGC (chunks can't be safely GC'd without the live manifest set)")
 	}
 
+	// 3b) Stopped sandboxes' scratch disks, oldest stop first (scratch_disk.go):
+	//     rebuildable by definition, and nothing reads them until their box
+	//     starts again. Before the caches, which every sandbox on the host reads.
+	if usedPct, ok := dataDiskUsedPct(); ok && usedPct >= diskPressureHighWaterPct {
+		if n, freed := evictScratchUnderPressure(); n > 0 {
+			log.Printf("[disk-reclaim] scratch eviction freed %d MiB across %d stopped sandbox(es)", freed>>20, n)
+		}
+	}
+
 	// 4) Still over the mark? Give up cache, but only as much as it takes to
 	//    get back to diskPressureTargetPct: the volume block cache first, then
 	//    the coldest chunks, so sandbox lifecycle keeps its working set longest.
@@ -381,6 +389,10 @@ func reclaimUnderDiskPressure() {
 	if usedPct, ok := dataDiskUsedPct(); ok && usedPct >= diskPressureHighWaterPct {
 		evictCachesUnderPressure()
 	}
+
+	// On a loop-backed data root none of the above reaches the disk under the
+	// image until it is trimmed (datadisk_trim.go).
+	kickDataRootTrim("disk-reclaim")
 
 	if after, ok := dataDiskUsedPct(); ok {
 		log.Printf("[disk-reclaim] aggressive reclaim done: freed %d deprecated template rootfs; disk now at %d%%", freedTpls, after)

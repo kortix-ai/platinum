@@ -6,7 +6,320 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, RootModel, conint
+from pydantic import AwareDatetime, BaseModel, Field, RootModel, conint
+
+
+class Status(Enum):
+    """
+    Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.
+    """
+    starting = 'starting'
+    running = 'running'
+    pausing = 'pausing'
+    paused = 'paused'
+    resuming = 'resuming'
+    failed = 'failed'
+    deleted = 'deleted'
+
+
+class Browser(BaseModel):
+    id: str = Field(..., description='brw_<ulid>')
+    name: str | None
+    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.')
+    sandbox_id: str | None
+    region: str | None
+    idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
+    last_error: str | None
+    created_at: str
+    updated_at: str
+
+
+class BrowserCdpUrl(BaseModel):
+    cdp_url: str = Field(..., description='wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.')
+    expires_at: str
+
+
+class BrowserWithCdpUrl(Browser):
+    cdp_url: str
+    cdp_url_expires_at: str
+
+
+class Object(Enum):
+    model = 'model'
+
+
+class OwnedBy(Enum):
+    platinum = 'platinum'
+
+
+class InputEnum(Enum):
+    text = 'text'
+    image = 'image'
+
+
+class Modalities(BaseModel):
+    input: list[InputEnum] | None = None
+    output: list[str] | None = None
+
+
+class Capabilities(BaseModel):
+    tools: bool | None = None
+    reasoning: bool | None = None
+
+
+class DataCollection(Enum):
+    deny = 'deny'
+
+
+class Pricing(BaseModel):
+    """
+    USD per 1M tokens.
+    """
+    input: float
+    cached_input: float
+    output: float
+
+
+class InferenceModel(BaseModel):
+    """
+    A model Inference serves. One fixed price per model at all hours; zero data retention.
+    """
+    id: str = Field(..., description='Pass as `model` in chat completions.')
+    object: Object
+    owned_by: OwnedBy
+    name: str | None = None
+    context_length: int | None = Field(None, description='Maximum prompt + output tokens.')
+    max_output_tokens: int | None = None
+    modalities: Modalities | None = None
+    capabilities: Capabilities | None = None
+    reasoning_efforts: list[str] | None = Field(None, description='Accepted `reasoning_effort` values, in order. Empty: no effort control.')
+    zdr: bool | None = Field(None, description='Zero data retention: prompts and outputs are never stored or used for training.')
+    data_collection: DataCollection | None = None
+    pricing: Pricing = Field(..., description='USD per 1M tokens.')
+
+
+class ChatRole(Enum):
+    system = 'system'
+    user = 'user'
+    assistant = 'assistant'
+    tool = 'tool'
+
+
+class ChatMessage(BaseModel):
+    role: ChatRole
+    content: str | list[dict[str, Any]] | None = Field(None, description='A string, or an array of content parts (`{type: "text", text}` and `{type: "image_url", image_url: {url}}` on vision models).')
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
+
+
+class StreamOptions(BaseModel):
+    include_usage: bool | None = Field(None, description='Send a final chunk with `usage` (including `cost`).')
+
+
+class ChatCompletionRequest(BaseModel):
+    """
+    The OpenAI chat completions request. Fields not listed are passed through to the model.
+    """
+    model: str = Field(..., description='A model id from GET /v1/inference/models.')
+    messages: list[ChatMessage]
+    stream: bool | None = Field(None, description='Server-sent events, ending with `data: [DONE]`.')
+    stream_options: StreamOptions | None = None
+    max_tokens: int | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    stop: str | list[str] | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    response_format: dict[str, Any] | None = None
+    reasoning_effort: str | None = Field(None, description="One of the model's `reasoning_efforts`.")
+
+
+class PromptTokensDetails(BaseModel):
+    cached_tokens: int | None = None
+
+
+class CompletionTokensDetails(BaseModel):
+    reasoning_tokens: int | None = None
+
+
+class InferenceUsageCounts(BaseModel):
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    prompt_tokens_details: PromptTokensDetails | None = None
+    completion_tokens_details: CompletionTokensDetails | None = None
+    cost: float | None = Field(None, description='What this request costs, in USD, at the listed price.')
+
+
+class Object1(Enum):
+    chat_completion = 'chat.completion'
+
+
+class Message(BaseModel):
+    role: str | None = None
+    content: str | None = None
+    reasoning_content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+
+
+class Choice(BaseModel):
+    index: int | None = None
+    message: Message | None = None
+    finish_reason: str | None = None
+
+
+class ChatCompletion(BaseModel):
+    id: str
+    object: Object1
+    created: int | None = None
+    model: str
+    choices: list[Choice]
+    usage: InferenceUsageCounts | None = None
+
+
+class InferenceUsageTotals(BaseModel):
+    requests: int
+    input_tokens: float
+    cached_input_tokens: float
+    output_tokens: float
+    cost_usd: float
+
+
+class Bucket(Enum):
+    """
+    Hourly up to 48 h, daily beyond.
+    """
+    hour = 'hour'
+    day = 'day'
+
+
+class Model(InferenceUsageTotals):
+    model: str
+
+
+class Series(InferenceUsageTotals):
+    start: AwareDatetime
+
+
+class InferenceUsage(BaseModel):
+    hours: int
+    days: int | None = None
+    bucket: Bucket = Field(..., description='Hourly up to 48 h, daily beyond.')
+    totals: InferenceUsageTotals
+    models: list[Model]
+    series: list[Series]
+
+
+class Error(BaseModel):
+    message: str
+    type: str | None = None
+    code: int | str | None = None
+
+
+class InferenceError(BaseModel):
+    """
+    OpenAI error shape.
+    """
+    error: Error
+
+
+class StoredResourceKind(Enum):
+    """
+    What the volume meter bills.
+    """
+    volume = 'volume'
+    volume_snapshot = 'volume_snapshot'
+    scratch = 'scratch'
+    worker_storage = 'worker_storage'
+
+
+class MountImagePinCommit(BaseModel):
+    commit_id: str
+    sub_paths: list[str]
+    last_used_at: AwareDatetime
+    pinned_until: AwareDatetime
+    logical_bytes: int
+    beyond_retention: bool = Field(..., description='True when retention alone would have expired this commit.')
+
+
+class BillingEventResource(BaseModel):
+    """
+    The stored resource a `volume.storage` event bills: one volume, scratch disk or Worker storage folder over one span inside one UTC day.
+    """
+    kind: StoredResourceKind
+    id: str = Field(..., description='The volume id; the sandbox id for a scratch disk; `<org>/<worker>` for Worker storage.')
+    name: str | None = Field(..., description='The volume or Worker name when the event was written.')
+    region: str | None = Field(..., description='The region whose meter settled the event.')
+    bytes: int = Field(..., description='The billed bytes over the span: compressed unique bytes for a volume, allocated bytes for a scratch disk, listed bytes for Worker storage.')
+    started_at: AwareDatetime
+    ended_at: AwareDatetime
+    debited_micros: int = Field(..., description='The part of amount_micros taken from the balance. 0 while the org is not enforced.')
+
+
+class BillingEvent(BaseModel):
+    """
+    One settled charge. Immutable: use `id` as the idempotency key.
+    """
+    id: str
+    cursor: str = Field(..., description='Pass back as `?cursor=` to read the events after this one.')
+    sandbox_id: str | None
+    event_type: str = Field(..., description='The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`.')
+    size_class: str | None = Field(..., description='The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind.')
+    quantity: float = Field(..., description='Units of size_class. GiB-hours for `volume.storage`.')
+    unit_price_micros: float = Field(..., description='µ$ per unit (per GiB-hour for `volume.storage`).')
+    amount_micros: int = Field(..., description='The metered charge in µ$.')
+    ts: AwareDatetime = Field(..., description='When the charge settled.')
+    resource: BillingEventResource | None = Field(..., description='Set on `volume.storage` events; null on the others.')
+
+
+class BillingEventPage(BaseModel):
+    events: list[BillingEvent]
+    next_cursor: str | None = Field(..., description='null when every available event has been read. Events appear 2 minutes after they settle.')
+
+
+class MountImagePins(BaseModel):
+    """
+    What a volume's derived sub_path images keep retained and billed. Each image pins its source commit for 7 days after its last use.
+    """
+    mount_images: int
+    mount_image_bytes: int = Field(..., description='The stored size of the images themselves.')
+    retained_commits: int = Field(..., description='Commits retention would have expired, kept only by an image.')
+    retained_logical_bytes: int = Field(..., description='Logical size of those commits: an upper bound on the bytes they keep billed.')
+    pinned_until: AwareDatetime | None
+    commits: list[MountImagePinCommit]
+
+
+class VolumeUsageKindTotal(BaseModel):
+    resource_kind: str
+    gib_hours: float
+    metered_micros: int
+    debited_micros: int
+
+
+class VolumeUsageResource(BaseModel):
+    resource_kind: StoredResourceKind
+    resource_id: str
+    gib_hours: float
+    metered_micros: int = Field(..., description='What the meter computed, whether or not anyone was charged.')
+    debited_micros: int = Field(..., description='What was charged. 0 while the org is not enforced.')
+    uniform: bool = Field(..., description='False when a day was not one run at one size and one price.')
+    days: int
+    mount_image_pins: MountImagePins | None = Field(None, description='Volumes only. null when no mount image was used in 7 days.')
+
+
+class VolumeUsage(BaseModel):
+    """
+    Stored-resource metering (volumes, scratch disks, Worker storage) per UTC day receipts. Metered and debited are separate numbers.
+    """
+    from_day: str | None
+    to_day: str | None
+    total_gib_hours: float
+    total_metered_micros: int
+    total_debited_micros: int = Field(..., description='Taken from the balance.')
+    total_pending_micros: int = Field(..., description='Charged on the receipts, not yet taken from the balance.')
+    by_kind: list[VolumeUsageKindTotal]
+    resources: list[VolumeUsageResource]
 
 
 class Worker(BaseModel):
@@ -38,7 +351,20 @@ class WorkerActivation(BaseModel):
     script_name: str
     version: str
     cells: list[Cell]
-    restart_required: bool = Field(..., description='celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place.')
+    restart_required: bool = Field(..., description='Always false on celld 0.6: running cells adopt the new pointer in place within 30 s (CELLD_DEPLOY_POLL_S) — in-flight requests finish on the old version.')
+
+
+class WorkerStorageCredentials(BaseModel):
+    """
+    An S3 credential for one worker's folder, for stock celld tooling: `celld deploy . --bucket <bucket> --endpoint <endpoint> --region <region>` with AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY set. Also `celld r2 …`, `celld cell list`, `celld cell gc --dry-run`.
+    """
+    worker: str
+    access_key_id: str
+    secret_access_key: str
+    region: str
+    endpoint: str
+    bucket: str = Field(..., description='s3://<worker> — the worker is the bucket.')
+    expires_at: AwareDatetime = Field(..., description='Stateless and short-lived; it also dies with the API key that minted it.')
 
 
 class Protocol(Enum):
@@ -120,6 +446,29 @@ class SandboxLogs(BaseModel):
     truncated: bool = Field(..., description='The file has more lines than were returned.')
 
 
+class Severity(Enum):
+    info = 'info'
+    warn = 'warn'
+    error = 'error'
+
+
+class SandboxEvent(BaseModel):
+    """
+    One thing that happened to a sandbox. Fixed wording; nothing about the machines it ran on.
+    """
+    id: str = Field(..., description='Opaque event id; pass the last one as ?before= for the next page.')
+    time: AwareDatetime
+    type: str = Field(..., description='start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live | unsaved_writes_lost. New types may be added; treat an unknown one as informational.')
+    severity: Severity
+    message: str = Field(..., description='A short sentence for people. Do not parse it; use `type`.')
+    detail: dict[str, float] = Field(..., description='Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise.')
+
+
+class SandboxEvents(BaseModel):
+    events: list[SandboxEvent] = Field(..., description='Newest first.')
+    next_cursor: str | None = Field(..., description='Pass as ?before= to read older events; null when there are none.')
+
+
 class State(Enum):
     pending = 'pending'
     provisioning = 'provisioning'
@@ -128,7 +477,11 @@ class State(Enum):
     stopping = 'stopping'
     stopped = 'stopped'
     resuming = 'resuming'
+    restoring = 'restoring'
+    migrating = 'migrating'
+    archiving = 'archiving'
     archived = 'archived'
+    unarchiving = 'unarchiving'
     failed_provision = 'failed-provision'
     failed_start = 'failed-start'
     lost = 'lost'
@@ -138,6 +491,23 @@ class State(Enum):
 class Type(Enum):
     persistent = 'persistent'
     ephemeral = 'ephemeral'
+
+
+class ScratchDisk(BaseModel):
+    """
+    A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it.
+    """
+    size_gb: int = Field(..., description='Its size in GiB (the most it can hold).')
+    allocated_bytes: int = Field(..., description='What it is billed on: the bytes it holds on its host, rounded up to a whole GiB, refreshed at most every 15 minutes unless it moves by 10% or more.')
+    host_id: str | None = Field(..., description='The host that holds it. A start prefers this host; a start elsewhere begins with an empty disk.')
+    state: str = Field(..., description='pending, present or evicted. pending: not yet reported by its host; present: on its host; evicted: gone (stopped 7 days, host disk pressure, or a start elsewhere), the next start makes a new empty one.')
+    expires_at: str | None = Field(..., description="When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs.")
+
+
+class RootDiskWarning(BaseModel):
+    code: str = Field(..., description="Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet).")
+    message: str = Field(..., description='A sentence for humans that leads with the consequence and says how to recover.')
+    detail: str | None = Field(..., description='The raw error the host reported.')
 
 
 class ExecResponse(BaseModel):
@@ -186,6 +556,9 @@ class Volume(BaseModel):
     updated_at: str | None = None
     last_commit_at: str | None = None
     live_mounts: int | None = None
+    durability: str | None = Field(None, description='The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.')
+    durability_effective: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.')
+    durability_fallback_reason: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount\'s reason; not_mounted); null otherwise.')
 
 
 class Legacy(Enum):
@@ -216,6 +589,29 @@ class Type1(Enum):
     dir = 'dir'
     symlink = 'symlink'
     other = 'other'
+
+
+class VolumeDiffSide(BaseModel):
+    type: Type1
+    size: int
+    mode: int = Field(..., description='Permission bits (mode & 07777).')
+    mtime: int = Field(..., description='Unix milliseconds.')
+
+
+class Status1(Enum):
+    added = 'added'
+    modified = 'modified'
+    deleted = 'deleted'
+    renamed = 'renamed'
+
+
+class VolumeDiffChange(BaseModel):
+    status: Status1
+    path: str = Field(..., description='Path in `to` (in `from` for a delete).')
+    old_path: str | None = Field(..., description='Path in `from`, for a rename.')
+    type: Type1
+    before: VolumeDiffSide | None
+    after: VolumeDiffSide | None
 
 
 class FileEntry(BaseModel):
@@ -309,6 +705,31 @@ class State1(Enum):
     failed = 'failed'
 
 
+class Share(Enum):
+    """
+    The share mode the attach asked for ("private" when it named none).
+    """
+    node = 'node'
+    private = 'private'
+
+
+class ShareEffective(Enum):
+    """
+    The share mode the mount actually runs.
+    """
+    node = 'node'
+    private = 'private'
+
+
+class Durability(Enum):
+    """
+    When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume's durability reaches a running mount at its next start.
+    """
+    commit = 'commit'
+    node = 'node'
+    peer = 'peer'
+
+
 class VolumeMount(BaseModel):
     id: str = Field(..., description='vm_<ulid>')
     sandbox_id: str
@@ -327,7 +748,34 @@ class VolumeMount(BaseModel):
     dirty_bytes: int | None = None
     unflushed: bool | None = None
     error: str | None = Field(None, description='Why the mount could not last catch up, commit or pull; null when the last attempt worked.')
+    share: Share | None = Field(None, description='The share mode the attach asked for ("private" when it named none).')
+    share_effective: ShareEffective | None = Field(None, description='The share mode the mount actually runs.')
+    share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise.')
+    stale: bool | None = Field(None, description="The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.")
+    durability: Durability | None = Field(None, description='When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume\'s durability reaches a running mount at its next start.')
+    durability_fallback_reason: str | None = Field(None, description='Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume\'s single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise.')
+    exclusive: bool | None = Field(None, description="The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward.")
+    required: bool | None = Field(None, description='false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code.')
+    code: str | None = Field(None, description='Machine code of the mount\'s last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_locked, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume\'s head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response\'s volume_mount_failures.')
+    retry_at: str | None = Field(None, description='When the platform next tries a held "pending" optional mount; null otherwise.')
+    attempts: int | None = Field(None, description='How many times the platform has tried a held optional mount again.')
+    bytes: int | None = Field(None, description='Older mounts only (sub_path_too_large): the size of the folder.')
+    max_bytes: int | None = Field(None, description='Older mounts only (sub_path_too_large): the folder cap they were judged by.')
     created_at: str | None = None
+
+
+class VolumeMountFailure(BaseModel):
+    """
+    An optional mount (required: false) of a create that has no mount at all, because its volume did not resolve. Only in the create response; the sandbox boots without it.
+    """
+    mount_path: str
+    volume: str = Field(..., description='The volume as the request named it.')
+    subdir: str | None = None
+    read_only: bool | None = None
+    required: bool | None = Field(None, description='Always false.')
+    state: str = Field(..., description='Always "failed".')
+    code: str = Field(..., description='volume_not_found or volume_in_other_region.')
+    error: str
 
 
 class VolumeTag(BaseModel):
@@ -336,23 +784,137 @@ class VolumeTag(BaseModel):
     created_at: str | None = None
 
 
+class Share1(Enum):
+    """
+    Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
+    """
+    node = 'node'
+    private = 'private'
+
+
+class ShareFallback(Enum):
+    """
+    What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.
+    """
+    refuse = 'refuse'
+    private = 'private'
+
+
 class SandboxVolumeSpec(BaseModel):
     volume: str = Field(..., description='Volume name or id.')
     read_only: bool | None = False
     subdir: str | None = Field(None, description='Mount only this directory of the volume; created if missing. "/" or empty = the whole volume.')
     ref: str | None = Field(None, description='Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume.')
+    exclusive: bool | None = Field(False, description='Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session\'s writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.')
+    delete_with_sandbox: bool | None = Field(False, description='With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is.')
+    required: bool | None = Field(True, description='false: the mount never fails the create (or attach). When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume\'s head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.')
+    share: Share1 | None = Field('private', description='Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.')
+    share_fallback: ShareFallback | None = Field(None, description='What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.')
 
 
 class ApiError(BaseModel):
     error: str
     code: str
+    limit: str | None = Field(None, description='On a refusal of a limit: which one. Stable names: volumes, bytes, stored_bytes, mounts, total_mounts, tags, sub_path_bytes, file_bytes, transfer_bytes.')
+    max: int | None = Field(None, description='On a refusal of a limit: the limit.')
+    used: int | None = Field(None, description='On a refusal of a limit: what is held now, when known.')
+    requested: int | None = Field(None, description='On a refusal of a limit: what the call would add, when known.')
+    reason: str | None = Field(None, description='A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting.')
+
+
+class VolumeLimitsOfVolume(BaseModel):
+    """
+    The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.
+    """
+    size_bytes: int = Field(..., description='The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".')
+    stored_bytes: int = Field(..., description='Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes".')
+    sub_path_max_bytes: int = Field(..., description='The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts.')
+    max_file_bytes: int = Field(..., description='One file, at most. Past it an upload plan answers 413 file_too_large.')
+    single_put_max_bytes: int = Field(..., description='One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.')
+
+
+class Scope(Enum):
+    process = 'process'
+
+
+class VolumeTransfer(BaseModel):
+    """
+    Request bytes on the /v1 file API in the control-plane process that answered (scope "process"; counters start at "since"). Writes are admitted against max_inflight_bytes before their body is read; past it 429 transfer_limit_exceeded with Retry-After: 1.
+    """
+    scope: Scope
+    since: str
+    max_inflight_bytes: int | None = Field(..., description='null = no cap.')
+    inflight_bytes: int
+    inflight_requests: int
+    bytes_in: int = Field(..., description='Body bytes of writes and upload blocks received.')
+    bytes_out: int = Field(..., description='Declared bytes of file reads sent.')
+    requests: int
+    refused: int
+    max_inflight_bytes_per_volume: int | None = Field(None, description='Organization view only: the per-volume cap.')
+
+
+class Usage(BaseModel):
+    logical_bytes: int
+    free_bytes: int = Field(..., description='size_bytes - logical_bytes; the filesystem keeps some of it for metadata.')
+    stored_bytes: int = Field(..., description='Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion.')
+    file_count: int
+
+
+class Folder(BaseModel):
+    path: str
+    bytes: int | None
+    commit_id: str | None = None
+    measured_at: str | None = None
+    max_bytes: int
+    mountable: bool | None
+
+
+class VolumeDetail(Volume):
+    limits: VolumeLimitsOfVolume
+    usage: Usage
+    folders: list[Folder] = Field(..., description='Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.')
+    transfer: VolumeTransfer
+
+
+class Type4(Enum):
+    """
+    null: nothing at the path (a sub_path mount of it starts empty).
+    """
+    dir = 'dir'
+    file = 'file'
+    NoneType_None = None
+
+
+class Stopped(Enum):
+    """
+    Why the walk ended early: past the cap, or past 200,000 entries.
+    """
+    cap = 'cap'
+    entries = 'entries'
+    NoneType_None = None
+
+
+class VolumeFolderUsage(BaseModel):
+    """
+    A folder's size at one commit, summed as a sub_path mount counts it (the sizes of its regular files), against the folder-mount cap.
+    """
+    path: str
+    commit_id: str
+    type: Type4 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
+    bytes: int = Field(..., description='A lower bound when complete is false.')
+    files: int
+    dirs: int
+    complete: bool
+    stopped: Stopped | None = Field(..., description='Why the walk ended early: past the cap, or past 200,000 entries.')
+    sub_path_max_bytes: int
+    mountable: bool | None = Field(..., description='Whether a sub_path mount of this folder fits; null when the walk ended at the entry budget under the cap.')
 
 
 class State2(Enum):
     ready = 'ready'
 
 
-class Status(Enum):
+class Status2(Enum):
     ready = 'ready'
 
 
@@ -363,7 +925,7 @@ class TemplatePreparationReady(BaseModel):
     template_id: str
     region: str
     state: State2
-    status: Status
+    status: Status2
 
 
 class State3(Enum):
@@ -372,7 +934,7 @@ class State3(Enum):
     failed = 'failed'
 
 
-class Status1(Enum):
+class Status3(Enum):
     queued = 'queued'
     copying = 'copying'
     cooling_down = 'cooling_down'
@@ -385,11 +947,11 @@ class TemplatePreparationPending(BaseModel):
     template_id: str
     region: str
     state: State3
-    status: Status1
+    status: Status3
     retry_after_ms: conint(ge=1)
 
 
-class Status2(Enum):
+class Status4(Enum):
     ready = 'ready'
     in_progress = 'in_progress'
     failed = 'failed'
@@ -398,7 +960,7 @@ class Status2(Enum):
 
 class TemplateMaterialization(BaseModel):
     template_id: str
-    status: Status2
+    status: Status4
     queued: conint(ge=0, le=1)
     host_id: str | None = None
     command_id: str | None = None
@@ -555,6 +1117,52 @@ class SandboxSecrets(BaseModel):
     secrets: list[AttachedSecret]
 
 
+class RootDisk(BaseModel):
+    """
+    Whether a sandbox that boots from a volume is saving its disk.
+    """
+    volume_id: str
+    mount_id: str
+    state: str = Field(..., description='The root mount state as-is (mounted, unflushed, parked, pending, pulling, ...).')
+    saved_at: str | None = Field(..., description='When the disk was last saved (last commit), ISO 8601.')
+    unsaved_bytes: int = Field(..., description='Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks).')
+    warning: RootDiskWarning | None = Field(..., description='Non-null when the disk is not being saved, or has not finished saving.')
+    unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org.')
+    backpressure: bool | None = Field(None, description="The host is slowing the disk's writes until a save lands (the unsaved changes are close to the RPO). Present only where the RPO is on for the org.")
+    rpo_target_s: int | None = Field(None, description='The bounded RPO: the most seconds of saved work a host loss may cost this disk while storage accepts saves. Past it unsaved_age_s means the bound is broken (an alert pages). Present only where the RPO is on for the org.')
+
+
+class WorkDisk(BaseModel):
+    """
+    Whether a sandbox's work volume (exclusive, single writer) or home volume (shared) is saving.
+    """
+    volume_id: str
+    mount_id: str
+    path: str = Field(..., description='Where it is mounted in the sandbox (usually /work).')
+    state: str = Field(..., description='The mount state as-is (mounted, unflushed, parked, pending, ...).')
+    saved_at: str | None = Field(..., description='When it was last saved (last commit), ISO 8601.')
+    unsaved_bytes: int = Field(..., description='Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks).')
+    warning: RootDiskWarning | None = Field(..., description='Non-null when it is not being saved, or has not finished saving.')
+    unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the RPO is on for the org.')
+    backpressure: bool | None = Field(None, description='The host is slowing its writes until a save lands. Present only where the RPO is on for the org.')
+    rpo_target_s: int | None = Field(None, description='The bounded RPO: the most seconds of saved work a host loss may cost this volume while storage accepts saves. Present only where the RPO is on for the org.')
+
+
+class SandboxCreated(BaseModel):
+    id: str
+    name: str | None = None
+    state: str
+    host_id: str | None = None
+    via: str | None = None
+    pool: str | None = Field(None, description='Host pool requested; null = none.')
+    pool_fallback: str | None = Field(None, description="'any' | 'none'; null without a pool.")
+    placed_pool: str | None = Field(None, description="Host pool it landed in ('general' or the requested pool).")
+    exposed: list[ExposedPort] | None = None
+    volume_mounts: list[VolumeMount] | None = None
+    mounts_unavailable: bool | None = Field(None, description='Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them.')
+    volume_mount_failures: list[VolumeMountFailure] | None = Field(None, description='Present only when an optional mount (required: false) has no mount because its volume did not resolve.')
+
+
 class SandboxState(BaseModel):
     id: str
     name: str | None
@@ -584,20 +1192,11 @@ class SandboxState(BaseModel):
     createdAt: str
     startedAt: str | None = None
     stoppedAt: str | None = None
+    memory_saved: bool | None = Field(None, description='Whether the latest stop saved memory. true=the next start resumes memory and processes, false=the stop saved only the disk and the next start cold-boots it (every process is gone), null=unknown (the sandbox has not stopped since it last ran, or its host does not report it).')
     deletedAt: str | None = None
     autoResume: bool | None = Field(None, description='Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.')
     volume_mounts: list[VolumeMount] | None = Field(None, description='Present when Volumes are enabled for the org.')
-
-
-class SandboxCreated(BaseModel):
-    id: str
-    name: str | None = None
-    state: str
-    host_id: str | None = None
-    via: str | None = None
-    warm: bool | None = None
-    pool: str | None = Field(None, description='Host pool requested; null = none.')
-    pool_fallback: str | None = Field(None, description="'any' | 'none'; null without a pool.")
-    placed_pool: str | None = Field(None, description="Host pool it landed in ('general' or the requested pool).")
-    exposed: list[ExposedPort] | None = None
-    volume_mounts: list[VolumeMount] | None = None
+    root_disk: RootDisk | None = Field(None, description="The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved.")
+    scratch_disk: ScratchDisk | None = Field(None, description="The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none.")
+    work_disk: WorkDisk | None = Field(None, description="The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved.")
+    home_disk: WorkDisk | None = Field(None, description="The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO.")

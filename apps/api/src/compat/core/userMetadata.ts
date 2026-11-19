@@ -14,7 +14,7 @@
 /** Keys the platform writes into a sandbox's metadata for itself. A caller key
  *  of the same name is hidden from vendor responses too; native create already
  *  strips the most dangerous of them (pool, maintenance, vmDisk). */
-export const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
+const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'agent',               // in-VM agent heartbeat (api/sandboxes.ts)
   'res',                 // host cgroup cpu/mem sample
   'vmDisk',              // in-VM disk usage sample
@@ -25,6 +25,10 @@ export const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'pool',                // warm-pool marker
   'maintenance',         // drain / force-stop marker
   'diskGrow',            // live disk grow state (diskGrow.ts)
+  'liveResize',          // open live-resize claim (liveResize.ts)
+  'liveResizeRange',     // what the host says the VM can be resized to (heartbeat)
+  'last_start',          // restore record behind a start (startRestore.ts)
+  'last_stop',           // stop record behind memory_saved (startRestore.ts)
   'envUnset',            // keys PATCH /env removed (sandboxEnvExec.ts)
   'migratingSince',      // migration.ts
   'autoRestoredAt',      // reconciler.ts

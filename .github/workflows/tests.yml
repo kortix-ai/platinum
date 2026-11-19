@@ -19,14 +19,31 @@ name: Tests
 #   go   — host-agent / invm-agent / pt-ka static build (CGO_ENABLED=0, as
 #          shipped) + tests with -race. Host-only integration tests self-skip
 #          without their env gates (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, …).
+#   go-volfs-trixie — the vol suites (volimg, volgw, volseq, vold) inside
+#          debian:trixie amd64, against the pt-volfs and mke2fs hosts ship
+#          (libext2fs 1.47.2, built as infra/build-host-binaries.sh builds it).
 #   infra-sh — infra/test/*.test.sh: the deploy scripts, host installers and the
 #          Caddy sandbox edge. 48 suites, of which CI ran one.
-#   test-guards — fast repo grep: fails on committed focused tests
+#   test-guards — focused-test ban, CI lifecycle and benchmark/evaluator evidence guards.
 #          ((test|it|describe).only in *.test.ts). Go t.Skip is fine.
 # Each test job tees its output to a log and uploads it as an artifact on
 # failure (14-day retention) so red runs are debuggable without a re-run.
 # Red here blocks deploys (deploy-cp calls this workflow and `needs:` it before
 # deploying). Typecheck/lint/vet live in quality.yml, warning-only.
+#
+# Lanes: once per input, not once per event. The suites are grouped into lanes
+# (guards, api, edge, sdk, web, infra, go; infra/ci/test_lanes.py lists each lane's jobs
+# and the paths they read). `changes` hashes each lane's inputs in the tree under
+# test; `gate` uploads a `tests-proof-<lane>-<digest>` artifact for every lane
+# that passed. A lane whose digest already has a proof from a trusted run is
+# skipped: its jobs would run byte-identical inputs. So the merge of a pull
+# request that was tested on the same tree does not run the suite again in
+# deploy-cp and deploy-hosts, and a pull request that does not touch hosts/ does
+# not run the eight Go jobs. Any lookup failure, a missing or expired proof, the
+# `full-tests` label, nightly (inputs.all) and act run every lane.
+# feature-evidence (label-gated) is not laned. `gate` is the one check that says the
+# suite passed: red if a lane that had to run did not pass. It also posts the
+# PR report comment (formerly pr-report.yml's workflow_run job).
 
 on:
   pull_request:
@@ -35,28 +52,86 @@ on:
   # as the workflow_call gate inside deploy-cp.yml (which needs: tests before it
   # deploys). Running it here too would double every main-push run. PRs cover
   # pre-merge; nightly.yml re-runs the full suite to catch merge-skew.
-  workflow_call: {}
+  # Callers grant `actions: read` (proof lookup, report) and `pull-requests` /
+  # `issues: write` (the report, pull requests only) on their calling job: a
+  # called job cannot hold more than its caller.
+  workflow_call:
+    inputs:
+      all:
+        description: Run every lane, ignoring proofs (nightly)
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   # github.workflow is the CALLER's name on workflow_call runs, so a
   # standalone push run and a deploy-gating run never share a group.
-  group: tests-${{ github.workflow }}-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
+  # Opening without admission can arrive after the label event. Its no-op run
+  # must never cancel the admitted checks for the same head.
+  group: >-
+    tests-${{ github.workflow }}-${{ github.ref }}-${{
+      (((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test') ||
+       (github.event.action == 'opened' && !contains(github.event.pull_request.labels.*.name, 'ready-for-test'))) &&
+      github.run_id || 'checks' }}
   cancel-in-progress: true
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
-  test-guards:
-    if: &pr_checks >-
+  # Which lanes this tree still needs (see the header). Never fails on an API
+  # error: a lane it cannot prove runs.
+  changes:
+    if: >-
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
        github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # list the proof artifacts
+    outputs:
+      lanes: ${{ steps.plan.outputs.lanes }}
+      guards: ${{ steps.plan.outputs.guards }}
+      guards_digest: ${{ steps.plan.outputs.guards_digest }}
+      api: ${{ steps.plan.outputs.api }}
+      api_digest: ${{ steps.plan.outputs.api_digest }}
+      edge: ${{ steps.plan.outputs.edge }}
+      edge_digest: ${{ steps.plan.outputs.edge_digest }}
+      sdk: ${{ steps.plan.outputs.sdk }}
+      sdk_digest: ${{ steps.plan.outputs.sdk_digest }}
+      web: ${{ steps.plan.outputs.web }}
+      web_digest: ${{ steps.plan.outputs.web_digest }}
+      infra: ${{ steps.plan.outputs.infra }}
+      infra_digest: ${{ steps.plan.outputs.infra_digest }}
+      go: ${{ steps.plan.outputs.go }}
+      go_digest: ${{ steps.plan.outputs.go_digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: plan the lanes
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FULL: ${{ inputs.all || contains(github.event.pull_request.labels.*.name, 'full-tests') }}
+        run: |
+          args=()
+          if [ "$FULL" = true ]; then args+=(--all); fi
+          python3 infra/ci/test_lanes.py plan --suite tests "${args[@]}"
+
+  test-guards:
+    needs: changes
+    if: needs.changes.outputs.guards == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Some infra shell guards drive `bun test` or a bun runner. Pinned to the
       # same version as the suites: 'latest' would let a bun point-release turn
       # a BLOCKING job red with no repo change.
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
       - name: no committed focused tests (.only)
         # grep exits 1 on no match (= clean for us), 0 on match, >=2 on error.
@@ -77,11 +152,48 @@ jobs:
           echo "test-guards: clean"
       - name: CI runner lifecycle
         run: bun test infra/ci
+      - name: compute-market parsers, score and order approval gate
+        run: bun test infra/compute-market/test
       - name: Independent CI expiration guards
         run: python3 -m unittest discover -s infra/ci -p '*_test.py'
+      - name: PR-dynamic and release-gate controller (infra/ci/test_pr_dynamic_controller.py)
+        # Named test_*.py, so the *_test.py discovery above never ran it: the controller that posts every PR's
+        # lane verdict and staging's preprod-gate (the prod-promotion authority) merged untested until 2026-11-12.
+        run: python3 -m unittest discover -s infra/ci -p 'test_pr_dynamic_controller.py'
+      - name: Feature evidence (evidence/README.md)
+        # The validator's own tests, then every committed evidence file. A PR
+        # labelled `feature` must also carry its own file (feature-evidence job).
+        run: |
+          python3 -m unittest discover -s evidence -p '*_test.py'
+          python3 evidence/check.py
+      - name: Prod / load-lane configuration parity checker (verify/env-parity)
+        run: python3 -m unittest discover -s verify/env-parity -p 'test_*.py'
+      - name: Giga benchmark evidence guards
+        run: |
+          python3 - <<'PY'
+          import sys
+          import unittest
+          suite = unittest.defaultTestLoader.discover("verify/giga", pattern="test_*.py")
+          if suite.countTestCases() == 0:
+              raise SystemExit("Giga detector discovery found no tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(not result.wasSuccessful())
+          PY
+      - name: Paired evaluator honesty guards
+        run: |
+          python3 - <<'PY'
+          import sys
+          import unittest
+          suite = unittest.defaultTestLoader.discover("research_notes/autoeng-loop", pattern="test_eval*.py")
+          if suite.countTestCases() == 0:
+              raise SystemExit("Evaluator honesty discovery found no tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(not result.wasSuccessful())
+          PY
+          python3 research_notes/autoeng-loop/redteam-sim/sim.py research_notes/autoeng-loop --smoke
       - name: host deployment guards
         run: |
-          bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/deploy-cache-nodes.sh infra/scripts/host-install.sh
+          bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/deploy-cache-nodes.sh infra/scripts/host-install.sh infra/scripts/apply-migrate-rsync-guard.sh infra/pt-migrate-rsync-guard.sh
           # DISCOVERED, NOT LISTED. This was a hardcoded list of five files, and a
           # hardcoded list is a silent opt-out: add infra/test/foo.test.sh and it
           # simply never runs, with nothing red to tell you. A test that never
@@ -110,13 +222,41 @@ jobs:
   #              The migrate step below runs BEFORE the tests, so an unreachable
   #              or misconfigured DB reds this job there — the harness itself just
   #              warns-and-skips (see src/test/integration.ts).
+  feature-evidence:
+    # A PR labelled `feature` is refused without evidence/<pr>-<feature>.json
+    # whose commits are in the branch's history (AGENTS.md, evidence/README.md).
+    if: >-
+      github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+      contains(github.event.pull_request.labels.*.name, 'feature')
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      # The rules come from the default branch, never from the PR: a branch cut before a rule
+      # (#3058's strict dynamic test) or one that edits evidence/check.py is still judged by main's.
+      - name: check out the checker (default branch, never the PR's code)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          sparse-checkout: evidence
+          persist-credentials: false
+      - name: this PR's evidence
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 trusted/evidence/check.py --pr "$PR" --git --repo . evidence/[0-9]*-*.json
+
   api-unit:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
       - name: apps/api unit tests (no DB)
         working-directory: apps/api
@@ -140,19 +280,20 @@ jobs:
           find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | bash scripts/test-files.sh "$RUNNER_TEMP/api-unit" "$jobs" 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: api-unit-logs
           path: ${{ runner.temp }}/api-unit.log
           retention-days: 14
 
   api-int:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum
@@ -174,8 +315,8 @@ jobs:
       PT_INT_S3_ACCESS_KEY: platinum
       PT_INT_S3_SECRET_KEY: platinum-int-secret
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
       - name: install
         working-directory: apps/api
@@ -193,16 +334,12 @@ jobs:
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue # one-shot legacy cutover, not re-runnable
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
-          # One copy of the migrated database per test worker (see the test
-          # step). CREATE DATABASE … TEMPLATE copies the files, so it is exact
-          # and takes well under a second each. Four workers, whatever the core
-          # count: every test process opens a pool of up to 17 connections
-          # (db/client.ts: 8 + 8 control + 1 meter) and the service allows 100.
+          # Keep the migrated database pristine. Each integration file clones
+          # a fresh leased slot in test-files.sh, including sequential reuse.
+          # Four workers: each process may open 17 connections (8 app, 8
+          # control, 1 meter), and the service allows 100.
           jobs=$(nproc); [ "$jobs" -le 4 ] || jobs=4
           echo "API_INT_JOBS=$jobs" >> "$GITHUB_ENV"
-          for k in $(seq 1 "$jobs"); do
-            psql "${DATABASE_URL%/*}/postgres" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE platinum_test_w$k TEMPLATE platinum_test"
-          done
       - name: Start MinIO (a real S3 for the suites that write object storage)
         run: |
           # The step speaks plain S3 (SigV4 via curl) with the job's PT_INT_S3_*
@@ -228,55 +365,80 @@ jobs:
           # empty match so this BLOCKING lane can't pass vacuously.
           n=$(find src scripts -name '*.int.test.ts' | wc -l)
           [ "$n" -gt 0 ] || { echo "::error::api-int matched no *.int.test.ts files — a glob or rename slipped"; exit 1; }
-          # Each running file gets its own database (platinum_test_w<slot>,
-          # cloned by the migrate step), so files run side by side without
-          # seeing each other's rows, advisory locks or LISTEN channels.
+          # Every file starts from the pristine migrated database, even when
+          # a worker slot is reused. File-global billing/configuration checks
+          # must not see earlier files' retained rows.
           # selfHeal.reuseport asserts which process answers on a kernel port,
           # and the port space is shared by every process on the machine, so it
           # runs alone after the others.
           find src scripts -name '*.int.test.ts' | sort | \
+            TEST_DATABASE_TEMPLATE_URL="$DATABASE_URL" \
             TEST_SLOT_DATABASE_URL="${DATABASE_URL%/*}/platinum_test_w{slot}" \
             TEST_SERIAL_FILES="src/selfHeal.reuseport.int.test.ts" \
             bash scripts/test-files.sh "$RUNNER_TEMP/api-int" "$API_INT_JOBS" 2>&1 | tee "$RUNNER_TEMP/api-int.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: api-int-logs
           path: ${{ runner.temp }}/api-int.log
           retention-days: 14
 
   edge:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.edge == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: apps/edge tests
         working-directory: apps/edge
         run: |
           set -o pipefail
           bun install
-          bun test 2>&1 | tee "$RUNNER_TEMP/edge-tests.log"
+          bun run test 2>&1 | tee "$RUNNER_TEMP/edge-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: edge-test-logs
           path: ${{ runner.temp }}/edge-tests.log
           retention-days: 14
 
-  sdk:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+  native-runtime:
+    needs: changes
+    if: needs.changes.outputs.edge == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.4.2 }
+      - name: Native HTTP calibration in the isolated CI runtime
+        working-directory: apps/edge
+        run: |
+          set -o pipefail
+          bun --no-env-file run calibrate:runtime 2>&1 | tee "$RUNNER_TEMP/native-runtime.log"
+      - name: upload calibration failure evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-runtime-logs
+          path: ${{ runner.temp }}/native-runtime.log
+          retention-days: 14
+
+  sdk:
+    needs: changes
+    if: needs.changes.outputs.sdk == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: { python-version: '3.12' }
       - name: sdk-ts unit tests
         working-directory: packages/sdk-ts
@@ -288,23 +450,27 @@ jobs:
         working-directory: packages/sdk-py
         run: |
           set -o pipefail
-          pip install -e '.[test]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
-          pytest 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
+          # Keep installs and pytest on the selected interpreter, outside the
+          # runner's externally managed system Python.
+          python -m venv "$RUNNER_TEMP/sdk-py-tests"
+          "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pip install -e '.[test]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
+          "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pytest 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sdk-test-logs
           path: ${{ runner.temp }}/sdk-tests.log
           retention-days: 14
 
   mcp:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.sdk == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
       # The mcp package wraps @platinum-dev/sdk (file:../sdk-ts, resolved to its
       # dist) — build it first, then run the tools + anti-drift fragment suite.
@@ -319,19 +485,20 @@ jobs:
           bun test 2>&1 | tee "$RUNNER_TEMP/mcp-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mcp-test-logs
           path: ${{ runner.temp }}/mcp-tests.log
           retention-days: 14
 
   cli:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.sdk == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
       # Topological order, the same one the release build uses: the cli
       # statically imports its `mcp` command, whose module graph resolves
@@ -353,7 +520,7 @@ jobs:
           bun test 2>&1 | tee "$RUNNER_TEMP/cli-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cli-test-logs
           path: ${{ runner.temp }}/cli-tests.log
@@ -367,12 +534,13 @@ jobs:
   # lint+typecheck step), and two checks with one name is unreadable on the PR:
   # a red quality run and a green test run both appear as "web".
   web-unit:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
       - name: apps/web unit tests
         working-directory: apps/web
@@ -382,7 +550,7 @@ jobs:
           bun test test 2>&1 | tee "$RUNNER_TEMP/web-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: web-test-logs
           path: ${{ runner.temp }}/web-tests.log
@@ -399,13 +567,14 @@ jobs:
   # Each suite exits nonzero on a failed claim; the loop reports every file and
   # fails the job if any did, so one red suite cannot hide behind the others.
   infra-sh:
-    if: *pr_checks
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.infra == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Some suites drive `bun test` or a bun runner; pinned like every other job.
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
       - name: infra shell suites
         run: |
@@ -424,27 +593,41 @@ jobs:
           } 2>&1 | tee "$RUNNER_TEMP/infra-sh.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: infra-sh-logs
           path: ${{ runner.temp }}/infra-sh.log
           retention-days: 14
 
   go:
-    if: *pr_checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
+    # host-agent's test step alone is 20-22 min now (volimg 700 s, vold 330-470 s,
+    # cas, cmd/host-agent ~5 min each, -race, 4 packages at a time), and the job
+    # 22-23.5 min whole: at 25 the reflink cas step after it was cancelled
+    # (2026-11-02: PR 2514's run at 25m28s, another at 25m18s, every package passing).
+    # The per-package `go test -timeout 18m` below still bounds a hung package.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        module: [hosts/host-agent, hosts/invm-agent, hosts/pt-ka]
+        module: [hosts/host-agent, hosts/invm-agent, hosts/pt-ka, clients/ptfs]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: ${{ matrix.module }}/go.mod
           cache: ${{ matrix.module != 'hosts/pt-ka' }} # pt-ka has no go.sum
           cache-dependency-path: ${{ matrix.module }}/go.sum
+      - name: Build real ext4 test helper
+        if: matrix.module == 'hosts/host-agent'
+        working-directory: hosts/host-agent
+        run: |
+          set -euo pipefail
+          command -v mke2fs >/dev/null
+          bash cmd/pt-volfs/build.sh "$RUNNER_TEMP/pt-volfs"
+          echo "PT_VOLFS_TEST_HELPER=$RUNNER_TEMP/pt-volfs" >> "$GITHUB_ENV"
       - name: build + test (${{ matrix.module }})
         working-directory: ${{ matrix.module }}
         # MODULE_SLUG: artifact names can't contain '/'.
@@ -463,7 +646,45 @@ jobs:
           # 5.6 GB: vold's block tests set it whatever the package count). Above
           # 4 is unmeasured, so it stays capped there.
           p=$(nproc); [ "$p" -ge 2 ] || p=2; [ "$p" -le 4 ] || p=4
-          GOMAXPROCS=$p go test -race -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          # Stream case starts and outcomes: package-buffered output hid the
+          # stalled package when the outer CI deadline interrupted this job.
+          # A test binary blocked in uninterruptible I/O ignores the timeout and
+          # SIGKILL, and go test prints nothing of a package until it exits. So
+          # past the timeout, name every test binary still alive (its cwd is its
+          # package) with the kernel stack of each task in D state.
+          (
+            # Past any package's 18 min timeout even when it started late (one starting at
+            # minute 9 ends near 21), and before the job's 40 min limit cuts the log.
+            sleep 1800 </dev/null >/dev/null 2>&1
+            for d in /proc/[0-9]*; do
+              exe=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null | head -1)
+              case "$exe" in *.test) ;; *) continue ;; esac
+              echo "::error::stuck test binary ${d#/proc/} in $(readlink "$d/cwd")"
+              for t in "$d"/task/*; do
+                grep -q '^State:.D' "$t/status" 2>/dev/null || continue
+                echo "task ${t##*/} wchan $(cat "$t/wchan")"
+                sudo -n cat "$t/stack" 2>/dev/null || cat "$t/stack" 2>/dev/null
+              done
+            done 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          ) &
+          # `|| true`: past 1200 s the watchdog has already printed and exited,
+          # and a failed kill in the EXIT trap became the step's exit status, so
+          # a run whose every package passed failed (prod deploy 41508264391,
+          # attempt 2: volimg ok at 697 s, the step at 20m13s, exit code 1).
+          trap "kill $! 2>/dev/null || true" EXIT
+          # Bound each package below the job limit (timeout-minutes). Timeouts are failures;
+          # a stalled guest /proc inventory must be fixed, not given more time.
+          # host-agent's internal/volimg runs in its own job (go-volimg below):
+          # alone it is ~11 min of this step, and with the recipe-bundle tests
+          # (#2836) it no longer fit the 18 min package bound beside the other
+          # packages (2026-11-05: every PR's run timed out in volimg at 18m,
+          # its tests about twice their 14:56 durations under -p 4).
+          pkgs=./...
+          if [ "${{ matrix.module }}" = hosts/host-agent ]; then
+            pkgs=$(go list ./... | grep -v '/internal/volimg$')
+          fi
+          # shellcheck disable=SC2086 # one package path per word
+          GOMAXPROCS=$p go test -json -race -timeout 18m -p "$p" $pkgs 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above
@@ -485,10 +706,210 @@ jobs:
           sudo mount -o loop "$RUNNER_TEMP/reflink.img" /mnt/reflink
           sudo chown "$(id -u):$(id -g)" /mnt/reflink
           TMPDIR=/mnt/reflink go test -race -v ./internal/cas/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          # vold reflinks a format 2 commit's whole blocks from the overlay
+          # into L1; on ext4 those tests skip.
+          TMPDIR=/mnt/reflink go test -race -v -run 'ComposeL1|InsertClone|RangeExtents' ./internal/vold/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: go-test-logs-${{ env.MODULE_SLUG }}
           path: ${{ runner.temp }}/go-tests.log
           retention-days: 14
+
+  # host-agent's internal/volimg on a runner of its own: the package is one
+  # test binary whose tests run one at a time (they share the store's global
+  # caches), so it gets nothing from -p and everything from not sharing the
+  # runner. Measured: 648 s inside the go job on 2026-11-05 14:56, plus ~300 s
+  # of recipe-bundle tests since #2836; the same tests ran at about twice
+  # those times when the go job's other packages shared the runner. Same
+  # -race and the same 18 min bound as every other package.
+  #
+  # Alone it ran 885 s (PR 2851, 294 tests), 82% of the bound: still too close,
+  # and two shards still left one at 731 s (68%). So three shards by test name:
+  # the chunk-write tests, the bundle/warm/plan tests, and everything else
+  # (-skip of both patterns, so no test is in none of them). Solo sums: about
+  # 260 s, 340 s and 290 s.
+  go-volimg:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [chunk, bundle, rest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: hosts/host-agent/go.mod
+          cache-dependency-path: hosts/host-agent/go.sum
+      - name: Build real ext4 test helper
+        working-directory: hosts/host-agent
+        run: |
+          set -euo pipefail
+          command -v mke2fs >/dev/null
+          bash cmd/pt-volfs/build.sh "$RUNNER_TEMP/pt-volfs"
+          echo "PT_VOLFS_TEST_HELPER=$RUNNER_TEMP/pt-volfs" >> "$GITHUB_ENV"
+      - name: test internal/volimg (race, ${{ matrix.shard }})
+        working-directory: hosts/host-agent
+        run: |
+          set -o pipefail
+          chunk='^TestChunk' bundle='^Test(Bundle|Warm|Plan)'
+          case "${{ matrix.shard }}" in
+            chunk) sel=(-run "$chunk") ;;
+            bundle) sel=(-run "$bundle") ;;
+            *) sel=(-skip "$chunk|$bundle") ;;
+          esac
+          go test -json -race -timeout 18m "${sel[@]}" ./internal/volimg/ 2>&1 | tee "$RUNNER_TEMP/go-volimg.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: go-volimg-logs-${{ matrix.shard }}
+          path: ${{ runner.temp }}/go-volimg.log
+          retention-days: 14
+
+  # The go job links the shipped helper but formats its test images with the
+  # runner's mke2fs (Ubuntu's), and the delta index has broken on what
+  # another libext2fs does: mke2fs 1.47 makes an orphan file by default, and
+  # inode reuse decides which inode-table blocks a commit dirties. This leg
+  # runs the vol suites on exactly what hosts run: debian:trixie, amd64,
+  # libext2fs and mke2fs 1.47.2, pt-volfs built as build-host-binaries.sh
+  # builds it. The runner's Go toolchain and module cache are mounted in.
+  go-volfs-trixie:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: hosts/host-agent/go.mod
+          cache-dependency-path: hosts/host-agent/go.sum
+      - name: vol suites on debian:trixie (libext2fs 1.47.2)
+        working-directory: hosts/host-agent
+        run: |
+          set -euo pipefail
+          go mod download
+          net=()
+          if [ -n "${PT_BUILD_DOCKER_NETWORK:-}" ]; then net=(--network "$PT_BUILD_DOCKER_NETWORK"); fi
+          docker run --rm "${net[@]}" --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE":/src:ro -w /src/hosts/host-agent \
+            -v "$(go env GOROOT)":/usr/local/go:ro \
+            -v "$(go env GOMODCACHE)":/gomod:ro \
+            -e GOMODCACHE=/gomod -e GOCACHE=/tmp/gocache -e HOME=/tmp \
+            -e GOPROXY=off -e GOTOOLCHAIN=local -e GOFLAGS=-buildvcs=false \
+            -e PATH=/usr/local/go/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            mirror.gcr.io/library/debian:trixie-slim sh -ec '
+              apt-get update -qq >/dev/null
+              apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev e2fsprogs >/dev/null
+              dpkg-query -W -f "libext2fs-dev \${Version}\n" libext2fs-dev
+              mke2fs -V 2>&1 | head -1
+              cp cmd/pt-volfs/main.c cmd/pt-volfs/Makefile /tmp/ && make -s -C /tmp OUT=/tmp/pt-volfs
+              # As on the runner, not root: the root-only loop-mount tests
+              # skip, and pt-volfs refuses to serve as root.
+              PT_VOLFS_TEST_HELPER=/tmp/pt-volfs setpriv --reuid=65534 --regid=65534 --clear-groups \
+                go test -count=1 -timeout 18m \
+                ./internal/volimg/ ./internal/volgw/ ./internal/volseq/ ./internal/vold/
+            ' 2>&1 | tee "$RUNNER_TEMP/go-volfs.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: go-volfs-trixie-logs
+          path: ${{ runner.temp }}/go-volfs.log
+          retention-days: 14
+
+  # The suite's verdict, its proofs and the PR report, in one job.
+  #   verdict — red unless every lane `changes` asked for passed (a skipped lane
+  #             is fine only when it was skipped on a proof) and feature-evidence
+  #             passed or was not asked for.
+  #   proofs  — one `tests-proof-<lane>-<digest>` artifact per lane that passed
+  #             here, uploaded even when another lane is red: a lane's result
+  #             depends on its inputs alone.
+  #   report  — the sticky PR comment, with the reporter from the DEFAULT
+  #             branch (never the PR's code), as pr-report.yml's workflow_run
+  #             job did before it was folded in here.
+  # always(): runs whatever the lanes did, so a red or skipped lane still ends
+  # in one red-or-green `gate`; skipped only when nothing was admitted.
+  gate:
+    needs: [changes, test-guards, feature-evidence, api-unit, api-int, edge, native-runtime, sdk, mcp, cli, web-unit, infra-sh, go, go-volimg, go-volfs-trixie]
+    # Every PR event decides, drafts included: `gate` is the check the main ruleset requires, and a
+    # check that is skipped reads as green to GitHub. An unadmitted PR, a feat/perf PR without the
+    # `feature` label, a feature head without its lane run, a label event over a red suite and a
+    # draft are all red here (test_lanes.py pr_verdict). A draft's gate used to be skipped: #3084's
+    # draft head a482d2ee1 read mergeable_state=clean with no `Benchmaxxer / dynamic` status, and
+    # the skipped gate stayed the newest until a ready_for_review run's gate replaced it.
+    if: ${{ always() }}
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # the report reads this run's jobs and logs
+      pull-requests: write # the report comment
+      issues: write
+      statuses: read # a feature PR's head `Benchmaxxer / dynamic` status (test_lanes.py pr_verdict)
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: infra/ci
+      - name: verdict
+        id: verdict
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ github.event_name == 'pull_request' && toJSON(github.event.pull_request.labels.*.name) || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft || false }}
+        run: python3 infra/ci/test_lanes.py verdict --suite tests
+      - name: proof record
+        run: |
+          printf '{"sha":"%s","run":"%s","event":"%s"}\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_EVENT_NAME" > "$RUNNER_TEMP/proof.json"
+      - if: steps.verdict.outputs.prove_guards == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-guards-${{ needs.changes.outputs.guards_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - if: steps.verdict.outputs.prove_api == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-api-${{ needs.changes.outputs.api_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - if: steps.verdict.outputs.prove_edge == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-edge-${{ needs.changes.outputs.edge_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - if: steps.verdict.outputs.prove_sdk == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-sdk-${{ needs.changes.outputs.sdk_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - if: steps.verdict.outputs.prove_web == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-web-${{ needs.changes.outputs.web_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - if: steps.verdict.outputs.prove_infra == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-infra-${{ needs.changes.outputs.infra_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - if: steps.verdict.outputs.prove_go == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: 'tests-proof-go-${{ needs.changes.outputs.go_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      - name: check out the reporter (default branch, never the PR's code)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          sparse-checkout: evidence
+          persist-credentials: false
+      - name: PR report
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+        # A report that cannot post must not turn the suite red.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_REPORT_SELF_JOB: gate # this job, still running: not a pending CI job
+        run: python3 trusted/evidence/pr_report.py --repo "$GITHUB_REPOSITORY" --pr "$PR" --run "$GITHUB_RUN_ID" --post --out "$GITHUB_STEP_SUMMARY"
+      - name: the suite passed
+        if: steps.verdict.outputs.ok != 'true'
+        run: |
+          echo "::error::the blocking suite did not pass (see the verdict step)"
+          exit 1

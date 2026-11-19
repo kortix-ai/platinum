@@ -127,8 +127,72 @@ fi
 # build across the fleet).
 abort() { warn "$*"; echo; echo "✗ ABORTING roll — fleet left partially rolled; investigate before continuing."; exit 1; }
 
+# ── FLEET PROFILE GATE ─────────────────────────────────────────────────────
+# node-7 (51.158.248.138) joined Production on 2026-11-04 with none of the
+# host.env flags every other host runs with: guests booted with 4 KiB pages,
+# no cmdline trims and the stock Ubuntu kernel (waitGuestReady 617 ms vs ~400),
+# Cloud Hypervisor ran as root. As the emptiest host it took 35% of general
+# creates, and four rolls (06:19-07:11) went through it without a word.
+# Every host a roll touches must carry the fleet profile (the keys
+# host-install.sh's fleet_default gives a new host), unless
+# infra/fleet-profile-exceptions names that key for that host, with why.
+# PT_FLEET_PROFILE_GATE=enforce (Production, from deploy-hosts.yml) refuses the
+# host before anything is copied to it; warn (the default) prints the drift.
+# The guest kernel is checked against infra/kernel/fleet-guest-vmlinux.sha12
+# and only ever warned about. Only profile keys are read from the host: never
+# a secret.
+FLEET_PROFILE_GATE="${PT_FLEET_PROFILE_GATE:-warn}"
+fleet_profile() {  # → KEY=value lines of host-install.sh's fleet_default
+  local fn keys
+  [ -r "$REPO_ROOT/infra/scripts/host-install.sh" ] || return 1
+  fn=$(awk '/^fleet_default\(\) \{/{p=1} p{print} p&&/^}/{exit}' "$REPO_ROOT/infra/scripts/host-install.sh" 2>/dev/null)
+  [ -n "$fn" ] || return 1
+  keys=$(printf '%s\n' "$fn" | sed -n 's/^[[:space:]]*\(PT_[A-Z0-9_]*\)) .*/\1/p')
+  [ -n "$keys" ] || return 1
+  ( eval "$fn"; for k in $keys; do printf '%s=%s\n' "$k" "$(PT_FLEET_PROFILE=1 fleet_default "$k")"; done )
+}
+fleet_profile_gate() {  # $1=ssh destination → 0 roll it, 1 refuse it
+  local h ip want keys got exc missing k kver kknown edge_gate
+  h=$1; ip=${h##*@}
+  want=$(fleet_profile) || { warn "$h: fleet profile gate: no fleet_default in infra/scripts/host-install.sh"; [ "$FLEET_PROFILE_GATE" = enforce ] && return 1; return 0; }
+  keys=$(printf '%s\n' "$want" | cut -d= -f1 | paste -sd'|' -)
+  got=$(ssh -o BatchMode=yes -o ConnectTimeout=20 "$h" "sudo -n grep -E '^($keys)=' /etc/platinum/host.env || true") || {
+    warn "$h: fleet profile gate: could not read its host.env"; [ "$FLEET_PROFILE_GATE" = enforce ] && return 1; return 0; }
+  exc=$(sed -e 's/#.*//' "$REPO_ROOT/infra/fleet-profile-exceptions" 2>/dev/null | awk -v ip="$ip" '$1 == ip { print $2 }' | tr ',' ' ')
+  missing=""
+  # The edge's peer gate lives in edge-proxy.env, not host.env. Off, anyone can
+  # send a preview straight to this host and skip the CP's metering and
+  # admission: node-7 and the fast host ran that way until 2026-11-06. Only this
+  # one key is read from that file: the rest of it is secrets.
+  edge_gate=$(ssh -o BatchMode=yes -o ConnectTimeout=20 "$h" "sudo -n sed -n 's/^EDGE_PEER_GATE=//p' /etc/platinum/edge-proxy.env | tail -1" || true)
+  if [ "$edge_gate" != enforce ]; then
+    case " $exc " in *" EDGE_PEER_GATE "*) ;; *) missing="$missing EDGE_PEER_GATE" ;; esac
+  fi
+  for k in $(printf '%s\n' "$want" | cut -d= -f1); do
+    grep -q "^$k=" <<<"$got" && continue
+    case " $exc " in *" $k "*) continue ;; esac
+    missing="$missing $k"
+  done
+  kver=$(ssh -o BatchMode=yes -o ConnectTimeout=20 "$h" "sudo -n sha256sum /var/platinum/data/templates/_kernel/vmlinux 2>/dev/null | cut -c1-12" || true)
+  kknown=$(sed -e 's/#.*//' "$REPO_ROOT/infra/kernel/fleet-guest-vmlinux.sha12" 2>/dev/null || true)
+  if [ -n "$kver" ] && ! grep -qw "$kver" <<<"$kknown"; then
+    warn "$h: guest vmlinux $kver is not a fleet build (infra/kernel/fleet-guest-vmlinux.sha12); swap it with infra/kernel/swap-guest-kernel.sh"
+  fi
+  if [ -z "$missing" ]; then
+    if [ -n "$exc" ]; then echo "    fleet profile: $h carries every key but the ones infra/fleet-profile-exceptions excuses:$(printf ' %s' $exc)"
+    else echo "    fleet profile: $h carries every key"; fi
+    return 0
+  fi
+  warn "$h lacks fleet-profile keys:$missing"
+  warn "  set them in its /etc/platinum/host.env (values: host-install.sh fleet_default; EDGE_PEER_GATE=enforce + EDGE_TRUSTED_PEERS go in edge-proxy.env), or name them in infra/fleet-profile-exceptions with the reason"
+  [ "$FLEET_PROFILE_GATE" = enforce ] && return 1
+  return 0
+}
+# ── end FLEET PROFILE GATE ─────────────────────────────────────────────────
+
 for H in "${HOSTS[@]}"; do
   echo "▶▶ $H"
+  fleet_profile_gate "$H" || abort "$H refused by the fleet profile gate (PT_FLEET_PROFILE_GATE=$FLEET_PROFILE_GATE): it lacks fleet-profile keys"
   rsync -aqz --delete \
     --exclude '.git/' \
     --exclude 'node_modules/' \
@@ -150,6 +214,10 @@ for H in "${HOSTS[@]}"; do
   ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=40 -o TCPKeepAlive=yes "$H" "
     set -e
     cas_codec='${PT_CAS_CODEC:-zstd}'
+    live_resize='${PT_LIVE_RESIZE_MODE:-off}'
+    live_resize_cpu='${PT_LIVE_RESIZE_MAX_CPU:-}'
+    live_resize_ram='${PT_LIVE_RESIZE_MAX_RAM_MB:-}'
+    free_page_reporting='${PT_GUEST_FREE_PAGE_REPORTING:-off}'
     legacy_volume_cleanup='$LEGACY_VOLUME_CLEANUP'
     expected_agent='${want:-}'
     expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
@@ -162,6 +230,18 @@ for H in "${HOSTS[@]}"; do
       fi
       echo \"    host control-plane gate: \$actual_cp\"
     fi
+    # The host's inbound fence: :18048 (vsock-rpc) only from the control plane,
+    # new connections dropped. host-install.sh writes it once and nothing
+    # re-asserts it; a Development host had lost it on 2026-11-16 and served
+    # :18048 to the internet. Checked before anything changes, from staging, so a
+    # host that fails is left exactly as it was.
+    # Captured, not piped: this shell has no pipefail, so a pipe into sed would
+    # take sed's status and the gate could never fail.
+    if ! fw_out=\$(sudo bash /tmp/pt-staging/infra/scripts/verify-host-input-firewall.sh 2>&1); then
+      echo \"    \$fw_out\"
+      echo \"    GATE FAIL: host inbound firewall (re-apply infra/scripts/setup-vsock-rpc.sh)\"; exit 33
+    fi
+    echo \"    \$fw_out\"
     # Install the Bun the synced apps require BEFORE the synced source lands in
     # /opt/platinum. Every gate below can exit the roll; anything that restarts
     # the edge afterwards (reboot, restart-edge-proxy.sh, a crash) must find a
@@ -184,6 +264,16 @@ for H in "${HOSTS[@]}"; do
       echo \"    GATE FAIL: PT_CAS_COMPRESS is '\$codec_now', wanted '\$cas_codec'\"; exit 29;
     }
     echo \"    CAS codec gate: PT_CAS_COMPRESS=\$codec_now; host.env mode 0600\"
+    # Live CPU/memory resize headroom for new cold boots (live_resize.go).
+    # Written explicitly on every roll from the lane's variables (default off),
+    # so no hand edit drifts and a roll never leaves it ambient. Running VMs
+    # keep the shape they booted with; the agent restart below keeps them.
+    sudo /opt/platinum/infra/scripts/apply-host-live-resize-env.sh \"\$live_resize\" \"\$live_resize_cpu\" \"\$live_resize_ram\" \"\$free_page_reporting\" /etc/platinum/host.env
+    lr_now=\$(sudo sed -n 's/^PT_LIVE_RESIZE=//p' /etc/platinum/host.env | tail -1)
+    [ \"\$lr_now\" = \"\$live_resize\" ] || {
+      echo \"    GATE FAIL: PT_LIVE_RESIZE is '\$lr_now', wanted '\$live_resize'\"; exit 37;
+    }
+    echo \"    live resize gate: PT_LIVE_RESIZE=\$lr_now\${live_resize_cpu:+ max_cpu=\$live_resize_cpu}\${live_resize_ram:+ max_ram_mb=\$live_resize_ram} free_page_reporting=\$free_page_reporting\"
     # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
     # above carries --filter='protect dist' (to avoid wiping host-side dist
     # cruft), which also means /opt/platinum/dist stays at whatever was
@@ -218,7 +308,13 @@ for H in "${HOSTS[@]}"; do
     # is already staged, in place, keeping the bzImage beside it, so a roll is
     # all an existing host needs. Idempotent, and never fatal: a host that
     # cannot decompress keeps booting the bzImage exactly as before.
-    if [ -f /var/platinum/data/templates/_kernel/vmlinux ]; then
+    #
+    # sudo test, not [ -f ]: this runs as the deploy user, and on hosts whose
+    # /var/platinum is 0750 that user cannot see the file, so the check was
+    # false and the bzImage stayed. Prod 2026-10-28: 3 of 5 hosts still booted
+    # it on every roll since 09-15; guest-ready 1,280 vs 1,008 ms p50 for the
+    # same template once converted.
+    if sudo test -f /var/platinum/data/templates/_kernel/vmlinux; then
       if sudo file -b /var/platinum/data/templates/_kernel/vmlinux | grep -q '^ELF'; then
         echo \"    guest kernel: already an ELF vmlinux\"
       else
@@ -254,6 +350,13 @@ for H in "${HOSTS[@]}"; do
     # BEFORE the restart so the agent's next probe finds them loaded. Idempotent
     # (install overwrites; slices are inert until a systemd-run --slice references them).
     sudo install -m 0644 /opt/platinum/infra/systemd/pt-vms.slice /opt/platinum/infra/systemd/pt-builds.slice /etc/systemd/system/
+    # ── BEGIN ch-uid (PT_CH_UID dedicated Cloud Hypervisor user) ──────────────
+    # Same class of gap as the systemd units above: host-install.sh makes the
+    # unprivileged VMM user once at bring-up, so a host carrying PT_CH_UID that
+    # was rolled (not reinstalled) could lack the account the flag names and
+    # refuse to go ready. Re-assert it on every roll (idempotent). Best-effort.
+    { sudo bash /opt/platinum/infra/scripts/ensure-ch-vmm-user.sh 2>&1 || echo 'ch-vmm user setup skipped on this host (see above)'; } | sed 's/^/    /'
+    # ── END ch-uid ────────────────────────────────────────────────────────────
     # Re-install the host-agent and edge-proxy systemd unit files too.
     # host-install.sh drops these
     # once at bring-up, but a roll only rsync'd source + swapped binaries — so unit
@@ -271,8 +374,21 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-host-agent-alert.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
+      /opt/platinum/infra/systemd/platinum-edge-watchdog.service \
+      /opt/platinum/infra/systemd/platinum-edge-watchdog.timer \
       /etc/systemd/system/
     sudo systemctl daemon-reload
+    # Migration rsync forced-command guard. SAME class of gap as the systemd
+    # units above: host-install.sh writes root's authorized_keys once at
+    # bring-up, so a hardened forced command shipped in git never reaches an
+    # already-installed host. Re-apply it here (idempotent) so the confined
+    # guard — which replaces the old \"first token is rsync → exec it\" check that
+    # accepted \`rsync --server … . /etc\` (arbitrary root read/write over the
+    # shared migration key) — reaches the live fleet on a roll, reusing the key
+    # already on the host. No-op on a single-box host that never got a migration
+    # key. Best-effort: never fail a roll over it (the S3 CAS path is the primary
+    # cross-host transport; rsync is the fallback).
+    { sudo bash /opt/platinum/infra/scripts/apply-migrate-rsync-guard.sh 2>&1 || echo 'migration rsync guard refresh skipped on this host (see above)'; } | sed 's/^/    /'
     if [ \"\$legacy_volume_cleanup\" = 1 ]; then
       # Opt-in only (PT_LEGACY_VOLUME_CLEANUP=1): best-effort, idempotent
       # stop+disable of retired volume units this host may still carry.
@@ -296,6 +412,19 @@ for H in "${HOSTS[@]}"; do
     # Direct tcp exposures (apps/edge/src/directTcp.ts) are accepted by this
     # edge on PT_TCP_PORT_RANGE; the host input chain drops that range until opened.
     sudo bash /opt/platinum/infra/scripts/ensure-direct-tcp-firewall.sh
+    # mq-deadline on NVMe, so the host-agent ionice is honored. Hosts from the
+    # served installer ran the none scheduler before 01-bootstrap.sh pinned it.
+    { sudo sh /opt/platinum/infra/scripts/pin-io-scheduler.sh 2>&1 || echo 'io scheduler pin skipped on this host (see above)'; } | sed 's/^/    /'
+    # root's subordinate ids for PT_BUILD_USERNS=1 template builds. A roll never
+    # reruns host-install.sh, so hosts installed before it get the range here.
+    # Inert until the flag is set; a flag-on build refuses a host without it.
+    { sudo sh /opt/platinum/infra/scripts/ensure-build-userns.sh 2>&1 || echo 'build userns range skipped on this host (see above)'; } | sed 's/^/    /'
+    # ── BEGIN build-rootless (PT_BUILD_ROOTLESS pt-builder user + store) ──
+    # pt-builder, its subordinate range and its data-volume image store for
+    # PT_BUILD_ROOTLESS=1 template builds; hosts installed before it get them
+    # here. Inert until the flag is set; a flag-on build refuses a host without it.
+    { sudo sh /opt/platinum/infra/scripts/ensure-build-rootless.sh 2>&1 || echo 'build rootless provisioning skipped on this host (see above)'; } | sed 's/^/    /'
+    # ── END build-rootless ──
     sudo systemctl reset-failed platinum-edge-proxy || true
     sudo systemctl restart platinum-edge-proxy
     for i in \$(seq 1 20); do
@@ -316,12 +445,26 @@ for H in "${HOSTS[@]}"; do
       *) echo \"    GATE FAIL: edge loopback returned HTTP \$edge_code\"; exit 16;;
     esac
     echo \"    edge gate: active, listening on :80, loopback HTTP \$edge_code\"
+    # The edge watchdog (infra/scripts/edge-watchdog.sh, #3249) restarts an edge
+    # that stops answering routed requests. Armed only after the gate above, so
+    # a roll never points it at an edge that did not come up.
+    sudo systemctl enable --now platinum-edge-watchdog.timer \
+      || echo \"    WARN: platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted\"
 
     # Repair incomplete running-kernel module packages before the first agent
     # restart. The restart installs audit-mode counters with the current binary.
     # Promotion reads those counters only after VM recovery passes below.
     if [ \"${PT_PROMOTE_SECRET_CARRIER:-0}\" = \"1\" ]; then
       sudo /opt/platinum/infra/scripts/ensure-host-netfilter.sh
+    fi
+
+    # -- a reboot must not hang on a device that is gone --------------------
+    # Before the /proc gate, so even a host that gate refuses leaves with an
+    # fstab it can reboot on (prod 2026-10-19: node-1 stopped in emergency
+    # mode on a stale /data UUID; scripts/fstab-drop-stale.sh). It reads only
+    # /etc/fstab and blkid, never another process's /proc.
+    if [ -x /opt/platinum/infra/scripts/fstab-drop-stale.sh ]; then
+      sudo timeout 30 /opt/platinum/infra/scripts/fstab-drop-stale.sh | sed 's/^/    /' || echo \"    fstab check did not finish; left as it was\"
     fi
 
     # -- a host whose /proc cannot be read cannot be rolled ---------------
@@ -334,7 +477,15 @@ for H in "${HOSTS[@]}"; do
     proc_rc=0
     timeout 20 pgrep -f pt-roll-proc-probe >/dev/null 2>&1 || proc_rc=\$?
     if [ \"\$proc_rc\" = 124 ]; then
-      echo \"    GATE FAIL: reading /proc did not finish in 20s - a task here is stuck in uninterruptible I/O; recover the host, then roll it\"; exit 32
+      # Name the stuck task(s) from stat, comm and wchan only, which the kernel
+      # serves without the target's mmap_lock (never cmdline, never ps/pgrep),
+      # so the operator reads e.g. \"cloud-hypervisor pid N stuck: uffd-handler
+      # in userfaultfd_release; 17 threads in exit_mm\" instead of a guess.
+      proc_stuck=\$(sudo timeout 20 bash /opt/platinum/infra/scripts/proc-stuck-tasks.sh 2>/dev/null | head -20 || true)
+      proc_first=\$(printf '%s\\n' \"\$proc_stuck\" | head -1)
+      echo \"    GATE FAIL: reading /proc did not finish in 20s - \${proc_first:-a task here is stuck in uninterruptible sleep}; recover the host (a task wedged in its own exit clears only at reboot), then roll it\"
+      [ -n \"\$proc_stuck\" ] && printf '%s\\n' \"\$proc_stuck\" | sed 's/^/      stuck: /'
+      exit 32
     fi
     # -- drain long ops BEFORE the restart --------------------------------
     # Restarting the agent kills its child processes, and archive / backup /
@@ -441,7 +592,24 @@ for H in "${HOSTS[@]}"; do
     # mmap lock forever, so the read, and with it this roll, never returns.
     # comm and cgroup are read without that lock. comm is 15 chars: 'cloud-hyperviso'.
     ch_pids() { for f in /proc/[0-9]*/comm; do c=\$(cat \"\$f\" 2>/dev/null) || continue; [ \"\$c\" = cloud-hyperviso ] || continue; p=\${f#/proc/}; echo \${p%/comm}; done; }
-    live_vms() { for p in \$(ch_pids); do sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
+    # A VMM already on its way out is not a session VM: a zombie, or a process
+    # with PF_EXITING (0x4 in /proc/PID/stat's flags) such as a VMM stuck in
+    # exit_mm, which can stay for hours after its sandbox stopped. The new
+    # agent reaps it, and counted as live it looked like a VM the restart
+    # killed (pt-host-ams-5 2026-11-04: an archived box's VMM, exiting since
+    # 17:37, aborted the 20:03 roll). /proc/PID/stat is read without the mmap lock.
+    exiting_pid() { set -- \$(cat /proc/\$1/stat 2>/dev/null); [ \"\${3:-}\" = Z ] || [ \$(( \${9:-0} & 4 )) -ne 0 ]; }
+    # A VMM younger than 120 s is a boot in progress, not a session VM: a start whose guest has not
+    # answered yet, which can still fail and take its VMM with it. Counted as live, node-4's five
+    # boxes stuck in disk-only failed starts (each retried every 15 min, 64 s to give up) read as
+    # VMs the restart killed and aborted the 2026-11-08 17:35 prod roll (17 -> 12). A restart that
+    # kills session VMs (KillMode) kills the older ones too, so the gate keeps that catch.
+    young_pid() { set -- \$(cat /proc/\$1/stat 2>/dev/null); [ -n \"\${22:-}\" ] || return 1; up=\$(cut -d. -f1 /proc/uptime); [ \$(( up - \${22} / \$(getconf CLK_TCK 2>/dev/null || echo 100) )) -lt 120 ]; }
+    live_vms() { for p in \$(ch_pids); do exiting_pid \$p && continue; young_pid \$p && continue; sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
+    # vm_lost PRE POST JOURNAL: of the session VMs in PRE that are gone from
+    # POST, how many ended by a stop/delete/archive/transfer command for that
+    # very sandbox in JOURNAL (excused) and how many did not (lost, lost_ids).
+    vm_lost() { lost=0; excused=0; lost_ids=''; for s in \$1; do printf '%s\n' \"\$2\" | grep -qxF \"\$s\" && continue; why=''; for op in stop delete archive transfer; do if printf '%s\n' \"\$3\" | grep -qF \"op=sandbox.\$op sbx=\$s\"; then why=\$op; break; fi; done; if [ -n \"\$why\" ]; then excused=\$((excused + 1)); else lost=\$((lost + 1)); lost_ids=\"\$lost_ids \$s\"; fi; done; }
     restart_epoch=\$(date +%s)
     pre_ch=\$(ch_pids | grep -c . || true)
     pre_vms=\$(live_vms)
@@ -542,9 +710,14 @@ for H in "${HOSTS[@]}"; do
     sleep ${PT_RECOVERY_SETTLE_SECONDS:-30}
     post_ch=\$(ch_pids | grep -c . || true)
     post_vms=\$(live_vms)
-    # Ten seconds of slack before the restart: a stop dispatched by the old
-    # agent just before it went down still counts as a stop.
-    window_journal=\$(journalctl -u platinum-host-agent --since \"@\$((restart_epoch - 10))\" --no-pager 2>/dev/null)
+    # Two minutes of slack before the restart: a stop dispatched by the old
+    # agent before it went down still counts as a stop. A big stop runs long:
+    # pt-host-ams-5 2026-11-04, a 12 GiB stop sent 17 s before the restart
+    # waited 5 s for a snapshot slot and finished 6 s after it; with ten
+    # seconds of slack it was "unexplained" and the roll aborted. Only a
+    # command for that very sandbox excuses it, so a longer window cannot hide
+    # a VM the restart killed.
+    window_journal=\$(journalctl -u platinum-host-agent --since \"@\$((restart_epoch - 120))\" --no-pager 2>/dev/null)
     echo \"    health: pre_ch=\$pre_ch post_ch=\$post_ch recovered=\$recovered\"
     # HARD: a restart must never kill a VM. These are the only lines the agent
     # logs when it kills a hypervisor on its own judgement; any of them in the
@@ -564,15 +737,7 @@ for H in "${HOSTS[@]}"; do
     # start after the recovered line, and the settle is 30 s. One unexplained
     # exit is tolerated (a guest powering itself off); builders and forks are
     # not session VMs and are not counted.
-    lost=0; excused=0; lost_ids=\"\"
-    for s in \$pre_vms; do
-      printf '%s\n' \"\$post_vms\" | grep -qxF \"\$s\" && continue
-      why=\"\"
-      for op in stop delete archive transfer; do
-        if printf '%s\n' \"\$window_journal\" | grep -qF \"op=sandbox.\$op sbx=\$s\"; then why=\$op; break; fi
-      done
-      if [ -n \"\$why\" ]; then excused=\$((excused + 1)); else lost=\$((lost + 1)); lost_ids=\"\$lost_ids \$s\"; fi
-    done
+    vm_lost \"\$pre_vms\" \"\$post_vms\" \"\$window_journal\"
     echo \"    vm gate: \$(printf '%s\n' \"\$pre_vms\" | grep -c . || true) session VM(s) before, \$(printf '%s\n' \"\$post_vms\" | grep -c . || true) after; \$excused ended by a stop/delete command, \$lost unexplained\"
     if [ \"\$lost\" -gt 1 ]; then
       echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs:\$lost_ids (check KillMode=process / pt-vms.slice and the recovery journal)\"; exit 12
@@ -583,6 +748,7 @@ for H in "${HOSTS[@]}"; do
       promote_out=\$(sudo /opt/platinum/infra/scripts/promote-host-secret-carrier.sh)
       printf '%s\n' \"\$promote_out\"
       carrier_pre_ch=\$post_ch
+      carrier_pre_vms=\$post_vms
       if printf '%s\n' \"\$promote_out\" | grep -q 'already enforcing'; then
         # Nothing changed, so nothing to restart for. Every agent restart takes
         # the cell S3 gateway down with it (it lives in the agent process) and a
@@ -607,12 +773,14 @@ for H in "${HOSTS[@]}"; do
       carrier_rec_line=\$(journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
         | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
       carrier_chain=\$(sudo nft list chain bridge pt_l2_v1 antispoof 2>/dev/null || true)
-      carrier_rule_count=\$(printf '%s\n' \"\$carrier_chain\" | grep -cE ' counter name .* drop$' || true)
+      carrier_rule_count=\$(printf '%s\n' \"\$carrier_chain\" | grep -cE ' counter name .* drop( comment \"[^\"]*\")?$' || true)
       # Every anti-spoof rule must be enforcing: IPv4, ARP and MAC, plus the
-      # IPv6 source and neighbour-advert rules the agent always installs now.
+      # IPv6 source and neighbour-advert rules the agent always installs now,
+      # and the EtherType allowlist (VLAN-tagged frames) that runs first. That
+      # one carries a comment after its verdict, hence the optional tail.
       carrier_missing=''
-      for carrier_counter in c_spoof_ip c_spoof_arp c_spoof_mac c_spoof_ip6 c_spoof_nd; do
-        printf '%s\n' \"\$carrier_chain\" | grep -E ' drop$' | grep -qw \"\$carrier_counter\" \
+      for carrier_counter in c_spoof_etype c_spoof_ip c_spoof_arp c_spoof_mac c_spoof_ip6 c_spoof_nd; do
+        printf '%s\n' \"\$carrier_chain\" | grep -E ' drop( comment \"[^\"]*\")?$' | grep -qw \"\$carrier_counter\" \
           || carrier_missing=\"\$carrier_missing \$carrier_counter\"
       done
       if [ -z \"\$carrier_rec_line\" ]; then
@@ -629,9 +797,16 @@ for H in "${HOSTS[@]}"; do
           | grep 'l2iso:' | tail -20 || true
         echo \"    GATE FAIL: anti-spoof enforcement read-back found \$carrier_rule_count drop rule(s); not dropping:\$carrier_missing\"; exit 19
       fi
-      carrier_min_ch=\$((carrier_pre_ch - 1))
-      if [ \"\$carrier_pre_ch\" -gt 0 ] && [ \"\$carrier_post_ch\" -lt \"\$carrier_min_ch\" ]; then
-        echo \"    GATE FAIL: secret-carrier restart collapsed VM count \$carrier_pre_ch→\$carrier_post_ch\"; exit 20
+      # By SANDBOX ID, like the first restart's gate above: a VM the carrier
+      # restart's window saw stopped or deleted by a command is excused. The
+      # count-only check failed a healthy dev roll on exactly that: 2026-11-03,
+      # 51.159.110.159, 10 VMs to 7 while dev deleted a sandbox every ~2 s.
+      carrier_post_vms=\$(live_vms)
+      carrier_journal=\$(journalctl -u platinum-host-agent --since \"@\$((carrier_restart_epoch - 120))\" --no-pager 2>/dev/null)
+      vm_lost \"\$carrier_pre_vms\" \"\$carrier_post_vms\" \"\$carrier_journal\"
+      echo \"    carrier vm gate: \$carrier_pre_ch→\$carrier_post_ch; \$excused ended by a stop/delete command, \$lost unexplained\"
+      if [ \"\$lost\" -gt 1 ]; then
+        echo \"    GATE FAIL: secret-carrier restart collapsed VM count \$carrier_pre_ch→\$carrier_post_ch — restart KILLED VMs:\$lost_ids\"; exit 20
       fi
       # Wait through one regular heartbeat after the synchronous startup beat.
       # The nft read-back above proves kernel state. This line proves the host

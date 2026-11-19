@@ -14,11 +14,15 @@ import UseCases from './_landing/use-cases';
 import Economics from './_landing/economics';
 import WheelForwarder from './_landing/wheel-forwarder';
 import ThemeToggle from './_landing/theme-toggle';
-import PtLogo from '@/components/pt-logo';
+import BrandMenu from '@/components/brand-menu';
 import Faq, { FAQ_ITEMS } from './_landing/faq';
 import { highlight } from './_landing/highlight';
 import { SNIPPETS, type Tab } from './_landing/snippets';
 import { SITE_ORIGIN } from '@/lib/site';
+import { hasPosts } from '@/lib/blog-source';
+import type { Metadata } from 'next';
+
+export const metadata: Metadata = { alternates: { canonical: '/' } };
 
 export default async function Home() {
   // Shiki runs server-side; the client gets pre-rendered token HTML only.
@@ -61,7 +65,7 @@ export default async function Home() {
                   '@type': 'Offer',
                   price: '0.0324',
                   priceCurrency: 'USD',
-                  description: '$0.0324 per vCPU-hour + $0.0108 per GB RAM-hour, billed per second. $10 free credit at signup.',
+                  description: '$0.0324 per vCPU-hour + $0.0108 per GiB RAM-hour, billed per second. Egress $0.04 per GiB.',
                 },
                 provider: { '@id': `${SITE_ORIGIN}/#org` },
               },
@@ -106,9 +110,8 @@ export default async function Home() {
           className="flex items-center px-8"
           style={{ height: 60, flexShrink: 0, position: 'relative', zIndex: 3 }}
         >
-          <a href="/" style={{ color: 'var(--pt-100)' }}>
-            <PtLogo />
-          </a>
+          {/* right-click: copy the logo as SVG, download the kit, open /design-system */}
+          <BrandMenu style={{ color: 'var(--pt-100)' }} />
         </header>
 
         {/* the journey owns the whole pane */}
@@ -116,16 +119,13 @@ export default async function Home() {
 
         {/* bottom bar — quiet CTA left, scene quote right (same baseline) */}
         <div
-          className="px-6 pb-8 sm:px-12 sm:pb-12 flex items-end justify-between"
-          style={{ flexShrink: 0, position: 'relative', zIndex: 3, gap: '1.5rem' }}
+          className="pt-pane-bar px-6 pb-8 sm:px-12 sm:pb-12 flex items-end justify-between"
+          style={{ flexShrink: 0, position: 'relative', zIndex: 3, columnGap: '1.5rem' }}
         >
           <div>
             <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet" style={{ whiteSpace: 'nowrap' }}>
               Get Started <span style={{ marginLeft: 5 }}>→</span>
             </a>
-            {/* probe-managed CTA swap target — kept hidden so the probe's
-                classList toggle has something to grab without changing layout. */}
-            <a id="hero-signup" href="/dashboard#signup" className="hidden" />
           </div>
           <div className="flex items-center gap-4" style={{ minWidth: 0 }}>
             <JourneyQuote />
@@ -138,10 +138,12 @@ export default async function Home() {
       </aside>
 
       {/* ───────────────────────── RIGHT (scrollable) ─────────────────────── */}
-      <RightPane>
+      <RightPane blog={hasPosts}>
         {/* ── README ───────────────────────────────────────────────────── */}
         <section id="readme" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">README</span></div>
+          <div className="pt-band">
+            <span className="pt-label">README</span>
+          </div>
 
           <h1 className="pt-hero-h1">
             <span style={{ color: 'var(--pt-100)' }}>The sandbox cloud for AI agents.</span>
@@ -199,11 +201,18 @@ export default async function Home() {
         {/* ── ABOUT (Built by the Kortix team) — sits just above Get started ── */}
         <section id="about" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">About</span></div>
-          {/* full-width team photo (transparent cut-out PNG) — no backdrop, just a
-              smooth vertical vignette so it dissolves into the page. */}
+          {/* full-width team photo (transparent cut-out) — no backdrop, just a
+              smooth vertical vignette so it dissolves into the page. team.webp is team.png at 1600px, greyscale,
+              alpha kept (sharp: resize 1600, grayscale, webp q80): 65 KB instead of 566 KB, the heaviest file on
+              the page, which loaded eagerly although it sits six screens down. Lazy now; width/height reserve its
+              box. team.png stays in public/ for links that already point at it. */}
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            src="/team.png"
+            src="/team.webp"
+            width={1600}
+            height={900}
+            loading="lazy"
+            decoding="async"
             alt="The Kortix team"
             style={{
               width: '100%',
@@ -269,7 +278,7 @@ export default async function Home() {
               <a key={c.k} href={c.href} className="group block p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
                 <div className="pt-label mb-4" style={{ fontSize: 9.5 }}>{c.k}</div>
                 <div className="text-[15px] mb-6" style={{ color: 'var(--pt-100)' }}>{c.t}</div>
-                <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span className="transition-transform group-hover:translate-x-1">→</span></div>
+                <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span aria-hidden>→</span></div>
               </a>
             ))}
           </div>

@@ -17,9 +17,11 @@ import { flushRequestUsage } from './requestMeter';
 // GET /v1/billing/usage  returns roll-ups for the caller's org.
 
 import { db } from './db/client';
+import { billingReadDb } from './billingReadDb';
 import { billingEvents, sandboxes } from './db/schema';
 import { usagePeriod, usageWindow, usageSeries, usageMicros } from './usageSource';
 import { sql } from 'drizzle-orm';
+export { billingReadDb };
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, configLoaded, K, lockBillingConfig } from './config';
 import { useCredits } from './credits';
@@ -36,8 +38,9 @@ import { noteSampleCycle } from './billingSamplerCounters';
 import { sampleVolumeBilling } from './volumeMetering';
 import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
 import { sampleSnapshotBilling } from './snapshotMetering';
+import { measureWorkerStorage, WORKER_STORAGE_MEASURE_MS } from './workerStorageMeter';
+import { catchUpHostCommandCosts } from './internalCosts';
 import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
-export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 9 µ$/vCPU-s, ram 3 µ$/GiB-s, storage 72
@@ -112,6 +115,9 @@ export function startSpendLimitRefresher(
 
 const METER_SWEEP_MS = 10 * 60_000;
 let lastMeterSweepAt = 0;
+let lastInternalCostsAt = 0;
+let lastWorkerStorageAt = 0;
+let workerStorageRunning = false;
 
 export function startBillingSampler(): void {
   if (started) return;
@@ -172,6 +178,26 @@ export function startBillingSampler(): void {
           try { await pruneEgressMetering(); } catch (e: any) { console.warn(`[billing] egress-prune err: ${e.message}`); }
           try { await sampleSnapshotBilling(); } catch (e: any) { console.warn(`[billing] snapshot-metering err: ${e.message}`); }
         }
+        // Worker object storage: listing the bucket can take minutes, so it
+        // runs beside the loop, one at a time. Each measurement bills from its
+        // own time on (workerStorageMeter.ts).
+        if (!workerStorageRunning && Date.now() - lastWorkerStorageAt >= WORKER_STORAGE_MEASURE_MS) {
+          lastWorkerStorageAt = Date.now();
+          workerStorageRunning = true;
+          void measureWorkerStorage()
+            .then((r) => console.log(`[billing] worker storage measured: orgs=${r.orgs} folders=${r.folders} bytes=${r.bytes} gone=${r.gone} failed=${r.failedOrgs.length} uploads=${r.uploads.seen} upload_bytes=${r.uploads.bytes} uploads_aborted=${r.uploads.aborted}${r.uploads.failed ? ` uploads_failed=${r.uploads.failed}` : ''}${r.uploads.listFailed ? ' uploads_unlisted' : ''}${r.skipped ? ` skipped=${r.skipped}` : ''}`))
+            .catch((e: any) => console.warn(`[billing] worker-storage-metering err: ${e?.message ?? e}`))
+            .finally(() => { workerStorageRunning = false; });
+        }
+      }
+      // Absorbed work per org (internalCosts.ts): not metering, so it runs in
+      // every billing mode.
+      if (Date.now() - lastInternalCostsAt >= METER_SWEEP_MS) {
+        lastInternalCostsAt = Date.now();
+        try {
+          const r = await catchUpHostCommandCosts();
+          if (r.behind) console.log(`[billing] internal-costs behind: through=${r.through} after ${r.steps} steps (${r.commands} commands)`);
+        } catch (e: any) { console.warn(`[billing] internal-costs err: ${e.message}`); }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       // Everything below is ACCOUNT work on global tables — top-ups, spend
@@ -292,50 +318,6 @@ export async function emitCreate(orgId: string, sandboxId: string, userId: strin
   });
 }
 
-// The delete/stop flush used to live here (emitDelete -> emitUptimeRow, plus an
-// emitStorageRow that never had a caller). It is gone: interval metering is now a
-// single fenced primitive in billingFinalize.ts, shared by the sampler, the stop
-// flush and the terminal flush. Keeping a second flush path was how the two
-// diverged in the first place — that one re-read sandbox state AFTER the handler
-// had already overwritten it, so every delete billed to now().
-
-// Shared credit-debit for a computed µ$ amount, applied IN the transaction that
-// wrote the metering rows. It used to run afterwards, in its own transaction,
-// swallowing its errors: the watermark had already advanced, so a failure there
-// meant usage recorded with no debit and no way to reclaim it. Now a failed
-// debit rolls the whole batch back and the seconds are re-billed next cycle.
-//
-// Enforcement scoping is the caller's job (debitEnabledFor, resolved BEFORE the
-// transaction opens) — the same allowlist + internal-org scoping the spend gate
-// and the reaper honor. Without the org-level check, a pilot rollout
-// (allowlist=[org_x]) would silently drain the purchased balances of every
-// OUT-of-scope org each sampler cycle, while their dashboard shows
-// enforced=false and no banner.
-//
-// `meta` lands verbatim in credit_ledger.metadata. `idempotencyKey` names the
-// interval being paid for, so a replay collapses to one ledger row instead of
-// charging the customer twice. Per-sandbox cost attribution still lives in
-// billing_events.sandbox_id / user_id, which is what the usage readers and the
-// spend limits read.
-//
-// Returns whether the debit APPLIED. false means this exact key was already in
-// the ledger, so no money moved and the caller must not add it to
-// debited_micros either — see useCredits' own doc for what that column being
-// wrong costs.
-async function debitCredits(
-  tx: { execute: (q: any) => Promise<any> },
-  orgId: string, micros: number, meta: Record<string, unknown>, idempotencyKey: string,
-): Promise<boolean> {
-  if (!(Math.round(micros) > 0)) return false;
-  const res = await useCredits({
-    orgId, amountMicros: micros, idempotencyKey, description: 'sandbox usage', metadata: meta, tx,
-  });
-  if (!res.applied) {
-    console.warn(`[billing] debit already applied, not charging again org=${orgId} key=${idempotencyKey} ` +
-                 `micros=${Math.round(micros)} (the ledger row exists; debited_micros is NOT advanced)`);
-  }
-  return res.applied;
-}
 
 // ── Uptime sampler ───────────────────────────────────────────────────────
 // The sampler bills REAL elapsed seconds, not a hard-coded 60. The "last
@@ -358,10 +340,11 @@ import { deltaFor, deltasByPeriod, periodDeltas, periodStartMs, numLit, lit, ZER
 import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
-import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
+import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, num,
          boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
+         settlementTruncated,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
-         meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, ARCHIVED_SETTLE_SECS } from './billingMeter';
+         meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, archivedSettleSecs } from './billingMeter';
 
 // Keyset page size and a hard loop stop, so one pathological cycle can neither
 // blow the server-side statement timeout nor spin forever.
@@ -376,8 +359,6 @@ import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
 // Now defined in billingSamplerCounters.ts so alert-cron can read the ceiling
 // without importing the sampler. Re-exported for the existing call sites here.
 import { SAMPLE_BATCH, SAMPLE_MAX_BATCHES } from './billingSamplerCounters';
-
-export type { SamplePrices } from './billingMeter';
 import type { SamplePrices } from './billingMeter';
 
 // ── THE SCAN CURSOR, AND WHY IT IS PERSISTED ──────────────────────────────
@@ -405,7 +386,7 @@ import type { SamplePrices } from './billingMeter';
 // removes. The key is deliberately NOT in the config REGISTRY: it is runtime
 // state, not an operator setting, and loadConfig ignores unknown keys. Same
 // pattern alert-cron uses for alert.last_delivered and the fleet-breach streak.
-export type SettlementClaim = {
+type SettlementClaim = {
   id: string; observed: string; storageObserved: string; next: string; nextStorage: string;
   orgId: string; openVer: number; needsResumeFence: boolean;
 };
@@ -509,7 +490,7 @@ export type SampleCandidate = {
   storageAnchorSubMs?: 0 | 1;
 };
 
-export type SampleRow = {
+type SampleRow = {
   orgId: string;
   sandboxId: string;
   userId: string | null;
@@ -597,6 +578,15 @@ export function buildSampleRows(
   storageSecs: number;
   computeFromMs: number;
   storageFromMs: number;
+  /**
+   * Whether each resource's settlement was TRUNCATED: the arrears bound wrote
+   * part of it off, or the cap left a remainder for the next cycle. Only a
+   * truncated settlement is isolated in its own segment (billingSegments
+   * isolates). `capped` is the catch-up counter and says nothing about this:
+   * a 960 s settlement that billed all 960 s is capped and not truncated.
+   */
+  computeTruncated: boolean;
+  storageTruncated: boolean;
   /** The per-GB-hour price this candidate's storage rows carry (archived differs). */
   storagePrice: number;
 } {
@@ -606,6 +596,7 @@ export function buildSampleRows(
   let capped = false;
   let forgivenSecs = 0;
   let computeSecs = 0, storageSecs = 0;
+  let computeTruncated = false, storageTruncated = false;
   // THE BASE COMES FROM THE METER, not from a second expression written here.
   // These two used to be spelled out again, one line apart from the
   // computeSampleSecs calls below that derive the seconds from the same rule —
@@ -623,6 +614,9 @@ export function buildSampleRows(
   const sb = applyArrearsBound(rawStorageFromMs, sampledAtMs, maxArrearsSecs);
   const computeFromMs = cb.baseMs;
   const storageFromMs = sb.baseMs;
+  // The arrears bound above already cut the base to within maxArrearsSecs, so
+  // this cap lets one settlement retire the whole remaining debt.
+  const capSecs = catchUpCapSecs(maxArrearsSecs);
   // Reported even for a resource this cycle does not bill: the write-off is a
   // property of how far behind the watermark is, not of what was metered.
   let computeToMs = sampledAtMs, storageToMs = sampledAtMs;
@@ -635,8 +629,9 @@ export function buildSampleRows(
   // about who owns those seconds.
   if (isComputeState(c.state)) {
     forgivenSecs += cb.forgivenSecs;
-    const secs = boundedSecs(computeFromMs, sampledAtMs);
+    const secs = boundedSecs(computeFromMs, sampledAtMs, capSecs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
+    computeTruncated = cb.forgivenSecs > 0 || settlementTruncated(computeFromMs, sampledAtMs, secs);
     computeSecs = secs;
     // The sub-millisecond correction applies only when the base is still the
     // stored watermark. Once the arrears bound has moved it, the base is derived
@@ -663,8 +658,9 @@ export function buildSampleRows(
     // because no compute row is built then, so the compute watermark never moves.
     // Steady state was a 15x over-bill on stopped storage.
     forgivenSecs += sb.forgivenSecs;
-    const secs = boundedSecs(storageFromMs, sampledAtMs);
+    const secs = boundedSecs(storageFromMs, sampledAtMs, capSecs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
+    storageTruncated = sb.forgivenSecs > 0 || settlementTruncated(storageFromMs, sampledAtMs, secs);
     storageSecs = secs;
     // Advanced by exactly the seconds billed, like compute: settling through the
     // sample instant stepped over the 0-999 ms floor() remainder every cycle
@@ -684,13 +680,19 @@ export function buildSampleRows(
     rows: rows.filter((r) => Number.isFinite(r.quantity) && r.quantity > 0),
     capped, forgivenSecs, computeSecs, storageSecs,
     computeFromMs, storageFromMs, computeToMs, storageToMs, storagePrice,
+    computeTruncated, storageTruncated,
   };
 }
 
 /**
  * The open segments the candidate query read back, as the planner wants them.
  *
- * Timestamps arrive as ISO text out of json_build_object and are truncated to
+ * Each segment is a POSITIONAL json array, in the order segJoin in sampleUptime
+ * builds it. It used to be a json_build_object, whose key names
+ * were ~130 of the ~270 bytes every candidate carried across PlanetScale's
+ * egress meter, ~10,000 candidates a minute. The values are the same.
+ *
+ * Timestamps arrive as ISO text out of json_build_array and are truncated to
  * milliseconds here, which is deliberate and must stay symmetric: the writer
  * stores settled_through from a JS Date, so the value round-trips exactly, and
  * the planner's continuity test (settled_through === this settlement's base) is
@@ -698,25 +700,29 @@ export function buildSampleRows(
  * value against a millisecond one and every cycle looks like a discontinuity —
  * which would close and reopen a segment every minute and reinstate exactly the
  * per-minute row growth this table removes.
+ *
+ * Exported for the candidate-read test only.
  */
-function parseOpenSegments(raw: unknown): OpenSegment[] {
+export function parseOpenSegments(raw: unknown): OpenSegment[] {
   if (raw == null) return [];
   const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
   if (!Array.isArray(arr)) return [];
   const out: OpenSegment[] = [];
   for (const g of arr) {
-    if (!g || (g.kind !== 'compute' && g.kind !== 'storage')) continue;
+    if (!Array.isArray(g)) continue;
+    const [id, kind, cpu, ramMb, diskGb, cpuPrice, ramPrice, storagePrice, periodStart, settledThrough] = g;
+    if (kind !== 'compute' && kind !== 'storage') continue;
     out.push({
-      id: String(g.id),
-      kind: g.kind,
-      cpu: g.cpu == null ? null : Number(g.cpu),
-      ramMb: g.ram_mb == null ? null : Number(g.ram_mb),
-      diskGb: g.disk_gb == null ? null : Number(g.disk_gb),
-      cpuPriceMicros: g.cpu_price == null ? null : Number(g.cpu_price),
-      ramPriceMicros: g.ram_price == null ? null : Number(g.ram_price),
-      storagePriceMicros: g.storage_price == null ? null : Number(g.storage_price),
-      periodStartMs: new Date(g.period_start).getTime(),
-      settledThroughMs: new Date(g.settled_through).getTime(),
+      id: String(id),
+      kind,
+      cpu: cpu == null ? null : Number(cpu),
+      ramMb: ramMb == null ? null : Number(ramMb),
+      diskGb: diskGb == null ? null : Number(diskGb),
+      cpuPriceMicros: cpuPrice == null ? null : Number(cpuPrice),
+      ramPriceMicros: ramPrice == null ? null : Number(ramPrice),
+      storagePriceMicros: storagePrice == null ? null : Number(storagePrice),
+      periodStartMs: new Date(periodStart).getTime(),
+      settledThroughMs: new Date(settledThrough).getTime(),
     });
   }
   return out;
@@ -771,6 +777,8 @@ export async function sampleUptime(
   // decides whether a customer is charged for an interval must not change
   // between two sandboxes of the same cycle.
   const maxArrearsSecs = Math.max(0, Math.round(cfgNumber(K.MAX_ARREARS_SECS)));
+  // The archived cadence follows from it (an integer: it is inlined in SQL).
+  const archivedSecs = archivedSettleSecs(maxArrearsSecs);
   // Read once per cycle, beside the prices: how many orgs one settlement
   // transaction may hold a credit_accounts lock for. See settlementChunks.
   const settleOrgsPerTx = Math.max(0, Math.round(cfgNumber(K.SETTLE_ORGS_PER_TX)));
@@ -824,18 +832,20 @@ export async function sampleUptime(
   //
   // The partial unique index (sandbox_id, bill_state) WHERE ended_at IS NULL is
   // what makes the LATERAL an index scan of at most two rows.
+  //
+  // Positional, not keyed: parseOpenSegments reads the elements in exactly this
+  // order. Key names were half of every candidate's segment bytes.
   const segJoin = sinks.accumulators ? sql`
         LEFT JOIN LATERAL (
-          SELECT json_agg(json_build_object(
-                   'id', g.id, 'kind', g.bill_state,
-                   'cpu', g.cpu, 'ram_mb', g.ram_mb, 'disk_gb', g.disk_gb,
-                   'cpu_price', g.cpu_price_micros, 'ram_price', g.ram_price_micros,
-                   'storage_price', g.storage_price_micros,
-                   'period_start', g.period_start, 'settled_through', g.settled_through)) AS segs
+          SELECT json_agg(json_build_array(
+                   g.id, g.bill_state, g.cpu, g.ram_mb, g.disk_gb,
+                   g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros,
+                   g.period_start, g.settled_through)) AS segs
             FROM billing_usage_segments g
            WHERE g.sandbox_id = s.id AND g.ended_at IS NULL
         ) seg ON true` : sql``;
-  const segRead = sinks.accumulators ? sql`seg.segs AS open_segs,` : sql``;
+  const segRead = sinks.accumulators ? sql`,
+             seg.segs AS open_segs` : sql``;
   // THE BOUNDARY IS READ FROM THE DATABASE, NOT FROM THE CONFIG CACHE.
   //
   // The cache is refreshed on a timer, and loadConfig SWALLOWS a failed refresh
@@ -853,7 +863,8 @@ export async function sampleUptime(
   // a stale boundary reports a consistent older split, which is wrong-ish; a
   // writer with one corrupts the record.
   const segBoundary = sinks.accumulators
-    ? sql`(SELECT value #>> '{}' FROM app_config WHERE key = ${K.COMPACT_READ_FROM}) AS boundary_txt,`
+    ? sql`,
+                      (SELECT value #>> '{}' FROM app_config WHERE key = ${K.COMPACT_READ_FROM}) AS boundary_txt`
     : sql``;
   // NO METERING AT ALL. Not "meter but do not persist" — nothing runs: no
   // watermark moves, no credit is debited, no row is written. While billing is
@@ -877,39 +888,48 @@ export async function sampleUptime(
     // it is the SAME anchor the stop and delete flushes advance — one source of
     // truth, so a flush and a sample can never bill overlapping intervals.
     // finalized_at excludes sandboxes that have been closed out for good.
-    const found = await db.execute(sql`
+    //
+    // EVERY BYTE HERE CROSSES PLANETSCALE'S EGRESS METER ($0.06/GB, Frankfurt ->
+    // Paris), ~10,000 candidates a minute. Prod 2026-11-05 this read was ~725 KB
+    // per 1,000-row batch, the largest single source; 442 KB now, for the same
+    // values:
+    //   - each watermark is read ONCE, as the exact text the CAS fences on. It
+    //     was also read as timestamptz, which reaches here as that same text
+    //     (drizzle's postgres-js driver passes timestamps through unparsed);
+    //   - the statement-wide values (now(), mode, resume epoch, boundary) are
+    //     joined to the FIRST row only: still one statement, so still one
+    //     snapshot and one now(), but sent once instead of once per row.
+    //   - open segments are positional (see segJoin).
+    const found = await billingReadDb().execute(sql`
+      WITH c AS (
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb,
              CASE WHEN ${rootVolumeSbx} THEN 0 ELSE s.disk_gb END AS disk_gb, s.state,
              ${rootVolumeSbx} AS root_volume,
              s.started_at, s.created_at, s.billable_since,
-             w.billed_through         AS anchor_ts,
-             w.storage_billed_through AS storage_anchor_ts,
              -- Exact text renderings for the compare-and-swap. Postgres keeps
              -- MICROSECOND precision while a JS Date truncates to milliseconds, so
              -- fencing on a round-tripped Date silently never matches and every
              -- interval is dropped as a lost race. Comparing the DB's own text back
-             -- to itself is exact by construction.
+             -- to itself is exact by construction. The arithmetic parses the same
+             -- text (anchorMs below).
              w.billed_through::text         AS anchor_txt,
              w.storage_billed_through::text AS storage_anchor_txt,
              -- The staged-bucket fence. Read here so the claim can require that
              -- the open bucket is still the one this settlement reasoned about;
              -- a segment close moves open_* WITHOUT moving billed_through, so
              -- billed_through alone stops being a sufficient fence.
-             w.open_ver               AS open_ver,
-             ${segRead}${segBoundary}
-             (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}) AS mode_txt,
-             (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_RESUME_AT}) AS resume_txt,
-             now()                    AS sampled_at
+             w.open_ver               AS open_ver${segRead}
         FROM ${sandboxes} s
         JOIN sandbox_billing_watermark w
           ON w.sandbox_id = s.id AND w.finalized_at IS NULL
         ${segJoin}
        WHERE s.state ${billStorage ? sql`IN ('running', 'stopping', 'stopped', 'archived')` : sql`IN ('running', 'stopping')`}
-         -- An archived box is settled every ARCHIVED_SETTLE_SECS, not every
-         -- cycle: there are far more of them and nothing about them changes.
+         -- An archived box is settled every archivedSettleSecs (hourly by
+         -- default), not every cycle: there are far more of them and nothing
+         -- about them changes.
          AND (s.state <> 'archived'
               OR COALESCE(w.storage_billed_through, w.billed_through)
-                   <= now() - ${sql.raw(`interval '${ARCHIVED_SETTLE_SECS} seconds'`)})
+                   <= now() - ${sql.raw(`interval '${archivedSecs} seconds'`)})
          AND s.deleted_at IS NULL
          AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
          -- A SHAPE THAT CAN METER NOTHING IS NOT A CANDIDATE.
@@ -931,6 +951,14 @@ export async function sampleUptime(
          AND s.id > ${cursor}${only?.orgId ? sql` AND s.org_id = ${only.orgId}` : sql``}${only?.sandboxId ? sql` AND s.id = ${only.sandboxId}` : sql``}
        ORDER BY s.id
        LIMIT ${sampleBatch}
+      )
+      SELECT c.*, h.*
+        FROM c
+        LEFT JOIN (SELECT now() AS sampled_at,
+                          (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}) AS mode_txt,
+                          (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_RESUME_AT}) AS resume_txt${segBoundary}) h
+          ON c.id = (SELECT min(id) FROM c)
+       ORDER BY c.id
     `) as any[];
     if (found.length === 0) {
       // The cursor sits past the last id — the previous cycle ended exactly on a
@@ -973,6 +1001,13 @@ export async function sampleUptime(
       console.error('[billing] refusing to settle: billing.resume_at is invalid; watermark is untouched');
       break;
     }
+    // The statement's now(), carried by the first row only and the same instant
+    // for every candidate of the batch (one statement, one transaction).
+    const sampledAtMs = new Date(found[0]?.sampled_at).getTime();
+    if (!Number.isFinite(sampledAtMs)) {
+      console.error('[billing] refusing to settle: the candidate read carried no sample instant; watermark is untouched');
+      break;
+    }
     // Resolved from the ONE cycle snapshot, before the per-sandbox loop, so a
     // legal mode transition cannot be observed twice within one batch.
     const accWrite = sinks.accumulators;
@@ -1013,8 +1048,8 @@ export async function sampleUptime(
         // The persisted resume epoch floors the arithmetic only.  The CAS below
         // deliberately retains the original DB anchor text: replacing it here
         // would make every claim miss forever.
-        anchorMs: floor(r.anchor_ts == null ? null : new Date(r.anchor_ts).getTime()),
-        storageAnchorMs: floor(r.storage_anchor_ts == null ? null : new Date(r.storage_anchor_ts).getTime()),
+        anchorMs: floor(r.anchor_txt == null ? null : new Date(r.anchor_txt).getTime()),
+        storageAnchorMs: floor(r.storage_anchor_txt == null ? null : new Date(r.storage_anchor_txt).getTime()),
         // The sub-millisecond the driver truncated off the stored watermark. It
         // corrects the END of a capped settlement, never the base — see
         // anchorSubMs for why that distinction is the whole fix.
@@ -1022,7 +1057,7 @@ export async function sampleUptime(
         storageAnchorSubMs: anchorSubMs(r.storage_anchor_txt ?? r.anchor_txt),
         createdAtMs: new Date(r.created_at).getTime(),
         startedAtMs: r.started_at ? new Date(r.started_at).getTime() : null,
-      }, { sampledAtMs: new Date(r.sampled_at).getTime(), prices, billStorage, maxArrearsSecs });
+      }, { sampledAtMs, prices, billStorage, maxArrearsSecs });
       if (built.capped) capped++;
       if (built.forgivenSecs > 0) {
         // NAMED, not aggregated away. This is the only place the system destroys
@@ -1096,7 +1131,7 @@ export async function sampleUptime(
         nextStorage: (billedStorage || settleStorageAtZero) ? storageIso : storageObserved,
         openVer: Number(r.open_ver ?? 0),
         needsResumeFence: resumeMs != null && (
-          new Date(r.anchor_ts).getTime() < resumeMs || new Date(r.storage_anchor_ts ?? r.anchor_ts).getTime() < resumeMs),
+          new Date(r.anchor_txt).getTime() < resumeMs || new Date(r.storage_anchor_txt ?? r.anchor_txt).getTime() < resumeMs),
       });
     }
 
@@ -1369,6 +1404,8 @@ export async function sampleUptime(
                   // settlement continues from or the planner reads a gap.
                   computeToMs: ctx.built.computeToMs,
                   storageToMs: ctx.built.storageToMs,
+                  computeTruncated: ctx.built.computeTruncated,
+                  storageTruncated: ctx.built.storageTruncated,
                   toMs: sampledAt.getTime(),
                   shape: ctx.shape,
                   prices: { cpu: prices.cpu, ram: prices.ram, storage: ctx.built.storagePrice },
@@ -1573,7 +1610,7 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
       -- (usageMicros carries every class's divisor).
       SUM(${usageMicros()}) AS micros_total,
       COUNT(*)::int AS rows
-    FROM ${usageWindow(since)} usage_events
+    FROM ${usageWindow(since, null, orgId)} usage_events
     WHERE org_id = ${orgId}
     GROUP BY event_type, size_class
     ORDER BY event_type, size_class
@@ -1615,7 +1652,7 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
       -- (usageMicros carries every class's divisor).
       SUM(${usageMicros()}) AS micros_total,
       COUNT(*)::int AS rows
-    FROM ${usagePeriod(since)} usage_events
+    FROM ${usagePeriod(since, orgId)} usage_events
     WHERE org_id = ${orgId}
     GROUP BY event_type, size_class
     ORDER BY event_type, size_class
@@ -1639,7 +1676,7 @@ export async function getUserSpendMicros(orgId: string, userId: string, sinceMs:
   const since = new Date(sinceMs);
   const rows = await ex.execute(sql`
     SELECT COALESCE(SUM(${usageMicros()}), 0) AS micros
-    FROM ${usagePeriod(since)} usage_events
+    FROM ${usagePeriod(since, orgId)} usage_events
     WHERE org_id = ${orgId}
       AND user_id = ${userId}
   `);
@@ -1652,7 +1689,7 @@ export async function getUserSpendMicros(orgId: string, userId: string, sinceMs:
 // vCPU-seconds (quantity = seconds × vcpu); the ram_mb rows were stored ÷10
 // (see emitUptimeRow's bigint workaround) so we ×10 to recover MB-seconds.
 
-export type SandboxUsage = {
+type SandboxUsage = {
   since: string;
   cpu_seconds: number;     // vCPU-seconds
   ram_mb_seconds: number;  // MB-seconds
@@ -1711,7 +1748,7 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
 // Org-wide breakdown grouped BY sandbox (the thing getOrgUsage never did) —
 // "which of my sandboxes cost what". Ordered by spend, capped so a noisy org
 // can't return 10k rows. Uses bill_sbx_ts_idx (sandbox_id, ts).
-export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limit = 200): Promise<any> {
+export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limit = 200, ex: { execute: (q: any) => Promise<any> } = db): Promise<any> {
   const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
   const lim = Math.min(Math.max(1, limit), 1000);
   // Read one extra group so callers can say that a bounded response is partial
@@ -1722,7 +1759,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
   // rows ~30d after soft-delete while these usage rows stay for audit, so
   // s.name is NULL for long-gone sandboxes (the client falls back to the id).
   // org_id exists on BOTH tables, so it must be qualified (be.org_id).
-  const rows = await db.execute(sql`
+  const rows = await ex.execute(sql`
     SELECT be.sandbox_id,
            s.name AS sandbox_name,
            COALESCE(SUM(CASE WHEN be.size_class = 'cpu' THEN be.quantity END), 0) AS cpu_seconds,
@@ -1762,7 +1799,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
 // whitelisted to 'hour' | 'day' — NEVER interpolate raw user input into
 // date_trunc. Returns one point per non-empty bucket (ascending); the client
 // zero-fills gaps so idle hours/days still render on the chart.
-export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefined, bucket: 'hour' | 'day'): Promise<any> {
+export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefined, bucket: 'hour' | 'day', ex: { execute: (q: any) => Promise<any> } = db): Promise<any> {
   const b: 'hour' | 'day' = bucket === 'hour' ? 'hour' : 'day';
   const defaultWindowMs = b === 'hour' ? 24 * 60 * 60 * 1000 : 30 * 24 * 60 * 60 * 1000;
   const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - defaultWindowMs);
@@ -1770,7 +1807,7 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
   // timezone (prod runs Asia/Kolkata) and emit non-UTC day boundaries the
   // UTC-aligned client gap-fill can't match — so truncate `ts AT TIME ZONE
   // 'UTC'` and hand back a clean ...T..:00:00Z string, bucket-tz-agnostic.
-  const rows = await db.execute(sql`
+  const rows = await ex.execute(sql`
     SELECT to_char(date_trunc(${b}, ts AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS bucket,
            COALESCE(SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu' THEN quantity END), 0) AS cpu_seconds,
            -- ram_gib rows store GiB-seconds directly; legacy ram_mb rows store

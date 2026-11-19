@@ -2,7 +2,9 @@
 // trims it to the public API-key surface, and rewrites `servers` so the
 // playground's requests ride the same-origin rewrite proxy (next.config.ts)
 // — cookies/bearer go straight to the CP with no CORS dance.
+import { readFileSync } from 'node:fs';
 import { createOpenAPI } from 'fumadocs-openapi/server';
+import { fetchJsonWithRetry } from '@/lib/spec-fetch';
 
 const API = process.env.NEXT_PUBLIC_API_ORIGIN ?? 'https://api.platinum.dev';
 
@@ -13,7 +15,8 @@ const HIDDEN_TAGS = new Set(['internal', 'admin', 'auth', 'billing', 'gpu', 'cap
 // Operator-only operations that live under an otherwise-public tag.
 // migrate is admin-gated server-side (tenants get 403) — showing it with a
 // playground Send button would be misleading.
-const HIDDEN_PATHS = new Set(['/v1/sandboxes/{id}/migrate']);
+// PTXP-only (flags.ptxp_enabled): never in the public reference.
+const HIDDEN_PATHS = new Set(['/v1/sandboxes/{id}/migrate', '/v1/sandboxes/{id}/layout']);
 
 // Sidebar copy for the tags we keep (falls back to the tag name).
 const TAG_TITLES: Record<string, string> = {
@@ -21,15 +24,23 @@ const TAG_TITLES: Record<string, string> = {
   files: 'Files',
   templates: 'Templates',
   webhooks: 'Webhooks',
+  inference: 'Inference',
   ops: 'Platform',
   regions: 'Platform',
   me: 'Platform',
 };
 
+// PT_OPENAPI_SPEC_FILE: read the spec from a file instead of the live control
+// plane. The console image sets it, because the build runs where no control
+// plane is reachable.
+async function fetchSpec() {
+  const file = process.env.PT_OPENAPI_SPEC_FILE;
+  if (file) return JSON.parse(readFileSync(file, 'utf8'));
+  return fetchJsonWithRetry(`${API}/openapi.json`);
+}
+
 async function loadSpec() {
-  const res = await fetch(`${API}/openapi.json`, { next: { revalidate: 300 } });
-  if (!res.ok) throw new Error(`openapi.json fetch failed: ${res.status}`);
-  const spec = await res.json();
+  const spec = await fetchSpec();
 
   // The live spec's info.title/description carry positioning + implementation
   // detail we don't surface in the public reference (substrate branding,

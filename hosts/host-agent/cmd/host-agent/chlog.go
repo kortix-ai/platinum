@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -119,4 +120,47 @@ func chExitDesc(cmd *exec.Cmd) string {
 		return "exit status unknown"
 	}
 	return cmd.ProcessState.String()
+}
+
+// chLogSize is the jail's ch.log size now, or 0: the offset a launch's own
+// output starts at (ch.log is appended to across launches).
+func chLogSize(jailDir string) int64 {
+	fi, err := os.Stat(filepath.Join(jailDir, chLogName))
+	if err != nil {
+		return 0
+	}
+	return fi.Size()
+}
+
+// chLaunchDeniedRe is CH refusing a host file it was handed (a disk, a
+// snapshot): the host's ownership or mode, which a relaunch on the same inputs
+// meets again.
+var chLaunchDeniedRe = regexp.MustCompile(`PermissionDenied[^\n]*?path:? (?:Some\()?"([^"]+)"|PermissionDenied`)
+
+// chLaunchDenied scans what ch.log gained after off for a CH that died on a
+// host-side permission error, and describes it, or "". The boot retry stops on
+// one: the relaunch cannot clear it.
+func chLaunchDenied(jailDir string, off int64) string {
+	f, err := os.Open(filepath.Join(jailDir, chLogName))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() <= off {
+		return ""
+	}
+	n := fi.Size() - off
+	if n > 64<<10 {
+		off, n = fi.Size()-64<<10, 64<<10
+	}
+	b, _ := io.ReadAll(io.NewSectionReader(f, off, n))
+	m := chLaunchDeniedRe.FindSubmatch(b)
+	if m == nil {
+		return ""
+	}
+	if len(m[1]) > 0 {
+		return fmt.Sprintf("cloud-hypervisor was denied %s (permission denied on the host)", m[1])
+	}
+	return "cloud-hypervisor was denied a host file (permission denied)"
 }

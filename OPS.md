@@ -18,10 +18,15 @@ Everything else is in the code; read this when you're paged or planning a change
 - A user who requested 8 GiB gets 8 GiB they can actually fault into shmem.
 - A user who requested 4 vCPU may get 4/20 of a core under worst-case contention.
 
-But we *effectively* overcommit RAM via KSM + MAP_PRIVATE (5-10× sharing in vivo;
-live h2: 8 GiB declared / 2 GiB PSS = 4× per kortix clone). That's a host-side
-saving, not a per-tenant guarantee — we don't bill against it, the user doesn't
-see it. See `research/spawn-flow.md` §4.
+There is **no RAM sharing between sandboxes**. Guest RAM is a per-VM `shared=on`
+memfd (required for snapshot/restore) and is never marked mergeable — Cloud
+Hypervisor v52 rejects `mergeable` with `shared=on` (`main.go` launch flags,
+`snapshot_config.go`) — so the host's KSM (`ksm.go`) merges none of it. The
+KSM + MAP_PRIVATE sharing measured in `research/spawn-flow.md` §4 predates that
+and no longer applies. What a host does save is untouched RAM: a guest holds only
+the pages it has touched (cold guests measured 16.7% resident, restored guests
+100.1% — see `overcommit.ram_alloc_ratio` in `apps/api/src/config.ts`). That's a
+host-side saving, not a per-tenant guarantee.
 
 **Disk overcommit is silent.** Sparse + reflink → typical effective ratio 2-10×.
 A guardrail (refuse spawns when `df` says physical free < 15%) isn't shipped;
@@ -219,6 +224,7 @@ and no minted credential.
 | `PT_DB_POOL_MAX` | 64 | postgres-js pool max conns (request handlers) |
 | `PT_DB_POOL_CONTROL_MAX` | 8 | **separate** pool reserved for the timer-driven control loops (reconciler, leader lease, host reachability probe). Request load can never queue ahead of them, so a flood can no longer delay heartbeat processing until hosts flip to `lost`. Shows in `pg_stat_activity` as `platinum-cp-ctl-<pid>`. |
 | `PT_DB_POOL_MONITOR` | 1 | enables saturation alarm logs (`[pool:req]` and `[pool:ctl]`) |
+| `PT_DB_EGRESS` | 1 | database egress per statement (`db/egressMeter.ts`): the bytes each statement's reply carried, counted in the driver, logged on **stderr** as `[db.egress]` every `PT_DB_EGRESS_WINDOW_MIN` (5) min with the top `PT_DB_EGRESS_TOP` (10) statements, by the control plane (`src/server.ts`) and the cas-gc only: a process reports only when it calls `startEgressReporter()`, so importing `db/client.ts` prints nothing. Alert `db.egress.over_budget` (Sentry) when the rate over `PT_DB_EGRESS_BUDGET_SPAN_MIN` (15) min exceeds app_config `limits.db_egress_budget_mbps` (default `PT_DB_EGRESS_BUDGET_MBPS`, else 2 MB/s; 0 = no alert). `PT_DB_EGRESS_MAX_KEYS` (512) caps distinct statements. Totals on `/metrics` as `platinum_cp_db_egress_*`. 0 = no counting at all. |
 | `PT_DRAIN_TIMEOUT_MS` | 30000 | SIGTERM-drain ceiling |
 | `PT_ORG_MAX_TEMPLATES` | 10 | per-org template quota (non-admin) |
 | `PT_ORG_MAX_TEMPLATE_MB` | 8192 | per-org template size cap |
@@ -228,8 +234,92 @@ and no minted credential.
 | `SNAPSHOT_SIGNING_SEED_B64` | required for signed snapshots | Ed25519 seed |
 | `PT_SIG_REQUIRED` | 0 | 1 = restore refuses unsigned snapshots |
 | `EDGE_HMAC_SECRET` | required for exposed ports | HMAC for preview-URL tokens |
-| `EDGE_HINT_SECRET` | optional | signs CP→edge route hint (skip-DB fast path) |
+| `EDGE_HINT_SECRET` | derived | signs CP→edge route hints. Unset, both ends derive the key from `EDGE_HMAC_SECRET` (`apps/edge/src/routeHint.ts` `resolveRouteHintSecret`), so hints are on wherever the preview secret is real. Do not set it on a running CP to turn hints on: it also roots every app's git webhook secret (`bootSecrets.ts` `resolveAppsRootSecret`). `PT_EDGE_ROUTE_HINTS=off` on the CP stops signing. |
+| `EDGE_DB_LOOKUP_TIMEOUT_MS` / `EDGE_DB_BREAKER_MS` | 1500 / 5000 | host edge: the longest a database route lookup may take, then how long every lookup answers `503 route-lookup-unavailable` at once while a fresh pool replaces the old one (`apps/edge/src/routeLookup.ts`, #3249) |
 | `PT_HOST_CPU_REFUSE_PCT` | 85 | scheduler refuses new placements on hosts whose host-agent-reported `cpu_used_pct` exceeds this. Hard failsafe distinct from the 20× ticket ceiling — protects users when sold-tickets math allows what the actual CPU can't. Fail-open: hosts without a recent `cpu_used_pct` (old agents, stale heartbeats) are NOT refused. |
+
+### host edge (`/etc/platinum/edge-proxy.env`)
+
+`render-edge-env.sh` keeps keys it does not own, so a value set here survives
+every roll. Restart the edge after a change (`infra/restart-edge-proxy.sh`).
+
+**Edge watchdog (`platinum-edge-watchdog.timer`).** Every 20 s the host asks
+its own edge, on loopback, to route a sandbox that can never exist
+(`Host: 8000-00000000000000000000000000.…`). That request goes through the
+whole route path: peer gate, Host parse, hint, lookup. Any HTTP answer is
+healthy (`404 no-such-sandbox`, or `503 route-lookup-unavailable` while the
+database is down). No answer within 3 s counts as a failed sample.
+- 3 consecutive failed samples: `infra/scripts/edge-watchdog.sh` restarts
+  `platinum-edge-proxy`. It logs `[edge-watchdog] … restarting`, with the count
+  of established database connections on the host, and alerts through
+  `onfailure-alert.sh` (Better Stack / `PT_ONFAILURE_URL`) as
+  `platinum-edge-watchdog`.
+- It skips an edge unit that is not active (stopped on purpose, or a roll is
+  restarting it) and one that started less than 60 s ago.
+- It restarts at most 3 times in 30 min. Past that it only alerts, every
+  10 min: a fault a restart does not clear needs a person, and a restart loop
+  would hide it.
+
+No control plane and no database are involved, so it still works when both
+are the problem. Every roll, `host-install.sh` and the one-command installer
+install the units and arm the timer.
+
+Why it exists: on 2026-11-11 (#3249) the edge on two eu-west hosts hung every
+routed request for 15 min while its unit stayed active and `GET /` still
+answered. Nothing restarted it until a person did.
+
+Read it with `journalctl -u platinum-edge-watchdog`. A healthy run writes
+nothing (`LogLevelMax=notice`). To pause it during hands-on edge work, run
+`systemctl stop platinum-edge-watchdog.timer`; the next roll re-arms it.
+`host-diagnostics.yml` collects the edge's journal and the watchdog's: the unit
+state, forwarded requests per minute (a hang shows as a gap) and every
+non-request line, redacted.
+
+| Env | Default | What |
+|---|---|---|
+| `EDGE_TCP_REQUIRE_CLAIM` | unset (off) | `1` = open a raw TCP tunnel (`x-pt-tcp`) only for the CP's single-use signed claim (`x-pt-tcp-claim`, `apps/edge/src/tcpTunnel.ts`); anything else is a 404 `tcp-claim-<reason>`. Off, an unsigned tunnel is served as before and logged `claim missing (served: …)`. Without it anyone can open a tunnel straight to the edge's `:80`, past the CP's connection caps and request meter. |
+| `EDGE_TCP_CLAIM_MAX_AGE_MS` | 30000 | how far either side of the edge's clock a tunnel claim (and the older v1 PROXY claim) may be issued; each claim is accepted once |
+| `EDGE_HINT_MAX_AGE_MS` | 30000 | how old a CP route hint (`x-pt-route`) may be. Was 5 min. |
+| `EDGE_HINT_REQUIRE_IAT` | unset (off) | `1` = refuse a route hint with no issue time |
+| `EDGE_PEER_GATE` | unset (off) | Who may use the edge's `:80` (`apps/edge/src/peerGate.ts`). Previews reach a host only through its CP (`*.sbx` DNS points at the CP; the CP dials `hosts.public_ip:80`), but `:80` answers the internet, and a request sent straight to it skips the CP's meter, caps and cookie stripping. `audit` = serve everyone, log each peer that is neither loopback nor in `EDGE_TRUSTED_PEERS` as `[edge-peer] untrusted peer …` (once a minute per peer). `enforce` = refuse those with a 404 `peer-not-trusted` before any route lookup. Enforce with no usable trusted address runs as audit. Direct TCP is not affected. |
+| `EDGE_TRUSTED_PEERS` | empty | The lane's CP addresses, as the host sees them (commas or spaces; addresses or CIDRs). Loopback is always trusted. Dev `151.115.144.133`, EU prod `51.158.243.127`, US prod `23.227.187.215` (2026-10-23: `ss` on every Dev/EU/US host and 15 min of request capture on every EU/US prod host saw no other legitimate peer, only scanners). A new or moved CP must be added here before it serves previews. |
+| `EDGE_HOST_ID` | written by `render-edge-env.sh` | This host's id. A route the edge reads from its own database for a sandbox placed on another host is refused (404 `sandbox-not-on-this-host`): guest addresses repeat across hosts (`apps/edge/src/hostBinding.ts`). Without it the edge logs `host check OFF` at start and routes as before. |
+| `EDGE_HOST_CHECK` | unset (enforce) | Break-glass for the above: `audit` logs and serves, `off` skips it. |
+
+**Turning on `EDGE_PEER_GATE`, per lane.** Nothing on the CP changes, so
+there is no deploy order, but a wrong address refuses the CP and takes every
+preview on the host down. So audit first:
+
+1. On each host, add `EDGE_TRUSTED_PEERS=<the lane's CP address>` and
+   `EDGE_PEER_GATE=audit` to the edge env, then restart the edge. Its start
+   line must read `[edge-peer] peer gate audit (logged, not refused): loopback + <address>`.
+2. Open a preview through its URL. Then let real traffic run for a day.
+3. `journalctl -u platinum-edge-proxy | grep 'untrusted peer'` must not name
+   the CP. What it does name is what enforcing will refuse: scanners, and
+   anyone using the host address directly.
+4. Set `EDGE_PEER_GATE=enforce` and restart the edge. Prove it from outside:
+   `curl -s -o /dev/null -w '%{http_code} %header{x-pt-edge-verdict}\n' -H 'Host: 1-x.sbx.example' http://<host>/`
+   prints `404 peer-not-trusted`, and a preview through its URL still loads.
+5. Before moving or adding a CP, add its address on every host first.
+
+**Turning on `EDGE_TCP_REQUIRE_CLAIM`, per lane.** The CP signs the claim, so
+the order is fixed. A host flipped before its CP signs refuses every tunnel.
+
+1. Deploy the CP, then roll the hosts (`infra/ci/phases.ts` DEPLOY_ORDER).
+2. Check that the CP and host clocks are synchronised, since the window is
+   30 s. `timedatectl show -p NTPSynchronized --value` should print `yes` on
+   each machine. On 2026-10-23 every EU/US prod and Dev CP and host agreed to
+   within a few ms.
+3. Open a tunnel through the region address. The edge's line must read
+   `[edge-tcp] … open … claim=ok`.
+4. `journalctl -u platinum-edge-proxy | grep 'claim missing'` should be empty
+   for tunnels since the roll. Anything there did not come from a current CP:
+   either an outsider or a CP colour that is still on the old build.
+5. Add `EDGE_TCP_REQUIRE_CLAIM=1` to the edge env and restart the edge.
+6. Before rolling a CP back below this change, remove the flag first.
+
+Direct TCP (`direct: true`, `apps/edge/src/directTcp.ts`) does not use this
+path. Neither do HTTP and WebSocket previews. The flag does not affect them.
 
 ### Admission control (rate limits + concurrency caps)
 
@@ -244,12 +334,20 @@ unit env and restarting the CP. No DB migration, no schema.
 | `PT_PREAUTH_BURST` | 200 | default tier burst |
 | `PT_PREAUTH_LOGIN_RATE_PER_S` | 5 | `POST /api/auth/*` sustained req/s per client IP |
 | `PT_PREAUTH_LOGIN_BURST` | 30 | login tier burst |
+| `PT_OAUTH_REGISTER_IP_BURST` | 20 | `POST /api/auth/oauth2/register` (anonymous OAuth client registration) burst per client IP. Always enforced, independent of `PT_PREAUTH_MODE`; `0` or junk keeps the default. 429 `error: "rate_limited"`; `/metrics` reason `oauth_register_ip`. |
+| `PT_OAUTH_REGISTER_IP_PER_HOUR` | 60 | sustained registrations per hour per client IP |
+| `PT_OAUTH_REGISTER_GLOBAL_BURST` | 100 | process-wide registration burst (per CP process). The per-IP key is rotatable behind the proxy, so this ceiling is what bounds a flood. `/metrics` reason `oauth_register_global`. |
+| `PT_OAUTH_REGISTER_GLOBAL_PER_HOUR` | 1200 | process-wide sustained registrations per hour |
 | `PT_INTERNAL_RATE_PER_S` | 200 | `/internal/*`, keyed on the **host id in the path**, not the IP (hosts behind one NAT egress must not share a bucket). Idle host-agent cadence is ~40 req/s, so this is 5x headroom. |
 | `PT_INTERNAL_BURST` | 600 | internal tier burst |
 | `PT_RATE_MAX_BUCKETS` | 200000 | hard cap on the token-bucket map; at capacity a sampled-LRU eviction runs |
-| `PT_TRUST_CF` | unset | `1` = trust `cf-connecting-ip` for the rate-limit IP. Off by default: nothing proves the origin is only reachable through Cloudflare, and the header is otherwise fully client-controlled. |
-| `PT_ORG_MUT_RATE` | 20 | per-org write (POST/PUT/PATCH/DELETE) req/s on `/v1/*`; `0` disables. Admins exempt. Read per call; a value that will not parse keeps the default rather than disabling the limiter. |
+| `PT_TRUST_CF` | unset | `1` = trust `cf-connecting-ip` from any hop. Unset, it is trusted only when the hop our proxy saw is in Cloudflare's published ranges; otherwise the header is client-controlled. |
+| `PT_ORG_MUT_RATE` | 20 | per-org write (POST/PUT/PATCH/DELETE) req/s on `/v1/*` — every write EXCEPT process I/O (below) and expose/unexpose (`POST /v1/sandboxes/:id/expose`, `DELETE …/expose/:port`), which draw from their own per-org bucket at this same rate and burst (429 body `bucket: "org_expose"`) so a burst of exposes cannot starve stops; `0` disables both. Admins exempt. Read per call; a value that will not parse keeps the default rather than disabling the limiter. |
 | `PT_ORG_MUT_BURST` | 60 | per-org write burst |
+| `PT_ORG_PROC_IO_RATE` | 1000 | per-org process I/O req/s: `POST /v1/sandboxes/:id/processes/:handle/{stdin,resize,signal}`. Its own budget so keystrokes do not compete with creates for the 20 write tokens (99.3% of a week's prod refusals were stdin, 2026-10-17; org peak 79/s, so 200 was 2.5x headroom; raised to 1000 on 2026-10-18 after one org reached 213/s and the per-call audit row that made stdin expensive was folded per process). `0` disables. Admins exempt. 429 body `bucket: "org_proc_io"`. Gauges `platinum_org_proc_io_rate_per_s` / `_burst`. |
+| `PT_ORG_PROC_IO_BURST` | 2000 | per-org process I/O burst |
+| `PT_SBX_RPC_RATE` | 50 | per-sandbox guest-RPC req/s, shared by `/exec`, `/run-code`, `/logs` and every `/processes` route (one vsock channel; one bucket so alternating verbs cannot double the budget). `0` disables. Admins exempt. 429 body `bucket: "sandbox_rpc"`. The busiest prod sandbox peaked at 54 stdin writes in one second over a week, inside the burst. |
+| `PT_SBX_RPC_BURST` | 100 | per-sandbox guest-RPC burst |
 | `PT_AUTH_MAX_CONC` | 24 | max concurrent auth verifications in the `user` lane; `0` = unlimited (kill switch) |
 | `PT_AUTH_MAX_CONC_INTERNAL` | 8 | reserved lane for `/internal/*` + host bootstrap tokens, so a `/v1` flood cannot stop the fleet authenticating |
 | `PT_AUTH_MAX_CONC_SESSION` | 12 | lane for the better-auth session path (`/api/auth/*` and cookie auth) |
@@ -285,9 +383,10 @@ compat service hosts (tenant application traffic), `/health`, `/status`,
 does not make it a free way to drain the connection pool.
 
 **What this is and is not.** The per-IP buckets are a courtesy limiter against
-accidents and unsophisticated floods: behind our own reverse proxy the TCP peer
-is loopback and the forwarded chain is client-suppliable, so a determined
-attacker can rotate the bucket key at will. The load-bearing defences are the
+accidents and unsophisticated floods: the key is the client IP (a forwarded
+header is trusted only from our own proxy layers and Cloudflare, never the
+leftmost `X-Forwarded-For` entry), but an attacker who owns many addresses
+still rotates it. The load-bearing defences are the
 reserved control-loop DB pool (`PT_DB_POOL_CONTROL_MAX`) and the auth
 concurrency lanes, which shed as `503` + `Retry-After` instead of queueing on
 the pool. Clients do NOT retry `429`, so a mis-tuned limit surfaces as hard
@@ -350,7 +449,9 @@ which lanes are braked.
 
 ## 5. Daily-ops cheat sheet
 
-**Host pools.** Every host is in a pool (`hosts.pool`, default `general`). Any pool other than `general` is DEDICATED: only `POST /v1/sandboxes` bodies that name it (`"pool":"fast"`) are placed there, and a create without a pool never lands on it. A pooled create tries its pool first, then (default `pool_fallback: "any"`) the general fleet; `"none"` makes it a `503 no capacity` with `excluded_hosts` reasons `pool_dedicated:<pool>` / `pool_not_requested:general`. Region, family, health and capacity gates still apply inside the pool. Re-placements of an existing sandbox (start/resume relocation, unarchive, failover, phantom restore, boot retry) reuse the sandbox's stored `pool`/`pool_fallback`; pinned paths (`/start` on its own host, `/resize`, clone/fork) ignore pools, so moving a host between pools never strands a resident box. Drain, rebalance and operator migrate stay within a pool (`migrationCompatReason` refuses cross-pool; rebalance levels the general fleet only). `sandboxes.placed_pool` is stamped by a trigger from the host the box lands on. Enrol into a pool with `"pool":"fast"` on `POST /v1/admin/hosts/bootstrap-tokens` (the token, not the host, decides — applied at first register); move an existing host with `PATCH /v1/admin/hosts/:id/pool {"pool":"fast"}` or Cluster → host → POOL. A dedicated pool needs a per-org grant: `limits.org_overrides["<org>"].pools = ["fast"]` (org admin patch field `pools`); super-admin callers bypass it.
+**Host pools.** Every host is in a pool (`hosts.pool`, default `general`). Any pool other than `general` is DEDICATED: only `POST /v1/sandboxes` bodies that name it (`"pool":"fast"`) are placed there, and a create without a pool never lands on it. A pooled create tries its pool first, then (default `pool_fallback: "any"`) the general fleet; `"none"` makes it a `503 no capacity` whose audit record (`sandbox.create.no_capacity`, shown in the admin capacity view) lists `excluded_hosts` reasons `pool_dedicated:<pool>` / `pool_not_requested:general`; the caller's body carries only `code`, `resource`, `region` and the pool fields, never per-host detail. Region, family, health and capacity gates still apply inside the pool. Re-placements of an existing sandbox (start/resume relocation, unarchive, failover, phantom restore, boot retry) reuse the sandbox's stored `pool`/`pool_fallback`; pinned paths (`/start` on its own host, `/resize`, clone/fork) ignore pools, so moving a host between pools never strands a resident box. Drain, rebalance and operator migrate stay within a pool (`migrationCompatReason` refuses cross-pool; rebalance levels the general fleet only). `sandboxes.placed_pool` is stamped by a trigger from the host the box lands on. Enrol into a pool with `"pool":"fast"` on `POST /v1/admin/hosts/bootstrap-tokens` (the token, not the host, decides — applied at first register); move an existing host with `PATCH /v1/admin/hosts/:id/pool {"pool":"fast"}` or Cluster → host → POOL. A dedicated pool needs a per-org grant: `limits.org_overrides["<org>"].pools = ["fast"]` (org admin patch field `pools`); super-admin callers bypass it.
+
+**Per-pool RAM ratio.** A dedicated pool can be packed tighter (or looser) than the shared fleet: `PUT /internal/admin/config/overcommit.ram_alloc_ratio_by_pool {"value":{"fast":2.5}}` makes every `fast` host admit new placement up to `ram_total_mb × 2.5` instead of `× overcommit.ram_alloc_ratio`. Values 0.5-4.0; `general` cannot be listed (it keeps `overcommit.ram_alloc_ratio`); pools not listed use the global; `{}` (default) is the pre-existing behaviour. Placement, the resident-start admission (`reserveCapacity`/`residentStartFits`), `excluded_hosts`, status/public/admin capacity numbers and alert-cron `fleetSlots` all read the same per-pool value. The safety net is unchanged: `overcommit.host_ram_refuse_pct` refuses placement on any host whose MEASURED memory is high, whatever its ratio. `DELETE /internal/admin/config/overcommit.ram_alloc_ratio_by_pool` reverts.
 
 **Add a host:** super-admin → `POST /v1/admin/hosts/bootstrap-tokens`, get `htok_…`, run `curl -fsSL -H "Authorization: Bearer $TOK" $API/install.sh | sudo bash -s -- $TOK $API [REGION] [ZONE] [HOST_IP]` on the new box (`HOST_IP` only for hosts the CP reaches on a private/tailnet address, with `PT_CP_ADVERTISE_IP` set on the CP — see DEPLOY.md) (the script embeds fleet S3 + vsock credentials, so the download is gated on the same token). Installer fetches the guest kernel (vmlinux — the CP's `dist/vmlinux` plus `dist/modules-<kver>.tar.zst` when present, which pins ONE guest kernel fleet-wide; otherwise the host's own kernel, so hosts on different kernels get different guest kernels), installs Cloud Hypervisor + virtiofsd + zstd (for in-rootfs kernel module decompression), reboots, then the host-agent's self-test runs eleven checks before flipping the host to `ready`. If self-test fails the host stays in `verifying` indefinitely with the failure logged via `journalctl -u platinum-host-agent` — common causes: missing or stale `vmlinux` (re-run `get-vmlinux.sh` on the drained host — it replaces a staged guest kernel whose module set it cannot stage, keeping the old file as `vmlinux.stale-<kver>-<time>`), missing `linux-modules-extra-$(uname -r)` (apt-install it), or template-from-docker.sh not at `/opt/platinum/infra/scripts/`.
 
@@ -367,6 +468,8 @@ which lanes are braked.
 **Disk-fill on a host:** `du -shx /var/platinum/data/*` to identify; `archive` old stopped sandboxes; the orphan-jaildir reaper runs every 30s via heartbeat (commit `dd5d1a9`).
 
 **S3 backup an org's data:** `POST /v1/sandboxes/:id/backup` per sandbox; set `backup_interval_min` for continuous.
+
+**Absorbed work per org (never billed):** `GET /v1/admin/billing/internal-costs?days=7[&org_id=<org>][&limit=200]` lists, heaviest first, what Platinum does for an org and bills nobody for: every finished host command by op and outcome (`volume.gateway.subimage` derivations, `volume.gateway.merge`, node-share replica ops, `sandbox.create` boots that failed, and their `retries`), plus the volume block sweep (`vol_gc`, `units` = objects listed). `run_secs` is picked-to-finished time. The billing loop rolls `host_commands` into `org_internal_costs` every 10 minutes (`internalCosts.ts`, cursor `internal_costs.host_commands` in `region_state`); the first run backfills the 7 days `host_commands` keeps, one day per pass. A derivation re-enqueued every 45 s for 5 h (2026-11-01) reads as ~400 `volume.gateway.subimage` events on one org.
 
 **Pause the warm pool (e.g. during maintenance):** edit `POOL_CONFIGS` in `apps/api/src/warmPool.ts` (set `size: 0`) + restart CP.
 
@@ -575,6 +678,43 @@ Watch for:
   exactly that many secrets.
 - Deleted secrets are excluded, and rows the delete path erased (kid `ERASED`)
   are never rewrapped — there is no plaintext left to carry forward.
+
+---
+
+## 6c. Residential proxy traffic (IPRoyal)
+
+A residential sandbox (`network.residential_proxy`, `docs/networking.md`) exits
+through IPRoyal with this deployment's credential. That credential is an IPRoyal
+**sub-user**, one per environment (`IPROYAL_PROXY_USERNAME` /
+`IPROYAL_PROXY_PASSWORD`, dotenvx in `apps/api/.env.<env>`). A sub-user with no
+traffic left answers `407`, and every residential connection fails closed.
+
+Traffic is bought on demand and moved where it is used:
+
+1. **IPRoyal buys.** Dashboard → Residential → Automatic top-up is on, paid by
+   card: when the account pool reaches the threshold it buys 10 GB. There is no
+   API for this setting.
+2. **Platinum moves.** Every 5 minutes the global leader tops this
+   environment's sub-user up to `residential.keep_gb` (default 2) from the pool,
+   with `IPROYAL_API_TOKEN` (`residentialRefill.ts`). Moving traffic spends
+   nothing.
+3. **The cap.** Once the account's orders this UTC month (every environment
+   together) reach `residential.monthly_cap_gb` (default 100), the leader stops
+   moving traffic. The most a month can spend is the cap plus one top-up.
+
+Pages (`alertKey`), once per condition until it clears:
+
+| `alertKey` | Meaning | Action |
+|---|---|---|
+| `residential.pool_empty` | The pool is empty and the sub-user is below `keep_gb` | Check the auto top-up switch and its card in the IPRoyal dashboard |
+| `residential.capped` | The month's orders reached `monthly_cap_gb` | Raise the cap: `PUT /internal/admin/config/residential.monthly_cap_gb {"value":200}`, or wait for the month |
+| `residential.failing` | Three passes in a row failed (token revoked, API down) | `journalctl -u platinum-control-plane \| grep residential-refill` |
+
+```bash
+# The pool and every sub-user, read-only:
+curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" https://resi-api.iproyal.com/v1/me
+curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" "https://resi-api.iproyal.com/v1/residential-subusers?per_page=50"
+```
 
 ---
 

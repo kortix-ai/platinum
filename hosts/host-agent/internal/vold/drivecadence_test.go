@@ -118,7 +118,18 @@ func TestMergeWaitDoesNotHoldBackCommits(t *testing.T) {
 		t.Fatalf("the waiter returned before its merge landed: %+v %v", o.res, o.err)
 	default:
 	}
-	// Only the waiter's own job (vmj_1) is what it waits for: one release.
+	// Both jobs are the mount's before anything lands. cp.reqs only proves
+	// vmj_2 was submitted; the mount records it pending a moment later, and
+	// the check at the end must not race that.
+	waitFor(t, "both merge jobs pending", func() bool {
+		ids := map[string]bool{}
+		for _, j := range m.pendingJobs() {
+			ids[j.JobID] = true
+		}
+		return ids["vmj_1"] && ids["vmj_2"]
+	})
+	// Only the waiter's own job (vmj_1) is what it waits for: one release
+	// (queueCP's AwaitHead lands vmj_1 alone).
 	close(cp.release)
 	select {
 	case o := <-waited:
@@ -128,9 +139,11 @@ func TestMergeWaitDoesNotHoldBackCommits(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the waiter never saw its merge")
 	}
-	if jobs := m.pendingJobs(); len(jobs) != 1 || jobs[0].JobID != "vmj_2" {
-		t.Fatalf("pending jobs: %+v", jobs)
-	}
+	// vmj_1 leaves the list once its merge lands; vmj_2 stays.
+	waitFor(t, "only vmj_2 pending", func() bool {
+		jobs := m.pendingJobs()
+		return len(jobs) == 1 && jobs[0].JobID == "vmj_2"
+	})
 }
 
 func waitFor(t *testing.T, what string, ok func() bool) {

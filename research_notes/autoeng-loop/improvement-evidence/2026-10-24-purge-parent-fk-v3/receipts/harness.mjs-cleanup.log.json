@@ -1,0 +1,26 @@
+{
+  "command": [
+    "docker",
+    "run",
+    "--rm",
+    "--network",
+    "pt-pfkv3-net",
+    "--cpus",
+    "1",
+    "--memory",
+    "1g",
+    "-v",
+    "/Users/vukasinkubet/dev:/Users/vukasinkubet/dev:ro",
+    "-v",
+    "/tmp/pt-purge-fk-20261024-v3:/proof",
+    "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+    "bun",
+    "/proof/harness.mjs",
+    "cleanup"
+  ],
+  "started": 1792804865.91613,
+  "completed": 1792804866.525899,
+  "exit": 0,
+  "stdout": "",
+  "stderr": ""
+}

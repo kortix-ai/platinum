@@ -114,6 +114,13 @@ mock.module('../hostCommandPolicy', () => ({
   // replaces the whole module, so the name must exist or the import fails to
   // link with "Export named 'stageCloneBudgetS' not found in module".
   stageCloneBudgetS: () => 0,
+  // vol/commits.ts statically imports mergeVisibilityTimeoutS (#2114); same
+  // reason as above, or the whole file fails to link.
+  mergeVisibilityTimeoutS: () => 0,
+  // vol/commits.ts and vol/hostApi.ts import the merge deadline cap.
+  MERGE_VISIBILITY_MAX_S: 4 * 3600,
+  // vol/hostApi.ts imports the ops whose completion carries mount reports.
+  VOL_CARRY_REPORT_OPS: new Set(['sandbox.create', 'sandbox.start']),
 }));
 
 const webhooks: any[] = [];

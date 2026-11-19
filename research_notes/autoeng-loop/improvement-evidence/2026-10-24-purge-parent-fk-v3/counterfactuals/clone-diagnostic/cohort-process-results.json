@@ -1,0 +1,32 @@
+[
+  {
+    "label": "wal_log0",
+    "strategy": "WAL_LOG",
+    "exit": 0
+  },
+  {
+    "label": "wal_log1",
+    "strategy": "WAL_LOG",
+    "exit": 0
+  },
+  {
+    "label": "wal_log2",
+    "strategy": "WAL_LOG",
+    "exit": 0
+  },
+  {
+    "label": "file_copy0",
+    "strategy": "FILE_COPY",
+    "exit": 0
+  },
+  {
+    "label": "file_copy1",
+    "strategy": "FILE_COPY",
+    "exit": 0
+  },
+  {
+    "label": "file_copy2",
+    "strategy": "FILE_COPY",
+    "exit": 0
+  }
+]

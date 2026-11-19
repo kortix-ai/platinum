@@ -1,0 +1,58 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "keyed-create-opening",
+  "pr": 3072,
+  "commit": "acf84904760e38a4046c25a73c16bfbae2283432",
+  "claim": "Named keyed creates use 5 sequential database round trips instead of 6; named keyed mounted creates use 8 instead of 9. Actor-scoped replay joins the bounded auth opening.",
+  "metrics": [
+    {
+      "name": "bench: named keyed create sequential database round trips",
+      "unit": "RT", "before": 6, "after": 5, "n": 1, "where": "bench",
+      "source": "bin/rt real shapes: base60755b6b run20261108T021534-60755b6b47e1-17531; candidateacf84904 run20261108T024737-acf84904760e-22394."
+    },
+    {
+      "name": "bench: named keyed mounted create sequential database round trips",
+      "unit": "RT", "before": 9, "after": 8, "n": 1, "where": "bench",
+      "source": "Same official real-shape pair. Other11 scenarios unchanged; defaults20261108T024123-60755b6b47e1-15543 and20261108T025316-acf84904760e-26695. Pre-enqueue8 to7."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.keyed-create-opening.int.test.ts::fresh keyed opening reaches genuine create with one template and actor-scoped key",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/sandboxCreateOpening.keyed.test.ts src/api/sandboxes.keyed-create-opening.int.test.ts (Bun1.4.2, migrated local Postgres16)",
+      "result": "pass", "fails_without_change": true,
+      "without_change": "Restoring the unkeyed-only prefetch guard fails line91: Expected1 template call, Received0. Restoring candidate passes28 tests with0 skips, including12 real-DB cases and fresh/expired overlapping miss races."
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::volume.deep.keyed_create_named_mounted_by_name",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check volume.deep.keyed_create_named_mounted_by_name",
+      "result": "pass", "fails_without_change": false,
+      "without_change": "Existing named keyed mounted check passed on Development main34b1cc2cc using3b106fb8 code in run20261108T011144-61e255. Its function is AST-identical on this candidate. This is prior contract validation, not a candidate live run."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench", "commit": "acf84904760e38a4046c25a73c16bfbae2283432", "result": "pass",
+      "detail": "Official counts: named keyed6 to5, named keyed mounted9 to8, other11 unchanged. Host and guest trees identical. Candidate unit16/integration12 and TypeScript pass; negative control fails. Invalid nondeterministic runs excluded.",
+      "source": "bin/rt runs20261108T021534-60755b6b47e1-17531,20261108T024737-acf84904760e-22394,20261108T024123-60755b6b47e1-15543,20261108T025316-acf84904760e-26695; local focused test and TypeScript logs."
+    },
+    {
+      "kind": "live-dev", "commit": "3b106fb8b46c8f21adcc47bf7ae652fa736e38f5", "result": "pass",
+      "detail": "Operator ran candidate giga code against Development main34b1cc2cc without PR3067: PASS,27.6s,keyed_create2726ms. Named template and volume, sub-path file and replay were checked. This proves the TEST behavior, not the candidate latency effect.",
+      "source": "Operator bench note01:12Z; giga run20261108T011144-61e255."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate live Development and release-lane evaluation",
+      "why": "The dynamic contract passed previously on Development without this change. This candidate was evaluated by official round-trip counts and real-DB tests; its release lane must exercise the runtime before production promotion."
+    },
+    {
+      "what": "Production latency and opening admission hit rate under sustained traffic",
+      "why": "The bench counts isolated requests. The bounded1/s org opening budget falls back to the original handler path when denied; the count does not establish workload-wide latency."
+    }
+  ],
+  "rollback": "Revert PR3072; named keyed creates return to the original route replay lookup and template/credit reads. No schema, host or guest changes."
+}

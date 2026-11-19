@@ -19,16 +19,27 @@ on:
         description: 'Optional end of the previous-boot window, e.g. "2026-09-24 16:00" (UTC)'
         required: false
       sandbox:
-        description: 'Optional sandbox id: prints its host-agent journal (since/until window, current boot) and its CH log'
+        description: 'Optional sandbox id: prints its host-agent journal (since/until window, else the last 24 h) and its CH log. Put its host in hosts: each host scans ~15-40 s'
+        required: false
+      mount:
+        description: 'Optional volume mount id (vm_...): prints the journal lines naming it (since/until window, else the last 24 h) and what of it is on disk'
+        required: false
+      grep:
+        description: 'Optional fixed string: prints the host-agent and kernel journal lines containing it (since/until window, else the last 24 h; last 400 lines). Letters, digits, space and _ . / : = [ ] - only, e.g. "[vold]" or "T14:35:1"'
         required: false
 
 concurrency:
   group: host-diagnostics-${{ inputs.environment }}
   cancel-in-progress: false
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   inspect:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
     steps:
@@ -41,6 +52,11 @@ jobs:
         run: |
           hosts="$EXPLICIT_HOSTS"
           [ -n "$(printf %s "$hosts" | tr -d ' ')" ] || hosts="$ENVIRONMENT_HOSTS"
+          # Every host goes straight to ssh and ssh-keyscan: a value starting with '-'
+          # would be read as an option (e.g. -oProxyCommand=…) in a job holding the lane key.
+          for h in $hosts; do
+            [[ "$h" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]*$ ]] || { echo "::error::invalid host entry"; exit 1; }
+          done
           [ -n "$(printf %s "$hosts" | tr -d ' ')" ] || {
             echo "::error::no hosts supplied and HOSTS is empty in the selected GitHub Environment"; exit 1;
           }
@@ -71,6 +87,8 @@ jobs:
           SINCE_INPUT: ${{ inputs.since }}
           UNTIL_INPUT: ${{ inputs.until }}
           SANDBOX_INPUT: ${{ inputs.sandbox }}
+          MOUNT_INPUT: ${{ inputs.mount }}
+          GREP_INPUT: ${{ inputs.grep }}
         run: |
           # The window and the sandbox id reach a remote shell, so both must be
           # plain values.
@@ -80,9 +98,19 @@ jobs:
           done
           [ -z "$SANDBOX_INPUT" ] || [[ "$SANDBOX_INPUT" =~ ^sbx_[0-9A-Za-z]{26}$ ]] || {
             echo "::error::sandbox must look like sbx_01M35FNMKP7XKAHFP9N3P6SW4S"; exit 1; }
-          for host in $HOSTS_INPUT; do
-            echo "::group::host $host"
-            ssh -o ConnectTimeout=10 "$host" "PT_SINCE='$SINCE_INPUT' PT_UNTIL='$UNTIL_INPUT' PT_SANDBOX='$SANDBOX_INPUT' bash -s" <<'REMOTE'
+          [ -z "$MOUNT_INPUT" ] || [[ "$MOUNT_INPUT" =~ ^vm_[0-9A-Za-z]{26}$ ]] || {
+            echo "::error::mount must look like vm_01M5SP9BXZ38WFSJC5M2YXZN9G"; exit 1; }
+          # A fixed string, no quotes or shell metacharacters: it reaches the
+          # remote shell inside single quotes and grep -F.
+          grep_re='^[][A-Za-z0-9 _./:=-]{3,80}$'
+          [ -z "$GREP_INPUT" ] || [[ "$GREP_INPUT" =~ $grep_re ]] || {
+            echo "::error::grep must be 3-80 of letters, digits, space and _ . / : = [ ] -"; exit 1; }
+          # The runner is itself a Platinum sandbox (CI_RUNNER_DEPLOY), and a guest
+          # cannot reach its own host's port 22: that host times out. One host
+          # must not end the run, so every host is tried, and the ones that fail
+          # are retried through a host that answered.
+          script="$RUNNER_TEMP/host-diagnostics.sh"
+          cat > "$script" <<'REMOTE'
           set -uo pipefail
           window=()
           [ -n "${PT_SINCE:-}" ] && window+=(--since "$PT_SINCE")
@@ -109,10 +137,97 @@ jobs:
             head -n 12 "$t/stack"
           done' 2>/dev/null | head -n 240 || true
 
+          # Every Cloud Hypervisor's open files against its own limit. A CH out
+          # of descriptors cannot accept on vsock.sock or api.sock: every host
+          # dial to the guest times out while the guest itself runs on
+          # (sbx_01M5YXAZ98X6T6CCH1PQ1D4N5Q on 51.158.248.122, 2026-11-02,
+          # ch.log "unable to accept local connection: TooManyOpenFiles").
+          # /proc/<pid>/fd, limits and cgroup never block on a wedged task.
+          echo "ch_fd_table (fds soft_limit sandbox pid, most first):"
+          sudo timeout 30 sh -c 'for p in /proc/[0-9]*; do
+            [ "$(cat "$p/comm" 2>/dev/null)" = cloud-hyperviso ] || continue
+            n=$(ls "$p/fd" 2>/dev/null | wc -l)
+            lim=$(awk "/^Max open files/ {print \$4}" "$p/limits" 2>/dev/null)
+            sbx=$(grep -o "sbx_[0-9A-Za-z]*" "$p/cgroup" 2>/dev/null | head -n 1)
+            echo "$n ${lim:-?} ${sbx:-?} ${p#/proc/}"
+          done' 2>/dev/null | sort -rn | head -n 60 || true
+          echo "host_agent_fds: $(sudo timeout 10 sh -c 'for p in $(systemctl show platinum-host-agent -p MainPID --value) $(pgrep -x vold 2>/dev/null); do printf "%s=%s " "$p" "$(ls /proc/$p/fd | wc -l)"; done' 2>/dev/null)"
+          # What the busiest CHs (and the named sandbox's) hold: descriptors by
+          # kind, and each unix socket by what it is (host dial into the guest,
+          # a guest connection out to a host port, the API) and who holds its
+          # other end, with queued bytes. A leak shows up as one row that grows.
+          ch_fd_detail() {
+            local pid=$1 ss_out=$2
+            echo "--- ch pid=$pid $(grep -o 'sbx_[0-9A-Za-z]*' /proc/$pid/cgroup 2>/dev/null | head -n 1)"
+            echo "fds_by_kind:"
+            sudo timeout 20 sh -c "for f in /proc/$pid/fd/*; do readlink \"\$f\"; done" 2>/dev/null \
+              | sed -E 's/^socket:\[[0-9]+\]$/socket/; s/^pipe:\[[0-9]+\]$/pipe/; s#/vms/sbx_[0-9A-Za-z]+/#/vms/<jail>/#; s#/vol/mounts/vm_[0-9A-Za-z]+/g[0-9]+/#/vol/mounts/<m>/#; s#^/dev/ublkb[0-9]+$#/dev/ublkbN#; s#^/dev/net/tun$#tun#; s#^/memfd:.*#memfd#' \
+              | sort | uniq -c | sort -rn | head -n 25
+            echo "unix_sockets (count kind peer ch_unread peer_unread):"
+            awk -v pid="$pid" '
+              { for (i = 1; i <= NF; i++) if ($i ~ /^users:/) u = $i
+                proc = "-"; if (match(u, /\("[^"]*",pid=[0-9]+/)) proc = substr(u, RSTART + 2, RLENGTH - 2)
+                sub(/",pid=/, ":", proc)
+                ino[$6] = proc; path[$6] = $5; q[$6] = $3
+                if (index(u, "pid=" pid ",")) { mine[$6] = $8; st[$6] = $2; rq[$6] = $3; sq[$6] = $4 } }
+              END { for (s in mine) {
+                  p = mine[s]; kind = "other"
+                  if (st[s] == "LISTEN") { n = path[s]; sub(/.*\//, "", n); kind = "listen_" n " backlog=" rq[s] }
+                  else if (path[s] ~ /\/vsock\.sock$/) kind = "host_dial_into_guest"
+                  else if (path[s] ~ /\/api\.sock$/) kind = "api"
+                  else if (path[p] ~ /\/vsock\.sock_[0-9]+$/) { n = path[p]; sub(/.*_/, "", n); kind = "guest_to_host_port_" n }
+                  else if (path[s] ~ /\/vsock\.sock_[0-9]+$/) kind = "listener"
+                  peer = (p in ino) ? ino[p] : "none"
+                  key = kind " peer=" peer " ch_unread=" (rq[s] > 0 ? "yes" : "no") " peer_unread=" ((p in q) && q[p] > 0 ? "yes" : "no")
+                  c[key]++ }
+                for (k in c) print c[k], k }' "$ss_out" | sort -rn | head -n 20
+          }
+          ss_out=$(mktemp)
+          sudo timeout 30 ss -xapn 2>/dev/null > "$ss_out" || true
+          detail_pids=$(sudo timeout 30 sh -c 'for p in /proc/[0-9]*; do
+            [ "$(cat "$p/comm" 2>/dev/null)" = cloud-hyperviso ] || continue
+            echo "$(ls "$p/fd" 2>/dev/null | wc -l) ${p#/proc/}"
+          done' 2>/dev/null | sort -rn | head -n 3 | awk '{print $2}')
+          if [ -n "${PT_SANDBOX:-}" ]; then
+            detail_pids="$(sudo timeout 20 sh -c "grep -l '$PT_SANDBOX' /proc/[0-9]*/cgroup 2>/dev/null" | while read -r cg; do
+              p=${cg%/cgroup}; [ "$(cat "$p/comm" 2>/dev/null)" = cloud-hyperviso ] && echo "${p#/proc/}"; done) $detail_pids"
+          fi
+          for pid in $(printf '%s\n' $detail_pids | awk '!seen[$0]++'); do
+            ch_fd_detail "$pid" "$ss_out"
+          done
+          rm -f "$ss_out"
+
           echo "kernel_hung_task_and_io_errors:"
           sudo timeout 15 dmesg -T 2>/dev/null \
             | grep -Ei 'blocked for more than|hung_task|I/O error|nvme|blk_update_request|EXT4-fs (error|warning)|Buffer I/O|reset controller|fuse' \
             | tail -n 60 || true
+
+          # Every ublk device on the host and who owns it. A device no vold
+          # mount names (no state.json with its devId) is an orphan: on
+          # 51.158.248.126 (2026-10-30) two such devices held their Cloud
+          # Hypervisor's flush for days and the hypervisor could not exit.
+          # sysfs, state.json and fd links never block on a wedged task.
+          echo "ublk_devices (id size_bytes inflight_rw holders mount):"
+          sudo timeout 30 sh -c 'for b in /sys/block/ublkb*; do
+            [ -e "$b" ] || continue
+            id=${b##*ublkb}
+            sz=$(( $(cat "$b/size" 2>/dev/null || echo 0) * 512 ))
+            infl=$(tr -s " " < "$b/inflight" 2>/dev/null | sed "s/^ //")
+            hold=$(ls "$b/holders" 2>/dev/null | tr "\n" " ")
+            m=$(grep -l "\"devId\": $id," /var/platinum/data/vol/mounts/*/*/state.json 2>/dev/null | head -n 1)
+            echo "ublkb$id $sz [$infl] [${hold:-none}] ${m:-NO_MOUNT(orphan)}"
+          done' 2>/dev/null | head -n 200 || true
+          echo "ublk_char_devices: $(ls /sys/class/ublk-char 2>/dev/null | tr '\n' ' ')"
+          echo "ublk_openers (pid comm target):"
+          sudo timeout 30 sh -c 'for f in /proc/[0-9]*/fd/*; do
+            l=$(readlink "$f" 2>/dev/null) || continue
+            case "$l" in /dev/ublk*|*/vol/vm_*) p=${f#/proc/}; p=${p%%/*}; echo "$p $(cat /proc/$p/comm 2>/dev/null) $l";; esac
+          done' 2>/dev/null | sort | uniq -c | sort -rn | head -n 120 || true
+          echo "ublk_waiting_tasks (pid tid comm wchan):"
+          sudo timeout 30 sh -c 'for t in /proc/[0-9]*/task/[0-9]*; do
+            w=$(cat "$t/wchan" 2>/dev/null)
+            case "$w" in *ublk*|*blk_mq_freeze*|*submit_bio_wait*|*io_wq_put_and_exit*|*del_gendisk*) p=${t%/task/*}; echo "${p#/proc/} ${t##*/} $(cat "$t/comm" 2>/dev/null) $w";; esac
+          done' 2>/dev/null | head -n 120 || true
 
           echo "fuse:"
           grep -E ' fuse(\.[a-z0-9_-]+)? ' /proc/mounts || true
@@ -127,17 +242,23 @@ jobs:
           # line of the kernel log, and the filter matched a unit named
           # *juicefs-health* on "fuse", so the tail was nine days of noise.
           echo "hung_task_timeout_secs=$(cat /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null)"
+          # The previous boot can hold weeks of journal. Read it from its end
+          # (-n seeks there) or within the window: read forward, every host hit
+          # the 30 s timeout and printed the boot's early lines as its "last"
+          # ones (51.158.248.125, 2026-10-30: 8 days before the reboot).
+          scan=(-n 20000) last=(-n 60)
+          [ ${#window[@]} -eq 0 ] || { scan=("${window[@]}"); last=("${window[@]}"); }
           echo "previous_boot_kernel:"
-          sudo timeout 30 journalctl -k -b -1 "${window[@]}" -o short-iso --no-pager 2>/dev/null \
+          sudo timeout 30 journalctl -k -b -1 "${scan[@]}" -o short-iso --no-pager 2>/dev/null \
             | grep -vE 'kernel: (audit|kauditd)' \
             | grep -Ei -A12 'blocked for more than|hung_task|I/O error|nvme|blk_update_request|EXT4-fs (error|warning)|XFS|Buffer I/O|reset controller|fuse:|out of memory|oom-kill|soft lockup|rcu.*stall' \
             | tail -n 200 || true
           echo "previous_boot_host_agent_errors:"
-          sudo timeout 30 journalctl -u platinum-host-agent -b -1 -o short-iso --no-pager 2>/dev/null \
+          sudo timeout 30 journalctl -u platinum-host-agent -b -1 "${scan[@]}" -o short-iso --no-pager 2>/dev/null \
             | grep -Ei 'panic|fatal|error|timeout|timed out|stuck|blocked|deadline|refused|lost' \
             | tail -n 60 || true
           echo "previous_boot_host_agent_last_lines:"
-          sudo timeout 30 journalctl -u platinum-host-agent -b -1 "${window[@]}" -o short-iso --no-pager 2>/dev/null | tail -n 60 || true
+          sudo timeout 30 journalctl -u platinum-host-agent -b -1 "${last[@]}" -o short-iso --no-pager 2>/dev/null | tail -n 60 || true
           echo "juicefs_mount_log_tail:"
           sudo timeout 10 sh -c 'tail -n 40 /var/lib/platinum/juicefs/log/*/mount.log' 2>/dev/null || true
 
@@ -167,13 +288,45 @@ jobs:
             | grep -vE '^platinum-host-agent\.service:|^Triggered OnFailure=' \
             | tail -n 80 || true
 
+          # The host edge (apps/edge, :80) serves every preview URL and exposed
+          # port, and this read none of its journal. Prod 2026-11-11 (#3249): the
+          # edge on two hosts hung every routed request for 15 min while its unit
+          # stayed active; its journal showed it at once (no forwarded request
+          # for 8 min, then ~1,700 completing together after 490 s). So: the
+          # unit, the watchdog's verdicts, forwarded requests per minute (a hang
+          # is a gap, a burst of 5xx is a failing guest) and every line that is
+          # not a request. Within the window, else the last 30 minutes.
+          edge_win=(--since -30min)
+          [ ${#window[@]} -eq 0 ] || edge_win=("${window[@]}")
+          redact() { sed -E 's#(postgres(ql)?://)[^ @]+@#\1REDACTED@#g; s#(Bearer )[A-Za-z0-9._-]+#\1REDACTED#g'; }
+          echo "edge_proxy_unit:"
+          sudo timeout 10 systemctl show platinum-edge-proxy -p ActiveState -p SubState -p ActiveEnterTimestamp -p NRestarts -p Result --no-pager 2>/dev/null || true
+          echo "edge_watchdog_timer: $(sudo timeout 10 systemctl is-active platinum-edge-watchdog.timer 2>/dev/null || true)"
+          echo "edge_watchdog_journal ${edge_win[*]}:"
+          sudo timeout 30 journalctl -u platinum-edge-watchdog "${edge_win[@]}" -o short-iso --no-pager 2>/dev/null \
+            | grep -F '[edge-watchdog]' | tail -n 60 || true
+          echo "edge_proxy_requests_per_minute ${edge_win[*]} (minute forwarded 5xx):"
+          sudo timeout 60 journalctl -u platinum-edge-proxy "${edge_win[@]}" -o short-iso --no-pager 2>/dev/null \
+            | awk '/\[edge\] [A-Z]+ /{m=substr($1,1,16); n[m]++; if ($0 ~ / 5[0-9][0-9] [0-9.]+ms$/) e[m]++} END{for (k in n) print k, n[k], e[k]+0}' \
+            | sort | tail -n 180 || true
+          echo "edge_proxy_other_lines ${edge_win[*]}:"
+          sudo timeout 60 journalctl -u platinum-edge-proxy "${edge_win[@]}" -o short-iso --no-pager 2>/dev/null \
+            | grep -vE '\[edge\] [A-Z]+ .* [0-9]{3} [0-9.]+ms$|untrusted peer' \
+            | redact | tail -n 200 | cut -c1-400 || true
+
           # One sandbox's trail: why a box the host reported started never
           # answered (the reconciler's "stuck starting, guest dead" records no
           # host event). The host-agent names the sandbox on every line it logs
           # about it; CH writes its own log into the jail dir.
+          # Without a window, the last 24 h. The agent's journal spans every
+          # boot (3.9 GB on 51.158.248.125); read forward from its start, the
+          # 60 s timeout ended among weeks-old lines and printed nothing for a
+          # sandbox the agent had logged 35 times (2026-10-30). 24 h is ~15 s.
+          recent=(--since -24h)
+          [ ${#window[@]} -eq 0 ] || recent=("${window[@]}")
           if [ -n "${PT_SANDBOX:-}" ]; then
-            echo "sandbox_journal $PT_SANDBOX:"
-            sudo timeout 60 journalctl -u platinum-host-agent "${window[@]}" -o short-iso --no-pager 2>/dev/null \
+            echo "sandbox_journal $PT_SANDBOX ${recent[*]}:"
+            sudo timeout 60 journalctl -u platinum-host-agent "${recent[@]}" -o short-iso --no-pager 2>/dev/null \
               | grep -F "$PT_SANDBOX" | tail -n 250 || true
             jail="$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tr -d '"')"
             jail="${jail:-/var/platinum/data}/vms/$PT_SANDBOX"
@@ -185,12 +338,58 @@ jobs:
               sudo tail -n 80 "$jail/$f" || true
             done
           fi
+          # One volume mount's trail: vold names a mount, not its sandbox, and
+          # keeps its overlays under <data root>/vol/mounts/<id>/g<gen>
+          # (a retired generation is renamed *.retired.* before it goes).
+          if [ -n "${PT_MOUNT:-}" ]; then
+            echo "mount_journal $PT_MOUNT ${recent[*]}:"
+            sudo timeout 60 journalctl -u platinum-host-agent "${recent[@]}" -o short-iso --no-pager 2>/dev/null \
+              | grep -F "$PT_MOUNT" | tail -n 250 || true
+            root="$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tr -d '"')"
+            root="${root:-/var/platinum/data}/vol/mounts"
+            echo "mount_on_disk $root/$PT_MOUNT:"
+            sudo timeout 30 find "$root/$PT_MOUNT" -maxdepth 2 -printf '%M %12s %TY-%Tm-%TdT%TH:%TM %p\n' 2>&1 | head -n 60 || true
+            sudo timeout 60 du -sh "$root/$PT_MOUNT" 2>&1 || true
+          fi
+          # Free text: whatever names no sandbox or mount (a retry loop, a
+          # kernel message), from the agent's journal and the kernel's,
+          # interleaved by time. Read-only and capped.
+          if [ -n "${PT_GREP:-}" ]; then
+            echo "grep_journal '$PT_GREP' ${recent[*]}:"
+            sudo timeout 90 journalctl "${recent[@]}" -o short-iso --no-pager -u platinum-host-agent + _TRANSPORT=kernel 2>/dev/null \
+              | grep -F -- "$PT_GREP" | tail -n 400 | cut -c1-600 || true
+          fi
           REMOTE
+          inspect() {
+            local host=$1; shift
+            ssh -o ConnectTimeout=10 "$@" "$host" \
+              "PT_SINCE='$SINCE_INPUT' PT_UNTIL='$UNTIL_INPUT' PT_SANDBOX='$SANDBOX_INPUT' PT_MOUNT='$MOUNT_INPUT' PT_GREP='$GREP_INPUT' bash -s" < "$script"
+          }
+          jump="" retry="" failed=""
+          for host in $HOSTS_INPUT; do
+            echo "::group::host $host"
+            rc=0; inspect "$host" || rc=$?
             echo "::endgroup::"
+            if [ "$rc" = 0 ]; then jump=${jump:-$host}
+            elif [ "$rc" = 255 ]; then retry="$retry $host"
+            else failed="$failed $host"; fi
           done
+          for host in $retry; do
+            echo "::group::host $host (through $jump)"
+            rc=1
+            if [ -n "$jump" ]; then
+              # Its key scan timed out from here too; take it from the jump host.
+              grep -q "^$host " ~/.ssh/known_hosts 2>/dev/null \
+                || ssh -o ConnectTimeout=10 "$jump" "ssh-keyscan -T 10 -t ed25519 $host" 2>/dev/null >> ~/.ssh/known_hosts || true
+              rc=0; inspect "$host" -J "$jump" || rc=$?
+            fi
+            echo "::endgroup::"
+            [ "$rc" = 0 ] || failed="$failed $host"
+          done
+          [ -z "$failed" ] || { echo "::error::host diagnostics failed on:$failed"; exit 1; }
 
   inspect-control-plane:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
     steps:
@@ -231,13 +430,29 @@ jobs:
         env:
           CONTROL_PLANE_HOSTS: ${{ vars.CP_HOSTS }}
         run: |
+          failed=""
           for pair in $CONTROL_PLANE_HOSTS; do
             alias="${pair%%=*}"
             echo "::group::control plane $alias"
-            ssh -o ConnectTimeout=10 "$alias" 'bash -s' <<'REMOTE'
+            ssh -o ConnectTimeout=10 "$alias" 'bash -s' <<'REMOTE' || failed="$failed $alias"
           set -euo pipefail
-          database_url=$(sudo grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
+          # The DATABASE_URL the CP service runs with: node.env and the active
+          # colour's env override /etc/platinum.env (on the US CP that file still
+          # names the EU database).
+          database_url=""
+          for f in /etc/platinum.env /etc/platinum/node.env "/etc/platinum/cp-$(cat /etc/platinum/cp-active 2>/dev/null).env"; do
+            v=$(sudo grep -m1 '^DATABASE_URL=' "$f" 2>/dev/null | cut -d= -f2- | tr -d '"') || true
+            [ -z "$v" ] || database_url=$v
+          done
           [ -n "$database_url" ] || { echo 'DATABASE_URL is unavailable'; exit 1; }
+          # A verify-* URL (PlanetScale) needs a root: ~/.postgresql/root.crt if
+          # there is one, else the system roots (us-cp has none). Only then:
+          # sslrootcert=system makes libpq 16+ verify the host name, which the
+          # Dev CP's local Postgres on 127.0.0.1 fails.
+          case "$database_url" in
+            *sslmode=verify-*)
+              [ -n "${PGSSLROOTCERT:-}" ] || [ -f ~/.postgresql/root.crt ] || export PGSSLROOTCERT=system ;;
+          esac
           psql "$database_url" -X -v ON_ERROR_STOP=1 -P pager=off -c \
             "select id, public_ip, region, zone, state, secret_policy_v, last_heartbeat, agent_version, proxy_reachable,
                     cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
@@ -250,3 +465,4 @@ jobs:
           REMOTE
             echo "::endgroup::"
           done
+          [ -z "$failed" ] || { echo "::error::control-plane diagnostics failed on:$failed"; exit 1; }

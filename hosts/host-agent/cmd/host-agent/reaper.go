@@ -27,6 +27,7 @@ package main
 
 import (
 	"context"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"log"
 	"os"
 	"os/exec"
@@ -72,6 +73,11 @@ func sweepOrphanCH() {
 		// (recovery_pending.go), never here.
 		if isPendingRecovery(sandboxID) {
 			log.Printf("[host-agent] sweepOrphanCH: sparing pid=%d sbx=%s (recovery pending)", pid, sandboxID)
+			continue
+		}
+		// Mid UFFD prefault: hold it back a round rather than block the sweep
+		// (chkill_prefault.go).
+		if deferOrphanKill(pid, filepath.Dir(apiSock), time.Now()) {
 			continue
 		}
 		// Not in DB / not recovered — reap it.
@@ -231,15 +237,38 @@ func containsPid(pids []int, pid int) bool {
 }
 
 func killCHAndWait(cmd *exec.Cmd, jailDir string) (survivors []int) {
+	// Before ANY signal (SIGTERM ends CH just as surely): an ondemand restore
+	// still prefaulting is paused and waited for, bounded (chkill_prefault.go).
+	// This one gate covers every teardownVM caller (stop, delete, failed
+	// resume/restore, guest-not-ready, boot watchdog) and reapStaleVM.
+	awaitUFFDPrefaultBeforeKill(jailDir, func() bool {
+		if cmd != nil && cmd.Process != nil {
+			return chPidAlive(cmd.Process.Pid)
+		}
+		return len(liveCHPidsForJail(jailDir)) > 0
+	})
+	defer func() {
+		if len(survivors) == 0 {
+			clearUFFDSessionMarker(jailDir) // the session is over
+		}
+	}()
 	if cmd != nil && cmd.Process != nil {
 		pid := cmd.Process.Pid
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		done := make(chan struct{})
-		go func() { chProcessWait(cmd.Process); close(done) }()
+		// Captured here: the reap goroutine can outlive this call (a wedged
+		// exit is abandoned below), and must not load the package var after a
+		// test restores it.
+		wait := chProcessWait
+		go func() { wait(cmd.Process); close(done) }()
 		select {
 		case <-done:
 		case <-time.After(chTermGrace):
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			// Followed off this path (ch_stuck_exit.go): one still here
+			// chStuckExitAfter from now is reported and alerted, even if the
+			// agent restarts meanwhile (its start scan finds it again).
+			watchKilledCHExit(filepath.Base(jailDir), pid)
 			// Wait for the reap, but not forever. A hypervisor restored with
 			// memory_restore_mode=ondemand can deadlock in its OWN exit: every
 			// thread parks in exit_mm waiting for mmap_lock to read, uffd-handler
@@ -282,7 +311,8 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) (survivors []int) {
 	// entry has cmd == nil and never reaches it, so this is the only proof
 	// those paths get — and teardownVM must not release an address on a
 	// process that is still running.
-	for _, pid := range killCHForJailVerified(jailDir) {
+	for _, pid := range killCHForJailPids(jailDir) { // gated above already
+		watchKilledCHExit(filepath.Base(jailDir), pid)
 		if !containsPid(survivors, pid) {
 			survivors = append(survivors, pid)
 		}
@@ -399,6 +429,7 @@ func sweepUnusedTemplateRootfs() {
 			continue
 		}
 		_ = os.Remove(rootfsPath + ".manifest-etag")
+		cas.RemoveTemplateSeed(rootfsPath)
 		removeTemplateVariants(rootfsPath) // template_pregrow.go
 		evicted++
 		log.Printf("[template-evict] %s last-touched=%s (>%dh) → rootfs.ext4 removed (chunks kept for re-materialize)",
@@ -577,6 +608,9 @@ func liveCHPidsForJail(jailDir string) []int {
 		if err != nil || pid <= 0 {
 			continue
 		}
+		if !procMayBeCH("/proc", e.Name()) {
+			continue // comm rules it out without touching its memory (procread.go)
+		}
 		b, err := procCmdline(e.Name())
 		if err != nil || len(b) == 0 {
 			continue // exited mid-scan, a zombie awaiting reap, or wedged inside its own exit (procread.go)
@@ -608,6 +642,20 @@ func liveCHPidsForJail(jailDir string) []int {
 //
 // Returns nil when everything died, which is the overwhelmingly common case.
 func killCHForJailVerified(jailDir string) []int {
+	if len(liveCHPidsForJail(jailDir)) == 0 {
+		return nil
+	}
+	awaitUFFDPrefaultBeforeKill(jailDir, func() bool { return len(liveCHPidsForJail(jailDir)) > 0 })
+	survivors := killCHForJailPids(jailDir)
+	if len(survivors) == 0 {
+		clearUFFDSessionMarker(jailDir)
+	}
+	return survivors
+}
+
+// killCHForJailPids is killCHForJailVerified without the prefault gate, for a
+// caller that has already passed it.
+func killCHForJailPids(jailDir string) []int {
 	pids := liveCHPidsForJail(jailDir)
 	if len(pids) == 0 {
 		return nil

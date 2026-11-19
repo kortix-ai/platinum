@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Platinum } from '../../packages/sdk-ts/src/index.ts';
 import { SandboxJournal } from './lifecycle.ts';
-import { matchesResult, parseResults, serialWorkflow, runUnit, type RunInput } from './run.ts';
+import { contextStatus, matchesResult, parseResults, serialWorkflow, runUnit, type RunInput } from './run.ts';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -15,12 +15,16 @@ test('lost create response recovers the SAME idempotency key across restart, the
   const j = journal();
   const keys: string[] = [], deleted: string[] = [];
   let attempts = 0;
-  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (async (url, init) => {
+  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', retries: 0, fetch: (async (url, init) => {
     if (init!.method === 'POST') {
       expect(j.pending()).toHaveLength(1); // journal is durable before the API writes
       keys.push((init!.headers as Record<string, string>)['idempotency-key']);
       if (++attempts === 1) throw new Error('socket closed after commit');
-      return json({ id: 'sbx_recovered', api_url: 'https://region.invalid' });
+      // The owning region is a name under the API's domain, as in production
+      // (api.platinum.dev -> us-east.api.platinum.dev). The SDK no longer pins
+      // a bearer to an unrelated host such as the old `region.invalid`
+      // (security review 2026-10-22, packages/sdk-ts/src/origin.ts).
+      return json({ id: 'sbx_recovered', api_url: 'https://us-east.api.invalid' });
     }
     if (init!.method === 'GET') return json({ rows: [], has_more: false });
     deleted.push(String(url)); return json({ state: 'stopping' });
@@ -30,13 +34,13 @@ test('lost create response recovers the SAME idempotency key across restart, the
   const restarted = new SandboxJournal(j.dir);
   expect(await restarted.recover(pt)).toBe(1);
   expect(keys).toEqual([lease.key, lease.key]);
-  expect(deleted).toEqual(['https://region.invalid/v1/sandboxes/sbx_recovered']);
+  expect(deleted).toEqual(['https://us-east.api.invalid/v1/sandboxes/sbx_recovered']);
   expect(restarted.pending()).toEqual([]);
 });
 
 test('periodic recovery leaves active jobs alone', async () => {
   const j = journal();
-  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (() => { throw new Error('unexpected API call'); }) as unknown as typeof fetch });
+  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', retries: 0, fetch: (() => { throw new Error('unexpected API call'); }) as unknown as typeof fetch });
   j.begin(pt, { template: 'shared' });
   expect(await j.recover(pt)).toBe(0);
   expect(j.pending()).toHaveLength(1);
@@ -44,7 +48,7 @@ test('periodic recovery leaves active jobs alone', async () => {
 
 test('delete exhaustion stays in the ledger and succeeds on later recovery', async () => {
   const j = journal(); let fail = true, deletes = 0;
-  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (async (_, init) => {
+  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', retries: 0, fetch: (async (_, init) => {
     if (init!.method === 'POST') return json({ id: 'sbx_retry' });
     deletes++;
     return fail ? json({ code: 'unavailable', error: 'offline' }, 503) : json({ code: 'sandbox_not_found' }, 404);
@@ -58,7 +62,7 @@ test('delete exhaustion stays in the ledger and succeeds on later recovery', asy
 
 test('a stale create key is already deleted; unrelated create 404 is not cleanup proof', async () => {
   const j = journal(); let stale = false, first = true;
-  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (async (_, init) => {
+  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', retries: 0, fetch: (async (_, init) => {
     if (first) { first = false; throw new Error('lost create response'); }
     return init!.method === 'GET' ? json({ rows: [], has_more: false }) : stale ? json({ code: 'idempotency_key_stale' }, 409) : json({ code: 'template_not_found' }, 404);
   }) as typeof fetch });
@@ -75,7 +79,7 @@ test('a stale create key is already deleted; unrelated create 404 is not cleanup
 
 test('definite no-capacity refusal never creates a sandbox just to clean it up', async () => {
   const j = journal(); let calls = 0;
-  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (async () => {
+  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', retries: 0, fetch: (async () => {
     calls++; return json({ error: 'no capacity', code: 'unavailable' }, 503);
   }) as unknown as typeof fetch });
   const lease = j.begin(pt, { template: 'shared' });
@@ -94,7 +98,7 @@ test('a journal cannot delete against a different API environment', async () => 
 
 function rig(opts: { failClone?: boolean; failDelete?: boolean; bootFailed?: boolean; oldApi?: boolean; hangClone?: boolean; cancelOnCreate?: AbortController; result?: string } = {}) {
   const j = journal(), calls: Array<{ method: string; path: string; filePath: string | null; body: any }> = [];
-  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (async (url, init) => {
+  const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', retries: 0, fetch: (async (url, init) => {
     const path = new URL(String(url)).pathname;
     const method = init?.method ?? 'GET';
     let body: any; try { body = JSON.parse(String(init?.body)); } catch { body = String(init?.body ?? ''); }
@@ -239,4 +243,17 @@ test('the real clone shell clears all temporary Git auth configuration before ch
   const result = Bun.spawnSync(['bash', '-c', script]);
   expect(result.stderr.toString()).toBe(''); expect(result.exitCode).toBe(0);
   expect(result.stdout.toString()).toContain('fixture');
+});
+
+test('a job its if left out of a passing run reports a skip, not an error', () => {
+  const job = (result: string) => ({ job: 'x', name: 'Quality/x', matrix: {}, result });
+  // api-coverage on a push: no result, and the rest of the run passed.
+  expect(contextStatus({ ok: true }, 'api-coverage', [], 12).state).toBe('success');
+  expect(contextStatus({ ok: true }, 'api-coverage', [], 12).desc).toStartWith('skipped');
+  // No result because the run broke is still an error.
+  expect(contextStatus({ ok: false, error: 'act exited 1' }, 'api-coverage', [], 12).state).toBe('error');
+  expect(contextStatus({ ok: true, cancelled: true }, 'x', [job('success')], 1).state).toBe('error');
+  expect(contextStatus({ ok: true }, 'x', [job('failure'), job('success')], 1).state).toBe('failure');
+  expect(contextStatus({ ok: true }, 'x', [job('skipped')], 1).state).toBe('success');
+  expect(contextStatus({ ok: false }, '*', [], 1).state).toBe('failure');
 });

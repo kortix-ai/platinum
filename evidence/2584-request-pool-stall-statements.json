@@ -1,0 +1,76 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "request-pool-stall-statements",
+ "pr": 2584,
+ "commit": "a4ab9e6d383a65039003b2150fe5288a0ae72436",
+ "claim": "Three background reads that stalled prod's request pool (reaper, audit action, prewarm) read only their own rows through new indexes; plan guards fail without them.",
+ "metrics": [
+  {
+   "name": "synthetic prod-shaped reaper UPDATE (6,100 live mounts, 221k sandboxes): pages read from disk",
+   "unit": "pages",
+   "before": 7554,
+   "after": 767,
+   "n": 1,
+   "where": "local",
+   "source": "postgres:16 throwaway container, EXPLAIN (ANALYZE, BUFFERS) of vol/gc.ts reapDeletedSandboxMounts before and after sandboxes_deleted_id_idx (80 ms -> 17.6 ms)"
+  },
+  {
+   "name": "prod: prewarm template-command read, 30 min of its 2 h window, cold",
+   "unit": "ms",
+   "before": 1096,
+   "after": null,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-03T16:25Z/2026-11-03T16:35Z",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS): Index Scan host_cmd_created_idx, 3,444 rows removed by the op filter for 40, 1,777 pages from disk; the full window ran 9.7 s at 16:17 ([db.silent]). After: needs the index on prod; plan guard locally"
+  },
+  {
+   "name": "prod: [db.silent] reports of these three reads still running past 5 s",
+   "unit": "reports",
+   "before": 19,
+   "after": null,
+   "n": 34,
+   "where": "prod",
+   "window": "2026-11-03T10:10Z/2026-11-03T16:10Z",
+   "source": "journalctl -u 'platinum-control-plane@*' (read-only) | grep '[db.silent]' 'server reports it active', 2026-11-03 10:10-16:40: reapDeletedSandboxMounts 11 (to 11.4 s), pool_exceeded count 4 (to 8.0 s), prewarm template-command read 4 (to 9.7 s). subimageInRange (19 more, to 14.2 s) is #2582's"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/vol/stallReadIndexes.int.test.ts (3)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/stallReadIndexes.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the migration files held back the guards fail: the reaper UPDATE plans through sandboxes_pkey, the audit count through audit_org_time_idx with action filtered per row, the prewarm read through host_cmd_created_idx with op filtered per row (0/2 without the first two, 2/3 without the third); with them 3/3"
+  },
+  {
+   "id": "src/vol/subimageInRange.int.test.ts (6)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/subimageInRange.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pins subimageInRange's answers (newest in range, older than many commits, beforeSeq, side commits, expired, never derived); passes against #2582's query, which fixed that read"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "a4ab9e6d383a65039003b2150fe5288a0ae72436",
+   "result": "pass",
+   "detail": "plan guards fail without each migration, 3/3 with; subimageInRange 6/6 and driveSubimageFallback 10/10 on main's query; migration lint clean (226 files)",
+   "source": "cd apps/api && bun test per file; bun src/db/lint-migrations.ts; bunx tsc --noEmit -p ."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "runs on the staging candidate that carries it"
+  },
+  {
+   "what": "the index plans on prod",
+   "why": "the indexes do not exist there until the migration runs; checked on a synthetic prod-shaped table at random_page_cost 1.1 and by the plan guards; to be read back with EXPLAIN after deploy"
+  }
+ ],
+ "rollback": "Revert the squash commit on main and promote it. The three indexes are expand-only; drop them with DROP INDEX CONCURRENTLY if wanted."
+}

@@ -1,0 +1,1 @@
+ALTER TABLE "volume_drive_log" ADD COLUMN "commit_sub_path" text DEFAULT '' NOT NULL;

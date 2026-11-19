@@ -11,7 +11,7 @@
 // reached by pinning search_path on a single-connection client, so it never
 // reads or writes the ambient dev database.
 
-import { expect, mock, beforeAll, afterAll, beforeEach, describe } from 'bun:test';
+import { expect, mock, afterAll, beforeEach, describe } from 'bun:test';
 import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { url } from './db/client';

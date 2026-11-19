@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 const (
@@ -45,6 +47,21 @@ func (m *Materializer) ScheduleTemplateCompaction(templateID, rootfsPath string)
 // if this path was already checked or compacted during this agent lifetime.
 func (m *Materializer) startTemplateCompaction(templateID, rootfsPath string, lowerIO func() (bool, func())) {
 	m.enqueueTemplateCompaction(templateID, rootfsPath, lowerIO, true)
+}
+
+// compactsAfterPublish reports whether a finished materialize queues the file it
+// published for compaction. Only a template's own cached rootfs qualifies.
+//
+// template.patch materializes its source into a private scratch file and then
+// rewrites that file in place with debugfs and e2fsck. Compacting it copies the
+// file while those writes land and renames the copy over the path, so a write
+// that lands after its range was verified would ship the new template without
+// its patch. Prod, 7 days to 2026-11-14: 18 patch scratch files were queued, 16
+// were stopped only by the byte verification ("failed at offset 0"), none were
+// useful, and each one read and wrote up to 20 GiB for a file deleted seconds later.
+func compactsAfterPublish(ctx context.Context) bool {
+	l := chunkclass.From(ctx)
+	return l.Class == chunkclass.Template && l.Cause != chunkclass.CausePatch
 }
 
 // compactionEnabled gates the feature per host so it can roll out canary-first:

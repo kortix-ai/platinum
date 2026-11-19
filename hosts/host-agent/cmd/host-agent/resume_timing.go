@@ -17,6 +17,8 @@ import (
 // stable surface used to compare cold fetch and resume phases across storage
 // tiers without changing the restore path itself.
 type resumePhaseRecorder struct {
+	event        string // "platinum.host_resume_timing" or "platinum.host_stop_timing"
+	logTag       string // the log line's [tag]
 	operation    string
 	sandboxID    string
 	mode         string
@@ -61,6 +63,8 @@ type resumeTimingEvent struct {
 func newResumePhaseRecorder(operation, sandboxID, firstPhase string) *resumePhaseRecorder {
 	now := time.Now()
 	return &resumePhaseRecorder{
+		event:       "platinum.host_resume_timing",
+		logTag:      "resume-timing",
 		operation:   operation,
 		sandboxID:   sandboxID,
 		startedAt:   now,
@@ -70,6 +74,18 @@ func newResumePhaseRecorder(operation, sandboxID, firstPhase string) *resumePhas
 		logicalB:    make(map[string]int64),
 		tiers:       make(map[string]*cas.MaterializeStats),
 	}
+}
+
+// newStopPhaseRecorder times one stop the same way: fixed phase names and
+// durations, one "[stop-timing]" event per pauseAndSave whatever it returns.
+// Mode starts "disk_only" and becomes "memory_snapshot" once the hypervisor is
+// asked for the memory image.
+func newStopPhaseRecorder(sandboxID, firstPhase string) *resumePhaseRecorder {
+	r := newResumePhaseRecorder("stop_snapshot", sandboxID, firstPhase)
+	r.event = "platinum.host_stop_timing"
+	r.logTag = "stop-timing"
+	r.mode = "disk_only"
+	return r
 }
 
 func (r *resumePhaseRecorder) begin(phase string) {
@@ -137,7 +153,7 @@ func (r *resumePhaseRecorder) emit(err error) {
 		}
 	}
 	event := resumeTimingEvent{
-		Event:        "platinum.host_resume_timing",
+		Event:        r.event,
 		Version:      2,
 		Operation:    r.operation,
 		SandboxID:    r.sandboxID,
@@ -157,10 +173,10 @@ func (r *resumePhaseRecorder) emit(err error) {
 	}
 	b, marshalErr := json.Marshal(event)
 	if marshalErr != nil {
-		log.Printf("[resume-timing] marshal failed operation=%s", r.operation)
+		log.Printf("[%s] marshal failed operation=%s", r.logTag, r.operation)
 		return
 	}
-	log.Printf("[resume-timing] %s", b)
+	log.Printf("[%s] %s", r.logTag, b)
 }
 
 func nonNegativeMilliseconds(d time.Duration) int64 {

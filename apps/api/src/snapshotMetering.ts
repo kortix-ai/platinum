@@ -39,9 +39,9 @@ const GIB = 1024 * 1024 * 1024;
 // Longest interval one settlement bills. Time the cursor did not move through
 // (metering off, a stalled leader) is forgiven past this, the same idea as the
 // uptime sampler's MAX_SAMPLE_SECS, instead of back-billing all of it at once.
-export const MAX_SNAPSHOT_SETTLE_MS = 3600_000;
+const MAX_SNAPSHOT_SETTLE_MS = 3600_000;
 
-export type SnapshotSettleCtx = { enforced: (orgId: string) => boolean; accumulators: boolean; price: number };
+type SnapshotSettleCtx = { enforced: (orgId: string) => boolean; accumulators: boolean; price: number };
 
 /** The pricing context, or null when nothing may be metered right now. */
 export async function snapshotSettleCtx(orgIds: Iterable<string>): Promise<SnapshotSettleCtx | null> {

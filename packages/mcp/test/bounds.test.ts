@@ -5,7 +5,7 @@
 import { describe, it, expect } from 'bun:test';
 import { Platinum } from '@platinum-dev/sdk';
 import { connectServer, callTool, routeMock, type Route } from './helpers.js';
-import { ALL_PERMISSIONS } from '../src/server.js';
+import { ALL_PERMISSIONS, MAX_TOOL_INPUT_ELEMENTS } from '../src/server.js';
 
 const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: f });
 const S = 'sbx1';
@@ -148,5 +148,32 @@ describe('T3.5 / T3.6 public-expose gate', () => {
     expect(res.text).toContain('25565-x.sbx.test:20000');
     expect(m.calls.find((c) => c.method === 'POST' && c.path.endsWith('/expose'))!.body).toEqual({ port: 25565, protocol: 'tcp' });
     await b.close();
+  });
+});
+
+describe('T3.x tool input element cap (GHSA-46jr-4wx8-v453)', () => {
+  // The env map's "≤ 64 vars" refine only runs after zod has walked every key,
+  // so without the SDK's element cap one call inside the body limit could make
+  // the server validate millions of entries. The cap refuses the call before
+  // any schema runs.
+  const envOf = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`K${i}`, 'v']));
+
+  it(`refuses a call with more than ${MAX_TOOL_INPUT_ELEMENTS} elements before validating it`, async () => {
+    const m = routeMock([]);
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
+    const res = await callTool(client, 'sandbox_create', { env: envOf(MAX_TOOL_INPUT_ELEMENTS + 1) });
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain(`more than the maximum of ${MAX_TOOL_INPUT_ELEMENTS} elements`);
+    expect(m.calls.length).toBe(0);
+    await close();
+  });
+
+  it('a legitimate call (64 env vars) is not touched by the cap', async () => {
+    const m = routeMock([]);
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
+    const res = await callTool(client, 'sandbox_create', { env: envOf(64) });
+    expect(res.text).not.toContain('maximum of');
+    expect(m.calls.length).toBeGreaterThan(0); // got past validation to the SDK
+    await close();
   });
 });

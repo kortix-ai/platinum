@@ -31,11 +31,23 @@ Two connection strings:
 Reads never change. Writes to global tables are the whole job:
 
 - `db/ownership.lint.test.ts` fails on any `db.insert|update|delete(<globalTable>)` in source that is not `dbGlobal`, minus a shrinking allowlist (the billing settlement paths that mix regional and global writes in one transaction — see *Open*).
+- Better Auth's drizzle adapter takes one handle for reads and writes, so it is given `routeGlobalWrites(db, dbGlobal)` (`db/globalWrites.ts`): reads on `db`, writes to global tables through `dbGlobal`. Without it every sign-in, sign-up, org change and the day-old session refresh inside `getSession` failed 42501 on us-east.
+- A regional row and its global credential (host delete, cache-node disable/delete/register) write the credential through `inGlobalHalf(tx, fn)` (`db/global.ts`): the caller's own transaction in one database; on a regional control plane its own `dbGlobal` transaction, committed before the regional one, so a partial failure leaves a revoked key on a live row (retryable), never a live key on a deleted row.
 - On a regional database the global copies carry REVOKEd write grants for the application role (`bun scripts/regional-grants.ts revoke <role> | psql <regional>`), so a misrouted write fails loudly instead of forking the data. The application role must not be the table owner or a superuser for this to bite (on the rig: `platinum_app`, not `platinum_admin`).
 
 ## Replication
 
 Home database: `CREATE PUBLICATION pt_global FOR TABLE <global tables>` (list from `scripts/regional-grants.ts`), replica identity FULL on tables without a primary key. Regional database: `CREATE SUBSCRIPTION pt_regional_<region> ... PUBLICATION pt_global`. The subscription applies as its owner, not the application role, so the REVOKEs do not affect it. Requires `wal_level = logical` on the publisher.
+
+**Adding a global table later** is an operator step, and its order matters:
+
+1. The table exists on every regional database (its migration has run there).
+2. On the home database: `ALTER PUBLICATION pt_global ADD TABLE <table>`.
+3. On each regional database: `ALTER SUBSCRIPTION <subscription> REFRESH PUBLICATION` (copies the existing rows, then streams), then re-run `scripts/regional-grants.ts revoke <app-role>` so the copy is read-only.
+
+Doing step 2 before step 1 stops that region's whole subscription, `api_keys` included, with `logical replication target relation "public.<table>" does not exist` until the table appears (reproduced on Postgres 16). Step 3 is needed because a refresh is what adds the table to the subscription.
+
+`auth_invalidations` (credential-cache invalidations, `apps/api/src/authInvalidation.ts`) is such a table. Until it is published, a regional control plane learns of a key revoked or a member removed in another region only through the 30 s auth-cache TTL, and logs the `auth.invalidation.unreplicated` capability loss at startup. Once it is published, the revoke and its invalidation row apply in one replica transaction, and the regional cache drops the credential within about one poll (1 s) of the replica applying the revoke.
 
 PlanetScale Postgres documents publications and replication slots (outbound). It does not document acting as a subscriber. Until that is confirmed with them, the regional database must be one that can run `CREATE SUBSCRIPTION` (RDS/Aurora, Neon, Crunchy, self-managed). Fallback if a subscriber is impossible: read global tables through `dbGlobal` with the existing caches (auth, templates, config, webhooks), at one home round trip per cache miss.
 

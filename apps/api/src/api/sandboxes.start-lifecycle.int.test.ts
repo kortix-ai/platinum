@@ -13,13 +13,14 @@
 //   - clients that posted /start while the box was 'starting' got 409.
 // The host agent is a stand-in: commands complete through the real queue.
 
-import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { enforceAutoArchive } from '../reconciler';
 import { sandboxesRoute } from './sandboxes';
+import * as hostCommandPolicy from '../hostCommandPolicy';
 
 // Read per call by /start's relocation wait; shortens the 45 s inline budget.
 process.env.PT_RELOCATION_INLINE_WAIT_MS = '300';
@@ -339,5 +340,38 @@ describe('P4 relocation survives the inline wait', () => {
     await completeOpen(tgt, 'sandbox.fetch_snap', 'done');
     const [r2] = (await selectStuckTransitionRows(id)) as any[];
     expect(r2.claim_fresh).toBe(false);
+  });
+});
+
+describe('P5 a start that fails before it queues anything gives its claim back', () => {
+  // Prod 2026-11-03 17:00:55: a dropped database connection answered a /start
+  // 503 after its claim and before its command; the box sat 'starting' with
+  // nothing queued for 1 min 43 s, until the reconciler reset it.
+  const dropped = () => Object.assign(new Error('write CONNECTION_CLOSED eu-central-1.pg.psdb.cloud:5432'), { code: 'CONNECTION_CLOSED' });
+
+  dbTest('a stopped box: back to stopped at once, nothing queued, and the retry starts it', async () => {
+    const h = await host(family());
+    const id = await casBox(h, 'stopped');
+    const spy = spyOn(hostCommandPolicy, 'prepareHostCommand').mockImplementation(() => { throw dropped(); });
+    let failed: Response;
+    try { failed = await start(id); } finally { spy.mockRestore(); }
+    expect(failed.status).toBe(500); // this app has no onError; prod's apiOnError answers 503 'database connection reset, retry'
+    expect((await row(id)).state).toBe('stopped');
+    expect(await ops(h)).not.toContain('sandbox.start');
+    const again = await start(id, '?wait_for_state=running&wait_timeout_ms=200');
+    expect([200, 202]).toContain(again.status);
+    expect(await ops(h)).toContain('sandbox.start');
+  });
+
+  dbTest('an archived box: back to archived, not stopped, when the unarchive could not be queued', async () => {
+    const h = await host(family());
+    const id = await casBox(h, 'archived');
+    await pg!`UPDATE sandboxes SET archive_s3_key = ${`archives/${id}.tar.zst`} WHERE id = ${id}`;
+    const spy = spyOn(hostCommandPolicy, 'enqueueHostCommand').mockImplementation(async () => { throw dropped(); });
+    let failed: Response;
+    try { failed = await start(id); } finally { spy.mockRestore(); }
+    expect(failed.status).toBe(500);
+    expect((await row(id)).state).toBe('archived');
+    expect(await ops(h)).not.toContain('sandbox.unarchive');
   });
 });

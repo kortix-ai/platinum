@@ -55,6 +55,8 @@ func maybeRunLegacyEntry() {
 		os.Exit(0)
 	case "--legacy-swap":
 		os.Exit(runLegacySwap(os.Args[2:], os.Stdout))
+	case "--reseed":
+		os.Exit(runReseedExec(os.Args[2:], os.Stdout))
 	case "--legacy-swap-run":
 		runLegacySwapChild(os.Args[2:])
 		os.Exit(0)

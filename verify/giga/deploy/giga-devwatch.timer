@@ -1,0 +1,8 @@
+[Unit]
+Description=giga eval: check Dev's deployed version every 10 min (a new one starts the regression run)
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=30
+Persistent=false
+[Install]
+WantedBy=timers.target

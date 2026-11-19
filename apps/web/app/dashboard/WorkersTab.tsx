@@ -8,6 +8,7 @@
 // serving the worker with their state and actions. Nothing here asks anyone
 // to type a version.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { InlineError } from '@/components/inline-error';
 const h = React.createElement as any;
 
 /** Newest first; the active version wins a tie so it is never buried. */
@@ -19,7 +20,9 @@ export function orderVersions(versions: any[]): any[] {
 /** What an activation means for the cells that are running right now. */
 export function activationHint(name: string, r: any): string {
   const n = Array.isArray(r?.cells) ? r.cells.length : 0;
+  // restart_required is true only from a control plane older than celld 0.6.
   if (r?.restart_required && n) return `${name} → ${r.version} — restart ${n} cell${n === 1 ? '' : 's'} to load it (celld reads the version at boot)`;
+  if (n) return `${name} → ${r?.version} — ${n} running cell${n === 1 ? '' : 's'} adopt${n === 1 ? 's' : ''} it within 30 s`;
   return `${name} → ${r?.version}`;
 }
 
@@ -88,6 +91,11 @@ export function detailTabs(o: { isCell: boolean; mobile: boolean }): { id: strin
 }
 /** The tab a freshly opened drawer shows: the details on a phone, else the thing the box is for. */
 export const defaultDetailTab = (o: { isCell: boolean; mobile: boolean }): string => (o.mobile ? 'overview' : o.isCell ? 'logs' : 'terminal');
+
+/** The tab to show: the one asked for when this box has it, else the default. */
+export function resolveDetailTab(wanted: string | null, o: { isCell: boolean; mobile: boolean }): string {
+  return wanted && detailTabs(o).some((t) => t.id === wanted) ? wanted : defaultDetailTab(o);
+}
 
 /** Whether a 409's `state` is one the start action can act on. */
 export const canStartFrom = (state: any) => ['stopped', 'archived'].includes(String(state ?? 'stopped'));
@@ -280,7 +288,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
   const emptyRow = (cols: number, text: any) => h('tr', null, h('td', { colSpan: cols, className: 'py-8 text-center text-zinc-500 text-[12px]' }, text));
 
   const body = h('div', null,
-    err ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err) : null,
+    h(InlineError, { msg: err, busy: !!busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }),
     detail === null
       ? h('div', { className: 'space-y-3 py-1' }, skelLine(260), skelLine(200), skelLine(180), skelLine(220))
       : h('div', null,
@@ -350,7 +358,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
       : null,
 
     detail?.version && running > 0
-      ? h('div', { className: 'mt-4 text-[11px] text-zinc-600' }, 'celld 0.3.0 reads the active version when a cell boots: after activating a new version, stop and start the cells above to load it.')
+      ? h('div', { className: 'mt-4 text-[11px] text-zinc-600' }, 'Running cells adopt the active version within 30 s, without a restart. A cell created on a template older than celld 0.6 loads it only when it boots.')
       : null,
   );
   return h(Drawer, { title: 'Worker details', subtitle: name, onClose, width: 'min(980px, 92vw)' }, body);
