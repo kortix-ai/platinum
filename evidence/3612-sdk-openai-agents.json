@@ -3,7 +3,7 @@
  "feature": "sdk-openai-agents",
  "pr": 3612,
  "commit": "7312fb92e6b962f6ce046d63382bfbc8394e550a",
- "claim": "OpenAI Agents SDK, LangChain Deep Agents and Pydantic AI run their agent tools on Platinum: lane checks pass on Dev for all three (0 before: no providers).",
+ "claim": "OpenAI Agents SDK, LangChain Deep Agents, Pydantic AI and Google ADK run their agent tools on Platinum: lane checks pass on Dev for all four (0 before).",
  "metrics": [
   {
    "name": "provider session steps passing on Dev (exec, 1 s timeout, write/read, persist, hydrate)",
@@ -69,6 +69,15 @@
    "n": 40,
    "where": "dev",
    "source": "pydantic-ai's own conformance suite against PlatinumSandboxBackend on api-dev (logs scratchpad live/final_conformance.log); the 40th rule skips because pt-base runs as root"
+  },
+  {
+   "name": "Google ADK agent tool calls executed in a Platinum sandbox (scripted BaseLlm)",
+   "unit": "tool calls",
+   "before": 0,
+   "after": 5,
+   "n": 5,
+   "where": "dev",
+   "source": "adk-live scripts on api-dev, sbx_01M7T98QCFANRB7SXG38F4AF88: an ADK Agent with PlatinumPlugin on the App made 5 tool calls ('hi from an ADK agent on linux'); runner.close() deleted the sandbox in 0.11 s; EnvironmentToolset's WriteFile/EditFile/ReadFile/Execute ran in sbx_01M7T98RNN233749RB3XV7B5KY"
   }
  ],
  "tests": [
@@ -127,6 +136,22 @@
    "result": "pass",
    "fails_without_change": true,
    "without_change": "with pydantic_ai.py removed: 1 error during collection"
+  },
+  {
+   "id": "verify/giga/checks_compat_adk.py::compat.adk_plugin",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_ADK_PY=/opt/giga-sdk/adk/bin/python GIGA_TARGETS=targets.json python3 -I giga.py run --target dev --check compat.adk_plugin (venv from requirements-adk.txt with --require-hashes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "run 20261119T161226-019bbc with adk.py removed: FAIL, ModuleNotFoundError, no sandbox created"
+  },
+  {
+   "id": "packages/sdk-py/tests/test_adk.py",
+   "kind": "unit",
+   "command": "cd packages/sdk-py && python -m pytest -q with all four extras: 353 passed, 1 skipped (28 in test_adk.py)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with adk.py removed: 1 error during collection"
   }
  ],
  "eval": [
@@ -157,6 +182,13 @@
    "result": "pass",
    "detail": "dev run 20261119T153420-23772e: compat.pydantic_ai_backend PASS, 6.2 s, execute 69 ms, 1 sandbox created and deleted",
    "source": "verify/giga/giga.py on the PTXP box, worktree feat/sdk-py-deepagents (the #3612 branch), venv built from requirements-pydantic-ai.txt with --require-hashes"
+  },
+  {
+   "kind": "giga",
+   "commit": "f222546b86f7040bf6b05d5d28edc66840d5c7ed",
+   "result": "pass",
+   "detail": "dev run 20261119T161953-60d52d: compat.adk_plugin PASS, 5.7 s, execute 127 ms, 1 sandbox created and deleted",
+   "source": "verify/giga/giga.py on the PTXP box, worktree feat/sdk-py-adk on the #3612 head, venv built from requirements-adk.txt with --require-hashes"
   }
  ],
  "not_measured": [
