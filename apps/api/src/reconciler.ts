@@ -63,7 +63,7 @@ import {
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
-import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks } from './config';
+import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks, cellRuntimeEnabled, cellRuntimeOrgs } from './config';
 import { SANDBOX_PINS_TEMPLATE } from './templatePins';
 import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
@@ -4450,6 +4450,20 @@ export async function restorePhantomReaped(): Promise<void> {
  */
 export async function recreateHostManagedReaped(): Promise<void> {
   if (TEMPLATE_RECOVERABLE_RUNTIMES.length === 0) return;
+  // Only orgs that have the cell runtime. Every other path that boots a cell
+  // asks cellRuntimeEnabled (create, /start, /resume, POST /:id/recreate); this
+  // one did not, so an org whose Workers an operator turned off got its cells
+  // booted again by the next host loss (2026-11-18 review). Its cells stay
+  // failed-start; turned back on within the reap window, the next pass recreates
+  // them. In the query, not a skip in the loop: 20 rows of an org that is off
+  // would fill the LIMIT on every pass and hold back every other org's recovery.
+  const orgs = cellRuntimeOrgs();
+  if ('only' in orgs && orgs.only.length === 0) return;
+  const orgScope = 'only' in orgs
+    ? sql`AND s.org_id IN (${sql.join(orgs.only.map(o => sql`${o}`), sql`, `)})`
+    : orgs.except.length
+      ? sql`AND s.org_id NOT IN (${sql.join(orgs.except.map(o => sql`${o}`), sql`, `)})`
+      : sql``;
   const rows = await db.execute(sql`
     SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
            s.gpus, s.region, s.runtime, s.worker, s.stopped_at
@@ -4465,6 +4479,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
        AND (s.metadata->>'autoRestoredAt' IS NULL
             OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
        AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
+       ${orgScope}
      LIMIT 20
   `) as any[];
   if (!rows.length) return;
@@ -4475,6 +4490,8 @@ export async function recreateHostManagedReaped(): Promise<void> {
 
   for (const row of rows) {
     const sbxId = row.id as string;
+    // The same question per row: the config may have changed since the set was read.
+    if (!cellRuntimeEnabled(row.org_id)) continue;
     // The template first: its guest kernel bounds the hosts this can go to.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) {
