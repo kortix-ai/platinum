@@ -77,7 +77,7 @@ When the template is `ready`, create sandboxes with `template: "my-agent"`. See 
 
 ## Choose a base image
 
-The build rejects floating tags: `latest`, `lts`, `stable`, `main`, `master`, `edge`, `rolling`. Pin a version (`python:3.13-slim`) or a `@sha256:` digest.
+The build rejects floating tags: `latest`, `lts`, `stable`, `main`, `master`, `edge`, `rolling`. An image with no tag means `latest`, so `alpine` is rejected too; a registry port is not a tag (`localhost:5000/app` has none). Pin a version (`python:3.13-slim`) or a `@sha256:` digest.
 
 | Factory (TS / Python) | Base image |
 |---|---|
@@ -174,6 +174,8 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running&wait_timeout_ms=60
     }
   }'
 ```
+
+If the build refuses the spec before it starts, the create answers with that refusal: `400` with code `floating_tag_rejected` and the refused image in `rejected` for a base image without a pinned tag (see [Choose a base image](#choose-a-base-image)), and `400` with code `template_size_cap_exceeded` and `max_size_mb` for a `size_mb` over your organization's cap.
 
 If the image does not build, the create answers `422` with code `image_build_failed`, the failed `template_id`, and the last 4,000 characters of `build_logs`. Fix the step the log names and create again.
 

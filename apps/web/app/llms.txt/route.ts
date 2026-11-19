@@ -3,6 +3,8 @@
 import { source } from '@/lib/source';
 import { SITE_ORIGIN } from '@/lib/site';
 import { AUTOMATION_POLICY } from '@/lib/agent-discovery';
+import { posts } from '@/lib/blog-source';
+import { blogLlmsLines } from '@/lib/blog';
 
 export const revalidate = false;
 
@@ -33,6 +35,8 @@ export function GET() {
     const desc = (p.data as any).description ? ` — ${(p.data as any).description}` : '';
     lines.push(`- [${p.data.title ?? p.url}](${SITE_ORIGIN}${p.url})${desc}`);
   }
+  // The blog's posts, under their own heading, once one is published.
+  lines.push(...blogLlmsLines(posts, SITE_ORIGIN));
   lines.push('', 'Full corpus: /llms-full.txt');
   return new Response(lines.join('\n'), {
     headers: { 'content-type': 'text/plain; charset=utf-8' },

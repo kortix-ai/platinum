@@ -1014,19 +1014,21 @@ async function recordBills(org: string, bills: PendingBill[]): Promise<PendingBi
   for (const [at, run] of runs) {
     for (let i = 0; i < run.length; i += RECORD_PAGE) {
       const part = run.slice(i, i + RECORD_PAGE);
-      const write = async (bs: PendingBill[]) => new Set(await dbRetry(`${org} pending bill`, () => recordSweep(bs, new Date(at))));
+      const write = async (bs: PendingBill[], windowed = false) =>
+        new Set(await dbRetry(`${org} pending bill`, () => recordSweep(bs, new Date(at), { windowed })));
       try {
         const busy = await write(part);
         left.push(...part.filter((b) => busy.has(b.id)));
       } catch (e) {
-        // A page the database will not finish: one bill a statement, and a
-        // bill that still will not finish stays pending instead of failing
-        // the retry for every other bill (see the sweep's own bill loop).
+        // A page the database will not finish: one bill and six hours of its
+        // commits a statement (a catch-up too long to read whole never gets
+        // shorter by being retried), and a bill that still will not finish
+        // stays pending instead of failing the retry for every other bill
+        // (see the sweep's own bill loop).
         if (!(isInfrastructureDbError(e) || connectionReset(e))) throw e;
         for (const b of part) {
           try {
-            if (part.length === 1) throw e;
-            if ((await write([b])).has(b.id)) left.push(b);
+            if ((await write([b], true)).has(b.id)) left.push(b);
           } catch (e1) {
             if (!(isInfrastructureDbError(e1) || connectionReset(e1))) throw e1;
             console.warn(`[vol-gc] sweep ${org}: pending bill of ${b.id} did not finish (${(e1 as Error)?.message ?? e1}); still pending`);
@@ -1067,7 +1069,7 @@ export async function retryPendingSweepBills(): Promise<{ written: number; pendi
       console.warn(`[vol-gc] pending sweep bills of ${org}: ${e?.message ?? e}`);
     }
   }
-  if (out.pending) console.warn(`[vol-gc] sweep bills: ${out.pending} volume(s) still held by the meter; retried on the next tick`);
+  if (out.pending) console.warn(`[vol-gc] sweep bills: ${out.pending} volume(s) still pending (held by the meter, or not finished); retried on the next tick`);
   return out;
 }
 
@@ -1358,12 +1360,14 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
           try {
             for (const id of await dbRetry(`${org} bill`, () => recordSweep(part, sweptAt))) busy.add(id);
           } catch (e) {
-            // A page the database will not finish: one volume a statement.
+            // A page the database will not finish: one volume, and six hours
+            // of its commits, a statement. A volume whose catch-up is too long
+            // to read whole (2026-11-18: 13 days of commits, every try past
+            // statement_timeout) is billed in parts instead of never.
             if (!(isInfrastructureDbError(e) || connectionReset(e))) throw e;
             for (const one of part) {
               try {
-                if (part.length === 1) throw e;   // its own statement already failed
-                for (const id of await dbRetry(`${org} bill of ${one.id}`, () => recordSweep([one], sweptAt))) busy.add(id);
+                for (const id of await dbRetry(`${org} bill of ${one.id}`, () => recordSweep([one], sweptAt, { windowed: true }))) busy.add(id);
               } catch (e1) {
                 // A volume whose own statement the database will not finish
                 // either is left pending like a held one, never fatal to the
@@ -1392,7 +1396,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
         // Saved before the progress goes: the run is complete either way.
         await dbRetry(`${org} save pending bills`, () => savePendingBills(org, held));
         res.billPending = held.length;
-        console.warn(`[vol-gc] sweep ${org}: ${held.length} volume bill(s) held by the meter; left pending`);
+        console.warn(`[vol-gc] sweep ${org}: ${held.length} volume bill(s) left pending (held by the meter, or not finished)`);
       }
       await dbRetry(`${org} clear progress`, () => db.delete(regionState).where(eq(regionState.key, sweepProgressKey(org))));
     }

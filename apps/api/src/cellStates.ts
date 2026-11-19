@@ -17,7 +17,10 @@ export const CellStateBody = z.object({
     ok: z.boolean(),
     error: z.string().optional(),
     // The host's summary: flat scalars only (cellstate.go summarizeCelldState).
-    state: z.record(z.string().max(40), z.union([z.string().max(200), z.number(), z.boolean()])).optional(),
+    // Its keys are the host's, but a string VALUE is what the guest's celld said
+    // (deployment.version): cut to 200, never refused, or one cell blanked the
+    // report of every cell on its host, every tick (2026-11-18 review).
+    state: z.record(z.string().max(40), z.union([z.string().transform((v) => v.slice(0, 200)), z.number(), z.boolean()])).optional(),
   })).max(5000),
 });
 

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/minio/minio-go/v7/pkg/signer"
+	"net"
 )
 
 // End to end through a fake provider: what actually reaches the bucket, and
@@ -2058,4 +2059,179 @@ func TestNodePrefixIsSafeAsANodeId(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A query parameter the guest chooses must not turn its own object into
+// "protocol XML" for the gateway to buffer and rewrite. S3 ignores `list-type`
+// on an object GET and answers with the object; the gateway read the parameter
+// and rewrote whatever came back, token by token, up to 8 MiB a request: a
+// guest-stored document of nested elements cost the host agent seconds of CPU
+// and over a gigabyte of allocation per ~600-byte request (2026-11-18 review).
+func TestAnObjectGetWithListTypeIsTheObjectNotAListing(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	stored := `<ListBucketResult><Contents><Key>orgs/not-a-key</Key></Contents></ListBucketResult>` + strings.Repeat("<a>", 4096)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, stored)
+	}
+	g := newTestCellGateway(t, fp)
+	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
+	for _, q := range []string{"?list-type=2", "?list-type=2&max-keys=5"} {
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, signCellS3(t, id, "GET", "/bkt/workers/w/listing.xml"+q, time.Now().UTC(), nil))
+		if rec.Code != 200 || rec.Body.String() != stored {
+			t.Fatalf("GET object%s: HTTP %d, %d bytes; want the stored object back verbatim (%d bytes), not a rewritten listing",
+				q, rec.Code, rec.Body.Len(), len(stored))
+		}
+	}
+	// What is protocol stays protocol: ListParts, and the bucket-level listing.
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/bkt/workers/w/big.bin?uploadId=u1"},
+		{"GET", "/bkt?list-type=2&prefix=workers/w/"},
+		{"POST", "/bkt/workers/w/big.bin?uploads"},
+	} {
+		r := signCellS3(t, id, tc.method, tc.path, time.Now().UTC(), nil)
+		resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/xml"}}}
+		if !isCellS3XMLKeyResponse(r, resp) {
+			t.Fatalf("%s %s is protocol XML and must be translated", tc.method, tc.path)
+		}
+	}
+}
+
+// Only an address a cell holds gets a connection the HTTP server serves, and at
+// most cellS3MaxConnsPerSource of them. A microVM on the host reaches port
+// 18051 (the guest-input chain admits every guest), and each keep-alive it held
+// cost the agent a goroutine with no cap: enough guests exhausted the agent's
+// file descriptors (2026-11-18 review).
+func TestGatewayListenerServesOnlyCellAddressesAndCapsEach(t *testing.T) {
+	resetCellS3(t)
+	orig := cellS3MaxConnsPerSource
+	cellS3MaxConnsPerSource = 2
+	defer func() { cellS3MaxConnsPerSource = orig }()
+	raw, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := newCellS3SourceListener(raw)
+	defer ln.Close()
+	accepted := make(chan net.Conn, 16)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	dial := func() net.Conn {
+		c, err := net.Dial("tcp4", raw.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	closedByServer := func(c net.Conn) bool {
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err := c.Read(make([]byte, 1))
+		return err == io.EOF || (err != nil && !os.IsTimeout(err))
+	}
+
+	// No cell holds 127.0.0.1: refused before the server sees it.
+	stranger := dial()
+	defer stranger.Close()
+	if !closedByServer(stranger) {
+		t.Fatal("a connection from an address no cell holds was kept open")
+	}
+	select {
+	case <-accepted:
+		t.Fatal("a connection from an address no cell holds reached the HTTP server")
+	default:
+	}
+
+	// A cell holds it: served, up to the cap.
+	mustMintCellS3(t, "sbx_cell", "org_1", "127.0.0.1")
+	a, b := dial(), dial()
+	defer a.Close()
+	defer b.Close()
+	var served []net.Conn
+	for i := 0; i < 2; i++ {
+		select {
+		case c := <-accepted:
+			served = append(served, c)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("the cell's connection %d was not served", i+1)
+		}
+	}
+	over := dial()
+	defer over.Close()
+	if !closedByServer(over) {
+		t.Fatal("a third connection from one address was kept open past the cap of 2")
+	}
+	// Closing one frees its place.
+	_ = served[0].Close()
+	again := dial()
+	defer again.Close()
+	select {
+	case c := <-accepted:
+		_ = c.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("a closed connection did not give its place back")
+	}
+	_ = served[1].Close()
+}
+
+// A guest that stops reading a response (a zero TCP window) must not keep its
+// admission slot: the server has no WriteTimeout, the slot is released only
+// when the handler returns, and three orgs doing this held every slot of the
+// host (2026-11-18 review). A write that makes no progress for cellS3WriteStall
+// ends the request.
+func TestGatewayReleasesTheSlotOfAGuestThatStopsReading(t *testing.T) {
+	resetCellS3(t)
+	fp := newFakeProvider(t)
+	big := bytes.Repeat([]byte("x"), 64<<20)
+	fp.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(big)))
+		w.WriteHeader(200)
+		_, _ = w.Write(big)
+	}
+	g := newTestCellGateway(t, fp)
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	orig := cellS3WriteStall
+	cellS3WriteStall = 300 * time.Millisecond
+	defer func() { cellS3WriteStall = orig }()
+
+	id := mustMintCellS3(t, "sbx_A", "org_1", "127.0.0.1")
+	req := signCellS3(t, id, "GET", "/bkt/workers/w/big.bin", time.Now().UTC(), nil)
+	c, err := net.Dial("tcp4", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(4096) // fill the window fast
+	}
+	if err := req.Write(c); err != nil {
+		t.Fatal(err)
+	}
+	// Never read. The slot must come back on its own.
+	deadline := time.Now().Add(10 * time.Second)
+	sawHeld := false
+	for time.Now().Before(deadline) {
+		cellS3AdmitMu.Lock()
+		n := cellS3TotalFlight
+		cellS3AdmitMu.Unlock()
+		if n > 0 {
+			sawHeld = true
+		}
+		if sawHeld && n == 0 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("a guest that stopped reading still holds its admission slot after 10 s (held seen: %v)", sawHeld)
 }

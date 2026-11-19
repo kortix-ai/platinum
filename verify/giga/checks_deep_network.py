@@ -75,6 +75,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 if i < n - 1: time.sleep(gap)
             self.wfile.write(b"0\r\n\r\n"); self.wfile.flush(); return
         if p == "/ws": return self._ws()
+        if p == "/ws-proto": return self._ws(pick_last=True)
+        if p == "/ws-stream": return self._ws_stream(int(a.get("n", "256")), int(a.get("size", "65536")))
         if p == "/continuity/ws": return self._ws(identity=True)
         return self._send(404, b"no such path")
     def do_POST(self):
@@ -98,13 +100,37 @@ class H(http.server.BaseHTTPRequestHandler):
                 if not b: break
                 h.update(b); n += len(b); left -= len(b)
         self._send(200, json.dumps({"n": n, "sha256": h.hexdigest()}).encode(), "application/json")
-    def _ws(self, identity=False):
+    def _ws_accept(self, pick_last=False):
         key = self.headers.get("Sec-WebSocket-Key", "")
         if "websocket" not in (self.headers.get("Upgrade") or "").lower() or not key:
-            return self._send(400, b"not a websocket upgrade")
+            self._send(400, b"not a websocket upgrade")
+            return False
         acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         self.send_response(101); self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
-        self.send_header("Sec-WebSocket-Accept", acc); self.end_headers(); self.wfile.flush()
+        self.send_header("Sec-WebSocket-Accept", acc)
+        offered = [x.strip() for x in (self.headers.get("Sec-WebSocket-Protocol") or "").split(",") if x.strip()]
+        if pick_last and offered:
+            # A server that speaks only the client's LAST choice (graphql-ws, not graphql-transport-ws).
+            self.send_header("Sec-WebSocket-Protocol", offered[-1])
+        self.end_headers(); self.wfile.flush()
+        return True
+    def _ws_stream(self, n, size):
+        # n binary messages of `size` bytes, as fast as the socket takes them: the first 4 bytes are the
+        # index, the rest PATTERN rotated by it, so a missing, repeated or corrupted message is visible. Then "done".
+        if not self._ws_accept(): return
+        w = self.wfile
+        for i in range(n):
+            body = struct.pack(">I", i) + (PATTERN[i % 256:] + PATTERN)[:size - 4]
+            hdr = bytes([0x82]) + (bytes([126]) + struct.pack(">H", size) if size < 65536 else bytes([127]) + struct.pack(">Q", size))
+            w.write(hdr + body)
+        w.write(b"\x81\x04done"); w.flush()
+        try:
+            while self.rfile.read(1): pass
+        except OSError:
+            pass
+        self.close_connection = True
+    def _ws(self, identity=False, pick_last=False):
+        if not self._ws_accept(pick_last): return
         r, w = self.rfile, self.wfile
         while True:
             hd = r.read(2)
@@ -978,6 +1004,66 @@ def edge_websocket(ctx):
             raise Fail(f"private WebSocket with ?t= did not echo: op {op} {data[:40]!r}")
     finally:
         w3.close()
+
+
+@check("network.edge_websocket_flow", "network")
+def edge_websocket_flow(ctx):
+    """A preview WebSocket through the CP and the host edge (#3556): the client is told the subprotocol
+    the guest chose, not the first it offered; and a client that stops reading loses nothing: 1,024
+    messages of 64 KiB (64 MiB) written as fast as the guest can, held back while the client sleeps,
+    all arrive in order and intact once it reads again."""
+    sid, _ = _new(ctx)
+    _serve(ctx, sid, 8142, "ws")
+    pub = _expose(ctx, sid, 8142, public=True)
+    _need_edge(pub["url"])
+    _wait_edge(g.url_with_path(pub["url"], "hello"), what="public preview")
+    # 1. Subprotocol. Before #3556 both the CP and the edge upgraded their client before dialling on,
+    #    so Bun answered with the first protocol offered, whatever the guest picked.
+    ws = _WS(g.url_with_path(pub["url"], "ws-proto"), headers={"Sec-WebSocket-Protocol": "graphql-transport-ws, graphql-ws"})
+    try:
+        if ws.status != 101 or not ws.accept_ok():
+            raise Fail(f"WebSocket upgrade -> {ws.status}, accept {'ok' if ws.accept_ok() else 'wrong'}")
+        got = ws.headers.get("sec-websocket-protocol")
+        ctx.metric("ws_subprotocol", got)
+        if got != "graphql-ws":
+            raise Fail(f"the guest chose graphql-ws but the client was told {got!r}")
+        ws.send(b"after-protocol")
+        op, data = ws.recv()
+        if op != 1 or data != b"after-protocol":
+            raise Fail(f"echo after the protocol was chosen: op {op} {data[:40]!r}")
+    finally:
+        ws.close()
+    # 2. A client that stops reading. Before #3556 the CP and the edge could not slow the guest down:
+    #    Bun.serve held ~16 MiB for a client that was not reading and then dropped every further message.
+    n, size = 1024, 64 * 1024
+    ws = _WS(g.url_with_path(pub["url"], f"ws-stream?n={n}&size={size}"), timeout=60)
+    try:
+        if ws.status != 101:
+            raise Fail(f"stream upgrade -> {ws.status}")
+        time.sleep(8)                                   # read nothing while the guest writes as fast as it can
+        t0 = clock()
+        ws.s.settimeout(30)
+        for i in range(n):
+            try:
+                op, data = ws.recv()
+            except OSError as e:
+                raise Fail(f"messages stopped after {i} of {n} ({e}): dropped while the client was not reading")
+            if op != 2 or len(data) != size or struct.unpack(">I", data[:4])[0] != i:
+                seen = struct.unpack(">I", data[:4])[0] if op == 2 and len(data) >= 4 else None
+                raise Fail(f"message {i}: op {op}, {len(data)} bytes, index {seen}: {'a message was dropped' if seen and seen > i else 'out of order or corrupt'}")
+            if data[4:] != (PATTERN[i % 256:] + PATTERN)[:size - 4]:
+                raise Fail(f"message {i} arrived corrupted")
+        try:
+            op, data = ws.recv()
+        except OSError as e:
+            raise Fail(f"no final 'done' after {n} messages ({e})")
+        if op != 1 or data != b"done":
+            raise Fail(f"after {n} messages: op {op} {data[:20]!r}, wanted the final text 'done'")
+        ms = (clock() - t0) * 1000
+        ctx.time("ws_64mib_after_pause", ms)
+        ctx.metric("ws_stream_messages", n)
+    finally:
+        ws.close()
 
 
 # ======================================================================= tcp

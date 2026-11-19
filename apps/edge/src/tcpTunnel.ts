@@ -7,6 +7,7 @@
 // socket is connected BEFORE the edge answers 101, so a guest that is not
 // listening is an ordinary 502 rather than an accepted upgrade that dies.
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
+import type { WsBudget } from './wsBudget';
 
 // Guest → client bytes the edge holds while the client leg is backed up, and
 // client → guest bytes it holds while the guest is not reading. The guest
@@ -216,10 +217,20 @@ type GuestState = { queue: Uint8Array[]; queued: number; ending?: boolean };
 
 export function prepareTcpTunnel(
   target: TcpTunnelTarget,
-  opts: { log?: (line: string) => void; connect?: typeof Bun.connect; proxyLine?: string } = {},
+  opts: {
+    log?: (line: string) => void; connect?: typeof Bun.connect; proxyLine?: string;
+    /** Bytes queued for a guest that is not reading are charged here (wsBudget.ts), like a WebSocket's. */
+    budget?: WsBudget; sandboxKey?: string;
+  } = {},
 ): Promise<PreparedWsProxy & { drain(): void }> {
   const log = opts.log ?? ((l: string) => console.log(l));
   const connect = opts.connect ?? Bun.connect;
+  const sandboxKey = opts.sandboxKey ?? '';
+  // What this tunnel has charged to the budget; released as the guest reads it,
+  // and whatever is left when the tunnel ends.
+  let charged = 0;
+  const charge = (n: number) => { if (opts.budget && !opts.budget.take(sandboxKey, n)) return false; charged += n; return true; };
+  const uncharge = (n: number) => { const m = Math.min(n, charged); if (m > 0) { opts.budget?.give(sandboxKey, m); charged -= m; } };
   let client: ClientSocket & { send(d: Uint8Array): number } | undefined;
   let ended: { code: number; reason: string } | undefined;
   const early: Uint8Array[] = [];
@@ -250,9 +261,15 @@ export function prepareTcpTunnel(
               if (n >= bytes.byteLength) return;
               bytes = bytes.subarray(Math.max(n, 0));
             }
+            if (!charge(bytes.byteLength)) {
+              log(`[edge-tcp] sandbox ${sandboxKey || '?'} is over its memory budget — closing`);
+              // The client first: ending the guest can report its close at once.
+              endClient(1013, 'edge memory budget'); guest.end();
+              return;
+            }
             st.queue.push(bytes.slice());
             st.queued += bytes.byteLength;
-            if (st.queued > MAX_QUEUED) { log('[edge-tcp] guest not reading — closing'); guest.end(); endClient(1011, 'guest not reading'); }
+            if (st.queued > MAX_QUEUED) { log('[edge-tcp] guest not reading — closing'); endClient(1011, 'guest not reading'); guest.end(); }
           };
           resolve({
             attach(ws) {
@@ -286,12 +303,12 @@ export function prepareTcpTunnel(
           while (st.queue.length) {
             const head = st.queue[0]!;
             const n = guest.write(head);
-            if (n < head.byteLength) { st.queue[0] = head.subarray(Math.max(n, 0)); st.queued -= Math.max(n, 0); return; }
-            st.queue.shift(); st.queued -= head.byteLength;
+            if (n < head.byteLength) { const w = Math.max(n, 0); st.queue[0] = head.subarray(w); st.queued -= w; uncharge(w); return; }
+            st.queue.shift(); st.queued -= head.byteLength; uncharge(head.byteLength);
           }
           if (st.ending) guest.end();
         },
-        close() { endClient(1000, 'guest closed'); },
+        close(guest) { guest.data.queue = []; guest.data.queued = 0; uncharge(charged); endClient(1000, 'guest closed'); },
         error(_guest, e) { endClient(1011, `guest error: ${e?.message ?? e}`); },
         connectError(_guest, e) {
           if (!settled) { settled = true; reject(new Error(`guest refused ${target.hostname}:${target.port}: ${e?.message ?? e}`)); }

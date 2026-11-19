@@ -2472,6 +2472,9 @@ func reapStaleVM(sandboxID string) {
 			releaseIP((hi << 8) | lo)
 		}
 	}
+	// A cell's storage identity is bound to that address: it dies with it, as in
+	// teardownVM (2026-11-18 review).
+	releaseCellS3Identity(sandboxID)
 	// Release any GPUs the reaped VM was holding back to the pool. Without this,
 	// VFIO group stayed busy in /dev/vfio/<n> (open fd on the dead CH process)
 	// AND gpuInUse still pointed at the sandbox — so the next spawn requesting
@@ -6530,6 +6533,14 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 			delete(vmGpuAssignments, sandboxID)
 		}
 		vmGpuAssignmentsMu.Unlock()
+	}
+	// The address just went back to the pool, so a cell's storage identity
+	// (bound to it) goes too, as teardownVM's does: the next guest given the
+	// address must not inherit it. Not during a cold-boot retry, which re-binds
+	// the same identity to its next address; a later start or recreate mints it
+	// again (prepareCellStorage). 2026-11-18 review.
+	if !retrying {
+		releaseCellS3Identity(sandboxID)
 	}
 
 	// If a cold-boot retry is mid-flight for this sandbox, DON'T publish

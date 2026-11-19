@@ -1,0 +1,376 @@
+// The guest leg of a preview WebSocket (guestWebSocket.ts), against real guests:
+// Bun.serve where a well-behaved server does, a raw Bun.listen socket where the
+// guest has to misbehave in ways Bun.serve will not.
+import { test, expect, afterAll } from 'bun:test';
+import { createHash } from 'node:crypto';
+import {
+  prepareGuestWebSocket, handshakeRequest, acceptFor, ServerFrameReader, encodeClientFrame, closePayload,
+  type GuestWsTarget, type FrameEvent,
+} from './guestWebSocket';
+import { createWsBudget, type WsBudget } from './wsBudget';
+import type { ClientSocket, WsProxyData } from './wsProxy';
+
+const MiB = 1024 * 1024;
+const LIMITS = { maxMessageBytes: 16 * MiB, pendingBufferBytes: 4 * MiB };
+const settle = (ms = 150) => new Promise((r) => setTimeout(r, ms));
+async function until(cond: () => boolean, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!cond()) { if (Date.now() > end) throw new Error('timed out waiting'); await settle(10); }
+}
+
+// A budget that remembers the most it ever held.
+function watchedBudget(perSandbox = 512 * MiB, total = 4 * 1024 * MiB) {
+  const b = createWsBudget({ maxBytes: total, maxPerSandboxBytes: perSandbox });
+  let peak = 0;
+  const w: WsBudget & { peak(): number } = {
+    take(k, n) { const ok = b.take(k, n); peak = Math.max(peak, b.diagnostics().heldBytes); return ok; },
+    give: (k, n) => b.give(k, n),
+    diagnostics: () => b.diagnostics(),
+    peak: () => peak,
+  };
+  return w;
+}
+
+// The client leg as wsProxy hands it over: records what it is sent and how it closed.
+type FakeClient = ClientSocket & { sent: Array<string | number>; closed: null | [number, string]; nextSend: number[] };
+function fakeClient(): FakeClient {
+  const data: WsProxyData = { upstreamUrl: 'ws://unused/', upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
+  const c: FakeClient = {
+    data, sent: [], closed: null, nextSend: [],
+    send(d: any) { c.sent.push(typeof d === 'string' ? d : (d as Uint8Array).byteLength); return c.nextSend.shift() ?? (typeof d === 'string' ? d.length : d.byteLength); },
+    close(code = 1005, reason = '') { if (!c.closed) c.closed = [code, reason]; },
+  } as any;
+  return c;
+}
+
+// ── well-behaved guests: Bun.serve ────────────────────────────────────────────
+const seen = { extensions: [] as (string | null)[], messages: [] as string[], closeCodes: [] as number[], pongs: 0, protocols: [] as (string | null)[] };
+const bunGuest = Bun.serve<{ path: string }>({
+  port: 0, hostname: '127.0.0.1',
+  fetch(req, srv) {
+    seen.extensions.push(req.headers.get('sec-websocket-extensions'));
+    seen.protocols.push(req.headers.get('sec-websocket-protocol'));
+    const p = new URL(req.url).pathname;
+    if (p === '/refuse') return new Response('no', { status: 403 });
+    const headers: Record<string, string> = {};
+    if (p === '/pick-b') headers['Sec-WebSocket-Protocol'] = 'b';
+    if (p === '/pick-z') headers['Sec-WebSocket-Protocol'] = 'z';
+    // Bun throws on an empty headers object.
+    return srv.upgrade(req, { data: { path: p }, ...(Object.keys(headers).length ? { headers } : {}) }) ? undefined : new Response('no upgrade', { status: 500 });
+  },
+  websocket: {
+    perMessageDeflate: true,
+    maxPayloadLength: 256 * MiB,
+    backpressureLimit: 1024 * MiB,
+    open(ws) {
+      if (ws.data.path === '/zeros-120') ws.send(new Uint8Array(120 * MiB), true);
+      if (ws.data.path === '/at-cap') ws.send(new Uint8Array(16 * MiB));
+      if (ws.data.path === '/ping') ws.ping('hello');
+      if (ws.data.path === '/many') for (let i = 0; i < 50; i++) ws.send(`m${i}`);
+      if (ws.data.path === '/close-4001') ws.close(4001, 'policy');
+    },
+    message(ws, m) { seen.messages.push(typeof m === 'string' ? m : `bin:${m.byteLength}`); ws.send(typeof m === 'string' ? `echo:${m}` : m); },
+    pong() { seen.pongs++; },
+    close(_ws, code) { seen.closeCodes.push(code); },
+  },
+});
+const T = (path: string, headers: Record<string, string> = {}): GuestWsTarget => ({ hostname: '127.0.0.1', port: bunGuest.port!, pathAndQs: path, headers });
+
+// ── misbehaving guests: a raw socket that answers the handshake, then runs a script ──
+type Script = (write: (b: Uint8Array | string) => void, end: () => void) => void;
+const scripts = new Map<string, { script: Script; handshake?: (key: string) => string }>();
+const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+type RawState = { buf: string; done: boolean; out: Uint8Array[]; ending: boolean };
+// Socket writes can be partial: queue the rest and finish it on drain.
+function rawWrite(s: import('bun').Socket<RawState>, b: Uint8Array | string) {
+  let bytes = typeof b === 'string' ? new TextEncoder().encode(b) : b;
+  if (s.data.out.length === 0) {
+    const n = s.write(bytes);
+    if (n >= bytes.byteLength) return;
+    bytes = bytes.subarray(Math.max(n, 0));
+  }
+  s.data.out.push(bytes.slice());
+}
+const rawGuest = Bun.listen<RawState>({
+  hostname: '127.0.0.1', port: 0,
+  data: { buf: '', done: false, out: [], ending: false },
+  socket: {
+    open(s) { s.data = { buf: '', done: false, out: [], ending: false }; },
+    drain(s) {
+      while (s.data.out.length) {
+        const head = s.data.out[0]!;
+        const n = s.write(head);
+        if (n < head.byteLength) { s.data.out[0] = head.subarray(Math.max(n, 0)); return; }
+        s.data.out.shift();
+      }
+      if (s.data.ending) s.end();
+    },
+    data(s, d) {
+      if (s.data.done) return;
+      s.data.buf += Buffer.from(d).toString('latin1');
+      const end = s.data.buf.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      s.data.done = true;
+      // Anything but a WebSocket handshake (a port probe) is hung up on.
+      const path = /^GET (\S+)/.exec(s.data.buf)?.[1];
+      const key = /sec-websocket-key: ([^\r\n]+)/i.exec(s.data.buf)?.[1]?.trim();
+      const entry = path ? scripts.get(path) : undefined;
+      if (!entry || !key) { s.end(); return; }
+      const accept = createHash('sha1').update(key + GUID).digest('base64');
+      rawWrite(s, entry.handshake ? entry.handshake(key) : `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      entry.script((b) => rawWrite(s, b), () => { if (s.data.out.length) s.data.ending = true; else s.end(); });
+    },
+  },
+});
+const R = (path: string): GuestWsTarget => ({ hostname: '127.0.0.1', port: rawGuest.port, pathAndQs: path, headers: {} });
+// One server→client frame: unmasked unless asked.
+function frame(opcode: number, payload: Uint8Array | string, opts: { fin?: boolean; masked?: boolean; rsv?: number; claimLen?: number } = {}): Uint8Array {
+  const p = typeof payload === 'string' ? new TextEncoder().encode(payload) : payload;
+  const n = opts.claimLen ?? p.byteLength;
+  const ext = n < 126 ? 0 : n < 65536 ? 2 : 8;
+  const mask = opts.masked ? 4 : 0;
+  const out = new Uint8Array(2 + ext + mask + p.byteLength);
+  out[0] = ((opts.fin ?? true) ? 0x80 : 0) | (opts.rsv ?? 0) | opcode;
+  out[1] = (opts.masked ? 0x80 : 0) | (ext === 0 ? n : ext === 2 ? 126 : 127);
+  if (ext === 2) { out[2] = n >>> 8; out[3] = n & 0xff; }
+  if (ext === 8) new DataView(out.buffer).setBigUint64(2, BigInt(n));
+  out.set(p, 2 + ext + mask);   // a zero mask key: the bytes are unchanged
+  return out;
+}
+
+afterAll(() => { bunGuest.stop(true); rawGuest.stop(true); });
+
+test('the edge offers the guest no extension, so a deflating guest sends what it means — 120 MiB of zeros is refused at its header, not inflated', async () => {
+  // Before: Bun's client offered permessage-deflate, and 122,593 bytes on the
+  // wire became a 120 MiB message (262 MB RSS) before the edge could see it.
+  const budget = watchedBudget();
+  const p = await prepareGuestWebSocket(T('/zeros-120'), LIMITS, { budget, sandboxKey: 's1', log: () => {} });
+  const c = fakeClient(); p.attach(c);
+  await until(() => c.closed !== null);
+  expect(seen.extensions.at(-1)).toBeNull();
+  expect(c.closed).toEqual([1009, 'guest message too big']);
+  expect(c.sent).toEqual([]);
+  // Refused from the frame header: not one payload byte was held.
+  expect(budget.peak()).toBe(0);
+  expect(budget.diagnostics().heldBytes).toBe(0);
+});
+
+test('a message of exactly 16 MiB is relayed whole; the cap is "over 16 MiB"', async () => {
+  const budget = watchedBudget();
+  const p = await prepareGuestWebSocket(T('/at-cap'), LIMITS, { budget, sandboxKey: 's1', log: () => {} });
+  const c = fakeClient(); p.attach(c);
+  await until(() => c.sent.length === 1);
+  expect(c.sent).toEqual([16 * MiB]);
+  expect(c.closed).toBeNull();
+  p.close(1000, 'done');
+  await settle();
+  expect(budget.diagnostics().heldBytes).toBe(0);
+});
+
+test('a guest that never finishes its message holds at most the cap, and the edge closes it 1009 at the frame that crosses it', async () => {
+  // Before: 16 sockets each fed 100 MiB of unfinished fragments held 2,028 MiB, indefinitely.
+  scripts.set('/unfinished', { script: (write) => {
+    const piece = new Uint8Array(MiB);
+    write(frame(2, piece, { fin: false }));
+    for (let i = 0; i < 40; i++) write(frame(0, piece, { fin: false }));
+  } });
+  const budget = watchedBudget();
+  const p = await prepareGuestWebSocket(R('/unfinished'), LIMITS, { budget, sandboxKey: 's2', log: () => {} });
+  const c = fakeClient(); p.attach(c);
+  await until(() => c.closed !== null);
+  expect(c.closed).toEqual([1009, 'guest message too big']);
+  expect(budget.peak()).toBeLessThanOrEqual(16 * MiB);
+  expect(budget.diagnostics().heldBytes).toBe(0);
+});
+
+test('past the sandbox budget the socket that grows is closed 1013, and what it held is released', async () => {
+  scripts.set('/grow', { script: (write) => {
+    const piece = new Uint8Array(512 * 1024);
+    write(frame(2, piece, { fin: false }));
+    for (let i = 0; i < 8; i++) write(frame(0, piece, { fin: false }));
+  } });
+  const budget = watchedBudget(2 * MiB);
+  const p = await prepareGuestWebSocket(R('/grow'), LIMITS, { budget, sandboxKey: 's3', log: () => {} });
+  const c = fakeClient(); p.attach(c);
+  await until(() => c.closed !== null);
+  expect(c.closed).toEqual([1013, 'edge memory budget']);
+  expect(budget.peak()).toBeLessThanOrEqual(2 * MiB);
+  expect(budget.diagnostics().heldBytes).toBe(0);
+  expect(budget.diagnostics().refusedSandbox).toBeGreaterThan(0);
+});
+
+test('one sandbox at its budget does not refuse another sandbox', () => {
+  const b = createWsBudget({ maxBytes: 10 * MiB, maxPerSandboxBytes: 4 * MiB });
+  expect(b.take('a', 4 * MiB)).toBe(true);
+  expect(b.take('a', 1)).toBe(false);
+  expect(b.take('b', 4 * MiB)).toBe(true);
+  // The process is now at 8 of 10: a third sandbox gets the rest, then nothing.
+  expect(b.take('c', 3 * MiB)).toBe(false);
+  expect(b.take('c', 2 * MiB)).toBe(true);
+  b.give('a', 4 * MiB); b.give('b', 4 * MiB); b.give('c', 2 * MiB);
+  expect(b.diagnostics()).toMatchObject({ heldBytes: 0, sandboxes: 0, refused: 2, refusedSandbox: 1 });
+});
+
+test('protocol violations close both legs: masked frame and RSV bits 1002, bad UTF-8 1007', async () => {
+  scripts.set('/masked', { script: (write) => write(frame(1, 'hi', { masked: true })) });
+  scripts.set('/rsv', { script: (write) => write(frame(2, new Uint8Array(10), { rsv: 0x40 })) });
+  scripts.set('/badutf8', { script: (write) => write(frame(1, new Uint8Array([0xff, 0xfe]))) });
+  scripts.set('/stray-continuation', { script: (write) => write(frame(0, 'x')) });
+  for (const [path, code] of [['/masked', 1002], ['/rsv', 1002], ['/badutf8', 1007], ['/stray-continuation', 1002]] as const) {
+    const budget = watchedBudget();
+    const p = await prepareGuestWebSocket(R(path), LIMITS, { budget, sandboxKey: 's4', log: () => {} });
+    const c = fakeClient(); p.attach(c);
+    await until(() => c.closed !== null);
+    expect({ path, code: c.closed![0] }).toEqual({ path, code });
+    expect(budget.diagnostics().heldBytes).toBe(0);
+  }
+});
+
+test('a 64-bit length past 2^53 is refused as too big, not mis-read', async () => {
+  scripts.set('/huge-len', { script: (write) => {
+    const h = new Uint8Array(10); h[0] = 0x82; h[1] = 127; new DataView(h.buffer).setUint32(2, 0xffffffff); new DataView(h.buffer).setUint32(6, 0xffffffff);
+    write(h);
+  } });
+  const p = await prepareGuestWebSocket(R('/huge-len'), LIMITS, { log: () => {} });
+  const c = fakeClient(); p.attach(c);
+  await until(() => c.closed !== null);
+  expect(c.closed![0]).toBe(1009);
+});
+
+test('the handshake is checked: a wrong accept, an extension nobody offered, a non-101 and an endless head are all refused before acceptance', async () => {
+  scripts.set('/bad-accept', { script: () => {}, handshake: () => 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAA\r\n\r\n' });
+  scripts.set('/ext', { script: () => {}, handshake: (k) => `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(k)}\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n` });
+  scripts.set('/endless', { script: () => {}, handshake: () => 'HTTP/1.1 101 Switching Protocols\r\nX: ' + 'a'.repeat(70 * 1024) });
+  await expect(prepareGuestWebSocket(R('/bad-accept'), LIMITS, { log: () => {} })).rejects.toThrow('wrong Sec-WebSocket-Accept');
+  await expect(prepareGuestWebSocket(R('/ext'), LIMITS, { log: () => {} })).rejects.toThrow('extension');
+  await expect(prepareGuestWebSocket(R('/endless'), LIMITS, { log: () => {} })).rejects.toThrow('too large');
+  await expect(prepareGuestWebSocket(T('/refuse'), LIMITS, { log: () => {} })).rejects.toThrow('guest answered 403');
+  await expect(prepareGuestWebSocket({ ...T('/x'), port: 1 }, LIMITS, { log: () => {} })).rejects.toThrow('guest WebSocket');
+});
+
+test('the subprotocol the guest picked is reported (the client must be told "b", not the first it offered); one nobody offered is refused', async () => {
+  const p = await prepareGuestWebSocket(T('/pick-b', { 'sec-websocket-protocol': 'a, b' }), LIMITS, { log: () => {} });
+  expect(seen.protocols.at(-1)).toBe('a, b');
+  expect(p.protocol).toBe('b');
+  p.close(1000, '');
+  await expect(prepareGuestWebSocket(T('/pick-z', { 'sec-websocket-protocol': 'a, b' }), LIMITS, { log: () => {} })).rejects.toThrow('did not offer');
+  const none = await prepareGuestWebSocket(T('/echo'), LIMITS, { log: () => {} });
+  expect(none.protocol).toBeNull();
+  none.close(1000, '');
+});
+
+test('client frames reach the guest masked (Bun.serve refuses unmasked ones) and echoes come back, text as text and binary as binary', async () => {
+  const p = await prepareGuestWebSocket(T('/echo'), LIMITS, { log: () => {} });
+  const c = fakeClient(); p.attach(c);
+  c.data.upstream!.send('hi');
+  c.data.upstream!.send(new Uint8Array(70_000));
+  await until(() => c.sent.length === 2);
+  expect(c.sent).toEqual(['echo:hi', 70_000]);
+  expect(seen.messages.slice(-2)).toEqual(['hi', 'bin:70000']);
+  p.close(1000, 'bye');
+  await until(() => seen.closeCodes.at(-1) === 1000);
+});
+
+test("a guest's ping is answered with a pong carrying its payload", async () => {
+  const before = seen.pongs;
+  const p = await prepareGuestWebSocket(T('/ping'), LIMITS, { log: () => {} });
+  const c = fakeClient(); p.attach(c);
+  await until(() => seen.pongs > before);
+  p.close(1000, '');
+});
+
+test('a client close reaches the guest with its code; a guest close reaches the client through relayClose', async () => {
+  const p = await prepareGuestWebSocket(T('/echo'), LIMITS, { log: () => {} });
+  const c = fakeClient(); p.attach(c);
+  p.close(4002, 'client left');
+  await until(() => seen.closeCodes.at(-1) === 4002);
+  const q = await prepareGuestWebSocket(T('/close-4001'), LIMITS, { log: () => {}, relayClose: (code, reason) => ({ code, reason: `relayed ${reason}` }) });
+  const d = fakeClient(); q.attach(d);
+  await until(() => d.closed !== null);
+  expect(d.closed).toEqual([4001, 'relayed policy']);
+});
+
+test('a guest gone without a close frame is a 1006 for relayClose to name', async () => {
+  scripts.set('/vanish', { script: (_w, end) => setTimeout(end, 30) });
+  const p = await prepareGuestWebSocket(R('/vanish'), LIMITS, { log: () => {}, relayClose: (code) => ({ code: code === 1006 ? 1011 : code, reason: `upstream connection lost (${code})` }) });
+  const c = fakeClient(); p.attach(c);
+  await until(() => c.closed !== null);
+  expect(c.closed).toEqual([1011, 'upstream connection lost (1006)']);
+});
+
+test('a client that is backed up pauses the guest: nothing is sent past the message that hit backpressure until it drains, and nothing is lost', async () => {
+  // Before: Bun.serve's send() dropped every message past its 16 MiB buffer (492 of 512 measured).
+  const budget = watchedBudget();
+  const p = await prepareGuestWebSocket(T('/many'), LIMITS, { budget, sandboxKey: 's5', log: () => {} });
+  const c = fakeClient();
+  c.nextSend = [-1];          // the first message is queued under backpressure
+  p.attach(c);
+  await settle(200);
+  expect(c.sent).toEqual(['m0']);
+  // Its charge stays until the client drains.
+  expect(budget.diagnostics().heldBytes).toBeGreaterThan(0);
+  c.nextSend = [3, -1];       // two more go, the second backs up again
+  p.drain();
+  await settle(50);
+  expect(c.sent).toEqual(['m0', 'm1', 'm2']);
+  p.drain();
+  await until(() => c.sent.length === 50);
+  expect(c.sent).toEqual(Array.from({ length: 50 }, (_, i) => `m${i}`));
+  p.close(1000, '');
+  await settle();
+  expect(budget.diagnostics().heldBytes).toBe(0);
+});
+
+test('a send the client leg dropped ends the connection instead of losing the message silently', async () => {
+  const p = await prepareGuestWebSocket(T('/many'), LIMITS, { log: () => {} });
+  const c = fakeClient();
+  c.nextSend = [0];
+  p.attach(c);
+  await until(() => c.closed !== null);
+  expect(c.closed).toEqual([1011, 'client send buffer full']);
+  expect(c.sent).toEqual(['m0']);
+});
+
+test('handshakeRequest: client headers pass, but one carrying CR/LF, a non-token name, or a handshake header of its own is dropped', () => {
+  const req = handshakeRequest({ hostname: '10.0.0.2', port: 3000, pathAndQs: '/socket?x=1', headers: {
+    'sec-websocket-protocol': 'graphql-ws', origin: 'https://a.example', 'x-evil': 'a\r\nX-Injected: 1', 'bad name': 'v',
+    'sec-websocket-extensions': 'permessage-deflate', host: 'evil.example', 'x-forwarded-for': '1.2.3.4',
+  } }, 'dGhlIHNhbXBsZSBub25jZQ==');
+  const lines = req.split('\r\n');
+  expect(lines[0]).toBe('GET /socket?x=1 HTTP/1.1');
+  expect(lines).toContain('Host: 10.0.0.2:3000');
+  expect(lines).toContain('sec-websocket-protocol: graphql-ws');
+  expect(lines).toContain('origin: https://a.example');
+  expect(lines).toContain('x-forwarded-for: 1.2.3.4');
+  expect(req).not.toContain('X-Injected');
+  expect(req).not.toContain('bad name');
+  expect(req).not.toContain('evil.example');
+  expect(req.toLowerCase()).not.toContain('sec-websocket-extensions');
+  expect(req.endsWith('\r\n\r\n')).toBe(true);
+  // A path that would break the request line falls back to /.
+  expect(handshakeRequest({ hostname: 'h', port: 1, pathAndQs: '/a b\r\nX: y', headers: {} }, 'k').split('\r\n')[0]).toBe('GET / HTTP/1.1');
+});
+
+test('ServerFrameReader: frames split at every byte boundary decode the same, and a fragmented message is reassembled in order', () => {
+  const msg = new Uint8Array(300).map((_, i) => i & 0xff);
+  const wire = new Uint8Array([...frame(2, msg.subarray(0, 100), { fin: false }), ...frame(9, 'p'), ...frame(0, msg.subarray(100), { fin: true }), ...frame(1, 'héllo')]);
+  for (const step of [1, 2, 3, 7, 64, wire.byteLength]) {
+    const got: FrameEvent[] = [];
+    const r = new ServerFrameReader(16 * MiB, (e) => { got.push(e as FrameEvent); });
+    for (let i = 0; i < wire.byteLength; i += step) r.push(wire.subarray(i, i + step));
+    expect(got.map((e) => e.kind)).toEqual(['ping', 'message', 'message']);
+    expect(Array.from((got[1] as any).data)).toEqual(Array.from(msg));
+    expect((got[2] as any).text).toBe('héllo');
+    expect(r.held).toBe(0);
+  }
+});
+
+test('encodeClientFrame masks every byte and uses the shortest length form; closePayload cuts a long reason on a character boundary', () => {
+  const f = encodeClientFrame(1, new TextEncoder().encode('abc'), new Uint8Array([1, 2, 3, 4]));
+  expect(Array.from(f)).toEqual([0x81, 0x83, 1, 2, 3, 4, 'a'.charCodeAt(0) ^ 1, 'b'.charCodeAt(0) ^ 2, 'c'.charCodeAt(0) ^ 3]);
+  expect(encodeClientFrame(2, new Uint8Array(200))[1]).toBe(0x80 | 126);
+  expect(encodeClientFrame(2, new Uint8Array(70_000))[1]).toBe(0x80 | 127);
+  const p = closePayload(1000, 'é'.repeat(100));
+  expect(p.byteLength).toBeLessThanOrEqual(125);
+  expect(() => new TextDecoder('utf-8', { fatal: true }).decode(p.subarray(2))).not.toThrow();
+});

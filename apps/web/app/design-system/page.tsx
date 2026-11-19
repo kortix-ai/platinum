@@ -30,6 +30,7 @@ import { Copy, LogoGrid, RangeDemo, SegDemo, TabsDemo, Toc } from './islands';
 import SceneViewer, { Scale, type ViewerChoice } from './scene-viewer';
 import { VOXELS, voxelFile } from './voxels';
 import { LINES, SCENES, lineAt, sceneProgress } from '../_landing/journey/bands';
+import { hasPosts } from '@/lib/blog-source';
 
 export const metadata: Metadata = {
   title: 'Brand and design system',   // layout.tsx template: "Brand and design system — Platinum"
@@ -118,6 +119,7 @@ export default async function DesignSystemPage() {
           <BrandMenu />
           <nav className="pt-ds-nav" aria-label="Site">
             <a href="/docs">Docs</a>
+            {hasPosts ? <a href="/blog">Blog</a> : null}
             <a href="/contact">Contact</a>
             <ThemeToggle />
           </nav>

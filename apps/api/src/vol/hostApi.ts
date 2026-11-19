@@ -1028,6 +1028,25 @@ export async function hostChunksStored(hostId: string, raw: unknown): Promise<Ho
 }
 
 /**
+ * Whether commit `id` of the volume is on the head at sequence `headSeq`: a
+ * head commit at or before it, or a side commit whose merge landed at or
+ * before it (the landed seq givenRemovedCopies reads). Ordered by the head
+ * sequence, never by commit ids, whose ULID time comes from whichever
+ * machine minted them. A commit of no such row (another volume's, or a
+ * computed id) is not on it. Primary-key and unique-index lookups only.
+ */
+export async function commitLandedBy(volumeId: string, id: string, headSeq: number): Promise<boolean> {
+  const [r] = await db.execute(sql`
+    SELECT CASE WHEN c.on_head THEN c.seq ELSE rc.seq END AS landed
+      FROM volume_commits c
+      LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id AND j.state = 'done' AND NOT c.on_head
+      LEFT JOIN volume_commits rc ON rc.id = j.result_commit_id
+     WHERE c.volume_id = ${volumeId} AND c.id = ${id}
+  `) as Array<{ landed: number | string | null }>;
+  return r?.landed != null && Number(r.landed) <= headSeq;
+}
+
+/**
  * The head a mount should pull to, as a CommitRef (derived for sub_path
  * mounts). With `afterJob`, first long-polls until that merge job leaves
  * pending and returns its outcome as a HostCommitResult.
@@ -1066,7 +1085,7 @@ export async function hostMountWait(hostId: string, mountId: string, q: { commit
   }
 }
 
-export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string; settled?: string; from?: string }): Promise<HostReply> {
+export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string; settled?: string; from?: string; fromLanded?: string }): Promise<HostReply> {
   try {
     if (isReplicaId(mountId)) return await replicaMountHead(hostId, mountId, q);
     const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
@@ -1174,6 +1193,15 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       out.head = derived;
     } else {
       out.head = refOf(head);
+      if (q.fromLanded === '1' && q.from && COMMIT_ID_RE.test(q.from) && head.seq != null) {
+        // A pull whose commit was a noop on base `from`, with this head the
+        // same as the one its request carried (host-agent
+        // volPullHeadAfterNoop): only a base on this head is behind it. One
+        // that is not may hold a save of the mount's that is on no head
+        // (its merge given up), and the pull keeps it rather than open a
+        // head without it. Asked by pulls only, never by a drive sync.
+        out.fromLanded = await commitLandedBy(vol.id, q.from, Number(head.seq));
+      }
     }
     // Recorded before the host has it: a drive sync places copies of this
     // head's files, even when it stops part way and mounted_commit_id stays

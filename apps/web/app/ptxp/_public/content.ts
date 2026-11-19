@@ -114,7 +114,7 @@ export const FAQ: { q: string; a: string }[] = [
   },
   {
     q: 'What does it cost?',
-    a: 'Platinum’s per-second prices while a box runs: $0.0324 per vCPU-hour and $0.0108 per GB of RAM-hour, so a 4 vCPU / 8 GB box is $0.216 per running hour. A stopped box costs only its disk.',
+    a: 'Platinum’s per-second prices while a box runs: $0.0324 per vCPU-hour and $0.0108 per GiB of RAM-hour, so a 4 vCPU / 8 GB box is $0.216 per running hour. A stopped box costs only its disk.',
   },
   {
     q: 'What runs ptxp?',

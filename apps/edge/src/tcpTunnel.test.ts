@@ -241,3 +241,23 @@ describe('tunnel claim (x-pt-tcp-claim)', () => {
     expect(verify.remembered()).toBe(2);
   });
 });
+
+test('bytes queued for a guest that is not reading are charged to the sandbox budget: past it the tunnel closes 1013, and the charge is released', async () => {
+  const { createWsBudget } = await import('./wsBudget');
+  const budget = createWsBudget({ maxBytes: 64 << 20, maxPerSandboxBytes: 1 << 20 });
+  // A guest that accepts and never reads.
+  const guest = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { open(s) { s.pause(); }, data() {} } });
+  try {
+    const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port }, { budget, sandboxKey: 'sbx_tcp_budget', log: () => {} });
+    const closed: Array<[number, string]> = [];
+    const ws: any = { data: {}, send() { return 1; }, close(code: number, reason: string) { closed.push([code, reason]); } };
+    prepared.attach(ws);
+    const chunk = new Uint8Array(256 << 10);
+    for (let i = 0; i < 64 && closed.length === 0; i++) { ws.data.upstream.send(chunk); await Bun.sleep(1); }
+    expect(closed[0]).toEqual([1013, 'edge memory budget']);
+    expect(budget.diagnostics().busiestSandboxBytes).toBeLessThanOrEqual(1 << 20);
+    await Bun.sleep(200);
+    expect(budget.diagnostics().heldBytes).toBe(0);
+  } finally { guest.stop(true); }
+});
+
