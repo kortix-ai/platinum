@@ -556,8 +556,12 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		case unix.ENODEV:
 			return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
 		default:
-			// A malformed message from the server fails that one message
-			// in the kernel; the connection itself is still good.
+			// The kernel refused the reply. If it refused it before
+			// matching it to its request (a length or errno it does not
+			// take), that request would wait for an answer forever: answer
+			// it EIO. If the kernel had matched it (and failed it EIO
+			// itself), this write finds no request (ENOENT) and does nothing.
+			_ = writeDev(r.dev, eioReply(p))
 		}
 		r.recvSeq.Store(h.Seq)
 		r.kickAck() // the acker waits a moment for more to coalesce
@@ -640,6 +644,16 @@ func (r *Relay) acker() {
 		}
 		r.wmu.Unlock()
 	}
+}
+
+// eioReply is an error-only answer (EIO) to the request reply p answers.
+func eioReply(p []byte) []byte {
+	b := make([]byte, nodefswire.FuseOutHeaderLen)
+	binary.LittleEndian.PutUint32(b[0:], nodefswire.FuseOutHeaderLen)
+	errno := -int32(syscall.EIO)
+	binary.LittleEndian.PutUint32(b[4:], uint32(errno))
+	copy(b[8:16], p[8:16])
+	return b
 }
 
 func writeDev(dev int, msg []byte) error {
