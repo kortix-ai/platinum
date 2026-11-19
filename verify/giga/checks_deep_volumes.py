@@ -1990,8 +1990,9 @@ def override_size_class_1tib(ctx):
 
 @check("volume.deep.shared_volume_default_live_files_and_mounts", "volume", needs=("fleet",))
 def shared_volume_default(ctx):
-    """A create with no type makes a shared volume where a host serves them (vol/sharedfs.ts
-    parseFsType); "type": "sharedfs" with a sync_mode is refused. Its files API writes live (a
+    """A create with no type makes a shared volume, never a block one (vol/sharedfs.ts parseFsType;
+    503 sharedfs_unavailable where no host serves them, a skip here); "type": "sharedfs" with a
+    sync_mode is refused. Its files API writes live (a
     stamp, no commit): write, read, stat, list, If-Match, move, delete (copy is block only). Two read/write mounts
     see each other's writes with no commit or pull. Commit and pull, on the volume or a mount, tag,
     restore and fork answer 422 sharedfs_unsupported, as does the upload protocol; an exclusive
@@ -2000,9 +2001,14 @@ def shared_volume_default(ctx):
     with _VOL:
         vols = Vols(ctx)
         try:
-            v, made = vols.make("shared", type=None)
+            try:
+                v, made = vols.make("shared", type=None)
+            except Fail as e:
+                if "sharedfs_unavailable" in str(e):
+                    raise Skip(f"no host on {ctx.t.name} serves shared volumes: {e}")
+                raise
             if made.get("type") != "sharedfs":
-                raise Skip(f"a create with no type made a {made.get('type')} volume: no host on {ctx.t.name} serves shared volumes")
+                raise Fail(f"a create with no type made a {made.get('type')} volume, not sharedfs")
             _shared_volume(ctx, v, tpl, vols)
         finally:
             vols.cleanup()
