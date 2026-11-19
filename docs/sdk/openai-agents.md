@@ -78,5 +78,6 @@ A resumed sandbox that no longer exists is replaced, and its workspace is restor
 ## See also
 
 - [Python SDK](python.md)
+- [LangChain Deep Agents](deepagents.md)
 - [Secrets](../secrets.md) and [Networking](../networking.md)
 - [Run Claude Code in a cloud sandbox](../claude-code.md)
