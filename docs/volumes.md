@@ -566,7 +566,7 @@ They are not a live shared folder:
 | Size of one volume | 10 GiB | grows to 1 TiB | grows to 1 TiB |
 | Stored data per organization, all volumes, history included | 120 GiB | 2,000 GiB | 10,000 GiB |
 | Commits per minute, per mount | 30 | 120 | 600 |
-| Private volume mounts per sandbox (each is a disk in the VM; share `node` mounts do not count) | 8 | 8 | 8 |
+| Private volume mounts per sandbox (each is a disk in the VM; shared volumes and share `node` mounts do not count) | 8 | 8 | 8 |
 | Volume mounts per sandbox, any share | 64 | 64 | 64 |
 
 On `t1` and up you never pick a volume's size. A new volume starts at 100 GiB and grows automatically up to your plan's ceiling, 1 TiB (`max_bytes_per_volume` in `client.volumes.limits()`), through 250 GiB and 500 GiB. It grows when a sandbox mounts it writable and its filesystem is at least half full (in bytes or in files); the sandbox then sees the bigger disk at once. A running mount keeps the size it opened with: one session can fill what was free when it mounted, and the next writable mount gets the next size. A volume grows only while no other sandbox has it mounted writable, so a volume that is always in use grows at the first writable mount after its writers have stopped. Growing stores no extra data, and a volume never shrinks. A volume's current size is `size_limit_bytes` in `client.volumes.get()`.

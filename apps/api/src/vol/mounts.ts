@@ -48,9 +48,12 @@ export const MAX_MOUNTS_PER_SANDBOX = 64;
  * Private mounts per sandbox. Each one is a virtio-blk disk on the guest's
  * only PCI segment. Cloud Hypervisor v52 gives a segment 32 device ids
  * (pci/src/bus.rs NUM_DEVICE_IDS); the host bridge, rng, root disk, guestkmod
- * disk, net and vsock take 6 (host-agent startVM), each GPU one more plus a
- * virtio-iommu. 8 is not that ceiling: it bounds the per-disk vold device and
- * the up to 8 CH queue threads each disk gets. Raise it after measuring those.
+ * disk, net and vsock take 6 (host-agent startVM; a rig guest listed exactly
+ * those 6 functions, 2026-11-20), a scratch disk, balloon or virtio-mem one
+ * each, each GPU one more plus a virtio-iommu: 23 left for volumes on a box
+ * with all three and no GPU. 8 is not that ceiling: it bounds the per-disk
+ * vold device (4 queue threads) and the up to 8 CH queue threads each disk
+ * gets. Raise it after measuring those.
  * The org's volMaxMountsPerSandbox may lower it, never raise it (config.ts).
  */
 export const MAX_PRIVATE_MOUNTS_PER_SANDBOX = 8;
