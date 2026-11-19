@@ -78,6 +78,15 @@
    "n": 5,
    "where": "dev",
    "source": "adk-live scripts on api-dev, sbx_01M7T98QCFANRB7SXG38F4AF88: an ADK Agent with PlatinumPlugin on the App made 5 tool calls ('hi from an ADK agent on linux'); runner.close() deleted the sandbox in 0.11 s; EnvironmentToolset's WriteFile/EditFile/ReadFile/Execute ran in sbx_01M7T98RNN233749RB3XV7B5KY"
+  },
+  {
+   "name": "LangChain sandbox standard suite (langchain-tests 1.1.9) failures against PlatinumSandbox",
+   "unit": "tests",
+   "before": 10,
+   "after": 0,
+   "n": 86,
+   "where": "dev",
+   "source": "tests/live/test_deepagents_standard.py on api-dev: 76 passed/10 failed before df78d19db; 79 passed, 7 xfailed (strict; contracts deepagents 0.7 changed: absolute glob paths langchain#41511, files-only glob langchain#39948, write overwrites), 0 failed after, two runs; a bare BaseSandbox fails the same 7"
   }
  ],
  "tests": [
@@ -152,6 +161,14 @@
    "result": "pass",
    "fails_without_change": true,
    "without_change": "with adk.py removed: 1 error during collection"
+  },
+  {
+   "id": "packages/sdk-py/tests/live/test_deepagents_standard.py",
+   "kind": "integration",
+   "command": "cd packages/sdk-py && PT_E2E=1 PT_TOKEN_FILE=~/.config/pt-climb/dev.key pytest tests/live/test_deepagents_standard.py",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on 5208095fa: test_execute_large_stdout_payload (sync+async) FAIL, a 500 KiB burst lost 249,856 bytes to the guest's 256 KiB ring and was cut at 100,000"
   }
  ],
  "eval": [
@@ -189,6 +206,13 @@
    "result": "pass",
    "detail": "dev run 20261119T161953-60d52d: compat.adk_plugin PASS, 5.7 s, execute 127 ms, 1 sandbox created and deleted",
    "source": "verify/giga/giga.py on the PTXP box, worktree feat/sdk-py-adk on the #3612 head, venv built from requirements-adk.txt with --require-hashes"
+  },
+  {
+   "kind": "live-dev",
+   "commit": "7e884cce0b96381d936433826ee2c26c32850e8d",
+   "result": "pass",
+   "detail": "LangChain sandbox standard suite 79 passed, 7 xfailed, 0 failed; giga compat.deepagents_backend PASS run 20261119T172933-85c3d5; relay cost: echo 164 ms vs 143 ms median",
+   "source": "worktree wip/da-standard-tests on the PTXP box, langchain-tests 1.1.9, deepagents 0.7.40, Python 3.12, one dastd-* sandbox (1 CPU, 1024 MB) per run, deleted"
   }
  ],
  "not_measured": [
