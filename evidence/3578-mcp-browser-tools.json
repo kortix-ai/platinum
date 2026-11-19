@@ -86,12 +86,13 @@
       "result": "pass",
       "detail": "giga runs 20261119T174908-93aeec, 174914-48b07a, 174915-6a99e6 of mcp.browser_tools: 3 pass. Over POST /mcp: tools/list offered the 16 read/exec browser tools and not browser_create or browser_delete; browser_list, then on a browser made over REST: navigate, read, click, screenshot (JPEG), evaluate, pause, wake by browser_tab_list (reported the wake), delete over REST; 0 CDP URLs in results. 33 /mcp POSTs served.",
       "source": "scratch stand-in (not committed) on 127.0.0.1, Google Chrome headless, macOS dev machine, bun 1.3.14"
-    }
-  ],
-  "not_measured": [
+    },
     {
-      "what": "mcp.browser_tools against a real control plane and data plane, after the loopback CDP route",
-      "why": "Lane run of 99b40fb06 FAILED (6.2 s; tools/list right, no navigate timing): inferred, the CP dialled its own sslip.io preview name whose cert is from the lane Caddy local CA, which Bun's WebSocket rejects. The loopback route has not run on the lane yet."
+      "kind": "giga",
+      "commit": "d87c03299beb7b0f5e445d3a925b37ff450323a2",
+      "result": "pass",
+      "detail": "mcp.browser_tools on the load lane against the PR head's control plane and a real data-plane browser, with the loopback CDP route: pass, wall 8,324 ms, 16 browser tools in tools/list, mcp_first_navigate 275.8 ms, mcp_wake_by_connect 953.7 ms (n=1). The earlier lane run of 99b40fb06, before the loopback route, failed at its first page tool.",
+      "source": "Benchmaxxer / dynamic lane run of PR #3578 at d87c03299, reported 2026-11-19T19:19:39Z (pr-dynamic JSON in the PR report comment, checks.mcp.browser_tools)"
     }
   ],
   "rollback": "git revert of this PR; the browser tools disappear from the MCP server, nothing else reads them and there is no migration or config",
