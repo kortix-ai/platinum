@@ -113,9 +113,21 @@ test('PATCH auto_resume that is not a boolean → 400 invalid_auto_resume, no wr
   expect(updateCalls.length).toBe(0);
 });
 
-test('compat: a body naming neither field still clears the name, as it always has', async () => {
+// A body naming neither field used to clear the name: prod 2026-11-16, a
+// PATCH {"metadata":…} answered 200 with name null and the label was gone.
+test('a body naming neither field leaves the name alone: 200, the row unchanged, no write', async () => {
+  for (const body of [{}, { metadata: { team: 'a' } }, { auto_resume_typo: false }]) {
+    selectQueue = [[baseSbx({ name: 'keep-me' })]];
+    const { res, json } = await patch(body);
+    expect(res.status, JSON.stringify(body)).toBe(200);
+    expect(json.name, JSON.stringify(body)).toBe('keep-me');
+  }
+  expect(updateCalls).toEqual([]);
+});
+
+test('an explicit null name still clears it', async () => {
   selectQueue = [[baseSbx({ name: 'old' })]];
-  const { json } = await patch({});
+  const { json } = await patch({ name: null });
   expect(json.name).toBe(null);
   expect(updateCalls).toEqual([{ name: null }]);
 });

@@ -8,7 +8,7 @@
 
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
-import { and, count, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, isNull, like, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes, templates } from '../db/schema';
 import { browsers } from './schema';
@@ -18,14 +18,15 @@ import { orgScope } from '../api/_helpers';
 import { execInvm } from '../invmAgent';
 import { scopeAllows } from '../scopes';
 import { publicRegionForDatacenter } from '../regions';
-import type { AuthCtx } from '../auth';
+import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
   STEEL_TEMPLATE, STEEL_TEMPLATE_BUILD, STEEL_PORT, STEEL_SANDBOX, STEEL_ENV,
   CDP_PROBE_CMD, cdpProbeOk, CDP_PROBE_EXEC_TIMEOUT_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS,
 } from './steel';
+import { STEEL_TEMPLATE_PREFIX, oneCdpProbe } from './steel';
 
-type BrowserStatus = 'starting' | 'running' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
+type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
 type Sbx = { state: string; deletedAt: Date | null; region: string | null } | null;
 
@@ -43,8 +44,15 @@ const initFailed = (why: string) => new BrowserError(502, 'browser_init_failed',
 const passthrough = (res: { status: number; body: any }) =>
   new BrowserError(res.status, String(res.body?.code ?? 'sandbox_error'), String(res.body?.error ?? `sandbox request failed (${res.status})`));
 
-/** The one place status is decided: the browser's own markers first, then its sandbox's state. */
-function deriveStatus(b: Row, sbx: Sbx, now = Date.now()): { status: BrowserStatus; lastError: string | null } {
+/** Why a browser is `unresponsive`: its sandbox runs, Chromium does not answer. */
+const NOT_ANSWERING = 'Chromium is not answering on its CDP endpoint. The browser server restarts by itself '
+  + 'within seconds, without the tabs that were open; retry shortly.';
+/** How long a caller waits before asking again after NOT_ANSWERING. */
+const NOT_ANSWERING_RETRY_S = 5;
+
+/** The one place status is decided: the browser's own markers first, then its sandbox's
+ *  state, then (when the caller asked the guest) whether Chromium answers. */
+function deriveStatus(b: Row, sbx: Sbx, now = Date.now(), cdpAnswers = true): { status: BrowserStatus; lastError: string | null } {
   if (b.deletedAt) return { status: 'deleted', lastError: b.lastError };
   if (b.failedAt) return { status: 'failed', lastError: b.lastError };
   if (!b.readyAt) {
@@ -55,7 +63,7 @@ function deriveStatus(b: Row, sbx: Sbx, now = Date.now()): { status: BrowserStat
   // The sandbox deleted behind the browser's back takes the profile with it.
   if (!sbx || sbx.deletedAt || sbx.state === 'deleted') return { status: 'deleted', lastError: b.lastError };
   switch (sbx.state) {
-    case 'running': return { status: 'running', lastError: null };
+    case 'running': return cdpAnswers ? { status: 'running', lastError: null } : { status: 'unresponsive', lastError: NOT_ANSWERING };
     case 'stopping': case 'archiving': return { status: 'pausing', lastError: null };
     case 'stopped': case 'archived': return { status: 'paused', lastError: null };
     case 'failed-start': return { status: 'failed', lastError: b.lastError ?? 'the browser sandbox failed to start' };
@@ -63,8 +71,8 @@ function deriveStatus(b: Row, sbx: Sbx, now = Date.now()): { status: BrowserStat
   }
 }
 
-function view(b: Row, sbx: Sbx) {
-  const { status, lastError } = deriveStatus(b, sbx);
+function view(b: Row, sbx: Sbx, cdpAnswers = true) {
+  const { status, lastError } = deriveStatus(b, sbx, Date.now(), cdpAnswers);
   return {
     id: b.id, name: b.name, status, sandbox_id: b.sandboxId,
     region: publicRegionForDatacenter(sbx?.region) ?? b.region, idle_timeout_minutes: b.idleTimeoutMinutes,
@@ -74,6 +82,22 @@ function view(b: Row, sbx: Sbx) {
 type BrowserView = ReturnType<typeof view>;
 
 const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region };
+
+/** One ask: does Chromium answer inside the guest? A guest that does not answer the exec counts as no. */
+async function cdpAnswering(sandboxId: string): Promise<boolean> {
+  const { cmd, timeoutMs } = oneCdpProbe();
+  try { return cdpProbeOk(await execInvm(sandboxId, cmd, timeoutMs)); }
+  catch { return false; }
+}
+
+/** The view a single read returns: a browser whose sandbox runs is asked whether Chromium
+ *  answers (one exec into the guest), so a dead server shows as `unresponsive`, not `running`.
+ *  A list never asks: one exec per row would make it slow. */
+async function checkedView(b: Row, sbx: Sbx) {
+  const v = view(b, sbx);
+  if (v.status !== 'running' || !b.sandboxId) return v;
+  return await cdpAnswering(b.sandboxId) ? v : view(b, sbx, false);
+}
 
 async function load(auth: AuthCtx, id: string): Promise<{ row: Row; sbx: Sbx }> {
   const [r] = await db.select({ row: browsers, sbx: SBX_COLS }).from(browsers)
@@ -102,12 +126,45 @@ async function steelTemplate() {
   return t ?? null;
 }
 
+// The newest ready template of an earlier recipe (the name carries the recipe,
+// steel.ts). The current one is not ready when this is asked, so any ready
+// browser template is an older one.
+async function previousTemplateId(): Promise<string | null> {
+  const [t] = await db.select({ id: templates.id }).from(templates)
+    .where(and(isNull(templates.orgId), eq(templates.state, 'ready'), like(templates.name, `${STEEL_TEMPLATE_PREFIX}%`)))
+    .orderBy(desc(templates.createdAt)).limit(1);
+  return t?.id ?? null;
+}
+
+// An upgrade that changed the recipe: the first create after it starts the
+// build of the current template, as the operator. Only when no build of it was
+// ever made: a failed one is retried by an operator (POST /v1/browsers/template),
+// never by every create.
+let upgrading: Promise<void> | null = null;
+function startUpgradeBuild(): void {
+  upgrading ??= (async () => {
+    const [made] = await db.select({ id: templates.id }).from(templates)
+      .where(and(isNull(templates.orgId), eq(templates.name, STEEL_TEMPLATE))).limit(1);
+    if (made) return;
+    const r = await buildTemplate({ orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' });
+    if (r.status >= 400) console.warn(`[browsers] template ${STEEL_TEMPLATE} build -> ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
+  })().catch((e) => console.warn(`[browsers] template ${STEEL_TEMPLATE} build: ${(e as Error).message}`))
+    .finally(() => { upgrading = null; });
+}
+
 // A building template is the normal first minutes after browsers are switched
-// on: the caller only waits. A missing one needs an operator, so only an admin
-// reads the template and the route that builds it.
+// on: the caller only waits. After an upgrade the previous recipe's template
+// serves creates until the current one is ready; browsers made from it keep
+// running on it. A missing one needs an operator, so only an admin reads the
+// template and the route that builds it.
 async function readyTemplateId(auth: AuthCtx): Promise<string> {
   const t = await steelTemplate();
   if (t?.state === 'ready') return t.id;
+  const previous = await previousTemplateId();
+  if (previous) {
+    if (!t) startUpgradeBuild();
+    return previous;
+  }
   if (t) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers are being set up. Try again in a minute.', 60);
   throw new BrowserError(503, 'browser_template_unavailable', auth.role === 'admin'
     ? `the browser template ${STEEL_TEMPLATE} is not built; build it with POST /v1/browsers/template`
@@ -292,17 +349,23 @@ async function initialize(auth: AuthCtx, id: string, templateId: string, input: 
 // "still running". A row a crashed create left behind is cleaned up here.
 async function replay(auth: AuthCtx, b: Row) {
   const { row, sbx } = await load(auth, b.id);
-  const v = view(row, sbx);
+  const v = await checkedView(row, sbx);
   if (v.status === 'starting') throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is still running; retry shortly');
   if (!row.readyAt && v.status === 'failed') {
     await failAndClean(auth, row.id, v.last_error ?? INTERRUPTED);
     throw initFailed(v.last_error ?? INTERRUPTED);
   }
-  if (v.status === 'deleted' || v.status === 'failed' || !row.sandboxId) return v;
+  if (v.status === 'deleted' || v.status === 'failed' || v.status === 'unresponsive' || !row.sandboxId) return v;
   return withCdp(v, await mintCdp(auth, row.sandboxId, DEFAULT_CDP_TTL_S));
 }
 
 export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView> {
+  const { row, sbx } = await load(auth, id);
+  return checkedView(row, sbx);
+}
+
+/** The view right after an operation that already knows where Chromium stands. */
+async function loadView(auth: AuthCtx, id: string): Promise<BrowserView> {
   const { row, sbx } = await load(auth, id);
   return view(row, sbx);
 }
@@ -330,7 +393,7 @@ export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserVi
   if (res.status === 409 && res.body?.code === 'sandbox_not_running') throw new BrowserError(409, 'browser_not_running', 'browser is not running');
   if (res.status >= 400) throw passthrough(res);
   await touch(id);
-  return getBrowser(auth, id);
+  return loadView(auth, id);
 }
 
 export async function resumeBrowser(auth: AuthCtx, id: string) {
@@ -350,19 +413,23 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   } catch (e) {
     throw new BrowserError(504, 'browser_not_ready', `browser resumed but is not ready: ${(e as Error).message}`);
   }
-  return withCdp(await getBrowser(auth, id), await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
+  return withCdp(await loadView(auth, id), await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
 }
 
 export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: boolean) {
   const { row, sbx } = await load(auth, id);
-  const { status } = deriveStatus(row, sbx);
   const sid = row.sandboxId!;
   if (rotate) {
-    if (status !== 'running') throw new BrowserError(409, 'browser_not_running', 'rotating the CDP URL needs a running browser');
+    // Cutting off earlier URLs never waits on Chromium: the guest is not asked.
+    if (deriveStatus(row, sbx).status !== 'running') throw new BrowserError(409, 'browser_not_running', 'rotating the CDP URL needs a running browser');
     // Unexpose bumps the port's generation, which kills every earlier token.
     const del = await sbxCall(auth, 'DELETE', `/${sid}/expose/${STEEL_PORT}`);
     if (del.status >= 400 && del.status !== 404) throw passthrough(del);
-  } else if (!['running', 'paused', 'pausing', 'resuming'].includes(status)) {
+    return mintCdp(auth, sid, ttlS);
+  }
+  const { status, last_error } = await checkedView(row, sbx);
+  if (status === 'unresponsive') throw new BrowserError(503, 'browser_not_ready', last_error!, NOT_ANSWERING_RETRY_S);
+  if (!['running', 'paused', 'pausing', 'resuming'].includes(status)) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${status}`);
   }
   return mintCdp(auth, sid, ttlS);

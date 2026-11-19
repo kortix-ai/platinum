@@ -75,6 +75,21 @@ s3Test('a version upload writes the bundle and celld\'s manifest under deploy/<s
   expect(m.raw_metadata.bindings[0].class_name).toBe('AgentCell');
 });
 
+s3Test('a manifest\'s limits (cpu_ms, subrequests) are stored as celld deploy writes them; a bad one is refused, not run at the default', async () => {
+  const withLimits = (limits: unknown) => ({ ...manifest, raw_metadata: { ...manifest.raw_metadata, limits } });
+  const code = new TextEncoder().encode('export default { fetch() { return new Response("cpu") } }\n');
+  const ok = await upload(app, 'cpu-limits', withLimits({ cpu_ms: 120000, subrequests: 50 }), code);
+  expect(ok.status).toBe(201);
+  const v = (await ok.json() as any).version;
+  const m = JSON.parse(await makeClient(s3Cfg()!).file(key('cpu-limits', `deploy/ptagent/${v}/manifest.json`)).text());
+  expect(m.raw_metadata.limits).toEqual({ cpu_ms: 120000, subrequests: 50 });
+  for (const bad of [{ cpu_ms: 0 }, { cpu_ms: 300001 }, { cpu_ms: 1.5 }, { subrequests: 0 }, { subrequests: 10_000_001 }, { memory_mb: 128 }, 5]) {
+    const r = await upload(app, 'cpu-limits', withLimits(bad), new TextEncoder().encode(`export default {} // ${JSON.stringify(bad)}\n`));
+    expect(r.status).toBe(400);
+    expect((await r.json() as any).error).toContain('limits takes cpu_ms');
+  }
+});
+
 s3Test('the same bundle is the same version; a different bundle is a different one', async () => {
   expect((await (await upload(app, 'pi-agent')).json() as any).version).toBe(version);
   const v2 = (await (await upload(app, 'pi-agent', manifest, new TextEncoder().encode('export default {}\n'))).json() as any).version;

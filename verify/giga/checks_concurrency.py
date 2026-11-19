@@ -6,7 +6,7 @@ from __future__ import annotations
 import time
 
 import gutil as g
-from core import Fail, check
+from core import Fail, Skip, check
 
 
 @check("concurrency.parallel_delete_one_sandbox", "concurrency")
@@ -90,10 +90,33 @@ def burst_20(ctx):
         raise Fail("burst of 20: nothing admitted")
 
 
+def stable_value(read, reads=3, gap=3.0, limit=60.0, sleep=time.sleep, clock=time.time):
+    """The value read() settles on: `reads` equal reads in a row, `gap` s apart, within
+    `limit` s. None when it never settles (the fleet is not quiet)."""
+    end, run, last = clock() + limit, 0, None
+    while True:
+        v = read()
+        run = run + 1 if v == last else 1
+        last = v
+        if run >= reads:
+            return v
+        if clock() + gap > end:
+            return None
+        sleep(gap)
+
+
+def released(alloc, base, peak, own):
+    """Our boxes' allocation is back: the fleet is at or under its baseline, or under the peak
+    by everything our creates took (a box of someone else's that came back meanwhile does
+    not hold the check, 876e15ca8 gate 2026-11-14: base 62, usually 70)."""
+    return alloc <= base or (own > 0 and alloc <= peak - own)
+
+
 @check("concurrency.capacity_returns_after_create_delete", "concurrency", cost="destructive")
 def capacity_returns(ctx):
     """Host cpu_allocated returns to its baseline after 5 create+delete (e2e-deep 18-19). Twin only:
-    reads /v1/admin/hosts with the bench admin token and needs a quiet fleet."""
+    reads /v1/admin/hosts with the bench admin token and needs a quiet fleet: the baseline is read
+    once the fleet total has settled (3 equal reads), and the check skips when it never does."""
     tok = g.admin_token(ctx)
 
     def alloc():
@@ -101,15 +124,32 @@ def capacity_returns(ctx):
         rows = g.jbody(body)
         rows = rows if isinstance(rows, list) else (rows or {}).get("hosts") or []
         return sum(int(h.get("cpu_allocated") or h.get("cpuAllocated") or 0) for h in rows)
-    base = alloc()
+    # 876e15ca8 gate 2026-11-14: the destructive phase starts while the heavy phase's boxes
+    # are still settling; a base read mid-churn (62, against 70 on 13 earlier gates) left the
+    # check waiting for a total another box had already raised again.
+    base = stable_value(alloc)
+    if base is None:
+        raise Skip("the fleet's cpu_allocated never settled for 9 s within 60 s: not a quiet fleet")
     ids = []
     for _ in range(5):
         ids.append(ctx.create()[0])
     peak = alloc()
+    own = 0
+    for sid in ids:
+        code, b, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=20)
+        own += int((b or {}).get("cpu") or 0) if code == 200 and isinstance(b, dict) else 0
+    ctx.metric("cpu_allocated", {"base": base, "peak": peak, "own": own})
     for sid in ids:
         ctx.delete(sid)
-    # A list, so a fleet back at 0 allocated reads as reached (0 itself is falsy to until).
-    final = g.until(lambda: (lambda a: [a] if a <= base else None)(alloc()), 90, 3, f"cpu_allocated back to {base}")[0]
-    ctx.metric("cpu_allocated", {"base": base, "peak": peak, "final": final})
+    last = [None]
+
+    def back():
+        a = last[0] = alloc()
+        return [a] if released(a, base, peak, own) else None   # a list: 0 allocated is falsy
+    try:
+        final = g.until(back, 90, 3, "our boxes' cpu_allocated released")[0]
+    except Fail:
+        raise Fail(f"cpu_allocated not back in 90 s: base {base}, peak {peak}, our boxes {own}, last {last[0]}")
+    ctx.metric("cpu_allocated", {"base": base, "peak": peak, "own": own, "final": final})
     if peak <= base:
         raise Fail(f"creates did not raise cpu_allocated ({base} -> {peak}): accounting not observed")

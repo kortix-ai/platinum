@@ -69,7 +69,11 @@ mock.module('../invmAgent', () => ({
     readCalls++;
     return readImpl(range, signal);
   },
-  writeFileStream: async (_id: string, _path: string, body: ReadableStream<Uint8Array>, size: number) => writeImpl(body, size),
+  // A current agent's ack: file_mode is the mode the written file has.
+  writeFileStream: async (_id: string, _path: string, body: ReadableStream<Uint8Array>, size: number, mode: number) => {
+    await writeImpl(body, size);
+    return { ok: true, size, mode, file_mode: mode };
+  },
 }));
 
 const { fileUploadSpoolStats } = await import('../fileUploadSpool');
