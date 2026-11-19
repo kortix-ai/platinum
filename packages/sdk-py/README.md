@@ -234,6 +234,44 @@ always take the one-request path and are not cut. `upload_files`/`download_files
 use the filesystem API and move large files in parts. A stopped sandbox is
 started again on the next call. `import platinum` does not import `deepagents`.
 
+## Pydantic AI
+
+`platinum.pydantic_ai` is a workspace for Pydantic AI (`pydantic-ai` 2.71,
+Python 3.11+): `PlatinumSandbox` is a capability that supplies a Platinum
+sandbox as the run's workspace, and `PlatinumSandboxBackend` implements the
+`WorkspaceBackend` protocol (`SupportsCommands`, `SupportsFilesystem`,
+`SupportsRealpath`). Tools that use `ctx.workspace`, such as the Pydantic AI
+Harness's `Coder`, `Shell` and `FileSystem`, then run in a Platinum microVM:
+
+```bash
+pip install 'platinum-sdk[pydantic-ai]' pydantic-ai-harness
+```
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness.coder import Coder
+from platinum.pydantic_ai import PlatinumSandbox
+
+sandbox = PlatinumSandbox(cpu=2, ram_mb=2048)   # PT_TOKEN / PT_API_URL
+agent = Agent("anthropic:claude-sonnet-5-5", capabilities=[sandbox, Coder()])
+result = await agent.run("Write hello.py and run it.")
+await sandbox.destroy(result.workspace.ref)     # Pydantic AI never deletes a workspace
+```
+
+The sandbox (`pydantic-ai-<random>`, `pt-base` unless `template=`) is created
+on the run's first workspace operation. A later run with the message history,
+or `workspace=result.workspace.ref`, attaches to it, starting it if it was
+stopped; a deleted one raises `WorkspaceUnavailableError`. Commands start in
+`working_dir` (`/workspace`, created on first use) with stdin at EOF; a
+timeout up to 80 s is one exec request, a longer one or none a managed
+process, and a cancelled command is stopped. A timeout raises
+`WorkspaceTimeoutError` with the output so far. File operations use the
+filesystem API and raise the builtin file errors; large files move in parts.
+`env=` is set on the sandbox; for API keys use `create_options={"secrets":
+[...]}`, which the sandbox spends without holding them. The SDK is asyncio
+only, so the backend refuses Trio. `import platinum` does not import
+`pydantic_ai`.
+
 ## Limits worth knowing
 
 - **One `files.write` body is at most 128 MiB less 4 KiB** (134,213,632 bytes). A larger
@@ -263,7 +301,8 @@ behavior. The live e2e is opt-in:
 `PT_E2E=1 PT_API_URL=… PT_TOKEN=… pytest test_e2e.py`.
 `tests/test_openai_agents.py` runs only when `openai-agents` is installed
 (`pip install -e '.[test,openai-agents]'`) and is skipped otherwise;
-`tests/test_deepagents.py` likewise needs the `deepagents` extra.
+`tests/test_deepagents.py` likewise needs the `deepagents` extra, and
+`tests/test_pydantic_ai.py` the `pydantic-ai` extra.
 
 ## Examples
 

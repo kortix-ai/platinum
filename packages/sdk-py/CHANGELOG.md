@@ -17,6 +17,14 @@
   `max_output_bytes`) and `upload_files`/`download_files` on the filesystem API. `PlatinumSandbox.create()` makes a
   sandbox that `close()` (or leaving a `with` block) deletes; `PlatinumSandbox(sandbox=...)` and `.connect(id)` wrap
   one that stays. A stopped sandbox is started again on the next call. `import platinum` does not import it.
+- `platinum.pydantic_ai`: a workspace for Pydantic AI (`pydantic-ai` 2.71), installed with the `pydantic-ai` extra.
+  `PlatinumSandbox` is a capability whose `get_workspace` supplies a `PlatinumSandboxBackend`, which implements
+  `WorkspaceBackend` with `SupportsCommands`, `SupportsFilesystem` and `SupportsRealpath`, so the harness's `Coder`,
+  `Shell` and `FileSystem` tools run in a Platinum sandbox: commands (one `POST /exec` up to 80 s, a managed process
+  beyond that or without a timeout; `WorkspaceTimeoutError` with the output so far; a cancelled command is stopped),
+  the filesystem API with the builtin file errors, and attach by `WorkspaceRef`, which starts a stopped sandbox.
+  `PlatinumSandbox.destroy(ref)` deletes it. It passes Pydantic AI's `WorkspaceBackendSuite` against Platinum Dev.
+  `import platinum` does not import it.
 
 ## 0.7.1
 
