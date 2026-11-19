@@ -75,7 +75,7 @@ Tune the grant on the `pt mcp start` line:
 
 `sandbox_id` is optional on every file and exec tool. Omit it, and the server reuses or creates a small default sandbox. A read never creates one. Every result names the sandbox it ran on.
 
-The default `pt-base` template contains only busybox: no Python, Node, or git. For `run_code`, use `template_list` and `sandbox_create` to select a template with a runtime. See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), and [Networking](networking.md) for what each tool does.
+The default `pt-base` template is Debian with Python 3.12 and pip, and no Node or git. `run_code` runs Python, bash and sh there. For Node, install it with `apt-get` or select a template with `template_list` and `sandbox_create`. See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), and [Networking](networking.md) for what each tool does.
 
 ## Install the agent skill
 
