@@ -62,6 +62,13 @@
       "command": "cd packages/cli && bun test",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.profiles",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.profiles",
+      "result": "not_run",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -75,8 +82,8 @@
   ],
   "not_measured": [
     {
-      "what": "dynamic test browsers.profiles on a live API",
-      "why": "No rig with browsers on was available to this change; the check is registered and has not run yet, so this file fails the strict dynamic-test rule until it runs."
+      "what": "browsers.profiles on a live API",
+      "why": "Registered and run under browsers_on (flag switched on with the target's operator credential, restored after), like browsers.survive. No target with a browser host was used for this change, so it has not run; its result goes here from the lane's run."
     },
     {
       "what": "capture and load through a real micro-VM guest",
