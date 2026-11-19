@@ -16,7 +16,24 @@
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { resolveVolume } from './service';
-import { finishConversion, liveWriterMoves, moveLiveWriters, startConversion, VOL_CONVERT_OP, VOL_FORMAT_OP } from './convert';
+import { blockingSql, finishConversion, liveWriterMoves, moveLiveWriters, startConversion, VOL_CONVERT_OP, VOL_FORMAT_OP } from './convert';
+
+/** Use the flip's own blocker predicate: parked rows and read-only mounts do
+ * not block a live writer, while a lost writer in a running sandbox still does. */
+export async function listLiveCandidates(orgs: string[]): Promise<Array<any>> {
+  if (!orgs.length) return [];
+  return await db.execute(sql`
+    SELECT v.id, v.org_id, v.name, v.sync_mode, v.mount_path, v.logical_bytes,
+           count(m.id) FILTER (WHERE m.state = 'mounted' AND NOT m.read_only) AS writers,
+           ${blockingSql('v.id')} AS blocking
+      FROM volumes v JOIN volume_mounts m ON m.volume_id = v.id AND m.unmounted_at IS NULL
+     WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND COALESCE(v.vol_format, 1) = 1
+       AND v.org_id = ANY(ARRAY[${sql.join(orgs.map((o) => sql`${o}`), sql`, `)}]::text[])
+     GROUP BY v.id
+    HAVING count(m.id) FILTER (WHERE m.state = 'mounted' AND NOT m.read_only) > 0
+     ORDER BY v.logical_bytes
+  `) as Array<any>;
+}
 
 type LiveOutcome = {
   volumeId: string;

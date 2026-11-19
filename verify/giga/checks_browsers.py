@@ -2,12 +2,12 @@
 
 One check walks what a user's agent does: create (retry-safe), speak CDP through the tokened
 URL, be refused without the token, pause, fail to wake it without the token, resume, rotate the
-URL, delete. Where browsers are switched off the check asserts the off contract instead: the
-routes answer 404 exactly like a route that does not exist.
+URL, delete. Where browsers are switched off and the target gives no operator credential, it
+asserts the off contract instead: the routes answer 404 exactly like a route that does not exist.
 
 A second creates a browser, kills the browser server inside it and waits for it to come back
 by itself with CDP answering. Browsers are off by default:
-where the target gives an operator credential, browsers_on() switches them on for the check.
+where the target gives an operator credential, browsers_on() switches them on for both checks.
 """
 import base64
 import contextlib
@@ -115,17 +115,23 @@ def _want(code, b, status, what):
     return b
 
 
-@check("browsers.lifecycle", "browsers", kind="correctness", cost="heavy")
+@check("browsers.lifecycle", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_lifecycle(ctx):
     code, b, _ = ctx.req("GET", "/v1/browsers?limit=1")
-    if code == 404:
-        # Switched off for this org: every browsers route must look like no route at all.
+    if code == 404 and not _operator_key(ctx):
+        # Switched off and no way to switch them on: every browsers route must look like no route at all.
         code, b, _ = ctx.req("POST", "/v1/browsers", {"name": "giga-off"})
         if code != 404 or not isinstance(b, dict) or b.get("code") != "not_found":
             raise Fail(f"browsers off, but POST /v1/browsers -> {code}: {str(b)[:160]}")
         ctx.metric("browsers_enabled", False)
         ctx.note("browsers are switched off on this target: asserted the off contract only")
         return
+    with browsers_on(ctx):
+        _lifecycle(ctx)
+
+
+def _lifecycle(ctx):
+    code, b, _ = ctx.req("GET", "/v1/browsers?limit=1")
     if code != 200 or not isinstance(b, dict) or not isinstance(b.get("rows"), list):
         raise Fail(f"GET /v1/browsers -> {code}: {str(b)[:200]}")
     ctx.metric("browsers_enabled", True)
