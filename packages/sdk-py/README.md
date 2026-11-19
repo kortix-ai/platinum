@@ -177,7 +177,7 @@ API-key management, audit-log queries, billing.
 ## OpenAI Agents SDK
 
 `platinum.openai_agents` is a sandbox provider for the OpenAI Agents SDK
-(`openai-agents` 0.25+, Python 3.10+). `SandboxAgent`s then run their shell,
+(`openai-agents` 0.25.x, Python 3.10+). `SandboxAgent`s then run their shell,
 file and patch tools in a Platinum microVM:
 
 ```bash

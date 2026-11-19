@@ -25,7 +25,7 @@ classifiers = [
 test = ["pytest>=7"]
 # platinum.openai_agents — the OpenAI Agents SDK sandbox provider. Optional:
 # `import platinum` never imports it. openai-agents itself needs Python 3.10+.
-openai-agents = ["openai-agents>=0.25"]
+openai-agents = ["openai-agents>=0.25,<0.26"]  # the provider subclasses the SDK's sandbox base classes, which change between 0.x minors
 
 [project.urls]
 Homepage = "https://platinum.dev"
