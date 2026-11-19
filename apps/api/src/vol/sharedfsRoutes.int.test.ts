@@ -8,7 +8,7 @@ import { objectStorageForFile } from '../test/objectStorage';
 objectStorageForFile();
 
 const { dbTest, intPg, DB_READY } = await import('../test/integration');
-const { cleanupOrg, makeOrg } = await import('../test/factories');
+const { cleanupOrg, makeHost, makeOrg } = await import('../test/factories');
 const { loadConfig } = await import('../config');
 const svc = await import('./source/service');
 const { MemBucket } = await import('./source/testDoubles');
@@ -17,6 +17,7 @@ const { hasGo, startTestMetad } = await import('../test/sharedfsMetad');
 
 const pg = intPg();
 let orgId = '';
+let hostId = '';
 let metad: Awaited<ReturnType<typeof startTestMetad>> | null = null;
 const bucket = new MemBucket();
 bucket.pageSize = 1000;
@@ -69,6 +70,9 @@ beforeAll(async () => {
   if (!DB_READY || !hasGo) return;
   await loadConfig();
   orgId = await makeOrg(pg);
+  // A create of a shared volume needs a host that serves them (vol/sharedfs.ts sharedfsServed).
+  hostId = await makeHost(pg);
+  await pg`UPDATE hosts SET metadata = jsonb_build_object('sharedfsV', 1) WHERE id = ${hostId}`;
   metad = await startTestMetad();
   svc.__setSourceTransportForTests(s3);
 }, 120_000);
@@ -77,6 +81,7 @@ afterAll(async () => {
   svc.__setSourceTransportForTests(undefined);
   metad?.stop();
   if (!DB_READY) return pg.end();
+  if (hostId) await pg`DELETE FROM hosts WHERE id = ${hostId}`;
   if (orgId) {
     await pg`DELETE FROM volume_sources WHERE org_id = ${orgId}`;
     await pg`DELETE FROM volumes WHERE org_id = ${orgId}`;

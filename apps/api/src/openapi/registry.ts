@@ -1164,7 +1164,7 @@ const NetworkSpec: JSON = {
 };
 const syncMode: JSON = {
   type: 'string', enum: ['drive', 'git'],
-  description: '"drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others\' commits only on pull, which swaps the whole disk.',
+  description: '"drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others\' commits only on pull, which swaps the whole disk.',
 };
 const allowInternetAccess: JSON = { type: 'boolean', description: 'false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}.' };
 
@@ -1290,7 +1290,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     description: 'Either a name or {"temporary": true}.',
     properties: {
       name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }, temporary: { type: 'boolean' }, sync_mode: syncMode,
-      type: { type: 'string', enum: ['sharedfs', 'block'], description: 'The volume type, fixed at create. Default sharedfs where shared volumes are served; block when sync_mode is given.' },
+      type: { type: 'string', enum: ['sharedfs', 'block'], description: 'The volume type, fixed at create. Default sharedfs (503 sharedfs_unavailable when no host serves shared volumes; never block instead); block when only sync_mode is given.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region.' },
       source: ref('VolumeSourceInput'),
     },

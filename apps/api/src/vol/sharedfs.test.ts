@@ -2,18 +2,20 @@ import { describe, expect, test } from 'bun:test';
 import { fsTypeOf, parseFsType, sharedfsAttachPayload, sharedfsBootEntry, sharedfsSpecProblem } from './sharedfs';
 
 describe('shared volume type', () => {
-  test('absent type: sharedfs where served, block otherwise', () => {
-    expect(parseFsType({ name: 'a' }, true)).toBe('sharedfs');
-    expect(parseFsType({ name: 'a' }, false)).toBe('block');
+  test('absent type: sharedfs, whatever the fleet serves', () => {
+    expect(parseFsType({ name: 'a' })).toBe('sharedfs');
+    expect(parseFsType({ name: 'a', temporary: true })).toBe('sharedfs');
+    expect(parseFsType(null)).toBe('sharedfs');
   });
-  test('a request that relies on a block-only field stays block', () => {
-    expect(parseFsType({ name: 'a', sync_mode: 'git' }, true)).toBe('block');
-    expect(parseFsType({ name: 'a', type: 'sharedfs', sync_mode: 'git' }, true)).toEqual({ problem: expect.any(String) });
+  test('sync_mode without a type is block; with sharedfs it is refused', () => {
+    expect(parseFsType({ name: 'a', sync_mode: 'git' })).toBe('block');
+    expect(parseFsType({ name: 'a', type: 'sharedfs', sync_mode: 'git' })).toEqual({ problem: expect.any(String) });
   });
   test('explicit types', () => {
-    expect(parseFsType({ type: 'block' }, true)).toBe('block');
-    expect(parseFsType({ type: 'sharedfs' }, false)).toBe('sharedfs');
-    expect(parseFsType({ type: 'nfs' }, true)).toEqual({ problem: 'type must be "sharedfs" or "block"' });
+    expect(parseFsType({ type: 'block' })).toBe('block');
+    expect(parseFsType({ type: 'block', sync_mode: 'drive' })).toBe('block');
+    expect(parseFsType({ type: 'sharedfs' })).toBe('sharedfs');
+    expect(parseFsType({ type: 'nfs' })).toEqual({ problem: 'type must be "sharedfs" or "block"' });
   });
   test('stored rows: anything but sharedfs reads as block', () => {
     expect(fsTypeOf({ fsType: 'sharedfs' })).toBe('sharedfs');

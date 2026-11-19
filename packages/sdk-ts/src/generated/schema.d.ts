@@ -3450,7 +3450,7 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
                      * @enum {string}
                      */
                     sync_mode?: "drive" | "git";
@@ -3548,7 +3548,7 @@ export interface operations {
                 "application/json": {
                     name?: string;
                     /**
-                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
                      * @enum {string}
                      */
                     sync_mode?: "drive" | "git";
@@ -5204,12 +5204,12 @@ export interface operations {
                     name?: string;
                     temporary?: boolean;
                     /**
-                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
                      * @enum {string}
                      */
                     sync_mode?: "drive" | "git";
                     /**
-                     * @description The volume type, fixed at create. Default sharedfs where shared volumes are served; block when sync_mode is given.
+                     * @description The volume type, fixed at create. Default sharedfs (503 sharedfs_unavailable when no host serves shared volumes; never block instead); block when only sync_mode is given.
                      * @enum {string}
                      */
                     type?: "sharedfs" | "block";

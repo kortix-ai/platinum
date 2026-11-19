@@ -395,10 +395,15 @@ export const volumesRoute = new Hono<Env>()
       const regional = await regionalCreate(c, body.region);
       if (regional) return regional;
     }
-    // The volume's type, fixed at create (vol/sharedfs.ts). The served check
-    // is read only when the request leaves the type to the default.
-    const fsType = parseFsType(body, body?.type === undefined || body?.type === null || body?.type === '' ? await sharedfsServed(db) : true);
+    // The volume's type, fixed at create and decided by the request alone
+    // (vol/sharedfs.ts). A shared volume where no host serves them is
+    // refused, never made a block volume instead.
+    const fsType = parseFsType(body);
     if (typeof fsType !== 'string') return err(c, 400, 'bad_request', fsType.problem);
+    if (fsType === 'sharedfs' && !(await sharedfsServed(db))) {
+      return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or pass "type": "block" for a block volume',
+        { retryable: true, retry_after: 30 });
+    }
     // A bucket to start from: checked and tested before the volume exists,
     // so a typo or a wrong key creates nothing. A create that will be refused
     // (count limit, taken name) is refused before the bucket is contacted;

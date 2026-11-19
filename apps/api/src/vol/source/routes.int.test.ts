@@ -250,7 +250,7 @@ bucketTest('a create with wrong keys creates no volume', async () => {
   viaLoopback();
   const a = await app();
   const before = (await pg`SELECT count(*)::int AS n FROM volumes WHERE org_id = ${orgId}`)[0]!.n;
-  const r = await a.request('/v1/volumes', json({ name: 'from-bucket', source: source({ secret_access_key: 'wrong-secret-0000' }) }));
+  const r = await a.request('/v1/volumes', json({ name: 'from-bucket', type: 'block', source: source({ secret_access_key: 'wrong-secret-0000' }) }));
   expect(r.status).toBe(403);
   expect((await pg`SELECT count(*)::int AS n FROM volumes WHERE org_id = ${orgId}`)[0]!.n).toBe(before);
 });
