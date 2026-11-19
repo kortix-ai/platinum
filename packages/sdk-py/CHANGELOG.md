@@ -1,5 +1,16 @@
 # platinum-sdk changelog
 
+## Unreleased
+
+### Added
+- `platinum.adk`: Google Agent Development Kit (`google-adk` 2.14 or later 2.x) tools that run in a Platinum sandbox,
+  installed with the `adk` extra. `PlatinumPlugin` is an ADK plugin whose `get_tools()` returns
+  `execute_command_in_platinum`, `execute_code_in_platinum`, `write_file_to_platinum`, `read_file_from_platinum`,
+  `list_files_in_platinum` and `delete_platinum_sandbox`, sharing one sandbox created on the first tool call; closing
+  the runner of an `App(plugins=[plugin])` deletes it. `PlatinumEnvironment` implements ADK's `BaseEnvironment`, so
+  ADK's `EnvironmentToolset` runs in a sandbox too. Commands: one `POST /exec` up to 80 s, a managed process beyond
+  that or without a timeout. `import platinum` does not import it. Guide: https://platinum.dev/docs/sdk/adk
+
 ## 0.8.0
 
 ### Added

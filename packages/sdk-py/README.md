@@ -272,6 +272,42 @@ filesystem API and raise the builtin file errors; large files move in parts.
 only, so the backend refuses Trio. `import platinum` does not import
 `pydantic_ai`.
 
+## Google ADK
+
+`platinum.adk` gives a Google Agent Development Kit agent (`google-adk` 2.14 or
+later 2.x, Python 3.11+) tools that run in a Platinum microVM. `PlatinumPlugin`
+is an ADK plugin, shaped like the Daytona plugin: `get_tools()` returns
+`execute_command_in_platinum`, `execute_code_in_platinum` (Python),
+`write_file_to_platinum`, `read_file_from_platinum`, `list_files_in_platinum`
+and `delete_platinum_sandbox`, all on one sandbox:
+
+```bash
+pip install 'platinum-sdk[adk]'
+```
+
+```python
+from google.adk.agents import Agent
+from google.adk.apps import App
+from platinum.adk import PlatinumPlugin
+
+plugin = PlatinumPlugin(cpu=2, ram_mb=2048)     # PT_TOKEN / PT_API_URL
+root_agent = Agent(model="gemini-flash-latest", name="sandbox_agent",
+                   instruction="Run code in the Platinum sandbox.", tools=plugin.get_tools())
+app = App(name="sandbox_app", root_agent=root_agent, plugins=[plugin])  # closing the runner deletes the sandbox
+```
+
+The sandbox (`adk-<random>`, `pt-base` unless `template=`) is created on the
+first tool call, or attached with `sandbox_id=` (started if it is stopped, and
+left running on close). Without `plugins=[plugin]`, `await plugin.close()`
+deletes it. Commands run under bash in `working_dir` (`/workspace`, created on
+first use); a timeout up to 80 s is one exec request, a longer one (the tools'
+default is 300 s) or none a managed process. A timeout reports `timed_out`, exit
+code 124 and the output so far. Tool failures go back to the model as
+`{"status": "error", ...}`. `PlatinumEnvironment` implements ADK's
+`BaseEnvironment`, so `EnvironmentToolset(environment=PlatinumEnvironment())`
+runs ADK's own `Execute`, `ReadFile`, `EditFile` and `WriteFile` in a sandbox.
+`import platinum` does not import `google.adk`.
+
 ## Limits worth knowing
 
 - **One `files.write` body is at most 128 MiB less 4 KiB** (134,213,632 bytes). A larger
@@ -301,8 +337,9 @@ behavior. The live e2e is opt-in:
 `PT_E2E=1 PT_API_URL=… PT_TOKEN=… pytest test_e2e.py`.
 `tests/test_openai_agents.py` runs only when `openai-agents` is installed
 (`pip install -e '.[test,openai-agents]'`) and is skipped otherwise;
-`tests/test_deepagents.py` likewise needs the `deepagents` extra, and
-`tests/test_pydantic_ai.py` the `pydantic-ai` extra.
+`tests/test_deepagents.py` likewise needs the `deepagents` extra,
+`tests/test_pydantic_ai.py` the `pydantic-ai` extra, and `tests/test_adk.py`
+the `adk` extra.
 
 ## Examples
 
