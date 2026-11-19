@@ -29,11 +29,19 @@ import { resumableBody } from './download.js';
 
 /** GET /v1/volumes/{v} — the wire shape behind a {@link Volume}. */
 export type SyncMode = 'drive' | 'git';
+/**
+ * `sharedfs`: one live file system every mount reads and writes at once, no
+ * commits. `block`: a private copy per mount, shared by commits (history, tags,
+ * fork, exclusive mounts). Fixed at create; a create without one makes `sharedfs`.
+ */
+export type VolumeType = 'sharedfs' | 'block';
 
 export interface VolumeData {
   id: string;
   name: string;
   kind: 'volume' | string;
+  /** Absent from older control planes, whose volumes are all block. */
+  type?: VolumeType;
   temporary: boolean;
   head_commit_id: string;
   size_limit_bytes: number;
@@ -1005,6 +1013,7 @@ export class Volume {
   get logicalBytes(): number { return this._data.logical_bytes; }
   get fileCount(): number { return this._data.file_count; }
   get syncMode(): SyncMode { return this._data.sync_mode ?? 'git'; }
+  get type(): VolumeType { return this._data.type ?? 'block'; }
   get region(): string | null { return this._data.region; }
   get forkedFrom(): VolumeData['forked_from'] { return this._data.forked_from; }
   get createdAt(): string { return this._data.created_at; }
@@ -1560,7 +1569,7 @@ export class Volumes {
 
   private wrap(d: VolumeData): Volume { return new Volume(this.client, d); }
 
-  /** The volume called `name`, created (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. */
+  /** The volume called `name`, created as a `block` volume (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. */
   async open(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
     // An id can only name an existing volume: a missing one is a 404, not a create.
     if (VOLUME_ID.test(String(name ?? ''))) return this.get(name);
@@ -1568,14 +1577,15 @@ export class Volumes {
   }
 
   /**
-   * Create a volume (`syncMode` defaults to `drive`). Throws `VolumeExistsError` when the name is taken.
+   * Create a volume: `sharedfs` unless `type` says `block` (`syncMode` applies to block volumes only,
+   * and a block volume without one is `drive`). Throws `VolumeExistsError` when the name is taken.
    * With `source`, the bucket is tested first (wrong keys create nothing), connected, and its
    * objects are imported in the background: watch `volume.source()`.
    */
-  async create(name: string, opts?: { syncMode?: SyncMode; source?: VolumeSourceInput }): Promise<Volume> {
+  async create(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode; source?: VolumeSourceInput }): Promise<Volume> {
     volumeSegment(name);
     return this.wrap(await this.client.request('POST', '/v1/volumes', {
-      name, ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}), ...(opts?.source ? { source: sourceBody(opts.source) } : {}),
+      name, ...(opts?.type ? { type: opts.type } : {}), ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}), ...(opts?.source ? { source: sourceBody(opts.source) } : {}),
     }));
   }
 

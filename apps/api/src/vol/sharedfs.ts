@@ -43,24 +43,20 @@ export function isSharedfs(v: { fsType?: string | null } | null | undefined): bo
 }
 
 /**
- * The type a create asks for. Absent: sharedfs, unless the request relies on
- * a field only block volumes have (sync_mode), or no host can serve a
- * shared volume yet (`sharedfsServed` false): then block, so a caller that
- * never names a type keeps getting a volume it can mount.
- *
- * sharedfs is the default for every new volume (product decision,
- * 2026-11-18); block is the explicit opt-in. The fallback above keeps
- * callers that name no type on block only where no host serves shared
- * volumes yet, so a create there still makes a volume it can mount.
+ * The type a create asks for, from the request alone: the same request makes
+ * the same type whatever the fleet is doing. Absent: sharedfs, the default
+ * for every new volume (product decision, 2026-11-18); block is the explicit
+ * opt-in. A request that names sync_mode, a block-only field, without a type
+ * is block, as it always was. Whether a host serves shared volumes now is the
+ * caller's check (sharedfsServed): a sharedfs create where none does is
+ * refused, never turned into block.
  */
-export function parseFsType(body: Record<string, unknown> | null | undefined, sharedfsServed: boolean): FsType | { problem: string } {
+export function parseFsType(body: Record<string, unknown> | null | undefined): FsType | { problem: string } {
   const v = body?.type;
-  if (v === undefined || v === null || v === '') {
-    if (body?.sync_mode !== undefined && body?.sync_mode !== null && body?.sync_mode !== '') return 'block';
-    return sharedfsServed ? 'sharedfs' : 'block';
-  }
+  const syncMode = body?.sync_mode !== undefined && body?.sync_mode !== null && body?.sync_mode !== '';
+  if (v === undefined || v === null || v === '') return syncMode ? 'block' : 'sharedfs';
   if (v === 'sharedfs' || v === 'block') {
-    if (v === 'sharedfs' && body?.sync_mode !== undefined && body?.sync_mode !== null && body?.sync_mode !== '') {
+    if (v === 'sharedfs' && syncMode) {
       return { problem: 'sync_mode applies to block volumes only; a sharedfs volume is always shared live' };
     }
     return v;

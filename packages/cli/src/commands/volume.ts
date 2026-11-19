@@ -349,19 +349,24 @@ const source = defineCommand({
 });
 
 const create = defineCommand({
-  meta: { name: 'create', description: 'Create a volume, optionally starting from a bucket (--bucket).' },
+  meta: { name: 'create', description: 'Create a volume (shared unless --type block), optionally starting from a bucket (--bucket).' },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name' },
-    mode: { type: 'string', description: 'drive (default: syncs on its own) or git (commit and pull)' },
+    type: { type: 'string', description: 'sharedfs (default: one live file system every mount shares) or block (a private copy per mount, shared by commits)' },
+    mode: { type: 'string', description: 'block volumes only: drive (default: syncs on its own) or git (commit and pull)' },
     ...SOURCE_ARGS,
   },
   run: handler(async (ctx, args) => {
+    const type = args.type as string | undefined;
+    if (type !== undefined && type !== 'sharedfs' && type !== 'block') throw new CliError('--type must be sharedfs or block');
     const mode = args.mode as string | undefined;
     if (mode !== undefined && mode !== 'drive' && mode !== 'git') throw new CliError('--mode must be drive or git');
     const src = args.bucket ? await sourceFromArgs(args) : undefined;
-    const v = await call(() => sdk(ctx).volumes.create(volumeArg(args.name), { ...(mode ? { syncMode: mode } : {}), ...(src ? { source: src } : {}) }));
-    note(ctx, paint.green('✓') + ` created ${v.name} (${v.id})${src ? `; importing ${src.bucket}` : ''}`);
+    const v = await call(() => sdk(ctx).volumes.create(volumeArg(args.name), {
+      ...(type ? { type } : {}), ...(mode ? { syncMode: mode } : {}), ...(src ? { source: src } : {}),
+    }));
+    note(ctx, paint.green('✓') + ` created ${v.type} volume ${v.name} (${v.id})${src ? `; importing ${src.bucket}` : ''}`);
     render(v.data, ctx.output);
   }, { resourceIds: false }),
 });

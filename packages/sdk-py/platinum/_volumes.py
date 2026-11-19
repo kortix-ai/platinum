@@ -628,6 +628,11 @@ class _VolumeBase:
         return self._data.get("sync_mode") or "git"
 
     @property
+    def type(self) -> str:
+        """``"sharedfs"`` or ``"block"``, fixed at create (an older control plane names none: block)."""
+        return self._data.get("type") or "block"
+
+    @property
     def file_count(self) -> Optional[int]:
         return self._data.get("file_count")
 
@@ -1224,20 +1229,27 @@ def _sync_body(sync_mode: Optional[str]) -> Dict[str, Any]:
     # The server validates the value (a bad one is a ValidationError, as in TS).
     return {} if sync_mode is None else {"sync_mode": sync_mode}
 
+
+def _create_body(name: str, type: Optional[str], sync_mode: Optional[str]) -> Dict[str, Any]:
+    return {"name": name, **({} if type is None else {"type": type}), **_sync_body(sync_mode)}
+
 class _Volumes:
     def __init__(self, client: Any):
         self._c = client
 
     def open(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
-        """The volume called ``name``, created (in ``"drive"`` mode unless ``sync_mode`` says otherwise) if it does not exist. With ``sync_mode``, an existing volume in the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`."""
+        """The volume called ``name``, created as a ``"block"`` volume (in ``"drive"`` mode unless ``sync_mode`` says otherwise) if it does not exist. With ``sync_mode``, an existing volume in the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`."""
         if _VOLUME_ID.match(str(name or "")):
             return self.get(name)  # an id names an existing volume: missing is a 404, not a create
         return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
 
-    def create(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
-        """Create a volume (``sync_mode`` ``"drive"`` by default, or ``"git"``). Raises :class:`VolumeExistsError` when the name is taken."""
+    def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> Volume:
+        """Create a volume: ``"sharedfs"`` (one live file system every mount shares, no commits) unless
+        ``type`` is ``"block"`` (a private copy per mount, shared by commits). ``sync_mode`` (``"drive"``
+        or ``"git"``) applies to block volumes only; a block volume without one is ``"drive"``.
+        Raises :class:`VolumeExistsError` when the name is taken."""
         _volume_segment(name)
-        return Volume(self._c, self._c.request("POST", "/v1/volumes", json={"name": name, **_sync_body(sync_mode)}))
+        return Volume(self._c, self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode)))
 
     def set_sync_mode(self, name_or_id: str, sync_mode: str) -> Volume:
         """Switch a volume between ``"drive"`` and ``"git"``."""
@@ -1863,9 +1875,9 @@ class _AsyncVolumes:
             return await self.get(name)
         return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
 
-    async def create(self, name: str, *, sync_mode: Optional[str] = None) -> AsyncVolume:
+    async def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> AsyncVolume:
         _volume_segment(name)
-        return AsyncVolume(self._c, await self._c.request("POST", "/v1/volumes", json={"name": name, **_sync_body(sync_mode)}))
+        return AsyncVolume(self._c, await self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode)))
 
     async def set_sync_mode(self, name_or_id: str, sync_mode: str) -> AsyncVolume:
         return AsyncVolume(self._c, await self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
