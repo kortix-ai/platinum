@@ -68,9 +68,10 @@
     {
       "id": "verify/giga/checks_node_share_attach.py::volume.node_share.parallel_attach",
       "kind": "giga",
-      "command": "the bench load lane runs it on this PR's head; its result is the commit status Benchmaxxer / dynamic",
-      "result": "not_run",
-      "fails_without_change": false
+      "command": "python3 verify/giga/giga.py run --target lane --check volume.node_share.parallel_attach (the bench load lane, Benchmaxxer / dynamic on 59da4bd5d)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Not run without the change on the lane. On 59da4bd5d: 8 node creates joining an open replica at once, all running, none 503 volume_locked, each reads the seed; create wall 896-1635 ms (lane run 2026-11-19 14:10 UTC)."
     }
   ],
   "eval": [
@@ -80,6 +81,13 @@
       "result": "pass",
       "detail": "Tests workflow on 7528299c3: nodeReplicaLock.int passed in api-int (200 attaches, 40 connections: wall 730 ms, max share step 68 ms, 0 volume_locked; the three race tests passed); api-unit, api-typecheck, api-coverage, route-coverage and test-guards pass. The one api-int failure, supersededJobAnswer.int (merge job state), touches no node-share code and passes 3 of 3 runs locally.",
       "source": "gh pr checks 3306; https://github.com/kortix-ai/platinum/actions/runs/43355148804"
+    },
+    {
+      "kind": "giga",
+      "commit": "59da4bd5d50a03494245c886489ca3cabf08cb32",
+      "result": "pass",
+      "detail": "Load lane run of 59da4bd5d: volume.node_share.parallel_attach passed, 8 concurrent node creates on one open replica, 0 refused volume_locked, create wall 896-1635 ms; light suite 184/184.",
+      "source": "commit status Benchmaxxer / dynamic on 59da4bd5d50a03494245c886489ca3cabf08cb32 and the PR report comment's pr-dynamic block (checks.volume.node_share.parallel_attach)"
     }
   ],
   "not_measured": [
