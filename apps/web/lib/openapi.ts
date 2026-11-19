@@ -4,6 +4,7 @@
 // — cookies/bearer go straight to the CP with no CORS dance.
 import { readFileSync } from 'node:fs';
 import { createOpenAPI } from 'fumadocs-openapi/server';
+import { fetchJsonWithRetry } from '@/lib/spec-fetch';
 
 const API = process.env.NEXT_PUBLIC_API_ORIGIN ?? 'https://api.platinum.dev';
 
@@ -35,9 +36,7 @@ const TAG_TITLES: Record<string, string> = {
 async function fetchSpec() {
   const file = process.env.PT_OPENAPI_SPEC_FILE;
   if (file) return JSON.parse(readFileSync(file, 'utf8'));
-  const res = await fetch(`${API}/openapi.json`, { next: { revalidate: 300 } });
-  if (!res.ok) throw new Error(`openapi.json fetch failed: ${res.status}`);
-  return res.json();
+  return fetchJsonWithRetry(`${API}/openapi.json`);
 }
 
 async function loadSpec() {

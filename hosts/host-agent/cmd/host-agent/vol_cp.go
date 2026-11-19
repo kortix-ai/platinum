@@ -171,7 +171,7 @@ func (volCP) Ext4Features(ctx context.Context, mountID string, features []string
 
 // AwaitHead long-polls for the head, optionally until a merge job finishes.
 func (volCP) AwaitHead(ctx context.Context, mountID, afterJob string, wait time.Duration) (vold.HeadResp, error) {
-	return volCP{}.awaitHead(ctx, mountID, afterJob, "", wait, false)
+	return volCP{}.awaitHead(ctx, mountID, afterJob, "", wait, false, false)
 }
 
 // AwaitSettledHead is head once every merge of the mount's own commits has
@@ -179,12 +179,19 @@ func (volCP) AwaitHead(ctx context.Context, mountID, afterJob string, wait time.
 // the mount shows: a sub_path mount's head read then never waits on the
 // folder's derivation (HeadResp.Behind, HeadResp.Deriving).
 func (volCP) AwaitSettledHead(ctx context.Context, mountID, from string, wait time.Duration) (vold.HeadResp, error) {
-	return volCP{}.awaitHead(ctx, mountID, "", from, wait, true)
+	return volCP{}.awaitHead(ctx, mountID, "", from, wait, true, false)
+}
+
+// AwaitSettledHeadLanded is AwaitSettledHead that also asks whether from is
+// on the head (HeadResp.FromLanded): a pull's one extra lookup, which a
+// drive sync's head reads do not pay.
+func (volCP) AwaitSettledHeadLanded(ctx context.Context, mountID, from string, wait time.Duration) (vold.HeadResp, error) {
+	return volCP{}.awaitHead(ctx, mountID, "", from, wait, true, true)
 }
 
 // AwaitHeadFrom is AwaitHead for a mount that shows from (AwaitSettledHead).
 func (volCP) AwaitHeadFrom(ctx context.Context, mountID, from string, wait time.Duration) (vold.HeadResp, error) {
-	return volCP{}.awaitHead(ctx, mountID, "", from, wait, false)
+	return volCP{}.awaitHead(ctx, mountID, "", from, wait, false, false)
 }
 
 // volHeadDeriveBudget bounds how long one head read waits out the control
@@ -231,11 +238,11 @@ type volHeadUnavailable struct {
 
 func (e *volHeadUnavailable) Unwrap() error { return e.httpStatusError }
 
-func (volCP) awaitHead(ctx context.Context, mountID, afterJob, from string, wait time.Duration, settled bool) (vold.HeadResp, error) {
+func (volCP) awaitHead(ctx context.Context, mountID, afterJob, from string, wait time.Duration, settled, landed bool) (vold.HeadResp, error) {
 	deadline := time.Now().Add(volHeadDeriveBudget)
 	delay := volHeadDeriveDelay
 	for {
-		out, err := volCP{}.headOnce(ctx, mountID, afterJob, from, wait, settled)
+		out, err := volCP{}.headOnce(ctx, mountID, afterJob, from, wait, settled, landed)
 		var un *volHeadUnavailable
 		if !errors.As(err, &un) {
 			return out, err
@@ -261,7 +268,7 @@ func (volCP) awaitHead(ctx context.Context, mountID, afterJob, from string, wait
 	}
 }
 
-func (volCP) headOnce(ctx context.Context, mountID, afterJob, from string, wait time.Duration, settled bool) (vold.HeadResp, error) {
+func (volCP) headOnce(ctx context.Context, mountID, afterJob, from string, wait time.Duration, settled, landed bool) (vold.HeadResp, error) {
 	var out vold.HeadResp
 	q := url.Values{}
 	if afterJob != "" {
@@ -272,6 +279,9 @@ func (volCP) headOnce(ctx context.Context, mountID, afterJob, from string, wait 
 	}
 	if from != "" {
 		q.Set("from", from)
+		if landed {
+			q.Set("fromLanded", "1")
+		}
 	}
 	q.Set("waitMs", fmt.Sprint(wait.Milliseconds()))
 	p := volPath("mounts/%s/head", url.PathEscape(mountID)) + "?" + q.Encode()

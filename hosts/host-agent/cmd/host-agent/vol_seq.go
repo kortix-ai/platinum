@@ -786,6 +786,18 @@ func volSeqHostNoted(mountID, path string, vid [16]byte) {
 	r.ver.Forget(path)
 }
 
+// volSeqHostRelabeled: the change log recorded the copy at path, which it
+// found to be the stream version streamVid, as vid (a commit row the log
+// linked to that stream row) without touching it. The stream's table keeps
+// the copy under both names: the writer's next stream change at path is
+// based on streamVid. Forgetting it would leave every later stream change
+// there to the merge while the path keeps changing (no record, so no base).
+func volSeqHostRelabeled(mountID, path string, vid [16]byte, streamVid string) {
+	if r := volSeq.streaming(mountID); r != nil {
+		r.ver.Relabel(path, volimg.VidString(vid), streamVid)
+	}
+}
+
 // volSeqHostGone: another writer of this host removed vid at path.
 func volSeqHostGone(mountID, path string, vid [16]byte) {
 	if r := volSeq.streaming(mountID); r != nil {

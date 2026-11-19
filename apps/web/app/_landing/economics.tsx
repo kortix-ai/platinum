@@ -18,7 +18,7 @@
 // Platinum look pricey at low hours (the reported bug). Fixed: real disk rates +
 // real free tiers for ALL, prorated for ALL.
 //
-//   PROVIDER            $/vCPU·hr  $/GB RAM·hr  disk $/GB·mo   free disk   source (observed 2026-07-23)
+//   PROVIDER            $/vCPU·hr  $/GiB RAM·hr disk $/GB·mo   free disk   source (observed 2026-07-23)
 //   Platinum            0.0324     0.0108       0.0526         —           (our list rate; billed by the second — one third under Daytona/E2B: 9 µ$/vCPU·s, 3 µ$/GiB·s, 72 µ$/GB·h)
 //   E2B                 0.0504     0.0162       0 (see note)   10 GB       e2b.dev/pricing  ($0.000014/vCPU·s, $0.0000045/GiB·s ×3600)
 //                       └ storage overage is UNPUBLISHED (free ≤10 GiB Hobby / 20 GiB Pro, then "on request"). Modeled $0 =
@@ -213,7 +213,7 @@ export default function Economics() {
           ))}
           <div className="pt-3 text-[11.5px]" style={{ color: 'var(--pt-400)' }}>
             Platinum rates: <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0324</span> / vCPU·hr
-            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0108</span> / GB RAM·hr
+            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0108</span> / GiB RAM·hr
             · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0526</span> / GB disk·mo
             · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.04</span> / GiB egress
           </div>

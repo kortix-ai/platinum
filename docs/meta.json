@@ -33,6 +33,8 @@
     "migrate-from-modal",
     "cli",
     "agents",
+    "claude-code",
+    "codex",
     "dev-sandbox",
     "---Self-hosting---",
     "self-hosting",

@@ -593,7 +593,11 @@ func (d *Daemon) trackBehind(j *behindJob, shas []string) {
 	if s.manual {
 		return
 	}
-	go d.runBehind(r)
+	d.behindRuns.Add(1)
+	go func() {
+		defer d.behindRuns.Done()
+		d.runBehind(r)
+	}()
 }
 
 // BehindBacklog is the host's unsaved bytes and acknowledged commits not

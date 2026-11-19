@@ -36,7 +36,8 @@ function mkHandle(via: string): any {
       };
       return chain;
     },
-    insert: () => ({ values: () => { const p: any = Promise.resolve(undefined); p.onConflictDoNothing = () => Promise.resolve(undefined); return p; } }),
+    // .returning(): the routes read whether their insert wrote the row (snapshot.created).
+    insert: () => ({ values: () => { const p: any = Promise.resolve(undefined); p.onConflictDoNothing = () => Object.assign(Promise.resolve(undefined), { returning: async () => [] }); return p; } }),
     update: () => ({ set: () => ({ where: async () => undefined }) }),
     delete: () => ({ where: async () => undefined }),
     execute: async (q: any) => {

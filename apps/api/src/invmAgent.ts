@@ -36,6 +36,29 @@ const MAX_STREAM_RPC_ACK_BYTES = 64 * 1024;
 export const RPC_REPLY_FREE_BYTES = 1024 * 1024;
 /** The host agent's own frame cap, which keeps exec's 16 MiB output promise (docs/exec.md). */
 export const MAX_RPC_REPLY_BYTES = 16 * 1024 * 1024;
+
+/**
+ * A guest RPC reply over the frame cap every layer holds it to: the host
+ * agent's /v1/vsock-rpc (vsockrpc.go answers 502 "oversized framed reply N"),
+ * readRpcReply below, and a local session's readJSON. The guest DID answer, and
+ * its answer does not fit, so asking again gets the same answer: a caller must
+ * refuse it as too large for one call, never as "the host did not answer, retry"
+ * (prod 2026-11-16: GET /files/list of ~80k long names answered 503 unavailable
+ * on every try). `bytes` is the frame the guest sent, when it is known. The
+ * message is the text these sites always threw, so anything matching on it
+ * (pingInvm) reads it as before.
+ */
+export class RpcReplyTooLarge extends Error {
+  readonly code = 'reply_too_large';
+  constructor(message: string, public readonly bytes: number | null, public readonly maxBytes: number = MAX_RPC_REPLY_BYTES) {
+    super(message);
+    this.name = 'RpcReplyTooLarge';
+  }
+}
+
+/** The host agent's refusal of a guest frame over its cap, as vsockrpc.go's http.Error writes it. */
+const HOST_OVERSIZED_REPLY = /\boversized framed reply (\d+)/;
+
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/platinum/data/vms. Single-host today.
 const vmDataRoot = () => process.env.PT_VM_DATA_ROOT ?? "/var/platinum/data/vms";
@@ -669,6 +692,22 @@ export async function agentUpgrade(
 // Caps at MAX_BUFFERED_FILE_BYTES — for larger files, callers should add a streaming
 // path (see GAPS.md).
 const MAX_BUFFERED_FILE_BYTES = 256 * 1024 * 1024;
+
+/**
+ * A guest file over the most one read returns (MAX_BUFFERED_FILE_BYTES for a
+ * whole-file GET /files). The guest found the file and said how big it is, so
+ * this is not a missing path: GET /files answered it 404 not_found, "file too
+ * large: 268435457 > 268435456" (docs verification on prod, 2026-11-16). The
+ * route answers 413 file_too_large with both numbers. The message is the text
+ * these sites always threw.
+ */
+export class FileTooLargeToRead extends Error {
+  readonly code = 'file_too_large';
+  constructor(public readonly size: number, public readonly maxBytes: number) {
+    super(`file too large: ${size} > ${maxBytes}`);
+    this.name = 'FileTooLargeToRead';
+  }
+}
 /**
  * `admit`, when given, is asked for the bytes ABOUT to be held in memory once
  * the guest has said how big the file is and before they are read - the
@@ -732,7 +771,7 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
   let size: number;
   try { size = checkedBodySize(bodyBytesOf(ack), 'ack'); }
   catch (e) { reader.cancel(e).catch(() => {}); throw e; }
-  if (size > maxBytes) { reader.cancel().catch(() => {}); throw new Error(`file too large: ${size} > ${maxBytes}`); }
+  if (size > maxBytes) { reader.cancel().catch(() => {}); throw new FileTooLargeToRead(size, maxBytes); }
   let release: (() => void) | undefined;
   if (admit) {
     try { release = await admit(size); } catch (e) { reader.cancel().catch(() => {}); throw e; }
@@ -974,7 +1013,7 @@ export async function openProxyReplyStream<A extends { ok: boolean; error?: stri
   let size: number;
   try {
     size = checkedBodySize(bodyBytesOf(ack), 'ack');
-    if (size > maxBytes) throw new Error(`file too large: ${size} > ${maxBytes}`);
+    if (size > maxBytes) throw new FileTooLargeToRead(size, maxBytes);
     if (admit) release = onceFn(await admit(Math.min(size, windowBytes)));
   } catch (e) {
     reader.cancel(e).catch(() => {});
@@ -1013,12 +1052,12 @@ type ReadFileAck = { ok: boolean; size?: number; mode?: number; returned?: numbe
 function planRead(ack: ReadFileAck, range?: { offset: number; length: number }) {
   const size = checkedBodySize(ack.size, 'size');
   if (!range) {
-    if (size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${size} > ${MAX_BUFFERED_FILE_BYTES}`);
+    if (size > MAX_BUFFERED_FILE_BYTES) throw new FileTooLargeToRead(size, MAX_BUFFERED_FILE_BYTES);
     return { size, sourceBytes: size, skip: 0, returned: size, eof: true };
   }
   const legacy = ack.returned === undefined && ack.eof !== true;
   if (legacy) {
-    if (size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${size} > ${MAX_BUFFERED_FILE_BYTES}`);
+    if (size > MAX_BUFFERED_FILE_BYTES) throw new FileTooLargeToRead(size, MAX_BUFFERED_FILE_BYTES);
     const start = Math.min(range.offset, size);
     const returned = Math.max(0, Math.min(range.length, size - start));
     return { size, sourceBytes: size, skip: start, returned, eof: start + returned >= size };
@@ -1186,7 +1225,7 @@ function prefixedStream(
 const MAX_WRITE_FILE_ACK_BYTES = 64 * 1024;
 
 /** Read exactly one bounded framed acknowledgement without r.arrayBuffer(). */
-export async function readWriteFileProxyAck(response: Response): Promise<{ ok: boolean; error?: string }> {
+export async function readWriteFileProxyAck(response: Response): Promise<WriteFileAck> {
   if (!response.body) throw new Error('write_file: missing ack body');
   const reader = response.body.getReader();
   let buffered = new Uint8Array(0);
@@ -1217,11 +1256,11 @@ export async function readWriteFileProxyAck(response: Response): Promise<{ ok: b
       if (extra.done) break;
       if (extra.value?.length) throw new Error('write_file: extra ack bytes');
     }
-    return JSON.parse(new TextDecoder().decode(buffered.subarray(4))) as { ok: boolean; error?: string };
+    return JSON.parse(new TextDecoder().decode(buffered.subarray(4))) as WriteFileAck;
   } finally { finalize(); }
 }
 
-async function sendWriteFileSession(sess: Session, op: WriteOp, path: string, body: ReadableStream<Uint8Array>, size: number, mode: number, watch: WriteDeadline) {
+async function sendWriteFileSession(sess: Session, header: Uint8Array, body: ReadableStream<Uint8Array>, size: number, watch: WriteDeadline): Promise<WriteFileAck> {
   const reader = body.getReader();
   let remaining = size;
   // A source that stops producing must not outlive the session: its deadline,
@@ -1229,7 +1268,7 @@ async function sendWriteFileSession(sess: Session, op: WriteOp, path: string, bo
   const sessionEnded = sess.closed.then((e) => { throw e; });
   sessionEnded.catch(() => {});
   try {
-    await sess.send(jsonHeader({ op, path, size, mode }));
+    await sess.send(header);
     for (;;) {
       const next = await Promise.race([reader.read(), sessionEnded]);
       if (next.done) break;
@@ -1245,8 +1284,9 @@ async function sendWriteFileSession(sess: Session, op: WriteOp, path: string, bo
     }
     if (remaining !== 0) throw new Error(`write_file source truncated: ${size - remaining} < ${size}`);
     watch.payloadSent();
-    const ack = await sess.readJSON<{ ok: boolean; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
+    const ack = await sess.readJSON<WriteFileAck>(MAX_STREAM_RPC_ACK_BYTES);
     if (!ack.ok) throw new Error(ack.error || 'write_file failed');
+    return ack;
   } catch (caught) {
     // A fired deadline closed the session; report it rather than the close.
     const error = watch.error() ?? caught;
@@ -1324,8 +1364,24 @@ export function assertWriteFitsTransport(payloadBytes: number): void {
  * the ack, the size cap and the deadlines — is identical.
  */
 type WriteOp = 'write_file' | 'replace_file';
-type WriteFileMode = { atomic?: boolean };
+/**
+ * `setMode` asks the guest to apply `mode` to the file exactly, new or not
+ * (invm-agent `set_mode`). Without it `mode` is only the mode a NEW file is
+ * created with: an overwrite keeps the file's mode. Sent only when true, so
+ * every other write's header is byte-for-byte what it was; an agent that
+ * predates it ignores the key.
+ */
+type WriteFileMode = { atomic?: boolean; setMode?: boolean };
+/**
+ * The guest's write_file / replace_file ack. `mode` is the mode that was asked
+ * for. `file_mode` is the permission bits the written file has, read back from
+ * it; an agent that predates it leaves it out, and the caller has to read the
+ * mode back itself (PUT /files does, with a stat).
+ */
+export type WriteFileAck = { ok: boolean; error?: string; size?: number; mode?: number; file_mode?: number; atomic?: boolean };
 const writeOp = (opts: WriteFileMode | undefined): WriteOp => (opts?.atomic ? 'replace_file' : 'write_file');
+const writeHeader = (path: string, size: number, mode: number, opts: WriteFileMode | undefined): Uint8Array =>
+  jsonHeader({ op: writeOp(opts), path, size, mode, ...(opts?.setMode ? { set_mode: true } : {}) });
 
 const WRITE_FILE_IDLE_MS = 120_000;
 const WRITE_FILE_CEILING_MS = 300_000;
@@ -1395,7 +1451,7 @@ function absoluteWriteDeadline(timeoutMs: number): WriteDeadline {
  * check the payload against assertWriteFitsTransport first, so a host proxy
  * with a smaller cap refuses the write up front instead of receiving part of it.
  */
-async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStream<Uint8Array>, deadline: WriteDeadline, signal?: AbortSignal): Promise<void> {
+async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStream<Uint8Array>, deadline: WriteDeadline, signal?: AbortSignal): Promise<WriteFileAck> {
   const ctl = new AbortController();
   const onAbort = () => ctl.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
@@ -1416,6 +1472,7 @@ async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStrea
     if (!r.ok) throw new Error(`vsock write_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
     const ack = await readWriteFileProxyAck(r);
     if (!ack.ok) throw new Error(ack.error || 'write_file failed');
+    return ack;
   } catch (error) {
     ctl.abort();
     if (signal?.aborted) throw abortError('file write aborted');
@@ -1440,8 +1497,7 @@ async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStrea
  * file. The spool above is still what guarantees the guest receives a complete
  * body; atomicity is about what OTHER readers observe while it arrives.
  */
-export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal, limits: WriteFileLimits = {}, opts: WriteFileMode = {}): Promise<void> {
-  const op = writeOp(opts);
+export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal, limits: WriteFileLimits = {}, opts: WriteFileMode = {}): Promise<WriteFileAck> {
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_BUFFERED_FILE_BYTES) {
     body.cancel().catch(() => {});
     throw new Error(`invalid write_file size ${size}`);
@@ -1454,14 +1510,13 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
     try { assertWriteFitsTransport(size); }
     catch (error) { body.cancel(error).catch(() => {}); throw error; }
     const deadline = streamedWriteDeadline(size, timeoutMs, limits);
-    const upload = prefixedStream(jsonHeader({ op, path, size, mode }), body, size, {
+    const upload = prefixedStream(writeHeader(path, size, mode, opts), body, size, {
       onBytes: (n) => deadline.progress(n),
       onEnd: () => deadline.payloadSent(),
     });
-    try { await postWriteFile(sandboxId, upload.stream, deadline, signal); }
+    try { return await postWriteFile(sandboxId, upload.stream, deadline, signal); }
     catch (error) { upload.abort(error); throw error; }
     finally { upload.abort(); }
-    return;
   }
   let sess: Session;
   try { sess = await openSession(sandboxId, timeoutMs, signal); }
@@ -1471,7 +1526,7 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
   sess.clearDeadline();
   const deadline = streamedWriteDeadline(size, timeoutMs, limits);
   deadline.start(() => sess.close());
-  try { await sendWriteFileSession(sess, op, path, body, size, mode, deadline); }
+  try { return await sendWriteFileSession(sess, writeHeader(path, size, mode, opts), body, size, deadline); }
   finally { deadline.stop(); sess.close(); }
 }
 
@@ -1722,7 +1777,7 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
     const dv = new DataView(hdr.buffer, hdr.byteOffset, 4);
     const n = dv.getUint32(0, false);
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error(`invalid JSON cap ${maxBytes}`);
-    if (n > maxBytes) throw new Error(`oversized JSON ${n} > ${maxBytes}`);
+    if (n > maxBytes) throw new RpcReplyTooLarge(`oversized JSON ${n} > ${maxBytes}`, n, maxBytes);
     const release = admit && n > RPC_REPLY_FREE_BYTES ? await admit(n) : undefined;
     try {
       const body = await readBytes(n);
@@ -1858,7 +1913,7 @@ export async function readRpcReply<T>(r: Response, opts: { admit?: AdmitBytes; s
   }
   if (declared !== null && declared > 4 + MAX_RPC_REPLY_BYTES) {
     r.body?.cancel().catch(() => {});
-    throw new Error(`oversized proxy reply ${declared} > 4+${MAX_RPC_REPLY_BYTES}`);
+    throw new RpcReplyTooLarge(`oversized proxy reply ${declared} > 4+${MAX_RPC_REPLY_BYTES}`, declared - 4);
   }
   if (declared !== null) {
     // Admitted before a byte is read.
@@ -1885,7 +1940,7 @@ export async function readRpcReply<T>(r: Response, opts: { admit?: AdmitBytes; s
   } catch (e) { cancel(); throw e; }
   if (head.length < 4) throw new Error(`short proxy reply (${head.length}B)`);
   const n = new DataView(head.buffer, head.byteOffset, 4).getUint32(0, false);
-  if (n > MAX_RPC_REPLY_BYTES) { cancel(); throw new Error(`oversized proxy reply frame ${n} > ${MAX_RPC_REPLY_BYTES}`); }
+  if (n > MAX_RPC_REPLY_BYTES) { cancel(); throw new RpcReplyTooLarge(`oversized proxy reply frame ${n} > ${MAX_RPC_REPLY_BYTES}`, n); }
   let release: (() => void) | undefined;
   if (n > RPC_REPLY_FREE_BYTES) {
     try { release = await admit(n); } catch (e) { cancel(); throw e; }
@@ -1947,6 +2002,8 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
       });
       if (!r.ok) {
         const text = await r.text().catch(() => '');
+        const over = r.status === 502 ? HOST_OVERSIZED_REPLY.exec(text) : null;
+        if (over) throw new RpcReplyTooLarge(`vsock-rpc proxy ${r.status}: ${text}`, Number(over[1]));
         throw new Error(`vsock-rpc proxy ${r.status}: ${text}`);
       }
       return await readRpcReply<T>(r, { signal: ctl.signal });

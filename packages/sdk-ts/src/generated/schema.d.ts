@@ -1357,10 +1357,10 @@ export interface components {
             id: string;
             name: string | null;
             /**
-             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.
+             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
              * @enum {string}
              */
-            status: "starting" | "running" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
+            status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
             sandbox_id: string | null;
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */

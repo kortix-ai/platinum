@@ -126,6 +126,49 @@ test('32 MiB survives both hops intact under backpressure', async () => {
   expect(Bun.hash(got)).toBe(Bun.hash(payload));
 }, 70_000);
 
+test('a player that stops reading pauses the chain back to the guest: the CP holds about a megabyte, not 16 MiB, nothing is dropped, and every byte arrives once it reads again', async () => {
+  // Before: the CP's edge leg was Bun's WebSocket client, which cannot be paused,
+  // so a player that stopped reading had up to 16 MiB queued on the CP per
+  // connection (256 per port: 4 GiB of a 7G control plane) and was then cut off.
+  const total = 48 << 20;
+  let written = 0;
+  const flood = Bun.listen<{ off: number }>({ hostname: '127.0.0.1', port: 0, socket: {
+    open(s) { s.data = { off: 0 }; pump(s); }, drain(s) { pump(s); }, data() {},
+  } });
+  const chunk = new Uint8Array(1 << 20).map((_, i) => i & 0xff);
+  function pump(s: any) {
+    while (s.data.off < total) {
+      const n = s.write(chunk.subarray(s.data.off % chunk.byteLength));
+      if (n <= 0) return;
+      s.data.off += n; written = s.data.off;
+    }
+  }
+  cleanups.push(() => flood.stop(true));
+  const e = edge(flood.port);
+  const publicPort = await freePort();
+  const ing = ingress([{ sbxId: 'sbx_slow', port: 25565, publicPort }], `ws://127.0.0.1:${e.port}/`);
+  await ing.refresh();
+  let got = 0, closed = false, paused = false;
+  let player: any;
+  await new Promise<void>((resolve) => {
+    Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+      open(s) { player = s; resolve(); },
+      data(s, b) { got += b.byteLength; if (!paused && got > (1 << 20)) { paused = true; s.pause(); } },
+      close() { closed = true; },
+    } });
+  });
+  await Bun.sleep(1500);
+  // The guest is held back: socket buffers along the way, not the whole 48 MiB.
+  expect(paused).toBe(true);
+  expect(closed).toBe(false);
+  expect(written).toBeLessThan(total);
+  player.resume();
+  const end = Date.now() + 30_000;
+  while (got < total && !closed && Date.now() < end) await Bun.sleep(20);
+  expect({ got, closed }).toEqual({ got: total, closed: false });
+  player.end();
+}, 40_000);
+
 test('a refused route closes the client without a byte', async () => {
   const publicPort = await freePort();
   const ing = ingress([{ sbxId: 'sbx_a', port: 25565, publicPort }], null);
