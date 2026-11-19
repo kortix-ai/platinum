@@ -16,7 +16,7 @@ const prepare = () => db.select(columns).from(sandboxes).where(and(
 )).limit(1).prepare('sbx_get_opening_org');
 const prepareAnnotated = () => db.select({ ...columns, ...pageAnnotations(),
   __readinessProxy: sql<ReadinessProxyRow | null>`(SELECT json_build_object('public_ip', h.public_ip,
-    'internal_ip', h.internal_ip, 'region', h.region,
+    'internal_ip', h.internal_ip, 'region', h.region, 'proxy_via', h.proxy_via,
     'host_alive', h.last_heartbeat > now() - interval '60 seconds') FROM hosts h WHERE h.id = ${sandboxes.hostId})`,
 }).from(sandboxes).where(and(
   eq(sandboxes.id, sql.placeholder('id')), eq(sandboxes.orgId, sql.placeholder('orgId')),

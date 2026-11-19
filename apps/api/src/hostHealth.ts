@@ -12,7 +12,7 @@
 import { dbControl as db } from './db/client';
 import { hosts } from './db/schema';
 import { sql } from 'drizzle-orm';
-import { probeHostProxy, lastHostProbeError } from './invmAgent';
+import { probeHostProxy, lastHostProbeError, usingPublicPath } from './invmAgent';
 import { recordHostEvent } from './hostEvents';
 import { isKnownDatacenter } from './regions';
 import { regionScope } from './regionSql';
@@ -212,8 +212,9 @@ function reprobeSoon(h: { id: string; public_ip: string; internal_ip: string | n
         await Bun.sleep(REPROBE_EVERY_MS);
         // Every re-probe follows a failed sample, so a failure here is a consecutive one.
         const ok = await probeHostProxy(h.public_ip, 4000, h.internal_ip);
-        await db.execute(sql`UPDATE ${hosts} SET proxy_reachable = ${ok}, proxy_checked_at = now()
-          WHERE id = ${h.id} AND COALESCE(proxy_reachable, true) <> ${ok}`);
+        const via = ok && usingPublicPath(h.public_ip) ? 'public' : null;
+        await db.execute(sql`UPDATE ${hosts} SET proxy_reachable = ${ok}, proxy_checked_at = now(), proxy_via = ${via}
+          WHERE id = ${h.id} AND (COALESCE(proxy_reachable, true) <> ${ok} OR proxy_via IS DISTINCT FROM ${via}::text)`);
         if (ok) return;
       }
     } catch (e: any) {
@@ -502,9 +503,12 @@ async function probeAllHosts(): Promise<void> {
     const reachable = await probeHostProxy(h.public_ip, 4000, h.internal_ip);
     // A re-probe still running means the sample before this one failed.
     const write = proxyReachableWrite(reachable, h.prev, reprobing.has(h.id));
+    // Which address answered, for every CP process's RPC lookup (invmAgent
+    // cacheProxyRow): 'public' only while the private path is down.
+    const via = reachable && usingPublicPath(h.public_ip) ? 'public' : null;
     // Dedicated CP-owned columns — never touched by the heartbeat's metadata write.
     await db.execute(sql`
-      UPDATE ${hosts} SET ${write === null ? sql`` : sql`proxy_reachable = ${write}, `}proxy_checked_at = now() WHERE id = ${h.id}
+      UPDATE ${hosts} SET ${write === null ? sql`` : sql`proxy_reachable = ${write}, `}proxy_checked_at = now(), proxy_via = ${via} WHERE id = ${h.id}
     `).catch((e: any) => console.warn(`[host-health] update ${h.id}: ${e?.message ?? e}`));
     if (!reachable) reprobeSoon(h);
     // Loud on a CONFIRMED outage, and on its recovery — not on a single missed

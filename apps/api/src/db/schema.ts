@@ -507,6 +507,13 @@ export const hosts = pgTable('hosts', {
   // receiving sandboxes.
   proxyReachable: boolean('proxy_reachable'),
   proxyCheckedAt: timestamp('proxy_checked_at', { withTimezone: true }),
+  // Which address the probe last reached :18048 on when the PRIVATE path failed:
+  // 'public' while this CP reaches the host only on its public address, NULL
+  // otherwise (the private path, or no private network). Written ONLY by the
+  // hostHealth probe on the region leader; read by every CP process's RPC lookup
+  // (invmAgent cacheProxyRow), so a non-leader follows the leader's verdict.
+  // A column, not metadata, for the same reason as proxy_reachable.
+  proxyVia: text('proxy_via'),
   // ── Sealed secret delivery (design v2 §2) ────────────────────────────
   // The host's X25519 recipient identity for sealed credential bundles.
   // DEDICATED COLUMNS, never `hosts.metadata`: that jsonb is written by the

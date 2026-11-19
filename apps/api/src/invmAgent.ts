@@ -92,17 +92,21 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // longest gap a restart can open: the slowest of 72 measured prod restarts had
   // :18048 back in 11.5s and the heartbeat ticker is 5s (main.go 1309).
   const rows = await db.execute(sqlExpr`
-    SELECT h.public_ip, h.internal_ip, h.region,
+    SELECT h.public_ip, h.internal_ip, h.region, h.proxy_via,
            (h.last_heartbeat > now() - interval '60 seconds') AS host_alive
       FROM ${sandboxes} s
       JOIN ${hosts} h ON h.id = s.host_id
      WHERE s.id = ${sandboxId}
      LIMIT 1
-  `) as Array<{ public_ip: string; internal_ip: string | null; region: string | null; host_alive: boolean }>;
+  `) as Array<ReadinessProxyRow>;
   return cacheProxyRow(sandboxId, rows[0], now);
 }
 
-export type ReadinessProxyRow = { public_ip: string; internal_ip: string | null; region: string | null; host_alive: boolean };
+export type ReadinessProxyRow = {
+  public_ip: string; internal_ip: string | null; region: string | null; host_alive: boolean;
+  /** hosts.proxy_via: 'public' while the leader's probe reaches this host only on its public address. */
+  proxy_via?: string | null;
+};
 
 /** GET's org-scoped opening may carry the very same host inputs as the dial's
  * lookup. Only the admitted handler supplies them, and normal region/private-IP/
@@ -139,7 +143,11 @@ function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, no
   // Prefer the host's private-network IP when present (lower latency, no public
   // egress, traffic isolated off the public internet). Falls back to public_ip
   // when no private network is configured, so non-PN deployments are unchanged.
-  const hostIp = row?.internal_ip || row?.public_ip;
+  // ...unless the private path is down and the public one answers (see
+  // publicPathHosts below): then RPC follows the probe onto the public address.
+  const viaPublic = !!row?.internal_ip && !!row?.public_ip && row.internal_ip !== row.public_ip
+    && (row.proxy_via === 'public' || publicPathHosts.has(row.public_ip));
+  const hostIp = viaPublic ? row!.public_ip : (row?.internal_ip || row?.public_ip);
   if (!row || !hostIp) {
     // Fall back to the legacy single-host env. Useful before the sandbox row
     // exists (rare race) or in single-host dev setups.
@@ -2061,21 +2069,50 @@ function isLocalInterfaceAddr(ip: string | null | undefined): boolean {
  *  itself (FAA). Cleared on the next successful probe. */
 export const lastHostProbeError = new Map<string, string>();
 
-export async function probeHostProxy(publicIp: string, timeoutMs = 4000, internalIp?: string | null): Promise<boolean> {
-  // With PT_VSOCK_PROXY_URL set (legacy forced-proxy mode) every RPC travels
-  // the network even same-box, so the network path is always the one to probe.
-  if (!VSOCK_PROXY_URL) {
-    // Escape hatch for NAT'd single-box layouts where neither registered IP
-    // is bound to a local interface (the old unconditional fail-open).
-    if (process.env.PT_VSOCK_SAME_BOX === '1') return true;
-    if (isLocalInterfaceAddr(publicIp) || isLocalInterfaceAddr(internalIp)) return true;
+/**
+ * Hosts this CP currently reaches on their PUBLIC :18048 because the private path
+ * is down, keyed by public_ip. RPC (cacheProxyRow) follows it; the next probe that
+ * reaches the private address clears it.
+ *
+ * prod us-east 2026-11-19: a provider power cycle renamed the CP's private NIC,
+ * netplan (matched by name) left it with no address, and every RPC and probe
+ * dialled only internal_ip. A healthy host was "unreachable" and the region could
+ * place nothing for 3 h, while the host's public :18048 (TLS pinned to our CA,
+ * bearer-token gated, the path EU hosts already admit) was one firewall rule away.
+ * A host that does not admit the CP's public address fails the second dial and is
+ * excluded exactly as before. PT_VSOCK_PUBLIC_FALLBACK=0 turns the fallback off.
+ */
+const publicPathHosts = new Set<string>();
+const PUBLIC_FALLBACK = process.env.PT_VSOCK_PUBLIC_FALLBACK !== '0';
+
+/** Test-only. */
+export function __resetPublicPathForTest(): void { publicPathHosts.clear(); _proxyCache.clear(); }
+/** Is RPC to this host (by public_ip) currently on the public fallback path? */
+export function usingPublicPath(publicIp: string): boolean { return publicPathHosts.has(publicIp); }
+
+/**
+ * Which :18048 address answers. Private first (the path RPC prefers); the public
+ * address only when the private one fails and it is a different address.
+ * `dial` resolves null when the proxy answered, else the failure reason.
+ */
+export async function probeProxyAddresses(
+  publicIp: string | null, internalIp: string | null,
+  dial: (address: string) => Promise<string | null>,
+  allowPublicFallback: boolean = PUBLIC_FALLBACK,
+): Promise<{ ok: boolean; via: 'internal' | 'public' | null; reason: string | null }> {
+  const primary = internalIp || publicIp;
+  if (!primary) return { ok: false, via: null, reason: 'no address' };
+  const first = await dial(primary);
+  if (first === null) return { ok: true, via: internalIp ? 'internal' : 'public', reason: null };
+  if (!allowPublicFallback || !internalIp || !publicIp || internalIp === publicIp) {
+    return { ok: false, via: null, reason: first };
   }
-  // Probe the SAME path RPC uses (vsockProxyURLFor prefers internal_ip): when a
-  // private network is configured, the public IP may not even carry :18048, so
-  // probing it would wrongly exclude the host. If the private path is down the
-  // host is genuinely unreachable for exec/file RPC → excluding it is correct.
-  const target = internalIp || publicIp;
-  if (!target) return false;
+  const second = await dial(publicIp);
+  if (second === null) return { ok: true, via: 'public', reason: first };
+  return { ok: false, via: null, reason: `internal ${internalIp}: ${first}; public ${publicIp}: ${second}` };
+}
+
+async function dialProxyProbe(target: string, timeoutMs: number): Promise<string | null> {
   const tlsOpts = await vsockProxyTLSOpts();
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
@@ -2089,21 +2126,60 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
       tls: tlsOpts,
     });
     await r.arrayBuffer().catch(() => {});     // drain so the socket is released
-    lastHostProbeError.delete(publicIp);
-    return true;                               // proxy answered → path is reachable
+    return null;                               // proxy answered → path is reachable
   } catch (e: any) {
     // FAA: record WHY (cert verify / TLS handshake / refused / timeout) so a
     // silent scheduling-exclusion is diagnosable in seconds, not hours. waw-3
     // sat excluded for ~3 weeks because its :18048 served a CA:FALSE cert
     // (rejected by the CP's pinned CA as x509 'self-signed certificate') and
     // this catch logged nothing — looked identical to a network partition.
-    const reason = (e?.message ?? String(e)).slice(0, 200);
-    lastHostProbeError.set(publicIp, reason);
-    console.warn(`[host-health] CP->${publicIp}:${PROXY_PORT} probe failed: ${reason}`);
-    return false;                              // timeout / ECONNREFUSED / TLS / network — unreachable
+    return (e?.message ?? String(e)).slice(0, 200);
   } finally {
     clearTimeout(timer);
   }
+}
+
+function notePath(publicIp: string, internalIp: string | null, viaPublic: boolean, reason: string | null): void {
+  const had = publicPathHosts.has(publicIp);
+  if (viaPublic === had) return;
+  if (viaPublic) publicPathHosts.add(publicIp); else publicPathHosts.delete(publicIp);
+  _proxyCache.clear();                         // RPC re-resolves onto the path that answers
+  if (viaPublic) {
+    console.warn(`[host-health] CP->${internalIp}:${PROXY_PORT} (private) failed: ${reason}; RPC to ${publicIp} now uses its public address`);
+    void import('./capabilityLoss').then(({ capabilityLost }) => capabilityLost(
+      'host.proxy.private_path_down',
+      `the private path to host ${publicIp} (${internalIp}) does not answer on :${PROXY_PORT} (${reason}); the control ` +
+        `plane is using the host's public address instead, so sandboxes keep working. Check this CP's private ` +
+        `network interface and route.`,
+      { publicIp, internalIp, reason }, 'warning')).catch(() => {});
+  } else {
+    console.log(`[host-health] CP->${internalIp}:${PROXY_PORT} (private) answers again; RPC to ${publicIp} back on the private path`);
+  }
+}
+
+export async function probeHostProxy(publicIp: string, timeoutMs = 4000, internalIp?: string | null): Promise<boolean> {
+  // With PT_VSOCK_PROXY_URL set (legacy forced-proxy mode) every RPC travels
+  // the network even same-box, so the network path is always the one to probe.
+  if (!VSOCK_PROXY_URL) {
+    // Escape hatch for NAT'd single-box layouts where neither registered IP
+    // is bound to a local interface (the old unconditional fail-open).
+    if (process.env.PT_VSOCK_SAME_BOX === '1') return true;
+    if (isLocalInterfaceAddr(publicIp) || isLocalInterfaceAddr(internalIp)) return true;
+  }
+  // Probe the SAME path RPC uses (vsockProxyURLFor prefers internal_ip): when a
+  // private network is configured, the public IP may not even carry :18048. If
+  // the private path is down, the public address is tried before the host is
+  // called unreachable (publicPathHosts above).
+  const verdict = await probeProxyAddresses(publicIp || null, internalIp ?? null, (a) => dialProxyProbe(a, timeoutMs));
+  if (verdict.ok) {
+    lastHostProbeError.delete(publicIp);
+    notePath(publicIp, internalIp ?? null, verdict.via === 'public' && !!internalIp && internalIp !== publicIp, verdict.reason);
+    return true;
+  }
+  const reason = verdict.reason ?? 'unreachable';
+  lastHostProbeError.set(publicIp, reason);
+  console.warn(`[host-health] CP->${publicIp}:${PROXY_PORT} probe failed: ${reason}`);
+  return false;                                // timeout / ECONNREFUSED / TLS / network — unreachable
 }
 
 async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {
