@@ -37,9 +37,13 @@ class Vols:
         self.ctx, self.names = ctx, []
         g.sweep_stale_volumes(ctx)  # made under _VOL: a leaked giga volume must not eat the quota
 
-    def make(self, tag, **body):
+    def make(self, tag, type="block", **body):
+        """A volume of `type`: "block" unless a check asks otherwise. Every check here but the shared-volume
+        one tests block semantics (commits, history, fork, exclusive, the upload protocol, vold and node
+        share), and a create without a type makes a shared volume wherever a host serves them.
+        type=None leaves the type to the API's default."""
         name = f"giga-{tag}-{uuid.uuid4().hex[:8]}"
-        code, b, _ = self.ctx.req("POST", "/v1/volumes", {"name": name, **body})
+        code, b, _ = self.ctx.req("POST", "/v1/volumes", {"name": name, **({"type": type} if type else {}), **body})
         if code == 404:
             raise Skip(f"volumes are not enabled for this org on {self.ctx.t.name}")
         if code != 201 or not isinstance(b, dict) or b.get("name") != name:
@@ -1897,8 +1901,9 @@ def head_move_syncs_every_mount(ctx):
 @check("volume.deep.override_size_class_1tib", "volume", kind="correctness", cost="heavy")
 def override_size_class_1tib(ctx):
     """An org override raises the per-volume size to the 1024 GiB class (PATCH
-    /internal/admin/org-overrides/:org): past 100 GiB it is refused without its own stored budget,
-    past 1 TiB a size that is not a class is refused, and with a budget it lands; GET /v1/volumes/limits then
+    /internal/admin/org-overrides/:org): on a tier whose ceiling is below 1 TiB (its stored budget is
+    derived from count x size, config.ts patchOrgOverride) it is refused without its own stored budget,
+    while a tier that already reaches 1 TiB names its budget and takes it without one; past 1 TiB a size that is not a class is refused, and with a budget it lands; GET /v1/volumes/limits then
     reports 1 TiB per volume, a new volume's size_limit_bytes is a size class within that ceiling
     and the guest mounts a filesystem of that size, and a file written there commits and reads
     back. The org's override is put back as it was. Needs the
@@ -1924,8 +1929,12 @@ def override_size_class_1tib(ctx):
         try:
             bad = []
             ok, r = patch({"set": {"volMaxGiB": 1024}, "unset": ["volMaxStoredGiB"]})
-            if ok:
-                bad.append(f"volMaxGiB 1024 without a stored budget was accepted: {str(r)[:160]}")
+            tier_gib = int((detail.get("tier_defaults") or {}).get("volMaxGiB") or 0)
+            if tier_gib < 1024 and ok:
+                bad.append(f"volMaxGiB 1024 without a stored budget was accepted on tier {detail.get('tier')} "
+                           f"(ceiling {tier_gib} GiB): {str(r)[:160]}")
+            elif tier_gib >= 1024 and not ok:
+                bad.append(f"volMaxGiB 1024 on tier {detail.get('tier')}, whose own ceiling it is, was refused: {str(r)[:160]}")
             ok, r = patch({"set": {"volMaxGiB": 2000, "volMaxStoredGiB": stored}})
             if ok:
                 bad.append(f"volMaxGiB 2000, past the largest class, was accepted: {str(r)[:160]}")
@@ -1974,3 +1983,97 @@ def override_size_class_1tib(ctx):
             ok, r = patch(back)
             if not ok:
                 ctx.note(f"the org override could not be put back ({str(r)[:160]}): {was}")
+
+
+@check("volume.deep.shared_volume_default_live_files_and_mounts", "volume", needs=("fleet",))
+def shared_volume_default(ctx):
+    """A create with no type makes a shared volume where a host serves them (vol/sharedfs.ts
+    parseFsType); "type": "sharedfs" with a sync_mode is refused. Its files API writes live (a
+    stamp, no commit): write, read, stat, list, If-Match, copy, move, delete. Two read/write mounts
+    see each other's writes with no commit or pull. Commit and pull, on the volume or a mount,
+    answer 422 sharedfs_unsupported, as does the upload protocol; an exclusive mount is refused."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, made = vols.make("shared", type=None)
+            if made.get("type") != "sharedfs":
+                raise Skip(f"a create with no type made a {made.get('type')} volume: no host on {ctx.t.name} serves shared volumes")
+            _shared_volume(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _shared_volume(ctx, v, tpl):
+    bad = []
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{v}")
+    if code != 200 or b.get("type") != "sharedfs":
+        bad.append(f"GET the shared volume -> {code} type {(b or {}).get('type')}")
+    code, b, _ = ctx.req("POST", "/v1/volumes", {"name": f"giga-sfs-git-{uuid.uuid4().hex[:8]}", "type": "sharedfs", "sync_mode": "git"},
+                         retry_503=False)
+    if code == 201:
+        ctx.req("DELETE", f"/v1/volumes/{b.get('id')}?missing_ok=true")
+    err_ok(bad, "a sharedfs create with a sync_mode", code, b, {400}, {"bad_request"})
+    # Files API: live writes, no commits.
+    data = os.urandom(MIB) + b"tail"
+    code, w, h = put(ctx, v, "/data/bin.dat", data)
+    if code != 201 or not isinstance(w, dict) or w.get("commit_id") is not None or not w.get("stamp"):
+        raise Fail(f"PUT /data/bin.dat -> {code}: {str(w)[:160]}")
+    code, body, gh = get(ctx, v, "/data/bin.dat")
+    if code != 200 or body != data:
+        bad.append(f"GET /data/bin.dat -> {code}, {len(body or b'')} bytes, not what was written")
+    code, st, _ = ctx.req("GET", f"/v1/volumes/{v}/files/stat?path={g.q('/data/bin.dat')}")
+    if code != 200 or int((st or {}).get("size") or -1) != len(data):
+        bad.append(f"stat /data/bin.dat -> {code} {str(st)[:120]}")
+    code, ls, _ = ctx.req("GET", f"/v1/volumes/{v}/files?path=/data")
+    names = {e.get("name") or (e.get("path") or "").rsplit("/", 1)[-1] for e in (ls or {}).get("entries") or (ls or {}).get("files") or []}
+    if code != 200 or "bin.dat" not in names:
+        bad.append(f"list /data -> {code} {str(ls)[:160]}")
+    code, r, _ = put(ctx, v, "/data/bin.dat", b"stale", if_match='"not-this-version"')
+    err_ok(bad, "PUT with a stale If-Match", code, r, {412}, {"precondition_failed"})
+    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/files/copy", {"src": "/data/bin.dat", "dst": "/copy/bin.dat"})
+    if code not in (200, 201) or get(ctx, v, "/copy/bin.dat")[1] != data:
+        bad.append(f"copy -> {code} {str(r)[:120]}, or the copy reads other bytes")
+    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/files/move", {"src": "/copy/bin.dat", "dst": "/moved/bin.dat"})
+    if code not in (200, 201) or get(ctx, v, "/moved/bin.dat")[1] != data or get(ctx, v, "/copy/bin.dat")[0] != 404:
+        bad.append(f"move -> {code} {str(r)[:120]}, or the files are not where a move leaves them")
+    code, r, _ = ctx.req("DELETE", f"/v1/volumes/{v}/files?path={g.q('/moved')}&recursive=true")
+    if code not in (200, 204) or get(ctx, v, "/moved/bin.dat")[0] != 404:
+        bad.append(f"delete /moved -> {code} {str(r)[:120]}")
+    plan = {"path": "/up.bin", "size": 4 * MIB, "blocks": [hashlib.sha256(b"x").hexdigest()]}
+    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload", plan, retry_503=False)
+    err_ok(bad, "an upload plan on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
+    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/commit", {}, retry_503=False)
+    err_ok(bad, "a volume commit on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
+    # Two read/write mounts: each sees the other's writes, and the files API sees both, with no commit.
+    a, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+    b, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+    ma, mb = mount_of(ctx, a, "/data"), mount_of(ctx, b, "/data")
+    if not ma or not mb:
+        raise Fail(f"mounts at create: A {ma}, B {mb}")
+    wait_mounted(ctx, a, ma["id"])
+    wait_mounted(ctx, b, mb["id"])
+    if gsha(ctx, a, "/data/data/bin.dat") != sha(data):
+        bad.append("A does not see the files-API write at /data/data/bin.dat")
+    ctx.exec(a, "echo from-a > /data/a.txt")
+    ctx.exec(b, "echo from-b > /data/b.txt")
+    seen = {}
+
+    def both():
+        seen["a"] = ctx.exec(a, "cat /data/b.txt 2>/dev/null", check_rc=False)[0].strip()
+        seen["b"] = ctx.exec(b, "cat /data/a.txt 2>/dev/null", check_rc=False)[0].strip()
+        return seen["a"] == "from-b" and seen["b"] == "from-a"
+    try:
+        g.until(both, 30, 1, "each mount seeing the other's write")
+    except Fail:
+        bad.append(f"after 30 s A reads b.txt {seen.get('a')!r}, B reads a.txt {seen.get('b')!r}: writes are not live across mounts")
+    if get(ctx, v, "/a.txt")[1] != b"from-a\n" or get(ctx, v, "/b.txt")[1] != b"from-b\n":
+        bad.append("the files API does not see both mounts' writes")
+    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{a}/volumes/{ma['id']}/commit", {}, retry_503=False)
+    err_ok(bad, "a mount commit on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
+    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{b}/volumes/{mb['id']}/pull", {}, retry_503=False)
+    err_ok(bad, "a mount pull on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
+    c, _ = ctx.create(template=tpl)
+    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{c}/volumes/_", {"volume": v, "mount_path": "/x", "exclusive": True}, retry_503=False)
+    err_ok(bad, "an exclusive mount of a shared volume", code, r, {400}, {"bad_request"})
+    raise_bad(bad)

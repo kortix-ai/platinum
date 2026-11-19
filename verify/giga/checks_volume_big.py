@@ -19,11 +19,11 @@ CLASS_GIB = 10485760  # 10 PiB, the largest size class (config.ts VOL_SIZE_CLASS
 
 
 def _create(ctx, vols, tag, timeout=600):
-    """POST /v1/volumes, waiting out the 503 a class's first create answers while its empty image is built."""
+    """POST /v1/volumes for a block volume (a size class is a block image; a shared volume has none), waiting out the 503 a class's first create answers while its empty image is built."""
     name = f"giga-{tag}-{os.urandom(4).hex()}"
     t0, end = clock(), time.time() + timeout
     while True:
-        code, b, _ = ctx.req("POST", "/v1/volumes", {"name": name}, timeout=90, retry_503=False)
+        code, b, _ = ctx.req("POST", "/v1/volumes", {"name": name, "type": "block"}, timeout=90, retry_503=False)
         if code == 201 and isinstance(b, dict) and b.get("name") == name:
             vols.names.append(b.get("id") or name)
             ctx.time("big_volume_create", (clock() - t0) * 1000)
