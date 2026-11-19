@@ -29,9 +29,36 @@ func TestAncestorDeltaMatchesFull(t *testing.T) {
 	if v, err := strconv.Atoi(os.Getenv("PT_INCIDX_SEEDS")); err == nil && v > 0 {
 		seeds = v
 	}
+	// Each history is its own image in its own directory, so they run side
+	// by side: one after another, the eight big-directory histories of a
+	// plain run took the package past its 18 minute budget. At most
+	// ancestorSlots at once, and one big history at a time, bound the disk
+	// (every commit's image is copied) and memory they hold together.
+	slots := make(chan struct{}, ancestorSlots)
+	bigSlot := make(chan struct{}, 1)
 	for seed := int64(1); seed <= int64(seeds); seed++ {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) { ancestorDeltaRun(t, seed) })
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			if ancestorBig(seed) {
+				bigSlot <- struct{}{}
+				defer func() { <-bigSlot }()
+			}
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			ancestorDeltaRun(t, seed)
+		})
 	}
+}
+
+// ancestorSlots is how many histories of TestAncestorDeltaMatchesFull run
+// at once.
+const ancestorSlots = 4
+
+// ancestorBig reports whether a seed's history has a directory past 1 MiB of
+// entries: every 25th. Under the race detector each takes minutes, so only
+// the first runs there; the plain run still covers all of them.
+func ancestorBig(seed int64) bool {
+	return seed%25 == 0 && (!raceEnabled || seed == 25)
 }
 
 // ancestorSnap is one commit of the history: its image, block sums and
@@ -44,10 +71,7 @@ type ancestorSnap struct {
 
 func ancestorDeltaRun(t *testing.T, seed int64) {
 	rng := rand.New(rand.NewSource(seed))
-	// Every 25th history has a directory past 1 MiB of entries. Under the
-	// race detector each takes minutes, so only the first runs there; the
-	// plain run still covers all of them.
-	big := seed%25 == 0 && (!raceEnabled || seed == 25)
+	big := ancestorBig(seed)
 	var r *deltaRig
 	if big {
 		r = newDeltaRigSized(t, 256<<20, 120000)
