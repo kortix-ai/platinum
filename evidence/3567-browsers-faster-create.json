@@ -1,0 +1,63 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browsers-faster-create",
+  "pr": 3567,
+  "commit": "57f598cbad16468493fa315da12f2bb5e1535464",
+  "claim": "POST /v1/browsers answers in 2.44 s instead of 3.19 s (median of 8 creates each on one dev host): Chromium readiness is polled inside the guest every 100 ms.",
+  "metrics": [
+    {
+      "name": "POST /v1/browsers to a running browser with a CDP URL, median",
+      "unit": "s",
+      "before": 3.19,
+      "after": 2.44,
+      "n": 8,
+      "where": "dev",
+      "source": "8 timed POST /v1/browsers calls on main and 8 on this change, after one warm-up create each, same dev host and browser template, every browser deleted after. Before: min 2.46, median 3.19, max 3.22 s. After: min 2.24, median 2.44, max 2.55 s."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts::another org cannot read, pause, mint for or delete a browser",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/browsers.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/api/src/browsers/service.ts and steel.ts from the base commit 4f024b6ee: 5 pass, 1 fail. The create made a second call, POST /sbx_.../expose, after a sandbox create that already answered running with port 3000 exposed. With the change: 6 pass."
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.lifecycle",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target scratch --check browsers.lifecycle",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Not a regression test for the readiness change: it walks create, CDP, pause, resume, rotate and delete. Where browsers are off and the target gives an operator credential (the load lane), it now switches them on for the check the way browsers.survive does, so the lane exercises a real create and resume; without a credential it asserts the off contract."
+    },
+    {
+      "id": "verify/giga/test_browsers_on.py::BrowsersOn::test_lifecycle_off_without_operator_credential_asserts_off_contract",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s verify/giga -p 'test_browsers_on.py'",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "ef8a29ed3583283086e93bced52bb523513b9f3d",
+      "result": "pass",
+      "detail": "browsers.int.test.ts: 6 pass, 0 fail against a freshly migrated Postgres 16. giga browsers.lifecycle against a scratch control plane on this commit with flags.browsers_enabled at its default (off): 1 pass, the off contract (404 not_found on list and create).",
+      "source": "Local run on a Mac, bun 1.3.14, scratch database dropped after; giga run 20261119T115214-acb47e, scratch control plane on :3197 with no hosts."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "browsers.lifecycle create, CDP and resume path on the load lane",
+      "why": "The check now switches browsers on with the lane's operator credential and runs a real create and resume, but that lane run has not happened yet. Locally it ran only on a scratch control plane with no hosts or credential (off contract)."
+    },
+    {
+      "what": "resume latency",
+      "why": "Resume now skips the running poll when the resume call answered running, but no resume timings were taken before or after."
+    }
+  ],
+  "rollback": "Revert the PR. No schema, config or API change: create and resume go back to one exec per readiness probe with a 1 s pause, and to the separate running poll and expose call."
+}

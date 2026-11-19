@@ -3,7 +3,7 @@
 // loop, passes over a fake table, catch-up, rebuild, and its bounds.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { ChunkFilters, FILTER_BITS_PER_ENTRY, FILTER_EARLY_PASSES, FILTER_MAX_BYTES, FILTER_MIN_CAP, FILTER_REBUILD_MS, FILTER_SCAN_PAGES, FILTER_SCAN_PAUSE_MS, FILTER_STALE_SNAPSHOT_REBUILDS, ShaBloom, type FilterOptions, type FilterSnapshot, type FilterSource, type SnapshotStore } from './chunkFilter';
+import { ChunkFilters, FILTER_BITS_PER_ENTRY, FILTER_EARLY_PASSES, FILTER_MAX_BYTES, FILTER_MIN_CAP, FILTER_REBUILD_MS, FILTER_SCAN_PAGES, FILTER_SCAN_PAUSE_MAX_MS, FILTER_SCAN_PAUSE_MS, FILTER_STALE_SNAPSHOT_REBUILDS, scanPause, ShaBloom, type FilterOptions, type FilterSnapshot, type FilterSource, type SnapshotStore } from './chunkFilter';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const key = (s: string) => s.slice(0, 10);
@@ -368,6 +368,40 @@ describe('ChunkFilters', () => {
     // 524 and 526 ms on shared runners for a pass of ~10 s (2026-11-07, #3059).
     expect(worst).toBeLessThan(Math.max(500, pass / 8));
   }, 60_000); // hashes 2M rows: CPU-bound, slow on a shared CI runner
+});
+
+describe('ChunkFilters gives way to a slow database', () => {
+  // Prod 2026-11-16 17:50-18:10: a pass at a fixed 400 ms pause kept reading through a stretch where the disk reads
+  // were saturated (customer requests over 3 s 0-4 -> 19-26 per 10 min). Its pause now follows its own statements.
+  test('the pause is the base when a statement is quick, twice the statement when it is slow, capped', () => {
+    expect(scanPause(FILTER_SCAN_PAUSE_MS, 150)).toBe(FILTER_SCAN_PAUSE_MS);            // a quiet prod statement
+    expect(scanPause(FILTER_SCAN_PAUSE_MS, 1500)).toBe(3000);
+    expect(scanPause(FILTER_SCAN_PAUSE_MS, 60_000)).toBe(FILTER_SCAN_PAUSE_MAX_MS);
+    expect(scanPause(0, 0)).toBe(0);                                                      // tests: no wait at all
+    expect(scanPause(20_000, 0)).toBe(20_000);                                            // a base above the cap stays
+  });
+
+  test('a pass and a catch-up pause after each statement as long as the database made it take', async () => {
+    const t = table(1);
+    for (let i = 0; i < 4; i++) t.insert('org_a', sha(`a-${i}`));
+    let now = 0;
+    const took = [100, 1500, 8000, 100];        // ms each statement takes, in order
+    const src: FilterSource = { ...t.src, async scan(orgs, from, to) { now += took.shift() ?? 100; return t.src.scan(orgs, from, to); } };
+    const slept: number[] = [];
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (m: string) => { lines.push(String(m)); };
+    try {
+      const f = new ChunkFilters(src, { scanPages: 1, now: () => now, sleep: async (ms) => { slept.push(ms); }, log: () => {} });
+      f.probable('org_a', [sha('a-0')]);
+      await f.settled();
+      expect([...f.probable('org_a', [sha('a-3')])!]).toEqual([sha('a-3')]);             // the pass still reads every page
+      expect(slept).toEqual([FILTER_SCAN_PAUSE_MS, 3000, FILTER_SCAN_PAUSE_MAX_MS]);
+      expect(lines.some((l) => l.includes('paused longer after 2 slow statement(s)'))).toBe(true);
+    } finally {
+      console.log = log;
+    }
+  });
 });
 
 describe('ChunkFilters snapshots', () => {

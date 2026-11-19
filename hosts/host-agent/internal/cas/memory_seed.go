@@ -19,10 +19,11 @@ const memorySeedMaxBytes int64 = 16 << 30
 const memorySeedLifetime = 5 * time.Minute
 
 type memorySeedEntry struct {
-	file    *os.File
-	version seedVersion
-	digest  string
-	expires time.Time
+	file     *os.File
+	version  seedVersion
+	digest   string
+	expires  time.Time
+	linkable bool
 }
 
 var memorySeeds struct {
@@ -53,11 +54,16 @@ func rememberMemorySeed(ctx context.Context, src *os.File, before os.FileInfo, m
 	if err != nil || !sameSeed(before, after) {
 		return
 	}
-	tmp, err := os.CreateTemp(LocalChunkDir, ".memory-seed-*")
+	tmp, linkable, err := newMemorySeedFile(LocalChunkDir)
 	if err != nil {
 		return
 	}
-	defer func() { tmp.Close(); os.Remove(tmp.Name()) }()
+	defer func() {
+		tmp.Close()
+		if !linkable {
+			os.Remove(tmp.Name())
+		}
+	}()
 	if seedClone(tmp, src) != nil {
 		return
 	}
@@ -70,11 +76,16 @@ func rememberMemorySeed(ctx context.Context, src *os.File, before os.FileInfo, m
 	}
 	// Keep only a read-only descriptor, unlink before publishing. A crash or
 	// expiry needs no on-disk cleanup and no writer can mutate this descriptor.
-	ro, err := os.Open(tmp.Name())
+	ro, err := readonlyMemorySeed(tmp, linkable)
 	if err != nil {
 		return
 	}
-	if os.Remove(tmp.Name()) != nil {
+	if !linkable && os.Remove(tmp.Name()) != nil {
+		ro.Close()
+		return
+	}
+	// No writable descriptor may survive publication or exclusive transfer.
+	if err := tmp.Close(); err != nil {
 		ro.Close()
 		return
 	}
@@ -90,7 +101,7 @@ func rememberMemorySeed(ctx context.Context, src *os.File, before os.FileInfo, m
 	}
 	memorySeeds.Lock()
 	clearMemorySeedLocked()
-	entry := &memorySeedEntry{ro, seedFingerprint(info), digest, time.Now().Add(memorySeedLifetime)}
+	entry := &memorySeedEntry{file: ro, version: seedFingerprint(info), digest: digest, expires: time.Now().Add(memorySeedLifetime), linkable: linkable}
 	memorySeeds.entry = entry
 	memorySeeds.Unlock()
 	time.AfterFunc(memorySeedLifetime, func() {
@@ -172,4 +183,54 @@ func cloneMemorySeed(ctx context.Context, dst *os.File, digest string, size int6
 		return false, err
 	}
 	return false, nil
+}
+
+// takeMemorySeed transfers, rather than clones, an exact verified inode into a
+// unique private attempt. The cache relinquishes ALL ownership before granting
+// write access, so no second consumer or timer can observe a writable seed.
+// A link failure leaves the immutable seed available for the original reflink.
+func takeMemorySeed(ctx context.Context, path, digest string, size int64) (*os.File, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	memorySeeds.Lock()
+	defer memorySeeds.Unlock()
+	entry := memorySeeds.entry
+	if entry == nil || !entry.linkable {
+		return nil, false
+	}
+	if time.Now().After(entry.expires) {
+		clearMemorySeedLocked()
+		return nil, false
+	}
+	if entry.digest != digest || entry.version.Size != size {
+		return nil, false
+	}
+	before, err := entry.file.Stat()
+	if err != nil || seedFingerprint(before) != entry.version {
+		clearMemorySeedLocked()
+		return nil, false
+	}
+	if err := linkMemorySeed(entry.file, path); err != nil {
+		return nil, false
+	}
+	// Linking changes ctime. Compare inode, size and mtime after the link; the
+	// exact pre-link fingerprint above included ctime and no writer exists.
+	after, err := entry.file.Stat()
+	valid := err == nil && os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime() == after.ModTime() && ctx.Err() == nil
+	clearMemorySeedLocked()
+	if !valid {
+		os.Remove(path)
+		return nil, false
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		os.Remove(path)
+		return nil, false
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		os.Remove(path)
+		return nil, false
+	}
+	return f, true
 }

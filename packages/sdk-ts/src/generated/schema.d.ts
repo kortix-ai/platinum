@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/v1/browsers/profiles/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersProfilesId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}": {
         parameters: {
             query?: never;
@@ -270,6 +286,38 @@ export interface paths {
         get: operations["getV1Browsers"];
         put?: never;
         post: operations["postV1Browsers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfiles"];
+        put?: never;
+        post: operations["postV1BrowsersProfiles"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/profiles/{id}/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdState"];
+        put: operations["putV1BrowsersProfilesIdState"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -868,6 +916,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/save-profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdSaveprofile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inference/chat/completions": {
         parameters: {
             query?: never;
@@ -958,6 +1022,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1SandboxesIdFork"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/network": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdNetwork"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1341,10 +1421,10 @@ export interface components {
             id: string;
             name: string | null;
             /**
-             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.
+             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
              * @enum {string}
              */
-            status: "starting" | "running" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
+            status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
             sandbox_id: string | null;
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
@@ -1361,6 +1441,44 @@ export interface components {
         BrowserWithCdpUrl: components["schemas"]["Browser"] & {
             cdp_url: string;
             cdp_url_expires_at: string;
+        };
+        /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
+        BrowserProfile: {
+            /** @description bpf_<ulid> */
+            id: string;
+            name: string;
+            cookie_count: number;
+            /** @description Origins whose localStorage the profile holds. */
+            origins: string[];
+            /** @description Size of the stored state JSON. */
+            state_bytes: number;
+            /** @description Last save or upload; null until the first. */
+            saved_at: string | null;
+            created_at: string;
+            updated_at: string;
+        };
+        /** @description Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only. */
+        BrowserStorageState: {
+            cookies?: {
+                name: string;
+                value: string;
+                domain: string;
+                path?: string;
+                /** @description Unix seconds; -1 = a session cookie. */
+                expires?: number;
+                httpOnly?: boolean;
+                secure?: boolean;
+                /** @enum {string} */
+                sameSite?: "Strict" | "Lax" | "None";
+            }[];
+            origins?: {
+                /** @description e.g. https://example.com */
+                origin: string;
+                localStorage: {
+                    name: string;
+                    value: string;
+                }[];
+            }[];
         };
         /** @description A model Inference serves. One fixed price per model at all hours; zero data retention. */
         InferenceModel: {
@@ -2410,6 +2528,68 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getV1BrowsersProfilesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersProfilesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersId: {
         parameters: {
             query?: never;
@@ -3097,7 +3277,13 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    /**
+                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
+                };
             };
         };
         responses: {
@@ -3189,7 +3375,17 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    name: string;
+                    name?: string;
+                    /**
+                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
+                    /**
+                     * @description "fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount's next start.
+                     * @enum {string}
+                     */
+                    durability?: "async" | "fsync";
                 };
             };
         };
@@ -3460,6 +3656,8 @@ export interface operations {
                     "application/json": {
                         name: string;
                         deleted_objects: number;
+                        /** @description Unfinished multipart uploads in the folder, aborted. */
+                        aborted_uploads: number;
                     };
                 };
             };
@@ -3618,6 +3816,8 @@ export interface operations {
                     idle_timeout_minutes?: number;
                     /** @description Public region, as GET /v1/regions lists them. */
                     region?: string;
+                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
+                    profile_id?: string;
                 };
             };
         };
@@ -3638,6 +3838,136 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserWithCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersProfiles: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["BrowserProfile"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersProfiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Unique in the org. */
+                    name: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersProfilesIdState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserStorageState"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1BrowsersProfilesIdState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["BrowserStorageState"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
                 };
             };
             /** @description Unauthorized */
@@ -3831,8 +4161,32 @@ export interface operations {
                         size_mb?: number;
                     };
                     name?: string;
-                    /** @enum {string} */
-                    type?: "persistent" | "ephemeral";
+                    /** @description A running sandbox of this organization to create this one under (404 if missing). Set once: a sandbox never moves to another parent. GET /v1/sandboxes/{id}/children lists them. */
+                    parent_id?: string;
+                    /** @description Outbound network policy, applied before the sandbox first boots. */
+                    network?: {
+                        /** @description IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out ["0.0.0.0/0"]. */
+                        allow_out?: string[];
+                        /** @description IP addresses and CIDR blocks to block. "0.0.0.0/0" blocks everything allow_out does not name. */
+                        deny_out?: string[];
+                        /** @description Headers injected into requests to one host, keyed by hostname: {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}. At most 8 rules per host. */
+                        rules?: {
+                            [key: string]: {
+                                transform?: {
+                                    headers?: {
+                                        [key: string]: string;
+                                    };
+                                };
+                            }[];
+                        };
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                        residential_proxy?: boolean | {
+                            country?: string;
+                            bypass?: string[];
+                        };
+                    };
+                    /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
+                    allow_internet_access?: boolean;
                     region?: string;
                     /** @description Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
                     pool?: string;
@@ -4530,6 +4884,11 @@ export interface operations {
                 "application/json": {
                     name?: string;
                     temporary?: boolean;
+                    /**
+                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
                 };
             };
         };
@@ -5463,6 +5822,42 @@ export interface operations {
             };
         };
     };
+    postV1BrowsersIdSaveprofile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The profile to overwrite with this running browser's cookies and localStorage. */
+                    profile_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1InferenceChatCompletions: {
         parameters: {
             query?: never;
@@ -5716,6 +6111,59 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SandboxForkResult"];
                 };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdNetwork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out ["0.0.0.0/0"]. */
+                    allow_out?: string[];
+                    /** @description IP addresses and CIDR blocks to block. "0.0.0.0/0" blocks everything allow_out does not name. */
+                    deny_out?: string[];
+                    /** @description Headers injected into requests to one host, keyed by hostname: {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}. At most 8 rules per host. */
+                    rules?: {
+                        [key: string]: {
+                            transform?: {
+                                headers?: {
+                                    [key: string]: string;
+                                };
+                            };
+                        }[];
+                    };
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                    residential_proxy?: boolean | {
+                        country?: string;
+                        bypass?: string[];
+                    };
+                    /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
+                    allow_internet_access?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unauthorized */
             401: {

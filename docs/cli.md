@@ -52,7 +52,7 @@ Every command accepts these flags, before or after the subcommand.
 | `PLATINUM_API_URL` | API base URL (`PT_API_URL` also honored). |
 | `PLATINUM_OUTPUT` | Default output format. |
 | `PLATINUM_REGION` | Default region. |
-| `PLATINUM_WEB_URL` | Dashboard origin for `pt login` and `pt open`. |
+| `PLATINUM_WEB_URL` | Dashboard origin for `pt login` and `pt open`. Default: the API URL without its `api` label (`api.platinum.dev` → `platinum.dev`, `api-staging.platinum.dev` → `staging.platinum.dev`). |
 
 Precedence everywhere: **flag > env > profile > default**. Tables honor `NO_COLOR`.
 
@@ -109,7 +109,7 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 | `pt sandbox expose <id> <port> --tcp [--proxy-protocol]` | Expose a raw TCP port (game server, database, SSH) and print its public `host:port`. Always public. `--proxy-protocol` sends the guest a PROXY v1 line with the client address. |
 | `pt sandbox unexpose <id> <port>` | Remove a port exposure. Kills every token minted for it. |
 | `pt sandbox revoke <id> <token> [--reason r]` | Revoke one preview token. The exposure stays up. |
-| `pt sandbox egress <id> --mode allow\|deny [--cidrs c1,c2]` | Set the outbound network policy. `allow` = allowlist, `deny` = denylist. |
+| `pt sandbox egress <id> --mode allow\|deny [--cidrs c1,c2]` | Set the outbound network policy. `allow` blocks the listed CIDRs; `deny` allows only them. |
 | `pt sandbox egress-clear <id>` | Clear the egress policy — allow all outbound. |
 | `pt sandbox open <id> [port]` | Open a port URL in the browser (exposes it first when a port is given). |
 
@@ -181,11 +181,15 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 
 | Command | What it does |
 |---|---|
-| `pt browser create [--name n] [--idle-timeout minutes] [--region r]` | Create a browser and print its CDP URL. |
+| `pt browser create [--name n] [--idle-timeout minutes] [--region r] [--browser-profile bpf_…]` | Create a browser and print its CDP URL. `--browser-profile` starts it with a saved profile's cookies and localStorage. |
 | `pt browser list` / `get <id>` | List browsers / show one. |
 | `pt browser pause <id>` / `resume <id>` | Pause (closes every CDP connection) / resume and print a fresh CDP URL. |
 | `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mint a CDP URL. `--rotate` invalidates every earlier URL. |
 | `pt browser rm <id>` | Delete the browser and its profile permanently. |
+| `pt browser save-profile <id> <profile-id>` | Save the browser's cookies and localStorage into a saved profile. Prints the cookie count and origins, never values. |
+| `pt browser profile create <name>` / `list` / `get <id>` / `rm <id>` | Manage saved profiles. |
+| `pt browser profile upload <id> <file.json>` | Replace a profile with a Playwright `storageState` file. |
+| `pt browser profile download <id> [file]` | Write the profile's `storageState` JSON to a file (mode 0600), or stdout. It holds live session cookies, so treat it as a credential. |
 
 ## Deploy apps
 

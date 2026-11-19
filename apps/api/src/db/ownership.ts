@@ -42,6 +42,9 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // org-owned definitions edited in the dashboard: apps and secrets (a
   // sandbox's BINDINGS to a secret are regional, see below)
   'apps', 'org_secrets', 'org_secret_versions',
+  // saved browser profiles: an org's credential, loadable by a browser in any
+  // region. Read and written through dbGlobal (browsers/profiles.ts).
+  'browser_profiles',
   // the template catalogue. Residency rows (template_regions) are NOT here:
   // each region writes and reads its own, see the regional list.
   'templates',
@@ -159,7 +162,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'leader_lease',
 ]);
 
-export type TableOwner = 'global' | 'regional';
+type TableOwner = 'global' | 'regional';
 
 export function ownerOf(table: string): TableOwner {
   if (GLOBAL_TABLES.has(table)) return 'global';

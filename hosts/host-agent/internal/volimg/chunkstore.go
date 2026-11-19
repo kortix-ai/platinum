@@ -444,12 +444,7 @@ func (s *S3Store) ReadChunks(ctx context.Context, org string, refs []ChunkRef) (
 	return out, nil
 }
 
-// readPackRange reads one coalesced range of a pack and decodes its frames.
-func (s *S3Store) readPackRange(ctx context.Context, org string, pr packRange, refs []ChunkRef) (map[frameKey][]byte, error) {
-	return s.readPackRangeOpt(ctx, org, pr, refs, true)
-}
-
-// readPackRangeOpt is readPackRange; restore puts a quarantined pack back
+// readPackRangeOpt reads one coalesced range of a pack and decodes its frames; restore puts a quarantined pack back
 // from the trash (a recipe's read), else a missing pack is ErrNotFound.
 func (s *S3Store) readPackRangeOpt(ctx context.Context, org string, pr packRange, refs []ChunkRef, restore bool) (map[frameKey][]byte, error) {
 	key := s.key(ObjectKey(org, KindPacks, pr.pack.String()))

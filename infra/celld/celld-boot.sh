@@ -8,6 +8,40 @@ LOG_DIR="${CELLD_LOG_DIR:-/var/log}"
 NET_SYSFS="${CELLD_NET_SYSFS:-/sys/class/net}"
 LOG="$LOG_DIR/celld-boot.log"; exec >>"$LOG" 2>&1
 echo "[boot] $(date -Is) starting"
+
+# EVERY LOG HERE IS CAPPED, because a Worker writes into one. celld prints a
+# Worker's console.log on its stdout, which start_node appends to
+# celld-<n>.log on this disk, with no limit of its own: one request wrote 2 GiB
+# in 15 s (2026-11-16, celld 0.6.3-pt.8, 64 KiB lines). A full disk is the
+# failure the disk reserve exists to prevent: celld's WAL capture fails, the
+# node aborts, and every restart fails on the same full disk. Even idle, celld
+# logs ~29 MiB a day (prod, platinum-demo), and nothing rotated it.
+#
+# Once a second, a log over CELLD_LOG_MAX_MB keeps its last CELLD_LOG_MAX_MB in
+# <name>.1 and starts again empty. The writers hold their files with O_APPEND
+# (`>>`), so a truncated file is written from its new end, not at the old
+# offset. A log stays under the cap plus one second of writes, its copy under
+# the cap plus 64 KiB. The copy can fail on a full disk; the truncation still
+# frees the space. The loop ends with the boot supervisor, so a test run leaves
+# nothing behind.
+LOG_MAX_MB="${CELLD_LOG_MAX_MB:-64}"
+cap_logs() {
+  boot_pid=$1; max=$((LOG_MAX_MB * 1048576))
+  while kill -0 "$boot_pid" 2>/dev/null; do
+    for f in "$LOG_DIR"/celld-*.log "$LOG_DIR"/dockerd.log; do
+      [ -f "$f" ] || continue
+      size=$(wc -c <"$f" 2>/dev/null | tr -d ' '); size=${size:-0}
+      [ "$size" -gt "$max" ] || continue
+      # count bounds the copy: the writer keeps appending while dd reads, and
+      # an unbounded copy chased it (254 MiB kept at 64 on Dev, 2026-11-16).
+      dd if="$f" of="$f.1" bs=65536 skip=$(( (size - max) / 65536 )) count=$(( max / 65536 + 1 )) 2>/dev/null || rm -f "$f.1"
+      : >"$f"
+      echo "[boot] $(date -Is) $(basename "$f") passed ${LOG_MAX_MB} MiB: its last ${LOG_MAX_MB} MiB are in $(basename "$f").1"
+    done
+    sleep 1
+  done
+}
+cap_logs $$ &
 # Written by celld-stop for the duration of a host stop. The rootfs survives a
 # stop, so a marker left by the last one must not suppress this boot's restarts.
 STOP_MARKER="${CELLD_STOP_MARKER:-/run/celld-stopping}"
@@ -62,7 +96,10 @@ done
 DOCKERD="${CELLD_DOCKERD:-dockerd}"
 DOCKER_SOCK="${CELLD_DOCKER_SOCK:-/var/run/docker.sock}"
 if command -v "$DOCKERD" >/dev/null 2>&1 && [ "${CELLD_CONTAINERS:-1}" = "1" ]; then
-  "$DOCKERD" --host="unix://$DOCKER_SOCK" >>"$LOG_DIR/dockerd.log" 2>&1 </dev/null &
+  # A container's stdout is a json-file under /var/lib/docker on this disk:
+  # capped too, at 16 MiB in 2 files a container.
+  "$DOCKERD" --host="unix://$DOCKER_SOCK" --log-opt max-size=16m --log-opt max-file=2 \
+    >>"$LOG_DIR/dockerd.log" 2>&1 </dev/null &
   DOCKERD_PID=$!
   i=0; while [ "$i" -lt 40 ] && [ ! -S "$DOCKER_SOCK" ]; do sleep 0.5; i=$((i + 1)); done
   if [ -S "$DOCKER_SOCK" ]; then echo "[boot] container engine ready (dockerd pid $DOCKERD_PID)"
@@ -90,6 +127,24 @@ WATCH_ROOT="${CELLD_WATCH_ROOT:-/var/lib/celld}"
 # the control plane pairs them (src/peerGroups.ts), the host opens the path
 # between their TAPs, and celld finds the peer through the shared bucket prefix.
 NODES="${CELLD_NODES:-1}"
+
+# MEMORY LIMITS ARE PER PROCESS, SO TWO LOCAL NODES SPLIT THEM.
+#
+# celld (kortix-ai/celld pt.2) sizes its ArrayBuffer budget (half the memory)
+# and its memory guard (85%, at least 384 MiB below all) from the guest's memory, per process. Two nodes in
+# one guest would each claim that whole share, and together reach the kernel's
+# OOM kill the limits exist to prevent. With CELLD_NODES>1, each node gets an
+# equal part, unless the cell's env already sets the knob.
+if [ "$NODES" -gt 1 ]; then
+  MEM_MB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null)
+  if [ "${MEM_MB:-0}" -gt 0 ]; then
+    : "${CELLD_ARRAY_BUFFER_LIMIT_MB:=$((MEM_MB / 2 / NODES))}"
+    LINE_MB=$((MEM_MB * 85 / 100)); [ $((MEM_MB - 384)) -lt "$LINE_MB" ] && LINE_MB=$((MEM_MB - 384))
+    : "${CELLD_MEMORY_LIMIT_MB:=$((LINE_MB / NODES))}"
+    export CELLD_ARRAY_BUFFER_LIMIT_MB CELLD_MEMORY_LIMIT_MB
+    echo "[boot] $NODES nodes share ${MEM_MB} MiB: ArrayBuffer budget ${CELLD_ARRAY_BUFFER_LIMIT_MB} MiB, memory guard ${CELLD_MEMORY_LIMIT_MB} MiB per node"
+  fi
+fi
 BASE_PORT="${CELLD_BASE_PORT:-8080}"
 INT_PORT="${CELLD_INT_BASE_PORT:-8090}"
 

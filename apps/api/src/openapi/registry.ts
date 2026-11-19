@@ -45,8 +45,9 @@ export const COMPONENTS: Record<string, JSON> = {
       id: { type: 'string', description: 'brw_<ulid>' },
       name: { type: ['string', 'null'] },
       status: {
-        type: 'string', enum: ['starting', 'running', 'pausing', 'paused', 'resuming', 'failed', 'deleted'],
-        description: 'Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.',
+        type: 'string', enum: ['starting', 'running', 'unresponsive', 'pausing', 'paused', 'resuming', 'failed', 'deleted'],
+        description: 'Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. '
+          + '`unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.',
       },
       sandbox_id: { type: ['string', 'null'] },
       region: { type: ['string', 'null'] },
@@ -71,6 +72,54 @@ export const COMPONENTS: Record<string, JSON> = {
       properties: { cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' } },
       required: ['cdp_url', 'cdp_url_expires_at'],
     }],
+  },
+  BrowserProfile: {
+    type: 'object',
+    description: 'A saved profile: a browser\'s cookies and localStorage under a name. Reads show counts and origins, never values.',
+    properties: {
+      id: { type: 'string', description: 'bpf_<ulid>' },
+      name: { type: 'string' },
+      cookie_count: { type: 'integer' },
+      origins: { type: 'array', items: { type: 'string' }, description: 'Origins whose localStorage the profile holds.' },
+      state_bytes: { type: 'integer', description: 'Size of the stored state JSON.' },
+      saved_at: { type: ['string', 'null'], description: 'Last save or upload; null until the first.' },
+      created_at: { type: 'string' },
+      updated_at: { type: 'string' },
+    },
+    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at'],
+  },
+  BrowserStorageState: {
+    type: 'object',
+    description: 'Playwright\'s storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only.',
+    properties: {
+      cookies: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' }, value: { type: 'string' }, domain: { type: 'string' }, path: { type: 'string' },
+            expires: { type: 'number', description: 'Unix seconds; -1 = a session cookie.' },
+            httpOnly: { type: 'boolean' }, secure: { type: 'boolean' },
+            sameSite: { type: 'string', enum: ['Strict', 'Lax', 'None'] },
+          },
+          required: ['name', 'value', 'domain'],
+        },
+      },
+      origins: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            origin: { type: 'string', description: 'e.g. https://example.com' },
+            localStorage: {
+              type: 'array',
+              items: { type: 'object', properties: { name: { type: 'string' }, value: { type: 'string' } }, required: ['name', 'value'] },
+            },
+          },
+          required: ['origin', 'localStorage'],
+        },
+      },
+    },
   },
   // ── Inference (OpenAI-compatible, /v1/inference) ──
   InferenceModel: {
@@ -1041,6 +1090,37 @@ export const COMPONENTS: Record<string, JSON> = {
   },
 };
 
+// The outbound policy a create's `network` and POST /v1/sandboxes/{id}/network take (api/network.ts NetworkInputZ,
+// which also accepts the camelCase spellings). Lists hold at most 64 entries of at most 300 characters.
+const egressList = (description: string): JSON => ({ type: 'array', maxItems: 64, items: { type: 'string', maxLength: 300 }, description });
+const NetworkSpec: JSON = {
+  type: 'object',
+  properties: {
+    allow_out: egressList('IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out ["0.0.0.0/0"].'),
+    deny_out: egressList('IP addresses and CIDR blocks to block. "0.0.0.0/0" blocks everything allow_out does not name.'),
+    rules: {
+      type: 'object',
+      description: 'Headers injected into requests to one host, keyed by hostname: {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}. At most 8 rules per host.',
+      additionalProperties: {
+        type: 'array', maxItems: 8,
+        items: { type: 'object', properties: { transform: { type: 'object', properties: { headers: { type: 'object', additionalProperties: { type: 'string' } } } } } },
+      },
+    },
+    residential_proxy: {
+      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise).',
+      oneOf: [
+        { type: 'boolean' },
+        { type: 'object', additionalProperties: false, properties: { country: { type: 'string', maxLength: 8 }, bypass: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 300 } } } },
+      ],
+    },
+  },
+};
+const syncMode: JSON = {
+  type: 'string', enum: ['drive', 'git'],
+  description: '"drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others\' commits only on pull, which swaps the whole disk.',
+};
+const allowInternetAccess: JSON = { type: 'boolean', description: 'false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}.' };
+
 // Curated create request — one canonical key per option (no dual aliases). The
 // runtime CreateBody still accepts ram_mb+ramMb+env+envVars for compatibility.
 const CreateRequest: JSON = {
@@ -1049,7 +1129,9 @@ const CreateRequest: JSON = {
     template: { type: 'string', description: 'Pre-built template name or id. Mutually exclusive with image.' },
     image: ImageSpec,
     name: { type: 'string' },
-    type: { type: 'string', enum: ['persistent', 'ephemeral'] },
+    parent_id: { type: 'string', description: 'A running sandbox of this organization to create this one under (404 if missing). Set once: a sandbox never moves to another parent. GET /v1/sandboxes/{id}/children lists them.' },
+    network: { ...NetworkSpec, description: 'Outbound network policy, applied before the sandbox first boots.' },
+    allow_internet_access: allowInternetAccess,
     region: { type: 'string' },
     pool: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,31}$', description: "Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool." },
     pool_fallback: { type: 'string', enum: ['any', 'none'], default: 'any', description: "When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`." },
@@ -1110,7 +1192,19 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: 'string', minLength: 1, maxLength: 64 },
       idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
+      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
     },
+  },
+  'POST /v1/browsers/profiles': {
+    type: 'object',
+    properties: { name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' } },
+    required: ['name'],
+  },
+  'PUT /v1/browsers/profiles/{id}/state': ref('BrowserStorageState'),
+  'POST /v1/browsers/{id}/save-profile': {
+    type: 'object',
+    properties: { profile_id: { type: 'string', description: 'The profile to overwrite with this running browser\'s cookies and localStorage.' } },
+    required: ['profile_id'],
   },
   'POST /v1/browsers/{id}/cdp-url': {
     type: 'object',
@@ -1147,10 +1241,23 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes': {
     type: 'object',
     description: 'Either a name or {"temporary": true}.',
-    properties: { name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }, temporary: { type: 'boolean' } },
+    properties: { name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }, temporary: { type: 'boolean' }, sync_mode: syncMode },
   },
-  'PUT /v1/volumes/{v}': { type: 'object', properties: {} },
-  'PATCH /v1/volumes/{v}': { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+  'PUT /v1/volumes/{v}': {
+    type: 'object',
+    description: 'Open the volume named in the path, or create it. A sync_mode that differs from an existing volume\'s is a 409 sync_mode_mismatch; omit it to open whatever exists.',
+    properties: { sync_mode: syncMode },
+  },
+  'PATCH /v1/volumes/{v}': {
+    type: 'object',
+    description: 'Any of name, sync_mode and durability, in one update (vol/service.ts updateVolume). An empty body is a 400.',
+    minProperties: 1,
+    properties: {
+      name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' },
+      sync_mode: syncMode,
+      durability: { type: 'string', enum: ['async', 'fsync'], description: '"fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount\'s next start.' },
+    },
+  },
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
   'POST /v1/volumes/{v}/restore': { type: 'object', properties: { to: { type: 'string', description: 'A commit id or tag.' } }, required: ['to'] },
   'POST /v1/volumes/{v}/commit': { type: 'object', properties: { mount_id: { type: 'string', description: 'Commit only this mount (default: every read/write mount in a running sandbox).' }, command_ids: { type: 'array', items: { type: 'string' }, description: 'Poll the commits a 202 of this volume named instead of starting new ones.' } } },
@@ -1192,6 +1299,11 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/commit': { type: 'object', properties: { wait: { type: 'boolean', default: true }, command_id: { type: 'string', description: 'Poll a commit this mount already started (the command_id of its 202) instead of starting one.' } } },
   'POST /v1/sandboxes/{id}/volumes/{mount}/pull': { type: 'object', properties: { command_id: { type: 'string', description: 'Poll a pull this mount already started (the command_id of its 202, or of a 503 commit_failed) instead of starting one.' } } },
+  'POST /v1/sandboxes/{id}/network': {
+    ...NetworkSpec,
+    description: 'Replaces the whole policy: {} clears every rule. The wrapped create form {"network": {...}, "allow_internet_access": false} is accepted too.',
+    properties: { ...(NetworkSpec.properties as Record<string, JSON>), allow_internet_access: allowInternetAccess },
+  },
   'POST /v1/sandboxes/{id}/clone': {
     type: 'object',
     description: 'Clone the latest or selected sandbox snapshot.',
@@ -1263,7 +1375,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'PATCH /v1/sandboxes/{id}': {
     type: 'object',
-    description: 'Fields that are absent are left unchanged. A body naming neither field clears the name.',
+    description: 'Fields that are absent are left unchanged, including a body that names neither field. Only an explicit name of null or blank clears the name.',
     properties: {
       name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' },
       auto_resume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived.' },
@@ -1416,6 +1528,25 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
   'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
   'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
+  'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
+  'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
+  'GET /v1/browsers/profiles': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserProfile') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
+  'DELETE /v1/browsers/profiles/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } },
+      required: ['id', 'deleted'],
+    },
+  },
+  'PUT /v1/browsers/profiles/{id}/state': { '200': ref('BrowserProfile') },
+  'GET /v1/browsers/profiles/{id}/state': { '200': ref('BrowserStorageState') },
   'DELETE /v1/browsers/{id}': {
     '200': {
       type: 'object',
@@ -1438,7 +1569,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/workers': { '200': { type: 'object', properties: { workers: { type: 'array', items: ref('Worker') } }, required: ['workers'] } },
   'GET /v1/workers/{name}': { '200': ref('Worker') },
   'DELETE /v1/workers/{name}': {
-    '200': { type: 'object', properties: { name: { type: 'string' }, deleted_objects: { type: 'integer' } }, required: ['name', 'deleted_objects'] },
+    '200': { type: 'object', properties: { name: { type: 'string' }, deleted_objects: { type: 'integer' }, aborted_uploads: { type: 'integer', description: 'Unfinished multipart uploads in the folder, aborted.' } }, required: ['name', 'deleted_objects', 'aborted_uploads'] },
     '409': { type: 'object', description: 'code worker_has_cells: delete its cells first.' },
   },
   'POST /v1/workers/{name}/versions': { '201': ref('WorkerVersion') },
@@ -1869,9 +2000,14 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
 // ── query params: "METHOD path" -> [ parameter objects ] ──
 const q = (name: string, type = 'string', required = false, extra: JSON = {}): JSON =>
   ({ name, in: 'query', required, schema: { type, ...extra } });
+const putFileMode = q('mode', 'string', false, {
+  description: 'Octal permission bits (e.g. `0755`), applied to the file whether it is new or not. Without it a new file is 0644 '
+    + 'and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode.',
+});
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/browsers': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
@@ -1890,14 +2026,14 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
   ],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
-  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],
+  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), putFileMode],
   // Atomic whole-file replace: the guest writes a temp file and renames it over
   // the destination instead of truncating it in place — the difference a second
   // reader of a shared volume can see. Its OWN route, not a flag on the write
   // above, so a control plane that predates it 404s instead of answering with a
   // successful non-atomic write. 409 atomic_write_unsupported if the CP has the
   // route but the sandbox's guest agent predates the verb.
-  'PUT /v1/sandboxes/{id}/files/atomic': [q('path', 'string', true), q('mode')],
+  'PUT /v1/sandboxes/{id}/files/atomic': [q('path', 'string', true), putFileMode],
   'DELETE /v1/sandboxes/{id}/files': [q('path', 'string', true), q('recurse')],
   'GET /v1/sandboxes/{id}/files/stat': [q('path', 'string', true)],
   'GET /v1/sandboxes/{id}/files/list': [q('path')],

@@ -1286,8 +1286,15 @@
     {
       "idx": 192,
       "version": "7",
-      "when": 1794725703922,
-      "tag": "0192_required_private_create_mount_plan",
+      "when": 1795007956177,
+      "tag": "0192_browser_profiles",
+      "breakpoints": true
+    },
+    {
+      "idx": 193,
+      "version": "7",
+      "when": 1795007956178,
+      "tag": "0193_required_private_create_mount_plan",
       "breakpoints": true
     }
   ]

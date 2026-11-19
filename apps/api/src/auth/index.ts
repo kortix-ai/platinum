@@ -324,8 +324,8 @@ async function softDeleteOrganization(
 // mails the link (sendOnSignUp), and better-auth fills a missing callbackURL
 // with "/", which is the marketing page: an API, SDK or CLI sign-up verified
 // and landed there with no word that it worked. The dashboard sends its own.
-export const VERIFY_DEFAULT_RETURN = '/dashboard?verified=1&tab=billing';
-export function verifyLinkWithDefaultReturn(rawUrl: string): string {
+const VERIFY_DEFAULT_RETURN = '/dashboard?verified=1&tab=billing';
+function verifyLinkWithDefaultReturn(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
     const cb = u.searchParams.get('callbackURL');
@@ -1531,7 +1531,7 @@ export async function reconcileAdminEmails(): Promise<void> {
   }
 }
 
-export type ConfirmAdminResult =
+type ConfirmAdminResult =
   | { ok: true; email: string; userId: string }
   | { ok: false; code: 'not_listed' | 'no_account' | 'password_mismatch' };
 
@@ -1565,4 +1565,3 @@ export async function confirmAdminEmail(rawEmail: string, password: string): Pro
   return { ok: true, email, userId: user.id };
 }
 
-export type Auth = typeof auth;

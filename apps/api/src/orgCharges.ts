@@ -19,11 +19,11 @@ import { clawbackLateral, orderLateral, paymentIdentitySql, paymentStateSql } fr
 const num = (v: unknown): number => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
 
-export type ChargeStatus =
+type ChargeStatus =
   | 'succeeded' | 'partially_refunded' | 'refunded' | 'disputed'
   | 'failed' | 'requires_action' | 'canceled';
 
-export interface ChargeRow {
+interface ChargeRow {
   id: string;
   created_at: string | Date;
   /** 'purchase' (bought credits) | 'topup' (automatic recharge). */

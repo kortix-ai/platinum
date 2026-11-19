@@ -20,7 +20,7 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { K, resetConfig, setConfig } from '../config';
+import { K, patchOrgOverride, resetConfig, setConfig } from '../config';
 import { newCommitId, newMountId, newVolumeId } from '../vol/paths';
 import { sandboxesRoute } from './sandboxes';
 import * as pinReads from '../vol/nodeShareMove';
@@ -128,6 +128,9 @@ beforeAll(async () => {
   pg = intPg(8);
   ORG = await makeOrg(pg);
   TPL = await makeTemplate(pg);
+  // Cells are started here: since 2026-11-18 that answers to the org's Workers
+  // switch, as create does.
+  await patchOrgOverride(ORG, { set: { cell: true } }, BY);
 });
 
 afterAll(async () => {
@@ -153,6 +156,7 @@ afterAll(async () => {
     await pg`DELETE FROM hosts WHERE id = ${id}`;
   }
   if (TPL) await pg`DELETE FROM templates WHERE id = ${TPL}`;
+  if (ORG) await patchOrgOverride(ORG, { unset: ['cell'] }, BY).catch(() => {});
   if (ORG) await cleanupOrg(pg, ORG);
   await pg.end();
 });

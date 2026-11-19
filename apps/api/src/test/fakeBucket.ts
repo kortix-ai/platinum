@@ -4,7 +4,7 @@
 // that a dry run touched nothing.
 import type { S3Env } from '../storageLeakReap';
 
-export type FakeObject = { size: number; etag: string; lastModified: Date; body?: string };
+type FakeObject = { size: number; etag: string; lastModified: Date; body?: string };
 
 export class FakeBucket {
   readonly objects = new Map<string, FakeObject>();

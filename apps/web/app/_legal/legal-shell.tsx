@@ -5,6 +5,7 @@
 // .landing-root .legal-prose so nothing leaks into the dashboard/admin CSS.
 import '../_landing/landing.css';
 import BrandMenu from '@/components/brand-menu';
+import { hasPosts } from '@/lib/blog-source';
 
 const PROSE_CSS = `
 .landing-root .legal-prose h2 { color: var(--pt-100); font-size: 15px; letter-spacing: .02em; margin: 36px 0 12px; }
@@ -39,6 +40,7 @@ export function LegalShell({
           <a href="/terms" style={{ color: 'var(--pt-400)', textDecoration: 'none' }}>Terms</a>
           <a href="/privacy" style={{ color: 'var(--pt-400)', textDecoration: 'none' }}>Privacy</a>
           <a href="/docs" style={{ color: 'var(--pt-400)', textDecoration: 'none' }}>Docs</a>
+          {hasPosts ? <a href="/blog" style={{ color: 'var(--pt-400)', textDecoration: 'none' }}>Blog</a> : null}
         </nav>
       </header>
 
