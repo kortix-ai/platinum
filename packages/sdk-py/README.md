@@ -236,7 +236,7 @@ started again on the next call. `import platinum` does not import `deepagents`.
 
 ## Pydantic AI
 
-`platinum.pydantic_ai` is a workspace for Pydantic AI (`pydantic-ai` 2.71,
+`platinum.pydantic_ai` is a workspace for Pydantic AI (`pydantic-ai` 2.71 or later 2.x,
 Python 3.11+): `PlatinumSandbox` is a capability that supplies a Platinum
 sandbox as the run's workspace, and `PlatinumSandboxBackend` implements the
 `WorkspaceBackend` protocol (`SupportsCommands`, `SupportsFilesystem`,

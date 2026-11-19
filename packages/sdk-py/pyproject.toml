@@ -31,7 +31,7 @@ openai-agents = ["openai-agents>=0.25,<0.26"]  # the provider subclasses the SDK
 deepagents = ["deepagents>=0.7.40,<0.8"]  # the backend subclasses BaseSandbox, which changes between 0.x minors
 # platinum.pydantic_ai — the Pydantic AI workspace backend and capability. Optional:
 # `import platinum` never imports it. pydantic-ai itself needs Python 3.11+.
-pydantic-ai = ["pydantic-ai-slim>=2.71,<2.72"]  # tested against 2.71; pydantic-ai ships a minor every few days
+pydantic-ai = ["pydantic-ai-slim>=2.71,<3"]  # tested against 2.71; the workspace protocol is stable within 2.x and pydantic-ai ships a minor every few days
 
 [project.urls]
 Homepage = "https://platinum.dev"
