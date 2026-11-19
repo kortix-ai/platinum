@@ -784,14 +784,6 @@ export const REGISTRY: Record<string, CfgDef> = {
   'storage.orphan_template_dir_reap': { type: 'string', default: 'off', validate: validateReapMode, category: 'storage', description: 'off | dry_run | apply (default off). Delete prod/templates/<tpl>/ objects whose template row no longer exists, once every object is older than storage.orphan_template_dir_min_age_days. Home region only (the catalogue is global). Measured 2026-11-05: 8,132 dirs, 7.4 GB.' },
   'storage.leak_reap_max_objects_per_pass': { type: 'number', default: 200, min: 1, max: 100000, category: 'storage', description: 'The most S3 objects ONE storage-leak reaper may delete in one hourly pass when its mode is apply. Small on purpose, so turning a reaper on can never delete in bulk by surprise: read a dry_run plan, apply with this cap, check, then raise it.' },
   'storage.orphan_template_dir_min_age_days': { type: 'number', default: 14, min: 2, max: 365, category: 'storage', description: 'Days every object of a row-less template directory must be old before storage.orphan_template_dir_reap may delete it.' },
-  // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
-  // 0 = keep NO idle running spares (the snapshot template is still built on every
-  // host, so spawns restore-clone on-demand from it in ~0.1-1s — "snapshot AS
-  // template"). Default 0 because idle spares run opencode with no valid endpoint,
-  // which hot-loops the CPU and saturates hosts; on-demand restore makes spawns
-  // start clean (opencode boots with a real endpoint → calm). Raise above
-  // 0 only if you want pre-warmed spares back (and have fixed the idle-CPU cost).
-  'warmpool.spare_multiplier': { type: 'number', default: 0, min: 0, max: 8, category: 'overcommit', description: 'Warm-pool idle-spare target multiplier. 0 = no running spares (on-demand restore from the snapshot template). >0 = floor(cfg.size × this) pre-warmed spares.' },
   // Spread the continuous-backup wave so background byte-movers stop pinning a
   // host out of its command long-poll. claimDueBackups() fills every host to
   // BACKUP_INFLIGHT_PER_HOST (archiveGate's capacity) in a SINGLE cycle, and
@@ -1102,7 +1094,6 @@ export const REGISTRY: Record<string, CfgDef> = {
   'github.app_private_key': { type: 'string', secret: true, default: process.env.GITHUB_APP_PRIVATE_KEY ?? '', category: 'github', description: 'GitHub App private key (PEM). Signs the RS256 JWT that mints installation tokens.' },
   'github.app_client_id':     { type: 'string', default: process.env.GITHUB_APP_CLIENT_ID ?? '',     category: 'github', description: 'GitHub App OAuth client id (verify installer via code→user token).' },
   'github.app_client_secret': { type: 'string', secret: true, default: process.env.GITHUB_APP_CLIENT_SECRET ?? '', category: 'github', description: 'GitHub App OAuth client secret.' },
-  'github.webhook_secret':  { type: 'string', secret: true, default: process.env.GITHUB_WEBHOOK_SECRET ?? '',   category: 'github', description: 'GitHub App webhook secret — verifies X-Hub-Signature-256 on the shared app webhook.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
@@ -1294,7 +1285,6 @@ export const K = {
   CAS_SWEEP_AUTOTHROTTLE: 'storage.cas_sweep_autothrottle',
   CAS_TRASH_PURGE_MIN_AGE_DAYS: 'storage.cas_trash_purge_min_age_days',
   STOP_SNAP_LOCAL_TTL_MIN: 'stopsnap.local_ttl_min',
-  WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',
   BACKUP_MAX_NEW_CLAIMS_PER_HOST_PER_CYCLE: 'backup.max_new_claims_per_host_per_cycle',
   ONDEMAND_RESTORE: 'flags.ondemand_restore',
   STATEFUL_TEMPLATES: 'flags.stateful_templates',
@@ -1306,7 +1296,6 @@ export const K = {
   GITHUB_APP_PRIVATE_KEY: 'github.app_private_key',
   GITHUB_APP_CLIENT_ID:     'github.app_client_id',
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
-  GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   INFERENCE_ENABLED: 'flags.inference_enabled',
