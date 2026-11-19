@@ -301,6 +301,10 @@ class PlatinumSandboxClientOptions(BaseSandboxClientOptions):
     allow_internet_access: Optional[bool] = None
     #: Platinum egress policy, as accepted by ``sandboxes.create(network=...)``.
     network: Optional[dict[str, Any]] = None
+    #: Org secrets the sandbox may spend (names or ids, at most 16). The egress
+    #: proxy writes each one into its allowed hosts' request headers, so tools
+    #: in the sandbox call those APIs with a key the sandbox never holds.
+    secrets: Optional[list[str]] = None
     #: Ports to publish with preview URLs (at most 8).
     exposed_ports: tuple[int, ...] = ()
     #: Publish ``exposed_ports`` without a token.
@@ -325,6 +329,7 @@ class PlatinumSandboxClientOptions(BaseSandboxClientOptions):
         allow_internet_access: Optional[bool] = None,
         network: Optional[dict[str, Any]] = None,
         exposed_ports: tuple[int, ...] = (),
+        secrets: Optional[list[str]] = None,
         expose_public: bool = False,
         pause_on_exit: bool = False,
         timeouts: Optional[Union[PlatinumSandboxTimeouts, dict[str, object]]] = None,
@@ -345,6 +350,7 @@ class PlatinumSandboxClientOptions(BaseSandboxClientOptions):
             allow_internet_access=allow_internet_access,
             network=network,
             exposed_ports=exposed_ports,
+            secrets=secrets,
             expose_public=expose_public,
             pause_on_exit=pause_on_exit,
             timeouts=timeouts,
@@ -368,6 +374,7 @@ class PlatinumSandboxSessionState(SandboxSessionState):
     auto_stop_minutes: Optional[int] = None
     allow_internet_access: Optional[bool] = None
     network: Optional[dict[str, Any]] = None
+    secrets: list[str] = Field(default_factory=list)
     expose_public: bool = False
     pause_on_exit: bool = False
     timeouts: PlatinumSandboxTimeouts = Field(default_factory=PlatinumSandboxTimeouts)
@@ -1315,6 +1322,7 @@ class PlatinumSandboxClient(BaseSandboxClient[Optional[PlatinumSandboxClientOpti
                 auto_stop_minutes=state.auto_stop_minutes,
                 allow_internet_access=state.allow_internet_access,
                 network=state.network,
+                secrets=list(state.secrets) or None,
                 expose=expose or None,
                 wait_for_running=True,
                 wait_timeout_ms=int(state.timeouts.start_s * 1000),
@@ -1368,6 +1376,7 @@ class PlatinumSandboxClient(BaseSandboxClient[Optional[PlatinumSandboxClientOpti
             auto_stop_minutes=options.auto_stop_minutes,
             allow_internet_access=options.allow_internet_access,
             network=options.network,
+            secrets=list(options.secrets or []),
             exposed_ports=options.exposed_ports,
             expose_public=options.expose_public,
             pause_on_exit=options.pause_on_exit,

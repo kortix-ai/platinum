@@ -729,6 +729,29 @@ def test_resume_of_a_failed_sandbox_creates_a_new_one() -> None:
     run(go())
 
 
+def test_secrets_are_attached_at_create_and_kept_on_replacement() -> None:
+    fake = FakePlatinum()
+
+    async def go() -> None:
+        client = make(fake)
+        session = await started(client, secrets=["anthropic", "search-api"])
+        old = session.state.sandbox_id
+        assert fake.sandboxes[old]["body"]["secrets"] == ["anthropic", "search-api"]
+        assert session.state.secrets == ["anthropic", "search-api"]
+        restored = client.deserialize_session_state(session.state.model_dump(mode="json"))
+        assert restored.secrets == ["anthropic", "search-api"], "the names survive serialization (no values: there are none)"
+        fake.sandboxes[old]["state"] = "failed-start"
+        resumed = await client.resume(restored)
+        await resumed.start()
+        assert resumed.state.sandbox_id != old
+        assert fake.sandboxes[resumed.state.sandbox_id]["body"]["secrets"] == ["anthropic", "search-api"]
+        plain = await started(client)
+        assert "secrets" not in fake.sandboxes[plain.state.sandbox_id]["body"], "no secrets: the field is left out"
+        await client.close()
+
+    run(go())
+
+
 def test_failed_create_wait_deletes_the_orphan() -> None:
     fake = FakePlatinum()
     fake.create_status = 202
