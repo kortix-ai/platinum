@@ -1,11 +1,17 @@
-// Drive mode: a volume whose mounts stay in step on their own.
+// A block volume's one sync mode: its mounts stay in step on their own.
 //
-// Pushing is the mount's background commit, as in git mode. Pulling is this
-// file: when a drive volume's head moves, every live mount that does not serve
-// that head yet gets a volume.sync. The host commits what the mount holds,
-// then writes the head's changes into the running filesystem file by file, so
-// a program with files open is never in the way (a git-mode pull swaps the
-// whole disk and refuses while anything is open).
+// Pushing is the mount's background commit. Pulling is this file: when a
+// volume's head moves, every live mount that does not serve that head yet
+// gets a volume.sync. The host commits what the mount holds, then writes the
+// head's changes into the running filesystem file by file, so a program with
+// files open is never in the way (a pull swaps the whole disk and refuses
+// while anything is open). Every mount takes part except the volume's one
+// writer (an exclusive mount, a root disk) and a mount pinned to a ref.
+//
+// Volumes made before there was one mode still carry sync_mode 'git'. The
+// column is not read here: such a volume's live mounts are synced like any
+// other from the first head move after the deploy, and their next boot sends
+// them the drive payload (mounts.ts volMountPayload).
 //
 // A mount has at most one sync waiting: the host reads the newest head when
 // the sync runs, so a burst of commits costs one. A head that moves while a
@@ -72,7 +78,9 @@ async function enqueueStale(where: ReturnType<typeof sql>, replicaWhere: SQL | n
        AND m.share_effective IS DISTINCT FROM 'node'
        -- An exclusive mount is the head's one writer: it is never synced into.
        AND NOT m.exclusive
-       AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
+       -- A root disk is its volume's one writer too, and a pinned mount shows its ref.
+       AND m.mount_path <> '/' AND m.pinned_commit_id IS NULL
+       AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
        AND h.vol_v >= ${DRIVE_SYNC_MIN_VOL_V}
        AND COALESCE(m.sub_current_commit_id, m.mounted_commit_id) IS DISTINCT FROM v.head_commit_id
        AND m.last_commit_id IS DISTINCT FROM v.head_commit_id
@@ -125,7 +133,7 @@ async function staleReplicas(where: SQL): Promise<Array<{ id: string; host_id: s
       JOIN hosts h ON h.id = r.host_id
      WHERE ${where}
        AND r.closed_at IS NULL AND r.state = 'open'
-       AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
+       AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
        AND h.vol_v >= ${VOL_V_REPLICA_SYNC}
        AND r.mounted_commit_id IS DISTINCT FROM v.head_commit_id
        AND r.last_commit_id IS DISTINCT FROM v.head_commit_id

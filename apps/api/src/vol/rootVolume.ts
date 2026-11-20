@@ -30,7 +30,7 @@ import { volS3, volStorageFingerprint, commitDir, deleteObject, isNotFound, plat
 import { pickGatewayHost } from './gateway';
 import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
 import { DEVICE_HELD_STATES } from './volumeMountState';
-import { assertNewVolumeFormat, BUSY_MOUNT_STATES, copyCommitFiles, deleteVolume, forkVolume, NEW_VOLUME_FORMAT, resolveVolume, type Author } from './service';
+import { assertNewVolumeFormat, BUSY_MOUNT_STATES, copyCommitFiles, deleteVolume, forkVolume, NEW_VOLUME_FORMAT, resolveVolume, SYNC_MODE, type Author } from './service';
 import { newCommitId, newVolumeId } from './paths';
 import { startQuery } from '../db/startQuery';
 import type { CommitRef } from './format';
@@ -305,8 +305,9 @@ export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB
     const [v] = await tx.insert(volumes).values({
       id, orgId, name: `root-${id.slice(-20).toLowerCase()}`, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
       sizeGb: Math.ceil(seed.sizeBytes / GIB), maxBytes: seed.sizeBytes, backingType: 'local_nvme', mountPath: ROOT_MOUNT_PATH,
-      // A root filesystem is never synced into from head: one writer, explicit pulls only.
-      syncMode: 'git',
+      // A root filesystem is never synced into from head: it is the
+      // volume's one writer (mounts.ts singleWriterMount, by its path).
+      syncMode: SYNC_MODE,
       storageConfigFingerprint: fp, region: gw?.region ?? null, gatewayHostId: gw?.id ?? null,
       temporary: false, volFormat: format, createdBy: author.userId ?? null, updatedAt: now,
     }).returning();

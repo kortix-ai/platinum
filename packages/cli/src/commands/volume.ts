@@ -354,7 +354,7 @@ const create = defineCommand({
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name' },
     type: { type: 'string', description: 'sharedfs (default: one live file system every mount shares) or block (a private copy per mount, shared by commits)' },
-    mode: { type: 'string', description: 'block volumes only: drive (default: syncs on its own) or git (commit and pull)' },
+    mode: { type: 'string', description: 'accepted and ignored (a block volume has one sync mode); naming it asks for a block volume' },
     ...SOURCE_ARGS,
   },
   run: handler(async (ctx, args) => {
@@ -446,11 +446,11 @@ const rename = defineCommand({
 });
 
 const mode = defineCommand({
-  meta: { name: 'mode', description: "Show or switch a volume's sync mode: `pt vol mode NAME [drive|git]`." },
+  meta: { name: 'mode', description: "Show a volume's sync mode. There is one (drive); setting it is accepted and changes nothing." },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name or id' },
-    mode: { type: 'positional', required: false, description: 'drive (mounts sync on their own) or git (explicit commit and pull)' },
+    mode: { type: 'positional', required: false, description: 'drive or git: accepted and ignored' },
   },
   run: handler(async (ctx, args) => {
     const name = volumeArg(args.name);
@@ -462,7 +462,7 @@ const mode = defineCommand({
     const want = String(args.mode);
     if (want !== 'drive' && want !== 'git') throw new CliError('mode must be drive or git');
     const v = await call(() => sdk(ctx).volumes.setSyncMode(name, want));
-    note(ctx, paint.green('✓') + ` ${v.name} sync mode → ${v.syncMode}`);
+    note(ctx, paint.dim(`  ${v.name} syncs one way (${v.syncMode}): mounts follow the head and every save is a commit`));
     emit(ctx, v.data);
   }, { resourceIds: false }),
 });
@@ -869,9 +869,7 @@ const restore = defineCommand({
     const v = await vol(ctx, volumeArg(args.name));
     const c = await call(() => v.restore(String(args.ref)));
     note(ctx, paint.green('✓') + ` ${v.name} head → ${c.id} (restored ${args.ref})`);
-    note(ctx, paint.dim(v.syncMode === 'drive'
-      ? '  running mounts pick it up on their own within a few seconds'
-      : '  running mounts see it after `pt vol pull` inside the sandbox'));
+    note(ctx, paint.dim('  running mounts pick it up on their own within a few seconds'));
     emit(ctx, c);
   }, { resourceIds: false }),
 });

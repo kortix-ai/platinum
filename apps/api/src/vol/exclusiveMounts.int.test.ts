@@ -680,8 +680,8 @@ dbTest('a drive sync never targets an exclusive mount', async () => {
 dbTest('an exclusive mount commits without its index as a fast-forward, like a root disk; a plain mount may not', async () => {
   const { hostSubmitCommit } = await import('./hostApi');
   const { singleWriterMount } = await import('./mounts');
-  expect(singleWriterMount({ mountPath: '/work', readOnly: false, subPath: '', exclusive: true }, 'drive')).toBe(true);
-  expect(singleWriterMount({ mountPath: '/work', readOnly: false, subPath: '', exclusive: false }, 'git')).toBe(false);
+  expect(singleWriterMount({ mountPath: '/work', readOnly: false, subPath: '', exclusive: true })).toBe(true);
+  expect(singleWriterMount({ mountPath: '/work', readOnly: false, subPath: '', exclusive: false })).toBe(false);
   await pg`UPDATE hosts SET vol_v = 12 WHERE id = ${hostA}`;
   try {
     const send = (vid: string, mount: string, base: string) => hostSubmitCommit(hostA, {

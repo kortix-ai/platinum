@@ -57,17 +57,13 @@ describe('mountPolicy', () => {
     expect(mountPolicy(ORG, 12, false, 2).fastAck).toBe(false);
     await seed([]);
   });
-  test('a format 2 mount is sent writeBehind false (staging and the behind-the-ack chunk write are host-side), a forked explicit-commit one keeps whole-block write-behind', async () => {
+  test('a format 2 mount is sent writeBehind false (staging and the behind-the-ack chunk write are host-side)', async () => {
     await seed([{ key: K.VOL_L2_ENABLED, value: true }, { key: K.VOL_FAST_COMMIT_ACK, value: true }]);
     // Sent as false, not left off, on a host with or without the fast commit path.
     expect(mountPolicy(ORG, 12, false, 2).writeBehind).toBe(false);
     expect(mountPolicy(ORG, 0, false, 2).writeBehind).toBe(false);
     expect(mountPolicy(ORG, 12, false, 2).inlineMeta).toBe(true);
     expect(mountPolicy(ORG, 12, false, 2).fastAck).toBe(true);
-    // A fork's explicit-commit mount is sent no format: whole blocks with write-behind, as format 1.
-    const fork = mountPolicy(ORG, 12, false, 2, false, true);
-    expect(fork.format).toBeUndefined();
-    expect(fork.writeBehind).toBe(true);
     await seed([]);
   });
   test('format 2 stays 2; a format 2 root disk is told its format too', async () => {
@@ -125,55 +121,19 @@ describe('mountPolicy', () => {
   });
 });
 
-describe('a fork of a format 2 volume saves chunked behind the ack where its host can, whole blocks where it cannot', () => {
+describe('a fork of a format 2 volume saves chunked like any other mount', () => {
   const FAST = () => seed([{ key: K.VOL_L2_ENABLED, value: true }, { key: K.VOL_FAST_COMMIT_ACK, value: true }]);
   const base = { id: 'vm_1', orgId: ORG, volumeId: 'vol_1', mountPath: '/mnt/x', readOnly: false, subPath: '', generation: 1, baseCommitId: 'vc_1', exclusive: false, required: true } as any;
   const ref = { commitId: 'vc_1', imageSha: 'a'.repeat(64), indexSha: 'b'.repeat(64), sizeBytes: 1 };
 
-  test('a host at the capability with fast ack on is sent format 2, fast ack and no write-behind', async () => {
+  test('there is no whole-block explicit-commit shortcut: the payload is format 2 on every host, fast ack on or off', async () => {
     await FAST();
-    const p = mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, 2, false, true);
-    expect(p.format).toBe(2);
-    expect(p.fastAck).toBe(true);
-    expect(p.writeBehind).toBe(false);
-    expect(p.inlineMeta).toBe(true);
-    // Exactly what a mount that is not an explicit-commit one is sent.
-    expect(p).toEqual(mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, 2));
-  });
-  test('a host below it keeps the whole-block shortcut, fast ack on or off', async () => {
-    await FAST();
-    const old = mountPolicy(ORG, VOL_V_CHUNK_BEHIND - 1, false, 2, false, true);
-    expect(old.format).toBeUndefined();
-    expect(old.writeBehind).toBe(true);
-    expect(old.inlineMeta).toBe(true);
+    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND, 2).policy.format).toBe(2);
+    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND - 1, 2).policy.format).toBe(2);
+    expect(volMountPayload({ ...base, exclusive: true }, ref, VOL_V_CHUNK_BEHIND - 1, 2).policy.format).toBe(2);
     await seed([]);
-    expect(mountPolicy(ORG, VOL_V_CHUNK_BEHIND - 1, false, 2, false, true).format).toBeUndefined();
-  });
-  test('fast ack off, or no L2 (so no fast ack), keeps the shortcut on a host at the capability', async () => {
-    await seed([]);
-    const off = mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, 2, false, true);
-    expect(off.fastAck).toBe(false);
-    expect(off.format).toBeUndefined();
-    expect(off.writeBehind).toBe(true);
-    await seed([{ key: K.VOL_FAST_COMMIT_ACK, value: true }]);
-    expect(mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, 2, false, true).format).toBeUndefined();
-    await seed([{ key: K.VOL_L2_ENABLED, value: true }]);
-    expect(mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, 2, false, true).format).toBeUndefined();
-    await seed([]);
-  });
-  test('only a fork mount is affected; format 1 is unchanged', async () => {
-    await FAST();
-    expect(mountPolicy(ORG, VOL_V_CHUNK_BEHIND, false, 1, false, true).format).toBeUndefined();
-    await seed([]);
-  });
-  test('the mount payload of a fork follows the host the command is for', async () => {
-    await FAST();
-    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND, 'git', 2, undefined, true).policy.format).toBe(2);
-    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND - 1, 'git', 2, undefined, true).policy.format).toBeUndefined();
-    // Not a fork, drive mode and an exclusive mount were chunked on every host.
-    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND - 1, 'git', 2, undefined, false).policy.format).toBe(2);
-    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND - 1, 'drive', 2, undefined, true).policy.format).toBe(2);
-    expect(volMountPayload({ ...base, exclusive: true }, ref, VOL_V_CHUNK_BEHIND - 1, 'git', 2, undefined, true).policy.format).toBe(2);
-    await seed([]);
+    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND, 2).policy.format).toBe(2);
+    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND, 2).policy.writeBehind).toBe(false);
+    expect(volMountPayload(base, ref, VOL_V_CHUNK_BEHIND, 1).policy.format).toBeUndefined();
   });
 });

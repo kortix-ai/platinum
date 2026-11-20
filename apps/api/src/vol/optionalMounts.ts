@@ -229,7 +229,7 @@ async function retryHeld(mountId: string): Promise<boolean> {
         ? await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: SHARE_ATTACH_OP, payload: sfs.sharedfsAttachPayload(row!) } as any, tx)
         : row!.shareEffective === 'node'
         ? await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: SHARE_ATTACH_OP, payload: shareAttachPayload(row!) } as any, tx)
-        : await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: 'volume.mount', payload: { sandboxId: m.sandboxId, mount: volMountPayload(row!, prepared.commit, volV, prepared.vol.syncMode, volumeFormat(prepared.vol), undefined, prepared.vol.forkedFromVolumeId != null) } } as any, tx);
+        : await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: 'volume.mount', payload: { sandboxId: m.sandboxId, mount: volMountPayload(row!, prepared.commit, volV, volumeFormat(prepared.vol)) } } as any, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, m.id));
       return true;
     });

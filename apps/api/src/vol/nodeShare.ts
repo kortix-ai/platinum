@@ -147,8 +147,6 @@ export type ShareInputs = {
   hostVolV: number;
   /** Whether the guest advertises GUEST_NODEFS_CAP; null when its caps are unknown. */
   guestNodefs: boolean | null;
-  /** The volume's sync mode ('drive' | 'git'). */
-  syncMode: string | null | undefined;
   mountPath: string;
 };
 
@@ -157,7 +155,7 @@ type ShareDecision = { effective: ShareMode; reason: ShareFallbackReason | null 
 /**
  * The effective-mode rule, pure. A mount runs node-shared only when it asked
  * for it AND node share is on for the org AND not draining AND it is not the
- * root disk AND its volume syncs in drive mode AND its host speaks
+ * root disk AND its host speaks
  * VOL_V_NODE_REPLICA AND its guest advertises GUEST_NODEFS_CAP (unknown caps
  * count as lacking it). The first condition that fails names the reason.
  */
@@ -165,7 +163,6 @@ export function shareRule(i: Omit<ShareInputs, 'requested'>): ShareDecision {
   if (!i.enabled) return { effective: 'private', reason: 'flag_off' };
   if (i.draining) return { effective: 'private', reason: 'draining' };
   if (i.mountPath === '/') return { effective: 'private', reason: 'root' };
-  if (i.syncMode !== 'drive') return { effective: 'private', reason: 'not_drive' };
   if (!(i.hostVolV >= VOL_V_NODE_REPLICA)) return { effective: 'private', reason: 'host_too_old' };
   if (i.guestNodefs !== true) return { effective: 'private', reason: 'guest_lacks_nodefs' };
   return { effective: 'node', reason: null };
@@ -205,7 +202,7 @@ export function platformOffShareColumns(orgId: string, requested: ShareMode | un
   const enabled = volNodeShareEnabled(orgId);
   const draining = volNodeShareDraining();
   if (enabled && !draining) return null;
-  const d = decideShare({ requested, enabled, draining, hostVolV: 0, guestNodefs: null, syncMode: null, mountPath: '' });
+  const d = decideShare({ requested, enabled, draining, hostVolV: 0, guestNodefs: null, mountPath: '' });
   return { shareRequested: 'node', shareEffective: d.effective, shareFallbackReason: d.reason };
 }
 
@@ -216,7 +213,7 @@ export function platformOffShareColumns(orgId: string, requested: ShareMode | un
  * reads the host and template.
  */
 export async function shareColumns(orgId: string, requested: ShareMode | undefined, ctx: {
-  hostId: string | null | undefined; templateId: string | null | undefined; syncMode: string | null | undefined; mountPath: string;
+  hostId: string | null | undefined; templateId: string | null | undefined; mountPath: string;
 }, ex: Tx = db): Promise<ShareColumns> {
   if (requested === undefined) return { shareRequested: null, shareEffective: null, shareFallbackReason: null };
   if (requested === 'private') return { shareRequested: 'private', shareEffective: 'private', shareFallbackReason: null };
@@ -232,6 +229,6 @@ export async function shareColumns(orgId: string, requested: ShareMode | undefin
       guestNodefs = nodefsFromCaps(t?.caps);
     }
   }
-  const d = decideShare({ requested, enabled, draining, hostVolV: v, guestNodefs, syncMode: ctx.syncMode, mountPath: ctx.mountPath });
+  const d = decideShare({ requested, enabled, draining, hostVolV: v, guestNodefs, mountPath: ctx.mountPath });
   return { shareRequested: 'node', shareEffective: d.effective, shareFallbackReason: d.reason };
 }

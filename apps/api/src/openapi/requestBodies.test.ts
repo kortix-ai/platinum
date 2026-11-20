@@ -5,7 +5,7 @@
 //   - PATCH /v1/volumes/{v} required `name` and listed nothing else, while the handler takes any of name, sync_mode
 //     and durability (docs/volumes.md switches durability with {"durability":"fsync"});
 //   - POST /v1/sandboxes/{id}/network had no body schema at all;
-//   - POST /v1/volumes and PUT /v1/volumes/{v} left out sync_mode, which both read.
+//   - POST /v1/volumes and PUT /v1/volumes/{v} left out sync_mode, which both read then (it is accepted and ignored now).
 // The handlers' schemas are read from source so this test needs no database and no server boot.
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
@@ -60,11 +60,12 @@ test('PATCH /v1/volumes/{v} publishes name, sync_mode and durability, none requi
   expect(required).toEqual([]);
 });
 
-test('POST and PUT /v1/volumes publish sync_mode, which both handlers read', () => {
+test('POST and PUT /v1/volumes still publish sync_mode, accepted and ignored (one sync mode)', () => {
   const volumes = src('api/volumes.ts');
-  expect(volumes).toContain('parseSyncMode(body?.sync_mode)');
-  expect(volumes).toContain("body.sync_mode ?? c.req.query('sync_mode')");
-  expect(published('POST /v1/volumes').fields).toEqual(['name', 'sync_mode', 'temporary']);
+  // Neither handler reads a mode any more; naming one only asks POST for a block volume.
+  expect(volumes).not.toContain('parseSyncMode');
+  expect(src('vol/sharedfs.ts')).toContain('body?.sync_mode');
+  expect(published('POST /v1/volumes').fields).toEqual(['name', 'region', 'source', 'sync_mode', 'temporary', 'type']);
   expect(published('PUT /v1/volumes/{v}').fields).toEqual(['sync_mode']);
 });
 

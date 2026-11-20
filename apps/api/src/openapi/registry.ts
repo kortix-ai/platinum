@@ -1163,8 +1163,8 @@ const NetworkSpec: JSON = {
   },
 };
 const syncMode: JSON = {
-  type: 'string', enum: ['drive', 'git'],
-  description: '"drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others\' commits only on pull, which swaps the whole disk.',
+  type: 'string', enum: ['drive', 'git'], deprecated: true,
+  description: 'Accepted and ignored. A block volume has one sync mode: every mount follows the head, saves on their own, and every save is a commit (history, tags, restore and fork). Responses say "drive".',
 };
 const allowInternetAccess: JSON = { type: 'boolean', description: 'false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}.' };
 
@@ -1297,7 +1297,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'PUT /v1/volumes/{v}': {
     type: 'object',
-    description: 'Open the volume named in the path, or create it. A sync_mode that differs from an existing volume\'s is a 409 sync_mode_mismatch; omit it to open whatever exists.',
+    description: 'Open the volume named in the path, or create it as a block volume. sync_mode is accepted and ignored.',
     properties: { sync_mode: syncMode },
   },
   'POST /v1/volumes/{v}/source': ref('VolumeSourceInput'),
@@ -1305,7 +1305,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes/{v}/source/sync': { type: 'object', properties: { direction: { type: 'string', enum: ['import', 'export'], default: 'import' } } },
   'PATCH /v1/volumes/{v}': {
     type: 'object',
-    description: 'Any of name, sync_mode and durability, in one update (vol/service.ts updateVolume). An empty body is a 400.',
+    description: 'Any of name and durability, in one update (vol/service.ts updateVolume). sync_mode is accepted and ignored. An empty body is a 400.',
     minProperties: 1,
     properties: {
       name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' },

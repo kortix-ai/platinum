@@ -136,7 +136,7 @@ async function replicaOpenPayload(r: ReplicaRow, ex: Tx = db): Promise<Record<st
   const policy = mountPolicy(r.orgId, volV, false, volumeFormat(vol));
   // A replica is a writable whole-volume drive writer: it appends its
   // closed-file changes to the drive log like any such mount.
-  if (vol.syncMode === 'drive' && volV >= VOL_V_DRIVE_LOG) policy.driveLog = true;
+  if (volV >= VOL_V_DRIVE_LOG) policy.driveLog = true;
   return {
     replica: {
       replicaId: r.id, volumeId: r.volumeId, orgId: r.orgId, epoch: r.epoch,
@@ -246,7 +246,7 @@ export async function nodeShareColumns(orgId: string, requested: ShareMode | und
   vol: { id: string; orgId: string; syncMode: string | null | undefined; name?: string | null }; mountPath: string;
   fallback?: ShareFallback;
 }, tx: Tx): Promise<ShareColumns> {
-  const cols = await shareColumns(orgId, requested, { hostId: ctx.hostId, templateId: ctx.templateId, syncMode: ctx.vol.syncMode, mountPath: ctx.mountPath }, tx);
+  const cols = await shareColumns(orgId, requested, { hostId: ctx.hostId, templateId: ctx.templateId, mountPath: ctx.mountPath }, tx);
   if (cols.shareEffective !== 'node' || !ctx.hostId) return enforceShareFallback(cols, ctx.fallback, ctx.vol, tx);
   const placed = await placeReplica(tx, ctx.vol, ctx.hostId);
   if ('reason' in placed) return enforceShareFallback({ ...cols, shareEffective: 'private', shareFallbackReason: placed.reason }, ctx.fallback, ctx.vol, tx);
@@ -473,7 +473,7 @@ async function mountPrivateAfterDrain(mountId: string): Promise<void> {
         mountedCommitId: ref.commitId, deviceId: null, serial: null, openedDurability: null, error: null, updatedAt: new Date(),
       }).where(and(eq(volumeMounts.id, m.id), eq(volumeMounts.state, 'parked'), isNull(volumeMounts.unmountedAt))).returning();
       if (!updated) return;
-      const cmd = await enqueue(tx, sbx.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(updated, ref, await hostVolV(sbx.hostId, tx), fresh.syncMode, volumeFormat(fresh), undefined, fresh.forkedFromVolumeId != null) });
+      const cmd = await enqueue(tx, sbx.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(updated, ref, await hostVolV(sbx.hostId, tx), volumeFormat(fresh)) });
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, m.id));
       hostId = sbx.hostId;
     });

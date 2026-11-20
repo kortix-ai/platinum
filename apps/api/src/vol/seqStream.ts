@@ -215,7 +215,7 @@ export async function sequenceStream(hostId: string, body: unknown, handTo: Hand
   ]);
   if (!row) return { kind: 'refused', reply: { status: 403, body: { error: 'this host does not hold that replica', code: 'forbidden' } } };
   const v = row.v;
-  if (v.syncMode !== 'drive' || v.deletedAt) return { kind: 'refused', reply: { status: 409, body: { error: 'only a drive volume streams', code: 'not_drive_writer' } } };
+  if (v.deletedAt) return { kind: 'refused', reply: { status: 409, body: { error: 'the volume is deleted', code: 'not_drive_writer' } } };
   if (volV < VOL_V_SEQ_STREAM || !volSeqStream(v.orgId)) return { kind: 'refused', reply: { status: 409, body: { error: 'this volume does not stream', code: 'stream_off' } } };
   if (!ops.length) return { kind: 'ok', volumeId: v.id, orgId: v.orgId, acks: [], last: await maxSeq(v.id), prev: 0, fresh: [] };
 
@@ -327,7 +327,7 @@ async function sequenceFresh(hostId: string, b: StreamBatch, handTo: HandTo[], k
             JOIN volumes v ON v.id = r.volume_id
             JOIN hosts h ON h.id = r.host_id
            WHERE r.id = ${replicaId} AND r.host_id = ${hostId} AND r.volume_id = ${vol} AND r.epoch = ${epoch} AND r.closed_at IS NULL
-             AND v.org_id = ${known.orgId} AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND h.vol_v >= ${VOL_V_SEQ_STREAM}
+             AND v.org_id = ${known.orgId} AND v.deleted_at IS NULL AND h.vol_v >= ${VOL_V_SEQ_STREAM}
              FOR SHARE OF r),
         top AS (SELECT coalesce(max(seq), 0)::bigint AS s FROM volume_drive_log WHERE volume_id = ${vol}),
         ok AS (SELECT EXISTS (SELECT 1 FROM w)
@@ -404,7 +404,7 @@ export async function streamReplicas(hostIds: string[] | null = null): Promise<S
       JOIN volumes v ON v.id = r.volume_id
       JOIN hosts h ON h.id = r.host_id
      WHERE r.closed_at IS NULL AND r.state = 'open'
-       AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+       AND v.deleted_at IS NULL
        AND h.vol_v >= ${VOL_V_SEQ_STREAM}
        AND NOT EXISTS (
          SELECT 1 FROM volume_node_replicas o JOIN hosts oh ON oh.id = o.host_id

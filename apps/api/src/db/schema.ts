@@ -1602,9 +1602,10 @@ export const volumes = pgTable('volumes', {
   // (status.ts). NULL: made before the column, or by another path.
   createMs: integer('create_ms'),
   volFormat: integer('vol_format'),
-  // How mounts stay in step: 'drive' syncs both ways on its own and keeps
-  // both versions of a file two writers changed; 'git' is explicit commit and
-  // pull with per-file last-writer-wins. Rows from before the column are git.
+  // sync_mode (below) is no longer read: a block volume has one sync mode,
+  // in which every mount follows the head and two writers' versions of a
+  // file are both kept (vol/driveSync.ts). The column keeps what a volume
+  // was created with ('drive' or 'git'); new volumes write 'drive'.
   // Mount mechanism, fixed at create (0191): 'block' = the ext4 volume
   // (vold, every volume before shared volumes); 'sharedfs' = the shared
   // file system (hosts/sharedfs), served to guests over the node-share path.
