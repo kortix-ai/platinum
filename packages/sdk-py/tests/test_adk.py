@@ -377,6 +377,21 @@ def test_the_plugin_and_environment_are_adk_types_and_build_without_io(fake: Fak
     assert fake.requests == [] and fake.clients == []
 
 
+def test_the_environment_takes_the_run_context_adk_passes(fake: FakePlatinum, work: Path) -> None:
+    # ADK 2.15 passes `ctx=` to these methods and wraps an override without it, with a DeprecationWarning.
+    code = ("import sys, warnings\n"
+            "with warnings.catch_warnings(record=True) as w:\n"
+            "    warnings.simplefilter('always')\n"
+            "    import platinum.adk\n"
+            "sys.exit(1 if any('PlatinumEnvironment overrides' in str(x.message) for x in w) else 0)")
+    assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+    env = env_on(fake, work)
+    run(env.initialize(ctx=None))
+    assert run(env.execute("echo ok", timeout=10, ctx=None)).stdout == "ok\n"
+    run(env.write_file("ctx.txt", "x", ctx=None))
+    assert run(env.read_file("ctx.txt", ctx=None)) == b"x"
+
+
 def test_arguments_are_checked_when_built(fake: FakePlatinum) -> None:
     client = fake.client()
     with pytest.raises(ValueError, match="either `sandbox` or `sandbox_id`"):

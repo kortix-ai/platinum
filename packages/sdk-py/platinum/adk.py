@@ -424,7 +424,7 @@ class PlatinumEnvironment(BaseEnvironment):
         assert self._sandbox_id is not None
         return AsyncSandbox(self._client()._for_origin(self._origin), self._sandbox_id)
 
-    async def initialize(self) -> None:
+    async def initialize(self, *, ctx: Any = None) -> None:
         """Create or attach to the sandbox. Idempotent; the other operations call it themselves."""
         await self.get_sandbox()
 
@@ -597,13 +597,15 @@ class PlatinumEnvironment(BaseEnvironment):
 
     # ── commands ──────────────────────────────────────────────────────────
 
-    async def execute(self, command: str, *, timeout: Optional[float] = None) -> ExecutionResult:
+    async def execute(self, command: str, *, timeout: Optional[float] = None, ctx: Any = None) -> ExecutionResult:
         """Run a shell command in ``working_dir`` and wait for it.
 
         Args:
             command: The command, run with ``bash -c`` (``sh -c`` where the template has no bash).
             timeout: Seconds it may run; ``None`` means no limit. Up to 80 s is one exec request, longer (or
                 ``None``) a managed process.
+            ctx: The calling agent run's context, which ADK passes from 2.15 on. Unused: the sandbox is chosen
+                when the environment is built.
 
         Returns:
             ``ExecutionResult``; on a timeout ``timed_out`` is set, ``exit_code`` is 124 and the output is what the
@@ -745,7 +747,7 @@ class PlatinumEnvironment(BaseEnvironment):
         joined = posixpath.join(self._working_dir, text)  # an absolute `text` replaces the working directory
         return "/" + posixpath.normpath(joined).lstrip("/")  # normpath keeps a leading `//`
 
-    async def read_file(self, path: PathArg) -> bytes:
+    async def read_file(self, path: PathArg, *, ctx: Any = None) -> bytes:
         """The file's bytes. Raises ``FileNotFoundError``, ``IsADirectoryError``, ``PermissionError``, ..."""
         resolved = self.resolve(path)
         return await self._call(lambda handle: self._read(handle, resolved), path=resolved)
@@ -788,7 +790,7 @@ class PlatinumEnvironment(BaseEnvironment):
             size = len(chunk) if eof else len(chunk) + 1
         return chunk, size
 
-    async def write_file(self, path: PathArg, content: Union[str, bytes]) -> None:
+    async def write_file(self, path: PathArg, content: Union[str, bytes], *, ctx: Any = None) -> None:
         """Write the file, creating parent directories (a ``str`` is written as UTF-8)."""
         resolved = self.resolve(path)
         if isinstance(content, str):
