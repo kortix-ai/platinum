@@ -144,10 +144,62 @@ func Mount(cfg Config) error {
 		}
 	}()
 	srv.Wait()
-	c.publishAll()
-	c.releaseAll("unmount", c.deadline()) // what does not flush stays in the journal for the next start
+	c.drain(sig)
 	c.Close()
 	return nil
+}
+
+// drain runs once the mount is gone, before the process exits: every write
+// it acknowledged is committed to metad first (dirty files published, every
+// lease flushed and released, which removes its journal). Until then it
+// retries every second, for as long as metad stays unreachable, so a client
+// retiring after another took its volume over (the host's handover) never
+// exits with writes only in its journal: the next client of the volume
+// runs on another cache directory and would not replay them. A further
+// SIGINT or SIGTERM stops waiting; what is not committed then stays in the
+// journal for the next start on this cache.
+func (c *Client) drain(sig <-chan os.Signal) {
+	t0 := time.Now()
+	for try := 0; ; try++ {
+		c.publishAll()
+		c.releaseAll("unmount", c.deadline())
+		files, leases := c.unflushed()
+		if files == 0 && leases == 0 {
+			if try > 0 {
+				c.logf("drain: everything committed after %v", time.Since(t0).Round(time.Millisecond))
+			}
+			return
+		}
+		if try%30 == 0 {
+			c.logf("drain: %d files and %d leases not committed yet; retrying (a signal stops waiting)", files, leases)
+		}
+		select {
+		case s := <-sig:
+			c.logf("drain: %v: exiting with %d files and %d leases not committed (kept in the journal)", s, files, leases)
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// unflushed counts the files holding unpublished data and the leases not
+// yet released. A file whose ops were lost, or that was unlinked, has
+// nothing left to publish.
+func (c *Client) unflushed() (files, leases int) {
+	c.mu.Lock()
+	fds := make([]*fileData, 0, len(c.files))
+	for _, fd := range c.files {
+		fds = append(fds, fd)
+	}
+	c.mu.Unlock()
+	for _, fd := range fds {
+		fd.mu.Lock()
+		if !fd.lost && !fd.gone && (fd.isDirty() || len(fd.appendBuf) > 0) {
+			files++
+		}
+		fd.mu.Unlock()
+	}
+	return files, len(c.allLeases())
 }
 
 // rtMetrics: Go runtime CPU split and lock wait (cumulative since start).

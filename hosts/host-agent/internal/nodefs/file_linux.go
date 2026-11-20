@@ -35,6 +35,10 @@ type file struct {
 
 	cur atomic.Pointer[hostFile] // nil while suspended
 
+	// io is held shared by every op using the host fd and exclusively by a
+	// Reroot moving the file (rehome), which must not close the fd under a
+	// write it has not flushed yet.
+	io       sync.RWMutex
 	mu       sync.Mutex // reopen, suspend and release
 	gone     bool       // a reopen failed: ESTALE for good
 	released bool
@@ -57,19 +61,25 @@ type file struct {
 type hostFile struct {
 	f  *os.File
 	lf *fs.LoopbackFile
+	// root is the session root the fd was opened through (never a newer
+	// one: at worst an older, and a Reroot then moves it once more than it
+	// had to); kept: a Reroot left it on its old mount (its file was not
+	// found by path on the new one). Under file.mu.
+	root *rootRef
+	kept bool
 }
 
-func newHostFile(fd int) *hostFile {
+func newHostFile(fd int, root *rootRef) *hostFile {
 	f := os.NewFile(uintptr(fd), "")
-	return &hostFile{f: f, lf: fs.NewLoopbackFileFromOS(f)}
+	return &hostFile{f: f, lf: fs.NewLoopbackFileFromOS(f), root: root}
 }
 
-func newFile(n *node, fd int, flags uint32) *file {
+func newFile(n *node, fd int, root *rootRef, flags uint32) *file {
 	f := &file{n: n, flags: flags}
 	if writable(flags) && n.s.hub != nil {
 		f.wkey, f.counted = n.s.hub.obs.openedForWrite(fd)
 	}
-	f.cur.Store(newHostFile(fd))
+	f.cur.Store(newHostFile(fd, root))
 	return f
 }
 
@@ -90,7 +100,16 @@ var (
 	_ fs.FileStatxer   = (*file)(nil)
 )
 
-// host returns the live host fd, reopening it by path after dormancy.
+// use returns the live host fd (host) and holds it until done: a Reroot
+// does not move the file meanwhile.
+func (f *file) use() (*hostFile, func(), syscall.Errno) {
+	f.io.RLock()
+	h, errno := f.host()
+	return h, f.io.RUnlock, errno
+}
+
+// host returns the live host fd, reopening it by path after dormancy (or
+// on the new mount after a Reroot).
 func (f *file) host() (*hostFile, syscall.Errno) {
 	if h := f.cur.Load(); h != nil {
 		return h, 0
@@ -107,7 +126,9 @@ func (f *file) host() (*hostFile, syscall.Errno) {
 		return nil, syscall.ESTALE
 	}
 	var h *hostFile
-	errno := f.n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+	r := f.n.s.rootGet()
+	defer r.put()
+	errno := f.n.withFdAt(r, true, func(fd int, st *syscall.Stat_t) syscall.Errno {
 		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 			return syscall.ESTALE
 		}
@@ -115,7 +136,7 @@ func (f *file) host() (*hostFile, syscall.Errno) {
 		if err != nil {
 			return fs.ToErrno(err)
 		}
-		h = newHostFile(hfd)
+		h = newHostFile(hfd, r)
 		return 0
 	})
 	if errno == syscall.ESTALE {
@@ -158,7 +179,8 @@ func (h *hostFile) withHostFd(fn func(fd int) syscall.Errno) syscall.Errno {
 // read from later (LoopbackFile's ReadResultFd), which a concurrent
 // suspend could close and the number be reused.
 func (f *file) Read(ctx context.Context, buf []byte, off int64) (fuse.ReadResult, syscall.Errno) {
-	h, errno := f.host()
+	h, done, errno := f.use()
+	defer done()
 	if errno != 0 {
 		return nil, errno
 	}
@@ -183,7 +205,8 @@ func (f *file) Write(ctx context.Context, data []byte, off int64) (uint32, sysca
 	if f.n.s.opts.ReadOnly {
 		return 0, syscall.EROFS
 	}
-	h, errno := f.host()
+	h, done, errno := f.use()
+	defer done()
 	if errno != 0 {
 		return 0, errno
 	}
@@ -195,7 +218,8 @@ func (f *file) Write(ctx context.Context, data []byte, off int64) (uint32, sysca
 }
 
 func (f *file) Flush(ctx context.Context) syscall.Errno {
-	h, errno := f.host()
+	h, done, errno := f.use()
+	defer done()
 	if errno != 0 {
 		return errno
 	}
@@ -203,7 +227,8 @@ func (f *file) Flush(ctx context.Context) syscall.Errno {
 }
 
 func (f *file) Fsync(ctx context.Context, flags uint32) syscall.Errno {
-	h, errno := f.host()
+	h, done, errno := f.use()
+	defer done()
 	if errno != 0 {
 		return errno
 	}
@@ -211,7 +236,8 @@ func (f *file) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 }
 
 func (f *file) Getlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32, out *fuse.FileLock) syscall.Errno {
-	h, errno := f.host()
+	h, done, errno := f.use()
+	defer done()
 	if errno != 0 {
 		return errno
 	}
@@ -219,7 +245,8 @@ func (f *file) Getlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 }
 
 func (f *file) Setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32) syscall.Errno {
-	h, errno := f.host()
+	h, done, errno := f.use()
+	defer done()
 	if errno != 0 {
 		return errno
 	}
@@ -227,7 +254,11 @@ func (f *file) Setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 }
 
 func (f *file) Setlkw(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32) syscall.Errno {
-	h, errno := f.host()
+	// A blocking lock does not hold off a Reroot (it may wait for
+	// ever): the fd stays open under it (os.File) and its lock goes with
+	// the fd if a Reroot moves the file meanwhile.
+	h, done, errno := f.use()
+	done()
 	if errno != 0 {
 		return errno
 	}
@@ -251,7 +282,8 @@ func (f *file) locked(lk *fuse.FileLock, op func() syscall.Errno, h *hostFile) s
 }
 
 func (f *file) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
-	h, errno := f.host()
+	h, done, errno := f.use()
+	defer done()
 	if errno != 0 {
 		return errno
 	}
@@ -259,7 +291,8 @@ func (f *file) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
 }
 
 func (f *file) Statx(ctx context.Context, flags uint32, mask uint32, out *fuse.StatxOut) syscall.Errno {
-	h, errno := f.host()
+	h, done, errno := f.use()
+	defer done()
 	if errno != 0 {
 		return errno
 	}
@@ -267,7 +300,8 @@ func (f *file) Statx(ctx context.Context, flags uint32, mask uint32, out *fuse.S
 }
 
 func (f *file) Lseek(ctx context.Context, off uint64, whence uint32) (uint64, syscall.Errno) {
-	h, errno := f.host()
+	h, done, errno := f.use()
+	defer done()
 	if errno != 0 {
 		return 0, errno
 	}
@@ -278,7 +312,8 @@ func (f *file) Setattr(ctx context.Context, in *fuse.SetAttrIn, out *fuse.AttrOu
 	if f.n.s.opts.ReadOnly {
 		return syscall.EROFS
 	}
-	h, errno := f.host()
+	h, done, errno := f.use()
+	defer done()
 	if errno != 0 {
 		return errno
 	}
@@ -293,7 +328,8 @@ func (f *file) Allocate(ctx context.Context, off uint64, size uint64, mode uint3
 	if f.n.s.opts.ReadOnly {
 		return syscall.EROFS
 	}
-	h, errno := f.host()
+	h, done, errno := f.use()
+	defer done()
 	if errno != 0 {
 		return errno
 	}

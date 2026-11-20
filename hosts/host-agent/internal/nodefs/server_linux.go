@@ -110,6 +110,12 @@ type Hub struct {
 	mu       sync.Mutex
 	groups   map[string]*group
 	sessions map[uint64]*Session
+	// alias: a root path -> the share root it names; served: a share root
+	// -> the path it is served from, when another (Reroot, reroot_linux.go).
+	alias  map[string]string
+	served map[string]string
+	// rerootMu orders Reroots.
+	rerootMu sync.Mutex
 
 	obs observed // observe_linux.go
 }
@@ -131,7 +137,8 @@ func NewHub(cfg Config) *Hub {
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 10 * time.Second
 	}
-	return &Hub{cfg: cfg, groups: make(map[string]*group), sessions: make(map[uint64]*Session)}
+	return &Hub{cfg: cfg, groups: make(map[string]*group), sessions: make(map[uint64]*Session),
+		alias: make(map[string]string), served: make(map[string]string)}
 }
 
 // group is the live sessions of one Root.
@@ -155,9 +162,13 @@ type Session struct {
 	peer     string
 	attachID string
 
-	rootFd  int    // O_PATH directory fd of Root/Subdir
-	rootDev uint64 // st_dev of the root: lookups never cross a mount
-	root    *node
+	// rootp is the O_PATH directory fd of Root/Subdir and its st_dev
+	// (lookups never cross a mount), swapped by a Reroot; rootMu orders a
+	// swap with the session's end (rootClosed).
+	rootp      atomic.Pointer[rootRef]
+	rootMu     sync.Mutex
+	rootClosed bool
+	root       *node
 
 	server *fuse.Server
 	ch     channel
@@ -248,6 +259,9 @@ func (h *Hub) ServeConn(ctx context.Context, conn net.Conn, peer string) (*Sessi
 	if hello.Session != 0 {
 		h.mu.Lock()
 		s := h.sessions[hello.Session]
+		// A grant may name its root by the path it was served from before
+		// a Reroot or by the one it is served from now: the same share.
+		att.Options.Root = h.canonLocked(att.Options.Root)
 		h.mu.Unlock()
 		// One answer for every mismatch: a guest learns nothing about
 		// sessions that are not its own.
@@ -330,25 +344,16 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		return nil, err
 	}
 
-	base, err := unix.Open(opts.Root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	// A root moved by a Reroot is served from where it went; the session
+	// keeps the root its grant names as its share's identity.
+	h.mu.Lock()
+	key := h.canonLocked(opts.Root)
+	servedAt := h.servedLocked(key)
+	h.mu.Unlock()
+	opts.Root = key
+	rootFd, rootDev, err := openRoot(servedAt, sub)
 	if err != nil {
-		return nil, fmt.Errorf("nodefs: open root: %w", err)
-	}
-	rootFd := base
-	if sub != "" {
-		rootFd, err = unix.Openat2(base, sub, &unix.OpenHow{
-			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW,
-			Resolve: resolveFlags,
-		})
-		unix.Close(base)
-		if err != nil {
-			return nil, fmt.Errorf("nodefs: open subdir %q: %w", sub, err)
-		}
-	}
-	var st unix.Stat_t
-	if err := unix.Fstat(rootFd, &st); err != nil {
-		unix.Close(rootFd)
-		return nil, fmt.Errorf("nodefs: stat root: %w", err)
+		return nil, err
 	}
 	// go-fuse speaks to a SOCK_SEQPACKET pair, one FUSE message per socket
 	// message, exactly as on P0's seqpacket channel; the session's
@@ -363,13 +368,11 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 
 	s := &Session{
 		hub:      h,
-		groupKey: filepath.Clean(opts.Root),
+		groupKey: key,
 		opts:     opts,
 		subdir:   sub,
 		peer:     peer,
 		attachID: att.ID,
-		rootFd:   rootFd,
-		rootDev:  st.Dev,
 		files:    make(map[*file]struct{}),
 		dirs:     make(map[*dirStream]struct{}),
 		events:   make(chan event, 4096),
@@ -377,6 +380,7 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		served:   make(chan struct{}),
 		teardown: make(chan struct{}),
 	}
+	s.rootp.Store(newRootRef(rootFd, rootDev))
 	s.root = &node{s: s}
 	s.ch.init(s, pair[0], pair[1])
 	rand.Read(s.token[:])
@@ -388,7 +392,15 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		s.id = binary.LittleEndian.Uint64(b[:])
 	}
 	h.sessions[s.id] = s
+	now := h.servedLocked(key)
 	h.mu.Unlock()
+	if now != servedAt {
+		// Rerooted while this session opened its root: no op has run on it
+		// yet, so it simply takes the new one.
+		if fd, dev, err := openRoot(now, sub); err == nil {
+			s.rootp.Swap(newRootRef(fd, dev)).put()
+		}
+	}
 	return s, nil
 }
 
@@ -425,7 +437,7 @@ func (s *Session) start() {
 		s.opts.Logger.Printf("nodefs: session %x: init: %v", s.id, r.err)
 		s.end(nodefswire.RejectClosed, "init failed")
 		close(s.served)
-		unix.Close(s.rootFd)
+		s.closeRoot()
 		close(s.done)
 		return
 	}
@@ -439,7 +451,7 @@ func (s *Session) start() {
 	// Only now is no handler running, so the root fd can no longer be in
 	// use by a resolve: closing it earlier could hand its number to another
 	// open and point a resolve somewhere else.
-	unix.Close(s.rootFd)
+	s.closeRoot()
 	close(s.done)
 }
 
@@ -640,7 +652,9 @@ func (h *Hub) ClosePeer(peer string, wait time.Duration) int {
 // file system mounted there can be unmounted. A dormant session holds its
 // root open until it expires; a root about to go away must not wait for that.
 func (h *Hub) CloseRoot(root string, wait time.Duration) int {
-	key := filepath.Clean(root)
+	h.mu.Lock()
+	key := h.canonLocked(root)
+	h.mu.Unlock()
 	return h.closeWhere(func(s *Session) bool { return s.groupKey == key }, wait)
 }
 
