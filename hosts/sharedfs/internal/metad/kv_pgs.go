@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // at most 0xfffe: fn i's stamp is (S, i), and 0xffff marks a reader's head
@@ -247,7 +248,7 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	t0 := time.Now()
-	c, err := k.acquire(ctx, hi)
+	c, err := k.acquireGroup(ctx, hi)
 	if err != nil {
 		failAll(wrapPg(err, false))
 		return
@@ -391,6 +392,25 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 		k.w.kick()
 	}
 	return rest, wrote, len(ok)
+}
+
+// acquireGroup: a group with a priority fn (a lease renew) takes a
+// connection of the priority pool, or one of the normal pool when that has
+// room and the priority pool has none. Nearly every group of a volume
+// whose mounts hold leases carries a renew, so with the priority pool alone
+// (SFS_PG_HICONNS, 4) those groups queued for its connections while the
+// normal pool sat idle.
+func (k *pgKV) acquireGroup(ctx context.Context, hi bool) (*pgxpool.Conn, error) {
+	if hi && !hasRoom(k.hi) && hasRoom(k.pool) {
+		return k.pool.Acquire(ctx)
+	}
+	return k.acquire(ctx, hi)
+}
+
+// hasRoom: an Acquire of p would not wait (a connection is idle or may be opened).
+func hasRoom(p *pgxpool.Pool) bool {
+	st := p.Stat()
+	return st.IdleConns() > 0 || st.TotalConns() < st.MaxConns()
 }
 
 func isDone(it *gItem) bool {
