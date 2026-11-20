@@ -17,14 +17,17 @@ import (
 // one GET however many of its frames are needed, and keeps every frame the
 // pack holds (its footer, at the end of the body, lists them): the rest of
 // a chunk, and the small files written beside it, are then read with no GET.
-// A pack bigger than wholePackMax (none written now) is read by ranges.
+// A read that needs only a few pieces of a pack (pieces an edited chunk
+// reuses from an older one) takes them by ranges, as fast on an object this
+// small; a pack bigger than wholePackMax (none written now) always is.
 //
 // One fetch per pack (or range) is in flight however many readers want its
 // frames.
 
 const (
 	frameCacheMax = 256 << 20
-	wholePackMax  = 4 << 20 // a pack whose frames end within this is read whole
+	wholePackMax  = 4 << 20   // a pack whose frames end within this may be read whole
+	wholeMin      = 128 << 10 // ... when the read needs at least this much of it
 )
 
 type frameFlight struct {
@@ -92,12 +95,16 @@ func (s *ChunkStore) fetchFrames(refs []volfmt.ChunkRef) {
 	}
 	var wg sync.WaitGroup
 	for pk, rs := range byPack {
-		var end uint64
+		var end, need uint64
 		for _, r := range rs {
 			end = max(end, r.Off+uint64(r.Stored))
+			need += uint64(r.Stored)
 		}
 		wg.Add(1)
-		if end <= wholePackMax {
+		// whole when the read wants a good share of the pack (its own
+		// pieces, a small file): the rest comes free; a few pieces reused
+		// from an older pack are a ranged GET (as fast on a small object)
+		if end <= wholePackMax && need >= wholeMin {
 			go func(pk volfmt.SHA, rs []volfmt.ChunkRef) { defer wg.Done(); s.fetchWhole(pk, rs) }(pk, rs)
 			continue
 		}

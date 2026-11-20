@@ -75,9 +75,9 @@ func TestF2RewritesFragmentedChunk(t *testing.T) {
 	b := randChunk(1 << 20)
 	cs.putReplicated(shaHex(b), b)
 	waitFor(t, "upload", func() bool { return cs.pending.Load() == 0 })
-	for i := 0; i < 4; i++ { // four patches, each its own batch and pack
+	for i := 0; i < maxReusePacks+2; i++ { // patches, each its own batch and pack
 		b = append([]byte(nil), b...)
-		copy(b[(100+200*i)<<10:], randChunk(4096))
+		copy(b[(50+90*i)<<10:], randChunk(4096))
 		cs.putReplicated(shaHex(b), b)
 		waitFor(t, "upload", func() bool { return cs.pending.Load() == 0 })
 	}
