@@ -91,11 +91,33 @@ type wmark struct {
 	t   int64
 }
 
+// mflight: a merge publish out: the ranges it carries per chunk and the
+// write sequence it was taken at.
+type mflight struct {
+	spans map[int][]span
+	seq   uint64
+}
+
+// mergeDepth: merge publishes of one file out at once from this mount
+// (metad runs them in order; the next one's bytes travel while the one
+// before merges).
+const mergeDepth = 2
+
 // waitMerge waits until no merge publish of fd is out. fd.mu held.
 func (fd *fileData) waitMerge() {
-	for fd.mergeRunning {
+	for len(fd.flights) > 0 {
 		fd.mergeWait()
 	}
+}
+
+// inFlight: chunk i is in a publish out and not written since it was taken.
+func (fd *fileData) inFlight(i int) bool {
+	for _, fl := range fd.flights {
+		if _, ok := fl.spans[i]; ok && fd.wlast[i].seq <= fl.seq {
+			return true
+		}
+	}
+	return false
 }
 
 func (fd *fileData) mergeWait() {
@@ -160,7 +182,11 @@ func (fd *fileData) fill(idx []int) error {
 		}
 		buf := make([]byte, l)
 		copy(buf, base[k])
-		for _, ss := range [][]span{fd.pubSpans[i], fd.spans[i]} {
+		ours := [][]span{fd.spans[i]}
+		for _, fl := range fd.flights {
+			ours = append(ours, fl.spans[i])
+		}
+		for _, ss := range ours {
 			for _, s := range ss {
 				if s.a >= l {
 					continue
@@ -203,22 +229,32 @@ func (fd *fileData) publishMerge() syscall.Errno {
 	start := fd.wseq
 	for {
 		var idx []int
+		out := false // some of them are in a publish out (ours to wait for)
 		for i := range fd.dirty {
 			if m, ok := fd.wlast[i]; !ok || m.seq <= start {
-				idx = append(idx, i)
+				if fd.inFlight(i) {
+					out = true
+				} else {
+					idx = append(idx, i)
+				}
 			}
 		}
 		if len(idx) == 0 {
-			return 0
+			if !out {
+				return 0
+			}
+			fd.mergeWait()
+			continue
 		}
 		sort.Ints(idx)
 		// no other writer of this file here: nothing waits on the lock,
 		// so the chunks upload straight from the cache, one version
-		hold := fd.writers <= 1 && !fd.bgKick
+		hold := fd.writers <= 1 && fd.bgRun == 0
 		if errno := fd.mergeOnce(idx, hold); errno != 0 {
 			return errno
 		}
 		if !fd.mergeOK() {
+			fd.waitMerge()
 			if fd.isDirty() {
 				return fd.publishLocked()
 			}
@@ -227,34 +263,40 @@ func (fd *fileData) publishMerge() syscall.Errno {
 	}
 }
 
-// bgMerge: the background publish of a file many writers fill (mergeKick).
+// bgMerge: a background publisher of a file many writers fill (mergeKick).
 func (fd *fileData) bgMerge() {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	defer func() { fd.bgKick = false }()
+	defer func() { fd.bgRun-- }()
 	for !fd.dropped && fd.mergeOK() && len(fd.dirty) >= mergeKick {
-		if fd.mergeRunning {
+		if len(fd.flights) >= mergeDepth {
 			fd.mergeWait()
 			continue
 		}
 		cold := time.Now().Add(-mergeCold).UnixNano()
-		var idx []int
+		var idx, all []int
 		for i := range fd.dirty {
+			if fd.inFlight(i) {
+				continue
+			}
+			all = append(all, i)
 			if m, ok := fd.wlast[i]; !ok || m.t <= cold {
 				idx = append(idx, i)
 			}
 		}
+		if len(idx) < mergeKick/2 && len(all) >= 8*mergeKick {
+			idx = all // far behind: everything goes
+		}
 		if len(idx) < mergeKick/2 {
-			if len(fd.dirty) < 8*mergeKick {
+			// too little to send yet: wait for a publish out, or a while
+			if len(fd.flights) > 0 {
+				fd.mergeWait()
+			} else {
 				fd.mu.Unlock()
 				time.Sleep(mergeCold / 4)
 				fd.mu.Lock()
-				continue
 			}
-			idx = idx[:0] // far behind: everything goes
-			for i := range fd.dirty {
-				idx = append(idx, i)
-			}
+			continue
 		}
 		sort.Ints(idx)
 		if errno := fd.mergeOnce(idx, false); errno != 0 {
@@ -268,10 +310,10 @@ func (fd *fileData) bgMerge() {
 // this mount fill holds mergeKick dirty chunks (a lone writer's file is
 // published at its close, as before). fd.mu held.
 func (fd *fileData) kickMerge() {
-	if fd.bgKick || fd.mergeRunning || fd.writers < 2 || len(fd.dirty) < mergeKick || !fd.mergeOK() {
+	if fd.bgRun >= mergeDepth || len(fd.flights) >= mergeDepth || fd.writers < 2 || len(fd.dirty) < mergeKick || !fd.mergeOK() {
 		return
 	}
-	fd.bgKick = true
+	fd.bgRun++
 	go fd.bgMerge()
 }
 
@@ -279,7 +321,9 @@ func (fd *fileData) kickMerge() {
 // (ascending). Unless hold, fd.mu is released while it is out (whole chunks
 // upload from copies, at most mergeMaxChunks of them). fd.mu held.
 func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
-	fd.waitMerge()
+	for len(fd.flights) >= mergeDepth || (hold && len(fd.flights) > 0) {
+		fd.mergeWait()
+	}
 	c := fd.c
 	defer track("c:merge_publish").done()
 	t0 := time.Now()
@@ -293,7 +337,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	nfull := 0
 	var fresh []int
 	for _, i := range idx {
-		if !fd.dirty[i] {
+		if !fd.dirty[i] || fd.inFlight(i) {
 			continue
 		}
 		off := int64(i) * cs
@@ -381,7 +425,8 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		}
 	}
 	snapSeq := fd.wseq
-	fd.mergeRunning, fd.pubSpans = true, pub
+	fl := &mflight{spans: pub, seq: snapSeq}
+	fd.flights = append(fd.flights, fl)
 	if !hold {
 		fd.mu.Unlock()
 	}
@@ -406,7 +451,12 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	if !hold {
 		fd.mu.Lock()
 	}
-	fd.mergeRunning, fd.pubSpans = false, nil
+	for k, f := range fd.flights {
+		if f == fl {
+			fd.flights = append(fd.flights[:k], fd.flights[k+1:]...)
+			break
+		}
+	}
 	if fd.mergeCond != nil {
 		fd.mergeCond.Broadcast()
 	}
@@ -443,6 +493,13 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			}
 			fd.unfilled[i] = true // written again meanwhile: only the new ranges are ours
 		}
+	}
+	c.stats.publishes.Add(1)
+	c.stats.merges.Add(1)
+	c.stats.publishLat.add(time.Since(t0))
+	if in.Ver <= fd.ver {
+		// our later publish answered first: the file is past this version
+		return 0
 	}
 	// the version is ours plus whatever others published: its list is
 	// fetched when something needs it (ensureShas keeps the chunks whose
@@ -500,9 +557,6 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	if !c.settle(r.Stamp) {
 		c.applyLate(r.Stamp, func() { c.putInode(in) })
 	}
-	c.stats.publishes.Add(1)
-	c.stats.merges.Add(1)
-	c.stats.publishLat.add(time.Since(t0))
 	if kn := c.knode(fd.ino); kn != nil {
 		if mixed {
 			kn.pageVer.Store(0)

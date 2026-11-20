@@ -64,19 +64,19 @@ type fileData struct {
 	// version of that chunk keeps its other bytes (mergeSpans).
 	spans map[int][]span
 	// unfilled: dirty chunks whose cache holds only the ranges this mount
-	// wrote (spans, pubSpans), not the rest of the chunk (merge.go)
+	// wrote (spans, and those of flights), not the rest of the chunk
+	// (merge.go)
 	unfilled map[int]bool
 	// wseq counts writes and truncates; wlast: the last one per dirty chunk
 	// (and when), so a publish out with fd.mu released can tell the chunks
 	// written again meanwhile (merge.go)
 	wseq  uint64
 	wlast map[int]wmark
-	// a merge publish is out (fd.mu released): pubSpans are the ranges it
+	// merge publishes out (fd.mu released), each with the ranges it
 	// carries, taken out of spans (merge.go)
-	mergeRunning bool
-	mergeCond    *sync.Cond
-	pubSpans     map[int][]span
-	bgKick       bool // a background merge publish is running (merge.go)
+	flights   []*mflight
+	mergeCond *sync.Cond
+	bgRun     int // background merge publishers running (merge.go)
 	// grown: the size an unpublished truncate that only extended the file
 	// set (no sizeDirty: it is not a rewrite). A rebase keeps at least it.
 	grown     int64
