@@ -124,6 +124,25 @@ func (r *recipeDir) get(sha string) []byte {
 	return b
 }
 
+// fresh: a cached recipe recent enough to stand for S3's (a dedupe hit
+// with no HEAD). Each write or HEAD that finds the recipe in S3 renews it;
+// an older copy may predate a sweep's deletion whose record (deletedKeep)
+// has expired.
+func (r *recipeDir) fresh(sha string) bool {
+	if r == nil {
+		return false
+	}
+	fi, err := os.Stat(r.path(sha))
+	return err == nil && time.Since(fi.ModTime()) < deletedKeep-24*time.Hour
+}
+
+func (r *recipeDir) touch(sha string) {
+	if r != nil {
+		now := time.Now()
+		os.Chtimes(r.path(sha), now, now)
+	}
+}
+
 func (r *recipeDir) put(sha string, blob []byte) {
 	if r == nil {
 		return
@@ -216,8 +235,6 @@ type frameID struct {
 	off  uint64
 }
 
-const frameCacheMax = 64 << 20
-
 func (c *frameCache) get(id frameID) []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -261,7 +278,8 @@ func decodeRecipe(blob []byte) (*volfmt.Recipe, error) {
 }
 
 // readPieces fetches the pieces refs name (ranged GETs of their frames,
-// adjacent frames of a pack in one request), each verified.
+// adjacent frames of a pack in one request, one GET per frame however many
+// readers want it: readahead.go), each verified.
 func (s *ChunkStore) readPieces(_ context.Context, refs []volfmt.ChunkRef) ([][]byte, error) {
 	frames := map[frameID][]byte{}
 	var miss []volfmt.ChunkRef
@@ -277,55 +295,44 @@ func (s *ChunkStore) readPieces(_ context.Context, refs []volfmt.ChunkRef) ([][]
 		frames[id] = nil
 		miss = append(miss, r)
 	}
-	if len(miss) > 0 {
-		var mu sync.Mutex
-		var firstErr error
-		var wg sync.WaitGroup
-		for _, pr := range volfmt.PlanReads(miss) {
-			wg.Add(1)
-			go func(pr volfmt.ReadRange) {
-				defer wg.Done()
-				body, err := s.packRange(pr.Pack.String(), int64(pr.Off), int64(pr.End-pr.Off))
-				if err == nil {
-					s.packGets.Add(1)
-					s.s3GetBytes.Add(int64(len(body)))
-				}
-				for _, i := range pr.Refs {
-					if err != nil {
-						break
-					}
-					r := miss[i]
-					var fr []byte
-					fr, err = volfmt.DecodeFrame(r, body[r.Off-pr.Off:r.Off-pr.Off+uint64(r.Stored)])
-					if err == nil {
-						id := frameID{r.Pack, r.Off}
-						mu.Lock()
-						frames[id] = fr
-						mu.Unlock()
-						s.frames.put(id, fr)
-					}
-				}
-				if err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					mu.Unlock()
-				}
-			}(pr)
+	for try := 0; len(miss) > 0; try++ {
+		mine, wait := s.claimFrames(miss)
+		if len(mine) > 0 {
+			s.fetchFrames(mine, false)
 		}
-		wg.Wait()
-		if firstErr != nil {
-			return nil, firstErr
+		var again []volfmt.ChunkRef
+		for _, r := range miss {
+			f := wait[frameID{r.Pack, r.Off}]
+			<-f.done
+			if f.err != nil {
+				if try > 0 {
+					return nil, f.err
+				}
+				again = append(again, r) // a read-ahead that failed: fetch it ourselves
+				continue
+			}
+			frames[frameID{r.Pack, r.Off}] = f.b
 		}
+		miss = again
 	}
 	out := make([][]byte, len(refs))
+	span := map[volfmt.SHA][2]uint64{}
 	for i, r := range refs {
 		c, err := volfmt.ChunkOf(r, frames[frameID{r.Pack, r.Off}])
 		if err != nil {
 			return nil, err
 		}
 		out[i] = c
+		sp, ok := span[r.Pack]
+		end := r.Off + uint64(r.Stored)
+		if !ok {
+			sp = [2]uint64{r.Off, end}
+		}
+		sp[0], sp[1] = min(sp[0], r.Off), max(sp[1], end)
+		span[r.Pack] = sp
+	}
+	for pk, sp := range span {
+		s.noteRead(pk, sp[0], sp[1])
 	}
 	return out, nil
 }
@@ -364,10 +371,12 @@ func (s *ChunkStore) fetchS3(sha string) ([]byte, error) {
 	}
 	if blob := s.recipes.get(sha); blob != nil {
 		b, err := s.assemble(sha, blob)
-		if err == nil || !errors.Is(err, errBadRecipe) {
-			return b, err
+		if err == nil {
+			return b, nil
 		}
-		s.recipes.del(sha) // a damaged cache file: read S3's
+		// a damaged cache file, or a recipe since swept and stored again
+		// over other packs: read S3's
+		s.recipes.del(sha)
 	}
 	type res struct {
 		b   []byte

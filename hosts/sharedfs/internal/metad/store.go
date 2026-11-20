@@ -59,6 +59,7 @@ type ChunkStore struct {
 	claims   claimCache
 	recipes  *recipeDir
 	frames   frameCache
+	ra       readAhead // one GET per frame in flight, read-ahead along packs (readahead.go)
 	legacy   shaSet
 	waiters  map[string][]chan error // -durability s3: PUTs waiting on their upload
 
@@ -381,6 +382,12 @@ func (s *ChunkStore) DropCache(recipes bool) int {
 		s.recipes.drop()
 	}
 	s.frames.clear()
+	if recipes { // and the pack footers and read positions: a fresh metad
+		s.ra.mu.Lock()
+		s.ra.flights = nil
+		s.ra.mu.Unlock()
+		s.ra = readAhead{}
+	}
 	return s.evict(-1)
 }
 
@@ -662,5 +669,6 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"f2_recipe_gets": s.recipeGets.Load(), "f2_pack_gets": s.packGets.Load(), "f2_loose_gets": s.looseGets.Load(),
 		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_catalog_errors": s.catalogErrs.Load(),
 		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(), "f2_recipes_cached": s.recipesCached(),
-		"f2_recipe_cache_bytes": s.recipeCacheBytes()}
+		"f2_recipe_cache_bytes": s.recipeCacheBytes(),
+		"f2_prefetched_bytes":   s.ra.prefetched.Load(), "f2_footer_gets": s.ra.footerGets.Load()}
 }

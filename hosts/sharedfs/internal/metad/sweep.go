@@ -952,19 +952,14 @@ func (w *sweeper) packPieces(pk volfmt.SHA) ([]volfmt.SHA, error) {
 	return footerShas(body)
 }
 
-// footerShas: the piece shas of a pack footer (+ trailer), unchecked.
 func footerShas(b []byte) ([]volfmt.SHA, error) {
-	if len(b) < 20 || string(b[:4]) != "PTPF" {
-		return nil, errors.New("bad pack footer")
+	refs, err := footerRefs(volfmt.SHA{}, b)
+	if err != nil {
+		return nil, err
 	}
-	cnt := int(binary.LittleEndian.Uint32(b[8:]))
-	const ent = 32 + 8 + 4 + 4 + 4 + 4
-	if 12+cnt*ent+8 != len(b) {
-		return nil, errors.New("bad pack footer count")
-	}
-	out := make([]volfmt.SHA, cnt)
-	for i := range out {
-		copy(out[i][:], b[12+i*ent:])
+	out := make([]volfmt.SHA, len(refs))
+	for i, r := range refs {
+		out[i] = r.Sha
 	}
 	return out, nil
 }
@@ -1052,7 +1047,28 @@ func (w *sweeper) clearRows() error {
 		cs = append(cs, cand{k[0], h, g})
 	}
 	w.st.RowsCleared = len(cs)
-	return w.setState(cs, 0, false)
+	if err := w.setState(cs, 0, false); err != nil {
+		return err
+	}
+	// recipe rows of recipes that are not stored (a PUT that failed after
+	// its row, or a recipe deleted by hand). Harmless if the recipe lands
+	// later: a recipe without a row has its packs read from S3.
+	var orphans []volfmt.SHA
+	for h := range w.recipePacks {
+		if _, ok := w.recipes[h]; !ok {
+			orphans = append(orphans, h)
+		}
+	}
+	w.st.RowsCleared += len(orphans)
+	return inParts(len(orphans), 1000, func(a, b int) error {
+		_, _, _, err := w.kv.Update(func(tx Tx) (any, error) {
+			for _, h := range orphans[a:b] {
+				tx.Clear(w.cs.f2rKey(h))
+			}
+			return nil, nil
+		})
+		return err
+	})
 }
 
 // ---- schedule ----

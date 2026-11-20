@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -181,7 +182,7 @@ func (s *ChunkStore) storeChunks(cs []*upChunk) error {
 			continue
 		}
 		known := prev[i] != gsDeleted
-		if known && s.recipes.get(c.sha) != nil {
+		if known && s.recipes.fresh(c.sha) {
 			c.done = true
 			s.dedupeChunks.Add(1)
 			continue
@@ -208,6 +209,7 @@ func (s *ChunkStore) storeChunks(cs []*upChunk) error {
 			case ok:
 				c.done = true
 				s.dedupeChunks.Add(1)
+				s.recipes.touch(c.sha)
 			default:
 				todo = append(todo, c)
 			}
@@ -217,6 +219,14 @@ func (s *ChunkStore) storeChunks(cs []*upChunk) error {
 	if len(todo) == 0 {
 		return nil
 	}
+	// back in queue order (the probes finish in any order): a pack keeps
+	// what was written together in the order it was written, which is what
+	// read-ahead along a pack relies on
+	pos := make(map[*upChunk]int, len(open))
+	for i, c := range open {
+		pos[c] = i
+	}
+	sort.Slice(todo, func(i, j int) bool { return pos[todo[i]] < pos[todo[j]] })
 	return s.packChunks(todo)
 }
 
