@@ -66,14 +66,15 @@ dbTest('a PATCH whose rename is refused changes nothing', async () => {
   await volume(taken);
   const { vol } = await volume(`patch-${Date.now()}`, 'git');
   const row = async () => (await pg`SELECT name, durability, sync_mode FROM volumes WHERE id = ${vol.id}`)[0]!;
-  await expect(updateVolume(vol, { name: taken, durability: 'fsync' })).rejects.toMatchObject({ status: 409, code: 'volume_exists' });
-  expect(await row()).toMatchObject({ name: vol.name, durability: 'async' });
-  await expect(updateVolume(vol, { name: 'bad name!', durability: 'fsync' })).rejects.toMatchObject({ status: 400 });
-  expect(await row()).toMatchObject({ name: vol.name, durability: 'async' });
-  const ok = await updateVolume(vol, { name: `${vol.name}-2`, durability: 'fsync' });
-  expect(ok).toMatchObject({ renamed: true, durabilityChanged: true });
-  // sync_mode is not settable by PATCH: only the converter moves a volume (convertSyncMode.ts).
-  expect(await row()).toMatchObject({ name: `${vol.name}-2`, durability: 'fsync', sync_mode: 'git' });
+  // The org's one-sync-mode switch is off (the default): sync_mode is settable.
+  await expect(updateVolume(vol, { name: taken, syncMode: 'drive', durability: 'fsync' })).rejects.toMatchObject({ status: 409, code: 'volume_exists' });
+  expect(await row()).toMatchObject({ name: vol.name, durability: 'async', sync_mode: 'git' });
+  await expect(updateVolume(vol, { name: 'bad name!', syncMode: 'drive', durability: 'fsync' })).rejects.toMatchObject({ status: 400 });
+  expect(await row()).toMatchObject({ name: vol.name, durability: 'async', sync_mode: 'git' });
+  await expect(updateVolume(vol, { syncMode: 'bogus' })).rejects.toMatchObject({ status: 400 });
+  const ok = await updateVolume(vol, { name: `${vol.name}-2`, syncMode: 'drive', durability: 'fsync' });
+  expect(ok).toMatchObject({ renamed: true, syncModeChanged: true, durabilityChanged: true });
+  expect(await row()).toMatchObject({ name: `${vol.name}-2`, durability: 'fsync', sync_mode: 'drive' });
 });
 
 dbTest('a history cursor must be a commit of this volume', async () => {

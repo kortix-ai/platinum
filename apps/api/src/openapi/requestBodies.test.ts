@@ -60,10 +60,12 @@ test('PATCH /v1/volumes/{v} publishes name, sync_mode and durability, none requi
   expect(required).toEqual([]);
 });
 
-test('POST and PUT /v1/volumes still publish sync_mode, accepted and ignored', () => {
+test('POST and PUT /v1/volumes publish sync_mode, which both handlers read unless the org has one sync mode', () => {
   const volumes = src('api/volumes.ts');
-  // Neither handler reads a mode any more; naming one only asks POST for a block volume.
-  expect(volumes).not.toContain('parseSyncMode');
+  expect(volumes).toContain('parseSyncMode(body?.sync_mode)');
+  expect(volumes).toContain("body.sync_mode ?? c.req.query('sync_mode')");
+  expect(volumes).toContain('oneSyncMode(auth.orgId)');
+  // Naming a mode also asks POST for a block volume.
   expect(src('vol/sharedfs.ts')).toContain('body?.sync_mode');
   expect(published('POST /v1/volumes').fields).toEqual(['name', 'region', 'source', 'sync_mode', 'temporary', 'type']);
   expect(published('PUT /v1/volumes/{v}').fields).toEqual(['sync_mode']);

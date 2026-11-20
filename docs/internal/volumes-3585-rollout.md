@@ -2,8 +2,9 @@
 
 This release brings two volume engines: block (ext4) and shared (sharedfs).
 It deletes node-shared block mounts, adds bucket sources, adds the format 2
-recipe-write record and moves new block volumes to one sync mode. Shared
-volumes stay **off** in production at first. This page lists every step that
+recipe-write record and puts one sync mode for block volumes behind a
+switch that is **off** by default (section 4). Shared volumes stay **off** in
+production at first. This page lists every step that
 keeps the deploy free of downtime, and how to undo each one.
 
 ## 1. Before the deploy: migrations
@@ -99,7 +100,76 @@ Turning it on is a separate rollout (`docs/internal/sharedfs-deploy.md`).
 Once one host reports `sharedfsV >= 1`, untyped creates make shared volumes
 in that region.
 
-## 4. What to watch
+## 4. One sync mode stays off until turned on per org
+
+The switch is `flags.vol_one_sync_mode` (global default, `false`) and the
+per-org override `limits.org_overrides[org].volOneSyncMode` (`true`/`false`),
+read by one function, `oneSyncMode(orgId)` in `apps/api/src/config.ts`. No
+migration and no new `app_config` row: the default lives in code, so the
+deploy changes nothing for any org.
+
+**Off (every org after the deploy)**, block volumes behave as before this release:
+
+- `POST` and `PUT /v1/volumes` make the volume in the `sync_mode` asked
+  (absent: `drive`, as before); a bad value is a 400.
+- `PUT /v1/volumes/:name {sync_mode}` on an existing volume of the other
+  mode answers `409 sync_mode_mismatch`.
+- `PATCH /v1/volumes/:v {"sync_mode": ...}` changes the mode (and schedules
+  a drive sync when it becomes `drive`).
+- A fork keeps its source's mode.
+- A mount pinned to a ref (`ref`) of a drive volume is refused (409), as before.
+- `scripts/vol-convert-sync-mode.ts` will not move the org's volumes to drive:
+  `--org` with `--execute` stops; otherwise they report `one_sync_mode_off`.
+
+Two pieces of the change stay on for everyone because they are no-ops
+without it: volume.sync and the drive log pass over pinned mounts, and a
+pinned mount is never sent a view. Before this release a pinned mount could
+only exist on a git volume, which neither path touches. They matter after a
+switch is turned off again: pinned mounts opened while it was on keep showing
+their commit (a restart re-reads the row, it does not re-check the switch).
+
+**On (per org)**: every new block volume and data-volume fork is `drive`
+whatever is asked, `PUT` never answers `sync_mode_mismatch`, `PATCH`
+`sync_mode` is accepted and changes nothing, pinned mounts work on drive
+volumes, and the converter may move the org's git volumes.
+
+Turn it on for one org (writes the global `app_config`; every control plane
+picks it up on its next config refresh):
+
+```sh
+curl -sS -X PATCH "$CP/internal/admin/org-overrides/$ORG" -H "authorization: Bearer $ADMIN" \
+  -H 'content-type: application/json' -d '{"set":{"volOneSyncMode":true}}'
+# then, where the control plane's DATABASE_URL is: report, then convert the quiet git volumes
+bun scripts/vol-convert-sync-mode.ts --org "$ORG"
+bun scripts/vol-convert-sync-mode.ts --org "$ORG" --execute --max 500
+```
+
+Check: a `PUT /v1/volumes/<new name> {"sync_mode":"git"}` for that org answers
+201 with `sync_mode: "drive"`; the same call for another org still answers
+`git`. Turning it on for everyone is `flags.vol_one_sync_mode = true`, with
+`volOneSyncMode: false` on any org to keep out.
+
+Roll back one org:
+
+1. `PATCH /internal/admin/org-overrides/$ORG` with `{"unset":["volOneSyncMode"]}`
+   (or `{"set":{"volOneSyncMode":false}}` while the global flag is on). New
+   volumes again get the mode asked, at once.
+2. Volumes made or converted while it was on stay `drive`. A client that
+   opens them with `sync_mode: "git"` (the CompanyOS workspace call) now gets
+   `409 sync_mode_mismatch`. Move them back while quiet:
+   `bun scripts/vol-convert-sync-mode.ts --rollback --only vol_a,vol_b --execute`
+   (rollback is not gated by the switch), or `PATCH /v1/volumes/:v
+   {"sync_mode":"git"}` now that PATCH changes the mode again. To find them:
+
+   ```sql
+   SELECT id, name FROM volumes
+    WHERE org_id = '<org>' AND fs_type = 'block' AND sync_mode = 'drive' AND deleted_at IS NULL
+      AND updated_at > '<switch-on time>';
+   ```
+
+   Conflict copies a drive merge made in the meantime stay as ordinary files.
+
+## 5. What to watch
 
 During and for one hour after each step:
 
@@ -125,34 +195,33 @@ During and for one hour after each step:
 - **CompanyOS (Kortix orgs):** `PUT /v1/volumes/:name` answers 200/201,
   never 409, and mounts in creates succeed.
 
-## 5. Rollback
+## 6. Rollback
 
 | Piece | How to roll back | Notes |
 |---|---|---|
 | Migrations | Nothing to do: leave them | Expand-only, so the old control plane ignores the new column and tables. Never drop them during a rollback. |
-| Control plane | Blue-green swap back to the previous color | Block volumes made by the new control plane are ordinary block rows (`fs_type = 'block'`). See the one-mode caveat below. |
+| Control plane | Blue-green swap back to the previous color | Block volumes made by the new control plane are ordinary block rows (`fs_type = 'block'`). With one sync mode off (the default) they are in the mode asked, as before; see the caveat below for orgs that had it on. |
 | Hosts | Roll the previous host-agent with `deploy-hosts.sh` | The old agent ignores `pt-sharedfs`. A new agent under an old control plane fails `volume.replica.*` as "unknown op", which is harmless while node share stays off (`flags.vol_node_share_enabled` false). |
 | Shared volumes | Remove `PT_SHAREDFS_METAD` from `host.env` and restart the agent | Only needed once shared volumes have been turned on. Existing shared volumes then refuse to mount (503) until it is back. |
 
-**One-mode caveat (control plane rollback).** The new control plane makes
-every new block volume `sync_mode = 'drive'`, and it ignores a request's
-`sync_mode`. After a rollback, the old control plane answers
+**One-mode caveat (control plane rollback).** Only for orgs that had one sync
+mode turned on (section 4): their new block volumes are `drive` whatever was
+asked. After a rollback, the old control plane answers
 `409 sync_mode_mismatch` to `PUT /v1/volumes/:name {sync_mode: "git"}` for
-any volume the new one created. That is the call CompanyOS makes. If you roll
-back, set those volumes back to git with
+those volumes. That is the call CompanyOS makes. Set them back to git with
 `PATCH /v1/volumes/:v {"sync_mode":"git"}` through the old control plane, or
 by SQL:
 
 ```sql
 UPDATE volumes SET sync_mode = 'git'
- WHERE created_at > '<deploy time>' AND fs_type = 'block' AND sync_mode = 'drive'
-   AND org_id IN (<orgs that open with sync_mode git>);
+ WHERE created_at > '<switch-on time>' AND fs_type = 'block' AND sync_mode = 'drive'
+   AND org_id IN (<orgs that had volOneSyncMode and open with sync_mode git>);
 ```
 
-The same 409 can briefly hit CompanyOS while both colors serve, if it opens
-a volume on the old color that the new one just created.
+With the switch off everywhere, a rollback needs nothing for sync modes, and
+both colors answer the same while they serve together.
 
-## 6. Leftover node-share state
+## 7. Leftover node-share state
 
 Prod never ran node share: every node request ran private (`flag_off`), and
 there are no replicas. The code still tolerates what that path could leave

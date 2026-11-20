@@ -354,7 +354,7 @@ const create = defineCommand({
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name' },
     type: { type: 'string', description: 'sharedfs (default: one live file system every mount shares) or block (a private copy per mount, shared by commits)' },
-    mode: { type: 'string', description: 'accepted and ignored (every new block volume syncs as drive); naming it asks for a block volume' },
+    mode: { type: 'string', description: 'block volumes only: drive (default: syncs on its own) or git (commit and pull); ignored where one sync mode is on for the organization' },
     ...SOURCE_ARGS,
   },
   run: handler(async (ctx, args) => {
@@ -446,7 +446,7 @@ const rename = defineCommand({
 });
 
 const mode = defineCommand({
-  meta: { name: 'mode', description: "Show a volume's sync mode: `pt vol mode NAME`. Setting it is accepted and changes nothing." },
+  meta: { name: 'mode', description: "Show or switch a volume's sync mode: `pt vol mode NAME [drive|git]`. Switching changes nothing where one sync mode is on for the organization." },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name or id' },

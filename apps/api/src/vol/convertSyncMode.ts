@@ -27,6 +27,13 @@
 // (volume.sync runs on any writable mount) and gets the drive payload at its
 // next boot. Nothing is lost either way: its commits merge like any other.
 //
+// A volume moves to drive only for an org that has one sync mode
+// (config.ts oneSyncMode, flags.vol_one_sync_mode): with the switch off its
+// new volumes are still made in the mode asked, so converting its old ones
+// is refused ('one_sync_mode_off') unless the caller forces it. Rollback to
+// git is never refused for that reason: it is what turning the switch off
+// goes with.
+//
 // Root disks and shared volumes are never converted (a root disk is its
 // volume's one writer; a shared volume has no sync mode). Rollback is the
 // same flip to 'git' under the same checks; the conflict copies a drive-mode
@@ -34,10 +41,11 @@
 
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { oneSyncMode } from '../config';
 import { scheduleDriveSync } from './driveSync';
 
 export type SyncModeTarget = 'drive' | 'git';
-export type ConvertBlocker = 'live_mount' | 'ended_mount_unsaved' | 'unmerged_commits' | 'commit_in_flight' | 'root_disk' | 'sharedfs' | 'deleted' | 'not_found';
+export type ConvertBlocker = 'one_sync_mode_off' | 'live_mount' | 'ended_mount_unsaved' | 'unmerged_commits' | 'commit_in_flight' | 'root_disk' | 'sharedfs' | 'deleted' | 'not_found';
 export type ConvertOutcome = { volumeId: string; outcome: 'converted' | 'already' | 'blocked'; from?: string; to: SyncModeTarget; blocker?: ConvertBlocker };
 
 /** Rows whose mount still holds a device, or may: every live state but parked and failed. */
@@ -60,6 +68,11 @@ function factsSql(volumeId: ReturnType<typeof sql>) {
 
 type Facts = { live_mounts: number; live_writers: number; ended_unsaved: number; unmerged: number; intents: number };
 
+/** 'one_sync_mode_off' when a move to drive is for an org without one sync mode and is not forced. */
+function switchBlocker(orgId: string, to: SyncModeTarget, force: boolean | undefined): ConvertBlocker | null {
+  return to === 'drive' && !force && !oneSyncMode(orgId) ? 'one_sync_mode_off' : null;
+}
+
 /** The first reason a volume may not be flipped now, or null. */
 export function blockerOf(v: { mount_path: string | null; fs_type: string | null; deleted_at: unknown }, f: Facts): ConvertBlocker | null {
   if (v.deleted_at) return 'deleted';
@@ -77,11 +90,13 @@ export function blockerOf(v: { mount_path: string | null; fs_type: string | null
  * `to` answers 'already') and safe to repeat after any failure: the check
  * and the flip commit together or not at all.
  */
-export async function convertVolumeSyncMode(volumeId: string, to: SyncModeTarget = 'drive', opts: { dryRun?: boolean } = {}): Promise<ConvertOutcome> {
+export async function convertVolumeSyncMode(volumeId: string, to: SyncModeTarget = 'drive', opts: { dryRun?: boolean; force?: boolean } = {}): Promise<ConvertOutcome> {
   const res: ConvertOutcome = await db.transaction(async (tx: any) => {
-    const [v] = await tx.execute(sql`SELECT id, sync_mode, mount_path, fs_type, deleted_at FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
+    const [v] = await tx.execute(sql`SELECT id, org_id, sync_mode, mount_path, fs_type, deleted_at FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
     if (!v) return { volumeId, outcome: 'blocked', to, blocker: 'not_found' } as ConvertOutcome;
     if (v.sync_mode === to) return { volumeId, outcome: 'already', from: v.sync_mode, to } as ConvertOutcome;
+    const off = switchBlocker(v.org_id, to, opts.force);
+    if (off) return { volumeId, outcome: 'blocked', from: v.sync_mode, to, blocker: off } as ConvertOutcome;
     // The live rows, held: a boot that re-points one waits for this decision.
     await tx.execute(sql`SELECT id FROM volume_mounts WHERE volume_id = ${volumeId} AND unmounted_at IS NULL ORDER BY id FOR NO KEY UPDATE`);
     const [f] = await tx.execute(sql`SELECT ${factsSql(sql`${volumeId}`)}`) as any[];
@@ -104,7 +119,8 @@ export type SyncModeCandidate = {
 };
 
 /** Every block volume of `orgs` (all orgs when empty) still in `from`, with what blocks each now. Read only. */
-export async function listSyncModeCandidates(orgs: string[], opts: { from?: SyncModeTarget; only?: string[]; limit?: number } = {}): Promise<SyncModeCandidate[]> {
+export async function listSyncModeCandidates(orgs: string[], opts: { from?: SyncModeTarget; only?: string[]; limit?: number; force?: boolean } = {}): Promise<SyncModeCandidate[]> {
+  const to: SyncModeTarget = (opts.from ?? 'git') === 'git' ? 'drive' : 'git';
   const arr = (xs: string[]) => sql`ARRAY[${sql.join(xs.map((x) => sql`${x}`), sql`, `)}]::text[]`;
   const rows = await db.execute(sql`
     SELECT v.id, v.org_id, v.name, v.sync_mode, v.mount_path, v.fs_type, v.deleted_at, ${factsSql(sql`v.id`)}
@@ -117,7 +133,7 @@ export async function listSyncModeCandidates(orgs: string[], opts: { from?: Sync
      ${opts.limit ? sql`LIMIT ${opts.limit}` : sql``}
   `) as any[];
   return rows.map((r) => ({
-    volumeId: r.id, orgId: r.org_id, name: r.name, syncMode: r.sync_mode, blocker: blockerOf(r, r),
+    volumeId: r.id, orgId: r.org_id, name: r.name, syncMode: r.sync_mode, blocker: switchBlocker(r.org_id, to, opts.force) ?? blockerOf(r, r),
     liveMounts: Number(r.live_mounts), liveWriters: Number(r.live_writers), endedUnsaved: Number(r.ended_unsaved),
     unmerged: Number(r.unmerged), intents: Number(r.intents),
   }));
@@ -149,17 +165,17 @@ export function syncModeReport(rows: SyncModeCandidate[]): SyncModeReport {
  * (0: no cap), one transaction each. Resumable: a rerun lists what is still
  * in the old mode. Returns every outcome.
  */
-export async function convertSyncModeBatch(orgs: string[], opts: { to?: SyncModeTarget; only?: string[]; max?: number; dryRun?: boolean; pauseMs?: number; shouldStop?: () => boolean } = {}): Promise<ConvertOutcome[]> {
+export async function convertSyncModeBatch(orgs: string[], opts: { to?: SyncModeTarget; only?: string[]; max?: number; dryRun?: boolean; force?: boolean; pauseMs?: number; shouldStop?: () => boolean } = {}): Promise<ConvertOutcome[]> {
   const to = opts.to ?? 'drive';
   const from: SyncModeTarget = to === 'drive' ? 'git' : 'drive';
-  const rows = await listSyncModeCandidates(orgs, { from, only: opts.only });
+  const rows = await listSyncModeCandidates(orgs, { from, only: opts.only, force: opts.force });
   const out: ConvertOutcome[] = [];
   let done = 0;
   for (const r of rows) {
     if (opts.shouldStop?.()) break;
     if (opts.max && done >= opts.max) break;
     if (r.blocker) { out.push({ volumeId: r.volumeId, outcome: 'blocked', from: r.syncMode, to, blocker: r.blocker }); continue; }
-    const o = await convertVolumeSyncMode(r.volumeId, to, { dryRun: opts.dryRun });
+    const o = await convertVolumeSyncMode(r.volumeId, to, { dryRun: opts.dryRun, force: opts.force });
     out.push(o);
     if (o.outcome === 'converted') done++;
     if (opts.pauseMs) await Bun.sleep(opts.pauseMs);

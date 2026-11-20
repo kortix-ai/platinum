@@ -1,6 +1,17 @@
-// A block volume has one sync mode. Whatever a client sends as sync_mode
-// ('git', 'drive' or nothing), the volume it opens works the same way through
-// the real routes against a real schema: PUT opens or creates it (and opens
+// One sync mode for block volumes, behind its switch (config.ts oneSyncMode:
+// flags.vol_one_sync_mode, limits.org_overrides[org].volOneSyncMode; default
+// off), through the real routes against a real schema.
+//
+// Switch off (every org until an operator turns it on): sync_mode is the
+// request's choice as it always was. PUT and POST honour it (absent: drive),
+// PUT answers 409 sync_mode_mismatch when it differs from an existing
+// volume's, PATCH changes it, a fork keeps its source's mode, a pinned mount
+// on a drive volume is refused, and the converter refuses to move the org's
+// volumes unless forced. The CompanyOS opens (workspace git, drive drive,
+// apps with no mode) get what they always got.
+//
+// Switch on: whatever a client sends as sync_mode
+// ('git', 'drive' or nothing), the volume it opens works the same way: PUT opens or creates it (and opens
 // it again under any other mode, never a 409), a private mount is sent the
 // drive payload (synced into, change log), a commit is "save now", a head
 // move sends the mount a volume.sync, health answers, and DELETE with
@@ -62,7 +73,7 @@ afterAll(async () => {
   const { __setVolCopyImpl } = await import('./s3');
   __setVolCopyImpl(null);
   const { patchOrgOverride } = await import('../config');
-  await patchOrgOverride(ORG, { unset: ['volMaxCount'] }, 'oneSyncMode.int').catch(() => {});
+  await patchOrgOverride(ORG, { unset: ['volMaxCount', 'volOneSyncMode'] }, 'oneSyncMode.int').catch(() => {});
   if (vols.length) {
     await pg`DELETE FROM volume_merge_jobs WHERE volume_id IN ${pg(vols)}`;
     await pg`DELETE FROM volume_mounts WHERE volume_id IN ${pg(vols)}`;
@@ -82,14 +93,22 @@ afterAll(async () => {
   await pg.end();
 }, 60_000);
 
+/** Turn the org's one-sync-mode switch on, or back to the default (off). */
+async function oneMode(on: boolean): Promise<void> {
+  const { patchOrgOverride, oneSyncMode } = await import('../config');
+  if (on) await patchOrgOverride(ORG, { set: { volOneSyncMode: true } }, 'oneSyncMode.int');
+  else await patchOrgOverride(ORG, { unset: ['volOneSyncMode'] }, 'oneSyncMode.int');
+  expect(oneSyncMode(ORG)).toBe(on);
+}
+
 const json = (method: string, path: string, body?: string) =>
   app.request(path, { method, headers: { 'content-type': 'application/json' }, ...(body === undefined ? {} : { body }) });
 
-/** A running sandbox with `volume` mounted private at /workspace; the host's volume.mount payload. */
-async function mount(volume: string): Promise<{ sbx: string; payload: any }> {
+/** A running sandbox with `volume` mounted private at /workspace (plus `extra` attach fields); the host's volume.mount payload. */
+async function mount(volume: string, extra: Record<string, unknown> = {}): Promise<{ sbx: string; payload: any }> {
   const sbx = await makeSandbox(pg, { orgId: ORG, templateId: tpl, hostId }, { state: 'running' });
   sbxIds.push(sbx);
-  const attaching = json('POST', `/v1/sandboxes/${sbx}/volumes/_`, JSON.stringify({ mount_path: '/workspace', volume, share: 'private' }));
+  const attaching = json('POST', `/v1/sandboxes/${sbx}/volumes/_`, JSON.stringify({ mount_path: '/workspace', volume, share: 'private', ...extra }));
   let payload: any = null;
   for (let i = 0; i < 200 && !payload; i++) {
     const done = await pg`UPDATE host_commands SET status = 'done', result = '{}'::jsonb
@@ -151,7 +170,8 @@ function expectDrivePayload(payload: any): void {
 }
 
 for (const [label, body] of [['{"sync_mode":"git"}', '{"sync_mode":"git"}'], ['{"sync_mode":"drive"}', '{"sync_mode":"drive"}'], ['{}', '{}']] as const) {
-  dbTest(`PUT ${label}, then mount, save, sync, health and delete work the one way`, async () => {
+  dbTest(`switch on: PUT ${label}, then mount, save, sync, health and delete work the one way`, async () => {
+    await oneMode(true);
     const name = `onemode-${label.replace(/[^a-z]/g, '') || 'empty'}-${Date.now().toString(36)}`;
     const created = await json('PUT', `/v1/volumes/${name}`, body);
     expect(created.status, await created.clone().text()).toBe(201);
@@ -183,23 +203,147 @@ for (const [label, body] of [['{"sync_mode":"git"}', '{"sync_mode":"git"}'], ['{
   }, 120_000);
 }
 
-/** A git-mode volume as one made before the one mode: an init head, no mounts. */
-async function legacyGitVolume(): Promise<{ id: string; name: string }> {
+/**
+ * A volume as one made before the one mode, in `mode` (default git): an init
+ * head, no mounts. Its size is the org's new-volume size, so a fork of it is
+ * not grown (service.ts forkVolume) and only copies (stubbed here).
+ */
+async function legacyVolume(mode: 'git' | 'drive' = 'git'): Promise<{ id: string; name: string; head: string }> {
+  const { volLimits } = await import('../config');
+  const bytes = volLimits(ORG).volNewGiB * 1073741824;
   const id = newVolumeId();
-  const name = `onemode-legacy-${Date.now().toString(36)}`;
+  const name = `onemode-legacy-${mode}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const head = newCommitId();
   vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${id}, ${ORG}, ${name}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${fp}, ${hostId}, 2, 1, 'git')`;
+           VALUES (${id}, ${ORG}, ${name}, 'vol', 'vold', 'volume', 'available', ${bytes / 1073741824}, ${bytes}, ${fp}, ${hostId}, 2, 1, ${mode})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
-           VALUES (${head}, ${id}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true)`;
+           VALUES (${head}, ${id}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, ${bytes}, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
-  return { id, name };
+  return { id, name, head };
 }
+const legacyGitVolume = () => legacyVolume('git');
 
-dbTest('a git volume keeps git until converted; the converter waits for it to be quiet, then it syncs the one way; rollback moves it back', async () => {
+dbTest('switch off: PUT and POST honour sync_mode, a different one is a 409, PATCH changes it', async () => {
+  await oneMode(false);
+  const name = `onemode-off-${Date.now().toString(36)}`;
+  const created = await json('PUT', `/v1/volumes/${name}`, '{"sync_mode":"git"}');
+  expect(created.status, await created.clone().text()).toBe(201);
+  const v = await created.json() as any;
+  vols.push(v.id);
+  expect(v).toMatchObject({ type: 'block', sync_mode: 'git' });
+  // The other mode is a 409 sync_mode_mismatch, in the body or the query; no mode opens whatever exists.
+  const other = await json('PUT', `/v1/volumes/${name}`, '{"sync_mode":"drive"}');
+  expect(other.status).toBe(409);
+  expect((await other.json() as any).code).toBe('sync_mode_mismatch');
+  expect((await json('PUT', `/v1/volumes/${name}?sync_mode=drive`, '{}')).status).toBe(409);
+  expect((await json('PUT', `/v1/volumes/${name}`, '{"sync_mode":"git"}')).status).toBe(200);
+  const none = await json('PUT', `/v1/volumes/${name}`, '{}');
+  expect(none.status).toBe(200);
+  expect((await none.json() as any)).toMatchObject({ id: v.id, sync_mode: 'git' });
+  expect((await json('PUT', `/v1/volumes/${name}`, '{"sync_mode":"nope"}')).status).toBe(400);
+  // Mounted while git: the git payload, and a head move sends no sync.
+  const { sbx, payload } = await mount(name);
+  expect(payload.mount.drive).toBeUndefined();
+  expect(payload.mount.policy.driveLog).toBeUndefined();
+  expect(await headMoves(v.id, sbx)).toBe(0);
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE volume_id = ${v.id}`;
+  // PATCH changes the mode, both ways; a bad one is a 400.
+  const toDrive = await json('PATCH', `/v1/volumes/${name}`, '{"sync_mode":"drive"}');
+  expect(toDrive.status, await toDrive.clone().text()).toBe(200);
+  expect((await toDrive.json() as any).sync_mode).toBe('drive');
+  expect((await pg`SELECT sync_mode FROM volumes WHERE id = ${v.id}`)[0]!.sync_mode).toBe('drive');
+  const toGit = await json('PATCH', `/v1/volumes/${name}`, '{"sync_mode":"git"}');
+  expect((await toGit.json() as any).sync_mode).toBe('git');
+  expect((await json('PATCH', `/v1/volumes/${name}`, '{"sync_mode":"nope"}')).status).toBe(400);
+  // POST: the asked mode; a bad one is a 400.
+  const postGit = await json('POST', '/v1/volumes', JSON.stringify({ name: `${name}-p`, sync_mode: 'git' }));
+  expect(postGit.status, await postGit.clone().text()).toBe(201);
+  const p = await postGit.json() as any;
+  vols.push(p.id);
+  expect(p).toMatchObject({ type: 'block', sync_mode: 'git' });
+  expect((await json('POST', '/v1/volumes', JSON.stringify({ name: `${name}-q`, sync_mode: 'nope' }))).status).toBe(400);
+  await remove(name, v.id);
+}, 120_000);
+
+dbTest('switch off: the CompanyOS opens get what they always did (workspace git, drive drive, apps with no mode drive)', async () => {
+  await oneMode(false);
+  const stamp = Date.now().toString(36);
+  const cases = [
+    ['workspace', '{"sync_mode":"git"}', 'git'],
+    ['drive', '{"sync_mode":"drive"}', 'drive'],
+    // No mode: a new volume's default, drive (parseSyncMode, as before the switch).
+    ['apps', '{}', 'drive'],
+  ] as const;
+  for (const [kind, body, want] of cases) {
+    const name = `cos-${kind}-${stamp}`;
+    const r = await json('PUT', `/v1/volumes/${name}`, body);
+    expect(r.status, await r.clone().text()).toBe(201);
+    const v = await r.json() as any;
+    vols.push(v.id);
+    expect(v).toMatchObject({ type: 'block', sync_mode: want });
+    // Opened again the same way: the same volume.
+    const again = await json('PUT', `/v1/volumes/${name}`, body);
+    expect(again.status).toBe(200);
+    expect((await again.json() as any)).toMatchObject({ id: v.id, sync_mode: want });
+  }
+}, 60_000);
+
+dbTest('a fork keeps its source\'s mode with the switch off, and is drive with it on', async () => {
+  const src = await legacyGitVolume();
+  await oneMode(false);
+  const off = await json('POST', `/v1/volumes/${src.name}/fork`, JSON.stringify({ name: `${src.name}-f0` }));
+  expect(off.status, await off.clone().text()).toBe(201);
+  const f0 = await off.json() as any;
+  vols.push(f0.id);
+  expect(f0.sync_mode).toBe('git');
+  await oneMode(true);
+  const on = await json('POST', `/v1/volumes/${src.name}/fork`, JSON.stringify({ name: `${src.name}-f1` }));
+  expect(on.status, await on.clone().text()).toBe(201);
+  const f1 = await on.json() as any;
+  vols.push(f1.id);
+  expect(f1.sync_mode).toBe('drive');
+}, 60_000);
+
+dbTest('a mount pinned to a ref of a drive volume is refused with the switch off, and shows its commit with it on', async () => {
+  const { id, name, head } = await legacyVolume('drive');
+  await oneMode(false);
+  const sbx = await makeSandbox(pg, { orgId: ORG, templateId: tpl, hostId }, { state: 'running' });
+  sbxIds.push(sbx);
+  const refused = await json('POST', `/v1/sandboxes/${sbx}/volumes/_`, JSON.stringify({ mount_path: '/workspace', volume: name, read_only: true, ref: head }));
+  expect(refused.status, await refused.clone().text()).toBe(409);
+  expect(await refused.text()).toContain('syncs as a drive');
+  await oneMode(true);
+  const { sbx: pinnedSbx, payload } = await mount(name, { read_only: true, ref: head });
+  expect(payload.mount.readOnly).toBe(true);
+  expect(payload.mount.view).toBeUndefined();
+  expect(payload.mount.commit.commitId).toBe(head);
+  // A head move passes it over.
+  expect(await headMoves(id, pinnedSbx)).toBe(0);
+  await remove(name, id);
+}, 120_000);
+
+dbTest('switch off: the converter refuses the org\'s volumes unless forced; rollback is not gated', async () => {
+  const { convertSyncModeBatch, convertVolumeSyncMode, listSyncModeCandidates, syncModeReport } = await import('./convertSyncMode');
+  await oneMode(false);
+  const { id, name } = await legacyGitVolume();
+  expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'one_sync_mode_off' });
+  expect(await convertVolumeSyncMode(id, 'drive', { dryRun: true })).toMatchObject({ outcome: 'blocked', blocker: 'one_sync_mode_off' });
+  const listed = (await listSyncModeCandidates([ORG], { only: [id] }))[0]!;
+  expect(listed.blocker).toBe('one_sync_mode_off');
+  expect(syncModeReport([listed]).orgs[0]).toMatchObject({ convertible: 0, blocked: { one_sync_mode_off: 1 } });
+  expect(await convertSyncModeBatch([ORG], { only: [id] })).toEqual([expect.objectContaining({ volumeId: id, outcome: 'blocked', blocker: 'one_sync_mode_off' })]);
+  expect((await pg`SELECT sync_mode FROM volumes WHERE id = ${id}`)[0]!.sync_mode).toBe('git');
+  // Forced: converted; the rollback to git needs no switch.
+  expect(await convertVolumeSyncMode(id, 'drive', { force: true })).toMatchObject({ outcome: 'converted', from: 'git', to: 'drive' });
+  expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'converted', from: 'drive', to: 'git' });
+  await remove(name, id);
+}, 60_000);
+
+dbTest('switch on: a git volume keeps git until converted; the converter waits for it to be quiet, then it syncs the one way; rollback moves it back', async () => {
   const { convertVolumeSyncMode, listSyncModeCandidates, syncModeReport } = await import('./convertSyncMode');
+  await oneMode(true);
   const { id, name } = await legacyGitVolume();
   // Opened by PUT with any mode: stays git, never a 409.
   for (const body of ['{"sync_mode":"drive"}', '{}']) {

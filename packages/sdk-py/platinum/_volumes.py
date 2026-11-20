@@ -1233,21 +1233,22 @@ class _Volumes:
         self._c = client
 
     def open(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
-        """The volume called ``name``, created as a ``"block"`` volume if it does not exist. ``sync_mode`` is accepted and ignored: a new volume is ``"drive"``, and an existing one opens in the mode it has."""
+        """The volume called ``name``, created as a ``"block"`` volume (in ``"drive"`` mode unless ``sync_mode`` says otherwise) if it does not exist. With ``sync_mode``, an existing volume in the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`. Where the operator has turned on one sync mode for your organization, ``sync_mode`` is ignored: a new volume is ``"drive"``, and an existing one opens in the mode it has."""
         if _VOLUME_ID.match(str(name or "")):
             return self.get(name)  # an id names an existing volume: missing is a 404, not a create
         return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
 
     def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> Volume:
         """Create a volume: ``"sharedfs"`` (one live file system every mount shares, no commits) unless
-        ``type`` is ``"block"`` (a private copy per mount, shared by commits). ``sync_mode`` asks for a
-        block volume; its value is ignored (every new block volume is ``"drive"``).
+        ``type`` is ``"block"`` (a private copy per mount, shared by commits). ``sync_mode`` (``"drive"``
+        or ``"git"``) asks for a block volume; a block volume without one is ``"drive"``. Where the
+        operator has turned on one sync mode for your organization, its value is ignored.
         Raises :class:`VolumeExistsError` when the name is taken."""
         _volume_segment(name)
         return Volume(self._c, self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode)))
 
     def set_sync_mode(self, name_or_id: str, sync_mode: str) -> Volume:
-        """Deprecated: the control plane accepts this and changes nothing; a volume's mode moves only by the operator's converter."""
+        """Switch a volume between ``"drive"`` and ``"git"``. Where the operator has turned on one sync mode for your organization, this is accepted and changes nothing."""
         return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
 
     def get(self, name_or_id: str) -> Volume:
