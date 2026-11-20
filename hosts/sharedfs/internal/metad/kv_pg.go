@@ -259,9 +259,8 @@ var pgModeKey = []byte("\x01sfs-stamp-mode")
 // isolate differently (SERIALIZABLE vs the partition lock), so a switch
 // would order new log entries below old ones and let a group-mode and an
 // xid-mode metad commit conflicting writes side by side. A store with data
-// but no record predates the record; its mode is read from what each mode
-// leaves behind: group commits write sfs_heads, group and commit take
-// stamps from sfs_stamp_g, xid touches neither.
+// but no record predates the record; its mode is inferred (pgStoreMode).
+// An xid store converts to group with `sharedfs metad-stamp` (kv_pgstamp.go).
 func pgCheckMode(ctx context.Context, pool *pgxpool.Pool) error {
 	mode := pgStampMode
 	switch mode {
@@ -272,37 +271,19 @@ func pgCheckMode(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("pg: SFS_PG_STAMP=%q: want group, commit or xid", mode)
 	}
 	for {
-		var have []byte
-		err := pool.QueryRow(ctx, `SELECT v FROM kv WHERE k = $1`, pgModeKey).Scan(&have)
-		if err == nil {
-			if string(have) != mode {
+		have, recorded, err := pgStoreMode(ctx, pool)
+		if err != nil {
+			return err
+		}
+		if recorded {
+			if have != mode {
 				return fmt.Errorf("pg: this store is written in stamp mode %q; start metad with SFS_PG_STAMP=%s (this process: %q)", have, have, mode)
 			}
 			return nil
 		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		var used bool
-		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kv WHERE k <> $1)`, pgModeKey).Scan(&used); err != nil {
-			return err
-		}
 		rec := mode
-		if used {
-			var heads, seq bool
-			err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sfs_heads WHERE s <> 0),
-				(SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END > 1000000000 FROM sfs_stamp_g)`).Scan(&heads, &seq)
-			if err != nil {
-				return err
-			}
-			switch {
-			case heads:
-				rec = "group"
-			case seq:
-				rec = "commit"
-			default:
-				rec = "xid"
-			}
+		if have != "" {
+			rec = have
 		}
 		if _, err := pool.Exec(ctx, `INSERT INTO kv(k, v) VALUES ($1, $2) ON CONFLICT (k) DO NOTHING`, pgModeKey, []byte(rec)); err != nil {
 			return err
