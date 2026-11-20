@@ -205,11 +205,22 @@ func (c *pgsComb) loop() {
 
 // runGroup runs items in one transaction holding the locks of parts (sorted).
 func (k *pgKV) runGroup(parts []int, items []*gItem) {
+	// Each item's done channel of THIS attempt. An item handed back early
+	// (it needs another partition) is re-queued by groupUpdate with a new
+	// channel while this group goes on; failing the group later must not
+	// close (or answer) that next attempt: a store stall that failed the
+	// commit then crashed metad with "close of closed channel".
+	dones := make([]chan struct{}, len(items))
+	for i, it := range items {
+		dones[i] = it.done
+	}
 	failAll := func(err error) {
-		for _, it := range items {
-			if !isDone(it) {
+		for i, it := range items {
+			select {
+			case <-dones[i]: // answered (or handed back) already
+			default:
 				it.err = err
-				close(it.done)
+				close(dones[i])
 			}
 		}
 	}
@@ -315,7 +326,7 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) {
 			ok = append(ok, it)
 		case ch.needPart >= 0:
 			it.err = &pgErr{err: fmt.Errorf("touches partition %d", ch.needPart), code: "part", retry: true, probe: ch.needPart}
-			close(it.done)
+			close(dones[i])
 		case ferr != nil:
 			// a failed or no-op answer may rest on writes of earlier fns of
 			// this group: it is given only once they are committed
@@ -357,15 +368,6 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) {
 	k.noteDeltas(deltaKeys)
 	if base.wrote {
 		k.w.kick()
-	}
-}
-
-func isDone(it *gItem) bool {
-	select {
-	case <-it.done:
-		return true
-	default:
-		return false
 	}
 }
 
