@@ -123,6 +123,14 @@
       "command": "cd apps/api && bun test src/vol/sweepIncremental.test.ts src/vol/sweepLedger.test.ts",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_big.py::volume.big_class_mount_commit_cold_read",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig3585 --match volume.big_class_mount_commit_cold_read (rig run 20261120T221222-d4f191, hosts on 07080496d76f, sandboxes on allen-metal)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "not run against origin/main: main caps the size class at 100 GiB, so the 10 PiB override the check sets has no class to resolve to"
     }
   ],
   "eval": [
@@ -139,13 +147,16 @@
       "result": "pass",
       "detail": "No failure the base lacks. Test box, real ext4 helper: cas, volimg pass; vold/volgw/cmd fail only where origin/main fails in the same run (TestColdReadWindow, TestMergeOfScatteredSmallFilesReadsAhead, TestCHCanTraverse) or flakes (TestLongCommitAlertsWhileItRuns 3/30 on main); TestHandoffEndsWithinItsTotal failed once under load, then 30/30 on both. apps/api: tsc clean, 116 src/vol int files 707 pass, db:gen no drift.",
       "source": "go vet ./... and gofmt -l; go test ./internal/vold ./internal/volimg ./internal/volgw ./internal/cas ./cmd/host-agent with PT_VOLFS_TEST_HELPER on the test box; bunx tsc --noEmit; scripts/test-files.sh over src/vol tests against a throwaway Postgres"
+    },
+    {
+      "kind": "giga",
+      "commit": "07080496d76f190030640480a33c4df74817258b",
+      "result": "pass",
+      "detail": "rig3585 run 20261120T221222-d4f191: a 10 PiB volume created in 6159 ms, mounted with 11257897371566080 bytes of ext4, committed 16 MiB in 1026 ms, and a second sandbox read it back cold in 186 ms; the files API matched. Run 20261120T221314-932a28 passed volume.epoch_bitmap_layout_served.",
+      "source": "GIGA_TARGETS=<rig3585 target, template pt-base-am> python3 verify/giga/giga.py run --target rig3585 --match volume.big_class_mount_commit_cold_read, then --match volume.epoch_bitmap_layout_served, with host-agent and pt-sharedfs built at 07080496d76f on allen-metal and jang"
     }
   ],
   "not_measured": [
-    {
-      "what": "dynamic test verify/giga/checks_volume_big.py::volume.big_class_mount_commit_cold_read on the load lane",
-      "why": "it needs this head's host-agent and pt-volfs on the hosts (the rig's hosts run main and are not restarted for it); it is not listed in tests[] until a lane or bench run of this head has passed it"
-    },
     {
       "what": "pre-prod gate and live-dev eval of the PR head",
       "why": "not deployed: the owner merges and deploys"
