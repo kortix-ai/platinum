@@ -1,7 +1,6 @@
 package metad
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -204,6 +203,15 @@ func (s *S3) do(method, key string, body []byte, bodySha string, hdr map[string]
 }
 
 func (s *S3) doCtx(ctx context.Context, method, key string, body []byte, bodySha string, hdr map[string]string) (*http.Response, error) {
+	if body == nil {
+		return s.doCtxV(ctx, method, key, nil, bodySha, hdr)
+	}
+	return s.doCtxV(ctx, method, key, net.Buffers{body}, bodySha, hdr)
+}
+
+// doCtxV is doCtx with the body in segments, sent in order without being
+// joined (a pack's frames are its chunks' own bytes: FinishParts).
+func (s *S3) doCtxV(ctx context.Context, method, key string, body net.Buffers, bodySha string, hdr map[string]string) (*http.Response, error) {
 	u := s.Endpoint + "/" + s.Bucket
 	if key != "" {
 		u += "/" + key
@@ -212,19 +220,31 @@ func (s *S3) doCtx(ctx context.Context, method, key string, body []byte, bodySha
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, pu.String(), bytes.NewReader(body))
+	var n int64
+	for _, b := range body {
+		n += int64(len(b))
+	}
+	// each attempt (and a redirect) reads its own copy of the segment list
+	open := func() io.ReadCloser { bs := append(net.Buffers(nil), body...); return io.NopCloser(&bs) }
+	req, err := http.NewRequestWithContext(ctx, method, pu.String(), open())
 	if err != nil {
 		return nil, err
 	}
-	req.ContentLength = int64(len(body))
+	req.ContentLength = n
+	if n > 0 {
+		req.GetBody = func() (io.ReadCloser, error) { return open(), nil }
+	} else {
+		req.Body = http.NoBody
+	}
 	for k, v := range hdr {
 		req.Header.Set(k, v)
 	}
 	if bodySha == "" {
-		bodySha = emptySha
-		if len(body) > 0 {
-			bodySha = shaHex(body)
+		h := sha256.New()
+		for _, b := range body {
+			h.Write(b)
 		}
+		bodySha = hex.EncodeToString(h.Sum(nil))
 	}
 	s.sign(req, bodySha)
 	return s.client.Do(req)

@@ -141,3 +141,53 @@ func TestF2ReadsLooseChunks(t *testing.T) {
 		t.Fatalf("loose read: %v", err)
 	}
 }
+
+// Chunks PUT over HTTP are packed from what the PUT kept (fresh.go): random
+// ones in raw frames named from the PUT's hash, compressible ones
+// compressed. Every pack is still named by the sha256 of its bytes, and
+// every chunk reads back cold.
+func TestF2FreshUploadsPackNames(t *testing.T) {
+	for _, dur := range []string{"node", "s3"} {
+		e, f := s3Env(t)
+		e.s.chunks.durability = dur
+		var all [][]byte
+		for i := 0; i < 4; i++ {
+			all = append(all, randChunk(1<<20))
+		}
+		all = append(all, randChunk(300<<10), bytes.Repeat([]byte("compressible text "), 40000))
+		for _, b := range all {
+			e.stored(b)
+		}
+		cs := e.s.chunks
+		if n := len(cs.fresh); n != 0 || cs.freshBytes != 0 {
+			t.Fatalf("%s: %d chunks (%d bytes) left in fresh", dur, n, cs.freshBytes)
+		}
+		f.mu.Lock()
+		packs, stored := 0, 0
+		for k, body := range f.objs {
+			if !strings.HasPrefix(k, "/bkt/t/packs/") {
+				continue
+			}
+			packs++
+			stored += len(body)
+			if name := k[strings.LastIndexByte(k, '/')+1:]; name != shaHex(body) {
+				f.mu.Unlock()
+				t.Fatalf("%s: pack %s is not named by its sha (%s)", dur, name, shaHex(body))
+			}
+		}
+		f.mu.Unlock()
+		raw := 0
+		for _, b := range all {
+			raw += len(b)
+		}
+		if packs < 5 || stored >= raw {
+			t.Fatalf("%s: %d packs, %d stored bytes of %d raw: the text was not compressed", dur, packs, stored, raw)
+		}
+		cs.DropCache(true)
+		for _, b := range all {
+			if got, err := cs.GetRaw(shaHex(b)); err != nil || !bytes.Equal(got, b) {
+				t.Fatalf("%s: read back: %v", dur, err)
+			}
+		}
+	}
+}

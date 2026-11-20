@@ -187,7 +187,11 @@ func incompressible(raw []byte) bool {
 	if len(raw) < 4*sample {
 		return false
 	}
-	mid := raw[len(raw)/2-sample/2 : len(raw)/2+sample/2]
-	out := encoder().EncodeAll(mid, make([]byte, 0, sample))
-	return len(out) > sample*97/100
+	return compressesUnder3pct(raw[len(raw)/2-sample/2 : len(raw)/2+sample/2])
+}
+
+// compressesUnder3pct: zstd saves under 3% on the sample.
+func compressesUnder3pct(sample []byte) bool {
+	out := encoder().EncodeAll(sample, make([]byte, 0, len(sample)))
+	return len(out) > len(sample)*97/100
 }

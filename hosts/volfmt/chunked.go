@@ -3,6 +3,8 @@ package volfmt
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -320,13 +322,29 @@ func (r *Recipe) Assemble(ctx context.Context, buf []byte, read ChunkReader) err
 // a pack also describes itself. Add only collects; Finish compresses, so a
 // writer seals packs off its chunking thread.
 type PackBuilder struct {
-	frames  [][]byte   // sealed frames, raw
-	entries []ChunkRef // Off/Stored/FrameRaw set by Finish; At, Raw by Add
-	frameOf []int      // entries[i]'s frame
+	frames  []packFrame // sealed frames
+	entries []ChunkRef  // Off/Stored/FrameRaw set by Finish; At, Raw by Add
+	frameOf []int       // entries[i]'s frame
 	seen    map[SHA]bool
-	open    []byte
+	open    packFrame
 	raw     int
 	target  int
+	// prefix, prefixState: KnownPrefix
+	prefix      []byte
+	prefixState []byte
+}
+
+// packFrame is one frame's raw bytes as the chunks added to it, in order:
+// the caller's bytes (AddRef) or Add's copies of them. Finish writes the
+// pieces straight into the pack body when the frame is stored raw and
+// gathers them only for a frame it compresses.
+type packFrame struct {
+	parts [][]byte
+	n     int
+	copy  []byte // Add's copies (framePool)
+	// bare: every chunk was added as incompressible, so the frame is
+	// stored raw without a compression attempt
+	bare bool
 }
 
 // NewPackBuilder starts an empty pack that frames chunks FrameTarget at a time.
@@ -337,29 +355,66 @@ func newPackBuilder(frame int) *PackBuilder {
 }
 
 // Add stores raw, whose sha256 is sha; a chunk already in the pack is not
-// stored twice.
+// stored twice. raw is copied.
 func (p *PackBuilder) Add(sha SHA, raw []byte) {
 	if p.seen[sha] {
 		return
 	}
-	p.seen[sha] = true
-	if p.open == nil {
-		p.open = frameBuf(p.target + len(raw))
+	if p.open.copy == nil {
+		p.open.copy = frameBuf(p.target + len(raw))
 	}
-	p.entries = append(p.entries, ChunkRef{Sha: sha, At: uint32(len(p.open)), Raw: uint32(len(raw))})
+	at := len(p.open.copy)
+	// a reallocation leaves the earlier pieces in the old array, intact
+	p.open.copy = append(p.open.copy, raw...)
+	p.add(sha, p.open.copy[at:len(p.open.copy):len(p.open.copy)], false)
+}
+
+// AddRef is Add without the copy: raw must stay unchanged until Finish
+// returns. incompressible says raw is known not to compress (a chunk that
+// reached the writer uncompressed from a client that tried): a frame of
+// only such chunks is stored raw with no compression attempt, as Finish
+// stores a frame whose sample does not compress.
+func (p *PackBuilder) AddRef(sha SHA, raw []byte, incompressible bool) {
+	if p.seen[sha] {
+		return
+	}
+	p.add(sha, raw, incompressible)
+}
+
+func (p *PackBuilder) add(sha SHA, raw []byte, incompressible bool) {
+	p.seen[sha] = true
+	if len(p.open.parts) == 0 {
+		p.open.bare = true
+	}
+	p.open.bare = p.open.bare && incompressible
+	p.entries = append(p.entries, ChunkRef{Sha: sha, At: uint32(p.open.n), Raw: uint32(len(raw))})
 	p.frameOf = append(p.frameOf, len(p.frames))
-	p.open = append(p.open, raw...)
+	p.open.parts = append(p.open.parts, raw)
+	p.open.n += len(raw)
 	p.raw += len(raw)
-	if len(p.open) >= p.target {
+	if p.open.n >= p.target {
 		p.seal()
 	}
 }
 
+// KnownPrefix tells Finish that raw, whose sha256 state after hashing it
+// whole is state (crypto/sha256's MarshalBinary), may be how the pack
+// begins: when the pack's frames turn out to be exactly raw's bytes, in
+// order and stored raw (raw's pieces added by AddRef as slices of raw, none
+// left out, nothing before them), the pack's sha resumes from state and
+// hashes only the footer, instead of hashing the whole body again. In any
+// other case Finish hashes the body. The sha is the same either way.
+func (p *PackBuilder) KnownPrefix(raw, state []byte) {
+	p.prefix, p.prefixState = raw, state
+}
+
 func (p *PackBuilder) seal() {
-	if len(p.open) > 0 {
+	if len(p.open.parts) > 0 {
 		p.frames = append(p.frames, p.open)
-		p.open = nil
+	} else if p.open.copy != nil {
+		framePool.Put(p.open.copy[:0]) //nolint:staticcheck // a slice header is fine here
 	}
+	p.open = packFrame{}
 }
 
 // Len is the raw bytes the pack holds so far.
@@ -376,60 +431,254 @@ func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) { return p.FinishAt(fra
 
 // FinishAt is Finish compressing the frames at a zstd level (see packLevel).
 func (p *PackBuilder) FinishAt(level zstd.EncoderLevel) ([]byte, SHA, []ChunkRef) {
+	segs, sha, refs := p.finish(level, false)
+	return segs[0], sha, refs
+}
+
+// FinishParts is FinishAt returning the body as segments to send in order
+// (net.Buffers): the frames stored raw from AddRef's bytes are those bytes,
+// not copies, so a pack of fresh data is not copied at all. The segments
+// hold the caller's bytes, with AddRef's lifetime.
+func (p *PackBuilder) FinishParts(level zstd.EncoderLevel) ([][]byte, SHA, []ChunkRef) {
+	return p.finish(level, true)
+}
+
+func (p *PackBuilder) finish(level zstd.EncoderLevel, split bool) ([][]byte, SHA, []ChunkRef) {
 	p.seal()
 	type sealed struct {
 		off      uint64
 		stored   uint32
 		frameRaw uint32
 	}
-	// one allocation for the body and footer (a pack is tens of MiB)
+	// a segment: buf[a:b], or ext (bytes AddRef gave)
+	type seg struct {
+		a, b int
+		ext  []byte
+	}
+	var segs []seg
+	addBuf := func(a, b int) {
+		if n := len(segs); n > 0 && segs[n-1].ext == nil && segs[n-1].b == a {
+			segs[n-1].b = b
+			return
+		}
+		segs = append(segs, seg{a: a, b: b})
+	}
+	// one allocation for whatever is not referenced (a pack is MiBs)
 	size := 12 + 8 + packEntryLen*len(p.entries)
 	for _, f := range p.frames {
-		size += len(f) + 64
+		size += f.n + 64
 	}
-	body := make([]byte, 0, size)
+	buf := make([]byte, 0, size)
 	fr := make([]sealed, len(p.frames))
-	for i, f := range p.frames {
-		enc := EncodeFrame(f, level)
-		fr[i] = sealed{off: uint64(len(body)), stored: uint32(len(enc)), frameRaw: uint32(len(f))}
-		body = append(body, enc...)
+	allRaw := true
+	total := 0
+	for i := range p.frames {
+		f := &p.frames[i]
+		stored, raw := 0, true
+		if f.storedRaw() {
+			if split && f.copy == nil {
+				for _, part := range f.parts {
+					segs = append(segs, seg{ext: part})
+				}
+			} else {
+				a := len(buf)
+				for _, part := range f.parts {
+					buf = append(buf, part...)
+				}
+				addBuf(a, len(buf))
+			}
+			stored = f.n
+		} else {
+			a := len(buf)
+			buf, raw = f.compress(buf, level)
+			addBuf(a, len(buf))
+			stored = len(buf) - a
+		}
+		allRaw = allRaw && raw
+		fr[i] = sealed{off: uint64(total), stored: uint32(stored), frameRaw: uint32(f.n)}
+		total += stored
+	}
+	prefixed := allRaw && p.isPrefix()
+	if prefixed && split {
+		segs = []seg{{ext: p.prefix}} // the frames are the prefix, whole
 	}
 	le := binary.LittleEndian
-	start := len(body)
-	b := append(body, magicPackFooter[:]...)
-	b = le.AppendUint16(b, 1)
-	b = le.AppendUint16(b, 0) // flags
-	b = le.AppendUint32(b, uint32(len(p.entries)))
+	foot := len(buf)
+	buf = append(buf, magicPackFooter[:]...)
+	buf = le.AppendUint16(buf, 1)
+	buf = le.AppendUint16(buf, 0) // flags
+	buf = le.AppendUint32(buf, uint32(len(p.entries)))
 	for i := range p.entries {
 		e := &p.entries[i]
 		f := fr[p.frameOf[i]]
 		e.Off, e.Stored, e.FrameRaw = f.off, f.stored, f.frameRaw
-		b = append(b, e.Sha[:]...)
-		b = le.AppendUint64(b, e.Off)
-		b = le.AppendUint32(b, e.Stored)
-		b = le.AppendUint32(b, e.FrameRaw)
-		b = le.AppendUint32(b, e.At)
-		b = le.AppendUint32(b, e.Raw)
+		buf = append(buf, e.Sha[:]...)
+		buf = le.AppendUint64(buf, e.Off)
+		buf = le.AppendUint32(buf, e.Stored)
+		buf = le.AppendUint32(buf, e.FrameRaw)
+		buf = le.AppendUint32(buf, e.At)
+		buf = le.AppendUint32(buf, e.Raw)
 	}
-	b = le.AppendUint32(b, uint32(len(b)-start))
-	b = append(b, magicPackEnd[:]...)
-	sha := Sum(b)
-	out := make([]ChunkRef, len(p.entries))
+	buf = le.AppendUint32(buf, uint32(len(buf)-foot))
+	buf = append(buf, magicPackEnd[:]...)
+	addBuf(foot, len(buf))
+	out := make([][]byte, len(segs))
+	for i, sg := range segs {
+		if sg.ext != nil {
+			out[i] = sg.ext
+		} else {
+			out[i] = buf[sg.a:sg.b:sg.b]
+		}
+	}
+	var sha SHA
+	if prefixed { // the body is the prefix and the footer
+		sha = resumeSum(p.prefixState, buf[foot:])
+	} else {
+		h := sha256.New()
+		for _, b := range out {
+			h.Write(b)
+		}
+		h.Sum(sha[:0])
+	}
+	refs := make([]ChunkRef, len(p.entries))
 	for i, e := range p.entries {
 		e.Pack = sha
-		out[i] = e
+		refs[i] = e
 	}
 	for _, f := range p.frames {
-		// copied into the body (compressed or not): the buffer is free
-		framePool.Put(f[:0]) //nolint:staticcheck // a slice header is fine here
+		// copied into buf (compressed or not): the buffer is free
+		if f.copy != nil {
+			framePool.Put(f.copy[:0]) //nolint:staticcheck // a slice header is fine here
+		}
 	}
-	p.frames = nil
-	return b, sha, out
+	p.frames, p.prefix, p.prefixState = nil, nil, nil
+	return out, sha, refs
+}
+
+// isPrefix: the frames' pieces are p.prefix itself, in order, whole.
+func (p *PackBuilder) isPrefix() bool {
+	if len(p.prefix) == 0 || p.prefixState == nil {
+		return false
+	}
+	off := 0
+	for _, f := range p.frames {
+		for _, part := range f.parts {
+			if len(part) == 0 {
+				continue
+			}
+			if off+len(part) > len(p.prefix) || &part[0] != &p.prefix[off] {
+				return false
+			}
+			off += len(part)
+		}
+	}
+	return off == len(p.prefix)
+}
+
+// resumeSum is the sha256 of bytes whose first part left the hash in state,
+// followed by rest.
+func resumeSum(state, rest []byte) SHA {
+	h := sha256.New()
+	if err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(state); err != nil {
+		panic(fmt.Sprintf("volfmt: sha256 state: %v", err))
+	}
+	h.Write(rest)
+	var out SHA
+	h.Sum(out[:0])
+	return out
+}
+
+// storedRaw: EncodeFrame would store the frame as its raw bytes without
+// compressing it (a bare frame is not even sampled).
+func (f *packFrame) storedRaw() bool {
+	return !f.framed() && (f.bare || !compress || f.incompressible())
+}
+
+// framed: the raw bytes begin with the envelope magic, so they are always
+// wrapped (see Encode).
+func (f *packFrame) framed() bool {
+	var head [4]byte
+	f.read(head[:], 0)
+	return f.n >= 4 && head == envelope
+}
+
+// compress appends what EncodeFrame stores for a frame it compresses: the
+// envelope and zstd frame, or the raw bytes when that does not pay. It
+// reports whether it stored the raw bytes. The raw bytes are gathered for
+// the compressor only when the frame has more than one piece.
+func (f *packFrame) compress(body []byte, level zstd.EncoderLevel) ([]byte, bool) {
+	framed := f.framed()
+	raw := f.parts[0]
+	var gathered []byte
+	if len(f.parts) > 1 {
+		gathered = frameBuf(f.n)[:f.n]
+		f.read(gathered, 0)
+		raw = gathered
+	}
+	start := len(body)
+	body = append(body, envelope[:]...)
+	body = frameEncoder(level).EncodeAll(raw, body)
+	stored := false
+	if len(body)-start >= len(raw) && !framed {
+		body, stored = append(body[:start], raw...), true
+	}
+	if gathered != nil {
+		framePool.Put(gathered[:0]) //nolint:staticcheck // a slice header is fine here
+	}
+	return body, stored
+}
+
+// read copies the frame's raw bytes from off into b (as many as fit).
+func (f *packFrame) read(b []byte, off int) {
+	for _, p := range f.parts {
+		if len(b) == 0 {
+			return
+		}
+		if off >= len(p) {
+			off -= len(p)
+			continue
+		}
+		n := copy(b, p[off:])
+		b, off = b[n:], 0
+	}
+}
+
+// incompressible is the package's incompressible over the frame's raw
+// bytes, gathering only the sample.
+func (f *packFrame) incompressible() bool {
+	const sample = 32 << 10
+	if f.n < 4*sample {
+		return false
+	}
+	at := f.n/2 - sample/2
+	var mid []byte
+	for _, p := range f.parts { // the sample inside one piece: no copy
+		if at < len(p) {
+			if at+sample <= len(p) {
+				mid = p[at : at+sample]
+			}
+			break
+		}
+		at -= len(p)
+	}
+	if mid == nil {
+		bp, _ := samplePool.Get().(*[sample]byte)
+		if bp == nil {
+			bp = new([sample]byte)
+		}
+		defer samplePool.Put(bp)
+		f.read(bp[:], f.n/2-sample/2)
+		mid = bp[:]
+	}
+	return compressesUnder3pct(mid)
 }
 
 // framePool recycles the raw buffers frames are gathered in (a writer seals
 // thousands of them per GiB).
 var framePool sync.Pool
+
+// samplePool: the incompressibility samples gathered across pieces.
+var samplePool sync.Pool
 
 func frameBuf(n int) []byte {
 	if b, ok := framePool.Get().([]byte); ok && cap(b) >= n {

@@ -72,6 +72,9 @@ type ChunkStore struct {
 	started bool
 	ups     map[string]*upState // chunks with at least one failed upload
 	quit    <-chan struct{}
+	// fresh: what queued uploads' PUTs kept of them (fresh.go)
+	fresh      map[string]*freshChunk
+	freshBytes int64
 
 	puts, peerPuts, peerFails, gets, peerGets                         atomic.Int64
 	s3Puts, s3PutBytes, s3Retries, s3Gets, s3GetBytes, evicts, s3Errs atomic.Int64
@@ -417,7 +420,8 @@ func (s *ChunkStore) GetRaw(sha string) ([]byte, error) {
 // putRaw stores raw bytes (encoded) with full durability: metad's own
 // chunks (truncate tails, inline-to-chunk), allowed into the reserve.
 func (s *ChunkStore) putRaw(sha string, raw []byte) error {
-	return s.putReplicatedR(sha, dedupe.Encode(raw), true)
+	stored := dedupe.Encode(raw)
+	return s.putReplicatedF(sha, stored, true, &freshChunk{raw: raw, bare: len(stored) == len(raw)})
 }
 
 func shaHex(b []byte) string {
@@ -479,6 +483,12 @@ func (s *ChunkStore) putLocalC(sha string, data []byte, confirmed bool) error {
 // own small chunks, e.g. the tail of a truncate: refusing those fails the
 // very ops that free space).
 func (s *ChunkStore) putLocalR(sha string, data []byte, confirmed, inReserve bool) error {
+	return s.putLocalF(sha, data, confirmed, inReserve, nil)
+}
+
+// putLocalF: fc (nil: none) is what the PUT learned of a chunk it stores
+// new, kept for its upload (fresh.go).
+func (s *ChunkStore) putLocalF(sha string, data []byte, confirmed, inReserve bool, fc *freshChunk) error {
 	if !validSha(sha) {
 		return fmt.Errorf("bad sha %q", sha)
 	}
@@ -556,6 +566,9 @@ func (s *ChunkStore) putLocalR(sha string, data []byte, confirmed, inReserve boo
 	}
 	s.mu.Unlock()
 	s.puts.Add(1)
+	if fc != nil && !confirmed && s.s3 != nil {
+		s.addFresh(sha, fc)
+	}
 	if !confirmed && s.s3 != nil && s.durability != "s3" {
 		s.enqueue(sha)
 	}
@@ -565,11 +578,11 @@ func (s *ChunkStore) putLocalR(sha string, data []byte, confirmed, inReserve boo
 // putReplicated stores locally, on the peer, and (durability s3) in S3,
 // before returning.
 func (s *ChunkStore) putReplicated(sha string, data []byte) error {
-	return s.putReplicatedR(sha, data, false)
+	return s.putReplicatedF(sha, data, false, nil)
 }
 
-func (s *ChunkStore) putReplicatedR(sha string, data []byte, inReserve bool) error {
-	if err := s.putLocalR(sha, data, false, inReserve); err != nil {
+func (s *ChunkStore) putReplicatedF(sha string, data []byte, inReserve bool, fc *freshChunk) error {
+	if err := s.putLocalF(sha, data, false, inReserve, fc); err != nil {
 		return err
 	}
 	if s.peer != "" {

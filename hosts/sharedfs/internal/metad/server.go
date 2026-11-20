@@ -38,7 +38,6 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
-	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -442,20 +441,21 @@ func (s *Server) httpHandler() http.Handler {
 			http.Error(w, "bad sha", 400)
 			return
 		}
-		b, err := io.ReadAll(io.LimitReader(r.Body, dedupe.MaxStored+1))
+		b, err := readChunkBody(r)
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		if b, err = acceptChunk(sha, b, r.Header); err != nil {
+		var fc *freshChunk
+		if b, fc, err = acceptChunk(sha, b, r.Header); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
 		if r.Header.Get("X-Sfs-Replica") != "" {
-			err = s.chunks.putLocal(sha, b)
+			err = s.chunks.putLocalF(sha, b, false, false, fc)
 			w.Header().Set("X-Sfs-Durability", "node")
 		} else {
-			err = s.chunks.putReplicated(sha, b)
+			err = s.chunks.putReplicatedF(sha, b, false, fc)
 			w.Header().Set("X-Sfs-Durability", s.chunks.Durability())
 		}
 		if errors.Is(err, ErrDiskLow) {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"sync"
 	"time"
@@ -49,6 +50,8 @@ type upChunk struct {
 	sha  string
 	h    volfmt.SHA
 	raw  []byte
+	bare bool   // raw is known not to compress (freshChunk)
+	mid  []byte // sha256 state after raw (freshChunk; nil: unknown)
 	done bool
 	err  error
 	// pieces: offset, length and sha of each FastCDC piece
@@ -124,6 +127,12 @@ func (s *ChunkStore) uploadBatch(shas []string) {
 	cs := make([]*upChunk, 0, len(shas))
 	for _, sha := range shas {
 		c := &upChunk{sha: sha, h: mustSHA(sha)}
+		if fc := s.takeFresh(sha); fc != nil {
+			// what its PUT kept: no read back, no decode (fresh.go)
+			c.raw, c.bare, c.mid = fc.raw, fc.bare, fc.state
+			cs = append(cs, c)
+			continue
+		}
 		data, err := os.ReadFile(s.path(sha))
 		if err == nil {
 			if s.verifiedRecently(sha) {
@@ -286,7 +295,13 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 				pbs = append(pbs, pb)
 				pb = volfmt.NewPackBuilder()
 			}
-			pb.Add(h, piece)
+			if pb.Count() == 0 && c.mid != nil {
+				// a pack that turns out to be exactly this chunk is named
+				// from the hash its PUT made (volfmt KnownPrefix)
+				pb.KnownPrefix(c.raw, c.mid)
+			}
+			// by reference: c.raw outlives the packs (they are PUT below)
+			pb.AddRef(h, piece, c.bare)
 			newBytes += n
 		}
 	}
@@ -313,7 +328,13 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 			// of new compressible bytes, cutting and hashing included).
 			// Frames that do not compress are stored bare (the
 			// incompressible sample), so random data costs no zstd pass.
-			body, psha, prs := b.FinishAt(zstd.SpeedDefault)
+			// in segments: frames stored raw are the chunks' own bytes,
+			// sent without a copy
+			body, psha, prs := b.FinishParts(zstd.SpeedDefault)
+			n := 0
+			for _, seg := range body {
+				n += len(seg)
+			}
 			err := s.putRetry(s.s3.objKey(kPacks, psha.String()), body, psha.String())
 			mu.Lock()
 			defer mu.Unlock()
@@ -324,7 +345,7 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 				return
 			}
 			s.packPuts.Add(1)
-			s.s3PutBytes.Add(int64(len(body)))
+			s.s3PutBytes.Add(int64(n))
 			for _, r := range prs {
 				refs[r.Sha] = r
 				newRefs = append(newRefs, r)
@@ -407,7 +428,7 @@ func allZero(b []byte) bool {
 
 // putRetry is a create-only PUT (412: already there), retried. With
 // -durability s3 a client's ack waits on it, so it hedges sooner.
-func (s *ChunkStore) putRetry(key string, body []byte, bodySha string) error {
+func (s *ChunkStore) putRetry(key string, body net.Buffers, bodySha string) error {
 	hedge := &s3Hedge
 	if s.durability == "s3" {
 		hedge = &s3HedgeAck
