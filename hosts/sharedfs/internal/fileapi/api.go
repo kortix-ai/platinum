@@ -282,6 +282,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("PUT /v1/volumes/{vol}/quota", a.auth(a.hQuota, true))
 	mux.HandleFunc("POST /v1/usage", a.authAny(a.hUsageBatch))
 	mux.HandleFunc("POST /v1/volumes/{vol}/drop", a.auth(a.hDrop, true))
+	a.historyRoutes(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]bool{"ok": true}) })
 	return mux
 }

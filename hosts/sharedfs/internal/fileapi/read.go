@@ -61,13 +61,23 @@ func randHex(n int) string {
 
 // dial opens a read-only session of vol: as of `at` (a stamp) or, with at
 // "", live. Never creates the volume.
-func (a *API) dial(vol, at string) (*sess, error) {
+func (a *API) dial(vol, at string) (*sess, error) { return a.dialOpt(vol, at, false, access.RO) }
+
+// dialOpt is dial with a credential of mode (access.RO or access.RW; ""
+// presents none, for the one op a credential cannot cover: a fork names a
+// second volume) and, with create (a live session only), a volume metad
+// does not have yet is created (empty).
+func (a *API) dialOpt(vol, at string, create bool, mode string) (*sess, error) {
 	nc, err := net.DialTimeout("tcp", a.cfg.Metad, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}
 	cid := "files-ro-" + randHex(4)
-	h := wire2.HelloAt{Hello: wire2.Hello{Volume: vol, ClientID: cid, Epoch: randHex(8), Cred: a.mint(cid, vol, access.RO)}, AtStamp: at}
+	cred := ""
+	if mode != "" {
+		cred = a.mint(cid, vol, mode)
+	}
+	h := wire2.HelloAt{Hello: wire2.Hello{Volume: vol, ClientID: cid, Epoch: randHex(8), Cred: cred, Create: create && at == ""}, AtStamp: at}
 	nc.SetDeadline(time.Now().Add(30 * time.Second))
 	if err := wire.WriteFrame(nc, wire2.FHello, h); err != nil {
 		nc.Close()
@@ -107,10 +117,13 @@ func (e *readPointError) Error() string { return e.msg }
 
 func (s *sess) close() { s.nc.Close() }
 
-func (s *sess) do(r wire2.ReqL) (*wire2.RespL, error) {
+func (s *sess) do(r wire2.ReqL) (*wire2.RespL, error) { return s.doT(r, 30*time.Second) }
+
+// doT is do with its own time limit.
+func (s *sess) doT(r wire2.ReqL, limit time.Duration) (*wire2.RespL, error) {
 	s.id++
 	r.ID = s.id
-	s.nc.SetDeadline(time.Now().Add(30 * time.Second))
+	s.nc.SetDeadline(time.Now().Add(limit))
 	if err := wire.WriteFrame(s.nc, wire2.FReq, r); err != nil {
 		return nil, err
 	}
