@@ -1030,11 +1030,12 @@ func (c *Client) flush(l *lease) syscall.Errno {
 			if l.j != nil {
 				l.j.write(jline{C: lastSeq})
 			}
+			c.closeThrough(l, lastSeq)
 			l.cond.Broadcast()
 			l.mu.Unlock()
 			continue
 		}
-		id := c.k.nextID.Add(1)
+		id := c.newOpenID(l, lastSeq)
 		if l.j != nil {
 			l.j.write(jline{Send: &jsend{ID: id, A: from, B: lastSeq}})
 		}
@@ -1089,6 +1090,7 @@ func (c *Client) sendBatch(l *lease, id uint64, ops []wire2.Req, seqs, touched [
 					l.j.reset()
 				}
 			}
+			c.closeThrough(l, to)
 			pl := l.pendingLoss
 			l.cond.Broadcast()
 			l.mu.Unlock()
@@ -1108,8 +1110,8 @@ func (c *Client) sendBatch(l *lease, id uint64, ops []wire2.Req, seqs, touched [
 			// all-or-nothing and nothing committed: split and send in order
 			c.stats.batchSplits.Add(1)
 			h := atomicSplit(ops, len(ops)/2)
-			id1, id2 := c.k.nextID.Add(1), c.k.nextID.Add(1)
 			mid := seqs[h-1]
+			id1, id2 := c.newOpenID(l, mid), c.newOpenID(l, to)
 			l.mu.Lock()
 			if l.j != nil {
 				l.j.write(jline{Send: &jsend{ID: id1, A: from, B: mid}})
@@ -1182,7 +1184,7 @@ func (c *Client) sendAround(l *lease, id uint64, ops []wire2.Req, seqs, touched 
 		}
 	}
 	op := ops[k]
-	op.ID, op.DataLen = c.k.nextID.Add(1), 0 // one id for every resend (metad's op record answers a copy that committed)
+	op.ID, op.DataLen = c.newOpenID(l, 0), 0 // one id for every resend (metad's op record answers a copy that committed)
 	var r *wire2.Resp
 	var errno syscall.Errno
 	for try := 0; ; try++ {
@@ -1200,6 +1202,7 @@ func (c *Client) sendAround(l *lease, id uint64, ops []wire2.Req, seqs, touched 
 		case <-time.After(back):
 		}
 	}
+	c.closeID(op.ID) // answered: never sent again (a replay sends it under a new id)
 	if errno != 0 && !(op.Op == wire2.OLink && errno == syscall.EEXIST && r != nil && r.Inode != nil && r.Inode.Ino == op.Ino) {
 		// a real failure of the op itself, not of where it was sent
 		c.stats.batchFails.Add(1)
@@ -1221,6 +1224,7 @@ func (c *Client) sendAround(l *lease, id uint64, ops []wire2.Req, seqs, touched 
 	if l.j != nil {
 		l.j.write(jline{C: at})
 	}
+	c.closeThrough(l, at)
 	l.mu.Unlock()
 	if k+1 == len(ops) {
 		l.mu.Lock()
@@ -1237,7 +1241,7 @@ func (c *Client) sendAround(l *lease, id uint64, ops []wire2.Req, seqs, touched 
 		}
 		return 0
 	}
-	id2 := c.k.nextID.Add(1)
+	id2 := c.newOpenID(l, to)
 	l.mu.Lock()
 	if l.j != nil {
 		l.j.write(jline{Send: &jsend{ID: id2, A: at, B: to}})
@@ -1428,6 +1432,7 @@ func (c *Client) dropAround(l *lease, id uint64, ops []wire2.Req, seqs, touched 
 				l.j.reset()
 			}
 		}
+		c.closeThrough(l, to)
 		l.inflight, l.inflightSeq = nil, nil
 		pl := l.pendingLoss
 		l.cond.Broadcast()
@@ -1438,7 +1443,7 @@ func (c *Client) dropAround(l *lease, id uint64, ops []wire2.Req, seqs, touched 
 		}
 		return 0
 	}
-	id2 := c.k.nextID.Add(1)
+	id2 := c.newOpenID(l, to)
 	l.mu.Lock()
 	if l.j != nil {
 		l.j.write(jline{Send: &jsend{ID: id2, A: seqs[k], B: to}})
@@ -1555,6 +1560,7 @@ func (c *Client) finishRelease(l *lease, why string) {
 		l.j = nil
 	}
 	l.mu.Unlock()
+	c.closeLease(l)
 	c.stats.releases.Add(1)
 	c.logf("lease released dir=%d gen=%d (%s)", l.dir, l.gen, why)
 }
@@ -1704,7 +1710,7 @@ func (l *lease) syncJournal() error {
 
 func (c *Client) renewOnce(ls []*lease, timeout time.Duration) {
 	t0 := time.Now()
-	r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew}}, t0.Add(timeout))
+	r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew, Done: c.doneBelow()}}, t0.Add(timeout))
 	if errno != 0 {
 		c.vlogf("renew: %v", errno)
 		return

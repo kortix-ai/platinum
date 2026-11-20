@@ -251,6 +251,14 @@ before.
 `metad-gc -vol V -keep D` runs a collection of one volume by hand, with the same cutoff rule (it
 reads the marks a running metad wrote).
 
+Idempotency records (`op` rows, ~1 KB per file API write) need not wait for the record's age alone:
+- A client that holds a lease resends a batch until it is answered, and replays its journal after a
+  restart, so its records used to be kept for as long as it held any lease (for a mount, forever).
+- Now its renew carries `Done`, the smallest request id it may still send (`client2/opdone.go`).
+  metad stores it as `("opdone", cid, epoch)` and TrimOps deletes that client's records below it
+  once they are older than the cutoff and `OpRetain` (5 min).
+- An older client sends no `Done`, so its records are kept as before.
+
 ## Stamp mode: xid to group
 
 A Postgres store records the stamp mode it was written in; metad refuses to serve it in another

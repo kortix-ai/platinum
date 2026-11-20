@@ -53,6 +53,8 @@ type Volume struct {
 	hmu       sync.Mutex
 	hot       map[uint64]*hotQ // per-inode queues of hot-file ops (hotfile.go)
 	hotPruned time.Time
+
+	opDone sync.Map // cid\x00ep -> uint64: the last Done stored for that client (TrimOps)
 }
 
 // Do runs a live (non-time-travel) request.

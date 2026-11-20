@@ -209,6 +209,10 @@ type Req struct {
 	// fetches only the leaves whose names changed.
 	Leaves bool `json:"lv,omitempty"`
 	Limit  int  `json:"lim,omitempty"`
+	// Done (ORenew): no request of this client epoch with an id below it
+	// will be sent again, so metad may trim their idempotency records
+	// (client2/opdone.go, metad TrimOps). 0 = not given (older clients).
+	Done uint64 `json:"dn,omitempty"`
 	// WallNs: client wall clock at capture (bench: visibility latency).
 	WallNs  int64  `json:"w,omitempty"`
 	DataLen int    `json:"dl,omitempty"`
