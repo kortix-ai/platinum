@@ -181,7 +181,7 @@ type lease struct {
 }
 
 type deleg struct {
-	lmu     sync.Mutex
+	lmu     sync.RWMutex // read-locked by the per-op lookups (leaseFor, parentOf)
 	leases  map[uint64]*lease
 	pending map[uint64]bool      // lease requests in flight
 	backoff map[uint64]time.Time // EBUSY → retry after
@@ -252,8 +252,8 @@ func (c *Client) setParent(ino, parent uint64) {
 // leaseFor returns the lease covering dir (nearest leased ancestor), or nil.
 func (c *Client) leaseFor(dir uint64) *lease {
 	d := c.dl
-	d.lmu.Lock()
-	defer d.lmu.Unlock()
+	d.lmu.RLock()
+	defer d.lmu.RUnlock()
 	if len(d.leases) == 0 {
 		return nil
 	}
@@ -315,9 +315,9 @@ func (c *Client) isLoaded(dir uint64) bool {
 }
 
 func (c *Client) inoLoaded(ino uint64) bool {
-	c.dl.lmu.Lock()
+	c.dl.lmu.RLock()
 	p := c.dl.parent[ino]
-	c.dl.lmu.Unlock()
+	c.dl.lmu.RUnlock()
 	return p != 0 && c.isLoaded(p)
 }
 
