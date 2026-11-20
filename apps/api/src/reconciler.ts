@@ -4922,7 +4922,36 @@ export async function enforceAutoArchive(): Promise<void> {
 //
 // Host-less rows (host_id IS NULL) skip the cap: they enqueue no command, so
 // there is no queue to protect and no reason to slow-walk a pure DB tombstone.
+/**
+ * Whether any archived live box opted into auto-delete could be due: the
+ * predicate of sandboxes_auto_delete_due_idx word for word (so the planner can
+ * read that index alone), and a retention start more than a day old, which every
+ * due box has (auto_delete_days is an integer of at least 1 here).
+ *
+ * enforceAutoDelete runs it first and stops when it finds nothing. Its UPDATE
+ * names the same predicate, but the planner stopped choosing the partial index
+ * for it: prod 2026-11-20, the index held 0 rows and was last scanned
+ * 2026-11-19 09:48, while 48% of all sandbox rows (nearly all deleted) carry
+ * auto_delete_days = 1, so with state and auto_delete_days taken as independent
+ * the planner expected ~7k candidates and read every archived live box through
+ * sandboxes_live_state_idx instead (74.6k rows, 610M index tuples read by then)
+ * on every 10 s cycle, 8-17 s on IO/DataFileRead when cold, on the control pool.
+ * This probe is planned on its own: a first row in the index's own order, which
+ * prod plans as an Index Scan of sandboxes_auto_delete_due_idx with the age
+ * bound as its Index Cond (EXPLAIN 2026-11-20, cost 0.13..1.21), reading the
+ * index's root page while it is empty.
+ */
+export function autoDeleteMaybeDueSql(): SQL {
+  return sql`
+    SELECT 1 AS due FROM ${sandboxes}
+     WHERE state = 'archived' AND deleted_at IS NULL AND auto_delete_days > 0
+       AND COALESCE(stopped_at, created_at) < NOW() - INTERVAL '1 day'
+     ORDER BY host_id, COALESCE(stopped_at, created_at)
+     LIMIT 1`;
+}
+
 export async function enforceAutoDelete(): Promise<void> {
+  if ((await db.execute(autoDeleteMaybeDueSql()) as any[]).length === 0) return;
   // DESTROY(reconciler-auto-delete-days): UNSAFE, tracked. The org configured a
   // retention policy about the ARCHIVE; this purges a live S3 backup with it.
   const delRows = await db.execute(sql`
