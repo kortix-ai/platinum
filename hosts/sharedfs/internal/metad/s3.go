@@ -19,8 +19,8 @@ import (
 )
 
 // S3 is a minimal S3 client: path-style URLs, SigV4 over plain net/http.
-// Enough for create-only PUT, GET, HEAD and bucket create; works against
-// any S3-compatible endpoint (config only).
+// Enough for the format 2 tier and its sweep (s3obj.go) and bucket create;
+// works against any S3-compatible endpoint (config only).
 type S3 struct {
 	Endpoint string // http(s)://host:port
 	Region   string
@@ -47,8 +47,6 @@ func NewS3(endpoint, region, bucket, prefix, access, secret string) (*S3, error)
 	return &S3{Endpoint: strings.TrimRight(endpoint, "/"), Region: region, Bucket: bucket, Prefix: prefix,
 		Access: access, Secret: secret, client: &http.Client{Transport: tr, Timeout: 120 * time.Second}}, nil
 }
-
-func (s *S3) chunkKey(sha string) string { return s.Prefix + "chunks/" + sha[:2] + "/" + sha }
 
 // S3Error carries the HTTP status of a failed request.
 type S3Error struct {
@@ -231,66 +229,6 @@ func drainErr(resp *http.Response) error {
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 	resp.Body.Close()
 	return &S3Error{Status: resp.StatusCode, Body: strings.TrimSpace(string(b))}
-}
-
-// PutChunk is a create-only PUT: If-None-Match: * ; 412 (already there) is success.
-// data is the stored form (dedupe.Encode: often a zstd envelope), so the
-// signed payload hash is sha256 of data itself, never the chunk name (the
-// sha256 of the raw bytes): those differ for every encoded chunk and S3
-// answers 400 XAmzContentSHA256Mismatch.
-func (s *S3) PutChunk(sha string, data []byte) error {
-	_, err := hedged(&s3Hedge, func(ctx context.Context) ([]byte, error) {
-		resp, err := s.doCtx(ctx, http.MethodPut, s.chunkKey(sha), data, "", map[string]string{"If-None-Match": "*"})
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode == 200 || resp.StatusCode == 412 {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			return nil, nil
-		}
-		return nil, drainErr(resp)
-	})
-	return err
-}
-
-func (s *S3) GetChunk(sha string) ([]byte, error) {
-	return hedged(&s3HedgeRead, func(ctx context.Context) ([]byte, error) {
-		resp, err := s.doCtx(ctx, http.MethodGet, s.chunkKey(sha), nil, "", nil)
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode == 404 {
-			resp.Body.Close()
-			return nil, ErrNotFound
-		}
-		if resp.StatusCode != 200 {
-			return nil, drainErr(resp)
-		}
-		defer resp.Body.Close()
-		return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	})
-}
-
-func (s *S3) HasChunk(sha string) (bool, error) {
-	b, err := hedged(&s3HedgeRead, func(ctx context.Context) ([]byte, error) {
-		resp, err := s.doCtx(ctx, http.MethodHead, s.chunkKey(sha), nil, "", nil)
-		if err != nil {
-			return nil, err
-		}
-		resp.Body.Close()
-		switch resp.StatusCode {
-		case 200:
-			return []byte{1}, nil
-		case 404:
-			return []byte{0}, nil
-		}
-		return nil, &S3Error{Status: resp.StatusCode}
-	})
-	if err != nil {
-		return false, err
-	}
-	return b[0] == 1, nil
 }
 
 // EnsureBucket creates the bucket if missing (test convenience).

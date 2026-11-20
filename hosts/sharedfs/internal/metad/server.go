@@ -63,6 +63,11 @@ type Config struct {
 	// <= InlineMax inline, the pre-dedupe behaviour).
 	InlineKeep int
 
+	// SweepEvery: how often this metad tries to run the S3 sweep (sweep.go;
+	// one metad of a prefix runs it at a time; 0 = never). SweepTrash is
+	// its trash window (0 = 48 h).
+	SweepEvery, SweepTrash time.Duration
+
 	LeaseTTL time.Duration // delegation lease TTL (default 10 s)
 	Cool     time.Duration // no re-grant this long after a recall (default 30 s)
 }
@@ -94,6 +99,8 @@ type Server struct {
 	trash    trashQueue // volumes with trash pending, to reclaim
 
 	lbc lbCache // list blocks by name (chunklist.go)
+
+	lastSweep atomic.Pointer[sweepResult] // the scheduled S3 sweep's last run (sweep.go)
 }
 
 func New(cfg Config, kv KV) (*Server, error) {
@@ -120,7 +127,7 @@ func New(cfg Config, kv KV) (*Server, error) {
 			// S3 down at start is not fatal: uploads retry until it is back
 			log.Printf("metad chunks: s3 bucket check failed (uploads will retry): %v", err)
 		}
-		if err := cs.EnableS3(c, cfg.Durability, cfg.CacheMax, s.quit); err != nil {
+		if err := cs.EnableS3(c, cfg.Durability, cfg.CacheMax, kv, cfg.Prefix, s.quit); err != nil {
 			return nil, err
 		}
 	} else if cfg.Durability == "s3" {
@@ -243,6 +250,7 @@ func Run(cfg Config) error {
 	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q",
 		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow)
 	s.Serve(opsLn, httpLn)
+	go s.sweepLoop(cfg.SweepEvery, cfg.SweepTrash)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	got := <-sig
@@ -436,13 +444,15 @@ func (s *Server) httpHandler() http.Handler {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		missing := []string{}
-		for _, sh := range shas {
-			if !s.chunks.Has(sh) {
-				missing = append(missing, sh)
-			}
+		missing, err := s.chunks.Missing(shas)
+		if err != nil {
+			http.Error(w, err.Error(), 503)
+			return
 		}
 		writeJSON(w, missing)
+	})
+	mux.HandleFunc("GET /sweep", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, s.lastSweep.Load())
 	})
 	mux.HandleFunc("GET /chunks/s3status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, s.chunks.S3Status(1000))
@@ -452,7 +462,7 @@ func (s *Server) httpHandler() http.Handler {
 			http.Error(w, "loopback only", 403)
 			return
 		}
-		writeJSON(w, map[string]int{"evicted": s.chunks.DropCache()})
+		writeJSON(w, map[string]int{"evicted": s.chunks.DropCache(r.URL.Query().Get("recipes") != "")})
 	})
 	// profiling, loopback only
 	loop := func(h http.HandlerFunc) http.HandlerFunc {

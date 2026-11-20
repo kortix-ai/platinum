@@ -21,15 +21,17 @@ import (
 )
 
 // ChunkStore: content-addressed chunks on local NVMe, optionally a cache in
-// front of S3.
+// front of S3, where chunks are stored in volume format 2 (fmt2.go,
+// packer.go).
 //
 //   - PUT: durable locally (file + dir fsync), then on the peer (if any);
 //     with -durability s3 also in S3 before the reply. Otherwise S3 is
 //     write-behind.
 //   - Write-behind queue is persistent by construction: a chunk file with
 //     mode 0644 is not yet confirmed in S3, 0444 is. On start every 0644
-//     file is queued again. Uploads are create-only (If-None-Match: *), 412
-//     counts as success, ≤64 in flight. A chunk leaves the queue only once
+//     file is queued again. Packer workers store queued chunks a batch at
+//     a time (packer.go); PUTs are create-only (If-None-Match: *), 412
+//     counts as success. A chunk leaves the queue only once
 //     S3 has it: every failure (any status, a local read error) puts it back
 //     after a capped backoff, without holding an uploader. A chunk that keeps
 //     failing (a non-transient answer, or stuckAfter attempts) is "stuck":
@@ -50,6 +52,16 @@ type ChunkStore struct {
 	durability string // node | peer | s3
 	cacheMax   int64
 
+	// format 2 tier (fmt2.go): the metadata store for claims, the catalog
+	// and recipe rows, and the local caches of recipes and frames
+	kv       KV
+	kvPrefix string
+	claims   claimCache
+	recipes  *recipeDir
+	frames   frameCache
+	legacy   shaSet
+	waiters  map[string][]chan error // -durability s3: PUTs waiting on their upload
+
 	mu      sync.Mutex
 	ents    map[string]*centry
 	used    int64
@@ -59,9 +71,11 @@ type ChunkStore struct {
 	ups     map[string]*upState // chunks with at least one failed upload
 	quit    <-chan struct{}
 
-	puts, peerPuts, peerFails, gets, peerGets                         atomic.Int64
-	s3Puts, s3PutBytes, s3Retries, s3Gets, s3GetBytes, evicts, s3Errs atomic.Int64
-	pending, stuck                                                    atomic.Int64
+	puts, peerPuts, peerFails, gets, peerGets                          atomic.Int64
+	s3Puts, s3PutBytes, s3Retries, s3Gets, s3GetBytes, evicts, s3Errs  atomic.Int64
+	pending, stuck                                                     atomic.Int64
+	packPuts, recipePuts, recipeHeads, recipeGets, packGets, looseGets atomic.Int64
+	dedupeChunks, newPieceBytes, catalogErrs, restored, unconfirmed    atomic.Int64
 
 	// dirErr: chunk dirs whose fsync failed (mu). A failed fsync may drop
 	// the dir's unsynced entries and a later fsync returning 0 does not mean
@@ -88,6 +102,7 @@ type centry struct {
 	size      int64
 	atime     int64
 	confirmed bool
+	conf      int64 // unix ns the copy was last known to be in S3 (the file's mtime once confirmed)
 }
 
 var ErrNotFound = errors.New("not found")
@@ -115,14 +130,17 @@ func NewChunkStore(dir string, fsync bool, peer string) (*ChunkStore, error) {
 		d = "peer"
 	}
 	return &ChunkStore{dir: dir, fsync: fsync, peer: strings.TrimRight(peer, "/"), durability: d,
-		ents: map[string]*centry{}, queued: map[string]bool{}, ups: map[string]*upState{},
+		ents: map[string]*centry{}, queued: map[string]bool{}, ups: map[string]*upState{}, waiters: map[string][]chan error{},
 		client: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
 			MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second}}}, nil
 }
 
 // EnableS3 turns on the S3 tier: scans the store, re-queues unconfirmed
 // chunks, starts uploaders and the evictor.
-func (s *ChunkStore) EnableS3(c *S3, durability string, cacheMax int64, quit <-chan struct{}) error {
+//
+// kv (nil in tests without a metadata store) holds the claims, the catalog
+// and the recipe rows, under kvPrefix.
+func (s *ChunkStore) EnableS3(c *S3, durability string, cacheMax int64, kv KV, kvPrefix string, quit <-chan struct{}) error {
 	if durability == "" {
 		durability = "node"
 		if s.peer != "" {
@@ -133,15 +151,21 @@ func (s *ChunkStore) EnableS3(c *S3, durability string, cacheMax int64, quit <-c
 		return errors.New("-durability peer needs -peer")
 	}
 	s.s3, s.durability, s.cacheMax, s.quit = c, durability, cacheMax, quit
+	s.kv, s.kvPrefix = kv, kvPrefix
+	rmax := cacheMax / 32
+	if cacheMax > 0 && rmax < 1<<30 {
+		rmax = 1 << 30
+	}
+	s.recipes = newRecipeDir(s.dir+"-recipes", rmax)
 	s.upq = make(chan string, 1<<20)
 	n, unconf, err := s.scan()
 	if err != nil {
 		return err
 	}
-	log.Printf("metad chunks: s3 tier on bucket=%s endpoint=%s durability=%s cache_max=%d; local %d chunks, %d pending upload",
-		c.Bucket, c.Endpoint, durability, cacheMax, n, unconf)
-	for i := 0; i < 64; i++ {
-		go s.uploader(quit)
+	log.Printf("metad chunks: s3 tier (format 2) on bucket=%s endpoint=%s durability=%s cache_max=%d; local %d chunks, %d pending upload; %d recipes cached",
+		c.Bucket, c.Endpoint, durability, cacheMax, n, unconf, s.recipes.n.Load())
+	for i := 0; i < packWorkers; i++ {
+		go s.packer(quit)
 	}
 	go s.housekeeper(quit)
 	return nil
@@ -170,6 +194,9 @@ func (s *ChunkStore) scan() (int, int, error) {
 		conf := fi.Mode().Perm()&0o200 == 0
 		s.mu.Lock()
 		s.ents[name] = &centry{size: fi.Size(), atime: fi.ModTime().UnixNano(), confirmed: conf}
+		if conf {
+			s.ents[name].conf = fi.ModTime().UnixNano()
+		}
 		s.used += fi.Size()
 		s.mu.Unlock()
 		n++
@@ -212,93 +239,6 @@ func backoff(i int) time.Duration {
 	return d
 }
 
-// uploadRetry uploads until success (or deadline, if set).
-func (s *ChunkStore) uploadRetry(sha string, data []byte, deadline time.Time) error {
-	for i := 0; ; i++ {
-		err := s.s3.PutChunk(sha, data)
-		if err == nil {
-			s.s3Puts.Add(1)
-			s.s3PutBytes.Add(int64(len(data)))
-			return nil
-		}
-		s.s3Errs.Add(1)
-		if !retryable(err) {
-			return err
-		}
-		s.s3Retries.Add(1)
-		if !deadline.IsZero() && time.Now().Add(backoff(i)).After(deadline) {
-			return err
-		}
-		time.Sleep(backoff(i))
-	}
-}
-
-func (s *ChunkStore) uploader(quit <-chan struct{}) {
-	for {
-		var sha string
-		select {
-		case sha = <-s.upq:
-		case <-quit:
-			return
-		}
-		s.uploadOne(sha)
-	}
-}
-
-// uploadOne makes one attempt; on failure the chunk stays queued and is
-// handed back to the uploaders after a backoff.
-func (s *ChunkStore) uploadOne(sha string) {
-	data, err := os.ReadFile(s.path(sha))
-	if err == nil && !verifies(sha, data) {
-		err = errors.New("local copy does not verify")
-	}
-	if err == nil {
-		if err = s.s3.PutChunk(sha, data); err == nil {
-			s.s3Puts.Add(1)
-			s.s3PutBytes.Add(int64(len(data)))
-		} else {
-			s.s3Errs.Add(1)
-		}
-	}
-	s.mu.Lock()
-	st := s.ups[sha]
-	if err == nil {
-		delete(s.ups, sha)
-		delete(s.queued, sha)
-		s.mu.Unlock()
-		if st != nil && st.stuck {
-			s.stuck.Add(-1)
-			log.Printf("metad chunks: s3 upload %s recovered after %d failed attempts", sha[:12], st.attempts)
-		}
-		s.confirm(sha)
-		s.pending.Add(-1)
-		return
-	}
-	if st == nil {
-		st = &upState{first: time.Now()}
-		s.ups[sha] = st
-	}
-	st.attempts++
-	st.lastErr = err.Error()
-	becameStuck := !st.stuck && (st.attempts >= stuckAfter || !retryable(err))
-	if becameStuck {
-		st.stuck = true
-	}
-	n := st.attempts
-	s.mu.Unlock()
-	s.s3Retries.Add(1)
-	if becameStuck {
-		s.stuck.Add(1)
-		log.Printf("metad chunks: s3 upload %s stuck after %d attempts (still retrying): %v", sha[:12], n, err)
-	}
-	time.AfterFunc(backoff(n-1), func() {
-		select {
-		case s.upq <- sha:
-		case <-s.quit:
-		}
-	})
-}
-
 // UploadStuck: one chunk the write-behind queue has not managed to store.
 type UploadStuck struct {
 	Sha      string    `json:"sha"`
@@ -336,12 +276,31 @@ func (s *ChunkStore) S3Status(limit int) map[string]any {
 }
 
 func (s *ChunkStore) confirm(sha string) {
-	os.Chmod(s.path(sha), 0o444)
+	p := s.path(sha)
+	os.Chmod(p, 0o444)
+	now := time.Now()
+	os.Chtimes(p, now, now)
 	s.mu.Lock()
 	if e := s.ents[sha]; e != nil {
-		e.confirmed = true
+		e.confirmed, e.conf = true, now.UnixNano()
 	}
 	s.mu.Unlock()
+}
+
+// unconfirm: a local copy the S3 tier turns out not to hold (the sweep
+// deleted it) goes back in the upload queue instead of being evicted.
+func (s *ChunkStore) unconfirm(sha string) {
+	s.mu.Lock()
+	e := s.ents[sha]
+	if e == nil || !e.confirmed {
+		s.mu.Unlock()
+		return
+	}
+	e.confirmed = false
+	s.mu.Unlock()
+	os.Chmod(s.path(sha), 0o644)
+	s.unconfirmed.Add(1)
+	s.enqueue(sha)
 }
 
 // housekeeper: evict over cache-max; re-queue unconfirmed chunks the queue dropped.
@@ -356,6 +315,9 @@ func (s *ChunkStore) housekeeper(quit <-chan struct{}) {
 		}
 		if s.cacheMax > 0 {
 			s.evict(s.cacheMax * 9 / 10)
+		}
+		if n%60 == 30 {
+			s.recipes.trim()
 		}
 		s.relieveDisk()
 		if n%60 == 59 {
@@ -411,12 +373,31 @@ func (s *ChunkStore) evict(target int64) int {
 	return len(victims)
 }
 
-// DropCache evicts every chunk already confirmed in S3 (cold-read tests).
-func (s *ChunkStore) DropCache() int {
+// DropCache evicts every chunk already confirmed in S3 (cold-read tests),
+// and the frame cache; recipes too when asked.
+func (s *ChunkStore) DropCache(recipes bool) int {
 	if s.s3 == nil {
 		return 0
 	}
+	if recipes {
+		s.recipes.drop()
+	}
+	s.frames.clear()
 	return s.evict(-1)
+}
+
+func (s *ChunkStore) recipesCached() int64 {
+	if s.recipes == nil {
+		return 0
+	}
+	return s.recipes.n.Load()
+}
+
+func (s *ChunkStore) recipeCacheBytes() int64 {
+	if s.recipes == nil {
+		return 0
+	}
+	return s.recipes.bytes.Load()
 }
 
 func validSha(s string) bool {
@@ -613,14 +594,8 @@ func (s *ChunkStore) putReplicatedR(sha string, data []byte, inReserve bool) err
 		s.peerPuts.Add(1)
 	}
 	if s.s3 != nil && s.durability == "s3" {
-		s.mu.Lock()
-		conf := s.ents[sha] != nil && s.ents[sha].confirmed
-		s.mu.Unlock()
-		if !conf {
-			if err := s.uploadRetry(sha, data, time.Now().Add(60*time.Second)); err != nil {
-				return fmt.Errorf("s3 put: %w", err)
-			}
-			s.confirm(sha)
+		if err := s.waitStored(sha, time.Now().Add(60*time.Second)); err != nil {
+			return fmt.Errorf("s3 put: %w", err)
 		}
 	}
 	return nil
@@ -640,21 +615,10 @@ func (s *ChunkStore) getAny(sha string) ([]byte, error) {
 		}
 	}
 	if s.s3 != nil {
-		var err error
-		for i := 0; i < 5; i++ {
-			if b, err = s.s3.GetChunk(sha); err == nil || !retryable(err) {
-				break
-			}
-			time.Sleep(backoff(i))
-		}
+		b, err := s.fetchS3(sha)
 		if err != nil {
 			return nil, err
 		}
-		if !verifies(sha, b) {
-			return nil, errors.New("s3 returned bad chunk")
-		}
-		s.s3Gets.Add(1)
-		s.s3GetBytes.Add(int64(len(b)))
 		s.putLocalC(sha, b, true)
 		return b, nil
 	}
@@ -688,5 +652,10 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"peer_gets": s.peerGets.Load(), "local_gets": s.gets.Load(), "local_bytes": used, "local_chunks": n,
 		"cache_max": s.cacheMax, "s3_pending": s.pending.Load(), "s3_stuck": s.stuck.Load(), "s3_puts": s.s3Puts.Load(), "s3_put_bytes": s.s3PutBytes.Load(),
 		"s3_retries": s.s3Retries.Load(), "s3_hedges": s3Hedges.Load(), "s3_errors": s.s3Errs.Load(), "s3_gets": s.s3Gets.Load(),
-		"s3_get_bytes": s.s3GetBytes.Load(), "evictions": s.evicts.Load()}
+		"s3_get_bytes": s.s3GetBytes.Load(), "evictions": s.evicts.Load(),
+		"f2_pack_puts": s.packPuts.Load(), "f2_recipe_puts": s.recipePuts.Load(), "f2_recipe_heads": s.recipeHeads.Load(),
+		"f2_recipe_gets": s.recipeGets.Load(), "f2_pack_gets": s.packGets.Load(), "f2_loose_gets": s.looseGets.Load(),
+		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_catalog_errors": s.catalogErrs.Load(),
+		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(), "f2_recipes_cached": s.recipesCached(),
+		"f2_recipe_cache_bytes": s.recipeCacheBytes()}
 }

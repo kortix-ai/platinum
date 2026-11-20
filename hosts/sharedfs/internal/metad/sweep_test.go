@@ -1,0 +1,184 @@
+package metad
+
+import (
+	"bytes"
+	"context"
+	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
+)
+
+// s3Env: a metad on memKV with the S3 tier on a fake bucket (bucket bkt,
+// object prefix t/).
+func s3Env(t *testing.T) (*tenv, *fakeS3) {
+	f, url := newFakeS3(t)
+	e := newEnv(t, func(c *Config) {
+		c.S3Endpoint, c.S3Region, c.S3Bucket, c.S3Prefix = url, "fr-par", "bkt", "t/"
+		c.S3Access, c.S3Secret = "AK", "SK"
+	})
+	e.fake = f
+	return e, f
+}
+
+// stored uploads chunk b through metad's HTTP and waits for its recipe.
+func (e *tenv) stored(b []byte) string {
+	putChunk(e.t, e.http, b)
+	waitFor(e.t, "upload", func() bool { return e.s.chunks.pending.Load() == 0 })
+	return shaHex(b)
+}
+
+func (e *tenv) sweep(at time.Time, mod func(*SweepConfig)) SweepStats {
+	e.t.Helper()
+	cfg := SweepConfig{clock: at, Confirm: time.Minute}
+	if f := e.fake; f != nil { // trash copies the run makes are as old as its clock
+		f.setNow(at)
+		defer f.setNow(time.Time{})
+	}
+	if mod != nil {
+		mod(&cfg)
+	}
+	st, err := Sweep(e.kv, e.prefix, e.s.chunks.s3, cfg)
+	if err != nil {
+		e.t.Fatalf("sweep: %v (%+v)", err, st)
+	}
+	return st
+}
+
+func (e *tenv) recipeIn(f *fakeS3, sha string) bool { return f.has("t/recipes/" + sha[:2] + "/" + sha) }
+
+// A chunk a file names survives every run; one nothing names is marked by
+// one run and deleted by a later one, then its pack; trash comes back when
+// a reach source names the chunk again, and old trash is purged.
+func TestSweepMarkAndSweep(t *testing.T) {
+	e, f := s3Env(t)
+	c := e.dial("v", "A", false, "")
+	live := randChunk(600 << 10)
+	ls := e.stored(live)
+	fi := c.ok(create(root, "f")).Inode.Ino
+	c.ok(wire2.Req{Op: wire2.OPublish, Ino: fi, Size: int64(len(live)), Chunks: []string{ls}})
+	dead := e.stored(randChunk(500 << 10)) // uploaded, never published (a writer that died)
+	if f.countKind("packs") != 2 {
+		t.Fatalf("%d packs", f.countKind("packs"))
+	}
+	now := time.Now().Add(72 * time.Hour) // past every trash window and claim
+	st := e.sweep(now, nil)
+	if st.Marked != 1 || st.Deleted != 0 || !e.recipeIn(f, dead) {
+		t.Fatalf("first run must only mark the dead chunk: %+v", st)
+	}
+	st = e.sweep(now.Add(2*time.Minute), nil)
+	if st.Deleted != 1 || st.Marked != 1 || e.recipeIn(f, dead) || !e.recipeIn(f, ls) || f.countKind("trash/recipes") != 1 {
+		t.Fatalf("second run deletes the chunk and marks its pack: %+v", st)
+	}
+	st = e.sweep(now.Add(3*time.Minute), nil)
+	if st.DeletedPacks != 1 || f.countKind("packs") != 1 || f.countKind("trash/packs") != 1 {
+		t.Fatalf("dead chunk's pack: %+v packs=%d", st, f.countKind("packs"))
+	}
+	// the live file still reads cold
+	e.s.chunks.DropCache(true)
+	if got, err := e.s.chunks.GetRaw(ls); err != nil || !bytes.Equal(got, live) {
+		t.Fatalf("live chunk after sweeps: %v", err)
+	}
+	// a snapshot (reach source) names the dead chunk: it comes back, packs too
+	RegisterReach("test-history", func(_ context.Context, emit func(string)) error { emit(dead); return nil })
+	defer RegisterReach("test-history", nil)
+	st = e.sweep(now.Add(4*time.Minute), nil)
+	if st.FromSources != 1 || !e.recipeIn(f, dead) || f.countKind("packs") != 2 || f.countKind("trash/packs") != 0 {
+		t.Fatalf("restore: %+v packs=%d", st, f.countKind("packs"))
+	}
+	e.s.chunks.DropCache(true)
+	if _, err := e.s.chunks.GetRaw(dead); err != nil {
+		t.Fatalf("restored chunk: %v", err)
+	}
+	// unnamed again: a restored object is young again (its copy is new), so
+	// it is marked and deleted a trash window later, then purged from trash
+	// a window after that
+	RegisterReach("test-history", nil)
+	later := now.Add(60 * time.Hour)
+	e.sweep(later, nil)
+	e.sweep(later.Add(2*time.Minute), nil)
+	if e.recipeIn(f, dead) || f.countKind("trash/recipes") != 1 {
+		t.Fatalf("second deletion: trash %d", f.countKind("trash/recipes"))
+	}
+	st = e.sweep(later.Add(100*time.Hour), nil)
+	if st.Purged < 1 || f.countKind("trash/recipes") != 0 || !e.recipeIn(f, ls) {
+		t.Fatalf("purge: %+v", st)
+	}
+}
+
+// TestSweepReclaimRace: a chunk the sweep has decided to delete is
+// re-referenced (a client is told metad has it, so it publishes without
+// uploading) between the decision and the delete. The state row's fence
+// keeps it; without the fence the chunk is gone from S3 while a file names
+// it, and once the local copy is evicted the file cannot be read.
+func TestSweepReclaimRace(t *testing.T) {
+	for _, fenced := range []bool{true, false} {
+		e, f := s3Env(t)
+		x := randChunk(400 << 10)
+		xs := e.stored(x)
+		now := time.Now().Add(72 * time.Hour)
+		e.sweep(now, nil) // marks x: nothing names it
+		// days pass: this process's memory of claiming x at upload is gone
+		e.s.chunks.claims = claimCache{}
+		c := e.dial("v", "A", false, "")
+		fi := c.ok(create(root, "f")).Inode.Ino
+		e.sweep(now.Add(2*time.Minute), func(cfg *SweepConfig) {
+			cfg.noFence = !fenced
+			cfg.beforeTomb = func() {
+				// the client's dedupe check finds x, then it publishes
+				miss, err := e.s.chunks.Missing([]string{xs})
+				if err != nil || len(miss) != 0 {
+					t.Fatalf("missing: %v %v", miss, err)
+				}
+				c.ok(wire2.Req{Op: wire2.OPublish, Ino: fi, Size: int64(len(x)), Chunks: []string{xs}})
+			}
+		})
+		// a file names x now: x must be in the store, not only in trash
+		// (where only a later read or run would put it back from)
+		in := e.recipeIn(f, xs)
+		if fenced && !in {
+			t.Fatal("fenced: a re-referenced chunk was deleted")
+		}
+		if !fenced && in {
+			t.Fatal("unfenced: expected the race to delete the chunk (the test would not catch a missing fence)")
+		}
+		if fenced {
+			e.s.chunks.DropCache(true)
+			if got, err := e.s.chunks.GetRaw(xs); err != nil || !bytes.Equal(got, x) {
+				t.Fatalf("re-referenced chunk reads back: %v", err)
+			}
+		}
+		// and later runs keep it (the file names it now)
+		if fenced {
+			e.sweep(now.Add(4*time.Minute), nil)
+			e.sweep(now.Add(6*time.Minute), nil)
+			if !e.recipeIn(f, xs) {
+				t.Fatal("named chunk deleted by a later run")
+			}
+		}
+	}
+}
+
+// A chunk the sweep is deleting is not uploaded over (its upload waits for
+// the tombstone to clear), and a dedupe hit on a deleted object stores it
+// again.
+func TestSweepTombstoneHoldsUpload(t *testing.T) {
+	e, f := s3Env(t)
+	b := randChunk(300 << 10)
+	h := mustSHA(shaHex(b))
+	cs := e.s.chunks
+	e.kv.Update(func(tx Tx) (any, error) {
+		tx.Set(cs.f2gKey(gkChunk, h), encG(gstate{gsTomb, time.Now().UnixMilli()}))
+		return nil, nil
+	})
+	putChunk(t, e.http, b)
+	time.Sleep(500 * time.Millisecond)
+	if e.recipeIn(f, shaHex(b)) || cs.pending.Load() != 1 {
+		t.Fatal("uploaded over a tombstone")
+	}
+	e.kv.Update(func(tx Tx) (any, error) {
+		tx.Set(cs.f2gKey(gkChunk, h), encG(gstate{gsDeleted, time.Now().UnixMilli()}))
+		return nil, nil
+	})
+	waitFor(t, "upload after the delete", func() bool { return cs.pending.Load() == 0 && e.recipeIn(f, shaHex(b)) })
+}

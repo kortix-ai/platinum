@@ -1,0 +1,76 @@
+package metad
+
+import (
+	"bytes"
+	"math/rand"
+	"testing"
+)
+
+// Format 2 round trips: a full chunk, a tail, a tail that ends in zeros
+// (its length must survive), the zero chunk (never stored), and an edit of
+// a few KiB that stores a piece, not the chunk.
+func TestF2RoundTripTailsZerosEdits(t *testing.T) {
+	f, url := newFakeS3(t)
+	cs, quit := s3Store(t, t.TempDir(), url, "node", 0)
+	defer close(quit)
+	r := rand.New(rand.NewSource(1))
+	full := make([]byte, 1<<20)
+	r.Read(full)
+	tail := append([]byte(nil), full[:300<<10]...)
+	zeroTail := append(append([]byte(nil), full[:200<<10]...), make([]byte, 100<<10)...)
+	zeros := make([]byte, 1<<20)
+	holey := append(append(append([]byte(nil), full[:100<<10]...), make([]byte, 800<<10)...), full[:124<<10]...)
+	all := [][]byte{full, tail, zeroTail, zeros, holey}
+	for _, b := range all { // one at a time: each finds the last one's pieces in the catalog
+		if err := cs.putReplicated(shaHex(b), b); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "upload", func() bool { return cs.pending.Load() == 0 })
+	}
+	if f.countKind("recipes") != 4 {
+		t.Fatalf("%d recipes, want 4 (the zero chunk is never stored)", f.countKind("recipes"))
+	}
+	if f.countKind("chunks") != 0 {
+		t.Fatal("loose object written")
+	}
+	before := cs.newPieceBytes.Load()
+	// tail and zeroTail and holey share pieces with full: far less than 5 chunks stored
+	// stored whole they are 2.6 MiB; FastCDC resyncs within a piece or two
+	// after each zero run, so about 1.5 MiB is new
+	if before > 1750<<10 {
+		t.Fatalf("stored %d new piece bytes for chunks that share most of theirs", before)
+	}
+	edit := append([]byte(nil), full...)
+	r.Read(edit[500<<10 : 504<<10])
+	if err := cs.putReplicated(shaHex(edit), edit); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "edit upload", func() bool { return cs.pending.Load() == 0 })
+	if d := cs.newPieceBytes.Load() - before; d > 600<<10 || d == 0 {
+		t.Fatalf("a 4 KiB edit stored %d new bytes", d)
+	}
+	cs.DropCache(true)
+	for _, b := range append(all, edit) {
+		got, err := cs.GetRaw(shaHex(b))
+		if err != nil || !bytes.Equal(got, b) {
+			t.Fatalf("read back %d bytes: %v (got %d)", len(b), err, len(got))
+		}
+	}
+}
+
+// A chunk stored as a loose object (the old layout) still reads, and an
+// upload of the same bytes stores its recipe beside it.
+func TestF2ReadsLooseChunks(t *testing.T) {
+	_, url := newFakeS3(t)
+	cs, quit := s3Store(t, t.TempDir(), url, "node", 0)
+	defer close(quit)
+	b := randChunk(700 << 10)
+	sha := shaHex(b)
+	if _, err := cs.s3.putObject(cs.s3.objKey(kLoose, sha), b, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := cs.GetRaw(sha)
+	if err != nil || !bytes.Equal(got, b) || cs.looseGets.Load() != 1 {
+		t.Fatalf("loose read: %v", err)
+	}
+}
