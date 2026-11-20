@@ -1,0 +1,1159 @@
+// Browser tools: create a Platinum browser and drive it over CDP, without the
+// agent writing CDP or Playwright code.
+//
+// Lifecycle tools (browser_create/list/get/pause/resume/delete) go through
+// @platinum-dev/sdk like every other tool. Page tools (navigate, read, click,
+// type, …) speak CDP to the browser over a connection the pool keeps open
+// (browserPool.ts). The CDP URL is a full-control credential: no tool returns
+// it, and no error message carries it (redact() is the last line of defense).
+//
+// Groups: read = browser_list/get; manage = browser_create/delete (create
+// bills, delete is permanent); exec = everything that drives a page, plus
+// pause/resume. Driving a page wakes a paused browser, so the grant that can
+// wake one can also put it back to sleep. None register under
+// --confine-sandbox: a browser is outside the confined sandbox.
+//
+// Output discipline as elsewhere: page text is paged (offset/limit) and capped
+// at MAX_TEXT_BYTES; screenshots are JPEG under a byte cap (one CDP message
+// through the preview proxy tops out near 16 MiB, and a model needs far less);
+// evaluate results are size-capped inside the page before they cross the wire.
+
+import { randomUUID } from 'node:crypto';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import {
+  type Platinum, type Browser, PlatinumError, NotFoundError, ConflictError, PlatinumTimeoutError,
+} from '@platinum-dev/sdk';
+import { toolErrorMessage } from './errors.js';
+import { capBytes, MAX_TEXT_BYTES } from './output.js';
+import { CdpClosedError, CdpError, CdpTimeoutError, type CdpConnection, type CdpEvent } from './cdp.js';
+import { BrowserPool, BrowserToolError, type BrowserLink } from './browserPool.js';
+
+type Permission = 'read' | 'exec' | 'write' | 'manage';
+
+type TextContent = { type: 'text'; text: string };
+type ImageContent = { type: 'image'; data: string; mimeType: string };
+type ToolResult = {
+  content: Array<TextContent | ImageContent>;
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+};
+
+const text = (t: string): TextContent => ({ type: 'text', text: t });
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Decoded JPEG bytes one screenshot may return. */
+export const SCREENSHOT_MAX_BYTES = 1_000_000;
+/** Tallest full-page capture, in CSS pixels; a longer page is cut there and says so. */
+export const FULL_PAGE_MAX_HEIGHT = 8_000;
+/** Characters of a JSON-serialised evaluate result returned at most. */
+export const EVALUATE_MAX_CHARS = 20_000;
+
+export const BROWSERS_OFF =
+  'Browsers are not enabled on this Platinum server: every /v1/browsers call answers 404 until the operator '
+  + 'turns on flags.browsers_enabled. The browser tools cannot be used here.';
+
+/** Strip anything shaped like a CDP URL or its token from text bound for the model. */
+export function redact(s: string): string {
+  return s
+    .replace(/\bwss?:\/\/[^\s"'<>)]+/gi, '[cdp-url]')
+    .replace(/([?&](?:t|token)=)[^&\s"'<>)]+/gi, '$1[redacted]');
+}
+
+/** A page script threw, or the page answered something the tool cannot use. */
+class PageError extends Error {}
+
+// ── error mapping ───────────────────────────────────────────────────────────
+
+function browserErrorText(e: unknown, browserId?: string): string {
+  const b = browserId ? ` ${browserId}` : '';
+  if (e instanceof BrowserToolError || e instanceof PageError) return e.message;
+  if (e instanceof CdpClosedError) {
+    return `${e.message}. The connection to browser${b} dropped; the next call reconnects. `
+      + 'If the browser was paused meanwhile, the next call wakes it.';
+  }
+  if (e instanceof CdpTimeoutError) return `${e.message}. The page or the browser is slow; retry, or raise timeout_ms where the tool has one.`;
+  if (e instanceof CdpError) return `The browser rejected the request: ${e.message}`;
+  if (e instanceof PlatinumError) {
+    if (e instanceof NotFoundError) {
+      return browserId
+        ? `Browser${b} not found: it was deleted, it belongs to another organization, or browsers are off on this server. `
+          + `browser_list shows what exists. ${e.message}`
+        : `${BROWSERS_OFF} (${e.message})`;
+    }
+    if (e instanceof ConflictError && e.code === 'browser_not_running') {
+      return `Browser${b} is not running. Call browser_resume (or just drive it: connecting wakes a paused browser). ${e.message}`;
+    }
+    if (e instanceof ConflictError && e.code === 'browser_not_paused') {
+      return `Browser${b} is not paused, so there is nothing to resume. browser_get shows its status. ${e.message}`;
+    }
+    if (e instanceof ConflictError && e.code === 'in_progress') {
+      return `A create with the same idempotency key is still running. Wait a few seconds, then check browser_list. ${e.message}`;
+    }
+    if (e.code === 'browser_not_ready' || (e.status === 503 && /browser/.test(e.message) && e.code !== 'browser_template_unavailable')) {
+      // The client already retried this as long as the server's Retry-After said to.
+      return `Browser${b} is not ready to take a connection yet (${e.status}): Chromium is starting or restarting `
+        + `(browser_get then reads unresponsive). Wait a few seconds and call again; if it persists, pause and resume it. ${e.message}`;
+    }
+    if (e.code === 'browser_template_unavailable') {
+      return `The browser image is still being built on this server (503). Wait a minute and create again. ${e.message}`;
+    }
+    if (e.code === 'browser_init_failed') {
+      return `Chromium did not become ready, and Platinum cleaned the browser up (502). Create it again; `
+        + `if it keeps failing, the browser service is degraded. ${e.message}`;
+    }
+    if (e instanceof PlatinumTimeoutError) {
+      return `${e.message} The operation may still be running server-side: check browser_list before repeating a create.`;
+    }
+  }
+  return toolErrorMessage(e);
+}
+
+// ── page plumbing ───────────────────────────────────────────────────────────
+
+interface Page { targetId: string; sessionId: string }
+
+async function session(link: BrowserLink, targetId: string): Promise<string> {
+  const known = link.sessions.get(targetId);
+  if (known) return known;
+  const { sessionId } = await link.conn.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
+  link.sessions.set(targetId, sessionId);
+  await link.conn.send('Page.enable', {}, { sessionId });
+  await link.conn.send('Page.setLifecycleEventsEnabled', { enabled: true }, { sessionId }).catch(() => {});
+  return sessionId;
+}
+
+interface TargetInfo { targetId: string; type: string; url: string; title: string; openerId?: string }
+
+async function pageTargets(link: BrowserLink): Promise<TargetInfo[]> {
+  const { targetInfos } = await link.conn.send<{ targetInfos: TargetInfo[] }>('Target.getTargets');
+  return targetInfos.filter((t) => t.type === 'page');
+}
+
+/** The tab the tools act on: the current one, else the first open tab, else a new blank one. */
+async function activePage(link: BrowserLink, notes: string[]): Promise<Page> {
+  const pages = await pageTargets(link);
+  let t = pages.find((p) => p.targetId === link.currentTarget);
+  if (!t) {
+    if (link.currentTarget) notes.push(`tab ${link.currentTarget} is gone`);
+    t = pages[0];
+    if (!t) {
+      const { targetId } = await link.conn.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank' });
+      t = { targetId, type: 'page', url: 'about:blank', title: '' };
+      notes.push(`the browser had no open tab; opened ${targetId}`);
+    } else if (link.currentTarget || pages.length > 1) {
+      notes.push(`acting on tab ${t.targetId}`);
+    }
+    link.currentTarget = t.targetId;
+  }
+  return { targetId: t.targetId, sessionId: await session(link, t.targetId) };
+}
+
+/** Run an expression in the page and return its JSON value. A throw becomes a PageError. */
+async function evalIn<T = any>(conn: CdpConnection, page: Page, expression: string, timeoutMs = 15_000): Promise<T> {
+  const r = await conn.send<{ result?: { value?: unknown }; exceptionDetails?: any }>('Runtime.evaluate', {
+    expression, returnByValue: true, awaitPromise: true,
+  }, { sessionId: page.sessionId, timeoutMs });
+  if (r.exceptionDetails) throw new PageError(`The page script threw: ${exceptionText(r.exceptionDetails)}`);
+  return r.result?.value as T;
+}
+
+function exceptionText(d: any): string {
+  const s = String(d?.exception?.description ?? d?.exception?.value ?? d?.text ?? 'unknown error');
+  return s.length > 2_000 ? `${s.slice(0, 2_000)}…` : s;
+}
+
+/** The tab's URL and title, read from the browser (not the page), so it answers
+ *  even while a navigation is pending. An untitled page reports its URL as the
+ *  title; that is shown as no title. */
+async function where(conn: CdpConnection, page: Page): Promise<{ url: string; title: string }> {
+  try {
+    const { targetInfo: t } = await conn.send<{ targetInfo: TargetInfo }>('Target.getTargetInfo', { targetId: page.targetId }, { timeoutMs: 5_000 });
+    return { url: t.url, title: t.title === t.url ? '' : t.title };
+  } catch (e) {
+    if (e instanceof CdpClosedError) throw e;
+    return { url: '', title: '' };
+  }
+}
+
+/** Watch a tab for a navigation the next action starts, and for tabs it opens. */
+function watch(conn: CdpConnection, page: Page) {
+  const st = { started: false, loaded: false, sameDocument: false, newTabs: [] as string[] };
+  const off = conn.on((e: CdpEvent) => {
+    if (e.sessionId === page.sessionId) {
+      if ((e.method === 'Page.frameStartedLoading' && e.params.frameId === page.targetId)
+        || (e.method === 'Page.frameNavigated' && e.params.frame?.id === page.targetId && !e.params.frame?.parentId)) {
+        if (!st.started) st.loaded = false;
+        st.started = true;
+      } else if (e.method === 'Page.navigatedWithinDocument' && e.params.frameId === page.targetId) {
+        st.sameDocument = true;
+      } else if ((e.method === 'Page.loadEventFired' || (e.method === 'Page.frameStoppedLoading' && e.params.frameId === page.targetId)) && st.started) {
+        st.loaded = true;
+      }
+    } else if (!e.sessionId && e.method === 'Target.targetCreated'
+      && e.params.targetInfo?.type === 'page' && e.params.targetInfo.openerId === page.targetId) {
+      st.newTabs.push(e.params.targetInfo.targetId);
+    }
+  });
+  return {
+    st,
+    /** Give the action a moment to start a navigation; if it did, wait for the load (bounded). */
+    stop: off,
+    async settle(timeoutMs: number): Promise<{ navigated: boolean; loaded: boolean; new_tabs: string[] }> {
+      try {
+        await sleep(350);
+        const deadline = Date.now() + timeoutMs;
+        while (st.started && !st.loaded && Date.now() < deadline && !conn.closed) await sleep(100);
+        return { navigated: st.started || st.sameDocument, loaded: !st.started || st.loaded, new_tabs: [...st.newTabs] };
+      } finally { off(); }
+    },
+  };
+}
+
+type WaitUntil = 'load' | 'domcontentloaded' | 'networkidle';
+const LIFECYCLE: Record<WaitUntil, string> = { load: 'load', domcontentloaded: 'DOMContentLoaded', networkidle: 'networkIdle' };
+
+interface NavOutcome {
+  url: string; title: string; http_status: number | null; loaded: boolean; error: string | null; elapsed_ms: number;
+  /** false: the server had not answered within the timeout, so the tab still shows the previous page. */
+  committed: boolean;
+}
+
+async function navigate(conn: CdpConnection, page: Page, url: string, waitUntil: WaitUntil, timeoutMs: number): Promise<NavOutcome> {
+  const t0 = Date.now();
+  const seen = new Set<string>();
+  const docs = new Map<string, number>();
+  const off = conn.on((e) => {
+    if (e.sessionId !== page.sessionId) return;
+    if (e.method === 'Page.lifecycleEvent' && e.params.frameId === page.targetId) seen.add(`${e.params.loaderId}:${e.params.name}`);
+    else if (e.method === 'Network.responseReceived' && e.params.type === 'Document' && e.params.frameId === page.targetId) {
+      docs.set(e.params.loaderId, Number(e.params.response?.status) || 0);
+    }
+  });
+  await conn.send('Network.enable', {}, { sessionId: page.sessionId }).catch(() => {});
+  try {
+    let r: { loaderId?: string; errorText?: string };
+    try {
+      r = await conn.send('Page.navigate', { url }, { sessionId: page.sessionId, timeoutMs });
+    } catch (e) {
+      // No answer from the site within the timeout: report it, do not throw.
+      if (!(e instanceof CdpTimeoutError)) throw e;
+      const w = await where(conn, page);
+      return { ...w, http_status: null, loaded: false, error: null, elapsed_ms: Date.now() - t0, committed: false };
+    }
+    if (r.errorText) {
+      const w = await where(conn, page);
+      return { ...w, http_status: null, loaded: false, error: r.errorText, elapsed_ms: Date.now() - t0, committed: false };
+    }
+    let loaded = !r.loaderId;   // no loaderId: a same-document navigation, already done
+    const want = `${r.loaderId}:${LIFECYCLE[waitUntil]}`;
+    const deadline = t0 + timeoutMs;
+    while (!loaded && Date.now() < deadline) {
+      if (seen.has(want)) { loaded = true; break; }
+      if (conn.closed) throw new CdpClosedError('CDP connection closed during navigation');
+      await sleep(50);
+    }
+    const w = await where(conn, page);
+    return {
+      ...w, http_status: r.loaderId ? docs.get(r.loaderId) ?? null : null,
+      loaded, error: null, elapsed_ms: Date.now() - t0, committed: true,
+    };
+  } finally {
+    off();
+    await conn.send('Network.disable', {}, { sessionId: page.sessionId }).catch(() => {});
+  }
+}
+
+function navLines(n: NavOutcome, timeoutMs: number, waitUntil: WaitUntil): string[] {
+  if (n.error) return [`navigation failed: ${n.error}`, `now at: ${n.url || '(unknown)'}`];
+  if (!n.committed) {
+    return [`[the site had not answered after ${timeoutMs} ms; the tab still shows the previous page. `
+      + 'Retry with a higher timeout_ms, or call browser_wait_for url_contains]', `now at: ${n.url || '(unknown)'}`];
+  }
+  const lines = [`url: ${n.url}`, `title: ${n.title || '(none)'}`];
+  if (n.http_status !== null) lines.push(`http_status: ${n.http_status}`);
+  lines.push(n.loaded
+    ? `${waitUntil} reached in ${n.elapsed_ms} ms`
+    : `[${waitUntil} not reached within ${timeoutMs} ms; the page may still be loading. Read it anyway, or call browser_wait_for]`);
+  return lines;
+}
+
+// In-page scripts are plain strings (never Function.toString()), so a bundler
+// cannot rewrite them into something the page cannot run.
+
+const FIND_SCRIPT = `(sel) => {
+  const el = document.querySelector(sel);
+  if (!el) return { found: false };
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  const r = el.getBoundingClientRect();
+  const label = (n) => n ? n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') + (typeof n.className === 'string' && n.className.trim() ? '.' + n.className.trim().split(/\\s+/).slice(0, 2).join('.') : '') : null;
+  const desc = { tag: label(el), text: String(el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 80) };
+  if (r.width === 0 || r.height === 0) return { found: true, visible: false, ...desc };
+  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+  const top = document.elementFromPoint(x, y);
+  const hit = !!top && (top === el || el.contains(top));
+  return { found: true, visible: true, x, y, hit, covered_by: hit ? null : label(top), ...desc };
+}`;
+
+async function findElement(conn: CdpConnection, page: Page, selector: string, timeoutMs: number) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let r: any;
+    try {
+      r = await evalIn(conn, page, `(${FIND_SCRIPT})(${JSON.stringify(selector)})`);
+    } catch (e) {
+      if (e instanceof PageError && /SyntaxError|not a valid selector/i.test(e.message)) {
+        throw new PageError(`${JSON.stringify(selector)} is not a valid CSS selector.`);
+      }
+      throw e;
+    }
+    if (r?.found) return r;
+    if (Date.now() >= deadline) {
+      throw new PageError(`No element matches ${JSON.stringify(selector)} (waited ${timeoutMs} ms). `
+        + 'Check the page with browser_read_page (mode "html" shows the markup), or click by x/y from a screenshot.');
+    }
+    await sleep(200);
+  }
+}
+
+async function mouseClick(conn: CdpConnection, page: Page, x: number, y: number, button: string, clickCount: number) {
+  const opts = { sessionId: page.sessionId };
+  const btn = { left: 1, right: 2, middle: 4 }[button] ?? 1;
+  await conn.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, opts);
+  for (let i = 1; i <= clickCount; i++) {
+    await conn.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, buttons: btn, clickCount: i }, opts);
+    await conn.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, buttons: 0, clickCount: i }, opts);
+  }
+}
+
+// Key definitions for Input.dispatchKeyEvent. Printable single characters are
+// built on the fly; everything else must be listed here.
+const NAMED_KEYS: Record<string, { code: string; keyCode: number; text?: string; key?: string }> = {
+  Enter: { code: 'Enter', keyCode: 13, text: '\r' },
+  Tab: { code: 'Tab', keyCode: 9 },
+  Escape: { code: 'Escape', keyCode: 27 },
+  Backspace: { code: 'Backspace', keyCode: 8 },
+  Delete: { code: 'Delete', keyCode: 46 },
+  Space: { code: 'Space', keyCode: 32, text: ' ', key: ' ' },
+  ArrowUp: { code: 'ArrowUp', keyCode: 38 },
+  ArrowDown: { code: 'ArrowDown', keyCode: 40 },
+  ArrowLeft: { code: 'ArrowLeft', keyCode: 37 },
+  ArrowRight: { code: 'ArrowRight', keyCode: 39 },
+  Home: { code: 'Home', keyCode: 36 },
+  End: { code: 'End', keyCode: 35 },
+  PageUp: { code: 'PageUp', keyCode: 33 },
+  PageDown: { code: 'PageDown', keyCode: 34 },
+};
+const MODIFIERS: Record<string, number> = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Cmd: 4, Shift: 8 };
+export const KEY_NAMES = Object.keys(NAMED_KEYS);
+
+function keyDef(name: string): { key: string; code: string; keyCode: number; text?: string } | null {
+  const named = Object.keys(NAMED_KEYS).find((k) => k.toLowerCase() === name.toLowerCase());
+  if (named) {
+    const d = NAMED_KEYS[named];
+    return { key: d.key ?? named, code: d.code, keyCode: d.keyCode, text: d.text };
+  }
+  if ([...name].length !== 1) return null;
+  const up = name.toUpperCase();
+  const code = /[a-z]/i.test(name) ? `Key${up}` : /[0-9]/.test(name) ? `Digit${name}` : '';
+  return { key: name, code, keyCode: /[a-z0-9]/i.test(name) ? up.charCodeAt(0) : 0, text: name };
+}
+
+/** Press a key, optionally with modifiers: "Enter", "a", "Shift+Tab", "Control+a". */
+async function pressKey(conn: CdpConnection, page: Page, combo: string) {
+  const parts = combo === '+' ? ['+'] : combo.split('+').map((p) => p.trim()).filter(Boolean);
+  const keyName = parts.pop() ?? '';
+  let modifiers = 0;
+  for (const m of parts) {
+    const bit = MODIFIERS[m.charAt(0).toUpperCase() + m.slice(1).toLowerCase()];
+    if (!bit) throw new PageError(`Unknown modifier ${JSON.stringify(m)}: use Alt, Control, Meta or Shift.`);
+    modifiers |= bit;
+  }
+  const def = keyDef(keyName);
+  if (!def) throw new PageError(`Unknown key ${JSON.stringify(keyName)}: use a single character or one of ${KEY_NAMES.join(', ')}.`);
+  // With Control/Alt/Meta held the key is a shortcut, not text.
+  const textOut = modifiers & 7 ? undefined : (modifiers & 8 && def.text && def.text.length === 1 ? def.text.toUpperCase() : def.text);
+  const base = { modifiers, key: def.key, code: def.code, windowsVirtualKeyCode: def.keyCode, nativeVirtualKeyCode: def.keyCode };
+  const opts = { sessionId: page.sessionId };
+  await conn.send('Input.dispatchKeyEvent', { type: textOut ? 'keyDown' : 'rawKeyDown', ...base, ...(textOut ? { text: textOut, unmodifiedText: textOut } : {}) }, opts);
+  await conn.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base }, opts);
+}
+
+const READ_SCRIPT = `(mode, sel, off, lim) => {
+  const root = sel ? document.querySelector(sel) : (document.body || document.documentElement);
+  if (!root) return { missing: true };
+  let s;
+  if (mode === 'html') s = sel ? root.outerHTML : document.documentElement.outerHTML;
+  else if (mode === 'links') {
+    const out = []; let i = 0;
+    for (const a of root.querySelectorAll('a[href]')) {
+      const r = a.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) continue;
+      const t = String(a.innerText || a.getAttribute('aria-label') || a.title || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
+      out.push('[' + (++i) + '] ' + (t || '(no text)') + ' -> ' + a.href);
+    }
+    s = out.join('\\n');
+  } else {
+    s = String(root.innerText || '').replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
+  }
+  let end = Math.min(s.length, off + lim);
+  if (end < s.length && end > off) { const c = s.charCodeAt(end - 1); if (c >= 0xd800 && c <= 0xdbff) end--; }
+  return { url: location.href, title: document.title, total: s.length, slice: off < s.length ? s.slice(off, end) : '' };
+}`;
+
+const EVAL_WRAPPER = (src: string, cap: number) => `(async () => {
+  let v = (0, eval)(${JSON.stringify(src)});
+  if (v && typeof v.then === 'function') v = await v;
+  const type = v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v;
+  let s, note = null;
+  try {
+    s = JSON.stringify(v, (k, x) => typeof x === 'bigint' ? x.toString()
+      : (typeof Node !== 'undefined' && x instanceof Node) ? '<' + (x.nodeName || 'node').toLowerCase() + '>' : x);
+  } catch (e) { note = 'not JSON-serialisable (' + e.message + '); shown with String()'; }
+  if (s === undefined) s = String(v);
+  return { type, total: s.length, json: s.slice(0, ${cap}), note };
+})()`;
+
+// ── registration ────────────────────────────────────────────────────────────
+
+export function registerBrowserTools(
+  server: McpServer,
+  client: Platinum,
+  opts: { can: (p: Permission) => boolean; pool: BrowserPool },
+): void {
+  const { can, pool } = opts;
+  const browserId = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'invalid browser id')
+    .describe('Browser id (brw_…), from browser_create or browser_list.');
+  const tabId = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'invalid tab id')
+    .describe('Tab id, from browser_tab_list or browser_tab_new.');
+  const timeoutMs = (def: number, max = 120_000) => z.number().int().min(100).max(max).default(def);
+
+  const rowShape = {
+    id: z.string(), name: z.string().nullable(), status: z.string(), region: z.string().nullable(),
+    idle_timeout_minutes: z.number().int().nullable(), last_error: z.string().nullable(),
+    created_at: z.string().nullable(),
+  };
+  const row = (b: Browser) => ({
+    id: b.id, name: b.name ?? null, status: String(b.status), region: b.region ?? null,
+    idle_timeout_minutes: typeof b.idle_timeout_minutes === 'number' ? b.idle_timeout_minutes : null,
+    last_error: b.last_error ?? null, created_at: b.created_at ?? null,
+  });
+  const rowLine = (r: ReturnType<typeof row>) =>
+    `${r.id}  ${r.status.padEnd(9)} ${(r.name ?? '-').padEnd(20)} ${r.region ?? ''}`
+    + `${r.idle_timeout_minutes ? `  pauses after ${r.idle_timeout_minutes}m idle` : '  never auto-pauses'}`
+    + `${r.last_error ? `  error: ${r.last_error}` : ''}`;
+
+  const fail = (e: unknown, id?: string): ToolResult => ({
+    content: [text(`Error: ${redact(browserErrorText(e, id))}`)], isError: true,
+  });
+
+  /** A per-id 404 is ambiguous; one list call says whether browsers are off. */
+  async function failWithOffCheck(e: unknown, id?: string): Promise<ToolResult> {
+    if (e instanceof NotFoundError && id) {
+      try { await client.browsers.list({ limit: 1 }); } catch (le) {
+        if (le instanceof NotFoundError) return fail(new BrowserToolError(BROWSERS_OFF));
+      }
+    }
+    return fail(e, id);
+  }
+
+  const out = (notes: string[], lines: string[], structured: Record<string, unknown>, extra: ImageContent[] = []): ToolResult => ({
+    content: [...extra, text([...notes.map((n) => `[${n}]`), ...lines].join('\n'))],
+    structuredContent: structured,
+  });
+
+  /** Run fn against the browser's current tab. retry: re-run once on a dropped
+   *  connection (only for calls that are safe to repeat). */
+  async function drive<T>(id: string, notes: string[], retry: boolean,
+    fn: (link: BrowserLink, page: Page) => Promise<T>): Promise<T> {
+    const once = async () => {
+      const link = await pool.link(client, id, notes);
+      const page = await activePage(link, notes);
+      return fn(link, page);
+    };
+    try {
+      return await once();
+    } catch (e) {
+      if (!(e instanceof CdpClosedError)) throw e;
+      if (!retry) {
+        throw new BrowserToolError(`The CDP connection to browser ${id} dropped during the action, so it may or may not `
+          + 'have taken effect. Check with browser_read_page or browser_screenshot before repeating it; the next call reconnects.');
+      }
+      notes.push('the CDP connection dropped mid-call; reconnected and retried once');
+      return once();
+    }
+  }
+
+  // ═══ Lifecycle ═══════════════════════════════════════════════════════════
+
+  if (can('manage')) server.registerTool('browser_create', {
+    title: 'Create browser',
+    description:
+      'Create a Platinum browser: a headless Chromium with its own persistent profile, in its own sandbox. '
+      + 'It BILLS like a running sandbox (2 vCPU, 2 GB) from now until it is paused or deleted: pause it '
+      + '(browser_pause) when you stop using it and delete it (browser_delete) when the task is done. '
+      + 'Returns the browser id; drive it with browser_navigate, browser_read_page, browser_click and the other '
+      + 'browser_* tools, which connect for you (no CDP URL is ever shown). Takes up to a minute or two. '
+      + 'NEVER call this twice for one intended browser: if the result is unclear, check browser_list.',
+    inputSchema: {
+      name: z.string().min(1).max(64).optional().describe('Display label.'),
+      idle_timeout_minutes: z.number().int().min(0).max(43_200).default(15)
+        .describe('Pause by itself after this many idle minutes (default 15 here; 0 = never, so it bills until you pause or delete it). '
+          + 'Driving it again wakes it.'),
+      region: z.string().min(1).max(64).optional().describe("Region, e.g. 'fr-par'. Omit for the default."),
+    },
+    outputSchema: { ...rowShape },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ name, idle_timeout_minutes, region }, extra) => {
+    try {
+      // One idempotency key per call: the SDK's own retries of this POST cannot
+      // make a second browser.
+      const b = await client.browsers.create({
+        name, idle_timeout_minutes, region, idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
+      });
+      pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
+      const r = row(b);
+      const idle = r.idle_timeout_minutes ? `pauses itself after ${r.idle_timeout_minutes}m idle` : 'never pauses by itself';
+      const hint = r.status === 'unresponsive' ? ['Chromium is not answering yet; it restarts by itself and page tools wait for it'] : [];
+      return out(hint, [`created browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}`,
+        `[bills while running; ${idle}. browser_pause to stop billing, browser_delete when done]`], r);
+    } catch (e) {
+      return fail(e);
+    }
+  });
+
+  if (can('read')) server.registerTool('browser_list', {
+    title: 'List browsers',
+    description:
+      "List your org's browsers (id, name, status). Use it to recover a browser id and to find browsers left "
+      + 'running: a running browser bills until it is paused or deleted. Says so plainly when browsers are off on this server.',
+    inputSchema: {
+      limit: z.number().int().min(1).max(200).default(25),
+      offset: z.number().int().min(0).max(1_000_000).default(0),
+    },
+    outputSchema: {
+      browsers: z.array(z.object(rowShape)), shown: z.number().int(), total: z.number().int(),
+      has_more: z.boolean(), next_offset: z.number().int().nullable(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ limit, offset }) => {
+    try {
+      const page = await client.browsers.list({ limit, offset });
+      const rows = page.rows.map(row);
+      const next = page.has_more ? offset + rows.length : null;
+      const head = next !== null ? [`[showing ${rows.length} of ${page.total}; re-call with offset=${next} for more]`] : [];
+      return out(head, rows.length ? rows.map(rowLine) : ['(no browsers)'],
+        { browsers: rows, shown: rows.length, total: page.total, has_more: page.has_more, next_offset: next });
+    } catch (e) {
+      return fail(e);
+    }
+  });
+
+  if (can('read')) server.registerTool('browser_get', {
+    title: 'Get browser',
+    description: 'Show one browser: status (starting, running, unresponsive, pausing, paused, resuming, failed, deleted, or a newer one), '
+      + 'idle timeout, and the last error of a failed or unresponsive browser. Unresponsive: the sandbox runs but Chromium '
+      + 'is not answering; its server restarts by itself within seconds (open tabs are lost), and page tools wait for it.',
+    inputSchema: { browser_id: browserId },
+    outputSchema: { ...rowShape },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ browser_id }) => {
+    try {
+      const r = row(await client.browsers.get(browser_id));
+      return out([], [rowLine(r)], r);
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  if (can('exec')) server.registerTool('browser_pause', {
+    title: 'Pause browser',
+    description:
+      'Pause a browser: it stops billing for compute and keeps its profile on disk. Closes every CDP connection. '
+      + 'Open tabs, unsaved session cookies and logins that depend on them may NOT survive a pause. '
+      + 'Driving it again (any page tool) or browser_resume wakes it.',
+    inputSchema: { browser_id: browserId },
+    outputSchema: { ...rowShape },
+    annotations: { destructiveHint: true, idempotentHint: true },
+  }, async ({ browser_id }) => {
+    try {
+      pool.forget(client, browser_id);
+      const r = row(await client.browsers.pause(browser_id));
+      return out([], [`paused browser ${r.id} (${r.status})`], r);
+    } catch (e) {
+      if (e instanceof ConflictError && e.code === 'browser_not_running') {
+        try {
+          const r = row(await client.browsers.get(browser_id));
+          if (r.status === 'paused' || r.status === 'pausing') return out(['already paused'], [rowLine(r)], r);
+        } catch { /* fall through to the conflict */ }
+      }
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  if (can('exec')) server.registerTool('browser_resume', {
+    title: 'Resume browser',
+    description:
+      'Resume a paused browser and wait until Chromium answers (it bills again from now). Optional: every page '
+      + 'tool wakes a paused browser by itself; call this to wake it ahead of time.',
+    inputSchema: { browser_id: browserId },
+    outputSchema: { ...rowShape },
+    annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  }, async ({ browser_id }) => {
+    try {
+      pool.forget(client, browser_id);
+      const b = await client.browsers.resume(browser_id);
+      pool.remember(client, browser_id, b.cdp_url, b.cdp_url_expires_at);
+      const r = row(b);
+      return out([], [`resumed browser ${r.id} (${r.status}); it bills while running`], r);
+    } catch (e) {
+      if (e instanceof ConflictError && e.code === 'browser_not_paused') {
+        try {
+          const r = row(await client.browsers.get(browser_id));
+          if (r.status === 'running') return out(['already running'], [rowLine(r)], r);
+        } catch { /* fall through */ }
+      }
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  if (can('manage')) server.registerTool('browser_delete', {
+    title: 'Delete browser',
+    description: 'Delete a browser with its sandbox and its profile, permanently (no export). It stops billing. '
+      + 'Safe to repeat: a browser that is already gone counts as deleted.',
+    inputSchema: { browser_id: browserId },
+    outputSchema: { browser_id: z.string(), deleted: z.boolean() },
+    annotations: { destructiveHint: true, idempotentHint: true },
+  }, async ({ browser_id }) => {
+    pool.forget(client, browser_id);
+    try {
+      await client.browsers.delete(browser_id);
+      return out([], [`deleted browser ${browser_id}`], { browser_id, deleted: true });
+    } catch (e) {
+      if (e instanceof NotFoundError) {
+        try { await client.browsers.list({ limit: 1 }); } catch (le) {
+          if (le instanceof NotFoundError) return fail(new BrowserToolError(BROWSERS_OFF));
+        }
+        return out(['not found: already deleted'], [`deleted browser ${browser_id}`], { browser_id, deleted: true });
+      }
+      return fail(e, browser_id);
+    }
+  });
+
+  if (!can('exec')) return;
+
+  // ═══ Page tools ══════════════════════════════════════════════════════════
+
+  const pageShape = { browser_id: z.string(), tab_id: z.string(), url: z.string(), title: z.string() };
+  const wakeNote = 'Acts on the current tab (browser_tab_switch changes it). Connects for you, and wakes a paused browser.';
+
+  server.registerTool('browser_navigate', {
+    title: 'Navigate browser',
+    description: 'Open a URL in the current tab and wait for it to load (bounded by timeout_ms). Returns the final URL '
+      + '(after redirects), the title and the HTTP status. A slow page is reported as not loaded, not as an error. ' + wakeNote,
+    inputSchema: {
+      browser_id: browserId,
+      url: z.string().min(1).max(8_192).describe('Absolute URL, e.g. https://example.com.'),
+      wait_until: z.enum(['load', 'domcontentloaded', 'networkidle']).default('load'),
+      timeout_ms: timeoutMs(30_000),
+    },
+    outputSchema: { ...pageShape, http_status: z.number().int().nullable(), loaded: z.boolean(), error: z.string().nullable() },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ browser_id, url, wait_until, timeout_ms }) => {
+    const notes: string[] = [];
+    try {
+      const { page, n } = await drive(browser_id, notes, true, async (link, page) =>
+        ({ page, n: await navigate(link.conn, page, url, wait_until, timeout_ms) }));
+      const r = out(notes, navLines(n, timeout_ms, wait_until),
+        { browser_id, tab_id: page.targetId, url: n.url, title: n.title, http_status: n.http_status, loaded: n.loaded, error: n.error });
+      return n.error ? { ...r, isError: true } : r;
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  server.registerTool('browser_read_page', {
+    title: 'Read page',
+    description: 'Read the current tab. mode "text" (default): the visible text, as a reader sees it; "links": every visible '
+      + 'link as [n] text -> url; "html": the markup. Optional selector reads one element. Paged: at most limit characters '
+      + `(and ~${Math.round(MAX_TEXT_BYTES / 1000)} KB) per call; a cut result says which offset to pass next. ` + wakeNote,
+    inputSchema: {
+      browser_id: browserId,
+      mode: z.enum(['text', 'links', 'html']).default('text'),
+      selector: z.string().min(1).max(1_024).optional().describe('CSS selector of the element to read; omit for the whole page.'),
+      offset: z.number().int().min(0).max(100_000_000).default(0).describe('Character offset to start from (for paging).'),
+      limit: z.number().int().min(100).max(MAX_TEXT_BYTES).default(MAX_TEXT_BYTES).describe('Max characters to return.'),
+    },
+    outputSchema: {
+      ...pageShape, mode: z.string(), content: z.string(), offset: z.number().int(),
+      total_chars: z.number().int(), truncated: z.boolean(), next_offset: z.number().int().nullable(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  }, async ({ browser_id, mode, selector, offset, limit }) => {
+    const notes: string[] = [];
+    try {
+      const { page, r } = await drive(browser_id, notes, true, async (link, page) => ({
+        page,
+        r: await evalIn<any>(link.conn, page,
+          `(${READ_SCRIPT})(${JSON.stringify(mode)}, ${JSON.stringify(selector ?? null)}, ${offset}, ${limit})`, 30_000),
+      }));
+      if (r?.missing) return fail(new PageError(`No element matches ${JSON.stringify(selector)}.`), browser_id);
+      const capped = capBytes(String(r.slice ?? ''), MAX_TEXT_BYTES);
+      const end = offset + capped.text.length;
+      const more = end < r.total;
+      const next = more ? end : null;
+      const head = [...notes.map((n) => `[${n}]`), `url: ${r.url}`, `title: ${r.title || '(none)'}`];
+      if (offset > r.total) head.push(`[offset ${offset} is past the end (${r.total} characters)]`);
+      else if (offset > 0 || more) head.push(`[characters ${offset}–${end} of ${r.total}${more ? `; re-call with offset=${next} for more` : ''}]`);
+      if (!r.total) head.push(mode === 'links' ? '[no visible links]' : '[the page has no visible text]');
+      return {
+        content: [text([...head, '', capped.text].join('\n'))],
+        structuredContent: {
+          browser_id, tab_id: page.targetId, url: r.url, title: r.title, mode, content: capped.text, offset,
+          total_chars: r.total, truncated: more, next_offset: next,
+        },
+      };
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  server.registerTool('browser_screenshot', {
+    title: 'Screenshot',
+    description: 'Screenshot the current tab as a JPEG image. Default: the viewport. full_page captures the whole page, '
+      + `cut at ${FULL_PAGE_MAX_HEIGHT} px tall. The image is kept under ${Math.round(SCREENSHOT_MAX_BYTES / 1000)} KB `
+      + '(quality, then scale, is lowered to fit). Click at a point you see with browser_click x/y (CSS pixels of the viewport; '
+      + 'divide by the reported scale). ' + wakeNote,
+    inputSchema: {
+      browser_id: browserId,
+      full_page: z.boolean().default(false),
+      quality: z.number().int().min(10).max(95).default(70).describe('JPEG quality.'),
+    },
+    outputSchema: {
+      ...pageShape, width: z.number().int(), height: z.number().int(), scale: z.number(), bytes: z.number().int(),
+      quality: z.number().int(), full_page: z.boolean(), cut_at_height: z.number().int().nullable(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  }, async ({ browser_id, full_page, quality }) => {
+    const notes: string[] = [];
+    try {
+      const shot = await drive(browser_id, notes, true, async (link, page) => {
+        const conn = link.conn;
+        const sid = { sessionId: page.sessionId, timeoutMs: 30_000 };
+        await conn.send('Page.bringToFront', {}, { sessionId: page.sessionId }).catch(() => {});
+        const m = await conn.send<any>('Page.getLayoutMetrics', {}, { sessionId: page.sessionId });
+        const vw = Math.max(1, Math.round(m.cssLayoutViewport?.clientWidth ?? m.layoutViewport?.clientWidth ?? 800));
+        const vh = Math.max(1, Math.round(m.cssLayoutViewport?.clientHeight ?? m.layoutViewport?.clientHeight ?? 600));
+        const ch = Math.max(1, Math.round(m.cssContentSize?.height ?? m.contentSize?.height ?? vh));
+        const height = full_page ? Math.min(ch, FULL_PAGE_MAX_HEIGHT) : vh;
+        const cut = full_page && ch > FULL_PAGE_MAX_HEIGHT ? FULL_PAGE_MAX_HEIGHT : null;
+        // Try the asked quality at full scale, then lower quality, then smaller scales.
+        const tries: Array<[number, number]> = [[quality, 1], [Math.min(quality, 50), 1], [Math.min(quality, 50), 0.75],
+          [40, 0.5], [35, 0.35], [30, 0.25]];
+        for (const [q, scale] of tries) {
+          const params: Record<string, unknown> = { format: 'jpeg', quality: q };
+          if (full_page || scale !== 1) {
+            params.clip = { x: 0, y: 0, width: vw, height, scale };
+            params.captureBeyondViewport = full_page;
+          }
+          const { data } = await conn.send<{ data: string }>('Page.captureScreenshot', params, sid);
+          const bytes = Math.floor(data.length * 3 / 4) - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
+          if (bytes <= SCREENSHOT_MAX_BYTES) {
+            const w = await where(conn, page);
+            return { page, w, data, bytes, q, scale, width: Math.round(vw * scale), height: Math.round(height * scale), cut };
+          }
+        }
+        throw new PageError(`The screenshot stays over ${SCREENSHOT_MAX_BYTES} bytes even at 25% scale. `
+          + 'Take the viewport (full_page false) or read the page as text.');
+      });
+      const w = shot.w;
+      const lines = [`url: ${w.url}`, `title: ${w.title || '(none)'}`,
+        `jpeg ${shot.width}x${shot.height}, ${shot.bytes} bytes, quality ${shot.q}${shot.scale !== 1 ? `, scale ${shot.scale}` : ''}`];
+      if (shot.cut) lines.push(`[full page cut at ${shot.cut} px tall; scroll (browser_evaluate "scrollTo(0, ${shot.cut})") and take the viewport for the rest]`);
+      if (shot.scale !== 1 || shot.q !== quality) lines.push(`[lowered to fit under ${SCREENSHOT_MAX_BYTES} bytes]`);
+      return out(notes, lines, {
+        browser_id, tab_id: shot.page.targetId, url: w.url, title: w.title, width: shot.width, height: shot.height,
+        scale: shot.scale, bytes: shot.bytes, quality: shot.q, full_page, cut_at_height: shot.cut,
+      }, [{ type: 'image', data: shot.data, mimeType: 'image/jpeg' }]);
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  const actionShape = {
+    ...pageShape, navigated: z.boolean(), loaded: z.boolean(), new_tabs: z.array(z.string()),
+  };
+  const actionLines = (a: { navigated: boolean; loaded: boolean; new_tabs: string[] }, w: { url: string; title: string }, timeout: number) => {
+    const lines = [`url: ${w.url}`, `title: ${w.title || '(none)'}`];
+    if (a.navigated) lines.push(a.loaded ? '[the page navigated and loaded]' : `[the page started navigating and had not loaded after ${timeout} ms]`);
+    if (a.new_tabs.length) lines.push(`[opened new tab(s) ${a.new_tabs.join(', ')}; switch with browser_tab_switch]`);
+    return lines;
+  };
+
+  server.registerTool('browser_click', {
+    title: 'Click',
+    description: 'Click an element by CSS selector, or a point by x/y (CSS pixels in the viewport). A selector is waited for '
+      + '(up to timeout_ms), scrolled into view and clicked at its center with real mouse events; an element with no box '
+      + 'is clicked with element.click(). If the click starts a navigation, it waits for the load (bounded). ' + wakeNote,
+    inputSchema: {
+      browser_id: browserId,
+      selector: z.string().min(1).max(1_024).optional().describe('CSS selector, e.g. "button[type=submit]" or "#login".'),
+      x: z.number().min(0).max(100_000).optional(),
+      y: z.number().min(0).max(100_000).optional(),
+      button: z.enum(['left', 'right', 'middle']).default('left'),
+      click_count: z.number().int().min(1).max(3).default(1).describe('2 for a double click.'),
+      timeout_ms: timeoutMs(10_000),
+    },
+    outputSchema: { ...actionShape, x: z.number().nullable(), y: z.number().nullable(), element: z.string().nullable() },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ browser_id, selector, x, y, button, click_count, timeout_ms }) => {
+    const notes: string[] = [];
+    if (!selector && (x === undefined || y === undefined)) return fail(new PageError('Pass a selector, or both x and y.'));
+    if (selector && (x !== undefined || y !== undefined)) return fail(new PageError('Pass a selector or x/y, not both.'));
+    try {
+      const r = await drive(browser_id, notes, false, async (link, page) => {
+        const conn = link.conn;
+        let px = x ?? null, py = y ?? null, element: string | null = null;
+        const w8 = watch(conn, page);
+        try {
+          if (selector) {
+            const el = await findElement(conn, page, selector, timeout_ms);
+            element = `${el.tag}${el.text ? ` "${el.text}"` : ''}`;
+            if (!el.visible) {
+              await evalIn(conn, page, `document.querySelector(${JSON.stringify(selector)}).click()`);
+              notes.push('the element has no box on screen; clicked it with element.click()');
+              px = py = null;
+            } else {
+              if (!el.hit && el.covered_by) notes.push(`${el.covered_by} covers the element's center; the click landed on it`);
+              px = el.x; py = el.y;
+              await mouseClick(conn, page, el.x, el.y, button, click_count);
+            }
+          } else {
+            await mouseClick(conn, page, x!, y!, button, click_count);
+          }
+        } catch (e) { w8.stop(); throw e; }
+        const a = await w8.settle(timeout_ms);
+        return { page, px, py, element, a, w: await where(conn, page) };
+      });
+      return out(notes, [`clicked ${r.element ?? `(${r.px}, ${r.py})`}`, ...actionLines(r.a, r.w, timeout_ms)], {
+        browser_id, tab_id: r.page.targetId, url: r.w.url, title: r.w.title, ...r.a, x: r.px, y: r.py, element: r.element,
+      });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  server.registerTool('browser_type', {
+    title: 'Type text',
+    description: 'Type text into the element matching selector (focused first, scrolled into view), or into whatever has focus '
+      + 'when selector is omitted. clear replaces the field\'s current value. press_enter presses Enter afterwards '
+      + '(submits most forms; waits for a resulting navigation). ' + wakeNote,
+    inputSchema: {
+      browser_id: browserId,
+      text: z.string().max(100_000),
+      selector: z.string().min(1).max(1_024).optional().describe('CSS selector of the input, textarea or editable element.'),
+      clear: z.boolean().default(false).describe('Replace the current value instead of appending.'),
+      press_enter: z.boolean().default(false),
+      timeout_ms: timeoutMs(10_000),
+    },
+    outputSchema: { ...actionShape, focused: z.string().nullable(), value: z.string().nullable() },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ browser_id, text: input, selector, clear, press_enter, timeout_ms }) => {
+    const notes: string[] = [];
+    try {
+      const r = await drive(browser_id, notes, false, async (link, page) => {
+        const conn = link.conn;
+        if (selector) {
+          await findElement(conn, page, selector, timeout_ms);
+          const ok = await evalIn<boolean>(conn, page, `((sel, clear) => {
+            const el = document.querySelector(sel); if (!el) return false;
+            el.scrollIntoView({ block: 'center', behavior: 'instant' }); el.focus();
+            if (clear) {
+              if (typeof el.select === 'function') el.select();
+              else if (el.isContentEditable) { const r = document.createRange(); r.selectNodeContents(el); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+            } else if (typeof el.setSelectionRange === 'function' && typeof el.value === 'string') {
+              try { el.setSelectionRange(el.value.length, el.value.length); } catch (e) {}
+            }
+            return document.activeElement === el || el.contains(document.activeElement);
+          })(${JSON.stringify(selector)}, ${clear})`);
+          if (!ok) notes.push('the element did not take focus; the text went to whatever has focus');
+        } else if (clear) {
+          await evalIn(conn, page, `(() => { const el = document.activeElement; if (el && typeof el.select === 'function') el.select(); })()`);
+        }
+        if (input.length) await conn.send('Input.insertText', { text: input }, { sessionId: page.sessionId, timeoutMs: 30_000 });
+        else if (clear) await pressKey(conn, page, 'Backspace');
+        const state = await evalIn<{ focused: string | null; value: string | null }>(conn, page, `(() => {
+          const el = document.activeElement;
+          if (!el || el === document.body) return { focused: null, value: null };
+          const v = typeof el.value === 'string' ? el.value : el.isContentEditable ? el.innerText : null;
+          return { focused: el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (el.name ? '[name=' + el.name + ']' : ''), value: v === null ? null : String(v).slice(0, 500) };
+        })()`);
+        if (!state.focused && input.length) notes.push('nothing editable has focus, so the text went nowhere; pass a selector');
+        let a = { navigated: false, loaded: true, new_tabs: [] as string[] };
+        if (press_enter) {
+          const w8 = watch(conn, page);
+          try { await pressKey(conn, page, 'Enter'); } catch (e) { w8.stop(); throw e; }
+          a = await w8.settle(timeout_ms);
+        }
+        return { page, state, a, w: await where(conn, page) };
+      });
+      const lines = [`typed ${input.length} characters${r.state.focused ? ` into ${r.state.focused}` : ''}${press_enter ? ', then pressed Enter' : ''}`];
+      if (r.state.value !== null) lines.push(`field value now: ${JSON.stringify(r.state.value)}`);
+      return out(notes, [...lines, ...actionLines(r.a, r.w, timeout_ms)], {
+        browser_id, tab_id: r.page.targetId, url: r.w.url, title: r.w.title, ...r.a, focused: r.state.focused, value: r.state.value,
+      });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  server.registerTool('browser_press_key', {
+    title: 'Press key',
+    description: `Press a key in the current tab, sent to whatever has focus: a single character or one of ${KEY_NAMES.join(', ')}; `
+      + 'with modifiers as "Shift+Tab" or "Control+a" (Alt, Control, Meta, Shift). Waits for a navigation it starts. ' + wakeNote,
+    inputSchema: {
+      browser_id: browserId,
+      key: z.string().min(1).max(64),
+      timeout_ms: timeoutMs(10_000),
+    },
+    outputSchema: { ...actionShape },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ browser_id, key, timeout_ms }) => {
+    const notes: string[] = [];
+    try {
+      const r = await drive(browser_id, notes, false, async (link, page) => {
+        const w8 = watch(link.conn, page);
+        try { await pressKey(link.conn, page, key); } catch (e) { w8.stop(); throw e; }
+        const a = await w8.settle(timeout_ms);
+        return { page, a, w: await where(link.conn, page) };
+      });
+      return out(notes, [`pressed ${key}`, ...actionLines(r.a, r.w, timeout_ms)],
+        { browser_id, tab_id: r.page.targetId, url: r.w.url, title: r.w.title, ...r.a });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  server.registerTool('browser_evaluate', {
+    title: 'Evaluate JavaScript',
+    description: 'Run JavaScript in the current tab and return its value, JSON-serialised (DOM nodes shown as <tag>) and cut at '
+      + `${EVALUATE_MAX_CHARS} characters. The code is evaluated like a console line: an expression, or statements whose last `
+      + 'value is returned; a promise is awaited. It runs with the page\'s full authority (cookies, logged-in session). ' + wakeNote,
+    inputSchema: {
+      browser_id: browserId,
+      expression: z.string().min(1).max(100_000).describe('e.g. "document.title" or "[...document.querySelectorAll(\'h2\')].map(h => h.innerText)".'),
+      timeout_ms: timeoutMs(15_000),
+    },
+    outputSchema: {
+      browser_id: z.string(), tab_id: z.string(), type: z.string(), result: z.string(),
+      total_chars: z.number().int(), truncated: z.boolean(),
+    },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ browser_id, expression, timeout_ms }) => {
+    const notes: string[] = [];
+    try {
+      const r = await drive(browser_id, notes, false, async (link, page) => {
+        const conn = link.conn;
+        const first = await conn.send<{ result?: { value?: any }; exceptionDetails?: any }>('Runtime.evaluate', {
+          expression: EVAL_WRAPPER(expression, EVALUATE_MAX_CHARS), returnByValue: true, awaitPromise: true, userGesture: true,
+        }, { sessionId: page.sessionId, timeoutMs: timeout_ms });
+        if (!first.exceptionDetails) return { page, v: first.result?.value };
+        const why = exceptionText(first.exceptionDetails);
+        // eval refused (a page CSP without 'unsafe-eval') or code eval cannot
+        // parse (top-level await): run it as a console line instead.
+        if (!/EvalError|unsafe-eval|await is only valid|SyntaxError/i.test(why)) {
+          throw new PageError(`The expression threw: ${why}`);
+        }
+        const second = await conn.send<{ result?: { value?: any; type?: string; description?: string }; exceptionDetails?: any }>('Runtime.evaluate', {
+          expression, returnByValue: true, awaitPromise: true, userGesture: true, replMode: true,
+        }, { sessionId: page.sessionId, timeoutMs: timeout_ms });
+        if (second.exceptionDetails) throw new PageError(`The expression threw: ${exceptionText(second.exceptionDetails)}`);
+        const val = second.result?.value;
+        let s: string;
+        try { s = val === undefined ? (second.result?.description ?? 'undefined') : JSON.stringify(val); } catch { s = String(val); }
+        const type = val === null ? 'null' : Array.isArray(val) ? 'array' : second.result?.type ?? typeof val;
+        return { page, v: { type, total: s.length, json: s.slice(0, EVALUATE_MAX_CHARS), note: null } };
+      });
+      const v = r.v ?? { type: 'undefined', total: 9, json: 'undefined', note: null };
+      const shown = capBytes(String(v.json), MAX_TEXT_BYTES).text;
+      const truncated = v.total > shown.length;
+      if (v.note) notes.push(v.note);
+      if (truncated) notes.push(`result cut at ${shown.length} of ${v.total} characters; return a smaller slice of it`);
+      return out(notes, [`(${v.type}) ${shown}`],
+        { browser_id, tab_id: r.page.targetId, type: v.type, result: shown, total_chars: v.total, truncated });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  server.registerTool('browser_wait_for', {
+    title: 'Wait for',
+    description: 'Wait, up to timeout_ms, for one condition in the current tab: selector (state visible, attached or hidden), '
+      + 'text appearing in the visible text, url_contains (the URL contains a string: the reliable way to wait for a navigation), '
+      + 'or navigation:true (the next page load). Returns whether it happened; a timeout is a normal result, not an error. ' + wakeNote,
+    inputSchema: {
+      browser_id: browserId,
+      selector: z.string().min(1).max(1_024).optional(),
+      state: z.enum(['visible', 'attached', 'hidden']).default('visible').describe('For selector.'),
+      text: z.string().min(1).max(1_000).optional(),
+      url_contains: z.string().min(1).max(2_048).optional(),
+      navigation: z.boolean().optional(),
+      timeout_ms: timeoutMs(10_000),
+    },
+    outputSchema: { ...pageShape, met: z.boolean(), waited_ms: z.number().int() },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  }, async ({ browser_id, selector, state, text: wantText, url_contains, navigation, timeout_ms }) => {
+    const notes: string[] = [];
+    const picked = [selector, wantText, url_contains, navigation ? true : undefined].filter((v) => v !== undefined);
+    if (picked.length !== 1) return fail(new PageError('Pass exactly one of selector, text, url_contains or navigation:true.'));
+    try {
+      const r = await drive(browser_id, notes, true, async (link, page) => {
+        const conn = link.conn;
+        const t0 = Date.now();
+        let met = false;
+        if (navigation) {
+          const w8 = watch(conn, page);
+          try {
+            while (Date.now() - t0 < timeout_ms && !conn.closed) {
+              if ((w8.st.started && w8.st.loaded) || w8.st.sameDocument) { met = true; break; }
+              await sleep(100);
+            }
+          } finally { w8.stop(); }
+        } else {
+          const probe = selector
+            ? `((sel, st) => { let el; try { el = document.querySelector(sel); } catch (e) { return 'bad'; }
+                const vis = !!el && (() => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; })();
+                return st === 'attached' ? !!el : st === 'hidden' ? !vis : vis; })(${JSON.stringify(selector)}, ${JSON.stringify(state)})`
+            : wantText
+              ? `String((document.body || document.documentElement).innerText || '').includes(${JSON.stringify(wantText)})`
+              : `location.href.includes(${JSON.stringify(url_contains)})`;
+          while (!conn.closed) {
+            const v = await evalIn(conn, page, probe, 5_000).catch((e) => {
+              // A navigation tears the old document down under the probe: try again.
+              if (e instanceof PageError || e instanceof CdpError) return false;
+              throw e;
+            });
+            if (v === 'bad') throw new PageError(`${JSON.stringify(selector)} is not a valid CSS selector.`);
+            if (v === true) { met = true; break; }
+            if (Date.now() - t0 >= timeout_ms) break;
+            await sleep(200);
+          }
+        }
+        if (!met && conn.closed) throw new CdpClosedError('CDP connection closed while waiting');
+        return { page, met, waited: Date.now() - t0, w: await where(conn, page) };
+      });
+      const what = selector ? `${selector} ${state}` : wantText ? `text ${JSON.stringify(wantText)}` : url_contains ? `url contains ${JSON.stringify(url_contains)}` : 'navigation';
+      return out(notes, [`${r.met ? 'met' : 'NOT met'}: ${what} (after ${r.waited} ms)`, `url: ${r.w.url}`, `title: ${r.w.title || '(none)'}`],
+        { browser_id, tab_id: r.page.targetId, url: r.w.url, title: r.w.title, met: r.met, waited_ms: r.waited });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  // ═══ Tabs ════════════════════════════════════════════════════════════════
+
+  const tabShape = z.object({ tab_id: z.string(), url: z.string(), title: z.string(), current: z.boolean() });
+
+  server.registerTool('browser_tab_list', {
+    title: 'List tabs',
+    description: 'List the open tabs of a browser (tab id, URL, title) and which one the page tools act on. ' + 'Connects for you, and wakes a paused browser.',
+    inputSchema: { browser_id: browserId },
+    outputSchema: { browser_id: z.string(), tabs: z.array(tabShape), current_tab: z.string().nullable() },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  }, async ({ browser_id }) => {
+    const notes: string[] = [];
+    try {
+      const r = await drive(browser_id, notes, true, async (link, page) => {
+        const tabs = (await pageTargets(link)).slice(0, 100).map((t) => ({
+          tab_id: t.targetId, url: t.url, title: t.title, current: t.targetId === page.targetId,
+        }));
+        return { tabs, current: page.targetId };
+      });
+      return out(notes, r.tabs.map((t) => `${t.current ? '*' : ' '} ${t.tab_id}  ${t.title || '(no title)'}  ${t.url}`),
+        { browser_id, tabs: r.tabs, current_tab: r.current });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  server.registerTool('browser_tab_new', {
+    title: 'New tab',
+    description: 'Open a new tab, optionally at a URL (waits for the load like browser_navigate), and make it the current tab.',
+    inputSchema: {
+      browser_id: browserId,
+      url: z.string().min(1).max(8_192).optional(),
+      timeout_ms: timeoutMs(30_000),
+    },
+    outputSchema: { ...pageShape, http_status: z.number().int().nullable(), loaded: z.boolean(), error: z.string().nullable() },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ browser_id, url, timeout_ms }) => {
+    const notes: string[] = [];
+    try {
+      const link = await pool.link(client, browser_id, notes);
+      const conn = link.conn;
+      const { targetId } = await conn.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank' });
+      link.currentTarget = targetId;
+      const page = { targetId, sessionId: await session(link, targetId) };
+      await conn.send('Page.bringToFront', {}, { sessionId: page.sessionId }).catch(() => {});
+      const n: NavOutcome = url
+        ? await navigate(conn, page, url, 'load', timeout_ms)
+        : { url: 'about:blank', title: '', http_status: null, loaded: true, error: null, elapsed_ms: 0, committed: true };
+      const r = out(notes, [`opened tab ${targetId} (now current)`, ...(url ? navLines(n, timeout_ms, 'load') : [])],
+        { browser_id, tab_id: targetId, url: n.url, title: n.title, http_status: n.http_status, loaded: n.loaded, error: n.error });
+      return n.error ? { ...r, isError: true } : r;
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  server.registerTool('browser_tab_switch', {
+    title: 'Switch tab',
+    description: 'Make another open tab the current one (the tab the page tools act on) and bring it to the front.',
+    inputSchema: { browser_id: browserId, tab_id: tabId },
+    outputSchema: { ...pageShape },
+    annotations: { destructiveHint: false, idempotentHint: true },
+  }, async ({ browser_id, tab_id }) => {
+    const notes: string[] = [];
+    try {
+      const link = await pool.link(client, browser_id, notes);
+      const t = (await pageTargets(link)).find((p) => p.targetId === tab_id);
+      if (!t) return fail(new PageError(`No open tab ${tab_id} in browser ${browser_id}. browser_tab_list shows the open tabs.`));
+      link.currentTarget = tab_id;
+      const page = { targetId: tab_id, sessionId: await session(link, tab_id) };
+      await link.conn.send('Target.activateTarget', { targetId: tab_id }).catch(() => {});
+      await link.conn.send('Page.bringToFront', {}, { sessionId: page.sessionId }).catch(() => {});
+      const w = await where(link.conn, page);
+      return out(notes, [`switched to tab ${tab_id}`, `url: ${w.url}`, `title: ${w.title || '(none)'}`],
+        { browser_id, tab_id, url: w.url, title: w.title });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  server.registerTool('browser_tab_close', {
+    title: 'Close tab',
+    description: 'Close a tab (default: the current one). If it was current, another open tab becomes current.',
+    inputSchema: { browser_id: browserId, tab_id: tabId.optional() },
+    outputSchema: { browser_id: z.string(), closed: z.string(), current_tab: z.string().nullable() },
+    annotations: { destructiveHint: true, idempotentHint: true },
+  }, async ({ browser_id, tab_id }) => {
+    const notes: string[] = [];
+    try {
+      const link = await pool.link(client, browser_id, notes);
+      const pages = await pageTargets(link);
+      const target = tab_id ?? (pages.find((p) => p.targetId === link.currentTarget) ?? pages[0])?.targetId;
+      if (!target || !pages.some((p) => p.targetId === target)) {
+        return fail(new PageError(`No open tab ${tab_id ?? ''} in browser ${browser_id}. browser_tab_list shows the open tabs.`));
+      }
+      await link.conn.send('Target.closeTarget', { targetId: target });
+      link.sessions.delete(target);
+      const rest = pages.filter((p) => p.targetId !== target);
+      if (link.currentTarget === target || !link.currentTarget) link.currentTarget = rest[0]?.targetId;
+      if (!rest.length) notes.push('that was the last tab; the next page tool opens a blank one');
+      return out(notes, [`closed tab ${target}`, `current tab: ${link.currentTarget ?? '(none)'}`],
+        { browser_id, closed: target, current_tab: link.currentTarget ?? null });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+}

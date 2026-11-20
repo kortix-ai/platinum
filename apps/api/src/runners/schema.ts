@@ -1,0 +1,192 @@
+// Runners: GitHub Actions jobs run on one ephemeral sandbox each, through a
+// GitHub App installed on the customer's GitHub account.
+//
+// Every row belongs to one Platinum org. GitHub's ids (installation, repo,
+// run, job, runner) are global numbers and stored as bigint; rows that GitHub
+// numbers carry (org_id, github id) as their key, so the same GitHub id seen
+// by two orgs is two rows and a write for one org can never land on another's.
+// The one exception is runner_installations: an installation is linked to at
+// most one org, and its global id being the key is what enforces that.
+//
+// Re-exported from db/schema.ts so drizzle-kit and the migrator see it.
+
+import {
+  pgTable, text, bigint, boolean, integer, timestamp, index, primaryKey, foreignKey,
+} from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
+import { bauthOrganization, bauthUser } from '../auth/schema';
+
+const ts = (name: string) => timestamp(name, { withTimezone: true });
+const big = (name: string) => bigint(name, { mode: 'number' });
+
+/** A GitHub App installation linked to an org. Its repositories are that org's. */
+export const runnerInstallations = pgTable('runner_installations', {
+  installationId: big('installation_id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  accountLogin: text('account_login').notNull(),
+  accountId: big('account_id'),
+  accountType: text('account_type').notNull().default('Organization'),   // 'Organization' | 'User'
+  // 'all' | 'selected', as GitHub reports it.
+  repositorySelection: text('repository_selection'),
+  // 'verified': the installer's GitHub token listed the installation and its
+  // repositories; 'manual': an operator linked it; 'legacy': imported.
+  linkMethod: text('link_method').notNull(),
+  linkedBy: text('linked_by').references(() => bauthUser.id, { onDelete: 'set null' }),
+  linkedAt: ts('linked_at').defaultNow().notNull(),
+  suspendedAt: ts('suspended_at'),
+  // The repositories a suspension switched off, so unsuspending restores exactly those.
+  suspendedRepos: text('suspended_repos').array().notNull().default(sql`'{}'::text[]`),
+  createdAt: ts('created_at').defaultNow().notNull(),
+}, (t) => ({
+  org: index('runner_installations_org_idx').on(t.orgId),
+}));
+
+/** A repository an installation grants. Only enabled ones get runners. */
+export const runnerRepos = pgTable('runner_repos', {
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  fullName: text('full_name').notNull(),                       // owner/name, as GitHub spells it
+  repoId: big('repo_id'),
+  ownerId: big('owner_id'),
+  ownerType: text('owner_type').notNull().default('User'),
+  private: boolean('private').notNull().default(true),
+  defaultBranch: text('default_branch'),
+  // Null once the installation no longer grants it (or is gone): the row stays
+  // so its jobs keep a name, disabled.
+  installationId: big('installation_id'),
+  enabled: boolean('enabled').notNull().default(false),
+  addedAt: ts('added_at').defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.fullName], name: 'runner_repos_pkey' }),
+  // Named: the generated name runs past Postgres's 63 characters.
+  installationFk: foreignKey({
+    columns: [t.installationId], foreignColumns: [runnerInstallations.installationId], name: 'runner_repos_installation_id_fk',
+  }).onDelete('set null'),
+  installation: index('runner_repos_installation_idx').on(t.installationId),
+}));
+
+/**
+ * A GitHub workflow run, as its latest attempt: created_at is that attempt's
+ * start, so a re-run lists when it ran. updated_at is when the row was last written.
+ */
+export const runnerRuns = pgTable('runner_runs', {
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  id: big('id').notNull(),                                     // GitHub run id
+  repo: text('repo').notNull(),
+  workflow: text('workflow').notNull(),
+  runNumber: integer('run_number'),
+  runAttempt: integer('run_attempt').notNull().default(1),
+  event: text('event'),
+  title: text('title'),
+  actor: text('actor'),
+  actorAvatar: text('actor_avatar'),
+  headBranch: text('head_branch'),
+  headSha: text('head_sha'),
+  prNumber: integer('pr_number'),
+  status: text('status').notNull(),
+  conclusion: text('conclusion'),
+  htmlUrl: text('html_url'),
+  createdAt: ts('created_at').notNull(),
+  startedAt: ts('started_at'),
+  completedAt: ts('completed_at'),
+  updatedAt: ts('updated_at').defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.id], name: 'runner_runs_pkey' }),
+  orgCreated: index('runner_runs_org_created_idx').on(t.orgId, t.createdAt.desc()),
+  orgRepoWorkflow: index('runner_runs_org_repo_workflow_idx').on(t.orgId, t.repo, t.workflow, t.createdAt.desc()),
+}));
+
+/** A GitHub Actions job that asked for one of the runner labels. */
+export const runnerJobs = pgTable('runner_jobs', {
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  id: big('id').notNull(),                                     // GitHub job id
+  runId: big('run_id').notNull(),
+  repo: text('repo').notNull(),
+  workflow: text('workflow'),
+  name: text('name').notNull(),
+  label: text('label').notNull(),
+  // queued -> in_progress -> completed; 'waiting', 'requested' and 'pending' come before queued.
+  status: text('status').notNull(),
+  conclusion: text('conclusion'),
+  htmlUrl: text('html_url'),
+  headBranch: text('head_branch'),
+  headSha: text('head_sha'),
+  createdAt: ts('created_at').notNull(),
+  startedAt: ts('started_at'),
+  completedAt: ts('completed_at'),
+  runnerName: text('runner_name'),
+  sandboxId: text('sandbox_id'),
+  // When the job was first seen queued, and through what ('webhook', 'poll').
+  seenAt: ts('seen_at'),
+  seenVia: text('seen_via'),
+  updatedAt: ts('updated_at').defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.id], name: 'runner_jobs_pkey' }),
+  orgCreated: index('runner_jobs_org_created_idx').on(t.orgId, t.createdAt.desc()),
+  queue: index('runner_jobs_queue_idx').on(t.orgId, t.repo, t.label, t.status),
+  run: index('runner_jobs_org_run_idx').on(t.orgId, t.runId),
+  runner: index('runner_jobs_runner_name_idx').on(t.runnerName),
+}));
+
+/** One row per runner VM: the sandbox, and the one job it serves. */
+export const runnerVms = pgTable('runner_vms', {
+  // No .references() to sandboxes: db/schema.ts re-exports this file, so the
+  // import would be a cycle (same call as browsers.sandbox_id).
+  sandboxId: text('sandbox_id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  repo: text('repo').notNull(),
+  label: text('label').notNull(),
+  runnerName: text('runner_name').notNull(),
+  state: text('state').notNull(),
+  // The stages, in order: the scale decision that reserved it, the spawn
+  // starting (created_at), the sandbox create request, the sandbox running,
+  // the runner registered (ready_at), its job seen in progress (busy_at), a
+  // hold keeping it past its job (held_at), and the reap (finished_at).
+  decidedAt: ts('decided_at'),
+  createdAt: ts('created_at').defaultNow().notNull(),
+  createRequestedAt: ts('create_requested_at'),
+  runningAt: ts('running_at'),
+  readyAt: ts('ready_at'),
+  busyAt: ts('busy_at'),
+  heldAt: ts('held_at'),
+  finishedAt: ts('finished_at'),
+  reason: text('reason'),
+  // What asked for it ('webhook', 'poll', 'warm', ...).
+  spawnWhy: text('spawn_why'),
+  jobId: big('job_id'),
+  ghRunnerId: big('gh_runner_id'),
+  // The host pool asked for and the one the VM landed in.
+  poolRequested: text('pool_requested'),
+  pool: text('pool'),
+  // Guest vCPUs the VM booted with; null reads as the label's size.
+  guestVcpu: integer('guest_vcpu'),
+}, (t) => ({
+  orgCreated: index('runner_vms_org_created_idx').on(t.orgId, t.createdAt.desc()),
+  state: index('runner_vms_org_repo_label_state_idx').on(t.orgId, t.repo, t.label, t.state),
+}));
+
+/** Webhook deliveries already handled (X-GitHub-Delivery), so a redelivery is acknowledged and dropped. */
+export const runnerWebhookDeliveries = pgTable('runner_webhook_deliveries', {
+  id: text('id').primaryKey(),
+  // Null until (or unless) the delivery resolves to an org.
+  orgId: text('org_id').references(() => bauthOrganization.id, { onDelete: 'set null' }),
+  receivedAt: ts('received_at').defaultNow().notNull(),
+  kind: text('kind'),
+  jobId: big('job_id'),
+  action: text('action'),
+}, (t) => ({
+  received: index('runner_webhook_deliveries_received_idx').on(t.receivedAt),
+}));
+
+/** Spawns that never produced a runner, with why. */
+export const runnerSpawnFailures = pgTable('runner_spawn_failures', {
+  id: text('id').primaryKey(),                                 // rsf_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  failedAt: ts('failed_at').defaultNow().notNull(),
+  repo: text('repo').notNull(),
+  label: text('label').notNull(),
+  sandboxId: text('sandbox_id'),
+  attempts: integer('attempts').notNull(),
+  reason: text('reason').notNull(),
+}, (t) => ({
+  orgFailed: index('runner_spawn_failures_org_failed_idx').on(t.orgId, t.failedAt.desc()),
+}));

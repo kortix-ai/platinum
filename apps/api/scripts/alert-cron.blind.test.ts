@@ -36,7 +36,7 @@ function lazyQuery(key: string, rows: unknown, ms: number | null, track: { start
 }
 const tracker = () => ({ started: [] as string[], active: 0, peak: 0 });
 /** The main suite's all-clear metrics (alert-cron.test.ts), plus the edge metrics. */
-const ZERO = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, queueStalled: 0,
+const ZERO = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, unreachableReadyHosts: 0, queueBacklog: 0, queueStalled: 0,
   failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0,
   fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0,
   edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0 } as unknown as Metrics;

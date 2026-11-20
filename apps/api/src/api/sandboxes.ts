@@ -30,7 +30,7 @@ import { prepareResidentTerminal } from '../sandboxStartTerminal';
 import { mountPlacementForRows } from '../vol/mounts';
 import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
-import { dbGlobal, inGlobalHalf } from '../db/global';
+import { dbGlobal, inGlobalHalf, GLOBAL_DB_IS_SEPARATE } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
@@ -161,7 +161,7 @@ import { publicRestartFields, requestRestart, RestartRefused } from '../boxResta
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
-import { terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
+import { requiredPrivateMount, terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
 import { settleBootImages, hostMeetsVol, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, sandboxMountsFromEvent, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
@@ -171,6 +171,7 @@ import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
+  committedCreateSecretsQueries, committedCreateSecretsState,
   denySecretsMutation, type AttachSpec, type ResolvedAttach,
 } from './sandboxSecrets';
 import { sandboxAgentRoute } from './sandboxAgent';
@@ -184,6 +185,7 @@ import {
 } from './network';
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
+import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
 import { specSteps, templateCmd } from './templateSpecSteps';
@@ -3022,6 +3024,9 @@ export function invalidateSbx(id: string): void {
   const heldEnv = envCache.get(id);
   if (heldEnv) heldEnv.expires = 0;
   sbxFence.invalidate(id);
+  // The preview proxy's route (state, guest address) too: a request right after
+  // a lifecycle write must not be signed with the state from before it.
+  forgetPreviewRoute(id);
 }
 
 // The path AS THE GATE TABLE SPELLS IT: `/<id>/<rest>`, independent of where
@@ -4121,7 +4126,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // concurrent DELETE /v1/secrets/:id or routing PATCH can land — and a
         // billed, running sandbox bound to an erased or now-unplaceable
         // credential is precisely what attach-at-create exists to prevent.
-        attachSet = await resolveAttachSet(db, auth.orgId, attachSpecs);
+        const opening = await createOpening?.secrets?.((raw as Record<string, unknown>).secrets);
+        attachSet = opening && JSON.stringify(opening.specs) === JSON.stringify(attachSpecs)
+          ? opening.rows : await resolveAttachSet(db, auth.orgId, attachSpecs);
         // Placeholders are minted NOW, before the transaction, so the set that
         // is VALIDATED is byte-identical to the set that is INSERTED. Deriving
         // the check from one set of tokens and the rows from another is how a
@@ -4944,6 +4951,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     let outcome!: SpawnOutcome;
     let committedAudit: (() => Promise<void>) | undefined;
     let committedMountsRead: ReturnType<typeof sandboxMounts> | undefined;
+    let committedSecretsRead: ReturnType<typeof sandboxSecretsState> | undefined;
 
     // Slot for the inline capacity recompute the scheduler wanted but must not
     // run from inside this transaction. schedule()/scheduleOnHost() hold the
@@ -5056,13 +5064,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // the finally); one a crash strands is reclaimed by the reconciler, which
     // recomputes every host's allocation from its live sandboxes each cycle.
     const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);
-    // Optional share "node" requests on block volumes run private without
-    // consulting the placed host. The unchanged pass still owns its child
-    // scope, timeout probes, writer locks and boot reads. Ownership transfers
-    // and initial holds retain concrete-host external gates. No command
-    // precedes success.
+    // Plain required block mounts and optional share "node" requests on block
+    // volumes (they run private) skip consulting the placed host. The
+    // unchanged pass still owns its child scope, timeout probes, writer locks
+    // and boot reads. Ownership transfers and initial holds retain
+    // concrete-host external gates. No command precedes success.
     const terminalPrivateMounts = preparedMounts.length > 0 && heldMounts.length === 0
-      && preparedMounts.every((p) => p.share === 'node' && !p.sharedfs && p.optional
+      && preparedMounts.every((p) => !p.sharedfs && (requiredPrivateMount(p) || (p.share === 'node' && p.optional))
         && !p.exclusive && p.mountPath !== '/' && p.vol.deleteWithSandbox === false);
     // Server-owned terminal gates: no external admission/reservation to release.
     // Only the existing capability-free first-attempt identity path, one pool.
@@ -5183,6 +5191,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       spawnCommitDispatched = false;
       committedAudit = undefined;
       committedMountsRead = undefined;
+      committedSecretsRead = undefined;
       const r = await fn(...a);
       spawnBodyDone = true;
       return r;
@@ -5213,6 +5222,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       spawnTxBegan = true;
       plainIdentityAttempt = false;
       optimisticMountAttempt = false;
+      // Scoped to this transaction attempt, including retries.
+      let attachedPolicy: NetworkPolicy | null | undefined;
       let tm: CreateMounts = { prepared: preparedMounts, held: heldMounts };
       cm = tm;
       // The placed host's row and the name-collision check are independent, so
@@ -5251,7 +5262,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // still arbitrates concurrent names, just as on the late-read path.
       // Results belong to this attempt, never a cached host capability claim.
       let earlyPlacement: Promise<PromiseSettledResult<any>[]> | null = null;
+      let earlyLockedSecrets: Promise<PromiseSettledResult<ResolvedAttach[]>> | undefined;
+      let pendingSecretParents: Promise<unknown> | undefined;
+      const startLockedSecrets = () => {
+        if (!earlyLockedSecrets && attachSet.length && !GLOBAL_DB_IS_SEPARATE && cfgBool(K.COLLAPSE_SPAWN_TX)) {
+          earlyLockedSecrets = Promise.allSettled([
+            resolveAttachSet(tx, auth.orgId, attachSpecs, { forUpdate: true }),
+          ]).then(([result]) => result!);
+        }
+      };
       let terminalPending: Promise<unknown> | undefined;
+      let pendingSecretBindings: Promise<unknown> | undefined;
       try {
       if (terminalGates) {
         const pool = terminalPool!;
@@ -5330,6 +5351,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           if (!openingKey && early && skipSpawnLock) {
             [keyRead] = inOrder(tx, [keyQuery]);
             earlyPlacement = Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);
+            startLockedSecrets();
             // Says in [create-timing] that this create took this path: a keyed
             // create can pass any test and never get here. No time, no phase moved.
             timing.charge('keyed_wave', 0);
@@ -5450,7 +5472,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       } else if (early) {
         // Reserved before this transaction, so the host is already known: its
         // vsock-cid probe rides the same pipelined round trip as the two reads.
-        const reads = await (earlyPlacement ?? Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]));
+        const placementReads = earlyPlacement ?? Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);
+        startLockedSecrets();
+        const reads = await placementReads;
         // Join every sibling before judging errors, in the original order.
         for (const read of reads) if (read.status === 'rejected') throw read.reason;
         placement = (reads[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof placeReserved>>>).value;
@@ -5601,8 +5625,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // before that boundary: the anchor's triggers must see its sandbox, and
       // the ORM's async execute hop must not send it after a failing child INSERT.
       const orderedMountedWrites = !attachSet.length && (preparedMounts.length > 0 || heldMounts.some((h) => h.vol));
-      const mountedSandboxWrite = orderedMountedWrites ? inOrder(tx, [sandboxInsert])[0]! : null;
-      const watermarkWrite = orderedMountedWrites
+      const orderedSecretWrites = !!earlyLockedSecrets;
+      const mountedSandboxWrite = orderedMountedWrites || orderedSecretWrites ? inOrder(tx, [sandboxInsert])[0]! : null;
+      const watermarkWrite = orderedMountedWrites || orderedSecretWrites
         ? inOrder(tx, [ensureWatermarkStatement(sbxId)])[0]!
         : ensureWatermark(sbxId, new Date(), tx);
       mountedSandboxWrite?.catch(() => {});
@@ -5633,13 +5658,31 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         orgId: auth.orgId, actorKey, key: idemKey, sandboxId: sbxId, requestHash,
       }) : null;
       const spawnWrites = [sandboxInsert, watermarkWrite, admissionConsume, idemWrite];
+      let lockedCreateSecrets: ResolvedAttach[] | undefined;
       let pendingSpawnWrites: Promise<unknown> | null = null;
       let pendingMountRows: Promise<unknown> | null = null;
       // When each pipelined spawn write answered, ms from their dispatch (mounted creates only).
       // They ride ahead of the mount INSERTs on one connection, so [create-wm] rows (the
       // INSERTs' reply) includes their time: this says which one the wait belongs to.
       let spawnAt: { t0: number; at: Record<string, number> } | null = null;
-      if (collapseSpawnWrites) {
+      if (orderedSecretWrites) {
+        // Resolution rode beside placement. Dispatch parents in FK order now;
+        // their replies need not precede bindings or terminal COMMIT, but an
+        // original parent error must still win over an aborted child query.
+        const rows = [mountedSandboxWrite!, watermarkWrite, ...inOrder(tx, [
+          ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : []),
+        ])];
+        const first = Promise.all(rows);
+        first.catch(() => {});
+        pendingSecretParents = Promise.allSettled(rows).then(() => first);
+        pendingSecretParents.catch(() => {});
+        const resolved = await earlyLockedSecrets!;
+        if (resolved.status === 'rejected') {
+          await pendingSecretParents;
+          throw resolved.reason;
+        }
+        lockedCreateSecrets = resolved.value;
+      } else if (collapseSpawnWrites) {
         // The terminal enqueue can carry COMMIT before these replies arrive.
         // Dispatch every lazy builder NOW, in FK order, so none can be sent
         // after that commit. Drain all siblings and retain the original row
@@ -5678,7 +5721,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         pendingMountRows = Promise.allSettled(rows).then(() => first);
         pendingMountRows.catch(() => {});
       } else {
-        await Promise.all(spawnWrites);
+        const parents = Promise.all(spawnWrites);
+        if (attachSet.length) {
+          // Resolution reads existing secret rows, not the sandbox being inserted.
+          // Overlap the lock read with parent writes, but drain both before any
+          // bindings or boot command; a parent failure keeps its original priority.
+          const resolving = resolveAttachSet(tx, auth.orgId, attachSpecs, { forUpdate: true });
+          const [parentResult, secretResult] = await Promise.allSettled([parents, resolving]);
+          if (parentResult.status === 'rejected') throw parentResult.reason;
+          if (secretResult.status === 'rejected') throw secretResult.reason;
+          lockedCreateSecrets = secretResult.value;
+        } else {
+          await parents;
+        }
       }
 
       let cfg: ReturnType<typeof snapshotConfigForTemplate>;
@@ -5722,19 +5777,43 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // leaves nothing behind. The catch around the transaction turns it into
       // the same 404/409 the pre-check would have produced.
       timing.mark('w_rows');
+      // Per-attempt only: these rows are authoritative only while the local
+      // secret FOR UPDATE locks cover this transaction's binding writes.
       if (attachSet.length) {
-        const locked = await resolveAttachSet(tx, auth.orgId, attachSpecs, { forUpdate: true });
+        const locked = lockedCreateSecrets ?? await resolveAttachSet(tx, auth.orgId, attachSpecs, { forUpdate: true });
         assertAttachSetPlaceable(netPolicy, locked, attachPlaceholders);
         attachSet = locked;
+        const policyBindings = [];
         for (let i = 0; i < locked.length; i++) {
           const r = locked[i];
-          await tx.insert(sandboxSecretBindings).values({
+          const binding = {
             id: `sb_${ulid()}`, sandboxId: sbxId, orgId: auth.orgId, secretId: r.secret.id,
             envName: r.alias, headerName: r.header,
             // The placeholders minted during validation, so the set that was
             // checked is byte-identical to the set that is stored.
             placeholder: attachPlaceholders[i],
-          });
+          };
+          policyBindings.push(binding);
+        }
+        const bindingWrite = tx.insert(sandboxSecretBindings).values(policyBindings);
+        // Exact inserted IDs matter: deriveRules breaks header ties by ID.
+        // A separate global database cannot hold these locks over our regional
+        // writes; keep its existing live readback rather than carrying a snapshot.
+        if (!GLOBAL_DB_IS_SEPARATE) {
+          const secrets = locked.map(r => r.secret);
+          const derived = { rules: deriveRules(policyBindings, secrets), bindings: policyBindings, secrets };
+          attachedPolicy = withDerivedRules(netPolicy, derived.rules, boundSecretHosts(derived));
+        }
+        if (!GLOBAL_DB_IS_SEPARATE && cfgBool(K.COLLAPSE_SPAWN_TX)) {
+          // The locked inputs above build the exact boot policy without reading
+          // this INSERT's reply. Send it NOW, before any command work/COMMIT on
+          // this checkout; wire order and the transaction preserve atomicity.
+          // Drain on every exit, retaining a binding error over aborted siblings.
+          [pendingSecretBindings] = inOrder(tx, [bindingWrite]);
+          pendingSecretBindings!.catch(() => {});
+        } else {
+          // Regional/global topology still derives its policy from live rows.
+          await bindingWrite;
         }
       }
 
@@ -5918,7 +5997,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // The `egress` bytes the host applies to the TAP before the VM starts.
       //
       // The EFFECTIVE policy, not the tenant's: the transform rules and domains
-      // of the bindings inserted moments ago, merged in. Read on `tx`, so it
+      // of the bindings inserted moments ago, merged in. Local locked inputs
+      // avoid rereading our own rows. The separate-global fallback reads on `tx`, so it
       // sees rows this transaction has not committed yet — which is the whole
       // reason the inserts are above and not below. Without the merge the box
       // boots enforcing the tenant policy alone and the credential's own rule
@@ -5927,7 +6007,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Gated on there being bindings at all: a create with no secrets must not
       // pay an extra read, and `netPolicy` alone is already byte-exact for it.
       const egressWire = attachSet.length
-        ? await effectivePolicy(tx, sbxId, netPolicy)
+        ? (attachedPolicy !== undefined ? attachedPolicy : await effectivePolicy(tx, sbxId, netPolicy))
         : netPolicy;
       // Plain rows are already on the wire in FK order; the command's reads
       // still run behind them on this connection. Its INSERT can therefore
@@ -5940,8 +6020,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Waiting creates still read after their wait and host mount reports.
         const projectMounts = !body.wait && !c.req.query('wait_for_state')
           && (preparedMounts.length > 0 || heldMounts.length > 0);
+        const projectSecrets = attachSet.length > 0 && !GLOBAL_DB_IS_SEPARATE
+          && !body.wait && !c.req.query('wait_for_state');
+        const secretOffset = projectMounts ? 2 : 1;
         const replies = tx.setCommitTail(tail.token, [tail.query,
-          ...(projectMounts ? [sandboxMountsQuery(tx, sbxId)] : [])]);
+          ...(projectMounts ? [sandboxMountsQuery(tx, sbxId)] : []),
+          ...(projectSecrets ? committedCreateSecretsQueries(tx, sbxId) : [])]);
+        if (projectSecrets) {
+          const read = replies.then((results: PromiseSettledResult<any>[]) => {
+            const state = results[secretOffset], set = results[secretOffset + 1];
+            if (state?.status !== 'fulfilled' || set?.status !== 'fulfilled') {
+              throw new Error('committed secret projection failed');
+            }
+            return committedCreateSecretsState(sbxId, state.value, set.value);
+          });
+          committedSecretsRead = read;
+          read.catch(() => {}); // unused on failed create/retry; fallback after success
+        }
         committedAudit = () => tail.finish(replies);
         if (projectMounts) {
           const read = replies.then((results: PromiseSettledResult<any>[]) => {
@@ -6029,6 +6124,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // whole transaction back exactly as the sequential form did.
       enqueueWrite.catch(() => {}); // observed below, even on a row failure
       try {
+        if (pendingSecretParents) await pendingSecretParents;
+        if (pendingSecretBindings) await pendingSecretBindings;
         if (pendingSpawnWrites) { await pendingSpawnWrites; timing.mark('w_pending'); }
         if (pendingMountRows && terminalMountPlan) await pendingMountRows;
         if (pendingTerminalMounts) await pendingTerminalMounts;
@@ -6044,12 +6141,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const inserted = plainInserted ? (await plainInserted)[0] : null;
       outcome = { kind: 'cold', sbxId, placement: terminalGates ? { ...placement, hostId: inserted!.hostId! } : placement, useRestore, placedPool: inserted?.placedPool ?? hostRow?.pool ?? placement.pool ?? null };
       } finally {
+        // Also drain a binding INSERT if snapshot/mount/policy construction
+        // failed before enqueue; the original binding SQL error wins.
+        const drained = await Promise.allSettled([pendingSecretParents, pendingSecretBindings, earlyPlacement, terminalPending]);
+        // An early resolution may belong to a replay/refusal: drain it without
+        // overriding that verdict, as for the ordinary late resolution path.
+        await earlyLockedSecrets;
         // A replay, refusal or SQL error still drains speculative siblings
-        // before the callback exits. Their failure cannot replace an earlier
-        // admission outcome; placement judges it only when reached above.
-        await earlyPlacement;
-        // Prefer the original gate error to downstream 25P02 failures.
-        if (terminalPending) await terminalPending;
+        // before the callback exits. Prefer the binding error, then the original
+        // gate error, to downstream 25P02 failures.
+        for (const result of drained) if (result.status === 'rejected') throw result.reason;
       }
     }));
     }, { alsoRetry: (e) => {
@@ -6379,6 +6480,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // no read is left racing an early return (for example an exposure error).
     // Lookup errors are still logged/serialized by createdMounts below.
     await createMountsRead?.catch(() => {});
+    await committedSecretsRead?.catch(() => {});
     fireForget('emitCreate', emitCreate(auth.orgId, sbxId, auth.userId ?? null, body.cpu, body.ram_mb, body.disk_gb));
     // The metering watermark is seeded INSIDE the create transaction above, not
     // here. The reconciler's repair sweep (cycle step 3.54) remains the safety
@@ -6483,7 +6585,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // has to learn two shapes for the same fact. Deliberately NOT stored on the
     // idempotency record: a replay re-reads it, which is the only way it can be
     // current.
-    const attached = attachSet.length ? await sandboxSecretsState(sbxId) : undefined;
+    const attached = attachSet.length
+      ? await (committedSecretsRead?.catch(() => sandboxSecretsState(sbxId)) ?? sandboxSecretsState(sbxId))
+      : undefined;
     const createBody = { ...created, ...(exposed ? { exposed } : {}), ...(attached ? { secrets: attached } : {}) };
     return createWaitExpired(c, body.wait, finalState)
       ? c.json({ ...createBody, wait_timed_out: true }, 202, { 'Retry-After': '5' })
@@ -6491,7 +6595,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     } finally {
       // A replay/refusal may never judge either read. Drain every sibling,
       // without letting an unused read's failure replace the original answer.
-      await Promise.allSettled([tplEarly, earlyMountCaps, openingAffinity?.read, ...resolvedVolumes.values()]);
+      await Promise.allSettled([createOpening?.drainSecrets?.(), tplEarly, earlyMountCaps, openingAffinity?.read, ...resolvedVolumes.values()]);
     }
   })
 

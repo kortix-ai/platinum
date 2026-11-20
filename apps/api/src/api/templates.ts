@@ -2020,18 +2020,16 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Stateful templates carry warm snapshots (snapshot-templates/stateful-<id>)
     // on every host — those dirs are NOT covered by the orphan-template disk
     // reaper (different directory tree), so drop them explicitly.
+    // The hosts' commands are independent: queued all at once, not one host
+    // after another (see evictRootfs).
     const dropSnapshots = async (tplIds: string[]) => {
       if (!tplIds.length) return;
       const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`);
-      for (const h of ready as any[]) {
-        for (const t of tplIds) {
-          await enqueueHostCommand({
-            hostId: h.id, sandboxId: null,
-            op: 'template.drop_snapshot',
-            payload: { name: `stateful-${t}` },
-          });
-        }
-      }
+      await Promise.all((ready as any[]).flatMap((h) => tplIds.map((t) => enqueueHostCommand({
+        hostId: h.id, sandboxId: null,
+        op: 'template.drop_snapshot',
+        payload: { name: `stateful-${t}` },
+      }))));
     };
     await dropSnapshots(tpl.capture === 'stateful' && !neverOnAHost ? [id] : []);
     // Cascade to DERIVED children (warm seeds). They share this template's
@@ -2090,12 +2088,17 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE op = 'cas.gc'
            AND created_at > now() - make_interval(mins => ${TEMPLATE_DELETE_GC_COOLDOWN_MIN})`) as any[])
         .map((r) => r.host_id));
-      for (const h of ready) {
+      // Every host at once; on one host the evict is queued before its cas.gc.
+      // One host after another, each enqueue two round trips, made the delete
+      // itself slow: prod 2026-11-19, 819 deletes in 12 h, p90 963 ms, 28 over
+      // 3 s and one 10.6 s (an org deleting templates in a loop), with 7 ready
+      // hosts and 3 enqueues each for a stateful template.
+      await Promise.all(ready.map(async (h) => {
         await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'template.evict', payload: { name: dir } });
         if (!recentlySwept.has(h.id)) {
           await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'cas.gc', payload: {} });
         }
-      }
+      }));
     };
     await evictRootfs();
     await audit(c, 'template.delete', { resourceType: 'template', resourceId: id,

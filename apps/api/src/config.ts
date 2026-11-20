@@ -1099,6 +1099,19 @@ export const REGISTRY: Record<string, CfgDef> = {
   'github.app_client_id':     { type: 'string', default: process.env.GITHUB_APP_CLIENT_ID ?? '',     category: 'github', description: 'GitHub App OAuth client id (verify installer via code→user token).' },
   'github.app_client_secret': { type: 'string', secret: true, default: process.env.GITHUB_APP_CLIENT_SECRET ?? '', category: 'github', description: 'GitHub App OAuth client secret.' },
   'github.webhook_secret':  { type: 'string', secret: true, default: process.env.GITHUB_WEBHOOK_SECRET ?? '',   category: 'github', description: 'GitHub App webhook secret — verifies X-Hub-Signature-256 on the shared app webhook.' },
+  // Runners: a second GitHub App, separate from the apps one above, because it
+  // needs Actions read and self-hosted runners read/write on the repositories
+  // it runs jobs for. Empty id or private key = /v1/runners answers 503
+  // (runners/github.ts runnerAppConfigured). GitHub's setup redirect
+  // (installation_id, code, state) is relayed by the signed-in browser to
+  // POST /v1/runners/installations/callback, and "Request user authorization
+  // (OAuth) during installation" must be on so that redirect carries a code.
+  'runners.github_app_id':            { type: 'string', default: process.env.RUNNERS_GITHUB_APP_ID ?? '',          category: 'runners', description: 'Runners GitHub App id: iss claim for the App JWT that mints installation tokens.' },
+  'runners.github_app_slug':          { type: 'string', default: process.env.RUNNERS_GITHUB_APP_SLUG ?? '',        category: 'runners', description: 'Runners GitHub App slug: the install URL github.com/apps/<slug>/installations/new.' },
+  'runners.github_app_private_key':   { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_PRIVATE_KEY ?? '', category: 'runners', description: 'Runners GitHub App private key (PEM). Signs the RS256 App JWT.' },
+  'runners.github_app_client_id':     { type: 'string', default: process.env.RUNNERS_GITHUB_APP_CLIENT_ID ?? '',     category: 'runners', description: 'Runners GitHub App OAuth client id: exchanges the install redirect\'s code for the installer\'s user token.' },
+  'runners.github_app_client_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_CLIENT_SECRET ?? '', category: 'runners', description: 'Runners GitHub App OAuth client secret. Also keys the HMAC on the install flow\'s state.' },
+  'runners.github_app_webhook_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_WEBHOOK_SECRET ?? '', category: 'runners', description: 'Runners GitHub App webhook secret: verifies X-Hub-Signature-256 on its webhook deliveries.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
@@ -1298,6 +1311,12 @@ export const K = {
   GITHUB_APP_CLIENT_ID:     'github.app_client_id',
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
+  RUNNERS_GITHUB_APP_ID:             'runners.github_app_id',
+  RUNNERS_GITHUB_APP_SLUG:           'runners.github_app_slug',
+  RUNNERS_GITHUB_APP_PRIVATE_KEY:    'runners.github_app_private_key',
+  RUNNERS_GITHUB_APP_CLIENT_ID:      'runners.github_app_client_id',
+  RUNNERS_GITHUB_APP_CLIENT_SECRET:  'runners.github_app_client_secret',
+  RUNNERS_GITHUB_APP_WEBHOOK_SECRET: 'runners.github_app_webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   INFERENCE_ENABLED: 'flags.inference_enabled',
@@ -2250,6 +2269,21 @@ export function cellRuntimeEnabled(orgId: string | null | undefined): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.CELL_RUNTIME);
+}
+
+/**
+ * cellRuntimeEnabled as a set of orgs, for a query that must not page through
+ * rows it would then skip: `only` the orgs it is on for (the flag off), or every
+ * org `except` the ones it is off for (the flag on). Same overrides, same flag.
+ */
+export function cellRuntimeOrgs(): { only: string[] } | { except: string[] } {
+  let overrides: unknown;
+  try { overrides = cfgJson<Record<string, { cell?: unknown }>>(K.ORG_OVERRIDES); }
+  catch { overrides = undefined; }
+  const entries = overrides && typeof overrides === 'object' && !Array.isArray(overrides)
+    ? Object.entries(overrides as Record<string, { cell?: unknown } | null>) : [];
+  const ids = (v: boolean) => entries.filter(([, o]) => o?.cell === v).map(([id]) => id);
+  return cfgBool(K.CELL_RUNTIME) ? { except: ids(false) } : { only: ids(true) };
 }
 
 /** A scratch disk's size bounds, GiB (docs/internal/ptxp-v2.md §3). */

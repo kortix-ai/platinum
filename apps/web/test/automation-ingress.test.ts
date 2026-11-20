@@ -18,12 +18,13 @@ function lifecycle() {
 
 test('only API-bound routes are excluded from a second observation', () => {
   for (const path of ['/api', '/api/auth/session', '/internal', '/internal/jobs', '/v1', '/v1/sandboxes',
-    '/openapi.json', '/mcp', '/status', '/status.json', '/telemetry/user-agent', '/docs/quickstart.md']) {
+    '/openapi.json', '/mcp', '/status', '/status.json', '/telemetry/user-agent']) {
     assert.equal(isApiProxyPath(path), true, path);
   }
   for (const path of ['/', '/automation.md', '/docs/agents', '/docs/quickstart', '/docs/guide.mdx', '/docs/guide.md/more',
-    // A nested guide's .md is served by the web's /md route, not the control plane (docs-md-rewrites.test.ts).
-    '/docs/nested/guide.md',
+    // Every guide's .md twin, top-level or nested, is served by the web's /md route, not the control plane
+    // (docs-md-rewrites.test.ts), so the web observes it.
+    '/docs/quickstart.md', '/docs/nested/guide.md',
     '/api/chat', '/api/chat/', '/api/search', '/api/search/',
     '/apiary', '/v10', '/internal-notes', '/mcp-info', '/status-page', '/telemetry/user-agent-extra',
     '/.well-known/mcp/server-card.json', '/ptxp/docs/move.md', '/_next/static/main.js']) {

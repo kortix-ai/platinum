@@ -1,7 +1,7 @@
-// A fresh, platform-off private mount plan. This is not a cached boot snapshot:
-// SQL validates every input behind the writer locks before the terminal COMMIT.
+// A fresh plain required or platform-off optional private mount plan, not a
+// cached boot snapshot: SQL validates inputs behind the writer locks before COMMIT.
 // A refused plan rolls the WHOLE attempt back; the route then uses the ordinary
-// optional savepoint/probe path once. Never recover a child after sending COMMIT.
+// mount preparation path once. Never recover a child after sending COMMIT.
 import { sql } from 'drizzle-orm';
 import { volumeMounts } from '../db/schema';
 import { inOrder } from '../db/pipeline';
@@ -10,12 +10,20 @@ import { freshMountRow, volMountPayload, type MountRow, type PreparedMount } fro
 import { shareColumns } from './nodeShare';
 import { VOL_V_INLINE_META, VOL_V_CHUNK_BEHIND } from './meta';
 
+/** A required plain private mount has no host-dependent share decision and no
+ * optional child recovery. Keep every other share form on its existing path. */
+export function requiredPrivateMount(p: PreparedMount): boolean {
+  return !p.optional && p.share === undefined && p.shareFallback === undefined;
+}
+
 export function terminalCreateMountPlan(sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[]) {
   if (!prepared.length || prepared.length > volLimits(orgId).volMaxMountsPerSandbox) return null;
   const rows: ReturnType<typeof freshMountRow>[] = [];
   for (const p of prepared) {
-    // The plan covers optional share "node" requests on block volumes (they run private).
-    if (p.share !== 'node' || p.sharedfs || !p.optional || p.exclusive || p.mountPath === '/'
+    // The plan covers plain required mounts and optional share "node"
+    // requests on block volumes (they run private). Shared volumes never.
+    const plain = requiredPrivateMount(p);
+    if (p.sharedfs || (!plain && (p.share !== 'node' || !p.optional)) || p.exclusive || p.mountPath === '/'
       || p.vol.deleteWithSandbox !== false || p.pinnedCommitId) return null;
     rows.push(freshMountRow(p, sandboxId, orgId, hostId, shareColumns(p.share)));
   }
@@ -32,7 +40,8 @@ export function terminalCreateMountPlan(sandboxId: string, orgId: string, hostId
   const checks = rows.map((r, i) => {
     const p = prepared[i]!;
     return { id: r.id, volumeId: r.volumeId, mountPath: r.mountPath, subPath: r.subPath, readOnly: r.readOnly,
-      baseCommitId: r.baseCommitId, mountedCommitId: r.mountedCommitId, shareFallbackReason: r.shareFallbackReason,
+      baseCommitId: r.baseCommitId, mountedCommitId: r.mountedCommitId, required: !p.optional,
+      shareFallbackReason: r.shareFallbackReason ?? null,
       syncMode: p.vol.syncMode, volFormat: p.vol.volFormat ?? 1, durability: p.vol.durability ?? 'async',
       fork: !!p.vol.forkedFromVolumeId, commit: p.commit };
   });

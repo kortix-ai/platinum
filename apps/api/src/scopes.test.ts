@@ -10,7 +10,7 @@ import { Hono } from 'hono';
 import {
   requiredScope, scopeAllows, terminalScopeAllowed, pathToResource,
   normalizeScopes, suspiciousScopePath, SCOPE_RESOURCES, SCOPE_PRESETS,
-  regionListAllowed, REGION_PLACED_RESOURCES,
+  regionListAllowed, REGION_PLACED_RESOURCES, PLACEMENT_METADATA_ROUTES,
 } from './scopes';
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from './oauth';
 
@@ -461,6 +461,44 @@ describe('regionListAllowed', () => {
   });
   test('the route is still not a resource group: every other gate decision is unchanged', () => {
     expect(pathToResource('/v1/regions')).toBeNull();
+    expect(requiredScope('GET', '/v1/regions')).toEqual({ resource: null, action: 'read' });
+  });
+});
+
+// GET /v1/runtimes, /v1/capacity and /v1/gpu/capacity graded as account-level,
+// so they needed '*' while a `sandboxes:*` key could create the sandbox they
+// describe (prod docs run, 2026-11-17). Each is read on `sandboxes` now.
+describe('placement metadata routes', () => {
+  const ROUTES = ['/v1/runtimes', '/v1/capacity', '/v1/gpu/capacity'];
+  test('each is graded sandboxes:read, for GET and HEAD', () => {
+    for (const path of ROUTES) for (const method of ['GET', 'HEAD']) {
+      expect({ method, path, s: requiredScope(method, path) })
+        .toEqual({ method, path, s: { resource: 'sandboxes', action: 'read' } });
+    }
+  });
+  test('a key that can read sandboxes passes; one that cannot is refused sandboxes:read', () => {
+    for (const path of ROUTES) {
+      const { resource, action } = requiredScope('GET', path);
+      for (const scopes of [['sandboxes:*'], ['sandboxes:read'], ['sandboxes:write'], ['sandboxes'],
+        ['sandbox:sbx_01KYCGYMSXSAMSCETWFMDD5A1X'], ['volumes:*', 'sandboxes:read'], ['*']]) {
+        expect({ path, scopes, ok: scopeAllows(scopes, resource, action) }).toEqual({ path, scopes, ok: true });
+      }
+      for (const scopes of [['volumes:*'], ['templates:*'], ['apps:*'], ['browsers:*'], ['inference:*'], ['secrets:*'], []]) {
+        expect({ path, scopes, ok: scopeAllows(scopes, resource, action) }).toEqual({ path, scopes, ok: false });
+      }
+    }
+  });
+  test('only the exact read routes: a write, a sub-path or a lookalike stays account-level', () => {
+    for (const [method, path] of [['POST', '/v1/capacity'], ['DELETE', '/v1/runtimes'], ['PUT', '/v1/gpu/capacity'],
+      ['GET', '/v1/capacity/'], ['GET', '/v1/runtimes/microvm'], ['GET', '/v1/gpu'], ['GET', '/v1/gpu/capacityx'],
+      ['GET', '/v1/constructor'], ['GET', '/v1/billing']] as const) {
+      expect({ method, path, s: requiredScope(method, path) })
+        .toEqual({ method, path, s: { resource: null, action: method === 'GET' ? 'read' : 'write' } });
+    }
+    expect([...PLACEMENT_METADATA_ROUTES.keys()].sort()).toEqual([...ROUTES].sort());
+  });
+  test('the routes are still no resource group, and /v1/regions keeps its own rule', () => {
+    for (const path of ROUTES) expect(pathToResource(path)).toBeNull();
     expect(requiredScope('GET', '/v1/regions')).toEqual({ resource: null, action: 'read' });
   });
 });
