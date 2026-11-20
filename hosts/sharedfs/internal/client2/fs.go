@@ -384,18 +384,36 @@ func (n *node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, 
 
 // prepFile makes sure the data cache knows the current version (close-to-
 // open: -cto strict always asks metad; stream trusts the pushed cache).
+//
+// Except for an empty file never written (placeholder): what metad holds
+// between a create in shared mode and its first publish. The writer's
+// close may have published it already while this mount's stream has not
+// delivered that yet, and the kernel would answer reads from the
+// placeholder's size (0). Such an open asks metad (one round trip, only
+// for these files), and if the file has content now the kernel's attrs
+// are dropped before the open returns.
 func (n *node) prepFile(fd *fileData, open bool) syscall.Errno {
 	c := n.c
 	force := open && (c.cfg.CTO == "strict" || !c.fresh())
-	if force {
+	empty := open && !force && isPlaceholder(c.cachedInode(n.ino))
+	if force || empty {
 		c.stats.openGetattr.Add(1)
 	}
-	in, errno := c.getattr(n.ino, force)
+	in, errno := c.getattr(n.ino, force || empty)
 	if errno != 0 {
 		return stale(errno)
 	}
+	if empty && !isPlaceholder(in) {
+		n.NotifyContent(-1, 0) // attrs only, synchronous: the kernel asks again at the read
+	}
 	fd.observe(in)
 	return 0
+}
+
+// isPlaceholder: a regular file as created, never published or truncated
+// (version 1, no bytes).
+func isPlaceholder(in *wire2.Inode) bool {
+	return in != nil && in.Type == "f" && in.Ver <= 1 && in.Size == 0 && in.NChunks == 0
 }
 
 // testFuseOpenDelay: tests only: ns slept at the start of every FUSE OPEN

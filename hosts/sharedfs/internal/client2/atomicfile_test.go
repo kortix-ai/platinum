@@ -304,3 +304,28 @@ func TestAtomicCreateCrashChunksMissing(t *testing.T) {
 		})
 	}
 }
+
+// A file created in shared mode (no lease yet: the name is visible with no
+// content), then a lease granted on its dir before the file is closed: the
+// close must return only after the content committed, or another mount that
+// opens the file after the close reads it empty until the batch commits.
+func TestSharedCreateLeaseBeforeClose(t *testing.T) {
+	a, b, _ := realPair(t, nil)
+	d := sharedMkdir(t, a, 1, "d")
+	ino, errno := a.LibCreate(d, "f", 0o644)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	a.requestLease(d, "test")
+	waitLease(t, a, d)
+	if errno := a.LibWriteFile(ino, []byte("content"), false); errno != 0 {
+		t.Fatal(errno)
+	}
+	r, errno := b.call(wire2.Req{Op: wire2.OGetattr, Ino: ino})
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	if r.Inode.Size != int64(len("content")) {
+		t.Fatalf("after the close metad has size %d (ver %d): the content is still queued", r.Inode.Size, r.Inode.Ver)
+	}
+}
