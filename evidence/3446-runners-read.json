@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-read",
   "pr": 3446,
-  "commit": "deaff813975926a9cfd9ff11263952e93750e998",
+  "commit": "cd223ee74151e15f1f6c5d8f355b5b54fa08a093",
   "claim": "An org can read its runner history, one run with its jobs, performance, 7-day label and repository use, runner VMs and spawn failures; with 100k jobs the run list answers in about 15 ms.",
   "metrics": [
     {
@@ -91,24 +91,31 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "deaff813975926a9cfd9ff11263952e93750e998",
+      "commit": "cd223ee74151e15f1f6c5d8f355b5b54fa08a093",
       "result": "pass",
       "detail": "the spawn-failure migration (then 0191) applied on a migrated scratch database; typecheck exit 0; migration index lint clean over 271 files; the test files above pass",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit2 bun run db:migrate && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
     },
     {
       "kind": "ci",
-      "commit": "deaff813975926a9cfd9ff11263952e93750e998",
+      "commit": "cd223ee74151e15f1f6c5d8f355b5b54fa08a093",
       "result": "pass",
       "detail": "rebased onto main 3cc6169e8 with #3433 and #3434, the migration renumbered 0192_runner_spawn_failure_job: on a fresh database migrate applied 184 entries through 0192, assert-journal-applied clean (watermark 1794752668579), a second migrate applied nothing, db:gen reported no schema changes, migration lint clean over 272 files; typecheck exit 0; ownership 5/5, secretRedaction 6/6, labels 4/4, runners.int 5/5, runnersWebhook.int 10/10, runnersHistory.int 5/5",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_mig2 bun run db:migrate && bun src/db/assert-journal-applied.ts && bun run db:migrate && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
     },
     {
       "kind": "ci",
-      "commit": "deaff813975926a9cfd9ff11263952e93750e998",
+      "commit": "cd223ee74151e15f1f6c5d8f355b5b54fa08a093",
       "result": "pass",
       "detail": "rebased onto the re-measured webhook intake (#3434), its migration renumbered 0194_runner_spawn_failure_job (main took 0191 and 0192): on a fresh database migrate applied 186 entries through 0194, assert-journal-applied clean, a second migrate applied nothing, db:gen reported no schema changes, migration lint clean over 276 files; typecheck exit 0; runnersHistory.int 5/5, runnersWebhook.int 10/10, runners.int 5/5, ownership 5/5, each file in its own process",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3446 bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "cd223ee74151e15f1f6c5d8f355b5b54fa08a093",
+      "result": "pass",
+      "detail": "rebased onto main after the foundation (#3433) and webhook intake (#3434) merged, the migration renumbered 0195_runner_spawn_failure_job: fresh database migrated 187 entries, assert-journal-applied clean, re-migrate no-op, db:gen no changes, migration lint clean (278); typecheck exit 0; runnersHistory.int 5/5, runnersWebhook.int 10/10, runners.int 5/5, ownership 5/5",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3446c bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
     }
   ],
   "not_measured": [
