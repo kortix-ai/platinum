@@ -79,19 +79,29 @@ func (s *Server) getBlob(sha string) ([]byte, error) {
 	return b, nil
 }
 
-// getChunkAny: chunk store tiers, then the blob rows. Stored form.
+// getChunkAny: the local chunk store, the blob rows, then the remote tiers
+// (peer, S3). Stored form.
+//
+// A small file's chunk is a blob row, never in the chunk store, so it used
+// to be looked for in S3 first: a miss there costs an S3 round trip
+// (milliseconds, seconds in its tail) for every small file a client reads
+// by chunk, one at a time. The blob row is one point read, so it goes
+// before the remote tiers; a large chunk missing locally pays that read on
+// its way to S3, a small part of the S3 GET it then makes.
 func (s *Server) getChunkAny(sha string, localOnly bool) ([]byte, error) {
-	var b []byte
-	var err error
-	if localOnly {
-		b, err = s.chunks.Get(sha)
-	} else {
-		b, err = s.chunks.getAny(sha)
+	b, err := s.chunks.Get(sha)
+	if !errors.Is(err, ErrNotFound) {
+		return b, err
 	}
-	if errors.Is(err, ErrNotFound) {
-		return s.getBlob(sha)
+	b, err = s.getBlob(sha)
+	if err == nil || localOnly {
+		return b, err
 	}
-	return b, err
+	b, err2 := s.chunks.getAny(sha)
+	if errors.Is(err2, ErrNotFound) && err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err // the blob read failed: not known to be missing
+	}
+	return b, err2
 }
 
 // chunkRaw (inside a txn): verified raw bytes from the chunk store or, for

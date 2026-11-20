@@ -61,13 +61,39 @@ const sharedfsV = 1
 var (
 	sharedfsMetad   = strings.TrimSpace(os.Getenv("PT_SHAREDFS_METAD"))
 	sharedfsBin     = envOr("PT_SHAREDFS_BIN", "/usr/local/bin/pt-sharedfs")
-	sharedfsCacheMB = envInt("PT_SHAREDFS_CACHE_MB", 256)
+	sharedfsCacheMB = envInt("PT_SHAREDFS_CACHE_MB", sharedfsDefaultCacheMB(hostMemTotalMB()))
 
 	// sharedfsMu serializes starts and stops of clients.
 	sharedfsMu sync.Mutex
 	// sharedfsKickC asks the supervisor to reconcile now.
 	sharedfsKickC = make(chan struct{}, 1)
 )
+
+// sharedfsDefaultCacheMB: each client's metadata cache budget when
+// PT_SHAREDFS_CACHE_MB is unset: 1/64 of the host's memory, at least 256
+// MiB and at most 4 GiB. One client serves every sandbox of its volume on
+// this host, and its budget also holds small files' bytes (a quarter of it:
+// client2 InlineBudget), so a fixed 256 MiB was small for a shared host: a
+// large tree read through it pushed out what the next reader needed. The
+// budget is a cap: a client uses what its volume's working set takes.
+func sharedfsDefaultCacheMB(memMB int) int {
+	return min(max(memMB/64, 256), 4096)
+}
+
+// hostMemTotalMB: MemTotal from /proc/meminfo, in MiB (0 if unreadable).
+func hostMemTotalMB() int {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(l); len(f) >= 2 && f[0] == "MemTotal:" {
+			kb, _ := strconv.Atoi(f[1])
+			return kb >> 10
+		}
+	}
+	return 0
+}
 
 // sharedfsEnabled: this host is configured to serve shared volumes.
 func sharedfsEnabled() bool {

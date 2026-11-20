@@ -85,7 +85,7 @@ func (m *memFile) Close() error {
 // else on disk). fd.mu held (or the caller is the only user).
 func (fd *fileData) fh() cacheFile {
 	if fd.f == nil {
-		if !fd.onDisk && (fd.created || fd.c.exp("memfile")) && memFileBytes.Load() < memFileBudget {
+		if !fd.onDisk && (fd.created || fd.smallRead || fd.c.exp("memfile")) && memFileBytes.Load() < memFileBudget {
 			fd.f = &memFile{}
 		} else {
 			fd.f = fd.diskFile()

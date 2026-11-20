@@ -181,3 +181,63 @@ func TestEvictionKeepsDirtyAndLeased(t *testing.T) {
 	}
 	t.Logf("evicted inodes=%d dirs=%d lists=%d; inode cache %d", ev, evd, a.bud.evictedLists, ni)
 }
+
+// The small-file bytes inode records carry (readdirplus) stay within their
+// own partition: over it the records lose their bytes, never the records,
+// and the files still read back whole.
+func TestInlineBytesPartition(t *testing.T) {
+	a, b, _ := realPair(t, nil)
+	d := sharedMkdir(t, b, 1, "small")
+	body := func(i int) []byte { return bytes.Repeat([]byte{byte(i)}, 4000) }
+	for i := 0; i < 200; i++ {
+		ino, _ := b.allocIno()
+		data := body(i)
+		if _, errno := b.call(wire2.Req{Op: wire2.OCreate, Parent: d, Name: fmt.Sprintf("f%03d", i), Mode: 0o644, NewIno: ino,
+			Size: int64(len(data)), Data: data, DataLen: len(data)}); errno != 0 {
+			t.Fatal(errno)
+		}
+	}
+	a.mu.Lock()
+	a.bud.maxInline = 100 * 4000
+	a.mu.Unlock()
+	ents, errno := a.readdir(d)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	for _, e := range ents { // records from metad, each with its bytes
+		if _, errno := a.getattr(e.Ino, true); errno != 0 {
+			t.Fatal(errno)
+		}
+	}
+	count := func() (recs int, carried int64) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		for _, in := range a.inodes {
+			if in.Type == "f" {
+				recs++
+				carried += int64(len(in.Inline))
+			}
+		}
+		return
+	}
+	before, had := count()
+	a.evictOnce()
+	recs, carried := count()
+	a.mu.Lock()
+	stripped := a.bud.strippedInline
+	a.mu.Unlock()
+	if had <= 100*4000 {
+		t.Fatalf("the listing brought %d inline bytes in %d records: nothing to trim", had, before)
+	}
+	if recs != before {
+		t.Fatalf("%d file records cached after the trim, %d before (only bytes may go)", recs, before)
+	}
+	if stripped == 0 || carried > 100*4000 {
+		t.Fatalf("inline bytes %d over the partition (stripped %d)", carried, stripped)
+	}
+	for i := 0; i < 200; i += 17 {
+		if got := readIn(t, a, d, fmt.Sprintf("f%03d", i)); !bytes.Equal(got, body(i)) {
+			t.Fatalf("f%03d reads %d bytes, want its 4000", i, len(got))
+		}
+	}
+}

@@ -119,11 +119,13 @@ var pgPoll = func() time.Duration {
 	return 5 * time.Millisecond
 }()
 
+const pgReadSer = "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY"
+
 var pgReadIso = func() string {
 	if os.Getenv("SFS_PG_READ") == "rr" || pgGroup {
 		return "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
 	}
-	return "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY"
+	return pgReadSer
 }()
 
 func pgEnvInt(n string, d int) int {
@@ -1520,8 +1522,13 @@ func (k *pgKV) readOnce(fn func(Tx) (any, error), hi bool, pre *[]int) (res any,
 	readStats.grvs.Add(1)
 	txStats.grv.add(time.Since(t0))
 	t := &pgTx{kv: k, conn: c, ctx: ctx, ro: true, w: map[string]*ovl{}, readIso: pgReadIso, prelock: *pre, needPart: -1}
+	endLater := false
 	defer func() {
-		finish(c, t.locked)
+		if endLater {
+			go finish(c, t.locked) // ends the transaction off the caller's path
+		} else {
+			finish(c, t.locked)
+		}
 		if t.needPart >= 0 {
 			*pre = append(*pre, t.needPart)
 		}
@@ -1546,7 +1553,13 @@ func (k *pgKV) readOnce(fn func(Tx) (any, error), hi bool, pre *[]int) (res any,
 		}
 		return res, t.xmin, err, false
 	}
-	if t.began {
+	if t.began && pgReadIso != pgReadSer {
+		// a REPEATABLE READ read-only transaction cannot fail at its end
+		// (nothing to validate): its answer stands, and the round trip that
+		// ends it need not delay the reply (finish rolls it back, which for
+		// a read-only transaction is the same as committing it)
+		endLater = !t.locked
+	} else if t.began {
 		// a SERIALIZABLE read-only transaction can still fail at COMMIT
 		if _, err := c.Exec(ctx, "COMMIT"); err != nil {
 			pe := wrapPg(err, false)

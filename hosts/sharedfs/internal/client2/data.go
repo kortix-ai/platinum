@@ -88,8 +88,12 @@ type fileData struct {
 	// created: made by a create on this mount (node.Create), so it starts
 	// empty and its cache starts in memory (fh), as with "memfile"
 	created bool
-	lost    bool // acknowledged ops on it were lost (loss.go): EIO until closed
-	path    string
+	// smallRead: the cache holds a small version adopted from metad (at
+	// most InlineMax bytes), so it starts in memory too (fh) and may go at
+	// a close (closeIdle)
+	smallRead bool
+	lost      bool // acknowledged ops on it were lost (loss.go): EIO until closed
+	path      string
 	// O_APPEND-only dirty data: published conditionally (BaseVer) and rebased
 	// onto the newer version on ESTALE, so concurrent appenders never lose lines.
 	appendOnly bool
@@ -243,7 +247,31 @@ func (fd *fileData) closeIdle() {
 		df.Close() // an in-memory cache file holds no descriptor: it stays
 		fd.f = nil
 	}
+	fd.dropSmallRead()
 	fd.mu.Unlock()
+}
+
+// dropSmallRead forgets the in-memory copy of a small version read from
+// metad once nobody has the file open and the process's memory-file budget
+// is half used: a walk over many small files would otherwise pin it with
+// files read once, and every later one would go to disk. The next open's
+// check brings the bytes again (they ride along with the record). fd.mu
+// held.
+func (fd *fileData) dropSmallRead() {
+	m, ok := fd.f.(*memFile)
+	if !ok || !fd.smallRead || fd.created || memFileBytes.Load() < memFileBudget/2 {
+		return
+	}
+	if fd.opens > 0 || fd.writers > 0 || fd.isDirty() || len(fd.appendBuf) > 0 || fd.unk != nil ||
+		fd.pubRunning || fd.appending || fd.lost || len(fd.pre) > 0 || len(fd.inflight) > 0 {
+		return
+	}
+	m.Close()
+	fd.f, fd.smallRead = nil, false
+	fd.have, fd.ver, fd.size, fd.nbase, fd.baseInline = false, 0, 0, 0, false
+	fd.shas, fd.shasKnown, fd.oldShas = nil, false, nil
+	fd.leaves, fd.oldLeaves = nil, nil
+	fd.present, fd.spec = nil, nil
 }
 
 func (fd *fileData) isLost() bool {
@@ -359,6 +387,9 @@ func (fd *fileData) ensureCurrent() error {
 }
 
 func (fd *fileData) adopt(in *wire2.Inode) error {
+	if fd.f == nil && !fd.onDisk && in.Size > 0 && in.Size <= wire2.InlineMax {
+		fd.smallRead = true // its bytes never touch the local disk (memfile.go)
+	}
 	if in.NChunks == 0 && in.Size == 0 && fd.f == nil {
 		// empty: no cache file needed
 		fd.size = 0
