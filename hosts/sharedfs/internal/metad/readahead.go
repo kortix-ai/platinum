@@ -19,19 +19,21 @@ import (
 // chunk would read at about half the old rate. But a pack holds what was
 // written together in the order it was written: a file's chunks, a
 // directory's small files. So once reads of a pack walk forward, the frames
-// after them are fetched ahead (prefetchBytes, as several parallel ranges)
+// after them are fetched ahead (prefetchBytes, as many parallel ranges)
 // from the pack's footer, which is read once per pack and kept. A reader
 // then finds its next chunks' frames already here or on the way. A random
 // read does not prefetch: the first read of a pack, or one away from where
-// the last one ended, starts no read-ahead.
+// the furthest one ended, starts no read-ahead.
 
 const (
 	frameCacheMax  = 256 << 20
-	prefetchBytes  = 8 << 20 // read-ahead window along a pack
-	prefetchRange  = 1 << 20 // bytes per read-ahead GET (several run at once)
-	prefetchWidth  = 16      // read-ahead GETs in flight, process-wide
-	footerCacheMax = 4096    // pack footers kept
-	seqSlack       = 1 << 20 // a read starting this close to the last one's end is sequential
+	prefetchBytes  = 32 << 20 // read-ahead window along a pack (a whole pack)
+	prefetchFirst  = 4 << 20  // read-ahead from a pack's first read at its start
+	prefetchRange  = 1 << 20  // bytes per read-ahead GET (several run at once)
+	prefetchWidth  = 32       // read-ahead GETs in flight, process-wide
+	footerCacheMax = 4096     // pack footers kept
+	seqSlack       = 1 << 20  // a read starting at most this far past the furthest read is sequential
+	seqWindow      = 8 << 20  // ... and so is one at most this far behind it
 )
 
 type frameFlight struct {
@@ -147,7 +149,8 @@ func (s *ChunkStore) noteRead(pk volfmt.SHA, lo, hi uint64) {
 	ra.init()
 	ra.mu.Lock()
 	prev, seen := ra.next[pk]
-	seq := seen && lo+seqSlack >= prev && lo <= prev+seqSlack
+	// a reader with several chunks in flight lands behind the frontier
+	seq := seen && lo+seqWindow >= prev && lo <= prev+seqSlack
 	if hi > prev {
 		ra.next[pk] = hi
 	}
@@ -155,14 +158,20 @@ func (s *ChunkStore) noteRead(pk volfmt.SHA, lo, hi uint64) {
 		ra.next = map[volfmt.SHA]uint64{pk: hi}
 	}
 	ra.mu.Unlock()
-	if seq {
-		go s.prefetch(pk, max(hi, prev))
+	switch {
+	case seq:
+		go s.prefetch(pk, max(hi, prev), prefetchBytes)
+	case !seen && lo == 0:
+		// the first read of a pack at its start (where a batch's first
+		// chunk goes): a little read-ahead, which also reads the footer
+		// before the reader needs it; a random read pays at most this
+		go s.prefetch(pk, hi, prefetchFirst)
 	}
 }
 
 // prefetch fetches the frames of pack pk from offset from on, up to
-// prefetchBytes, that are neither cached nor on the way.
-func (s *ChunkStore) prefetch(pk volfmt.SHA, from uint64) {
+// window bytes, that are neither cached nor on the way.
+func (s *ChunkStore) prefetch(pk volfmt.SHA, from, window uint64) {
 	foot := s.footer(pk)
 	if foot == nil {
 		return
@@ -170,7 +179,7 @@ func (s *ChunkStore) prefetch(pk volfmt.SHA, from uint64) {
 	i := sort.Search(len(foot), func(i int) bool { return foot[i].Off >= from })
 	var want []volfmt.ChunkRef
 	var n uint64
-	for ; i < len(foot) && n < prefetchBytes; i++ {
+	for ; i < len(foot) && n < window; i++ {
 		r := foot[i]
 		n += uint64(r.Stored)
 		if b := s.frames.get(frameID{r.Pack, r.Off}); b != nil {
@@ -250,21 +259,28 @@ func (s *ChunkStore) footer(pk volfmt.SHA) []volfmt.ChunkRef {
 
 // readFooter reads a pack's chunk list from its tail.
 func (s *ChunkStore) readFooter(pk volfmt.SHA) ([]volfmt.ChunkRef, error) {
+	// one GET of the last 64 KiB holds the footer of a pack of up to ~1,100
+	// pieces (a full 32 MiB pack of 32 KiB pieces); a bigger one takes two
 	key := s.s3.objKey(kPacks, pk.String())
-	tail, err := s.s3.getTail(key, 8)
+	tail, err := s.s3.getTail(key, 64<<10)
+	s.ra.footerGets.Add(1)
 	if err != nil {
 		return nil, err
 	}
-	if len(tail) != 8 || string(tail[4:]) != "PTPK" {
+	if len(tail) < 8 || string(tail[len(tail)-4:]) != "PTPK" {
 		return nil, errors.New("bad pack trailer")
 	}
-	n := int64(binary.LittleEndian.Uint32(tail))
-	body, err := s.s3.getTail(key, n+8)
-	if err != nil {
-		return nil, err
+	n := int(binary.LittleEndian.Uint32(tail[len(tail)-8:])) + 8
+	if n > len(tail) {
+		if tail, err = s.s3.getTail(key, int64(n)); err != nil {
+			return nil, err
+		}
+		s.ra.footerGets.Add(1)
+		if len(tail) < n {
+			return nil, errors.New("short pack footer")
+		}
 	}
-	s.ra.footerGets.Add(2)
-	return footerRefs(pk, body)
+	return footerRefs(pk, tail[len(tail)-n:])
 }
 
 // footerRefs decodes a pack footer plus trailer ("PTPF" … u32 len · "PTPK")
