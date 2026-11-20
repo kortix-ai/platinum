@@ -40,6 +40,8 @@ type node struct {
 	cache cacheState
 	// lock does the same at every lock the guest is granted (cache_linux.go).
 	lock lockCache
+	// gate: this guest's turn at an SQLite -shm file (shmgate_linux.go)
+	gate shmGate
 }
 
 var (
