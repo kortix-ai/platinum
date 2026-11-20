@@ -62,6 +62,17 @@ func (c *Client) createEntry(kind string, parent uint64, name string, mode, uid,
 	if r.Existed { // an existing file's record, newer than the stream
 		c.pinRead(parent, name, r.Inode.Ino, r.At)
 	}
+	if kind == wire2.OCreate && !r.Existed && !(excl && isLockName(name)) {
+		// committed with no content, visible to every mount (publish).
+		// A lock file is left out: shared by choice even under a lease,
+		// its content follows the lease and its rename into place is
+		// atomic
+		if fd, err := c.file(r.Inode.Ino); err == nil {
+			fd.mu.Lock()
+			fd.sharedNew = true
+			fd.mu.Unlock()
+		}
+	}
 	done()
 	c.setParent(r.Inode.Ino, parent)
 	c.noteOp(parent)

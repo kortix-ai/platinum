@@ -71,6 +71,11 @@ type fileData struct {
 	writers   int
 	opens     int
 	gone      bool // unlinked (last link) locally: publishes are no-ops
+	// sharedNew: created here in shared mode (not an O_EXCL lock file:
+	// createEntry) and not published since: metad holds the name with no
+	// content, so its first publish commits before it returns (publish),
+	// even when a lease granted meanwhile acknowledges it
+	sharedNew bool
 	lost      bool // acknowledged ops on it were lost (loss.go): EIO until closed
 	path      string
 	// O_APPEND-only dirty data: published conditionally (BaseVer) and rebased
@@ -848,9 +853,30 @@ func (fd *fileData) waitAppend() {
 }
 
 // publish uploads dirty chunks and commits a new version (last publish wins).
+//
+// The first content of a file created in shared mode (sharedNew) is
+// committed before publish returns, also when a lease granted while the
+// file was open queues it: the name is already visible to every mount with
+// no content, and an acknowledged close must not leave it so (a reader
+// that opens it after the close would read it empty until the batch
+// commits). Files created under the lease need no wait: their create
+// commits together with this publish (atomic create, lease.go).
 func (fd *fileData) publish() syscall.Errno {
 	fd.mu.Lock()
-	defer fd.mu.Unlock()
+	ver := fd.ver
+	errno := fd.publishOne()
+	first := errno == 0 && fd.sharedNew && fd.ver != ver
+	if first {
+		fd.sharedNew = false
+	}
+	fd.mu.Unlock()
+	if first {
+		return fd.c.flushFor(fd.ino) // no lease: the publish was shared, committed already
+	}
+	return errno
+}
+
+func (fd *fileData) publishOne() syscall.Errno {
 	if fd.appendOnly || fd.pubRunning {
 		if fd.c.serverAppend(fd.ino) {
 			return fd.appendRounds()
