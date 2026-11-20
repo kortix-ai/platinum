@@ -32,7 +32,7 @@ export type SyncMode = 'drive' | 'git';
 /**
  * `sharedfs`: one live file system every mount reads and writes at once, no
  * commits. `block`: a private copy per mount, shared by commits (history, tags,
- * fork, exclusive mounts). Fixed at create; a create without one makes `sharedfs`.
+ * fork, exclusive mounts). Fixed at create; a create without one makes `sharedfs` while a host serves shared volumes, `block` otherwise.
  */
 export type VolumeType = 'sharedfs' | 'block';
 
@@ -1571,7 +1571,7 @@ export class Volumes {
   }
 
   /**
-   * Create a volume: `sharedfs` unless `type` says `block` (`syncMode` applies to block volumes only,
+   * Create a volume: `sharedfs` unless `type` says `block` or no host serves shared volumes (`syncMode` applies to block volumes only,
    * and a block volume without one is `drive`). Throws `VolumeExistsError` when the name is taken.
    * With `source`, the bucket is tested first (wrong keys create nothing), connected, and its
    * objects are imported in the background: watch `volume.source()`.

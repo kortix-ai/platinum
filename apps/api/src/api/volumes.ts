@@ -64,7 +64,7 @@ import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFold
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
 import { storedBytesEstimate, orgStoredBytes, assertNameFree } from '../vol/service';
-import { admitSharedfsWriter, isSharedfs, parseFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
+import { admitSharedfsWriter, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, STAMP_RE } from '../vol/sharedfsFiles';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -394,12 +394,13 @@ export const volumesRoute = new Hono<Env>()
       const regional = await regionalCreate(c, body.region);
       if (regional) return regional;
     }
-    // The volume's type, fixed at create and decided by the request alone
-    // (vol/sharedfs.ts). A shared volume where no host serves them is
-    // refused, never made a block volume instead.
-    const fsType = parseFsType(body);
-    if (typeof fsType !== 'string') return err(c, 400, 'bad_request', fsType.problem);
-    if (fsType === 'sharedfs' && !(await sharedfsServed(db))) {
+    // The volume's type, fixed at create (vol/sharedfs.ts createFsType). An
+    // explicit "sharedfs" where no host serves shared volumes is refused,
+    // never made a block volume instead; a create that names no type is block
+    // there, as before shared volumes.
+    const fsType = await createFsType(body, () => sharedfsServed(db));
+    if (typeof fsType !== 'string' && 'problem' in fsType) return err(c, 400, 'bad_request', fsType.problem);
+    if (typeof fsType !== 'string') {
       return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or pass "type": "block" for a block volume',
         { retryable: true, retry_after: 30 });
     }
