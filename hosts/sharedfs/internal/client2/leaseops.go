@@ -428,7 +428,7 @@ func (c *Client) uploadSnap(snap map[string][]byte) error {
 		pctx, stop := c.progressCtx()
 		defer stop()
 		if err == nil {
-			sem := make(chan struct{}, 8)
+			sem := make(chan struct{}, putWidth)
 			var wg sync.WaitGroup
 			var emu sync.Mutex
 			for _, s := range miss {

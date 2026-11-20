@@ -1,6 +1,7 @@
 package client2
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	mrand "math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -1505,18 +1507,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		}
 		shas = make([]string, n)
 		var fresh []int
-		bp := cfrBufs.Get().(*[]byte) // 1 MiB scratch, reused (it only feeds sha + copies)
-		defer cfrBufs.Put(bp)
-		buf := *bp
-		// Under a lease the upload runs in the background from an in-memory
-		// snapshot (≤64 MiB of fresh chunks); the batch carrying this publish
-		// waits for it before it is sent. Otherwise upload synchronously.
-		async := c.leaseFor(c.parentOf(fd.ino)) != nil
-		var snap map[string][]byte
-		var snapBytes int64
-		if async {
-			snap = map[string][]byte{}
-		}
+		var freshBytes int64
 		for i := 0; i < n; i++ {
 			if !fd.dirty[i] && !fd.baseInline && i < len(fd.shas) {
 				shas[i] = fd.shas[i]
@@ -1531,23 +1522,18 @@ func (fd *fileData) publishOnce() syscall.Errno {
 					return syscall.EIO
 				}
 			}
-			ln := cs
-			if rem := fd.size - int64(i)*cs; rem < ln {
-				ln = rem
-			}
-			if _, err := fd.fh().ReadAt(buf[:ln], int64(i)*cs); err != nil && err != io.EOF {
-				return syscall.EIO
-			}
-			shas[i] = shaHexB(buf[:ln])
 			fresh = append(fresh, i)
-			if snap != nil {
-				if snapBytes+ln > 64<<20 {
-					snap = nil // too big to hold: synchronous upload below
-				} else {
-					snap[shas[i]] = append([]byte(nil), buf[:ln]...)
-					snapBytes += ln
-				}
-			}
+			freshBytes += min(cs, fd.size-int64(i)*cs)
+		}
+		// Under a lease the upload runs in the background from an in-memory
+		// snapshot (≤64 MiB of fresh chunks); the batch carrying this publish
+		// waits for it before it is sent. Otherwise upload synchronously.
+		var snap map[string][]byte
+		if freshBytes <= 64<<20 && c.leaseFor(c.parentOf(fd.ino)) != nil {
+			snap = map[string][]byte{}
+		}
+		if err := fd.hashChunks(shas, fresh, snap); err != nil {
+			return syscall.EIO
 		}
 		if len(fresh) > 0 && snap != nil {
 			upload = c.uploadAsync(snap)
@@ -1694,10 +1680,55 @@ func detail(r *wire2.Resp) string {
 	return r.Detail
 }
 
+// hashChunks names chunks idx of the cache file into shas, on up to
+// hashWidth cores (a 1 GiB fsync spent ~0.5 s hashing on one), and copies
+// each into snap when snap is not nil. fd.mu held: nothing writes the file.
+func (fd *fileData) hashChunks(shas []string, idx []int, snap map[string][]byte) error {
+	f := fd.fh()
+	var next atomic.Int64
+	var mu sync.Mutex
+	var first error
+	var wg sync.WaitGroup
+	for w := 0; w < min(hashWidth, len(idx)); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bp := cfrBufs.Get().(*[]byte) // 1 MiB scratch (it only feeds sha + copies)
+			defer cfrBufs.Put(bp)
+			for {
+				k := int(next.Add(1) - 1)
+				if k >= len(idx) {
+					return
+				}
+				i := idx[k]
+				buf := (*bp)[:min(cs, fd.size-int64(i)*cs)]
+				if _, err := f.ReadAt(buf, int64(i)*cs); err != nil && err != io.EOF {
+					mu.Lock()
+					first = cmp.Or(first, err)
+					mu.Unlock()
+					return
+				}
+				shas[i] = shaHexB(buf)
+				if snap != nil {
+					cp := append([]byte(nil), buf...)
+					mu.Lock()
+					snap[shas[i]] = cp
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return first
+}
+
+// hashWidth: cores one publish hashes on.
+var hashWidth = min(runtime.GOMAXPROCS(0), 8)
+
 // putMax bounds one chunk PUT inside a progress-bounded upload.
 func putMax(c *Client) time.Duration { return 4 * c.cfg.ReqTimeout }
 
-// upload PUTs the chunks metad lacks (8-wide), re-reading them from the file.
+// upload PUTs the chunks metad lacks (putWidth wide), re-reading them from the file.
 //
 // Each missing-check (4096 names) has its own ReqTimeout; the PUTs share a
 // progress deadline (progressCtx), never one for the whole upload: a PUT
@@ -1728,7 +1759,7 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 	var wg sync.WaitGroup
 	var emu sync.Mutex
 	var first error
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, putWidth)
 	for _, i := range idx {
 		if !need[shas[i]] {
 			continue
