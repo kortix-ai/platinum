@@ -7,7 +7,7 @@
 //
 // Re-exported from db/schema.ts so drizzle-kit and the migrator see it.
 
-import { pgTable, text, integer, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 
@@ -38,4 +38,28 @@ export const browsers = pgTable('browsers', {
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)
     .where(sql`${t.idempotencyKey} is not null`),
   orgCreated: index('browsers_org_created_idx').on(t.orgId, t.createdAt).where(sql`${t.deletedAt} is null`),
+}));
+
+// A saved profile: a browser's cookies and localStorage under a name, for later
+// browsers to start from (browsers/profiles.ts). Org-owned and usable from any
+// region, so it is a global table, read and written through dbGlobal.
+//
+// The state is a credential (live session cookies), so it is stored only
+// sealed: `state_enc` is secrets.ts's AES-256-GCM `{ v: 2, n, c }`, its AAD
+// naming the org and the profile. The counts beside it are what reads show.
+export const browserProfiles = pgTable('browser_profiles', {
+  id: text('id').primaryKey(),                                   // bpf_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  name: text('name').notNull(),
+  // Null until the first save or upload.
+  stateEnc: jsonb('state_enc').$type<{ v: 2; n: string; c: string }>(),
+  stateBytes: integer('state_bytes').notNull().default(0),
+  cookieCount: integer('cookie_count').notNull().default(0),
+  origins: jsonb('origins').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+  savedAt: timestamp('saved_at', { withTimezone: true }),
+  createdBy: text('created_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgName: uniqueIndex('browser_profiles_org_name_uniq').on(t.orgId, t.name),
 }));

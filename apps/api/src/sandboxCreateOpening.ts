@@ -2,6 +2,8 @@
 // Auth calls this only after validating an org API key. This is NOT body or
 // template validation: the route keeps all its existing checks and their order.
 import { lookupFreshTemplate, lookupTemplate } from './templateLookup';
+import { readCreateSecretOpening } from './sandboxCreateSecretOpening';
+import type { AuthCtx } from './auth';
 import { creditGateBlockReason, type GateBlockReason } from './billingGate';
 import { isDefaultTemplateRequest } from './defaultTemplate';
 import { scopeAllows } from './scopes';
@@ -113,15 +115,17 @@ export function createCreateOpeningStore(
   replay: typeof readCreateReplayOpening = readCreateReplayOpening,
   fresh: typeof lookupFreshTemplate = lookupFreshTemplate,
   mounts: typeof readCreateMountOpening = readCreateMountOpening,
+  secrets: typeof readCreateSecretOpening = readCreateSecretOpening,
 ) {
   type Entry = { orgId: string; key: string; asked: number; creditAsked: number; unnamed: boolean;
     actorKey: string | null; idemKey: string | null;
     mountKey?: string; mounts?: Promise<Answer<Awaited<ReturnType<typeof readCreateMountOpening>>>>;
     replay?: Promise<Answer<Awaited<ReturnType<typeof readCreateReplayOpening>>>>;
+    secretKey?: string; secrets?: Promise<Answer<Awaited<ReturnType<typeof readCreateSecretOpening>>>>;
     template: Promise<Answer<Awaited<ReturnType<typeof lookupTemplate>>>>;
     credit: Promise<Answer<GateBlockReason | null>> };
   const pending = new WeakMap<Request, Promise<Entry | undefined>>();
-  function prefetch(req: Request, orgId: string, scopes: string[] = ['*'], apiKeyId?: string): void {
+  function prefetch(req: Request, orgId: string, scopes: string[] = ['*'], apiKeyId?: string, principal?: AuthCtx): void {
     // A confined sandbox key may create children, not arbitrary named boxes;
     // leave its object-level authorization at the original handler boundary.
     if (!scopeAllows(scopes, 'sandboxes', 'write') || (!scopes.includes('*') && scopes.some(s => s.startsWith('sandbox:')))) return;
@@ -146,6 +150,8 @@ export function createCreateOpeningStore(
       const actorKey = idemKey ? apiKeyId! : null;
       const specs = idemKey && !key.startsWith('tpl_') ? mountedSpecs(raw, orgId, scopes) : undefined;
       return { orgId, key, asked, creditAsked, unnamed: raw.name === undefined, actorKey, idemKey,
+        secretKey: principal?.orgId === orgId ? JSON.stringify(raw.secrets) : undefined,
+        secrets: principal?.orgId === orgId ? answer(() => secrets(raw, principal)) : undefined,
         mountKey: specs ? mountIdentity(specs) : undefined,
         mounts: specs ? answer(() => mounts(orgId, specs)) : undefined,
         template: answer(() => (specs ? fresh : read)(key, { role: 'org', orgId, apiKeyId: null })),
@@ -163,6 +169,15 @@ export function createCreateOpeningStore(
       || (entry.idemKey && entry.actorKey !== actorKey)
       || now() - entry.asked >= CREATE_OPENING_REUSE_MS) return;
     return { key: entry.key, creditAsked: entry.creditAsked,
+      secrets: entry.secrets ? async (rawSecrets: unknown) => {
+        if (entry.secretKey !== JSON.stringify(rawSecrets) || now() - entry.asked >= CREATE_OPENING_REUSE_MS) return;
+        const result = await entry.secrets!;
+        // An aged precheck is not reused across waits/builds. The binding
+        // transaction always keeps its fresh locked resolution regardless.
+        if (now() - entry.asked >= CREATE_OPENING_REUSE_MS) return;
+        return unwrap(result);
+      } : undefined,
+      drainSecrets: () => entry.secrets?.then(() => undefined),
       mounts: entry.mounts ? async (specs: MountSpec[]) => {
         if (entry.mountKey !== mountIdentity(specs) || now() - entry.asked >= CREATE_OPENING_REUSE_MS) return;
         const result = await entry.mounts!;

@@ -22,10 +22,11 @@ import { VolConflict } from './commits';
 import { bootReads, holdFor, insertMountRows, specOfPrepared, type CreateBootSnapshot, type HeldMount, type PreparedMount } from './mounts';
 import { scratchForCommand } from '../scratchDisk';
 import { assertSingleWriter } from './rootVolume';
+import { lockReplicaFor } from './nodeReplicas';
 
 type Tx = any;
 
-const MOUNT_LOCK_TIMEOUT_MS = 2_000;
+export const MOUNT_LOCK_TIMEOUT_MS = 2_000;
 /** After one pass timed out the stuck volume is known: the probe only needs to see it is still locked. */
 const PROBE_LOCK_TIMEOUT_MS = 200;
 const VOLUME_LOCKED = 'volume_locked';
@@ -35,7 +36,7 @@ const pgCode = (e: unknown): string | undefined => {
   return undefined;
 };
 /** lock_not_available: a lock_timeout expired. A deadlock (40P01) is not this: it is retried whole. */
-const isLockTimeout = (e: unknown): boolean => pgCode(e) === '55P03';
+export const isLockTimeout = (e: unknown): boolean => pgCode(e) === '55P03';
 
 /** The refusal for a volume whose lock could not be taken in time; no database message in it (it names backend pids). */
 const volumeLocked = (): VolConflict =>
@@ -143,7 +144,8 @@ export async function writeCreateMounts(
       await t.execute(soleVols.has(id)
         ? sql`SELECT 1 FROM volumes WHERE id = ${id} FOR NO KEY UPDATE`
         : sql`SELECT 1 FROM volumes WHERE id = ${id} FOR KEY SHARE`);
-      if (shareVols.has(id)) await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol-replica:${id}`}))`);
+      // The replica lock in the mode the pass takes it (nodeReplicas.ts lockReplicaFor).
+      if (shareVols.has(id)) await lockReplicaFor(t, id, hostId);
     };
     try {
       if (requiredVols.has(id)) await take(tx); else await tx.transaction(take);

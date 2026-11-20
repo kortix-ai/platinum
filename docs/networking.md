@@ -489,4 +489,5 @@ The [sandbox detail view](https://platinum.dev/dashboard#sandboxes) has a **Port
 
 - **[Templates](templates.md)** — bake services into the rootfs that start on boot
 - **[Snapshots](snapshots.md)** — exposed ports survive stop and resume
+- **[AI agent security](/blog/ai-agent-security-sandbox)** — an egress allowlist with isolation and secrets, tested
 - **[API reference](/docs/api)** — full request and response schemas

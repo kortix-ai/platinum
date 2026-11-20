@@ -7,11 +7,13 @@ let handled = 0;
 let authed: unknown = { orgId: 'org_mcp', userId: 'u', role: 'owner' };
 mock.module('./auth', () => ({ authenticateRequest: async () => authed }));
 mock.module('./dashboardOrigins', () => ({ isDashboardOrigin: () => true }));
+mock.module('./sandboxProxy', () => ({ matchSandboxHost: () => null }));
 mock.module('./mcpTransport', () => ({ newMcpTransport: () => ({ handleRequest: async () => { handled++; return new Response('{}', { status: 200 }); } }) }));
 mock.module('../../../packages/mcp/src/server.ts', () => ({
   buildServer: () => { built++; return { connect: async () => {} }; },
   mcpFetch: () => fetch,
   Platinum: class { constructor(_: unknown) {} },
+  BrowserPool: class { constructor(_: unknown) {} },
 }));
 const { handleMcpHttp } = await import('./mcpHttp');
 
