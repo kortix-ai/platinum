@@ -566,6 +566,9 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	if errno != 0 {
 		return nil, nil, 0, errno
 	}
+	if !existed && fd.f == nil {
+		fd.created = true // small new files keep their cache in memory (memfile.go)
+	}
 	acc := flags & syscall.O_ACCMODE
 	write := acc == syscall.O_WRONLY || acc == syscall.O_RDWR
 	fd.ensureCurrent()

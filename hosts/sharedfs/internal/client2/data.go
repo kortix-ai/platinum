@@ -79,8 +79,15 @@ type fileData struct {
 	// content, so its first publish commits before it returns (publish),
 	// even when a lease granted meanwhile acknowledges it
 	sharedNew bool
-	lost      bool // acknowledged ops on it were lost (loss.go): EIO until closed
-	path      string
+	// unheld: a publish of it went into a lease queue, which takes a held
+	// create out of hold (lease.enqueue): a later close with nothing to
+	// publish has no create to release (unholdCreate) and takes no lock
+	unheld bool
+	// created: made by a create on this mount (node.Create), so it starts
+	// empty and its cache starts in memory (fh), as with "memfile"
+	created bool
+	lost    bool // acknowledged ops on it were lost (loss.go): EIO until closed
+	path    string
 	// O_APPEND-only dirty data: published conditionally (BaseVer) and rebased
 	// onto the newer version on ESTALE, so concurrent appenders never lose lines.
 	appendOnly bool
@@ -1491,12 +1498,16 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		return syscall.EIO
 	}
 	if !fd.isDirty() {
-		fd.c.unholdCreate(fd.ino) // closed with nothing to publish
+		if !fd.unheld {
+			fd.c.unholdCreate(fd.ino) // closed with nothing to publish
+		}
 		return 0
 	}
 	if fd.gone {
 		fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
-		fd.c.unholdCreate(fd.ino)
+		if !fd.unheld {
+			fd.c.unholdCreate(fd.ino)
+		}
 		return 0
 	}
 	defer track("c:publish").done()
@@ -1618,9 +1629,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	var in *wire2.Inode
 	var handled bool
 	var lerr syscall.Errno
-	if !c.multiLinked(req.Ino) {
-		in, handled, lerr = c.leasedPublish(req, upload)
-	}
+	in, handled, lerr = c.leasedPublish(req, upload) // not handled when multi-linked
 	if handled && lerr == syscall.ENOENT {
 		// the inode is not in this mount's cache: an event of another
 		// mount's unlink or rename over it was applied while this close
@@ -1640,6 +1649,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		return lerr // not applied (e.g. ETIMEDOUT on a fenced lease): data stays dirty
 	case handled:
 		r = &wire2.Resp{Inode: in}
+		fd.unheld = true
 	default:
 		if upload != nil { // the lease went away meanwhile: shared mode needs the chunks first
 			select {
