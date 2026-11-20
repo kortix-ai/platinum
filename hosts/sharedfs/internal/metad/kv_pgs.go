@@ -184,6 +184,18 @@ func (c *pgsComb) loop() {
 			return
 		}
 		n := min(len(c.q), pgsGroupMax)
+		if c.q[0].hi {
+			// high-priority items (lease renew, release) sit at the head
+			// (enqueue) and ride a group of their own: a renew waits for
+			// the group in progress, never for a full group of bulk work
+			// queued beside it, so a slow store delays it by one small
+			// transaction rather than two large ones
+			h := 1
+			for h < n && c.q[h].hi {
+				h++
+			}
+			n = h
+		}
 		batch := append([]*gItem(nil), c.q[:n]...)
 		c.q = c.q[n:]
 		c.mu.Unlock()

@@ -240,6 +240,7 @@ type Client struct {
 	dl              *deleg
 	testNoRenew     bool // tests: simulate a holder that stops renewing
 	testNoFence     bool
+	renewOut        atomic.Int32                      // renew requests sent and not answered yet (renewer)
 	testApplyDelay  atomic.Int64                      // tests: ns slept before applying each event (a lagging applier)
 	testHold        atomic.Bool                       // tests: the applier stalls (a lagging stream)
 	testRecv        recvGate                          // tests: frames held before this client receives them (lag upstream)
@@ -338,8 +339,12 @@ type stats struct {
 	cacheDirOpens  atomic.Int64
 	coalesced      atomic.Int64
 	salvaged       atomic.Int64 // ops before a rejected one in a batch, committed again as their own batch
-	fenceWaits     atomic.Int64
-	fenceTimeouts  atomic.Int64
+	leaseFences    atomic.Int64 // leases that self-fenced (no renew confirmed in time)
+	fenceShared    atomic.Int64 // ops sent in shared mode because their lease was self-fenced
+	renewSlow      atomic.Int64 // renews answered after more than renewSlowAfter
+	renewLate      atomic.Int64 // of those, answered after the old TTL/4 renew deadline (dropped before)
+	renewFails     atomic.Int64 // renews that got no answer (timeout, connection) or an error
+	renewMaxUs     atomic.Int64 // slowest renew answer
 	replayedOps    atomic.Int64
 	reclaims       atomic.Int64
 	leaseLosses    atomic.Int64

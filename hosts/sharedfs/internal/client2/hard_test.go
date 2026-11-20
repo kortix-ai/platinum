@@ -176,15 +176,16 @@ func TestPartitionLongerThanTTLNoWriterReplays(t *testing.T) {
 			t.Fatalf("create f%d: %v", i, errno)
 		}
 	}
-	// after TTL/2 without a renew: self-fenced, a new op waits for the deadline and is not applied
+	// after TTL/2 without a renew (metad silent: partitioned): self-fenced,
+	// a new op is not applied locally; it goes to shared mode at once
 	time.Sleep(time.Until(t0.Add(1100 * time.Millisecond)))
 	t1 := time.Now()
 	_, _, handled, errno := a.leasedNew(wire2.OCreate, d, "fenced", 0o644, 0, 0, true, "")
-	if !handled || errno != syscall.ETIMEDOUT {
-		t.Fatalf("op on a fenced lease: handled=%v errno=%v, want ETIMEDOUT", handled, errno)
+	if handled || errno != 0 {
+		t.Fatalf("op on a fenced lease: handled=%v errno=%v, want shared mode", handled, errno)
 	}
-	if w := time.Since(t1); w < 1200*time.Millisecond || w > 2500*time.Millisecond {
-		t.Fatalf("fenced op returned after %v, want ≈ the 1.5 s deadline", w)
+	if w := time.Since(t1); w > 100*time.Millisecond {
+		t.Fatalf("fenced op waited %v before going to shared mode", w)
 	}
 	if errno := a.flushFor(d); errno != syscall.ETIMEDOUT {
 		t.Fatalf("fsync while partitioned: %v, want ETIMEDOUT", errno)
