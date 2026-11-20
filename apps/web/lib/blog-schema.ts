@@ -7,12 +7,19 @@ import { z } from 'zod';
 /** A slug is the file name: lowercase words joined by single hyphens (`fork-a-sandbox.md` → /blog/fork-a-sandbox). */
 export const BLOG_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
+const isRealDay = (v: string) => {
+  const d = new Date(`${v}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(v);
+};
+
 // A real calendar day as YYYY-MM-DD. fumadocs-mdx parses front matter with js-yaml 5, which keeps an unquoted
 // 2026-11-18 a string; a YAML parser with the timestamp type would hand over a Date, so that is accepted too.
 const day = z
   .union([z.string(), z.date()])
   .transform((v) => (v instanceof Date ? v.toISOString().slice(0, 10) : v.trim()))
-  .refine((v) => /^\d{4}-\d{2}-\d{2}$/.test(v) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v), {
+  // 2026-13-01 matches the pattern but is an Invalid Date, whose toISOString() throws a RangeError: check the time first,
+  // so a bad month is the named field error, not a crashed build.
+  .refine((v) => /^\d{4}-\d{2}-\d{2}$/.test(v) && isRealDay(v), {
     message: 'date must be a calendar day written YYYY-MM-DD',
   });
 
@@ -28,6 +35,9 @@ export const blogFrontmatterSchema = z
     title: z.string().trim().min(1).max(120),
     description: z.string().trim().min(1).max(300),
     date: day,
+    // The day a refresh last changed the post. It feeds dateModified, the sitemap's lastmod and the visible
+    // "Updated" date; leave it out until the post really changes.
+    updated: day.optional(),
     author: z.string().trim().min(1),
     tags: z.array(z.string().trim().min(1)),
     image: publicImage.optional(),
@@ -35,6 +45,7 @@ export const blogFrontmatterSchema = z
     draft: z.boolean().default(false),
   })
   .strict()
-  .refine((m) => !m.image || m.imageAlt, { message: 'image needs imageAlt: the text a screen reader says for it', path: ['imageAlt'] });
+  .refine((m) => !m.image || m.imageAlt, { message: 'image needs imageAlt: the text a screen reader says for it', path: ['imageAlt'] })
+  .refine((m) => !m.updated || m.updated >= m.date, { message: 'updated must be on or after date', path: ['updated'] });
 
 export type BlogFrontmatter = z.output<typeof blogFrontmatterSchema>;

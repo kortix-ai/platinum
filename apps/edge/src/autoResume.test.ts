@@ -169,3 +169,25 @@ test('a refused wake holds for the cooldown: repeat requests do not POST /resume
   await h.ar.wakeIfNeeded('a', stopped);
   expect(h.calls.length).toBe(3);   // asked again once the cooldown passed (a top-up takes effect)
 });
+
+test("currentRoute (staleRoute.ts's question): the sandbox now, `gone` on a 404, null for any other refusal or no answer, bounded", async () => {
+  const signals: Array<AbortSignal | undefined> = [];
+  const answer = (status: number, body: unknown = {}) => makeAutoResume({
+    cpBase: 'http://cp', cpToken: 't', resumeMs: 1_000, log: () => {},
+    fetchImpl: (async (_url: string, init?: RequestInit) => { signals.push(init?.signal ?? undefined); return Response.json(body, { status }); }) as unknown as typeof fetch,
+  });
+  const row = { id: 'sbx_A', state: 'stopping', internal_ip: '10.42.1.9', exposed_ports: [8080], org_id: 'org', metadata: {}, auto_resume: false };
+  expect(await answer(200, row).currentRoute('sbx_A')).toEqual({
+    fullId: 'sbx_A', internalIp: '10.42.1.9', ports: [8080], orgId: 'org', state: 'stopping', deleted: false, exposures: {}, autoResume: false,
+  });
+  expect(await answer(404).currentRoute('sbx_A')).toBe('gone');
+  for (const status of [401, 403, 500, 503]) expect(await answer(status).currentRoute('sbx_A')).toBeNull();
+  const down = makeAutoResume({ cpBase: 'http://cp', cpToken: 't', resumeMs: 1_000, log: () => {},
+    fetchImpl: (async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch });
+  expect(await down.currentRoute('sbx_A')).toBeNull();
+  // Every question carries a deadline; the wake's own poll is unchanged.
+  expect(signals.every((s) => s instanceof AbortSignal)).toBe(true);
+  signals.length = 0;
+  await answer(200, row).routeViaCP('sbx_A');
+  expect(signals).toEqual([undefined]);
+});

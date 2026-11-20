@@ -705,7 +705,10 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 	}
 	_ = c.SetReadDeadline(time.Time{})
 
-	verdict := ent.policy.Decide(sni, dst.Addr())
+	// dst is replaced only when a refused name resolves to an allowed address;
+	// everything below then dials that address (decideConn).
+	var verdict egresspolicy.Verdict
+	verdict, dst = decideConn(ent, sni, dst)
 	if verdict == egresspolicy.VerdictDeny {
 		proxyLog(ent, "deny", sni, dst, "")
 		return
@@ -982,27 +985,43 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		}
 
 		host := egresspolicy.RequestHost(req)
+		// label names the destination in log lines and refusal text: the
+		// hostname, or the address of a request made by IP. For the latter,
+		// host stays "". An address names nothing a domain grant or transform
+		// rule could match, so the request is decided by the address the guest
+		// dialed, the same as a TLS connection with no server name. This used
+		// to be a 400 "missing Host header", which refused `curl
+		// http://<allowed address>/` on every sandbox whose policy arms this
+		// proxy.
+		label := host
 		if host == "" {
-			writeProxyError(bw, http.StatusBadRequest, "missing Host header")
-			return
+			addr, ok := egresspolicy.RequestAddress(req)
+			if !ok {
+				writeProxyError(bw, http.StatusBadRequest, "missing Host header")
+				return
+			}
+			label = addr.String()
 		}
 		if pinnedHost != "" && host != pinnedHost {
 			// TLS said one host, HTTP says another. Refuse: the certificate and
 			// the allow decision were both for the SNI.
-			proxyLog(ent, "host-sni-mismatch", host, dst, "sni="+pinnedHost)
+			proxyLog(ent, "host-sni-mismatch", label, dst, "sni="+pinnedHost)
 			writeProxyError(bw, http.StatusMisdirectedRequest,
-				fmt.Sprintf("Host %q does not match the TLS server name %q", host, pinnedHost))
+				fmt.Sprintf("Host %q does not match the TLS server name %q", label, pinnedHost))
 			return
 		}
 
-		verdict := sniVerdict
+		// reqDst is the address THIS request dials. A parsed :80 connection can
+		// carry a different Host on every request, so the rescue in decideConn
+		// is per request and must not leak into the next one through dst.
+		verdict, reqDst := sniVerdict, dst
 		if pinnedHost == "" {
-			verdict = ent.policy.Decide(host, dst.Addr())
+			verdict, reqDst = decideConn(ent, host, dst)
 		}
 		if verdict == egresspolicy.VerdictDeny {
-			proxyLog(ent, "deny", host, dst, proxyLogRequest(req))
+			proxyLog(ent, "deny", label, dst, proxyLogRequest(req))
 			writeProxyError(bw, http.StatusForbidden,
-				fmt.Sprintf("egress to %q is blocked by this sandbox's network policy", host))
+				fmt.Sprintf("egress to %q is blocked by this sandbox's network policy", label))
 			// Keep the connection open: the next request may target an allowed
 			// host, and E2B's contract is that a blocked destination still looks
 			// like a working socket from inside the sandbox.
@@ -1096,10 +1115,10 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// guest that can tell them apart can time an attack against the window.
 		if headerCarries || secretsArmed(ent.sandboxID) {
 			if blocked, why := secretsBlocked(ent.sandboxID, headerCarries); blocked {
-				secretLog("refusing %s %s: %s", ent.sandboxID, host, why)
-				proxyLog(ent, "secret-unavailable", host, dst, proxyLogRequest(req))
+				secretLog("refusing %s %s: %s", ent.sandboxID, label, why)
+				proxyLog(ent, "secret-unavailable", label, dst, proxyLogRequest(req))
 				writeProxyError(bw, http.StatusServiceUnavailable,
-					fmt.Sprintf("egress to %q is temporarily unavailable for this sandbox", host))
+					fmt.Sprintf("egress to %q is temporarily unavailable for this sandbox", label))
 				if !drainAndContinue(req) {
 					return
 				}
@@ -1191,19 +1210,19 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// errors quote gets it back through a body that is written INSTEAD OF
 		// the response, and so never passes the scrubber. The host log keeps
 		// the detail, run through the armed set first for the same reason.
-		key := fmt.Sprintf("%d|%s|%s", dialVerdict, host, dst)
+		key := fmt.Sprintf("%d|%s|%s", dialVerdict, host, reqDst)
 		if upKey != key {
 			closeUp()
-			nc, err := dialForEntry(ent, dialVerdict, host, dst, port)
+			nc, err := dialForEntry(ent, dialVerdict, host, reqDst, port)
 			if err != nil {
 				detail, _, _ := sticky.scrubString(err.Error())
 				if errors.Is(err, errEgressPolicyBlocked) {
-					proxyLog(ent, "deny-resolved", host, dst, detail)
+					proxyLog(ent, "deny-resolved", label, dst, detail)
 					writeProxyError(bw, http.StatusForbidden,
-						fmt.Sprintf("egress to %q is blocked by this sandbox's network policy", host))
+						fmt.Sprintf("egress to %q is blocked by this sandbox's network policy", label))
 					return
 				}
-				proxyLog(ent, "dial-fail", host, dst, detail)
+				proxyLog(ent, "dial-fail", label, reqDst, detail)
 				writeProxyError(bw, http.StatusBadGateway, "upstream connect failed")
 				return
 			}
@@ -1573,6 +1592,40 @@ var (
 
 var errEgressPolicyBlocked = errors.New("egress blocked by sandbox policy")
 
+// decideConn applies the policy to one proxied destination, a :443 connection
+// (handleTLS) or one request on a parsed connection (pumpHTTP), and returns the
+// verdict with the address a CIDR verdict dials.
+//
+// Policy.Decide judges the address the guest dialed. A refused NAMED
+// destination gets one more chance when the policy lists an address allow: the
+// name is resolved here, and when an answer falls inside an allow, the
+// connection is dialed at that literal address instead. Policy.AllowedAddress
+// has the failure this ends (dns.google under allow ["8.8.8.8"] refused
+// whenever the guest's resolver put 8.8.4.4 first) and why it widens nothing.
+//
+// The lookup uses the same seam and FilterDialable as every other proxy dial,
+// and the dial still passes controlDialable on the real sockaddr. It runs only
+// when Policy.ResolvesRefusedNames: there is an address allow to match, and
+// the guest already has DNS of its own, so the host's lookup is no new channel.
+func decideConn(ent *proxyEntry, host string, dst netip.AddrPort) (egresspolicy.Verdict, netip.AddrPort) {
+	p := ent.policy
+	v := p.Decide(host, dst.Addr())
+	if v != egresspolicy.VerdictDeny || host == "" || !p.ResolvesRefusedNames() {
+		return v, dst
+	}
+	ips, err := lookupUpstreamIPsFn(host)
+	if err != nil {
+		return v, dst
+	}
+	a, ok := p.AllowedAddress(egresspolicy.FilterDialable(ips))
+	if !ok {
+		return v, dst
+	}
+	to := netip.AddrPortFrom(a, dst.Port())
+	proxyLog(ent, "allow-resolved-address", host, dst, "dialing "+to.String())
+	return egresspolicy.VerdictAllowByCIDR, to
+}
+
 func lookupUpstreamIPs(host string) ([]netip.Addr, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 	defer cancel()
@@ -1844,7 +1897,7 @@ func scrubIfArmed(a *armedSet, resp *http.Response, req *http.Request) error {
 func proxyLog(ent *proxyEntry, event, host string, dst netip.AddrPort, detail string) {
 	suppressed := 0
 	switch event {
-	case "splice", "transform", "secret-substituted":
+	case "splice", "transform", "secret-substituted", "allow-resolved-address":
 		if !proxyVerbose {
 			return
 		}

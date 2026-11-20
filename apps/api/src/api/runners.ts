@@ -1,0 +1,91 @@
+// /v1/runners: GitHub Actions runners on sandboxes. Thin handlers: validate,
+// call runners/service.ts, audit. The label catalog answers on any
+// deployment; everything else needs the runner GitHub App
+// (runners.github_app_*) and answers 503 until it is configured.
+
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { audit } from '../audit';
+import type { AuthCtx } from '../auth';
+import { runnerAppConfigured } from '../runners/github';
+import {
+  RunnerError, completeInstall, labelCatalog, listInstallations, listRepos, setRepoEnabled, startInstall, syncRepos,
+} from '../runners/service';
+
+const CallbackBody = z.object({
+  installation_id: z.coerce.number().int().positive().optional(),
+  code: z.string().min(1).max(512).optional(),
+  state: z.string().min(1).max(2048),
+  setup_action: z.string().max(32).optional(),
+});
+const EnableBody = z.object({ enabled: z.boolean() }).strict();
+
+const bad = (c: any, e: z.ZodError) =>
+  c.json({ error: e.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+
+// RunnerError is the module's answer; anything else is a real fault for apiOnError.
+async function answer(c: any, fn: () => unknown) {
+  try { return c.json(await fn(), 200); }
+  catch (e) {
+    if (e instanceof RunnerError) return c.json({ error: e.message, code: e.code }, e.status);
+    throw e;
+  }
+}
+
+const on = (type: string, id: string | number | null, ok: boolean, metadata?: Record<string, unknown>) =>
+  ({ resourceType: type, resourceId: id === null ? null : String(id), status: ok ? 'ok' as const : 'error' as const, metadata });
+
+export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .get('/labels', (c) => c.json(labelCatalog(c.get('auth'))))
+
+  .use('*', async (c, next) => {
+    if (!runnerAppConfigured()) {
+      return c.json({
+        error: 'runners are not configured on this deployment: set runners.github_app_id and runners.github_app_private_key',
+        code: 'runners_unconfigured',
+      }, 503);
+    }
+    await next();
+  })
+
+  .get('/installations', async (c) => c.json(await listInstallations(c.get('auth'))))
+
+  .post('/installations/start', async (c) => {
+    const res = await answer(c, () => startInstall(c.get('auth')));
+    await audit(c, 'runner.installation.start', on('runner_installation', null, res.status < 400));
+    return res;
+  })
+
+  // GitHub's setup redirect (installation_id, code, state, setup_action),
+  // relayed by the browser of the user who started the install.
+  .post('/installations/callback', async (c) => {
+    const parsed = CallbackBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      await audit(c, 'runner.installation.link', on('runner_installation', null, false));
+      return bad(c, parsed.error);
+    }
+    const id = parsed.data.installation_id ?? null;
+    const res = await answer(c, () => completeInstall(c.get('auth'), parsed.data));
+    await audit(c, 'runner.installation.link', on('runner_installation', id, res.status < 400));
+    return res;
+  })
+
+  .get('/repos', async (c) => c.json(await listRepos(c.get('auth'))))
+
+  .post('/repos/sync', async (c) => {
+    const res = await answer(c, () => syncRepos(c.get('auth')));
+    await audit(c, 'runner.repos.sync', on('runner_repo', null, res.status < 400));
+    return res;
+  })
+
+  .patch('/repos/:owner/:repo', async (c) => {
+    const fullName = `${c.req.param('owner')}/${c.req.param('repo')}`;
+    const parsed = EnableBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      await audit(c, 'runner.repo.update', on('runner_repo', fullName, false));
+      return bad(c, parsed.error);
+    }
+    const res = await answer(c, () => setRepoEnabled(c.get('auth'), fullName, parsed.data.enabled));
+    await audit(c, 'runner.repo.update', on('runner_repo', fullName, res.status < 400, { enabled: parsed.data.enabled }));
+    return res;
+  });

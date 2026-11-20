@@ -52,8 +52,8 @@ export function isSharedfs(v: { fsType?: string | null } | null | undefined): bo
  * for every new volume (product decision, 2026-11-18); block is the explicit
  * opt-in. A request that names sync_mode, a block-only field, without a type
  * is block, as it always was. Whether a host serves shared volumes now is the
- * caller's check (sharedfsServed): a sharedfs create where none does is
- * refused, never turned into block.
+ * caller's check (createFsType): an explicit sharedfs create where none does
+ * is refused, never turned into block; an untyped one is block there.
  */
 export function parseFsType(body: Record<string, unknown> | null | undefined): FsType | { problem: string } {
   const v = body?.type;
@@ -66,6 +66,28 @@ export function parseFsType(body: Record<string, unknown> | null | undefined): F
     return v;
   }
   return { problem: 'type must be "sharedfs" or "block"' };
+}
+
+/** Whether a create body names its type: only then is sharedfs a firm ask. */
+export function namesFsType(body: Record<string, unknown> | null | undefined): boolean {
+  return body?.type !== undefined && body?.type !== null && body?.type !== '';
+}
+
+/**
+ * The type a POST /v1/volumes makes, given whether any host serves shared
+ * volumes now. A create that names "sharedfs" where none does is refused
+ * (unavailable). One that names no type gets the sharedfs default only while
+ * some host serves it, and a block volume otherwise, as every create did
+ * before shared volumes: a client that sends a name alone keeps working on a
+ * fleet with shared volumes off.
+ */
+export async function createFsType(
+  body: Record<string, unknown> | null | undefined, served: () => Promise<boolean>,
+): Promise<FsType | { problem: string } | { unavailable: true }> {
+  const fsType = parseFsType(body);
+  if (typeof fsType !== 'string' || fsType !== 'sharedfs') return fsType;
+  if (await served()) return 'sharedfs';
+  return namesFsType(body) ? { unavailable: true } : 'block';
 }
 
 /** Host heartbeat metadata: the host runs the shared-volume client (sharedfsV >= 1). */

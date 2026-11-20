@@ -1,7 +1,6 @@
-// A guide's .md twin must answer for every published page, nested ones included.
-// The control plane only serves a top-level guide's raw file (server.ts
-// `/docs/:slug{[a-zA-Z0-9_-]+\.md}`), so /docs/sdk/daytona.md and every
-// /docs/compare/<page>.md were proxied there and answered 404 on prod
+// A guide's .md twin must answer for every published page, nested ones included,
+// and every twin is served by the web (lib/api-proxy.ts). Before that, /docs/sdk/daytona.md and every
+// /docs/compare/<page>.md were proxied to the control plane and answered 404 on prod
 // (2026-11-17): answer engines and the GEO judge, which reads the .md twin, got
 // nothing for exactly the compare pages written for them. These rules are run
 // through Next's own path-to-regexp, as next.config's rewrites are.
@@ -28,9 +27,13 @@ function rewrite(pathname: string): string | null {
   return null;
 }
 
-test('a top-level guide .md still comes from the control plane', () => {
-  assert.equal(rewrite('/docs/quickstart.md'), `${API}/docs/quickstart.md`);
-  assert.equal(isApiProxyPath('/docs/quickstart.md'), true);
+test('a top-level guide .md is the web /md route too, never the control plane', () => {
+  // Cloudflare in front of the control plane answers ClaudeBot and PerplexityBot 403 (2026-11-19), so a twin
+  // proxied there was unreadable to the crawlers behind Claude's and Perplexity's answers on every cache miss.
+  assert.equal(rewrite('/docs/quickstart.md'), '/md/quickstart');
+  assert.equal(rewrite('/docs/claude-code.md'), '/md/claude-code');
+  assert.equal(isApiProxyPath('/docs/quickstart.md'), false);
+  assert.ok(rules.every((r) => !r.destination.startsWith('http')), 'no /docs/ rule leaves the web');
 });
 
 test('a nested guide .md is the web /md route, at depth 2 and 3', () => {

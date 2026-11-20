@@ -29,8 +29,17 @@ const dbMock: any = {
 };
 mock.module('../db/client', () => ({ db: dbMock, sql: {}, url: '' }));
 const enqueued: Array<{ hostId: string; op: string }> = [];
+// Each enqueue takes a tick, like the round trips it stands for; `inFlight`
+// records how many were waiting at once.
+let inFlight = 0, maxInFlight = 0;
 mock.module('../hostCommandPolicy', () => ({
-  enqueueHostCommand: async (a: any) => { enqueued.push({ hostId: a.hostId, op: a.op }); return 'cmd_test'; },
+  enqueueHostCommand: async (a: any) => {
+    enqueued.push({ hostId: a.hostId, op: a.op });
+    maxInFlight = Math.max(maxInFlight, ++inFlight);
+    await new Promise((r) => setTimeout(r, 5));
+    inFlight--;
+    return 'cmd_test';
+  },
   policyFor: () => ({}),
 }));
 
@@ -46,7 +55,7 @@ const base = {
   manifestS3Key: null, buildLastHeartbeatAt: null, buildLastOutputAt: null,
 };
 const del = async (row: any) => {
-  tplRow = row; enqueued.length = 0; executed.length = 0;
+  tplRow = row; enqueued.length = 0; executed.length = 0; maxInFlight = 0;
   const r = await app.request(`/${row.id}`, { method: 'DELETE' });
   expect(r.status).toBe(200);
   expect(((await r.json()) as any).state).toBe('deprecated');
@@ -82,4 +91,16 @@ test('a ready template: evict, cas.gc and drop_snapshot reach every host as befo
   expect(ops('cas.gc')).toBe(3);
   expect(ops('template.drop_snapshot')).toBe(3);
   expect(executed.some((t) => t.includes('rootfs_path LIKE'))).toBe(true);
+});
+
+test('the hosts are sent their commands together, not one host after another', async () => {
+  // Prod 2026-11-19: queued host by host, two round trips an enqueue, a delete
+  // took up to 10.6 s. Three hosts: their evicts (and drop_snapshots) are in
+  // flight at once, and on each host the evict still precedes its cas.gc.
+  await del({ ...base, state: 'ready', manifestS3Key: 'templates/x/manifest.json', buildLastOutputAt: new Date() });
+  expect(maxInFlight).toBeGreaterThanOrEqual(3);
+  for (const h of ['host_1', 'host_2', 'host_3']) {
+    const mine = enqueued.filter((e) => e.hostId === h && e.op !== 'template.drop_snapshot').map((e) => e.op);
+    expect(mine).toEqual(['template.evict', 'cas.gc']);
+  }
 });

@@ -157,6 +157,13 @@ afterAll(async () => {
   await pg.end();
 });
 
+// Each test here draws placements against a real Postgres (up to ~500 of them,
+// each a query), not a unit's few milliseconds. On CI they took 1.6-3.5 s each,
+// and the 500-draw one passed bun's default 5 s: the Dev deploy of 83cde7bbe
+// failed on it (2026-11-19, "ADVERSARIAL: never starved ... timed out after
+// 5000ms") and main went red. A minute each, as the other DB-heavy int files get.
+const PLACEMENT_TEST_MS = 60_000;
+
 describe('in-flight disk-queue depth in placement', () => {
   dbTest('THE 08-13 FUNNEL: the freest host is already the deepest and must stop winning', async () => {
     freshFleet();
@@ -175,7 +182,7 @@ describe('in-flight disk-queue depth in placement', () => {
     // at depth 1, so the RAM lottery decides between them and both must be busy.
     expect(won[a1] ?? 0).toBeGreaterThan(0.2 * 200);
     expect(won[a2] ?? 0).toBeGreaterThan(0.2 * 200);
-  });
+  }, PLACEMENT_TEST_MS);
 
   dbTest('THE BURST: 101 creates spread evenly instead of piling on the freest host', async () => {
     freshFleet();
@@ -197,7 +204,7 @@ describe('in-flight disk-queue depth in placement', () => {
     // luck.
     expect(Math.max(won[a1] ?? 0, won[a2] ?? 0, won[a3] ?? 0)).toBeLessThan(36);
     expect(Math.min(won[a1] ?? 0, won[a2] ?? 0, won[a3] ?? 0)).toBeGreaterThan(30);
-  });
+  }, PLACEMENT_TEST_MS);
 
   dbTest('ADVERSARIAL: never starved — a deep host wins the moment the fleet is level', async () => {
     freshFleet();
@@ -234,7 +241,7 @@ describe('in-flight disk-queue depth in placement', () => {
     const after = await lottery(200);
     expect(after[c3] ?? 0).toBeGreaterThan(after[c1] ?? 0);
     expect(after[c3] ?? 0).toBeGreaterThan(after[c2] ?? 0);
-  });
+  }, PLACEMENT_TEST_MS);
 
   dbTest('PENDING counts, not just in_progress — or the term is blind for the whole burst', async () => {
     freshFleet();
@@ -248,7 +255,7 @@ describe('in-flight disk-queue depth in placement', () => {
     const won = await lottery(200);
     expect(won[a3] ?? 0).toBe(0);
     expect((won[a1] ?? 0) + (won[a2] ?? 0)).toBe(200);
-  });
+  }, PLACEMENT_TEST_MS);
 
   dbTest('a host deep in BACKUPS is deprioritised too — five gates, one XFS', async () => {
     freshFleet();
@@ -264,7 +271,7 @@ describe('in-flight disk-queue depth in placement', () => {
     await queue(a3, 21, 'sandbox.backup', 'in_progress');
     const won = await lottery(200);
     expect(won[a3] ?? 0).toBe(0);
-  });
+  }, PLACEMENT_TEST_MS);
 
   dbTest('STABLE: a terminalized queue is not a queue', async () => {
     freshFleet();
@@ -278,7 +285,7 @@ describe('in-flight disk-queue depth in placement', () => {
     const won = await lottery(200);
     expect(won[a3] ?? 0).toBeGreaterThan(won[a1] ?? 0);
     expect(won[a3] ?? 0).toBeGreaterThan(won[a2] ?? 0);
-  });
+  }, PLACEMENT_TEST_MS);
 
   dbTest('STABLE: with the fleet level the pre-existing lottery is untouched', async () => {
     freshFleet();
@@ -293,5 +300,5 @@ describe('in-flight disk-queue depth in placement', () => {
     expect(won[a3] ?? 0).toBeGreaterThan(won[a1] ?? 0);
     expect(won[a1] ?? 0).toBeGreaterThan(0);
     expect(won[a2] ?? 0).toBeGreaterThan(0);
-  });
+  }, PLACEMENT_TEST_MS);
 });

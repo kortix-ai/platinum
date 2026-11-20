@@ -3,7 +3,7 @@
 import { BlogShell } from '../shell';
 import { CodeBlock } from '../code-block';
 import { getPost, posts } from '@/lib/blog-source';
-import { blogParams, blogPostJsonLd, blogPostMetadata, formatDate, jsonLdScript, readingMinutes } from '@/lib/blog';
+import { blogParams, blogPostJsonLd, blogPostMetadata, formatDate, jsonLdScript, readingMinutes, shownUpdate } from '@/lib/blog';
 import { BLOG_PATH, blogMarkdownPath } from '@/lib/blog-routes';
 import { SITE_ORIGIN } from '@/lib/site';
 import { notFound } from 'next/navigation';
@@ -51,6 +51,7 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
           <h1 className="pt-blog-h1 pt-metal">{post.title}</h1>
           <p className="pt-blog-meta tabular-nums">
             <span><time dateTime={post.date}>{formatDate(post.date)}</time></span>
+            {shownUpdate(post) ? <span><time dateTime={post.updated}>Updated {formatDate(post.updated!)}</time></span> : null}
             <span>{post.author}</span>
             <span>{readingMinutes(raw)} min read</span>
           </p>
