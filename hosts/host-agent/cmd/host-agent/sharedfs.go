@@ -192,6 +192,7 @@ func sharedfsReady(ctx context.Context, volumeID string) error {
 	if !sharedfsEnabled() {
 		return &vold.CodedError{Code: "sharedfs_unavailable", Msg: "this host does not serve shared volumes (PT_SHAREDFS_METAD or the client binary is missing)", Retryable: false}
 	}
+	sharedfsEnsureCred(volumeID) // before the share is granted (sharedfs_cred.go)
 	if err := sharedfsStart(volumeID); err != nil {
 		return err
 	}
@@ -246,8 +247,8 @@ func sharedfsStartSlot(volumeID, slot string) error {
 		"-vol", volumeID,
 		"-cache", cache,
 		"-id", id,
-		"-cache-mb", strconv.Itoa(sharedfsCacheMB),
-		root}
+		"-cache-mb", strconv.Itoa(sharedfsCacheMB)}
+	args = append(append(args, sharedfsCredArgs(volumeID)...), root)
 	cmd := exec.Command(sharedfsBin, args...)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	// Its own session: an agent restart (KillMode=process) leaves it serving.
@@ -321,6 +322,7 @@ func sharedfsStop(volumeID string) {
 		}
 		_ = os.Remove(sharedfsSlotPidFile(volumeID, slot))
 	}
+	_ = os.Remove(sharedfsCredFile(volumeID)) // not renewed any more (sharedfs_cred.go)
 	log.Printf("[host-agent] sharedfs: stopped the client of %s", volumeID)
 }
 
@@ -376,6 +378,11 @@ func sharedfsReconcile() {
 	if !sharedfsEnabled() {
 		return
 	}
+	vols := make([]string, 0, len(want))
+	for v := range want {
+		vols = append(vols, v)
+	}
+	sharedfsRenewCreds(vols, false) // those past half-life, in one call
 	for v := range want {
 		if err := sharedfsStart(v); err != nil {
 			log.Printf("[host-agent] sharedfs: %v", err)

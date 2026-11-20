@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/fileapi"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad"
 )
@@ -140,6 +141,9 @@ func runMetad(args []string) error {
 	filesCache := fs.String("files-cache", "", "data cache of the file API's writers (default: <chunks>/../files-cache)")
 	fs.Parse(args)
 	cfg.S3Access, cfg.S3Secret = os.Getenv("S3_ACCESS_KEY"), os.Getenv("S3_SECRET_KEY")
+	// the secret shared with the control plane keys the host credentials
+	// (metad/access.go); "cred" in -allow makes them required
+	cfg.AccessSecret = os.Getenv("SFS_FILES_TOKEN")
 	var err error
 	if cfg.CacheMax, err = parseSize(*cacheMax); err != nil {
 		return err
@@ -164,7 +168,8 @@ func startFiles(cfg metad.Config, addr, cache string) error {
 	}
 	api, err := fileapi.New(fileapi.Config{
 		Metad: loopbackOf(cfg.Listen), MetadHTTP: loopbackOf(cfg.HTTP),
-		Token: os.Getenv("SFS_FILES_TOKEN"), Cache: cache,
+		Token: cfg.AccessSecret, Cache: cache,
+		Keys: access.NewKeyring(cfg.AccessSecret), RequireCred: metad.AllowRequiresCred(cfg.Allow),
 	})
 	if err != nil {
 		return err

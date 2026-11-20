@@ -93,6 +93,14 @@ type Config struct {
 
 	OnEvents func(es []wire2.Event, recvNs int64)
 	OnOp     func(req *wire2.ReqL, pl []byte, resp *wire2.RespL, inv, cmp int64)
+
+	// Cred: the control plane's current credential for this volume (cred.go),
+	// read at every connect and polled every CredPoll; a new one is sent to
+	// metad on the live connection. nil = none. OnCred is told the nonce of
+	// each credential metad accepted.
+	Cred     func() string
+	CredPoll time.Duration
+	OnCred   func(nonce string)
 }
 
 func (c *Config) defaults() {
@@ -158,6 +166,9 @@ type Client struct {
 	allocEnd  uint64
 	allocNext uint64        // a prefetched range (First), 0 = none
 	allocWait chan struct{} // closed when the refill in flight ends
+	// allocErr: the last refill was refused for good (a read-only or
+	// foreign credential): the waiting create fails with it, not a timeout
+	allocErr syscall.Errno
 
 	emu       sync.Mutex
 	econd     *sync.Cond
@@ -411,6 +422,7 @@ func (c *Client) Start() error {
 	go c.notif.replay()
 	go c.renewer()
 	go c.k.health(c.stop)
+	go c.k.credLoop(c.stop)
 	go c.openPublisher()
 	c.startChanges()
 	// before anything else touches the volume: a new-epoch op inside a
@@ -539,6 +551,11 @@ func (c *Client) allocIno() (uint64, syscall.Errno) {
 			return 0, syscall.ETIMEDOUT
 		}
 		c.amu.Lock()
+		if e := c.allocErr; e != 0 {
+			c.allocErr = 0
+			c.amu.Unlock()
+			return 0, e
+		}
 		if c.allocNxt >= c.allocEnd && c.allocNext == 0 && c.allocWait == nil && time.Now().After(deadline) {
 			c.amu.Unlock()
 			return 0, syscall.ETIMEDOUT
@@ -557,6 +574,9 @@ func (c *Client) refillLocked(deadline time.Time, spare bool) {
 		}
 		r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.OAllocInos}}, dl)
 		c.amu.Lock()
+		if errno == syscall.EROFS || errno == syscall.EACCES {
+			c.allocErr = errno
+		}
 		if errno == 0 {
 			if spare || (c.allocNxt != 0 && c.allocNxt < c.allocEnd) {
 				c.allocNext = r.First
