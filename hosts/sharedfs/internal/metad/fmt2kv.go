@@ -322,9 +322,8 @@ func (s *ChunkStore) recipesGet(hs []volfmt.SHA) (map[volfmt.SHA][]byte, error) 
 	return out, nil
 }
 
-// recipesPut stores recipes (a chunk that has one keeps it: either assembles
-// the chunk) and, in the same transactions, the catalog rows of the pieces
-// their packs added.
+// recipesPut stores recipes and, in the same transactions, the catalog rows
+// of the pieces their packs added.
 func (s *ChunkStore) recipesPut(m map[volfmt.SHA][]byte, refs []volfmt.ChunkRef) error {
 	if s.kv == nil || len(m)+len(refs) == 0 {
 		return nil
@@ -349,15 +348,11 @@ func (s *ChunkStore) recipesPut(m map[volfmt.SHA][]byte, refs []volfmt.ChunkRef)
 					tx.Set(s.f2cKey(r.Sha), encRef(r))
 				}
 			}
-			part := es[a:b]
-			fs := make([]Future, len(part))
-			for i, e := range part {
-				fs[i] = tx.Get(s.f2rKey(e.h))
-			}
-			for i, e := range part {
-				if must(fs[i]) == nil {
-					tx.Set(s.f2rKey(e.h), encRecipeRow(now, e.rec))
-				}
+			// blind: a recipe row is the whole truth of its row; two
+			// writers of one chunk each write a recipe that assembles it
+			// (the sweep notices a rewritten row by its time)
+			for _, e := range es[a:b] {
+				tx.Set(s.f2rKey(e.h), encRecipeRow(now, e.rec))
 			}
 			return nil, nil
 		})
