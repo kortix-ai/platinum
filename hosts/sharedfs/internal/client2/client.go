@@ -93,6 +93,14 @@ type Config struct {
 
 	OnEvents func(es []wire2.Event, recvNs int64)
 	OnOp     func(req *wire2.ReqL, pl []byte, resp *wire2.RespL, inv, cmp int64)
+
+	// Cred: the control plane's current credential for this volume (cred.go),
+	// read at every connect and polled every CredPoll; a new one is sent to
+	// metad on the live connection. nil = none. OnCred is told the nonce of
+	// each credential metad accepted.
+	Cred     func() string
+	CredPoll time.Duration
+	OnCred   func(nonce string)
 }
 
 func (c *Config) defaults() {
@@ -411,6 +419,7 @@ func (c *Client) Start() error {
 	go c.notif.replay()
 	go c.renewer()
 	go c.k.health(c.stop)
+	go c.k.credLoop(c.stop)
 	go c.openPublisher()
 	c.startChanges()
 	// before anything else touches the volume: a new-epoch op inside a

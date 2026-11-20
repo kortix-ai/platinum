@@ -31,7 +31,24 @@ const (
 	FEvents  byte = 25 // metad → client: Events
 	FResync  byte = 26 // metad → client: stream gap; drop caches, revalidate
 	FError   byte = 27
+	// FCred (client → metad): Cred, a fresh credential for the session
+	// (sent only to a metad whose HelloOK carried Access). metad answers
+	// FCredOK, or FError and closes when it refuses it.
+	FCred   byte = 29
+	FCredOK byte = 30 // metad → client: Access (the session's scope now)
 )
+
+// Cred: an in-band credential refresh.
+type Cred struct {
+	Cred string `json:"cred"`
+}
+
+// Access: the scope metad holds a session to (package access).
+type Access struct {
+	Mode  string `json:"m"`   // "ro" | "rw"
+	Exp   int64  `json:"exp"` // unix s: metad ends the session then unless refreshed
+	Nonce string `json:"n"`   // the credential's nonce
+}
 
 type Hello struct {
 	Volume    string `json:"volume"`
@@ -58,6 +75,10 @@ type Hello struct {
 	All          bool     `json:"all,omitempty"`
 	Interest     []uint64 `json:"interest,omitempty"`      // cached records
 	InterestDirs []uint64 `json:"interest_dirs,omitempty"` // dirs with cached dentries/listings
+	// Cred: the control plane's credential scoping this client's host to
+	// Volume (package access). A metad that checks credentials refuses a
+	// hello without one, or with one for another host or volume.
+	Cred string `json:"cred,omitempty"`
 }
 
 type HelloOK struct {
@@ -71,6 +92,10 @@ type HelloOK struct {
 	// (a catch-up read of the log) do not widen that set, so such a client
 	// must not catch up by diff: it drops its caches instead.
 	Filtered bool `json:"flt,omitempty"`
+	// Access: metad checked the hello's credential and holds the session to
+	// this scope; the client refreshes it with FCred before Exp. Absent: no
+	// credential was checked (FCred must not be sent).
+	Access *Access `json:"acc,omitempty"`
 }
 
 // Inode is the attribute record (FDB ("i", ino)). Inline holds file bytes when

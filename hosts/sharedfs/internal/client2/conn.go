@@ -42,6 +42,7 @@ type conn struct {
 	lastRecv atomic.Int64 // unix ns of the last frame read (health.go)
 	// batchMark: the server marks lease-batch events (HelloOK.BatchMark)
 	batchMark atomic.Bool
+	credSent  string // the credential the live connection was given (wmu)
 }
 
 type call struct {
@@ -86,6 +87,7 @@ func (k *conn) dial() error {
 	from := k.stamp.Load().(string)
 	h := wire2.Hello{Volume: cfg.Vol, ClientID: cfg.ID, Epoch: k.c.epoch, Create: true, Subscribe: true, FromStamp: from}
 	h.Interest, h.InterestDirs = k.c.interestSnapshot()
+	h.Cred = k.c.cred()
 	if err := wire.WriteFrame(bw, wire2.FHello, h); err == nil {
 		err = bw.Flush()
 	}
@@ -122,6 +124,7 @@ func (k *conn) dial() error {
 
 	k.wmu.Lock()
 	k.hello = ok
+	k.credSent = h.Cred
 	k.batchMark.Store(ok.BatchMark)
 	k.nc, k.bw = nc, bw
 	k.gen++
@@ -152,6 +155,9 @@ func (k *conn) dial() error {
 	}
 	k.cur = addr
 	k.c.logf("connected metad=%s vol=%s from=%q head=%s resent=%d epoch=%s", addr, cfg.Vol, from, ok.Head, len(re), k.c.epoch)
+	if ok.Access != nil {
+		k.c.credApplied(*ok.Access)
+	}
 	go k.reader(br, gen)
 	return nil
 }
@@ -258,6 +264,11 @@ func (k *conn) reader(br *bufio.Reader, gen int) {
 			json.Unmarshal(js, &em)
 			k.broken(gen, fmt.Errorf("metad error: %s", em.Error))
 			return
+		case wire2.FCredOK:
+			var a wire2.Access
+			if json.Unmarshal(js, &a) == nil {
+				k.c.credApplied(a)
+			}
 		case wire2.FHelloOK:
 		default:
 			k.c.logf("unknown frame %d", typ)
