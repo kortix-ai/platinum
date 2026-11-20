@@ -40,7 +40,7 @@ func (c *Client) openPublisher() {
 		seen := make(map[*fileData]time.Time, len(since))
 		for _, fd := range files {
 			fd.mu.Lock()
-			due := fd.writers > 0 && fd.isDirty() && !fd.lost && !fd.gone && !fd.pubRunning && len(fd.dirty) <= openPubMaxChunks
+			due := fd.writers > 0 && fd.isDirty() && !fd.lost && !fd.gone && !fd.pubRunning && !fd.mergeRunning && len(fd.dirty) <= openPubMaxChunks
 			fd.mu.Unlock()
 			if !due {
 				continue

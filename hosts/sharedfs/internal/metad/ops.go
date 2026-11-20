@@ -26,6 +26,8 @@ type Volume struct {
 	name string
 	k    *keys
 
+	merges sync.Map // *wire2.Req -> *mergeMemo: merge publishes in flight, premerged (merge.go)
+
 	inoMu   sync.Mutex
 	inoNext uint64
 	inoEnd  uint64
@@ -263,6 +265,10 @@ func (v *Volume) DoAt(cid, ep string, at []byte, req *wire2.Req) *wire2.Resp {
 	var resp *wire2.Resp
 	var attempts int
 	ok := false
+	if at == nil && req.Op == wire2.OPublish && req.Merge {
+		v.merges.Store(req, v.premerge(cid, ep, req))
+		defer v.merges.Delete(req)
+	}
 	if at == nil && hotEligible(req) {
 		resp, attempts, ok = v.hotDo(cid, ep, req)
 	}
@@ -1142,6 +1148,9 @@ func (c *txc) setChunk(ino, ver uint64, idx int, sha string) {
 
 func (c *txc) publish() (*wire2.Resp, error) {
 	r := c.req
+	if r.Merge {
+		return c.mergeOne() // applies to the current version (merge.go)
+	}
 	iF := c.vget(kI, r.Ino)
 	in := c.inodeF(iF)
 	if in == nil {
