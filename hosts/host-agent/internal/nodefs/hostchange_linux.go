@@ -2,7 +2,6 @@ package nodefs
 
 import (
 	"path"
-	"path/filepath"
 	"strings"
 )
 
@@ -24,9 +23,8 @@ func (h *Hub) Changed(root string, paths []string) {
 	if h == nil || len(paths) == 0 {
 		return
 	}
-	key := filepath.Clean(root)
 	h.mu.Lock()
-	g := h.groups[key]
+	g := h.groups[h.canonLocked(root)]
 	h.mu.Unlock()
 	if g == nil {
 		return

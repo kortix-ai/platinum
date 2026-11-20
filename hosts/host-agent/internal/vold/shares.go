@@ -311,6 +311,29 @@ func (s *Shares) End(req ShareCloseReq) (int, error) {
 	return 0, errors.New("vold shares: close needs a peer or a root")
 }
 
+// ShareRerootReq moves the sessions of the root From onto To (Shares.Reroot).
+type ShareRerootReq struct {
+	From   string `json:"from"`
+	To     string `json:"to"`
+	WaitMs int64  `json:"waitMs,omitempty"`
+}
+
+// Reroot moves every session served from from onto to, a mount of the same
+// files (a shared volume's new client taking over from the old one): the
+// guests keep their mounts, sessions, handles and caches, and every op from
+// then on is served from to (nodefs.Hub.Reroot). Grants that still name
+// from, or already name to, serve the same sessions.
+func (s *Shares) Reroot(req ShareRerootReq) (nodefs.RerootStats, error) {
+	if !filepath.IsAbs(req.From) || !filepath.IsAbs(req.To) {
+		return nodefs.RerootStats{}, errors.New("vold shares: reroot needs absolute from and to")
+	}
+	wait := time.Duration(req.WaitMs) * time.Millisecond
+	if wait <= 0 {
+		wait = 10 * time.Second
+	}
+	return s.hub.Reroot(req.From, req.To, wait)
+}
+
 // CloseRoot ends every session served from root (a replica about to be
 // unmounted).
 func (s *Shares) CloseRoot(root string, wait time.Duration) int {
@@ -590,6 +613,18 @@ func (s *Shares) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"closed": n})
+	case p == "shares/reroot" && r.Method == http.MethodPost:
+		var req ShareRerootReq
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		st, err := s.Reroot(req)
+		if err != nil {
+			writeJSON(w, 400, rpcError{Error: err.Error(), Code: "bad_request"})
+			return
+		}
+		writeJSON(w, 200, st)
 	case p == "shares/observe" && r.Method == http.MethodGet:
 		s.observe(w, r)
 	case p == "shares/writing" && r.Method == http.MethodPost:
@@ -655,6 +690,15 @@ func (c *Client) ShareClose(ctx context.Context, req ShareCloseReq) (int, error)
 	}
 	err := c.do(ctx, http.MethodPost, "shares/close", req, &out)
 	return out.Closed, err
+}
+
+// ShareReroot moves the sessions of one root onto another (Shares.Reroot).
+// A daemon built before it answers ErrNotFound: its sessions cannot move,
+// so the caller keeps serving from the old root.
+func (c *Client) ShareReroot(ctx context.Context, req ShareRerootReq) (nodefs.RerootStats, error) {
+	var out nodefs.RerootStats
+	err := c.do(ctx, http.MethodPost, "shares/reroot", req, &out)
+	return out, err
 }
 
 // ShareChanged pushes host-side changes to the guests of root (Shares.Changed).

@@ -87,14 +87,23 @@ func (n *node) withFd(fn func(fd int, st *syscall.Stat_t) syscall.Errno) syscall
 // withFdNote is withFd; note false leaves logging a mismatch to the caller
 // (Getattr, which may still answer from a handle or the name's new file).
 func (n *node) withFdNote(note bool, fn func(fd int, st *syscall.Stat_t) syscall.Errno) syscall.Errno {
+	r := n.s.rootGet()
+	defer r.put()
+	return n.withFdAt(r, note, fn)
+}
+
+// withFdAt is withFdNote resolving from the root r (held by the caller):
+// an op on two nodes resolves both on the same mount, whatever a Reroot
+// does meanwhile.
+func (n *node) withFdAt(r *rootRef, note bool, fn func(fd int, st *syscall.Stat_t) syscall.Errno) syscall.Errno {
 	var st syscall.Stat_t
 	if n.IsRoot() {
-		if err := syscall.Fstat(n.s.rootFd, &st); err != nil {
+		if err := syscall.Fstat(r.fd, &st); err != nil {
 			return fs.ToErrno(err)
 		}
-		return fn(n.s.rootFd, &st)
+		return fn(r.fd, &st)
 	}
-	fd, err := unix.Openat2(n.s.rootFd, n.rel(), &unix.OpenHow{
+	fd, err := unix.Openat2(r.fd, n.rel(), &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
 		Resolve: resolveFlags,
 	})
@@ -135,7 +144,14 @@ func generation(fd int) uint64 {
 
 // withDir is withFd for a node that must be a directory.
 func (n *node) withDir(fn func(dfd int) syscall.Errno) syscall.Errno {
-	return n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+	r := n.s.rootGet()
+	defer r.put()
+	return n.withDirAt(r, fn)
+}
+
+// withDirAt is withDir resolving from the root r (withFdAt).
+func (n *node) withDirAt(r *rootRef, fn func(dfd int) syscall.Errno) syscall.Errno {
+	return n.withFdAt(r, true, func(fd int, st *syscall.Stat_t) syscall.Errno {
 		if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 			return syscall.ENOTDIR
 		}
@@ -277,7 +293,9 @@ func (n *node) replaced() bool {
 	if n.IsRoot() {
 		return false
 	}
-	fd, err := unix.Openat2(n.s.rootFd, n.rel(), &unix.OpenHow{
+	r := n.s.rootGet()
+	defer r.put()
+	fd, err := unix.Openat2(r.fd, n.rel(), &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
 		Resolve: resolveFlags,
 	})
@@ -358,6 +376,10 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	if n.s.opts.ReadOnly && (flags&syscall.O_ACCMODE != syscall.O_RDONLY || flags&syscall.O_TRUNC != 0) {
 		return nil, 0, syscall.EROFS
 	}
+	// The root stays referenced until the handle is in the session's table,
+	// so a Reroot that waits for the old root's ops finds it there.
+	r := n.s.rootGet()
+	defer r.put()
 	var fh *file
 	keep := false
 	var errno syscall.Errno
@@ -395,7 +417,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 			if err != nil {
 				return fs.ToErrno(err)
 			}
-			fh = newFile(n, hfd, flags)
+			fh = newFile(n, hfd, r, flags)
 			if flags&syscall.O_APPEND == 0 {
 				// The stamp is the file's before an O_TRUNC: the truncation
 				// changes it, and the next open drops what this one cached.
@@ -431,7 +453,9 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 // cannot block, checks the type, and then clears O_NONBLOCK if the guest
 // did not ask for it. Device nodes cannot be made in a share (Mknod).
 func (n *node) openByName(flags uint32, st *syscall.Stat_t) (int, error) {
-	fd, err := unix.Openat2(n.s.rootFd, n.rel(), &unix.OpenHow{
+	r := n.s.rootGet()
+	defer r.put()
+	fd, err := unix.Openat2(r.fd, n.rel(), &unix.OpenHow{
 		Flags:   uint64(hostOpenFlags(flags) | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY),
 		Resolve: resolveFlags,
 	})
@@ -477,7 +501,9 @@ func (n *node) withNamed(ctx context.Context, fn func(fd int, st *syscall.Stat_t
 	if n.IsRoot() {
 		return n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno { return fn(fd, st, false) })
 	}
-	fd, err := unix.Openat2(n.s.rootFd, n.rel(), &unix.OpenHow{
+	r := n.s.rootGet()
+	defer r.put()
+	fd, err := unix.Openat2(r.fd, n.rel(), &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
 		Resolve: resolveFlags,
 	})
@@ -662,7 +688,12 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	}
 	var ch *fs.Inode
 	var fh *file
-	errno := n.withDir(func(dfd int) syscall.Errno {
+	r := n.s.rootGet() // until the handle is in the table (Open)
+	defer r.put()
+	errno := n.withFd(func(dfd int, dst *syscall.Stat_t) syscall.Errno {
+		if dst.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+			return syscall.ENOTDIR
+		}
 		// O_NONBLOCK: if a hostile guest raced a FIFO into this name, the
 		// open must not park a server thread; the type check rejects it.
 		hfd, err := unix.Openat(dfd, name, hostOpenFlags(flags)|int(flags&syscall.O_EXCL)|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, mode&07777)
@@ -674,7 +705,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 			unix.Close(hfd)
 			return fs.ToErrno(err)
 		}
-		if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Dev != n.s.rootDev {
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Dev != dst.Dev {
 			unix.Close(hfd)
 			return syscall.EACCES
 		}
@@ -692,7 +723,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 		// The handle belongs to the new file's node, not the directory's:
 		// its invalidations and its reopen after dormancy use that path.
 		cn := ch.Operations().(*node)
-		fh = newFile(cn, hfd, flags)
+		fh = newFile(cn, hfd, r, flags)
 		if flags&syscall.O_APPEND == 0 {
 			fh.hold, _, _ = cn.cache.opened(&st, false)
 		}
@@ -777,11 +808,13 @@ func (n *node) Link(ctx context.Context, target fs.InodeEmbedder, name string, o
 		return nil, syscall.EINVAL
 	}
 	var ch *fs.Inode
-	errno := t.withFd(func(tfd int, st *syscall.Stat_t) syscall.Errno {
+	r := n.s.rootGet()
+	defer r.put()
+	errno := t.withFdAt(r, true, func(tfd int, st *syscall.Stat_t) syscall.Errno {
 		if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
 			return syscall.EPERM
 		}
-		return n.withDir(func(dfd int) syscall.Errno {
+		return n.withDirAt(r, func(dfd int) syscall.Errno {
 			// AT_EMPTY_PATH links the O_PATH fd's inode itself, which is
 			// one the guest reached inside its own root.
 			if err := unix.Linkat(tfd, "", dfd, name, unix.AT_EMPTY_PATH); err != nil {
@@ -832,8 +865,10 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	if !validName(name) || !validName(newName) || flags&unix.RENAME_WHITEOUT != 0 {
 		return syscall.EINVAL
 	}
-	errno := n.withDir(func(odfd int) syscall.Errno {
-		return np.withDir(func(ndfd int) syscall.Errno {
+	r := n.s.rootGet()
+	defer r.put()
+	errno := n.withDirAt(r, func(odfd int) syscall.Errno {
+		return np.withDirAt(r, func(ndfd int) syscall.Errno {
 			return fs.ToErrno(unix.Renameat2(odfd, name, ndfd, newName, uint(flags)))
 		})
 	})
@@ -868,6 +903,8 @@ func (n *node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 func (n *node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	var d *dirStream
 	var fuseFlags uint32
+	r := n.s.rootGet() // until the stream is in the table (Open)
+	defer r.put()
 	errno := n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
 		if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 			return syscall.ENOTDIR
@@ -899,7 +936,7 @@ func (n *node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, 
 
 func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 	var st syscall.Statfs_t
-	if err := syscall.Fstatfs(n.s.rootFd, &st); err != nil {
+	if err := n.s.withRoot(func(fd int, _ uint64) error { return syscall.Fstatfs(fd, &st) }); err != nil {
 		return fs.ToErrno(err)
 	}
 	out.FromStatfsT(&st)
