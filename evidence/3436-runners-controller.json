@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-controller",
   "pr": 3436,
-  "commit": "b722be5b091f476d3db8442ede8379b52f09ee6e",
+  "commit": "df5def0bc90735fc4eeee1f11d976844aca19642",
   "claim": "A queued runner job now gets one runner VM from the controller, or, when its label cannot run here, one recorded refusal with the reason (0 before, 1 per job after).",
   "metrics": [
     {
@@ -51,17 +51,24 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "b722be5b091f476d3db8442ede8379b52f09ee6e",
+      "commit": "df5def0bc90735fc4eeee1f11d976844aca19642",
       "result": "pass",
       "detail": "no migration in this PR (0192 is #3446's); typecheck exit 0; migration index lint clean over 271 files at the time; the test files above pass",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit4 bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
     },
     {
       "kind": "ci",
-      "commit": "b722be5b091f476d3db8442ede8379b52f09ee6e",
+      "commit": "df5def0bc90735fc4eeee1f11d976844aca19642",
       "result": "pass",
       "detail": "rebased onto main 3cc6169e8 with the stack below (migrations now 0191 and 0192, none in this PR): migrate applied 184 entries on a fresh database, typecheck exit 0, migration lint clean over 272 files, every runner test file passes incl. controller.int 8/8 and vm.test 3/3",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_mig3 bun run db:migrate && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "df5def0bc90735fc4eeee1f11d976844aca19642",
+      "result": "pass",
+      "detail": "rebased onto the re-measured read side (#3446, migrations 0193 and 0194): fresh database migrated through 0194, assert-journal-applied clean, re-migrate no-op, db:gen no changes, migration lint clean (276); typecheck exit 0; controller.int 8/8, vm 3/3, runnersWebhook.int 10/10, runnersHistory.int 5/5, runners.int 5/5, each file in its own process",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3436 bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
     }
   ],
   "not_measured": [
