@@ -179,13 +179,7 @@ func (c *Client) dirNlink(ino uint64) uint32 {
 	if d == nil || !d.complete {
 		return 0
 	}
-	n := uint32(2)
-	for name, e := range d.ents {
-		if e.Type == "d" && !isTrashName(name) {
-			n++
-		}
-	}
-	return n
+	return uint32(2 + d.subdirs)
 }
 
 // ---------------- directory listing ----------------

@@ -556,7 +556,7 @@ func (c *Client) loadDir1(dir uint64) syscall.Errno {
 		c.putInodeL(dir, &cp)
 	}
 	for i, e := range all {
-		dc.ents[e.Name] = e
+		dc.set(e.Name, e)
 		if old := c.inodes[e.Ino]; old == nil || old.Ver <= inodes[i].Ver { // never an older record over a newer one
 			in := *inodes[i]
 			c.putInodeL(e.Ino, &in)

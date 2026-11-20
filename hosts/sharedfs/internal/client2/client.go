@@ -141,11 +141,36 @@ type dirc struct {
 	// listing (posix.go listCache) is keyed by this dirc and its ver, so a
 	// change to one dir never invalidates another dir's listing.
 	ver uint64
+	// subdirs: entries of type "d" in ents, trash dirs left out (dirNlink).
+	// Kept by set and del, so a dir's link count costs nothing to answer
+	// however many entries it has: every create's reply carries it.
+	subdirs int
 }
 
-func (d *dirc) set(name string, e wire2.Dirent) { d.ents[name] = e; d.ver++ }
-func (d *dirc) del(name string)                 { delete(d.ents, name); d.ver++ }
-func (d *dirc) incomplete()                     { d.complete = false; d.ver++ }
+func subdirEnt(name string, e wire2.Dirent) bool { return e.Type == "d" && !isTrashName(name) }
+
+func (d *dirc) set(name string, e wire2.Dirent) {
+	if old, ok := d.ents[name]; ok && subdirEnt(name, old) {
+		d.subdirs--
+	}
+	if subdirEnt(name, e) {
+		d.subdirs++
+	}
+	d.ents[name] = e
+	d.ver++
+}
+
+func (d *dirc) del(name string) {
+	if old, ok := d.ents[name]; ok {
+		if subdirEnt(name, old) {
+			d.subdirs--
+		}
+		delete(d.ents, name)
+	}
+	d.ver++
+}
+
+func (d *dirc) incomplete() { d.complete = false; d.ver++ }
 
 type Client struct {
 	cfg   Config
