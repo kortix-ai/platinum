@@ -77,6 +77,9 @@ type fileData struct {
 	flights   []*mflight
 	mergeCond *sync.Cond
 	bgRun     int // background merge publishers running (merge.go)
+	// known: chunks the cache holds as these names (whole chunks a merge
+	// publish sent), kept present when the list is next read (ensureShas)
+	known map[int]string
 	// grown: the size an unpublished truncate that only extended the file
 	// set (no sizeDirty: it is not a rewrite). A rebase keeps at least it.
 	grown     int64
@@ -474,10 +477,12 @@ func (fd *fileData) ensureShas() error {
 			continue
 		}
 		if i >= len(fd.shas) || i >= len(fd.oldShas) || fd.oldShas[i] != fd.shas[i] {
-			fd.present[i] = false
+			if s, ok := fd.known[i]; !ok || i >= len(fd.shas) || s != fd.shas[i] {
+				fd.present[i] = false
+			}
 		}
 	}
-	fd.oldShas, fd.oldLeaves = nil, nil
+	fd.oldShas, fd.oldLeaves, fd.known = nil, nil, nil
 	return nil
 }
 

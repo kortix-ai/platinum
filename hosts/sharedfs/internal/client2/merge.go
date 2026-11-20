@@ -478,6 +478,12 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		return errno
 	}
 	in := r.Inode
+	names := map[int]string{}
+	for _, e := range ents {
+		if !e.M {
+			names[e.I] = e.S
+		}
+	}
 	for i := range pub {
 		if m := fd.wlast[i]; m.seq <= snapSeq {
 			delete(fd.dirty, i)
@@ -486,6 +492,12 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			delete(fd.wlast, i)
 			if i < len(fd.present) {
 				fd.present[i] = full[i] // a delta chunk is the merged one now: fetched again on read
+			}
+			if full[i] {
+				if fd.known == nil {
+					fd.known = map[int]string{}
+				}
+				fd.known[i] = names[i] // the version names exactly these bytes
 			}
 		} else if !full[i] {
 			if fd.unfilled == nil {
