@@ -422,7 +422,7 @@ func TestPtGuardShedsTheMarkedProcessFirst(t *testing.T) {
 	cg := "sys/fs/cgroup/"
 	for pid, p := range map[string]struct{ comm, pages, adj, score string }{
 		"77": {"node", "9000000 7340032", "-1000", "0"},
-		"90": {"chromium", "900000 786432", "0", "1186"},  // the browser: 3 GB, unmarked
+		"90": {"chromium", "900000 786432", "0", "1186"},   // the browser: 3 GB, unmarked
 		"91": {"chromium", "900000 131072", "500", "1508"}, // a light tab
 		"92": {"chromium", "900000 262144", "500", "1516"}, // the heaviest tab
 	} {
