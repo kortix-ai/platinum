@@ -65,6 +65,10 @@ func decG(b []byte) (gstate, bool) {
 	return gstate{st: b[0], at: int64(binary.BigEndian.Uint64(b[1:]))}, true
 }
 
+// staleTomb: a tombstone this old belongs to a sweep that stopped (a run
+// tombstones and deletes deleteBatch objects at a time, in minutes).
+const staleTomb = 30 * time.Minute
+
 // errBusy: the sweep is deleting the object right now; retry later.
 var errBusy = errors.New("object is being swept")
 
@@ -138,8 +142,13 @@ func (s *ChunkStore) claim(kind byte, hs []volfmt.SHA) ([]byte, error) {
 			prev[i] = 0
 			if g, ok := decG(must(fs[j])); ok {
 				prev[i] = g.st
-				if g.st == gsTomb {
+				if g.st == gsTomb && now-g.at < staleTomb.Milliseconds() {
 					continue
+				}
+				if g.st == gsTomb {
+					// a sweep that stopped mid-batch: the object may or may
+					// not be gone, so the caller stores it again
+					prev[i] = gsDeleted
 				}
 			}
 			tx.Set(s.f2gKey(kind, hs[i]), encG(gstate{gsClaim, now}))

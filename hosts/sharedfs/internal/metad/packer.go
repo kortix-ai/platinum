@@ -293,10 +293,14 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 		wg.Add(1)
 		go func(b *volfmt.PackBuilder) {
 			defer wg.Done()
-			// metad packs behind every writer: zstd's fastest level keeps
-			// that to a few core seconds per GiB; frames of data that does
-			// not compress are stored bare (the incompressible sample)
-			body, psha, prs := b.FinishAt(zstd.SpeedFastest)
+			// zstd's default level, the level clients compressed chunks at
+			// before: on a toolchain tree (150 MB of files over 64 KiB) it
+			// stores 0.2% less than the old per-chunk objects, fastest 4.5%
+			// more, for ~10% more metad CPU (about 7 core seconds per GiB
+			// of new compressible bytes, cutting and hashing included).
+			// Frames that do not compress are stored bare (the
+			// incompressible sample), so random data costs no zstd pass.
+			body, psha, prs := b.FinishAt(zstd.SpeedDefault)
 			err := s.putRetry(s.s3.objKey(kPacks, psha.String()), body)
 			mu.Lock()
 			defer mu.Unlock()

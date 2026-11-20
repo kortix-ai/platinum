@@ -495,6 +495,13 @@ func (s *ChunkStore) putLocalR(sha string, data []byte, confirmed, inReserve boo
 		return err
 	}
 	if _, err := os.Stat(p); err == nil {
+		if !confirmed && s.kv != nil {
+			// a writer stores what this store already holds (as S3-confirmed,
+			// perhaps long ago): claim it as /chunks/missing would
+			if _, err := s.Missing([]string{sha}); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	if !inReserve && s.diskLow() {

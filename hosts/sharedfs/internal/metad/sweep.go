@@ -513,6 +513,9 @@ func (w *sweeper) sweep() error {
 		l, hl := w.loose[h]
 		if (hr && w.young(r.mtime)) || (hl && w.young(l.mtime)) {
 			w.st.SkippedYoung++
+			if hasRow && g.st == gsTomb {
+				unmark = append(unmark, cand{gkChunk, h, g})
+			}
 			continue
 		}
 		if hasRow && (g.st == gsTomb || (g.st == gsPending && g.at <= w.now.Add(-w.cfg.Confirm).UnixMilli())) {
@@ -616,6 +619,9 @@ func (w *sweeper) sweep() error {
 		}
 		if w.young(o.mtime) {
 			w.st.SkippedYoung++
+			if hasRow && g.st == gsTomb {
+				unmark = append(unmark, cand{gkPack, h, g})
+			}
 			continue
 		}
 		if hasRow && (g.st == gsTomb || (g.st == gsPending && g.at <= w.now.Add(-w.cfg.Confirm).UnixMilli())) {
@@ -804,10 +810,11 @@ func (w *sweeper) trashOne(kind string, h volfmt.SHA, o listed) error {
 	return nil
 }
 
+// deleteBatch: candidates are tombstoned and deleted this many at a time,
+// so a tombstone lives for one batch's deletes (a few minutes at most).
+const deleteBatch = 500
+
 func (w *sweeper) deleteChunks(cs []cand, deleted map[volfmt.SHA]bool) error {
-	if len(cs) == 0 {
-		return nil
-	}
 	if w.cfg.DryRun {
 		w.st.Deleted += len(cs)
 		for _, c := range cs {
@@ -815,65 +822,99 @@ func (w *sweeper) deleteChunks(cs []cand, deleted map[volfmt.SHA]bool) error {
 		}
 		return nil
 	}
-	cs, err := w.tomb(cs)
-	if err != nil {
-		return err
-	}
-	var done []cand
-	for _, c := range cs {
-		moved := false
-		for _, k := range []struct {
-			kind string
-			m    map[volfmt.SHA]listed
-		}{{kRecipes, w.recipes}, {kLoose, w.loose}} {
-			if o, ok := k.m[c.h]; ok {
-				if err := w.trashOne(k.kind, c.h, o); err != nil {
-					if errors.Is(err, errMoved) {
-						moved = true
-						continue
+	for a := 0; a < len(cs); a += deleteBatch {
+		part, err := w.tomb(cs[a:min(a+deleteBatch, len(cs))])
+		if err != nil {
+			return err
+		}
+		var done, moved []cand
+		for _, c := range part {
+			mv := false
+			for _, k := range []struct {
+				kind string
+				m    map[volfmt.SHA]listed
+			}{{kRecipes, w.recipes}, {kLoose, w.loose}} {
+				if o, ok := k.m[c.h]; ok {
+					if err := w.trashOne(k.kind, c.h, o); err != nil {
+						if errors.Is(err, errMoved) {
+							mv = true
+							continue
+						}
+						return err
 					}
-					return err
 				}
 			}
+			if mv {
+				moved = append(moved, c)
+				continue
+			}
+			deleted[c.h] = true
+			done = append(done, c)
+			w.st.Deleted++
 		}
-		if moved {
-			continue
+		if err := w.untomb(moved); err != nil {
+			return err
 		}
-		deleted[c.h] = true
-		done = append(done, c)
-		w.st.Deleted++
+		if err := w.markDeleted(done, true); err != nil {
+			return err
+		}
 	}
-	return w.markDeleted(done, true)
+	return nil
 }
 
 func (w *sweeper) deletePacks(cs []cand) error {
-	if len(cs) == 0 {
-		return nil
-	}
 	if w.cfg.DryRun {
 		w.st.DeletedPacks += len(cs)
 		return nil
 	}
-	cs, err := w.tomb(cs)
-	if err != nil {
-		return err
-	}
-	var done []cand
-	for _, c := range cs {
-		pieces, ferr := w.packPieces(c.h)
-		if err := w.trashOne(kPacks, c.h, w.packs[c.h]); err != nil {
-			if errors.Is(err, errMoved) {
-				continue
-			}
+	for a := 0; a < len(cs); a += deleteBatch {
+		part, err := w.tomb(cs[a:min(a+deleteBatch, len(cs))])
+		if err != nil {
 			return err
 		}
-		if ferr == nil {
-			w.cs.catalogDrop(c.h, pieces)
+		var done, moved []cand
+		for _, c := range part {
+			pieces, ferr := w.packPieces(c.h)
+			if err := w.trashOne(kPacks, c.h, w.packs[c.h]); err != nil {
+				if errors.Is(err, errMoved) {
+					moved = append(moved, c)
+					continue
+				}
+				return err
+			}
+			if ferr == nil {
+				w.cs.catalogDrop(c.h, pieces)
+			}
+			done = append(done, c)
+			w.st.DeletedPacks++
 		}
-		done = append(done, c)
-		w.st.DeletedPacks++
+		if err := w.untomb(moved); err != nil {
+			return err
+		}
+		if err := w.markDeleted(done, false); err != nil {
+			return err
+		}
 	}
-	return w.markDeleted(done, false)
+	return nil
+}
+
+// untomb clears the tombstones of objects the run did not delete after all.
+func (w *sweeper) untomb(cs []cand) error {
+	if w.cfg.DryRun || len(cs) == 0 {
+		return nil
+	}
+	return inParts(len(cs), 1000, func(a, b int) error {
+		_, _, _, err := w.kv.Update(func(tx Tx) (any, error) {
+			for _, c := range cs[a:b] {
+				key := w.cs.f2gKey(c.kind, c.h)
+				if g, ok := decG(must(tx.Get(key))); ok && g.st == gsTomb {
+					tx.Clear(key)
+				}
+			}
+			return nil, nil
+		})
+		return err
+	})
 }
 
 // markDeleted records the deletions (and drops deleted recipes' rows).

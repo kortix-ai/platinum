@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
+	"github.com/kortix-ai/platinum/hosts/volfmt"
 )
 
 // s3Env: a metad on memKV with the S3 tier on a fake bucket (bucket bkt,
@@ -181,6 +182,29 @@ func TestSweepTombstoneHoldsUpload(t *testing.T) {
 		return nil, nil
 	})
 	waitFor(t, "upload after the delete", func() bool { return cs.pending.Load() == 0 && e.recipeIn(f, shaHex(b)) })
+}
+
+// A tombstone left by a sweep that stopped does not hold writers for good:
+// past staleTomb a claim takes the row and reports the object as gone, so
+// the writer stores it again.
+func TestClaimOverStaleTombstone(t *testing.T) {
+	e, _ := s3Env(t)
+	cs := e.s.chunks
+	h := mustSHA(shaHex([]byte("stale")))
+	set := func(at time.Time) {
+		e.kv.Update(func(tx Tx) (any, error) {
+			tx.Set(cs.f2gKey(gkChunk, h), encG(gstate{gsTomb, at.UnixMilli()}))
+			return nil, nil
+		})
+	}
+	set(time.Now())
+	if prev, err := cs.claim(gkChunk, []volfmt.SHA{h}); err != nil || prev[0] != gsTomb {
+		t.Fatalf("fresh tombstone: %v %v", prev, err)
+	}
+	set(time.Now().Add(-staleTomb - time.Minute))
+	if prev, err := cs.claim(gkChunk, []volfmt.SHA{h}); err != nil || prev[0] != gsDeleted {
+		t.Fatalf("stale tombstone: %v %v", prev, err)
+	}
 }
 
 // Migration: a file whose chunk is a loose object of the old layout keeps
