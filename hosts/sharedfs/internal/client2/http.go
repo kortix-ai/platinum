@@ -318,3 +318,9 @@ func (s *store) fetchInto(ctx context.Context, fd *os.File, chunks []string) (in
 	wg.Wait()
 	return total.Load(), firstErr
 }
+
+// putWidth: chunk PUTs one upload keeps in flight (the transport's
+// MaxConnsPerHost). With -durability s3 or peer a PUT is answered only once
+// the chunk is in S3 or on the second metad, ~60 ms for 1 MiB, so 8 in
+// flight capped an fsync near 80 MiB/s; 64 keep S3 at its aggregate rate.
+const putWidth = 64

@@ -5063,7 +5063,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A create that does not commit gives the reservation back (below and in
     // the finally); one a crash strands is reclaimed by the reconciler, which
     // recomputes every host's allocation from its live sandboxes each cycle.
-    const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);
+    const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !tpl.hostId;
     // Plain required block mounts and optional share "node" requests on block
     // volumes (they run private) skip consulting the placed host. The
     // unchanged pass still owns its child scope, timeout probes, writer locks
@@ -5428,16 +5428,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let pinnedHostId: string | null = worker !== null ? await workerFleetHost(tx, auth.orgId, worker) : null;
       const workerHost = pinnedHostId !== null;
 
-      // Template host pin: legacy user-built templates store the rootfs on
-      // ONE host (no cross-host replication). If the template has a host_id
-      // set, we MUST schedule there or the boot will fail-start with
-      // "rootfs missing".
-      //
-      // Chunked templates (manifestS3Key != null) intentionally clear
-      // hostId at build-complete time — the rootfs is reachable from S3 by
-      // any host in the same region, so the scheduler is free to place
-      // anywhere. Skip the pin assignment for them.
-      if (tpl.hostId && !tpl.manifestS3Key) {
+      // Template host pin: a template with host_id set is placed on that
+      // host or nowhere. A legacy user-built template stores its rootfs on
+      // ONE host (no cross-host replication) and fails to start elsewhere
+      // with "rootfs missing". A chunked template (manifestS3Key set) has
+      // host_id cleared at build-complete (api/hosts.ts), so it is free; one
+      // that still carries host_id was pinned on purpose (a host-local copy)
+      // and is honoured the same way.
+      if (tpl.hostId) {
         if (pinnedHostId && pinnedHostId !== tpl.hostId) {
           outcome = { kind: 'no_capacity', pinnedHostId };
           return;
