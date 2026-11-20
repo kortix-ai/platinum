@@ -613,6 +613,18 @@ const HeartbeatBody = z.object({
   volChunkV: z.number().int().min(0).max(1_000_000).optional(),
   // Shared volumes: the host runs the shared-volume client (vol/sharedfs.ts).
   sharedfsV: z.number().int().min(0).max(1_000_000).optional(),
+  // Shared-volume client health (host-agent sharedfs_health.go), read by
+  // alert-cron (sharedfsHealth.ts): restarts in the last hour, volumes not
+  // mounted for over a minute, acknowledged ops lost in the last 24 h,
+  // metad reachable from this host.
+  sharedfsHealth: z.object({
+    restarts: z.number().int().min(0).max(1_000_000),
+    unmounted: z.number().int().min(0).max(1_000_000),
+    serving: z.number().int().min(0).max(1_000_000).optional(),
+    lost: z.number().int().min(0).max(1_000_000_000),
+    metadUp: z.boolean(),
+    at: z.number().int().min(0),
+  }).optional(),
   // volume.gateway.convert (vol/convert.ts): 1 once the host runs the format 1
   // to 2 converter. Heartbeat-owned like volPrewarmV.
   volConvertV: z.number().int().min(0).max(1_000_000).optional(),
@@ -2026,7 +2038,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2047,6 +2059,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // A host that stops running the shared-volume client stops being sent shared mounts.
       if (body.sharedfsV !== undefined) md.sharedfsV = body.sharedfsV;
       else if (body.volV !== undefined) delete md.sharedfsV;
+      if (body.sharedfsHealth !== undefined) md.sharedfsHealth = body.sharedfsHealth;
+      else if (body.volV !== undefined) delete md.sharedfsHealth;
       // The same for format 2: a host rolled back to a binary that cannot
       // read chunked blocks must stop being placed format 2 volumes at once.
       if (body.volChunkV !== undefined) md.volChunkV = body.volChunkV;

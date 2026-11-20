@@ -81,6 +81,9 @@ func sharedfsEnabled() bool {
 func sharedfsBeatFields(body map[string]any) {
 	if sharedfsEnabled() {
 		body["sharedfsV"] = sharedfsV
+		if h := sharedfsHealthBeat(); h != nil {
+			body["sharedfsHealth"] = h // sharedfs_health.go
+		}
 	} else {
 		body["sharedfsV"] = 0
 	}
@@ -214,7 +217,16 @@ func sharedfsReady(ctx context.Context, volumeID string) error {
 func sharedfsStart(volumeID string) error {
 	sharedfsMu.Lock()
 	defer sharedfsMu.Unlock()
-	return sharedfsStartSlot(volumeID, sharedfsCurrent(volumeID))
+	slot := sharedfsCurrent(volumeID)
+	if sharedfsMounted(sharedfsSlotRoot(volumeID, slot)) || sharedfsSlotAlive(volumeID, slot) > 0 {
+		sharedfsNoteServing(volumeID)
+		return nil
+	}
+	if err := sharedfsStartSlot(volumeID, slot); err != nil {
+		return err
+	}
+	sharedfsNoteStart(volumeID)
+	return nil
 }
 
 // sharedfsStartSlot starts a client in the slot (sharedfsMu held).
@@ -383,6 +395,7 @@ func sharedfsReconcile() {
 		}
 		sharedfsHandoverIfStale(v)
 	}
+	sharedfsMeasure(want)
 }
 
 // sharedfsKick asks the supervisor to reconcile soon (a registry change).
@@ -396,6 +409,9 @@ func sharedfsKick() {
 // startSharedfsSupervisor reconciles on every registry change and every 30 s
 // (a client that exited is started again while it is wanted, and one whose
 // binary was replaced hands its volume over to a new one).
+//
+// The heartbeat carries the host's restarts and unmounted volumes
+// (sharedfs_health.go), which alert-cron pages on.
 //
 // TODO(sharedfs): back off a client that keeps exiting, and report its state
 // per attachment to the control plane (volReport) instead of only logging.

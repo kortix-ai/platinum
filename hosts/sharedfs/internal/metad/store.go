@@ -684,7 +684,13 @@ func (s *ChunkStore) Stats() map[string]int64 {
 	s.mu.Lock()
 	used, n := s.used, int64(len(s.ents))
 	s.mu.Unlock()
+	low := int64(0)
+	if s.diskLow() {
+		low = 1
+	}
 	return map[string]int64{"puts": s.puts.Load(), "peer_puts": s.peerPuts.Load(), "peer_fails": s.peerFails.Load(),
+		// the chunk dir's disk: alerting warns before the reserve refuses new chunks (disk_low 1)
+		"disk_free": int64(s.disk.free.Load()), "disk_total": int64(s.disk.total.Load()), "disk_low": low,
 		"peer_gets": s.peerGets.Load(), "local_gets": s.gets.Load(), "local_bytes": used, "local_chunks": n,
 		"cache_max": s.cacheMax, "s3_pending": s.pending.Load(), "s3_stuck": s.stuck.Load(), "s3_puts": s.s3Puts.Load(), "s3_put_bytes": s.s3PutBytes.Load(),
 		"s3_retries": s.s3Retries.Load(), "s3_hedges": s3Hedges.Load(), "s3_errors": s.s3Errs.Load(), "s3_gets": s.s3Gets.Load(),
