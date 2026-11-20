@@ -31,6 +31,9 @@ func volKeysTx(tx Tx, prefix, vol string, create bool) (*keys, error) {
 	if !create {
 		return nil, errNoVolume
 	}
+	if must(tx.Get(dropKey(prefix, vol))) != nil {
+		return nil, errVolumeDropped // deleted: its name is never registered again (drop.go)
+	}
 	var n uint64
 	if b := must(tx.Get(vidCounterKey(prefix))); len(b) == 8 {
 		n = binary.BigEndian.Uint64(b)

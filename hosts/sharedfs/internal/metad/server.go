@@ -107,6 +107,8 @@ type Server struct {
 
 	lbc lbCache // list blocks by name (chunklist.go)
 
+	drops dropRuns // drops this metad is running (drop.go)
+
 	keys        *access.Keyring // nil: no credential checked (access.go)
 	requireCred bool            // -allow has "cred": a hello must carry one
 }
@@ -168,6 +170,12 @@ func (s *Server) volumeOpt(name string, create, noHist bool) (*Volume, *wire2.In
 	if !validVolName(name) {
 		return nil, nil, errors.New("bad volume name")
 	}
+	// a deleted volume is never opened again (drop.go); one read per hello
+	if gone, err := volumeDropped(s.kv, s.cfg.Prefix, name); err != nil {
+		return nil, nil, fmt.Errorf("volume %s: %w", name, err)
+	} else if gone {
+		return nil, nil, fmt.Errorf("volume %s: %w", name, errVolumeDropped)
+	}
 	s.mu.Lock()
 	v := s.vols[name]
 	s.mu.Unlock()
@@ -196,6 +204,7 @@ func (s *Server) Serve(opsLn, httpLn net.Listener) {
 	s.lns = append(s.lns, opsLn)
 	go s.trashLoop()
 	go s.gcLoop()
+	go s.dropWatch()
 	if cm, ok := s.kv.(clockMarker); ok {
 		cm.StartClock(s.quit)
 	}
@@ -553,6 +562,7 @@ func (s *Server) httpHandler() http.Handler {
 	mux.HandleFunc("/debug/pprof/symbol", loop(pprof.Symbol))
 	mux.HandleFunc("/debug/pprof/trace", loop(pprof.Trace))
 	s.usageHTTP(mux)
+	s.dropHTTP(mux)
 	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.Stats()) })
 	return mux
 }

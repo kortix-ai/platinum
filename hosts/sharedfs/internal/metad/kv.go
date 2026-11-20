@@ -220,8 +220,17 @@ func (t *memTx) GetRangeRev(begin, end []byte, limit int) RangeFuture {
 func (t *memTx) GetRange(begin, end []byte, limit int) RangeFuture {
 	kv := t.kv
 	kv.sortKeys()
-	m := map[string][]byte{}
 	i := sort.SearchStrings(kv.sorted, string(begin))
+	if limit > 0 && len(t.cleared) == 0 && len(t.write) == 0 {
+		// nothing of this transaction's own to merge: the first limit keys
+		// as stored (a page of a large range without copying all of it)
+		var out []KVPair
+		for ; i < len(kv.sorted) && kv.sorted[i] < string(end) && len(out) < limit; i++ {
+			out = append(out, KVPair{Key: []byte(kv.sorted[i]), Value: append([]byte(nil), kv.data[kv.sorted[i]]...)})
+		}
+		return memRange{out}
+	}
+	m := map[string][]byte{}
 	for ; i < len(kv.sorted) && kv.sorted[i] < string(end); i++ {
 		m[kv.sorted[i]] = kv.data[kv.sorted[i]]
 	}
@@ -421,14 +430,15 @@ func (kv *memKV) commit(t *memTx) []byte {
 			kv.del(string(op.key))
 		case 'r':
 			kv.sortKeys()
-			var ks []string
+			// the keys are one run of the sorted list: cut it out once (one
+			// sortedDel per key copied the list's tail per key)
 			i := sort.SearchStrings(kv.sorted, string(op.key))
-			for ; i < len(kv.sorted) && kv.sorted[i] < string(op.end); i++ {
-				ks = append(ks, kv.sorted[i])
+			j := i
+			for ; j < len(kv.sorted) && kv.sorted[j] < string(op.end); j++ {
+				delete(kv.data, kv.sorted[j])
+				kv.fire(kv.sorted[j])
 			}
-			for _, k := range ks {
-				kv.del(k)
-			}
+			kv.sorted = append(kv.sorted[:i], kv.sorted[j:]...)
 		case 'a':
 			kv.set(string(op.key), leBytes(leInt(kv.data[string(op.key)])+op.delta))
 		case 'm':

@@ -510,10 +510,19 @@ func (v *Volume) fork(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: err.Error()}}, 0
 	}
 	res, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
+		// a source being dropped takes no new fork (drop.go): read here, so a
+		// fork either commits before the drop's mark (and the drop sees its
+		// pin) or is refused
+		if must(tx.Get(dropKey(v.srv.cfg.Prefix, v.name))) != nil {
+			return nil, fail(wire2.ENOENT, "volume %s deleted", v.name)
+		}
 		if _, err := volKeysTx(tx, v.srv.cfg.Prefix, child, false); err == nil {
 			return nil, fail(wire2.EEXIST, "volume %s exists", child)
 		}
 		ck, err := volKeysTx(tx, v.srv.cfg.Prefix, child, true)
+		if errors.Is(err, errVolumeDropped) {
+			return nil, fail(wire2.EEXIST, "volume %s was deleted; its name is not reused", child)
+		}
 		if err != nil {
 			return nil, err
 		}

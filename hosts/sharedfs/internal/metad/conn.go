@@ -34,6 +34,7 @@ type conn struct {
 	recalls  []wire2.Recall
 	credAcks []wire2.Access // FCredOK frames to write (access.go)
 	fatal    string         // the writer sends it as FError and closes
+	fatalCd  string         // its ErrorMsg.Code
 	rwOnce   sync.Once
 	acc      connAccess // the credential's scope (access.go)
 
@@ -188,12 +189,17 @@ func (s *Server) serveConn(nc net.Conn) {
 	if err != nil {
 		log.Printf("metad conn %s hello_failed: %v", nc.RemoteAddr(), err)
 		nc.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		wire.WriteFrame(nc, wire2.FError, wire.ErrorMsg{Error: err.Error()})
+		em := wire.ErrorMsg{Error: err.Error()}
+		if errors.Is(err, errVolumeDropped) {
+			em.Code = wire2.CodeVolumeDeleted
+		}
+		wire.WriteFrame(nc, wire2.FError, em)
 		c.close() // releases a writer admission and a subscription taken before the error
 		return
 	}
 	ok.Access = c.accessOK() // arms the session's expiry
 	defer c.stopAccess()
+	s.conns.Store(nc, c) // its volume's drop finds it (drop.go dropLocalSet)
 	if c.hello.Mux {
 		c.sem = make(chan struct{}, maxInflightMux)
 		s.stats.muxConns.Add(1)
@@ -280,6 +286,19 @@ func (c *conn) close() {
 			c.tail.mu.Unlock()
 		}
 	})
+}
+
+// endDeleted ends the session because its volume was deleted (drop.go):
+// the writer sends FError with CodeVolumeDeleted (replies not yet written
+// are dropped: the client fails those calls) and closes.
+func (c *conn) endDeleted() {
+	c.mu.Lock()
+	if c.fatal == "" {
+		c.fatal, c.fatalCd = "volume "+c.hello.Volume+" deleted", wire2.CodeVolumeDeleted
+	}
+	c.mu.Unlock()
+	c.wake()
+	time.AfterFunc(5*time.Second, c.close) // or a stuck writer is cut off
 }
 
 func (c *conn) wake() {
@@ -470,11 +489,11 @@ func (c *conn) writer(ok *wire2.HelloOK) {
 	// (client2/proof.go), as when the tailer lags the commit.
 	writeResps := func() error {
 		c.mu.Lock()
-		rs, rcs, acks, fatal := c.resps, c.recalls, c.credAcks, c.fatal
+		rs, rcs, acks, fatal, fcode := c.resps, c.recalls, c.credAcks, c.fatal, c.fatalCd
 		c.resps, c.recalls, c.credAcks = nil, nil, nil
 		c.mu.Unlock()
 		if fatal != "" {
-			wire.WriteFrame(bw, wire2.FError, wire.ErrorMsg{Error: fatal})
+			wire.WriteFrame(bw, wire2.FError, wire.ErrorMsg{Error: fatal, Code: fcode})
 			flush()
 			return errors.New(fatal)
 		}
