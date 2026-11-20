@@ -6,6 +6,10 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { objectStorageForFile } from '../test/objectStorage';
 objectStorageForFile();
+// Connecting a bucket seals its credentials with the org-secret keyring
+// (vol/source/service.ts connectSource): a test key unless one is set.
+process.env.PT_SECRETS_ACTIVE_KID ??= 'SFSTEST';
+process.env[`PT_SECRETS_KEY_${process.env.PT_SECRETS_ACTIVE_KID}`] ??= 'cd'.repeat(32);
 
 const { dbTest, intPg, DB_READY } = await import('../test/integration');
 const { cleanupOrg, makeHost, makeOrg } = await import('../test/factories');

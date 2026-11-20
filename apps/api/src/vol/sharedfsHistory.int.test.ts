@@ -3,6 +3,10 @@
 // commit or tag, restore (whole and one path), fork, and the retention pass.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes are available only with object storage configured (config.ts
+// volumesAvailable); a shared volume's files live in metad, not the bucket.
+objectStorageForFile();
 
 const { dbTest, intPg, DB_READY } = await import('../test/integration');
 const { cleanupOrg, makeHost, makeOrg } = await import('../test/factories');
