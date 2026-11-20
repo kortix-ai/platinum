@@ -6,11 +6,19 @@ serves the model from that box, that the model is private (an ungranted org gets
 listed), that a grant opens it, and that removing the entry takes it away again, then restores the
 config and the org's grants exactly as it found them. Needs the target's operator credential
 (meta.admin_key_file): registration is an admin write.
+
+A control plane on the runner's own machine (meta.inference_box = "local": a local CP, no hosts) gets the
+same box as a local process on 127.0.0.1 instead of a sandbox; every assertion is the same.
 """
+import contextlib
 import json
 import os
 import re
 import shlex
+import socket
+import subprocess
+import sys
+import tempfile
 import time
 
 import gutil as g
@@ -24,7 +32,7 @@ SERVED_S = 90     # first answer from the box after the write: one refresh, plus
 
 BOX = r'''
 import http.server, json, sys, time
-MARK, LOG = sys.argv[1], "/tmp/giga-box.jsonl"
+MARK, LOG = sys.argv[1], (sys.argv[3] if len(sys.argv) > 3 else "/tmp/giga-box.jsonl")
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
@@ -127,15 +135,50 @@ def _listed(ctx, model, headers=None):
     return next((m for m in b.get("data") or [] if isinstance(m, dict) and m.get("id") == model), None)
 
 
-def _box_log(ctx, sid):
-    out, _, _ = ctx.exec(sid, "cat /tmp/giga-box.jsonl 2>/dev/null || true", check_rc=False)
+def _parse_log(text):
     rows = []
-    for line in out.splitlines():
+    for line in text.splitlines():
         try:
             rows.append(json.loads(line))
         except ValueError:
             pass
     return rows
+
+
+@contextlib.contextmanager
+def _box(ctx, mark):
+    """The fake GPU box: yields (base URL, a function returning what reached it)."""
+    if ctx.t.meta.get("inference_box") == "local":
+        with tempfile.TemporaryDirectory(prefix="giga-box-") as d:
+            script, log = os.path.join(d, "giga_box.py"), os.path.join(d, "box.jsonl")
+            with open(script, "w") as f:
+                f.write(BOX)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            proc = subprocess.Popen([sys.executable, "-I", script, mark, str(port), log],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                def up():
+                    with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), 1):
+                        return True
+                    return False
+                g.until(up, 20, 0.2, "the local fake box listening")
+                yield f"http://127.0.0.1:{port}/v1", lambda: _parse_log(open(log).read() if os.path.exists(log) else "")
+            finally:
+                proc.terminate()
+                proc.wait(10)
+        return
+    sid = ctx.create(template=ctx.t.meta.get("net_template") or ctx.t.template)
+    g.put_file(ctx, sid, "/root/giga_box.py", BOX.encode())
+    ctx.exec(sid, f"setsid python3 /root/giga_box.py {shlex.quote(mark)} {PORT} </dev/null >/tmp/giga-box.out 2>&1 & sleep 0.3; echo ok", check_rc=False)
+    g.until(lambda: ctx.exec(sid, f"python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {PORT}), 2)' && echo up",
+                             check_rc=False)[0].strip().endswith("up"), 20, 0.5, "the fake box listening")
+    code, ex, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/expose", {"port": PORT, "public": True})
+    url = ex.get("url") if code == 200 and isinstance(ex, dict) else None
+    if not url or "?" in url or not url.startswith("https://"):
+        raise Fail(f"public expose of {PORT} -> {code}: {str(ex)[:200]} (wanted a tokenless https URL)")
+    yield url.rstrip("/") + "/v1", lambda: _parse_log(ctx.exec(sid, "cat /tmp/giga-box.jsonl 2>/dev/null || true", check_rc=False)[0])
 
 
 @check("inference.prototype_model_live", "inference", kind="correctness", cost="light")
@@ -154,16 +197,12 @@ def prototype_model_live(ctx):
 
     mark = re.sub(r"[^a-z0-9]", "", ctx.run_id.lower())[-10:] + format(int(time.time()) % 100000, "05d")
     pid = f"giga-proto-{mark}"
-    sid = ctx.create(template=ctx.t.meta.get("net_template") or ctx.t.template)
-    g.put_file(ctx, sid, "/root/giga_box.py", BOX.encode())
-    ctx.exec(sid, f"setsid python3 /root/giga_box.py {shlex.quote(mark)} {PORT} </dev/null >/tmp/giga-box.out 2>&1 & sleep 0.3; echo ok", check_rc=False)
-    g.until(lambda: ctx.exec(sid, f"python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {PORT}), 2)' && echo up",
-                             check_rc=False)[0].strip().endswith("up"), 20, 0.5, "the fake box listening")
-    code, ex, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/expose", {"port": PORT, "public": True})
-    url = ex.get("url") if code == 200 and isinstance(ex, dict) else None
-    if not url or "?" in url or not url.startswith("https://"):
-        raise Fail(f"public expose of {PORT} -> {code}: {str(ex)[:200]} (wanted a tokenless https URL)")
-    entry = {"id": pid, "name": f"Giga prototype {mark}", "url": url.rstrip("/") + "/v1", "model": BOX_MODEL, "capacity": 2,
+    with _box(ctx, mark) as (base, box_log):
+        _lifecycle(ctx, admin, org, before, mark, pid, base, box_log)
+
+
+def _lifecycle(ctx, admin, org, before, mark, pid, base, box_log):
+    entry = {"id": pid, "name": f"Giga prototype {mark}", "url": base, "model": BOX_MODEL, "capacity": 2,
              "contextLength": 8192, "maxOutputTokens": 256, "price": {"input": 0, "cachedInput": 0, "output": 0}}
     want = f"giga-box:{mark}"
 
@@ -183,7 +222,7 @@ def prototype_model_live(ctx):
             g.until(served, SERVED_S, 2.0, "the prototype served by its box")
         except Fail:
             raise Fail(f"{pid} not served by its box within {SERVED_S} s of the write: last {last}; "
-                       f"the box saw {len(_box_log(ctx, sid))} requests")
+                       f"the box saw {len(box_log())} requests")
         ctx.metric("prototype_first_served_s", round(time.monotonic() - t_put, 1))
         time.sleep(max(0.0, SETTLE_S - (time.monotonic() - t_put)))
 
@@ -229,13 +268,13 @@ def prototype_model_live(ctx):
             _put_protos(ctx, admin, [p for p in _protos(ctx, admin) if isinstance(p, dict) and p.get("id") != pid])
 
     # Removed: no node routes it to the box any more.
-    seen = len(_box_log(ctx, sid))
+    seen = len(box_log())
     time.sleep(SETTLE_S)
     for i in range(3):
         c, b = _chat(ctx, pid, _as(admin))
         if c == 200 and _content(b) == want:
             raise Fail(f"call {i + 1}/3 {SETTLE_S} s after removal was still served by the box")
-    log = _box_log(ctx, sid)
+    log = box_log()
     if len(log) != seen:
         raise Fail(f"the box got {len(log) - seen} requests after {pid} was removed")
     wrong = [r for r in log if r.get("model") != BOX_MODEL]
