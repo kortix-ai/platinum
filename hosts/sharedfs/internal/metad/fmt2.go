@@ -252,51 +252,12 @@ func (c *frameCache) put(id frameID, b []byte) {
 
 // ---- reads ----
 
-// errRetry: an object was missing but put back from the sweep's trash.
-var errRetry = errors.New("restored from trash")
-
-// getRestore reads key, else its trash copy, which it puts back first (as a
-// block volume read does: the sweep restores live trash too).
-func (s *ChunkStore) getRestore(kind, sha string, limit int64) ([]byte, error) {
-	b, err := s.s3.getObject(s.s3.objKey(kind, sha), limit)
-	if !errors.Is(err, ErrNotFound) {
-		return b, err
-	}
-	if cerr := s.s3.copyObject(s.s3.trashKey(kind, sha), s.s3.objKey(kind, sha)); cerr != nil {
+func decodeRecipe(blob []byte) (*volfmt.Recipe, error) {
+	raw, err := volfmt.Decode(blob)
+	if err != nil {
 		return nil, err
 	}
-	s.restored.Add(1)
-	return s.s3.getObject(s.s3.objKey(kind, sha), limit)
-}
-
-// readRecipe returns the decoded recipe of chunk sha (nil, ErrNotFound: the
-// chunk has no recipe).
-func (s *ChunkStore) readRecipe(sha string) (*volfmt.Recipe, error) {
-	blob := s.recipes.get(sha)
-	fromCache := blob != nil
-	if blob == nil {
-		var err error
-		if blob, err = s.getRestore(kRecipes, sha, 4<<20); err != nil {
-			return nil, err
-		}
-		s.recipeGets.Add(1)
-	}
-	raw, err := volfmt.Decode(blob)
-	var rec *volfmt.Recipe
-	if err == nil {
-		rec, err = volfmt.DecodeRecipe(raw)
-	}
-	if err != nil {
-		if fromCache {
-			s.recipes.del(sha)
-			return s.readRecipe(sha)
-		}
-		return nil, fmt.Errorf("recipe %.12s: %w", sha, err)
-	}
-	if !fromCache {
-		s.recipes.put(sha, blob)
-	}
-	return rec, nil
+	return volfmt.DecodeRecipe(raw)
 }
 
 // readPieces fetches the pieces refs name (ranged GETs of their frames,
@@ -392,69 +353,115 @@ func (s *ChunkStore) packRange(pk string, off, n int64) ([]byte, error) {
 }
 
 // fetchS3 reads a chunk's stored form from S3: its recipe and pieces, else
-// its loose object (the old layout).
+// its loose object (the old layout). With the recipe in the local cache a
+// read is the ranged GETs of its frames. Without, the recipe and the loose
+// object are asked for at once (a chunk of a volume written before format
+// 2 has only the latter), so neither layout pays the other's miss. Only
+// when neither exists is the sweep's trash tried (and the object put back).
 func (s *ChunkStore) fetchS3(sha string) ([]byte, error) {
 	if sha == zeroChunk {
 		return rawStored(make([]byte, 1<<20)), nil
 	}
-	var rec *volfmt.Recipe
-	var err error
-	if !s.legacy.has(sha) {
+	if blob := s.recipes.get(sha); blob != nil {
+		b, err := s.assemble(sha, blob)
+		if err == nil || !errors.Is(err, errBadRecipe) {
+			return b, err
+		}
+		s.recipes.del(sha) // a damaged cache file: read S3's
+	}
+	type res struct {
+		b   []byte
+		err error
+	}
+	get := func(kind string, limit int64) res {
+		var r res
 		for i := 0; i < 5; i++ {
-			if rec, err = s.readRecipe(sha); err == nil || !retryable(err) {
+			if r.b, r.err = s.s3.getObject(s.s3.objKey(kind, sha), limit); r.err == nil || !retryable(r.err) {
 				break
 			}
 			time.Sleep(backoff(i))
+		}
+		return r
+	}
+	var rr, lr res
+	if s.legacy.has(sha) {
+		lr = get(kLoose, 64<<20)
+		rr = res{err: ErrNotFound}
+		if errors.Is(lr.err, ErrNotFound) { // moved into format 2 since (rehome)
+			s.legacy.del(sha)
+			rr = get(kRecipes, 4<<20)
 		}
 	} else {
-		err = ErrNotFound
+		lc := make(chan res, 1)
+		go func() { lc <- get(kLoose, 64<<20) }()
+		rr = get(kRecipes, 4<<20)
+		lr = <-lc
 	}
-	if err == nil {
-		buf := make([]byte, volfmt.BlockSize)
-		for i := 0; i < 3; i++ {
-			if err = rec.Assemble(context.Background(), buf, s.readPieces); err == nil || !retryable(err) {
-				break
+	for pass := 0; ; pass++ {
+		if rr.err == nil {
+			s.recipeGets.Add(1)
+			b, err := s.assemble(sha, rr.b)
+			if err == nil {
+				s.recipes.put(sha, rr.b)
 			}
-			time.Sleep(backoff(i))
+			return b, err
 		}
-		if err != nil {
-			return nil, fmt.Errorf("chunk %.12s: %w", sha, err)
+		if lr.err == nil {
+			if !verifies(sha, lr.b) {
+				return nil, errors.New("s3 returned bad chunk")
+			}
+			s.legacy.put(sha)
+			s.s3Gets.Add(1)
+			s.looseGets.Add(1)
+			s.s3GetBytes.Add(int64(len(lr.b)))
+			return lr.b, nil
 		}
-		raw := buf[:recipeLen(rec)]
-		if shaHex(raw) != sha {
-			// a recipe cached from an older write may be damaged: read S3's
-			s.recipes.del(sha)
-			return nil, fmt.Errorf("chunk %.12s: recipe does not assemble its chunk", sha)
+		if !errors.Is(rr.err, ErrNotFound) {
+			return nil, rr.err
 		}
-		s.s3Gets.Add(1)
-		return rawStored(raw), nil
+		if !errors.Is(lr.err, ErrNotFound) {
+			return nil, lr.err
+		}
+		if pass > 0 {
+			return nil, ErrNotFound
+		}
+		// neither: the sweep may have taken it to trash; put it back
+		s.legacy.del(sha)
+		if s.s3.copyObject(s.s3.trashKey(kRecipes, sha), s.s3.objKey(kRecipes, sha)) == nil {
+			s.restored.Add(1)
+			rr = get(kRecipes, 4<<20)
+		} else if s.s3.copyObject(s.s3.trashKey(kLoose, sha), s.s3.objKey(kLoose, sha)) == nil {
+			s.restored.Add(1)
+			lr = get(kLoose, 64<<20)
+		}
 	}
-	if !errors.Is(err, ErrNotFound) {
-		return nil, err
+}
+
+var errBadRecipe = errors.New("recipe does not assemble its chunk")
+
+// assemble builds chunk sha from its recipe blob (pieces read from S3) and
+// verifies it.
+func (s *ChunkStore) assemble(sha string, blob []byte) ([]byte, error) {
+	rec, err := decodeRecipe(blob)
+	if err != nil {
+		return nil, fmt.Errorf("chunk %.12s: %w: %v", sha, errBadRecipe, err)
 	}
-	var b []byte
-	for i := 0; i < 5; i++ {
-		if b, err = s.getRestore(kLoose, sha, 64<<20); err == nil || !retryable(err) {
+	buf := make([]byte, volfmt.BlockSize)
+	for i := 0; i < 3; i++ {
+		if err = rec.Assemble(context.Background(), buf, s.readPieces); err == nil || !retryable(err) {
 			break
 		}
 		time.Sleep(backoff(i))
 	}
-	if errors.Is(err, ErrNotFound) && s.legacy.has(sha) {
-		// moved into format 2 (rehome) since this process last read it
-		s.legacy.del(sha)
-		return s.fetchS3(sha)
-	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("chunk %.12s: %w", sha, err)
 	}
-	if !verifies(sha, b) {
-		return nil, errors.New("s3 returned bad chunk")
+	raw := buf[:recipeLen(rec)]
+	if shaHex(raw) != sha {
+		return nil, fmt.Errorf("chunk %.12s: %w", sha, errBadRecipe)
 	}
-	s.legacy.put(sha)
 	s.s3Gets.Add(1)
-	s.looseGets.Add(1)
-	s.s3GetBytes.Add(int64(len(b)))
-	return b, nil
+	return rawStored(raw), nil
 }
 
 // shaSet is a bounded set of chunk names (dropped whole when full): chunks

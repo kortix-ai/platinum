@@ -3,7 +3,9 @@ package metad
 import (
 	"bytes"
 	"math/rand"
+	"strings"
 	"testing"
+	"time"
 )
 
 // Format 2 round trips: a full chunk, a tail, a tail that ends in zeros
@@ -55,6 +57,33 @@ func TestF2RoundTripTailsZerosEdits(t *testing.T) {
 		if err != nil || !bytes.Equal(got, b) {
 			t.Fatalf("read back %d bytes: %v (got %d)", len(b), err, len(got))
 		}
+	}
+}
+
+// A chunk whose recipe and pack the sweep moved to trash still reads (and
+// both are put back), as a block volume's read restores from trash.
+func TestF2ReadRestoresFromTrash(t *testing.T) {
+	f, url := newFakeS3(t)
+	cs, quit := s3Store(t, t.TempDir(), url, "node", 0)
+	defer close(quit)
+	b := randChunk(800 << 10)
+	sha := shaHex(b)
+	cs.putReplicated(sha, b)
+	waitFor(t, "upload", func() bool { return cs.pending.Load() == 0 })
+	f.mu.Lock()
+	for k, v := range f.objs {
+		if rest, ok := strings.CutPrefix(k, "/bkt/t/"); ok && !strings.HasPrefix(rest, "trash/") {
+			parts := strings.Split(rest, "/")
+			f.objs["/bkt/t/trash/"+parts[0]+"/"+parts[len(parts)-1]] = v
+			f.mtime["/bkt/t/trash/"+parts[0]+"/"+parts[len(parts)-1]] = time.Now()
+			delete(f.objs, k)
+		}
+	}
+	f.mu.Unlock()
+	cs.DropCache(true)
+	got, err := cs.GetRaw(sha)
+	if err != nil || !bytes.Equal(got, b) || f.countKind("recipes") != 1 || f.countKind("packs") != 1 {
+		t.Fatalf("read from trash: %v (recipes %d packs %d)", err, f.countKind("recipes"), f.countKind("packs"))
 	}
 }
 
