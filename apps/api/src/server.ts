@@ -128,6 +128,8 @@ import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { readBillingHealth } from './billingHealth';
+import { cachedAnalytics } from './analyticsCache';
+import { adminReadDb } from './adminReadDb';
 import { billingSamplerCounters } from './billingSamplerCounters';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
@@ -2395,9 +2397,27 @@ app.get('/v1/capacity', async (c) => {
 // A network ACL on :3000 can't cover the Caddy vector; gating in-app does, on every
 // path. /health + /status stay public (status page). A scraper passes the admin
 // token; there's no external monitor today, so this breaks nothing.
+//
+// ONE BUILD PER 30 s, HOWEVER MANY READERS. Building the body runs the fleet
+// counts, the last hour of usage and the billing-health MINs: seconds of reads
+// on a quiet database. Prod 2026-11-17 15:53-16:01Z, nothing scraping it, an
+// operator's loop of 40 reads with a 5 s curl timeout: each timeout dropped the
+// client but not its statements, so the builds piled up (132 [db.silent] lines
+// from ~22 backends, 5-25 s each in these two reads, 25 of the request pool
+// busy), and users waited behind them: GET /v1/sandboxes/:id p90 60 -> 790 ms,
+// one POST /start 29 s, a billing sample cancelled at the statement timeout.
+// That read is where "/metrics takes 55 s" came from. Now concurrent readers
+// share the build in flight and a body is served for 30 s (analyticsCache.ts),
+// and the two heavy reads run on the admin pool, never the request pool.
+export const METRICS_TTL_MS = 30_000;
 app.get('/metrics', async (c) => {
   const who = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
   if (who?.role !== 'admin') return c.text('# /metrics requires the admin token\n', 401);
+  const body = await cachedAnalytics('metrics:body', METRICS_TTL_MS, metricsBody);
+  return c.text(body, 200, { 'content-type': 'text/plain; version=0.0.4' });
+});
+
+async function metricsBody(): Promise<string> {
   const {
     hosts: hostsT,
     sandboxes: sbxT,
@@ -2405,7 +2425,7 @@ app.get('/metrics', async (c) => {
     billingEvents,
   } = await import('./db/schema');
   const { sql: sqlExpr } = await import('drizzle-orm');
-  const hRows = await db.execute(sqlExpr`
+  const hRows = await adminReadDb().execute(sqlExpr`
     SELECT
       (SELECT count(*)::int FROM ${hostsT} WHERE last_heartbeat > NOW() - INTERVAL '60 seconds') AS hosts_healthy,
       (SELECT count(*)::int FROM ${hostsT}) AS hosts_total,
@@ -2481,7 +2501,7 @@ app.get('/metrics', async (c) => {
   // catalogue query per minute regardless of scrape interval.
   await ledgerDedupReady().catch(() => {});
   const guard = ledgerGuardReport();
-  const bhm = await readBillingHealth(db);
+  const bhm = await readBillingHealth(adminReadDb());
   const sampler = billingSamplerCounters();
   // A SNAPSHOT of the leader's last sentinel scan — no queries on the scrape
   // path. The three checks behind it are bounded but they are still three
@@ -3044,8 +3064,8 @@ app.get('/metrics', async (c) => {
     ...hbLines,
     ``,
   ];
-  return c.text(lines.join('\n'), 200, { 'content-type': 'text/plain; version=0.0.4' });
-});
+  return lines.join('\n');
+}
 // CAS chunk-GC support: the global set of manifests whose chunks are still
 // LIVE — active templates (ready/building, not the __deleted rebuild leftovers)
 // + every non-deleted sandbox's stop-snap (rootfs + memory) which a resume
