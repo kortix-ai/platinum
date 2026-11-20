@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-foundation",
   "pr": 3433,
-  "commit": "06c3ae3934936565f3e317e4737073e81e71c1f3",
+  "commit": "7759e69c4e17b015f998c483f27a2daf3ec71ba8",
   "claim": "An org can read the 20 runs-on labels with machine size and per-minute price, link a runner GitHub App installation it administers, and enable its repositories.",
   "metrics": [
     {
@@ -75,38 +75,45 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "292afa9b2eda0b740c851ade6e8b966e04ef798f",
+      "commit": "ae3cf522e8f3a1a4946bbf2fd6764cb216a0eae8",
       "result": "pass",
       "detail": "0191_runners applied on a fresh database (183 journal entries; numbered 0190_runners before main took 0190, assert-journal-applied clean, a second migrate applied nothing); typecheck exit 0; migration index lint clean over 270 files",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_core_verify bun run db:migrate && bun src/db/assert-journal-applied.ts && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts"
     },
     {
       "kind": "ci",
-      "commit": "595516b4f6c4513e7e0f51bc1b83fa74bc657553",
+      "commit": "f81a560a2d0d339068549ef46ad22dddff3d8b7e",
       "result": "pass",
       "detail": "after the rename fix: typecheck exit 0, migration index lint clean over 270 files, runners.int.test.ts 4/4, ownership.test.ts 5/5, labels.test.ts 4/4, config.secretRedaction.test.ts 6/6, each file in its own process on a fresh migrated database",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_fixcore bun run db:migrate && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && for f in src/api/runners.int.test.ts src/db/ownership.test.ts src/runners/labels.test.ts src/config.secretRedaction.test.ts; do bun test $f; done"
     },
     {
       "kind": "ci",
-      "commit": "06c3ae3934936565f3e317e4737073e81e71c1f3",
+      "commit": "7759e69c4e17b015f998c483f27a2daf3ec71ba8",
       "result": "pass",
       "detail": "after the count fix: typecheck exit 0, migration index lint clean over 270 files, runners.int.test.ts 5/5, ownership.test.ts 5/5, labels.test.ts 4/4, config.secretRedaction.test.ts 6/6, each in its own process",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && for f in src/api/runners.int.test.ts src/db/ownership.test.ts src/runners/labels.test.ts src/config.secretRedaction.test.ts; do bun test $f; done"
     },
     {
       "kind": "ci",
-      "commit": "06c3ae3934936565f3e317e4737073e81e71c1f3",
+      "commit": "7759e69c4e17b015f998c483f27a2daf3ec71ba8",
       "result": "pass",
       "detail": "rebased onto main 3cc6169e8, the runner migration renumbered 0191_runners (main took 0190): on a fresh database migrate applied 183 entries through 0191_runners, assert-journal-applied clean (watermark 1794750633113), a second migrate applied nothing, db:gen reported no schema changes, migration lint clean over 271 files; typecheck exit 0; ownership 5/5, secretRedaction 6/6, labels 4/4, runners.int 5/5",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_mig1 bun run db:migrate && bun src/db/assert-journal-applied.ts && bun run db:migrate && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
     },
     {
       "kind": "ci",
-      "commit": "06c3ae3934936565f3e317e4737073e81e71c1f3",
+      "commit": "7759e69c4e17b015f998c483f27a2daf3ec71ba8",
       "result": "pass",
       "detail": "rebased onto main, the runner migration renumbered 0193_runners (main took 0191 and 0192): on a fresh database migrate applied 185 entries through 0193_runners, assert-journal-applied clean, a second migrate applied nothing, db:gen reported no schema changes, migration lint clean over 275 files; typecheck exit 0; runners.int 5/5, ownership 5/5, labels 4/4, secretRedaction 6/6, each file in its own process",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3433 bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "7759e69c4e17b015f998c483f27a2daf3ec71ba8",
+      "result": "pass",
+      "detail": "rebased again after main took 0193, the runner migration renumbered 0194_runners: fresh database migrated 186 entries through 0194_runners, assert-journal-applied clean, re-migrate no-op, db:gen no changes, migration lint clean (277); typecheck exit 0; runners.int 5/5, ownership 5/5, labels 4/4, secretRedaction 6/6, each file in its own process",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3433b bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
     }
   ],
   "not_measured": [
