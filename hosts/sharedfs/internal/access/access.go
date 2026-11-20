@@ -7,7 +7,13 @@
 //	sfa1.<base64url(json claims)>.<base64url(hmac)>
 //
 // claims {h: host id, v: volume, m: "ro"|"rw", iat, exp (unix s), n: nonce,
-// k: key id}. The key is derived from the secret the control plane and metad
+// k: key id}.
+//
+// A fork credential names two volumes: v, written (mode rw), and s, the
+// source it reads. It is signed under its own prefix, sfa2., so a verifier
+// that predates it rejects it rather than read it as a credential for v
+// alone. It is good for one thing: the fork (or land) between those two
+// volumes; every other check takes a one-volume credential only. The key is derived from the secret the control plane and metad
 // already share (metad SFS_FILES_TOKEN, control plane
 // PT_SHAREDFS_FILES_TOKEN), never the secret itself, so a credential cannot
 // be turned back into a bearer for the file API. A comma list of secrets
@@ -32,6 +38,8 @@ import (
 
 const (
 	tokenPrefix = "sfa1."
+	// forkPrefix: a credential that names a source volume (Claims.Src)
+	forkPrefix = "sfa2."
 	// derivation label: the signing key is HMAC(secret, label)
 	label = "sharedfs access v1"
 	// MaxLen bounds what a verifier parses.
@@ -48,8 +56,11 @@ const (
 
 // Claims of one credential.
 type Claims struct {
-	Host  string `json:"h"`
-	Vol   string `json:"v"`
+	Host string `json:"h"`
+	Vol  string `json:"v"`
+	// Src: a fork credential's source, read only (Vol is then the volume
+	// written). "" = a one-volume credential.
+	Src   string `json:"s,omitempty"`
 	Mode  string `json:"m"`
 	Iat   int64  `json:"iat"`
 	Exp   int64  `json:"exp"`
@@ -58,6 +69,9 @@ type Claims struct {
 }
 
 func (c Claims) ReadOnly() bool { return c.Mode != RW }
+
+// Fork: a credential that names two volumes (Src read, Vol written).
+func (c Claims) Fork() bool { return c.Src != "" }
 
 // Expires is the expiry as a time.
 func (c Claims) Expires() time.Time { return time.Unix(c.Exp, 0) }
@@ -106,7 +120,11 @@ func sign(k []byte, msg string) string {
 func (kr *Keyring) Sign(c Claims) string {
 	c.Kid = kr.keys[0].id
 	js, _ := json.Marshal(c)
-	body := tokenPrefix + base64.RawURLEncoding.EncodeToString(js)
+	pfx := tokenPrefix
+	if c.Fork() {
+		pfx = forkPrefix
+	}
+	body := pfx + base64.RawURLEncoding.EncodeToString(js)
 	return body + "." + sign(kr.keys[0].k, body)
 }
 
@@ -118,10 +136,19 @@ func (kr *Keyring) Mint(host, vol, mode string, ttl time.Duration) string {
 	return kr.Sign(Claims{Host: host, Vol: vol, Mode: mode, Iat: now.Unix(), Exp: now.Add(ttl).Unix(), Nonce: hex.EncodeToString(n[:])})
 }
 
+// MintFork signs a fork credential for host: src read, dst written.
+func (kr *Keyring) MintFork(host, src, dst string, ttl time.Duration) string {
+	now := time.Now()
+	var n [8]byte
+	rand.Read(n[:])
+	return kr.Sign(Claims{Host: host, Vol: dst, Src: src, Mode: RW, Iat: now.Unix(), Exp: now.Add(ttl).Unix(), Nonce: hex.EncodeToString(n[:])})
+}
+
 // Verify checks tok's signature and lifetime at now and returns its claims.
 func (kr *Keyring) Verify(tok string, now time.Time) (Claims, error) {
 	var c Claims
-	if len(tok) > MaxLen || !strings.HasPrefix(tok, tokenPrefix) {
+	fork := strings.HasPrefix(tok, forkPrefix)
+	if len(tok) > MaxLen || !(fork || strings.HasPrefix(tok, tokenPrefix)) {
 		return c, ErrBad
 	}
 	dot := strings.LastIndexByte(tok, '.')
@@ -149,6 +176,11 @@ func (kr *Keyring) Verify(tok string, now time.Time) (Claims, error) {
 	if c.Host == "" || c.Vol == "" || (c.Mode != RO && c.Mode != RW) || c.Exp <= c.Iat {
 		return Claims{}, ErrBad
 	}
+	// the prefix says how many volumes the claims name; a fork credential
+	// writes its target and names two distinct volumes
+	if fork != c.Fork() || (fork && (c.Mode != RW || c.Src == c.Vol)) {
+		return Claims{}, ErrBad
+	}
 	if c.Iat > now.Add(Skew).Unix() {
 		return Claims{}, ErrBad
 	}
@@ -165,9 +197,9 @@ func HostOf(clientID, h string) bool {
 	return clientID == h || strings.HasPrefix(clientID, h+"/")
 }
 
-// Newer: may next replace cur on a live session? Same host and volume, and
+// Newer: may next replace cur on a live session? Same host and volumes, and
 // issued no earlier (a captured older credential cannot be replayed to
 // extend or change a session).
 func Newer(cur, next Claims) bool {
-	return next.Host == cur.Host && next.Vol == cur.Vol && next.Iat >= cur.Iat && next.Exp >= cur.Exp
+	return next.Host == cur.Host && next.Vol == cur.Vol && next.Src == cur.Src && next.Iat >= cur.Iat && next.Exp >= cur.Exp
 }

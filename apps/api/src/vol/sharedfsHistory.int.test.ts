@@ -134,3 +134,35 @@ t('a shared volume has history: commit, tags, files at a version, restore, fork'
   await runSharedfsRetention();
   expect((await sfsHistory.snapshots(vol.id)).snapshots.length).toBe(before + 1);
 }, 120_000);
+
+// Where metad and its file API require a credential ("cred" in -allow), a
+// fork goes through on the control plane's fork credential (source read,
+// new volume written).
+t('a fork of a shared volume where metad requires credentials', async () => {
+  metad?.stop();
+  metad = await startTestMetad({ requireCred: true });
+  // an org of its own (the volume count limit)
+  const first = orgId;
+  orgId = await makeOrg(pg);
+  try {
+    const a = await app();
+    const vol = await (await a.request('/v1/volumes', json({ name: 'shared-cred-src', type: 'sharedfs' }))).json() as any;
+    expect((await put(a, vol.id, '/a.txt', 'one')).status).toBe(201);
+    const c1 = await (await a.request(`/v1/volumes/${vol.id}/commit`, json({}))).json() as any;
+    await put(a, vol.id, '/a.txt', 'two');
+    for (const [name, at] of [['shared-cred-fork', undefined], ['shared-cred-fork-at', c1.commit_id]] as const) {
+      const fr = await a.request(`/v1/volumes/${vol.id}/fork`, json({ name, ...(at ? { at } : {}) }));
+      expect(fr.status).toBe(201);
+      const fork = await fr.json() as any;
+      expect(fork.forked_from.volume_id).toBe(vol.id);
+      expect(await (await a.request(`/v1/volumes/${fork.id}/files/content?path=/a.txt`)).text()).toBe(at ? 'one' : 'two');
+      expect((await put(a, fork.id, '/mine.txt', 'mine')).status).toBe(201);
+    }
+    expect((await tree(a, vol.id))['/mine.txt']).toBeUndefined();
+  } finally {
+    await pg`DELETE FROM volumes WHERE org_id = ${orgId}`;
+    await pg`DELETE FROM volume_org_usage WHERE org_id = ${orgId}`;
+    await cleanupOrg(pg, orgId);
+    orgId = first;
+  }
+}, 120_000);

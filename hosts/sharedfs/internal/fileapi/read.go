@@ -63,21 +63,22 @@ func randHex(n int) string {
 // "", live. Never creates the volume.
 func (a *API) dial(vol, at string) (*sess, error) { return a.dialOpt(vol, at, false, access.RO) }
 
-// dialOpt is dial with a credential of mode (access.RO or access.RW; ""
-// presents none, for the one op a credential cannot cover: a fork names a
-// second volume) and, with create (a live session only), a volume metad
-// does not have yet is created (empty).
+// dialOpt is dial with a credential of mode (access.RO or access.RW) and,
+// with create (a live session only), a volume metad does not have yet is
+// created (empty).
 func (a *API) dialOpt(vol, at string, create bool, mode string) (*sess, error) {
+	return a.dialWith(vol, at, create, func(cid string) string { return a.mint(cid, vol, mode) })
+}
+
+// dialWith is dialOpt with the credential cred signs for the session's
+// client id.
+func (a *API) dialWith(vol, at string, create bool, cred func(cid string) string) (*sess, error) {
 	nc, err := net.DialTimeout("tcp", a.cfg.Metad, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}
 	cid := "files-ro-" + randHex(4)
-	cred := ""
-	if mode != "" {
-		cred = a.mint(cid, vol, mode)
-	}
-	h := wire2.HelloAt{Hello: wire2.Hello{Volume: vol, ClientID: cid, Epoch: randHex(8), Cred: cred, Create: create && at == ""}, AtStamp: at}
+	h := wire2.HelloAt{Hello: wire2.Hello{Volume: vol, ClientID: cid, Epoch: randHex(8), Cred: cred(cid), Create: create && at == ""}, AtStamp: at}
 	nc.SetDeadline(time.Now().Add(30 * time.Second))
 	if err := wire.WriteFrame(nc, wire2.FHello, h); err != nil {
 		nc.Close()

@@ -376,7 +376,7 @@ func (c *conn) reader() {
 		} else if req.DataLen > 0 {
 			req.Data = payload[:req.DataLen]
 		}
-		if errno, why := c.refuseOp(req.Op); errno != 0 { // the credential's scope (access.go)
+		if errno, why := c.refuseOp(req.Op, req.Name2); errno != 0 { // the credential's scope (access.go)
 			c.mu.Lock()
 			c.resps = append(c.resps, &wire2.RespL{Resp: wire2.Resp{ID: upID, Errno: errno, Detail: why}})
 			c.mu.Unlock()
