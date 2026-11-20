@@ -323,9 +323,10 @@ func (s *ChunkStore) recipesGet(hs []volfmt.SHA) (map[volfmt.SHA][]byte, error) 
 }
 
 // recipesPut stores recipes (a chunk that has one keeps it: either assembles
-// the chunk).
-func (s *ChunkStore) recipesPut(m map[volfmt.SHA][]byte) error {
-	if s.kv == nil || len(m) == 0 {
+// the chunk) and, in the same transactions, the catalog rows of the pieces
+// their packs added.
+func (s *ChunkStore) recipesPut(m map[volfmt.SHA][]byte, refs []volfmt.ChunkRef) error {
+	if s.kv == nil || len(m)+len(refs) == 0 {
 		return nil
 	}
 	type ent struct {
@@ -337,8 +338,17 @@ func (s *ChunkStore) recipesPut(m map[volfmt.SHA][]byte) error {
 		es = append(es, ent{h, r})
 	}
 	now := s.now().UnixMilli()
+	// catalog rows ride with the first part (a batch's are a few thousand)
+	if len(es) == 0 {
+		return s.catalogPut(refs)
+	}
 	return inParts(len(es), 512, func(a, b int) error {
 		_, _, _, err := s.kv.Update(func(tx Tx) (any, error) {
+			if a == 0 {
+				for _, r := range refs {
+					tx.Set(s.f2cKey(r.Sha), encRef(r))
+				}
+			}
 			part := es[a:b]
 			fs := make([]Future, len(part))
 			for i, e := range part {
@@ -353,6 +363,48 @@ func (s *ChunkStore) recipesPut(m map[volfmt.SHA][]byte) error {
 		})
 		return err
 	})
+}
+
+// claimChunks claims chunks (as claim) and reports which have a recipe row,
+// in one transaction.
+func (s *ChunkStore) claimChunks(hs []volfmt.SHA) ([]byte, []bool, error) {
+	prev := make([]byte, len(hs))
+	have := make([]bool, len(hs))
+	if s.kv == nil || len(hs) == 0 {
+		return prev, have, nil
+	}
+	now := time.Now().UnixMilli()
+	_, _, _, err := s.kv.Update(func(tx Tx) (any, error) {
+		gs := make([]Future, len(hs))
+		rs := make([]Future, len(hs))
+		for i, h := range hs {
+			gs[i] = tx.Get(s.f2gKey(gkChunk, h))
+			rs[i] = tx.SnapGet(s.f2rKey(h))
+		}
+		for i, h := range hs {
+			prev[i], have[i] = 0, must(rs[i]) != nil
+			if g, ok := decG(must(gs[i])); ok {
+				prev[i] = g.st
+				if g.st == gsTomb && now-g.at < staleTomb.Milliseconds() {
+					continue
+				}
+				if g.st == gsTomb {
+					prev[i] = gsDeleted // a sweep that stopped mid-batch
+				}
+			}
+			tx.Set(s.f2gKey(gkChunk, h), encG(gstate{gsClaim, now}))
+		}
+		return nil, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	for i, h := range hs {
+		if prev[i] != gsTomb {
+			s.claims.put(gkChunk, h, now)
+		}
+	}
+	return prev, have, nil
 }
 
 // recipeRestore moves a chunk's recipe back from the sweep's trash (a read

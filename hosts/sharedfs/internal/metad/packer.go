@@ -178,13 +178,9 @@ func (s *ChunkStore) storeChunks(cs []*upChunk) error {
 	for i, c := range open {
 		hs[i] = c.h
 	}
-	prev, err := s.claim(gkChunk, hs)
+	prev, have, err := s.claimChunks(hs)
 	if err != nil {
 		return fmt.Errorf("claim: %w", err)
-	}
-	have, err := s.recipesGet(hs)
-	if err != nil {
-		return fmt.Errorf("recipe rows: %w", err)
 	}
 	var todo []*upChunk
 	for i, c := range open {
@@ -192,7 +188,7 @@ func (s *ChunkStore) storeChunks(cs []*upChunk) error {
 			c.err = errBusy
 			continue
 		}
-		if _, ok := have[c.h]; ok && prev[i] != gsDeleted {
+		if have[i] && prev[i] != gsDeleted {
 			c.done = true // a whole-chunk dedupe hit: no cut, no PUT
 			s.dedupeChunks.Add(1)
 			continue
@@ -338,10 +334,7 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 		return putErr
 	}
 	s.newPieceBytes.Add(int64(newBytes))
-	if err := s.catalogPut(newRefs); err != nil {
-		s.catalogErrs.Add(1) // a hint: dedupe only
-	}
-	// recipes: one transaction of rows, no PUT
+	// recipes and the new pieces' catalog rows: one transaction, no PUT
 	recs := map[volfmt.SHA][]byte{}
 	for _, c := range todo {
 		rec, err := buildRecipe(c, refs)
@@ -351,7 +344,7 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 		}
 		recs[c.h] = volfmt.EncodeRecipe(rec)
 	}
-	if err := s.recipesPut(recs); err != nil {
+	if err := s.recipesPut(recs, newRefs); err != nil {
 		return fmt.Errorf("recipe rows: %w", err)
 	}
 	for _, c := range todo {
