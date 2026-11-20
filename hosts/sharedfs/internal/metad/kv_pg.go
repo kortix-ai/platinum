@@ -974,12 +974,25 @@ func (t *pgTx) mergeRange(r *pgRead, db []KVPair) []KVPair {
 // and one sequence each). A volume's keys start with (prefix, vol).
 const pgParts = 64
 
+// sharedKeyspace: a keyspace of rows no volume owns (small-file blobs, the
+// S3 tier's recipe, catalog and state rows: fmt2kv.go). They take no
+// partition lock: they carry no stamp, and a transaction that writes many
+// of them (an upload batch) must not lock every partition.
+func sharedKeyspace(first []byte) bool {
+	for _, suf := range [][]byte{[]byte("-blob"), []byte("-f2r"), []byte("-f2t"), []byte("-f2c"), []byte("-f2g"), []byte("-f2g-lease")} {
+		if bytes.HasSuffix(first, suf) {
+			return true
+		}
+	}
+	return false
+}
+
 func partOf(key []byte) int {
 	if len(key) == 0 || key[0] != 0x02 {
 		return -1
 	}
 	n1 := tupEnd(key)
-	if n1 <= 0 || bytes.HasSuffix(key[:n1-1], []byte("-blob")) {
+	if n1 <= 0 || sharedKeyspace(key[:n1-1]) {
 		return -1
 	}
 	n2 := tupEnd(key[n1:])
