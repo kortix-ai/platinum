@@ -238,19 +238,21 @@ func TestPerGuestOrdering(t *testing.T) {
 	d := mustOK(t, c, mkdir("o")).Inode.Ino
 	for round := 0; round < 50; round++ {
 		a, b := fmt.Sprintf("a%d", round), fmt.Sprintf("b%d", round)
-		var wg sync.WaitGroup
 		res := make([]*wire2.RespL, 3)
 		reqs := []wire2.ReqL{
 			{Req: wire2.Req{Op: wire2.OCreate, Parent: d, Name: a, Mode: 0o644, Excl: true, NewIno: uint64(1<<40 + round)}},
 			{Req: wire2.Req{Op: wire2.OPublish, Ino: uint64(1<<40 + round), Size: 3, Data: []byte("abc")}},
 			{Req: wire2.Req{Op: wire2.ORename, Parent: d, Name: a, Parent2: d, Name2: b}},
 		}
+		// Pipelined: each is on the wire before the next is sent, none waits
+		// for the previous reply.
+		replies := make([]<-chan *wire2.RespL, len(reqs))
 		for i := range reqs {
-			wg.Add(1)
-			go func(i int) { defer wg.Done(); res[i], _ = c.Do(reqs[i], 10*time.Second) }(i)
-			time.Sleep(200 * time.Microsecond) // send order = i
+			replies[i] = c.Go(reqs[i], 10*time.Second)
 		}
-		wg.Wait()
+		for i := range replies {
+			res[i] = <-replies[i]
+		}
 		for i, x := range res {
 			if x == nil || x.Errno != 0 {
 				t.Fatalf("round %d op %d: %+v", round, i, x)

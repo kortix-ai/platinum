@@ -226,6 +226,24 @@ func (c *Client) reader(nc net.Conn, br *bufio.Reader, gen int) {
 // Do sends r and waits for its response across reconnects. nil = no
 // response within timeout (unknown outcome).
 func (c *Client) Do(r wire2.ReqL, timeout time.Duration) (*wire2.RespL, uint64) {
+	return c.do(r, timeout, nil)
+}
+
+// Go sends r now and returns once it is written, so requests sent by
+// successive Go calls reach the server in call order; the reply arrives on
+// the returned channel (nil if none came within timeout).
+func (c *Client) Go(r wire2.ReqL, timeout time.Duration) <-chan *wire2.RespL {
+	ch := make(chan *wire2.RespL, 1)
+	sent := make(chan struct{})
+	go func() {
+		resp, _ := c.do(r, timeout, func() { close(sent) })
+		ch <- resp
+	}()
+	<-sent
+	return ch
+}
+
+func (c *Client) do(r wire2.ReqL, timeout time.Duration, sent func()) (*wire2.RespL, uint64) {
 	c.mu.Lock()
 	c.id++
 	r.ID = c.id
@@ -246,6 +264,9 @@ func (c *Client) Do(r wire2.ReqL, timeout time.Duration) (*wire2.RespL, uint64) 
 		c.wmu.Lock()
 		nc.Write(p.frame) // on failure the reader reconnects and resends
 		c.wmu.Unlock()
+	}
+	if sent != nil {
+		sent()
 	}
 	end := time.Now().Add(timeout)
 	for try := 0; ; try++ {
