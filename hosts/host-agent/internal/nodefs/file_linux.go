@@ -287,7 +287,11 @@ func (f *file) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
 	if errno != 0 {
 		return errno
 	}
-	return h.lf.Getattr(ctx, out)
+	errno = h.lf.Getattr(ctx, out)
+	if errno == 0 {
+		out.SetTimeout(f.n.s.attrTimeout(out.Mode))
+	}
+	return errno
 }
 
 func (f *file) Statx(ctx context.Context, flags uint32, mask uint32, out *fuse.StatxOut) syscall.Errno {
@@ -319,6 +323,7 @@ func (f *file) Setattr(ctx context.Context, in *fuse.SetAttrIn, out *fuse.AttrOu
 	}
 	errno = h.lf.Setattr(ctx, in, out)
 	if errno == 0 {
+		out.SetTimeout(f.n.s.attrTimeout(out.Mode))
 		f.n.s.changedInode(f.n.volPath(), nil)
 	}
 	return errno

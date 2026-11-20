@@ -17,10 +17,16 @@
 // lost it, or it was closed), the relay aborts the FUSE connection: every
 // pending and later request fails with ENOTCONN, never a hang.
 //
-// The relay does not parse FUSE messages beyond the header, with one
-// exception: a GETXATTR for a name outside "user." is answered here with
-// EOPNOTSUPP (the server would answer the same), because the kernel asks for
-// security.capability before every write and that would cost a round trip.
+// The relay does not parse FUSE messages beyond the header, with two
+// exceptions, each answered here exactly as the server would answer it, to
+// save a round trip: a GETXATTR for a name outside "user." gets EOPNOTSUPP
+// (the kernel asks for security.capability before every write), and every
+// IOCTL gets ENOTTY (the server refuses all of them; isatty(3), which
+// stdio and Python run on every file they open, is one).
+//
+// Notifications are written to the kernel from a goroutine of their own,
+// except one that only invalidates an inode's attributes, which is written
+// in line, before any reply after it (nodefswire.FeatureOrderedAttrInval).
 package nodefsrelay
 
 import (
@@ -220,7 +226,8 @@ func (r *Relay) connect() (net.Conn, nodefswire.WelcomeMsg, error) {
 	}
 	deadline, _ := ctx.Deadline()
 	conn.SetDeadline(deadline)
-	hello := nodefswire.HelloMsg{Session: r.session, Token: r.token, Recv: r.recvSeq.Load(), Attachment: r.opts.Attachment}
+	hello := nodefswire.HelloMsg{Session: r.session, Token: r.token, Recv: r.recvSeq.Load(), Attachment: r.opts.Attachment,
+		Features: nodefswire.FeatureOrderedAttrInval}
 	if _, err := conn.Write(nodefswire.AppendFrame(nil, nodefswire.Hello, 0, 0, hello.Encode())); err != nil {
 		conn.Close()
 		return nil, nodefswire.WelcomeMsg{}, fmt.Errorf("nodefsrelay: hello: %w", err)
@@ -486,24 +493,37 @@ func (r *Relay) send(msg []byte) {
 	r.ackedRecv.Store(ack)
 }
 
-// answerLocally replies to a GETXATTR outside the user namespace without
-// asking the server, which only serves user.* (see the package comment).
+// answerLocally replies without asking the server to a GETXATTR outside
+// the user namespace (the server only serves user.*) and to an IOCTL (the
+// server refuses every one), with the server's own answer (see the package
+// comment).
 func (r *Relay) answerLocally(msg []byte) bool {
-	const in = nodefswire.FuseInHeaderLen + 8 // fuse_getxattr_in
-	if len(msg) <= in || binary.LittleEndian.Uint32(msg[4:]) != nodefswire.OpGetxattr {
+	if len(msg) < nodefswire.FuseInHeaderLen {
 		return false
 	}
-	name := msg[in:]
-	if i := bytes.IndexByte(name, 0); i >= 0 {
-		name = name[:i]
-	}
-	if bytes.HasPrefix(name, []byte("user.")) {
+	var errno syscall.Errno
+	switch binary.LittleEndian.Uint32(msg[4:]) {
+	case nodefswire.OpIoctl:
+		errno = syscall.ENOTTY
+	case nodefswire.OpGetxattr:
+		const in = nodefswire.FuseInHeaderLen + 8 // fuse_getxattr_in
+		if len(msg) <= in {
+			return false
+		}
+		name := msg[in:]
+		if i := bytes.IndexByte(name, 0); i >= 0 {
+			name = name[:i]
+		}
+		if bytes.HasPrefix(name, []byte("user.")) {
+			return false
+		}
+		errno = syscall.EOPNOTSUPP
+	default:
 		return false
 	}
 	var out [nodefswire.FuseOutHeaderLen]byte
 	binary.LittleEndian.PutUint32(out[0:], uint32(len(out)))
-	errno := int32(syscall.EOPNOTSUPP)
-	binary.LittleEndian.PutUint32(out[4:], uint32(-errno))
+	binary.LittleEndian.PutUint32(out[4:], uint32(-int32(errno)))
 	binary.LittleEndian.PutUint64(out[8:], binary.LittleEndian.Uint64(msg[8:]))
 	if writeDev(r.dev, out[:]) == unix.ENODEV {
 		r.fail(errors.New("nodefsrelay: fuse connection ended"))
@@ -535,6 +555,22 @@ func (r *Relay) readLoop(conn net.Conn) error {
 			return nodefswire.ErrMalformed
 		}
 		if h.Seq == 0 {
+			if nodefswire.AttrOnlyInval(p) {
+				// In line, so it reaches the kernel before the reply the
+				// server sent after it (FeatureOrderedAttrInval), and after
+				// the notifications the server sent before it: one of
+				// those landing after the reply would make the guest kernel
+				// discard the attributes its first GETATTR after the open
+				// brings (they raced an invalidation), and a read would use
+				// the size from before. Waiting is bounded as for a lock
+				// reply. It cannot block itself: it drops attributes only,
+				// no pages. ENOENT: the kernel no longer has the inode.
+				r.waitNotes()
+				if writeDev(r.dev, p) == unix.ENODEV {
+					return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
+				}
+				continue
+			}
 			r.notify(p)
 			continue
 		}
@@ -608,6 +644,10 @@ func (r *Relay) lockReply() {
 		time.Sleep(50 * time.Microsecond)
 	}
 }
+
+// waitNotes holds the reader until the notifications queued so far are in
+// the kernel, bounded as lockReply is (same wait).
+func (r *Relay) waitNotes() { r.lockReply() }
 
 func (r *Relay) kickAck() {
 	select {

@@ -178,6 +178,7 @@ type Session struct {
 	dirs    map[*dirStream]struct{} // nil once torn down
 
 	events  chan event
+	evSeq   atomic.Uint64 // the last number enqueue gave an event
 	dropped atomic.Uint64
 
 	byPath  sync.Map // cancel channel of a GETATTR sent without a handle
@@ -192,6 +193,11 @@ type Session struct {
 	staleLogSec     atomic.Int64
 	staleLogN       atomic.Int64
 	staleLogDropped atomic.Int64
+
+	// fileAttr is how long the guest may cache a file's attributes, in
+	// nanoseconds (attr_linux.go): fileAttrTimeout if its relay delivers
+	// attribute invalidations in order, else 0. Set at every HELLO.
+	fileAttr atomic.Int64
 
 	torn     sync.Once
 	done     chan struct{}
@@ -277,6 +283,7 @@ func (h *Hub) ServeConn(ctx context.Context, conn net.Conn, peer string) (*Sessi
 			reject(conn, nodefswire.RejectUnauthorized, "attachment changed")
 			return nil, ErrUnauthorized
 		}
+		s.setFeatures(hello.Features)
 		if err := s.attach(conn, hello.Recv, true); err != nil {
 			return nil, err
 		}
@@ -288,6 +295,7 @@ func (h *Hub) ServeConn(ctx context.Context, conn net.Conn, peer string) (*Sessi
 		reject(conn, nodefswire.RejectUnauthorized, err.Error())
 		return nil, err
 	}
+	s.setFeatures(hello.Features)
 	if err := s.attach(conn, 0, false); err != nil {
 		s.end(nodefswire.RejectClosed, "")
 		return nil, err

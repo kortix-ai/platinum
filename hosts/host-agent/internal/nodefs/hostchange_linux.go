@@ -50,10 +50,21 @@ func (h *Hub) Changed(root string, paths []string) {
 }
 
 // deliver queues ev for this session's notifier, or counts it dropped.
-func (s *Session) deliver(ev event) {
+func (s *Session) deliver(ev event) { s.enqueue(ev) }
+
+// enqueue numbers ev and queues it for this session's notifier, or counts
+// it dropped. The number is taken after the change was made (callers send
+// events for changes already made), so an event numbered at or below what
+// an open read when it began is for a change that open sees
+// (coveredByOpen). Two senders may queue in the other order than they
+// numbered; nothing relies on the order.
+func (s *Session) enqueue(ev event) bool {
+	ev.seq = s.evSeq.Add(1)
 	select {
 	case s.events <- ev:
+		return true
 	default:
 		s.dropped.Add(1)
+		return false
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"path"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -40,6 +41,9 @@ type node struct {
 	cache cacheState
 	// lock does the same at every lock the guest is granted (cache_linux.go).
 	lock lockCache
+	// openedAt: the session's event number when an open that dropped the
+	// guest's cached pages and attributes of this file began (attr_linux.go).
+	openedAt atomic.Uint64
 }
 
 var (
@@ -214,21 +218,12 @@ func (n *node) child(ctx context.Context, fd int, st *syscall.Stat_t, out *fuse.
 func (s *Session) fillEntry(st *syscall.Stat_t, out *fuse.EntryOut) {
 	out.Attr.FromStat(st)
 	out.SetEntryTimeout(s.opts.EntryTimeout)
-	if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
-		out.SetAttrTimeout(s.opts.DirAttrTimeout)
-	}
-	// A file's attributes are not cached at all (timeout 0): every stat
-	// asks the host, and a read past the cached size refreshes it, which
-	// (with the page cache dropped on every open) makes another guest's
-	// write visible to the next open+read without a notification on the
-	// critical path.
+	out.SetAttrTimeout(s.attrTimeout(st.Mode))
 }
 
 func (s *Session) fillAttr(st *syscall.Stat_t, out *fuse.AttrOut) {
 	out.FromStat(st)
-	if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
-		out.SetTimeout(s.opts.DirAttrTimeout)
-	}
+	out.SetTimeout(s.attrTimeout(st.Mode))
 }
 
 func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
@@ -380,6 +375,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	// so a Reroot that waits for the old root's ops finds it there.
 	r := n.s.rootGet()
 	defer r.put()
+	seen := n.s.evSeq.Load() // before the file is looked at (coveredByOpen)
 	var fh *file
 	keep := false
 	var errno syscall.Errno
@@ -444,6 +440,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	if flags&syscall.O_TRUNC != 0 {
 		n.s.changedInode(n.volPath(), nil)
 	}
+	n.s.openedInval(n, seen, keep)
 	return fh, openReplyFlags(flags, keep), 0
 }
 
