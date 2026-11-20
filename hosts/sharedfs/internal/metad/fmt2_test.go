@@ -60,22 +60,21 @@ func TestF2RoundTripTailsZerosEdits(t *testing.T) {
 	}
 }
 
-// Chunks written together share a pack; reading them in order from a cold
-// store fetches ahead along the pack, so later chunks need no GET of their
-// own.
-func TestF2ReadAheadAlongPack(t *testing.T) {
+// Small chunks written together share a pack, read whole: reading them from
+// a cold store costs one GET per pack, not one per chunk.
+func TestF2SmallChunksShareAPack(t *testing.T) {
 	_, url := newFakeS3(t)
 	cs, quit := s3Store(t, t.TempDir(), url, "node", 0)
 	defer close(quit)
 	var data [][]byte
-	for i := 0; i < 8; i++ {
-		b := randChunk(1 << 20)
+	for i := 0; i < 16; i++ { // 16 x 120 KiB: two packs of about 1 MiB
+		b := randChunk(120 << 10)
 		data = append(data, b)
 		cs.putReplicated(shaHex(b), b)
 	}
 	waitFor(t, "upload", func() bool { return cs.pending.Load() == 0 })
-	if cs.packPuts.Load() != 1 {
-		t.Fatalf("%d packs for one batch", cs.packPuts.Load())
+	if p := cs.packPuts.Load(); p > 3 {
+		t.Fatalf("%d packs for 1.9 MiB of new chunks", p)
 	}
 	cs.DropCache(true)
 	for i, b := range data {
@@ -83,14 +82,9 @@ func TestF2ReadAheadAlongPack(t *testing.T) {
 		if err != nil || !bytes.Equal(got, b) {
 			t.Fatalf("chunk %d: %v", i, err)
 		}
-		if i == 1 {
-			// the second read continues the first: the rest of the pack
-			// (about 6 MiB) is fetched ahead
-			waitFor(t, "read-ahead", func() bool { return cs.ra.prefetched.Load() >= 5<<20 })
-		}
 	}
-	if g := cs.packGets.Load(); g > 8 { // 2 reads + 6 read-ahead ranges: none twice
-		t.Fatalf("%d pack GETs for 8 chunks read in order", g)
+	if g := cs.packGets.Load(); g != cs.packPuts.Load() {
+		t.Fatalf("%d pack GETs for %d packs", g, cs.packPuts.Load())
 	}
 }
 

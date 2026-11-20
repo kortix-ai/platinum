@@ -384,10 +384,9 @@ func (s *ChunkStore) DropCache(recipes bool) int {
 	}
 	s.frames.clear()
 	if recipes { // and the pack footers and read positions: a fresh metad
-		s.ra.mu.Lock()
-		s.ra.flights = nil
-		s.ra.mu.Unlock()
-		s.ra = readAhead{}
+		s.fa.mu.Lock()
+		s.fa.pos = nil
+		s.fa.mu.Unlock()
 	}
 	return s.evict(-1)
 }
@@ -657,5 +656,5 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"f2_recipe_reads": s.recipeGets.Load(), "f2_pack_gets": s.packGets.Load(), "f2_loose_gets": s.looseGets.Load(),
 		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_catalog_errors": s.catalogErrs.Load(),
 		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(),
-		"f2_prefetched_bytes": s.ra.prefetched.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load(), "f2_footer_gets": s.ra.footerGets.Load()}
+		"f2_whole_pack_gets": s.ra.wholeGets.Load(), "f2_extra_frames": s.ra.extraFrames.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load()}
 }

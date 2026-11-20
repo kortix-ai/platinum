@@ -36,7 +36,7 @@ const (
 	// maxReusePacks: a chunk reuses stored pieces from at most this many
 	// packs (beyond, it is stored whole again in the new one)
 	maxReusePacks = 2
-	batchChunks   = 1024        // at most this many chunks a batch (and at most packTarget bytes)
+	batchChunks   = 1024        // at most this many chunks a batch (and at most batchBytes)
 	batchFill     = time.Second // wait up to this long for a batch to fill (not with -durability s3)
 	recipePutPar  = 16
 )
@@ -87,7 +87,7 @@ func (s *ChunkStore) batcher(quit <-chan struct{}) {
 		}
 		fill := time.NewTimer(wait)
 	collect:
-		for len(batch) < batchChunks && bytes < packTarget {
+		for len(batch) < batchChunks && bytes < batchBytes {
 			select {
 			case sha := <-s.upq:
 				batch = append(batch, sha)

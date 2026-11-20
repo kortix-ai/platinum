@@ -16,12 +16,14 @@ import (
 // The S3 tier stores chunks in volume format 2, the block volumes' format
 // (hosts/volfmt, the same bytes hosts/host-agent/internal/volimg writes):
 //
-//   recipes/<sha[:2]>/<sha>   one per chunk, named by the chunk's name (the
+//   recipe                    one per chunk, a row of the metadata store
+//                             (fmt2kv.go) keyed by the chunk's name (the
 //                             sha256 of its bytes, as before); its spans
 //                             cover bytes [0, n) of an n-byte chunk, so a
 //                             full 1 MiB chunk's recipe is exactly the block
 //                             volumes' recipe of that block
-//   packs/<sha[:2]>/<sha>     FastCDC pieces (8/32/256 KiB) in zstd frames
+//   packs/<sha[:2]>/<sha>     FastCDC pieces (8/32/256 KiB) in zstd frames,
+//                             about 1 MiB each (packTarget), read whole
 //
 // A chunk is cut into pieces, the pieces the catalog already stores are
 // reused (their packs claimed), and the rest are packed. An edit of a few
@@ -36,9 +38,9 @@ import (
 // stored at all: every reader knows its bytes.
 //
 // Chunks stored before this as loose objects (chunks/<sha[:2]>/<sha>, the
-// old layout) still read: a read tries the recipe, then the loose object.
-// Rehome (rehome.go) moves live loose chunks into format 2, and the sweep
-// deletes a loose object once a recipe of the same chunk is retained.
+// old layout) still read: a read takes the recipe row, else the loose
+// object. The sweep moves live loose chunks into format 2 (rehome) and
+// deletes a loose object once its chunk has a recipe old enough.
 
 const (
 	kRecipes = "recipes"
@@ -46,11 +48,17 @@ const (
 	kLoose   = "chunks"
 )
 
-// packTarget: raw bytes of new pieces per pack. Four times the block
-// volumes' 8 MiB writer target, so a fresh write's S3 PUTs stay within 3%
-// of one per chunk (a recipe per chunk, plus a pack per 32 chunks). Packs
-// are read by frame ranges, so their size does not change a read.
-const packTarget = 32 << 20
+// packTarget: raw bytes of new pieces per pack, about one chunk. The store
+// answers a GET of an object up to ~1.5 MiB in ~20 ms and any ranged GET of
+// a 4 MiB or bigger one in ~35-40 ms (readahead.go), so a pack this size is
+// read whole as fast as the loose chunk was, and a fresh write costs about
+// one PUT per MiB, as the loose layout did (recipes are rows, not objects).
+// Edits and small files share packs: one PUT per upload batch.
+const packTarget = 1 << 20
+
+// batchBytes: stored bytes of queued chunks one upload batch takes (its
+// metadata transactions are per batch, its packs per packTarget).
+const batchBytes = 32 << 20
 
 var zeroChunk = func() string { return shaHex(make([]byte, 1<<20)) }()
 
@@ -151,7 +159,7 @@ func (s *ChunkStore) readPieces(_ context.Context, refs []volfmt.ChunkRef) ([][]
 	for try := 0; len(miss) > 0; try++ {
 		mine, wait := s.claimFrames(miss)
 		if len(mine) > 0 {
-			s.fetchFrames(mine, false)
+			s.fetchFrames(mine)
 		}
 		var again []volfmt.ChunkRef
 		for _, r := range miss {
@@ -161,7 +169,7 @@ func (s *ChunkStore) readPieces(_ context.Context, refs []volfmt.ChunkRef) ([][]
 				if try > 0 {
 					return nil, f.err
 				}
-				again = append(again, r) // a read-ahead that failed: fetch it ourselves
+				again = append(again, r) // another reader's fetch failed: try ourselves
 				continue
 			}
 			frames[frameID{r.Pack, r.Off}] = f.b
@@ -169,23 +177,12 @@ func (s *ChunkStore) readPieces(_ context.Context, refs []volfmt.ChunkRef) ([][]
 		miss = again
 	}
 	out := make([][]byte, len(refs))
-	span := map[volfmt.SHA][2]uint64{}
 	for i, r := range refs {
 		c, err := volfmt.ChunkOf(r, frames[frameID{r.Pack, r.Off}])
 		if err != nil {
 			return nil, err
 		}
 		out[i] = c
-		sp, ok := span[r.Pack]
-		end := r.Off + uint64(r.Stored)
-		if !ok {
-			sp = [2]uint64{r.Off, end}
-		}
-		sp[0], sp[1] = min(sp[0], r.Off), max(sp[1], end)
-		span[r.Pack] = sp
-	}
-	for pk, sp := range span {
-		s.noteRead(pk, sp[0], sp[1])
 	}
 	return out, nil
 }
@@ -291,6 +288,20 @@ func (s *ChunkStore) assemble(sha string, blob []byte) ([]byte, error) {
 		return nil, fmt.Errorf("chunk %.12s: %w", sha, errBadRecipe)
 	}
 	s.s3Gets.Add(1)
+	// served (and cached) compressed when its frames were: the loose
+	// layout served the client's compressed object, and a compressible
+	// chunk is a fraction of the bytes on the way to the reader
+	var stored, frameRaw uint64
+	seen := map[frameID]bool{}
+	for _, c := range rec.Chunks {
+		if k := (frameID{c.Pack, c.Off}); !seen[k] {
+			seen[k] = true
+			stored, frameRaw = stored+uint64(c.Stored), frameRaw+uint64(c.FrameRaw)
+		}
+	}
+	if stored*10 < frameRaw*9 {
+		return dedupe.EncodeFast(raw), nil
+	}
 	return rawStored(raw), nil
 }
 
