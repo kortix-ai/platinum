@@ -34,6 +34,8 @@ func reqErrno(err error) syscall.Errno {
 		return syscall.ETIMEDOUT
 	case errors.Is(err, errClosed):
 		return errStopped
+	case errors.Is(err, errGone):
+		return errnoGone
 	}
 	return syscall.EIO
 }
