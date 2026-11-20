@@ -29,25 +29,44 @@ const APP_LOG = '/var/log/pt-app.log';
  * What the template runs instead of Steel's own entrypoint: a supervisor around it.
  *
  * - Steel's entrypoint ends in `exec node`, and nothing restarts that server once it
- *   exits. Under memory pressure the guest's guard kills the biggest process, which
- *   can be the server itself: the browser then stays dead behind a live sandbox. Here
- *   it comes back within about a second. The loop is a `sh`, which the guard never picks.
+ *   exits: the browser would then stay dead behind a live sandbox. Here it comes back
+ *   within about a second. The loop is a `sh`, which the guard never picks.
  * - Chromium outlives a killed server and would keep port 9222 and the profile lock,
  *   so what is left of it is killed before each start. Open tabs are lost either way.
  * - Steel logs every page event at info and has no level knob in production. The log
  *   is reopened for append and copied aside, then truncated, past LOG_CAP_BYTES: at
  *   most two such files instead of one that grows until the disk is full.
+ * - Memory: the guest's guard (host-agent pt-guard.sh) and the kernel both read
+ *   oom_score_adj, and kill a process marked over 0 first. The server and what it
+ *   starts inherit -1000 (never a memory victim); every OOM_MARK_S seconds each Chromium
+ *   process is set to 0 and each tab's renderer to RENDERER_OOM_ADJ, so under memory
+ *   pressure the heaviest tab goes, alone, and the browser and the server stay.
+ *   Chromium marks renderers 300 and its GPU and utility processes 200 itself; the
+ *   loop keeps tabs the only ones marked, and puts the browser process back from the
+ *   -1000 it inherits.
  *
  * It runs from /app because Steel's script resolves its build relative to it, with
  * `--no-nginx`: that leaves out the DevTools listener on 9223. Nothing uses it, and
  * Chromium's own 9222 stays inside the guest, so port 3000 is the only way in.
  */
 const LOG_CAP_BYTES = 16 * 1024 * 1024;
+const OOM_MARK_S = 2;
+export const RENDERER_OOM_ADJ = 300;
 export const STEEL_SUPERVISOR = `cd /app || exit 1
 exec >>${APP_LOG} 2>&1
 (while sleep 10; do
   [ "$(wc -c <${APP_LOG})" -gt ${LOG_CAP_BYTES} ] && cp ${APP_LOG} ${APP_LOG}.1 && : >${APP_LOG}
 done) &
+(while sleep ${OOM_MARK_S}; do
+  for d in /proc/[0-9]*; do
+    read -r c 2>/dev/null <"$d/comm" || continue
+    case "$c" in chromium|chrome) ;; *) continue;; esac
+    w=0
+    grep -qsaF -e --type=renderer "$d/cmdline" && w=${RENDERER_OOM_ADJ}
+    read -r v 2>/dev/null <"$d/oom_score_adj" && [ "$v" != "$w" ] && echo "$w" 2>/dev/null >"$d/oom_score_adj"
+  done
+done) &
+echo -1000 2>/dev/null >/proc/self/oom_score_adj
 while :; do
   for d in /proc/[0-9]*; do
     case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac

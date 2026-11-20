@@ -408,3 +408,80 @@ func TestGuestZramInstall(t *testing.T) {
 		t.Errorf("sh -n: %v %s", err, out)
 	}
 }
+
+// A browser under sustained full memory pressure: its tabs' renderers are
+// marked to go first (oom_score_adj 500), its server never (-1000), the
+// browser process itself is unmarked and the biggest. The renderer the kernel
+// ranks highest is killed at once, alone: nothing is slowed or paused, and
+// the next kill needs the pressure to hold MEM_ON_SECS again.
+func TestPtGuardShedsTheMarkedProcessFirst(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	cg := "sys/fs/cgroup/"
+	for pid, p := range map[string]struct{ comm, pages, adj, score string }{
+		"77": {"node", "9000000 7340032", "-1000", "0"},
+		"90": {"chromium", "900000 786432", "0", "1186"},  // the browser: 3 GB, unmarked
+		"91": {"chromium", "900000 131072", "500", "1508"}, // a light tab
+		"92": {"chromium", "900000 262144", "500", "1516"}, // the heaviest tab
+	} {
+		writeFile(t, root, "proc/"+pid+"/comm", p.comm+"\n")
+		writeFile(t, root, "proc/"+pid+"/statm", p.pages+" 10 1 0 0 0\n")
+		writeFile(t, root, "proc/"+pid+"/oom_score_adj", p.adj+"\n")
+		writeFile(t, root, "proc/"+pid+"/oom_score", p.score+"\n")
+	}
+	writeFile(t, root, cg+"pt-work/cgroup.procs", "60\n77\n88\n90\n91\n92\n")
+	runGuard(t, root, "PT_GUARD_TICKS=3", "PT_GUARD_MEM_ON_SECS=2", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1")
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 92" {
+		t.Errorf("killed %q, want only the heaviest tab (92)", got)
+	}
+	if got := readFile(t, root, cg+"pt-hog/cgroup.procs"); got != "" {
+		t.Errorf("pt-hog holds %q: something was slowed besides the kill", got)
+	}
+	ev := readFile(t, root, "run/pt/events")
+	if want := "stopped chromium (pid 92, 1.0 GB), which its program marks as the first to give up memory. Nothing else was stopped."; !strings.Contains(ev, want) {
+		t.Errorf("events lack %q:\n%s", want, ev)
+	}
+	if strings.Contains(ev, "slowed") || strings.Contains(ev, "paused") {
+		t.Errorf("a shed box was also throttled:\n%s", ev)
+	}
+}
+
+// A process at oom_score_adj -1000 (the kernel never kills it) is never the
+// guard's pick either, even as the biggest: the next one is slowed, paused
+// and killed instead.
+func TestPtGuardNeverPicksAnOomDisabledProcess(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	writeFile(t, root, "proc/77/oom_score_adj", "-1000\n")
+	writeFile(t, root, "proc/88/oom_score_adj", "0\n")
+	runGuard(t, root, "PT_GUARD_TICKS=3", "PT_GUARD_MEM_ON_SECS=1", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1")
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 88" {
+		t.Errorf("killed %q, want eslint (88), never node (77)", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "node (pid 77)") {
+		t.Errorf("node (oom_score_adj -1000) was picked:\n%s", ev)
+	}
+}
+
+// The hog is killed and the pressure stays: the guard picks again (the next
+// biggest is slowed) instead of pausing an empty pt-hog over and over.
+func TestPtGuardPicksAgainOnceItsHogIsGone(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	runGuard(t, root, "PT_GUARD_TICKS=5", "PT_GUARD_MEM_ON_SECS=1", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1")
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 77" {
+		t.Errorf("killed %q, want node (77)", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); !strings.Contains(ev, "slowed eslint (pid 88)") {
+		t.Errorf("no new pick after the hog was killed:\n%s", ev)
+	}
+	if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "88" {
+		t.Errorf("pt-hog holds %q, want eslint (88)", got)
+	}
+}

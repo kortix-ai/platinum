@@ -43,17 +43,26 @@
 #              past it the work's cold pages go to swap first. Without swap it
 #              stays "max" (see work_high). Followed every 10 s (a live resize
 #              changes RAM).
-#   throttle   when memory "full" pressure stays at or over MEM_ON % (20) for
-#              MEM_ON_SECS (10), the work process growing fastest (else the
+#   shed       when memory "full" pressure stays at or over MEM_ON % (20) for
+#              MEM_ON_SECS (10) and a work process has an oom_score_adj over 0
+#              (its program marked it as the first to go, as the kernel's OOM
+#              killer reads it: a browser's tab), the one the kernel ranks
+#              highest (oom_score) is killed at once, and nothing else; the
+#              pressure must then hold MEM_ON_SECS again for the next. Only
+#              when none is marked do the steps below run.
+#   throttle   under that pressure, the work process growing fastest (else the
 #              biggest) moves to pt-hog, whose memory.high is tiny: each of its
 #              new allocations waits on its own reclaim. Never PID 1, the
-#              control path or an interactive shell.
+#              control path, an interactive shell, or a process whose
+#              oom_score_adj is -1000 (the kernel never kills it either).
 #   freeze     still under pressure MEM_FREEZE_SECS (20) later: pt-hog is
 #              frozen (cgroup.freeze), so it takes nothing more.
 #   last line  still under pressure MEM_KILL_SECS (40) after that: the biggest
 #              process in pt-hog alone is killed (SIGKILL), the rest thawed.
 #   release    once pressure stays under MEM_OFF % (5) for MEM_OFF_SECS (30),
 #              pt-hog is thawed and its processes go back to pt-work.
+#   restart    a hog that is gone (exited, or killed) while the pressure is not
+#              ends the throttle: the next tick picks again.
 #   Each step is one line (events, kernel log, tmux) and, on a PTXP box, a
 #   notification on the user's computer (`ptxp local notify`).
 #
@@ -254,6 +263,14 @@ spared() {
 	return 1
 }
 
+# oom_never <pid>: its oom_score_adj is -1000, which tells the kernel never to
+# kill it for memory: the guard never slows, pauses or kills it either.
+oom_never() {
+	oa=
+	read -r oa 2>/dev/null < "$R/proc/$1/oom_score_adj"
+	[ "$oa" = -1000 ]
+}
+
 # rss <pid>: its resident bytes (statm's second field, 4 KiB pages).
 rss() {
 	r=0
@@ -275,6 +292,7 @@ pick_hog() {
 		c=
 		read -r c 2>/dev/null < "$R/proc/$p/comm" || continue
 		spared "$c" && continue
+		oom_never "$p" && continue
 		r=$(rss "$p")
 		eval "a=\${r0_$p:-$r}"
 		d=$((r - a))
@@ -293,10 +311,44 @@ hog_biggest() {
 		c=
 		read -r c 2>/dev/null < "$R/proc/$p/comm" || continue
 		spared "$c" && continue
+		oom_never "$p" && continue
 		r=$(rss "$p")
 		[ "$r" -gt "$big" ] && { big=$r gp=$p gc=$c; }
 	done < "$CG/pt-hog/cgroup.procs"
 	echo "${gp:-0} ${gc:-?} $big"
+}
+
+# shed: under memory pressure, the work process marked to go first
+# (oom_score_adj over 0) that the kernel ranks highest (oom_score: its memory
+# weighted by that mark) is killed, with a line saying so. False when none is
+# marked, which is every box whose programs set nothing.
+shed() {
+	sb=-1 sp= sc=
+	while read -r p; do
+		[ "$p" = 1 ] && continue
+		sa=
+		read -r sa 2>/dev/null < "$R/proc/$p/oom_score_adj" || continue
+		[ "${sa:-0}" -gt 0 ] 2>/dev/null || continue
+		c=
+		read -r c 2>/dev/null < "$R/proc/$p/comm" || continue
+		spared "$c" && continue
+		ss=0
+		read -r ss 2>/dev/null < "$R/proc/$p/oom_score"
+		[ "${ss:-0}" -gt "$sb" ] && { sb=${ss:-0} sp=$p sc=$c; }
+	done < "$CG/pt-work/cgroup.procs"
+	[ -n "$sp" ] || return 1
+	sr=$(rss "$sp")
+	killp KILL "$sp"
+	tell "the box is short of memory (stalled ${m}% for ${mon}s); stopped $sc (pid $sp, $(gb "$sr")), which its program marks as the first to give up memory. Nothing else was stopped."
+	return 0
+}
+
+# hog_alive: a process is still in pt-hog.
+hog_alive() {
+	while read -r p; do
+		[ -r "$R/proc/$p/comm" ] && return 0
+	done < "$CG/pt-hog/cgroup.procs"
+	return 1
 }
 
 # hog_release: pt-hog thawed, its ceiling lifted, its processes back in pt-work.
@@ -308,9 +360,15 @@ hog_release() {
 	done < "$CG/pt-hog/cgroup.procs"
 }
 
-# killp <signal> <pid>: on a fake root (tests) only noted, never sent.
+# killp <signal> <pid>: on a fake root (tests) only noted, never sent, and a
+# killed process's /proc entry removed, as the kernel's would be.
 killp() {
-	if [ -n "$R" ]; then echo "$1 $2" >> "$G/killed"; else kill "-$1" "$2" 2>/dev/null; fi
+	if [ -n "$R" ]; then
+		echo "$1 $2" >> "$G/killed"
+		[ "$1" = KILL ] && rm -rf "$R/proc/$2"
+	else
+		kill "-$1" "$2" 2>/dev/null
+	fi
 }
 
 gb() { echo "$(($1 / 1000000000)).$((($1 / 100000000) % 10)) GB"; }
@@ -393,7 +451,11 @@ while :; do
 	# writes.
 	m=$(mem_full)
 	if [ "$m" -ge "$MEM_ON" ]; then mon=$((mon + 1)) moff=0; else mon=0; [ "$m" -lt "$MEM_OFF" ] && moff=$((moff + 1)) || moff=0; fi
-	if [ -z "$mstate" ] && [ "$mon" -ge "$MEM_ON_SECS" ]; then
+	# A process marked to go first goes first, and alone: the pressure must
+	# hold MEM_ON_SECS again before the next.
+	if [ "$mon" -ge "$MEM_ON_SECS" ] && shed; then
+		mon=0 mt=0
+	elif [ -z "$mstate" ] && [ "$mon" -ge "$MEM_ON_SECS" ]; then
 		set -- $(pick_hog)
 		if [ "${1:-0}" -gt 1 ]; then
 			echo "$HOG_HIGH" > "$CG/pt-hog/memory.high" 2>/dev/null
@@ -415,6 +477,12 @@ while :; do
 	elif [ -n "$mstate" ] && [ "$moff" -ge "$MEM_OFF_SECS" ]; then
 		hog_release
 		say "memory is back (stalled under ${MEM_OFF}% for ${MEM_OFF_SECS}s); $hog runs at full speed again."
+		mstate= mt=0 hog=
+	elif [ -n "$mstate" ] && ! hog_alive; then
+		# The hog is gone (it exited, or was killed) and the pressure is not:
+		# start over, so the next pick is made instead of pausing an empty group.
+		echo 0 > "$CG/pt-hog/cgroup.freeze" 2>/dev/null
+		echo max > "$CG/pt-hog/memory.high" 2>/dev/null
 		mstate= mt=0 hog=
 	elif [ -n "$mstate" ] && [ "$m" -ge "$MEM_ON" ]; then
 		mt=$((mt + 1))
