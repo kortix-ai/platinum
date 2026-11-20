@@ -65,6 +65,12 @@ const CPHost = "control-plane"
 // sessions to metad (a writer refreshes in band well before).
 const credTTL = 10 * time.Minute
 
+// ForkHeader carries a fork's credential (access.Claims.Fork: host
+// "control-plane", the source read, the new volume written). Its own header,
+// not X-Sfs-Access: a file API that predates fork credentials ignores it
+// and checks the one-volume credential next to it, as before.
+const ForkHeader = "X-Sfs-Fork-Access"
+
 // mint signs a credential for one of this API's own metad sessions ("" when
 // metad checks none).
 func (a *API) mint(cid, vol, mode string) string {
@@ -72,6 +78,15 @@ func (a *API) mint(cid, vol, mode string) string {
 		return ""
 	}
 	return a.cfg.Keys.Mint(cid, vol, mode, credTTL)
+}
+
+// mintFork signs a fork credential (src read, dst written) for one of this
+// API's own metad sessions ("" when metad checks none).
+func (a *API) mintFork(cid, src, dst string) string {
+	if a.cfg.Keys == nil {
+		return ""
+	}
+	return a.cfg.Keys.MintFork(cid, src, dst, credTTL)
 }
 
 type API struct {
@@ -223,7 +238,7 @@ func (a *API) auth(h http.HandlerFunc, write bool) http.HandlerFunc {
 			case err != nil:
 				writeJSON(w, 401, map[string]string{"code": "unauthorized", "error": "the access credential is " + strings.TrimPrefix(err.Error(), "credential ")})
 				return
-			case cl.Host != CPHost || cl.Vol != vol:
+			case cl.Host != CPHost || cl.Vol != vol || cl.Fork():
 				writeJSON(w, 403, map[string]string{"code": "forbidden", "error": "the access credential does not cover this volume"})
 				return
 			case write && cl.ReadOnly():
@@ -242,6 +257,40 @@ func (a *API) auth(h http.HandlerFunc, write bool) http.HandlerFunc {
 		}
 		if !ok || a.cfg.RequireCred {
 			writeJSON(w, 401, map[string]string{"code": "unauthorized", "error": "a valid access credential is required"})
+			return
+		}
+		h(w, r)
+	}
+}
+
+// authFork admits a fork of {vol} into ?child: a fork credential (ForkHeader)
+// of the control plane that reads vol and writes child. Without one, unless
+// RequireCred, what auth admits for a change of vol (the bearer, or a
+// one-volume credential: a control plane that predates fork credentials).
+func (a *API) authFork(h http.HandlerFunc) http.HandlerFunc {
+	legacy := a.auth(h, true)
+	return func(w http.ResponseWriter, r *http.Request) {
+		tok := r.Header.Get(ForkHeader)
+		if tok == "" || a.cfg.Keys == nil {
+			if a.cfg.RequireCred {
+				writeJSON(w, 401, map[string]string{"code": "unauthorized", "error": "a fork needs an access credential for both volumes"})
+				return
+			}
+			legacy(w, r)
+			return
+		}
+		vol, child := r.PathValue("vol"), r.URL.Query().Get("child")
+		if !validVol(vol) {
+			writeJSON(w, 400, map[string]string{"code": "bad_request", "error": "bad volume name"})
+			return
+		}
+		cl, err := a.cfg.Keys.Verify(tok, time.Now())
+		switch {
+		case err != nil:
+			writeJSON(w, 401, map[string]string{"code": "unauthorized", "error": "the fork credential is " + strings.TrimPrefix(err.Error(), "credential ")})
+			return
+		case cl.Host != CPHost || !cl.Fork() || cl.Src != vol || cl.Vol != child:
+			writeJSON(w, 403, map[string]string{"code": "forbidden", "error": "the fork credential does not cover these volumes"})
 			return
 		}
 		h(w, r)

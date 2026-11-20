@@ -27,6 +27,7 @@ import { volumes } from '../db/schema';
 import { cfgNumber, K } from '../config';
 import { VolConflict, type VolumeRecord } from './commits';
 import { call, STAMP_RE } from './sharedfsFiles';
+import { mintSharedfsForkCred } from './sharedfsAccess';
 import { TAG_NAME_RULE, validTagName } from './paths';
 
 /** One snapshot as the metadata service lists it (wire2.Snap). */
@@ -61,7 +62,12 @@ export const sfsHistory: SfsHistory = {
       throw e;
     }
   },
-  fork(vol, child, at) { return json(call('POST', vol, 'fork', { child, at })); },
+  fork(vol, child, at) {
+    // the fork's own credential (vol read, child written) next to the
+    // one-volume one call() sends: a file API that predates it ignores it
+    const cred = mintSharedfsForkCred(vol, child);
+    return json(call('POST', vol, 'fork', { child, at }, cred ? { headers: { 'x-sfs-fork-access': cred.token } } : {}));
+  },
   // a restore writes every changed entry: as long as the volume is big
   restore(vol, at, path) { return json(call('POST', vol, 'restore', { at, path }, { timeoutMs: 30 * 60_000 })); },
   retain(vol, rules) {
@@ -191,6 +197,8 @@ export async function sfsFork(src: VolumeRecord, at: string | undefined, create:
   if (at && at.toLowerCase() !== 'head' && !r.stamp) throw new VolConflict(404, 'commit_not_found', `volume ${src.name} has no commit ${JSON.stringify(at)}`, { ref: at });
   const fork = await create({ volumeId: src.id, stamp: r.stamp ?? '' });
   try {
+    // the fork credential covers both volumes: both are the caller's org's
+    if (fork.orgId !== src.orgId) throw new VolConflict(403, 'forbidden', 'a fork stays in its source\'s organization');
     const f = await impl.fork(src.id, fork.id, at && at.toLowerCase() !== 'head' ? r.stamp ?? undefined : undefined);
     // the point the fork was made at is a commit of the source
     await impl.snapshot(src.id, { name: `fork-${fork.id}`, kind: 'fork', at: f.stamp }).catch(() => undefined);
