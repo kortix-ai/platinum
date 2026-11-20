@@ -656,5 +656,6 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"f2_recipe_reads": s.recipeGets.Load(), "f2_pack_gets": s.packGets.Load(), "f2_loose_gets": s.looseGets.Load(),
 		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_catalog_errors": s.catalogErrs.Load(),
 		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(),
-		"f2_whole_pack_gets": s.ra.wholeGets.Load(), "f2_extra_frames": s.ra.extraFrames.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load()}
+		"f2_whole_pack_gets": s.ra.wholeGets.Load(), "f2_extra_frames": s.ra.extraFrames.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load(),
+		"f2_range_gets": s.ra.rangeGets.Load(), "f2_read_packs": s.ra.readPacks.Load()}
 }

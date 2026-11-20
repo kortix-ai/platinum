@@ -41,6 +41,10 @@ type readAhead struct {
 	flights map[frameID]*frameFlight
 
 	wholeGets, extraFrames atomic.Int64
+	// rangeGets: GETs of part of a pack; readPacks: the packs each chunk
+	// read from S3 needed, summed (over f2_recipe_reads: the GETs a cold
+	// read of a chunk costs before reads share packs)
+	rangeGets, readPacks atomic.Int64
 }
 
 // claimFrames splits refs' frames into those this caller must fetch (a
@@ -163,6 +167,7 @@ func (s *ChunkStore) fetchRanges(refs []volfmt.ChunkRef) {
 		body, err := s.packRange(pr.Pack.String(), int64(pr.Off), int64(pr.End-pr.Off))
 		if err == nil {
 			s.packGets.Add(1)
+			s.ra.rangeGets.Add(1)
 			s.s3GetBytes.Add(int64(len(body)))
 		}
 		for _, i := range pr.Refs {
