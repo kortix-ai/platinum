@@ -237,6 +237,13 @@ type Req struct {
 	// fetches only the leaves whose names changed.
 	Leaves bool `json:"lv,omitempty"`
 	Limit  int  `json:"lim,omitempty"`
+	// CTO (getattr): an open's close-to-open check. If the inode is inside
+	// a subtree another client holds a live lease on, metad recalls that
+	// lease (the holder flushes what it acknowledged, closes included)
+	// before it reads, as a write into the subtree would: a close the
+	// holder returned before this open is then visible. Older metads
+	// ignore it (a plain getattr).
+	CTO bool `json:"cto,omitempty"`
 	// Done (ORenew): no request of this client epoch with an id below it
 	// will be sent again, so metad may trim their idempotency records
 	// (client2/opdone.go, metad TrimOps). 0 = not given (older clients).

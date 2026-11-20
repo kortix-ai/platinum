@@ -129,7 +129,7 @@ func (c *txc) leasesExist() bool {
 	}
 	if !c.nlRead {
 		c.nl = leInt(must(c.tx.SnapGet(c.k.nleases())))
-		if c.nl <= 0 {
+		if c.nl <= 0 && !c.ro {
 			c.tx.AddReadConflictKey(c.k.nleases())
 		}
 		c.nlRead = true
@@ -200,6 +200,13 @@ func (c *txc) fenceIno(ino uint64) error {
 // serialized before the holder's next batch, exactly like a read that ran a
 // moment earlier. Only writes change a leased subtree, so the holder's cache
 // stays authoritative.
+//
+// Except an open (getattr with Req.CTO): close-to-open says a close that
+// returned before the open is visible to it, and the holder returns a close
+// before its batch commits. So an open of a file inside another client's
+// live lease recalls that lease first (the holder flushes and releases), as
+// an NFS delegation is recalled by a conflicting open. The holder works on
+// in shared mode until it earns the lease again.
 
 // breakStale deletes an expired lease of another client because this
 // transaction is about to change its subtree (or lease over it).

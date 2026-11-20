@@ -112,11 +112,7 @@ func swarmEdit(t *testing.T, a *Client, dir uint64, name string, data []byte, be
 }
 
 func readName(b *Client, dir uint64, name string) ([]byte, syscall.Errno) {
-	in, e := b.Lookup(dir, name)
-	if e != 0 {
-		return nil, e
-	}
-	f, e := b.OpenIno(in.Ino, false)
+	f, e := b.OpenName(dir, name, false) // open(2) of the name: once more on ESTALE, as the kernel does
 	if e != 0 {
 		return nil, e
 	}
