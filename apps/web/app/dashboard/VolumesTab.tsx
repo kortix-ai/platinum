@@ -85,11 +85,38 @@ async function fetchVolumes(api: any, opts: { before?: string | null; q?: string
 }
 const mergeRows = (a: any[], b: any[]) => { const seen = new Set(a.map(v => v.id)); return [...a, ...b.filter(v => !seen.has(v.id))]; };
 
+// What storage cost over the last 30 days, per volume, from the volume meter's
+// daily receipts. Metered, not debited: the meter runs whether or not the org
+// is charged, and the title says which. Members without billing access get no
+// numbers, and the table simply has no costs to show.
+const COST_DAYS = 30;
+type VolCosts = { byId: Map<string, number>; total: number; charged: boolean };
+async function fetchVolumeCosts(api: any): Promise<VolCosts> {
+  const r: any = await api.get('/v1/billing/volume-usage' + volQuery({ since_ms: Date.now() - COST_DAYS * 86_400_000, limit: 1000 }), { quiet: true });
+  const byId = new Map<string, number>();
+  for (const x of r?.resources || []) {
+    if (x.resource_kind === 'volume') byId.set(x.resource_id, (byId.get(x.resource_id) ?? 0) + Number(x.metered_micros ?? 0));
+  }
+  return { byId, total: Number(r?.total_metered_micros ?? 0), charged: Number(r?.total_debited_micros ?? 0) + Number(r?.total_pending_micros ?? 0) > 0 };
+}
+/** Dollars from micro-dollars. Storage costs are small: cents get four places. */
+function fmtCost(micros: number): string {
+  const usd = micros / 1e6;
+  if (usd === 0) return '$0';
+  if (usd < 0.0001) return '<$0.0001';
+  if (usd < 1) return '$' + usd.toFixed(4);
+  return '$' + usd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+const costTitle = (c: VolCosts | null) => c && !c.charged
+  ? `Storage metered over the last ${COST_DAYS} days. This organization is not being charged for it.`
+  : `Storage cost over the last ${COST_DAYS} days.`;
+
 
 export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   const { SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, EmptyState, IconBtn, confirm, toast, fmtDate } = ui;
   const [vols, setVols] = useState<any[] | null>(null);
   const [limits, setLimits] = useState<any | null>(null);
+  const [costs, setCosts] = useState<VolCosts | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState<string | null>(null);
@@ -105,10 +132,13 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   const q = query.trim();
   const serverSearch = !!more && !!q;
   const visible = useMemo(() => {
-    if (serverSearch) return found?.q === q ? found.rows : [];
-    const ql = q.toLowerCase();
-    return (vols || []).filter(v => !ql || String(v.name).toLowerCase().includes(ql) || String(v.id).toLowerCase().startsWith(ql));
-  }, [vols, q, serverSearch, found]);
+    const rows = serverSearch ? (found?.q === q ? found.rows : []) : (() => {
+      const ql = q.toLowerCase();
+      return (vols || []).filter(v => !ql || String(v.name).toLowerCase().includes(ql) || String(v.id).toLowerCase().startsWith(ql));
+    })();
+    // The cost rides on the row so the column sorts like any other.
+    return costs ? rows.map(v => ({ ...v, cost_micros: costs.byId.get(v.id) ?? 0 })) : rows;
+  }, [vols, q, serverSearch, found, costs]);
   useEffect(() => {
     if (!serverSearch) return;
     let alive = true;
@@ -128,6 +158,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     setRefreshing(true);
     // Limits ride alongside the list instead of after it: a round trip saved.
     api.get('/v1/volumes/limits', { quiet: true }).then(setLimits).catch(() => {});
+    fetchVolumeCosts(api).then(setCosts).catch(() => {});
     try {
       // The newest pages; the table sorts and searches them client-side.
       const r = await fetchVolumes(api, {});
@@ -185,6 +216,8 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       ),
       limits?.max_volumes != null && h('span', { className: 'text-[12px] text-zinc-500 tabular-nums px-1', title: 'volumes this organization can keep' },
         `${limits.used_volumes ?? vols?.length ?? 0} of ${limits.max_volumes} volumes`),
+      costs && costs.total > 0 && h('span', { className: 'text-[12px] text-zinc-500 tabular-nums px-1', title: costTitle(costs) },
+        `${fmtCost(costs.total)} · ${COST_DAYS} days`),
       h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
       // The empty state carries the one "New volume" (see the browsers tab).
       h('button', {
@@ -204,6 +237,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
           h('col', null),
           h('col', { className: 'w-[150px] sm:w-[22%]' }),
           h('col', { className: 'w-[96px] sm:w-[11%]' }),
+          h('col', { className: 'hidden lg:table-column lg:w-[11%]' }),
           h('col', { className: 'hidden sm:table-column sm:w-[15%]' }),
           h('col', { className: 'hidden md:table-column md:w-[15%]' }),
           h('col', { className: 'w-[52px]' })),
@@ -212,6 +246,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
             h(SortTh, { sort, onSort, k: 'name', label: 'volume' }),
             h(SortTh, { sort, onSort, k: 'logical_bytes', label: 'used' }),
             h(SortTh, { sort, onSort, k: 'live_mounts', label: 'mounts' }),
+            h(SortTh, { sort, onSort, k: 'cost_micros', label: `cost · ${COST_DAYS}d`, className: 'hidden lg:table-cell' }),
             h(SortTh, { sort, onSort, k: 'last_commit_at', label: 'last commit', className: 'hidden sm:table-cell' }),
             h(SortTh, { sort, onSort, k: 'created_at', label: 'created', className: 'hidden md:table-cell' }),
             h('th', { className: 'text-right' }, ''),
@@ -219,9 +254,9 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           vols === null
-            ? SkelRows([{ w: 160 }, { w: 120 }, { type: 'badge', w: 40 }, { w: 70, cls: 'hidden sm:table-cell' }, { w: 70, cls: 'hidden md:table-cell' }, { type: 'btns', n: 1, cls: 'text-right' }], rowMemo('vol', 3))
+            ? SkelRows([{ w: 160 }, { w: 120 }, { type: 'badge', w: 40 }, { w: 56, cls: 'hidden lg:table-cell' }, { w: 70, cls: 'hidden sm:table-cell' }, { w: 70, cls: 'hidden md:table-cell' }, { type: 'btns', n: 1, cls: 'text-right' }], rowMemo('vol', 3))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 6, className: 'py-10 text-center' },
+              ? h('tr', null, h('td', { colSpan: 7, className: 'py-10 text-center' },
                   err
                     ? h('span', { className: 'text-zinc-500 text-[13px]' }, 'Volumes could not be loaded. Refresh to try again.')
                     : vols.length === 0
@@ -246,6 +281,8 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
                       mounts > 0
                         ? h('span', { className: 'badge b-run', title: 'sandboxes that have it mounted now' }, plural(mounts, 'mount'))
                         : h('span', { className: 'text-zinc-600 text-[13px]' }, '0')),
+                    h('td', { className: 'hidden lg:table-cell tabular-nums text-[13px] whitespace-nowrap', title: costTitle(costs) },
+                      costs ? h('span', { className: v.cost_micros > 0 ? 'text-zinc-300' : 'text-zinc-600' }, fmtCost(v.cost_micros ?? 0)) : h('span', { className: 'text-zinc-700' }, '—')),
                     h('td', { className: 'hidden sm:table-cell text-zinc-400 text-[13px] whitespace-nowrap', title: absTime(v.last_commit_at) },
                       v.last_commit_at ? fmtDate(v.last_commit_at) : h('span', { className: 'text-zinc-600' }, 'never')),
                     h('td', { className: 'hidden md:table-cell text-zinc-500 text-[13px] whitespace-nowrap', title: absTime(v.created_at) }, fmtDate(v.created_at)),
@@ -265,13 +302,13 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       h('button', { className: 'btn-ghost', onClick: loadMore, disabled: loadingMore }, loadingMore ? 'Loading…' : 'Load more')),
 
     creating ? h(CreateVolumeModal, { api, ui, onClose: () => setCreating(false), onCreated: created }) : null,
-    open ? h(VolumeDetail, { key: open, api, ui, volume: open, initial: vols?.find(x => x.id === open) ?? null, onClose: () => setOpen(null), onChanged: load, onOpen: (v: string) => { load(); setOpen(v); } }) : null,
+    open ? h(VolumeDetail, { key: open, api, ui, volume: open, costs, initial: vols?.find(x => x.id === open) ?? null, onClose: () => setOpen(null), onChanged: load, onOpen: (v: string) => { load(); setOpen(v); } }) : null,
   );
 }
 
 // ── detail drawer ────────────────────────────────────────────────────────────
 
-function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: any) {
+function VolumeDetail({ api, ui, volume, costs, initial, onClose, onChanged, onOpen }: any) {
   const { Drawer, fmtDate } = ui;
   const mobile = useIsMobile();
   // The list row has the same shape as GET /v1/volumes/:id: the drawer paints
@@ -321,6 +358,7 @@ function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: 
           v.size_limit_bytes ? h('div', { className: 'mb-3' }, h(Meter, { used: v.logical_bytes ?? 0, limit: v.size_limit_bytes, width: '100%' as any })) : null,
           kv('Created', fmtDate(v.created_at), absTime(v.created_at)),
           kv('Last commit', v.last_commit_at ? fmtDate(v.last_commit_at) : 'never', absTime(v.last_commit_at)),
+          costs ? kv(`Cost, last ${COST_DAYS} days`, fmtCost(costs.byId.get(v.id) ?? 0), costTitle(costs)) : null,
           h(SyncModeRow, { api, ui, v, onChanged: (nv: any) => { setV(nv); onChanged?.(); } }),
         ),
     h(MountsSection, { api, ui, vol: vid, volName: v?.name, nonce, onChanged: committed }),
