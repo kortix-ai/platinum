@@ -555,8 +555,9 @@ func replyProblem(msg []byte) string {
 
 // testMangleReply, when set (tests), changes each reply go-fuse makes
 // before it is checked; testMangleWire changes each reply after the check,
-// as it goes out to the guest.
-var testMangleReply, testMangleWire func(msg []byte)
+// as it goes out to the guest. Atomic: the sessions of earlier tests
+// still pump replies while a test sets them.
+var testMangleReply, testMangleWire atomic.Pointer[func(msg []byte)]
 
 // pumpWrite writes one message on the pump end of the pair (a test
 // replaces it).
@@ -662,8 +663,8 @@ func (c *channel) pump() {
 			bufPool.Put(bp)
 			continue
 		}
-		if testMangleReply != nil {
-			testMangleReply(msg)
+		if m := testMangleReply.Load(); m != nil {
+			(*m)(msg)
 		}
 		if why := replyProblem(msg); why != "" {
 			c.s.opts.Logger.Printf("nodefs: session %x: reply to request %d the guest kernel would refuse (%s): answered EIO", c.s.id, unique, why)
@@ -712,8 +713,8 @@ func (c *channel) write(typ uint8, seq uint64, msg []byte) {
 		return
 	}
 	ack := c.recvSeqA.Load()
-	if testMangleWire != nil && seq != 0 {
-		testMangleWire(msg)
+	if m := testMangleWire.Load(); m != nil && seq != 0 {
+		(*m)(msg)
 	}
 	if err := writeFrame(conn, typ, seq, ack, msg); err != nil {
 		conn.Close() // the reader sees it and detaches

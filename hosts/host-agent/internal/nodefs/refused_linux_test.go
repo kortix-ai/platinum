@@ -34,11 +34,11 @@ func TestARefusedReplyStillAnswersTheGuest(t *testing.T) {
 	for _, stage := range []string{"hub", "relay"} {
 		t.Run(stage, func(t *testing.T) {
 			if stage == "hub" {
-				testMangleReply = bad
+				testMangleReply.Store(&bad)
 			} else {
-				testMangleWire = bad
+				testMangleWire.Store(&bad)
 			}
-			defer func() { testMangleReply, testMangleWire = nil, nil }()
+			defer func() { testMangleReply.Store(nil); testMangleWire.Store(nil) }()
 			done := make(chan error, 1)
 			go func() {
 				_, err := unix.Getxattr(b.path("f"), "user.none", make([]byte, 64))
