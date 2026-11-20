@@ -33,7 +33,7 @@ import (
 
 const (
 	packWorkers  = 8
-	batchChunks  = packTarget >> 20 // a pack's worth of full chunks
+	batchChunks  = packTarget >> 20      // a pack's worth of full chunks
 	batchFill    = 50 * time.Millisecond // wait this long for a batch to fill (not with -durability s3)
 	recipePutPar = 16
 )
