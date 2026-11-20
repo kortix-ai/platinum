@@ -185,6 +185,72 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // and reconcileWedgedTemplateBuilds (§1.55, the template.build_* analogue) —
 // one named constant, one grace period, no drift between the two.
 const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+// How long without a heartbeat before a host is demoted to 'lost'. The SILENT_HOST
+// predicate below reads this; it is named so the listening floor can use it too.
+const HOST_SILENT_MS = 5 * 60 * 1000;
+
+// THE CONTROL PLANE CANNOT TESTIFY TO SILENCE IT WAS NOT RUNNING TO HEAR.
+//
+// prod us-east 2026-11-19: the provider's VPS migration powered the region's only
+// CP off at 05:25 and back on at 07:00. Its first cycle read the host's last
+// heartbeat as 95 min old, demoted it to 'lost' AND failed over every running
+// sandbox on it in the same cycle (both gates key on last_heartbeat, and 95 min
+// clears 5 and 10 alike). The host had been healthy the whole time, its own
+// heartbeats refused only because nothing was listening. Its next beat was told
+// those boxes were stale and it killed 12 live VMs, a paying customer's Apps
+// among them. The fleet-blackout guard did not apply: it needs two hosts, and
+// us-east has one.
+//
+// Heartbeat age measures "time since a heartbeat landed", which equals "time the
+// host was silent" only while some CP was there to receive one. So no verdict on
+// silence is reached until THIS process has listened for the whole window: no
+// demotion in its first HOST_SILENT_MS, no host-loss failover in its first
+// HOST_LOST_GRACE_MS. A host that is really dead loses at most that long once
+// per CP restart; a healthy fleet behind a restarted CP loses nothing.
+// null until startReconciler() runs, so tests that drive these passes directly
+// see the old behaviour.
+//
+// Only after a real gap. The hold is for a region nobody was watching; a leader
+// handover (blue-green swap, restart) where the previous leader was probing hosts
+// until moments ago is continuous observation, and holding there would delay a
+// real failover by 10 min on every deploy and starve it entirely under a crash
+// loop. The evidence is hosts.proxy_checked_at, which the leader's :18048 probe
+// stamps on every host every 30 s: if the freshest stamp written BEFORE this
+// process took over is within OBSERVER_CONTINUITY_MS, there was no gap
+// (initListeningFloor). The incident read 05:25 at 07:01: a 95-min gap, hold.
+let listeningSinceMs: number | null = null;
+const OBSERVER_CONTINUITY_MS = 2 * 60 * 1000;
+
+/**
+ * Decide whether this new leader must hold silence verdicts. Reads the freshest
+ * proxy_checked_at written before `startMs` in this region; clears the hold when
+ * the previous observer was active within OBSERVER_CONTINUITY_MS. Returns the
+ * floor it left in force (null = no hold). Exported for the int test.
+ */
+export async function initListeningFloor(startMs: number): Promise<number | null> {
+  const rows = await db.execute(sql`
+    SELECT EXTRACT(EPOCH FROM MAX(h.proxy_checked_at)) * 1000 AS last_ms
+      FROM hosts h
+     WHERE h.state <> 'gone'
+       AND h.proxy_checked_at < ${new Date(startMs).toISOString()}::timestamptz
+       AND ${regionScope(sql`h.region`)}
+  `) as Array<{ last_ms: number | string | null }>;
+  const lastMs = rows[0]?.last_ms == null ? null : Number(rows[0].last_ms);
+  const gapMs = lastMs === null ? null : startMs - lastMs;
+  if (gapMs !== null && gapMs <= OBSERVER_CONTINUITY_MS) {
+    if (listeningSinceMs === startMs) listeningSinceMs = null;
+    console.log(`[reconciler] previous leader observed hosts ${Math.round(gapMs / 1000)} s before this one took over — no silence hold`);
+    return null;
+  }
+  console.log(`[reconciler] no CP observed this region's hosts for ${gapMs === null ? 'ever' : Math.round(gapMs / 60_000) + ' min'} before this leader — holding silence verdicts while it listens`);
+  return listeningSinceMs;
+}
+/** Has this CP been running long enough to call `ms` of silence real? */
+export function heardSilenceFor(ms: number, nowMs: number = Date.now()): boolean {
+  return listeningSinceMs === null || nowMs - listeningSinceMs >= ms;
+}
+/** Test-only: set when this CP "started listening" (null = never gate). */
+export function __setListeningSinceForTest(ms: number | null): void { listeningSinceMs = ms; }
 // How long after creation a running sandbox waits for its FIRST off-host backup.
 //
 // THE INCIDENT (node-2, hard reset): 10 running sandboxes died with the host and
@@ -789,6 +855,9 @@ const LIVE_EXCLUSIVE_MOUNT_SQL = sql`EXISTS (SELECT 1 FROM volume_mounts xm WHER
 // path that now stops short of destroying. restorePhantomReaped walks these back
 // (req. 4: a destructive-turned-retentive path with no walk-back is just a slower
 // deletion). Kept as one list so a new mark cannot silently escape the recovery.
+// Literal on purpose: reconciler.phantomrestore.int.test.ts inlines this text.
+// The host-loss prefixes must match hostLossMarks.ts, which the heartbeat
+// walk-back composes from; reconciler.listeningfloor.int.test.ts fails if not.
 const RECOVERABLE_MARKS_SQL = sql`(
      s.error_message LIKE 'reaped: VM not in host ownedSandboxes%'
   OR s.error_message LIKE 'host hardware unreachable%'
@@ -1177,8 +1246,16 @@ export async function purgeSoftDeletedSandboxes(
 export function startReconciler(): void {
   if (started) return;
   started = true;
+  // Hold first (conservative), then lift it if the previous leader was watching.
+  // The first cycle below awaits the decision, so it never judges on the default.
+  const startMs = Date.now();
+  listeningSinceMs = startMs;
+  const floorDecided = initListeningFloor(startMs).catch((e: any) => {
+    console.warn(`[reconciler] listening floor: ${e?.message ?? e} — keeping the hold`);
+  });
   console.log('[reconciler] starting (cycle=' + CYCLE_MS + 'ms)');
   (async () => {
+    await floorDecided;
     while (true) {
       try { await cycle(); } catch (e: any) { console.warn(`[reconciler] cycle err: ${e.message}`); }
       await Bun.sleep(CYCLE_MS);
@@ -1246,7 +1323,7 @@ const SILENT_HOST = sql`
   -- ABANDONED install is still reaped rather than lingering forever.
   AND (h.state NOT IN ('installing', 'verifying')
        OR COALESCE(h.last_heartbeat, h.created_at) < NOW() - INTERVAL '2 hours')
-  AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - INTERVAL '5 minutes')
+  AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - (${HOST_SILENT_MS / 1000} || ' seconds')::INTERVAL)
 `;
 
 /** A host that is in service and therefore expected to be heartbeating now. */
@@ -1285,6 +1362,8 @@ export function isFleetWideBlackout(args: { silent: number; expected: number }):
  * predicate that a unit test cannot see is wrong.
  */
 export async function demoteSilentHosts(): Promise<{ id: string; prev_state: string }[]> {
+  // Silence this CP was not running to hear is not evidence (see listeningSinceMs).
+  if (!heardSilenceFor(HOST_SILENT_MS)) return [];
   // Survey before acting. The guard needs the whole in-region picture, and a
   // count taken in a second statement could disagree with the UPDATE.
   const survey = await db.execute(sql`
@@ -1826,7 +1905,7 @@ async function cycle(): Promise<void> {
   // 1.49) A PTXP box on a lost host comes back elsewhere with its volumes
   // (boxRestart.ts recoverLostHostBoxes), before the generic pass below would
   // leave it failed-start behind mounts its dead host can never release.
-  try { await recoverLostHostBoxes(HOST_LOST_GRACE_MS, regionScope(sql`s.region`)); }
+  try { if (heardSilenceFor(HOST_LOST_GRACE_MS)) await recoverLostHostBoxes(HOST_LOST_GRACE_MS, regionScope(sql`s.region`)); }
   catch (e: any) { console.warn(`[reconciler] lost-host boxes: ${e?.message ?? e}`); }
   // 1.5) Host-loss auto-failover — see reconcileLostHostSandboxes().
   await reconcileLostHostSandboxes();
@@ -5981,6 +6060,8 @@ const BUILD_CAPACITY_WAIT_MS = safeIntEnv('PT_BUILD_CAPACITY_WAIT_MS', 20 * 60_0
 // Exported for the integration test harness (reconciler.buildhostloss.int.test.ts),
 // same rationale as reconcileStuckTransitions above.
 export async function reconcileWedgedTemplateBuilds(): Promise<void> {
+  // No host-loss verdict on silence this CP did not hear (see listeningSinceMs).
+  if (!heardSilenceFor(HOST_LOST_GRACE_MS)) return;
   // Candidates: a live (pending/in_progress) build command, targeting a
   // template that's still 'building', whose host has been 'lost' past the
   // shared grace period. sandbox_id IS NULL is characteristic of every
@@ -6375,6 +6456,10 @@ export function stallEnforcementEnabled(): boolean {
 }
 
 export async function reconcileStalledTemplateBuilds(): Promise<void> {
+  // Every case below judges staleness of what the host REPORTS (output, build
+  // heartbeat, first heartbeat after pickup). Reports this CP was not running to
+  // receive are not staleness (see listeningSinceMs): wait out the longest window.
+  if (!heardSilenceFor(Math.max(PT_BUILD_STALL_TIMEOUT_MS, PT_BUILD_ABANDON_TIMEOUT_MS, PT_BUILD_START_GRACE_MS))) return;
   // Candidates: template still 'building', a live PRODUCING host_command whose
   // host is provably alive (not 'lost'), whose PROGRESS (build_last_output_at)
   // is stale past the threshold WHILE its supervisor is still LIVE
@@ -6707,6 +6792,8 @@ export async function restoreLostStopSnap(): Promise<void> {
 // cycle calls it in the same place, and everything it touches was already
 // module scope.
 export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<void> {
+  // No host-loss verdict on silence this CP did not hear (see listeningSinceMs).
+  if (!heardSilenceFor(HOST_LOST_GRACE_MS)) return;
   // `sandboxId` is optional and defaults to fleet-wide: production (cycle(), §1.5)
   // calls it with no argument and behaves exactly as before. It exists for the
   // same reason selectStuckTransitionRows() takes one — every branch below

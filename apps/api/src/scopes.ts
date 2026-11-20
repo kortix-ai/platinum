@@ -201,6 +201,24 @@ export function suspiciousScopePath(path: string): boolean {
   return path.includes('%') || path.split('/').some((s) => s === '.' || s === '..');
 }
 
+// Placement metadata outside every resource group: what a sandbox create
+// consults before it is sent. GET /v1/runtimes names the runtimes this
+// organization may create (the create's `runtime`); GET /v1/capacity and
+// GET /v1/gpu/capacity give the shape and GPU units the scheduler would place
+// now (`cpu`, `ram_mb`, `disk_gb`, `gpus`). As account-level routes they needed
+// '*', so a `sandboxes:*` key could create a sandbox but not ask which runtime
+// or shape would place (docs run on prod, 2026-11-17; /v1/regions was the same
+// gap, see regionListAllowed below). Each is graded read on the one resource
+// whose create takes those fields: only a sandbox create takes `runtime` and
+// `gpus`, so it is `sandboxes` for all three, and a `sandbox:<id>` key passes
+// through it (its creates are children). None is public: the runtime list is
+// per organization and capacity is the live fleet, so a key is still needed.
+export const PLACEMENT_METADATA_ROUTES: ReadonlyMap<string, ResourceKey> = new Map<string, ResourceKey>([
+  ['/v1/runtimes', 'sandboxes'],
+  ['/v1/capacity', 'sandboxes'],
+  ['/v1/gpu/capacity', 'sandboxes'],
+]);
+
 // The scope a request requires: read for GET/HEAD, write for anything mutating.
 // Per-route overrides handle non-CRUD verbs whose HTTP method understates the
 // capability. The terminal WS upgrade is a GET but grants an interactive PTY
@@ -219,6 +237,10 @@ export function suspiciousScopePath(path: string): boolean {
 // there. Do not try to encode it as a path override.
 export function requiredScope(method: string, path: string): { resource: ResourceKey | null; action: ScopeAction } {
   const resource = pathToResource(path);
+  if (resource === null && (method === 'GET' || method === 'HEAD')) {
+    const placed = PLACEMENT_METADATA_ROUTES.get(path);
+    if (placed) return { resource: placed, action: 'read' };
+  }
   if (resource === 'sandboxes' && /\/terminal$/.test(path)) return { resource, action: 'write' };
   // Binding a secret to a sandbox arms the egress proxy to write the plaintext
   // onto that sandbox's requests. It is a POST/DELETE, so the generic rule below

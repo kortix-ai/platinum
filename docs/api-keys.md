@@ -105,7 +105,7 @@ Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard
 | `<resource>:write` | Write, implies read |
 | `secrets:use` | Bind a secret to a sandbox |
 
-`<resource>` and `<resource>:*` grant every action the resource lists. For `secrets` that includes `use`. Account-level routes — auth, billing, org, audit, key management — require `*`. Two exceptions: any key may call `GET /v1/auth/me`, and a key with read on `sandboxes`, `templates`, `apps` or `browsers` may call `GET /v1/regions`.
+`<resource>` and `<resource>:*` grant every action the resource lists. For `secrets` that includes `use`. Account-level routes — auth, billing, org, audit, key management — require `*`. Three exceptions: any key may call `GET /v1/auth/me`; a key with read on `sandboxes`, `templates`, `apps` or `browsers` may call `GET /v1/regions`; and a key with read on `sandboxes` may call `GET /v1/runtimes`, `GET /v1/capacity` and `GET /v1/gpu/capacity`.
 
 A token naming an action its resource does not list is rejected at mint. `sandboxes:use` is an error.
 

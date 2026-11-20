@@ -3448,6 +3448,9 @@ regionLeader.runAsLeader(() => {
   // transaction (db/zombieBackends.ts, the 2026-10-31 hosts-lock incident).
   void import('./db/zombieBackends').then(({ startZombieBackendReaper }) => startZombieBackendReaper(dbControl));
   startHostReachabilityProbe();
+  // Watch the other regions' CPs from outside: a region's own alerting runs on
+  // its CP and cannot report that CP's absence (peerRegionWatch.ts, us-east 2026-11-19).
+  void import('./peerRegionWatch').then(({ startPeerRegionWatch }) => startPeerRegionWatch());
   // Metering is regional: the sampler reads this region's sandboxes and
   // hosts, the status sampler this region's components, CAS GC this region's
   // bucket, the usage exporter this region's outbox. Each region runs its own;

@@ -1,0 +1,46 @@
+{
+  "name": "@platinum-dev/mastra",
+  "publishConfig": { "access": "public" },
+  "version": "0.1.0",
+  "description": "Platinum sandbox provider for Mastra workspaces: agent commands, background processes and file tools in hardware-isolated microVMs.",
+  "homepage": "https://platinum.dev/docs",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "module": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "engines": { "node": ">=22.13.0" },
+  "files": ["dist", "README.md", "LICENSE"],
+  "exports": {
+    ".": {
+      "import": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+      "require": { "types": "./dist/index.d.ts", "default": "./dist/index.cjs" }
+    },
+    "./package.json": "./package.json"
+  },
+  "keywords": ["mastra", "sandbox", "workspace", "microvm", "agents", "code-execution", "platinum"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kortix-ai/platinum.git",
+    "directory": "packages/mastra"
+  },
+  "scripts": {
+    "build": "bun run build:esm && bun run build:cjs && bun run build:types",
+    "build:esm": "bun build src/index.ts --outdir dist --target node --format esm --external '@mastra/*'",
+    "build:cjs": "bun build src/index.ts --outfile dist/index.cjs --target node --format cjs --external '@mastra/*'",
+    "build:types": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test",
+    "prepublishOnly": "bun run build"
+  },
+  "peerDependencies": {
+    "@mastra/core": ">=1.80.0 <2.0.0"
+  },
+  "devDependencies": {
+    "@mastra/core": "1.85.0",
+    "@platinum-dev/sdk": "file:../sdk-ts",
+    "@types/bun": "latest",
+    "@types/node": "^22",
+    "typescript": "^5.7.2"
+  }
+}
