@@ -1363,6 +1363,9 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.format": volCmdFormat,
 	// ptxp-v2 P1: build the file index of a commit accepted without one.
 	"volume.index": volCmdIndex,
+	// An operator drops an unflushed or lost mount generation's unsaved
+	// writes on this host (vol/discardMount.ts): vold Discard.
+	"volume.discard": volCmdDiscard,
 }
 
 // volFlushL2Max bounds one volume.flush_l2 command.
@@ -1968,6 +1971,35 @@ func volCmdRpo(ctx context.Context, payload json.RawMessage) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"mountId": p.MountID, "rpoTargetS": eff}, nil
+}
+
+// volCmdDiscard drops one mount generation's local state with every write
+// no commit saved (vold Daemon.Discard). The control plane sends it only
+// for a row an operator discarded, unflushed or lost, and ends the row from
+// this command's result. A generation already gone answers found=false.
+func volCmdDiscard(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID  string `json:"sandboxId"`
+		MountID    string `json:"mountId"`
+		Generation int    `json:"generation"`
+		Reason     string `json:"reason"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("mount_id", p.MountID) != nil || p.Generation <= 0 {
+		return nil, fmt.Errorf("volume.discard: invalid payload")
+	}
+	c := volClientWait(ctx, p.SandboxID, volWaitMount)
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	res, err := c.Discard(ctx, p.MountID, p.Generation, p.Reason)
+	if err != nil {
+		return nil, err
+	}
+	volLogSettleForget(p.MountID)
+	volSyncedForget(p.MountID)
+	log.Printf("[host-agent] volume.discard %s g%d: found=%v loaded=%v dropped %d bytes in %d blocks since %s (device failing: %v)",
+		p.MountID, p.Generation, res.Found, res.Loaded, res.DroppedBytes, res.DroppedBlocks, res.LastCommitID, res.DeviceFailing)
+	return res, nil
 }
 
 // volCmdFormat moves a live mount to the format its volume was flipped to

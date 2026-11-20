@@ -925,6 +925,11 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	if m.st.writable() {
 		e, err := openEpoch(dir, 1, img.SizeBytes)
 		if err != nil {
+			if hostDiskFull(err) {
+				// Coded, so the open's caller says why rather than a bare
+				// failure. Nothing was allocated, so a retry costs nothing.
+				return nil, &CodedError{Code: HostDiskFullCode, Msg: err.Error(), Retryable: true}
+			}
 			return nil, err
 		}
 		ls.active = e
