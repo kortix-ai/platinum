@@ -53,13 +53,14 @@
 #              renderer) and holds more than HOG_HIGH, the marked one the kernel
 #              ranks highest (oom_score) is killed at once instead, and nothing
 #              is slowed: a browser picked loses its heaviest tab, not the
-#              session. Only when the tree's marked processes together hold at
-#              least as much as the pick (or the pick is the marked one): else
-#              the pick itself is the hog. A marked process outside the pick's
-#              tree is never touched. The pressure must then hold MEM_ON_SECS
-#              again, and until it has gone under MEM_OFF it counts only as
-#              far as tasks really stall now (the "total" counter's growth),
-#              not avg10, which still holds the stall from before the kill.
+#              session. Only when the tree's marked processes over HOG_HIGH
+#              together hold at least as much as the pick (or the pick is the
+#              marked one): else the pick itself is the hog. A marked process
+#              outside the pick's tree is never touched. The next MEM_ON_SECS
+#              are judged by the "full" total counter, not avg10 (which still
+#              holds the stall from before the kill): the trigger fires at
+#              their end if every task stalled MEM_ON % of them; after that
+#              window the trigger is avg10's again, counted from zero.
 #   freeze     still under pressure MEM_FREEZE_SECS (20) later: pt-hog is
 #              frozen (cgroup.freeze), so it takes nothing more.
 #   last line  still under pressure MEM_KILL_SECS (40) after that: the biggest
@@ -252,24 +253,20 @@ has_swap() {
 	return 1
 }
 
-# mem_read: m, the integer part of the memory "full" avg10; ms, the share
-# of the time since the last read that every task really stalled (the
-# "total" counter's growth), -1 when it cannot be told.
+# mem_read: m, the integer part of the memory "full" avg10; mtot, the
+# "full" total counter (microseconds every task stalled); mcs, the uptime in
+# centiseconds. mtot and mcs are empty when they cannot be read.
 mem_read() {
 	m=0 mtot=
 	[ -r "$R/proc/pressure/memory" ] && while read -r kind a _ _ t _; do
 		[ "$kind" = full ] && { m=${a#avg10=}; m=${m%.*}; mtot=${t#total=}; }
 	done < "$R/proc/pressure/memory"
 	m=${m:-0}
+	case "$mtot" in ''|*[!0-9]*) mtot= ;; esac
 	up=
 	read -r up _ 2>/dev/null < "$R/proc/uptime"
 	mcs=
 	case "$up" in [0-9]*.[0-9][0-9]) mcs=$((${up%.*} * 100 + 1${up#*.} - 100)) ;; esac
-	ms=-1
-	if [ -n "$mtot" ] && [ -n "$ptot" ] && [ -n "$mcs" ] && [ "$mcs" -gt "${pcs:-$mcs}" ]; then
-		ms=$(((mtot - ptot) / ((mcs - pcs) * 100)))
-	fi
-	ptot=$mtot pcs=$mcs
 }
 
 # spared <comm>: never moved, frozen or killed for memory: the control path,
@@ -369,8 +366,8 @@ marked_under() {
 		spared "$c" && continue
 		in_tree "$p" "$1" || continue
 		h=$(held "$p")
-		msum=$((msum + h))
 		[ "$h" -gt "$HOG_HIGH" ] || continue
+		msum=$((msum + h))
 		mx=0
 		read -r mx 2>/dev/null < "$R/proc/$p/oom_score"
 		[ "${mx:-0}" -gt "$mb" ] && { mb=${mx:-0} mp=$p mc=$c mh=$h; }
@@ -474,7 +471,7 @@ echo $$ > "$G/guard.pid"
 # A guard replaced while it held a hog (a new version) leaves none behind.
 hog_release
 on=0 off=0 hot=0 capped= tick=0 ceil=0 hold=0 cur=0
-mon=0 moff=0 mt=0 mstate= hog= lasthog= again= shed= ptot= pcs=
+mon=0 moff=0 mt=0 mstate= hog= lasthog= again= shed=
 TH=$((DISK_BPS * THROTTLE_PCT / 100))
 while :; do
 	move_from "$CG"
@@ -485,13 +482,22 @@ while :; do
 	# evicted binaries are read back), and the cure is memory, not slower
 	# writes.
 	mem_read
-	# After a tab was killed, avg10 still holds the stall from before it
-	# (it decays over ~10 s): the pressure counts only while tasks really
-	# stall now.
-	mm=$m
-	[ -n "$shed" ] && [ "$ms" -ge 0 ] && [ "$ms" -lt "$m" ] && mm=$ms
-	if [ "$mm" -ge "$MEM_ON" ]; then mon=$((mon + 1)) moff=0; else mon=0; [ "$m" -lt "$MEM_OFF" ] && moff=$((moff + 1)) || moff=0; fi
-	[ "$moff" -ge "$MEM_OFF_SECS" ] && again= shed=
+	if [ -n "$shed" ] && [ -n "$mtot" ] && [ -n "$mcs" ]; then
+		# The first MEM_ON_SECS after a tab was killed: avg10 still holds the
+		# stall from before it (it decays over ~10 s), so the window is judged
+		# by the counter instead: it fires when every task stalled MEM_ON % of
+		# it. Then the trigger is avg10's again, from zero.
+		shed="$shed $mtot:$mcs"
+		set -- $shed
+		mon=0
+		if [ "$#" -gt "$((MEM_ON_SECS + 1))" ]; then
+			o=$2
+			[ "$mcs" -gt "${o#*:}" ] && [ $(((mtot - ${o%:*}) / ((mcs - ${o#*:}) * 100))) -ge "$MEM_ON" ] && mon=$MEM_ON_SECS
+			shed=
+		fi
+		[ "$m" -lt "$MEM_OFF" ] && moff=$((moff + 1)) || moff=0
+	elif [ "$m" -ge "$MEM_ON" ]; then mon=$((mon + 1)) moff=0; else mon=0; [ "$m" -lt "$MEM_OFF" ] && moff=$((moff + 1)) || moff=0; fi
+	[ "$moff" -ge "$MEM_OFF_SECS" ] && again=
 	if [ -z "$mstate" ] && [ "$mon" -ge "$MEM_ON_SECS" ]; then
 		set -- $(pick_hog)
 		# After a hog went with the pressure still on: only a process growing
@@ -508,7 +514,11 @@ while :; do
 				else
 					tell "the box is short of memory (stalled ${m}% for ${mon}s); stopped $2 (pid $1, $(gb "$3")), a part of $hc (pid $hp) its program marks as the first to give up memory. Nothing else was stopped."
 				fi
-				tab=1 mon=0 shed=1
+				# The window starts now, after the kill (a leading word, so the
+				# count is samples + 1).
+				tab=1 mon=0 shed=w
+				mem_read
+				[ -n "$mtot" ] && [ -n "$mcs" ] && shed="w $mtot:$mcs"
 			else
 				set -- $pk
 			fi

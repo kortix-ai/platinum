@@ -440,7 +440,7 @@ MEM_TABS = 14          # 14 x 150 MB of random bytes: past a 2 GB guest's RAM an
 MEM_TAB_MB = 150
 MEM_GAP_S = 3          # one tab every 3 s
 MEM_KILL_WAIT_S = 240  # the tabs are all open after ~45 s; the guard acts after 10 s of stall
-MEM_WATCH_S = 30       # after the first kill the other tabs close; no second kill may follow (avg10 decays in ~11 s)
+MEM_WATCH_S = 30       # once the tabs are closed after the first kill, no second kill may follow (avg10 decays in ~11 s)
 
 # Each Chromium browser process, renderer and the Steel server with its oom_score_adj. The
 # exec's own shell carries this text in its command line but starts with "sh", so it never
@@ -683,7 +683,7 @@ def _memory_pressure(ctx):
         cdp.call("Target.setDiscoverTargets", {"discover": True})
         log, acts, kills, psi, tabs, targets = [], [], [], None, 0, []
         t0 = next_tab = clock()
-        killed_at = None
+        killed_at = watch_from = None
         while True:
             now = clock()
             if killed_at is None and tabs < MEM_TABS and now >= next_tab:
@@ -709,7 +709,8 @@ def _memory_pressure(ctx):
                 # Any kill after this is one too many.
                 for tid in targets:
                     cdp.call("Target.closeTarget", {"targetId": tid}, timeout=10)
-            if killed_at is not None and clock() - killed_at > MEM_WATCH_S:
+                watch_from = clock()  # the watch starts once the closing is done
+            if killed_at is not None and clock() - watch_from > MEM_WATCH_S:
                 break
             if killed_at is None and clock() - t0 > MEM_KILL_WAIT_S:
                 silent = sum(1 for _, w in log if w == "noanswer")

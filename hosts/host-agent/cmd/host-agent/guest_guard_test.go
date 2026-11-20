@@ -458,26 +458,34 @@ func TestPtGuardStopsAnOomDisabledRunaway(t *testing.T) {
 }
 
 // nap makes the guard's one-second nap move a fake clock: uptime one second
-// on, and the memory "full" total on by stallUs while stall(root) holds. The
-// avg10 stays at 48%, as the kernel's lags behind.
-func nap(t *testing.T, root string, stallUs int, stall string) {
+// on, the memory "full" total on by $inc microseconds and avg10 to $avg, both
+// set by step, a shell snippet that sees $R, $n (naps so far) and $avg.
+func nap(t *testing.T, root, step string) {
 	t.Helper()
-	writeFile(t, root, "run/pt/total", "0")
-	writeFile(t, root, "proc/pressure/memory", "some avg10=70.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=48.20 avg60=30.00 avg300=8.00 total=0\n")
+	writeFile(t, root, "run/pt/clock", "0 0 70")
+	writeFile(t, root, "proc/pressure/memory", "some avg10=70.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=70.00 avg60=30.00 avg300=8.00 total=0\n")
 	writeFile(t, root, "run/pt/sleep", fmt.Sprintf(`#!/bin/sh
 R=%[1]s
 read -r up _ < $R/proc/uptime
 echo "$((${up%%.*} + 1)).00 1.0" > $R/proc/uptime
-read -r tot < $R/run/pt/total
-if %[3]s; then tot=$((tot + %[2]d)); fi
-echo $tot > $R/run/pt/total
-printf 'some avg10=70.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=48.20 avg60=30.00 avg300=8.00 total=%%s\n' $tot > $R/proc/pressure/memory
+read -r n tot avg < $R/run/pt/clock
+inc=0
+%[2]s
+n=$((n + 1)) tot=$((tot + inc))
+echo "$n $tot $avg" > $R/run/pt/clock
+printf 'some avg10=70.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=%%s.00 avg60=30.00 avg300=8.00 total=%%s\n' $avg $tot > $R/proc/pressure/memory
 exec sleep "$1"
-`, root, stallUs, stall))
+`, root, step))
 	if err := os.Chmod(filepath.Join(root, "run/pt/sleep"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 }
+
+// decayAfterKill: tasks stall 90% of the time and avg10 reads 70% until a
+// kill; then the stall ends and avg10 decays as the kernel's does over its
+// 10 s, scaled to a 3 s trigger (x0.72 a second): still 26% when the 3 s
+// after the kill are over.
+const decayAfterKill = `if [ -e $R/run/pt/killed ]; then avg=$((avg * 72 / 100)); else inc=900000 avg=70; fi`
 
 // A browser, in the shape it has in the image: the server (node) started
 // Chromium, whose renderers and GPU process are marked to go first and
@@ -555,8 +563,8 @@ func TestPtGuardKillsOneTabWhenThatEndsTheStall(t *testing.T) {
 	proc(t, root, "92", "chromium", "90", 307200, "300", "1150")
 	proc(t, root, "93", "chromium", "90", 25600, "300", "1005")
 	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n93\n")
-	nap(t, root, 900000, "[ ! -e $R/run/pt/killed ]")
-	runGuard(t, root, "PT_GUARD_TICKS=10", "PT_GUARD_MEM_ON_SECS=3", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1")
+	nap(t, root, decayAfterKill)
+	runGuard(t, root, "PT_GUARD_TICKS=14", "PT_GUARD_MEM_ON_SECS=3", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1")
 	if got := readFile(t, root, "run/pt/killed"); got != "KILL 92" {
 		t.Errorf("killed %q, want only the heavy tab (92)", got)
 	}
@@ -574,13 +582,63 @@ func TestPtGuardFallsBackToTheHogOnceItsTabsAreSmall(t *testing.T) {
 	proc(t, root, "91", "chromium", "90", 153600, "300", "1010")
 	proc(t, root, "92", "chromium", "90", 179200, "300", "1012")
 	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n")
-	nap(t, root, 900000, "true")
+	nap(t, root, "inc=900000")
 	runGuard(t, root, append([]string{"PT_GUARD_TICKS=2"}, memTicks...)...)
 	if got := readFile(t, root, "run/pt/killed"); got != "KILL 92" {
 		t.Errorf("killed %q, want the heaviest tab (92) alone", got)
 	}
 	if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "77" {
 		t.Errorf("pt-hog holds %q, want the server (77) slowed", got)
+	}
+}
+
+// After a tab kill the stall comes back in bursts, 50% and 15% of each
+// second in turn (33% over the window): the next heavy tab is killed when the
+// window after the kill ends.
+func TestPtGuardKillsTheNextTabOnABurstyStall(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "77", "node", "1", 12800, "0", "670")
+	proc(t, root, "90", "chromium", "77", 25600, "0", "680")
+	proc(t, root, "91", "chromium", "90", 262144, "300", "1140")
+	proc(t, root, "92", "chromium", "90", 307200, "300", "1150")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n")
+	nap(t, root, `avg=35; if [ $((n % 2)) = 0 ]; then inc=500000; else inc=150000; fi`)
+	runGuard(t, root, "PT_GUARD_TICKS=9", "PT_GUARD_MEM_ON_SECS=3", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1")
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 92\nKILL 91" {
+		t.Errorf("killed %q, want the heavy tab (92), then the next (91)", got)
+	}
+}
+
+// After the window that follows a tab kill, the trigger is avg10's again: a
+// stall avg10 keeps reporting (the counter here does not move) is acted on
+// MEM_ON_SECS later, as before.
+func TestPtGuardIsBackOnAvg10AfterTheWindow(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		ticks string
+		want  string
+	}{
+		{"8", "KILL 92"},           // the window, then avg10 not yet held MEM_ON_SECS
+		{"11", "KILL 92\nKILL 91"}, // avg10 held MEM_ON_SECS after the window
+	} {
+		t.Run(c.ticks+" ticks", func(t *testing.T) {
+			root := memRoot(t)
+			proc(t, root, "77", "node", "1", 12800, "0", "670")
+			proc(t, root, "90", "chromium", "77", 25600, "0", "680")
+			proc(t, root, "91", "chromium", "90", 262144, "300", "1140")
+			proc(t, root, "92", "chromium", "90", 307200, "300", "1150")
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n")
+			nap(t, root, `avg=48; [ -e $R/run/pt/killed ] || inc=900000`)
+			runGuard(t, root, "PT_GUARD_TICKS="+c.ticks, "PT_GUARD_MEM_ON_SECS=3", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1")
+			if got := readFile(t, root, "run/pt/killed"); got != c.want {
+				t.Errorf("killed %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 
