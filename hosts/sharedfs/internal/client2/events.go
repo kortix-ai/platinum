@@ -315,6 +315,7 @@ type notifier struct {
 	mu   sync.Mutex
 	cond *sync.Cond
 	q    []ntask
+	hold bool // tests: the kernel invalidations queue up (a busy notifier)
 	// watch replay (-notify): setxattr(user.pt.notify) through the mount so
 	// the kernel raises IN_ATTRIB for inotify watchers of remote changes.
 	wq chan string
@@ -355,6 +356,15 @@ func (n *notifier) push(t ntask) {
 	n.mu.Unlock()
 }
 
+// holdQueue: tests only: while on, queued invalidations wait (as behind a
+// notifier busy with other dirs).
+func (n *notifier) holdQueue(on bool) {
+	n.mu.Lock()
+	n.hold = on
+	n.cond.Signal()
+	n.mu.Unlock()
+}
+
 func (n *notifier) entry(parent uint64, name string, _ int) {
 	n.push(ntask{kind: 0, ino: parent, name: name})
 }
@@ -372,7 +382,7 @@ func (n *notifier) run() {
 	c := n.c
 	for {
 		n.mu.Lock()
-		for len(n.q) == 0 {
+		for len(n.q) == 0 || n.hold {
 			n.cond.Wait()
 		}
 		q := n.q
