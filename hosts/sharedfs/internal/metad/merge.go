@@ -73,6 +73,26 @@ type mergeJob struct {
 	data []byte
 	sha  string
 	err  error
+	// premerge: the same chunk's merge of an earlier publish still in
+	// progress (after), merged on top of; this job's own entry (pend)
+	after, pend *pendMerge
+}
+
+// pendMerge: a chunk a premerge is merging. Another publish of the same
+// chunk that read the same current chunk merges on top of its result
+// instead of beside it, so when its transaction finds the earlier publish
+// committed, the chunk is already merged (else it merges it again there).
+type pendMerge struct {
+	root string        // the committed chunk the chain of merges started from
+	ln   int64         // the length it is merged at
+	done chan struct{} // closed when sha (or failed) is known
+	sha  string
+	ok   bool
+}
+
+type pendKey struct {
+	ino uint64
+	i   int
 }
 
 // deltaSlices validates a merge publish's entries and cuts Data into each
@@ -143,6 +163,18 @@ func (s *Server) runMerges(jobs []*mergeJob) {
 		wg.Add(1)
 		go func(j *mergeJob) {
 			defer func() { <-sem; wg.Done() }()
+			if p := j.pend; p != nil {
+				defer func() {
+					p.sha, p.ok = j.sha, j.err == nil
+					close(p.done)
+				}()
+			}
+			if a := j.after; a != nil {
+				<-a.done
+				if a.ok {
+					j.k.cur, j.curB = a.sha, nil // on top of the earlier publish's chunk
+				}
+			}
 			cur := j.curB
 			if j.k.cur != "" {
 				b, err := s.getChunkRaw(j.k.cur)
@@ -325,12 +357,15 @@ func cmpErr(a, b error) error {
 // premerge computes merge publish req's chunks before its transaction,
 // against a snapshot of the current version, so the transaction (and the
 // commit slot it holds) does not wait on chunk stores. Best effort: what
-// fails is left to the transaction.
-func (v *Volume) premerge(cid, ep string, req *wire2.Req) *mergeMemo {
+// fails is left to the transaction. A chunk another publish is still
+// merging from the same current chunk is merged on top of that one's
+// result (pendMerge). The returned func ends the request's claims (after
+// its transaction).
+func (v *Volume) premerge(cid, ep string, req *wire2.Req) (*mergeMemo, func()) {
 	mm := newMergeMemo()
 	ds, err := deltaSlices(req)
 	if err != nil {
-		return mm
+		return mm, func() {}
 	}
 	var jobs []*mergeJob
 	v.srv.kv.Read(func(tx Tx) (any, error) {
@@ -343,15 +378,60 @@ func (v *Volume) premerge(cid, ep string, req *wire2.Req) *mergeMemo {
 		return nil, nil
 	})
 	if len(jobs) == 0 {
-		return mm
+		return mm, func() {}
 	}
+	type own struct {
+		pk pendKey
+		e  *pendMerge
+	}
+	var mine []own
+	v.pmu.Lock()
+	if v.pend == nil {
+		v.pend = map[pendKey]*pendMerge{}
+	}
+	for _, j := range jobs {
+		if j.curB != nil {
+			continue
+		}
+		pk := pendKey{req.Ino, j.k.i}
+		e := &pendMerge{root: j.k.cur, ln: j.k.ln, done: make(chan struct{})}
+		if p := v.pend[pk]; p != nil && p.ln == j.k.ln {
+			if r := p.result(); p.root == j.k.cur || (r != "" && r == j.k.cur) {
+				j.after, e.root = p, p.root
+			}
+		}
+		v.pend[pk], j.pend = e, e
+		mine = append(mine, own{pk, e})
+	}
+	v.pmu.Unlock()
 	v.srv.runMerges(jobs)
 	for _, j := range jobs {
 		if j.err == nil {
 			mm.put(j.k, j.sha)
 		}
 	}
-	return mm
+	return mm, func() {
+		v.pmu.Lock()
+		for _, o := range mine {
+			if v.pend[o.pk] == o.e {
+				delete(v.pend, o.pk)
+			}
+		}
+		v.pmu.Unlock()
+	}
+}
+
+// result: the merged chunk's name once it is known ("" before, or if it
+// failed).
+func (p *pendMerge) result() string {
+	select {
+	case <-p.done:
+		if p.ok {
+			return p.sha
+		}
+	default:
+	}
+	return ""
 }
 
 // zeroChunk: the name of ln zero bytes, stored (once per length).

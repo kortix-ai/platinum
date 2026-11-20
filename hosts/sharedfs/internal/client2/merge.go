@@ -554,7 +554,12 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		fd.grown = 0
 	}
 	fd.growPresent()
-	if !c.settle(r.Stamp) {
+	// the stream reaching our commit (close-to-open) is waited for without
+	// the file's lock: a lagging stream held every reader and writer here
+	fd.mu.Unlock()
+	settled := c.settle(r.Stamp)
+	fd.mu.Lock()
+	if !settled {
 		c.applyLate(r.Stamp, func() { c.putInode(in) })
 	}
 	if kn := c.knode(fd.ino); kn != nil {

@@ -27,6 +27,8 @@ type Volume struct {
 	k    *keys
 
 	merges sync.Map // *wire2.Req -> *mergeMemo: merge publishes in flight, premerged (merge.go)
+	pmu    sync.Mutex
+	pend   map[pendKey]*pendMerge // chunks being premerged (merge.go)
 
 	inoMu   sync.Mutex
 	inoNext uint64
@@ -266,8 +268,9 @@ func (v *Volume) DoAt(cid, ep string, at []byte, req *wire2.Req) *wire2.Resp {
 	var attempts int
 	ok := false
 	if at == nil && req.Op == wire2.OPublish && req.Merge {
-		v.merges.Store(req, v.premerge(cid, ep, req))
-		defer v.merges.Delete(req)
+		mm, release := v.premerge(cid, ep, req)
+		v.merges.Store(req, mm)
+		defer func() { v.merges.Delete(req); release() }()
 	}
 	if at == nil && hotEligible(req) {
 		resp, attempts, ok = v.hotDo(cid, ep, req)
