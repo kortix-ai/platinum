@@ -382,6 +382,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, 200, out)
+	case p == "discard" && r.Method == http.MethodPost:
+		// An operator drops a mount generation's unsaved writes
+		// (Daemon.Discard): one the daemon holds closed, or one whose state
+		// it could not load and so serves no route under mounts/.
+		var req discardReq
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		res, err := s.d.Discard(r.Context(), req.MountID, req.Gen, req.Reason)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
 	case strings.HasPrefix(p, "mounts/"):
 		s.serveMount(w, r, strings.TrimPrefix(p, "mounts/"))
 	case p == "prewarm" && r.Method == http.MethodPost:
@@ -649,7 +664,7 @@ var callTimeout = 2 * time.Minute
 func callBound(path string) time.Duration {
 	p, _, _ := strings.Cut(path, "?")
 	switch p {
-	case "prewarm", "index", "replicas/open", "replicas/close", "l2/flush", "block":
+	case "prewarm", "index", "replicas/open", "replicas/close", "l2/flush", "block", "discard":
 		return 0
 	}
 	if rest, ok := strings.CutPrefix(p, "mounts/"); ok {
@@ -941,6 +956,20 @@ func (c *Client) Wedge(ctx context.Context, id string, gen int, why string) erro
 // ThawStopped ends a pause freeze without calling the guest: its VM is down.
 func (c *Client) ThawStopped(ctx context.Context, id string, gen int) error {
 	return c.do(ctx, http.MethodPost, "mounts/"+id+"/thaw", genReq{Gen: gen, NoGuest: true}, nil)
+}
+
+type discardReq struct {
+	MountID string `json:"mountId"`
+	Gen     int    `json:"gen"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// Discard drops one generation of a mount with every write no commit saved
+// (Daemon.Discard).
+func (c *Client) Discard(ctx context.Context, id string, gen int, reason string) (DiscardResult, error) {
+	var res DiscardResult
+	err := c.do(ctx, http.MethodPost, "discard", discardReq{MountID: id, Gen: gen, Reason: reason}, &res)
+	return res, err
 }
 
 // Flush commits every frozen epoch.

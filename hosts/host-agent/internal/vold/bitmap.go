@@ -4,9 +4,12 @@ package vold
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/bits"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -54,7 +57,8 @@ const (
 // written bits along, so writes the guest had already fsynced read back as
 // zeros after the restart.
 //
-// Leaf layout (new epochs once createLeaves is on): 4 KiB header, a directory with one bit per leaf
+// Leaf layout (new epochs once createLeaves is on, and always for an image
+// whose dense bitmap would pass denseMaxBytes): 4 KiB header, a directory with one bit per leaf
 // (allocated up front, a few KiB), then one 4 KiB page per leaf of 64 blocks
 // at a fixed offset, written bitset then zero bitset. A leaf's page is
 // allocated (fallocate) the first time a unit in it is set, before the bit
@@ -108,6 +112,59 @@ type leafDir struct {
 // file it can not open.
 const createLeaves = false
 
+// denseMaxBytes is the largest dense bitmap a new epoch gets: the one of the
+// 1024 GiB size class, the largest without an org override. The dense layout
+// costs 65 bytes of host disk per MiB of image whatever is written (65 MiB
+// at 1 TiB, 650 GiB for a 10 PiB class volume, all allocated at open), so a
+// larger image gets the leaf layout even while createLeaves is off. Only an
+// override's class is past it, and a vold that predates the leaf layout
+// could not serve one anyway: its open allocated the whole dense file, and
+// on a 10 PiB class that filled the host disk.
+var denseMaxBytes = func() int64 { _, _, _, t := bitmapLayout(int64(1<<40) / BlockSize); return t }()
+
+// ErrHostDiskFull: an epoch file was refused because allocating it would take
+// the host's data disk past its reserve. Nothing was allocated; the try that
+// met it backs off and the mount reports itself degraded (HostDiskFullCode).
+var ErrHostDiskFull = errors.New("host disk full")
+
+// HostDiskFullCode classifies a mount whose epoch files the host disk can not
+// hold: its writes since the last commit stay in the open epoch, which no
+// commit can freeze until space is freed.
+const HostDiskFullCode = "host_disk_full"
+
+// hostDiskFull reports an error from ErrHostDiskFull (or its text, from a try
+// whose error crossed a string).
+func hostDiskFull(err error) bool {
+	return err != nil && (errors.Is(err, ErrHostDiskFull) || strings.Contains(err.Error(), ErrHostDiskFull.Error()))
+}
+
+// diskReserve is what an epoch file allocation always leaves free on the
+// host's data disk: a twentieth of it, the reserve the write-behind keeps
+// (Daemon.diskFree).
+func diskReserve(total int64) int64 { return total / 20 }
+
+// statEpochDisk is the size of the filesystem an epoch file is allocated in
+// and the space left on it: the data disk's figures (statDataDisk). A var of
+// its own so a test can fill the epochs' disk alone.
+var statEpochDisk = func(dir string) (total, avail int64, err error) { return statDataDisk(dir) }
+
+// checkSpace refuses an allocation of need bytes in dir's filesystem that
+// would leave less than diskReserve free.
+func checkSpace(dir string, need int64) error {
+	if need <= 0 {
+		return nil
+	}
+	total, avail, err := statEpochDisk(dir)
+	if err != nil {
+		return nil // no figure: the allocation itself still fails cleanly
+	}
+	if res := diskReserve(total); avail-need < res {
+		return fmt.Errorf("%w: allocating %d KiB would leave %d MiB of %d MiB free, under the %d MiB reserve",
+			ErrHostDiskFull, need>>10, max(avail-need, 0)>>20, total>>20, res>>20)
+	}
+	return nil
+}
+
 // leafPageOK: the leaf layout allocates its leaves 4 KiB at a time, so it
 // is only used where a page is 4 KiB; elsewhere every epoch stays dense.
 var leafPageOK = os.Getpagesize() == leafBytes
@@ -158,13 +215,48 @@ func openBitmapAs(path string, nBlocks int64, leaves bool) (*epochBitmap, error)
 	return b, nil
 }
 
-func openBitmapFile(path string, f *os.File, nBlocks int64, leaves bool) (*epochBitmap, error) {
+func openBitmapFile(path string, f *os.File, nBlocks int64, leaves bool) (b *epochBitmap, err error) {
 	st, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
 	fresh := st.Size() == 0
+	if !fresh {
+		var magic [4]byte
+		if _, err := f.ReadAt(magic[:], 0); err != nil {
+			return nil, fmt.Errorf("bitmap %s: read header: %w", path, err)
+		}
+		if magic == [4]byte{} {
+			// An open that failed before it wrote the header (its allocation
+			// did not fit): no bit was ever stored in it, since the header
+			// goes in before the mapping is used. Started over, so a failed
+			// open is not a file that refuses every later one ("bad header")
+			// while it keeps whatever its allocation got.
+			if err := f.Truncate(0); err != nil {
+				return nil, err
+			}
+			if st, err = f.Stat(); err != nil {
+				return nil, err
+			}
+			fresh = true
+		}
+	}
+	if fresh {
+		defer func() {
+			if err != nil {
+				// Nothing of a refused new file stays on the disk.
+				_ = f.Truncate(0)
+				_ = os.Remove(path)
+			}
+		}()
+	}
+	_, _, _, denseTotal := bitmapLayout(nBlocks)
+	leaves = leaves || denseTotal > denseMaxBytes
 	dense := fresh && !(leaves && leafPageOK)
+	if dense && denseTotal > denseMaxBytes {
+		return nil, fmt.Errorf("bitmap %s: a %d GiB image needs the leaf layout (its dense bitmap would take %d MiB of host disk), which needs 4 KiB pages, and this host has %d: the size class is refused on this host",
+			path, nBlocks>>10, denseTotal>>20, os.Getpagesize())
+	}
 	if !fresh {
 		var hdr [16]byte
 		if _, err := f.ReadAt(hdr[:], 0); err != nil {
@@ -184,7 +276,7 @@ func openBitmapFile(path string, f *os.File, nBlocks int64, leaves bool) (*epoch
 			return nil, fmt.Errorf("bitmap %s: bad header", path)
 		}
 	}
-	b := &epochBitmap{f: f, nBlocks: nBlocks, nUnits: nBlocks * unitsPerBlock, dense: dense, wb: wbAlloc}
+	b = &epochBitmap{f: f, nBlocks: nBlocks, nUnits: nBlocks * unitsPerBlock, dense: dense, wb: wbAlloc}
 	nLeaves := (nBlocks + leafBlocks - 1) / leafBlocks
 	b.top = make([]atomic.Pointer[leafDir], (nLeaves+dirFanout-1)/dirFanout)
 	var total, prealloc int64
@@ -198,20 +290,34 @@ func openBitmapFile(path string, f *os.File, nBlocks int64, leaves bool) (*epoch
 	if !fresh && st.Size() != total {
 		return nil, fmt.Errorf("bitmap %s: size %d, want %d", path, st.Size(), total)
 	}
+	// The header and the directory (or, for the dense layout, all of it:
+	// also for a file an older vold left sparse, or one an operator punched
+	// holes in) are allocated now. When the disk can not hold them with its
+	// reserve left over, the open fails here, before anything is allocated.
+	need := prealloc
+	if !fresh {
+		var us unix.Stat_t
+		if err := unix.Fstat(int(f.Fd()), &us); err == nil {
+			need = prealloc - min(us.Blocks*512, prealloc)
+		}
+	}
+	if err := checkSpace(filepath.Dir(path), need); err != nil {
+		return nil, fmt.Errorf("bitmap %s: %w", path, err)
+	}
 	if fresh {
 		if err := f.Truncate(total); err != nil {
 			return nil, err
 		}
 	}
-	// The header and the directory (or, for the dense layout, all of it:
-	// also for a file an older vold left sparse) are allocated now; when the
-	// disk cannot hold them the open fails here, cleanly.
 	if err := unix.Fallocate(int(f.Fd()), 0, 0, prealloc); err != nil {
+		if errors.Is(err, unix.ENOSPC) {
+			err = fmt.Errorf("%w: %w", ErrHostDiskFull, err)
+		}
 		return nil, fmt.Errorf("bitmap %s: allocate %d bytes: %w", path, prealloc, err)
 	}
 	mem, err := syscall.Mmap(int(f.Fd()), 0, int(total), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("bitmap %s: map %d bytes: %w", path, total, err)
 	}
 	b.mem, b.addr, b.size = mem, uintptr(unsafe.Pointer(&mem[0])), uintptr(len(mem))
 	if fresh {
