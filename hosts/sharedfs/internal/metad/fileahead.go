@@ -51,11 +51,15 @@ type fetchFlight struct {
 	err  error
 }
 
+// initLocked (fa.mu held): the position map (dropped and remade freely);
+// the semaphore and the flights are made once.
 func (fa *fileAheader) initLocked() {
 	if fa.pos == nil {
 		fa.pos = map[string]filePos{}
-		fa.sem = make(chan struct{}, fileAheadWidth)
+	}
+	if fa.inFl == nil {
 		fa.inFl = map[string]*fetchFlight{}
+		fa.sem = make(chan struct{}, fileAheadWidth)
 	}
 }
 
@@ -105,13 +109,17 @@ func (s *ChunkStore) noteFetch(sha string) {
 	if !seq {
 		return
 	}
+	fa.mu.Lock()
+	fa.initLocked()
+	sem := fa.sem
+	fa.mu.Unlock()
 	for _, next := range q.list[from:to] {
 		if next == "" || s.Has(next) {
 			continue
 		}
 		go func(sha string) {
-			fa.sem <- struct{}{}
-			defer func() { <-fa.sem }()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			if _, err := s.fetchOnce(sha); err == nil {
 				fa.fetched.Add(1)
 			}

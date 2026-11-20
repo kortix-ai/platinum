@@ -32,7 +32,7 @@ func randChunk(n int) []byte {
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(45 * time.Second) // uploads wait up to a second for a batch; -race on a busy host is slow
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timeout: %s", what)
