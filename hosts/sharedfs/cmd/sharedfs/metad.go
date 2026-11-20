@@ -39,7 +39,11 @@ func runMetadSweep(args []string) error {
 	trash := fs.Duration("trash", 48*time.Hour, "trash window: objects and claims younger than this are kept, trash older than it is deleted")
 	confirm := fs.Duration("confirm", time.Hour, "a candidate is deleted only by a run at least this long after the run that first found it unreachable")
 	dry := fs.Bool("dry", false, "decide and count only")
+	reachSQL := fs.String("reach-sql", "", "also keep the chunks this query returns on the -cluster Postgres (one column: hex text or 32-byte bytea), e.g. retained snapshots'")
 	fs.Parse(args)
+	if *reachSQL != "" {
+		metad.RegisterReach("sql", metad.SQLReach(*cluster, *reachSQL))
+	}
 	kv, err := metad.OpenKV(*kvName, *cluster)
 	if err != nil {
 		return err
@@ -125,11 +129,18 @@ func runMetad(args []string) error {
 	fs.IntVar(&cfg.InlineKeep, "inline-keep", 0, "files up to this size stay inline; larger ones up to 8 KiB become deduped chunks (0 = 64, -1 = old: all <= 8 KiB inline)")
 	fs.DurationVar(&cfg.SweepEvery, "sweep-every", 24*time.Hour, "run the S3 sweep this often (one metad of a prefix at a time; 0 = never)")
 	fs.DurationVar(&cfg.SweepTrash, "sweep-trash", 48*time.Hour, "the sweep's trash window")
+	reachSQL := fs.String("sweep-reach-sql", "", "the sweep also keeps the chunks this query returns on the metadata Postgres (one column: hex text or 32-byte bytea), e.g. retained snapshots'")
 	cacheMax := fs.String("cache-max", "0", "local chunk cache size (e.g. 200G; 0 = unbounded)")
 	filesAddr := fs.String("files", "", "serve the control plane's file API on this addr (\"\" = off); token from env SFS_FILES_TOKEN")
 	filesCache := fs.String("files-cache", "", "data cache of the file API's writers (default: <chunks>/../files-cache)")
 	fs.Parse(args)
 	cfg.S3Access, cfg.S3Secret = os.Getenv("S3_ACCESS_KEY"), os.Getenv("S3_SECRET_KEY")
+	if *reachSQL != "" {
+		if cfg.KV != "pg" {
+			return fmt.Errorf("-sweep-reach-sql needs -kv pg")
+		}
+		metad.RegisterReach("sql", metad.SQLReach(cfg.KVArg, *reachSQL))
+	}
 	var err error
 	if cfg.CacheMax, err = parseSize(*cacheMax); err != nil {
 		return err

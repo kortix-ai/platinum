@@ -164,9 +164,7 @@ func (s *ChunkStore) EnableS3(c *S3, durability string, cacheMax int64, kv KV, k
 	}
 	log.Printf("metad chunks: s3 tier (format 2) on bucket=%s endpoint=%s durability=%s cache_max=%d; local %d chunks, %d pending upload; %d recipes cached",
 		c.Bucket, c.Endpoint, durability, cacheMax, n, unconf, s.recipes.n.Load())
-	for i := 0; i < packWorkers; i++ {
-		go s.packer(quit)
-	}
+	go s.batcher(quit)
 	go s.housekeeper(quit)
 	return nil
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/clist"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/volfmt"
 )
 
@@ -84,6 +85,10 @@ type SweepConfig struct {
 	// noFence: tests only, deletes without the tombstone transaction (the
 	// race the state row closes).
 	noFence bool
+	// RehomeBytes bounds the loose chunks (the old layout) a run moves into
+	// format 2 (default 8 GiB; < 0 = none). Only reachable ones move; the
+	// loose copy is deleted by a later run, once the recipe is old enough.
+	RehomeBytes int64
 	// clock: tests only, the run's "now" (zero: the real clock)
 	clock time.Time
 }
@@ -106,6 +111,8 @@ type SweepStats struct {
 	DeletedBytes  int64 `json:"deleted_bytes"`
 	LooseRedund   int   `json:"loose_redundant_deleted"`
 	Restored      int   `json:"restored"`
+	Rehomed       int   `json:"rehomed"`
+	RehomedBytes  int64 `json:"rehomed_bytes"`
 	Purged        int   `json:"trash_purged"`
 	SkippedYoung  int   `json:"skipped_young"`
 	SkippedFenced int   `json:"skipped_fenced"`
@@ -143,6 +150,9 @@ func Sweep(kv KV, kvPrefix string, s3 *S3, cfg SweepConfig) (SweepStats, error) 
 	}
 	if cfg.Confirm <= 0 {
 		cfg.Confirm = time.Hour
+	}
+	if cfg.RehomeBytes == 0 {
+		cfg.RehomeBytes = 8 << 30
 	}
 	if cfg.Trash < 2*claimFresh {
 		return SweepStats{}, fmt.Errorf("sweep: trash window %v is under %v (a writer's claim cache)", cfg.Trash, 2*claimFresh)
@@ -528,7 +538,7 @@ func (w *sweeper) sweep() error {
 	// loose objects a retained recipe now stands for
 	var redund []volfmt.SHA
 	for h, l := range w.loose {
-		if _, ok := w.recipes[h]; ok && !deleted[h] && !w.young(l.mtime) {
+		if r, ok := w.recipes[h]; ok && !deleted[h] && !w.young(l.mtime) && !w.young(r.mtime) {
 			redund = append(redund, h)
 		}
 	}
@@ -637,7 +647,70 @@ func (w *sweeper) sweep() error {
 			}
 		}
 	}
-	return w.clearRows()
+	if err := w.clearRows(); err != nil {
+		return err
+	}
+	return w.rehome(deleted)
+}
+
+// rehome moves reachable loose chunks into format 2: GET, verify, and store
+// through the uploader's path (claim, catalog, packs, recipe).
+func (w *sweeper) rehome(deleted map[volfmt.SHA]bool) error {
+	if w.cfg.DryRun || w.cfg.RehomeBytes < 0 {
+		return nil
+	}
+	var todo []volfmt.SHA
+	for h := range w.loose {
+		if _, ok := w.recipes[h]; ok || deleted[h] {
+			continue
+		}
+		if _, ok := w.reach[h]; ok {
+			todo = append(todo, h)
+		}
+	}
+	var batch []*upChunk
+	var bytes int64
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := w.cs.storeChunks(batch); err != nil {
+			return fmt.Errorf("rehome: %w", err)
+		}
+		for _, c := range batch {
+			if c.done {
+				w.st.Rehomed++
+				w.st.RehomedBytes += int64(len(c.raw))
+			}
+		}
+		batch = batch[:0]
+		return nil
+	}
+	for _, h := range todo {
+		if bytes >= w.cfg.RehomeBytes || w.lost.Load() {
+			break
+		}
+		sha := h.String()
+		b, err := w.cs.s3.getObject(w.cs.s3.objKey(kLoose, sha), 64<<20)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("rehome %s: %w", sha, err)
+		}
+		raw, err := dedupe.Verify(sha, b)
+		if err != nil {
+			return fmt.Errorf("rehome %s: %w", sha, err)
+		}
+		bytes += int64(len(raw))
+		batch = append(batch, &upChunk{sha: sha, h: h, raw: raw})
+		if len(batch) >= batchChunks {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+	return flush()
 }
 
 // setState moves rows to st (0 = clear) in batches, each only if the row

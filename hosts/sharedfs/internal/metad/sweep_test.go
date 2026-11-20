@@ -182,3 +182,38 @@ func TestSweepTombstoneHoldsUpload(t *testing.T) {
 	})
 	waitFor(t, "upload after the delete", func() bool { return cs.pending.Load() == 0 && e.recipeIn(f, shaHex(b)) })
 }
+
+// Migration: a file whose chunk is a loose object of the old layout keeps
+// reading; a sweep moves the chunk into format 2, and a run a trash window
+// later deletes the loose copy, which the recipe now stands for.
+func TestSweepRehomesLooseChunks(t *testing.T) {
+	e, f := s3Env(t)
+	b := randChunk(900 << 10)
+	sha := shaHex(b)
+	cs := e.s.chunks
+	if _, err := cs.s3.putObject(cs.s3.objKey(kLoose, sha), b, true); err != nil {
+		t.Fatal(err)
+	}
+	c := e.dial("v", "A", false, "")
+	fi := c.ok(create(root, "f")).Inode.Ino
+	// the chunk is not local: publish names a chunk only S3 holds
+	c.ok(wire2.Req{Op: wire2.OPublish, Ino: fi, Size: int64(len(b)), Chunks: []string{sha}})
+	now := time.Now().Add(72 * time.Hour)
+	st := e.sweep(now, nil)
+	if st.Rehomed != 1 || !e.recipeIn(f, sha) || !f.has("t/chunks/"+sha[:2]+"/"+sha) {
+		t.Fatalf("rehome: %+v", st)
+	}
+	st = e.sweep(now.Add(time.Hour), nil) // the recipe is young: the loose copy stays
+	if st.LooseRedund != 0 {
+		t.Fatalf("loose copy deleted beside a young recipe: %+v", st)
+	}
+	st = e.sweep(now.Add(60*time.Hour), nil)
+	if st.LooseRedund != 1 || f.has("t/chunks/"+sha[:2]+"/"+sha) || !e.recipeIn(f, sha) {
+		t.Fatalf("redundant loose copy: %+v", st)
+	}
+	cs.DropCache(true)
+	cs.legacy = shaSet{}
+	if got, err := cs.GetRaw(sha); err != nil || !bytes.Equal(got, b) {
+		t.Fatalf("read after rehome: %v", err)
+	}
+}

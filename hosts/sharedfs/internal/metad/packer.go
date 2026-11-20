@@ -14,8 +14,8 @@ import (
 )
 
 // The write-behind uploader in format 2. Workers take batches of queued
-// chunks (up to packTarget raw bytes, waiting briefly for a batch to fill)
-// and for each batch:
+// chunks (up to a pack's worth, waiting briefly for a batch to fill) and for
+// each batch:
 //
 //  1. read and verify each chunk's local copy;
 //  2. claim the chunks (fmt2kv.go): a chunk the sweep is deleting right now
@@ -33,7 +33,7 @@ import (
 
 const (
 	packWorkers  = 8
-	batchChunks  = 64
+	batchChunks  = packTarget >> 20 // a pack's worth of full chunks
 	batchFill    = 50 * time.Millisecond // wait this long for a batch to fill (not with -durability s3)
 	recipePutPar = 16
 )
@@ -51,7 +51,23 @@ type upChunk struct {
 	shas []volfmt.SHA
 }
 
-func (s *ChunkStore) packer(quit <-chan struct{}) {
+// batcher forms batches from the upload queue: one batcher, so chunks that
+// arrive together share packs (a worker each would split them into a pack
+// per chunk), handed to packWorkers workers.
+func (s *ChunkStore) batcher(quit <-chan struct{}) {
+	batches := make(chan []string)
+	for i := 0; i < packWorkers; i++ {
+		go func() {
+			for {
+				select {
+				case b := <-batches:
+					s.uploadBatch(b)
+				case <-quit:
+					return
+				}
+			}
+		}()
+	}
 	for {
 		var first string
 		select {
@@ -60,10 +76,11 @@ func (s *ChunkStore) packer(quit <-chan struct{}) {
 			return
 		}
 		batch := []string{first}
-		fill := time.NewTimer(batchFill)
+		wait := batchFill
 		if s.durability == "s3" {
-			fill.Reset(time.Millisecond)
+			wait = time.Millisecond
 		}
+		fill := time.NewTimer(wait)
 	collect:
 		for len(batch) < batchChunks {
 			select {
@@ -77,7 +94,11 @@ func (s *ChunkStore) packer(quit <-chan struct{}) {
 			}
 		}
 		fill.Stop()
-		s.uploadBatch(batch)
+		select {
+		case batches <- batch:
+		case <-quit:
+			return
+		}
 	}
 }
 
