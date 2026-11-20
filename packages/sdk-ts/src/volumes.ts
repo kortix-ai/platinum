@@ -50,7 +50,7 @@ export interface VolumeData {
   file_count: number;
   region: string | null;
   forked_from: { volume_id: string; commit_id: string } | null;
-  /** `drive`: syncs on its own and keeps both versions on a conflict. `git`: commit and pull. */
+  /** `drive`: syncs on its own and keeps both versions on a conflict; every new volume. `git`: commit and pull; only a volume made before, until it is converted. */
   sync_mode: SyncMode;
   /**
    * What an acknowledged fsync survives: 'async' (a host loss loses at most
@@ -1563,7 +1563,7 @@ export class Volumes {
 
   private wrap(d: VolumeData): Volume { return new Volume(this.client, d); }
 
-  /** The volume called `name`, created as a `block` volume (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. */
+  /** The volume called `name`, created as a `block` volume if it does not exist. `syncMode` is accepted and ignored: a new volume is `drive`, and an existing one opens in the mode it has. */
   async open(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
     // An id can only name an existing volume: a missing one is a 404, not a create.
     if (VOLUME_ID.test(String(name ?? ''))) return this.get(name);
@@ -1571,8 +1571,8 @@ export class Volumes {
   }
 
   /**
-   * Create a volume: `sharedfs` unless `type` says `block` (`syncMode` applies to block volumes only,
-   * and a block volume without one is `drive`). Throws `VolumeExistsError` when the name is taken.
+   * Create a volume: `sharedfs` unless `type` says `block` (or `syncMode` is given, which asks for a
+   * block volume; its value is ignored: every new block volume is `drive`). Throws `VolumeExistsError` when the name is taken.
    * With `source`, the bucket is tested first (wrong keys create nothing), connected, and its
    * objects are imported in the background: watch `volume.source()`.
    */
@@ -1588,7 +1588,7 @@ export class Volumes {
     return this.client.request('POST', '/v1/volumes/sources/test', { source: sourceBody(source) });
   }
 
-  /** Switch a volume between `drive` and `git`. */
+  /** @deprecated The control plane accepts this and changes nothing: a volume's mode moves only by the operator's converter. */
   async setSyncMode(nameOrId: string, syncMode: SyncMode): Promise<Volume> {
     return this.wrap(await this.client.request('PATCH', `/v1/volumes/${volumeSegment(nameOrId)}`, { sync_mode: syncMode }));
   }

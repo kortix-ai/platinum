@@ -1917,7 +1917,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     inputSchema: {
       name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
       type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs (default): one live file system, no commits. block: a copy per mount, shared by commits.'),
-      sync_mode: z.enum(['drive', 'git']).optional().describe('Block volumes only. drive (default): mounts sync on their own. git: mounts change only on commit and pull.'),
+      sync_mode: z.enum(['drive', 'git']).optional().describe('Accepted and ignored: every new block volume is drive (mounts sync on their own). Naming it asks for a block volume.'),
     },
     outputSchema: { id: z.string(), name: z.string(), type: z.string(), sync_mode: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },

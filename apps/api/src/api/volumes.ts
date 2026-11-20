@@ -34,12 +34,11 @@ import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
 import {
-  assertCountQuota, createVolume, parseSyncMode, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
+  assertCountQuota, createVolume, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
   updateVolume, resolveRef, resolveVolume, restorableCommit, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor, volumeFormat,
   type Author,
 } from '../vol/service';
 import { claimCommitObjects } from '../vol/gc';
-import { scheduleDriveSync } from '../vol/driveSync';
 import { templateVolumeSupport, type MountRow } from '../vol/mounts';
 import { parseShare, parseShareFallback, requestedShare, shareColumns, type ShareMode } from '../vol/nodeShare';
 import { hostVolV } from '../vol/fastack';
@@ -384,8 +383,9 @@ export const volumesRoute = new Hono<Env>()
     const temporary = boolField(body.temporary, 'temporary');
     const nameProblem = temporary ? null : volumeNameProblem(body?.name);
     if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
-    const syncMode = parseSyncMode(body?.sync_mode);
-    if (!syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
+    // sync_mode is accepted and ignored: a new block volume gets the one
+    // sync mode (vol/service.ts SYNC_MODE). Naming it still asks for a block
+    // volume when no type is given (vol/sharedfs.ts parseFsType).
     // A region other than this control plane's: the create runs on that
     // region's control plane (as a sandbox create does), so the volume lives
     // where its hosts are. Absent: this region.
@@ -415,8 +415,8 @@ export const volumesRoute = new Hono<Env>()
       if (limited) return limited;
       await testSource(source);
     }
-    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, syncMode, fsType, author: authorOf(auth) });
-    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, sync_mode: syncMode, type: fsType, ...(source ? { source: sourceAudit(source) } : {}) } });
+    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, fsType, author: authorOf(auth) });
+    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, type: fsType, ...(source ? { source: sourceAudit(source) } : {}) } });
     if (!source) return c.json(serializeVolume(vol), 201);
     const view = await connectSource(auth.orgId, vol.id, source, actorId(auth), { tested: true });
     await audit(c, 'volume.source.connect', { resourceType: 'volume', resourceId: vol.id, metadata: sourceAudit(source) });
@@ -494,22 +494,13 @@ export const volumesRoute = new Hono<Env>()
   .put('/:v', wrap(async (c) => {
     const auth = c.get('auth');
     const name = c.req.param('v');
-    const body = await jsonObjectBody(c.req);
-    const asked = body.sync_mode ?? c.req.query('sync_mode');
-    const syncMode = parseSyncMode(asked);
-    if (!syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
-    // An open that names a sync_mode gets a volume in that mode or a 409,
-    // never silently the other one: the two modes sync very differently.
-    const mismatch = (v: VolumeRecord) => {
-      const have = (v.syncMode ?? 'git') as string;
-      return asked !== undefined && asked !== null && asked !== '' && have !== syncMode
-        ? new VolConflict(409, 'sync_mode_mismatch', `volume ${v.name} exists with sync_mode "${have}", not "${syncMode}"; change it with PATCH, or open it without sync_mode`, { sync_mode: have, requested: syncMode, volume_id: v.id })
-        : null;
-    };
+    // The body (and a sync_mode in it or the query) is accepted and ignored:
+    // a new volume gets the one sync mode (vol/service.ts SYNC_MODE), and an
+    // existing one is opened in whatever mode it has (a volume made before
+    // keeps 'git' until the converter moves it), never a 409.
+    await jsonObjectBody(c.req);
     const existing = await resolveVolume(auth.orgId, name);
     if (existing) {
-      const m = mismatch(existing);
-      if (m) throw m;
       await audit(c, 'volume.open', { resourceType: 'volume', resourceId: existing.id });
       const counts = await liveMountCounts([existing.id]);
       return c.json(serializeVolume(existing, counts.get(existing.id) ?? 0), 200);
@@ -520,16 +511,14 @@ export const volumesRoute = new Hono<Env>()
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     try {
-      const vol = await createVolume(auth.orgId, { name, syncMode, author: authorOf(auth) });
-      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', sync_mode: syncMode } });
+      const vol = await createVolume(auth.orgId, { name, author: authorOf(auth) });
+      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open' } });
       return c.json(serializeVolume(vol), 201);
     } catch (e) {
       // Lost a create race to another open of the same name: that one is ours too.
       if (e instanceof VolConflict && e.code === 'volume_exists') {
         const again = await resolveVolume(auth.orgId, name);
         if (again) {
-          const m = mismatch(again);
-          if (m) throw m;
           await audit(c, 'volume.open', { resourceType: 'volume', resourceId: again.id });
           return c.json(serializeVolume(again), 200);
         }
@@ -562,16 +551,14 @@ export const volumesRoute = new Hono<Env>()
   .patch('/:v', wrap(async (c) => {
     const vol = await loadVolume(c);
     const body = await jsonObjectBody(c.req, { allowEmpty: false });
-    if (body.name === undefined && body.sync_mode === undefined && body.durability === undefined) return err(c, 400, 'bad_request', 'nothing to update: send name, sync_mode and/or durability');
-    // One validated update: a refused rename no longer leaves the sync_mode
-    // of the same request applied.
-    const r = await updateVolume(vol, { name: body.name, syncMode: body.sync_mode, durability: body.durability });
+    // sync_mode is accepted and ignored (vol/service.ts SYNC_MODE): a body of
+    // only sync_mode changes nothing and answers 200.
+    if (body.name === undefined && body.sync_mode === undefined && body.durability === undefined) return err(c, 400, 'bad_request', 'nothing to update: send name and/or durability');
+    // One validated update: a refused rename leaves the durability of the
+    // same request unapplied.
+    const r = await updateVolume(vol, { name: body.name, durability: body.durability });
     if (r.durabilityChanged) {
       await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { durability: r.row.durability } });
-    }
-    if (r.syncModeChanged) {
-      await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { sync_mode: r.row.syncMode } });
-      if (r.row.syncMode === 'drive') void scheduleDriveSync(vol.id);
     }
     if (r.renamed) await audit(c, 'volume.rename', { resourceType: 'volume', resourceId: vol.id, metadata: { from: vol.name, to: r.row.name } });
     // The setting is per volume, the level per mount: say what the mounts get.

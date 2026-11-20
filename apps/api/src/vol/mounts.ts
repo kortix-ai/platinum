@@ -1204,11 +1204,13 @@ export const syncSubimageServed = { behind: 0 };
 
 /**
  * A read-only mount at a tag or commit. Nothing writes through it, so there is
- * no departing writer to wait for; a drive-mode volume is refused because its
- * read-only views are caught up with the head file by file.
+ * no departing writer to wait for. In either sync mode it shows its commit
+ * and nothing else: it is never a view (volMountPayload), and volume.sync
+ * and the drive log pass it over (driveSync.ts enqueueStale, driveLog.ts).
+ * Every new volume is drive-mode, so refusing it there would take mounting
+ * history away.
  */
 async function preparePinned(vol: VolumeRecord, s: MountSpec, subimageWaitMs: number, optional = false): Promise<PreparedMount> {
-  if (vol.syncMode === 'drive') throw new VolConflict(409, 'conflict', `volume ${vol.name} syncs as a drive; mount its head instead of a ref`);
   const c = await resolveRef(vol, s.ref);
   if (!c) throw new VolConflict(404, 'ref_not_found', `${s.ref} is not a tag or commit of volume ${vol.name}`, { volume: vol.name, ref: s.ref });
   if (c.subPath) throw new VolConflict(409, 'conflict', `commit ${c.id} holds only a sub_path mount's subdirectory; mount a tag or a commit of the whole volume`);
@@ -2078,7 +2080,7 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
     mountId: row.id, volumeId: row.volumeId, orgId: row.orgId, mountPath: row.mountPath, readOnly: row.readOnly,
     subPath: row.subPath, generation: row.generation, commit, baseCommitId: row.baseCommitId ?? commit.commitId,
     s3Prefix: s3PrefixFor(row.orgId), policy,
-    ...(row.readOnly && syncMode === 'drive' ? { view: true } : {}),
+    ...(row.readOnly && syncMode === 'drive' && !row.pinnedCommitId ? { view: true } : {}),
     ...(row.mountPath === '/' ? { root: true } : {}),
     ...(row.required === false && row.mountPath !== '/' && !exclusive ? { optional: true } : {}),
     ...(exclusive ? { exclusive: true } : {}),
