@@ -16,6 +16,12 @@ describe('format 2 placement', () => {
     expect(mountPlacement([])).toEqual({ minVolV: 0, volFingerprint: null });
   });
 
+  test('a shared volume has no object store: it mounts beside block volumes of any', () => {
+    const sfs = { vol: { fsType: 'sharedfs', storageConfigFingerprint: null, volFormat: null } as any };
+    expect(mountPlacement([vol(1), sfs]).volFingerprint).toBe('f'.repeat(64));
+    expect(() => mountPlacement([vol(1), vol(1, 'e'.repeat(64)), sfs])).toThrow(/different object stores/);
+  });
+
   test('hostMeetsVol checks the host\'s volChunkV only when a format 2 volume is mounted', () => {
     const f1 = mountPlacement([vol(1)]);
     const f2 = mountPlacement([vol(2)]);

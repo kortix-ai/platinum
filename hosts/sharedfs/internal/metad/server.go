@@ -298,6 +298,8 @@ type srvStats struct {
 	groups, groupBatches                       atomic.Int64
 	trashReclaimed, trashScans, trashClaims    atomic.Int64
 	access                                     accessStats
+	// every op answered and those answered EIO/EUNKNOWN: the error rate alerting reads
+	opsTotal, eio atomic.Int64
 }
 
 func (s *srvStats) record(op string, d time.Duration, attempts, errno int) {
@@ -309,8 +311,13 @@ func (s *srvStats) record(op string, d time.Duration, attempts, errno int) {
 	}
 	s.mu.Unlock()
 	o.n.Add(1)
+	s.opsTotal.Add(1)
 	if errno != 0 {
 		o.errs.Add(1)
+	}
+	if errno == wire2.EIO || errno == wire2.EUNKNOWN {
+		// metad's own failure (an op's ENOENT, EEXIST and the like is its caller's)
+		s.eio.Add(1)
 	}
 	if attempts > 1 {
 		o.retries.Add(int64(attempts - 1))
@@ -383,7 +390,8 @@ func (s *Server) Stats() map[string]any {
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(),
 		"hot_groups": hotGroups.Load(), "hot_ops": hotOps.Load(), "hot_shed": hotShed.Load(), "hot_fallback": hotFallback.Load(), "hot_fastfail": hotFastFail.Load(), "hot_parked": hotParked.Load(),
 		"chunks": cs.Stats(), "txn": txStats.out(), "live": s.live.out(),
-		"access": s.stats.access.out(),
+		"access":    s.stats.access.out(),
+		"ops_total": s.stats.opsTotal.Load(), "eio": s.stats.eio.Load(),
 	}
 	if _, ok := s.kv.(*pgKV); ok {
 		out["pg"] = PgStats()

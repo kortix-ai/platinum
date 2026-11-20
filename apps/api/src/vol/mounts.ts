@@ -1542,7 +1542,9 @@ export function mountPlacement(prepared: Array<{ vol: VolumeRecord; behindHead?:
   // A required shared-volume mount boots only on a host running the client
   // (sharedfsBootEntry); an optional one is skipped elsewhere, never refused.
   const sfs = prepared.some((p) => (p.sharedfs || isSharedfs(p.vol)) && !p.optional);
-  const fps = new Set(prepared.map((p) => p.vol.storageConfigFingerprint ?? ''));
+  // A shared volume keeps its bytes in metad's store, not a host's object
+  // store: it has no fingerprint and mounts beside a block volume of any.
+  const fps = new Set(prepared.filter((p) => !(p.sharedfs || isSharedfs(p.vol))).map((p) => p.vol.storageConfigFingerprint ?? ''));
   if (fps.size > 1) throw new VolConflict(409, 'conflict', 'the requested volumes live on different object stores and cannot be mounted together');
   const fp = [...fps][0] || null;
   const minChunkV = minChunkVFor(prepared.map((p) => volumeFormat(p.vol)));
