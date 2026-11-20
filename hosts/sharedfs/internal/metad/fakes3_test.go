@@ -234,7 +234,7 @@ func (f *fakeS3) countKind(kind string) int {
 			return 0
 		}
 		b := pack(pf + ks)
-		r, _ := kv.Read(func(tx Tx) (any, error) { return mustRange(tx.GetRange(b, cat(b, []byte{0xff}), 0)), nil })
+		r, _ := kv.Read(func(tx Tx) (any, error) { return mustRange(tx.GetRange(b, prefixEnd(b), 0)), nil })
 		rows, _ := r.([]KVPair)
 		return len(rows)
 	}

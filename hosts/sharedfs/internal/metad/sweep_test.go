@@ -255,6 +255,31 @@ func TestSweepRehomesLooseChunks(t *testing.T) {
 	}
 }
 
+// A chunk whose sha begins with 0xff: its recipe row is the last of the
+// recipe keyspace. The sweep sees it and keeps the pack it names.
+func TestSweepSeesShaFF(t *testing.T) {
+	e, f := s3Env(t)
+	var b []byte
+	for b == nil || shaHex(b)[:2] != "ff" {
+		b = randChunk(20 << 10)
+	}
+	sha := e.stored(b)
+	c := e.dial("v", "A", false, "")
+	fi := c.ok(create(root, "f")).Inode.Ino
+	c.ok(wire2.Req{Op: wire2.OPublish, Ino: fi, Size: int64(len(b)), Chunks: []string{sha}})
+	now := time.Now().Add(72 * time.Hour)
+	if st := e.sweep(now, nil); st.Recipes != 1 || st.Marked != 0 {
+		t.Fatalf("the sweep does not see the recipe: %+v", st)
+	}
+	if st := e.sweep(now.Add(2*time.Minute), nil); st.DeletedPacks != 0 || f.countKind("packs") != 1 {
+		t.Fatalf("the live chunk's pack was deleted: %+v", st)
+	}
+	e.s.chunks.DropCache(true)
+	if got, err := e.s.chunks.GetRaw(sha); err != nil || !bytes.Equal(got, b) {
+		t.Fatalf("read after the sweeps: %v", err)
+	}
+}
+
 // The sweep keeps what a retained snapshot reads after the head moved on,
 // and what another volume shares with a dropped one; a chunk only the
 // dropped volume named is marked and deleted.

@@ -520,8 +520,12 @@ func (w *sweeper) readRecipes() error {
 }
 
 // scan reads every row whose key starts with the tuple pre, by key suffix.
+//
+// The suffixes are raw shas, so any byte may follow pre: the range ends at
+// pre's successor, not at pre+0xff (prefixRange's end, for tuple-encoded
+// suffixes), which left out every row whose sha begins with 0xff.
 func (w *sweeper) scan(pre []byte, fn func(suffix, val []byte)) error {
-	b, e := pre, cat(pre, []byte{0xff})
+	b, e := pre, prefixEnd(pre)
 	for {
 		r, err := w.kv.Read(func(tx Tx) (any, error) { return mustRange(tx.SnapGetRange(b, e, 5000)), nil })
 		if err != nil {
