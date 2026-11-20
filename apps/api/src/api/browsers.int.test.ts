@@ -76,8 +76,8 @@ mock.module('../invmAgent', () => ({
     }
     probes++;
     return cdpUp
-      ? { ok: true, exit_code: 0, stdout: '{"Browser":"Chrome/131","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/x"}' }
-      : { ok: true, exit_code: 7, stdout: '', stderr: 'curl: (7) Failed to connect to 127.0.0.1 port 9222' };
+      ? { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' }
+      : { ok: true, exit_code: 1, stdout: '' };
   },
   writeFile: async (sandboxId: string, path: string, body: Uint8Array) => {
     guestCalls.push({ op: 'write', sandboxId, path, body: new TextDecoder().decode(body) });

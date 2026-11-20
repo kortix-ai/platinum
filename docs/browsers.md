@@ -80,6 +80,10 @@ with sync_playwright() as p:
     pw.close()  # disconnects; the browser keeps running
 ```
 
+## Drive a browser from an AI agent
+
+The [MCP server](agents.md#drive-a-browser) has browser tools. An agent can create a browser, open pages, read them, click, type, and take screenshots without writing CDP or Playwright code. The server keeps the CDP URL to itself and never puts it in a tool result.
+
 ## List and get browsers
 
 `list` returns one page of `{ rows, total, has_more }`. Neither `list` nor `get` returns a CDP URL.

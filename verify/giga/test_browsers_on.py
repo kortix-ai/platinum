@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import checks_browsers as c
+import checks_mcp_browsers  # noqa: F401  registers mcp.browser_tools
 from core import REGISTRY, Skip
 
 READY = [{"name": "steel-browser-9ba1a6d6-54d2f983", "state": "ready"}]
@@ -39,6 +40,11 @@ class BrowsersOn(unittest.TestCase):
             c.browsers_lifecycle(ctx)
         self.assertEqual(puts, [])
         ctx.metric.assert_called_with("browsers_enabled", False)
+
+    def test_mcp_browser_tools_is_a_serial_correctness_check(self):
+        spec = REGISTRY["mcp.browser_tools"]
+        self.assertTrue(spec.serial)
+        self.assertEqual(spec.kind, "correctness")
 
     def test_profiles_runs_under_browsers_on(self):
         self.assertTrue(REGISTRY["browsers.profiles"].serial)

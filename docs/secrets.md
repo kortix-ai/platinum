@@ -345,6 +345,7 @@ A missing role answers `403 owner_admin_only`. A missing `secrets:use` answers `
 ## See also
 
 - [Networking](networking.md): network policy and how secrets compose with it
+- [AI agent security: three controls a sandbox gives you](/blog/ai-agent-security-sandbox): secrets with isolation and an egress allowlist, tested
 - [API keys & auth](api-keys.md): the `secrets` scopes and service keys
 - [CLI](cli.md#manage-secrets): every `pt secret` command
 - [TypeScript SDK](sdk/typescript.md#spend-a-secret-without-holding-it) and [Python SDK](sdk/python.md#spend-a-secret-without-holding-it): the `client.secrets` methods

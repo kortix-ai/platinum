@@ -14,8 +14,8 @@ import type { Root } from 'mdast';
 import { blogFrontmatterSchema } from '../lib/blog-schema';
 import {
   blogIndexMetadata, blogLlmsLines, blogOgParams, blogParams, blogPostJsonLd, blogPostMarkdown, blogPostMetadata,
-  blogRss, blogRssResponse, blogSitemapEntries, jsonLdScript, publishedPosts, readingMinutes, requirePosts,
-  type BlogEntryLike,
+  blogRss, blogRssResponse, blogSitemapEntries, jsonLdScript, lastModified, publishedPosts, readingMinutes, requirePosts,
+  shownUpdate, type BlogEntryLike,
 } from '../lib/blog';
 import { BLOG_MD_REWRITE } from '../lib/blog-routes';
 import { SITE_ORIGIN } from '../lib/site';
@@ -64,6 +64,7 @@ test('the schema refuses a post it cannot publish, naming the field', () => {
   refused(BASE.replace('description: D\n', ''), 'description');
   refused(BASE.replace('2026-11-18', '2026-02-30'), 'date');
   refused(BASE.replace('2026-11-18', '18/11/2026'), 'date');
+  refused(BASE.replace('2026-11-18', '2026-13-01'), 'date');
   refused(BASE.replace('tags: [x]', 'tags: x'), 'tags');
   refused(`${BASE}\ntag: [typo]`, '');
   refused(`${BASE}\nimage: /blog/t/cover.png`, 'imageAlt');
@@ -262,4 +263,30 @@ test('the site navigation links the blog only once a post is published', () => {
     assert.equal(links.length, 1, `${f}: one Blog link`);
     assert.match(links[0], /\{hasPosts \? <a href="\/blog"/, `${f}: the Blog link is gated on hasPosts`);
   }
+});
+
+test('a refreshed post (`updated`) reports that day as dateModified, lastmod and a visible "Updated" date', () => {
+  assert.ok(parse(`${BASE}\nupdated: 2026-12-02`).success);
+  for (const bad of ['2026-11-17', '2026-13-01', 'soon']) {
+    const r = parse(`${BASE}\nupdated: ${bad}`);
+    assert.equal(r.success, false, bad);
+    assert.ok(r.error!.issues.some((i) => i.path.join('.') === 'updated'), bad);
+  }
+  const [newest, older] = fixturePosts();
+  assert.equal(newest.updated, undefined, 'the fixtures were never refreshed');
+  assert.equal(blogPostJsonLd(newest, WWW).dateModified, newest.date, 'no refresh: modified = published');
+  assert.equal(shownUpdate(newest), undefined);
+
+  const refreshed = { ...older, updated: '2026-12-02' };
+  assert.equal(lastModified(refreshed), '2026-12-02');
+  assert.equal(shownUpdate(refreshed), '2026-12-02');
+  assert.equal(shownUpdate({ ...older, updated: older.date }), undefined, 'same day as published: one date');
+  assert.equal(blogPostJsonLd(refreshed, WWW).dateModified, '2026-12-02');
+  assert.equal(blogPostJsonLd(refreshed, WWW).datePublished, older.date);
+  assert.equal((blogPostMetadata(refreshed, WWW).openGraph as { modifiedTime?: string }).modifiedTime, '2026-12-02');
+  const rows = blogSitemapEntries([newest, refreshed], WWW);
+  assert.equal(rows[0].lastModified, '2026-12-02', 'the index changed when any post did');
+  assert.equal(rows.find((r) => r.url.endsWith(refreshed.url))?.lastModified, '2026-12-02');
+  assert.match(blogPostMarkdown(refreshed, '---\ntitle: x\n---\nBody.\n'), new RegExp(`Published ${older.date}, updated 2026-12-02 by `));
+  assert.match(src('app/blog/[slug]/page.tsx'), /shownUpdate\(post\) \? <span><time dateTime=\{post\.updated\}>Updated /);
 });
