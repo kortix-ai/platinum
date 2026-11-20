@@ -214,7 +214,9 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 			c.cuts = append(c.cuts, n)
 			h := volfmt.Sum(c.raw[off : off+n])
 			c.shas = append(c.shas, h)
-			all = append(all, h)
+			if !c.fresh { // a chunk stored whole again reuses nothing
+				all = append(all, h)
+			}
 			off += n
 		}
 	}

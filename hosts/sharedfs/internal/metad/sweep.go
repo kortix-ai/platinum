@@ -85,8 +85,9 @@ type SweepConfig struct {
 	// noFence: tests only, deletes without the tombstone transaction (the
 	// race the state row closes).
 	noFence bool
-	// RehomeBytes bounds the loose chunks (the old layout) a run moves into
-	// format 2 (default 8 GiB; < 0 = none). Only reachable ones move; the
+	// RehomeBytes bounds the chunks a run rewrites (default 8 GiB; < 0 =
+	// none): loose chunks (the old layout) moved into format 2, then
+	// fragmented chunks compacted (compact). Only reachable ones move; the
 	// loose copy is deleted by a later run, once the recipe is old enough.
 	RehomeBytes int64
 	// clock: tests only, the run's "now" (zero: the real clock)
@@ -113,6 +114,9 @@ type SweepStats struct {
 	Restored      int   `json:"restored"`
 	Rehomed       int   `json:"rehomed"`
 	RehomedBytes  int64 `json:"rehomed_bytes"`
+	Compacted     int   `json:"compacted"`
+	CompactBytes  int64 `json:"compacted_bytes"`
+	CompactFrees  int64 `json:"compact_frees_bytes"`
 	Purged        int   `json:"trash_purged"`
 	SkippedYoung  int   `json:"skipped_young"`
 	SkippedFenced int   `json:"skipped_fenced"`
@@ -134,12 +138,14 @@ type sweeper struct {
 	now   time.Time
 	st    SweepStats
 	reach map[volfmt.SHA]struct{}
+	order []volfmt.SHA // the reach in the order the walk met it (files in chunk order)
 	rows  map[[33]byte]gstate
 	// listings
 	recipes, loose, packs       map[volfmt.SHA]listed
 	trRecipes, trLoose, trPacks map[volfmt.SHA]listed
 	recipePacks                 map[volfmt.SHA][]volfmt.SHA
-	lost                        atomic.Bool // the lease was lost: stop deleting
+	recipeLens                  map[volfmt.SHA]int32 // live rows: the chunk's length
+	lost                        atomic.Bool          // the lease was lost: stop deleting
 }
 
 // Sweep runs one sweep of the prefix's S3 objects. kvPrefix is metad's key
@@ -321,8 +327,12 @@ func (w *sweeper) walkVolumes() error {
 	}
 	var roots []root
 	add := func(h clist.Hash) {
-		if h != clist.Zero {
+		if h == clist.Zero {
+			return
+		}
+		if _, ok := w.reach[volfmt.SHA(h)]; !ok {
 			w.reach[volfmt.SHA(h)] = struct{}{}
+			w.order = append(w.order, volfmt.SHA(h))
 		}
 	}
 	for {
@@ -456,6 +466,7 @@ func (w *sweeper) readRows() error {
 func (w *sweeper) readRecipes() error {
 	w.recipes, w.trRecipes = map[volfmt.SHA]listed{}, map[volfmt.SHA]listed{}
 	w.recipePacks = map[volfmt.SHA][]volfmt.SHA{}
+	w.recipeLens = map[volfmt.SHA]int32{}
 	var bad error
 	for _, t := range []struct {
 		kind string
@@ -478,6 +489,9 @@ func (w *sweeper) readRecipes() error {
 			h := volfmt.SHA(k)
 			t.m[h] = listed{int64(len(rb)), time.UnixMilli(at)}
 			w.recipePacks[h] = append(w.recipePacks[h], rec.Packs()...)
+			if t.kind == "-f2r" {
+				w.recipeLens[h] = int32(recipeLen(rec))
+			}
 		})
 		if err != nil {
 			return err
@@ -670,7 +684,10 @@ func (w *sweeper) sweep() error {
 	if err := w.clearRows(); err != nil {
 		return err
 	}
-	return w.rehome(deleted)
+	if err := w.rehome(deleted); err != nil {
+		return err
+	}
+	return w.compact(deleted)
 }
 
 // rehome moves reachable loose chunks into format 2: GET, verify, and store
