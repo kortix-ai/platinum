@@ -10,7 +10,9 @@
 // its host, must still be placed there when that host is above the
 // new-placement RAM reserve (scheduleOnHost's raw ceiling, not schedule()'s
 // 0.8 line), and must be refused with pinned_host when that host is full even
-// though the other host has room. An uploaded template (manifest set) is free.
+// though the other host has room. An uploaded template (manifest set, host_id
+// cleared at build-complete) is free; one that keeps host_id beside its
+// manifest is a deliberate host-local copy and is pinned the same way.
 import { expect, beforeAll, afterAll } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
@@ -20,7 +22,7 @@ import { makeOrg, makeTemplate, makeHost, cleanupOrg } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
 
 let pg: ReturnType<typeof postgres> | null = null;
-let ORG = '', A = '', B = '', PINNED = '', UPLOADED = '';
+let ORG = '', A = '', B = '', PINNED = '', UPLOADED = '', CHUNKED_PINNED = '';
 const RAM_TOTAL = 32768;
 
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -58,15 +60,17 @@ beforeAll(async () => {
   await readyHost(A); await readyHost(B);
   PINNED   = await makeTemplate(pg, { state: 'ready', hostId: A });
   UPLOADED = await makeTemplate(pg, { state: 'ready', hostId: null });
-  await pg`UPDATE templates SET org_id = ${ORG} WHERE id IN (${PINNED}, ${UPLOADED})`;
+  CHUNKED_PINNED = await makeTemplate(pg, { state: 'ready', hostId: A });
+  await pg`UPDATE templates SET org_id = ${ORG} WHERE id IN (${PINNED}, ${UPLOADED}, ${CHUNKED_PINNED})`;
   await pg`UPDATE templates SET manifest_s3_key = ${`templates/${UPLOADED}/manifest.json`} WHERE id = ${UPLOADED}`;
+  await pg`UPDATE templates SET manifest_s3_key = ${`templates/${CHUNKED_PINNED}/manifest.json`} WHERE id = ${CHUNKED_PINNED}`;
 });
 afterAll(async () => {
   if (!pg) return;
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})`.catch(() => {});
   await pg`DELETE FROM host_commands WHERE host_id IN (${A}, ${B})`.catch(() => {});
   await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`.catch(() => {});
-  await pg`DELETE FROM templates WHERE id IN (${PINNED}, ${UPLOADED})`.catch(() => {});
+  await pg`DELETE FROM templates WHERE id IN (${PINNED}, ${UPLOADED}, ${CHUNKED_PINNED})`.catch(() => {});
   await pg`DELETE FROM hosts WHERE id IN (${A}, ${B})`.catch(() => {});
   await cleanupOrg(pg, ORG).catch(() => {});
   await pg.end();
@@ -110,4 +114,25 @@ dbTest('a PINNED template whose host is FULL is refused with pinned_host, never 
   expect(body.pinned_host).toBe(A);
   const onB = await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG} AND template_id = ${PINNED} AND host_id = ${B}`;
   expect(onB[0].n).toBe(0);
+});
+
+dbTest('a CHUNKED template that keeps host_id is pinned too: with its host FULL it is refused with pinned_host, never placed on the host that has room', async () => {
+  const res = await create(CHUNKED_PINNED);
+  expect(res.status, await res.clone().text()).toBe(503);
+  const body = await res.json() as any;
+  expect(body.code).toBe('capacity');
+  expect(body.pinned_host).toBe(A);
+  const onB = await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG} AND template_id = ${CHUNKED_PINNED}`;
+  expect(onB[0].n).toBe(0);
+});
+
+dbTest('six creates from a CHUNKED template that keeps host_id all land on its host while the other host has room', async () => {
+  await setTotal(A, RAM_TOTAL);
+  // the boxes above are still 'provisioning' and count against the org's in-flight cap
+  await pg!`UPDATE sandboxes SET state = 'running' WHERE org_id = ${ORG}`;
+  for (let i = 0; i < 6; i++) {
+    const res = await create(CHUNKED_PINNED);
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect(await hostOf((await res.json() as any).id)).toBe(A);
+  }
 });
