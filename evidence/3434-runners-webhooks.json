@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-webhooks",
   "pr": 3434,
-  "commit": "3c41a6a566878bdd0e4119e0ab93cbebbcf89d1e",
+  "commit": "a703ef97267909167ae1b53359bd382bf9d559cb",
   "claim": "The runner GitHub App's signed webhook deliveries record runner jobs and runs once each (3 redeliveries leave 1 row) and keep linked installations in step with GitHub.",
   "metrics": [
     {
@@ -83,24 +83,31 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "3c41a6a566878bdd0e4119e0ab93cbebbcf89d1e",
+      "commit": "a703ef97267909167ae1b53359bd382bf9d559cb",
       "result": "pass",
       "detail": "typecheck exit 0; migration index lint clean over 270 files; no migration in this PR; the five test files above pass",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
     },
     {
       "kind": "ci",
-      "commit": "3c41a6a566878bdd0e4119e0ab93cbebbcf89d1e",
+      "commit": "a703ef97267909167ae1b53359bd382bf9d559cb",
       "result": "pass",
       "detail": "rebased onto main 3cc6169e8 with #3433 (its migration now 0191_runners): typecheck exit 0, migration lint clean over 271 files, ownership 5/5, secretRedaction 6/6, labels 4/4, runners.int 5/5, runnersWebhook.int 10/10",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_mig1 bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
     },
     {
       "kind": "ci",
-      "commit": "3c41a6a566878bdd0e4119e0ab93cbebbcf89d1e",
+      "commit": "a703ef97267909167ae1b53359bd382bf9d559cb",
       "result": "pass",
       "detail": "rebased onto the re-measured foundation (#3433, migration 0193_runners): on a fresh database migrate applied 185 entries, assert-journal-applied clean, a second migrate applied nothing, db:gen reported no schema changes, migration lint clean over 275 files; typecheck exit 0; runnersWebhook.int 10/10, runners.int 5/5, ownership 5/5, labels 4/4, each file in its own process",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3434 bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "a703ef97267909167ae1b53359bd382bf9d559cb",
+      "result": "pass",
+      "detail": "rebased onto main after the foundation (#3433) merged with 0194_runners: fresh database migrated 186 entries, assert-journal-applied clean, re-migrate no-op, db:gen no changes, migration lint clean (277); typecheck exit 0; runnersWebhook.int 10/10, runners.int 5/5, ownership 5/5, labels 4/4, each file in its own process",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3434b bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
     }
   ],
   "not_measured": [
