@@ -42,20 +42,29 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // errVolumeDropped: the volume was deleted (a hello, a fork, a create).
 var errVolumeDropped = errors.New("volume deleted")
 
+// dropFenceNs: how long after its mark a drop waits before deleting:
+// longer than dropPollNs plus the longest an op's transaction runs, so every
+// metad has closed its sessions of the volume and their last writes have
+// landed. dropPollNs: how often a metad reads the drop feed. Atomic: a test
+// shortens them while servers of earlier tests still poll.
+var dropFenceNs, dropPollNs atomic.Int64
+
+func init() {
+	dropFenceNs.Store(int64(5 * time.Second))
+	dropPollNs.Store(int64(time.Second))
+}
+
+func dropFence() time.Duration { return time.Duration(dropFenceNs.Load()) }
+func dropPoll() time.Duration  { return time.Duration(dropPollNs.Load()) }
+
 var (
-	// dropFence: how long after its mark a drop waits before deleting:
-	// longer than dropPoll plus the longest an op's transaction runs, so
-	// every metad has closed its sessions of the volume and their last
-	// writes have landed.
-	dropFence = 5 * time.Second
-	// dropPoll: how often a metad reads the drop feed.
-	dropPoll = time.Second
 	// dropBatch: keys deleted per transaction.
 	dropBatch = 2000
 	// dropFeedKeep: how long a feed row stays (well past every fence).
@@ -63,7 +72,10 @@ var (
 )
 
 // SetDropTimingForTest: tests only: the fence and the feed poll interval.
-func SetDropTimingForTest(fence, poll time.Duration) { dropFence, dropPoll = fence, poll }
+func SetDropTimingForTest(fence, poll time.Duration) {
+	dropFenceNs.Store(int64(fence))
+	dropPollNs.Store(int64(poll))
+}
 
 const (
 	DropDropping = "dropping"
@@ -146,7 +158,7 @@ func dropOne(kv KV, prefix, vol string, local func(string), res *DropResult, dep
 	if local != nil {
 		local(vol)
 	}
-	if w := time.Until(time.Unix(0, rec.Ns).Add(dropFence)); w > 0 {
+	if w := time.Until(time.Unix(0, rec.Ns).Add(dropFence())); w > 0 {
 		time.Sleep(w)
 	}
 	k, err := volKeys(kv, prefix, vol, false)
@@ -473,7 +485,7 @@ func (s *Server) dropLocalSet(vols map[string]bool) {
 // dropWatch reads the drop feed every dropPoll and ends this metad's
 // sessions of every volume in it; once a minute it trims the feed.
 func (s *Server) dropWatch() {
-	t := time.NewTicker(dropPoll)
+	t := time.NewTicker(dropPoll())
 	defer t.Stop()
 	var trimmed time.Time
 	pre := dropFeedPrefix(s.cfg.Prefix)

@@ -259,8 +259,7 @@ func TestSweepRehomesLooseChunks(t *testing.T) {
 // and what another volume shares with a dropped one; a chunk only the
 // dropped volume named is marked and deleted.
 func TestSweepKeepsHistoryFreesDropped(t *testing.T) {
-	// the default drop fence (fastDrop would race the servers earlier
-	// tests leave running)
+	fastDrop(t)
 	e, f := s3Env(t)
 	pub := func(c *tc, name string, b []byte, sha string) {
 		in := c.look(root, name)
