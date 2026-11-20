@@ -53,6 +53,8 @@ type Volume struct {
 	hmu       sync.Mutex
 	hot       map[uint64]*hotQ // per-inode queues of hot-file ops (hotfile.go)
 	hotPruned time.Time
+
+	q quotaState // quota.go
 }
 
 // Do runs a live (non-time-travel) request.
@@ -118,7 +120,8 @@ type txc struct {
 	mut        bool     // a mutation: fencing deletes other clients' expired leases it passes
 	broke      []uint64 // expired leases this txn deleted (sticky leases, lease.go)
 
-	dFiles, dBytes int64 // batch: statfs deltas, one atomic add each per txn
+	dFiles, dBytes int64            // batch: statfs deltas, one atomic add each per txn
+	grow           map[string]int64 // batch: growth per client (quota.go)
 
 	xused int8 // 0 unknown, 1 the volume never had an xattr, 2 it has (xattrsUsed)
 
@@ -193,6 +196,9 @@ func (c *txc) logEvent(ev *wire2.Event) {
 // statAdd moves a statfs counter. In a batch the deltas are summed and
 // written once per transaction (flushBatchEvents), not once per op.
 func (c *txc) statAdd(name string, d int64) {
+	if name == "bytes" {
+		c.addGrow(c.cid, d)
+	}
 	if c.batch {
 		if name == "files" {
 			c.dFiles += d
@@ -379,6 +385,15 @@ func (v *Volume) attempt(cid, ep string, at []byte, req *wire2.Req) (*kvResp, in
 			return res, err
 		})
 		return kvr(result(r, err), err), 1, nil
+	case wire2.OQuota:
+		if at != nil {
+			return &kvResp{Resp: wire2.Resp{Errno: wire2.EROFS, Detail: "read-only"}}, 0, nil
+		}
+		r, n, err := v.quotaGrant(cid, req.QUsed, req.QWant)
+		if err != nil {
+			return kvr(result(nil, err), err), n, nil
+		}
+		return &kvResp{Resp: *r}, n, nil
 	case wire2.OAllocInos:
 		if at != nil {
 			return &kvResp{Resp: wire2.Resp{Errno: wire2.EROFS, Detail: "read-only"}}, 0, nil
@@ -616,7 +631,8 @@ func (c *txc) read() (any, error) {
 	case wire2.OStatfs:
 		f := c.tx.Get(c.k.stat("files"))
 		b := c.tx.Get(c.k.stat("bytes"))
-		return &wire2.Resp{Statfs: &wire2.Statfs{Files: leInt(must(f)), Bytes: leInt(must(b))}}, nil
+		q := c.tx.SnapGet(quotaKey(c.v.srv.cfg.Prefix, c.v.name))
+		return &wire2.Resp{Statfs: &wire2.Statfs{Files: leInt(must(f)), Bytes: leInt(must(b)), Max: leInt(must(q))}}, nil
 	}
 	return nil, fail(wire2.EINVAL, "op %s", r.Op)
 }

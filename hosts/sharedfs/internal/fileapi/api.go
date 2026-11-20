@@ -17,6 +17,7 @@
 //	POST   /v1/volumes/{vol}/mkdir?path
 //	POST   /v1/volumes/{vol}/move?src&dst&overwrite
 //	DELETE /v1/volumes/{vol}/file?path&recursive
+//	GET    /v1/volumes/{vol}/usage, PUT …/quota, POST /v1/usage (usage.go)
 //
 // Every request carries "X-Sfs-Access: <credential>", a short-lived
 // control-plane credential for its volume (package access; read/write for a
@@ -178,6 +179,27 @@ func fail(w http.ResponseWriter, err error) {
 	writeJSON(w, ae.status, body)
 }
 
+// authAny: the bearer token only, for a route without a volume in its path
+// (the control plane's batch usage call).
+func (a *API) authAny(h http.HandlerFunc) http.HandlerFunc {
+	var wants [][]byte
+	for _, t := range strings.Split(a.cfg.Token, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			wants = append(wants, []byte("Bearer "+t))
+		}
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		got := []byte(r.Header.Get("Authorization"))
+		for _, want := range wants {
+			if subtle.ConstantTimeCompare(got, want) == 1 {
+				h(w, r)
+				return
+			}
+		}
+		writeJSON(w, 401, map[string]string{"code": "unauthorized", "error": "a valid bearer token is required"})
+	}
+}
+
 // auth admits a request that carries a control-plane credential for its
 // volume (read/write for a change: write), or, unless RequireCred, the
 // bearer token.
@@ -255,6 +277,9 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/volumes/{vol}/mkdir", a.auth(a.hMkdir, true))
 	mux.HandleFunc("POST /v1/volumes/{vol}/move", a.auth(a.hMove, true))
 	mux.HandleFunc("DELETE /v1/volumes/{vol}/file", a.auth(a.hRemove, true))
+	mux.HandleFunc("GET /v1/volumes/{vol}/usage", a.auth(a.hUsage, false))
+	mux.HandleFunc("PUT /v1/volumes/{vol}/quota", a.auth(a.hQuota, true))
+	mux.HandleFunc("POST /v1/usage", a.authAny(a.hUsageBatch))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]bool{"ok": true}) })
 	return mux
 }

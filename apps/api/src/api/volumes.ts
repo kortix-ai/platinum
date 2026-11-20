@@ -58,14 +58,14 @@ import { envInt, rateCheck } from '../rateLimit';
 import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
 import { throwIfElsewhere } from '../vol/directory';
 import { volumeHealth } from '../vol/health';
-import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, subPathMaxBytes, volumeLimitsOf, volumeSizeCap } from '../vol/limits';
+import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, limitRefusal, subPathMaxBytes, volumeLimitsOf, volumeSizeCap } from '../vol/limits';
 import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFolder, mountedFolderSizes, releasePlan } from '../vol/folderUsage';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
 import { storedBytesEstimate, orgStoredBytes, assertNameFree } from '../vol/service';
 import { admitSharedfsWriter, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
-import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, STAMP_RE } from '../vol/sharedfsFiles';
+import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
 import { SourceError } from '../vol/source/providers';
@@ -533,6 +533,13 @@ export const volumesRoute = new Hono<Env>()
     const [counts, stored, folders, dur, source] = await Promise.all([liveMountCounts([vol.id]), storedBytesEstimate(vol), mountedFolderSizes(vol), volumeDurabilityEffective(vol), sourceView(vol.orgId, vol.id)]);
     const factor = Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
     const size = volumeSizeCap(vol);
+    // A shared volume's counters from the metadata service, as they are now;
+    // the row's (recorded every minute, vol/sharedfsMeter.ts) when it cannot answer.
+    let logical = Number(vol.logicalBytes), files = Number(vol.fileCount), storedNow = stored;
+    if (isSharedfs(vol)) {
+      const m = await sfsMeter(vol.id).catch(() => null);
+      if (m) { logical = Number(m.bytes); files = Number(m.files); storedNow = m.stored_exact ? Number(m.stored) : Math.max(stored, Number(m.bytes)); }
+    }
     return c.json({
       ...serializeVolume(vol, counts.get(vol.id) ?? 0),
       ...dur,
@@ -540,8 +547,8 @@ export const volumesRoute = new Hono<Env>()
       source,
       limits: volumeLimitsOf(vol, factor),
       usage: {
-        logical_bytes: Number(vol.logicalBytes), free_bytes: Math.max(0, size - Number(vol.logicalBytes)),
-        stored_bytes: stored, file_count: Number(vol.fileCount),
+        logical_bytes: logical, free_bytes: Math.max(0, size - logical),
+        stored_bytes: storedNow, file_count: files,
       },
       // Folders sandboxes mount by sub_path, with the size their last derived image counted.
       folders,
@@ -1255,6 +1262,7 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
     })
     : (c.req.raw.body ?? new Uint8Array());
   const size = body instanceof Uint8Array ? body.byteLength : len!;
+  await assertSharedfsRoom(vol, size);
   const r = await withTransfer(vol.orgId, vol.id, size, async () => {
     try {
       return await sfsFiles.put(vol.id, `/${path}`, body, { if: cond, mode, mkdirs: true, size });
@@ -1268,6 +1276,28 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
   await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp, outcome: 'written' } });
   c.header('ETag', `"${r.entry.fp}"`);
   return c.json({ outcome: 'written', commit_id: null, stamp: r.stamp, path: `/${path}`, size: Number(r.entry.size), version: r.entry.fp }, 201);
+}
+
+/**
+ * The refusals a block volume's file write gives, before a shared volume's
+ * write streams: a file bigger than the volume (413 file_too_large), an org
+ * past its stored-bytes budget (403 quota_exceeded, scope org). A volume that
+ * fills during the write answers 403 quota_exceeded from its quota (the
+ * mounts' and this write's ENOSPC, vol/sharedfsFiles.ts).
+ */
+async function assertSharedfsRoom(vol: VolumeRecord, size: number): Promise<void> {
+  const cap = volumeSizeCap(vol);
+  if (cap > 0 && size > cap) {
+    throw limitRefusal(413, 'file_too_large', 'file_bytes', { max: cap, requested: size }, `the file is ${size} bytes; one file holds at most ${cap}, the volume's size`);
+  }
+  const gib = volLimits(vol.orgId).volMaxStoredGiB;
+  if (gib === null) return;
+  const orgCap = gib * 1024 ** 3;
+  const used = await orgStoredBytesForLimits(vol.orgId);
+  if (used + size > orgCap) {
+    throw new VolConflict(403, 'quota_exceeded', `the organization stores about ${used} bytes in volumes; its budget is ${orgCap}`,
+      { limit: 'stored_bytes', scope: 'org', max: orgCap, bytes: used, used, requested: size });
+  }
 }
 
 /**

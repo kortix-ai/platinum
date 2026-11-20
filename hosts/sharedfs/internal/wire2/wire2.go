@@ -165,6 +165,9 @@ const (
 	OGetChunks = "getchunks" // Ino, Ver, From, Limit → Chunks (sha hex) for that version
 	OAllocInos = "allocinos" // → First (reserve [First, First+InoRange))
 	OStatfs    = "statfs"
+	// OQuota: QUsed, QWant → Quota: a byte budget for this client to grow
+	// files with (metad/quota.go).
+	OQuota = "quota"
 )
 
 // Setattr mask bits.
@@ -238,6 +241,11 @@ type Req struct {
 	WallNs  int64  `json:"w,omitempty"`
 	DataLen int    `json:"dl,omitempty"`
 	Data    []byte `json:"-"` // payload
+	// OQuota (metad/quota.go): QUsed = the growth this client has consumed
+	// in total (a counter it never lowers), QWant = the bytes more it asks
+	// to be able to grow.
+	QUsed int64 `json:"qu,omitempty"`
+	QWant int64 `json:"qw,omitempty"`
 }
 
 // Errno values carried in Resp.Errno (Linux numbering).
@@ -295,6 +303,7 @@ type Resp struct {
 	// applied the stream through At (client2/proof.go).
 	At      string  `json:"at,omitempty"`
 	Statfs  *Statfs `json:"sf,omitempty"`
+	Quota   *Quota  `json:"qt,omitempty"` // OQuota
 	Xattrs  []Xattr `json:"xa,omitempty"` // OGetxattrs (posix.go)
 	DataLen int     `json:"dl,omitempty"`
 	Data    []byte  `json:"-"`
@@ -303,6 +312,19 @@ type Resp struct {
 type Statfs struct {
 	Files int64 `json:"files"`
 	Bytes int64 `json:"bytes"`
+	// Max: the volume's byte quota (0 = none set): statfs reports it as the
+	// file system's size.
+	Max int64 `json:"max,omitempty"`
+}
+
+// Quota answers OQuota. Max == 0: the volume has no byte quota (the client
+// stops counting until it asks again). Otherwise the client may grow files
+// until its consumed counter reaches Grant, for TTLMs from the request.
+type Quota struct {
+	Max   int64 `json:"max,omitempty"`
+	Used  int64 `json:"used"`  // the volume's logical bytes
+	Grant int64 `json:"grant"` // the client's limit on its consumed counter
+	TTLMs int64 `json:"ttl,omitempty"`
 }
 
 // Event kinds (stream). One per committed mutation, in versionstamp order.

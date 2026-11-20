@@ -320,7 +320,7 @@ func (k *pgKV) Close() { k.pool.Close(); k.hi.Close() }
 
 // ---------------- key classes ----------------
 
-var deltaTags = map[string]bool{"stat": true, "nleases": true, "lexp": true, "rqbell": true, "ialloc": true}
+var deltaTags = map[string]bool{"stat": true, "nleases": true, "lexp": true, "rqbell": true, "ialloc": true, "qa": true} // qa: quota.go
 
 type keyClass struct{ delta, head, log bool }
 

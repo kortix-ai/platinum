@@ -1243,7 +1243,7 @@ const sweepVolumes = (measured: Array<{ id: string; bytes: number; base?: string
       SELECT v.id, v.swept_bytes, v.swept_at, v.deleted_at, v.forked_from_volume_id, x.bytes
         FROM volumes v JOIN jsonb_to_recordset(${JSON.stringify(measured.map((m) => ({ id: m.id, bytes: Math.max(0, Math.trunc(m.bytes)), base: m.base ?? null })))}::jsonb)
                        AS x(id text, bytes bigint, base text) ON x.id = v.id
-       WHERE v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})
+       WHERE v.driver = 'vold' AND v.fs_type = 'block' AND (v.swept_at IS NULL OR v.swept_at < ${swept})
          ${bases ? sql`AND v.swept_at IS NOT DISTINCT FROM x.base::timestamptz` : sql``})`;
 
 /** Every commit of the volumes in v since their last sweep, up to `swept` (and their delete), landing in `within`. */
@@ -1451,7 +1451,7 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
     const free = got.filter((id) => !busy.includes(id));
     if (!free.length) return { got, busy };
     // Still recorded where the read left them: nobody billed this growth since.
-    const unmoved = sql`v.id IN (${sql.join(free.map((id) => sql`${id}`), sql`, `)}) AND v.driver = 'vold'
+    const unmoved = sql`v.id IN (${sql.join(free.map((id) => sql`${id}`), sql`, `)}) AND v.driver = 'vold' AND v.fs_type = 'block'
       AND (v.swept_at IS NULL OR v.swept_at < ${swept}) AND v.swept_at IS NOT DISTINCT FROM b.base::timestamptz`;
     await tx.execute(sql`
       INSERT INTO volume_billing_intervals (org_id, resource_id, resource_kind, source_kind, billable_bytes, started_at, ended_at, settled_through)

@@ -941,6 +941,7 @@ func (e *errnoErrL) Error() string { return fmt.Sprintf("errno %d: %s", e.r.Errn
 // flushBatchEvents writes the batch's events as one versionstamp split into
 // ≤90 KB parts (key = bucket prefix | stamp | u16 part), all in one bucket.
 func (c *txc) flushBatchEvents() {
+	c.flushGrow()
 	if c.dFiles != 0 {
 		c.tx.Add(c.k.stat("files"), c.dFiles)
 		c.dFiles = 0

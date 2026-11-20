@@ -2,6 +2,7 @@ package client2
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -278,7 +279,7 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn,
 			return errno
 		}
 		if err := fd.truncate(int64(sz)); err != nil {
-			return syscall.EIO
+			return ioErrno(err)
 		}
 		fd.mu.Lock()
 		w := fd.writers
@@ -329,8 +330,10 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn,
 func (n *node) setattrGone(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
 	c := n.c
 	if sz, ok := sa.GetSize(); ok {
-		if fd := c.fileIf(n.ino); fd != nil && fd.truncate(int64(sz)) != nil {
-			return syscall.EIO
+		if fd := c.fileIf(n.ino); fd != nil {
+			if err := fd.truncate(int64(sz)); err != nil {
+				return ioErrno(err)
+			}
 		}
 	}
 	fd := c.fileIf(n.ino)
@@ -729,6 +732,10 @@ func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 	if used > total/2 {
 		out.Blocks = used * 2
 	}
+	if errno == 0 && r.Statfs != nil && r.Statfs.Max > 0 {
+		// the volume's quota is its size
+		out.Blocks = max(uint64(r.Statfs.Max)/4096, used)
+	}
 	out.Bfree = out.Blocks - used
 	out.Bavail = out.Bfree
 	out.Files = files + 1<<30
@@ -793,6 +800,9 @@ func (h *handle) Write(ctx context.Context, data []byte, off int64) (uint32, sys
 		n, err = h.fd.write(data, off)
 	}
 	if err != nil {
+		if errors.Is(err, syscall.ENOSPC) {
+			return uint32(n), syscall.ENOSPC
+		}
 		h.n.c.logf("write ino=%d off=%d: %v", h.fd.ino, off, err)
 		return uint32(n), syscall.EIO
 	}
