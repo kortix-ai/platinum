@@ -1296,6 +1296,13 @@
       "when": 1795130018809,
       "tag": "0193_stop_declaring_legacy_volume_system",
       "breakpoints": true
+    },
+    {
+      "idx": 194,
+      "version": "7",
+      "when": 1795162710521,
+      "tag": "0194_drop_retired_volume_config",
+      "breakpoints": true
     }
   ]
 }
