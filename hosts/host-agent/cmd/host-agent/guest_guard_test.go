@@ -457,8 +457,31 @@ func TestPtGuardStopsAnOomDisabledRunaway(t *testing.T) {
 	}
 }
 
-// A browser: the server (node) started Chromium, whose renderers and GPU
-// process are marked to go first. Whether the browser process or the server
+// nap makes the guard's one-second nap move a fake clock: uptime one second
+// on, and the memory "full" total on by stallUs while stall(root) holds. The
+// avg10 stays at 48%, as the kernel's lags behind.
+func nap(t *testing.T, root string, stallUs int, stall string) {
+	t.Helper()
+	writeFile(t, root, "run/pt/total", "0")
+	writeFile(t, root, "proc/pressure/memory", "some avg10=70.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=48.20 avg60=30.00 avg300=8.00 total=0\n")
+	writeFile(t, root, "run/pt/sleep", fmt.Sprintf(`#!/bin/sh
+R=%[1]s
+read -r up _ < $R/proc/uptime
+echo "$((${up%%.*} + 1)).00 1.0" > $R/proc/uptime
+read -r tot < $R/run/pt/total
+if %[3]s; then tot=$((tot + %[2]d)); fi
+echo $tot > $R/run/pt/total
+printf 'some avg10=70.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=48.20 avg60=30.00 avg300=8.00 total=%%s\n' $tot > $R/proc/pressure/memory
+exec sleep "$1"
+`, root, stallUs, stall))
+	if err := os.Chmod(filepath.Join(root, "run/pt/sleep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A browser, in the shape it has in the image: the server (node) started
+// Chromium, whose renderers and GPU process are marked to go first and
+// together hold more than the pick. Whether the browser process or the server
 // is the pick, the heaviest renderer is killed at once and nothing is slowed.
 func TestPtGuardKillsTheHeaviestTabOfAPickedBrowser(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
@@ -469,18 +492,18 @@ func TestPtGuardKillsTheHeaviestTabOfAPickedBrowser(t *testing.T) {
 		server, browser int
 		pick, pickComm  string
 	}{
-		{"the browser process is the pick", 131072, 786432, "90", "chromium"},
-		{"the server is the pick", 1310720, 262144, "77", "node"},
+		{"the browser process is the pick", 32768, 153600, "90", "chromium"},
+		{"the server is the pick", 307200, 25600, "77", "node"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			root := memRoot(t)
 			proc(t, root, "77", "node", "1", c.server, "0", "700")
 			proc(t, root, "90", "chromium", "77", c.browser, "0", "780")
-			proc(t, root, "91", "chromium", "90", 131072, "300", "1008")
-			proc(t, root, "92", "chromium", "90", 262144, "300", "1016")
-			proc(t, root, "93", "chromium", "90", 98304, "200", "906")
+			proc(t, root, "91", "chromium", "90", 128000, "300", "1008")
+			proc(t, root, "92", "chromium", "90", 140800, "300", "1016")
+			proc(t, root, "93", "chromium", "90", 76800, "200", "906")
 			proc(t, root, "94", "chromium", "90", 4096, "300", "1300") // small: not worth a tab
-			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n88\n90\n91\n92\n93\n94\n")
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n93\n94\n")
 			runGuard(t, root, append([]string{"PT_GUARD_TICKS=1"}, memTicks...)...)
 			if got := readFile(t, root, "run/pt/killed"); got != "KILL 92" {
 				t.Errorf("killed %q, want the heaviest tab (92)", got)
@@ -488,11 +511,76 @@ func TestPtGuardKillsTheHeaviestTabOfAPickedBrowser(t *testing.T) {
 			if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
 				t.Errorf("pt-hog holds %q: something was slowed", got)
 			}
-			want := "stopped chromium (pid 92, 1.0 GB), a part of " + c.pickComm + " (pid " + c.pick + ") its program marks as the first to give up memory."
+			want := "stopped chromium (pid 92, 0.5 GB), a part of " + c.pickComm + " (pid " + c.pick + ") its program marks as the first to give up memory."
 			if ev := readFile(t, root, "run/pt/events"); !strings.Contains(ev, want) {
 				t.Errorf("events lack %q:\n%s", want, ev)
 			}
 		})
+	}
+}
+
+// An agent leaking 1.2 GB that started a browser with a few small tabs: the
+// tabs together hold far less than the agent, so it is the hog, slowed,
+// paused and killed as ever, and no tab is touched.
+func TestPtGuardSlowsAHogWhoseTabsAreSmall(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "77", "python3", "1", 307200, "0", "700")
+	proc(t, root, "90", "chromium", "77", 12800, "0", "670")
+	proc(t, root, "91", "chromium", "90", 17920, "300", "1004")
+	proc(t, root, "92", "chromium", "90", 21760, "300", "1005")
+	proc(t, root, "93", "chromium", "90", 25600, "300", "1006")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n88\n90\n91\n92\n93\n")
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 77" {
+		t.Errorf("killed %q, want only the agent (77)", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "chromium") || !strings.Contains(ev, "slowed python3 (pid 77)") {
+		t.Errorf("events:\n%s", ev)
+	}
+}
+
+// One tab was the hog and its kill ended the stall, while avg10 still reads
+// 48%: no other tab is killed.
+func TestPtGuardKillsOneTabWhenThatEndsTheStall(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "77", "node", "1", 12800, "0", "670")
+	proc(t, root, "90", "chromium", "77", 25600, "0", "680")
+	proc(t, root, "91", "chromium", "90", 25600, "300", "1005")
+	proc(t, root, "92", "chromium", "90", 307200, "300", "1150")
+	proc(t, root, "93", "chromium", "90", 25600, "300", "1005")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n93\n")
+	nap(t, root, 900000, "[ ! -e $R/run/pt/killed ]")
+	runGuard(t, root, "PT_GUARD_TICKS=10", "PT_GUARD_MEM_ON_SECS=3", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1")
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 92" {
+		t.Errorf("killed %q, want only the heavy tab (92)", got)
+	}
+}
+
+// The heaviest tab is killed and the stall goes on, but the tabs left hold
+// less than the pick: the pick is the hog now, and is slowed as ever.
+func TestPtGuardFallsBackToTheHogOnceItsTabsAreSmall(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "77", "node", "1", 262144, "0", "700")
+	proc(t, root, "90", "chromium", "77", 12800, "0", "670")
+	proc(t, root, "91", "chromium", "90", 153600, "300", "1010")
+	proc(t, root, "92", "chromium", "90", 179200, "300", "1012")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n")
+	nap(t, root, 900000, "true")
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=2"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 92" {
+		t.Errorf("killed %q, want the heaviest tab (92) alone", got)
+	}
+	if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "77" {
+		t.Errorf("pt-hog holds %q, want the server (77) slowed", got)
 	}
 }
 

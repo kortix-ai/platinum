@@ -53,8 +53,13 @@
 #              renderer) and holds more than HOG_HIGH, the marked one the kernel
 #              ranks highest (oom_score) is killed at once instead, and nothing
 #              is slowed: a browser picked loses its heaviest tab, not the
-#              session. A marked process outside the pick's tree is never
-#              touched. The pressure must then hold MEM_ON_SECS again.
+#              session. Only when the tree's marked processes together hold at
+#              least as much as the pick (or the pick is the marked one): else
+#              the pick itself is the hog. A marked process outside the pick's
+#              tree is never touched. The pressure must then hold MEM_ON_SECS
+#              again, and until it has gone under MEM_OFF it counts only as
+#              far as tasks really stall now (the "total" counter's growth),
+#              not avg10, which still holds the stall from before the kill.
 #   freeze     still under pressure MEM_FREEZE_SECS (20) later: pt-hog is
 #              frozen (cgroup.freeze), so it takes nothing more.
 #   last line  still under pressure MEM_KILL_SECS (40) after that: the biggest
@@ -247,13 +252,24 @@ has_swap() {
 	return 1
 }
 
-# mem_full: the integer part of the memory "full" avg10.
-mem_full() {
-	v=0
-	[ -r "$R/proc/pressure/memory" ] && while read -r kind a _; do
-		[ "$kind" = full ] && { v=${a#avg10=}; v=${v%.*}; }
+# mem_read: m, the integer part of the memory "full" avg10; ms, the share
+# of the time since the last read that every task really stalled (the
+# "total" counter's growth), -1 when it cannot be told.
+mem_read() {
+	m=0 mtot=
+	[ -r "$R/proc/pressure/memory" ] && while read -r kind a _ _ t _; do
+		[ "$kind" = full ] && { m=${a#avg10=}; m=${m%.*}; mtot=${t#total=}; }
 	done < "$R/proc/pressure/memory"
-	echo "${v:-0}"
+	m=${m:-0}
+	up=
+	read -r up _ 2>/dev/null < "$R/proc/uptime"
+	mcs=
+	case "$up" in [0-9]*.[0-9][0-9]) mcs=$((${up%.*} * 100 + 1${up#*.} - 100)) ;; esac
+	ms=-1
+	if [ -n "$mtot" ] && [ -n "$ptot" ] && [ -n "$mcs" ] && [ "$mcs" -gt "${pcs:-$mcs}" ]; then
+		ms=$(((mtot - ptot) / ((mcs - pcs) * 100)))
+	fi
+	ptot=$mtot pcs=$mcs
 }
 
 # spared <comm>: never moved, frozen or killed for memory: the control path,
@@ -339,9 +355,11 @@ in_tree() {
 
 # marked_under <pid>: "<pid> <comm> <bytes>" of the process in its tree that
 # is marked to go first (oom_score_adj over 0) and holds more than HOG_HIGH,
-# the one the kernel ranks highest (oom_score); "0" when there is none.
+# the one the kernel ranks highest (oom_score); "0" when there is none, or
+# when the marked processes of the tree together hold less than the pid
+# itself: then it is the hog, not its tabs.
 marked_under() {
-	mb=-1 mp= mc= mh=0
+	mb=-1 mp= mc= mh=0 msum=0
 	while read -r p; do
 		ma=
 		read -r ma 2>/dev/null < "$R/proc/$p/oom_score_adj" || continue
@@ -349,14 +367,15 @@ marked_under() {
 		c=
 		read -r c 2>/dev/null < "$R/proc/$p/comm" || continue
 		spared "$c" && continue
-		h=$(held "$p")
-		[ "$h" -gt "$HOG_HIGH" ] || continue
 		in_tree "$p" "$1" || continue
-		ms=0
-		read -r ms 2>/dev/null < "$R/proc/$p/oom_score"
-		[ "${ms:-0}" -gt "$mb" ] && { mb=${ms:-0} mp=$p mc=$c mh=$h; }
+		h=$(held "$p")
+		msum=$((msum + h))
+		[ "$h" -gt "$HOG_HIGH" ] || continue
+		mx=0
+		read -r mx 2>/dev/null < "$R/proc/$p/oom_score"
+		[ "${mx:-0}" -gt "$mb" ] && { mb=${mx:-0} mp=$p mc=$c mh=$h; }
 	done < "$CG/pt-work/cgroup.procs"
-	if [ -n "$mp" ]; then echo "$mp $mc $mh"; else echo 0; fi
+	if [ -n "$mp" ] && { [ "$mp" = "$1" ] || [ "$msum" -ge "$(held "$1")" ]; }; then echo "$mp $mc $mh"; else echo 0; fi
 }
 
 # hog_alive: a process is still in pt-hog.
@@ -455,7 +474,7 @@ echo $$ > "$G/guard.pid"
 # A guard replaced while it held a hog (a new version) leaves none behind.
 hog_release
 on=0 off=0 hot=0 capped= tick=0 ceil=0 hold=0 cur=0
-mon=0 moff=0 mt=0 mstate= hog= lasthog= again=
+mon=0 moff=0 mt=0 mstate= hog= lasthog= again= shed= ptot= pcs=
 TH=$((DISK_BPS * THROTTLE_PCT / 100))
 while :; do
 	move_from "$CG"
@@ -465,9 +484,14 @@ while :; do
 	# Memory first: a box short of memory also looks stalled on its disk (the
 	# evicted binaries are read back), and the cure is memory, not slower
 	# writes.
-	m=$(mem_full)
-	if [ "$m" -ge "$MEM_ON" ]; then mon=$((mon + 1)) moff=0; else mon=0; [ "$m" -lt "$MEM_OFF" ] && moff=$((moff + 1)) || moff=0; fi
-	[ "$moff" -ge "$MEM_OFF_SECS" ] && again=
+	mem_read
+	# After a tab was killed, avg10 still holds the stall from before it
+	# (it decays over ~10 s): the pressure counts only while tasks really
+	# stall now.
+	mm=$m
+	[ -n "$shed" ] && [ "$ms" -ge 0 ] && [ "$ms" -lt "$m" ] && mm=$ms
+	if [ "$mm" -ge "$MEM_ON" ]; then mon=$((mon + 1)) moff=0; else mon=0; [ "$m" -lt "$MEM_OFF" ] && moff=$((moff + 1)) || moff=0; fi
+	[ "$moff" -ge "$MEM_OFF_SECS" ] && again= shed=
 	if [ -z "$mstate" ] && [ "$mon" -ge "$MEM_ON_SECS" ]; then
 		set -- $(pick_hog)
 		# After a hog went with the pressure still on: only a process growing
@@ -484,7 +508,7 @@ while :; do
 				else
 					tell "the box is short of memory (stalled ${m}% for ${mon}s); stopped $2 (pid $1, $(gb "$3")), a part of $hc (pid $hp) its program marks as the first to give up memory. Nothing else was stopped."
 				fi
-				tab=1 mon=0
+				tab=1 mon=0 shed=1
 			else
 				set -- $pk
 			fi

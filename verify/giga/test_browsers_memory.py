@@ -54,6 +54,13 @@ class MemoryPressure(unittest.TestCase):
         self.assertIn("changed", self.verdict(guard("stopped chromium (pid 701, 0.2 GB)"),
                                               after=PROCS.replace("browser 239", "browser 240")))
 
+    def test_a_second_kill_after_the_pressure_ended_fails(self):
+        two = guard("stopped chromium (pid 701, 1.2 GB), a part of chromium (pid 239) ...").replace(
+            "---\n---\n", "1 pt-guard: ...; stopped chromium (pid 445, 0.1 GB), a part of chromium (pid 239) ...\n---\n---\n")
+        self.assertIn("2 processes were killed", self.verdict(two))
+        same = guard("stopped chromium (pid 701, 0.2 GB)").replace("---\n---\n", "---\nKilled process 701 (chromium)\n---\n")
+        self.assertIsNone(self.verdict(same))
+
     def test_no_answer_after_the_crash_fails(self):
         self.assertIn("did not answer", self.verdict(guard("stopped chromium (pid 701, 0.2 GB)"), log=LOG[:2]))
 

@@ -440,7 +440,7 @@ MEM_TABS = 14          # 14 x 150 MB of random bytes: past a 2 GB guest's RAM an
 MEM_TAB_MB = 150
 MEM_GAP_S = 3          # one tab every 3 s
 MEM_KILL_WAIT_S = 240  # the tabs are all open after ~45 s; the guard acts after 10 s of stall
-MEM_ALIVE_WAIT_S = 30  # Browser.getVersion answering again on the same socket after the kill
+MEM_WATCH_S = 30       # after the first kill the other tabs close; no second kill may follow (avg10 decays in ~11 s)
 
 # Each Chromium browser process, renderer and the Steel server with its oom_score_adj. The
 # exec's own shell carries this text in its command line but starts with "sh", so it never
@@ -601,6 +601,15 @@ def _mem_look(out):
     return acts, kills, (float(m.group(1)) if m else None)
 
 
+def _mem_kills(acts, kills, kernel_before=()):
+    """Every pid the guard stopped or the kernel killed (not before the check), once each."""
+    out = []
+    for pid in [p for v, _, p in acts if v == "stopped"] + [p for p, c in kills if (p, c) not in kernel_before]:
+        if pid not in out:
+            out.append(pid)
+    return out
+
+
 def _mem_verdict(before, after, renderers, acts, kills, log, kernel_before=()):
     """None when the run shows what a user needs; else what went wrong. before/after are
     _mem_procs listings, renderers every renderer pid seen, acts/kills from _mem_look, log the
@@ -615,9 +624,11 @@ def _mem_verdict(before, after, renderers, acts, kills, log, kernel_before=()):
             return f"the kernel killed {keep[pid]} ({comm}, pid {pid})"
     if any(w == "closed" for _, w in log):
         return "the CDP connection closed"
-    killed = [pid for verb, _, pid in acts if verb == "stopped"] + [pid for pid, _ in kills]
+    killed = _mem_kills(acts, kills)
     if not killed:
         return "nothing was killed"
+    if len(killed) > 1:
+        return f"{len(killed)} processes were killed ({killed}), want one: the pressure ended after the first"
     if any(pid not in renderers for pid in killed):
         return f"killed {killed}, not only renderers (renderers seen: {sorted(renderers)})"
     for role in ("server", "browser"):
@@ -641,13 +652,17 @@ def _memory_pressure(ctx):
     ctx.reserve()
     code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}"},
                             timeout=240, retry_503=False)
-    if code != 201 or not isinstance(made, dict) or made.get("status") != "running":
-        raise Fail(f"create -> {code}: {str(made)[:200]}")
+    if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
+        raise Skip("the browser template is not built on this target")
+    if code != 201 or not isinstance(made, dict) or not str(made.get("id", "")).startswith("brw_"):
+        raise Fail(f"create -> {code}: {str(made.get('code') if isinstance(made, dict) else made)[:120]}")
     bid, sid, url = made["id"], made.get("sandbox_id"), made.get("cdp_url") or ""
     if sid:
-        ctx.adopt(sid)
+        ctx.adopt(sid)  # the safety net if this check dies before its own delete
     cdp = None
     try:
+        if made.get("status") != "running" or not url.startswith(("wss://", "ws://")):
+            raise Fail(f"create returned status={made.get('status')!r} cdp_url={url[:24]!r}")
         # The tabs are driven from here, never from a process in the guest, which the guard
         # could pick under the very pressure the check makes.
         if not _resolves(url):
@@ -666,13 +681,15 @@ def _memory_pressure(ctx):
         renderers = {p for p, _ in before["renderer"]}
         cdp = _Cdp(url)
         cdp.call("Target.setDiscoverTargets", {"discover": True})
-        log, acts, kills, psi, tabs = [], [], [], None, 0
+        log, acts, kills, psi, tabs, targets = [], [], [], None, 0, []
         t0 = next_tab = clock()
         killed_at = None
         while True:
             now = clock()
             if killed_at is None and tabs < MEM_TABS and now >= next_tab:
-                cdp.call("Target.createTarget", {"url": _heavy_page(tabs)})
+                r = cdp.call("Target.createTarget", {"url": _heavy_page(tabs)})
+                if r and r.get("targetId"):
+                    targets.append(r["targetId"])
                 tabs += 1
                 next_tab = now + MEM_GAP_S
             log.append((clock() - t0, "alive" if cdp.call("Browser.getVersion", timeout=5) else "noanswer"))
@@ -685,13 +702,14 @@ def _memory_pressure(ctx):
             look, _, procs = out.rpartition("---\n")
             acts, kills, psi = _mem_look(look)
             renderers |= {p for p, _ in _mem_procs(procs)["renderer"]}
-            if killed_at is None and (any(v == "stopped" for v, _, _ in acts)
-                                      or [k for k in kills if k not in kernel_before]):
+            if killed_at is None and _mem_kills(acts, kills, kernel_before):
                 killed_at = clock()
                 ctx.time("memory_victim_after", (killed_at - t0) * 1000)
-            crash = next((t for t, w in log if w == "crashed"), None)
-            if killed_at is not None and (clock() - killed_at > MEM_ALIVE_WAIT_S or (
-                    crash is not None and any(w == "alive" and t > crash for t, w in log))):
+                # The pressure ends here: every tab this check opened closes (the dead one too).
+                # Any kill after this is one too many.
+                for tid in targets:
+                    cdp.call("Target.closeTarget", {"targetId": tid}, timeout=10)
+            if killed_at is not None and clock() - killed_at > MEM_WATCH_S:
                 break
             if killed_at is None and clock() - t0 > MEM_KILL_WAIT_S:
                 silent = sum(1 for _, w in log if w == "noanswer")
@@ -703,6 +721,7 @@ def _memory_pressure(ctx):
         ctx.metric("pings_unanswered", sum(1 for _, w in log if w == "noanswer"))
         ctx.metric("killed_by", "guard" if any(v == "stopped" for v, _, _ in acts) else "kernel")
         ctx.metric("memory_full_avg10", psi)
+        ctx.metric("kills", len(_mem_kills(acts, kills, kernel_before)))
         verdict = _mem_verdict(before, after, renderers, acts, kills, log, kernel_before=kernel_before)
         if verdict:
             raise Fail(verdict)
