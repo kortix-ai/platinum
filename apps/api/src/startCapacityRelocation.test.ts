@@ -18,8 +18,8 @@ test.each([
   ['snapshot older than the current stop', { refsFresh: false }],
   ['snapshot not bound to a generation', { immutableRefs: false }],
   ['private volume mount (unflushed generation on the source)', { volumeMounts: 1 }],
-  ['private mount beside a shared-volume attachment', { volumeMounts: 1, nodeAttachments: 1 }],
-  ['a shared-volume attachment', { nodeAttachments: 1 }],
+  ['private mount beside a node-marked block row', { volumeMounts: 1, nodeAttachments: 1 }],
+  ['a node-marked block row', { nodeAttachments: 1 }],
   ['GPU box', { gpus: 1 }],
 ])('refused: %s', (_why, change) => {
   expect(capacityRelocationEligible({ ...ok, ...change })).toBe(false);

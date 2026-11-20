@@ -2706,6 +2706,44 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ mount_id: res.mountId, override_s: res.override, target_s: res.target, host_id: res.hostId, command_id: res.commandId });
   })
 
+  // POST /internal/admin/vol/mounts/:id/discard {confirm_data_loss: true, reason, wait?}
+  // (vol/discardMount.ts): drop an unflushed or lost mount generation's local
+  // state on its host, with every write it holds that no commit saved. For a
+  // mount whose commit can never land (it retries for as long as its host
+  // keeps it) or whose state its host could not load. The row then ends as a
+  // lost mount does: a live sandbox's next start remounts the volume at head.
+  // Irreversible: refused without confirm_data_loss=true and a reason, and
+  // audited with what it drops. wait (default) answers once the host ran it.
+  .post('/vol/mounts/:id/discard', async (c) => {
+    const body = z.object({
+      confirm_data_loss: z.literal(true, { message: 'confirm_data_loss must be true: the mount\'s unsaved writes are deleted and can not be recovered' }),
+      reason: z.string().trim().min(3).max(500),
+      wait: z.boolean().default(true),
+    }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const { discardMount } = await import('../vol/discardMount');
+    const res = await discardMount(c.req.param('id'), body.data.reason);
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status);
+    const m = res.mount;
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: m.orgId, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.mount.discard', resourceType: 'volume_mount', resourceId: m.id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { volume_id: m.volumeId, sandbox_id: m.sandboxId, host_id: m.hostId, generation: Number(m.generation), state: m.state,
+        dirty_bytes: Number(m.dirtyBytes ?? 0), last_commit_id: m.lastCommitId ?? null, error: m.error ?? null,
+        reason: body.data.reason, command_id: res.commandId, data_lost: res.dataLost, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    const base = { mount_id: m.id, volume_id: m.volumeId, host_id: m.hostId, generation: Number(m.generation), command_id: res.commandId, data_lost: res.dataLost };
+    if (!body.data.wait) return c.json({ ...base, state: 'queued' }, 202);
+    const { waitForCommand } = await import('./_helpers');
+    const done = await waitForCommand(res.commandId, 600_000);
+    if (!done) return c.json({ ...base, state: 'running' }, 202);
+    const { volumeMounts } = await import('../db/schema');
+    const [after] = await db.select({ state: volumeMounts.state, unmountedAt: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
+    return c.json({ ...base, state: done.status, ...(done.errorMessage ? { error: done.errorMessage } : {}), result: done.result ?? null,
+      mount_state: after?.state ?? null, mount_ended: !!after?.unmountedAt }, done.status === 'done' ? 200 : 502);
+  })
+
   // POST /internal/admin/vol/convert {volume, org_id?, host_id?, wait?, verify_only?,
   // allow_root?, batch_blocks?, parallel?} (vol/convert.ts): convert one format 1
   // volume to format 2. A host writes recipes and packs for the head image and

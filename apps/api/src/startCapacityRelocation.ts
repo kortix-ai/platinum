@@ -31,11 +31,10 @@ export type CapacityRelocationFacts = {
    * only the source host has: unflushed, not yet reported saved, or any mount
    * at all when the host's report cannot prove it (privateMountsPinningSource).
    * A mount parked clean after the stop's final commit is not counted: it
-   * remounts at head on the target. Shared-volume attachments are counted
-   * apart (nodeAttachments below).
+   * remounts at head on the target. Shared-volume mounts never count.
    */
   volumeMounts: number;
-  /** Live shared-volume attachments (share_effective 'node'); 0 when unknown. They pin the box. */
+  /** Live block rows still marked share_effective 'node' (vol/startPins.ts); 0 when unknown. They pin the box. */
   nodeAttachments?: number;
   gpus: number;
 };
@@ -50,7 +49,7 @@ export type CapacityRelocationFacts = {
  * - nothing the snapshot does not carry lives on the source: a private volume
  *   mount that is not parked clean can hold an unflushed generation that only
  *   that host's vold can reattach (vol/mounts.ts VolMount.reopen), and a GPU box's device state is
- *   host-bound, and so is a shared-volume attachment's share;
+ *   host-bound;
  * - the operator has not switched it off (placement.start_relocate_on_capacity).
  * The anti-flap cap is checked by the caller after the refusal (it costs a query).
  */

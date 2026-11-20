@@ -209,6 +209,10 @@ const POLICIES: Record<string, OpPolicy> = {
   // Read-only: does the host still hold a mount (vol/rootVolume.ts
   // settleStrandedRootMount). The caller waits seconds, then decides alone.
   'volume.status':                { visibilityTimeoutS: 60,   maxAttempts: 1 },
+  // An operator drops an unflushed or lost mount generation's local state
+  // (vol/discardMount.ts). It waits for a commit try in flight on that
+  // generation to end; once is enough (a missing generation answers done).
+  'volume.discard':               { visibilityTimeoutS: 600,  maxAttempts: 1 },
 };
 
 export function policyFor(op: string): OpPolicy {
@@ -826,6 +830,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.rpo':                   'no-tap',
   'volume.format':                'no-tap',
   'volume.status':                'no-tap',
+  'volume.discard':               'no-tap',
 };
 
 // ── volume mounts ─────────────────────────────────────────────────────────

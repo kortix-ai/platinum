@@ -2,21 +2,31 @@
 //
 // A start whose source host is full may relocate through the S3 stop-snap
 // (startCapacityRelocation.ts) only when nothing the snapshot does not carry
-// lives on the source: a private mount that may hold unflushed data, or a
-// shared-volume attachment (share_effective 'node'), whose share the memory
-// image holds.
+// lives on the source: a private mount that may hold unflushed data. A
+// shared volume's mount (share_effective 'node') is served by the client on
+// whichever host the sandbox runs, so it never pins; placement gates it on
+// the target's sharedfsV instead (mounts.ts mountPlacement).
 
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { hosts, volumeMounts } from '../db/schema';
+import { hosts, volumeMounts, volumes } from '../db/schema';
 
 type Tx = any;
 type MountRow = typeof volumeMounts.$inferSelect;
 
-/** A sandbox's live shared-volume attachments (share_effective node). */
+/** The reads below leave a shared volume's mounts out: they never pin. */
+const notSharedfs = (m: 'm' | null) => m
+  ? sql`NOT EXISTS (SELECT 1 FROM ${volumes} sv WHERE sv.id = m.volume_id AND sv.fs_type = 'sharedfs')`
+  : sql`NOT EXISTS (SELECT 1 FROM ${volumes} sv WHERE sv.id = ${volumeMounts.volumeId} AND sv.fs_type = 'sharedfs')`;
+
+/**
+ * A sandbox's live block rows still marked share_effective node: left by the
+ * retired node share, converted to private at the next boot. Shared-volume
+ * mounts are not among them.
+ */
 export async function nodeAttachmentsOf(sandboxId: string, ex: Tx = db): Promise<MountRow[]> {
   return ex.select().from(volumeMounts)
-    .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt), eq(volumeMounts.shareEffective, 'node')));
+    .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt), eq(volumeMounts.shareEffective, 'node'), notSharedfs(null)));
 }
 
 /** volUnflushedList caps a heartbeat's list here: a full list may have dropped some. */
@@ -73,7 +83,7 @@ function countPinning(rows: readonly PinRow[], beatMs: number, list: unknown): n
 }
 
 /**
- * The start's two mount questions in ONE statement: how many shared-volume attachments
+ * The start's two mount questions in ONE statement: how many node-marked block rows
  * the box has, and how many of its private mounts pin it to its source host
  * (privateMountsPinningSource's rule, countPinning).
  *
@@ -94,7 +104,7 @@ export async function startMountPins(sandboxId: string, sourceHostId: string | n
                 'id', m.id, 'state', m.state, 'dirty', m.dirty_bytes, 'unsaved', m.unsaved_since IS NOT NULL,
                 'updated_ms', floor(extract(epoch FROM m.updated_at) * 1000), 'node', m.share_effective = 'node')), '[]'::json)
          FROM ${volumeMounts} m
-        WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL) AS mounts,
+        WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL AND ${notSharedfs('m')}) AS mounts,
       (SELECT floor(extract(epoch FROM h.last_heartbeat) * 1000) FROM ${hosts} h WHERE h.id = ${sourceHostId}) AS beat_ms,
       (SELECT h.metadata->'volUnflushed' FROM ${hosts} h WHERE h.id = ${sourceHostId}) AS unflushed
   `) as unknown as Array<{ mounts: unknown; beat_ms: string | number | null; unflushed: unknown }>;

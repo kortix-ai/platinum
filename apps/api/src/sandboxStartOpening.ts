@@ -13,7 +13,7 @@ import { bootImageMountOpening } from './vol/bootImageOpening';
 // START query did: the host can resolve those by reference at delivery.
 // A big env used to ride this path twice even though nothing used its bytes:
 // on the control plane's DB link, 168 KB took 71–133 ms against 30 ms for 1 KB.
-export type HeldStartOpening = { mounts: Array<Record<string, unknown>>; placement: Array<{ id: string; fp: string | null; format: number | null }> };
+export type HeldStartOpening = { mounts: Array<Record<string, unknown>>; placement: Array<{ id: string; fp: string | null; format: number | null; sfs?: boolean }> };
 const { envVars: _env, ...columns } = getTableColumns(sandboxes);
 export const START_SANDBOX_COLUMNS = {
   ...columns,
@@ -25,7 +25,9 @@ export const START_SANDBOX_COLUMNS = {
   heldStartOpening: sql<HeldStartOpening>`jsonb_build_object(
     'mounts', (SELECT coalesce(jsonb_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::jsonb)
       FROM volume_mounts m WHERE m.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND m.unmounted_at IS NULL),
-    'placement', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', v.id, 'fp', v.storage_config_fingerprint, 'format', v.vol_format) ORDER BY v.id), '[]'::jsonb)
+    'placement', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', v.id, 'fp', v.storage_config_fingerprint, 'format', v.vol_format,
+        'sfs', v.fs_type = 'sharedfs' AND EXISTS (SELECT 1 FROM volume_mounts r WHERE r.volume_id = v.id
+          AND r.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND r.unmounted_at IS NULL AND r.required)) ORDER BY v.id), '[]'::jsonb)
       FROM volumes v WHERE v.id IN (SELECT m.volume_id FROM volume_mounts m WHERE m.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND m.unmounted_at IS NULL)))`,
   envVars: sql<Record<string, string> | null>`CASE WHEN pg_column_size(${sandboxes.envVars}) < ${sql.placeholder('envRefMin')} THEN ${sandboxes.envVars} END`.mapWith(sandboxes.envVars),
   envByRef: sql<boolean>`COALESCE(pg_column_size(${sandboxes.envVars}) >= ${sql.placeholder('envRefMin')}, false)`,

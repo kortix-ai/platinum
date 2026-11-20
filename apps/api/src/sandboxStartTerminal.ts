@@ -58,7 +58,9 @@ export async function prepareResidentTerminal(s: typeof sandboxes.$inferSelect &
     AND current_setting('pt.committed_audit', true) = ${token}
     AND current_setting('pt.start_claim', true) = ${token} || ':' || extract(epoch from lifecycle_claimed_at)::text
     AND NOT EXISTS (SELECT 1 FROM sandbox_scratch_disks WHERE id = ${s.id} AND state <> 'deleted')
-    ${held ? sql`AND (SELECT coalesce(jsonb_agg(jsonb_build_object('id', v.id, 'fp', v.storage_config_fingerprint, 'format', v.vol_format) ORDER BY v.id), '[]'::jsonb)
+    ${held ? sql`AND (SELECT coalesce(jsonb_agg(jsonb_build_object('id', v.id, 'fp', v.storage_config_fingerprint, 'format', v.vol_format,
+        'sfs', v.fs_type = 'sharedfs' AND EXISTS (SELECT 1 FROM volume_mounts r WHERE r.volume_id = v.id
+          AND r.sandbox_id = ${s.id} AND r.unmounted_at IS NULL AND r.required)) ORDER BY v.id), '[]'::jsonb)
       FROM volumes v WHERE v.id IN (SELECT m.volume_id FROM volume_mounts m WHERE m.sandbox_id = ${s.id} AND m.unmounted_at IS NULL))
       = ${JSON.stringify(opening!.placement)}::jsonb` : sql``}
     AND NOT EXISTS (SELECT 1 FROM sandboxes n WHERE n.host_id = ${s.hostId} AND n.internal_ip = ${s.internalIp}

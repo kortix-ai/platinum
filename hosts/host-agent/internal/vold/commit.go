@@ -2968,6 +2968,10 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	}
 	m.lastErr.Store(nil)
 	m.putOff.Store(nil)
+	if m.diskFull.Swap(false) {
+		log.Printf("[vold] %s commit %s opened its next epoch again: no longer degraded by a full host disk", m.key(), e.commitID)
+		wasUnflushed = true // the report clears the code
+	}
 	if m.closed.Load() {
 		go m.reportClosed()
 	} else if wasUnflushed {
@@ -4119,6 +4123,14 @@ func (m *Mount) noteFailure(err error) {
 		m.d.alert("vold.mount_tree_too_large", fmt.Errorf("a volume mount's folder tree is too large to save; its changes are not saved until the tree shrinks: %w", err),
 			map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation), "lastCommitId": st.LastCommitID})
 	}
+	if hostDiskFull(err) && m.diskFull.CompareAndSwap(false, true) {
+		// Neither does this: only freeing host disk does. Said once, and the
+		// mount is reported degraded now (its report carries the code).
+		first = true
+		st := m.snapshotState()
+		m.d.alert("vold.mount_host_disk_full", fmt.Errorf("a volume mount can not open its next epoch: the host disk can not hold its files with the reserve left free; its changes are not saved until space is freed: %w", err),
+			map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation), "lastCommitId": st.LastCommitID, "dir": m.dir})
+	}
 	m.noteUnflushed(since, err, first, tooLarge)
 }
 
@@ -4367,6 +4379,9 @@ func (m *Mount) report(ctx context.Context) error {
 	if m.tooLarge.Load() {
 		r.Code = TreeTooLargeCode
 		r.Error = treeTooLargeMsg + ": " + r.Error
+	} else if m.diskFull.Load() {
+		r.Code = HostDiskFullCode
+		r.Error = hostDiskFullMsg + ": " + r.Error
 	} else if e := m.oldestFrozen(); e != nil && e.unreplayable.Load() != nil {
 		// Degraded: a crash-consistent save waits for a later one to carry
 		// its writes (unreplayable.go).
@@ -4385,7 +4400,7 @@ func (m *Mount) report(ctx context.Context) error {
 	}
 	switch {
 	case r.State != "":
-	case s.Unflushed && m.tooLarge.Load() && !s.Closed:
+	case s.Unflushed && (m.tooLarge.Load() || m.diskFull.Load()) && !s.Closed:
 		// Degraded, still attached: the error says so, and the mount stays
 		// one an API commit (the way out once the guest shrank the tree)
 		// is taken for.
@@ -4782,7 +4797,11 @@ func (m *Mount) loop() {
 		}
 		waitFrom, heldFor, behindFor = time.Time{}, 0, 0
 		if err != nil {
-			backoff = commitBackoff(backoff, treeTooLarge(err))
+			if hostDiskFull(err) {
+				backoff = min(max(2*backoff, diskFullBackoffMin), diskFullBackoffMax)
+			} else {
+				backoff = commitBackoff(backoff, treeTooLarge(err))
+			}
 			wait := backoff
 			if walkBusy(err) {
 				// Commits refused together would retry together.
@@ -4929,6 +4948,16 @@ const TreeTooLargeCode = "tree_too_large"
 const VolumeDeletedCode = "volume_deleted"
 
 const treeTooLargeMsg = "tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover)"
+
+const hostDiskFullMsg = HostDiskFullCode + ": degraded: the host disk can not hold the next epoch's files with its reserve left free; changes since the last commit are not saved until space is freed on the host"
+
+// A commit refused for a full host disk retries from diskFullBackoffMin,
+// doubling to diskFullBackoffMax: each try costs one statfs and allocates
+// nothing, and the first after space is freed lands. Vars for tests.
+var (
+	diskFullBackoffMin = 30 * time.Second
+	diskFullBackoffMax = 5 * time.Minute
+)
 
 // ErrTreeTooLarge answers a sync's commit while the mount backs off.
 var ErrTreeTooLarge = coded(TreeTooLargeCode, "the volume's folder tree is too large to save")

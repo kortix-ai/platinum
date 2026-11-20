@@ -1571,6 +1571,11 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
       case 'volume.prewarm':
         // Advisory (vol/prewarm.ts): the result stays on the command row.
         return;
+      case 'volume.discard': {
+        const { onDiscardComplete } = await import('./discardMount');
+        await onDiscardComplete(cmd, body.status, p, r);
+        return;
+      }
       case 'volume.index':
         // The index lands through POST vol/commits/:id/index; a failure is
         // retried by the reconciler (vol/lateIndex.ts).

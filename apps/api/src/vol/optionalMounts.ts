@@ -31,7 +31,7 @@ import { mountKey, notifyVol } from './events';
 import { createPhaseClock } from '../createPhaseClock';
 import { classifyMountFailure, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
 import {
-  hostCanMount, isHeld, mountsWithNames, OPTIONAL_DEPARTING_WAIT_MS, optionalSubimageWaitMs, prepareOne, privateMountRefusal,
+  hostCanMount, hostServesSharedfs, hostVolFacts, isHeld, mountsWithNames, OPTIONAL_DEPARTING_WAIT_MS, optionalSubimageWaitMs, prepareOne, privateMountRefusal,
   runsPrivate, volMountPayload, type HeldRequest, type MountRow, type MountSpec,
 } from './mounts';
 import type { ShareMode } from './nodeShare';
@@ -195,6 +195,9 @@ async function retryHeld(mountId: string): Promise<boolean> {
     }, createPhaseClock());
     if (!(await hostCanMount(sbx.hostId, prepared.vol.storageConfigFingerprint))) {
       throw withHoldCode(new VolConflict(409, 'conflict', "this sandbox's host cannot mount this volume; a stop and start moves it to one that can"), 'host_cannot_mount');
+    }
+    if (prepared.sharedfs && !hostServesSharedfs(await hostVolFacts(sbx.hostId))) {
+      throw withHoldCode(new VolConflict(503, 'sharedfs_unavailable', "this sandbox's host does not serve shared volumes right now"), 'host_cannot_mount');
     }
     const { shareColumns } = await import('./nodeShare');
     const { enqueueHostCommand } = await import('../hostCommandPolicy');

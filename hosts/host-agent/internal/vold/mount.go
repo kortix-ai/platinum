@@ -391,6 +391,11 @@ type Mount struct {
 	// to index (treeTooLarge). Commits back off to every 15 minutes; a close
 	// keeps the changes and the retries go on (stranded).
 	tooLarge atomic.Bool
+	// diskFull: the last commit could not open the next epoch because the
+	// host disk can not hold its files with the reserve left over
+	// (ErrHostDiskFull). Reported degraded (HostDiskFullCode); commits back
+	// off to every diskFullBackoffMax, each refused before it allocates.
+	diskFull atomic.Bool
 	// otherImage: a try refused to write over a commit recorded with
 	// another image; alerted once per mount, not on every retry.
 	otherImage atomic.Bool

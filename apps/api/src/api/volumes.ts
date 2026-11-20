@@ -49,7 +49,7 @@ import {
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
 import {
-  MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostVolFacts, mountsWithNames, prepareMounts, prepareMountSet,
+  MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostServesSharedfs, hostVolFacts, mountsWithNames, prepareMounts, prepareMountSet,
   mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
 } from '../vol/mounts';
 import { withHoldCode } from '../vol/mountHolds';
@@ -1705,6 +1705,14 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const why = "this sandbox's host cannot mount this volume; stop and start the sandbox to move it to a host that can";
       if (required) return err(c, 409, 'conflict', why);
       held = await holdFor(auth.orgId, spec, withHoldCode(new VolConflict(409, 'conflict', why), 'host_cannot_mount'), mayWriteVolumes(auth));
+      prepared = undefined;
+    }
+    // A shared volume is served by the host's shared-volume client: a host
+    // without one cannot attach it (sharedfsBootEntry refuses it at boot too).
+    if (prepared?.sharedfs && !hostServesSharedfs(hostFacts)) {
+      const why = "this sandbox's host does not serve shared volumes right now; retry, or attach it with \"required\": false";
+      if (required) return err(c, 503, 'sharedfs_unavailable', why, { retryable: true, retry_after: 30 });
+      held = await holdFor(auth.orgId, spec, withHoldCode(new VolConflict(503, 'sharedfs_unavailable', why), 'host_cannot_mount'), mayWriteVolumes(auth));
       prepared = undefined;
     }
     // An optional attach whose volume does not resolve has no row to hold.

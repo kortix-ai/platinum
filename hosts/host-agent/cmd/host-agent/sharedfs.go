@@ -2,9 +2,9 @@ package main
 
 // Shared volumes (volumes.fs_type "sharedfs", apps/api/src/vol/sharedfs.ts):
 // this host runs one shared-volume client per volume it serves, mounted on
-// the host at <dataRoot>/sharedfs/<volumeId>/mnt, and every sandbox's
-// attachment of that volume is served into its guest from that mount through
-// the node-share path (vol_share.go: vold's nodefs hub over vsock, relayed
+// the host at <dataRoot>/sharedfs/<volumeId>/mnt (or b/mnt, its other slot:
+// sharedfsCurrent), and every sandbox's attachment of that volume is served
+// into its guest from that mount through the node-share path (vol_share.go: vold's nodefs hub over vsock, relayed
 // by invm-agent). Nothing new runs in the guest and there is no new
 // transport: a sharedfs attachment is a node attachment whose root is the
 // client's mount.
@@ -22,6 +22,11 @@ package main
 // agent restart leaves it serving; the next agent finds it by its mount and
 // its pid file. It is stopped once no attachment on this host names its
 // volume (sharedfsReconcile), after the hub's sessions on its root end.
+//
+// A client whose binary was replaced (a deploy of PT_SHAREDFS_BIN) is not
+// stopped: a client of the new binary takes its volume over in the
+// volume's other slot while the sandboxes keep using it, and the old one
+// retires by itself (sharedfs_handover.go).
 //
 // TODO(sharedfs): changes made through another host's client reach this
 // host's client as events, but the hub hears only of changes made through
@@ -83,11 +88,57 @@ func sharedfsBeatFields(body map[string]any) {
 
 func sharedfsDir(volumeID string) string { return filepath.Join(dataRoot, "sharedfs", volumeID) }
 
-// sharedfsRoot is the host mount a volume's attachments are served from.
-func sharedfsRoot(volumeID string) string { return filepath.Join(sharedfsDir(volumeID), "mnt") }
+// A volume's client runs in one of two slots, so that a new client can
+// mount and take over while the old one still serves (sharedfsHandover).
+// Slot "a" is the volume's directory itself (the layout from before
+// handovers), slot "b" its subdirectory b; each holds the client's mount
+// (mnt), cache, pid file and log. <dir>/current names the slot that serves
+// the volume's attachments ("a" when it is missing).
+const (
+	sharedfsSlotA = "a"
+	sharedfsSlotB = "b"
+)
 
-func sharedfsPidFile(volumeID string) string {
-	return filepath.Join(sharedfsDir(volumeID), "client.pid")
+func sharedfsSlotDir(volumeID, slot string) string {
+	if slot == sharedfsSlotB {
+		return filepath.Join(sharedfsDir(volumeID), sharedfsSlotB)
+	}
+	return sharedfsDir(volumeID)
+}
+
+func sharedfsOtherSlot(slot string) string {
+	if slot == sharedfsSlotB {
+		return sharedfsSlotA
+	}
+	return sharedfsSlotB
+}
+
+func sharedfsCurrentFile(volumeID string) string {
+	return filepath.Join(sharedfsDir(volumeID), "current")
+}
+
+// sharedfsCurrent is the slot serving the volume.
+func sharedfsCurrent(volumeID string) string {
+	b, _ := os.ReadFile(sharedfsCurrentFile(volumeID))
+	if strings.TrimSpace(string(b)) == sharedfsSlotB {
+		return sharedfsSlotB
+	}
+	return sharedfsSlotA
+}
+
+// sharedfsSlotRoot is a slot's client mount.
+func sharedfsSlotRoot(volumeID, slot string) string {
+	return filepath.Join(sharedfsSlotDir(volumeID, slot), "mnt")
+}
+
+func sharedfsSlotPidFile(volumeID, slot string) string {
+	return filepath.Join(sharedfsSlotDir(volumeID, slot), "client.pid")
+}
+
+// sharedfsRoot is the host mount a volume's attachments are served from:
+// the current slot's.
+func sharedfsRoot(volumeID string) string {
+	return sharedfsSlotRoot(volumeID, sharedfsCurrent(volumeID))
 }
 
 // sharedfsMounted: path is a FUSE mount right now (mountinfo, no syscall
@@ -158,31 +209,43 @@ func sharedfsReady(ctx context.Context, volumeID string) error {
 	return nil
 }
 
-// sharedfsStart starts the volume's client unless it is mounted or its
-// process is alive (still mounting).
+// sharedfsStart starts the volume's client in its current slot unless it
+// is mounted or its process is alive (still mounting).
 func sharedfsStart(volumeID string) error {
 	sharedfsMu.Lock()
 	defer sharedfsMu.Unlock()
-	root := sharedfsRoot(volumeID)
-	if sharedfsMounted(root) || sharedfsAlive(volumeID) > 0 {
+	return sharedfsStartSlot(volumeID, sharedfsCurrent(volumeID))
+}
+
+// sharedfsStartSlot starts a client in the slot (sharedfsMu held).
+func sharedfsStartSlot(volumeID, slot string) error {
+	root := sharedfsSlotRoot(volumeID, slot)
+	if sharedfsMounted(root) || sharedfsSlotAlive(volumeID, slot) > 0 {
 		return nil
 	}
-	cache := filepath.Join(sharedfsDir(volumeID), "cache")
+	dir := sharedfsSlotDir(volumeID, slot)
+	cache := filepath.Join(dir, "cache")
 	for _, d := range []string{root, cache} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
 	}
-	logf, err := os.OpenFile(filepath.Join(sharedfsDir(volumeID), "client.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	logf, err := os.OpenFile(filepath.Join(dir, "client.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
 	defer logf.Close()
+	// Each slot is its own client of the volume (its own id at metad, its
+	// own cache and journal), as another host's client would be.
+	id := hostID + "/" + volumeID
+	if slot == sharedfsSlotB {
+		id += "/" + sharedfsSlotB
+	}
 	args := []string{"mount",
 		"-metad", sharedfsMetad,
 		"-vol", volumeID,
 		"-cache", cache,
-		"-id", hostID + "/" + volumeID,
+		"-id", id,
 		"-cache-mb", strconv.Itoa(sharedfsCacheMB),
 		root}
 	cmd := exec.Command(sharedfsBin, args...)
@@ -193,16 +256,22 @@ func sharedfsStart(volumeID string) error {
 		return fmt.Errorf("start the shared-volume client of %s: %w", volumeID, err)
 	}
 	pid := cmd.Process.Pid
-	_ = writeFileAtomic(sharedfsPidFile(volumeID), []byte(strconv.Itoa(pid)), 0o600)
+	_ = writeFileAtomic(sharedfsSlotPidFile(volumeID, slot), []byte(strconv.Itoa(pid)), 0o600)
 	go func() { _ = cmd.Wait() }() // reap it; the supervisor restarts it if it was still needed
-	log.Printf("[host-agent] sharedfs: started the client of %s (pid %d)", volumeID, pid)
+	log.Printf("[host-agent] sharedfs: started the client of %s in slot %s (pid %d)", volumeID, slot, pid)
 	return nil
 }
 
-// sharedfsAlive is the pid of the volume's client if its process still
-// runs, else 0.
+// sharedfsAlive is the pid of the volume's serving client if its process
+// still runs, else 0.
 func sharedfsAlive(volumeID string) int {
-	b, err := os.ReadFile(sharedfsPidFile(volumeID))
+	return sharedfsSlotAlive(volumeID, sharedfsCurrent(volumeID))
+}
+
+// sharedfsSlotAlive is the pid of the slot's client if its process still
+// runs, else 0.
+func sharedfsSlotAlive(volumeID, slot string) int {
+	b, err := os.ReadFile(sharedfsSlotPidFile(volumeID, slot))
 	if err != nil {
 		return 0
 	}
@@ -230,26 +299,28 @@ func sharedfsIsClientExe(exe string) bool {
 }
 
 // sharedfsStop ends the hub's sessions on the volume's root, then stops its
-// client and takes the mount down.
+// clients (a retiring one too) and takes their mounts down.
 func sharedfsStop(volumeID string) {
 	sharedfsMu.Lock()
 	defer sharedfsMu.Unlock()
-	root := sharedfsRoot(volumeID)
-	volShareEnd(vold.ShareCloseReq{Root: root})
-	if pid := sharedfsAlive(volumeID); pid > 0 {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-		for i := 0; i < 50 && sharedfsAlive(volumeID) > 0; i++ {
-			time.Sleep(100 * time.Millisecond)
+	volShareEnd(vold.ShareCloseReq{Root: sharedfsRoot(volumeID)})
+	for _, slot := range []string{sharedfsSlotA, sharedfsSlotB} {
+		root := sharedfsSlotRoot(volumeID, slot)
+		if pid := sharedfsSlotAlive(volumeID, slot); pid > 0 {
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+			for i := 0; i < 50 && sharedfsSlotAlive(volumeID, slot) > 0; i++ {
+				time.Sleep(100 * time.Millisecond)
+			}
+			if pid := sharedfsSlotAlive(volumeID, slot); pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
 		}
-		if pid := sharedfsAlive(volumeID); pid > 0 {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+		if sharedfsMounted(root) {
+			// The client unmounts on SIGTERM; a killed one leaves the mount.
+			_ = exec.Command("umount", "-l", root).Run()
 		}
+		_ = os.Remove(sharedfsSlotPidFile(volumeID, slot))
 	}
-	if sharedfsMounted(root) {
-		// The client unmounts on SIGTERM; a killed one leaves the mount.
-		_ = exec.Command("umount", "-l", root).Run()
-	}
-	_ = os.Remove(sharedfsPidFile(volumeID))
 	log.Printf("[host-agent] sharedfs: stopped the client of %s", volumeID)
 }
 
@@ -276,8 +347,14 @@ func sharedfsRunning() []string {
 	}
 	var out []string
 	for _, e := range ents {
-		if e.IsDir() && (sharedfsMounted(sharedfsRoot(e.Name())) || sharedfsAlive(e.Name()) > 0) {
-			out = append(out, e.Name())
+		if !e.IsDir() {
+			continue
+		}
+		for _, slot := range []string{sharedfsSlotA, sharedfsSlotB} {
+			if sharedfsMounted(sharedfsSlotRoot(e.Name(), slot)) || sharedfsSlotAlive(e.Name(), slot) > 0 {
+				out = append(out, e.Name())
+				break
+			}
 		}
 	}
 	return out
@@ -302,7 +379,9 @@ func sharedfsReconcile() {
 	for v := range want {
 		if err := sharedfsStart(v); err != nil {
 			log.Printf("[host-agent] sharedfs: %v", err)
+			continue
 		}
+		sharedfsHandoverIfStale(v)
 	}
 }
 
@@ -315,7 +394,8 @@ func sharedfsKick() {
 }
 
 // startSharedfsSupervisor reconciles on every registry change and every 30 s
-// (a client that exited is started again while it is wanted).
+// (a client that exited is started again while it is wanted, and one whose
+// binary was replaced hands its volume over to a new one).
 //
 // TODO(sharedfs): back off a client that keeps exiting, and report its state
 // per attachment to the control plane (volReport) instead of only logging.
