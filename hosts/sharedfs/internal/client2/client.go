@@ -768,6 +768,12 @@ func (c *Client) delDirent(parent uint64, name string) (wire2.Dirent, bool) {
 }
 
 func (c *Client) getattr(ino uint64, force bool) (*wire2.Inode, syscall.Errno) {
+	return c.getattrAt(ino, force, false)
+}
+
+// getattrAt: getattr; cto marks an open's check (Req.CTO: metad first
+// recalls another client's lease over the file).
+func (c *Client) getattrAt(ino uint64, force, cto bool) (*wire2.Inode, syscall.Errno) {
 	if c.inoLoaded(ino) || c.isLoaded(ino) { // authoritative under our lease
 		if in := c.cachedInode(ino); in != nil {
 			c.stats.rd[rdAttrLeased].Add(1)
@@ -796,7 +802,7 @@ func (c *Client) getattr(ino uint64, force bool) (*wire2.Inode, syscall.Errno) {
 		return nil, errno
 	}
 	gen := c.evGen.Load()
-	r, errno := c.call(wire2.Req{Op: wire2.OGetattr, Ino: ino})
+	r, errno := c.call(wire2.Req{Op: wire2.OGetattr, Ino: ino, CTO: cto})
 	if errno != 0 {
 		if errno == syscall.ENOENT && r != nil {
 			c.distrustInode(ino, r.At) // and every cached name pointing at it (proof.go)

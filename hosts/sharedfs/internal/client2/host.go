@@ -177,11 +177,9 @@ func (c *Client) openFDWith(fd *fileData, in *wire2.Inode, write bool) (*File, s
 // event dropped fd's data cache meanwhile).
 func (c *Client) openFD(fd *fileData, ino uint64, write bool) (*File, syscall.Errno) {
 	fd, errno := c.liveFD(ino, fd, func(fd *fileData) syscall.Errno {
-		force := c.cfg.CTO == "strict" || !c.fresh()
-		if force {
-			c.stats.openGetattr.Add(1)
-		}
-		in, errno := c.getattr(ino, force)
+		// close-to-open, as the FUSE open (node.prepFile)
+		c.stats.openGetattr.Add(1)
+		in, errno := c.getattrAt(ino, true, true)
 		if errno != 0 {
 			return stale(errno)
 		}

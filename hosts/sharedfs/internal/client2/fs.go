@@ -386,38 +386,42 @@ func (n *node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, 
 	return &dirHandle{n: n, ents: ents}, ff, 0
 }
 
-// prepFile makes sure the data cache knows the current version (close-to-
-// open: -cto strict always asks metad; stream trusts the pushed cache).
+// prepFile makes sure the data cache knows the current version.
 //
-// Except for an empty file never written (placeholder): what metad holds
-// between a create in shared mode and its first publish. The writer's
-// close may have published it already while this mount's stream has not
-// delivered that yet, and the kernel would answer reads from the
-// placeholder's size (0). Such an open asks metad (one round trip, only
-// for these files), and if the file has content now the kernel's attrs
-// are dropped before the open returns.
+// An open is close-to-open: a close another mount returned before this
+// open began must be visible to it. This mount's caches follow metad's
+// event stream, which may lag a remote commit by tens of milliseconds on a
+// loaded host, so the cache alone cannot tell; nor can metad's committed
+// state, while the writer holds a lease (its close returns before its
+// batch commits). So an open of a file not under this mount's own lease
+// asks metad (one round trip), with Req.CTO: metad recalls another
+// client's lease over the file first. A file under this mount's lease is
+// authoritative here (nobody else can have changed it) and asks nothing.
+//
+// If metad's version is not the one this mount had cached, the kernel's
+// attributes (its size: reads stop there) may be of the older version, so
+// they are dropped before the open returns; the pages go with the open
+// (no FOPEN_KEEP_CACHE for a new version).
 func (n *node) prepFile(fd *fileData, open bool) syscall.Errno {
 	c := n.c
-	force := open && (c.cfg.CTO == "strict" || !c.fresh())
-	empty := open && !force && isPlaceholder(c.cachedInode(n.ino))
-	if force || empty {
-		c.stats.openGetattr.Add(1)
+	var before uint64
+	if open {
+		if in := c.cachedInode(n.ino); in != nil {
+			before = in.Ver
+		}
+		if !c.inoLoaded(n.ino) {
+			c.stats.openGetattr.Add(1)
+		}
 	}
-	in, errno := c.getattr(n.ino, force || empty)
+	in, errno := c.getattrAt(n.ino, open, open)
 	if errno != 0 {
 		return stale(errno)
 	}
-	if empty && !isPlaceholder(in) {
+	if pv := n.pageVer.Load(); open && ((before != 0 && in.Ver != before) || (pv != 0 && pv != in.Ver)) {
 		n.NotifyContent(-1, 0) // attrs only, synchronous: the kernel asks again at the read
 	}
 	fd.observe(in)
 	return 0
-}
-
-// isPlaceholder: a regular file as created, never published or truncated
-// (version 1, no bytes).
-func isPlaceholder(in *wire2.Inode) bool {
-	return in != nil && in.Type == "f" && in.Ver <= 1 && in.Size == 0 && in.NChunks == 0
 }
 
 // testFuseOpenDelay: tests only: ns slept at the start of every FUSE OPEN

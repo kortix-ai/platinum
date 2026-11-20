@@ -1531,6 +1531,18 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		c.vlogf("publish ino=%d stale: %s (size %d)", fd.ino, detail(r), fd.size)
 		return errno
 	}
+	if errno == syscall.ENOENT && r != nil {
+		// metad: the inode is gone (another mount unlinked it or renamed
+		// a file over it after this open; this mount's stream has not said
+		// so yet). As on a local file system, what was written to a file
+		// with no name left goes with its last close: not an error of the
+		// close. The same as the unlink event would have made it (gone).
+		c.vlogf("publish ino=%d: gone at metad: %s (unpublished data dropped)", fd.ino, detail(r))
+		fd.gone = true
+		fd.dirty, fd.sizeDirty = map[int]bool{}, false
+		c.unholdCreate(fd.ino)
+		return 0
+	}
 	if errno != 0 {
 		c.logf("publish ino=%d size=%d: errno %d %s", fd.ino, fd.size, errno, detail(r))
 		return errno
