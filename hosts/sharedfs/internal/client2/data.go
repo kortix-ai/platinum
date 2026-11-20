@@ -1490,16 +1490,21 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	if !c.multiLinked(req.Ino) {
 		in, handled, lerr = c.leasedPublish(req, upload)
 	}
-	switch {
-	case handled && lerr == syscall.ENOENT:
-		// the inode left this mount's cache: an event of another mount's
-		// unlink or rename over it was applied while this close waited
-		// (its dropFile marks fd gone after us). Gone at metad too: as
-		// below, its data goes with the file.
-		if r, errno := c.call(wire2.Req{Op: wire2.OGetattr, Ino: fd.ino}); errno == syscall.ENOENT && r != nil {
+	if handled && lerr == syscall.ENOENT {
+		// the inode is not in this mount's cache: an event of another
+		// mount's unlink or rename over it was applied while this close
+		// waited (its dropFile marks fd gone after us), or the cache let it
+		// go. Gone at metad too: as below, its data goes with the file.
+		// Still there: publish it in shared mode (after the lease's queue).
+		r, errno := c.call(wire2.Req{Op: wire2.OGetattr, Ino: fd.ino})
+		if errno == syscall.ENOENT && r != nil {
 			return fd.dropGone(r)
 		}
-		return lerr
+		if errno == 0 {
+			handled = false
+		}
+	}
+	switch {
 	case handled && lerr != 0:
 		return lerr // not applied (e.g. ETIMEDOUT on a fenced lease): data stays dirty
 	case handled:
