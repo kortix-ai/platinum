@@ -8815,6 +8815,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
   })
 
+  // POST /:id/move moved a sandbox onto a host's shared copy of its block
+  // volumes. Block mounts are always private now, so there is nothing to move
+  // onto; a caller that still sends it gets a 410 that says so, not a route miss.
+  .post('/:id/move', (c) => err(c, 410, 'gone',
+    'POST /v1/sandboxes/:id/move is retired: block volume mounts are always private, so there is no shared copy to move onto.'))
+
   // ── stop / start lifecycle (identity preserved) ──
   .post('/:id/stop', async (c) => {
     const auth = c.get('auth');
