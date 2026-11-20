@@ -17,6 +17,17 @@ func TestOnlySharedfsAttachmentsAreServed(t *testing.T) {
 	}
 }
 
+func TestSharedfsDefaultCacheScalesWithMemory(t *testing.T) {
+	for _, c := range []struct{ mem, want int }{{0, 256}, {8 << 10, 256}, {32 << 10, 512}, {128 << 10, 2048}, {1 << 20, 4096}} {
+		if got := sharedfsDefaultCacheMB(c.mem); got != c.want {
+			t.Errorf("%d MiB of memory: %d MiB cache, want %d", c.mem, got, c.want)
+		}
+	}
+	if hostMemTotalMB() <= 0 {
+		t.Skip("no /proc/meminfo here")
+	}
+}
+
 func TestSharedfsRootIsTheClientMount(t *testing.T) {
 	old := dataRoot
 	dataRoot = "/var/platinum/data"
