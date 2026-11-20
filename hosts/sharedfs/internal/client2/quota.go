@@ -160,7 +160,7 @@ func (c *Client) QuotaChanged() {
 	}
 }
 
-func (c *Client) quotaStats()map[string]any {
+func (c *Client) quotaStats() map[string]any {
 	q := &c.q
 	q.mu.Lock()
 	defer q.mu.Unlock()
