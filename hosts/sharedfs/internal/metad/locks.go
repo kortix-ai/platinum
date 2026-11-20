@@ -215,6 +215,17 @@ func (v *Volume) unlock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 	return &wire2.RespL{}, n
 }
 
+// holdsLocks: (cid, ep) has a lock entry, by a read without the volume's
+// lock. A lock taken after it was read has its own fresh expiry and is
+// extended by the next renew. A failed read says yes (the renew goes on).
+func (v *Volume) holdsLocks(cid, ep string) bool {
+	b, e := prefixRange(v.k.lkbyPrefix(cid, ep))
+	r, err := v.srv.kv.ReadHi(func(tx Tx) (any, error) {
+		return len(mustRange(tx.GetRange(b, e, 1))) > 0, nil
+	})
+	return err != nil || r.(bool)
+}
+
 // renewLocks extends every lock entry of (cid, ep); called from ORenew.
 func (v *Volume) renewLocks(tx Tx, cid, ep string, now, exp int64) int {
 	pre := v.k.lkbyPrefix(cid, ep)

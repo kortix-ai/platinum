@@ -733,6 +733,7 @@ func runWriters(args []string) error {
 	k := fs.Int("k", 20, "files per commit")
 	dur := fs.Duration("dur", 2*time.Minute, "run time")
 	every := fs.Duration("every", 30*time.Second, "report interval")
+	wdir := fs.String("dir", "work", "top dir of the sessions' dirs (a new name: the mounts create it and take leases; an existing one: shared mode)")
 	fs.Parse(args)
 	c.start()
 	initPool()
@@ -760,7 +761,7 @@ func runWriters(args []string) error {
 				emit(map[string]any{"error": vol + ": " + err.Error()})
 				return
 			}
-			dir, errno := mkdirP(cl, []string{"work", fmt.Sprintf("s%d", v%*sessions)})
+			dir, errno := mkdirP(cl, []string{*wdir, fmt.Sprintf("s%d", v%*sessions)})
 			if errno != 0 {
 				setupErr.Add(1)
 				emit(map[string]any{"error": fmt.Sprintf("%s: workdir: %v", vol, errno)})

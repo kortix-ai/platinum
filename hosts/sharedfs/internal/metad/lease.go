@@ -710,6 +710,12 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 			moved = true
 		}
 	}
+	if !moved && !v.holdsLocks(cid, ep) {
+		// nothing to extend or store: no second write transaction (on
+		// Postgres each is a commit under the volume's lock, twice per
+		// renew of every mount)
+		return resultL(r, err), n
+	}
 	_, _, _, lerr := v.srv.kv.UpdateHi(func(tx Tx) (any, error) {
 		now := time.Now().UnixNano()
 		v.renewLocks(tx, cid, ep, now, now+int64(v.ttl()))
