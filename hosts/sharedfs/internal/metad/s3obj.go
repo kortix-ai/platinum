@@ -26,13 +26,15 @@ type ObjInfo struct {
 
 // putObject stores body at key; createOnly sends If-None-Match: * and counts
 // 412 (already there) as success. It reports whether this PUT created it.
-func (s *S3) putObject(key string, body []byte, createOnly bool) (bool, error) {
+// bodySha is the hex sha256 of body when the caller has it (a pack is named
+// by it), so the signature costs no second pass over the body ("" = hash).
+func (s *S3) putObject(key string, body []byte, bodySha string, createOnly bool) (bool, error) {
 	var hdr map[string]string
 	if createOnly {
 		hdr = map[string]string{"If-None-Match": "*"}
 	}
 	b, err := hedged(&s3Hedge, func(ctx context.Context) ([]byte, error) {
-		resp, err := s.doCtx(ctx, http.MethodPut, key, body, "", hdr)
+		resp, err := s.doCtx(ctx, http.MethodPut, key, body, bodySha, hdr)
 		if err != nil {
 			return nil, err
 		}

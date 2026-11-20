@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -342,6 +343,9 @@ func (p *PackBuilder) Add(sha SHA, raw []byte) {
 		return
 	}
 	p.seen[sha] = true
+	if p.open == nil {
+		p.open = frameBuf(p.target + len(raw))
+	}
 	p.entries = append(p.entries, ChunkRef{Sha: sha, At: uint32(len(p.open)), Raw: uint32(len(raw))})
 	p.frameOf = append(p.frameOf, len(p.frames))
 	p.open = append(p.open, raw...)
@@ -378,7 +382,12 @@ func (p *PackBuilder) FinishAt(level zstd.EncoderLevel) ([]byte, SHA, []ChunkRef
 		stored   uint32
 		frameRaw uint32
 	}
-	var body []byte
+	// one allocation for the body and footer (a pack is tens of MiB)
+	size := 12 + 8 + packEntryLen*len(p.entries)
+	for _, f := range p.frames {
+		size += len(f) + 64
+	}
+	body := make([]byte, 0, size)
 	fr := make([]sealed, len(p.frames))
 	for i, f := range p.frames {
 		enc := EncodeFrame(f, level)
@@ -410,8 +419,23 @@ func (p *PackBuilder) FinishAt(level zstd.EncoderLevel) ([]byte, SHA, []ChunkRef
 		e.Pack = sha
 		out[i] = e
 	}
+	for _, f := range p.frames {
+		// copied into the body (compressed or not): the buffer is free
+		framePool.Put(f[:0]) //nolint:staticcheck // a slice header is fine here
+	}
 	p.frames = nil
 	return b, sha, out
+}
+
+// framePool recycles the raw buffers frames are gathered in (a writer seals
+// thousands of them per GiB).
+var framePool sync.Pool
+
+func frameBuf(n int) []byte {
+	if b, ok := framePool.Get().([]byte); ok && cap(b) >= n {
+		return b[:0]
+	}
+	return make([]byte, 0, n)
 }
 
 const packEntryLen = 32 + 8 + 4 + 4 + 4 + 4

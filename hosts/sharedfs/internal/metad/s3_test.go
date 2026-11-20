@@ -81,7 +81,7 @@ func TestS3WriteBehindRetryAndResume(t *testing.T) {
 		}
 	}
 	f.mu.Unlock()
-	if created, err := cs2.s3.putObject(pk, []byte("x"), true); created || err != nil {
+	if created, err := cs2.s3.putObject(pk, []byte("x"), "", true); created || err != nil {
 		t.Fatalf("create-only PUT over an existing pack: created=%v %v", created, err)
 	}
 	if f.p412.Load() == 0 {
@@ -173,10 +173,10 @@ func TestS3RealEndpoint(t *testing.T) {
 	}
 	b := randChunk(1 << 20)
 	key := c.objKey(kRecipes, shaHex(b))
-	if created, err := c.putObject(key, b, true); err != nil || !created {
+	if created, err := c.putObject(key, b, "", true); err != nil || !created {
 		t.Fatal(created, err)
 	}
-	if created, err := c.putObject(key, b, true); err != nil || created { // 412: success
+	if created, err := c.putObject(key, b, "", true); err != nil || created { // 412: success
 		t.Fatal(created, err)
 	}
 	got, err := c.getRange(key, 1000, 5000)

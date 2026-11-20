@@ -124,7 +124,14 @@ func (s *ChunkStore) uploadBatch(shas []string) {
 		c := &upChunk{sha: sha, h: mustSHA(sha)}
 		data, err := os.ReadFile(s.path(sha))
 		if err == nil {
-			c.raw, err = dedupe.Verify(sha, data)
+			if s.verifiedRecently(sha) {
+				// checked against its name when it was stored, moments
+				// ago: decode only (each piece is hashed below anyway, and
+				// a read assembles and checks the whole chunk)
+				c.raw, err = dedupe.Decode(data)
+			} else {
+				c.raw, err = dedupe.Verify(sha, data)
+			}
 		}
 		if err != nil {
 			c.err = fmt.Errorf("local copy: %w", err)
@@ -309,7 +316,7 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 			// Frames that do not compress are stored bare (the
 			// incompressible sample), so random data costs no zstd pass.
 			body, psha, prs := b.FinishAt(zstd.SpeedDefault)
-			err := s.putRetry(s.s3.objKey(kPacks, psha.String()), body)
+			err := s.putRetry(s.s3.objKey(kPacks, psha.String()), body, psha.String())
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -403,21 +410,16 @@ func allZero(b []byte) bool {
 	return true
 }
 
-func (s *ChunkStore) putRetry(key string, body []byte) error {
-	_, err := s.putCreateRetry(key, body)
-	return err
-}
-
-// putCreateRetry is a create-only PUT, retried; it reports whether it created.
-func (s *ChunkStore) putCreateRetry(key string, body []byte) (bool, error) {
+// putRetry is a create-only PUT (412: already there), retried.
+func (s *ChunkStore) putRetry(key string, body []byte, bodySha string) error {
 	for i := 0; ; i++ {
-		created, err := s.s3.putObject(key, body, true)
+		_, err := s.s3.putObject(key, body, bodySha, true)
 		if err == nil {
-			return created, nil
+			return nil
 		}
 		s.s3Errs.Add(1)
 		if !retryable(err) || i >= 4 {
-			return false, err
+			return err
 		}
 		s.s3Retries.Add(1)
 		time.Sleep(backoff(i))

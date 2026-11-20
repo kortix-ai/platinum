@@ -139,7 +139,7 @@ func TestF2ReadsLooseChunks(t *testing.T) {
 	defer close(quit)
 	b := randChunk(700 << 10)
 	sha := shaHex(b)
-	if _, err := cs.s3.putObject(cs.s3.objKey(kLoose, sha), b, true); err != nil {
+	if _, err := cs.s3.putObject(cs.s3.objKey(kLoose, sha), b, "", true); err != nil {
 		t.Fatal(err)
 	}
 	got, err := cs.GetRaw(sha)

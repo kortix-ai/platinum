@@ -106,6 +106,16 @@ type centry struct {
 	atime     int64
 	confirmed bool
 	conf      int64 // unix ns the copy was last known to be in S3 (the file's mtime once confirmed)
+	put       int64 // unix ns this process stored it (its bytes checked against the name then)
+}
+
+// verifiedRecently: the chunk's local copy was written by this process, its
+// bytes checked against its name, within the last minute.
+func (s *ChunkStore) verifiedRecently(sha string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.ents[sha]
+	return e != nil && e.put != 0 && time.Now().UnixNano()-e.put < int64(time.Minute)
 }
 
 var ErrNotFound = errors.New("not found")
@@ -541,7 +551,8 @@ func (s *ChunkStore) putLocalR(sha string, data []byte, confirmed, inReserve boo
 	}
 	s.mu.Lock()
 	if s.ents[sha] == nil {
-		s.ents[sha] = &centry{size: int64(len(data)), atime: time.Now().UnixNano(), confirmed: confirmed}
+		now := time.Now().UnixNano()
+		s.ents[sha] = &centry{size: int64(len(data)), atime: now, confirmed: confirmed, put: now}
 		s.used += int64(len(data))
 	}
 	s.mu.Unlock()

@@ -228,7 +228,7 @@ func TestSweepRehomesLooseChunks(t *testing.T) {
 	b := randChunk(900 << 10)
 	sha := shaHex(b)
 	cs := e.s.chunks
-	if _, err := cs.s3.putObject(cs.s3.objKey(kLoose, sha), b, true); err != nil {
+	if _, err := cs.s3.putObject(cs.s3.objKey(kLoose, sha), b, "", true); err != nil {
 		t.Fatal(err)
 	}
 	c := e.dial("v", "A", false, "")
