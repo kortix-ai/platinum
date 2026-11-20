@@ -87,6 +87,7 @@ type Server struct {
 	cfg    Config
 	kv     KV
 	chunks *ChunkStore
+	zeros  sync.Map // length -> name of a stored chunk of that many zeros (merge.go)
 
 	mu   sync.Mutex
 	vols map[string]*Volume
@@ -304,6 +305,9 @@ type srvStats struct {
 	mu         sync.Mutex
 	ops        map[string]*opStats
 	overwrites atomic.Int64
+	// delta chunks merge publishes computed (merge.go; premerge and attempts)
+	mergedChunks atomic.Int64
+	mergedInTxn  atomic.Int64 // of which inside a transaction (another writer changed the chunk after premerge)
 	// list blocks written (chunklist.go; counted per attempt)
 	lbWritten, lbBytes atomic.Int64
 	resyncs            atomic.Int64
@@ -402,7 +406,7 @@ func (s *Server) Stats() map[string]any {
 	s.mu.Unlock()
 	cs := s.chunks
 	out := map[string]any{
-		"ops": ops, "volumes": vols, "overwrites": s.stats.overwrites.Load(), "lb_written": s.stats.lbWritten.Load(), "lb_bytes": s.stats.lbBytes.Load(), "resyncs": s.stats.resyncs.Load(),
+		"ops": ops, "volumes": vols, "overwrites": s.stats.overwrites.Load(), "merged_chunks": s.stats.mergedChunks.Load(), "merged_in_txn": s.stats.mergedInTxn.Load(), "lb_written": s.stats.lbWritten.Load(), "lb_bytes": s.stats.lbBytes.Load(), "resyncs": s.stats.resyncs.Load(),
 		"conns": s.stats.conns.Load(), "mux_conns": s.stats.muxConns.Load(), "durability": cs.Durability(),
 		"recalls": s.stats.recalls.Load(), "recall_wait_us_total": s.stats.recallWaitUs.Load(), "recall_timeouts": s.stats.recallTimeouts.Load(), "recalls_shared": s.stats.recallShared.Load(), "recalls_gone": s.stats.recallGone.Load(), "recall_wait": s.stats.recallLat.pcts(), "reads": readStatsOut(), "batch_ops": s.stats.batchOps.Load(), "kv_retries": s.stats.kvRetries.Load(), "trash_reclaimed": s.stats.trashReclaimed.Load(), "trash_scans": s.stats.trashScans.Load(), "trash_claims": s.stats.trashClaims.Load(),
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(),

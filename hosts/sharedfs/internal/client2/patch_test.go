@@ -5,9 +5,9 @@ import (
 	"testing"
 )
 
-// Two mounts change different chunks of one file from the same base. The
-// second patch finds the first one's list root, is refused (ESTALE),
-// rebases its dirty chunk onto the new list and resends: both writes stay.
+// Two mounts change different chunks of one file from the same base. Both
+// publish as merge publishes onto whatever version is current: the second
+// is never refused (no ESTALE, no rebase round trip) and both writes stay.
 func TestConcurrentPatchesKeepBothWrites(t *testing.T) {
 	a, b, mk := realPair(t, nil)
 	const n = 6
@@ -26,11 +26,11 @@ func TestConcurrentPatchesKeepBothWrites(t *testing.T) {
 	if errno := fb.publish(); errno != 0 {
 		t.Fatalf("b publish: %v", errno)
 	}
-	if a.stats.patches.Load() == 0 || b.stats.patches.Load() == 0 {
-		t.Fatalf("patches a=%d b=%d", a.stats.patches.Load(), b.stats.patches.Load())
+	if a.stats.merges.Load() == 0 || b.stats.merges.Load() == 0 {
+		t.Fatalf("merge publishes a=%d b=%d", a.stats.merges.Load(), b.stats.merges.Load())
 	}
-	if b.stats.patchStale.Load() == 0 {
-		t.Fatal("b's patch was not refused on the moved root")
+	if s := b.stats.patchStale.Load(); s != 0 {
+		t.Fatalf("b's publish was refused %d times", s)
 	}
 	want := append([]byte(nil), base...)
 	copy(want[1*cs:], ca)

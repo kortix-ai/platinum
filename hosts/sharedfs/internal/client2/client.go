@@ -244,6 +244,7 @@ type Client struct {
 	testHold        atomic.Bool                       // tests: the applier stalls (a lagging stream)
 	testRecv        recvGate                          // tests: frames held before this client receives them (lag upstream)
 	noAppendOp      atomic.Bool                       // metad answered OAppend "unknown op": publish O_APPEND data instead
+	noMerge         atomic.Bool                       // metad refused a merge publish (EINVAL): classic publishes only (merge.go)
 	testDropPublish atomic.Bool                       // tests: the next publish commits but its response is dropped
 	testAfterBatch  atomic.Pointer[func([]wire2.Req)] // tests: called by the flusher after a lease batch committed
 	testNoUpload    atomic.Bool                       // tests: background chunk uploads never finish (the process dies first)
@@ -297,6 +298,8 @@ type stats struct {
 	publishes      atomic.Int64
 	patches        atomic.Int64 // publishes sent as a patch on the base list
 	patchStale     atomic.Int64 // patches refused (another writer's version): rebased and resent
+	merges         atomic.Int64 // merge publishes (merge.go)
+	fills          atomic.Int64 // unfilled chunks completed from their base (merge.go)
 	leavesReused   atomic.Int64 // list leaves kept from the previous version (same name)
 	leavesFetched  atomic.Int64 // list leaves fetched for a new version
 	appendRounds   atomic.Int64 // OAppend requests (one per round per file)

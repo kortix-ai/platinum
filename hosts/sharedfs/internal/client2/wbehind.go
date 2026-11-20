@@ -75,6 +75,9 @@ func (fd *fileData) wbAfterWrite(i0, i1 int, end int64) {
 }
 
 func (fd *fileData) wbQueue(i int) {
+	if fd.unfilled[i] {
+		return // the cache holds only part of it (merge.go)
+	}
 	wbMu.Lock()
 	if wbBytes+cs > wbMaxBytes {
 		wbMu.Unlock()

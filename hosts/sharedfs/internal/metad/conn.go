@@ -129,7 +129,16 @@ func conflictKeys(r *wire2.Req) []ckey {
 	switch r.Op {
 	case wire2.OLookup:
 		return []ckey{dn(r.Parent, r.Name, 'R')}
-	case wire2.OGetattr, wire2.OGetChunks:
+	case wire2.OGetChunks:
+		if r.Ver != 0 {
+			// the list of a version the client was answered: it never
+			// changes, so it need not wait for the client's publishes of
+			// the file in flight (a reader on a mount whose writers
+			// publish waited for each of them)
+			return nil
+		}
+		return []ckey{ino(r.Ino, 'R')}
+	case wire2.OGetattr:
 		return []ckey{ino(r.Ino, 'R')}
 	case wire2.OReaddir:
 		return []ckey{dir(r.Ino, 'R')}
