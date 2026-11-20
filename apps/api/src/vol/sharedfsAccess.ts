@@ -92,6 +92,10 @@ export async function hostSharedfsCredentials(ex: any, hostId: string, body: unk
     return { status: 400, body: { error: 'volumeIds must be an array of at most 1000 volume ids' } };
   }
   if (!signingKey()) return { status: 503, body: { error: 'sharedfs_access_unconfigured' } };
+  // A host id may be any [A-Za-z0-9._-] string its bootstrap names, and
+  // metad's file API takes a credential of host "control-plane" as this
+  // control plane's: a host enrolled under that id must not be handed one.
+  if (hostId === SHAREDFS_CP_HOST) return { status: 403, body: { error: 'reserved_host_id' } };
   const scopes = await sharedfsHostScopes(ex, hostId, [...new Set(ids as string[])]);
   const credentials: Array<{ volumeId: string; mode: SharedfsMode; token: string; expiresAt: number }> = [];
   for (const [volumeId, mode] of scopes) {

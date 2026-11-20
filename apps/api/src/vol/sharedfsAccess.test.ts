@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { __setSharedfsAccessSecretForTests, hostSharedfsCredentials, mintSharedfsCred, signSharedfsClaims } from './sharedfsAccess';
+import { __setSharedfsAccessSecretForTests, hostSharedfsCredentials, SHAREDFS_CP_HOST, mintSharedfsCred, signSharedfsClaims } from './sharedfsAccess';
 
 afterEach(() => __setSharedfsAccessSecretForTests(undefined));
 
@@ -31,4 +31,12 @@ test('the host endpoint issues only for volumes the host serves, with the widest
   const claims = JSON.parse(Buffer.from(creds[0]!.token.split('.')[1]!, 'base64url').toString());
   expect(claims).toMatchObject({ h: 'host_1', v: 'vol_a', m: 'rw' });
   expect(claims.exp - claims.iat).toBe(600);
+});
+
+test('a host enrolled as the control plane\'s id gets no credential', async () => {
+  __setSharedfsAccessSecretForTests('test-shared-secret-0123456789');
+  const ex = { execute: async () => [{ volume_id: 'vol_a', rw: true }] };
+  const r = await hostSharedfsCredentials(ex, SHAREDFS_CP_HOST, { volumeIds: ['vol_a'] });
+  expect(r.status).toBe(403);
+  expect((r.body as any).credentials).toBeUndefined();
 });

@@ -297,3 +297,33 @@ func TestDeadLockHolderReleasedAtTTL(t *testing.T) {
 		t.Fatal("renewed lock was released")
 	}
 }
+
+// One file's lock row is one value every lock op rewrites: an owner locking
+// disjoint ranges cannot grow it past maxLockEnts (ENOLCK), and once it
+// unlocks them, locks are granted again.
+func TestLockRowIsBounded(t *testing.T) {
+	e := newEnv(t, nil)
+	a := e.dial("lv", "A", false, "")
+	b := e.dial("lv", "B", false, "")
+	f := a.ok(create(root, "x")).Inode.Ino
+	P := wire2.LockPosix
+	for i := 0; i < maxLockEnts; i++ {
+		if r := a.doL(lockReq(f, P, "w", int64(2*i), 1, 1, false)); r.Errno != 0 {
+			t.Fatalf("lock %d: errno %d %s", i, r.Errno, r.Detail)
+		}
+	}
+	if r := a.doL(lockReq(f, P, "w", int64(2*maxLockEnts), 1, 1, false)); r.Errno != wire2.ENOLCK {
+		t.Fatalf("lock past the bound: errno %d, want ENOLCK", r.Errno)
+	}
+	if r := b.doL(lockReq(f, P, "r", int64(2*maxLockEnts+10), 1, 7, false)); r.Errno != wire2.ENOLCK {
+		t.Fatalf("another client's lock past the bound: errno %d, want ENOLCK", r.Errno)
+	}
+	// re-locking a range the owner holds does not add an entry
+	if r := a.doL(lockReq(f, P, "r", 0, 1, 1, false)); r.Errno != 0 {
+		t.Fatalf("re-lock of a held range: errno %d", r.Errno)
+	}
+	a.doL(unlockReq(f, P, 0, 0, 1))
+	if r := b.doL(lockReq(f, P, "w", 0, 0, 7, false)); r.Errno != 0 {
+		t.Fatalf("lock after the unlock: errno %d", r.Errno)
+	}
+}

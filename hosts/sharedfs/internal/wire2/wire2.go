@@ -268,6 +268,7 @@ const (
 	EISDIR    = 21
 	EINVAL    = 22
 	ENOSPC    = 28
+	ENOLCK    = 37 // OLock: the file holds as many lock entries as metad keeps for one
 	ENOTEMPTY = 39
 	EFBIG     = 27  // OAppend: not appendable at metad (see OAppend)
 	ESTALE    = 116 // publish with BaseVer != current Ver
