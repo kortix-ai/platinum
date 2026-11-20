@@ -1636,6 +1636,8 @@ func (c *Client) renewer() {
 		select {
 		case <-c.stop:
 			return
+		case <-c.gone.ch:
+			return // the volume was deleted: nothing to renew (gone.go)
 		case <-t.C:
 		}
 		ls := c.allLeases()
