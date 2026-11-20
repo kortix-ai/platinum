@@ -423,7 +423,7 @@ func (c *Client) uploadAsync(snap map[string][]byte) chan error {
 
 func (c *Client) uploadSnap(snap map[string][]byte) error {
 	{
-		ctx, cancel := c.reqCtx()
+		ctx, cancel := context.WithTimeout(context.Background(), putMax(c))
 		defer cancel()
 		list := make([]string, 0, len(snap))
 		for s := range snap {
