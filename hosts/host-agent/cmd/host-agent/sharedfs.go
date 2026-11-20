@@ -7,7 +7,7 @@ package main
 // into its guest from that mount through the node-share path (vol_share.go: vold's nodefs hub over vsock, relayed
 // by invm-agent). Nothing new runs in the guest and there is no new
 // transport: a sharedfs attachment is a node attachment whose root is the
-// client's mount instead of a vold replica.
+// client's mount.
 //
 // The client is the `sharedfs mount` command of the hosts/sharedfs binary
 // (PT_SHAREDFS_BIN). It keeps its chunk cache under
@@ -189,8 +189,8 @@ func unescapeMountinfo(s string) string {
 }
 
 // sharedfsReady waits until the volume's client is mounted on this host,
-// starting it if needed. The node-share attach waits on this the way it
-// waits for a vold replica (volShareGuestMount).
+// starting it if needed. The node-share attach waits on this
+// (volShareGuestMount).
 func sharedfsReady(ctx context.Context, volumeID string) error {
 	if !sharedfsEnabled() {
 		return &vold.CodedError{Code: "sharedfs_unavailable", Msg: "this host does not serve shared volumes (PT_SHAREDFS_METAD or the client binary is missing)", Retryable: false}

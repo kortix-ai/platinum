@@ -182,9 +182,6 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 		log.Printf("[vold] %s pause: gave up waiting for the freeze in flight (%v); no epoch taken", m.key(), ctx.Err())
 		return func(bool) {}, false, nil
 	}
-	if m.replica() {
-		g = m.guest() // a replica's "guest" is the host filesystem
-	}
 	if g == nil || !m.hasCap(ctx, g) {
 		m.freezeMu.Unlock()
 		log.Printf("[vold] %s pause: the guest cannot freeze this volume; no epoch taken", m.key())
@@ -607,7 +604,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	if rpo && age >= cut && !o.wantFrozen {
 		return m.rpoCrashCut(errNoFreeze(fmt.Sprintf("unsaved for %s, past the RPO's cut deadline of %s", age.Round(time.Second), cut)))
 	}
-	g := m.guest()
+	g := m.d.guest()
 	if g == nil {
 		return m.noFreezeFor(o, errNoFreeze("no guest channel"))
 	}
@@ -783,10 +780,8 @@ func (m *Mount) rpoCrashCut(err error) (*epoch, time.Duration, error) {
 // (rpoCutAfter) and the age of the mount's oldest unsaved write. ok is false
 // for any other commit: explicit ones freeze as they always did.
 func (m *Mount) rpoBudget(o CommitOpts) (cut, age time.Duration, ok bool) {
-	// A node replica is frozen by this host's own kernel (hostFreezer),
-	// bounded and never a guest's to answer: it keeps its freeze.
 	t := m.st.Policy.rpoTarget()
-	if t <= 0 || !o.cadenceCommit() || m.d.cfg.Journal == nil || m.replica() {
+	if t <= 0 || !o.cadenceCommit() || m.d.cfg.Journal == nil {
 		return 0, 0, false
 	}
 	if since := m.UnsavedSince(); !since.IsZero() {
@@ -1052,14 +1047,7 @@ func liveReplaySlot(ctx context.Context) (release func(), err error) {
 // thawTimeout: a pause's budget is PauseFreezeTimeout, and a thaw
 // that waited GuestFreezeTimeout would outlast the stop that asked for it.
 // A thaw cut short stays unconfirmed.
-//
-// A replica's freeze is the host's FIFREEZE. hostFreezer bounds it and thaws
-// a late one itself, and a FITHAW waits on a stuck FIFREEZE with no limit,
-// so it gets none of this.
 func (m *Mount) freezeGuest(ctx context.Context, g Guest, hold time.Duration) error {
-	if m.replica() {
-		return g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
-	}
 	if m.thawUnconfirmed {
 		if terr := m.thawAfterFailedFreeze(ctx, g, errors.New("an earlier thaw never answered")); terr != nil {
 			return fmt.Errorf("an earlier thaw of this volume may still be queued in the guest: %w", terr)
@@ -1127,7 +1115,7 @@ func (m *Mount) guestAnswers(ctx context.Context, g Guest) bool {
 // thawTimedOut notes a thaw that ended a freeze and timed out: it may still
 // be queued in the guest (see freezeGuest). Callers hold freezeMu.
 func (m *Mount) thawTimedOut(err error) {
-	if isTimeout(err) && !m.replica() {
+	if isTimeout(err) {
 		m.thawUnconfirmed = true
 	}
 }
@@ -1230,7 +1218,7 @@ func (m *Mount) probeGuest() {
 	}
 	go func() {
 		defer m.probing.Store(false)
-		g := m.guest()
+		g := m.d.guest()
 		gs, ok := g.(GuestSyncer)
 		if !ok {
 			return

@@ -23,7 +23,7 @@ import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTempla
 import { K, patchOrgOverride, resetConfig, setConfig } from '../config';
 import { newCommitId, newMountId, newVolumeId } from '../vol/paths';
 import { sandboxesRoute } from './sandboxes';
-import * as pinReads from '../vol/nodeShareMove';
+import * as pinReads from '../vol/startPins';
 import * as resident from '../startAdmission';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -336,7 +336,7 @@ describe('/start when the source host is full', () => {
   });
 
   // A private mount pins the box only while its data may live on the source
-  // alone (vol/nodeShareMove.ts privateMountsPinningSource). Prod 2026-11-02:
+  // alone (vol/startPins.ts privateMountsPinningSource). Prod 2026-11-02:
   // 258 starts refused on full hosts in one day, 0 relocated, while every live
   // private mount of every stopped box (1,176 on 816 boxes) was parked clean.
   const volFp = (fam: string) => Bun.hash(fam).toString(16).padStart(16, '0').repeat(4).slice(0, 64);   // 64 hex

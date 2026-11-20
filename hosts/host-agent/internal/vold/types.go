@@ -295,10 +295,6 @@ const VolChunkV = 3
 // it, so no host is handed a recipe it would reject.
 const VolRecipeSpansV = 1
 
-// VolCapabilityNoReplica is what a host whose daemon could not set node
-// replicas up advertises: everything VolCapability holds but them.
-const VolCapabilityNoReplica = 7
-
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's
 // own wave, as before. A map segment is 128 KiB raw and a small ext4 change

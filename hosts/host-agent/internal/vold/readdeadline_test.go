@@ -231,7 +231,7 @@ func TestClientCallsWithoutADeadlineAreBounded(t *testing.T) {
 		"open": true, "mounts?sandbox=x": true, "mounts/vm_a?gen=1": true, "mounts/vm_a/freeze": true,
 		"mounts/vm_a/wedge": true, "version": true, "stats": true,
 		"mounts/vm_a/commit": false, "mounts/vm_a/close": false, "mounts/vm_a/flush": false,
-		"prewarm": false, "replicas/open": false, "replicas/close": false, "l2/flush": false, "block?org=o": false,
+		"prewarm": false, "l2/flush": false, "block?org=o": false,
 	} {
 		if got := callBound(p) > 0; got != want {
 			t.Errorf("callBound(%q) bounded=%v, want %v", p, got, want)

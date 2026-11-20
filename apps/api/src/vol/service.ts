@@ -516,7 +516,6 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
 const growBlocked = (volumeId: string) => sql`
   SELECT EXISTS (SELECT 1 FROM volume_mounts WHERE volume_id = ${volumeId} AND unmounted_at IS NULL
                     AND (exclusive OR (NOT read_only AND state IN (${sql.join(LIVE_MOUNT_STATES.map((s) => sql`${s}`), sql`, `)}))))
-      OR EXISTS (SELECT 1 FROM volume_node_replicas WHERE volume_id = ${volumeId} AND closed_at IS NULL)
       OR EXISTS (SELECT 1 FROM volume_merge_jobs WHERE volume_id = ${volumeId} AND state IN ('pending', 'running')) AS blocked`;
 
 const growing = new Map<string, Promise<VolumeRecord | null>>();

@@ -33,13 +33,8 @@ func TestMain(m *testing.M) {
 	if volLockChild() {
 		return
 	}
-	// A node replica's jailed exec re-runs this binary (vol_replica_local.go):
-	// the test binary must be the jail too.
-	if len(os.Args) > 1 && os.Args[1] == volJailSubcommand {
-		runVolJailChild()
-		return
-	}
-	// So does every e2fsprogs run over a guest's filesystem (guestfs_jail.go).
+	// Every e2fsprogs run over a guest's filesystem re-runs this binary
+	// (guestfs_jail.go): the test binary must be the jail too.
 	if len(os.Args) > 1 && os.Args[1] == guestFSJailSubcommand {
 		runGuestFSJailChild()
 		return

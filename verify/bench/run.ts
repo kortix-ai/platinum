@@ -3,8 +3,8 @@
 // gates (gates.ts), sweeps up anything the harness left behind, and stores the
 // record locally and in a Platinum volume.
 //
-//   PT_TOKEN=... bun verify/bench/run.ts --suite node-share [--env dev] [--profile quick|nightly]
-//     --suite <name>[,<name>...] | ci | all   ci = every suite but node-share-chaos
+//   PT_TOKEN=... bun verify/bench/run.ts --suite swarm-city [--env dev] [--profile quick|nightly]
+//     --suite <name>[,<name>...] | ci | all   ci = every suite with ci: true
 //     --set <suite>.<KEY>=<value>             override one harness parameter (repeatable)
 //     --no-volume                             local results only (same as BENCH_VOLUME=off)
 //     --set-baseline                          store this run's baseline metrics in baselines.json

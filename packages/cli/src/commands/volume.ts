@@ -68,9 +68,9 @@ export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: str
   let path = '';
   let readOnly = false;
   let subdir = '';
-  // `:share=node|private` and `:fallback=refuse|private` (preview,
-  // deliberately not in the usage strings while node share is dark). Only
-  // sent when given.
+  // `:share=node|private` and `:fallback=refuse|private`: accepted and
+  // passed on for compatibility (the API ignores both: a block volume mount
+  // is always private). Only sent when given.
   let share: 'node' | 'private' | undefined;
   let fallback: 'refuse' | 'private' | undefined;
   let optional = false;

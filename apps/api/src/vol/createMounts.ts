@@ -1,13 +1,13 @@
 // The volume work inside the sandbox spawn transaction, kept from stalling it.
 //
 // That transaction holds the org's advisory lock and a spawn slot while it takes
-// the volumes' locks (assertSingleWriter's rootvol advisory lock and row lock,
-// a node share's replica lock). Under only the 30 s statement timeout, one stuck
+// the volumes' locks (assertSingleWriter's rootvol advisory lock and row
+// lock). Under only the 30 s statement timeout, one stuck
 // volume row stalled every create in the org and ate the spawn slots. Here the
 // mount work runs under a short lock_timeout.
 //
 // The rows and the single-writer checks are written in ONE pass over the whole
-// set (insertMountRows decides the private-mount cap and the node-share parking
+// set (insertMountRows decides the private-mount cap and the past-the-cap parking
 // over the set it is given, assertSingleWriter takes every lock once in volume
 // id order), exactly as without optional mounts. When the set holds optional
 // mounts the pass runs in one savepoint; if it dies of a lock timeout, each
@@ -22,7 +22,6 @@ import { VolConflict } from './commits';
 import { bootReads, holdFor, insertMountRows, specOfPrepared, type CreateBootSnapshot, type HeldMount, type PreparedMount } from './mounts';
 import { scratchForCommand } from '../scratchDisk';
 import { assertSingleWriter } from './rootVolume';
-import { lockReplicaFor } from './nodeReplicas';
 
 type Tx = any;
 
@@ -127,12 +126,11 @@ export async function writeCreateMounts(
   await tx.execute(sql`SELECT set_config('lock_timeout', ${`${PROBE_LOCK_TIMEOUT_MS}ms`}, true)`);
   const requiredVols = new Set(prepared.filter((p) => !p.optional).map((p) => p.vol.id));
   const soleVols = new Set(prepared.filter((p) => p.exclusive || p.mountPath === '/').map((p) => p.vol.id));
-  const shareVols = new Set(prepared.filter((p) => p.share).map((p) => p.vol.id));
   const dropped = new Set<string>();
   for (const id of [...new Set(prepared.map((p) => p.vol.id))].sort()) {
     // The locks a mount of this volume waits on, one volume at a time in id order: the single-writer
     // advisory lock, the volume row (a held FOR UPDATE blocks the mount row's foreign key and the
-    // ownership update), and the replica lock a node-share mount takes.
+    // ownership update).
     const take = async (t: Tx) => {
       // The same mode the pass takes (rootVolume.ts assertSingleWriter): shared unless root or exclusive.
       await t.execute(soleVols.has(id)
@@ -144,8 +142,6 @@ export async function writeCreateMounts(
       await t.execute(soleVols.has(id)
         ? sql`SELECT 1 FROM volumes WHERE id = ${id} FOR NO KEY UPDATE`
         : sql`SELECT 1 FROM volumes WHERE id = ${id} FOR KEY SHARE`);
-      // The replica lock in the mode the pass takes it (nodeReplicas.ts lockReplicaFor).
-      if (shareVols.has(id)) await lockReplicaFor(t, id, hostId);
     };
     try {
       if (requiredVols.has(id)) await take(tx); else await tx.transaction(take);

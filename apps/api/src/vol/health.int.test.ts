@@ -518,7 +518,6 @@ dbTest('a host that comes back still serving the mount lost nothing: the record 
 dbTest('writers reporting ext4 features the host does not handle: health names the union, a repeat writes nothing, another host is refused, one writer off clears only its own', async () => {
   await beat();
   const { recordExt4Features } = await import('./ext4Features');
-  const { newReplicaId } = await import('./nodeReplicas');
   const v = await volume();
   gw.set(v.id, { lock: { held: false } });
   const a = await addMount(v.id, { mountedCommitId: v.head });
@@ -547,21 +546,13 @@ dbTest('writers reporting ext4 features the host does not handle: health names t
     expect(await recordExt4Features(hostId, b, { features: [] })).toBe('ok');
     expect(await reasons()).toEqual([['ext4_files_api_refused', a, 'encrypt,casefold']]);
 
-    // A node replica reports for its host only.
-    const r = newReplicaId();
-    await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${r}, ${v.id}, ${orgId}, ${hostId}, 1, 'open')`;
-    expect(await recordExt4Features(deadHostId, r, { features: ['inline_data'] })).toBe('denied');
-    expect(await recordExt4Features(hostId, r, { features: ['inline_data'] })).toBe('ok');
-    expect((await reasons())[0]?.[2]).toBe('inline_data,encrypt,casefold');
-
     // A live writer's row stands however old; an ended one's goes after a week.
     await pg`UPDATE volume_ext4_features SET updated_at = now() - interval '30 days' WHERE volume_id = ${v.id}`;
-    expect((await reasons())[0]?.[2]).toBe('inline_data,encrypt,casefold');
+    expect((await reasons())[0]?.[2]).toBe('encrypt,casefold');
     await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE id = ${a}`;
-    expect(await reasons()).toEqual([['ext4_files_api_refused', r, 'inline_data']]);
+    expect(await reasons()).toEqual([]);
   } finally {
     await pg`DELETE FROM volume_ext4_features WHERE volume_id = ${v.id}`;
-    await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${v.id}`;
   }
 });
 
