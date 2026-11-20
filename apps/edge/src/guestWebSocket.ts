@@ -45,21 +45,26 @@ export const GUEST_WS_MAX_HANDSHAKE_BYTES = 64 * 1024;
 export const GUEST_WS_CLOSE_LINGER_MS = 5_000;
 
 /**
- * The largest single message a preview WebSocket carries, either way, on every
- * hop: the edge's and the control plane's Bun.serve maxPayloadLength, and both
- * raw legs' frame readers. It was Bun's 16 MiB default, which a browser's CDP
- * socket outgrows: a full-page screenshot of a long page, Page.printToPDF or a
- * DOM dump is one base64 or JSON message.
+ * The largest single message a preview WebSocket carries, per direction. The
+ * two differ on purpose.
  *
- * 128 MiB and not more: each hop holds an in-flight message whole, two to four
- * times over while it is copied and sent on (frame buffer, text decode, the
- * client's send buffer), and the control plane's per-sandbox WebSocket budget
- * is 256 MiB (sandboxProxy.ts), so a larger message would be refused by the
- * budget with 1013 instead of passing.
- * Over the cap: the raw legs close 1009 before reading the payload; Bun.serve
- * drops the connection (the client sees 1006).
+ * Guest → client, 128 MiB: the raw legs' frame readers (edge and control
+ * plane). A browser's CDP socket sends single messages past 16 MiB (a
+ * full-page screenshot of a long page, Page.printToPDF, a DOM dump), and
+ * everything these legs hold is charged to the WebSocket budgets (wsBudget.ts)
+ * before the payload is read. Not more: each hop holds the message two to four
+ * times over while it is copied on, and the control plane's per-sandbox budget
+ * is 256 MiB, so a larger one would be refused by the budget with 1013. Over
+ * the cap the client is closed 1009.
+ *
+ * Client → guest, 16 MiB (Bun's default): Bun.serve's maxPayloadLength on the
+ * edge and the control plane. Bun assembles a client message before any of our
+ * code runs, so it is never charged to a budget, and a public port's client
+ * needs no token: at 128 MiB about 56 sockets would fill the control plane's
+ * 7G. Over it Bun drops the connection (the client sees 1006).
  */
-export const PREVIEW_WS_MAX_MESSAGE_BYTES = 128 * 1024 * 1024;
+export const PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES = 128 * 1024 * 1024;
+export const PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES = 16 * 1024 * 1024;
 
 /**
  * Bun.serve's backpressureLimit for preview sockets (its default, made
@@ -74,7 +79,7 @@ export const PREVIEW_WS_BACKPRESSURE_BYTES = 16 * 1024 * 1024;
 
 /** The Bun.serve `websocket` limits of every server a preview socket is upgraded on (edge, control plane). */
 export const PREVIEW_WS_SERVE_LIMITS = {
-  maxPayloadLength: PREVIEW_WS_MAX_MESSAGE_BYTES,
+  maxPayloadLength: PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES,
   backpressureLimit: PREVIEW_WS_BACKPRESSURE_BYTES,
 } as const;
 
@@ -90,7 +95,7 @@ export type GuestWsTarget = {
 };
 
 export type GuestWsLimits = {
-  /** The largest message relayed either way (PREVIEW_WS_MAX_MESSAGE_BYTES). */
+  /** The largest guest→client message relayed (PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES). */
   maxMessageBytes: number;
   /** Guest bytes held between acceptance and the client attaching. */
   pendingBufferBytes: number;

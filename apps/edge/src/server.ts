@@ -720,7 +720,7 @@ const server = Bun.serve<WSData>({
   },
 
   // The WebSocket proxy: apps/edge/src/wsProxy.ts, claimed in wsProxy.test.ts.
-  // Message size and send buffer: guestWebSocket.ts (PREVIEW_WS_SERVE_LIMITS).
+  // Client message size and send buffer: guestWebSocket.ts (PREVIEW_WS_SERVE_LIMITS).
   websocket: { ...makeWsProxyHandlers({ pendingBufferBytes: PENDING_BUFFER_BYTES }), ...PREVIEW_WS_SERVE_LIMITS },
 });
 

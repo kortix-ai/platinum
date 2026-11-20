@@ -67,7 +67,7 @@ const until = async (cond: () => boolean, ms = 5000) => {
 
 test('the caps', () => {
   expect(SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES).toBe(128 * MiB);
-  expect(SANDBOX_PROXY_WS_MAX_UPSTREAM_BUFFERED_BYTES).toBe(128 * MiB);
+  expect(SANDBOX_PROXY_WS_MAX_UPSTREAM_BUFFERED_BYTES).toBe(32 * MiB);
 });
 
 test('a guest message of exactly the cap is relayed and the connection stays open', async () => {
@@ -105,11 +105,11 @@ test('a guest that stops reading: past the buffered cap both legs close 1009 and
   expect(ws.data.upstream.readyState).toBe(WebSocket.OPEN);
   const chunk = new Uint8Array(MiB);
   let sent = 0;
-  for (; sent < 192 && ws.closed === null; sent++) forwardSandboxProxyMessage(ws, chunk);
+  for (; sent < 64 && ws.closed === null; sent++) forwardSandboxProxyMessage(ws, chunk);
   expect(ws.closed?.[0]).toBe(1009);
-  // Closed soon after the backlog passed 128 MiB, not after 192. The kernel's
-  // socket buffer absorbs a few MiB first, more on a loaded machine.
-  expect(sent).toBeLessThanOrEqual(140);
+  // Closed soon after the backlog passed 32 MiB, not after 64. The kernel's
+  // socket buffer absorbs a few MiB first, more on a loaded machine (35 seen).
+  expect(sent).toBeLessThanOrEqual(40);
   await until(() => ws.data.upstream.readyState === WebSocket.CLOSED);
   expect(ws.data.upstream.readyState).toBe(WebSocket.CLOSED);
   // Nothing more is queued for a guest that has gone.

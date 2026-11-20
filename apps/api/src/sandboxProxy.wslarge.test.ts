@@ -1,9 +1,9 @@
-// A preview WebSocket carries a message far past Bun's 16 MiB default, both
-// ways, through the real relay: client → control plane (sandboxProxy.ts) →
-// edge (apps/edge wsProxy.ts) → guest, each Bun.serve with the production
-// limits (PREVIEW_WS_SERVE_LIMITS). A browser's CDP socket sends single
-// messages this large (a full-page screenshot, Page.printToPDF). Past the cap
-// the socket closes instead of the call waiting forever.
+// A preview WebSocket carries a guest message far past Bun's 16 MiB default
+// through the real relay: client → control plane (sandboxProxy.ts) → edge
+// (apps/edge wsProxy.ts) → guest, each Bun.serve with the production limits
+// (PREVIEW_WS_SERVE_LIMITS). A browser's CDP socket sends single messages this
+// large (a full-page screenshot, Page.printToPDF). Past a cap, either way, the
+// socket closes instead of the call waiting forever.
 import { afterAll, expect, test } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
 import { __setConfigLoadedForTest } from './config';
@@ -11,7 +11,7 @@ __setConfigLoadedForTest(true);   // the request meter admits nothing before con
 
 const { openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream, drainSandboxProxy, prepareSandboxProxyUpstream } = await import('./sandboxProxy');
 const { makeWsProxyHandlers, prepareWsProxy } = await import('../../edge/src/wsProxy');
-const { PREVIEW_WS_MAX_MESSAGE_BYTES, PREVIEW_WS_SERVE_LIMITS } = await import('../../edge/src/guestWebSocket');
+const { PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES, PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES, PREVIEW_WS_SERVE_LIMITS } = await import('../../edge/src/guestWebSocket');
 
 const MiB = 1024 * 1024;
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -30,7 +30,7 @@ const guest = Bun.serve({
     message(ws, m) {
       const s = String(m);
       if (s.startsWith('send:')) { ws.send(BIG); for (let i = 0; i < Number(s.slice(5)); i++) ws.send(`after-${i}`); return; }
-      if (s === 'over') { ws.send('y'.repeat(PREVIEW_WS_MAX_MESSAGE_BYTES + 1)); return; }
+      if (s === 'over') { ws.send('y'.repeat(PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES + 1)); return; }
       ws.send(s.length > 1024 ? `sha:${sha(s)}` : `echo:${s}`);
     },
     close(_ws, code) { guestCloses.push(code); },
@@ -92,12 +92,13 @@ test('a 40 MiB guest message reaches the client intact, and the messages behind 
   c.ws.close(1000);
 }, 30_000);
 
-test('a 40 MiB client message reaches the guest intact, and the one behind it too', async () => {
+test('a client message up to 16 MiB reaches the guest intact, and the one behind it too', async () => {
   const c = await connect();
-  c.ws.send(BIG);
+  const atCap = BIG.slice(0, PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES);
+  c.ws.send(atCap);
   c.ws.send('next');
   await until(() => c.messages.length >= 2);
-  expect(c.messages).toEqual([`sha:${sha(BIG)}`, 'echo:next']);
+  expect(c.messages).toEqual([`sha:${sha(atCap)}`, 'echo:next']);
   c.ws.close(1000);
 }, 30_000);
 
@@ -110,10 +111,10 @@ test('a guest message over the cap closes the client with 1009 instead of hangin
   expect(c.messages).toEqual([]);
 }, 30_000);
 
-test('a client message over the cap closes the socket and the guest leg instead of hanging', async () => {
+test('a 40 MiB client message closes the socket and the guest leg instead of hanging', async () => {
   const c = await connect();
   const before = guestCloses.length;
-  c.ws.send('z'.repeat(PREVIEW_WS_MAX_MESSAGE_BYTES + 1));
+  c.ws.send(BIG);
   const r = await Promise.race([c.closed, Bun.sleep(20_000).then(() => null)]);
   // Bun.serve drops a connection whose message is over maxPayloadLength without a close frame.
   expect(r?.code).toBe(1006);

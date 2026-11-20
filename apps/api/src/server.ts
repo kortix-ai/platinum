@@ -3839,8 +3839,8 @@ const server = Bun.serve(scopeServe({
   }),
   websocket: {
     // One config for every socket this server upgrades: the preview relay's
-    // message size and send buffer (guestWebSocket.ts says why). A terminal
-    // still refuses a message over its 8 MiB backlog with 1013 (terminalUpstream.ts).
+    // client message size (Bun's 16 MiB) and send buffer, made explicit
+    // (guestWebSocket.ts says why).
     ...PREVIEW_WS_SERVE_LIMITS,
     async open(ws) {
       liveWS.add(ws);
