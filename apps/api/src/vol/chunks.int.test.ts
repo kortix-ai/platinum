@@ -515,8 +515,9 @@ dbTest('a filter scan reads every chunk of the orgs it asks for, and none of the
   const a = await bulkOrg(), b = await bulkOrg(), c = await bulkOrg();
   const sa = Array.from({ length: 30 }, (_, i) => sha(`scan-a-${i}`));
   const sb = Array.from({ length: 7 }, (_, i) => sha(`scan-b-${i}`));
-  await reported(a, 'vc_sa', sa.map((x) => ref(x, sha('scan-pack-a'))));
-  await reported(b, 'vc_sb', sb.map((x) => ref(x, sha('scan-pack-b'))));
+  // Each in a pack of its own: the catalog keeps a pack's anchor (catalogKeep).
+  await reported(a, 'vc_sa', sa.map((x, i) => ref(x, sha(`scan-pack-a-${i}`))));
+  await reported(b, 'vc_sb', sb.map((x, i) => ref(x, sha(`scan-pack-b-${i}`))));
   await reported(c, 'vc_sc', [ref(sha('scan-c'), sha('scan-pack-c'))]);
   const pages = await chunkFilterSource.pages();
   const got = await chunkFilterSource.scan([a, b], 0, pages + 1);
