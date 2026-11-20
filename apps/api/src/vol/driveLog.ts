@@ -728,7 +728,7 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
          WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId}
            AND m.unmounted_at IS NULL AND m.state = 'mounted'
            AND m.sub_path = '' AND m.mount_path <> '/'
-           AND m.share_effective IS DISTINCT FROM 'node'
+           AND m.share_effective IS DISTINCT FROM 'node' AND m.pinned_commit_id IS NULL
            AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
            AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
            AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
@@ -902,7 +902,7 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
        WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId}
          AND m.unmounted_at IS NULL AND m.state = 'mounted'
          AND m.sub_path = '' AND m.mount_path <> '/'
-         AND m.share_effective IS DISTINCT FROM 'node'
+         AND m.share_effective IS DISTINCT FROM 'node' AND m.pinned_commit_id IS NULL
          AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
          AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
          AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
@@ -945,7 +945,7 @@ export async function drainDriveLog(): Promise<number> {
         JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
        WHERE m.unmounted_at IS NULL AND m.state = 'mounted' AND m.drive_log_read_seq IS NOT NULL
          AND m.sub_path = '' AND m.mount_path <> '/'
-         AND m.share_effective IS DISTINCT FROM 'node'
+         AND m.share_effective IS DISTINCT FROM 'node' AND m.pinned_commit_id IS NULL
          AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
          AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
          AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
