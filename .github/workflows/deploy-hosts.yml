@@ -535,6 +535,9 @@ jobs:
           # A Production host without the fleet's host.env profile is refused before it is
           # touched (deploy-hosts.sh fleet profile gate; node-7, 2026-11-04). Dev and staging warn.
           PT_FLEET_PROFILE_GATE: ${{ (github.event_name == 'workflow_dispatch' && inputs.environment == 'Production') && 'enforce' || 'warn' }}
+          # Post-roll soak per host (deploy-hosts.sh): a kernel soft lockup or a dead agent within 300 s of
+          # the gate stops the roll at that host (node-4 locked up 3 min after its gate on 2026-11-18).
+          PT_ROLL_SOAK_S: ${{ (github.event_name == 'workflow_dispatch' && inputs.environment == 'Production') && '300' || '0' }}
           PT_CAS_CODEC: ${{ vars.PT_CAS_CODEC }}
           # Live resize headroom for new cold boots: off | root | all, and its
           # ceilings (infra/scripts/apply-host-live-resize-env.sh). Per lane.

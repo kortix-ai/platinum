@@ -633,6 +633,31 @@ for H in "${HOSTS[@]}"; do
     # POST, how many ended by a stop/delete/archive/transfer command for that
     # very sandbox in JOURNAL (excused) and how many did not (lost, lost_ids).
     vm_lost() { lost=0; excused=0; lost_ids=''; for s in \$1; do printf '%s\n' \"\$2\" | grep -qxF \"\$s\" && continue; why=''; for op in stop delete archive transfer; do if printf '%s\n' \"\$3\" | grep -qF \"op=sandbox.\$op sbx=\$s\"; then why=\$op; break; fi; done; if [ -n \"\$why\" ]; then excused=\$((excused + 1)); else lost=\$((lost + 1)); lost_ids=\"\$lost_ids \$s\"; fi; done; }
+    # ── writeback guard (2026-11-18, node-4) ──────────────────────────────
+    # On kernel 6.8.0-88 a restart's cgroup teardown hands the agent cgroup's
+    # inodes to the parent writeback domain (inode_switch_wbs_work_fn). On
+    # node-4 that work spun in _raw_spin_lock from 3 min after its 18:12 roll
+    # until 18:30: 119 soft lockups, sshd dead at the banner, ~21 sandboxes
+    # unreachable. Before the restart: flush dirty pages and wait (bounded)
+    # for the dirty+writeback backlog to drain, then reclaim the agent
+    # cgroup's page cache, so fewer inodes switch domains at teardown. A
+    # backlog that will not drain refuses the restart: nothing was touched.
+    wbg_max_kb=${PT_ROLL_MAX_DIRTY_KB:-1048576}
+    wbg_dying=\$(awk '/^nr_dying_descendants/ {print \$2}' /sys/fs/cgroup/cgroup.stat 2>/dev/null)
+    sudo sync
+    for wbg_i in \$(seq 1 30); do
+      wbg_kb=\$(awk '/^(Dirty|Writeback):/ {s+=\$2} END {print s+0}' /proc/meminfo)
+      [ \"\$wbg_kb\" -le \"\$wbg_max_kb\" ] && break
+      if [ \"\$wbg_i\" -eq 30 ]; then
+        echo \"    GATE FAIL: dirty+writeback still \${wbg_kb} kB after 5 min (limit \${wbg_max_kb} kB): a restart now risks the 6.8.0-88 writeback soft lockup\"; exit 27
+      fi
+      echo \"    writeback guard: waiting, dirty+writeback \${wbg_kb} kB > \${wbg_max_kb} kB\"
+      sudo sync; sleep 10
+    done
+    if [ -n \"\$agent_cg\" ] && [ -e \"/sys/fs/cgroup\$agent_cg/memory.reclaim\" ]; then
+      echo 1G | sudo tee \"/sys/fs/cgroup\$agent_cg/memory.reclaim\" >/dev/null 2>&1 || true
+    fi
+    echo \"    writeback guard: dirty+writeback \${wbg_kb} kB, dying memcgs \${wbg_dying:-?}, agent cgroup page cache reclaimed\"
     restart_epoch=\$(date +%s)
     pre_ch=\$(ch_pids | grep -c . || true)
     pre_vms=\$(live_vms)
@@ -874,6 +899,30 @@ for H in "${HOSTS[@]}"; do
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
   " || abort "$H failed health gate (ssh/gate exit non-zero)"
   ok "$H rolled and gated healthy"
+  # ── post-roll soak (2026-11-18, node-4) ──────────────────────────────────
+  # node-4 gated healthy at 18:12 and locked up at 18:15 (kernel soft lockups
+  # in inode_switch_wbs_work_fn), after the roll had moved on. A lockup after
+  # the gate must stop the roll at that host, not spread to the fleet.
+  # PT_ROLL_SOAK_S (Production: 300 from deploy-hosts.yml; 0 = off) watches
+  # the kernel log for a soft lockup and the agent for staying active. An ssh
+  # that hangs counts as a lockup: sshd dies at the banner in this failure.
+  soak_s=${PT_ROLL_SOAK_S:-0}
+  if [ "$soak_s" -gt 0 ]; then
+    log "$H: post-roll soak ${soak_s}s (kernel soft lockup watch)"
+    timeout $((soak_s + 120)) ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$H" "
+      t0=\$(date +%s); end=\$((t0 + $soak_s))
+      while [ \$(date +%s) -lt \$end ]; do
+        if sudo journalctl -k --since \"@\$t0\" --no-pager -o cat 2>/dev/null | grep -qE 'soft lockup|blocked for more than'; then
+          sudo journalctl -k --since \"@\$t0\" --no-pager -o cat 2>/dev/null | grep -E 'soft lockup|blocked for more than' | head -3
+          echo '    SOAK FAIL: kernel soft lockup / hung task after the roll'; exit 31
+        fi
+        sudo systemctl is-active --quiet platinum-host-agent || { echo '    SOAK FAIL: platinum-host-agent not active'; exit 32; }
+        sleep 15
+      done
+      echo '    soak: no soft lockup, agent active'
+    " || abort "$H: soft lockup, agent down or lost contact during the ${soak_s}s post-roll soak - roll stopped at this host"
+    ok "$H soak clean"
+  fi
   echo
 done
 
