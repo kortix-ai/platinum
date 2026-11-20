@@ -2,7 +2,7 @@
 // mounts only on a host that reads chunked blocks, and its mounts are told
 // the format and get no write-behind.
 import { describe, expect, test } from 'bun:test';
-import { explicitCommitMount, hostChunkV, hostMeetsVol, mountPlacement, mountPolicy, volMountPayload, VOL_CHUNK_READ_V } from './mounts';
+import { explicitCommitMount, hostChunkV, hostMeetsVol, mountPlacement, mountPlacementForRows, mountPolicy, SHAREDFS_HOST_V, volMountPayload, VOL_CHUNK_READ_V } from './mounts';
 import { ChunkClaimBody, ChunkStoredBody } from './chunks';
 import { capacityShortfall, noCapacityMessage } from '../scheduler';
 
@@ -44,6 +44,25 @@ describe('format 2 placement', () => {
     // A pinned create was judged on its one host: the message says so.
     expect(noCapacityMessage('ram', true)).toBe('no capacity: not enough free memory (RAM) on the host this template is pinned to');
     expect(noCapacityMessage(null, true)).toBe('no capacity');
+  });
+});
+
+describe('shared-volume placement', () => {
+  const sfs = (optional = false) => ({ vol: { storageConfigFingerprint: 'f'.repeat(64), volFormat: 2, fsType: 'sharedfs' } as any, sharedfs: true as const, optional });
+
+  test('a required shared-volume mount needs a host that reports sharedfsV; an optional one does not', () => {
+    expect(mountPlacement([sfs()]).minSharedfsV).toBe(SHAREDFS_HOST_V);
+    expect(mountPlacement([sfs(true)]).minSharedfsV).toBeUndefined();
+    expect(mountPlacement([vol(2)]).minSharedfsV).toBeUndefined();
+    expect(mountPlacementForRows([{ fp: null, format: 2, sfs: true }]).minSharedfsV).toBe(SHAREDFS_HOST_V);
+    expect(mountPlacementForRows([{ fp: null, format: 2, sfs: false }]).minSharedfsV).toBeUndefined();
+  });
+
+  test('hostMeetsVol refuses a host without the shared-volume client for a required mount', () => {
+    const need = mountPlacement([sfs()]);
+    expect(hostMeetsVol(host(1), need)).toBe(false);
+    expect(hostMeetsVol({ ...host(1), metadata: { volChunkV: 1, sharedfsV: 1 } }, need)).toBe(true);
+    expect(hostMeetsVol(host(1), mountPlacement([sfs(true)]))).toBe(true);
   });
 });
 

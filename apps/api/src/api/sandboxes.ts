@@ -152,6 +152,7 @@ import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
+import { sharedfsServed } from '../vol/sharedfs';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
@@ -4801,7 +4802,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     let heldMounts: HeldMount[] = [];
     // The mounts of the attempt that committed (writeCreateMounts may hold optional ones).
     let cm = null as CreateMounts | null;
-    let mountNeeds: { minVolV: number; volFingerprint: string | null; minVolChunkV?: number; preferHostIds?: string[] | null; preferYieldsAtRamLine?: boolean } = { minVolV: 0, volFingerprint: null };
+    let mountNeeds: { minVolV: number; volFingerprint: string | null; minVolChunkV?: number; minSharedfsV?: number; preferHostIds?: string[] | null; preferYieldsAtRamLine?: boolean } = { minVolV: 0, volFingerprint: null };
     // volumeAffinityHosts started beside the mounts' preparation (below).
     let earlyAffinity: { ids: string[]; hosts: ReturnType<typeof volumeAffinityHosts> } | null = null;
     if (mountSpecs.length) {
@@ -6298,6 +6299,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     if (outcome.kind === 'no_capacity') {
+      // A required shared-volume mount places only on a host that serves
+      // shared volumes (scheduler volGate). With none live the answer is the
+      // one a shared-volume create gets (api/volumes.ts), not "capacity".
+      if (mountNeeds.minSharedfsV && !(await sharedfsServed(db))) {
+        return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or mount it with "required": false',
+          { retryable: true, retry_after: 30 });
+      }
       // Record which ready hosts were skipped and why. "no capacity" is the
       // same answer whether the fleet is full or a healthy host is cordoned,
       // and the second case sends an operator looking for a resource problem
