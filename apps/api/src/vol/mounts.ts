@@ -3,7 +3,7 @@
 // VolMount payload hosts receive, and the mount rows' life cycle as commands
 // complete and sandboxes stop, start and die (contract sections 2.3, 4.4, 5).
 
-import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, ne, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
 import { startQuery } from '../db/startQuery';
 import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from './bootImageOpening';
@@ -1509,8 +1509,15 @@ async function volumeFlushing(vol: { id: string; name: string }, left: Departing
   });
 }
 
-/** What a host needs to mount a set of volumes (scheduler.ts volGate). */
-type VolNeeds = { minVolV: number; volFingerprint: string | null; minVolChunkV?: number };
+/**
+ * What a host needs to mount a set of volumes (scheduler.ts volGate).
+ * minSharedfsV: a required mount of a shared volume needs a host whose
+ * heartbeat sharedfsV is at least this (vol/sharedfs.ts hostSharedfsV).
+ */
+type VolNeeds = { minVolV: number; volFingerprint: string | null; minVolChunkV?: number; minSharedfsV?: number };
+
+/** The sharedfsV a host needs to serve a required shared-volume mount. */
+export const SHAREDFS_HOST_V = 1;
 
 /** A host that reads format 2 (chunked) blocks advertises volChunkV >= this. */
 export const VOL_CHUNK_READ_V = 1;
@@ -1530,8 +1537,11 @@ export function hostChunkV(host: { metadata?: unknown } | null | undefined): num
  * Hosts a sandbox with these mounts may land on: vol_v >= 1 and the volumes'
  * object store, and one that reads chunked blocks when any is format 2.
  */
-export function mountPlacement(prepared: Array<{ vol: VolumeRecord; behindHead?: boolean }>): VolNeeds {
+export function mountPlacement(prepared: Array<{ vol: VolumeRecord; behindHead?: boolean; sharedfs?: true; optional?: boolean }>): VolNeeds {
   if (!prepared.length) return { minVolV: 0, volFingerprint: null };
+  // A required shared-volume mount boots only on a host running the client
+  // (sharedfsBootEntry); an optional one is skipped elsewhere, never refused.
+  const sfs = prepared.some((p) => (p.sharedfs || isSharedfs(p.vol)) && !p.optional);
   const fps = new Set(prepared.map((p) => p.vol.storageConfigFingerprint ?? ''));
   if (fps.size > 1) throw new VolConflict(409, 'conflict', 'the requested volumes live on different object stores and cannot be mounted together');
   const fp = [...fps][0] || null;
@@ -1539,7 +1549,7 @@ export function mountPlacement(prepared: Array<{ vol: VolumeRecord; behindHead?:
   // A mount that opens behind its head needs a host that runs volume.sync,
   // or it would stay behind.
   const minVolV = prepared.some((p) => p.behindHead) ? DRIVE_SYNC_MIN_VOL_V : 1;
-  return { minVolV, volFingerprint: fp, ...(minChunkV ? { minVolChunkV: minChunkV } : {}) };
+  return { minVolV, volFingerprint: fp, ...(minChunkV ? { minVolChunkV: minChunkV } : {}), ...(sfs ? { minSharedfsV: SHAREDFS_HOST_V } : {}) };
 }
 
 /**
@@ -1573,6 +1583,7 @@ export function replicaHostCap(): number {
 function affinitySnapshot(orgId: string, ids: string[]): SQL<VolumeAffinity> {
   return sql<VolumeAffinity>`(WITH eligible AS (
     SELECT id FROM volumes WHERE org_id = ${orgId} AND driver = 'vold' AND deleted_at IS NULL
+      AND fs_type <> 'sharedfs' -- served from any host: no locality (volumeAffinityHosts)
       AND id = ANY(string_to_array(${ids.join(',')}::text, ','))
   ), live AS (
     SELECT r.id, r.host_id, r.updated_at FROM volume_node_replicas r
@@ -1596,9 +1607,15 @@ function affinitySnapshot(orgId: string, ids: string[]): SQL<VolumeAffinity> {
         ORDER BY m.updated_at DESC LIMIT 1), '[]'::jsonb) END))`;
 }
 
-export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string } }>, ex: Tx = db): Promise<VolumeAffinity> {
-  if (!prepared.length) return { preferHostIds: [], fullReplicaHostIds: [] };
-  const ids = [...new Set(prepared.map((p) => p.vol.id))];
+export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string; fsType?: string | null }; sharedfs?: true }>, ex: Tx = db): Promise<VolumeAffinity> {
+  // A shared volume is served from any host that runs the client: it has no
+  // home, no replica and no warm blocks, so it adds no preference. Known
+  // shared ones are dropped here; ids passed bare are dropped by the reads
+  // below (blockIds), which only ever see block volumes.
+  const known = prepared.filter((p) => !p.sharedfs && !isSharedfs(p.vol));
+  if (!known.length) return { preferHostIds: [], fullReplicaHostIds: [] };
+  const ids = [...new Set(known.map((p) => p.vol.id))];
+  const blockIds = ex.select({ id: volumes.id }).from(volumes).where(and(inArray(volumes.id, ids), ne(volumes.fsType, 'sharedfs')));
   const cap = replicaHostCap();
   // The newest host the volumes were mounted on, read beside the replicas:
   // with no live replica (the usual case) it is the answer, and waiting for
@@ -1607,13 +1624,13 @@ export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string } 
   // .then() runs a drizzle query each time it is called: settle it ONCE, into a
   // plain promise, or the catch below and the await further down send it twice.
   const lastHost = (excluded: string[]): Promise<Array<{ hostId: string | null }>> => ex.select({ hostId: volumeMounts.hostId }).from(volumeMounts)
-    .where(and(inArray(volumeMounts.volumeId, ids), isNotNull(volumeMounts.hostId),
+    .where(and(inArray(volumeMounts.volumeId, blockIds), isNotNull(volumeMounts.hostId),
       ...(excluded.length ? [notInArray(volumeMounts.hostId, excluded)] : [])))
     .orderBy(desc(volumeMounts.updatedAt)).limit(1).then((rows: Array<{ hostId: string | null }>) => rows);
   const lastAnyHost = lastHost([]);
   lastAnyHost.catch(() => {});
   const live: Array<{ id: string; hostId: string }> = await ex.select({ id: volumeNodeReplicas.id, hostId: volumeNodeReplicas.hostId }).from(volumeNodeReplicas)
-    .where(and(inArray(volumeNodeReplicas.volumeId, ids), inArray(volumeNodeReplicas.state, ['opening', 'open']), isNull(volumeNodeReplicas.closedAt)))
+    .where(and(inArray(volumeNodeReplicas.volumeId, blockIds), inArray(volumeNodeReplicas.state, ['opening', 'open']), isNull(volumeNodeReplicas.closedAt)))
     .orderBy(desc(volumeNodeReplicas.updatedAt)).limit(64);
   // Live attachments per replica, counted apart: a correlated count inside
   // the select above bound its columns to the inner volume_mounts row.
@@ -1640,21 +1657,25 @@ export async function volumeAffinityHost(prepared: Array<{ vol: { id: string } }
 
 /** The same requirement for an existing sandbox, from its live mount rows. */
 export async function sandboxMountPlacement(sandboxId: string, ex: Tx = db): Promise<VolNeeds> {
-  const rows = await ex.select({ fp: volumes.storageConfigFingerprint, format: volumes.volFormat }).from(volumeMounts)
+  const rows = await ex.select({ fp: volumes.storageConfigFingerprint, format: volumes.volFormat,
+    sfs: sql<boolean>`(${volumes.fsType} = 'sharedfs' AND ${volumeMounts.required})` }).from(volumeMounts)
     .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
     .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt))).limit(MAX_MOUNTS_PER_SANDBOX);
   return mountPlacementForRows(rows);
 }
 
 /** Shared by the ordinary read and the ordered resident START batch. */
-export function mountPlacementForRows(rows: Array<{ fp: string | null; format: number | null }>): VolNeeds {
+/** `sfs`: a required mount of a shared volume among the volume's rows. */
+export function mountPlacementForRows(rows: Array<{ fp: string | null; format: number | null; sfs?: boolean | null }>): VolNeeds {
   if (!rows.length) return { minVolV: 0, volFingerprint: null };
   const minChunkV = minChunkVFor(rows.map((r: { format: number | null }) => volumeFormat({ volFormat: r.format })));
-  return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null, ...(minChunkV ? { minVolChunkV: minChunkV } : {}) };
+  const sfs = rows.some((r) => r.sfs === true);
+  return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null, ...(minChunkV ? { minVolChunkV: minChunkV } : {}), ...(sfs ? { minSharedfsV: SHAREDFS_HOST_V } : {}) };
 }
 
 /** Does an already-chosen host satisfy a sandbox's mount requirement? */
 export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?: string | null; metadata?: unknown } | null | undefined, needs: VolNeeds): boolean {
+  if ((needs.minSharedfsV ?? 0) > 0 && hostSharedfsV(host) < needs.minSharedfsV!) return false;
   if (needs.minVolV <= 0) return true;
   if ((needs.minVolChunkV ?? 0) > 0 && hostChunkV(host) < needs.minVolChunkV!) return false;
   return !!host && Number(host.volV ?? 0) >= needs.minVolV && (!needs.volFingerprint || host.volConfigFingerprint === needs.volFingerprint);
@@ -2439,8 +2460,9 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     if (row.state === 'unmounting') continue;
     if (row.shareEffective === 'node' && vinfo?.fsType === 'sharedfs') {
       // A shared volume: always a share, from this host's client mount.
-      // TODO(sharedfs): the scheduler does not yet prefer hosts that report
-      // sharedfsV; a sandbox placed on one that does not is refused here.
+      // Placement only picks hosts that report sharedfsV for a required one
+      // (mountPlacement minSharedfsV); this is the backstop for a host that
+      // stopped reporting it after placement.
       if (hostSharedfsV(await hostMetadata(ex, hostId)) < 1) {
         if (row.required === false) continue; // optional: the boot goes on without it
         throw new VolConflict(503, 'sharedfs_unavailable', `host ${hostId} does not run the shared-volume client`, { volume: row.volumeId, retry_after: 5 });
@@ -3118,10 +3140,14 @@ export async function hostCanMount(hostId: string, fingerprint: string | null): 
 }
 
 /** What hostCanMount reads of a host, read once by a caller that also needs its volV. */
-type HostVolFacts = { volV: number; fp: string | null } | null;
+type HostVolFacts = { volV: number; fp: string | null; sharedfsV?: number } | null;
 export async function hostVolFacts(hostId: string): Promise<HostVolFacts> {
-  const [h] = await db.select({ volV: hosts.volV, fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
-  return h ? { volV: Number(h.volV ?? 0), fp: h.fp ?? null } : null;
+  const [h] = await db.select({ volV: hosts.volV, fp: hosts.volConfigFingerprint, metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+  return h ? { volV: Number(h.volV ?? 0), fp: h.fp ?? null, sharedfsV: hostSharedfsV(h) } : null;
+}
+/** The host serves shared volumes (heartbeat sharedfsV, as placement's volGate reads it). */
+export function hostServesSharedfs(h: HostVolFacts): boolean {
+  return !!h && (h.sharedfsV ?? 0) >= SHAREDFS_HOST_V;
 }
 export function hostMountsWith(h: HostVolFacts, fingerprint: string | null): boolean {
   return !!h && h.volV >= 1 && (!fingerprint || h.fp === fingerprint);

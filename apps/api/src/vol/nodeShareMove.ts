@@ -63,10 +63,21 @@ export class MoveRefused extends Error {
 
 // ── reads ─────────────────────────────────────────────────────────────────
 
-/** A sandbox's live node attachments (share_effective node). */
+/**
+ * A shared volume's mount rides share_effective node too, but it is served by
+ * the client on whichever host the sandbox runs: no replica, no home, nothing
+ * to follow. The reads below leave it out, so it neither pins a sandbox nor
+ * asks a move for what a block node attachment needs; placement gates it on
+ * the target's sharedfsV instead (mounts.ts mountPlacement).
+ */
+const notSharedfs = (m: 'm' | null) => m
+  ? sql`NOT EXISTS (SELECT 1 FROM ${volumes} sv WHERE sv.id = m.volume_id AND sv.fs_type = 'sharedfs')`
+  : sql`NOT EXISTS (SELECT 1 FROM ${volumes} sv WHERE sv.id = ${volumeMounts.volumeId} AND sv.fs_type = 'sharedfs')`;
+
+/** A sandbox's live node attachments of block volumes (share_effective node). */
 export async function nodeAttachmentsOf(sandboxId: string, ex: Tx = db): Promise<MountRow[]> {
   return ex.select().from(volumeMounts)
-    .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt), eq(volumeMounts.shareEffective, 'node')));
+    .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt), eq(volumeMounts.shareEffective, 'node'), notSharedfs(null)));
 }
 
 /**
@@ -156,7 +167,7 @@ export async function startMountPins(sandboxId: string, sourceHostId: string | n
                 'id', m.id, 'state', m.state, 'dirty', m.dirty_bytes, 'unsaved', m.unsaved_since IS NOT NULL,
                 'updated_ms', floor(extract(epoch FROM m.updated_at) * 1000), 'node', m.share_effective = 'node')), '[]'::json)
          FROM ${volumeMounts} m
-        WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL) AS mounts,
+        WHERE m.sandbox_id = ${sandboxId} AND m.unmounted_at IS NULL AND ${notSharedfs('m')}) AS mounts,
       (SELECT floor(extract(epoch FROM h.last_heartbeat) * 1000) FROM ${hosts} h WHERE h.id = ${sourceHostId}) AS beat_ms,
       (SELECT h.metadata->'volUnflushed' FROM ${hosts} h WHERE h.id = ${sourceHostId}) AS unflushed
   `) as unknown as Array<{ mounts: unknown; beat_ms: string | number | null; unflushed: unknown }>;
