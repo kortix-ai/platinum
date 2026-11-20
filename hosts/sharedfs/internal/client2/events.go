@@ -316,13 +316,16 @@ type notifier struct {
 	cond *sync.Cond
 	q    []ntask
 	hold bool // tests: the kernel invalidations queue up (a busy notifier)
+	// attrQ counts, per inode, the queued invalidations of its kernel
+	// attributes (content, attrs) not delivered yet (queued)
+	attrQ map[uint64]int
 	// watch replay (-notify): setxattr(user.pt.notify) through the mount so
 	// the kernel raises IN_ATTRIB for inotify watchers of remote changes.
 	wq chan string
 }
 
 func newNotifier(c *Client) *notifier {
-	n := &notifier{c: c, wq: make(chan string, 8192)}
+	n := &notifier{c: c, wq: make(chan string, 8192), attrQ: map[uint64]int{}}
 	n.cond = sync.NewCond(&n.mu)
 	return n
 }
@@ -352,7 +355,31 @@ func (n *notifier) push(t ntask) {
 	}
 	n.mu.Lock()
 	n.q = append(n.q, t)
+	if t.kind == 2 || t.kind == 4 {
+		n.attrQ[t.ino]++
+	}
 	n.cond.Signal()
+	n.mu.Unlock()
+}
+
+// queued says an invalidation of ino's kernel attributes is queued and not
+// delivered yet: what the kernel holds of them may be older than the
+// caches (an event applied them, its invalidation is behind others).
+func (n *notifier) queued(ino uint64) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.attrQ[ino] > 0
+}
+
+// delivered: t reached the kernel.
+func (n *notifier) delivered(t ntask) {
+	if t.kind != 2 && t.kind != 4 {
+		return
+	}
+	n.mu.Lock()
+	if n.attrQ[t.ino]--; n.attrQ[t.ino] <= 0 {
+		delete(n.attrQ, t.ino)
+	}
 	n.mu.Unlock()
 }
 
@@ -391,6 +418,7 @@ func (n *notifier) run() {
 		for _, t := range q {
 			kn := c.knode(t.ino)
 			if kn == nil {
+				n.delivered(t)
 				continue
 			}
 			switch t.kind {
@@ -416,6 +444,7 @@ func (n *notifier) run() {
 			case 5: // drop a cold dentry (cachebudget.go): no watch replay
 				kn.NotifyEntry(t.name)
 			}
+			n.delivered(t)
 		}
 	}
 }

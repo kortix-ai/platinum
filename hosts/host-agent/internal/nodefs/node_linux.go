@@ -383,7 +383,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	var errno syscall.Errno
 	for try := 0; ; try++ {
 		var again bool
-		errno = n.withNamed(ctx, func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno {
+		errno = n.withNamedAt(r, ctx, func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno {
 			// Only regular files are opened for I/O on the host. The guest
 			// kernel serves FIFOs and device nodes itself and never sends
 			// OPEN for them; a hostile guest that does must not get the host
@@ -403,7 +403,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 				// itself in one step instead, so what opens is the file the
 				// name holds now, as a local open by name would.
 				var nst syscall.Stat_t
-				hfd, err = n.openByName(flags, &nst)
+				hfd, err = n.openByNameAt(r, flags, &nst)
 				if err == unix.ESTALE || err == unix.ENOENT {
 					again = true // gone or replaced inside the open too: resolve again
 					return syscall.ESTALE
@@ -446,14 +446,12 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	return fh, openReplyFlags(flags, keep), 0
 }
 
-// openByName opens n's path on the host in one step (for when the inode it
-// resolved to could no longer be opened), filling st. Only a regular file
+// openByNameAt opens n's path from the root r in one step (for when the
+// inode it resolved to could no longer be opened), filling st. Only a regular file
 // is kept: it opens O_NONBLOCK so a FIFO put under the name meanwhile
 // cannot block, checks the type, and then clears O_NONBLOCK if the guest
 // did not ask for it. Device nodes cannot be made in a share (Mknod).
-func (n *node) openByName(flags uint32, st *syscall.Stat_t) (int, error) {
-	r := n.s.rootGet()
-	defer r.put()
+func (n *node) openByNameAt(r *rootRef, flags uint32, st *syscall.Stat_t) (int, error) {
 	fd, err := unix.Openat2(r.fd, n.rel(), &unix.OpenHow{
 		Flags:   uint64(hostOpenFlags(flags) | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY),
 		Resolve: resolveFlags,
@@ -497,11 +495,16 @@ const openRetries = 16
 // n: reads, writes and fstat go to its host fd (Getattr answers from the
 // open handle once n's path no longer names n).
 func (n *node) withNamed(ctx context.Context, fn func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno) syscall.Errno {
-	if n.IsRoot() {
-		return n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno { return fn(fd, st, false) })
-	}
 	r := n.s.rootGet()
 	defer r.put()
+	return n.withNamedAt(r, ctx, fn)
+}
+
+// withNamedAt is withNamed resolving from the root r (held by the caller).
+func (n *node) withNamedAt(r *rootRef, ctx context.Context, fn func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno) syscall.Errno {
+	if n.IsRoot() {
+		return n.withFdAt(r, true, func(fd int, st *syscall.Stat_t) syscall.Errno { return fn(fd, st, false) })
+	}
 	fd, err := unix.Openat2(r.fd, n.rel(), &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
 		Resolve: resolveFlags,
@@ -692,7 +695,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	var fh *file
 	r := n.s.rootGet() // until the handle is in the table (Open)
 	defer r.put()
-	errno := n.withFd(func(dfd int, dst *syscall.Stat_t) syscall.Errno {
+	errno := n.withFdAt(r, true, func(dfd int, dst *syscall.Stat_t) syscall.Errno {
 		if dst.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 			return syscall.ENOTDIR
 		}
@@ -907,7 +910,7 @@ func (n *node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, 
 	var fuseFlags uint32
 	r := n.s.rootGet() // until the stream is in the table (Open)
 	defer r.put()
-	errno := n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+	errno := n.withFdAt(r, true, func(fd int, st *syscall.Stat_t) syscall.Errno {
 		if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 			return syscall.ENOTDIR
 		}

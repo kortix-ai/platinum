@@ -666,6 +666,20 @@ func (fd *fileData) read(dest []byte, off int64) (int, error) {
 		if err := fd.ensureCurrent(); err != nil {
 			return 0, err
 		}
+		if fd.have && !fd.isDirty() && off+int64(len(dest)) > fd.size {
+			// A read past our size. This mount may have answered a newer
+			// version's attributes already (the stream applied it to the
+			// inode cache, and its observe here is a moment behind; a
+			// lookup brought it): the kernel then reads up to that size,
+			// and a short answer here would be filled with zeros as far
+			// as the size it was told. Read as of that version.
+			if in := fd.c.cachedInode(fd.ino); in != nil && in.Type == "f" && in.Ver > fd.ver {
+				fd.observe(in)
+				if err := fd.ensureCurrent(); err != nil {
+					return 0, err
+				}
+			}
+		}
 		if off >= fd.size {
 			return 0, nil
 		}

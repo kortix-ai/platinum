@@ -479,7 +479,12 @@ func (n *node) prepFile(fd *fileData, open bool) syscall.Errno {
 	if errno != 0 {
 		return stale(errno)
 	}
-	if pv := n.pageVer.Load(); open && ((before != 0 && in.Ver != before) || (pv != 0 && pv != in.Ver)) {
+	// The same when the version is the one cached but its invalidation is
+	// still queued (the stream applied another mount's change before this
+	// open; the notifier has not told the kernel yet): the kernel's
+	// attributes are from before it, and its fstat and reads would stop at
+	// the old size.
+	if pv := n.pageVer.Load(); open && ((before != 0 && in.Ver != before) || (pv != 0 && pv != in.Ver) || c.notif.queued(n.ino)) {
 		n.NotifyContent(-1, 0) // attrs only, synchronous: the kernel asks again at the read
 	}
 	fd.observe(in)

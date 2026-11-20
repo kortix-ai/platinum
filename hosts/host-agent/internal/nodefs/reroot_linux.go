@@ -13,13 +13,22 @@ package nodefs
 //   - every open file is moved: once no op is running on its host fd
 //     (file.io), the old fd is closed, which flushes what was written
 //     through it on the old mount (FUSE FLUSH; the old client publishes),
-//     and its next use opens it again by path on the new mount. Close
-//     before reopen is what makes the new mount's open see every byte the
-//     old one took (close-to-open between the two clients).
+//     and it is opened again by path on the new mount (or at its next use,
+//     if that fails). Close before reopen is what makes the new mount's
+//     open see every byte the old one took (close-to-open between the two
+//     clients), and that open also drops what the new mount's kernel
+//     cached of the file before the close.
 //   - a file the new mount cannot find by its path (unlinked while open, or
 //     replaced under its name) stays on its old fd: its data is reachable
 //     only there. The old mount keeps serving it until the guest closes it.
 //   - every directory stream is suspended and reopens at its offset.
+//   - until every session's files are moved, nothing resolves on the new
+//     root (rerootGate): an op that would open, stat or look up a file
+//     there waits. A file still open on the old mount may hold writes the
+//     old client acknowledged and has not published yet (it publishes them
+//     when the old fd closes), and an open on the new mount before that
+//     would see the file without them: a size behind what was written,
+//     and an empty tail.
 //
 // Locks taken through a moved file's old fd are released with it, as
 // after dormancy: a guest that held one must assume it lost it.
@@ -35,6 +44,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -76,9 +86,24 @@ func (r *rootRef) put() {
 	}
 }
 
+// rerootGate holds the ops of the sessions a Reroot is moving until their
+// open files are off the old mount.
+type rerootGate struct {
+	open chan struct{}
+	once sync.Once
+}
+
+func (g *rerootGate) release() { g.once.Do(func() { close(g.open) }) }
+
 // rootGet takes a reference on the session's current root. Every op that
-// resolves a path holds one for as long as it uses the fd.
+// resolves a path holds one for as long as it uses the fd. While a Reroot
+// moves the session's files it waits for that first (rerootGate). An op
+// that already holds a root resolves from it (the *At variants), never
+// through rootGet again, so it cannot wait on a Reroot that waits for it.
 func (s *Session) rootGet() *rootRef {
+	if g := s.moving.Load(); g != nil {
+		<-g.open
+	}
 	for {
 		r := s.rootp.Load()
 		n := r.refs.Load()
@@ -221,7 +246,25 @@ func (h *Hub) Reroot(from, to string, wait time.Duration) (RerootStats, error) {
 		ref *rootRef
 	}
 	var swaps []swap
+	// The gate is up before any session's root is swapped and comes down
+	// once every session's files are moved: an open in one session must
+	// not see the new mount while another session's write is still only on
+	// the old one (a session that starts meanwhile waits too: newSession).
+	gate := &rerootGate{open: make(chan struct{})}
+	var gated []*Session
+	defer func() {
+		gate.release()
+		h.mu.Lock()
+		if h.moving[key] == gate {
+			delete(h.moving, key)
+		}
+		h.mu.Unlock()
+		for _, s := range gated {
+			s.moving.CompareAndSwap(gate, nil)
+		}
+	}()
 	h.mu.Lock()
+	h.moving[key] = gate
 	if to == key {
 		delete(h.served, key)
 	} else {
@@ -254,6 +297,16 @@ func (h *Hub) Reroot(from, to string, wait time.Duration) (RerootStats, error) {
 		swaps = append(swaps, swap{s, newRootRef(fd, dev)})
 	}
 
+	// The gate comes down gateMax after the swap at the latest, so a file
+	// whose old fd never comes free cannot hold every guest for ever.
+	gateMax := 2*wait + 5*time.Second
+	stuck := time.AfterFunc(gateMax, func() {
+		for _, w := range swaps {
+			w.s.opts.Logger.Printf("nodefs: session %x: reroot onto %s: files still moving after %v; serving the new mount", w.s.id, to, gateMax)
+		}
+		gate.release()
+	})
+	defer stuck.Stop()
 	var olds []*rootRef
 	for _, w := range swaps {
 		s := w.s
@@ -263,10 +316,12 @@ func (h *Hub) Reroot(from, to string, wait time.Duration) (RerootStats, error) {
 			w.ref.put()
 			continue
 		}
+		s.moving.Store(gate)
 		old := s.rootp.Swap(w.ref)
 		s.rootMu.Unlock()
 		old.put()
 		olds = append(olds, old)
+		gated = append(gated, s)
 		st.Sessions++
 	}
 	// Ops that resolved on an old root may still be opening files there:
@@ -280,18 +335,34 @@ func (h *Hub) Reroot(from, to string, wait time.Duration) (RerootStats, error) {
 			st.Lingering++
 		}
 	}
+	// Every moved file is closed on the old mount before any is opened on
+	// the new one: an open there sees what the old client published at
+	// those closes, so all of them must have happened (two handles of one
+	// file, in two sessions, close at different moments).
+	type reopen struct {
+		f *file
+		r *rootRef
+	}
+	var reopens []reopen
 	for _, w := range swaps {
 		moved, kept, dirs := w.s.rehomeFiles(w.ref)
-		st.Moved += moved
+		st.Moved += len(moved)
 		st.Kept += kept
 		st.Dirs += dirs
+		for _, f := range moved {
+			reopens = append(reopens, reopen{f, w.ref})
+		}
+	}
+	for _, o := range reopens {
+		o.f.reopenMoved(o.r)
 	}
 	return st, nil
 }
 
-// rehomeFiles moves the session's open files and directory streams off
-// any root but r.
-func (s *Session) rehomeFiles(r *rootRef) (moved, kept, dirs int) {
+// rehomeFiles closes the session's open files on any root but r (the ones
+// it returns are to be opened on r: reopenMoved) and suspends its
+// directory streams.
+func (s *Session) rehomeFiles(r *rootRef) (moved []*file, kept, dirs int) {
 	s.filesMu.Lock()
 	files := make([]*file, 0, len(s.files))
 	for f := range s.files {
@@ -305,7 +376,7 @@ func (s *Session) rehomeFiles(r *rootRef) (moved, kept, dirs int) {
 	for _, f := range files {
 		switch f.rehome(r) {
 		case rehomeMoved:
-			moved++
+			moved = append(moved, f)
 		case rehomeKept:
 			kept++
 		}
@@ -323,11 +394,18 @@ const (
 	rehomeKept
 )
 
-// rehome closes f's host fd if it was opened through another root than r and f's
-// path names the same file on the session's (new) root, so its next use
-// reopens it there. It waits for the ops running on the old fd; the close
-// flushes what they wrote.
+// rehome closes f's host fd if it was opened through another root than r
+// and f's path names the same file on the session's (new) root. It waits
+// for the ops running on the old fd; the close flushes what they wrote.
+// Until the file is opened again (reopenMoved, or its next use) its ops
+// wait for the Reroot (host: rootGet).
 func (f *file) rehome(r *rootRef) int {
+	if f.cur.Load() == nil {
+		// Not open on any mount (suspended): its next use opens it on r.
+		// An op of it may be waiting for this Reroot in host(), holding
+		// f.io shared.
+		return rehomeNone
+	}
 	f.io.Lock()
 	defer f.io.Unlock()
 	f.mu.Lock()
@@ -336,7 +414,7 @@ func (f *file) rehome(r *rootRef) int {
 		f.mu.Unlock()
 		return rehomeNone
 	}
-	errno := f.n.withFdNote(false, func(fd int, st *syscall.Stat_t) syscall.Errno {
+	errno := f.n.withFdAt(r, false, func(fd int, st *syscall.Stat_t) syscall.Errno {
 		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 			return syscall.ESTALE
 		}
@@ -352,4 +430,19 @@ func (f *file) rehome(r *rootRef) int {
 	f.mu.Unlock()
 	h.lf.Release(context.Background())
 	return rehomeMoved
+}
+
+// reopenMoved opens a file rehome closed on the new root r, once every
+// moved file is closed on the old mount: the new client's open asks metad
+// for the version the old one published at those closes, and drops what
+// its kernel cached of the file before (rehome's path check looked it up
+// there, with the size from before the close). A stat by path after the
+// Reroot then sees every byte, not only the next use of this handle.
+// Failing here, the next use tries again (host).
+func (f *file) reopenMoved(r *rootRef) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cur.Load() == nil && !f.released && !f.gone {
+		f.reopenAt(r)
+	}
 }

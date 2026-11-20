@@ -22,64 +22,7 @@ import (
 //
 //	NODEFS_SHAREDFS_BIN=/path/to/sharedfs go test ./internal/nodefs -run Sharedfs
 func TestRerootOntoANewSharedfsClient(t *testing.T) {
-	bin := os.Getenv("NODEFS_SHAREDFS_BIN")
-	if bin == "" {
-		t.Skip("NODEFS_SHAREDFS_BIN is not set")
-	}
-	needFuse(t)
-	dir := t.TempDir()
-	ops, chunks := freeAddr(t), freeAddr(t)
-	metad := exec.Command(bin, "metad", "-kv", "mem", "-listen", ops, "-http", chunks,
-		"-chunks", filepath.Join(dir, "chunks"), "-fsync=false", "-allow", "any")
-	metad.Stdout, metad.Stderr = logFile(t, dir, "metad.log"), logFile(t, dir, "metad.log")
-	if err := metad.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { metad.Process.Kill(); metad.Wait() })
-	waitDial(t, ops)
-
-	type client struct {
-		cmd    *exec.Cmd
-		mnt    string
-		exited chan error
-	}
-	start := func(name string) *client {
-		mnt := filepath.Join(dir, name, "mnt")
-		if err := os.MkdirAll(mnt, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		cmd := exec.Command(bin, "mount", "-metad", ops, "-http", chunks, "-vol", "v1",
-			"-cache", filepath.Join(dir, name, "cache"), "-id", "host/v1/"+name, mnt)
-		cmd.Stdout, cmd.Stderr = logFile(t, dir, name+".log"), logFile(t, dir, name+".log")
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		c := &client{cmd: cmd, mnt: mnt, exited: make(chan error, 1)}
-		go func() { c.exited <- cmd.Wait() }()
-		t.Cleanup(func() {
-			cmd.Process.Kill()
-			syscall.Unmount(mnt, syscall.MNT_DETACH)
-		})
-		deadline := time.Now().Add(30 * time.Second)
-		for !fuseMounted(mnt) {
-			if time.Now().After(deadline) {
-				b, _ := os.ReadFile(filepath.Join(dir, name+".log"))
-				t.Fatalf("client %s did not mount:\n%s", name, b)
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		return c
-	}
-	t.Cleanup(func() {
-		if t.Failed() {
-			for _, n := range []string{"a", "b", "c"} {
-				b, _ := os.ReadFile(filepath.Join(dir, n+".log"))
-				t.Logf("--- client %s:\n%s", n, tail(string(b), 40))
-			}
-		}
-	})
-
+	start := sharedfsRig(t)
 	a := start("a")
 	hub := newTestHub()
 	g := mountGuest(t, hub, Options{Root: a.mnt})
@@ -152,6 +95,73 @@ func TestRerootOntoANewSharedfsClient(t *testing.T) {
 	c := start("c")
 	time.Sleep(time.Second)
 	load.verify(t, func(p string) string { return filepath.Join(c.mnt, p) })
+}
+
+// sharedfsClient is one client of the rig's volume, mounted at mnt.
+type sharedfsClient struct {
+	cmd    *exec.Cmd
+	mnt    string
+	exited chan error
+}
+
+// sharedfsRig starts a metad (in memory) and returns a function that
+// starts a client of its volume v1 under a name and waits until it is
+// mounted. It skips the test without NODEFS_SHAREDFS_BIN.
+func sharedfsRig(t *testing.T) func(name string) *sharedfsClient {
+	t.Helper()
+	bin := os.Getenv("NODEFS_SHAREDFS_BIN")
+	if bin == "" {
+		t.Skip("NODEFS_SHAREDFS_BIN is not set")
+	}
+	needFuse(t)
+	dir := t.TempDir()
+	ops, chunks := freeAddr(t), freeAddr(t)
+	metad := exec.Command(bin, "metad", "-kv", "mem", "-listen", ops, "-http", chunks,
+		"-chunks", filepath.Join(dir, "chunks"), "-fsync=false", "-allow", "any")
+	metad.Stdout, metad.Stderr = logFile(t, dir, "metad.log"), logFile(t, dir, "metad.log")
+	if err := metad.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { metad.Process.Kill(); metad.Wait() })
+	waitDial(t, ops)
+	var names []string
+	t.Cleanup(func() {
+		if t.Failed() {
+			for _, n := range names {
+				b, _ := os.ReadFile(filepath.Join(dir, n+".log"))
+				t.Logf("--- client %s:\n%s", n, tail(string(b), 40))
+			}
+		}
+	})
+	return func(name string) *sharedfsClient {
+		names = append(names, name)
+		mnt := filepath.Join(dir, name, "mnt")
+		if err := os.MkdirAll(mnt, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(bin, "mount", "-metad", ops, "-http", chunks, "-vol", "v1",
+			"-cache", filepath.Join(dir, name, "cache"), "-id", "host/v1/"+name, mnt)
+		cmd.Stdout, cmd.Stderr = logFile(t, dir, name+".log"), logFile(t, dir, name+".log")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		c := &sharedfsClient{cmd: cmd, mnt: mnt, exited: make(chan error, 1)}
+		go func() { c.exited <- cmd.Wait() }()
+		t.Cleanup(func() {
+			cmd.Process.Kill()
+			syscall.Unmount(mnt, syscall.MNT_DETACH)
+		})
+		deadline := time.Now().Add(30 * time.Second)
+		for !fuseMounted(mnt) {
+			if time.Now().After(deadline) {
+				b, _ := os.ReadFile(filepath.Join(dir, name+".log"))
+				t.Fatalf("client %s did not mount:\n%s", name, b)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		return c
+	}
 }
 
 func freeAddr(t *testing.T) string {

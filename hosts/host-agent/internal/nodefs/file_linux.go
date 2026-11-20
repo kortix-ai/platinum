@@ -114,6 +114,10 @@ func (f *file) host() (*hostFile, syscall.Errno) {
 	if h := f.cur.Load(); h != nil {
 		return h, 0
 	}
+	// The root first: it may wait for a Reroot (rerootGate), which takes
+	// f.mu to open the file itself (reopenMoved).
+	r := f.n.s.rootGet()
+	defer r.put()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if h := f.cur.Load(); h != nil {
@@ -125,9 +129,13 @@ func (f *file) host() (*hostFile, syscall.Errno) {
 	if f.gone {
 		return nil, syscall.ESTALE
 	}
+	return f.reopenAt(r)
+}
+
+// reopenAt opens f's file again by its path on the root r (f.mu held) and
+// makes it f's host fd.
+func (f *file) reopenAt(r *rootRef) (*hostFile, syscall.Errno) {
 	var h *hostFile
-	r := f.n.s.rootGet()
-	defer r.put()
 	errno := f.n.withFdAt(r, true, func(fd int, st *syscall.Stat_t) syscall.Errno {
 		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 			return syscall.ESTALE
@@ -176,9 +184,21 @@ func (h *hostFile) withHostFd(fn func(fd int) syscall.Errno) syscall.Errno {
 	return errno
 }
 
+// shortReadRetries bounds how often a READ asks the host again when its
+// pread ended before the host's size.
+const shortReadRetries = 3
+
 // Read preads into buf now, rather than handing go-fuse an fd number to
 // read from later (LoopbackFile's ReadResultFd), which a concurrent
 // suspend could close and the number be reused.
+//
+// A short read is answered only at what the host says is the end of the
+// file: the guest kernel fills the rest of the pages it asked for with
+// zeros and keeps them, and if it already knows a larger size (a GETATTR
+// answered a moment before, while another host's writes were landing in
+// the host file system) those zeros would be read as the file's bytes. So
+// a short pread is checked against the host's size and read again
+// (shortReadRetries) while the size says there is more.
 func (f *file) Read(ctx context.Context, buf []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	h, done, errno := f.use()
 	defer done()
@@ -187,14 +207,25 @@ func (f *file) Read(ctx context.Context, buf []byte, off int64) (fuse.ReadResult
 	}
 	n := 0
 	errno = h.withHostFd(func(fd int) syscall.Errno {
-		for {
-			k, err := unix.Pread(fd, buf, off)
+		for again := 0; n < len(buf); {
+			k, err := unix.Pread(fd, buf[n:], off+int64(n))
 			if err == unix.EINTR {
 				continue
 			}
-			n = k
-			return fs.ToErrno(err)
+			if err != nil {
+				return fs.ToErrno(err)
+			}
+			n += k
+			if n == len(buf) {
+				break
+			}
+			var st unix.Stat_t
+			if again >= shortReadRetries || unix.Fstat(fd, &st) != nil || st.Size <= off+int64(n) {
+				break
+			}
+			again++
 		}
+		return 0
 	})
 	if errno != 0 {
 		return nil, errno

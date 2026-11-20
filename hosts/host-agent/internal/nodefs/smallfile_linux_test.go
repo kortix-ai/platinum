@@ -26,7 +26,8 @@ import (
 // instead of a temp dir (a fresh directory in it, or the directory itself
 // with NODEFS_SMALL_SHARED=1, so guests on two hosts share it), and
 // NODEFS_SMALL_CMD runs a workload in a process of its own with the mount
-// in $MNT. Run it with:
+// in $MNT (and NODEFS_SMALL_CMD2 one beside it on a second guest of the
+// same hub). Run it with:
 //
 //	NODEFS_SMALL=1 go test ./internal/nodefs/ -run TestNodefsSmallFiles -v
 func TestNodefsSmallFiles(t *testing.T) {
@@ -51,7 +52,8 @@ func TestNodefsSmallFiles(t *testing.T) {
 		opts.Debug = true
 		opts.Logger = log.New(trace, "", 0)
 	}
-	g := mountGuest(t, newTestHub(), opts)
+	hub := newTestHub()
+	g := mountGuest(t, hub, opts)
 
 	const n = 2000
 	small := bytes.Repeat([]byte("x"), 100)
@@ -99,6 +101,23 @@ func TestNodefsSmallFiles(t *testing.T) {
 		c.Stderr = os.Stderr
 		if err := c.Start(); err != nil {
 			t.Fatal(err)
+		}
+		if cmd2 := os.Getenv("NODEFS_SMALL_CMD2"); cmd2 != "" {
+			// A second guest of the same hub (another sandbox on this
+			// host) runs this one beside it; its output is logged.
+			g2 := mountGuest(t, hub, opts)
+			c2 := exec.Command("sh", "-c", cmd2)
+			c2.Env = append(os.Environ(), "MNT="+g2.mnt)
+			c2.Stderr = os.Stderr
+			done2 := make(chan []byte, 1)
+			go func() {
+				out, err := c2.Output()
+				if err != nil {
+					t.Errorf("second guest's command: %v", err)
+				}
+				done2 <- out
+			}()
+			defer func() { t.Logf("second guest: %s", <-done2) }()
 		}
 		before := g.sess.ch.opsSnapshot()
 		sc := bufio.NewScanner(out)

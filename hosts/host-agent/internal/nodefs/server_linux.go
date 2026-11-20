@@ -128,6 +128,9 @@ type Hub struct {
 	// -> the path it is served from, when another (Reroot, reroot_linux.go).
 	alias  map[string]string
 	served map[string]string
+	// moving: a share root -> the gate of the Reroot moving its sessions'
+	// files (a session that starts meanwhile waits behind it too)
+	moving map[string]*rerootGate
 	// rerootMu orders Reroots.
 	rerootMu sync.Mutex
 
@@ -171,7 +174,7 @@ func NewHub(cfg Config) *Hub {
 		cfg.MaxSessionsPerPeer = 64
 	}
 	return &Hub{cfg: cfg, groups: make(map[string]*group), sessions: make(map[uint64]*Session),
-		alias: make(map[string]string), served: make(map[string]string)}
+		alias: make(map[string]string), served: make(map[string]string), moving: make(map[string]*rerootGate)}
 }
 
 // group is the live sessions of one Root.
@@ -205,7 +208,10 @@ type Session struct {
 	rootp      atomic.Pointer[rootRef]
 	rootMu     sync.Mutex
 	rootClosed bool
-	root       *node
+	// moving is set while a Reroot moves this session's files onto its new
+	// root: ops that resolve from the root wait for it (rerootGate).
+	moving atomic.Pointer[rerootGate]
+	root   *node
 
 	server *fuse.Server
 	ch     channel
@@ -443,6 +449,9 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 	}
 	h.sessions[s.id] = s
 	now := h.servedLocked(key)
+	if g := h.moving[key]; g != nil {
+		s.moving.Store(g)
+	}
 	h.mu.Unlock()
 	if now != servedAt {
 		// Rerooted while this session opened its root: no op has run on it
@@ -596,12 +605,25 @@ func (s *Session) mountOptions() *fuse.MountOptions {
 		// for close-to-open: every open drops the page cache, a read past
 		// the cached size refreshes it, and a short READ shrinks it. Pages
 		// of a file another guest keeps open are dropped by our explicit
-		// FUSE_NOTIFY_INVAL_INODE instead.
-		ExplicitDataCacheControl: true,
+		// FUSE_NOTIFY_INVAL_INODE too.
+		//
+		// Nor EXPLICIT_INVAL_DATA: without it the guest kernel drops a
+		// file's pages itself when an attribute reply changes its size.
+		// That is what keeps a reader with the file open from reading
+		// zeros: a short READ ends inside a page, which the kernel fills
+		// with zeros past the end and caches; when another writer (a
+		// peer guest, or another host's client of a shared volume, which
+		// no notification of ours covers) grows the file, the guest's
+		// next GETATTR, up to fileAttrTimeout later, brings the new
+		// size, and with that page still cached its zeros would be read
+		// as the bytes written there. Our FUSE_NOTIFY_INVAL_INODE is
+		// asynchronous and comes later or never; the kernel's own drop
+		// happens in the syscall that learns the size, before it reads.
+		//
 		// Passthrough registers backing fds with an ioctl on /dev/fuse,
 		// which a socket does not have. Writeback caching would let a
 		// guest pick O_APPEND offsets from its own cached size.
-		DisabledCapabilities: fuse.CAP_PASSTHROUGH | fuse.CAP_WRITEBACK_CACHE,
+		DisabledCapabilities: fuse.CAP_PASSTHROUGH | fuse.CAP_WRITEBACK_CACHE | fuse.CAP_AUTO_INVAL_DATA | fuse.CAP_EXPLICIT_INVAL_DATA,
 		Logger:               s.opts.Logger,
 		Debug:                s.opts.Debug,
 	}
