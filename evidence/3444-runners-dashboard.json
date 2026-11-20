@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-dashboard",
   "pr": 3444,
-  "commit": "00767d316ce18bafabf21b55df2637b05e27402d",
+  "commit": "05cbe8fdec9855a02b16d34ca390ef2e4fdb6e1d",
   "claim": "An org owner sees runner history, live VMs, labels, repositories and performance in 5 dashboard pages on live API data, shown only when the runner App is configured.",
   "metrics": [
     {
@@ -52,24 +52,31 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "00767d316ce18bafabf21b55df2637b05e27402d",
+      "commit": "05cbe8fdec9855a02b16d34ca390ef2e4fdb6e1d",
       "result": "pass",
       "detail": "web typecheck 0 errors, web unit tests 339/339, eslint clean on RunnersTab.tsx; api typecheck exit 0 and every runner test file passes on this head",
       "source": "cd apps/web && bun run typecheck && bun test test && bunx eslint app/dashboard/RunnersTab.tsx; cd apps/api && bunx tsc --noEmit -p . && bun test per file"
     },
     {
       "kind": "ci",
-      "commit": "00767d316ce18bafabf21b55df2637b05e27402d",
+      "commit": "05cbe8fdec9855a02b16d34ca390ef2e4fdb6e1d",
       "result": "pass",
       "detail": "rebased onto main 3cc6169e8 with the stack below (migrations now 0191 and 0192): api typecheck exit 0, migration lint clean over 272 files, the runner test files pass; web typecheck 0 errors, web tests 363/363",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_mig2 bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file; cd apps/web && bun run typecheck && bun test test"
     },
     {
       "kind": "ci",
-      "commit": "00767d316ce18bafabf21b55df2637b05e27402d",
+      "commit": "05cbe8fdec9855a02b16d34ca390ef2e4fdb6e1d",
       "result": "pass",
       "detail": "rebased onto the re-measured read side (#3446, migrations 0193 and 0194): web typecheck exit 0, web tests 476/476, eslint clean on RunnersTab.tsx; fresh database migrated through 0194, assert-journal-applied clean, re-migrate no-op, db:gen no changes, migration lint clean (276); api typecheck exit 0; runnersHistory.int 5/5, runners.int 5/5. Rendered in Chrome on seeded runs and on a new org's empty states",
       "source": "cd apps/web && bun run typecheck && bun test test && bunx eslint app/dashboard/RunnersTab.tsx; cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3444 bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "05cbe8fdec9855a02b16d34ca390ef2e4fdb6e1d",
+      "result": "pass",
+      "detail": "rebased onto main after #3433, #3434 and #3446 merged (migrations 0194 and 0195): web typecheck exit 0, web tests 477/477, eslint clean on RunnersTab.tsx; fresh database migrated 187 entries, assert-journal-applied clean, re-migrate no-op, db:gen no changes, migration lint clean (278); api typecheck exit 0; runnersHistory.int 5/5, runners.int 5/5, runnersWebhook.int 10/10",
+      "source": "cd apps/web && bun run typecheck && bun test test && bunx eslint app/dashboard/RunnersTab.tsx; cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3444c bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
     }
   ],
   "not_measured": [
