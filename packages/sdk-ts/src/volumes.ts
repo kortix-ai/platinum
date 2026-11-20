@@ -27,11 +27,7 @@ import { resumableBody } from './download.js';
 
 // ───────────────────────── wire types ─────────────────────────
 
-/**
- * Kept for compatibility: a block volume has one sync mode (every mount
- * follows the head, saves on its own, every save is a commit). The control
- * plane accepts either value in a request and ignores it, and answers `drive`.
- */
+/** GET /v1/volumes/{v} — the wire shape behind a {@link Volume}. */
 export type SyncMode = 'drive' | 'git';
 /**
  * `sharedfs`: one live file system every mount reads and writes at once, no
@@ -54,7 +50,7 @@ export interface VolumeData {
   file_count: number;
   region: string | null;
   forked_from: { volume_id: string; commit_id: string } | null;
-  /** Always `drive` from a current control plane: mounts sync on their own and keep both versions on a conflict. */
+  /** `drive`: syncs on its own and keeps both versions on a conflict; every new volume. `git`: commit and pull; only a volume made before, until it is converted. */
   sync_mode: SyncMode;
   /**
    * What an acknowledged fsync survives: 'async' (a host loss loses at most
@@ -1016,7 +1012,7 @@ export class Volume {
   get sizeLimitBytes(): number { return this._data.size_limit_bytes; }
   get logicalBytes(): number { return this._data.logical_bytes; }
   get fileCount(): number { return this._data.file_count; }
-  get syncMode(): SyncMode { return this._data.sync_mode ?? 'drive'; }
+  get syncMode(): SyncMode { return this._data.sync_mode ?? 'git'; }
   get type(): VolumeType { return this._data.type ?? 'block'; }
   get region(): string | null { return this._data.region; }
   get forkedFrom(): VolumeData['forked_from'] { return this._data.forked_from; }
@@ -1573,7 +1569,7 @@ export class Volumes {
 
   private wrap(d: VolumeData): Volume { return new Volume(this.client, d); }
 
-  /** The volume called `name`, created as a `block` volume if it does not exist. `syncMode` is accepted and ignored: there is one sync mode. */
+  /** The volume called `name`, created as a `block` volume if it does not exist. `syncMode` is accepted and ignored: a new volume is `drive`, and an existing one opens in the mode it has. */
   async open(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
     // An id can only name an existing volume: a missing one is a 404, not a create.
     if (VOLUME_ID.test(String(name ?? ''))) return this.get(name);
@@ -1581,8 +1577,8 @@ export class Volumes {
   }
 
   /**
-   * Create a volume: `sharedfs` unless `type` says `block` (or `syncMode` is given, which asks for
-   * a block volume; its value is ignored: there is one sync mode). Throws `VolumeExistsError` when the name is taken.
+   * Create a volume: `sharedfs` unless `type` says `block` (or `syncMode` is given, which asks for a
+   * block volume; its value is ignored: every new block volume is `drive`). Throws `VolumeExistsError` when the name is taken.
    * With `source`, the bucket is tested first (wrong keys create nothing), connected, and its
    * objects are imported in the background: watch `volume.source()`.
    */
@@ -1598,7 +1594,7 @@ export class Volumes {
     return this.client.request('POST', '/v1/volumes/sources/test', { source: sourceBody(source) });
   }
 
-  /** @deprecated A block volume has one sync mode; the control plane accepts this and changes nothing. */
+  /** @deprecated The control plane accepts this and changes nothing: a volume's mode moves only by the operator's converter. */
   async setSyncMode(nameOrId: string, syncMode: SyncMode): Promise<Volume> {
     return this.wrap(await this.client.request('PATCH', `/v1/volumes/${volumeSegment(nameOrId)}`, { sync_mode: syncMode }));
   }

@@ -301,7 +301,7 @@ dbTest('a sub_path writer appends volume-absolute paths, and an older reader get
   const parent = await mount();
   const reader = await mount();
   const [row] = await pg`SELECT * FROM volume_mounts WHERE id = ${child}`;
-  const payload = (v: number) => volMountPayload({ ...row, orgId, volumeId, subPath: row.sub_path, readOnly: false, mountPath: '/data' } as any, { commitId: 'vc_x', imageSha: 'i', indexSha: 'x', sizeBytes: 1 }, v);
+  const payload = (v: number) => volMountPayload({ ...row, orgId, volumeId, subPath: row.sub_path, readOnly: false, mountPath: '/data' } as any, { commitId: 'vc_x', imageSha: 'i', indexSha: 'x', sizeBytes: 1 }, v, 'drive');
   try {
     expect(payload(6).policy.driveLog).toBeUndefined();
     expect(payload(7).policy.driveLog).toBe(true);
@@ -367,18 +367,18 @@ dbTest('vol.drive_log_flush_gap_* reach a sub_path drive-log mount\'s policy, an
   const ref = { commitId: 'vc_x', imageSha: 'i', indexSha: 'x', sizeBytes: 1 };
   const by = 'driveLog.int flush gap';
   try {
-    const unset = volMountPayload(row, ref, 7).policy;
+    const unset = volMountPayload(row, ref, 7, 'drive').policy;
     expect(unset.driveLog).toBe(true);
     expect(unset.driveLogFlushGapMinMs).toBeUndefined();
     expect(unset.driveLogFlushGapMaxMs).toBeUndefined();
     await setConfig(K.VOL_DRIVE_LOG_FLUSH_GAP_MIN_MS, 100, by);
     await setConfig(K.VOL_DRIVE_LOG_FLUSH_GAP_MAX_MS, 600, by);
-    const set = volMountPayload({ ...row, subPath: 'children/c1' }, ref, 7).policy;
+    const set = volMountPayload({ ...row, subPath: 'children/c1' }, ref, 7, 'drive').policy;
     expect([set.driveLogFlushGapMinMs, set.driveLogFlushGapMaxMs]).toEqual([100, 600]);
     // A whole-volume writer keeps the host's spacing: its merges sync every other mount.
-    expect(volMountPayload(row, ref, 7).policy.driveLogFlushGapMinMs).toBeUndefined();
+    expect(volMountPayload(row, ref, 7, 'drive').policy.driveLogFlushGapMinMs).toBeUndefined();
     // Not a drive-log mount: a read-only view, a git-mode volume, an old host.
-    for (const p of [volMountPayload({ ...row, readOnly: true }, ref, 7).policy, volMountPayload(row, ref, 7).policy, volMountPayload(row, ref, 4).policy]) {
+    for (const p of [volMountPayload({ ...row, readOnly: true }, ref, 7, 'drive').policy, volMountPayload(row, ref, 7, 'git').policy, volMountPayload(row, ref, 4, 'drive').policy]) {
       expect(p.driveLogFlushGapMinMs).toBeUndefined();
     }
   } finally {

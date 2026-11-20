@@ -90,8 +90,6 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string
            c.size_bytes AS image_bytes, v.logical_bytes,
            CASE WHEN v.org_id = ANY(${arr(vulcan)}) AND v.forked_from_volume_id IS NULL THEN 'vulcan_source'
                 WHEN v.org_id = ANY(${arr(vulcan)}) THEN 'vulcan_fork'
-                -- sync_mode no longer changes how a volume syncs; here it is only
-                -- the label it was created with, which tells a drive from a workspace.
                 WHEN v.org_id = ANY(${arr(kortix)}) AND v.sync_mode = 'drive' THEN 'kortix_drive'
                 WHEN v.org_id = ANY(${arr(kortix)}) THEN 'kortix_other'
                 ELSE 'other' END AS cls,

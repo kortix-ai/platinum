@@ -77,7 +77,7 @@ describe('parseSandboxVolumes carries share', () => {
 });
 
 const ok: Omit<ShareInputs, 'requested'> = {
-  enabled: true, draining: false, hostVolV: VOL_V_NODE_REPLICA, guestNodefs: true, mountPath: '/data',
+  enabled: true, draining: false, hostVolV: VOL_V_NODE_REPLICA, guestNodefs: true, syncMode: 'drive', mountPath: '/data',
 };
 
 describe('the effective-mode rule', () => {
@@ -86,14 +86,17 @@ describe('the effective-mode rule', () => {
     ['flag off', { enabled: false }, 'flag_off'],
     ['draining', { draining: true }, 'draining'],
     ['the root disk', { mountPath: '/' }, 'root'],
+    ['a git volume', { syncMode: 'git' }, 'not_drive'],
+    ['an unknown sync mode', { syncMode: null }, 'not_drive'],
     ['a host one version short', { hostVolV: VOL_V_NODE_REPLICA - 1 }, 'host_too_old'],
     ['a host with no vol_v', { hostVolV: 0 }, 'host_too_old'],
     ['a newer host', { hostVolV: VOL_V_NODE_REPLICA + 3 }, null],
     ['a guest without nodefs', { guestNodefs: false }, 'guest_lacks_nodefs'],
     ['a guest whose caps are unknown', { guestNodefs: null }, 'guest_lacks_nodefs'],
     // The first failing condition names the reason.
-    ['flag off beats everything', { enabled: false, draining: true, mountPath: '/', hostVolV: 0, guestNodefs: null }, 'flag_off'],
+    ['flag off beats everything', { enabled: false, draining: true, mountPath: '/', syncMode: 'git', hostVolV: 0, guestNodefs: null }, 'flag_off'],
     ['draining beats the mount', { draining: true, mountPath: '/', hostVolV: 0 }, 'draining'],
+    ['a git volume on an old host', { syncMode: 'git', hostVolV: 1 }, 'not_drive'],
   ];
   for (const [name, over, reason] of table) {
     test(name, () => {

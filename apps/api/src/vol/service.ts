@@ -76,7 +76,7 @@ export function serializeVolume(v: VolumeRecord, liveMounts = 0) {
     id: v.id, name: v.name, kind: 'volume', type: fsTypeOf(v), temporary: v.temporary, head_commit_id: v.headCommitId,
     size_limit_bytes: Number(v.maxBytes ?? v.sizeGb * GIB), logical_bytes: Number(v.logicalBytes),
     unique_bytes: Number(v.uniqueBytes), file_count: Number(v.fileCount), region: publicRegionForDatacenter(v.region) ?? v.region,
-    sync_mode: SYNC_MODE,
+    sync_mode: (v.syncMode ?? 'git') as SyncMode,
     durability: (v.durability ?? 'async') as 'async' | 'fsync',
     forked_from: v.forkedFromVolumeId ? { volume_id: v.forkedFromVolumeId, commit_id: v.forkedFromCommitId } : null,
     created_at: iso(v.createdAt), updated_at: iso(v.updatedAt ?? v.createdAt), last_commit_at: iso(v.lastCommitAt),
@@ -280,14 +280,16 @@ export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: stri
  * — no block is written. 503 until that empty image exists on the chosen
  * object store (the first create on a fresh deployment kicks off its build).
  */
+export type SyncMode = 'drive' | 'git';
 /**
- * The one sync mode of a block volume: every mount follows the head, saves
- * on its own, and every save is a commit (history, tags, restore and fork
- * read them). Responses say 'drive', the name it always had. A request's
- * sync_mode ('drive', 'git', anything) is accepted and ignored, as is the
- * volumes.sync_mode column, which keeps what a volume was created with.
+ * The one sync mode every new block volume gets: every mount follows the
+ * head, saves on its own, keeps both versions of a file two writers changed
+ * (conflict copies), and every save is a commit (history, tags, restore and
+ * fork read them). A request's sync_mode is accepted and ignored. Volumes
+ * made before keep sync_mode 'git' and sync as before until the converter
+ * moves them (vol/convertSyncMode.ts); the column is that marker.
  */
-export const SYNC_MODE = 'drive' as const;
+export const SYNC_MODE: SyncMode = 'drive';
 
 /** Volume format 1 stores each block whole; format 2 as a recipe of chunks (vol/chunks.ts). */
 export const VOL_FORMAT_CHUNKED = 2;
@@ -469,7 +471,9 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
       const gib = Math.ceil(ref.sizeBytes / GIB);
       const [v] = await tx.insert(volumes).values({
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
-        sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null, syncMode: SYNC_MODE,
+        sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null,
+        // A new data volume gets the one mode; a root disk keeps its source's (it is never synced into).
+        syncMode: opts.root ? (src.syncMode ?? 'git') : SYNC_MODE,
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
         // Format 2 whatever the source's format. The head shares the
         // source's blocks: recipes, or a format 1 source's whole blocks,
@@ -673,7 +677,8 @@ export function restored(row: CommitRecord): void {
  * PATCH: a rename and a durability change as one update. Every field is
  * validated before anything is written, so a request that is refused (a bad
  * or taken name, a temporary volume) changes nothing, not half of itself.
- * sync_mode is not a field any more: there is one mode (SYNC_MODE).
+ * sync_mode is not settable: a volume moves to the one mode only through the
+ * converter (vol/convertSyncMode.ts), which checks it is safe to.
  */
 export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; durability?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; durabilityChanged?: boolean }> {
   // What an acknowledged fsync survives (milestone A). It applies from each

@@ -384,9 +384,9 @@ export const volumesRoute = new Hono<Env>()
     const temporary = boolField(body.temporary, 'temporary');
     const nameProblem = temporary ? null : volumeNameProblem(body?.name);
     if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
-    // sync_mode is accepted and ignored: a block volume has one sync mode
-    // (vol/service.ts SYNC_MODE). Naming it still asks for a block volume
-    // when no type is given (vol/sharedfs.ts parseFsType).
+    // sync_mode is accepted and ignored: a new block volume gets the one
+    // sync mode (vol/service.ts SYNC_MODE). Naming it still asks for a block
+    // volume when no type is given (vol/sharedfs.ts parseFsType).
     // A region other than this control plane's: the create runs on that
     // region's control plane (as a sandbox create does), so the volume lives
     // where its hosts are. Absent: this region.
@@ -496,8 +496,9 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const name = c.req.param('v');
     // The body (and a sync_mode in it or the query) is accepted and ignored:
-    // a block volume has one sync mode (vol/service.ts SYNC_MODE), so any
-    // volume of this name is the one asked for.
+    // a new volume gets the one sync mode (vol/service.ts SYNC_MODE), and an
+    // existing one is opened in whatever mode it has (a volume made before
+    // keeps 'git' until the converter moves it), never a 409.
     await jsonObjectBody(c.req);
     const existing = await resolveVolume(auth.orgId, name);
     if (existing) {
@@ -551,8 +552,8 @@ export const volumesRoute = new Hono<Env>()
   .patch('/:v', wrap(async (c) => {
     const vol = await loadVolume(c);
     const body = await jsonObjectBody(c.req, { allowEmpty: false });
-    // sync_mode is accepted and ignored (one sync mode, vol/service.ts
-    // SYNC_MODE): a body of only sync_mode changes nothing and answers 200.
+    // sync_mode is accepted and ignored (vol/service.ts SYNC_MODE): a body of
+    // only sync_mode changes nothing and answers 200.
     if (body.name === undefined && body.sync_mode === undefined && body.durability === undefined) return err(c, 400, 'bad_request', 'nothing to update: send name and/or durability');
     // One validated update: a refused rename leaves the durability of the
     // same request unapplied.
@@ -1799,7 +1800,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
         : row.shareEffective === 'node'
         ? await enqueueTx(locked.hostId, sbx.id, SHARE_ATTACH_OP, shareAttachPayload(row), tx)
         : await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit,
-            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), volumeFormat(prepared!.vol)) }, tx);
+            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol), undefined, prepared!.vol.forkedFromVolumeId != null) }, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
       hostId = locked.hostId;
       return { row, cmd: cmd as string | null, replayed: false };

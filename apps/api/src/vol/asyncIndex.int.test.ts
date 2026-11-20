@@ -210,10 +210,9 @@ dbTest('mountPolicy: asyncIndex and the RPO only for a single writer on a vol_v 
   const { mountPolicy, singleWriterMount } = await import('./mounts');
   const cfg = await import('../config');
   const overrides = cfg.cfgJson<Record<string, unknown>>(cfg.K.ORG_OVERRIDES) || {};
-  // A root disk is its volume's one writer, whatever sync_mode its row holds.
-  expect(singleWriterMount({ mountPath: '/', readOnly: false, subPath: '' })).toBe(true);
-  expect(singleWriterMount({ mountPath: '/work', readOnly: false, subPath: '' })).toBe(false);
-  expect(singleWriterMount({ mountPath: '/', readOnly: true, subPath: '' })).toBe(false);
+  expect(singleWriterMount({ mountPath: '/', readOnly: false, subPath: '' }, 'git')).toBe(true);
+  expect(singleWriterMount({ mountPath: '/work', readOnly: false, subPath: '' }, 'git')).toBe(false);
+  expect(singleWriterMount({ mountPath: '/', readOnly: false, subPath: '' }, 'drive')).toBe(false);
   // asyncIndex off (its default): no async index. The RPO is on by default
   // since M0; its policy is covered by vol/rpoPolicy.test.ts.
   const off = mountPolicy(orgId, 12, true, 1);

@@ -1329,9 +1329,10 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     if (!jobs.length) return null;
     if (!head) throw new Error(`volume ${volumeId} head ${vol.headCommitId} has no commit row`);
     const sideIds = jobs.map((j: any) => j.sideCommitId);
-    // The side commits, their bases and the head each writing mount last
-    // synced to, in one round trip: the later sets are reached through the
-    // earlier ones in SQL rather than in a second query.
+    // The side commits, their bases and (drive mode) the head each writing
+    // mount last synced to, in one round trip: the later sets are reached
+    // through the earlier ones in SQL rather than in a second query.
+    const drive = vol.syncMode === 'drive';
     const sideMounts = tx.select({ id: volumeCommits.mountId }).from(volumeCommits).where(inArray(volumeCommits.id, sideIds));
     const [sides, bases, mounts] = await Promise.all([
       tx.select().from(volumeCommits).where(inArray(volumeCommits.id, sideIds)),
@@ -1339,29 +1340,34 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
         tx.select({ id: volumeCommits.baseId }).from(volumeCommits).where(inArray(volumeCommits.id, sideIds)))),
       // Each mount row with the commit it names, in one statement. Read in two,
       // a sync that moved the row between them made its given look missing.
-      tx.select({ id: volumeMounts.id, mounted: volumeMounts.mountedCommitId, given: volumeCommits })
-        .from(volumeMounts).leftJoin(volumeCommits, eq(volumeCommits.id, volumeMounts.mountedCommitId))
-        .where(inArray(volumeMounts.id, sideMounts)),
+      drive
+        ? tx.select({ id: volumeMounts.id, mounted: volumeMounts.mountedCommitId, given: volumeCommits })
+          .from(volumeMounts).leftJoin(volumeCommits, eq(volumeCommits.id, volumeMounts.mountedCommitId))
+          .where(inArray(volumeMounts.id, sideMounts))
+        : Promise.resolve([]),
     ]);
     const byId = new Map<string, CommitRecord>(sides.map((s: CommitRecord) => [s.id, s]));
     const baseById = new Map<string, CommitRecord>(bases.map((b: CommitRecord) => [b.id, b]));
-    // The head each writing mount last synced to. A mount's side
+    // Drive mode: the head each writing mount last synced to. A mount's side
     // commit can hold a SQLite database the sync gave it that a reader's
     // connection then checkpointed; compared with this version, the gateway
     // sees that no transaction was made and drops it.
     const givenByMount = new Map<string, CommitRecord>();
-    // A side whose mount row, or the given that row names, is gone. Its given cannot be read, and merging without it is the unsafe
+    // Drive mode: a side whose mount row, or the given that row names, is
+    // gone. Its given cannot be read, and merging without it is the unsafe
     // case the purged check below parks.
     const givenLost = new Set<string>();
-    const rows = mounts as Array<{ id: string; mounted: string | null; given: CommitRecord | null }>;
-    for (const m of rows) {
-      const c = m.mounted ? m.given ?? undefined : undefined;
-      if (c?.imageSha && c.indexSha) givenByMount.set(m.id, c);
-      if (m.mounted && !c) givenLost.add(m.id);
-    }
-    const found = new Set(rows.map((m) => m.id));
-    for (const s of sides as CommitRecord[]) {
-      if (s.mountId && !isReplica(s.mountId) && !found.has(s.mountId)) givenLost.add(s.mountId);
+    if (drive) {
+      const rows = mounts as Array<{ id: string; mounted: string | null; given: CommitRecord | null }>;
+      for (const m of rows) {
+        const c = m.mounted ? m.given ?? undefined : undefined;
+        if (c?.imageSha && c.indexSha) givenByMount.set(m.id, c);
+        if (m.mounted && !c) givenLost.add(m.id);
+      }
+      const found = new Set(rows.map((m) => m.id));
+      for (const s of sides as CommitRecord[]) {
+        if (s.mountId && !isReplica(s.mountId) && !found.has(s.mountId)) givenLost.add(s.mountId);
+      }
     }
     const own = await ownCommitsOf(tx, volumeId, sides as CommitRecord[]);
     let dirtyBlocks = 0, changedPaths = 0, failures = 0;
@@ -1401,9 +1407,9 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       // second and later commits): its image is the derived subtree, not the
       // whole volume. Said here so the gateway never has to guess from content.
       const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
-      const removed = !j.subPath ? removedCopiesOf(side.stats) : [];
+      const removed = vol.syncMode === 'drive' && !j.subPath ? removedCopiesOf(side.stats) : [];
       const ownCommits = mine?.ids ?? [];
-      payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: true,
+      payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive',
         ...(given && given.id !== base.id ? { given: refOf(given) } : {}), ...(removed.length ? { removed } : {}),
         ...(ownCommits.length ? { ownCommits } : {}), ...(mine?.resubmitOf ? { resubmitOf: mine.resubmitOf } : {}) });
     }
@@ -1431,7 +1437,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
 
 /**
  * SQL: every commit merge job `j` (an alias of volume_merge_jobs) reads is
- * still there and unpurged: its side commit, its base, and the
+ * still there and unpurged: its side commit, its base, and in drive mode the
  * mount row its side was written by (a replica's side has none) and the
  * commit that row says the mount was given. Dispatch parks a job missing one,
  * so such a parked job can never land: it is not retried, and does not hold
@@ -1440,10 +1446,11 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
 export function mergeInputsLive(j: SQL): SQL {
   return sql`EXISTS (SELECT 1 FROM volume_commits s
       JOIN volume_commits b ON b.id = s.base_id AND b.purged_at IS NULL
+      JOIN volumes v ON v.id = s.volume_id
       LEFT JOIN volume_mounts m ON m.id = s.mount_id
       LEFT JOIN volume_commits g ON g.id = m.mounted_commit_id
      WHERE s.id = ${j}.side_commit_id AND s.purged_at IS NULL
-       AND (s.mount_id IS NULL OR left(s.mount_id, 4) = 'vnr_'
+       AND (v.sync_mode IS DISTINCT FROM 'drive' OR s.mount_id IS NULL OR left(s.mount_id, 4) = 'vnr_'
             OR (m.id IS NOT NULL AND (m.mounted_commit_id IS NULL OR (g.id IS NOT NULL AND g.purged_at IS NULL)))))`;
 }
 
@@ -1740,12 +1747,15 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       imageSha: body.imageSha, indexSha: body.indexSha, sizeBytes: body.sizeBytes,
       logicalBytes: body.logicalBytes, fileCount: body.fileCount, stats: body.stats ?? {}, createdAt: now,
     }).returning();
-    // What the batch changed, for the sub_path mounts it did not reach: every job still running under the command (a partial
+    // Drive mode: what the batch changed, for the sub_path mounts it did
+    // not reach: every job still running under the command (a partial
     // hand-off's left-out jobs were requeued above). A sub_path job only ever writes under its sub_path (the
     // gateway refuses any change that leaves it), so the batch's subtrees
     // are the whole change; one whole-volume job and nothing is skipped.
-    const changed = (await tx.select({ subPath: volumeMergeJobs.subPath }).from(volumeMergeJobs)
-      .where(eq(volumeMergeJobs.commandId, body.commandId))).map((j: { subPath: string }) => j.subPath);
+    const changed = vol.syncMode === 'drive'
+      ? (await tx.select({ subPath: volumeMergeJobs.subPath }).from(volumeMergeJobs)
+        .where(eq(volumeMergeJobs.commandId, body.commandId))).map((j: { subPath: string }) => j.subPath)
+      : [];
     // The merged commit first (the rows below reference it), then the rest in one round trip.
     const [, current] = await Promise.all([
       Promise.all([

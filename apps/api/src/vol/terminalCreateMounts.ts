@@ -25,12 +25,10 @@ export function terminalCreateMountPlan(sandboxId: string, orgId: string, hostId
   for (let v = VOL_V_INLINE_META; v <= VOL_V_CHUNK_BEHIND; v++) {
     variants[v] = rows.map((r, i) => ({ r, p: prepared[i]! }))
       .sort((a, b) => a.r.mountPath < b.r.mountPath ? -1 : a.r.mountPath > b.r.mountPath ? 1 : 0)
-      .map(({ r, p }) => volMountPayload(r as MountRow, p.commit, v,
-        p.vol.volFormat ?? 1, p.vol.durability));
+      .map(({ r, p }) => volMountPayload(r as MountRow, p.commit, v, p.vol.syncMode,
+        p.vol.volFormat ?? 1, p.vol.durability, !!p.vol.forkedFromVolumeId));
   }
   // Do not serialize hostId: on terminal placement it is a SQL expression.
-  // syncMode and fork no longer shape the payload; they stay in the checks
-  // because sandbox_spawn_validate_mount_plan (migration 0190) compares them.
   const checks = rows.map((r, i) => {
     const p = prepared[i]!;
     return { id: r.id, volumeId: r.volumeId, mountPath: r.mountPath, subPath: r.subPath, readOnly: r.readOnly,

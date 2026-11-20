@@ -72,7 +72,7 @@ dbTest('a PATCH whose rename is refused changes nothing', async () => {
   expect(await row()).toMatchObject({ name: vol.name, durability: 'async' });
   const ok = await updateVolume(vol, { name: `${vol.name}-2`, durability: 'fsync' });
   expect(ok).toMatchObject({ renamed: true, durabilityChanged: true });
-  // sync_mode is not a field any more: the column keeps what the volume was made with.
+  // sync_mode is not settable by PATCH: only the converter moves a volume (convertSyncMode.ts).
   expect(await row()).toMatchObject({ name: `${vol.name}-2`, durability: 'fsync', sync_mode: 'git' });
 });
 

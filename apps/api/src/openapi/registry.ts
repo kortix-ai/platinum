@@ -1164,7 +1164,7 @@ const NetworkSpec: JSON = {
 };
 const syncMode: JSON = {
   type: 'string', enum: ['drive', 'git'], deprecated: true,
-  description: 'Accepted and ignored. A block volume has one sync mode: every mount follows the head, saves on their own, and every save is a commit (history, tags, restore and fork). Responses say "drive".',
+  description: 'Accepted and ignored. Every new block volume syncs one way ("drive"): live mounts take in each new commit file by file, on their own, both versions of a file two writers changed are kept, and every save is a commit. A volume made before in "git" mode keeps it until it is converted; GET says which.',
 };
 const allowInternetAccess: JSON = { type: 'boolean', description: 'false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}.' };
 
@@ -1297,7 +1297,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'PUT /v1/volumes/{v}': {
     type: 'object',
-    description: 'Open the volume named in the path, or create it as a block volume. sync_mode is accepted and ignored.',
+    description: 'Open the volume named in the path, or create it as a block volume. sync_mode is accepted and ignored; an existing volume opens in whatever mode it has.',
     properties: { sync_mode: syncMode },
   },
   'POST /v1/volumes/{v}/source': ref('VolumeSourceInput'),

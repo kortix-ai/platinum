@@ -151,15 +151,16 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
     // A job that can still merge (queued, running, or parked and not
     // superseded) also pins what its dispatch reads besides the side: the
     // base it is diffed against, the resubmit_of origin ownCommitsOf names
-    // (the gateway fails the job without it) and the commit the writing
-    // mount was given. Each is usually a head commit, thinned an
+    // (the gateway fails the job without it) and, in drive mode, the commit
+    // the writing mount was given. Each is usually a head commit, thinned an
     // hour after it was made once newer commits fill keepLast; with its mount
     // ended nothing else held it, and a backlog or a retry two days later
     // failed on 'base index not found'.
     ex.execute(sql`
       SELECT j.side_commit_id AS c, s.base_id AS b, s.stats->>'resubmit_of' AS o,
-             m.mounted_commit_id AS g
+             CASE WHEN v.sync_mode = 'drive' THEN m.mounted_commit_id END AS g
         FROM volume_merge_jobs j
+        JOIN volumes v ON v.id = j.volume_id
         LEFT JOIN LATERAL (SELECT s.base_id, s.stats, s.mount_id FROM volume_commits s
                             WHERE s.id = j.side_commit_id
                               AND (j.state IN ('pending','running') OR j.superseded_at IS NULL)) s ON true

@@ -52,13 +52,6 @@ afterAll(async () => {
 type C = { id: string; onHead?: boolean; seq?: number | null; baseId?: string | null; mountId?: string | null; subPath?: string; kind?: string;
   stats?: Record<string, unknown> };
 async function commit(volumeId: string, c: C) {
-  // The writing mount's row, as there always is while its jobs can land
-  // (gc.ts keeps it): a merge reads the commit that row says it was given,
-  // and parks a job whose row is gone.
-  if (c.mountId && !c.onHead && !c.mountId.startsWith('vnr_')) {
-    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, sub_path)
-             VALUES (${c.mountId}, ${volumeId}, ${orgId}, ${'sbx_' + c.mountId}, ${'/m/' + c.mountId}, ${c.subPath ?? ''}) ON CONFLICT (id) DO NOTHING`;
-  }
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, base_id, author_kind, mount_id, sub_path,
              image_sha, index_sha, size_bytes, s3_written, stats)
            VALUES (${c.id}, ${volumeId}, ${orgId}, ${c.seq ?? null}, ${c.onHead ?? false}, ${c.kind ?? (c.onHead ? 'init' : 'side')},

@@ -1,4 +1,4 @@
-// The drive change log: a fast lane for block volumes (all sync one way, as drives).
+// The drive change log: a fast lane for drive-mode volumes.
 //
 // The block path stays authoritative: a writer's commit is merged, head moves,
 // every other mount gets a volume.sync. That takes a merge and a sync. The log
@@ -470,7 +470,7 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   if (!row) return deny('this host does not own that mount');
   const { m, v } = row;
   if (m.unmountedAt) return { status: 409, body: { error: 'the mount has ended', code: 'mount_ended' } };
-  if (m.readOnly || (m.subPath && volV < VOL_V_DRIVE_LOG_SUBDIR) || m.mountPath === '/' || ('exclusive' in m && m.exclusive === true) || v.deletedAt) {
+  if (m.readOnly || (m.subPath && volV < VOL_V_DRIVE_LOG_SUBDIR) || m.mountPath === '/' || ('exclusive' in m && m.exclusive === true) || v.syncMode !== 'drive' || v.deletedAt) {
     return { status: 409, body: { error: 'only a writable drive mount keeps a change log', code: 'not_drive_writer' } };
   }
   // Always on for a drive volume, but only for a host that can apply it back.
@@ -632,7 +632,7 @@ async function appendFresh(hostId: string, mountId: string, body: unknown, facts
            WHERE NOT ${replica}::boolean AND m.id = ${mountId} AND m.host_id = ${hostId} AND m.volume_id = ${vol}
              AND m.unmounted_at IS NULL AND NOT m.read_only AND m.mount_path <> '/' AND NOT m.exclusive AND m.sub_path = ${facts.subPath}
              AND (${gen}::int IS NULL OR ${gen}::int >= m.generation)
-             AND v.org_id = ${facts.orgId} AND v.deleted_at IS NULL
+             AND v.org_id = ${facts.orgId} AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
              AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V} AND (m.sub_path = '' OR h.vol_v >= ${VOL_V_DRIVE_LOG_SUBDIR})
              FOR SHARE OF m),
         wr AS (
@@ -641,7 +641,7 @@ async function appendFresh(hostId: string, mountId: string, body: unknown, facts
             JOIN hosts h ON h.id = r.host_id
            WHERE ${replica}::boolean AND r.id = ${mountId} AND r.host_id = ${hostId} AND r.volume_id = ${vol}
              AND r.closed_at IS NULL AND r.epoch = ${gen}::int
-             AND v.org_id = ${facts.orgId} AND v.deleted_at IS NULL AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
+             AND v.org_id = ${facts.orgId} AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
              FOR SHARE OF r),
         cm AS (SELECT volume_id, image_sha, index_sha FROM volume_commits WHERE id = ${commit.commitId}),
         ex AS (SELECT op_id, seq FROM volume_drive_log WHERE volume_id = ${vol} AND op_id = ANY(${sql.param(opIds)}::text[])),
@@ -781,7 +781,7 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
            AND m.unmounted_at IS NULL AND m.state = 'mounted'
            AND m.sub_path = '' AND m.mount_path <> '/'
            AND m.share_effective IS DISTINCT FROM 'node' AND m.pinned_commit_id IS NULL
-           AND v.deleted_at IS NULL
+           AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
            AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
            AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
            AND NOT EXISTS (
@@ -800,7 +800,7 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
           JOIN hosts h ON h.id = r.host_id
          WHERE ${volNodeShareXnode(orgId)}::boolean AND r.volume_id = ${volumeId} AND r.id <> ${writerMountId}
            AND r.closed_at IS NULL AND r.state = 'open'
-           AND v.deleted_at IS NULL
+           AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
            AND h.vol_v >= ${VOL_V_REPLICA_SYNC}
            AND NOT EXISTS (
              SELECT 1 FROM host_commands c
@@ -985,7 +985,7 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
          AND m.unmounted_at IS NULL AND m.state = 'mounted'
          AND m.sub_path = '' AND m.mount_path <> '/'
          AND m.share_effective IS DISTINCT FROM 'node' AND m.pinned_commit_id IS NULL
-         AND v.deleted_at IS NULL
+         AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
          AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
          AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
          AND NOT EXISTS (
@@ -1036,7 +1036,7 @@ export async function drainDriveLog(): Promise<number> {
        WHERE m.unmounted_at IS NULL AND m.state = 'mounted' AND m.drive_log_read_seq IS NOT NULL
          AND m.sub_path = '' AND m.mount_path <> '/'
          AND m.share_effective IS DISTINCT FROM 'node' AND m.pinned_commit_id IS NULL
-         AND v.deleted_at IS NULL
+         AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
          AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
          AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
          AND EXISTS (
@@ -1101,7 +1101,7 @@ async function replicaLogTargets(volumeId: string, writerMountId: string): Promi
       JOIN hosts h ON h.id = r.host_id
      WHERE r.volume_id = ${volumeId} AND r.id <> ${writerMountId}
        AND r.closed_at IS NULL AND r.state = 'open'
-       AND v.deleted_at IS NULL
+       AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
        AND h.vol_v >= ${VOL_V_REPLICA_SYNC}
        AND NOT EXISTS (
          SELECT 1 FROM host_commands c

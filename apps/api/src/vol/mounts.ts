@@ -22,7 +22,7 @@ import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
 import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
 import { captureMessage } from '../observability';
-import { VOL_V_ASYNC_INDEX, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_FSYNC, VOL_V_INLINE_META } from './meta';
+import { VOL_V_ASYNC_INDEX, VOL_V_CHUNK_BEHIND, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_FSYNC, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { denseRecipesAllowed } from './denseRecipes';
 import { boolField } from './validate';
@@ -951,7 +951,7 @@ export async function prepareOne(
     // never waits past its short bound: it opens on what is there or is held.
     const known = head.id === headAt ? await subRead!.catch(() => null) : null;
     const sub = { ...(opts.optional ? { reuseFailureS: DERIVE_RETRY_S, noLateWait: true } : {}), ...(known ? { known } : {}) };
-    const derived = opts.openBehindHead && catchesUp(s)
+    const derived = opts.openBehindHead && catchesUp(vol, s)
       ? await driveSubimage(vol, head, s.subdir, opts.subimageWaitMs, sub)
       : await ensureSubimage(vol, head, s.subdir, opts.subimageWaitMs, sub);
     if (!derived) throw stillDeriving();
@@ -970,8 +970,8 @@ export async function prepareOne(
 
 /**
  * A mount that may open behind its head, at an earlier head's sub_path image:
- * any block volume's mount (volume.sync catches it up), unless it is the
- * volume's one writer (an exclusive mount opens at head and is never synced into).
+ * a drive volume's mount, unless it is the volume's one writer (an exclusive
+ * mount opens at head and is never synced into).
  *
  * A share "node" request was left out until 2026-11-01, because a node
  * attachment shows its replica, not a device, and volume.sync does not sync
@@ -984,8 +984,8 @@ export async function prepareOne(
  * so it is caught up like any other. Served from its replica, the row's
  * older base only keeps that commit retained a little longer (gc.ts pins).
  */
-function catchesUp(s: MountSpec): boolean {
-  return s.exclusive !== true;
+function catchesUp(vol: VolumeRecord, s: MountSpec): boolean {
+  return vol.syncMode === 'drive' && s.exclusive !== true;
 }
 
 /**
@@ -1195,7 +1195,7 @@ export async function retryFolderDerivation(volumeId: string, subPath: string): 
     `) as Array<{ n: number }>;
     if ((n?.n ?? 0) > 1) return;
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
-    if (!vol?.headCommitId || vol.deletedAt) return;
+    if (!vol?.headCommitId || vol.syncMode !== 'drive' || vol.deletedAt) return;
     const live = await db.execute(sql`SELECT 1 FROM volume_mounts WHERE volume_id = ${volumeId} AND sub_path = ${subPath} AND unmounted_at IS NULL LIMIT 1`) as any[];
     if (!live.length) return;
     const head = await commitById(vol.headCommitId);
@@ -1218,9 +1218,11 @@ export const syncSubimageServed = { behind: 0 };
 
 /**
  * A read-only mount at a tag or commit. Nothing writes through it, so there is
- * no departing writer to wait for. It is the one mount that does not follow
- * the head: it shows its commit until it is detached (volume.sync passes it
- * over, driveSync.ts enqueueStale, and its payload is no view).
+ * no departing writer to wait for. In either sync mode it shows its commit
+ * and nothing else: it is never a view (volMountPayload), and volume.sync
+ * and the drive log pass it over (driveSync.ts enqueueStale, driveLog.ts).
+ * Every new volume is drive-mode, so refusing it there would take mounting
+ * history away.
  */
 async function preparePinned(vol: VolumeRecord, s: MountSpec, subimageWaitMs: number, optional = false): Promise<PreparedMount> {
   const c = await resolveRef(vol, s.ref);
@@ -1823,7 +1825,7 @@ export type VolMount = {
   reopen?: boolean;
   fallback?: VolMount;
   /**
-   * A read-only mount that follows the head (any but a pinned one): the guest shows it through a
+   * A read-only mount of a drive-mode volume: the guest shows it through a
    * read-only view of a writable device, and the host catches it up with
    * head file by file instead of swapping its disk.
    */
@@ -1851,7 +1853,7 @@ export type VolMount = {
    */
   deviceBytes?: number;
   /**
-   * A read/write mount that follows the head (any but the volume's one writer): the control plane catches it
+   * A read/write mount of a drive-mode volume: the control plane catches it
    * up with head (volume.sync, file by file), so the host never swaps its
    * disk to do that on its own (after a memory resume).
    */
@@ -1898,7 +1900,13 @@ type VolPolicy = {
    * large save acknowledges in about the time of its index and head
    * commit. A host without that, or without fastAck, commits the chunk write
    * before the ack. A host that predates the format reads and writes whole blocks,
-   * which a format 2 volume holds as well.
+   * which a format 2 volume holds as well. A git-mode mount that is not a
+   * single writer and whose volume is a fork (explicitCommitMount) is sent
+   * the format like any other while its host acknowledges a chunked save
+   * behind the ack at every size (vol_v >= VOL_V_CHUNK_BEHIND) and fast ack
+   * is on; otherwise it is sent no format and commits whole blocks on the
+   * fast path, which is how it saves on a host that cannot, or with fast ack
+   * off.
    */
   format?: number;
   /**
@@ -1965,7 +1973,7 @@ export function volAckPolicy(): { l2: boolean; fastAck: boolean } {
  * simply how commits work on a host that has it; nothing turns it on or off
  * but the host's own capability. Fast ack stays the one operator flag.
  */
-export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1, singleWriter = root): VolPolicy {
+export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1, singleWriter = root, explicitCommit = false): VolPolicy {
   const { l2, fastAck } = volAckPolicy();
   const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
   const minIntervalMs = Math.floor(60_000 / perMinute);
@@ -1983,7 +1991,13 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
   // A root disk of format 2 is told its format like a data volume is.
-  if (format >= VOL_FORMAT_CHUNKED) {
+  // A fork's explicit-commit mount stores whole blocks only where a chunked
+  // save would not acknowledge as fast: a host below VOL_V_CHUNK_BEHIND, or
+  // fast ack off. Both hold, and it saves chunked behind the ack like any
+  // format 2 mount; whole blocks stay the fallback, so the control plane can
+  // be deployed ahead of the hosts, and the hosts rolled ahead of the flag.
+  const wholeBlocks = explicitCommit && !(hostVolV >= VOL_V_CHUNK_BEHIND && policy.fastAck);
+  if (format >= VOL_FORMAT_CHUNKED && !wholeBlocks) {
     policy.format = VOL_FORMAT_CHUNKED;
     // The format 1 write-behind stores whole blocks in S3 ahead of the
     // commit, and a chunked volume's sweep keeps a whole block live beside
@@ -2036,12 +2050,31 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
  * A single-writer mount (ptxp-v2 P1): the root disk, or an exclusive mount
  * (the work volume). Its commits are fast-forwards fenced on its generation
  * (commits.ts checkRootWriter), so it may commit without an index and
- * carries the work RPO. Neither is ever synced into: volMountPayload sends
- * it no drive sync or drive log, and its next boot opens it at head.
+ * carries the work RPO. An exclusive mount runs git semantics whatever the
+ * volume's sync mode (volMountPayload sends it no drive sync or drive log).
  */
-export function singleWriterMount(row: { mountPath: string; readOnly: boolean; subPath: string; exclusive?: boolean | null }): boolean {
+export function singleWriterMount(row: { mountPath: string; readOnly: boolean; subPath: string; exclusive?: boolean | null }, syncMode?: string | null): boolean {
   if (row.readOnly || row.subPath) return false;
-  return row.exclusive === true || row.mountPath === '/';
+  if (row.exclusive === true) return true;
+  return row.mountPath === '/' && syncMode !== 'drive';
+}
+
+/**
+ * A writable whole-volume mount of a forked git-mode volume that is not a
+ * single writer (a forked build cache, a sticky disk): its changes move only by an
+ * explicit commit, are never merged, and most such copies are thrown away.
+ * Its commits want the host's fast ack. A volume that is not a fork (a
+ * workspace) is not covered: its commits stay chunked, which is where
+ * deduplication pays. On a format 2 volume such a mount is chunked behind the
+ * ack like any other once its host is at VOL_V_CHUNK_BEHIND and fast ack is
+ * on; until then (mountPolicy) it is sent no `format`, so the host stores its
+ * changed blocks whole (inline metadata, write-behind) as it does for format
+ * 1, reads the volume's recipes as it reads any block it does not find
+ * whole, and the volume stays format 2: GC reaches whole blocks and recipes
+ * alike.
+ */
+export function explicitCommitMount(row: { mountPath: string; readOnly: boolean; subPath: string }, syncMode: string | null | undefined, singleWriter: boolean, fork = false): boolean {
+  return fork && syncMode === 'git' && !singleWriter && !row.readOnly && !row.subPath && row.mountPath !== '/';
 }
 
 /**
@@ -2049,8 +2082,8 @@ export function singleWriterMount(row: { mountPath: string; readOnly: boolean; s
  * the mount is its single writer (a shared mount's head moves by merges, so
  * a replay could not be laid over it), and the host keeps flush chains.
  */
-export function fsyncMount(row: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPath' | 'exclusive'>, durability: string | null | undefined, hostVolV: number): boolean {
-  return durability === 'fsync' && hostVolV >= VOL_V_FSYNC && singleWriterMount(row);
+export function fsyncMount(row: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPath' | 'exclusive'>, syncMode: string | null | undefined, durability: string | null | undefined, hostVolV: number): boolean {
+  return durability === 'fsync' && hostVolV >= VOL_V_FSYNC && singleWriterMount(row, syncMode);
 }
 
 /** How many generations a replay looks back at most (vold replayWalkMax). */
@@ -2091,22 +2124,14 @@ export function rpoOverrideOf(row: Pick<MountRow, 'readOnly' | 'rpoTargetOverrid
   return v;
 }
 
-/**
- * A block volume has one sync mode: every mount follows the head. A writable
- * mount saves on its own and is caught up with the head file by file
- * (`drive`, with the change log); a read-only one is a `view`, caught up the
- * same way. The exceptions are the volume's one writer (the root disk, an
- * exclusive mount: opened at head, never synced into) and a mount pinned to
- * a ref (it shows that commit and nothing else).
- */
-export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, format = 1, durability?: string | null): VolMount {
+export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null, format = 1, durability?: string | null, fork = false): VolMount {
   // An exclusive mount is the volume's one writer: no drive sync, no drive
-  // log, no read-only view; its commits fast-forward the head.
+  // log, no read-only view; its commits fast-forward the head (git mode).
   const exclusive = row.exclusive === true;
-  const single = singleWriterMount(row);
-  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format, single);
-  if (fsyncMount(row, durability, hostVolV)) policy.durability = 'peer';
-  if (!row.readOnly && row.mountPath !== '/' && !exclusive
+  const single = singleWriterMount(row, syncMode);
+  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format, single, explicitCommitMount(row, syncMode, single, fork));
+  if (fsyncMount(row, syncMode, durability, hostVolV)) policy.durability = 'peer';
+  if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/' && !exclusive
     && hostVolV >= (row.subPath ? VOL_V_DRIVE_LOG_SUBDIR : VOL_V_DRIVE_LOG)) policy.driveLog = true;
   // M0: a writable shared mount (home: many writers, per-file merges) gets
   // the bound too, without the older hosts' cliff: its saves are reported
@@ -2143,17 +2168,17 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
     mountId: row.id, volumeId: row.volumeId, orgId: row.orgId, mountPath: row.mountPath, readOnly: row.readOnly,
     subPath: row.subPath, generation: row.generation, commit, baseCommitId: row.baseCommitId ?? commit.commitId,
     s3Prefix: s3PrefixFor(row.orgId), policy,
-    ...(row.readOnly && !row.pinnedCommitId ? { view: true } : {}),
+    ...(row.readOnly && syncMode === 'drive' && !row.pinnedCommitId ? { view: true } : {}),
     ...(row.mountPath === '/' ? { root: true } : {}),
     ...(row.required === false && row.mountPath !== '/' && !exclusive ? { optional: true } : {}),
     ...(exclusive ? { exclusive: true } : {}),
     // Never a root disk: it is the volume's one writer, never synced or merged.
-    ...(!row.readOnly && !exclusive && row.mountPath !== '/' ? { drive: true } : {}),
+    ...(!row.readOnly && syncMode === 'drive' && !exclusive && row.mountPath !== '/' ? { drive: true } : {}),
   };
 }
 
-/** A mounted volume's format (for the payload) and its head (for a re-point). */
-type MountVolume = { volFormat: number | null; durability?: string; headCommitId: string | null; head: CommitRecord | null; fsType?: string };
+/** A mounted volume's sync mode and format (for the payload) and its head (for a re-point). */
+type MountVolume = { fork: boolean; syncMode: string; volFormat: number | null; durability?: string; headCommitId: string | null; head: CommitRecord | null; fsType?: string };
 
 /** A row a statement sent as JSON (to_jsonb), mapped the way drizzle maps a select of `table`. */
 function rowFromJson<T>(table: Parameters<typeof getTableColumns>[0], j: Record<string, unknown>): T {
@@ -2200,7 +2225,7 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withS
       (SELECT COALESCE(json_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::json)
          FROM (SELECT * FROM ${volumeMounts} lk WHERE lk.sandbox_id = ${sandboxId} AND lk.unmounted_at IS NULL ${readOnly ? sql`` : sql`FOR UPDATE`}) m) AS mounts,
       (SELECT h.vol_v FROM ${hosts} h WHERE h.id = ${hostId}) AS vol_v,
-      (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'vol_format', v.vol_format, 'durability', v.durability, 'fs_type', v.fs_type,
+      (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'sync_mode', v.sync_mode, 'vol_format', v.vol_format, 'forked', v.forked_from_volume_id IS NOT NULL, 'durability', v.durability, 'fs_type', v.fs_type,
                                                   'head_commit_id', v.head_commit_id, 'head', CASE WHEN c.id IS NULL THEN NULL ELSE to_jsonb(c) END)), '[]'::json)
          FROM ${volumes} v LEFT JOIN ${volumeCommits} c ON c.id = v.head_commit_id
         WHERE v.id IN (SELECT lm.volume_id FROM ${volumeMounts} lm WHERE lm.sandbox_id = ${sandboxId} AND lm.unmounted_at IS NULL)) AS vols,
@@ -2213,14 +2238,14 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withS
         'hasVolMounts', EXISTS (SELECT 1 FROM ${volumeMounts} m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL))
         FROM ${sandboxes} s WHERE s.id = ${sandboxId}) AS start_replay` : sql``}
   `) as Array<Record<string, unknown>>;
-  const vols = json<Array<{ id: string; vol_format: number | null; durability?: string; fs_type?: string; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
+  const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; forked?: boolean; durability?: string; fs_type?: string; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
   return {
     ...(readOnly ? { heldSnapshot: JSON.stringify(json<unknown[]>(r?.mounts ?? [])) } : {}),
     ...(withStartReplay ? { startReplay: r?.start_replay ? json<NonNullable<Awaited<ReturnType<typeof bootReads>>['startReplay']>>(r.start_replay) : undefined } : {}),
     rows: json<Array<Record<string, unknown>>>(r?.mounts ?? []).map((m) => rowFromJson<MountRow>(volumeMounts, m)),
     volV: Number(r?.vol_v ?? 0),
     modes: new Map(vols.map((v) => [v.id, {
-      volFormat: v.vol_format, durability: v.durability ?? 'async', headCommitId: v.head_commit_id, fsType: v.fs_type ?? 'block',
+      fork: v.forked === true, syncMode: v.sync_mode, volFormat: v.vol_format, durability: v.durability ?? 'async', headCommitId: v.head_commit_id, fsType: v.fs_type ?? 'block',
       head: v.head ? rowFromJson<CommitRecord>(volumeCommits, v.head) : null,
     }])),
     sbx: r?.sbx ? json<{ disk_gb: number; org_id: string }>(r.sbx) : undefined,
@@ -2388,6 +2413,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   const repoints: Promise<void>[] = [];
   for (let row of rows) {
     const vinfo = modes.get(row.volumeId);
+    const mode = vinfo?.syncMode;
     const format = vinfo ? volumeFormat(vinfo) : 1;
     // A held optional mount has no device and no decided share: the retry
     // loop attaches it once the sandbox runs, through the attach path
@@ -2469,11 +2495,11 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       const [updated] = await guardedMountUpdate(ex, row.id, ['unflushed'], { state: 'pending', baseCommitId: ref.commitId, error: null, updatedAt: new Date() },
         { hostId, generation: Number(row.generation) }) as MountRow[];
       if (!updated) continue; // moved since it was read: no longer this boot's to reopen
-      const vm = volMountPayload(updated, ref, volV, format, vinfo?.durability);
+      const vm = volMountPayload(updated, ref, volV, mode, format, vinfo?.durability, vinfo?.fork);
       const fb = await headRefFor(updated, ex);
       if (fb) {
         vm.reopen = true;
-        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV, format, vinfo?.durability);
+        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV, mode, format, vinfo?.durability, vinfo?.fork);
       }
       out.push(vm); privateDisks++;
       continue;
@@ -2494,7 +2520,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
         : vinfo?.head?.id === row.mountedCommitId ? vinfo.head : await commitById(row.mountedCommitId, ex);
       if (!c) continue;
       const ref = row.subPath ? (subimages.get(subimageKey3(row.volumeId, c.id, row.subPath)) ?? await subimageOf(row.volumeId, c.id, row.subPath, ex)) : refOf(c);
-      if (ref) { out.push(withReplay(volMountPayload(row, ref, volV, format, vinfo?.durability), row, c)); privateDisks++; }
+      if (ref) { out.push(withReplay(volMountPayload(row, ref, volV, mode, format, vinfo?.durability, vinfo?.fork), row, c)); privateDisks++; }
       continue;
     }
     const at = await headRefFor(row, ex, vinfo, subimages);
@@ -2524,7 +2550,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       ...keepGivenOnRepoint(), state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
     }, { generation: Number(row.generation) }) as PromiseLike<MountRow[]>).then(([updated]) => {
-      if (updated) out[slot] = withReplay(volMountPayload(updated, at.ref, volV, format, vinfo?.durability), updated, vinfo?.head);
+      if (updated) out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability, vinfo?.fork), updated, vinfo?.head);
     }));
     repoints[repoints.length - 1]!.catch(() => {});
   }
@@ -2725,7 +2751,7 @@ type MountDurability = 'commit' | 'node' | 'peer';
  * start gives it `peer`.
  */
 type DurabilityFallback = 'read_only' | 'sub_path' | 'shared_mount' | 'no_host' | 'host_too_old' | 'restart_pending';
-type MountDurabilityInputs = { durability?: string | null; hostVolV?: number | null };
+type MountDurabilityInputs = { durability?: string | null; syncMode?: string | null; hostVolV?: number | null };
 
 /**
  * The level a mount runs at: what the control plane sent its current
@@ -2739,9 +2765,9 @@ function mountDurability(m: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPath' 
   if (m.openedDurability === 'peer') return { durability: 'peer', reason: null };
   if (v.durability !== 'fsync') return { durability: 'commit', reason: null };
   const node = m.shareEffective === 'node';
-  if (!node && fsyncMount(m, v.durability, Number(v.hostVolV ?? 0))) return { durability: 'commit', reason: 'restart_pending' };
+  if (!node && fsyncMount(m, v.syncMode, v.durability, Number(v.hostVolV ?? 0))) return { durability: 'commit', reason: 'restart_pending' };
   const reason: DurabilityFallback = m.readOnly ? 'read_only' : m.subPath ? 'sub_path'
-    : node || !singleWriterMount(m) ? 'shared_mount' : !m.hostId ? 'no_host' : 'host_too_old';
+    : node || !singleWriterMount(m, v.syncMode) ? 'shared_mount' : !m.hostId ? 'no_host' : 'host_too_old';
   return { durability: 'commit', reason };
 }
 
@@ -2776,7 +2802,7 @@ async function recordOpenedDurability(ex: Tx, sent: Array<VolMount | VolShareMou
  * what the mounts run now: after a change to the setting, the level they
  * were opened with until each restarts.
  */
-export async function volumeDurabilityEffective(vol: Pick<VolumeRecord, 'id' | 'durability'>, ex: Tx = db): Promise<{ durability_effective: 'async' | 'fsync' | null; durability_fallback_reason: DurabilityFallback | 'not_mounted' | null }> {
+export async function volumeDurabilityEffective(vol: Pick<VolumeRecord, 'id' | 'durability' | 'syncMode'>, ex: Tx = db): Promise<{ durability_effective: 'async' | 'fsync' | null; durability_fallback_reason: DurabilityFallback | 'not_mounted' | null }> {
   const rows = await ex.select({ m: volumeMounts, hostVolV: hosts.volV }).from(volumeMounts)
     .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
     .where(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.readOnly, false))) as Array<{ m: MountRow; hostVolV: number | null }>;
@@ -2784,7 +2810,7 @@ export async function volumeDurabilityEffective(vol: Pick<VolumeRecord, 'id' | '
     return (vol.durability ?? 'async') === 'fsync' ? { durability_effective: null, durability_fallback_reason: 'not_mounted' } : { durability_effective: 'async', durability_fallback_reason: null };
   }
   for (const r of rows) {
-    const d = mountDurability(r.m, { durability: vol.durability, hostVolV: r.hostVolV });
+    const d = mountDurability(r.m, { durability: vol.durability, syncMode: vol.syncMode, hostVolV: r.hostVolV });
     if (d.durability !== 'peer') return { durability_effective: 'async', durability_fallback_reason: d.reason };
   }
   return { durability_effective: 'fsync', durability_fallback_reason: null };
@@ -2943,7 +2969,7 @@ export function serializeUnresolvedHold(h: HeldMount) {
 }
 
 function mountsWithNamesQuery(ex: Tx, where: any) {
-  return ex.select({ m: volumeMounts, name: volumes.name, headCommitId: volumes.headCommitId, durability: volumes.durability, hostVolV: hosts.volV })
+  return ex.select({ m: volumeMounts, name: volumes.name, headCommitId: volumes.headCommitId, durability: volumes.durability, syncMode: volumes.syncMode, hostVolV: hosts.volV })
     .from(volumeMounts).innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId)).leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
     .where(where).orderBy(volumeMounts.createdAt);
 }
@@ -2954,7 +2980,7 @@ type NamedMountRow = { m: MountRow; name: string; headCommitId: string | null } 
 export function sandboxMountsEventProjection(sandboxId: string): SQL<unknown> {
   return sql`(SELECT coalesce(json_agg(json_build_object(
     'm', to_jsonb(cm), 'name', cv.name, 'headCommitId', cv.head_commit_id,
-    'durability', cv.durability, 'hostVolV', ch.vol_v
+    'durability', cv.durability, 'syncMode', cv.sync_mode, 'hostVolV', ch.vol_v
   ) ORDER BY cm.created_at), '[]'::json)
     FROM volume_mounts cm JOIN volumes cv ON cv.id = cm.volume_id
     LEFT JOIN hosts ch ON ch.id = cm.host_id
