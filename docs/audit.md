@@ -27,7 +27,7 @@ events = client.request(
 ```
 
 ```bash
-pt api /v1/audit --query "action=sandbox." --query "status=denied" --query "limit=100"
+pt api /v1/audit --query "action=sandbox.&status=denied&limit=100"
 ```
 
 ```curl

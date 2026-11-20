@@ -25,6 +25,7 @@ import { inOrder } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { orgScope, waitForCommand } from './_helpers';
+import { runtimeRefusal } from '../runtimeGate';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
@@ -1323,9 +1324,31 @@ async function enqueueTx(hostId: string, sandboxId: string, op: string, payload:
   return enqueueHostCommand({ hostId, sandboxId, op, payload } as any, tx);
 }
 
+/**
+ * A runtime that declares volumes:false (a cell) gets its 501 here. The gate in
+ * sandboxesRoute never sees these paths: this router is registered first
+ * (server.ts), so `volumes: false` was declared and enforced nowhere, and an
+ * attach to a cell enqueued a real mount. POST only (attach, commit, pull):
+ * a GET lists nothing for such a sandbox, and DELETE stays open so a mount made
+ * before this refusal can still be taken off.
+ */
+async function runtimeVolumeGate(c: any, next: () => Promise<void>) {
+  if (c.req.method !== 'POST') return next();
+  const auth = c.get('auth') as AuthCtx;
+  const id = c.req.param('id');
+  const [sbx] = await db.select({ runtime: sandboxes.runtime }).from(sandboxes)
+    .where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+  if (!sbx) return next(); // the route's own 404
+  const refusal = runtimeRefusal(`/${id}/volumes`, sbx.runtime);
+  if (refusal) return c.json(refusal.body, refusal.status);
+  return next();
+}
+
 export const sandboxVolumesRoute = new Hono<Env>()
   .use('/:id/volumes', volumeGate)
   .use('/:id/volumes/*', volumeGate)
+  .use('/:id/volumes', runtimeVolumeGate)
+  .use('/:id/volumes/*', runtimeVolumeGate)
 
   .get('/:id/volumes', wrap(async (c) => {
     const sbx = await loadSandbox(c);

@@ -274,3 +274,110 @@ dbTest('a volume whose own bill statement never finishes: the org still complete
   expect(await bills(s)).toEqual(MEASURED);
   expect((await pg`SELECT 1 FROM region_state WHERE key LIKE ${'vol.gc.block_sweep.bill.%' + s.org}`).length).toBe(0);
 }, 120_000);
+
+/** What a catch-up read past statement_timeout throws (57014). */
+const statementTimeout = () => Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+
+dbTest('a volume whose catch-up the database will not read whole: the sweep bills it in windows', async () => {
+  // Prod 2026-11-18: three volumes last recorded 11-05 held 13 days of commits.
+  // Their whole catch-up read passed statement_timeout on every try, so the
+  // sweep left them pending, swept_at never moved, and the backlog only grew.
+  const gc = await import('./gc');
+  const { setSweepPlanReadHookForTests } = await import('./service');
+  const s = await seed('day');
+  const long = s.vols[1]!;
+  // Every whole read that includes it fails; a windowed read does not.
+  setSweepPlanReadHookForTests((mode, ids) => { if (mode === 'whole' && ids.includes(long)) throw statementTimeout(); });
+  try {
+    const r = await gc.sweepOrg(s.org, { shards: 1, shardsPerPass: 1 });
+    expect(r.reason).toBeUndefined();
+    expect(r.billPending, 'nothing left pending').toBeUndefined();
+    expect(await bills(s)).toEqual(MEASURED);
+    expect((await pg`SELECT 1 FROM region_state WHERE key LIKE ${'vol.gc.block_sweep.bill.%' + s.org}`).length).toBe(0);
+  } finally {
+    setSweepPlanReadHookForTests(null);
+  }
+}, 90_000);
+
+dbTest('a bill left pending because its catch-up never finished is written in windows by the retry', async () => {
+  const gc = await import('./gc');
+  const { setSweepPlanReadHookForTests } = await import('./service');
+  const s = await seed('dpr');
+  const long = s.vols[2]!;
+  try {
+    // Neither read finishes (the 11-18 state on prod): left pending, the org completes.
+    setSweepPlanReadHookForTests((_mode, ids) => { if (ids.includes(long)) throw statementTimeout(); });
+    const r = await gc.sweepOrg(s.org, { shards: 1, shardsPerPass: 1 });
+    expect(r.reason).toBeUndefined();
+    expect(r.billPending).toBe(1);
+    expect(await bills(s)).toEqual([MEASURED[0]!, MEASURED[1]!, 1]);
+    // The whole read still fails, a windowed read finishes: the retry writes it, once.
+    setSweepPlanReadHookForTests((mode, ids) => { if (mode === 'whole' && ids.includes(long)) throw statementTimeout(); });
+    await gc.retryPendingSweepBills();
+    expect(await bills(s)).toEqual(MEASURED);
+    expect((await pg`SELECT 1 FROM region_state WHERE key LIKE ${'vol.gc.block_sweep.bill.%' + s.org}`).length).toBe(0);
+  } finally {
+    setSweepPlanReadHookForTests(null);
+  }
+}, 90_000);
+
+dbTest('a pending bill whose retries keep failing waits an hour, then six, instead of a 30 s statement every tick', async () => {
+  // Prod 2026-11-18 22:27-23:20: three bills whose catch-up never finished were retried every 10 minutes,
+  // each a statement that ran to statement_timeout on the request pool, and the two orgs' user reads waited
+  // 3-11 s behind them. The first failed retry still tries again next tick; the second waits an hour, any
+  // later one six; a bill waiting out its backoff is not read at all; one that finishes is written once.
+  const gc = await import('./gc');
+  const { setSweepPlanReadHookForTests } = await import('./service');
+  const s = await seed('bko');
+  const long = s.vols[2]!;
+  const key = `vol.gc.block_sweep.bill.${s.org}`;
+  const entry = async () => ((await pg`SELECT value FROM region_state WHERE key = ${key}`)[0]?.value?.bills ?? [])
+    .find((b: any) => b.id === long) as { fails?: number; retryAfter?: string } | undefined;
+  const minutesAhead = (iso?: string) => (iso ? (Date.parse(iso) - Date.now()) / 60_000 : NaN);
+  let reads = 0;
+  const failing = (_mode: string, ids: string[]) => { if (ids.includes(long)) { reads++; throw statementTimeout(); } };
+  try {
+    setSweepPlanReadHookForTests(failing);
+    expect((await gc.sweepOrg(s.org, { shards: 1, shardsPerPass: 1 })).billPending).toBe(1);
+    expect(await entry(), "the sweep's own tries are not retry failures").toMatchObject({ id: long });
+    expect((await entry())?.fails).toBeUndefined();
+
+    await gc.retryPendingSweepBills();
+    expect((await entry())?.fails, 'first failed retry').toBe(1);
+    expect((await entry())?.retryAfter, 'tried again on the next tick').toBeUndefined();
+
+    await gc.retryPendingSweepBills();
+    const second = await entry();
+    expect(second?.fails).toBe(2);
+    expect(minutesAhead(second?.retryAfter), 'second failure waits an hour').toBeGreaterThan(55);
+    expect(minutesAhead(second?.retryAfter)).toBeLessThan(65);
+
+    reads = 0;
+    const r = await gc.retryPendingSweepBills();
+    expect(reads, 'a bill waiting out its backoff is not read').toBe(0);
+    expect(r.waiting).toBe(1);
+    expect((await entry())?.fails, 'and its count does not move').toBe(2);
+
+    // The hour passes; it fails again: six hours.
+    await pg`UPDATE region_state SET value = jsonb_set(value, '{bills}', (SELECT jsonb_agg(CASE WHEN b->>'id' = ${long}
+      THEN b || jsonb_build_object('retryAfter', ${new Date(Date.now() - 1000).toISOString()}::text) ELSE b END) FROM jsonb_array_elements(value->'bills') b))
+      WHERE key = ${key}`;
+    await gc.retryPendingSweepBills();
+    const third = await entry();
+    expect(third?.fails).toBe(3);
+    expect(minutesAhead(third?.retryAfter), 'any later failure waits six hours').toBeGreaterThan(355);
+    expect(minutesAhead(third?.retryAfter)).toBeLessThan(365);
+    expect((await bills(s))[2], 'nothing written while it fails').toBe(1);
+
+    // Its wait passes and the read finishes: written once, the entry goes.
+    setSweepPlanReadHookForTests(null);
+    await pg`UPDATE region_state SET value = jsonb_set(value, '{bills}', (SELECT jsonb_agg(CASE WHEN b->>'id' = ${long}
+      THEN b || jsonb_build_object('retryAfter', ${new Date(Date.now() - 1000).toISOString()}::text) ELSE b END) FROM jsonb_array_elements(value->'bills') b))
+      WHERE key = ${key}`;
+    await gc.retryPendingSweepBills();
+    expect(await bills(s)).toEqual(MEASURED);
+    expect((await pg`SELECT 1 FROM region_state WHERE key = ${key}`).length).toBe(0);
+  } finally {
+    setSweepPlanReadHookForTests(null);
+  }
+}, 120_000);

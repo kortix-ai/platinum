@@ -40,8 +40,10 @@ type ProducerConfig struct {
 	// directory keeps a change waiting.
 	Debounce, MaxDelay time.Duration
 	// BusyRetry, BusyGiveUp: a file a guest still holds open for writing is
-	// looked at again this often (and at once when it is closed), and left
-	// to the commit after this long.
+	// looked at again this often (and at once when it is closed). Past
+	// BusyGiveUp it is not looked at again until its next change or its
+	// close; the commit carries it meanwhile. Its version is kept, so the
+	// version the guest closes is streamed at once.
 	BusyRetry, BusyGiveUp time.Duration
 	// UnknownFor: a path whose version this host lost track of is not
 	// streamed for this long (its commit records it meanwhile).
@@ -324,7 +326,16 @@ func (p *Producer) skip() {
 	p.mu.Unlock()
 }
 
-func (p *Producer) readOne(rel string, dirty map[string]time.Time, now time.Time) (*change, bool) {
+func (p *Producer) readOne(rel string, dirty map[string]time.Time, now time.Time) (c *change, again bool) {
+	busy := false
+	defer func() {
+		if !busy {
+			// Only an unbroken run of busy looks counts toward the give-up.
+			p.mu.Lock()
+			delete(p.busy, rel)
+			p.mu.Unlock()
+		}
+	}()
 	if p.cfg.Hooks.Skip(rel) || p.isUnknown(rel, now) {
 		p.skip()
 		return nil, false
@@ -410,17 +421,15 @@ func (p *Producer) readOne(rel string, dirty map[string]time.Time, now time.Time
 			p.stats.Busy++
 			p.mu.Unlock()
 			if now.Sub(first) > p.cfg.BusyGiveUp {
-				p.mu.Lock()
-				delete(p.busy, rel)
-				p.mu.Unlock()
-				p.lose(rel)
+				// Held open for long: wait for its next note (a change or
+				// the close) instead of polling. Not lost: what the table
+				// knows is still what the other replicas were handed, so
+				// the version closed is streamed on that base.
 				return nil, false
 			}
+			busy = true
 			return nil, true
 		}
-		p.mu.Lock()
-		delete(p.busy, rel)
-		p.mu.Unlock()
 		data, st2, err := p.cfg.FS.ReadFile(rel, InlineMax)
 		if errors.Is(err, ErrChanged) {
 			return nil, true

@@ -2321,6 +2321,21 @@ export function cellRuntimeEnabled(orgId: string | null | undefined): boolean {
   return cfgBool(K.CELL_RUNTIME);
 }
 
+/**
+ * cellRuntimeEnabled as a set of orgs, for a query that must not page through
+ * rows it would then skip: `only` the orgs it is on for (the flag off), or every
+ * org `except` the ones it is off for (the flag on). Same overrides, same flag.
+ */
+export function cellRuntimeOrgs(): { only: string[] } | { except: string[] } {
+  let overrides: unknown;
+  try { overrides = cfgJson<Record<string, { cell?: unknown }>>(K.ORG_OVERRIDES); }
+  catch { overrides = undefined; }
+  const entries = overrides && typeof overrides === 'object' && !Array.isArray(overrides)
+    ? Object.entries(overrides as Record<string, { cell?: unknown } | null>) : [];
+  const ids = (v: boolean) => entries.filter(([, o]) => o?.cell === v).map(([id]) => id);
+  return cfgBool(K.CELL_RUNTIME) ? { except: ids(false) } : { only: ids(true) };
+}
+
 /** A scratch disk's size bounds, GiB (docs/internal/ptxp-v2.md §3). */
 export const SCRATCH_MIN_GB = 1;
 export const SCRATCH_MAX_GB = 400;

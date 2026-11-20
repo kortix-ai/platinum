@@ -97,6 +97,25 @@ export const FILTER_SCAN_PAGES = 1024;
  * and the hot pages keep their place in shared buffers meanwhile.
  */
 export const FILTER_SCAN_PAUSE_MS = 400;
+/**
+ * A pass slows down when the database does: the pause after a statement is at
+ * least twice that statement's own time (a third of the wall time reading, at
+ * most), up to this. A quiet database reads 1024 pages in ~120-200 ms (prod
+ * passes 2026-11-15/16: 6 M pages in 51-60 min), so the pause stays
+ * FILTER_SCAN_PAUSE_MS. Prod 2026-11-16 17:50-18:10: the pass (running since
+ * 17:08) overlapped the cas-gc full revalidate and an admin-rollups rebuild,
+ * the disk reads saturated, statements on sandboxes rows waited on locks held
+ * by slowed transactions (db.silent Lock/transactionid x26), background jobs
+ * hit their statement timeout, and customer requests over 3 s went 0-4 -> 19-26
+ * per 10 min. A fixed pause kept the pass reading at the same pace through it;
+ * this one gives way, and catches up when the database is quiet again.
+ */
+export const FILTER_SCAN_PAUSE_MAX_MS = 10_000;
+
+/** The pause after a statement that took `lastScanMs`: FILTER_SCAN_PAUSE_MAX_MS above says why. */
+export function scanPause(baseMs: number, lastScanMs: number, maxMs = FILTER_SCAN_PAUSE_MAX_MS): number {
+  return Math.min(Math.max(maxMs, baseMs), Math.max(baseMs, 2 * Math.max(0, lastScanMs)));
+}
 /** Least time between the starts of two passes: an org first claimed meanwhile waits for the next. */
 const FILTER_PASS_MIN_MS = 10 * 60_000;
 /** Passes new orgs may start per FILTER_REBUILD_MS, besides the rebuild: past it they wait for the rebuild. */
@@ -300,6 +319,7 @@ export type FilterOptions = {
   maxOrgs?: number;
   scanPages?: number;
   pauseMs?: number;
+  pauseMaxMs?: number;
   passMinMs?: number;
   earlyPasses?: number;
   rebuildMs?: number;
@@ -309,6 +329,7 @@ export type FilterOptions = {
   saveEveryMs?: number;
   now?: () => number;
   log?: (msg: string) => void;
+  sleep?: (ms: number) => Promise<void>;
 };
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -342,6 +363,7 @@ export class ChunkFilters {
       maxOrgs: FILTER_MAX_ORGS,
       scanPages: FILTER_SCAN_PAGES,
       pauseMs: FILTER_SCAN_PAUSE_MS,
+      pauseMaxMs: FILTER_SCAN_PAUSE_MAX_MS,
       passMinMs: FILTER_PASS_MIN_MS,
       earlyPasses: FILTER_EARLY_PASSES,
       rebuildMs: FILTER_REBUILD_MS,
@@ -350,6 +372,7 @@ export class ChunkFilters {
       saveEveryMs: FILTER_SAVE_EVERY_MS,
       now: Date.now,
       log: (m) => console.warn(m),
+      sleep,
       ...opts,
     };
   }
@@ -630,6 +653,7 @@ export class ChunkFilters {
     const taking = new Map<string, Entry>();
     let failed: unknown = null;
     let pages = 0;
+    let slowed = 0;
     let bits = FILTER_BITS_PER_ENTRY;
     this.sizing = new Map();
     this.sizingHeld = 0;
@@ -656,11 +680,18 @@ export class ChunkFilters {
         for (const s of this.sizing.get(k) ?? []) if (g.add(s) && g.filled) this.growPass(g);
       }
       this.sizing = null;
+      let lastMs = 0;
       for (let p = 0; p < pages && taking.size; p += this.o.scanPages) {
-        if (p > 0) await sleep(this.o.pauseMs);
+        if (p > 0) {
+          const pause = scanPause(this.o.pauseMs, lastMs, this.o.pauseMaxMs);
+          if (pause > this.o.pauseMs) slowed++;
+          await this.o.sleep(pause);
+        }
         for (const [k, e] of taking) if (this.orgs.get(k) !== e || e.state === 'off') { e.gather = null; taking.delete(k); }
         if (!taking.size) break;
+        const t = this.o.now();
         const rows = await this.src.scan([...taking.keys()], p, Math.min(p + this.o.scanPages, pages));
+        lastMs = this.o.now() - t;
         for (const r of rows) {
           const g = taking.get(r.o)?.gather;
           if (g && g.add(r.p) && g.filled) this.growPass(g);
@@ -688,7 +719,8 @@ export class ChunkFilters {
     }
     this.pages = pages;
     const sized = bits < FILTER_BITS_PER_ENTRY ? `, sized at ${bits.toFixed(1)} bits a chunk to stay within ${this.o.maxBytes} bytes` : '';
-    console.log(`[vol] chunk filter pass: ${taking.size} orgs, ${held} chunks in ${this.bytes()} bytes from ${pages} pages in ${this.o.now() - t0} ms${sized}`);
+    const gave = slowed ? `, paused longer after ${slowed} slow statement(s)` : '';
+    console.log(`[vol] chunk filter pass: ${taking.size} orgs, ${held} chunks in ${this.bytes()} bytes from ${pages} pages in ${this.o.now() - t0} ms${sized}${gave}`);
     await this.save();
   }
 
@@ -699,9 +731,12 @@ export class ChunkFilters {
     if (!orgs.length) return;
     const pages = await this.src.pages();
     const from = Math.max(0, this.pages - FILTER_CATCHUP_OVERLAP);
+    let lastMs = 0;
     for (let p = from; p < pages; p += this.o.scanPages) {
-      if (p > from) await sleep(this.o.pauseMs);
+      if (p > from) await this.o.sleep(scanPause(this.o.pauseMs, lastMs, this.o.pauseMaxMs));
+      const t = this.o.now();
       const rows = await this.src.scan(orgs, p, Math.min(p + this.o.scanPages, pages));
+      lastMs = this.o.now() - t;
       for (const r of rows) {
         const e = this.orgs.get(r.o);
         if (e?.state === 'ready' && e.set?.add(r.p) && e.set.filled)this.growLive(e.set);

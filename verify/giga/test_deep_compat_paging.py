@@ -61,3 +61,42 @@ class PageTwo(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChurnCtx(FakeCtx):
+    """A create AND a delete land before each page-2 read in `churn`: the total stays, the newest box moves.
+    `buggy` serves page 2 as page 1 (a real paging bug)."""
+
+    def __init__(self, ids, churn, buggy=False):
+        super().__init__(ids, grow=[])
+        self.churn, self.buggy = list(churn), buggy
+
+    def req(self, method, path, timeout=60):
+        if "cursor=" not in path:
+            return super().req(method, path, timeout)
+        if self.churn and self.churn.pop(0):
+            self.n += 1
+            self.ids.insert(0, f"new{self.n}")
+            self.ids.pop()
+        at = 0 if self.buggy else 1
+        return 200, {"items": [{"id": self.ids[at]}], "nextCursor": None, "total": len(self.ids)}, 1
+
+
+class PageTwoChurn(unittest.TestCase):
+    """PR #3406's lane run 2026-11-17: a create and a delete between the reads kept the total at 40."""
+
+    def test_a_create_and_a_delete_between_the_reads_is_read_again_and_passes(self):
+        ctx = ChurnCtx(["a", "b", "c", "d"], churn=[1, 0])
+        c._check_page_two(ctx, "/api/daytona")
+        self.assertEqual(len(ctx.notes), 1)
+        self.assertIn("newest box changed", ctx.notes[0])
+
+    def test_a_server_that_serves_page_one_again_still_fails(self):
+        ctx = ChurnCtx(["a", "b", "c"], churn=[0], buggy=True)
+        with self.assertRaises(Fail):
+            c._check_page_two(ctx, "/api/daytona")
+
+    def test_churn_on_every_read_still_fails_after_the_tries(self):
+        ctx = ChurnCtx(["a", "b", "c", "d", "e"], churn=[1, 1, 1])
+        with self.assertRaises(Fail):
+            c._check_page_two(ctx, "/api/daytona", tries=3)

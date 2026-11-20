@@ -146,7 +146,7 @@ const liveWriter = (m: string) => `(${writer(m)} AND ${m}.state = 'mounted' AND 
 const liveWriterSql = (m: string) => sql.raw(liveWriter(m));
 
 /** SQL counting what holds the flip of volume `vol` back when live writers are moved: other writers and node replicas. */
-const blockingSql = (vol: string) => sql.raw(`((SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')} AND NOT ${liveWriter('wm')})
+export const blockingSql = (vol: string) => sql.raw(`((SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')} AND NOT ${liveWriter('wm')})
     + (SELECT count(*) FROM volume_node_replicas wr WHERE wr.volume_id = ${vol} AND wr.closed_at IS NULL))`);
 
 /** What holds one volume: writers the flip waits for (blocking: writersSql less the live ones), and live writers it moves. */

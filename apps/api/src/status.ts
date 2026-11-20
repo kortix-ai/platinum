@@ -38,7 +38,8 @@ export const COUNTED_HOST = sql`state <> 'gone'
 /** What a sample saw beyond the public detail: the API probe's timings and the counted hosts
  *  that were not ready. Logged and alerted by the sampler, never served (the public page must not
  *  leak fleet inventory). */
-export type StatusDiag = { apiMs?: number; apiRecheckMs?: number; notReady?: { id: string; state: string; heartbeatAgeS: number | null }[] };
+export type StatusDiag = { apiMs?: number; apiRecheckMs?: number; notReady?: { id: string; state: string; heartbeatAgeS: number | null }[];
+  computeFirst?: Fleet };
 
 /** The API component from its liveness probe: degraded only when the probe AND one immediate re-check
  *  both take over API_SLOW_MS. One slow SELECT 1 followed by a fast one is a momentary stall (a pooled
@@ -52,7 +53,26 @@ export function apiLatencyStatus(firstMs: number, recheckMs: number | null): { s
   return { status: 'degraded', detail: 'elevated latency' };
 }
 
-export async function computeComponents(diag?: StatusDiag): Promise<Component[]> {
+export type Fleet = { known: number; ready: number; placeable: number };
+
+/** How long the sampler waits before it counts the fleet again when a counted host reads not ready. */
+export const COMPUTE_RECHECK_MS = 15_000;
+
+/** The fleet as a sample should report it. A counted host that reads not ready (state, or a heartbeat
+ *  over 60 s old) is counted again after `recheckMs`, and the second count is the sample: prod
+ *  2026-11-18 18:14:58, the first sample of a fresh control plane (prod deploy-cp swapped colours at
+ *  18:14:37-18:14:57 during a host roll) read node-4 "ready hb 66s", one heartbeat late, and turned the
+ *  public day yellow; the host was serving again within the minute. A host that is really down reads
+ *  not ready again and the sample says so. `first` is the count before the re-check, when one ran. */
+export async function settledFleet(count: () => Promise<Fleet>, recheckMs: number,
+                                   sleep: (ms: number) => Promise<unknown> = (ms) => Bun.sleep(ms)): Promise<{ fleet: Fleet; first?: Fleet }> {
+  const first = await count();
+  if (first.ready >= first.known || recheckMs <= 0) return { fleet: first };
+  await sleep(recheckMs);
+  return { fleet: await count(), first };
+}
+
+export async function computeComponents(diag?: StatusDiag, opts: { recheckMs?: number } = {}): Promise<Component[]> {
   // 1) Control plane + DB. If this query runs, both are up; latency is the
   //    only thing that degrades silently. (If the CP is down the page won't
   //    load at all — which is itself the honest signal.)
@@ -100,7 +120,8 @@ export async function computeComponents(diag?: StatusDiag): Promise<Component[]>
   // IO/DataFileRead on a request connection, three request statements queued
   // behind it. The liveness SELECT 1 above stays on the request pool: what it
   // measures is that pool.
-  const f = ((await statusDb().execute(sql`
+  const countFleet = async (): Promise<Fleet> => {
+    const f = ((await statusDb().execute(sql`
     SELECT count(*) FILTER (WHERE ${COUNTED_HOST})                                                    AS known,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds')  AS ready,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds'
@@ -110,7 +131,11 @@ export async function computeComponents(diag?: StatusDiag): Promise<Component[]>
                               AND ${hostHealthGate()}) AS placeable
       FROM hosts
   `)) as any[])[0];
-  const known = Number(f.known), ready = Number(f.ready), placeable = Number(f.placeable);
+    return { known: Number(f.known), ready: Number(f.ready), placeable: Number(f.placeable) };
+  };
+  const settled = await settledFleet(countFleet, opts.recheckMs ?? 0);
+  if (diag && settled.first) diag.computeFirst = settled.first;
+  const { known, ready, placeable } = settled.fleet;
   const anyPlaceable = placeable > 0;
   const compute = capacityStatus(known, ready, placeable);
   if (diag && ready < known) {
@@ -511,6 +536,37 @@ export function statusWarm(): boolean {
   return warm;
 }
 
+/** A component's day bars as of `today` (YYYY-MM-DD, UTC). The 90 days come from
+ *  a cache of up to 10 min (seeded from a snapshot across restarts), and a day's
+ *  bar is built from the samples stored by then. So past midnight the bars can
+ *  end on yesterday, and until the new day's first sample is in the table and the
+ *  cache reloads, today reads `no_data`: prod 2026-11-18 00:01 served every
+ *  component's today bar grey ("no data") through a night with every sample
+ *  operational. Days the cache does not have yet roll in at the end (the oldest
+ *  roll off); today with no stored sample takes the sampler's live reading of the
+ *  component, the sample that is about to be stored, weighted as getUptime
+ *  weights one. Past days are never touched. */
+export function barsAsOf(days: any[], today: string, live: Level): any[] {
+  if (!days.length) return days;
+  let out = days;
+  const last: string = out[out.length - 1].date;
+  if (last < today) {
+    const add: any[] = [];
+    for (let t = Date.parse(`${last}T00:00:00Z`) + 86_400_000; ; t += 86_400_000) {
+      const date = new Date(t).toISOString().slice(0, 10);
+      if (date > today) break;
+      add.push({ date, status: 'no_data', downtime_min: 0, uptime_pct: null });
+    }
+    out = [...out, ...add].slice(-days.length);
+  }
+  const i = out.length - 1;
+  if (out[i].date === today && out[i].status === 'no_data') {
+    const bad = live === 'major_outage' ? 1 : live === 'partial_outage' ? 0.3 : 0;
+    out = [...out.slice(0, i), { date: today, status: live, downtime_min: 0, uptime_pct: +(100 * (1 - bad)).toFixed(2) }];
+  }
+  return out;
+}
+
 // Full payload (live components + per-component 90-day uptime), cached 15s so a
 // traffic spike during an incident can't hammer the DB.
 let cache: { at: number; data: any } | null = null;
@@ -520,7 +576,11 @@ export async function getStatus(): Promise<any> {
   const components = sampled && Date.now() - sampled.at <= SAMPLED_MAX_AGE_MS
     ? sampled.components : await computeComponents();
   const [uptimes, performance, volumes] = await Promise.all([getUptimes(), getPerformance(), getVolumes()]);
-  const withUptime = components.map((c) => ({ ...c, ...(uptimes?.[c.key] ?? { uptime_pct: null, days: [] }) }));
+  const today = new Date().toISOString().slice(0, 10);
+  const withUptime = components.map((c) => {
+    const u = uptimes?.[c.key] ?? { uptime_pct: null, days: [] };
+    return { ...c, ...u, days: barsAsOf(u.days, today, c.status) };
+  });
   const data = {
     updated_at: new Date().toISOString(), overall: overall(components), components: withUptime,
     performance, volumes,
@@ -656,7 +716,7 @@ export function startStatusSampler(): void {
     while (true) {
       try {
         const diag: StatusDiag = {};
-        const comps = await computeComponents(diag);
+        const comps = await computeComponents(diag, { recheckMs: COMPUTE_RECHECK_MS });
         noteSampledComponents(comps);
         // A non-green sample turns the public day yellow or worse; it must reach Better Stack at once,
         // with what caused it (the public detail cannot say which host or how slow). Degraded is a
@@ -666,6 +726,10 @@ export function startStatusSampler(): void {
         }
         if (diag.apiMs !== undefined && diag.apiMs > API_SLOW_MS && diag.apiRecheckMs !== undefined && diag.apiRecheckMs <= API_SLOW_MS) {
           console.warn(`[status] api probe stalled once: SELECT 1 ${diag.apiMs} ms, re-check ${diag.apiRecheckMs} ms (sample stays operational)`);
+        }
+        const cf = diag.computeFirst;
+        if (cf && comps.find((c) => c.key === 'compute')?.status === 'operational') {
+          console.warn(`[status] compute stale once: ${cf.known - cf.ready} of ${cf.known} host(s) not ready, ready on the re-check ${COMPUTE_RECHECK_MS / 1000}s later (sample stays operational)`);
         }
         const at = new Date().toISOString();
         const values = comps.map((c) => sql`(${c.key}, ${c.status}, ${at}::timestamptz)`);

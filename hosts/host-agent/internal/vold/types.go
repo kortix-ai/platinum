@@ -635,6 +635,12 @@ type HeadResp struct {
 	Behind       bool   `json:"behind,omitempty"`
 	Deriving     bool   `json:"deriving,omitempty"`
 	HeadCommitID string `json:"headCommitId,omitempty"`
+	// FromLanded (a read that asked for it, fromLanded=1, of a mount without
+	// a sub_path): whether the commit named by from is on Head, as a head
+	// commit at or before it or a side commit whose merge landed at or
+	// before it. Ordered by the control plane's head sequence, never by
+	// commit ids. nil: the control plane did not say (one that predates it).
+	FromLanded *bool `json:"fromLanded,omitempty"`
 }
 
 type MountReport struct {

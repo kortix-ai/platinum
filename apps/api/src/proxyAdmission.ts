@@ -48,8 +48,10 @@
 // the CP answered 503. OFF until PT_PROXY_MAX_PER_IP is set (256 is the
 // suggested value): a backend proxying many sandboxes' streams from one address
 // (a customer, or Kortix) could hold more, so read
-// platinum_cp_proxy_responses_busiest_client on prod before turning it on.
-// Refusals: platinum_cp_proxy_responses_refused_ip_cap_total.
+// platinum_cp_proxy_responses_busiest_client on prod before turning it on (it is
+// counted with the cap off too; until 2026-11-17 it was not, and read 0). The
+// one reading so far, prod 2026-11-17 16:00Z: 7 active responses in the region,
+// busiest sandbox 2. Refusals: platinum_cp_proxy_responses_refused_ip_cap_total.
 export const PROXY_ADMISSION_DEFAULT_MAX_ACTIVE = 1024;
 export const PROXY_ADMISSION_DEFAULT_MAX_PER_SANDBOX = 256;
 export const PROXY_ADMISSION_DEFAULT_MAX_PER_IP = 0;
@@ -137,8 +139,11 @@ export function createProxyAdmission(limits: ProxyAdmissionLimits): ProxyAdmissi
       refusedSandboxCap++;
       throw new ProxyAdmissionRefused('sandbox');
     }
-    const client = maxPerIp > 0 ? clientKey : undefined;
-    if (client !== undefined && (perClient.get(client) ?? 0) >= maxPerIp) {
+    // Counted whether or not a cap is set: busiest_client is the number a cap
+    // is chosen from, and until 2026-11-17 it read 0 for as long as the cap was
+    // off (prod 11-17: 7 active responses, busiest_client 0, unreadable).
+    const client = clientKey;
+    if (maxPerIp > 0 && client !== undefined && (perClient.get(client) ?? 0) >= maxPerIp) {
       refused++;
       refusedIpCap++;
       throw new ProxyAdmissionRefused('ip');
@@ -180,3 +185,34 @@ const processAdmission = createProxyAdmission(proxyAdmissionLimitsFromEnv(proces
 
 export const acquireProxyResponse = (sandboxKey: string, clientKey?: string) => processAdmission.acquire(sandboxKey, clientKey);
 export const proxyAdmissionStats = () => processAdmission.stats();
+export const _resetProxyAdmissionForTests = () => processAdmission.resetForTests();
+
+// ── Preview WebSockets ────────────────────────────────────────────────────────
+//
+// An open preview WebSocket holds an edge connection for as long as either end
+// wants, and until 2026-11-17 nothing bounded how many one sandbox (or one
+// address) could open. They get a pool of their own, never shared with HTTP: a
+// few open terminals must not refuse preview HTTP, nor HTTP a terminal. What
+// each one may HOLD is budgeted in sandboxProxy.ts (cpWsBudget).
+//
+// Defaults: 16384 per process, 1024 per sandbox, per address off
+// (PT_PROXY_WS_MAX_ACTIVE, PT_PROXY_WS_MAX_PER_SANDBOX, PT_PROXY_WS_MAX_PER_IP),
+// clamped like the HTTP knobs. 1024 is a thousand live viewers of one app.
+export const PROXY_WS_DEFAULT_MAX_ACTIVE = 16_384;
+export const PROXY_WS_DEFAULT_MAX_PER_SANDBOX = 1024;
+
+export function proxyWebSocketLimitsFromEnv(env: Record<string, string | undefined>): ProxyAdmissionLimits {
+  const maxActive = parseCap(env.PT_PROXY_WS_MAX_ACTIVE, PROXY_WS_DEFAULT_MAX_ACTIVE);
+  const maxPerSandbox = Math.min(maxActive, parseCap(env.PT_PROXY_WS_MAX_PER_SANDBOX, PROXY_WS_DEFAULT_MAX_PER_SANDBOX));
+  const rawIp = env.PT_PROXY_WS_MAX_PER_IP?.trim() ?? '';
+  const maxPerIp = rawIp === '' || rawIp === '0' ? 0 : Math.min(maxActive, parseCap(rawIp, PROXY_WS_DEFAULT_MAX_PER_SANDBOX));
+  return { maxActive, maxPerSandbox, maxPerIp };
+}
+
+const webSocketAdmission = createProxyAdmission(proxyWebSocketLimitsFromEnv(process.env));
+
+/** A release function for one preview WebSocket, or a thrown ProxyAdmissionRefused. */
+export const acquireProxyWebSocket = (sandboxKey: string, clientKey?: string) => webSocketAdmission.acquire(sandboxKey, clientKey);
+export const proxyWebSocketStats = () => webSocketAdmission.stats();
+export const _resetProxyWebSocketsForTests = () => webSocketAdmission.resetForTests();
+

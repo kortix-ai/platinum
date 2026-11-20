@@ -55,7 +55,7 @@ const sbx = await client.sandboxes.create(
     template: "pt-base",              // or image: <Template> for an inline build
     auto_stop_minutes: 15,           // lifecycle timers; 0 disables one
     auto_delete_days: 30,
-    region: "fr-par",
+    region: "eu-west",
     runtime: "microvm",              // see ../runtimes.md
     cpu: 2,
     ram_mb: 2048,
@@ -102,7 +102,7 @@ const p = await sbx.process.start({ cmd: ["npm", "run", "dev"], cwd: "/app" });
 
 for await (const ev of p.stream()) {
   if (ev.type === "stdout") process.stdout.write(ev.text);
-  if (ev.type === "exit") break;
+  if (ev.type === "stdout" && /ready/i.test(ev.text)) break;   // the server is up
 }
 
 await p.signal("SIGTERM");
@@ -257,11 +257,14 @@ const pw = await chromium.connectOverCDP(browser.cdp_url);
 
 | `client.browsers` | |
 |---|---|
-| `create({ name?, idle_timeout_minutes?, region?, idempotencyKey? })` | Create a browser; returns it with `cdp_url` and `cdp_url_expires_at` |
+| `create({ name?, idle_timeout_minutes?, region?, profile_id?, idempotencyKey? })` | Create a browser, signed in from a saved profile when `profile_id` is given; returns it with `cdp_url` and `cdp_url_expires_at` |
 | `list({ limit?, offset? })` / `get(id)` | One page `{ rows, total, has_more }` / one browser; neither returns a CDP URL |
 | `pause(id)` / `resume(id)` | Pause (closes every CDP connection) / resume with a fresh `cdp_url` |
 | `cdpUrl(id, { ttlSeconds?, rotate? })` | Mint `{ cdp_url, expires_at }`; `rotate` invalidates every earlier URL |
 | `delete(id)` | Delete the browser and its profile permanently |
+| `saveProfile(id, profileId)` | Overwrite a saved profile with this running browser's cookies and localStorage |
+| `profiles.create(name)` / `profiles.list({ limit?, offset? })` / `profiles.get(id)` / `profiles.delete(id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values |
+| `profiles.upload(id, state)` / `profiles.download(id)` | Replace or read the state as Playwright `storageState` JSON |
 
 ## Templates
 
@@ -337,7 +340,7 @@ The allowlist is the security boundary: a sandbox can spend the credential again
 
 ## Handle errors
 
-Everything the SDK throws extends `PlatinumError`. It carries `.status`, `.code` (the API's machine-readable code), and `.body`. The SDK does not retry, so handle `RateLimitError` yourself. Branch on the subclass:
+Everything the SDK throws extends `PlatinumError`. It carries `.status`, `.code` (the API's machine-readable code), and `.body`. The SDK retries a `429` or `503` (and a `502` or `504` on a GET or DELETE) up to 3 times with backoff, honoring `Retry-After`; `new Platinum({ retries: 0 })` turns that off. A `RateLimitError` means those retries ran out. Branch on the subclass:
 
 ```ts
 import { NotFoundError, ConflictError, RateLimitError } from "@platinum-dev/sdk";
