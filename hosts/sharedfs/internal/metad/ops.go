@@ -385,6 +385,7 @@ func (v *Volume) attempt(cid, ep string, at []byte, req *wire2.Req) (*kvResp, in
 			if req.CTO && at == nil && req.Op == wire2.OGetattr {
 				le = nil // this attempt's own answer (the txn may run again)
 				c.ro = true
+				c.prefetchCTO(req) // the whole check in one round trip (ctoread.go)
 				if err := c.fenceIno(req.Ino); err != nil {
 					if errors.As(err, &le) {
 						return nil, nil // recalled below, then read again

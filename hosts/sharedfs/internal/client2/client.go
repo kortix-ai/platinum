@@ -831,7 +831,11 @@ func (c *Client) getattrAt(ino uint64, force, cto bool) (*wire2.Inode, syscall.E
 		return nil, errno
 	}
 	gen := c.evGen.Load()
-	r, errno := c.call(wire2.Req{Op: wire2.OGetattr, Ino: ino, CTO: cto})
+	req := wire2.Req{Op: wire2.OGetattr, Ino: ino, CTO: cto}
+	if cto {
+		req.Anc, req.HC1 = c.ctoHints(ino)
+	}
+	r, errno := c.call(req)
 	if errno != 0 {
 		if errno == syscall.ENOENT && r != nil {
 			c.distrustInode(ino, r.At) // and every cached name pointing at it (proof.go)
@@ -844,6 +848,30 @@ func (c *Client) getattrAt(ino uint64, force, cto bool) (*wire2.Inode, syscall.E
 		fd.observe(r.Inode)
 	}
 	return r.Inode, 0
+}
+
+// ctoHints: what an open's check will read at metad besides the inode, as
+// this mount knows it (Req.Anc, Req.HC1): the inode's ancestor dirs up to
+// the root, and the small chunk its cached record names. metad reads them
+// all in one round trip to its store; a hint that is out of date only costs
+// metad the reads it would have made anyway.
+func (c *Client) ctoHints(ino uint64) ([]uint64, string) {
+	var anc []uint64
+	c.dl.lmu.RLock()
+	for p := c.dl.parent[ino]; p != 0 && len(anc) < 64; p = c.dl.parent[p] {
+		anc = append(anc, p)
+		if p == wire2.RootIno {
+			break
+		}
+	}
+	c.dl.lmu.RUnlock()
+	var c1 string
+	c.mu.Lock()
+	if in := c.inodes[ino]; in != nil && in.NChunks == 1 && in.Size <= wire2.InlineMax {
+		c1 = in.C1
+	}
+	c.mu.Unlock()
+	return anc, c1
 }
 
 func (c *Client) lookup(parent uint64, name string) (*wire2.Inode, syscall.Errno) {

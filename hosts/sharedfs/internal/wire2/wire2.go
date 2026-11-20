@@ -249,6 +249,15 @@ type Req struct {
 	// holder returned before this open is then visible. Older metads
 	// ignore it (a plain getattr).
 	CTO bool `json:"cto,omitempty"`
+	// Anc, HC1 (an open's getattr, with CTO): read hints. Anc is the
+	// inode's ancestor dirs as the client knows them (parent first, up to
+	// the root), HC1 the small chunk it expects the file to name. metad
+	// reads the lease rows and parent pointers of those dirs, the inode and
+	// that blob row in one round trip to its store instead of one per
+	// level; it still checks every pointer it follows, so a stale hint only
+	// costs the reads it saved. Older metads ignore them.
+	Anc []uint64 `json:"anc,omitempty"`
+	HC1 string   `json:"hc1,omitempty"`
 	// Done (ORenew): no request of this client epoch with an id below it
 	// will be sent again, so metad may trim their idempotency records
 	// (client2/opdone.go, metad TrimOps). 0 = not given (older clients).
