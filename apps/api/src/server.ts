@@ -89,7 +89,6 @@ import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHos
 import { webhooksRoute } from './api/webhooks';
 import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
-import { startSeqPump } from './vol/seqPump';
 import { startVolumeSourceRunLoop } from './vol/source/service';
 import { startDenseRecipeGate } from './vol/denseRecipes';
 import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
@@ -3438,10 +3437,6 @@ startCapacityPlanner(() => regionLeader.isLeader());
 startAdminRollups(() => regionLeader.isLeader());
 // Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
 startAdminWarmers();
-// The node replicas' sequencer stream (vol/seqPump.ts): one long poll per
-// streaming host and the ordered pushes, on the region leader. It holds no
-// connection while no volume streams (flags.vol_seq_stream).
-startSeqPump(() => regionLeader.isLeader());
 // Connected buckets' sync runs (vol/source/service.ts): each starts in the
 // process that queued it; the region leader picks up runs left queued and
 // those whose process died mid-way (their lease lapsed).

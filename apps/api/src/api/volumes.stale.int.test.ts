@@ -1,9 +1,6 @@
-// A mount never runs private or stale silently. `share_fallback` decides what
-// a share "node" attach does when node share cannot serve it: "refuse" answers
-// 409 share_unavailable and writes nothing, "private" mounts a private copy and
-// says why. Without it, a volume that is node-shared now refuses and any other
-// falls back. Every mount read says whether the mount is `stale` (the head
-// holds a commit it did not write and does not show) and its `durability`.
+// A mount never runs stale silently. Every mount read says whether the mount
+// is `stale` (the head holds a commit it did not write and does not show) and
+// its `durability`.
 // Drives the real attach and read routes and the real commit path against real
 // Postgres; a stand-in host agent completes every command.
 
@@ -11,10 +8,8 @@ import { afterAll, beforeAll, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { K, setConfig } from '../config';
 import { newCommitId, newVolumeId } from '../vol/paths';
-import { GUEST_NODEFS_CAP, GUEST_VOL_CAP } from '../vol/mounts';
-import { VOL_V_NODE_REPLICA } from '../vol/meta';
+import { GUEST_VOL_CAP } from '../vol/mounts';
 import { submitCommit } from '../vol/commits';
 import { sandboxVolumesRoute, volumesRoute } from './volumes';
 import { objectStorageForFile } from '../test/objectStorage';
@@ -27,8 +22,6 @@ const FP = 'f'.repeat(64);
 let ORG = '', hostA = '', hostB = '', tpl = '';
 const volIds: string[] = [];
 const sbxIds: string[] = [];
-const FLAGS = [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN] as const;
-let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
@@ -51,11 +44,9 @@ const hostLoop = (async () => {
     if (DB_READY && hostA) {
       const cmds = await pg`SELECT id, op, host_id, sandbox_id, payload FROM host_commands
                              WHERE host_id IN (${hostA}, ${hostB}) AND status = 'pending'
-                               AND op IN ('volume.mount', 'volume.replica.open', 'volume.share.attach') ORDER BY created_at`;
+                               AND op = 'volume.mount' ORDER BY created_at`;
       for (const c of cmds) {
-        let result: any = {};
-        if (c.op === 'volume.replica.open') result = { replicaId: c.payload.replica.replicaId, epoch: c.payload.replica.epoch, mountpoint: '/x', mountedCommitId: c.payload.replica.commit.commitId };
-        if (c.op === 'volume.share.attach') result = { attachmentId: c.payload.attachmentId };
+        const result: any = {};
         await pg`UPDATE host_commands SET status = 'done', result = ${pg.json(result)}, finished_at = now() WHERE id = ${c.id}`;
         await onVolCommandComplete({ id: c.id, op: c.op, hostId: c.host_id, sandboxId: c.sandbox_id, payload: c.payload }, { status: 'done', result }, null);
       }
@@ -70,8 +61,6 @@ async function sandbox(host: string): Promise<string> {
   return id;
 }
 const liveRows = (sbx: string) => pg`SELECT * FROM volume_mounts WHERE sandbox_id = ${sbx} AND unmounted_at IS NULL`;
-const commandsFor = (sbx: string) => pg`SELECT op FROM host_commands WHERE sandbox_id = ${sbx}`;
-const liveReplicas = (vol: string) => pg`SELECT * FROM volume_node_replicas WHERE volume_id = ${vol} AND closed_at IS NULL`;
 
 async function makeVolume(syncMode: 'drive' | 'git' = 'drive'): Promise<{ id: string; name: string; head: string }> {
   const id = newVolumeId();
@@ -86,22 +75,14 @@ async function makeVolume(syncMode: 'drive' | 'git' = 'drive'): Promise<{ id: st
   return { id, name: id.toLowerCase(), head };
 }
 
-async function withNodeShare(on: boolean, fn: () => Promise<void>) {
-  await setConfig(K.VOL_NODE_SHARE, on, 'volumes.shareFallback.int');
-  try { await fn(); } finally { await setConfig(K.VOL_NODE_SHARE, true, 'volumes.shareFallback.int'); }
-}
-
 beforeAll(async () => {
   if (!DB_READY) return;
-  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  await setConfig(K.VOL_NODE_SHARE, true, 'volumes.shareFallback.int');
-  await setConfig(K.VOL_NODE_SHARE_DRAIN, false, 'volumes.shareFallback.int');
   ORG = await makeOrg(pg);
   hostA = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
   hostB = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
-  await pg`UPDATE hosts SET vol_v = ${VOL_V_NODE_REPLICA}, vol_config_fingerprint = ${FP}, unarchive_refs_v = 1 WHERE id IN (${hostA}, ${hostB})`;
+  await pg`UPDATE hosts SET vol_v = 8, vol_config_fingerprint = ${FP}, unarchive_refs_v = 1 WHERE id IN (${hostA}, ${hostB})`;
   tpl = await makeTemplate(pg);
-  await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP, GUEST_NODEFS_CAP])}, guest_caps_at = now() WHERE id = ${tpl}`;
+  await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP])}, guest_caps_at = now() WHERE id = ${tpl}`;
 });
 
 afterAll(async () => {
@@ -109,7 +90,6 @@ afterAll(async () => {
   if (!DB_READY) return pg.end();
   await pg`DELETE FROM volume_merge_jobs WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volume_mounts WHERE volume_id IN ${pg(volIds)}`;
-  await pg`DELETE FROM volume_node_replicas WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volume_drive_log WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM host_commands WHERE host_id IN (${hostA}, ${hostB})`;
   await pg`DELETE FROM volume_commits WHERE volume_id IN ${pg(volIds)}`;
@@ -119,98 +99,8 @@ afterAll(async () => {
   await pg`DELETE FROM hosts WHERE id IN (${hostA}, ${hostB})`;
   await pg`DELETE FROM templates WHERE id = ${tpl}`;
   await cleanupOrg(pg, ORG);
-  await pg`DELETE FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}`;
-  for (const r of flagsBefore) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${r.key}, ${pg.json(r.value as any)}, 'volumes.shareFallback.int')`;
   await pg.end();
 }, 30_000);
-
-dbTest('refuse + replica_elsewhere: 409 share_unavailable with the reason, no row, no command, no replica', async () => {
-  const v = await makeVolume();
-  const sa = await sandbox(hostA);
-  const shared = await (await attach(sa, { mount_path: '/w', volume: v.name, share: 'node' })).json() as any;
-  expect(shared.share_effective).toBe('node');
-  expect(await liveReplicas(v.id)).toHaveLength(1);
-
-  const sb = await sandbox(hostB);
-  for (const body of [{ share_fallback: 'refuse' }, {}]) {
-    // Explicit, and the default for a volume that is node-shared now.
-    const r = await attach(sb, { mount_path: '/w', volume: v.name, share: 'node', ...body });
-    expect(r.status).toBe(409);
-    const e = await r.json() as any;
-    expect([e.code, e.reason, e.share_fallback, e.volume_id]).toEqual(['share_unavailable', 'replica_elsewhere', 'refuse', v.id]);
-    expect(e.error).toContain('replica_elsewhere');
-    expect(await liveRows(sb)).toHaveLength(0);
-    expect((await pg`SELECT count(*)::int AS n FROM volume_mounts WHERE sandbox_id = ${sb}`)[0].n).toBe(0);
-    expect(await commandsFor(sb)).toHaveLength(0);
-  }
-  expect(await liveReplicas(v.id)).toHaveLength(1);
-
-  // Asked to fall back, the same attach mounts private and names why.
-  const ok = await attach(sb, { mount_path: '/w', volume: v.name, share: 'node', share_fallback: 'private' });
-  expect([201, 202]).toContain(ok.status);
-  const b = await ok.json() as any;
-  expect([b.share, b.share_effective, b.share_fallback_reason, b.stale, b.durability]).toEqual(['node', 'private', 'replica_elsewhere', false, 'commit']);
-}, 30_000);
-
-dbTest('private + flag_off: mounted private with the reason; refuse + flag_off: 409 and no row; the default falls back on a volume no one shares', async () => {
-  await withNodeShare(false, async () => {
-    const v = await makeVolume();
-    const s = await sandbox(hostA);
-    const refused = await attach(s, { mount_path: '/a', volume: v.name, share: 'node', share_fallback: 'refuse' });
-    expect(refused.status).toBe(409);
-    expect(await refused.json()).toMatchObject({ code: 'share_unavailable', reason: 'flag_off' });
-    expect(await liveRows(s)).toHaveLength(0);
-
-    const r = await attach(s, { mount_path: '/a', volume: v.name, share: 'node', share_fallback: 'private' });
-    expect(r.status).toBe(201);
-    const b = await r.json() as any;
-    expect([b.share, b.share_effective, b.share_fallback_reason, b.state]).toEqual(['node', 'private', 'flag_off', 'mounted']);
-    const [row] = await liveRows(s);
-    expect([row.share_requested, row.share_effective, row.share_fallback_reason, row.replica_id]).toEqual(['node', 'private', 'flag_off', null]);
-
-    // No live replica: without share_fallback it falls back as it always has.
-    const d = await (await attach(s, { mount_path: '/b', volume: v.name, share: 'node' })).json() as any;
-    expect([d.share_effective, d.share_fallback_reason]).toEqual(['private', 'flag_off']);
-    // share_fallback never touches a mount that asked to be private.
-    const p = await attach(s, { mount_path: '/c', volume: v.name, share_fallback: 'refuse' });
-    expect(p.status).toBe(201);
-    expect((await p.json() as any).share_effective).toBe('private');
-  });
-}, 30_000);
-
-dbTest('a kill switch or a drain never refuses by default, even on a node-shared volume; an explicit refuse still does', async () => {
-  const v = await makeVolume();
-  const sa = await sandbox(hostA);
-  expect((await (await attach(sa, { mount_path: '/w', volume: v.name, share: 'node' })).json() as any).share_effective).toBe('node');
-  expect(await liveReplicas(v.id)).toHaveLength(1);
-  const cases: Array<[string, () => Promise<unknown>, () => Promise<unknown>]> = [
-    ['draining', () => setConfig(K.VOL_NODE_SHARE_DRAIN, true, 'volumes.shareFallback.int'), () => setConfig(K.VOL_NODE_SHARE_DRAIN, false, 'volumes.shareFallback.int')],
-    ['flag_off', () => setConfig(K.VOL_NODE_SHARE, false, 'volumes.shareFallback.int'), () => setConfig(K.VOL_NODE_SHARE, true, 'volumes.shareFallback.int')],
-  ];
-  for (const [reason, on, off] of cases) {
-    await on();
-    try {
-      const sb = await sandbox(hostB);
-      const refused = await attach(sb, { mount_path: '/w', volume: v.name, share: 'node', share_fallback: 'refuse' });
-      expect(refused.status).toBe(409);
-      expect(await refused.json()).toMatchObject({ code: 'share_unavailable', reason });
-      expect(await liveRows(sb)).toHaveLength(0);
-      const r = await attach(sb, { mount_path: '/w', volume: v.name, share: 'node' });
-      expect([201, 202]).toContain(r.status);
-      const b = await r.json() as any;
-      expect([b.share, b.share_effective, b.share_fallback_reason]).toEqual(['node', 'private', reason]);
-    } finally { await off(); }
-  }
-}, 30_000);
-
-dbTest('a bad share_fallback is a 400 that writes nothing', async () => {
-  const v = await makeVolume();
-  const s = await sandbox(hostA);
-  const r = await attach(s, { mount_path: '/a', volume: v.name, share: 'node', share_fallback: 'sometimes' });
-  expect(r.status).toBe(400);
-  expect((await r.json() as any).error).toContain('share_fallback must be "refuse" or "private"');
-  expect(await liveRows(s)).toHaveLength(0);
-});
 
 dbTest('stale: false after the mount\'s own fast commits and a merge of only its own work, true after an API commit it did not write, false again once it shows the head', async () => {
   const v = await makeVolume('git');
@@ -272,7 +162,7 @@ dbTest('stale: false after the mount\'s own fast commits and a merge of only its
   expect((await readMount(s, '/home')).stale).toBe(false);
 }, 30_000);
 
-dbTest('stale is never claimed for a mount that cannot be: node-shared, read-only at a ref, or ended', async () => {
+dbTest('stale is never claimed for a mount that cannot be: read-only at a ref, or ended', async () => {
   const v = await makeVolume('git');
   const s = await sandbox(hostA);
   const pinned = await attach(s, { mount_path: '/ref', volume: v.name, read_only: true, ref: v.head });
@@ -291,17 +181,6 @@ dbTest('stale is never claimed for a mount that cannot be: node-shared, read-onl
   const { eq } = await import('drizzle-orm');
   const { volumeMounts } = await import('../db/schema');
   expect((await mountsWithNames(eq(volumeMounts.id, ro.id)))[0]!.stale).toBe(false);
-
-  // Node-shared: it shows the host's live replica, nothing to pull.
-  const dv = await makeVolume('drive');
-  const sn = await sandbox(hostA);
-  const n = await (await attach(sn, { mount_path: '/w', volume: dv.name, share: 'node' })).json() as any;
-  expect(n.share_effective).toBe('node');
-  await submitCommit({
-    volumeId: dv.id, commitId: newCommitId(), baseCommitId: dv.head, imageSha: sha('c'), indexSha: sha('d'),
-    sizeBytes: 1073741824, logicalBytes: 1, fileCount: 1, authorKind: 'api_key', headKind: 'api',
-  });
-  expect((await readMount(sn, '/w')).stale).toBe(false);
 }, 30_000);
 
 // A commit put straight on the head (seq next), the way submitCommit's fast

@@ -233,13 +233,6 @@ dbTest('a host that does not serve the volume is refused, and its call changes n
     expect((await hostClaimChunks(hostId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(403);
     expect((await hostChunksStored(hostId, { volumeId: v.id, upload: newCommitId(), refs: [refOf(fresh, sha('pk3'))] })).status).toBe(403);
     expect(await chunkRows(fresh)).toBe(0);
-    // A live node replica of the volume serves its host.
-    const rep = `vnr_${randomBytes(8).toString('hex')}`;
-    await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${rep}, ${v.id}, ${orgId}, ${stranger}, 1, 'open')`;
-    expect((await hostChunksStored(stranger, { volumeId: v.id, upload: newCommitId(), refs: [refOf(fresh, sha('pk4'))] })).status).toBe(200);
-    await chunkReportsDrained();
-    expect(await chunkRows(fresh)).toBe(1);
-    await pg`UPDATE volume_node_replicas SET closed_at = now() WHERE id = ${rep}`;
     expect((await hostClaimChunks(stranger, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(403);
     // The gateway is served without a mount.
     expect((await hostClaimChunks(gatewayId, { volumeId: v.id, upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(200);
@@ -251,7 +244,6 @@ dbTest('a host that does not serve the volume is refused, and its call changes n
     expect((await hostClaimChunks(hostId, { volumeId: 'vol_nope', upload: newCommitId(), chunks: [{ sha: keep, raw: 1000 }], gone: [] })).status).toBe(404);
     await chunksStored(orgId, 'vc_unserved_direct', [refOf(keep, pack)]);
   } finally {
-    await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${v.id}`;
     await pg`DELETE FROM hosts WHERE id = ${stranger}`;
   }
 });

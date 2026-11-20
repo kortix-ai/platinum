@@ -1020,7 +1020,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 				disks: disks, mountFailed: true}
 		}
 	}
-	// Node shares: no device; the guest mounts its replica over nodefs.
+	// Node shares: no device; the guest mounts its shared volume over nodefs.
 	shareErrs := make([]error, len(shares))
 	for i, a := range shares {
 		shareErrs[i] = volShareGuestMount(ctx, sandboxID, a)
@@ -1350,10 +1350,8 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.logapply": volCmdLogApply,
 	"volume.flush_l2": volCmdFlushL2,
 
-	"volume.replica.open":  volCmdReplicaOpen,
-	"volume.replica.close": volCmdReplicaClose,
-	"volume.share.attach":  volCmdShareAttach,
-	"volume.share.detach":  volCmdShareDetach,
+	"volume.share.attach": volCmdShareAttach,
+	"volume.share.detach": volCmdShareDetach,
 
 	"volume.prewarm": volCmdPrewarm,
 	// A mount's bounded RPO changed live (no reopen): vold SetRpoTarget.
@@ -1442,7 +1440,7 @@ func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg st
 // mounted (vol/hostApi.ts, a refused detach) and the caller retries.
 const errGuestUnavailable = "guest_unavailable"
 
-var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true, "volume.replica.close": true}
+var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true}
 
 func volChAPISock(sandboxID string) (string, error) {
 	vmsMu.Lock()
@@ -3372,11 +3370,7 @@ func volAfterRestore(sandboxID, snapDir string, together bool) {
 	// relay that gave up meanwhile is mounted again. Either way each is
 	// reported mounted (the start left its row pending).
 	if len(volSharesOf(sandboxID)) > 0 {
-		if volShareMovedInImage(sandboxID, snapDir) {
-			volShareBackground(func() { volShareRemountMoved(sandboxID) })
-		} else {
-			volShareBackground(func() { volShareRemountAndReport(sandboxID) })
-		}
+		volShareBackground(func() { volShareRemountAndReport(sandboxID) })
 	}
 	b, err := os.ReadFile(filepath.Join(snapDir, volMetaFile))
 	if err != nil {

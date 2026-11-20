@@ -21,7 +21,7 @@ const pg = intPg();
 let org = '', host = '', tpl = '';
 const templateName = `named-wave-template-${process.pid}`;
 const family = `named-wave-host-${process.pid}`;
-const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED, K.VOL_NODE_SHARE];
+const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED];
 let saved: any[] = [], seq = 0;
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, scopes: undefined }); await next(); });
@@ -50,7 +50,7 @@ beforeAll(async () => {
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
   const old = saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {};
   await setConfig(K.ORG_OVERRIDES, { ...old, [org]: { tier: 'enterprise', inflight: 1000 } }, 'named-wave-test');
-  for (const key of keys.filter((k) => k !== K.ORG_OVERRIDES)) await setConfig(key, key !== K.BILLING_ENFORCED && key !== K.VOL_NODE_SHARE, 'named-wave-test');
+  for (const key of keys.filter((k) => k !== K.ORG_OVERRIDES)) await setConfig(key, key !== K.BILLING_ENFORCED, 'named-wave-test');
 });
 afterAll(async () => {
   if (!DB_READY) return pg.end();

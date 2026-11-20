@@ -34,7 +34,6 @@ afterAll(async () => {
   if (!DB_READY) return pg.end();
   for (const v of vols) {
     await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
-    await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
@@ -100,7 +99,8 @@ test('an exclusive mount is a whole, writable, private mount at the head, in the
   const refused = (raw: unknown) => { try { parseSandboxVolumes(raw); return 'ok'; } catch (e: any) { return e.message as string; } };
   expect(refused({ '/work': { volume: 'w', exclusive: true, read_only: true } })).toContain('read_only');
   expect(refused({ '/work': { volume: 'w', exclusive: true, subdir: 'a' } })).toContain('subdir');
-  expect(refused({ '/work': { volume: 'w', exclusive: true, share: 'node' } })).toContain('share');
+  // share is accepted and ignored on a block volume, an exclusive mount included.
+  expect(refused({ '/work': { volume: 'w', exclusive: true, share: 'node' } })).toBe('ok');
   expect(refused({ '/work': { volume: 'w', delete_with_sandbox: true } })).toContain('needs exclusive');
   expect(refused({ '/': { volume: 'w', exclusive: true } })).not.toBe('ok');
   expect(refused([{ volume_id: 'w', mount_path: '/work', exclusive: true }])).toContain('map form');
@@ -774,7 +774,7 @@ dbTest('a mount without delete_with_sandbox takes the volume out of a deleted ow
   expect(await deleted(y.id)).toBe(true);
 });
 
-dbTest('an exclusive mount waits for parked merges and open node replicas, not for superseded ones', async () => {
+dbTest('an exclusive mount waits for parked merges, not for superseded ones', async () => {
   const { prepareMounts } = await import('./mounts');
   const opts = { subimageWaitMs: 1000, mayCreateSubdirs: false };
   const excl = (v: { id: string }) => code(prepareMounts(orgId, [{ mountPath: '/work', volume: v.id, readOnly: false, subdir: '', exclusive: true }], opts));
@@ -784,20 +784,6 @@ dbTest('an exclusive mount waits for parked merges and open node replicas, not f
   const superseded = await volume();
   await mergeJob(superseded.id, 'failed', { superseded: true });
   expect(await excl(superseded)).toBe('ok');
-  // A replica still open or closing (prepareMounts first waits up to 15 s for
-  // it as a departing writer; the check itself is what holds it back).
-  const { assertMountableBeside } = await import('./mounts');
-  const beside = (r: { id: string; name: string }) => code(assertMountableBeside(r, true));
-  for (const state of ['open', 'closing']) {
-    const r = await volume();
-    await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state, mounted_commit_id)
-             VALUES (${'vnr_' + newCommitId().slice(3)}, ${r.id}, ${orgId}, ${hostA}, 1, ${state}, ${r.head})`;
-    expect(await beside(r), state).toBe('volume_busy');
-  }
-  const closed = await volume();
-  await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state, mounted_commit_id, closed_at)
-           VALUES (${'vnr_' + newCommitId().slice(3)}, ${closed.id}, ${orgId}, ${hostA}, 1, 'closed', ${closed.head}, now())`;
-  expect(await beside(closed)).toBe('ok');
 });
 
 dbTest('a merge never lands under an exclusive mount: no retry, dispatch parks it, a completion does not move the head', async () => {

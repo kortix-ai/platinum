@@ -7,17 +7,17 @@ import { volumeMounts } from '../db/schema';
 import { inOrder } from '../db/pipeline';
 import { volLimits } from '../config';
 import { freshMountRow, volMountPayload, type MountRow, type PreparedMount } from './mounts';
-import { platformOffShareColumns } from './nodeShare';
+import { shareColumns } from './nodeShare';
 import { VOL_V_INLINE_META, VOL_V_CHUNK_BEHIND } from './meta';
 
 export function terminalCreateMountPlan(sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[]) {
   if (!prepared.length || prepared.length > volLimits(orgId).volMaxMountsPerSandbox) return null;
   const rows: ReturnType<typeof freshMountRow>[] = [];
   for (const p of prepared) {
-    const share = platformOffShareColumns(orgId, p.share);
-    if (!share || !p.optional || p.shareFallback === 'refuse' || p.exclusive || p.mountPath === '/'
+    // The plan covers optional share "node" requests on block volumes (they run private).
+    if (p.share !== 'node' || p.sharedfs || !p.optional || p.exclusive || p.mountPath === '/'
       || p.vol.deleteWithSandbox !== false || p.pinnedCommitId) return null;
-    rows.push(freshMountRow(p, sandboxId, orgId, hostId, share));
+    rows.push(freshMountRow(p, sandboxId, orgId, hostId, shareColumns(p.share)));
   }
   // All policy thresholds currently end at CHUNK_BEHIND. SQL clamps later
   // capabilities to that threshold; none of the policy arithmetic uses vol_v.

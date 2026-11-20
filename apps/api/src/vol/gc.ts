@@ -178,8 +178,6 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
   for (const j of jobs) { add(j.c); add(j.b); add(resubmitOf({ resubmit_of: j.o })); add(j.g); }
   if (opts.subimages !== false) for (const s of subs) add(s.c);
   for (const i of intents) { add(i.c); add(i.b); }
-  // A node replica's open commit and its last one: what its next commit diffs against.
-  for (const c of await (await import('./nodeReplicas')).replicaPinnedCommits(volumeId)) add(c);
   return pins;
 }
 
@@ -1855,14 +1853,11 @@ export async function runReapers(): Promise<void> {
          AND m.state IN (${sql.join(HOST_LOSABLE_STATES.map((s) => sql`${s}`), sql`, `)})
     `) as any[];
     for (const r of lost) await markHostMountsLost(r.host_id);
-    // And their node replicas, which the mounts query above does not see.
-    await (await import('./nodeReplicas')).fenceLostHostReplicas();
   });
   await step('deleted-sandboxes', reapDeletedSandboxMounts);
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
-  await step('idle-node-replicas', async () => (await import('./nodeReplicas')).reapIdleReplicas());
   await step('merge-fifo', reapMergeJobs);
   await step('drive-sync', reconcileDriveSync);
   await step('drive-log-drain', drainDriveLog);
@@ -2092,10 +2087,6 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   // with backoff and attached once they can be. A short tick: a held mount is
   // a sandbox running without a folder its caller asked for.
   every(5_000, 'optional-mounts', async () => { await (await import('./optionalMounts')).retryHeldMounts(); });
-  // flags.vol_node_share_drain: node attachments back to private (a no-op while it is off).
-  every(15_000, 'node-share-drain', async () => (await import('./nodeReplicas')).reconcileNodeShareDrain());
-  // flags.vol_node_share_rebalance (P7): consolidate node attachments onto fewer replica hosts (a no-op while it is off).
-  every(60_000, 'node-share-rebalance', async () => { await (await import('./nodeShareMove')).rebalanceNodeShares(); });
   every(5 * 60_000, 'retention', async () => {
     if (!loopDue(await readLoop(RETENTION_STATE), Date.now(), HOUR, 15 * 60_000)) return;
     const startedAt = Date.now();

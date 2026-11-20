@@ -78,16 +78,12 @@ const volSyncMaxPasses = 3
 // mount's last commit, which a sync's own writes may not be in yet.)
 var volSynced sync.Map // mountID -> map[string]volSyncedFile
 
-// volSyncedForget drops a mount's synced files, and the stream's notes for
-// them, once the mount has closed: its final commit holds what they
-// describe, and its next open starts from a commit, as after an agent
-// restart (the map is memory only). Kept, every mount a host ever had held
-// one entry per path a sync wrote into it.
+// volSyncedForget drops a mount's synced files once the mount has closed:
+// its final commit holds what they describe, and its next open starts from a
+// commit, as after an agent restart (the map is memory only). Kept, every
+// mount a host ever had held one entry per path a sync wrote into it.
 func volSyncedForget(mountID string) {
 	volSynced.Delete(mountID)
-	volSyncedPendMu.Lock()
-	delete(volSyncedPend, mountID)
-	volSyncedPendMu.Unlock()
 }
 
 // volOwnCopy reports whether the guest holds exactly the copy an earlier sync
@@ -113,16 +109,6 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	p, err := volParseApplyTarget("volume.sync", payload)
 	if err != nil {
 		return nil, err
-	}
-	if p.replica() {
-		// A node replica (vol_replica_sync.go): head's changes go into its
-		// host filesystem, at the epoch the control plane sent this for.
-		rctx, release, skip := volReplicaApplyBegin(ctx, p)
-		defer release()
-		if skip != "" {
-			return map[string]any{"skipped": skip}, nil
-		}
-		ctx = rctx
 	}
 	volSyncMu.Lock()
 	if r := volSyncRuns[p.MountID]; r != nil {
@@ -428,8 +414,7 @@ func volMountEnded(sandboxID, mountID string, gen int) bool {
 	if err != nil {
 		return false
 	}
-	// A node replica has no VM: it is live while vold holds it open.
-	return mi.Closed || mi.SandboxID != sandboxID || (gen > 0 && mi.Generation != gen) || !vold.IsReplicaOwner(sandboxID) && !volSandboxRunning(sandboxID)
+	return mi.Closed || mi.SandboxID != sandboxID || (gen > 0 && mi.Generation != gen) || !volSandboxRunning(sandboxID)
 }
 
 // volSandboxRunning reports whether the sandbox's VM is on this host.
@@ -2090,11 +2075,6 @@ func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Wr
 	}
 	if timeout <= 0 {
 		return out, context.DeadlineExceeded
-	}
-	if vold.IsReplicaOwner(g.sandboxID) {
-		// A node replica has no VM: its filesystem is this host's
-		// (vol_replica_local.go).
-		return volLocalCall(ctx, g.root, r, body, timeout)
 	}
 	switch r.Op {
 	case "write_file", "replace_file", "stage_files":

@@ -2643,54 +2643,6 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // GET /internal/admin/vol/legacy: rows of the retired volume engines still
   // live (by type, driver and state). Gate the prod roll on it: every one is
   // either imported into a v1 volume and retired, or deliberately given up.
-  // POST /internal/admin/vol/node-share/drain {volume_id?, force?}: one pass
-  // of the node-share drain now (vol/nodeReplicas.ts reconcileNodeShareDrain).
-  // Without force it acts only while flags.vol_node_share_drain is on (the
-  // region leader runs the same pass every 15 s); force converts every live
-  // node attachment (of one volume) to private whatever the flag says.
-  .post('/vol/node-share/drain', async (c) => {
-    const body = z.object({ volume_id: z.string().min(1).max(64).optional(), force: z.boolean().default(false) })
-      .safeParse(await c.req.json().catch(() => ({})));
-    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
-    const { reconcileNodeShareDrain } = await import('../vol/nodeReplicas');
-    const out = await reconcileNodeShareDrain({ force: body.data.force, volumeId: body.data.volume_id });
-    const auth = c.get('auth');
-    await auditRaw({
-      orgId: null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.node_share.drain', resourceType: 'volume', resourceId: body.data.volume_id ?? '*',
-      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { force: body.data.force, ...out, actor_role: auth?.role ?? 'unknown' },
-    }, { sync: true });
-    return c.json(out);
-  })
-
-  // POST /internal/admin/vol/node-share/rebalance {volume_id?, dry_run?, force?}:
-  // one pass of the node-share rebalancer now (vol/nodeShareMove.ts
-  // rebalanceNodeShares, P7). Without force it acts only while
-  // flags.vol_node_share_rebalance is on; dry_run plans and moves nothing.
-  .post('/vol/node-share/rebalance', async (c) => {
-    const body = z.object({ volume_id: z.string().min(1).max(64).optional(), dry_run: z.boolean().default(false), force: z.boolean().default(false) })
-      .safeParse(await c.req.json().catch(() => ({})));
-    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
-    const { rebalanceNodeShares } = await import('../vol/nodeShareMove');
-    const out = await rebalanceNodeShares({ force: body.data.force, dryRun: body.data.dry_run, volumeId: body.data.volume_id });
-    const auth = c.get('auth');
-    await auditRaw({
-      orgId: null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.node_share.rebalance', resourceType: 'volume', resourceId: body.data.volume_id ?? '*',
-      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { force: body.data.force, dry_run: body.data.dry_run, planned: out.planned.length, moved: out.moved.length, failed: out.failed.length, actor_role: auth?.role ?? 'unknown' },
-    }, { sync: true });
-    return c.json(out);
-  })
-
-  // GET /internal/admin/vol/seq-stream: the sequencer stream's pump in this
-  // process (vol/seqPump.ts): hosts polled, hand-overs and ops sequenced,
-  // pushes and their failures, gaps receivers read from the log. null off
-  // the process that runs it (a follower answers what it would hold: none).
-  .get('/vol/seq-stream', async (c) => {
-    const { seqPumpStats, seqPumpTimings } = await import('../vol/seqPump');
-    return c.json({ pump: seqPumpStats(), timings: seqPumpTimings() });
-  })
-
   // POST /internal/admin/vol/prewarm {volume, org_id?, host_id, ref?, wait?, drop?, max_bytes?}
   // (vol/prewarm.ts): send volume.prewarm for one volume commit (head unless
   // ref) to one host now, whatever flags.vol_prewarm_enabled says. wait

@@ -3,7 +3,7 @@
 // A volume is one of two types, chosen at create and fixed for its life:
 //
 //   block     the ext4 volume (vold): every volume made before shared
-//             volumes, a private device per mount or a node replica.
+//             volumes, a private device per mount.
 //   sharedfs  the shared file system (hosts/sharedfs): metadata in the
 //             metadata service (`sharedfs metad`, next to the control plane,
 //             tables in the "sharedfs" schema of this database), file bytes
@@ -17,16 +17,20 @@
 // with share_effective 'node' and no replica: no commit, no device, no
 // image. Its boot entry is a node-share entry with kind 'sharedfs'
 // (sharedfsBootEntry), and the host agent mounts the volume's client before
-// it grants the share.
+// it grants the share. A running sandbox attaches and detaches one with
+// volume.share.attach / volume.share.detach (onShareCommandComplete).
 //
 // Admission: at most vol.sharedfs_writers_per_volume (100) read/write mounts
 // of one volume are live at once, counted here across the fleet under an
 // advisory lock of the volume. Past it a mount is refused at once with 409
 // sharedfs_writers_full, never queued into a timeout.
 
-import { sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { volumeMounts } from '../db/schema';
 import { cfgNumber, K } from '../config';
 import { VolConflict } from './commits';
+import { mountKey, notifyVol } from './events';
 
 type Tx = any;
 
@@ -144,3 +148,49 @@ export function sharedfsAttachPayload(row: { id: string; sandboxId: string; volu
 
 /** The share columns of a shared-volume mount row: served over node share, no replica. */
 export const SHAREDFS_SHARE_COLUMNS = { shareRequested: 'node', shareEffective: 'node', replicaId: null, shareFallbackReason: null } as const;
+
+export const SHARE_ATTACH_OP = 'volume.share.attach';
+export const SHARE_DETACH_OP = 'volume.share.detach';
+export const SHARE_OPS = new Set([SHARE_ATTACH_OP, SHARE_DETACH_OP]);
+
+type Cmd = { id: string; op: string; hostId: string; sandboxId: string | null; payload: unknown };
+type Completion = { status: 'done' | 'failed'; result?: any; errorMessage?: string };
+
+/** End a shared-volume attachment's row: it is no longer served. */
+async function endAttachment(mountId: string, state: 'unmounted' | 'failed', error: string | null): Promise<void> {
+  const now = new Date();
+  await db.update(volumeMounts).set({ state, unmountedAt: now, updatedAt: now, error })
+    .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+  notifyVol(mountKey(mountId));
+}
+
+/** The CP's reaction to volume.share.attach / volume.share.detach finishing (vol/hostApi.ts onVolCommandComplete). */
+export async function onShareCommandComplete(cmd: Cmd, body: Completion): Promise<void> {
+  const p = (cmd.payload ?? {}) as any;
+  const r = (body.result ?? {}) as any;
+  const now = new Date();
+  const mountId = p.attachmentId as string | undefined;
+  if (!mountId) return;
+  if (cmd.op === SHARE_ATTACH_OP) {
+    if (body.status === 'done') {
+      const [got] = await db.update(volumeMounts).set({ state: 'mounted', error: null, errorCode: null, updatedAt: now })
+        .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'))).returning();
+      notifyVol(mountKey(mountId));
+      if (got && got.required === false) (await import('./optionalMounts')).emitMountState(got.orgId, got.sandboxId, got.id);
+    } else if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code: r.code, error: body.errorMessage }))) {
+      // An optional attachment is held instead.
+      await endAttachment(mountId, 'failed', (body.errorMessage ?? r.code ?? 'share attach failed').slice(0, 1000));
+    }
+    return;
+  }
+  if (cmd.op === SHARE_DETACH_OP) {
+    if (body.status !== 'done') {
+      // Busy (files open in the guest) or refused: still served.
+      await db.update(volumeMounts).set({ state: 'mounted', commandId: null, error: body.errorMessage ?? r.code ?? null, updatedAt: now })
+        .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'unmounting')));
+      notifyVol(mountKey(mountId));
+      return;
+    }
+    await endAttachment(mountId, 'unmounted', null);
+  }
+}

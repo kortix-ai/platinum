@@ -311,8 +311,8 @@ func (s *Shares) End(req ShareCloseReq) (int, error) {
 	return 0, errors.New("vold shares: close needs a peer or a root")
 }
 
-// CloseRoot ends every session served from root (a replica about to be
-// unmounted).
+// CloseRoot ends every session served from root (a volume mount about to
+// go away).
 func (s *Shares) CloseRoot(root string, wait time.Duration) int {
 	return s.hub.CloseRoot(root, wait)
 }

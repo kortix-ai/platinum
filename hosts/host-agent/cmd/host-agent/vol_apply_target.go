@@ -1,56 +1,38 @@
 package main
 
-// A node replica as a drive-sync participant
-// (docs/internal/volume-node-share-plan.md, P2). The control plane sends a
-// replica the same volume.logapply and volume.sync a private drive mount gets,
-// with the replica named instead of a sandbox:
+// The payload of volume.logapply and volume.sync, and the durable change-log
+// cursors of the mounts they apply into.
 //
-//	volume.logapply {replicaId, mountId: replicaId, epoch, from, cursor?}
+//	volume.logapply {sandboxId, mountId, from, cursor?, prev?, last?, entries?}
 //	                 -> {applied, kept, skipped, cursor}
-//	volume.sync     {replicaId, mountId: replicaId, epoch}
-//	                 -> {mountedCommitId, applied, conflicts} (as for a mount)
+//	volume.sync     {sandboxId, mountId}
+//	                 -> {mountedCommitId, applied, conflicts}
 //
-// Both run the mount's own code with the replica's owner id
-// (vold.ReplicaOwner) as the sandbox: vold holds the replica as a mount, and
-// the guest verbs run on this host against the replica's mountpoint
-// (vol_replica_local.go). What a replica adds:
-//
-//   - The epoch fences: a command for an epoch this host no longer holds (the
-//     replica closed or reopened) is skipped, never applied to the new one.
-//   - Its applies and its close never overlap (volReplicaGate): a close
-//     cancels the applies and waits for them before the daemon unmounts.
-//   - Each change lands in the replica's host filesystem, and nodefs tells
-//     the node's sandboxes that cache the paths (volShareInvalidate).
-//
-// Change-log cursors are durable, for replicas and mounts alike: the cursor
-// a mount's applies have reached is kept in <dataRoot>/vol-sync/<mount>.
-// logcursor.json, behind every entry a run deferred, so an agent restart
-// resumes where it was instead of at the next append (which skipped what lay
-// between until the next volume.sync). Re-reading entries is harmless: an
-// entry lands only over the version its writer's chain started from.
+// Change-log cursors are durable: the cursor a mount's applies have reached
+// is kept in <dataRoot>/vol-sync/<mount>.logcursor.json, behind every entry a
+// run deferred, so an agent restart resumes where it was instead of at the
+// next append (which skipped what lay between until the next volume.sync).
+// Re-reading entries is harmless: an entry lands only over the version its
+// writer's chain started from.
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
-
-	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
 // volApplyTarget is a volume.logapply or volume.sync payload: a sandbox's
-// mount, or a node replica (ReplicaID; SandboxID is then its owner id).
+// mount.
 type volApplyTarget struct {
 	SandboxID string `json:"sandboxId"`
 	MountID   string `json:"mountId"`
+	// ReplicaID named a node replica of a block volume. Those are not served
+	// any more; a payload naming one is refused.
 	ReplicaID string `json:"replicaId,omitempty"`
-	Epoch     int    `json:"epoch,omitempty"`
 	From      int64  `json:"from,omitempty"`
 	Cursor    int64  `json:"cursor,omitempty"`
 	// The append's rows, when the control plane sent them with the command
@@ -61,68 +43,29 @@ type volApplyTarget struct {
 	Entries []volLogEntry `json:"entries,omitempty"`
 }
 
-func (p volApplyTarget) replica() bool { return p.ReplicaID != "" }
-
 // plain is the payload of a run the host starts itself (a follow-up): the
-// same mount, replica and epoch, without the command's rows (the log has
-// them, and the cursor has usually moved past them).
+// same mount, without the command's rows (the log has them, and the cursor
+// has usually moved past them).
 func (p volApplyTarget) plain() json.RawMessage {
 	p.Prev, p.Last, p.Entries = 0, 0, nil
 	b, _ := json.Marshal(p)
 	return b
 }
 
-// volParseApplyTarget reads the payload. A follow-up this host sends itself
-// names a replica by its owner id as the sandbox.
+// volParseApplyTarget reads the payload.
 func volParseApplyTarget(op string, payload json.RawMessage) (volApplyTarget, error) {
 	var p volApplyTarget
 	bad := fmt.Errorf("%s: invalid payload", op)
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return p, bad
 	}
-	if id := volReplicaIDOf(p.SandboxID); id != "" && p.ReplicaID == "" {
-		p.ReplicaID = id
-	}
 	if p.ReplicaID != "" {
-		if p.MountID == "" {
-			p.MountID = p.ReplicaID
-		}
-		if p.MountID != p.ReplicaID || !strings.HasPrefix(p.ReplicaID, "vnr_") || validateIdentifier("replica_id", p.ReplicaID) != nil {
-			return p, bad
-		}
-		p.SandboxID = vold.ReplicaOwner(p.ReplicaID)
-		return p, nil
+		return p, fmt.Errorf("%s: node replicas are not served on this host", op)
 	}
 	if validateIdentifier("sandbox_id", p.SandboxID) != nil || p.MountID == "" {
 		return p, bad
 	}
 	return p, nil
-}
-
-// volReplicaApplyBegin admits an apply to a replica: open on this host at the
-// payload's epoch (0: whichever it holds), and not closing. skip names why
-// not; release ends the apply. ctx is cancelled by a close.
-func volReplicaApplyBegin(ctx context.Context, p volApplyTarget) (_ context.Context, release func(), skip string) {
-	c := volClient()
-	if c == nil {
-		return ctx, func() {}, "unavailable"
-	}
-	mi, err := c.Mount(ctx, p.ReplicaID, 0)
-	switch {
-	case errors.Is(err, vold.ErrNotFound) || errors.Is(err, vold.ErrClosed):
-		return ctx, func() {}, "replica_gone"
-	case err != nil:
-		return ctx, func() {}, "unavailable"
-	case mi.SandboxID != p.SandboxID || mi.Closed:
-		return ctx, func() {}, "replica_gone"
-	case p.Epoch > 0 && mi.Generation != p.Epoch:
-		return ctx, func() {}, "replica_fenced"
-	}
-	ctx, release, ok := volReplicaGateOf(p.ReplicaID).enter(ctx)
-	if !ok {
-		return ctx, release, "replica_closing"
-	}
-	return ctx, release, ""
 }
 
 // ---- durable change-log cursors ----
@@ -202,8 +145,7 @@ func volLogCursorSave(mountID string) int64 {
 	return cur
 }
 
-// volLogCursorDrop forgets a mount that ended: its next life (a replica's
-// next epoch, a mount's next start) opens at head.
+// volLogCursorDrop forgets a mount that ended: its next start opens at head.
 func volLogCursorDrop(mountID string) {
 	volLogMu.Lock()
 	delete(volLogCursors, mountID)

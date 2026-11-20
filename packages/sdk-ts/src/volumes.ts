@@ -292,9 +292,9 @@ export interface VolumeMount {
   unflushed: boolean;
   /** The share mode the attach asked for (`'private'` when it named none). */
   share?: VolumeShareMode;
-  /** The share mode the mount actually runs. */
+  /** What the mount runs: `'node'` for a sharedfs volume (shared), `'private'` for a block volume (its own disk). */
   share_effective?: VolumeShareMode;
-  /** Why a `'node'` request runs private; null otherwise. */
+  /** Why a `'node'` request runs private (`'block_private'`: a block volume mount is always private); null otherwise. */
   share_fallback_reason?: string | null;
   /**
    * The volume's head holds a commit this mount did not write and does not
@@ -340,20 +340,14 @@ export interface VolumeMount {
 export type VolumeDurability = 'commit' | 'node' | 'peer';
 
 /**
- * Preview, off unless enabled for the organization. `'node'` asks for a mount
- * served from one shared copy of the volume per compute node; `'private'`
- * (the default) is the mount's own disk. A request: when node share cannot
- * serve it, `VolumeShareFallback` decides (see `VolumeMount.share_effective`).
+ * Accepted for compatibility and ignored: a block volume mount is always
+ * private (its own disk) and counts toward `max_mounts_per_sandbox`, `'node'`
+ * included; a sharedfs volume mount is always shared. See
+ * `VolumeMount.share_effective`.
  */
 export type VolumeShareMode = 'node' | 'private';
 
-/**
- * What a `'node'` request does when node share cannot serve it. `'refuse'`:
- * the API answers 409 `share_unavailable` and mounts nothing. `'private'`:
- * the mount runs on its own disk and `share_fallback_reason` says why. Unset:
- * `'refuse'` when the volume is node-shared anywhere now, else `'private'`
- * (always `'private'` while node share is switched off or draining).
- */
+/** Accepted for compatibility and ignored (see `VolumeShareMode`). */
 export type VolumeShareFallback = 'refuse' | 'private';
 
 export interface VolumeTag { name: string; commit_id: string; created_at: string; }
@@ -400,11 +394,11 @@ export interface VolumeLimits {
   /** Organization budget for stored volume bytes, history included. null = unlimited. */
   max_stored_bytes?: number | null;
   commits_per_minute: number;
-  /** Private mounts per sandbox: each is a disk in the VM. Mounts with share "node" do not count. */
+  /** Private (block volume) mounts per sandbox, each a disk in the VM, share "node" included. Shared (sharedfs) volume mounts do not count. */
   max_mounts_per_sandbox: number;
-  /** Mounts per sandbox of any share. Absent from an API older than node-share counting. */
+  /** Mounts per sandbox of any engine. Absent from an older API. */
   max_total_mounts_per_sandbox?: number;
-  /** True when share "node" mounts can run node-shared for this organization now. Absent from an older API. */
+  /** Always false, kept for compatibility: a share "node" mount of a block volume runs private. */
   node_share?: boolean;
   /** The older name of `sub_path_max_bytes`. */
   subdir_max_bytes: number;
@@ -737,7 +731,7 @@ export class VolumeMountSpec {
     readonly isReadOnly: boolean = false,
     /** Unset = the server default (`'private'`). */
     readonly shareMode?: VolumeShareMode,
-    /** Unset = the server default (see `VolumeShareFallback`). */
+    /** Accepted for compatibility and ignored (see `VolumeShareFallback`). */
     readonly shareFallback?: VolumeShareFallback,
     /** `false`: the mount never fails its create or attach (see `optional()`). */
     readonly isRequired: boolean = true,
@@ -1058,7 +1052,7 @@ export class Volume {
   subdir(path: string): VolumeMountSpec { return new VolumeMountSpec(this.id).subdir(path); }
   /** Mount read-only. */
   readOnly(): VolumeMountSpec { return new VolumeMountSpec(this.id).readOnly(); }
-  /** Ask for a share mode (preview; see `VolumeShareMode` and `VolumeShareFallback`). */
+  /** Name a share mode (accepted and ignored; see `VolumeShareMode`). */
   share(mode: VolumeShareMode, fallback?: VolumeShareFallback): VolumeMountSpec { return new VolumeMountSpec(this.id).share(mode, fallback); }
   /** A mount of this volume that never fails its create or attach (`VolumeMountSpec.optional`). */
   optional(): VolumeMountSpec { return new VolumeMountSpec(this.id).optional(); }
