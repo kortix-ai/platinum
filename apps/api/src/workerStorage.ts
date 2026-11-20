@@ -285,26 +285,53 @@ const unescapeXml = (s: string) => s.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a
 const escapeXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 const KEY_ELEMENTS = ['Key', 'Prefix', 'KeyMarker', 'NextKeyMarker', 'StartAfter', 'Marker', 'NextMarker'];
+/** Elements that END in a key: an error's /bucket/<key>, a multipart result's URL. */
+const EMBEDDED_KEY_ELEMENTS = ['Resource', 'Location'];
+
+/**
+ * Is "orgs/" in provider text the caller would read? Asked of the text as a
+ * parser joins it: entities decoded, and with CDATA, comment and processing-
+ * instruction markup taken out, so `or<![CDATA[gs/…]]>` reads as one string.
+ * Asked of the raw text too, so a comment's own content is not skipped.
+ */
+function namesPlatform(raw: string): boolean {
+  const joined = raw.replace(/<!\[CDATA\[|\]\]>/g, '').replace(/<!--[\s\S]*?-->|<\?[\s\S]*?\?>/g, '');
+  return unescapeXml(raw).includes('orgs/') || unescapeXml(joined).includes('orgs/');
+}
 
 /**
  * Provider XML back into the caller's namespace. A key outside the worker's
  * root aborts the whole response — it can only mean the forward path failed to
  * scope something. The backstop checks untranslated XML, not validated keys:
- * a tenant can store a key containing "orgs/" inside its own worker.
+ * a tenant can store a key containing "orgs/" inside its own worker
+ * (`users/orgs/acme.json`). That holds for a key element, which must start with
+ * the root, and for the key at the end of a Resource or Location: the text
+ * before the root there is the provider's and is checked; only the first root
+ * comes off, so a key that spells the root inside itself is kept as stored.
+ * Before, Resource and Location lost every copy of the root and were then read
+ * whole, so completing a multipart upload of such a key answered 502 after the
+ * object was written, and so did a NoSuchKey for one.
  */
 export function unscopeWorkerXml(xml: string, root: string): string {
-  const source = xml.replace(/<(Resource|Location)>([^<]*)<\/\1>/g, (_, el: string, text: string) => `<${el}>${text.split(root).join('')}</${el}>`);
+  const untranslated = (raw: string) => {
+    if (namesPlatform(raw)) throw new Error('an untranslated platform key survived the rewrite');
+  };
   let checkedThrough = 0;
-  const out = source.replace(new RegExp(`<(${KEY_ELEMENTS.join('|')})>([^<]*)</\\1>`, 'g'), (whole, el: string, text: string, offset: number) => {
-    const untranslated = source.indexOf('orgs/', checkedThrough);
-    if (untranslated >= 0 && untranslated < offset) throw new Error('an untranslated platform key survived the rewrite');
+  const out = xml.replace(new RegExp(`<(${[...KEY_ELEMENTS, ...EMBEDDED_KEY_ELEMENTS].join('|')})>([^<]*)</\\1>`, 'g'), (whole, el: string, text: string, offset: number) => {
+    untranslated(xml.slice(checkedThrough, offset));
     checkedThrough = offset + whole.length;
     const v = unescapeXml(text);
+    if (EMBEDDED_KEY_ELEMENTS.includes(el)) {
+      const at = v.indexOf(root);
+      if (at < 0) { untranslated(text); return whole; }
+      if (v.slice(0, at).includes('orgs/')) throw new Error('an untranslated platform key survived the rewrite');
+      return `<${el}>${escapeXml(v.slice(0, at) + v.slice(at + root.length))}</${el}>`;
+    }
     if (v.trim() === '') return whole;
     if (!v.startsWith(root)) throw new Error('upstream returned a key outside the worker root');
     return `<${el}>${escapeXml(v.slice(root.length))}</${el}>`;
   });
-  if (source.includes('orgs/', checkedThrough)) throw new Error('an untranslated platform key survived the rewrite');
+  untranslated(xml.slice(checkedThrough));
   return out;
 }
 

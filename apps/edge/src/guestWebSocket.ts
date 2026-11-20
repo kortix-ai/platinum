@@ -44,6 +44,45 @@ export const GUEST_WS_MAX_HANDSHAKE_BYTES = 64 * 1024;
 /** After the edge sends its close frame, how long the guest gets to close the TCP connection. */
 export const GUEST_WS_CLOSE_LINGER_MS = 5_000;
 
+/**
+ * The largest single message a preview WebSocket carries, per direction. The
+ * two differ on purpose.
+ *
+ * Guest → client, 128 MiB: the raw legs' frame readers (edge and control
+ * plane). A browser's CDP socket sends single messages past 16 MiB (a
+ * full-page screenshot of a long page, Page.printToPDF, a DOM dump), and
+ * everything these legs hold is charged to the WebSocket budgets (wsBudget.ts)
+ * before the payload is read. Not more: each hop holds the message two to four
+ * times over while it is copied on, and the control plane's per-sandbox budget
+ * is 256 MiB, so a larger one would be refused by the budget with 1013. Over
+ * the cap the client is closed 1009.
+ *
+ * Client → guest, 16 MiB (Bun's default): Bun.serve's maxPayloadLength on the
+ * edge and the control plane. Bun assembles a client message before any of our
+ * code runs, so it is never charged to a budget, and a public port's client
+ * needs no token: at 128 MiB about 56 sockets would fill the control plane's
+ * 7G. Over it Bun drops the connection (the client sees 1006).
+ */
+export const PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES = 128 * 1024 * 1024;
+export const PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Bun.serve's backpressureLimit for preview sockets (its default, made
+ * explicit because the relay depends on it). Measured on Bun 1.4.2: send()
+ * queues a message of any size while the client's send buffer is below this,
+ * drops it (returns 0) at or above it, and `drain` fires on every flush, not
+ * only once the buffer is below it. So one large message puts the buffer far
+ * above the limit and the next send() at the first drain was dropped; the relay
+ * resumes only below it.
+ */
+export const PREVIEW_WS_BACKPRESSURE_BYTES = 16 * 1024 * 1024;
+
+/** The Bun.serve `websocket` limits of every server a preview socket is upgraded on (edge, control plane). */
+export const PREVIEW_WS_SERVE_LIMITS = {
+  maxPayloadLength: PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES,
+  backpressureLimit: PREVIEW_WS_BACKPRESSURE_BYTES,
+} as const;
+
 export type GuestWsTarget = {
   hostname: string;
   port: number;
@@ -56,7 +95,7 @@ export type GuestWsTarget = {
 };
 
 export type GuestWsLimits = {
-  /** The largest message relayed either way (WS_GUEST_MAX_MESSAGE_BYTES). */
+  /** The largest guest→client message relayed (PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES). */
   maxMessageBytes: number;
   /** Guest bytes held between acceptance and the client attaching. */
   pendingBufferBytes: number;
@@ -635,6 +674,9 @@ export function prepareGuestWebSocket(
                 endGuest();
               },
               drain() {
+                // Bun fires drain on every flush. Until the client's buffer is
+                // below the limit a send() is dropped, so wait for a later drain.
+                if ((client?.getBufferedAmount?.() ?? 0) >= PREVIEW_WS_BACKPRESSURE_BYTES) return;
                 // The client leg drained: what it was holding is gone.
                 if (clientQueued) { hold(-clientQueued); clientQueued = 0; }
                 while (early.length && !clientEnded) {

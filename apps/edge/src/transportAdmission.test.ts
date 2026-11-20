@@ -112,7 +112,8 @@ test('server.ts takes an upgrade slot before dialling the guest on both upgrade 
     expect(part.indexOf('admitUpgrade(parsed.shortId)')).toBeLessThan(part.indexOf(dial));
     // Every early return after admission releases first.
     const afterAdmit = part.slice(part.indexOf('admitUpgrade(parsed.shortId)'));
-    const returns = [...afterAdmit.matchAll(/return (edgeVerdict|new Response)\(/g)].length;
+    // `return again.response` too: the stale-route re-check (staleRoute.ts) answers after admission.
+    const returns = [...afterAdmit.matchAll(/return (edgeVerdict\(|new Response\(|again\.response)/g)].length;
     const releases = [...afterAdmit.matchAll(/release\(\);/g)].length;
     expect({ name, releases: releases >= returns }).toEqual({ name, releases: true });
     expect(part).toMatch(/prepared,\s*release[\s,}]/);

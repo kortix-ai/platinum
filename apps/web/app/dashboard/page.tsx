@@ -27,6 +27,7 @@ import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
+import { RunnersTab } from './RunnersTab';     // gated on me.features.runnersEnabled (a runner GitHub App on this deployment)
 import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
 import { activePromoCredit } from '@/lib/promo-credit';
 import { fullName } from '@/lib/person-name';
@@ -2081,6 +2082,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
       // on the control plane, the same check every /v1/volumes route answers behind).
       ...(volumesOn(me) ? [['volumes', 'Volumes', 'disk']] : []),
       ...(me?.features?.browsersEnabled ? [['browsers', 'Browsers', 'globe']] : []),
+      ...(me?.features?.runnersEnabled ? [['runners', 'Runners', 'resume']] : []),
     ]],
     // EXPERIMENTAL apps — its OWN section directly below Compute so it reads as a
     // distinct thing from sandboxes. (At the arch level an app IS just a persistent
@@ -9523,6 +9525,7 @@ const TAB_META = {
   sandboxes:    ['Sandboxes',    'View and manage all sandboxes in this organization.'],
   templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
   browsers:     ['Browsers',     'Headless Chromium you drive over CDP, with a profile that persists.'],
+  runners:      ['Runners',      'GitHub Actions jobs on Platinum runner VMs, one per job.'],
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   volumes:      ['Volumes',      'Files that persist across sandboxes. Mount them anywhere, browse them without one.'],
   inference:    ['Inference',    'Open models over an OpenAI-compatible API, zero data retention.'],
@@ -10126,6 +10129,13 @@ function App() {
   let body;
   if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, authedAt });
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
+  else if (tab === 'runners')   {
+    if (!me) body = null;
+    else if (!me.features?.runnersEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Runners are not set up on this deployment.');
+    } else body = h(RunnersTab, { api, me, ui: { Drawer, Segmented, SearchInput, EmptyState, EaArt, SkelRows, CopyButton, toast } });
+  }
   else if (tab === 'browsers')  {
     // Flag-gated like apps: decide only once `me` has loaded, then bounce a
     // deep-link #browsers to sandboxes when Browsers are off.

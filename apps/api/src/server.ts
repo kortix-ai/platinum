@@ -78,6 +78,7 @@ import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
+import { runnersRoute } from './api/runners';
 import { startAppDeployReaper } from './apps/rollout';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -102,6 +103,7 @@ import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry'
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
 import { startUsageExport, startBacklogSampler, drainUsageExport, usageExportDiagnostics } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
+import { runnersWebhookHandler } from './api/runnersWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
@@ -151,6 +153,7 @@ import {
   prepareSandboxProxyUpstream, abandonSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
+import { PREVIEW_WS_SERVE_LIMITS } from '../../edge/src/guestWebSocket';
 import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
 import { cachedProbe } from './probeCache';
@@ -1799,6 +1802,10 @@ app.all('/mcp', (c: any) => handleMcpHttp(c.req.raw));
 // past it; raw-body routes never call c.req.json() and are untouched.
 app.use('/v1/*', jsonBodyCap());
 app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
+// Runner GitHub App webhook — PUBLIC like Stripe's: GitHub signs the raw body
+// (X-Hub-Signature-256), verified in the handler. 503 until
+// runners.github_app_webhook_secret is set.
+app.post('/v1/runners/webhook/github', runnersWebhookHandler);
 
 // EXPERIMENTAL apps git push-to-deploy — PUBLIC, registered BEFORE the /v1/*
 // authMiddleware (same pattern as Stripe). GitHub authenticates via the
@@ -2172,6 +2179,9 @@ app.route('/v1/apps', appsRoute);
 app.use('/v1/browsers', browsersGate);
 app.use('/v1/browsers/*', browsersGate);
 app.route('/v1/browsers', browsersRoute);
+// Runners: GitHub Actions jobs on sandboxes. No flag: the namespace answers 503
+// (all but the label catalog) until the runner GitHub App is configured.
+app.route('/v1/runners', runnersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
 app.use('/v1/inference', inferenceGate);
@@ -3837,6 +3847,10 @@ const server = Bun.serve(scopeServe({
     return app.fetch(reqWithPeer, srv);
   }),
   websocket: {
+    // One config for every socket this server upgrades: the preview relay's
+    // client message size (Bun's 16 MiB) and send buffer, made explicit
+    // (guestWebSocket.ts says why).
+    ...PREVIEW_WS_SERVE_LIMITS,
     async open(ws) {
       liveWS.add(ws);
       // Sandbox-proxy WS tunnel (preview URLs): delegate the whole flow to

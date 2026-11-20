@@ -40,6 +40,7 @@ import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxAct
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
+import { forgetRoute } from '../sandboxProxy';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
@@ -160,7 +161,7 @@ import { publicRestartFields, requestRestart, RestartRefused } from '../boxResta
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
-import { terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
+import { requiredPrivateMount, terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
 import { platformOffShareColumns } from '../vol/nodeShare';
 import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, sandboxMountsFromEvent, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
@@ -185,6 +186,7 @@ import {
 } from './network';
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
+import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
 import { specSteps, templateCmd } from './templateSpecSteps';
@@ -2592,6 +2594,8 @@ async function exposePorts(
     }).where(eq(sandboxes.id, sbxId));
     return out;
   });
+  // Committed: a new port or a public/private flip is what the preview proxy serves from now on.
+  forgetRoute(sbxId);
   return { ports: written, unchanged: false };
 }
 
@@ -3029,6 +3033,9 @@ export function invalidateSbx(id: string): void {
   const heldEnv = envCache.get(id);
   if (heldEnv) heldEnv.expires = 0;
   sbxFence.invalidate(id);
+  // The preview proxy's route (state, guest address) too: a request right after
+  // a lifecycle write must not be signed with the state from before it.
+  forgetPreviewRoute(id);
 }
 
 // The path AS THE GATE TABLE SPELLS IT: `/<id>/<rest>`, independent of where
@@ -5071,14 +5078,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // the finally); one a crash strands is reclaimed by the reconciler, which
     // recomputes every host's allocation from its live sandboxes each cycle.
     const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);
-    // Platform-off optional node requests run private without consulting the
-    // placed host (including the share fallback decision). The unchanged pass
-    // still owns its child scope, timeout probes, writer locks and boot reads.
+    // Plain required mounts and platform-off optional node requests run
+    // private without consulting the placed host. Ordinary fallback retains
+    // its child scope, timeout probes, writer locks and boot reads.
     // Actual node placement, explicit refusal, ownership transfers and initial
     // holds retain concrete-host external gates. No command precedes success.
     const terminalPrivateMounts = preparedMounts.length > 0 && heldMounts.length === 0
-      && preparedMounts.every((p) => p.share === 'node' && p.optional && p.shareFallback !== 'refuse'
-        && platformOffShareColumns(auth.orgId, p.share) !== null
+      && preparedMounts.every((p) => (requiredPrivateMount(p) || (p.share === 'node' && p.optional && p.shareFallback !== 'refuse'
+        && platformOffShareColumns(auth.orgId, p.share) !== null))
         && !p.exclusive && p.mountPath !== '/' && p.vol.deleteWithSandbox === false);
     // Server-owned terminal gates: no external admission/reservation to release.
     // Only the existing capability-free first-attempt identity path, one pool.
@@ -11986,6 +11993,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                   ))
            )`,
     }).where(eq(sandboxes.id, id)).returning({ exposedPorts: sandboxes.exposedPorts });
+    // Committed: no token of the old generation may pass a route cached before this.
+    forgetRoute(id);
     await audit(auth, 'sandbox.unexpose', id, c);
     refreshTcpIngress();
     return c.json({ ok: true, id, port, remaining: revoked?.exposedPorts ?? [] });

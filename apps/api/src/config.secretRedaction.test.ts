@@ -6,7 +6,11 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { REGISTRY, effectiveConfig, isSecretKey, redactConfigValue } from './config';
 
-const SECRET_KEYS = ['github.app_private_key', 'github.app_client_secret', 'github.webhook_secret'];
+const SECRET_KEYS = [
+  'github.app_private_key', 'github.app_client_secret', 'github.webhook_secret',
+  'runners.github_app_private_key', 'runners.github_app_client_secret', 'runners.github_app_webhook_secret',
+  'inference.prototype_key',
+];
 
 describe('secret config redaction', () => {
   test('the credential keys are marked secret in the registry', () => {
