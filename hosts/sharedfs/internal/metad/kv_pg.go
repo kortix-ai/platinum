@@ -1533,9 +1533,8 @@ func (k *pgKV) ReadAt(notBefore int64, fn func(Tx) (any, error)) (any, int64, er
 }
 
 // ReadVersion: xmin of a current snapshot (NOT a clock: xids, not ≈1e6/s).
-// StampAtAge treats versions as ≈1e6/s, so on Postgres an age-based GC
-// cutoff comes out 0 for any age past a few minutes: age GC keeps
-// everything (safe, not working).
+// StampAtAge does not use it on Postgres: it reads the store's clock marks
+// (StampAt, kv_pgclock.go).
 func (k *pgKV) ReadVersion() (int64, error) {
 	var x int64
 	q := sqlXmin

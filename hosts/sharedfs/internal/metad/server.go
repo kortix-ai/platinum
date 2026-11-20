@@ -65,6 +65,10 @@ type Config struct {
 
 	LeaseTTL time.Duration // delegation lease TTL (default 10 s)
 	Cool     time.Duration // no re-grant this long after a recall (default 30 s)
+
+	// Scheduled history GC (gcsched.go): keep this much history (0 = off),
+	// one pass per GCEvery (default 1 h) across all metads of the store.
+	GCKeep, GCEvery time.Duration
 }
 
 func DefaultConfig() Config {
@@ -87,8 +91,9 @@ type Server struct {
 	quit    chan struct{}
 	conns   sync.Map
 
-	stats srvStats
-	live  liveness // lease fast lane + admission control (liveness.go)
+	stats   srvStats
+	live    liveness     // lease fast lane + admission control (liveness.go)
+	gcStats gcSchedStats // scheduled history GC (gcsched.go)
 
 	trashCid string     // the reclaimer's client id (trash.go)
 	trash    trashQueue // volumes with trash pending, to reclaim
@@ -176,6 +181,10 @@ func (s *Server) volumeOpt(name string, create, noHist bool) (*Volume, *wire2.In
 func (s *Server) Serve(opsLn, httpLn net.Listener) {
 	s.lns = append(s.lns, opsLn)
 	go s.trashLoop()
+	go s.gcLoop()
+	if cm, ok := s.kv.(clockMarker); ok {
+		cm.StartClock(s.quit)
+	}
 	go func() {
 		for {
 			nc, err := opsLn.Accept()
@@ -360,7 +369,7 @@ func (s *Server) Stats() map[string]any {
 		"recalls": s.stats.recalls.Load(), "recall_wait_us_total": s.stats.recallWaitUs.Load(), "recall_timeouts": s.stats.recallTimeouts.Load(), "recalls_shared": s.stats.recallShared.Load(), "recalls_gone": s.stats.recallGone.Load(), "recall_wait": s.stats.recallLat.pcts(), "reads": readStatsOut(), "batch_ops": s.stats.batchOps.Load(), "kv_retries": s.stats.kvRetries.Load(), "trash_reclaimed": s.stats.trashReclaimed.Load(), "trash_scans": s.stats.trashScans.Load(), "trash_claims": s.stats.trashClaims.Load(),
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(),
 		"hot_groups": hotGroups.Load(), "hot_ops": hotOps.Load(), "hot_shed": hotShed.Load(), "hot_fallback": hotFallback.Load(), "hot_fastfail": hotFastFail.Load(), "hot_parked": hotParked.Load(),
-		"chunks": cs.Stats(), "txn": txStats.out(), "live": s.live.out(),
+		"chunks": cs.Stats(), "txn": txStats.out(), "live": s.live.out(), "gc": s.gcStats.out(),
 	}
 	if _, ok := s.kv.(*pgKV); ok {
 		out["pg"] = PgStats()

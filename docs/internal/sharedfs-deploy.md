@@ -92,7 +92,8 @@ What you must configure, or it is not safe:
    moves. If it is down, the dashboard and API file calls answer 503 while mounts keep working.
    The CP does not fail over yet.
 4. **Postgres connections:** 16 + 4 per metad (`SFS_PG_CONNS`, `SFS_PG_HICONNS`, `kv_pg.go:211-215`).
-5. **Run `metad-gc` from one place**, not from every metad.
+5. **History GC is scheduled in metad** (`-gc-keep`, `-gc-every`; see History GC below). Every
+   metad runs the loop and one of them claims each pass.
 
 Not measured: load on more than one metad against one store (`sharedfs-scaling.md`, Not measured).
 The code paths above are tested with several metads (`TestTrashTwoMetads`, the killed-metad cases
@@ -117,13 +118,8 @@ Rows are bytes on disk (heap + primary key, after `VACUUM FULL`):
 A file API PUT is 3 metad ops (3 log rows, 3 op records). Writes from a mount were not measured
 separately.
 
-**Postgres keeps every write's rows for good today.** Age-based GC does nothing on Postgres:
-`StampAtAge` treats versions as microseconds and Postgres stamps are a counter, so the cutoff comes
-out below every stamp (`kv_pg.go:1535-1538`; measured: `metad-gc -keep 0s` deleted 0 rows).
-`metad-gc -before <stamp>` works (measured: history and log trimmed to the live rows), but
-`TrimOps` still clamps its cutoff to `StampAtAge(5m)` (`histcollapse.go:348`, `:365`), so idempotency
-records are never trimmed, whatever the cutoff. Both need fixing before Kortix moves (the GC
-item on the sharedfs blocker list).
+These rows are kept until history GC collects them (History GC, below). Before
+`fix/sharedfs-pg-gc` age-based GC did nothing on Postgres and idempotency records were never trimmed.
 
 ### At Kortix scale
 
@@ -135,14 +131,14 @@ known, so two cases:
 | Live state (1.36B files, ~380 B, +10% directories) | ~570 GB | ~570 GB |
 | File writes per day | 6.6M | 66M |
 | History + log + ops per day | ~18 GB | ~180 GB |
-| Kept with a working 24 h GC | +18 GB | +180 GB |
-| Kept today (no GC on Postgres) | +18 GB every day (~6.5 TB a year) | +180 GB every day |
+| Kept with the default 24 h GC (`-gc-keep 24h`) | +18 GB | +180 GB |
+| Kept with GC off (`-gc-keep 0`) | +18 GB every day (~6.5 TB a year) | +180 GB every day |
 | Peak writes per second (329/min) | ~550 | ~5,500 |
 | Peak WAL | ~4-6 MB/s | ~35-58 MB/s |
 
 Moving 1.36B files in writes each file once: ~3.7 TB of history and op records on top of the live
-state. `metad-gc -before` reclaims the history and log after the move; the ~1.3 TB of op records stay
-until `TrimOps` is fixed. **Fix GC first, then move Kortix.**
+state. The scheduled GC reclaims history, log and op records once they are older than `-gc-keep`;
+size the disk for the move's peak or move in batches a day apart.
 
 5,500 writes a second on one volume is past the measured Postgres limit of a few hundred changes a
 second per volume (`sharedfs-scaling.md`). Spread over 17k volumes it is a lighter per-volume load,
@@ -159,7 +155,7 @@ but nobody has measured it.
   170 GB at full scale, so it will not fit in RAM. 64 GB holds its upper levels and the hot
   volumes. Budget option: DB-GP-S (8 vCPU, 32 GB).
 - **Storage:** 1 TB on Block 15K: ~570 GB live, up to ~180 GB of one day's history, ~30% headroom
-  for vacuum. Storage grows online. Do not size for the no-GC case; fix GC.
+  for vacuum. Storage grows online. Assumes the scheduled GC is on (the default).
 - **IOPS:** the 15K tier. Expected at peak: WAL ≤ 60 MB/s, a few hundred group-commit fsyncs a
   second, a few thousand random index reads a second.
 - **Cost:** prices below are fr-par list prices read 2026-10-16
@@ -211,6 +207,8 @@ belongs to the bench-alerts work; this is the list.
 | `resyncs` rate | > 0 for 15 min | | subscribers are falling behind and rereading |
 | `volumes.<vol>.subscribers` | > 80 | ≥ 100 | `MaxWritersPerVolume` (100) refuses the next writer |
 | `hot_shed` rate | > 0 for 5 min | | a hot file's queue is full |
+| `gc.last_pass_ns`, max over the metads | older than 3 × `-gc-every` | older than 6 × `-gc-every` | no metad is collecting history |
+| `gc.errors` rate | > 0 | > 0 on 3 passes in a row | a volume's pass failed (metad log: `metad gc:`) |
 
 On the Postgres instance (from Scaleway's metrics, not `/stats`):
 
@@ -219,13 +217,39 @@ On the Postgres instance (from Scaleway's metrics, not `/stats`):
 - connections: warn > 80% of the maximum;
 - newest backup: page if older than 26 h;
 - transaction ID age: warn > 1B. Every group commit uses an xid, so autovacuum has to keep up;
-- `sharedfs.kv` growth per day: warn when it is more than the expected write volume. Today
-  it is the sign that GC is not running.
+- `sharedfs.kv` growth per day: warn when it is more than the expected write volume. That is
+  the sign that GC is not keeping up.
 
 To ship a new metad: install the binary (`install` to a temp name, then `mv -f`), then
 `systemctl restart platinum-sharedfs-metad`, one metad at a time. Clients reconnect and resend
 unanswered ops with their ids, which metad deduplicates. Ship metad before the clients that need
 it.
+
+## History GC
+
+metad collects history itself (`hosts/sharedfs/internal/metad/gcsched.go`):
+
+- `-gc-keep 24h` (the default; `0` turns it off): history, log and idempotency records older than
+  this are deleted.
+- `-gc-every 1h`: one pass per period across every metad of the store. The first metad to claim the
+  pass row (`<prefix>-gcpass`) runs it.
+- Each pass walks every volume:
+  - GC and TrimLog keep what every snapshot and every fork child's stamp reads.
+  - A volume nobody wrote since its last collection is skipped.
+  - A volume the retention pass manages (it has `clk` marks; `retain.go` on
+    `feat/sharedfs-history`) gets only TrimOps: its history is kept back to `vol.retention_days`.
+- `/stats` → `gc`: passes, volumes, deleted, collapsed, log and op rows trimmed, skips, errors,
+  `last_pass_ns`.
+
+On Postgres, stamps are a counter, not a clock. "24 h ago" is found from the store's clock marks
+(`kv_pgclock.go`): every metad records (unix ns → current stamp) every `SFS_PG_CLOCK` (1 min) in
+`kv`, under the key prefix `\x01sfs-clock\x00`, and keeps 400 days of them. A cutoff never names a
+write younger than `-gc-keep`. History is kept at most one mark interval longer. Before a
+store's first mark, nothing is old enough to collect. FoundationDB uses its version clock, as
+before.
+
+`metad-gc -vol V -keep D` runs a collection of one volume by hand, with the same cutoff rule (it
+reads the marks a running metad wrote).
 
 ## Stamp mode: xid to group
 
