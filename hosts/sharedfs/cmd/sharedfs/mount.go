@@ -3,6 +3,8 @@ package main
 import (
 	"flag"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2"
@@ -38,6 +40,7 @@ func runMount(args []string) error {
 	fs.IntVar(&c.MaxWrite, "max-write", 0, "FUSE max_write bytes (default 1 MiB)")
 	fs.IntVar(&c.MaxBackground, "max-background", 0, "FUSE max_background (default 64)")
 	fs.DurationVar(&c.SpinRead, "spin", 0, "FUSE reader spins this long on a non-blocking read before blocking (0 = block)")
+	credFile := fs.String("cred", "", "file holding the control plane's credential for the volume (re-read when it changes; the nonce metad accepted is written to <cache>/cred.applied)")
 	fs.Parse(args)
 	c.CacheBytes <<= 20
 	if fs.NArg() != 1 || c.Vol == "" {
@@ -59,6 +62,16 @@ func runMount(args []string) error {
 	}
 	if c.Cache == "" {
 		c.Cache = fmt.Sprintf("/var/platinum/sharedfs/cache/%s-%s", c.Vol, baseName(c.Mountpoint))
+	}
+	if *credFile != "" {
+		c.Cred = client2.CredFile(*credFile)
+		applied := filepath.Join(c.Cache, "cred.applied")
+		c.OnCred = func(nonce string) {
+			tmp := applied + ".tmp"
+			if os.WriteFile(tmp, []byte(nonce+"\n"), 0o600) == nil {
+				os.Rename(tmp, applied)
+			}
+		}
 	}
 	return client2.Mount(c)
 }
