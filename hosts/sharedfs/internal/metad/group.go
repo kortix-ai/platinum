@@ -408,6 +408,7 @@ func (v *Volume) groupTxn(rtx Tx, gs []*gbatch, excluded map[*gbatch]*wire2.Resp
 		lead.events = append(lead.events, c.events...)
 		lead.dFiles += c.dFiles
 		lead.dBytes += c.dBytes
+		lead.takeGrow(c)
 		rec, _ := json.Marshal(wire2.RespL{Gen: r.Gen})
 		tx.SetVersionstampedValue(g.opKey, cat(make([]byte, stampLen), rec), 0)
 		// a committed batch is proof the holder is alive: it renews its

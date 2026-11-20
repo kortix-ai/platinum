@@ -695,7 +695,18 @@ func (fd *fileData) appendWrite(data []byte) (int, error) {
 }
 
 func (fd *fileData) writeLocked(data []byte, off int64) (int, error) {
+	return fd.writeLockedQ(data, off, true)
+}
+
+// writeLockedQ: counted = false re-applies bytes this mount already
+// counted against the quota (an append rebased onto a newer version).
+func (fd *fileData) writeLockedQ(data []byte, off int64, counted bool) (int, error) {
 	end := off + int64(len(data))
+	if counted && end > fd.size {
+		if err := fd.c.consume(end - fd.size); err != nil {
+			return 0, err
+		}
+	}
 	i0, i1 := int(off/cs), int((end-1)/cs)
 	var need []int
 	// partially overwritten chunks keep the rest of their old bytes
@@ -756,6 +767,11 @@ func (fd *fileData) truncate(n int64) error {
 	fd.appendOnly, fd.appendBuf = false, nil
 	if n == fd.size {
 		return nil
+	}
+	if n > fd.size {
+		if err := fd.c.consume(n - fd.size); err != nil {
+			return err
+		}
 	}
 	var need []int
 	if n < fd.size && n%cs != 0 && fd.absent(int(n/cs)) {
@@ -1015,7 +1031,7 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 		fd.have = false
 	}
 	if len(rest) > 0 {
-		if _, err := fd.writeLocked(rest, fd.size); err != nil {
+		if _, err := fd.writeLockedQ(rest, fd.size, false); err != nil {
 			return syscall.EIO
 		}
 		fd.appendOnly, fd.appendBuf = true, rest
@@ -1277,7 +1293,7 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 	if err := fd.ensureShas(); err != nil {
 		return err
 	}
-	if _, err := fd.writeLocked(buf, fd.size); err != nil {
+	if _, err := fd.writeLockedQ(buf, fd.size, false); err != nil {
 		return err
 	}
 	fd.appendOnly, fd.appendBuf = true, buf
@@ -1626,7 +1642,7 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 		}
 		fd.appendOnly, fd.appendBuf = false, nil
 		if len(rest) > 0 {
-			if _, err := fd.writeLocked(rest, fd.size); err != nil {
+			if _, err := fd.writeLockedQ(rest, fd.size, false); err != nil {
 				return syscall.EIO
 			}
 			fd.appendOnly, fd.appendBuf = true, rest

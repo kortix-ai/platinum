@@ -232,6 +232,7 @@ type Client struct {
 	server *fuse.Server
 	notif  *notifier
 	stats  stats
+	q      quota // quota.go
 	stop   chan struct{}
 
 	fs  *fetchSched // chunk fetch scheduling and read-ahead (readahead.go)
@@ -412,6 +413,7 @@ func (c *Client) Start() error {
 	go c.renewer()
 	go c.k.health(c.stop)
 	go c.openPublisher()
+	go c.quotaLoop()
 	c.startChanges()
 	// before anything else touches the volume: a new-epoch op inside a
 	// previous run's leased subtree would break that lease (lease.go)

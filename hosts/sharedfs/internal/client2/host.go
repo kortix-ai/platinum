@@ -234,13 +234,13 @@ func (f *File) ReadAt(b []byte, off int64) (int, syscall.Errno) {
 // WriteAt / Append mirror handle.Write (plain / O_APPEND).
 func (f *File) WriteAt(b []byte, off int64) syscall.Errno {
 	if _, err := f.fd.write(b, off); err != nil {
-		return syscall.EIO
+		return ioErrno(err)
 	}
 	return 0
 }
 func (f *File) Append(b []byte) syscall.Errno {
 	if _, err := f.fd.appendWrite(b); err != nil {
-		return syscall.EIO
+		return ioErrno(err)
 	}
 	return 0
 }
@@ -251,6 +251,14 @@ func (f *File) Fsync() syscall.Errno {
 		return errno
 	}
 	return f.c.flushFor(f.fd.ino)
+}
+
+// Truncate mirrors ftruncate(2) (published at the next Fsync or Close).
+func (f *File) Truncate(n int64) syscall.Errno {
+	if err := f.fd.truncate(n); err != nil {
+		return ioErrno(err)
+	}
+	return 0
 }
 
 // Close mirrors Flush + Release: publish (close-to-open), drop the open.

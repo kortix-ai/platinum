@@ -622,7 +622,7 @@ func (h *handle) Allocate(ctx context.Context, off uint64, size uint64, mode uin
 		fd.mu.Unlock()
 		if mode&fallocKeepSize == 0 && end > cur {
 			if err := fd.truncate(end); err != nil {
-				return syscall.EIO
+				return ioErrno(err)
 			}
 		}
 		return 0
@@ -651,7 +651,7 @@ func (fd *fileData) zeroRange(off, n int64, grow bool) syscall.Errno {
 	for p := off; p < end; {
 		m := min(end-p, int64(len(buf)))
 		if _, err := fd.write(buf[:m], p); err != nil {
-			return syscall.EIO
+			return ioErrno(err)
 		}
 		p += m
 	}

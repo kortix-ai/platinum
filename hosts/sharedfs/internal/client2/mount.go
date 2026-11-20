@@ -219,6 +219,7 @@ func (c *Client) Stats() map[string]any {
 	}
 	fw50, fw99, _ := c.stats.frameWait.pct()
 	return map[string]any{
+		"quota": c.quotaStats(),
 		"reads": rd, "read_barriers": c.stats.readBarriers.Load(), "frame_wait_us_p50": fw50, "frame_wait_us_p99": fw99,
 		"connected": c.k.connected(), "stamp": c.k.stamp.Load(),
 		"req_rtt_us_p50": r50, "req_rtt_us_p99": r99, "reqs": rn,

@@ -664,6 +664,7 @@ func (v *Volume) hotTxn(rtx Tx, kind byte, ops []*hotOp, excluded map[*hotOp]boo
 		lead.events = append(lead.events, c.events...)
 		lead.dBytes += c.dBytes
 		lead.dFiles += c.dFiles
+		lead.takeGrow(c)
 		results[o] = r
 	}
 	if len(live) > 0 && kind == 'a' {
@@ -705,6 +706,9 @@ func (v *Volume) hotTxn(rtx Tx, kind byte, ops []*hotOp, excluded map[*hotOp]boo
 				commit(a.o, a.c, &wire2.Resp{Inode: &out, Off: a.off}, hotRec{Inode: &ev, Off: a.off})
 			}
 			lead.dBytes += fin.Size - oldSize
+			for _, a := range apps {
+				lead.addGrow(a.c.cid, int64(len(a.o.req.Data)))
+			}
 		}
 	} else {
 		for i, o := range live {
