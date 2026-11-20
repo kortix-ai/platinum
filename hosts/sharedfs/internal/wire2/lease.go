@@ -38,7 +38,15 @@ type ReqL struct {
 	// client id (a restarted client replays its previous process's journal).
 	ReclaimEp string `json:"rep,omitempty"`
 	// OFork: fork as of this stamp (hex; "" = now). See fork.go.
+	// OSnapshot: the snapshot names this stamp ("" = now).
 	AtStamp string `json:"at,omitempty"`
+	// OSnapshot: the snapshot's kind (fork.go Snap*); Replace: a snapshot
+	// of that name is moved to the new point (a tag moved to another
+	// commit) instead of refused EEXIST.
+	SnapKind string `json:"sk,omitempty"`
+	Replace  bool   `json:"rpl,omitempty"`
+	// ORetain: the pass's rules.
+	Retain *RetainReq `json:"ret,omitempty"`
 	// OVersions: also resolve this time (unix ns) to a read point (fork.go).
 	AtTime int64 `json:"att,omitempty"`
 	// OReaddir: also return each entry's Inode (RespL.Inodes, parallel to Dirents).
@@ -84,11 +92,12 @@ type RespL struct {
 	// FailOutside: op FailAt was rejected only because it is outside the
 	// batch's lease subtree (an inode whose stored parent is elsewhere: a
 	// hard link). The same op is valid as a shared-mode request.
-	FailOutside bool        `json:"fail_out,omitempty"`
-	Leases      []LeaseInfo `json:"leases,omitempty"`
-	Snaps       []Snap      `json:"snaps,omitempty"` // OSnapshots
-	Versions    []Version   `json:"vers,omitempty"`  // OVersions
-	Inodes      []Inode     `json:"ins,omitempty"`   // OReaddir with Plus
+	FailOutside bool          `json:"fail_out,omitempty"`
+	Leases      []LeaseInfo   `json:"leases,omitempty"`
+	Snaps       []Snap        `json:"snaps,omitempty"` // OSnapshots
+	Retained    *RetainResult `json:"retd,omitempty"`  // ORetain
+	Versions    []Version     `json:"vers,omitempty"`  // OVersions
+	Inodes      []Inode       `json:"ins,omitempty"`   // OReaddir with Plus
 	// OLand
 	Conflicts []Conflict  `json:"conflicts,omitempty"`
 	Land      *LandResult `json:"land,omitempty"`

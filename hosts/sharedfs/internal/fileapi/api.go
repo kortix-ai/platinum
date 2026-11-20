@@ -197,6 +197,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/volumes/{vol}/mkdir", a.auth(a.hMkdir))
 	mux.HandleFunc("POST /v1/volumes/{vol}/move", a.auth(a.hMove))
 	mux.HandleFunc("DELETE /v1/volumes/{vol}/file", a.auth(a.hRemove))
+	a.historyRoutes(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]bool{"ok": true}) })
 	return mux
 }

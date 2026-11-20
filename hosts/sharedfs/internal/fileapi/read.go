@@ -60,12 +60,16 @@ func randHex(n int) string {
 
 // dial opens a read-only session of vol: as of `at` (a stamp) or, with at
 // "", live. Never creates the volume.
-func dial(addr, vol, at string) (*sess, error) {
+func dial(addr, vol, at string) (*sess, error) { return dialOpt(addr, vol, at, false) }
+
+// dialOpt is dial; with create (a live session only), a volume metad does
+// not have yet is created (empty).
+func dialOpt(addr, vol, at string, create bool) (*sess, error) {
 	nc, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	h := wire2.HelloAt{Hello: wire2.Hello{Volume: vol, ClientID: "files-ro-" + randHex(4), Epoch: randHex(8)}, AtStamp: at}
+	h := wire2.HelloAt{Hello: wire2.Hello{Volume: vol, ClientID: "files-ro-" + randHex(4), Epoch: randHex(8), Create: create && at == ""}, AtStamp: at}
 	nc.SetDeadline(time.Now().Add(30 * time.Second))
 	if err := wire.WriteFrame(nc, wire2.FHello, h); err != nil {
 		nc.Close()
@@ -105,10 +109,13 @@ func (e *readPointError) Error() string { return e.msg }
 
 func (s *sess) close() { s.nc.Close() }
 
-func (s *sess) do(r wire2.ReqL) (*wire2.RespL, error) {
+func (s *sess) do(r wire2.ReqL) (*wire2.RespL, error) { return s.doT(r, 30*time.Second) }
+
+// doT is do with its own time limit.
+func (s *sess) doT(r wire2.ReqL, limit time.Duration) (*wire2.RespL, error) {
 	s.id++
 	r.ID = s.id
-	s.nc.SetDeadline(time.Now().Add(30 * time.Second))
+	s.nc.SetDeadline(time.Now().Add(limit))
 	if err := wire.WriteFrame(s.nc, wire2.FReq, r); err != nil {
 		return nil, err
 	}

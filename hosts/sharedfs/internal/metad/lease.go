@@ -455,7 +455,7 @@ func (v *Volume) DoL(cid, ep string, at []byte, r *wire2.ReqL) *wire2.RespL {
 		v.srv.stats.record(r.Op, time.Since(t0), 1, out.Errno)
 		return out
 	case wire2.OLease, wire2.ORenew, wire2.OUnlease, wire2.OBatch, wire2.OFork, wire2.OSnapshot, wire2.OSnapshots,
-		wire2.OLand, wire2.OLock, wire2.OUnlock:
+		wire2.OLand, wire2.OLock, wire2.OUnlock, wire2.OUnsnapshot, wire2.ORetain:
 		if at != nil && r.Op != wire2.OSnapshots {
 			return &wire2.RespL{Resp: wire2.Resp{ID: r.ID, Errno: wire2.EROFS, Detail: "time-travel session is read-only"}}
 		}
@@ -495,7 +495,15 @@ func (v *Volume) DoL(cid, ep string, at []byte, r *wire2.ReqL) *wire2.RespL {
 		case wire2.OFork:
 			out, attempts = v.fork(cid, ep, r)
 		case wire2.OSnapshot:
-			out, attempts = v.snapshot(r.Name)
+			if sat, err := parseStamp(r.AtStamp); err != nil {
+				out = &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: err.Error()}}
+			} else {
+				out, attempts = v.snapshotOpt(r.Name, r.SnapKind, sat, r.Replace)
+			}
+		case wire2.OUnsnapshot:
+			out, attempts = v.unsnapshot(r.Name)
+		case wire2.ORetain:
+			out, attempts = v.retain(r.Retain)
 		case wire2.OLand:
 			out, attempts = v.land(cid, ep, r)
 		case wire2.OLock:
