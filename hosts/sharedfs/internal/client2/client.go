@@ -151,7 +151,10 @@ type Client struct {
 	inodes map[uint64]*wire2.Inode
 	dirs   map[uint64]*dirc
 	files  map[uint64]*fileData
-	knodes map[uint64]*node
+	// openFiles: the files open on this mount (opens > 0), for the lock
+	// scope (locks.go)
+	openFiles map[*fileData]struct{}
+	knodes    map[uint64]*node
 
 	amu       sync.Mutex
 	allocNxt  uint64
@@ -339,17 +342,18 @@ func newEpoch() string {
 func New(cfg Config) (*Client, error) {
 	cfg.defaults()
 	c := &Client{
-		cfg:     cfg,
-		epoch:   newEpoch(),
-		st:      newStore(cfg.HTTP, cfg.Vol),
-		log:     log.New(os.Stderr, "sfs2 ", log.LstdFlags|log.Lmicroseconds),
-		dataDir: filepath.Join(cfg.Cache, "data"),
-		inodes:  map[uint64]*wire2.Inode{},
-		dirs:    map[uint64]*dirc{},
-		files:   map[uint64]*fileData{},
-		knodes:  map[uint64]*node{},
-		stop:    make(chan struct{}),
-		fs:      newFetchSched(),
+		cfg:       cfg,
+		epoch:     newEpoch(),
+		st:        newStore(cfg.HTTP, cfg.Vol),
+		log:       log.New(os.Stderr, "sfs2 ", log.LstdFlags|log.Lmicroseconds),
+		dataDir:   filepath.Join(cfg.Cache, "data"),
+		inodes:    map[uint64]*wire2.Inode{},
+		dirs:      map[uint64]*dirc{},
+		files:     map[uint64]*fileData{},
+		openFiles: map[*fileData]struct{}{},
+		knodes:    map[uint64]*node{},
+		stop:      make(chan struct{}),
+		fs:        newFetchSched(),
 	}
 	if cfg.Record != "" {
 		c.rec = newRecorder()

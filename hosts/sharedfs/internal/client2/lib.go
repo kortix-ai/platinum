@@ -44,12 +44,12 @@ func (c *Client) LibWriteFile(ino uint64, data []byte, trunc bool) syscall.Errno
 		return errno
 	}
 	err := fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	fd.writers++
 	fd.mu.Unlock()
 	defer func() {
 		fd.mu.Lock()
-		fd.opens--
+		fd.dropOpen()
 		fd.writers--
 		fd.mu.Unlock()
 		fd.closeIdle()
@@ -107,12 +107,12 @@ func (c *Client) LibWriteFrom(ino uint64, r io.Reader) (int64, syscall.Errno) {
 		return 0, errno
 	}
 	err := fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	fd.writers++
 	fd.mu.Unlock()
 	defer func() {
 		fd.mu.Lock()
-		fd.opens--
+		fd.dropOpen()
 		fd.writers--
 		fd.mu.Unlock()
 		fd.closeIdle()

@@ -195,6 +195,26 @@ func (c *Client) liveFD(ino uint64, fd *fileData, prep func(*fileData) syscall.E
 
 func (fd *fileData) isDirty() bool { return len(fd.dirty) > 0 || fd.sizeDirty }
 
+// addOpen and dropOpen count an open of the file (fd.mu held), and keep
+// the mount's set of open files (lockScope).
+func (fd *fileData) addOpen() {
+	fd.opens++
+	if fd.opens == 1 {
+		fd.c.mu.Lock()
+		fd.c.openFiles[fd] = struct{}{}
+		fd.c.mu.Unlock()
+	}
+}
+
+func (fd *fileData) dropOpen() {
+	fd.opens--
+	if fd.opens == 0 {
+		fd.c.mu.Lock()
+		delete(fd.c.openFiles, fd)
+		fd.c.mu.Unlock()
+	}
+}
+
 var fileSeq atomic.Uint64
 
 // closeIdle closes the cache file of an inode nobody has open and that

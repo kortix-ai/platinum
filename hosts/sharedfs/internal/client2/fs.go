@@ -19,6 +19,7 @@ type node struct {
 	c       *Client
 	ino     uint64
 	pageVer atomic.Uint64 // version the kernel page cache holds (KEEP_CACHE)
+	lockVer atomic.Uint64 // version at the last lock grant's barrier (locks.go)
 	lc      atomic.Pointer[listCache]
 	// lastName: the parent and name the kernel last looked this node up by
 	// (reval.go: the kernel's retry walks that name again; the node may have
@@ -439,7 +440,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	acc := flags & syscall.O_ACCMODE
 	h := &handle{n: n, fd: fd, write: acc == syscall.O_WRONLY || acc == syscall.O_RDWR, append: flags&syscall.O_APPEND != 0}
 	fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	if h.write {
 		fd.writers++
 	}
@@ -485,7 +486,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	acc := flags & syscall.O_ACCMODE
 	write := acc == syscall.O_WRONLY || acc == syscall.O_RDWR
 	fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	if write {
 		fd.writers++
 	}
@@ -840,7 +841,7 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 		}
 	}
 	fd.mu.Lock()
-	fd.opens--
+	fd.dropOpen()
 	if h.write {
 		fd.writers--
 	}
