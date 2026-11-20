@@ -924,12 +924,43 @@ export interface BrowserCreateOptions {
   /** Minutes idle before the browser pauses itself. 0 = never. */
   idle_timeout_minutes?: number;
   region?: string;
+  /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
+   *  loaded before the browser is returned. */
+  profile_id?: string;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
 }
 
 export interface BrowserListOptions { limit?: number; offset?: number }
+
+/** A saved profile: a browser's cookies and localStorage under a name. Reads
+ *  carry counts and origins, never the values. */
+export interface BrowserProfile {
+  id: string;
+  name: string;
+  cookie_count: number;
+  /** Origins whose localStorage the profile holds. */
+  origins: string[];
+  /** Size of the stored state JSON. */
+  state_bytes: number;
+  /** Last save or upload; null until the first. */
+  saved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Playwright's storageState JSON: what `context.storageState()` writes and
+ *  `browser.newContext({ storageState })` reads. Cookies and localStorage only. */
+export interface BrowserStorageState {
+  cookies: Array<{
+    name: string; value: string; domain: string; path?: string;
+    /** Unix seconds; -1 = a session cookie. */
+    expires?: number;
+    httpOnly?: boolean; secure?: boolean; sameSite?: 'Strict' | 'Lax' | 'None';
+  }>;
+  origins: Array<{ origin: string; localStorage: Array<{ name: string; value: string }> }>;
+}
 
 export interface BrowserCdpUrlOptions {
   /** Lifetime of the URL, 60..86400 seconds (server default 3600). */
@@ -1374,6 +1405,7 @@ export class Platinum {
       if (opts?.name !== undefined) body.name = opts.name;
       if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
       if (opts?.region !== undefined) body.region = opts.region;
+      if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
@@ -1401,6 +1433,30 @@ export class Platinum {
       if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
       if (opts?.rotate !== undefined) body.rotate = opts.rotate;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/cdp-url`, body);
+    },
+    /** POST /v1/browsers/:id/save-profile — overwrite the profile with this
+     *  running browser's cookies and localStorage. Answers with counts, not values. */
+    saveProfile: async (id: string, profileId: string): Promise<BrowserProfile> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, { profile_id: profileId }),
+    /** Saved profiles. A profile holds live session cookies: treat it as a credential. */
+    profiles: {
+      /** POST /v1/browsers/profiles — an empty profile; fill it with `saveProfile` or `upload`. */
+      create: async (name: string): Promise<BrowserProfile> =>
+        this.request('POST', '/v1/browsers/profiles', { name }),
+      /** GET /v1/browsers/profiles — one page. */
+      list: async (opts?: BrowserListOptions): Promise<{ rows: BrowserProfile[]; total: number; has_more: boolean }> =>
+        this.request('GET', '/v1/browsers/profiles', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+      get: async (id: string): Promise<BrowserProfile> =>
+        this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
+      /** DELETE /v1/browsers/profiles/:id — browsers started from it keep what they loaded. */
+      delete: async (id: string): Promise<{ id: string; deleted: true }> =>
+        this.request('DELETE', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
+      /** PUT /v1/browsers/profiles/:id/state — replace the state with a storageState (at most 4 MiB). */
+      upload: async (id: string, state: BrowserStorageState): Promise<BrowserProfile> =>
+        this.request('PUT', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/state`, state),
+      /** GET /v1/browsers/profiles/:id/state — the state, ready for `newContext({ storageState })`. */
+      download: async (id: string): Promise<BrowserStorageState> =>
+        this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/state`),
     },
   };
 

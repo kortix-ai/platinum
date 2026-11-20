@@ -12,6 +12,7 @@ import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, snapshots, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt, getTableColumns } from 'drizzle-orm';
+import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
@@ -6303,12 +6304,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
  * there, so the row goes back to stopped: the next start cold-boots the kept
  * rootfs (host-agent recoverMissingStopMeta turns a jail with no stop-meta into
  * a disk-only stop).
+ *
+ * BOTH host-loss marks, not one. §1.5 has two branches that leave the disk on
+ * the lost host: no backup ("host hardware unreachable ...") and a backup too
+ * old to trust ("backup too stale to restore ... disk left INTACT on that
+ * host"). Matching only the first stranded the second (prod us-east 2026-11-19:
+ * the hypervisor maintenance took the CP down 95 min, it came back and failed
+ * over every running box on a healthy host; the 5 with hourly backups sat in
+ * failed-start for 3 h with their disks intact until an operator walked them
+ * back by hand). The stale-backup row is the one that most needs this: its kept
+ * rootfs is newer than anything in S3.
  */
 async function returnHostLossRows(hostId: string, dirs: string[]): Promise<string[]> {
   const marked = await db.execute(sql`
     SELECT id FROM ${sandboxes}
      WHERE host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL
-       AND error_message LIKE 'host hardware unreachable%'
+       AND ${hostLossKeptDiskSql(sql`error_message`)}
   `) as any[];
   if (!marked.length) return [];
   const onDisk = new Set(dirs);
@@ -6321,7 +6332,7 @@ async function returnHostLossRows(hostId: string, dirs: string[]): Promise<strin
                              THEN NOW() ELSE stopped_at END
      WHERE id = ANY(${`{${back.join(',')}}`}::text[])
        AND host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL
-       AND error_message LIKE 'host hardware unreachable%'
+       AND ${hostLossKeptDiskSql(sql`error_message`)}
     RETURNING id
   `) as any[];
   for (const r of rows) {

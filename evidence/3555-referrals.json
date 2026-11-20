@@ -154,7 +154,7 @@
       "why": "fingerprints come from saved cards and a Stripe charge lookup of the referred payment; the referrer's own one-off purchases store no fingerprint to compare with"
     }
   ],
-  "rollback": "Revert the four commits, or set referrals.enabled false in the admin runtime config (no new attributions, earnings or links; available balances stay payable). Migration 0192 (0192_referrals) only adds tables and the hand migration one partial index: both can stay.",
+  "rollback": "Revert the four commits, or set referrals.enabled false in the admin runtime config (no new attributions, earnings or links; available balances stay payable). Migration 0192 (0193_referrals) only adds tables and the hand migration one partial index: both can stay.",
   "links": [
     "docs/referrals.md",
     "apps/api/src/referrals.ts",

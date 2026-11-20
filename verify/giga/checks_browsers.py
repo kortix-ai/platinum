@@ -337,3 +337,95 @@ def _survive(ctx):
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:
         raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+# A state in Playwright's storageState shape. Nothing here is fetched: loading and
+# capture answer every request inside the guest, so the sites need not exist.
+_PROFILE_STATE = {
+    "cookies": [
+        {"name": "giga_session", "value": "s-1", "domain": "profiles.giga.example", "path": "/",
+         "expires": -1, "httpOnly": True, "secure": True, "sameSite": "Lax"},
+        {"name": "giga_pref", "value": "dark", "domain": ".giga.example", "path": "/",
+         "expires": 4102444800, "httpOnly": False, "secure": False, "sameSite": "Lax"},
+    ],
+    "origins": [{"origin": "https://profiles.giga.example",
+                 "localStorage": [{"name": "giga_token", "value": "t-1"}, {"name": "giga_n", "value": "1"}]}],
+}
+
+
+@check("browsers.profiles", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_profiles(ctx):
+    """A saved profile survives a full trip through a real browser: upload a state, start a
+    browser from it, save that browser into a second profile, and read back the same cookies
+    (httpOnly and session ones included) and localStorage. A missing profile refuses the
+    create before any sandbox exists."""
+    with browsers_on(ctx):
+        _profiles(ctx)
+
+
+def _profiles(ctx):
+    code, b, _ = ctx.req("GET", "/v1/browsers/profiles?limit=1")
+    if code != 200 or not isinstance(b, dict) or not isinstance(b.get("rows"), list):
+        raise Fail(f"GET /v1/browsers/profiles -> {code}: {str(b)[:200]}")
+
+    tag = os.urandom(4).hex()
+    made = []
+    bid = None
+    try:
+        for which in ("src", "dst"):
+            code, p, _ = ctx.req("POST", "/v1/browsers/profiles", {"name": f"giga-{tag}-{which}"})
+            if code != 201 or not str((p or {}).get("id", "")).startswith("bpf_"):
+                raise Fail(f"create profile -> {code}: {str(p)[:200]}")
+            made.append(p["id"])
+        src, dst = made
+
+        code, p, _ = ctx.req("PUT", f"/v1/browsers/profiles/{src}/state", _PROFILE_STATE)
+        if code != 200 or p.get("cookie_count") != 2 or p.get("origins") != ["https://profiles.giga.example"]:
+            raise Fail(f"upload -> {code}: {str(p)[:200]}")
+        if "s-1" in json.dumps(p) or "t-1" in json.dumps(p):
+            raise Fail("a profile read carries a stored value")
+        code, s, _ = ctx.req("GET", f"/v1/browsers/profiles/{src}/state")
+        if code != 200 or s != _PROFILE_STATE:
+            raise Fail(f"download -> {code}: the state is not what was uploaded")
+
+        code, b, _ = ctx.req("POST", "/v1/browsers", {"profile_id": "bpf_00000000000000000000000000"}, timeout=60)
+        if code != 404:
+            raise Fail(f"create with a missing profile -> {code}: {str(b)[:160]}")
+
+        ctx.reserve()
+        t0 = clock()
+        code, br, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{tag}", "profile_id": src},
+                              timeout=240, retry_503=False)
+        if code != 201 or not isinstance(br, dict) or br.get("status") != "running":
+            raise Fail(f"create from profile -> {code}: {str(br)[:200]}")
+        ctx.time("browser_create_from_profile", (clock() - t0) * 1000)
+        bid = br["id"]
+        if br.get("sandbox_id"):
+            ctx.adopt(br["sandbox_id"])
+
+        t0 = clock()
+        code, p, _ = ctx.req("POST", f"/v1/browsers/{bid}/save-profile", {"profile_id": dst}, timeout=120)
+        if code != 200 or "https://profiles.giga.example" not in (p.get("origins") or []):
+            raise Fail(f"save-profile -> {code}: {str(p)[:200]}")
+        ctx.time("browser_save_profile", (clock() - t0) * 1000)
+        code, got, _ = ctx.req("GET", f"/v1/browsers/profiles/{dst}/state")
+        if code != 200:
+            raise Fail(f"download saved -> {code}")
+        for want in _PROFILE_STATE["cookies"]:
+            have = [c for c in got.get("cookies", []) if c.get("name") == want["name"] and c.get("domain") == want["domain"]]
+            if not have or any(have[0].get(k) != want[k] for k in ("value", "httpOnly", "secure", "sameSite")):
+                raise Fail(f"cookie {want['name']} did not survive the trip: {have[:1]}")
+            if (have[0].get("expires") == -1) != (want["expires"] == -1):
+                raise Fail(f"cookie {want['name']} changed between session and persistent")
+        ls = {o["origin"]: {i["name"]: i["value"] for i in o["localStorage"]} for o in got.get("origins", [])}
+        if ls.get("https://profiles.giga.example") != {"giga_token": "t-1", "giga_n": "1"}:
+            raise Fail(f"localStorage did not survive the trip: {ls.get('https://profiles.giga.example')}")
+    finally:
+        if bid:
+            ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        for pid in made:
+            ctx.req("DELETE", f"/v1/browsers/profiles/{pid}")
+    for pid in made:
+        code, _, _ = ctx.req("GET", f"/v1/browsers/profiles/{pid}")
+        if code != 404:
+            raise Fail(f"a deleted profile still reads ({code})")

@@ -283,7 +283,12 @@ async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<voi
 
 // ── operations ──────────────────────────────────────────────────────────────
 
-type CreateInput = { name?: string; idle_timeout_minutes?: number; region?: string };
+type CreateInput = {
+  name?: string; idle_timeout_minutes?: number; region?: string;
+  /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
+   *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
+  prepare?: (sandboxId: string) => Promise<void>;
+};
 
 export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: string | null): Promise<{ status: 200 | 201; body: any }> {
   const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
@@ -345,6 +350,10 @@ async function initialize(auth: AuthCtx, id: string, templateId: string, input: 
       const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: STEEL_PORT, public: false });
       if (ex.status >= 400) throw new Error(`exposing port ${STEEL_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
     });
+    if (input.prepare) {
+      try { await input.prepare(sandboxId); }
+      catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
+    }
     const now = new Date();
     await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));

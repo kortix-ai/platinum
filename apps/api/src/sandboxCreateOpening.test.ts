@@ -110,3 +110,52 @@ test('production speculation budget caps per-org SQL; kill switch disables specu
     const r = req(); s.prefetch(r, 'fresh-org'); expect(await s.consume(r, 'fresh-org', raw)).toBeUndefined(); expect(calls).toBe(2);
   } finally { enabled.mockRestore(); limits.mockRestore(); __resetBucketsForTest(); }
 });
+
+test('authorized secret opening starts beside replay and template, judged only on demand', async () => {
+  const replay = deferred<any>(), secret = deferred<any>(), reached = deferred<void>();
+  let secretCalls = 0;
+  const principal: any = { role: 'org', orgId: org, apiKeyId: 'key_open', scopes: ['*'], orgRole: 'owner' };
+  const body = { ...raw, secrets: ['stripe'] };
+  const resolved = { specs: [{ ref: 'stripe', alias: null, header: null }], rows: [] };
+  const s = createCreateOpeningStore(async () => row, async () => null, undefined, undefined, () => true,
+    () => replay.promise, undefined, undefined, async (got, auth) => {
+      expect(got.secrets).toEqual(body.secrets); expect(auth).toBe(principal);
+      secretCalls++; reached.resolve(); return secret.promise;
+    });
+  const r = req(body, undefined, { 'idempotency-key': 'keyed-secret' });
+  s.prefetch(r, org, ['*'], 'key_open', principal);
+  await reached.promise;
+  const hit = await s.consume(r, org, body, 'key_open');
+  expect(secretCalls).toBe(1);
+  replay.resolve({ sandboxId: 'sbx_replay' });
+  expect(await hit!.replay!()).toMatchObject({ sandboxId: 'sbx_replay' });
+  secret.resolve(resolved);
+  expect(await hit!.secrets!(body.secrets)).toBe(resolved);
+  expect(await hit!.drainSecrets()).toBeUndefined();
+});
+
+test('secret opening mismatch and expiry use original read, unused failure drains safely', async () => {
+  let clock = 0;
+  const failure = new Error('secret read failed');
+  const s = createCreateOpeningStore(async () => row, async () => null, () => clock, undefined, () => true,
+    undefined, undefined, undefined, async () => { throw failure; });
+  const body = { ...raw, secrets: ['stripe'] };
+  const principal: any = { role: 'org', orgId: org };
+  const r = req(body); s.prefetch(r, org, ['*'], undefined, principal);
+  const hit = (await s.consume(r, org, body))!;
+  expect(await hit.secrets!(['other'])).toBeUndefined();
+  await expect(hit.secrets!(body.secrets)).rejects.toBe(failure);
+  await hit.drainSecrets(); // a replay/refusal need not observe that failure
+  clock = CREATE_OPENING_REUSE_MS;
+  expect(await hit.secrets!(body.secrets)).toBeUndefined();
+});
+
+test('no authenticated principal means no speculative secret resolution', async () => {
+  let calls = 0;
+  const s = createCreateOpeningStore(async () => row, async () => null, undefined, undefined, () => true,
+    undefined, undefined, undefined, async () => { calls++; return undefined; });
+  const body = { ...raw, secrets: ['stripe'] }, r = req(body);
+  s.prefetch(r, org);
+  const hit = await s.consume(r, org, body);
+  expect(hit!.secrets).toBeUndefined(); expect(calls).toBe(0);
+});
