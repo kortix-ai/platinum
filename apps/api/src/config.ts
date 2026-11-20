@@ -171,7 +171,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'scratchDisk', 'ptxp']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'scratchDisk', 'ptxp']);
 
 // Per-org decisions that are a boolean and nothing else, and only mean anything
 // on one org (never in a tier bundle). residentialProxy grants or refuses the
@@ -203,7 +203,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
-  'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
+  'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
   'volAsyncIndex', 'volRpo',
@@ -843,10 +843,6 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Per-org dark-launch via limits.org_overrides[orgId].apps. See appsEnabled().
   'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed (vol.root_seed_policy = eager, the default; lazy builds a seed on its template\'s first root_volume create).' },
   'flags.vol_exclusive_mounts_enabled': { type: 'boolean', default: false, category: 'flags', description: 'A create may mount a volume exclusively (volumes: {"/work": {volume, exclusive: true}}): one writer, fenced like a root disk (generation, host, base = head), commits only fast-forward and never merge, the start waits for the last session\'s writes, and a fork of a root-volume sandbox copies the volume instead of sharing it (docs/internal/ptxp-v2.md, the work volume). Requires volumes for the org. Per-org: limits.org_overrides[orgId].exclusiveMounts = true enables one org while this is off, false disables one org while it is on.' },
-  'flags.vol_node_share_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Node share (docs/internal/volume-node-share-plan.md): a mount attached with share "node" is served from one replica per compute node instead of a private disk. A request only; the control plane records share_effective and falls back to private when the host, guest or mount does not allow it. Requires volumes for the org. Per-org: limits.org_overrides[orgId].volNodeShare = true enables one org while this is off, false disables one org while it is on. In P1 a volume is node-shared on one host at a time; a node request on another host runs private (replica_elsewhere).' },
-  'flags.vol_node_share_xnode': { type: 'boolean', default: false, category: 'flags', description: 'Node share across nodes (docs/internal/volume-node-share-plan.md, P2). On: a node replica on a host at vol_v >= 9 is a full drive-sync participant (other writers\' changes reach it through volume.logapply / volume.sync, applied into the host filesystem), and a volume may have one replica per such host, so node attachments on several hosts converge through the drive change log. Off: P1 (one replica host per volume, replica_elsewhere elsewhere; replicas see other writers only after they reopen). Needs flags.vol_node_share_enabled (or the org\'s volNodeShare). Per-org: limits.org_overrides[orgId].volNodeShareXnode = true / false. To revert fully once replicas on several hosts exist, turn on flags.vol_node_share_drain.' },
-  'flags.vol_seq_stream': { type: 'boolean', default: false, category: 'flags', description: 'Sequencer stream for node replicas (docs/internal/volume-node-share-plan.md, P3). On: a node-shared volume whose every replica host is at vol_v >= 10 streams each closed small-file change (put of a file up to 64 KiB, delete, empty folder made or removed) from the writer replica to the control plane as it happens, which orders it in the volume\'s drive change log and pushes it to every other replica at once (cross-node visibility in tens of ms instead of ~1.2 s). Everything else, and every change\'s durability, still goes through the commit and the merge, which stay the authority. Off: the P2 path alone. Needs flags.vol_node_share_xnode (or the org\'s volNodeShareXnode). Per-org: limits.org_overrides[orgId].volSeqStream = true / false.' },
-  'flags.vol_node_share_drain': { type: 'boolean', default: false, category: 'flags', description: 'Node share drain: every new attachment runs private (share_fallback_reason "draining") regardless of flags.vol_node_share_enabled, and existing node attachments are converted back to private by the region leader every 15 s (vol/nodeReplicas.ts reconcileNodeShareDrain; on demand: POST /internal/admin/vol/node-share/drain).' },
   'flags.template_publish_prewarm': { type: 'boolean', default: false, category: 'flags', description: 'Pre-assemble a NEW template on every eligible host when it is published (templatePrewarm.ts prewarmFreshTemplates), so the first create on each host clones a ready rootfs instead of fetching and assembling it. Lane 2026-10-17: the first creates after a new 2 GB template took 10-16 s (4-5x warm) because every host pulled it inside the first wave. Bounded: templates created in the last 2 h whose org spawned from any of its templates in the last 24 h (or global ones), newest first; general-pool, healthy hosts under 75% data disk; one template.materialize in flight per host; at most 6 publish prewarms per host per hour and 8 in flight per region; once per (host, template). The host runs it in its background heavy-op slot, behind any user create. Per-org: limits.org_overrides[orgId].templatePublishPrewarm = true/false.' },
   'flags.vol_chunked_format': { type: 'boolean', default: false, category: 'flags', description: 'No effect: every new volume is format 2 whatever this says (vol/service.ts NEW_VOLUME_FORMAT), and so is every fork, whatever its source\'s format. Format 2 (P5, docs/internal/volume-node-share-plan.md) stores each committed block as a recipe of file-aligned, content-defined chunks packed into packs and deduplicated per org through the chunk catalog. A format 2 volume mounts only on hosts that read it (heartbeat volChunkV >= 1), and its commits are chunked only on hosts that write it (volChunkV >= 2); elsewhere they store whole blocks, which a format 2 volume reads as well. Existing format 1 volumes keep their format until converted (vol/convert.ts). Kept, with the inert per-org limits.org_overrides[orgId].volChunked, so stored values still validate.' },
   'flags.vol_async_index_enabled': { type: 'boolean', default: false, category: 'flags', description: 'ptxp-v2 P1 (docs/internal/ptxp-v2.md, component A): a single-writer mount (a root disk; an exclusive data volume) commits without its file index (policy.asyncIndex). A commit is accepted once its blocks and image.json are durable; the host builds the index afterwards, in commit order, and reports it (POST vol/commits/:id/index). A failed or too-large index never fails a save, holds a stop or refuses a start; the files API answers 409 index_pending for a commit whose index has not landed. Only hosts that advertise vol_v >= 12. Per-org: limits.org_overrides[orgId].volAsyncIndex = true/false.' },
@@ -1223,13 +1219,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.gc.platform_sweep_max_quarantine': { type: 'number', default: 10000, min: 0, max: 100000000, category: 'volumes', description: 'The most _platform objects one run of the _platform block sweep quarantines while vol.gc.platform_sweep is on (0 = no cap). The rest wait for the next run. For a capped first apply; set 0 once a capped run has been checked.' },
   'vol.root_seed_policy':     { type: 'string', default: 'eager', category: 'volumes', validate: validateRootSeedPolicy, description: 'When root-volume seeds (vol/rootVolume.ts) are built and retired. eager (default) = as before: while flags.vol_root_volume_enabled is on, every template build prebuilds seeds at its default disk size and PT_ROOT_SEED_SIZES_GB, and a seed is retired only when its template is gone, failed or rebuilt. lazy = a template build prebuilds only the sizes root volumes were made at from that template within vol.root_seed_idle_days (none for a template nobody boots a root volume from: its first create builds the seed and waits up to a minute for it), and a seed no create used within vol.root_seed_idle_days is retired too. A retired seed serves no new create at once, and keeps its image.json and index.bin for a trash window before they go (also while vol.gc.platform_sweep is not off). Volumes made from a seed never depend on the seed\'s files: their commits hold copies, and the _platform sweep keeps every block they name.' },
   'vol.root_seed_idle_days':  { type: 'number', default: 7, min: 1, max: 365, category: 'volumes', description: 'vol.root_seed_policy = lazy: a seed no root_volume create used (or built) for this many days is retired, and a template rebuild prebuilds only the sizes used within this many days. The next create of a retired seed\'s template builds it again.' },
-  'flags.vol_node_share_rebalance': { type: 'boolean', default: false, category: 'flags', description: 'Node share rebalancer (docs/internal/volume-node-share-plan.md, P7; vol/nodeShareMove.ts). On: the region leader consolidates a volume\'s node attachments onto fewer replica hosts. A replica host serving at most vol.node_share_rebalance_small attachments of a volume whose busiest replica host has room moves its sandboxes there (pause, then resume next to that replica), so its own replica closes. Never a sandbox with a private volume mount, a running managed process, API activity within vol.node_share_rebalance_idle_s, a command in flight, or a move within vol.node_share_rebalance_cooldown_s; at most vol.node_share_rebalance_moves_per_cycle moves a minute. Needs node share across nodes for the org and every host involved at vol_v >= 11. Off: nothing moves on its own; POST /v1/sandboxes/:id/move still works.' },
-  'vol.node_share_rebalance_small': { type: 'number', default: 4, min: 1, max: 1000, category: 'volumes', description: 'Node share rebalancer (P7): a replica host serving at most this many live node attachments of a volume is a consolidation source, when the volume has a busier replica host with room.' },
-  'vol.node_share_rebalance_moves_per_cycle': { type: 'number', default: 2, min: 1, max: 100, category: 'volumes', description: 'Node share rebalancer (P7): moves started per pass (one pass a minute). Each move is a pause plus a cross-host resume through the S3 stop-snap.' },
-  'vol.node_share_rebalance_idle_s': { type: 'number', default: 600, min: 30, max: 86400, category: 'volumes', description: 'Node share rebalancer (P7): a sandbox with API activity (exec, files, processes, terminal) within this many seconds is busy and never moved.' },
-  'vol.node_share_rebalance_cooldown_s': { type: 'number', default: 3600, min: 60, max: 604800, category: 'volumes', description: 'Node share rebalancer (P7): a sandbox moved (by the rebalancer or POST /move) within this many seconds is not moved again by the rebalancer.' },
   'vol.sharedfs_writers_per_volume': { type: 'number', default: 100, min: 1, max: 100000, category: 'volumes', description: 'Shared volumes (type "sharedfs"): the most read/write mounts of one volume that may be live at once, across the fleet. A mount past it is refused at once (409 sharedfs_writers_full), never queued; read-only mounts do not count. Measured limits: docs/internal/sharedfs-scaling.md.' },
-  'vol.node_share_replica_cap': { type: 'number', default: 64, min: 1, max: 100000, category: 'volumes', description: 'Placement (P4, docs/internal/volume-node-share-plan.md): a host serving this many live node attachments of a volume stops being preferred for more sandboxes of it, so a fan-out of hundreds of children spills over the other hosts instead of filling one. A spilled node attachment runs private with share_fallback_reason "replica_host_full" until multi-host replicas (P2) land. Soft: CPU, RAM and the other placement gates still decide.' },
   'vol.prewarm_max_bytes': { type: 'number', default: 8589934592, min: 1048576, max: 1099511627776, category: 'volumes', description: 'The most one volume.prewarm pulls into a host block cache (bytes); the host also caps it at a quarter of its cache.' },
   'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Folder cap: the most the file API puts into a folder a sandbox mounts by sub_path (sum of its file sizes), in bytes. A write past it is refused 422 sub_path_too_large. A folder past it, however it got there, still mounts. An org override volSubPathMaxGiB replaces it; a volume never gets more than its own size cap.' },
   'vol.subimage_settle_ms':   { type: 'number', default: 500, min: 0, max: 20000, category: 'volumes', description: 'How long a new sub_path mount of a drive volume waits for the head\'s sub_path image before it opens on the newest image of the folder derived at an earlier head; volume.sync then catches it up once the sandbox runs (vol/mounts.ts driveSubimage). 20000 = always wait for the head, as before.' },
@@ -1314,10 +1304,6 @@ export const K = {
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
   VOL_EXCLUSIVE_MOUNTS: 'flags.vol_exclusive_mounts_enabled',
-  VOL_NODE_SHARE:   'flags.vol_node_share_enabled',
-  VOL_NODE_SHARE_DRAIN: 'flags.vol_node_share_drain',
-  VOL_NODE_SHARE_XNODE: 'flags.vol_node_share_xnode',
-  VOL_SEQ_STREAM:   'flags.vol_seq_stream',
   VOL_PREWARM:      'flags.vol_prewarm_enabled',
   VOL_ASYNC_INDEX:  'flags.vol_async_index_enabled',
   VOL_RPO:          'flags.vol_rpo_enabled',
@@ -1335,13 +1321,7 @@ export const K = {
   TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
   VOL_CHUNKED:      'flags.vol_chunked_format',
   VOL_PREWARM_MAX_BYTES: 'vol.prewarm_max_bytes',
-  VOL_NODE_SHARE_REPLICA_CAP: 'vol.node_share_replica_cap',
   VOL_SHAREDFS_WRITERS: 'vol.sharedfs_writers_per_volume',
-  VOL_NODE_SHARE_REBALANCE: 'flags.vol_node_share_rebalance',
-  VOL_NODE_SHARE_REBALANCE_SMALL: 'vol.node_share_rebalance_small',
-  VOL_NODE_SHARE_REBALANCE_MOVES: 'vol.node_share_rebalance_moves_per_cycle',
-  VOL_NODE_SHARE_REBALANCE_IDLE_S: 'vol.node_share_rebalance_idle_s',
-  VOL_NODE_SHARE_REBALANCE_COOLDOWN_S: 'vol.node_share_rebalance_cooldown_s',
   VOL_FAST_COMMIT_ACK: 'flags.vol_fast_commit_ack',
   ARCHIVE_SKIP_TAR: 'flags.archive_skip_tarball_when_refs',
   ARCHIVE_REAP:     'flags.archive_tarball_reap_enabled',
@@ -2174,57 +2154,6 @@ export function exclusiveMountsEnabled(orgId: string): boolean {
   return cfgBool(K.VOL_EXCLUSIVE_MOUNTS);
 }
 
-/**
- * Node share (attach option share: "node"): volumes for the org AND (the
- * org's volNodeShare override, else flags.vol_node_share_enabled). Only the
- * first condition of the effective-mode rule (vol/nodeShare.ts); a true here
- * never means a mount runs node-shared.
- */
-export function volNodeShareEnabled(orgId: string): boolean {
-  if (!orgVolumesEnabled(orgId)) return false;
-  let override: unknown;
-  try { override = (cfgJson<Record<string, { volNodeShare?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volNodeShare; }
-  catch { override = undefined; }
-  if (override === true) return true;
-  if (override === false) return false;
-  return cfgBool(K.VOL_NODE_SHARE);
-}
-
-/**
- * Node share across nodes (P2): an org with node share (volNodeShareEnabled)
- * AND (its volNodeShareXnode override, else flags.vol_node_share_xnode). On,
- * a node replica on a host at VOL_V_REPLICA_SYNC is a full drive-sync
- * participant (other writers' changes are applied into it), and a volume may
- * have one replica on each such host. Off, P1 holds: replicas never receive
- * other writers' changes and a volume is node-shared on one host at a time.
- */
-export function volNodeShareXnode(orgId: string): boolean {
-  if (!volNodeShareEnabled(orgId)) return false;
-  let override: unknown;
-  try { override = (cfgJson<Record<string, { volNodeShareXnode?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volNodeShareXnode; }
-  catch { override = undefined; }
-  if (override === true) return true;
-  if (override === false) return false;
-  return cfgBool(K.VOL_NODE_SHARE_XNODE);
-}
-
-/**
- * The sequencer stream (P3, vol/seqStream.ts): an org with node share across
- * nodes (volNodeShareXnode) AND (its volSeqStream override, else
- * flags.vol_seq_stream). Only the org's half of the rule: a volume streams
- * when this holds and every host with a live replica of it is at
- * VOL_V_SEQ_STREAM.
- */
-export function volSeqStream(orgId: string): boolean {
-  if (!volNodeShareXnode(orgId)) return false;
-  let override: unknown;
-  try { override = (cfgJson<Record<string, { volSeqStream?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volSeqStream; }
-  catch { override = undefined; }
-  if (override === true) return true;
-  if (override === false) return false;
-  return cfgBool(K.VOL_SEQ_STREAM);
-}
-
 /** An org's boolean override of a volume flag: true/false, else the flag. */
 function volOrgFlag(orgId: string, field: string, key: string): boolean {
   if (!orgVolumesEnabled(orgId)) return false;
@@ -2357,12 +2286,6 @@ export function templatePublishPrewarmScope(): { all: boolean; on: string[]; off
     else if (o?.templatePublishPrewarm === false) off.push(orgId);
   }
   return { all: cfgBool(K.TEMPLATE_PUBLISH_PREWARM), on, off };
-}
-
-
-/** flags.vol_node_share_drain: every attachment runs private. */
-export function volNodeShareDraining(): boolean {
-  return cfgBool(K.VOL_NODE_SHARE_DRAIN);
 }
 
 /**

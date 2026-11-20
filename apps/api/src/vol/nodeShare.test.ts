@@ -1,9 +1,8 @@
-// Node share: the `share` attach option and the effective-mode rule
-// (docs/internal/volume-node-share-plan.md, P1c). Pure: no database.
+// The `share` attach option, kept for compatibility: accepted, recorded, and
+// on a block volume always private. Pure: no database.
 import { describe, expect, test } from 'bun:test';
-import { decideShare, defaultShareFallback, nodefsFromCaps, parseShare, parseShareFallback, requestedShare, shareRule, shareUnavailable, NODE_SHARE_RUNTIME, type ShareInputs } from './nodeShare';
-import { parseSandboxVolumes, GUEST_NODEFS_CAP, GUEST_VOL_CAP } from './mounts';
-import { VOL_V_NODE_REPLICA } from './meta';
+import { parseShare, parseShareFallback, requestedShare, shareColumns } from './nodeShare';
+import { parseSandboxVolumes } from './mounts';
 import { sameMountSpec } from '../api/volumes';
 
 describe('parseShare', () => {
@@ -34,21 +33,6 @@ describe('share_fallback', () => {
       expect(() => parseShareFallback(bad)).toThrow(/share_fallback must be "refuse" or "private"/);
     }
   });
-  test('the default refuses on a volume node-shared now, else falls back private', () => {
-    expect(defaultShareFallback({ nodeShared: true })).toBe('refuse');
-    expect(defaultShareFallback({ nodeShared: false })).toBe('private');
-    expect(defaultShareFallback({ nodeShared: true }, 'replica_elsewhere')).toBe('refuse');
-  });
-  test('node share switched off platform-wide never refuses by default, even on a node-shared volume', () => {
-    for (const r of ['flag_off', 'draining', 'not_implemented'] as const) expect(defaultShareFallback({ nodeShared: true }, r)).toBe('private');
-  });
-  test('the refusal is a 409 share_unavailable that names the reason and the policy', () => {
-    const e = shareUnavailable('replica_elsewhere', { id: 'vol_1', name: 'work' }, true);
-    expect([e.status, e.code, e.extra.reason, e.extra.share_fallback, e.extra.volume_id]).toEqual([409, 'share_unavailable', 'replica_elsewhere', 'refuse', 'vol_1']);
-    expect(e.message).toContain('replica_elsewhere');
-    expect(e.message).toContain('share_fallback is "refuse"');
-    expect(shareUnavailable('flag_off', { id: 'vol_1', name: 'work' }, false).message).toContain('volume work is node-shared elsewhere');
-  });
   test('parseSandboxVolumes carries it in both forms, and a bad one names its field', () => {
     const specs = parseSandboxVolumes({ '/a': { volume: 'v', share: 'node', share_fallback: 'refuse' }, '/b': { volume: 'v', share: 'node' } });
     expect(specs.map((s) => s.shareFallback)).toEqual(['refuse', undefined]);
@@ -76,58 +60,15 @@ describe('parseSandboxVolumes carries share', () => {
   });
 });
 
-const ok: Omit<ShareInputs, 'requested'> = {
-  enabled: true, draining: false, hostVolV: VOL_V_NODE_REPLICA, guestNodefs: true, syncMode: 'drive', mountPath: '/data',
-};
-
-describe('the effective-mode rule', () => {
-  const table: Array<[string, Partial<ShareInputs>, string | null]> = [
-    ['everything allows it', {}, null],
-    ['flag off', { enabled: false }, 'flag_off'],
-    ['draining', { draining: true }, 'draining'],
-    ['the root disk', { mountPath: '/' }, 'root'],
-    ['a git volume', { syncMode: 'git' }, 'not_drive'],
-    ['an unknown sync mode', { syncMode: null }, 'not_drive'],
-    ['a host one version short', { hostVolV: VOL_V_NODE_REPLICA - 1 }, 'host_too_old'],
-    ['a host with no vol_v', { hostVolV: 0 }, 'host_too_old'],
-    ['a newer host', { hostVolV: VOL_V_NODE_REPLICA + 3 }, null],
-    ['a guest without nodefs', { guestNodefs: false }, 'guest_lacks_nodefs'],
-    ['a guest whose caps are unknown', { guestNodefs: null }, 'guest_lacks_nodefs'],
-    // The first failing condition names the reason.
-    ['flag off beats everything', { enabled: false, draining: true, mountPath: '/', syncMode: 'git', hostVolV: 0, guestNodefs: null }, 'flag_off'],
-    ['draining beats the mount', { draining: true, mountPath: '/', hostVolV: 0 }, 'draining'],
-    ['a git volume on an old host', { syncMode: 'git', hostVolV: 1 }, 'not_drive'],
-  ];
-  for (const [name, over, reason] of table) {
-    test(name, () => {
-      const d = shareRule({ ...ok, ...over });
-      expect(d).toEqual(reason ? { effective: 'private', reason: reason as any } : { effective: 'node', reason: null });
-    });
-  }
-
-  test('a private or absent request is never a fallback, whatever the inputs', () => {
-    for (const requested of ['private', undefined] as const) {
-      expect(decideShare({ ...ok, requested }, true)).toEqual({ effective: 'private', reason: null });
-      expect(decideShare({ ...ok, enabled: false, requested }, true)).toEqual({ effective: 'private', reason: null });
-    }
+describe('a block mount is always private', () => {
+  test('a node request runs private and says why; private and absent record what they asked', () => {
+    expect(shareColumns('node')).toEqual({ shareRequested: 'node', shareEffective: 'private', shareFallbackReason: 'block_private' });
+    expect(shareColumns('private')).toEqual({ shareRequested: 'private', shareEffective: 'private', shareFallbackReason: null });
+    expect(shareColumns(undefined)).toEqual({ shareRequested: null, shareEffective: null, shareFallbackReason: null });
   });
-
-  test('the runtime has shipped: a node request that is allowed runs node; with the gate shut it is not_implemented', () => {
-    expect(NODE_SHARE_RUNTIME).toBe(true);
-    expect(decideShare({ ...ok, requested: 'node' })).toEqual({ effective: 'node', reason: null });
-    expect(decideShare({ ...ok, requested: 'node' }, false)).toEqual({ effective: 'private', reason: 'not_implemented' });
-    // A real fallback keeps its own reason either way.
-    expect(decideShare({ ...ok, enabled: false, requested: 'node' })).toEqual({ effective: 'private', reason: 'flag_off' });
-  });
-});
-
-describe('guest caps', () => {
-  test('nodefs is its own cap next to vol1', () => {
-    expect(GUEST_NODEFS_CAP).toBe('vol1.nodefs');
-    expect(nodefsFromCaps([GUEST_VOL_CAP, GUEST_NODEFS_CAP])).toBe(true);
-    expect(nodefsFromCaps([GUEST_VOL_CAP])).toBe(false);
-    expect(nodefsFromCaps(null)).toBeNull();
-    expect(nodefsFromCaps(undefined)).toBeNull();
+  test('an exclusive mount may name share "node": it is ignored', () => {
+    const [s] = parseSandboxVolumes({ '/w': { volume: 'v', exclusive: true, share: 'node' } });
+    expect([s!.exclusive, s!.share]).toEqual([true, 'node']);
   });
 });
 

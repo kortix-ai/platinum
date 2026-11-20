@@ -221,17 +221,12 @@ class VolumeMountSpec:
         return VolumeMountSpec(self.volume, self.subdir_path, True, self.share_mode, self.share_fallback, self.is_required)
 
     def share(self, mode: str, fallback: Optional[str] = None) -> "VolumeMountSpec":
-        """Ask for a share mode (preview, off unless enabled for the
-        organization). ``"node"`` asks for a mount served from one shared copy
-        of the volume per compute node; ``"private"`` (the default) is the
-        mount's own disk (see the mount's ``share_effective``).
-
-        ``fallback`` is what a ``"node"`` request does when node share cannot
-        serve it: ``"refuse"`` (the API answers 409 ``share_unavailable`` and
-        mounts nothing) or ``"private"`` (a private copy, with
-        ``share_fallback_reason``). ``None``: ``"refuse"`` when the volume is
-        node-shared anywhere now, else ``"private"`` (always ``"private"``
-        while node share is switched off or draining)."""
+        """Name a share mode: ``"node"`` or ``"private"``. Accepted for
+        compatibility and ignored, as is ``fallback`` (``"refuse"`` or
+        ``"private"``): a block volume mount is always private (its own disk)
+        and counts toward ``max_mounts_per_sandbox``, ``"node"`` included; a
+        sharedfs volume mount is always shared (see the mount's
+        ``share_effective``)."""
         fb = self.share_fallback if fallback is None else _share_fallback(fallback)
         return VolumeMountSpec(self.volume, self.subdir_path, self.is_read_only, _share_mode(mode), fb, self.is_required)
 
@@ -1379,8 +1374,9 @@ class _SandboxVolumes:
         A refused (429/503) or dropped request is sent again: the API answers
         an identical attach with the mount it already made.
 
-        ``share`` (preview): ``"node"`` or ``"private"``; ``share_fallback``:
-        ``"refuse"`` or ``"private"``; see :meth:`VolumeMountSpec.share`.
+        ``share`` (``"node"`` or ``"private"``) and ``share_fallback``
+        (``"refuse"`` or ``"private"``) are accepted and ignored; see
+        :meth:`VolumeMountSpec.share`.
 
         ``required=False``: an attach that cannot be prepared answers with the
         mount held (``state`` ``"pending"`` or ``"failed"`` with a ``code``)

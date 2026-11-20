@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"flag"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/fileapi"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad"
 )
@@ -21,6 +23,49 @@ func init() {
 	register("metad-wipe", runMetadWipe)
 	register("metad-kvbytes", runMetadKV)
 	register("metad-gc", runMetadGC)
+	register("metad-stamp", runMetadStamp)
+}
+
+// runMetadStamp converts a Postgres store from stamp mode xid to group
+// (kv_pgstamp.go). Stop every metad of the store first; start them again
+// without SFS_PG_STAMP (group is the default) after it reports applied.
+func runMetadStamp(args []string) error {
+	fs := flag.NewFlagSet("metad-stamp", flag.ExitOnError)
+	cluster := fs.String("cluster", os.Getenv("SFS_PG_DSN"), "pg DSN (default $SFS_PG_DSN)")
+	to := fs.String("to", "group", "target stamp mode (only group)")
+	apply := fs.Bool("apply", false, "convert (default: report what would be done, change nothing)")
+	fs.Parse(args)
+	if *to != "group" {
+		return fmt.Errorf("-to %q: only group is a target", *to)
+	}
+	if *cluster == "" {
+		return fmt.Errorf("-cluster (or $SFS_PG_DSN) required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	m, err := metad.PgMigrateStamp(ctx, *cluster, *apply)
+	if err != nil {
+		return err
+	}
+	from := m.From
+	if from == "" {
+		from = "empty"
+	}
+	how := "inferred"
+	if m.Recorded {
+		how = "recorded"
+	}
+	switch {
+	case m.From == "group":
+		fmt.Printf("stamp mode: group (%s), %d rows: nothing to do\n", how, m.Rows)
+	case m.From == "":
+		fmt.Printf("stamp mode: empty store: nothing to do (the first metad records group)\n")
+	case m.Applied:
+		fmt.Printf("stamp mode: %s (%s) -> group: applied; %d rows unchanged, heads=%d, sfs_stamp_g=%d\n", from, how, m.Rows, m.Head, m.StampG)
+	default:
+		fmt.Printf("stamp mode: %s (%s) -> group: dry run; would set heads=%d, sfs_stamp_g=%d over %d rows (rerun with -apply)\n", from, how, m.Head, m.StampG, m.Rows)
+	}
+	return nil
 }
 
 // runMetadGC trims MVCC history older than -keep, except versions pinned by
@@ -96,11 +141,15 @@ func runMetad(args []string) error {
 	filesCache := fs.String("files-cache", "", "data cache of the file API's writers (default: <chunks>/../files-cache)")
 	fs.Parse(args)
 	cfg.S3Access, cfg.S3Secret = os.Getenv("S3_ACCESS_KEY"), os.Getenv("S3_SECRET_KEY")
+	// the secret shared with the control plane keys the host credentials
+	// (metad/access.go); "cred" in -allow makes them required
+	cfg.AccessSecret = os.Getenv("SFS_FILES_TOKEN")
 	var err error
 	if cfg.CacheMax, err = parseSize(*cacheMax); err != nil {
 		return err
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.Printf("metad %s", version)
 	if *filesAddr != "" {
 		if err := startFiles(cfg, *filesAddr, *filesCache); err != nil {
 			return err
@@ -119,7 +168,8 @@ func startFiles(cfg metad.Config, addr, cache string) error {
 	}
 	api, err := fileapi.New(fileapi.Config{
 		Metad: loopbackOf(cfg.Listen), MetadHTTP: loopbackOf(cfg.HTTP),
-		Token: os.Getenv("SFS_FILES_TOKEN"), Cache: cache,
+		Token: cfg.AccessSecret, Cache: cache,
+		Keys: access.NewKeyring(cfg.AccessSecret), RequireCred: metad.AllowRequiresCred(cfg.Allow),
 	})
 	if err != nil {
 		return err

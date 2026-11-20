@@ -37,6 +37,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
@@ -62,6 +63,12 @@ type Config struct {
 	// ones up to InlineMax are stored as a deduped chunk (0 = 64, <0 = all
 	// <= InlineMax inline, the pre-dedupe behaviour).
 	InlineKeep int
+
+	// AccessSecret: the secret shared with the control plane (comma list:
+	// first signs, any verifies), from which the credential key is derived
+	// (package access). "" = no credential is checked. Set from
+	// SFS_FILES_TOKEN, the file API's token.
+	AccessSecret string
 
 	LeaseTTL time.Duration // delegation lease TTL (default 10 s)
 	Cool     time.Duration // no re-grant this long after a recall (default 30 s)
@@ -94,6 +101,9 @@ type Server struct {
 	trash    trashQueue // volumes with trash pending, to reclaim
 
 	lbc lbCache // list blocks by name (chunklist.go)
+
+	keys        *access.Keyring // nil: no credential checked (access.go)
+	requireCred bool            // -allow has "cred": a hello must carry one
 }
 
 func New(cfg Config, kv KV) (*Server, error) {
@@ -107,7 +117,11 @@ func New(cfg Config, kv KV) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, kv: kv, chunks: cs, vols: map[string]*Volume{}, quit: make(chan struct{}), trashCid: newTrashCid()}
+	s := &Server{cfg: cfg, kv: kv, chunks: cs, vols: map[string]*Volume{}, quit: make(chan struct{}), trashCid: newTrashCid(),
+		keys: access.NewKeyring(cfg.AccessSecret), requireCred: AllowRequiresCred(cfg.Allow)}
+	if s.requireCred && s.keys == nil {
+		return nil, errors.New(`-allow "cred" needs the control plane's shared secret (SFS_FILES_TOKEN)`)
+	}
 	s.trash.s, s.trash.kick = s, make(chan struct{}, 1)
 	s.stats.ops = map[string]*opStats{}
 	s.live.init()
@@ -240,8 +254,15 @@ func Run(cfg Config) error {
 		return err
 	}
 	opsLn, httpLn = WrapAllow(opsLn, allow, "ops"), WrapAllow(httpLn, allow, "http")
-	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q",
-		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow)
+	accessMode := "off"
+	if s.keys != nil {
+		accessMode = "credential checked, uncredentialed admitted"
+		if s.requireCred {
+			accessMode = "credential required"
+		}
+	}
+	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q access=%q",
+		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow, accessMode)
 	s.Serve(opsLn, httpLn)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -276,6 +297,9 @@ type srvStats struct {
 	recallLat                                  tring // requester's wait per recall
 	groups, groupBatches                       atomic.Int64
 	trashReclaimed, trashScans, trashClaims    atomic.Int64
+	access                                     accessStats
+	// every op answered and those answered EIO/EUNKNOWN: the error rate alerting reads
+	opsTotal, eio atomic.Int64
 }
 
 func (s *srvStats) record(op string, d time.Duration, attempts, errno int) {
@@ -287,8 +311,13 @@ func (s *srvStats) record(op string, d time.Duration, attempts, errno int) {
 	}
 	s.mu.Unlock()
 	o.n.Add(1)
+	s.opsTotal.Add(1)
 	if errno != 0 {
 		o.errs.Add(1)
+	}
+	if errno == wire2.EIO || errno == wire2.EUNKNOWN {
+		// metad's own failure (an op's ENOENT, EEXIST and the like is its caller's)
+		s.eio.Add(1)
 	}
 	if attempts > 1 {
 		o.retries.Add(int64(attempts - 1))
@@ -354,14 +383,20 @@ func (s *Server) Stats() map[string]any {
 	}
 	s.mu.Unlock()
 	cs := s.chunks
-	return map[string]any{
+	out := map[string]any{
 		"ops": ops, "volumes": vols, "overwrites": s.stats.overwrites.Load(), "lb_written": s.stats.lbWritten.Load(), "lb_bytes": s.stats.lbBytes.Load(), "resyncs": s.stats.resyncs.Load(),
 		"conns": s.stats.conns.Load(), "mux_conns": s.stats.muxConns.Load(), "durability": cs.Durability(),
 		"recalls": s.stats.recalls.Load(), "recall_wait_us_total": s.stats.recallWaitUs.Load(), "recall_timeouts": s.stats.recallTimeouts.Load(), "recalls_shared": s.stats.recallShared.Load(), "recalls_gone": s.stats.recallGone.Load(), "recall_wait": s.stats.recallLat.pcts(), "reads": readStatsOut(), "batch_ops": s.stats.batchOps.Load(), "kv_retries": s.stats.kvRetries.Load(), "trash_reclaimed": s.stats.trashReclaimed.Load(), "trash_scans": s.stats.trashScans.Load(), "trash_claims": s.stats.trashClaims.Load(),
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(),
 		"hot_groups": hotGroups.Load(), "hot_ops": hotOps.Load(), "hot_shed": hotShed.Load(), "hot_fallback": hotFallback.Load(), "hot_fastfail": hotFastFail.Load(), "hot_parked": hotParked.Load(),
 		"chunks": cs.Stats(), "txn": txStats.out(), "live": s.live.out(),
+		"access":    s.stats.access.out(),
+		"ops_total": s.stats.opsTotal.Load(), "eio": s.stats.eio.Load(),
 	}
+	if _, ok := s.kv.(*pgKV); ok {
+		out["pg"] = PgStats()
+	}
+	return out
 }
 
 // ---- HTTP ----

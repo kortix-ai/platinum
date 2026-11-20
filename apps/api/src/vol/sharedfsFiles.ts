@@ -6,12 +6,15 @@
 // them live, as a write from another mount.
 //
 //   PT_SHAREDFS_FILES_URL    http://<metad host>:7602 (private network)
-//   PT_SHAREDFS_FILES_TOKEN  the bearer token metad was started with
-//                            (its SFS_FILES_TOKEN)
+//   PT_SHAREDFS_FILES_TOKEN  the secret metad was started with (its
+//                            SFS_FILES_TOKEN): sent as the bearer, and the
+//                            key of the per-volume credential each call
+//                            carries (sharedfsAccess.ts)
 //
 // Unset: every call answers 503 sharedfs_files_unavailable.
 
 import { VolConflict } from './volConflict';
+import { mintSharedfsCred, SHAREDFS_CALL_CRED_TTL_S, SHAREDFS_CP_HOST } from './sharedfsAccess';
 
 /** One file, folder or link of a shared volume. `mtime` is unix ms. */
 export type SfsEntry = {
@@ -63,10 +66,15 @@ async function call(method: string, vol: string, op: string, q: Record<string, s
   if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the shared volume service; shared volume files cannot be reached from here');
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== false && v !== '') qs.set(k, v === true ? '1' : String(v));
+  // A credential for this volume alone (read-only for a read); the bearer
+  // still goes along for a file API that predates credentials, until every
+  // metad runs with "cred" in -allow.
+  const cred = mintSharedfsCred(SHAREDFS_CP_HOST, vol, method === 'GET' ? 'ro' : 'rw', SHAREDFS_CALL_CRED_TTL_S);
   let res: Response;
   try {
     res = await fetch(`${c.url}/v1/volumes/${encodeURIComponent(vol)}/${op}?${qs}`, {
-      method, body: init.body, headers: { authorization: `Bearer ${c.token}`, ...(init.headers ?? {}) },
+      method, body: init.body,
+      headers: { authorization: `Bearer ${c.token}`, ...(cred ? { 'x-sfs-access': cred.token } : {}), ...(init.headers ?? {}) },
       signal: AbortSignal.timeout(init.timeoutMs ?? 60_000),
       // a streamed request body
       ...(init.body instanceof ReadableStream ? { duplex: 'half' } : {}),

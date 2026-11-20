@@ -397,6 +397,9 @@ func (g *gconn) catchupFrom(bw *bufio.Writer, from string) bool {
 	}
 	defer nc.Close()
 	h := wire2.Hello{Volume: g.v.name, ClientID: g.s.cfg.ID + "/catchup", Epoch: g.s.epoch, Subscribe: true, FromStamp: from, Catchup: true}
+	if f := g.s.cfg.Cred; f != nil {
+		h.Cred = f(g.v.name)
+	}
 	if wire.WriteFrame(nc, wire2.FHello, h) != nil {
 		return false
 	}

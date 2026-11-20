@@ -105,6 +105,9 @@ func (u *upstream) dial(create bool) error {
 	if u.sub {
 		h.FromStamp = u.v.ring.resumeStamp()
 	}
+	if f := u.v.s.cfg.Cred; f != nil {
+		h.Cred = f(u.v.name)
+	}
 	if err := wire.WriteFrame(bw, wire2.FHello, h); err == nil {
 		err = bw.Flush()
 	}

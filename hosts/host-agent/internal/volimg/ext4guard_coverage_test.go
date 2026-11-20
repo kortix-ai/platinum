@@ -104,6 +104,7 @@ var notBytes = map[string]string{
 	"host-agent/vol_chunks.go:volChunker.WriteChunked":   "stores image blocks by file for dedupe; read back as blocks, never as a file",
 	"host-agent/vol_drivelog.go:volLogSameData":          "compares two entries",
 	"host-agent/vol_index.go:volChangedFiles":            "which files a commit changed",
+	"host-agent/vol_index.go:volIndexer.buildStreamed":   "a full index's file extents for the chunker, as volChangedFiles; never read as a file",
 	"host-agent/vol_index.go:volWrittenSinceBase":        "which blocks a commit wrote",
 	"host-agent/vol_logapply.go:volGuestFS.stageFiles":   "sparseness; the bytes come from its read callback (Gateway.Read)",
 	"host-agent/vol_sync_chunk.go:volFromHead":           "block shas for dedupe hints",

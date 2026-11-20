@@ -11,7 +11,7 @@ import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
-import { hostCommands, sandboxes, volumeCommits, volumeNodeReplicas, volumes, volumeMounts } from '../db/schema';
+import { hostCommands, sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
@@ -19,7 +19,7 @@ import { JsonBodyTooLargeError, readBytesCapped } from '../jsonBodyCap';
 import { audit } from '../audit';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
-import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, cfgNumber, K, rootVolumeEnabled, volNodeShareEnabled, volNodeShareDraining } from '../config';
+import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, cfgNumber, K, rootVolumeEnabled } from '../config';
 import { enqueueHostCommand, enqueueHostCommandUnless } from '../hostCommandPolicy';
 import { inOrder } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
@@ -40,8 +40,7 @@ import {
 } from '../vol/service';
 import { claimCommitObjects } from '../vol/gc';
 import { templateVolumeSupport, type MountRow } from '../vol/mounts';
-import { parseShare, parseShareFallback, requestedShare, type ShareMode } from '../vol/nodeShare';
-import { nodeShareColumns, releaseReplica, shareAttachPayload, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/nodeReplicas';
+import { parseShare, parseShareFallback, requestedShare, shareColumns, type ShareMode } from '../vol/nodeShare';
 import { hostVolV } from '../vol/fastack';
 import {
   awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
@@ -49,7 +48,7 @@ import {
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
 import {
-  MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostVolFacts, mountsWithNames, prepareMounts, prepareMountSet,
+  MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostServesSharedfs, hostVolFacts, mountsWithNames, prepareMounts, prepareMountSet,
   mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
 } from '../vol/mounts';
 import { withHoldCode } from '../vol/mountHolds';
@@ -64,7 +63,7 @@ import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFold
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
 import { storedBytesEstimate, orgStoredBytes, assertNameFree } from '../vol/service';
-import { admitSharedfsWriter, isSharedfs, parseFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS } from '../vol/sharedfs';
+import { admitSharedfsWriter, isSharedfs, parseFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, STAMP_RE } from '../vol/sharedfsFiles';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -472,9 +471,9 @@ export const volumesRoute = new Hono<Env>()
       max_stored_bytes: l.volMaxStoredGiB === null ? null : l.volMaxStoredGiB * gib,
       used_stored_bytes: await orgStoredBytesForLimits(auth.orgId),
       max_mounts_per_sandbox: l.volMaxMountsPerSandbox, max_total_mounts_per_sandbox: MAX_MOUNTS_PER_SANDBOX,
-      // Whether a share "node" request can be served node-shared for this org
-      // now. False: it falls back to private and counts toward max_mounts_per_sandbox.
-      node_share: volNodeShareEnabled(auth.orgId) && !volNodeShareDraining(),
+      // Always false: a share "node" request on a block volume runs private
+      // and counts toward max_mounts_per_sandbox. Kept for older clients.
+      node_share: false,
       // The folder-mount cap (sub_path), the same number twice: subdir_max_bytes is its older name.
       subdir_max_bytes: l.volSubPathMaxBytes, sub_path_max_bytes: l.volSubPathMaxBytes,
       max_file_bytes: l.volMaxGiB * gib,
@@ -711,20 +710,11 @@ export const volumesRoute = new Hono<Env>()
       if (!Array.isArray(ids) || !ids.length || ids.length > MAX_MOUNTS_PER_VOLUME_POLL || !ids.every((x: unknown) => typeof x === 'string')) {
         return err(c, 400, 'bad_request', 'command_ids must be the command ids a 202 of this volume named');
       }
-      const [own, viaReplica] = await Promise.all([
-        db.select({ id: hostCommands.id, mountId: volumeMounts.id, sandboxId: volumeMounts.sandboxId, base: volumeMounts.baseCommitId })
-          .from(hostCommands).innerJoin(volumeMounts, sql`${volumeMounts.id} = ${hostCommands.payload}->>'mountId'`)
-          .where(and(inArray(hostCommands.id, ids as string[]), eq(hostCommands.op, 'volume.commit'), eq(volumeMounts.volumeId, vol.id))),
-        db.select({ id: hostCommands.id, replicaId: volumeNodeReplicas.id, hostId: hostCommands.hostId, sandboxId: hostCommands.sandboxId,
-          base: sql<string | null>`coalesce(${volumeNodeReplicas.lastCommitId}, ${volumeNodeReplicas.mountedCommitId})` })
-          .from(hostCommands).innerJoin(volumeNodeReplicas, sql`${volumeNodeReplicas.id} = ${hostCommands.payload}->>'mountId'`)
-          .where(and(inArray(hostCommands.id, ids as string[]), eq(hostCommands.op, 'volume.commit'), eq(volumeNodeReplicas.volumeId, vol.id))),
-      ]);
-      if (own.length + viaReplica.length !== new Set(ids).size) return err(c, 404, 'not_found', 'no such commit on this volume');
-      jobs = [
-        ...own.map((r: any) => ({ mount_id: r.mountId, sandbox_id: r.sandboxId, command_id: r.id, base: r.base ?? null })),
-        ...viaReplica.map((r: any) => ({ replica_id: r.replicaId, host_id: r.hostId, sandbox_id: r.sandboxId, command_id: r.id, base: r.base ?? null })),
-      ];
+      const own = await db.select({ id: hostCommands.id, mountId: volumeMounts.id, sandboxId: volumeMounts.sandboxId, base: volumeMounts.baseCommitId })
+        .from(hostCommands).innerJoin(volumeMounts, sql`${volumeMounts.id} = ${hostCommands.payload}->>'mountId'`)
+        .where(and(inArray(hostCommands.id, ids as string[]), eq(hostCommands.op, 'volume.commit'), eq(volumeMounts.volumeId, vol.id)));
+      if (own.length !== new Set(ids).size) return err(c, 404, 'not_found', 'no such commit on this volume');
+      jobs = own.map((r: any) => ({ mount_id: r.mountId, sandbox_id: r.sandboxId, command_id: r.id, base: r.base ?? null }));
     } else {
       const only = body.mount_id == null ? null : String(body.mount_id);
       const rows = await db.select({ m: volumeMounts, s: sandboxes }).from(volumeMounts).innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
@@ -733,28 +723,13 @@ export const volumesRoute = new Hono<Env>()
       if (only && rows[0]!.m.readOnly) return err(c, 409, 'read_only_mount', 'a read-only mount has nothing to commit');
       const writers = rows.filter((r: any) => !r.m.readOnly && r.m.state === 'mounted' && r.s.state === 'running' && r.s.hostId);
       if (only && !writers.length) return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
-      // A node attachment has no writer of its own on the host: its replica
-      // is the one writer of every attachment there (vold's mount id is the
-      // replica id), so it is committed once per replica, through one of its
-      // sandboxes (the first by id, so a repeat joins the same command).
-      const own = writers.filter((r: any) => !(r.m.shareEffective === 'node' && r.m.replicaId));
-      const byReplica = new Map<string, any>();
-      for (const r of writers.filter((r: any) => r.m.shareEffective === 'node' && r.m.replicaId).sort((a: any, b: any) => (a.s.id < b.s.id ? -1 : 1))) {
-        if (!byReplica.has(r.m.replicaId!)) byReplica.set(r.m.replicaId!, r);
-      }
-      await audit(c, 'volume.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { mounts: own.map((r: any) => r.m.id), replicas: [...byReplica.keys()] } });
-      jobs = await Promise.all([
-        ...own.map(async (r: any) => ({
-          mount_id: r.m.id, sandbox_id: r.s.id, base: r.m.baseCommitId ?? null,
-          command_id: (await apiCommitCommand({ id: r.s.id, hostId: r.s.hostId }, r.m.id)).cmdId,
-        })),
-        ...[...byReplica].map(async ([replicaId, r]: [string, any]) => ({
-          replica_id: replicaId, host_id: r.s.hostId, sandbox_id: r.s.id, base: r.m.baseCommitId ?? null,
-          command_id: (await apiCommitCommand({ id: r.s.id, hostId: r.s.hostId }, replicaId)).cmdId,
-        })),
-      ]);
+      await audit(c, 'volume.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { mounts: writers.map((r: any) => r.m.id) } });
+      jobs = await Promise.all(writers.map(async (r: any) => ({
+        mount_id: r.m.id, sandbox_id: r.s.id, base: r.m.baseCommitId ?? null,
+        command_id: (await apiCommitCommand({ id: r.s.id, hostId: r.s.hostId }, r.m.id)).cmdId,
+      })));
     }
-    const who = (j: PublishJob) => (j.replica_id ? { replica_id: j.replica_id, host_id: j.host_id, sandbox_id: j.sandbox_id } : { mount_id: j.mount_id, sandbox_id: j.sandbox_id });
+    const who = (j: PublishJob) => ({ mount_id: j.mount_id, sandbox_id: j.sandbox_id });
     const pending = () => jobs.map((j) => ({ ...who(j), command_id: j.command_id }));
     const running = () => {
       c.header('Location', c.req.path);
@@ -778,18 +753,7 @@ export const volumesRoute = new Hono<Env>()
         command_id: still[0]!.command_id, command_ids: jobs.map((j) => j.command_id),
       });
     }
-    for (const [i, cmd] of cmds.entries()) {
-      if (cmd!.status !== 'failed') continue;
-      const j = jobs[i]!;
-      if (!j.replica_id) throw hostFailure(cmd!, 'commit_failed');
-      // A replica's commit names its host: the volume exists, and its other
-      // replicas may have committed.
-      const e = hostFailure(cmd!, 'commit_failed');
-      const gone = e.code === 'mount_not_found';
-      throw new VolConflict(gone ? 503 : e.status, gone ? 'commit_failed' : e.code,
-        `the node replica ${j.replica_id} on host ${j.host_id} did not commit: ${gone ? 'it closed while the commit waited' : e.message}`,
-        { ...e.extra, retryable: gone || e.extra.retryable === true, host_id: j.host_id, replica_id: j.replica_id });
-    }
+    for (const cmd of cmds) if (cmd!.status === 'failed') throw hostFailure(cmd!, 'commit_failed');
     const commits = await Promise.all(jobs.map(async (j, i) => {
       const r = (cmds[i]!.result ?? {}) as any;
       const res = (await hostCommitToApi(vol.id, r, deadline))
@@ -1323,12 +1287,12 @@ const SHAREDFS_BLOCK_ONLY = 'this works on block volumes only; on a shared volum
 const SHAREDFS_NO_COMMITS = 'a shared volume has no commits: every write is live on every mount, so there is nothing to commit, pull, tag, restore or fork';
 
 /**
- * A mount of a shared volume. Such a mount is node-shared with no replica of
- * its own (SHAREDFS_SHARE_COLUMNS); only then is the volume read, so a block
- * mount's commit costs no extra query.
+ * A mount of a shared volume. Only such a mount is node-shared
+ * (SHAREDFS_SHARE_COLUMNS); only then is the volume read, so a block mount's
+ * commit costs no extra query.
  */
-async function isSharedfsMount(m: { volumeId: string; shareEffective: string | null; replicaId: string | null }): Promise<boolean> {
-  if (m.shareEffective !== 'node' || m.replicaId) return false;
+async function isSharedfsMount(m: { volumeId: string; shareEffective: string | null }): Promise<boolean> {
+  if (m.shareEffective !== 'node') return false;
   const [v] = await db.select({ fsType: volumes.fsType }).from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
   return isSharedfs(v);
 }
@@ -1354,8 +1318,8 @@ export const COMMIT_HOLDS = {
 } as const;
 /** A publish poll names at most this many commands (one per mount). */
 const MAX_MOUNTS_PER_VOLUME_POLL = 256;
-/** One commit of a publish: a mount's own, or a node replica's for every attachment on its host. */
-type PublishJob = { mount_id?: string; replica_id?: string; host_id?: string; sandbox_id: string; command_id: string; base: string | null };
+/** One commit of a publish: a mount's own. */
+type PublishJob = { mount_id: string; sandbox_id: string; command_id: string; base: string | null };
 
 /**
  * Run `wait` with the request's idle timeout lifted to COMMIT_HOLD_IDLE_S
@@ -1730,6 +1694,14 @@ export const sandboxVolumesRoute = new Hono<Env>()
       held = await holdFor(auth.orgId, spec, withHoldCode(new VolConflict(409, 'conflict', why), 'host_cannot_mount'), mayWriteVolumes(auth));
       prepared = undefined;
     }
+    // A shared volume is served by the host's shared-volume client: a host
+    // without one cannot attach it (sharedfsBootEntry refuses it at boot too).
+    if (prepared?.sharedfs && !hostServesSharedfs(hostFacts)) {
+      const why = "this sandbox's host does not serve shared volumes right now; retry, or attach it with \"required\": false";
+      if (required) return err(c, 503, 'sharedfs_unavailable', why, { retryable: true, retry_after: 30 });
+      held = await holdFor(auth.orgId, spec, withHoldCode(new VolConflict(503, 'sharedfs_unavailable', why), 'host_cannot_mount'), mayWriteVolumes(auth));
+      prepared = undefined;
+    }
     // An optional attach whose volume does not resolve has no row to hold.
     if (held && !held.vol) return err(c, (held.cause as any)?.status ?? 404, held.code as any, held.error, (held.cause as any)?.extra);
     clock.mark('hostcheck');
@@ -1774,18 +1746,12 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // A volume some sandbox boots from, or mounts exclusively, has one
       // writer: rechecked under the lock a create takes for it.
       await (await import('../vol/rootVolume')).assertAttachBeside(tx, prepared!.vol);
-      // The share is decided here (a node request can fall back to private,
-      // or refuse to: share_fallback), so the private cap is checked here
-      // too. A refusal rolls back the replica nodeShareColumns may have placed.
       // A shared volume (vol/sharedfs.ts) is always a share from the host's
-      // client mount, never a replica, and takes a writer slot when writable.
+      // client mount, and takes a writer slot when writable. A block mount is
+      // private whatever `share` says, and counts toward the private cap.
       if (prepared!.sharedfs) await admitSharedfsWriter(tx, prepared!.vol.id, prepared!.readOnly);
-      const shareCols = prepared!.sharedfs
-        ? { ...SHAREDFS_SHARE_COLUMNS }
-        : share ? await nodeShareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, vol: prepared!.vol, mountPath, fallback: shareFallback }, tx) : {};
-      if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) {
-        throw privateMountRefusal(maxPrivate, 'shareFallbackReason' in shareCols && shareCols.shareFallbackReason ? `share "node" runs private here: ${shareCols.shareFallbackReason}` : undefined);
-      }
+      const shareCols = prepared!.sharedfs ? { ...SHAREDFS_SHARE_COLUMNS } : shareColumns(share);
+      if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) throw privateMountRefusal(maxPrivate);
       const [row] = await tx.insert(volumeMounts).values({
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.sharedfs ? null : prepared!.baseCommitId,
@@ -1793,12 +1759,9 @@ export const sandboxVolumesRoute = new Hono<Env>()
         ...(required ? {} : { required: false }),
         ...shareCols,
       }).returning();
-      // A node attachment has no device: the host serves it from the volume's
-      // replica on that host (vol/nodeReplicas.ts), opened in this transaction.
+      // A shared-volume attachment has no device: the host serves it from its client mount.
       const cmd = prepared!.sharedfs
         ? await enqueueTx(locked.hostId, sbx.id, SHARE_ATTACH_OP, sharedfsAttachPayload(row), tx)
-        : row.shareEffective === 'node'
-        ? await enqueueTx(locked.hostId, sbx.id, SHARE_ATTACH_OP, shareAttachPayload(row), tx)
         : await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit,
             locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol), undefined, prepared!.vol.forkedFromVolumeId != null) }, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
@@ -1941,15 +1904,13 @@ export const sandboxVolumesRoute = new Hono<Env>()
         const [now] = await db.select({ ended: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
         if (now && !now.ended) throw changed();
       }
-      // A node attachment's replica closes with its last attachment.
-      if (m.shareEffective === 'node') await releaseReplica(m.replicaId);
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
       return c.json({ commit: null });
     }
     const { cmdId, since } = await db.transaction(async (tx: any) => {
       const [{ now }] = await tx.execute(sql`SELECT now() AS now`) as Array<{ now: Date | string }>;
-      // A node attachment commits nothing of its own (its replica does): the
-      // host only takes the share out of the guest.
+      // A shared-volume attachment commits nothing of its own: the host only
+      // takes the share out of the guest.
       const id = m.shareEffective === 'node'
         ? await enqueueTx(sbx.hostId!, sbx.id, SHARE_DETACH_OP, { sandboxId: sbx.id, attachmentId: m.id, mountPath: m.mountPath }, tx)
         : await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
@@ -1992,9 +1953,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     if (await isSharedfsMount(m)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const body = await jsonObjectBody(c.req);
     const wait = boolField(body.wait, 'wait', true);
-    // A node attachment commits through its replica: the one writer every
-    // node attachment on the host shares (vold's mount id is the replica id).
-    const commitMountId = m.shareEffective === 'node' && m.replicaId ? m.replicaId : m.id;
+    const commitMountId = m.id;
     const pref = preferAsync(c);
     const running = (id: string) => {
       c.header('Location', c.req.path);
@@ -2088,7 +2047,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
           if (cur.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
           if (sbx.state !== 'running' || !sbx.hostId || cur.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
           if (cur.pinnedCommitId) throw new VolConflict(409, 'conflict', 'this mount is pinned to a ref; detach it and mount the new ref instead');
-          if (cur.shareEffective === 'node') throw new VolConflict(409, 'conflict', 'this mount is node-shared: it shows the volume\'s replica on this host, which nothing pulls');
+          if (cur.shareEffective === 'node') throw new VolConflict(409, 'conflict', 'this mount is a shared volume: every write is live on every mount, so there is nothing to pull');
           const [vol] = await db.select().from(volumes).where(eq(volumes.id, cur.volumeId)).limit(1);
           const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
           if (!vol || !head) return err(c, 404, 'volume_not_found', 'volume not found');

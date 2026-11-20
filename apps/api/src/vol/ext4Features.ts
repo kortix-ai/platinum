@@ -23,7 +23,6 @@
 import { sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { isReplicaId } from './nodeReplicas';
 
 /** The features the host does not handle, in the order the host lists them. */
 export const EXT4_UNREAD = ['fast_commit', 'inline_data', 'encrypt', 'casefold'] as const;
@@ -34,12 +33,8 @@ const Body = z.object({ features: z.array(z.enum(EXT4_UNREAD)).max(16) });
 /** One writer's latest report. */
 export type Ext4Report = { at: Date; hostId: string; mountId: string; features: Ext4Unread[] };
 
-/** The volume and host of the writer a report names: a mount, or a node replica. */
+/** The volume and host of the writer a report names. */
 async function writerOf(mountId: string): Promise<{ volumeId: string; sandboxId: string | null; hostId: string | null } | null> {
-  if (isReplicaId(mountId)) {
-    const [r] = await db.execute(sql`SELECT volume_id, host_id FROM volume_node_replicas WHERE id = ${mountId}`) as any[];
-    return r ? { volumeId: r.volume_id, sandboxId: null, hostId: r.host_id ?? null } : null;
-  }
   const [m] = await db.execute(sql`SELECT volume_id, sandbox_id, host_id FROM volume_mounts WHERE id = ${mountId}`) as any[];
   return m ? { volumeId: m.volume_id, sandboxId: m.sandbox_id ?? null, hostId: m.host_id ?? null } : null;
 }
@@ -54,7 +49,7 @@ const isMissingTable = (e: unknown) => {
 /**
  * Records a host's report of the unhandled ext4 features its writer's image
  * carries (none: it carries none, or no longer does). Only from the host that
- * serves the mount or replica. The writer's row is written only when its set
+ * serves the mount. The writer's row is written only when its set
  * changes, and removed when it is empty.
  * 'bad': not a report; 'denied': not this host's writer; 'not_stored': the
  * table is not there yet (the host asks again after its backoff).
@@ -86,7 +81,7 @@ export async function recordExt4Features(hostId: string, mountId: string, raw: u
 
 /**
  * The volume's writers whose image carries an unhandled feature: every live
- * mount's and replica's row, and any other written within `withinS` seconds,
+ * mount's row, and any other written within `withinS` seconds,
  * newest first. The key is the table's primary key (volume_id first).
  */
 export async function readExt4Features(volumeId: string, withinS: number): Promise<Ext4Report[]> {
@@ -95,9 +90,8 @@ export async function readExt4Features(volumeId: string, withinS: number): Promi
     rows = await db.execute(sql`
       SELECT f.mount_id, f.host_id, f.features, f.updated_at FROM volume_ext4_features f
         LEFT JOIN volume_mounts m ON m.id = f.mount_id
-        LEFT JOIN volume_node_replicas r ON r.id = f.mount_id
        WHERE f.volume_id = ${volumeId}
-         AND ((m.id IS NOT NULL AND m.unmounted_at IS NULL) OR r.id IS NOT NULL OR f.updated_at > now() - make_interval(secs => ${withinS}))
+         AND ((m.id IS NOT NULL AND m.unmounted_at IS NULL) OR f.updated_at > now() - make_interval(secs => ${withinS}))
        ORDER BY f.updated_at DESC LIMIT 64`) as any[];
   } catch (e) {
     if (isMissingTable(e)) return [];

@@ -533,7 +533,7 @@ func TestServerRefusesMountCallsWhileRecovering(t *testing.T) {
 	if code, body := get("version"); code != 200 || body["recovering"] != true {
 		t.Fatalf("version while recovering = %d %v", code, body)
 	}
-	for _, p := range []string{"mounts", "mounts?sandbox=sbx", "mounts/vm_x", "stats", "replicas"} {
+	for _, p := range []string{"mounts", "mounts?sandbox=sbx", "mounts/vm_x", "stats"} {
 		code, body := get(p)
 		if code == 200 || body["code"] != "unavailable" || body["retryable"] != true {
 			t.Fatalf("%s while recovering = %d %v; want a retryable refusal", p, code, body)

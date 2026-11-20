@@ -34,18 +34,8 @@ test('swarm-city gates scale with N and use the baseline', () => {
   expect(fresh.built_all_ms).toMatchObject({ pass: true, advisory: true });
 });
 
-test('node-share and xnode hold the plan numbers', () => {
-  const ns = GATES['node-share']({ 'one_way_upper_ms.p99': 21, 'rtt_ms.timeouts': 0, 'flock.ok': 1, 'content.mismatched.length': 0, node_children: 8, ok: 1 }, { params: { N: '8' }, raw: {}, baseline: () => null });
-  expect(ns.one_way_p99_ms.pass).toBe(false);
-  const base = { 'same_node_ms.p99': 15, 'cross_node_ms.p50': 1200, 'cross_node_ms.p99': 2000, converged: 1, 'lost.length': 0, 'duplicated.length': 0, 'contested.bad': 0, reader_missed: 0, ok: 1 };
-  expect(GATES['node-share-xnode'](base, { params: { GATE: 'p2' }, raw: {}, baseline: () => null }).cross_node_p50_ms.pass).toBe(true);
-  const p3 = GATES['node-share-xnode'](base, { params: { GATE: 'p3' }, raw: {}, baseline: () => null });
-  expect(p3.cross_node_p50_ms.limit).toBe(50);
-  expect(p3.cross_node_p99_ms.pass).toBe(false);
-});
-
-test('every suite has gates, ci excludes only chaos', () => {
+test('every suite has gates, ci runs every suite', () => {
   for (const s of SUITES) expect(GATES[s.name]).toBeDefined();
-  expect(SUITES.filter((s) => !selectSuites('ci').includes(s)).map((s) => s.name)).toEqual(['node-share-chaos']);
+  expect(SUITES.filter((s) => !selectSuites('ci').includes(s)).map((s) => s.name)).toEqual([]);
   expect(() => selectSuites('nope')).toThrow();
 });

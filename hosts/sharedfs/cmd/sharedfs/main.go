@@ -13,6 +13,13 @@ import (
 	"sort"
 )
 
+// version is set at build time (-ldflags "-X main.version=git:<sha>").
+var version = "dev"
+
+func init() {
+	register("version", func([]string) error { fmt.Println(version); return nil })
+}
+
 // commands maps a subcommand name to its entry point. args excludes the
 // subcommand name itself (parse them with a flag.NewFlagSet).
 var commands = map[string]func(args []string) error{}

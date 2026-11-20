@@ -6,9 +6,7 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { K, setConfig } from '../config';
 import { newCommitId, newMountId, newVolumeId } from './paths';
-import { newReplicaId } from './nodeReplicas';
 import { VOL_V_DRIVE_LOG_INLINE, VOL_V_DRIVE_LOG_SUBDIR } from './meta';
 import { objectStorageForFile } from '../test/objectStorage';
 // Volumes follow object storage; a placeholder bucket turns them on.
@@ -21,8 +19,6 @@ const b64 = (s: string) => Buffer.from(s).toString('base64');
 let orgId = '', hostA = '', hostB = '', hostC = '', templateId = '';
 const volIds: string[] = [];
 const sandboxIds: string[] = [];
-const FLAGS = [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_XNODE] as const;
-let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 let n = 0;
 const ULIDS = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -35,8 +31,6 @@ const vid = () => {
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  for (const k of FLAGS) await setConfig(k, true, 'driveLogFresh.int');
   orgId = await makeOrg(pg);
   hostA = await makeHost(pg, { state: 'ready' });
   hostB = await makeHost(pg, { state: 'ready' });
@@ -51,7 +45,6 @@ afterAll(async () => {
   const hostIds = [hostA, hostB, hostC];
   await pg`DELETE FROM volume_drive_log WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volume_mounts WHERE volume_id IN ${pg(volIds)}`;
-  await pg`DELETE FROM volume_node_replicas WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volume_merge_jobs WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volume_commits WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volume_billing_intervals WHERE resource_id IN ${pg(volIds)}`;
@@ -64,8 +57,6 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${templateId}`;
   await pg`DELETE FROM hosts WHERE id IN ${pg(hostIds)}`;
   await cleanupOrg(pg, orgId);
-  await pg`DELETE FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}`;
-  for (const r of flagsBefore) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${r.key}, ${pg.json(r.value as any)}, 'driveLogFresh.int')`;
   await pg.end();
 }, 30_000);
 
@@ -213,22 +204,9 @@ dbTest('one round trip is fenced and refused like the full path, and writes noth
   expect((await append(hostA, 3, unrecorded('e'))).body.code).toBe('mount_ended');
   expect((await rows(v)).length).toBe(base);
   expect(await oneTrips()).toBe(before);
-  // A node replica: fenced on its epoch.
-  const r = newReplicaId();
-  await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${r}, ${v}, ${orgId}, ${hostA}, 2, 'open')`;
-  const rep = (epoch: number, salt: string) => hostAppendDriveLog(hostA, r, { generation: epoch, commit: unrecorded(salt), entries: [inline(`r${salt}`, salt)] });
-  expect((await rep(2, 'r1')).status).toBe(200);
-  const k = await oneTrips();
-  expect((await rep(2, 'r2')).status).toBe(200);
-  expect(await oneTrips()).toBe(k + 1);
-  expect((await rep(1, 'r3')).body.code).toBe('mount_fenced');
-  await pg`UPDATE volume_node_replicas SET closed_at = now(), state = 'closed' WHERE id = ${r}`;
-  expect((await rep(2, 'r4')).body.code).toBe('mount_ended');
-  expect(await oneTrips()).toBe(k + 1);
-  expect((await rows(v)).length).toBe(base + 2);
 }, 30_000);
 
-dbTest('one round trip beside full-path appends and stream hand-overs: one dense order, each entry once, each writer in its own order', async () => {
+dbTest('one round trip beside full-path appends: one dense order, each entry once, each writer in its own order', async () => {
   const { hostAppendDriveLog, forgetMountFacts } = await import('./driveLog');
   const v = await volume();
   const ma = await mount(v, hostA);
@@ -267,22 +245,19 @@ dbTest('the fan-out carries the rows to a receiver at VOL_V_DRIVE_LOG_INLINE exa
   const w = await mount(v, hostA);
   const rb = await mount(v, hostB); // at VOL_V_DRIVE_LOG_INLINE: inline
   const rc = await mount(v, hostC); // vol_v 7: a plain command
-  const rep = newReplicaId();
-  await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${rep}, ${v}, ${orgId}, ${hostB}, 1, 'open')`;
   const cmds = async () => {
     const end = Date.now() + 5000;
     for (;;) {
-      const cs = await pg`SELECT id, host_id, status, payload FROM host_commands WHERE op = 'volume.logapply' AND payload->>'mountId' IN (${rb}, ${rc}, ${rep}) ORDER BY created_at, id`;
-      if (cs.length >= 3 || Date.now() > end) return cs as any[];
+      const cs = await pg`SELECT id, host_id, status, payload FROM host_commands WHERE op = 'volume.logapply' AND payload->>'mountId' IN (${rb}, ${rc}) ORDER BY created_at, id`;
+      if (cs.length >= 2 || Date.now() > end) return cs as any[];
       await Bun.sleep(20);
     }
   };
-  const marks = async () => Object.fromEntries((await pg`SELECT id, drive_log_read_seq::int AS s FROM volume_mounts WHERE id IN (${rb}, ${rc})
-                                                         UNION ALL SELECT id, drive_log_read_seq::int FROM volume_node_replicas WHERE id = ${rep}`).map((x: any) => [x.id, x.s]));
+  const marks = async () => Object.fromEntries((await pg`SELECT id, drive_log_read_seq::int AS s FROM volume_mounts WHERE id IN (${rb}, ${rc})`).map((x: any) => [x.id, x.s]));
   const send = (salt: string, entries: any[]) => hostAppendDriveLog(hostA, w, { generation: 1, commit: unrecorded(salt), entries });
   expect((await send('1', [inline('x/a', 'one')])).status).toBe(200); // remembered
   await cmds();
-  await pg`DELETE FROM host_commands WHERE payload->>'mountId' IN (${rb}, ${rc}, ${rep})`;
+  await pg`DELETE FROM host_commands WHERE payload->>'mountId' IN (${rb}, ${rc})`;
   const k = await oneTrips();
   const r = await send('2', [inline('x/b', 'two'), { path: 'x/a', op: 'del', vid: '', baseVid: 'V', size: 0 }]);
   expect([r.status, await oneTrips()]).toEqual([200, k + 1]);
@@ -290,9 +265,9 @@ dbTest('the fan-out carries the rows to a receiver at VOL_V_DRIVE_LOG_INLINE exa
   // The rows went out in the commands: those receivers' marks moved with
   // them, as a read's would; the plain command's receiver reads first.
   await pg`DELETE FROM host_commands WHERE id IN ${pg(cs.map((c) => c.id))}`;
-  expect(await marks()).toEqual({ [rb]: 3, [rc]: null, [rep]: 3 });
+  expect(await marks()).toEqual({ [rb]: 3, [rc]: null });
   const by = (m: string) => cs.find((c) => c.payload.mountId === m)!.payload;
-  for (const m of [rb, rep]) {
+  for (const m of [rb]) {
     const p = by(m);
     expect([p.prev, p.last, p.from]).toEqual([1, 3, 2]);
     const read = await hostReadDriveLog(hostB, m, { after: String(p.prev) });
@@ -300,7 +275,7 @@ dbTest('the fan-out carries the rows to a receiver at VOL_V_DRIVE_LOG_INLINE exa
   }
   expect(by(rc).entries).toBeUndefined();
   expect(by(rc).from).toBe(2);
-  expect(await marks()).toEqual({ [rb]: 3, [rep]: 3, [rc]: null });
+  expect(await marks()).toEqual({ [rb]: 3, [rc]: null });
 }, 30_000);
 
 dbTest('per receiver type, the rows a command carries are exactly the page a log read after its prev serves that receiver', async () => {
@@ -311,9 +286,7 @@ dbTest('per receiver type, the rows a command carries are exactly the page a log
   const rw = await mount(v, hostB);
   const ro = await mount(v, hostB, '', true);
   const old = await mount(v, hostC); // below VOL_V_DRIVE_LOG_INLINE
-  const rep = newReplicaId();
-  await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${rep}, ${v}, ${orgId}, ${hostB}, 1, 'open')`;
-  const receivers = { rw, ro, rep, old };
+  const receivers = { rw, ro, old };
   // The commands of the append whose first row is `from` (a warm-up's
   // full-path fan-out may land late, with its own from).
   const cmds = async (from: number) => {
@@ -321,7 +294,7 @@ dbTest('per receiver type, the rows a command carries are exactly the page a log
     for (;;) {
       const cs = await pg`SELECT payload FROM host_commands WHERE op = 'volume.logapply' AND payload->>'mountId' IN ${pg(Object.values(receivers))}
                            AND (payload->>'from')::int = ${from}` as any[];
-      if (cs.length >= 4 || Date.now() > end) return cs.map((c) => c.payload);
+      if (cs.length >= 3 || Date.now() > end) return cs.map((c) => c.payload);
       await Bun.sleep(20);
     }
   };
@@ -353,7 +326,7 @@ dbTest('per receiver type, the rows a command carries are exactly the page a log
     await clear();
     const by = (m: string) => cs.find((c) => c.mountId === m)!;
     expect(by(old).entries).toBeUndefined();
-    for (const name of ['rw', 'ro', 'rep'] as const) {
+    for (const name of ['rw', 'ro'] as const) {
       const p = by(receivers[name]);
       expect([name, p.last]).toEqual([name, r.body.last]);
       const read = await hostReadDriveLog(hostB, receivers[name], { after: String(p.prev) });

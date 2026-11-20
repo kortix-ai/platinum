@@ -2,8 +2,6 @@ package main
 
 import (
 	"errors"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -43,23 +41,6 @@ func TestReserveGaugeAcrossAStepBack(t *testing.T) {
 	g.insideLine()
 	if g.checked.Load() == first {
 		t.Fatal("a statfs older than reserveGaugeTTL was reused after a step back")
-	}
-}
-
-// A step back used to keep every volume stream of a host no control plane
-// polls for the step; a step forward stopped them under a polling one.
-func TestVolSeqIdleAcrossWallSteps(t *testing.T) {
-	clockApart(t)
-	h := &volSeqHost{reps: map[string]*volSeqRep{}, byRoot: map[string]*volSeqRep{}, wake: make(chan struct{})}
-	h.pull(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/seq/pull", strings.NewReader("{")))
-	stepWall(t, clockStep)
-	if h.idle() {
-		t.Error("polled just now, idle after a step forward")
-	}
-	pass(t, 2*volSeqIdle)
-	stepWall(t, -2*clockStep)
-	if !h.idle() {
-		t.Error("unpolled for twice volSeqIdle, not idle after a step back")
 	}
 }
 

@@ -263,6 +263,29 @@
       ]
     },
     {
+      "id": "shared-volumes",
+      "name": "Shared volumes",
+      "description": "Shared volumes (type sharedfs): additive refs to executable registries, never copied commands or run results.",
+      "flow_refs": [
+        "volumes"
+      ],
+      "suites": [],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": [
+        "volume.deep.shared_volume_default_live_files_and_mounts"
+      ],
+      "check_prefixes": [
+        "volume.shared."
+      ],
+      "scenario_ids": [],
+      "limitations": [
+        "Skips where no host serves shared volumes (no PT_SHAREDFS_METAD): the CI lane's hosts do not, so it proves nothing there until they do.",
+        "Cross-host checks run over every serving host up to meta.shared_hosts_max (4): a 2-host rig proves 2 hosts, not 3 or more.",
+        "Placement is by retry (no tenant host pin) unless meta.host_templates names a template per host."
+      ]
+    },
+    {
       "id": "network-egress",
       "name": "Network and egress policy",
       "description": "Network and egress policy: additive refs to executable registries, never copied commands or run results.",

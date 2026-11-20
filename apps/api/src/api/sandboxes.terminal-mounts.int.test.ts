@@ -18,7 +18,7 @@ const pg = intPg();
 let org = '', host = '', tpl = '', vol = '', head = '', seq = 0;
 const templateName = `terminal-mounts-${process.pid}`;
 const fp = 'd'.repeat(64);
-const flags = [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN, K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED];
+const flags = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED];
 let saved: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, apiKeyId: 'terminal-mounted-key', scopes: undefined }); await next(); });
@@ -61,7 +61,7 @@ beforeAll(async () => {
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${flags})`;
   await setConfig(K.ORG_OVERRIDES, { ...(saved.find(r => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000 } }, 'terminal-mounts');
   for (const k of [K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX]) await setConfig(k, true, 'terminal-mounts');
-  for (const k of [K.BILLING_ENFORCED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN]) await setConfig(k, false, 'terminal-mounts');
+  await setConfig(K.BILLING_ENFORCED, false, 'terminal-mounts');
 });
 afterAll(async () => {
   if (!DB_READY) return pg.end();
@@ -96,7 +96,7 @@ for (const fallback of [undefined, 'private']) dbTest(`terminal platform-off nod
     expect(JSON.stringify(s.payload)).not.toContain('queryChunks');
     expect((await pg`SELECT host_id FROM volume_mounts WHERE sandbox_id = ${id}`).every(r => r.host_id === host)).toBe(true);
     expect((await counts()).admissions).toBe(0);
-    expect((await pg`SELECT required, share_requested, share_effective, share_fallback_reason FROM volume_mounts WHERE sandbox_id = ${id}`).every(r => r.required === false && r.share_requested === 'node' && r.share_effective === 'private' && r.share_fallback_reason === 'flag_off')).toBe(true);
+    expect((await pg`SELECT required, share_requested, share_effective, share_fallback_reason FROM volume_mounts WHERE sandbox_id = ${id}`).every(r => r.required === false && r.share_requested === 'node' && r.share_effective === 'private' && r.share_fallback_reason === 'block_private')).toBe(true);
   } finally { reserve.mockRestore(); }
 });
 dbTest('mounted terminal keyed replay and mismatch preserve exactly one durable create', async () => {
@@ -185,24 +185,23 @@ dbTest('terminal optional lock timeout recovers child scope and commits a held m
   } finally { reserve.mockRestore(); }
 }, 15000);
 
-for (const extra of [{ optional: false }, { optional: true, share: 'private' }, { optional: true, fallback: 'refuse' }]) dbTest(`nonterminal mount eligibility ${JSON.stringify(extra)}`, async () => {
+for (const extra of [{ optional: false }, { optional: true, share: 'private' }]) dbTest(`nonterminal mount eligibility ${JSON.stringify(extra)}`, async () => {
   const reserve = spyOn(scheduler, 'reserveHost');
   try {
     const r = await create(extra); expect(r.status, await r.clone().text()).toBe(201);
     expect(reserve).toHaveBeenCalledTimes(1);
-    if (extra.fallback === 'refuse') {
-      const id = (await r.json() as any).id;
-      const [m] = await pg`SELECT error_code, retry_at FROM volume_mounts WHERE sandbox_id = ${id}`;
-      expect(m.error_code).toBe('share_unavailable'); expect(m.retry_at).not.toBeNull();
-    }
   } finally { reserve.mockRestore(); }
 });
 
-dbTest('node-enabled optional requests retain ordinary concrete-host placement', async () => {
-  await setConfig(K.VOL_NODE_SHARE, true, 'terminal-node-on');
+// share_fallback is accepted and ignored: a "refuse" optional node request
+// is the same terminal private mount as one that names none.
+dbTest('an optional node request with share_fallback "refuse" takes the terminal private path', async () => {
   const reserve = spyOn(scheduler, 'reserveHost');
   try {
-    const r = await create({ optional: true }); expect(r.status, await r.clone().text()).toBe(201);
-    expect(reserve).toHaveBeenCalledTimes(1);
-  } finally { reserve.mockRestore(); await setConfig(K.VOL_NODE_SHARE, false, 'terminal-node-off'); }
+    const r = await create({ optional: true, fallback: 'refuse' }); expect(r.status, await r.clone().text()).toBe(201);
+    expect(reserve).not.toHaveBeenCalled();
+    const id = (await r.json() as any).id;
+    const rows = await pg`SELECT error_code, retry_at, share_effective, share_fallback_reason FROM volume_mounts WHERE sandbox_id = ${id}`;
+    expect(rows.every((m: any) => m.error_code === null && m.retry_at === null && m.share_effective === 'private' && m.share_fallback_reason === 'block_private')).toBe(true);
+  } finally { reserve.mockRestore(); }
 });

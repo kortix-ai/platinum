@@ -30,7 +30,7 @@
 // What holds a volume back is a writer, not a mount row (writers()). A row
 // parked by a stop or archive, or lost with its host, has no device and no
 // format of its own: the next start builds the mount's policy from vol_format
-// as it is then (mounts.ts bootMounts, optionalMounts.ts, nodeReplicas.ts),
+// as it is then (mounts.ts bootMounts, optionalMounts.ts),
 // and a generation a stop kept takes it too when the start reattaches it
 // (vold reopenLocked for a closed one, Mount.SetFormat for an open one).
 // So a volume whose rows are all parked or lost converts and flips while its
@@ -128,9 +128,8 @@ const refuse = (status: ConvertRefusal['status'], code: string, error: string): 
 const writer = (m: string) => `(${m}.unmounted_at IS NULL AND NOT ${m}.read_only AND (${m}.state IN (${LIVE_MOUNT_STATES.map((x) => `'${x}'`).join(', ')})
   OR (${m}.state = 'lost' AND EXISTS (SELECT 1 FROM sandboxes ws WHERE ws.id = ${m}.sandbox_id AND ws.state = 'running' AND ws.deleted_at IS NULL))))`;
 
-/** SQL counting what holds the flip of volume `vol` (a column) back: writers and open node replicas. */
-export const writersSql = (vol: string) => sql.raw(`((SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')})
-    + (SELECT count(*) FROM volume_node_replicas wr WHERE wr.volume_id = ${vol} AND wr.closed_at IS NULL))`);
+/** SQL counting what holds the flip of volume `vol` (a column) back: writers. */
+export const writersSql = (vol: string) => sql.raw(`(SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')})`);
 
 export const VOL_FORMAT_OP = 'volume.format';
 /** volConvertV of a host that also runs volume.format. */
@@ -145,9 +144,8 @@ const liveWriter = (m: string) => `(${writer(m)} AND ${m}.state = 'mounted' AND 
   AND EXISTS (SELECT 1 FROM hosts h WHERE h.id = ${m}.host_id AND COALESCE((h.metadata->>'volConvertV')::int, 0) >= ${VOL_FORMAT_V}))`;
 const liveWriterSql = (m: string) => sql.raw(liveWriter(m));
 
-/** SQL counting what holds the flip of volume `vol` back when live writers are moved: other writers and node replicas. */
-export const blockingSql = (vol: string) => sql.raw(`((SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')} AND NOT ${liveWriter('wm')})
-    + (SELECT count(*) FROM volume_node_replicas wr WHERE wr.volume_id = ${vol} AND wr.closed_at IS NULL))`);
+/** SQL counting what holds the flip of volume `vol` back when live writers are moved: the other writers. */
+export const blockingSql = (vol: string) => sql.raw(`(SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')} AND NOT ${liveWriter('wm')})`);
 
 /** What holds one volume: writers the flip waits for (blocking: writersSql less the live ones), and live writers it moves. */
 async function writers(volumeId: string): Promise<{ blocking: number; live: number }> {

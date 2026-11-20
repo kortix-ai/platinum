@@ -748,11 +748,6 @@ func main() {
 		runVoldChild()
 		return
 	}
-	// A node replica's sync command, run in its jail (vol_replica_local.go).
-	if len(os.Args) > 1 && os.Args[1] == volJailSubcommand {
-		runVolJailChild()
-		return
-	}
 	// One e2fsprogs run over a guest's filesystem, in its jail (guestfs_jail.go).
 	if len(os.Args) > 1 && os.Args[1] == guestFSJailSubcommand {
 		runGuestFSJailChild()

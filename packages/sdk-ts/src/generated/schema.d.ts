@@ -2366,11 +2366,11 @@ export interface components {
              */
             share?: "node" | "private";
             /**
-             * @description The share mode the mount actually runs.
+             * @description What the mount runs: "node" for a sharedfs volume (shared), "private" for a block volume (its own disk).
              * @enum {string}
              */
             share_effective?: "node" | "private";
-            /** @description Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise. */
+            /** @description Why a "node" request runs private: "block_private" (a block volume mount is always private). Mounts made earlier may show an older reason. null otherwise. */
             share_fallback_reason?: string | null;
             /** @description The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts. */
             stale?: boolean;
@@ -2427,7 +2427,7 @@ export interface components {
             /** @description Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume. */
             ref?: string;
             /**
-             * @description Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.
+             * @description Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref). Map form only.
              * @default false
              */
             exclusive: boolean;
@@ -2442,13 +2442,13 @@ export interface components {
              */
             required: boolean;
             /**
-             * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
+             * @description Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.
              * @default private
              * @enum {string}
              */
             share: "node" | "private";
             /**
-             * @description What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.
+             * @description Accepted for compatibility and ignored.
              * @enum {string}
              */
             share_fallback?: "refuse" | "private";
@@ -3168,13 +3168,13 @@ export interface operations {
                     /** @description The mount path, when {mount} is not one. */
                     mount_path?: string;
                     /**
-                     * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
+                     * @description Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.
                      * @default private
                      * @enum {string}
                      */
                     share?: "node" | "private";
                     /**
-                     * @description What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.
+                     * @description Accepted for compatibility and ignored.
                      * @enum {string}
                      */
                     share_fallback?: "refuse" | "private";
@@ -5278,11 +5278,11 @@ export interface operations {
                         commits_per_minute?: number;
                         /** @description Organization budget for stored volume bytes, history and pending uploads included. null = unlimited. */
                         max_stored_bytes?: number | null;
-                        /** @description Private mounts per sandbox (each is a disk in the VM). Mounts with share "node" do not count. */
+                        /** @description Private (block volume) mounts per sandbox, each a disk in the VM, share "node" included. Shared (sharedfs) volume mounts do not count. */
                         max_mounts_per_sandbox?: number;
-                        /** @description Mounts per sandbox of any share. */
+                        /** @description Mounts per sandbox of any engine. */
                         max_total_mounts_per_sandbox?: number;
-                        /** @description True when a share "node" mount can run node-shared for this organization (node share on and not draining). False: such a mount runs private and counts toward max_mounts_per_sandbox. */
+                        /** @description Always false, kept for compatibility: a share "node" mount of a block volume runs private and counts toward max_mounts_per_sandbox. */
                         node_share?: boolean;
                         /** @description The older name of sub_path_max_bytes; the same number. */
                         subdir_max_bytes?: number;

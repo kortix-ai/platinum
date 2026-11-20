@@ -127,16 +127,13 @@ type volFileGateT struct {
 	// logCur: the paths the change-log batches holding the gate reported,
 	// until it is released.
 	logCur []string
-	// id: the mount's (volSyncedTake: the stream's notes go into its synced
-	// files whenever someone takes the gate).
-	id string
 }
 
 func volFileGateOf(mountID string) *volFileGateT {
 	if v, ok := volFileGates.Load(mountID); ok {
 		return v.(*volFileGateT)
 	}
-	g := &volFileGateT{id: mountID}
+	g := &volFileGateT{}
 	g.cond.L = &g.mu
 	v, _ := volFileGates.LoadOrStore(mountID, g)
 	return v.(*volFileGateT)
@@ -160,7 +157,6 @@ func (g *volFileGateT) lock(log bool) {
 	}
 	g.held, g.logOnly = true, false
 	g.mu.Unlock()
-	volSyncedTake(g.id)
 }
 
 func (g *volFileGateT) unlock() {
@@ -233,7 +229,6 @@ func volFileGateYield(mountID string) bool {
 	g.otherWait--
 	g.held, g.otherTurn = true, false
 	g.mu.Unlock()
-	volSyncedTake(mountID)
 	return true
 }
 
@@ -790,7 +785,6 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		}
 		n.applied++
 		done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
-		volSeqHostPut(mi.MountID, items[opItem[k]].path, items[opItem[k]].e.Vid, ops[k].id)
 		pl := adopt[k]
 		pl.CtimeNs = ctimes[k]
 		placed = append(placed, pl)

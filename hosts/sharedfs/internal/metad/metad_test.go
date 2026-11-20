@@ -95,6 +95,9 @@ type tc struct {
 	rsync chan wire2.Resync
 	hok   wire2.HelloOK
 	cid   string
+	credk chan wire2.Access // FCredOK frames
+	ferr  chan string       // the FError a session ended with
+	dead  chan struct{}     // the connection ended
 }
 
 func (e *tenv) dial(vol, cid string, sub bool, from string) *tc {
@@ -111,7 +114,12 @@ func mustDial(t *testing.T, addr string) net.Conn {
 
 func dialNC(t *testing.T, nc net.Conn, vol, cid string, sub bool, from string) *tc {
 	t.Helper()
-	wire.WriteFrame(nc, wire2.FHello, wire2.Hello{Volume: vol, ClientID: cid, Epoch: "e1", Create: true, Subscribe: sub, FromStamp: from})
+	return dialHello(t, nc, wire2.Hello{Volume: vol, ClientID: cid, Epoch: "e1", Create: true, Subscribe: sub, FromStamp: from})
+}
+
+func dialHello(t *testing.T, nc net.Conn, h wire2.Hello) *tc {
+	t.Helper()
+	wire.WriteFrame(nc, wire2.FHello, h)
 	br := bufio.NewReader(nc)
 	typ, js, _, err := wire.ReadFrame(br)
 	if err != nil || typ != wire2.FHelloOK {
@@ -119,15 +127,28 @@ func dialNC(t *testing.T, nc net.Conn, vol, cid string, sub bool, from string) *
 	}
 	c := &tc{t: t, nc: nc, resps: map[uint64]chan *wire2.RespL{}, evs: make(chan wire2.Event, 1<<16),
 		rcall: make(chan wire2.Recall, 64),
-		rsync: make(chan wire2.Resync, 16), cid: cid}
+		rsync: make(chan wire2.Resync, 16), cid: h.ClientID,
+		credk: make(chan wire2.Access, 16), ferr: make(chan string, 1), dead: make(chan struct{})}
 	json.Unmarshal(js, &c.hok)
 	go func() {
+		defer close(c.dead)
 		for {
 			typ, js, pl, err := wire.ReadFrame(br)
 			if err != nil {
 				return
 			}
 			switch typ {
+			case wire2.FCredOK:
+				var a wire2.Access
+				json.Unmarshal(js, &a)
+				c.credk <- a
+			case wire2.FError:
+				var em wire.ErrorMsg
+				json.Unmarshal(js, &em)
+				select {
+				case c.ferr <- em.Error:
+				default:
+				}
 			case wire2.FRecall:
 				var rc wire2.Recall
 				json.Unmarshal(js, &rc)
