@@ -23,6 +23,7 @@ type node struct {
 	lockVer atomic.Uint64 // version at the last lock grant's barrier (locks.go)
 	lc      atomic.Pointer[listCache]
 	// lastName: the parent and name the kernel last looked this node up by
+	// (or created it by, or renamed it to on this mount)
 	// (reval.go: the kernel's retry walks that name again; the node may have
 	// been detached from its kernel parent by then)
 	lastName atomic.Pointer[nodeName]
@@ -278,13 +279,15 @@ func (n *node) kernelName() (uint64, string) {
 
 // replacedAttr: metad says n's inode is gone; if the name the kernel last
 // looked n up by now names another file (renamed over: an atomic save
-// elsewhere, not yet in this mount's stream), the attrs this mount last
-// had for n (old). The kernel's GETATTR of n is then most likely the permission
-// check of an open(2) through that name: an ESTALE here would spend the
-// syscall's one retry on the walk, and a second save before the retry's
-// OPEN failed it. Answered, the walk goes on to the OPEN, which answers
-// ESTALE itself and arms its retry (reval.go), whose LOOKUP asks metad and
-// whose OPEN uses that answer: the new file opens. A stat(2) through the
+// elsewhere, not yet in this mount's stream, or applied but not yet
+// invalidated in the kernel), the attrs this mount last had for n (old),
+// else those of the file the name holds now. The kernel's GETATTR of n is
+// then most likely the permission check of an open(2) through that name:
+// an ESTALE here would spend the syscall's one retry on the walk, and a
+// second save before the retry's OPEN failed it. Answered, the walk goes
+// on to the OPEN, which answers ESTALE itself and arms its retry
+// (reval.go), whose LOOKUP asks metad and whose OPEN uses that answer: the
+// new file opens. A stat(2) through the
 // stale name sees the old file's attrs until the invalidation drops the
 // name, as within the attr timeout. A name that is gone answers ESTALE as
 // before (the retry's LOOKUP then finds it gone: ENOENT).
@@ -294,7 +297,7 @@ func (n *node) replacedAttr(old *wire2.Inode) *wire2.Inode {
 	if parent == 0 || name == "" {
 		return nil
 	}
-	if old == nil || old.Type != "f" {
+	if old != nil && old.Type != "f" || old == nil && n.StableAttr().Mode&syscall.S_IFMT != syscall.S_IFREG {
 		return nil
 	}
 	in, errno := c.lookupAt(parent, name, true)
@@ -302,6 +305,14 @@ func (n *node) replacedAttr(old *wire2.Inode) *wire2.Inode {
 		return nil
 	}
 	c.stats.replacedAttr.Add(1)
+	if old == nil {
+		// this mount's stream applied the rename already and dropped the
+		// old record (the kernel's dentry invalidation is still queued):
+		// the attrs of the file the name holds, under n's inode number
+		cp := *in
+		cp.Ino = n.ino
+		return &cp
+	}
 	return old
 }
 
@@ -566,6 +577,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	fd.mu.Unlock()
 	ch := n.child(ctx, name, in, out)
 	kn := ch.Operations().(*node)
+	kn.lastName.Store(&nodeName{n.ino, name})
 	h := &handle{n: kn, fd: fd, write: write, append: flags&syscall.O_APPEND != 0}
 	kn.pageVer.Store(ver)
 	if existed && flags&syscall.O_TRUNC != 0 {
@@ -688,7 +700,14 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	if !ok {
 		return syscall.EXDEV
 	}
-	return c.renameEntry(n.ino, name, np.ino, newName, flags)
+	ch := n.GetChild(name)
+	errno := c.renameEntry(n.ino, name, np.ino, newName, flags)
+	if errno == 0 && flags&2 == 0 && ch != nil { // not RENAME_EXCHANGE
+		if kn, ok := ch.Operations().(*node); ok {
+			kn.lastName.Store(&nodeName{np.ino, newName}) // the kernel reaches it by the new name now
+		}
+	}
+	return errno
 }
 
 // applyRename updates the dentry caches (own rename response or remote event).

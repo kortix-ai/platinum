@@ -1346,6 +1346,19 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 	return nil
 }
 
+// dropGone: metad answered that the inode is gone (another mount unlinked
+// it or renamed a file over it after this open; this mount's stream has not
+// said so yet). As on a local file system, what was written to a file with
+// no name left goes with its last close: not an error of the close. The
+// same as the unlink event would have made it (gone). fd.mu held.
+func (fd *fileData) dropGone(r *wire2.Resp) syscall.Errno {
+	fd.c.vlogf("publish ino=%d: gone at metad: %s (unpublished data dropped)", fd.ino, detail(r))
+	fd.gone = true
+	fd.dirty, fd.sizeDirty = map[int]bool{}, false
+	fd.c.unholdCreate(fd.ino)
+	return 0
+}
+
 func (fd *fileData) publishOnce() syscall.Errno {
 	if fd.lost {
 		return syscall.EIO
@@ -1478,6 +1491,15 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		in, handled, lerr = c.leasedPublish(req, upload)
 	}
 	switch {
+	case handled && lerr == syscall.ENOENT:
+		// the inode left this mount's cache: an event of another mount's
+		// unlink or rename over it was applied while this close waited
+		// (its dropFile marks fd gone after us). Gone at metad too: as
+		// below, its data goes with the file.
+		if r, errno := c.call(wire2.Req{Op: wire2.OGetattr, Ino: fd.ino}); errno == syscall.ENOENT && r != nil {
+			return fd.dropGone(r)
+		}
+		return lerr
 	case handled && lerr != 0:
 		return lerr // not applied (e.g. ETIMEDOUT on a fenced lease): data stays dirty
 	case handled:
@@ -1532,16 +1554,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		return errno
 	}
 	if errno == syscall.ENOENT && r != nil {
-		// metad: the inode is gone (another mount unlinked it or renamed
-		// a file over it after this open; this mount's stream has not said
-		// so yet). As on a local file system, what was written to a file
-		// with no name left goes with its last close: not an error of the
-		// close. The same as the unlink event would have made it (gone).
-		c.vlogf("publish ino=%d: gone at metad: %s (unpublished data dropped)", fd.ino, detail(r))
-		fd.gone = true
-		fd.dirty, fd.sizeDirty = map[int]bool{}, false
-		c.unholdCreate(fd.ino)
-		return 0
+		return fd.dropGone(r)
 	}
 	if errno != 0 {
 		c.logf("publish ino=%d size=%d: errno %d %s", fd.ino, fd.size, errno, detail(r))
