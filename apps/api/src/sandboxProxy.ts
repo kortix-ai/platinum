@@ -2,7 +2,7 @@ import { reserveRequest } from './requestMeter';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
 import { acquireProxyResponse, acquireProxyWebSocket, ProxyAdmissionRefused } from './proxyAdmission';
-import { prepareGuestWebSocket, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
+import { prepareGuestWebSocket, PREVIEW_WS_MAX_MESSAGE_BYTES, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
 import { createWsBudget, rateLimitedBudgetLog, WS_BUDGET_CEILING_BYTES, type WsBudget } from '../../edge/src/wsBudget';
 import { appsEnabled, cfgBool, K } from './config';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
@@ -694,19 +694,19 @@ export const sandboxProxyWsBudgetDiagnostics = () => cpWsBudget.diagnostics();
 /** The same budget, for the raw TCP ingress's edge legs (tcpIngress.ts). */
 export const sandboxProxyWsBudget: WsBudget = cpWsBudget;
 /**
- * Largest single guest message relayed to the client. Bun's WebSocket client
- * takes a message of any size, and Bun.serve's send() queues the first one
- * whole however slowly the client reads, so one multi-GiB guest message was
- * that much control-plane memory (MemoryMax=7G). Bun.serve refuses client
- * messages over 16 MiB (maxPayloadLength); the guest gets the same bound.
+ * Largest single message relayed either way: the edge leg's frame reader here,
+ * and Bun.serve's maxPayloadLength for the client's (server.ts). One number
+ * with the edge's, owned by guestWebSocket.ts, which says why it is 128 MiB.
  */
-export const SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+export const SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES = PREVIEW_WS_MAX_MESSAGE_BYTES;
 /**
  * Client bytes the upstream socket may hold unsent. A guest that stops reading
  * left everything the client sent queued on the control plane: Bun's client
- * reported 64.8 MB buffered after 64 MiB sent to a non-reading peer.
+ * reported 64.8 MB buffered after 64 MiB sent to a non-reading peer. One
+ * largest message: the check runs before each send, so a smaller bound closed
+ * a healthy socket whose guest was still taking one large message.
  */
-export const SANDBOX_PROXY_WS_MAX_UPSTREAM_BUFFERED_BYTES = 32 * 1024 * 1024;
+export const SANDBOX_PROXY_WS_MAX_UPSTREAM_BUFFERED_BYTES = PREVIEW_WS_MAX_MESSAGE_BYTES;
 function wsMessageBytes(m: unknown): number {
   if (typeof m === 'string') return Buffer.byteLength(m);
   if (m instanceof ArrayBuffer || ArrayBuffer.isView(m)) return m.byteLength;

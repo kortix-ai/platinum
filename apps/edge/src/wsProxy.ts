@@ -8,7 +8,7 @@
 // The guest leg is guestWebSocket.ts (a raw socket speaking RFC 6455), not
 // Bun's WebSocket client: that client inflated and assembled whatever the guest
 // sent before the edge could look at it. guestWebSocket.ts says what it cost.
-import { prepareGuestWebSocket, type PreparedGuestWebSocket } from './guestWebSocket';
+import { prepareGuestWebSocket, PREVIEW_WS_MAX_MESSAGE_BYTES, type PreparedGuestWebSocket } from './guestWebSocket';
 import { edgeWsBudget, type WsBudget } from './wsBudget';
 
 export type WsProxyData = {
@@ -28,6 +28,8 @@ export type ClientSocket = {
   data: WsProxyData;
   send(data: string | Uint8Array | ArrayBuffer): unknown;
   close(code?: number, reason?: string): unknown;
+  /** Bytes queued for the client (Bun's ServerWebSocket); the relay resumes below PREVIEW_WS_BACKPRESSURE_BYTES. */
+  getBufferedAmount?(): number;
 };
 
 function closeUpstream(upstream: WebSocket, code?: number, reason?: string): void {
@@ -104,18 +106,21 @@ export function relayedClose(code: number | undefined, reason: string | undefine
   return { code, reason: reason || fallbackReason };
 }
 
-/** Client→guest bytes the edge holds for a guest that is not reading (PT_EDGE_WS_MAX_BUFFERED_BYTES). */
 /**
  * The largest single guest→client message the edge relays (PT_EDGE_WS_MAX_MESSAGE_BYTES).
- * Bun's WebSocket client has no message-size limit and Bun.serve's send() queues the
- * first oversized message whole, so one multi-GiB guest message was assembled here and
- * again on the control plane (MemoryMax 7G). The other direction already stops at
- * Bun.serve's 16 MiB maxPayloadLength.
+ * Checked against each frame's header (guestWebSocket.ts); the client→guest
+ * direction stops at Bun.serve's maxPayloadLength (PREVIEW_WS_SERVE_LIMITS).
  */
-export const WS_GUEST_MAX_MESSAGE_BYTES = Number.parseInt(process.env.PT_EDGE_WS_MAX_MESSAGE_BYTES ?? '') || 16 * 1024 * 1024;
+export const WS_GUEST_MAX_MESSAGE_BYTES = Number.parseInt(process.env.PT_EDGE_WS_MAX_MESSAGE_BYTES ?? '') || PREVIEW_WS_MAX_MESSAGE_BYTES;
 const messageBytes = (m: string | Uint8Array) => typeof m === 'string' ? m.length : m.byteLength;
 
-export const WS_UPSTREAM_MAX_BUFFERED_BYTES = Number.parseInt(process.env.PT_EDGE_WS_MAX_BUFFERED_BYTES ?? '') || 32 * 1024 * 1024;
+/**
+ * Client→guest bytes the edge holds for a guest that is not reading
+ * (PT_EDGE_WS_MAX_BUFFERED_BYTES). One largest message: checked before each
+ * send, so a smaller bound closed a healthy socket whose guest was still
+ * reading one large message when the client sent its next.
+ */
+export const WS_UPSTREAM_MAX_BUFFERED_BYTES = Number.parseInt(process.env.PT_EDGE_WS_MAX_BUFFERED_BYTES ?? '') || PREVIEW_WS_MAX_MESSAGE_BYTES;
 
 export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (line: string) => void }) {
   const log = opts.log ?? ((l: string) => console.log(l));
