@@ -96,7 +96,7 @@ func (c *Client) Create(parent uint64, name string, mode uint32, excl, trunc boo
 		return nil, existed, errno
 	}
 	fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	fd.writers++
 	fd.mu.Unlock()
 	if existed && trunc {
@@ -165,7 +165,7 @@ func (c *Client) openFDWith(fd *fileData, in *wire2.Inode, write bool) (*File, s
 		return nil, errno
 	}
 	fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	if write {
 		fd.writers++
 	}
@@ -192,7 +192,7 @@ func (c *Client) openFD(fd *fileData, ino uint64, write bool) (*File, syscall.Er
 		return nil, errno
 	}
 	fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	if write {
 		fd.writers++
 	}
@@ -264,7 +264,7 @@ func (f *File) Close() syscall.Errno {
 		errno = f.fd.publish()
 	}
 	f.fd.mu.Lock()
-	f.fd.opens--
+	f.fd.dropOpen()
 	if f.write {
 		f.fd.writers--
 	}

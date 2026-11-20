@@ -160,6 +160,7 @@ func (f *file) suspend() {
 	if h != nil {
 		h.lf.Release(context.Background())
 	}
+	f.gateLeave() // the guest's locks on the file are gone with the fd
 }
 
 // withHostFd runs fn on the raw host fd, holding it open meanwhile.
@@ -250,7 +251,19 @@ func (f *file) Setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 	if errno != 0 {
 		return errno
 	}
+	if errno := f.gate(ctx, lk, false); errno != 0 {
+		return errno
+	}
 	return f.locked(lk, func() syscall.Errno { return h.lf.Setlk(ctx, owner, lk, flags) }, h)
+}
+
+// gate takes the -shm gate for this guest before a lock on an SQLite
+// shared-memory file (shmgate_linux.go).
+func (f *file) gate(ctx context.Context, lk *fuse.FileLock, wait bool) syscall.Errno {
+	if lk.Typ == syscall.F_UNLCK || f.n.s.opts.ReadOnly || !f.n.isShm() {
+		return 0
+	}
+	return f.gateEnter(ctx, wait)
 }
 
 func (f *file) Setlkw(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32) syscall.Errno {
@@ -260,6 +273,9 @@ func (f *file) Setlkw(ctx context.Context, owner uint64, lk *fuse.FileLock, flag
 	h, done, errno := f.use()
 	done()
 	if errno != 0 {
+		return errno
+	}
+	if errno := f.gate(ctx, lk, true); errno != 0 {
 		return errno
 	}
 	return f.locked(lk, func() syscall.Errno { return h.lf.Setlkw(ctx, owner, lk, flags) }, h)
@@ -364,6 +380,7 @@ func (f *file) close() syscall.Errno {
 		if h != nil {
 			f.closeErr = h.lf.Release(context.Background())
 		}
+		f.gateLeave() // after the fd: its locks go first
 	})
 	return f.closeErr
 }
