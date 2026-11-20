@@ -7,20 +7,18 @@ listed), that a grant opens it, and that removing the entry takes it away again,
 config and the org's grants exactly as it found them. Needs the target's operator credential
 (meta.admin_key_file): registration is an admin write.
 
-A control plane on the runner's own machine (meta.inference_box = "local": a local CP, no hosts) gets the
-same box as a local process on 127.0.0.1 instead of a sandbox; every assertion is the same.
+Where the runner has a shell on the control-plane box (a local CP, the bench, the load lane: meta.cp_ssh) the box
+runs there on 127.0.0.1 instead (see _box for why); every assertion is the same.
 """
+import base64
 import contextlib
 import json
 import os
 import re
 import shlex
-import socket
-import subprocess
-import sys
-import tempfile
 import time
 
+import chaos
 import gutil as g
 from core import Fail, Skip, check
 
@@ -147,27 +145,26 @@ def _parse_log(text):
 
 @contextlib.contextmanager
 def _box(ctx, mark):
-    """The fake GPU box: yields (base URL, a function returning what reached it)."""
-    if ctx.t.meta.get("inference_box") == "local":
-        with tempfile.TemporaryDirectory(prefix="giga-box-") as d:
-            script, log = os.path.join(d, "giga_box.py"), os.path.join(d, "box.jsonl")
-            with open(script, "w") as f:
-                f.write(BOX)
-            with socket.socket() as s:
-                s.bind(("127.0.0.1", 0))
-                port = s.getsockname()[1]
-            proc = subprocess.Popen([sys.executable, "-I", script, mark, str(port), log],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                def up():
-                    with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), 1):
-                        return True
-                    return False
-                g.until(up, 20, 0.2, "the local fake box listening")
-                yield f"http://127.0.0.1:{port}/v1", lambda: _parse_log(open(log).read() if os.path.exists(log) else "")
-            finally:
-                proc.terminate()
-                proc.wait(10)
+    """The fake GPU box: yields (base URL, a function returning what reached it).
+
+    Where the runner has a shell on the control-plane box (a local CP, the bench, the load lane via meta.cp_ssh) the
+    box runs there and is registered at http://127.0.0.1: the lane's preview certificates come from Caddy's local CA,
+    which its control plane does not trust, so a router that verifies TLS (as it must) could never reach a sandbox
+    there. Everywhere else (Dev, prod) the box is a sandbox behind a public https preview URL."""
+    if chaos._local_cp(ctx) or (ctx.t.meta.get("cp_ssh") or {}).get("host"):
+        d = f"/tmp/giga-box-{mark}"
+        b64 = base64.b64encode(BOX.encode()).decode()
+        chaos.cp_run(ctx, f"mkdir -p {d} && echo {b64} | base64 -d > {d}/box.py", check=True)
+        port = int(chaos.cp_run(ctx, "python3 -c 'import socket; s = socket.socket(); s.bind((\"127.0.0.1\", 0)); print(s.getsockname()[1])'",
+                                check=True).strip())
+        pid = chaos.cp_run(ctx, f"cd {d} && (setsid python3 box.py {shlex.quote(mark)} {port} {d}/box.jsonl </dev/null >/dev/null 2>&1 & echo $!)",
+                           check=True).strip()
+        try:
+            g.until(lambda: chaos.cp_run(ctx, f"python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}), 1)' && echo up")
+                    .strip().endswith("up"), 20, 0.5, "the fake box listening on the control-plane box")
+            yield f"http://127.0.0.1:{port}/v1", lambda: _parse_log(chaos.cp_run(ctx, f"cat {d}/box.jsonl 2>/dev/null || true"))
+        finally:
+            chaos.cp_run(ctx, f"kill {pid} 2>/dev/null; rm -rf {d}")
         return
     sid = ctx.create(template=ctx.t.meta.get("net_template") or ctx.t.template)
     g.put_file(ctx, sid, "/root/giga_box.py", BOX.encode())
@@ -184,7 +181,8 @@ def _box(ctx, mark):
 @check("inference.prototype_model_live", "inference", kind="correctness", cost="light")
 def prototype_model_live(ctx):
     """A model on our own box goes live from one admin config write, no deploy: served from that box,
-    private until granted, gone when removed. The box is a sandbox behind a public preview URL."""
+    private until granted, gone when removed. The box is a process on the control-plane box, or a sandbox behind a
+    public preview URL where the runner has no shell there (_box)."""
     admin = _operator_key(ctx)
     if not admin:
         raise Skip("no operator credential for this target (meta.admin_key_file)")

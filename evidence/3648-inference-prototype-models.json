@@ -45,7 +45,7 @@
   {
    "id": "verify/giga/checks_inference.py::inference.prototype_model_live",
    "kind": "giga",
-   "command": "GIGA_TARGETS=<scratch targets.json> python3 verify/giga/giga.py run --target local-after --check inference.prototype_model_live --out after.jsonl, against a control plane built from this branch (bun 1.4.2, scratch Postgres 18, meta.inference_box=local)",
+   "command": "GIGA_TARGETS=<scratch targets.json> python3 verify/giga/giga.py run --target local-after --check inference.prototype_model_live --out after.jsonl, against a control plane built from this branch (bun 1.4.2, scratch Postgres 18); the box runs on the control-plane box (run 20261120T104924-963c20: PASS 75.7 s). On the load lane the same box commands were replayed over meta.cp_ssh (sudo bash -c): write, port, start, a chat answered giga-box:probe1, log, stop, nothing left",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "the same check against a control plane built from base 5aef2a38a: FAIL inference.prototype_models is not a config key on this API (run 20261120T102308-7fffaa)"
@@ -57,7 +57,7 @@
    "commit": "6c46298a25799bd770ca9a00f3e6f0e42a5c5ab9",
    "result": "pass",
    "detail": "inference.prototype_model_live PASS in 75.3 s: served by the box, 404 x3 and unlisted for the ungranted org, served after the grant, 0 box requests after removal, 5 box requests in all, config and grants restored",
-   "source": "giga run 20261120T102514-b30843, target local-after (127.0.0.1:3291, built from this branch)"
+   "source": "giga runs 20261120T102514-b30843 and 20261120T104924-963c20, target local-after (127.0.0.1:3291, built from this branch)"
   }
  ],
  "not_measured": [
