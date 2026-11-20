@@ -2,7 +2,7 @@ import { reserveRequest } from './requestMeter';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
 import { acquireProxyResponse, acquireProxyWebSocket, ProxyAdmissionRefused } from './proxyAdmission';
-import { prepareGuestWebSocket, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
+import { prepareGuestWebSocket, PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
 import { createWsBudget, rateLimitedBudgetLog, WS_BUDGET_CEILING_BYTES, type WsBudget } from '../../edge/src/wsBudget';
 import { appsEnabled, cfgBool, K } from './config';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
@@ -53,7 +53,7 @@ import { hosts as hostsT } from './db/schema';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
-import { cacheRoute, routeCache, routeReadSeq, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
+import { cacheRoute, forgetPreviewRoute, forgottenSince, routeCache, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
@@ -300,6 +300,27 @@ const edgeFailureWatch = makeEdgeFailureWatch({
 });
 
 /**
+ * Drop a sandbox's cached route now, after a committed write that changes what
+ * the route grants: a port exposed, flipped public/private, or unexposed (whose
+ * generation bump is what kills every earlier preview token).
+ *
+ * The hint this CP signs carries the route's exposures, and the host edge checks
+ * a token's generation against them. A route cached before an unexpose kept a
+ * revoked URL working for up to ROUTE_CACHE_TTL_MS (lane 2026-11-19 23:07:31: a
+ * browser's CDP URL answered 200 right after POST /cdp-url {rotate}, from a route
+ * cached 0.85 s earlier while the browser was pausing), and for up to
+ * ROUTE_STALE_MAX_MS if the database then stopped answering. Another CP process
+ * still holds its own entry for at most ROUTE_CACHE_TTL_MS: no push reaches it
+ * through the transaction pooler (authCache.ts, WHY TTL AND NOT PUB/SUB).
+ */
+export function forgetRoute(sbxId: string): void {
+  forgetPreviewRoute(sbxId);
+  // A lookup already running answers its own waiters only: a request arriving now
+  // starts a new one instead of joining a read that may predate the write.
+  routeQueries.delete(routeShortId(sbxId));
+}
+
+/**
  * How long a route stays usable AFTER its TTL when the database cannot answer.
  *
  * 2026-08-08: the CP's DB pool starved, and this lookup — which stands in front
@@ -434,14 +455,17 @@ function budgetedRouteQuery(key: string, missKey: string | undefined, query: () 
     }
     missTokensHeld.set(missKey, (missTokensHeld.get(missKey) ?? 0) + 1);
   }
-  const p = (async () => {
+  // Assigned before the body first awaits, so the finally below always sees it.
+  let p!: Promise<RouteRow | null>;
+  p = (async () => {
     let miss = false;
     try {
       const r = await query();
       miss = r.miss;
       return r.row;
     } finally {
-      routeQueries.delete(key);
+      // Only its own entry: forgetRoute may have replaced it with a newer lookup.
+      if (routeQueries.get(key) === p) routeQueries.delete(key);
       if (missKey !== undefined) {
         if (!miss) rateRefund(missKey, PREVIEW_MISS_BURST);
         const held = (missTokensHeld.get(missKey) ?? 1) - 1;
@@ -491,7 +515,10 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
        LIMIT 1
     `;
   } catch (e) {
-    return { row: serveStaleRoute(shortId, c, e), miss: false };
+    // A row cached before a forget is not served stale: it may grant a revoked token.
+    // A forget before this read began already removed `c` from the cache; one during it shows in the sequence.
+    const usable = c && !forgottenSince(shortId, readSeq) ? c : undefined;
+    return { row: serveStaleRoute(shortId, usable, e), miss: false };
   }
   const r = rows[0] as any;
   const row: RouteRow | null = r ? {
@@ -505,8 +532,8 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
     deleted: !!r.deleted_at,
     autoResume: r.auto_resume !== false,
   } : null;
-  // A stop that committed while this read ran has already forgotten the
-  // sandbox (previewRouteCache.ts): this answer must not undo that.
+  // A stop, expose or unexpose that committed while this read ran has already
+  // forgotten the sandbox (previewRouteCache.ts): this answer must not undo that.
   cacheRoute(shortId, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
   return { row, miss: !r };
 }
@@ -694,13 +721,12 @@ export const sandboxProxyWsBudgetDiagnostics = () => cpWsBudget.diagnostics();
 /** The same budget, for the raw TCP ingress's edge legs (tcpIngress.ts). */
 export const sandboxProxyWsBudget: WsBudget = cpWsBudget;
 /**
- * Largest single guest message relayed to the client. Bun's WebSocket client
- * takes a message of any size, and Bun.serve's send() queues the first one
- * whole however slowly the client reads, so one multi-GiB guest message was
- * that much control-plane memory (MemoryMax=7G). Bun.serve refuses client
- * messages over 16 MiB (maxPayloadLength); the guest gets the same bound.
+ * Largest single guest message relayed to the client, checked by the edge
+ * leg's frame reader before the payload is read and charged to cpWsBudget. The
+ * edge's number, owned by guestWebSocket.ts, which says why it is 128 MiB and
+ * why client messages stay at Bun.serve's 16 MiB (server.ts).
  */
-export const SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+export const SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES = PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES;
 /**
  * Client bytes the upstream socket may hold unsent. A guest that stops reading
  * left everything the client sent queued on the control plane: Bun's client

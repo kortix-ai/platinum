@@ -173,6 +173,31 @@ test('validated worker keys retain orgs/ in every translated XML key field', () 
   }
 });
 
+// A tenant key with orgs/ inside it (users/orgs/acme.json) at the END of a
+// Resource or Location: completing a multipart upload of it, or a NoSuchKey for
+// it, answered 502 because those two elements were read whole by the backstop.
+test('a key containing orgs/ comes back in a Resource and a Location, and the provider part is still checked', () => {
+  const k = 'users/orgs/acme.json';
+  expect(unscopeWorkerXml(`<CompleteMultipartUploadResult><Location>http://h/bkt/${ROOT}${k}</Location><Key>${ROOT}${k}</Key></CompleteMultipartUploadResult>`, ROOT))
+    .toBe(`<CompleteMultipartUploadResult><Location>http://h/bkt/${k}</Location><Key>${k}</Key></CompleteMultipartUploadResult>`);
+  expect(unscopeWorkerXml(`<Error><Code>NoSuchKey</Code><Key>${ROOT}${k}</Key><Resource>/bkt/${ROOT}${k}</Resource></Error>`, ROOT))
+    .toBe(`<Error><Code>NoSuchKey</Code><Key>${k}</Key><Resource>/bkt/${k}</Resource></Error>`);
+  // Only the first root comes off: the rest is the key as the tenant stored it.
+  expect(unscopeWorkerXml(`<Error><Resource>/bkt/${ROOT}a/${ROOT}b</Resource></Error>`, ROOT)).toBe(`<Error><Resource>/bkt/a/${ROOT}b</Resource></Error>`);
+  for (const xml of [
+    `<Error><Resource>/bkt/orgs/${ORG}/workers/other/${ROOT}k</Resource></Error>`,   // a sibling before the root
+    `<CompleteMultipartUploadResult><Location>http://h/bkt/orgs/org_OTHER/workers/shop/k</Location></CompleteMultipartUploadResult>`,
+    `<Error><Resource>/bkt/orgs/${ORG}/k</Resource></Error>`,                        // the org root without the worker
+    `<Error><Resource>/bkt/or<![CDATA[gs/org_OTHER/k]]></Resource></Error>`,
+    `<Error><Message>or<![CDATA[gs/org_OTHER/k]]></Message></Error>`,
+    `<Error><Message>orgs&#47;org_OTHER/k</Message></Error>`,
+    `<Error><Message>or<!-- -->gs/org_OTHER/k</Message></Error>`,
+    `<ListBucketResult><!-- orgs/org_OTHER/k --></ListBucketResult>`,
+    `<ListBucketResult a="orgs/org_OTHER/k"></ListBucketResult>`,
+    `<ListBucketResult><Key a="1">${ROOT}k</Key></ListBucketResult>`,
+  ]) expect(() => unscopeWorkerXml(xml, ROOT), xml).toThrow();
+});
+
 test('a DeleteObjects body is fenced key by key', () => {
   const body = `<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>true</Quiet>` +
     `<Object><Key>r2/b/a b&amp;c.txt</Key></Object><Object><Key>log/n/bundle/e1</Key><VersionId>v1</VersionId></Object></Delete>`;

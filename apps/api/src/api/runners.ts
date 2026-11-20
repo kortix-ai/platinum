@@ -8,8 +8,11 @@ import { z } from 'zod';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
 import { runnerAppConfigured } from '../runners/github';
+import { listRuns, parseFilters, runDetail, runsFacets, runsSummary } from '../runners/history';
+import { isRange, performance } from '../runners/insights';
 import {
-  RunnerError, completeInstall, labelCatalog, listInstallations, listRepos, setRepoEnabled, startInstall, syncRepos,
+  RunnerError, completeInstall, labelCatalog, listInstallations, listRepos, listSpawnFailures, listVms, setRepoEnabled,
+  startInstall, syncRepos,
 } from '../runners/service';
 
 const CallbackBody = z.object({
@@ -36,7 +39,7 @@ const on = (type: string, id: string | number | null, ok: boolean, metadata?: Re
   ({ resourceType: type, resourceId: id === null ? null : String(id), status: ok ? 'ok' as const : 'error' as const, metadata });
 
 export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
-  .get('/labels', (c) => c.json(labelCatalog(c.get('auth'))))
+  .get('/labels', async (c) => c.json(await labelCatalog(c.get('auth'))))
 
   .use('*', async (c, next) => {
     if (!runnerAppConfigured()) {
@@ -76,6 +79,27 @@ export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const res = await answer(c, () => syncRepos(c.get('auth')));
     await audit(c, 'runner.repos.sync', on('runner_repo', null, res.status < 400));
     return res;
+  })
+
+  // The controller's work: live runner VMs plus the most recent finished, and the last day's spawn failures.
+  .get('/vms', async (c) => c.json(await listVms(c.get('auth'))))
+  .get('/spawn-failures', async (c) => c.json(await listSpawnFailures(c.get('auth'))))
+
+  // Run history: the list, the chart's summary, the filter facets, one run with its jobs.
+  .get('/runs', async (c) => c.json(await listRuns(c.get('auth'), parseFilters(new URL(c.req.url).searchParams))))
+  .get('/runs/summary', async (c) => c.json(await runsSummary(c.get('auth'), parseFilters(new URL(c.req.url).searchParams))))
+  .get('/runs/facets', async (c) => c.json(await runsFacets(c.get('auth'), parseFilters(new URL(c.req.url).searchParams))))
+  .get('/runs/:id', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isSafeInteger(id) || id <= 0) return c.json({ error: 'the run id is a positive integer', code: 'bad_request' }, 400);
+    const d = await runDetail(c.get('auth'), id);
+    return d ? c.json(d) : c.json({ error: 'run not found', code: 'not_found' }, 404);
+  })
+
+  .get('/performance', async (c) => {
+    const range = c.req.query('range') ?? '7d';
+    if (!isRange(range)) return c.json({ error: 'range is one of 1d, 7d, 30d', code: 'bad_request' }, 400);
+    return c.json(await performance(c.get('auth').orgId, range));
   })
 
   .patch('/repos/:owner/:repo', async (c) => {

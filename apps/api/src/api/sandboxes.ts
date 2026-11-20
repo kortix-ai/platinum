@@ -40,6 +40,7 @@ import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxAct
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
+import { forgetRoute } from '../sandboxProxy';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
@@ -2587,6 +2588,8 @@ async function exposePorts(
     }).where(eq(sandboxes.id, sbxId));
     return out;
   });
+  // Committed: a new port or a public/private flip is what the preview proxy serves from now on.
+  forgetRoute(sbxId);
   return { ports: written, unchanged: false };
 }
 
@@ -11924,6 +11927,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                   ))
            )`,
     }).where(eq(sandboxes.id, id)).returning({ exposedPorts: sandboxes.exposedPorts });
+    // Committed: no token of the old generation may pass a route cached before this.
+    forgetRoute(id);
     await audit(auth, 'sandbox.unexpose', id, c);
     refreshTcpIngress();
     return c.json({ ok: true, id, port, remaining: revoked?.exposedPorts ?? [] });

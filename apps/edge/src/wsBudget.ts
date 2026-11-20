@@ -14,7 +14,7 @@
  * other socket is touched, and nothing waits (a queue is state a flood fills).
  *
  * Defaults: 512 MiB per sandbox, 4 GiB per process (PT_EDGE_WS_BUDGET_PER_SANDBOX_BYTES,
- * PT_EDGE_WS_BUDGET_BYTES), each socket still capped at one 16 MiB message.
+ * PT_EDGE_WS_BUDGET_BYTES), each socket still capped at one 128 MiB guest message.
  * A healthy socket holds ~0: messages pass straight through, and a socket
  * only holds bytes while one side is slower than the other.
  *

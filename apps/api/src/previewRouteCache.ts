@@ -41,6 +41,12 @@ export const routeShortId = (sbxId: string) => sbxId.replace(/^sbx_/i, '').toLow
 /** Take this before a route read begins and hand it to cacheRoute. */
 export function routeReadSeq(): number { return forgets; }
 
+/** Whether the sandbox was forgotten after `readSeq` (routeReadSeq() taken before a read began). */
+export function forgottenSince(shortId: string, readSeq: number): boolean {
+  const forgot = forgottenAt.get(shortId);
+  return forgot !== undefined && forgot.seq > readSeq;
+}
+
 /**
  * Cache a route read. With `readSeq` (routeReadSeq() taken before the read
  * began), the read is dropped when the sandbox was forgotten after that: it may

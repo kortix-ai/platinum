@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { cfgJson, cfgString } from './config';
 
 // The models /v1/inference serves by name, and the upstream chain behind each.
 //
@@ -292,7 +293,70 @@ export function audioModel(id: unknown, kind: AudioModel['kind']): AudioModel | 
 const BY_ID = new Map(INFERENCE_MODELS.map((m) => [m.id, m] as const));
 
 export function inferenceModel(id: unknown): InferenceModel | undefined {
-  return typeof id === 'string' ? BY_ID.get(id) : undefined;
+  return typeof id === 'string' ? (BY_ID.get(id) ?? prototypes().get(id)?.model) : undefined;
+}
+
+/** Every named chat model: the ones in code, then the prototypes registered in app_config. */
+export function namedInferenceModels(): InferenceModel[] {
+  return [...INFERENCE_MODELS, ...[...prototypes().values()].map((p) => p.model)];
+}
+
+// ── Prototype models: registered live, not in code ──────────────────────────
+// A model on one of our GPU boxes can be tried without a code change or a
+// deploy: an admin adds it to app_config `inference.prototype_models` (config.ts
+// validatePrototypeModels) and grants it to an org (org_overrides
+// inferenceModels). Every node picks it up on its next config refresh.
+//   - Always private: listed and served only to the orgs granted it.
+//   - Never shadows a code model: an entry with a code model's id is ignored.
+//   - Its own box is the first step. `fallback` (a code model) puts that
+//     model's vendor chain behind it for overflow and box failures; without one
+//     the box is its only upstream, so the vendor-count rule
+//     (MIN_VENDORS_PER_MODEL) covers code models only.
+//   - The box authenticates with inference.prototype_key (a secret config key,
+//     redacted and never audited; PT_INFERENCE_PROTO_KEY is its default), one
+//     bearer for every prototype box, sent to no other upstream.
+type PrototypeConfig = {
+  id: string; name: string; url: string; model: string; capacity: number; contextLength: number; maxOutputTokens: number;
+  price: { input: number; cachedInput: number; output: number };
+  cost?: { input?: number; cachedInput?: number; output?: number };
+  fallback?: string; vision?: boolean;
+};
+type Prototype = { model: InferenceModel; step: SelfStep };
+let protoCache: { value: unknown; key: string; raw: string; byId: Map<string, Prototype> } | null = null;
+
+/** The registered prototypes. Hot path (every request): one identity check while the config is unchanged. */
+function prototypes(): Map<string, Prototype> {
+  const value = cfgJson<PrototypeConfig[]>('inference.prototype_models');
+  const key = cfgString('inference.prototype_key');
+  if (protoCache && protoCache.value === value && protoCache.key === key) return protoCache.byId;
+  // A config refresh hands over a new but equal object: keep the built map (and log nothing) unless it changed.
+  const raw = JSON.stringify(value ?? []);
+  if (protoCache && protoCache.raw === raw && protoCache.key === key) { protoCache.value = value; return protoCache.byId; }
+  const byId = new Map<string, Prototype>();
+  for (const p of Array.isArray(value) ? value : []) {
+    if (BY_ID.has(p.id)) {
+      console.error(`[inference] prototype model ${p.id} has the id of a model in code; ignored`);
+      continue;
+    }
+    const fallback = p.fallback ? BY_ID.get(p.fallback) : undefined;
+    if (p.fallback && !fallback) console.error(`[inference] prototype model ${p.id}: fallback ${p.fallback} is not a model in code; its box serves it alone`);
+    const c = p.cost ?? {};
+    byId.set(p.id, {
+      step: {
+        upstream: 'self', name: `proto-${p.id}`, url: p.url.replace(/\/+$/, ''), key,
+        model: p.model, capacity: p.capacity, cost: price(c.input ?? 0, c.cachedInput ?? 0, c.output ?? 0),
+      },
+      model: {
+        id: p.id, name: p.name, contextLength: p.contextLength, maxOutputTokens: p.maxOutputTokens, vision: p.vision === true,
+        reasoningEfforts: [], price: price(p.price.input, p.price.cachedInput, p.price.output),
+        chain: fallback ? fallback.chain : [], private: true,
+        // Listed as zero-data-retention unless its fallback's vendors are not (the box itself must not log prompts).
+        ...(fallback?.zdr === false ? { zdr: false } : {}),
+      },
+    });
+  }
+  protoCache = { value, key, raw, byId };
+  return byId;
 }
 
 const UPSTREAM_DEFAULT_URL: Record<UpstreamName, string> = {
@@ -387,8 +451,13 @@ export function selfUpstreams(): SelfConfig[] {
   return parsed;
 }
 
-/** The own-GPU steps that serve `modelId`. */
+/** The own-GPU steps that serve `modelId`: a prototype's own box first, then the configured boxes. */
 export function selfSteps(modelId: string): SelfStep[] {
+  const proto = prototypes().get(modelId)?.step;
+  return [...(proto ? [proto] : []), ...configuredSelfSteps(modelId)];
+}
+
+function configuredSelfSteps(modelId: string): SelfStep[] {
   return selfUpstreams().filter((b) => typeof b.models[modelId] === 'string').map((b) => {
     const c = b.cost?.[modelId] ?? {};
     return {
@@ -425,7 +494,7 @@ export function acquireSlot(label: string, capacity?: number): (() => void) | nu
 export function capacitySnapshot(): Array<{ upstream: string } & Load> {
   return [...loads].map(([upstream, l]) => ({ upstream, ...l }));
 }
-export function __resetCapacityForTest(): void { loads.clear(); selfCache = null; }
+export function __resetCapacityForTest(): void { loads.clear(); selfCache = null; protoCache = null; }
 
 // Derive the upstream prompt-cache / affinity session id, SERVER-SIDE.
 //

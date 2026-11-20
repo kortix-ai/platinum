@@ -1,6 +1,6 @@
 {
   "id": "24357820-b7cd-49c8-8628-092db4bd9a2f",
-  "prevId": "8b3d8557-0d18-4a56-b160-c89e7034ee59",
+  "prevId": "92c27e2b-e46c-4ad4-8161-271774641b6a",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -13897,6 +13897,12 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "job_id": {
+          "name": "job_id",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {

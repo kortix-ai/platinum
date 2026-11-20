@@ -14,6 +14,7 @@ import { edgeVerdict } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { gatePreviewRequest } from './previewGate';
 import { makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
+import { PREVIEW_WS_SERVE_LIMITS } from './guestWebSocket';
 import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
 import { forwardViaRawSocket, suspendServerIdleTimeout, EDGE_RESPONSE_HEAD_TIMEOUT_MS, EDGE_RESPONSE_IDLE_MS, EDGE_DRAIN_IDLE_TIMEOUT_S } from './rawHttpForward';
@@ -719,7 +720,8 @@ const server = Bun.serve<WSData>({
   },
 
   // The WebSocket proxy: apps/edge/src/wsProxy.ts, claimed in wsProxy.test.ts.
-  websocket: makeWsProxyHandlers({ pendingBufferBytes: PENDING_BUFFER_BYTES }),
+  // Client message size and send buffer: guestWebSocket.ts (PREVIEW_WS_SERVE_LIMITS).
+  websocket: { ...makeWsProxyHandlers({ pendingBufferBytes: PENDING_BUFFER_BYTES }), ...PREVIEW_WS_SERVE_LIMITS },
 });
 
 type Rejudged = { ok: true; route: Route; justWoke: boolean } | { ok: false; response: Response };

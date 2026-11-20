@@ -187,6 +187,9 @@ export const runnerSpawnFailures = pgTable('runner_spawn_failures', {
   sandboxId: text('sandbox_id'),
   attempts: integer('attempts').notNull(),
   reason: text('reason').notNull(),
+  // The queued job a label refusal is about (a label the org cannot run is
+  // recorded once per job); null for a spawn that failed.
+  jobId: big('job_id'),
 }, (t) => ({
   orgFailed: index('runner_spawn_failures_org_failed_idx').on(t.orgId, t.failedAt.desc()),
 }));

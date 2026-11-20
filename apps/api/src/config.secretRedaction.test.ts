@@ -9,6 +9,7 @@ import { REGISTRY, effectiveConfig, isSecretKey, redactConfigValue } from './con
 const SECRET_KEYS = [
   'github.app_private_key', 'github.app_client_secret', 'github.webhook_secret',
   'runners.github_app_private_key', 'runners.github_app_client_secret', 'runners.github_app_webhook_secret',
+  'inference.prototype_key',
 ];
 
 describe('secret config redaction', () => {
