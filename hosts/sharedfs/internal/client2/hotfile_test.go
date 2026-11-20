@@ -20,8 +20,8 @@ import (
 // clients publish the rest themselves, under the same guarantees.
 func TestAppendManyWritersExactlyOnce(t *testing.T) {
 	_, _, mk := realPair(t, func(c *metad.Config) {})
-	cs := []*Client{mk("h0"), mk("h1"), mk("h2")}
-	cs[2].cfg.ReqTimeout = 400 * time.Millisecond
+	// h2's timeout is set before Start: the client's loops read it from then on.
+	cs := []*Client{mk("h0"), mk("h1"), mkWith(t, mk, "h2", func(c *Config) { c.ReqTimeout = 400 * time.Millisecond })}
 	f, _, e := cs[0].Create(wire2.RootIno, "log", 0o644, false, false)
 	if e != 0 {
 		t.Fatal(e)

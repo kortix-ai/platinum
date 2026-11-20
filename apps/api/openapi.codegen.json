@@ -5213,7 +5213,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Any of name, sync_mode and durability, in one update (vol/service.ts updateVolume). An empty body is a 400.",
+                "description": "Any of name, sync_mode and durability, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400.",
                 "minProperties": 1,
                 "properties": {
                   "name": {
@@ -5226,7 +5226,7 @@
                       "drive",
                       "git"
                     ],
-                    "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk."
+                    "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is \"drive\", and a volume made before in \"git\" keeps it until it is converted; GET says which."
                   },
                   "durability": {
                     "type": "string",
@@ -5289,7 +5289,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Open the volume named in the path, or create it. A sync_mode that differs from an existing volume's is a 409 sync_mode_mismatch; omit it to open whatever exists.",
+                "description": "Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume's is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has.",
                 "properties": {
                   "sync_mode": {
                     "type": "string",
@@ -5297,7 +5297,7 @@
                       "drive",
                       "git"
                     ],
-                    "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk."
+                    "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is \"drive\", and a volume made before in \"git\" keeps it until it is converted; GET says which."
                   }
                 }
               }
@@ -8041,7 +8041,7 @@
                       "drive",
                       "git"
                     ],
-                    "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk."
+                    "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is \"drive\", and a volume made before in \"git\" keeps it until it is converted; GET says which."
                   },
                   "type": {
                     "type": "string",
@@ -8049,7 +8049,7 @@
                       "sharedfs",
                       "block"
                     ],
-                    "description": "The volume type, fixed at create. Default sharedfs (503 sharedfs_unavailable when no host serves shared volumes; never block instead); block when only sync_mode is given."
+                    "description": "The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit \"sharedfs\" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead."
                   },
                   "region": {
                     "type": "string",

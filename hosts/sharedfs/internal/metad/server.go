@@ -21,6 +21,7 @@
 package metad
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -246,7 +247,14 @@ func (s *Server) Close() {
 		ln.Close()
 	}
 	if s.httpSrv != nil {
-		s.httpSrv.Close()
+		// Let a chunk PUT in flight finish its file before Close returns, so
+		// nothing lands in the chunk dir after it (bounded: a stuck handler
+		// is then cut off as before).
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if s.httpSrv.Shutdown(ctx) != nil {
+			s.httpSrv.Close()
+		}
+		cancel()
 	}
 	s.conns.Range(func(k, _ any) bool { k.(net.Conn).Close(); return true })
 }

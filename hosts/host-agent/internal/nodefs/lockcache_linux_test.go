@@ -52,7 +52,7 @@ func TestLockGrantDropsPagesAnotherWriterChanged(t *testing.T) {
 	}
 	lock(unix.F_UNLCK)
 
-	time.Sleep(20 * time.Millisecond) // a later clock tick than the unlock
+	time.Sleep(20 * time.Millisecond)            // a later clock tick than the unlock
 	hf, err := os.OpenFile(host, os.O_WRONLY, 0) // in place: same size
 	if err != nil {
 		t.Fatal(err)
