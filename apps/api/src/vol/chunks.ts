@@ -276,11 +276,10 @@ export async function hostConverting(hostId: string, volumeId: string): Promise<
  */
 export const CLOSED_MOUNT_CATALOG_GRACE_MIN = 30;
 
-/** The host mounts the volume (or closed its mount within the grace), holds a node replica of it or is its gateway. */
+/** The host mounts the volume (or closed its mount within the grace) or is its gateway. */
 const holdsSql = (s: ChunkServes) => dsql`(v.gateway_host_id = ${s.hostId}
   OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${s.volumeId} AND m.host_id = ${s.hostId}
-    AND (m.unmounted_at IS NULL OR (v.deleted_at IS NULL AND m.unmounted_at > now() - interval '1 minute' * ${CLOSED_MOUNT_CATALOG_GRACE_MIN}::int)))
-  OR EXISTS (SELECT 1 FROM volume_node_replicas r WHERE r.volume_id = ${s.volumeId} AND r.host_id = ${s.hostId} AND r.closed_at IS NULL))`;
+    AND (m.unmounted_at IS NULL OR (v.deleted_at IS NULL AND m.unmounted_at > now() - interval '1 minute' * ${CLOSED_MOUNT_CATALOG_GRACE_MIN}::int))))`;
 
 const servedSql = (orgId: string, s: ChunkServes) => dsql`EXISTS (
   SELECT 1 FROM volumes v WHERE v.id = ${s.volumeId} AND v.org_id = ${orgId}

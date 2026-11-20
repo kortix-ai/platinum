@@ -109,7 +109,9 @@ func openEpoch(dir string, id int, size int64) (*epoch, error) {
 	if err != nil {
 		return nil, err
 	}
-	if st, err := f.Stat(); err != nil || st.Size() != size {
+	st, err := f.Stat()
+	fresh := err == nil && st.Size() == 0
+	if err != nil || st.Size() != size {
 		if err := f.Truncate(size); err != nil {
 			f.Close()
 			return nil, err
@@ -118,6 +120,11 @@ func openEpoch(dir string, id int, size int64) (*epoch, error) {
 	bm, err := openBitmap(bp, size/BlockSize)
 	if err != nil {
 		f.Close()
+		if fresh {
+			// A new epoch whose bitmap the disk could not hold: its overlay,
+			// which nothing wrote, goes with it.
+			_ = os.Remove(op)
+		}
 		return nil, err
 	}
 	e := &epoch{id: id, ovl: f, bm: bm}

@@ -623,9 +623,25 @@ func (v *Volume) snapStamp(name string) ([]byte, error) {
 
 // ---------------- GC ----------------
 
-// StampAtAge converts "keep this long" into a versionstamp cutoff, using the
-// store's version clock (FDB versions advance ≈1e6 per second).
+// stampClock: a store whose stamps are not a clock and that records when
+// each was current instead (PostgreSQL: kv_pgclock.go).
+type stampClock interface {
+	StampAt(ns int64) ([]byte, error)
+}
+
+// clockMarker: a store whose clock a running metad has to mark.
+type clockMarker interface {
+	StartClock(quit <-chan struct{})
+}
+
+// StampAtAge converts "keep this long" into a versionstamp cutoff: no write
+// younger than age has a stamp at or below it. A store with a stamp clock
+// answers from its marks; otherwise the version clock is used (FDB versions
+// advance ≈1e6 per second).
 func StampAtAge(kv KV, age time.Duration) ([]byte, error) {
+	if sc, ok := kv.(stampClock); ok {
+		return sc.StampAt(time.Now().Add(-age).UnixNano())
+	}
 	rv, err := kv.ReadVersion()
 	if err != nil {
 		return nil, err

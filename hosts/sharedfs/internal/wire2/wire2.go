@@ -31,7 +31,24 @@ const (
 	FEvents  byte = 25 // metad → client: Events
 	FResync  byte = 26 // metad → client: stream gap; drop caches, revalidate
 	FError   byte = 27
+	// FCred (client → metad): Cred, a fresh credential for the session
+	// (sent only to a metad whose HelloOK carried Access). metad answers
+	// FCredOK, or FError and closes when it refuses it.
+	FCred   byte = 29
+	FCredOK byte = 30 // metad → client: Access (the session's scope now)
 )
+
+// Cred: an in-band credential refresh.
+type Cred struct {
+	Cred string `json:"cred"`
+}
+
+// Access: the scope metad holds a session to (package access).
+type Access struct {
+	Mode  string `json:"m"`   // "ro" | "rw"
+	Exp   int64  `json:"exp"` // unix s: metad ends the session then unless refreshed
+	Nonce string `json:"n"`   // the credential's nonce
+}
 
 type Hello struct {
 	Volume    string `json:"volume"`
@@ -58,6 +75,10 @@ type Hello struct {
 	All          bool     `json:"all,omitempty"`
 	Interest     []uint64 `json:"interest,omitempty"`      // cached records
 	InterestDirs []uint64 `json:"interest_dirs,omitempty"` // dirs with cached dentries/listings
+	// Cred: the control plane's credential scoping this client's host to
+	// Volume (package access). A metad that checks credentials refuses a
+	// hello without one, or with one for another host or volume.
+	Cred string `json:"cred,omitempty"`
 }
 
 type HelloOK struct {
@@ -71,6 +92,10 @@ type HelloOK struct {
 	// (a catch-up read of the log) do not widen that set, so such a client
 	// must not catch up by diff: it drops its caches instead.
 	Filtered bool `json:"flt,omitempty"`
+	// Access: metad checked the hello's credential and holds the session to
+	// this scope; the client refreshes it with FCred before Exp. Absent: no
+	// credential was checked (FCred must not be sent).
+	Access *Access `json:"acc,omitempty"`
 }
 
 // Inode is the attribute record (FDB ("i", ino)). Inline holds file bytes when
@@ -140,6 +165,9 @@ const (
 	OGetChunks = "getchunks" // Ino, Ver, From, Limit → Chunks (sha hex) for that version
 	OAllocInos = "allocinos" // → First (reserve [First, First+InoRange))
 	OStatfs    = "statfs"
+	// OQuota: QUsed, QWant → Quota: a byte budget for this client to grow
+	// files with (metad/quota.go).
+	OQuota = "quota"
 )
 
 // Setattr mask bits.
@@ -209,10 +237,19 @@ type Req struct {
 	// fetches only the leaves whose names changed.
 	Leaves bool `json:"lv,omitempty"`
 	Limit  int  `json:"lim,omitempty"`
+	// Done (ORenew): no request of this client epoch with an id below it
+	// will be sent again, so metad may trim their idempotency records
+	// (client2/opdone.go, metad TrimOps). 0 = not given (older clients).
+	Done uint64 `json:"dn,omitempty"`
 	// WallNs: client wall clock at capture (bench: visibility latency).
 	WallNs  int64  `json:"w,omitempty"`
 	DataLen int    `json:"dl,omitempty"`
 	Data    []byte `json:"-"` // payload
+	// OQuota (metad/quota.go): QUsed = the growth this client has consumed
+	// in total (a counter it never lowers), QWant = the bytes more it asks
+	// to be able to grow.
+	QUsed int64 `json:"qu,omitempty"`
+	QWant int64 `json:"qw,omitempty"`
 }
 
 // Errno values carried in Resp.Errno (Linux numbering).
@@ -270,6 +307,7 @@ type Resp struct {
 	// applied the stream through At (client2/proof.go).
 	At      string  `json:"at,omitempty"`
 	Statfs  *Statfs `json:"sf,omitempty"`
+	Quota   *Quota  `json:"qt,omitempty"` // OQuota
 	Xattrs  []Xattr `json:"xa,omitempty"` // OGetxattrs (posix.go)
 	DataLen int     `json:"dl,omitempty"`
 	Data    []byte  `json:"-"`
@@ -278,6 +316,19 @@ type Resp struct {
 type Statfs struct {
 	Files int64 `json:"files"`
 	Bytes int64 `json:"bytes"`
+	// Max: the volume's byte quota (0 = none set): statfs reports it as the
+	// file system's size.
+	Max int64 `json:"max,omitempty"`
+}
+
+// Quota answers OQuota. Max == 0: the volume has no byte quota (the client
+// stops counting until it asks again). Otherwise the client may grow files
+// until its consumed counter reaches Grant, for TTLMs from the request.
+type Quota struct {
+	Max   int64 `json:"max,omitempty"`
+	Used  int64 `json:"used"`  // the volume's logical bytes
+	Grant int64 `json:"grant"` // the client's limit on its consumed counter
+	TTLMs int64 `json:"ttl,omitempty"`
 }
 
 // Event kinds (stream). One per committed mutation, in versionstamp order.

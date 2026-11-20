@@ -842,7 +842,7 @@ class Share(Enum):
 
 class ShareEffective(Enum):
     """
-    The share mode the mount actually runs.
+    What the mount runs: "node" for a sharedfs volume (shared), "private" for a block volume (its own disk).
     """
     node = 'node'
     private = 'private'
@@ -876,8 +876,8 @@ class VolumeMount(BaseModel):
     unflushed: bool | None = None
     error: str | None = Field(None, description='Why the mount could not last catch up, commit or pull; null when the last attempt worked.')
     share: Share | None = Field(None, description='The share mode the attach asked for ("private" when it named none).')
-    share_effective: ShareEffective | None = Field(None, description='The share mode the mount actually runs.')
-    share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise.')
+    share_effective: ShareEffective | None = Field(None, description='What the mount runs: "node" for a sharedfs volume (shared), "private" for a block volume (its own disk).')
+    share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private: "block_private" (a block volume mount is always private). Mounts made earlier may show an older reason. null otherwise.')
     stale: bool | None = Field(None, description="The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.")
     durability: Durability | None = Field(None, description='When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume\'s durability reaches a running mount at its next start.')
     durability_fallback_reason: str | None = Field(None, description='Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume\'s single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise.')
@@ -913,7 +913,7 @@ class VolumeTag(BaseModel):
 
 class Share1(Enum):
     """
-    Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
+    Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.
     """
     node = 'node'
     private = 'private'
@@ -921,7 +921,7 @@ class Share1(Enum):
 
 class ShareFallback(Enum):
     """
-    What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.
+    Accepted for compatibility and ignored.
     """
     refuse = 'refuse'
     private = 'private'
@@ -932,11 +932,11 @@ class SandboxVolumeSpec(BaseModel):
     read_only: bool | None = False
     subdir: str | None = Field(None, description='Mount only this directory of the volume; created if missing. "/" or empty = the whole volume.')
     ref: str | None = Field(None, description='Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume.')
-    exclusive: bool | None = Field(False, description='Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session\'s writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.')
+    exclusive: bool | None = Field(False, description="Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref). Map form only.")
     delete_with_sandbox: bool | None = Field(False, description='With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is.')
     required: bool | None = Field(True, description='false: the mount never fails the create (or attach). When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume\'s head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.')
-    share: Share1 | None = Field('private', description='Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.')
-    share_fallback: ShareFallback | None = Field(None, description='What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.')
+    share: Share1 | None = Field('private', description='Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.')
+    share_fallback: ShareFallback | None = Field(None, description='Accepted for compatibility and ignored.')
 
 
 class ApiError(BaseModel):

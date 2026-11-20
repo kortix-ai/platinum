@@ -31,7 +31,7 @@ const actor = `mounted_identity_actor_${process.pid}`;
 let volume = '';
 const fp = 'b'.repeat(64);
 const templateName = `mounted-identity-${process.pid}`;
-const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED, K.VOL_NODE_SHARE];
+const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED];
 let saved: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role, orgId: org, scopes: undefined, apiKeyId: actor }); await next(); });
@@ -40,7 +40,10 @@ app.onError((e, c) => c.json({ error: String(e) }, 500));
 const name = () => `plain-${process.pid}-${++seq}`;
 const create = (n = name(), extra: Record<string, unknown> = {}, key?: string | null, suffix = '') => app.request('/v1/sandboxes' + suffix, {
   method: 'POST', headers: { 'content-type': 'application/json', ...(key === null ? {} : { 'idempotency-key': key ?? n }) },
-  body: JSON.stringify({ template: templateName, name: n, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, volumes: { '/a': { volume }, '/b': { volume } }, ...extra }),
+  // These adversaries exercise the concrete-host external gates. Plain
+  // required mounts now use the terminal plan; explicit private keeps this
+  // fixture on the ordinary path (required-private-plan covers the new one).
+  body: JSON.stringify({ template: templateName, name: n, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, volumes: { '/a': { volume, share: 'private' }, '/b': { volume, share: 'private' } }, ...extra }),
 });
 async function counts() {
   const [r] = await pg`SELECT
@@ -88,7 +91,7 @@ beforeAll(async () => {
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volume}`;
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
   await setConfig(K.ORG_OVERRIDES, { ...(saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000 } }, 'key-overlap-test');
-  for (const key of keys.filter((k) => k !== K.ORG_OVERRIDES)) await setConfig(key, key !== K.BILLING_ENFORCED && key !== K.VOL_NODE_SHARE, 'key-overlap-test');
+  for (const key of keys.filter((k) => k !== K.ORG_OVERRIDES)) await setConfig(key, key !== K.BILLING_ENFORCED, 'key-overlap-test');
 });
 afterAll(async () => {
   if (!DB_READY) return pg.end();

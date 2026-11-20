@@ -30,6 +30,10 @@ import { capBytes, capList, capStrings, truncationNote, utf8Window, MAX_TEXT_BYT
 import {
   DefaultSandboxManager, DEFAULT_TAG, EPHEMERAL_ARCHIVE_DAYS, EPHEMERAL_DELETE_DAYS,
 } from './defaultSandbox.js';
+import { registerBrowserTools } from './browserTools.js';
+import { BrowserPool, defaultBrowserPool } from './browserPool.js';
+export { BrowserPool };
+export type { CdpRoute } from './browserPool.js';
 
 export const VERSION = '0.3.0';
 
@@ -80,6 +84,10 @@ export interface BuildServerOpts {
   /** Allow sandbox_expose with public:true (default false → private tokenized
    *  URLs only). */
   allowPublicExpose?: boolean;
+  /** Where the browser tools keep their CDP connections. Default: one pool per
+   *  process, shared by every server built in it; entries are keyed by the
+   *  client's API URL + key, so callers never share a connection. */
+  browserPool?: BrowserPool;
 }
 
 /** Wrap fetch so every control-plane call is attributable to the MCP surface
@@ -1917,7 +1925,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     inputSchema: {
       name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
       type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs (default): one live file system, no commits. block: a copy per mount, shared by commits.'),
-      sync_mode: z.enum(['drive', 'git']).optional().describe('Block volumes only. drive (default): mounts sync on their own. git: mounts change only on commit and pull.'),
+      sync_mode: z.enum(['drive', 'git']).optional().describe('Accepted and ignored: every new block volume is drive (mounts sync on their own). Naming it asks for a block volume.'),
     },
     outputSchema: { id: z.string(), name: z.string(), type: z.string(), sync_mode: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
@@ -2251,6 +2259,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       };
     } catch (e) { return e instanceof MountMissing ? errText(e.message) : toolError(e, id); }
   });
+
+  // ═══ Browsers ════════════════════════════════════════════════════════════
+  // See browserTools.ts. A browser is not the confined sandbox, so none of these
+  // register under --confine-sandbox (the same rule as the volume tools).
+  if (!confined) {
+    registerBrowserTools(server, client, { can: enabled, pool: opts.browserPool ?? defaultBrowserPool });
+  }
 
   return server;
 }

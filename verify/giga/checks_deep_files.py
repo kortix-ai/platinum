@@ -59,6 +59,7 @@ def _http(ctx, method, path, data=None, headers=None, timeout=60, auth=True, js=
     if auth:
         h["Authorization"] = f"Bearer {ctx.t.key}"
     for attempt in range(attempts):
+        transport_reason = None
         req = urllib.request.Request(ctx.t.api + path, data=data, method=method, headers=h)
         t0 = clock()
         attempt_timeout = core.request_timeout(ctx, method, timeout, guard=_guard)
@@ -89,6 +90,7 @@ def _http(ctx, method, path, data=None, headers=None, timeout=60, auth=True, js=
                 kind = "timeout" if isinstance(reason, TimeoutError) else "transport"
                 raise FileRequestFailure(f"{method} {path.split('?')[0]}: {type(e).__name__}: {e}",
                                          kind=kind, error_type=type(reason).__name__) from e
+            transport_reason = getattr(e, "reason", e)
             code, body, hd = 0, str(e).encode()[:300], {}
         finally:
             if _observe is not None:
@@ -97,9 +99,24 @@ def _http(ctx, method, path, data=None, headers=None, timeout=60, auth=True, js=
         if code in (429, 503) and attempt + 1 < attempts:
             core.request_pause(ctx, 1.5 * (attempt + 1), guard=_guard)
             continue
+        if attempt + 1 < attempts and _refused_before_read(method, data, transport_reason):
+            core.request_pause(ctx, 1.5 * (attempt + 1), guard=_guard)
+            continue
         break
     ctx.calls.append((method.upper(), path.split("?")[0], code))
     return code, body, hd, ms
+
+
+def _refused_before_read(method, data, reason):
+    """A PUT whose body send broke: the server answered (a limiter's 429) and closed before it read
+    the body, so the client sees a broken pipe or a reset instead of the 429. Lane 2026-11-19: the
+    16 MiB atomic upload of files.deep.atomic_writes got 429 in 205 ms from the CP while the org's
+    parallel creates spent its write budget, and failed two PR heads as HTTP 0. The body never
+    arrived whole, and the route writes only a complete, length-checked spool, so nothing was
+    written: it is retried like the 429 it was. A PUT of the same bytes to the same path is
+    idempotent either way."""
+    return (method.upper() == "PUT" and data is not None
+            and isinstance(reason, (BrokenPipeError, ConnectionResetError)))
 
 
 def _j(body):

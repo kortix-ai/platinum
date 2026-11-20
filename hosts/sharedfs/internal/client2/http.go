@@ -34,7 +34,12 @@ type store struct {
 	lastPut       atomic.Int64 // unix ns of the last chunk PUT that succeeded (progressCtx)
 }
 
-func newStore(addr, vol string) *store {
+// newStore: addr is a comma list of chunk HTTP addresses, one per metad in
+// the same order as the ops list. A client starts on the metad its ops
+// connection starts on (wire.StartIndex of its id), so clients spread over
+// the metads instead of all writing chunks to the first; the others follow
+// in list order as fallbacks.
+func newStore(addr, vol, id string) *store {
 	var bases []string
 	for _, a := range wire.Addrs(addr) {
 		if !strings.HasPrefix(a, "http") {
@@ -44,6 +49,9 @@ func newStore(addr, vol string) *store {
 	}
 	if len(bases) == 0 {
 		bases = []string{"http://" + addr}
+	}
+	if i := wire.StartIndex(id, len(bases)); i > 0 {
+		bases = append(append([]string{}, bases[i:]...), bases[:i]...)
 	}
 	tr := &http.Transport{MaxIdleConnsPerHost: 64, MaxConnsPerHost: 64, IdleConnTimeout: 90 * time.Second}
 	return &store{base: bases[0], alt: bases[1:], vol: vol, hc: &http.Client{Transport: tr, Timeout: 120 * time.Second}}

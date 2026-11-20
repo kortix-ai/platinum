@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
@@ -354,8 +355,11 @@ var OpRetain = 5 * time.Minute
 // lease batch is retried for as long as its holder is cut off, and replayed
 // from its journal at the holder's next start, however late (sticky leases:
 // the lease row survives until another client changes the subtree); with
-// the record gone the replay would apply the batch a second time. Returns
-// the number deleted.
+// the record gone the replay would apply the batch a second time. So they
+// are kept unless the holder said, with its renew, that it will not send
+// that id again: an id below the holder's Done ("opdone", cid, ep;
+// client2/opdone.go) is trimmed like any other. A holder that never sent
+// Done (an older client) keeps all its records. Returns the number deleted.
 func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 	k, err := volKeys(kv, prefix, vol, false)
 	if err != nil {
@@ -371,28 +375,48 @@ func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 		}
 	}
 	opP := cat(k.p, pack("op"))
-	leased := map[string]bool{} // cid\x00ep → has a lease row
+	type holder struct {
+		leased bool
+		done   uint64 // the client's Done: no id below it is sent again (0: unknown)
+	}
+	holders := map[string]holder{} // cid\x00ep
+	holderOf := func(cid, ep string) holder {
+		hk := cid + "\x00" + ep
+		if h, ok := holders[hk]; ok {
+			return h
+		}
+		r, err := kv.Read(func(tx Tx) (any, error) {
+			b, e := prefixRange(k.lbyPrefix(cid, ep))
+			h := holder{leased: len(mustRange(tx.GetRange(b, e, 1))) > 0}
+			if h.leased {
+				h.done = uint64(leInt(must(tx.Get(k.opDone(cid, ep)))))
+			}
+			return h, nil
+		})
+		h := holder{leased: true} // unreadable: keep
+		if err == nil {
+			h = r.(holder)
+		}
+		holders[hk] = h
+		return h
+	}
 	holds := func(key []byte) bool {
 		cid, rest, err := decodeStr(key[len(opP):])
 		if err != nil {
 			return true // unknown layout: keep
 		}
-		ep, _, err := decodeStr(rest)
+		ep, rest, err := decodeStr(rest)
 		if err != nil {
 			return true
 		}
-		parts := [2]string{cid, ep}
-		id := cid + "\x00" + ep
-		if v, ok := leased[id]; ok {
-			return v
+		h := holderOf(cid, ep)
+		if !h.leased {
+			return false
 		}
-		r, err := kv.Read(func(tx Tx) (any, error) {
-			b, e := prefixRange(k.lbyPrefix(parts[0], parts[1]))
-			return len(mustRange(tx.GetRange(b, e, 1))) > 0, nil
-		})
-		v := err != nil || r.(bool)
-		leased[id] = v
-		return v
+		// a lease holder's record is kept unless the holder said it will
+		// never send that id again (client2/opdone.go)
+		id, _, err := decodeInt(rest)
+		return err != nil || h.done == 0 || id >= h.done
 	}
 	lo, hi := prefixRange(opP)
 	var n int64
@@ -420,6 +444,13 @@ func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 			n += int64(len(del))
 		}
 		if len(kvs) < 5000 {
+			// a client with no lease left needs no Done any more
+			for hk, h := range holders {
+				if !h.leased {
+					cid, ep, _ := strings.Cut(hk, "\x00")
+					kv.Update(func(tx Tx) (any, error) { tx.Clear(k.opDone(cid, ep)); return nil, nil })
+				}
+			}
 			return n, nil
 		}
 		lo = cat(kvs[len(kvs)-1].Key, []byte{0x00})

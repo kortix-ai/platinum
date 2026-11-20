@@ -13,6 +13,7 @@ This README is the only file here that is not a post.
    title: Fork a sandbox for every eval run          # required, at most 120 characters
    description: One or two sentences for the index, search results and link previews.   # required, at most 300
    date: 2026-11-18                                  # required, the publish day, YYYY-MM-DD
+   updated: 2026-12-02                               # optional, the day a refresh last changed it (on/after date)
    author: Jane Doe                                  # required, the byline
    tags: [snapshots, evals]                          # required, a list (may be empty: [])
    image: /blog/fork-a-sandbox-per-eval/cover.png    # optional, a file under apps/web/public

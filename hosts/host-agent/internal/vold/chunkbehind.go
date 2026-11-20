@@ -282,7 +282,9 @@ func (d *Daemon) diskFree() (int64, bool) {
 
 // statDataDisk reads a disk's size and the space left on it. A var: the
 // package's tests give every daemon a disk of their own (TestMain).
-var statDataDisk = func(dir string) (total, avail int64, err error) {
+var statDataDisk = statfsDisk
+
+func statfsDisk(dir string) (total, avail int64, err error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(dir, &st); err != nil {
 		return 0, 0, err

@@ -494,7 +494,10 @@ async function authenticateInner(token: string, lane: AuthLane, write = false, r
         prefetchSandboxStartOpening(req, key.orgId);
         prefetchSandboxListOpening(req, key.orgId, scopes.length ? scopes : ['*']);
         prefetchSandboxGetOpening(req, key.orgId);
-        prefetchSandboxCreateOpening(req, key.orgId, scopes.length ? scopes : ['*'], key.id);
+        prefetchSandboxCreateOpening(req, key.orgId, scopes.length ? scopes : ['*'], key.id, {
+          role: 'org', orgId: key.orgId, apiKeyId: key.id, userId: key.userId ?? undefined,
+          orgRole, scopes: scopes.length ? scopes : ['*'],
+        });
       }
       const [tombstoned] = await Promise.all([isOrgTombstoned(key.orgId), write ? getOrgSuspension(key.orgId) : null]);
       if (tombstoned) return null;

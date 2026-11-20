@@ -10,6 +10,8 @@ A runtime is the execution backend that runs a sandbox. The default runtime is `
 
 The response lists every registered runtime. A runtime with `status: planned` is registered but cannot boot yet. Create refuses it with `501`.
 
+A scoped [API key](api-keys.md) needs read on `sandboxes` to list runtimes. `sandboxes:read` is enough.
+
 ```ts
 const { runtimes } = await client.request("GET", "/v1/runtimes");
 ```

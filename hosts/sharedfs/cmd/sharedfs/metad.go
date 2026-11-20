@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/fileapi"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad"
 )
@@ -23,6 +25,7 @@ func init() {
 	register("metad-kvbytes", runMetadKV)
 	register("metad-gc", runMetadGC)
 	register("metad-sweep", runMetadSweep)
+	register("metad-stamp", runMetadStamp)
 }
 
 // runMetadSweep runs the S3 sweep once (metad runs it every -sweep-every on
@@ -57,6 +60,48 @@ func runMetadSweep(args []string) error {
 	b, _ := json.Marshal(st)
 	fmt.Printf("sweep %s dry=%v: %s\n", *prefix, *dry, b)
 	return err
+}
+
+// runMetadStamp converts a Postgres store from stamp mode xid to group
+// (kv_pgstamp.go). Stop every metad of the store first; start them again
+// without SFS_PG_STAMP (group is the default) after it reports applied.
+func runMetadStamp(args []string) error {
+	fs := flag.NewFlagSet("metad-stamp", flag.ExitOnError)
+	cluster := fs.String("cluster", os.Getenv("SFS_PG_DSN"), "pg DSN (default $SFS_PG_DSN)")
+	to := fs.String("to", "group", "target stamp mode (only group)")
+	apply := fs.Bool("apply", false, "convert (default: report what would be done, change nothing)")
+	fs.Parse(args)
+	if *to != "group" {
+		return fmt.Errorf("-to %q: only group is a target", *to)
+	}
+	if *cluster == "" {
+		return fmt.Errorf("-cluster (or $SFS_PG_DSN) required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	m, err := metad.PgMigrateStamp(ctx, *cluster, *apply)
+	if err != nil {
+		return err
+	}
+	from := m.From
+	if from == "" {
+		from = "empty"
+	}
+	how := "inferred"
+	if m.Recorded {
+		how = "recorded"
+	}
+	switch {
+	case m.From == "group":
+		fmt.Printf("stamp mode: group (%s), %d rows: nothing to do\n", how, m.Rows)
+	case m.From == "":
+		fmt.Printf("stamp mode: empty store: nothing to do (the first metad records group)\n")
+	case m.Applied:
+		fmt.Printf("stamp mode: %s (%s) -> group: applied; %d rows unchanged, heads=%d, sfs_stamp_g=%d\n", from, how, m.Rows, m.Head, m.StampG)
+	default:
+		fmt.Printf("stamp mode: %s (%s) -> group: dry run; would set heads=%d, sfs_stamp_g=%d over %d rows (rerun with -apply)\n", from, how, m.Head, m.StampG, m.Rows)
+	}
+	return nil
 }
 
 // runMetadGC trims MVCC history older than -keep, except versions pinned by
@@ -130,6 +175,8 @@ func runMetad(args []string) error {
 	fs.DurationVar(&cfg.SweepEvery, "sweep-every", 24*time.Hour, "run the S3 sweep this often (one metad of a prefix at a time; 0 = never)")
 	fs.DurationVar(&cfg.SweepTrash, "sweep-trash", 48*time.Hour, "the sweep's trash window")
 	reachSQL := fs.String("sweep-reach-sql", "", "the sweep also keeps the chunks this query returns on the metadata Postgres (one column: hex text or 32-byte bytea), e.g. retained snapshots'")
+	fs.DurationVar(&cfg.GCKeep, "gc-keep", 24*time.Hour, "scheduled history GC: keep this much history (0 = no scheduled GC); snapshots and forks keep what they read")
+	fs.DurationVar(&cfg.GCEvery, "gc-every", time.Hour, "scheduled history GC: one pass per this, across every metad of the store")
 	cacheMax := fs.String("cache-max", "0", "local chunk cache size (e.g. 200G; 0 = unbounded)")
 	filesAddr := fs.String("files", "", "serve the control plane's file API on this addr (\"\" = off); token from env SFS_FILES_TOKEN")
 	filesCache := fs.String("files-cache", "", "data cache of the file API's writers (default: <chunks>/../files-cache)")
@@ -141,11 +188,15 @@ func runMetad(args []string) error {
 		}
 		metad.RegisterReach("sql", metad.SQLReach(cfg.KVArg, *reachSQL))
 	}
+	// the secret shared with the control plane keys the host credentials
+	// (metad/access.go); "cred" in -allow makes them required
+	cfg.AccessSecret = os.Getenv("SFS_FILES_TOKEN")
 	var err error
 	if cfg.CacheMax, err = parseSize(*cacheMax); err != nil {
 		return err
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.Printf("metad %s", version)
 	if *filesAddr != "" {
 		if err := startFiles(cfg, *filesAddr, *filesCache); err != nil {
 			return err
@@ -164,7 +215,8 @@ func startFiles(cfg metad.Config, addr, cache string) error {
 	}
 	api, err := fileapi.New(fileapi.Config{
 		Metad: loopbackOf(cfg.Listen), MetadHTTP: loopbackOf(cfg.HTTP),
-		Token: os.Getenv("SFS_FILES_TOKEN"), Cache: cache,
+		Token: cfg.AccessSecret, Cache: cache,
+		Keys: access.NewKeyring(cfg.AccessSecret), RequireCred: metad.AllowRequiresCred(cfg.Allow),
 	})
 	if err != nil {
 		return err

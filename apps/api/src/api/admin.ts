@@ -2643,54 +2643,6 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // GET /internal/admin/vol/legacy: rows of the retired volume engines still
   // live (by type, driver and state). Gate the prod roll on it: every one is
   // either imported into a v1 volume and retired, or deliberately given up.
-  // POST /internal/admin/vol/node-share/drain {volume_id?, force?}: one pass
-  // of the node-share drain now (vol/nodeReplicas.ts reconcileNodeShareDrain).
-  // Without force it acts only while flags.vol_node_share_drain is on (the
-  // region leader runs the same pass every 15 s); force converts every live
-  // node attachment (of one volume) to private whatever the flag says.
-  .post('/vol/node-share/drain', async (c) => {
-    const body = z.object({ volume_id: z.string().min(1).max(64).optional(), force: z.boolean().default(false) })
-      .safeParse(await c.req.json().catch(() => ({})));
-    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
-    const { reconcileNodeShareDrain } = await import('../vol/nodeReplicas');
-    const out = await reconcileNodeShareDrain({ force: body.data.force, volumeId: body.data.volume_id });
-    const auth = c.get('auth');
-    await auditRaw({
-      orgId: null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.node_share.drain', resourceType: 'volume', resourceId: body.data.volume_id ?? '*',
-      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { force: body.data.force, ...out, actor_role: auth?.role ?? 'unknown' },
-    }, { sync: true });
-    return c.json(out);
-  })
-
-  // POST /internal/admin/vol/node-share/rebalance {volume_id?, dry_run?, force?}:
-  // one pass of the node-share rebalancer now (vol/nodeShareMove.ts
-  // rebalanceNodeShares, P7). Without force it acts only while
-  // flags.vol_node_share_rebalance is on; dry_run plans and moves nothing.
-  .post('/vol/node-share/rebalance', async (c) => {
-    const body = z.object({ volume_id: z.string().min(1).max(64).optional(), dry_run: z.boolean().default(false), force: z.boolean().default(false) })
-      .safeParse(await c.req.json().catch(() => ({})));
-    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
-    const { rebalanceNodeShares } = await import('../vol/nodeShareMove');
-    const out = await rebalanceNodeShares({ force: body.data.force, dryRun: body.data.dry_run, volumeId: body.data.volume_id });
-    const auth = c.get('auth');
-    await auditRaw({
-      orgId: null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.node_share.rebalance', resourceType: 'volume', resourceId: body.data.volume_id ?? '*',
-      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { force: body.data.force, dry_run: body.data.dry_run, planned: out.planned.length, moved: out.moved.length, failed: out.failed.length, actor_role: auth?.role ?? 'unknown' },
-    }, { sync: true });
-    return c.json(out);
-  })
-
-  // GET /internal/admin/vol/seq-stream: the sequencer stream's pump in this
-  // process (vol/seqPump.ts): hosts polled, hand-overs and ops sequenced,
-  // pushes and their failures, gaps receivers read from the log. null off
-  // the process that runs it (a follower answers what it would hold: none).
-  .get('/vol/seq-stream', async (c) => {
-    const { seqPumpStats, seqPumpTimings } = await import('../vol/seqPump');
-    return c.json({ pump: seqPumpStats(), timings: seqPumpTimings() });
-  })
-
   // POST /internal/admin/vol/prewarm {volume, org_id?, host_id, ref?, wait?, drop?, max_bytes?}
   // (vol/prewarm.ts): send volume.prewarm for one volume commit (head unless
   // ref) to one host now, whatever flags.vol_prewarm_enabled says. wait
@@ -2752,6 +2704,44 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: { target_s: target, effective_s: res.target, host_id: res.hostId, command_id: res.commandId, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
     return c.json({ mount_id: res.mountId, override_s: res.override, target_s: res.target, host_id: res.hostId, command_id: res.commandId });
+  })
+
+  // POST /internal/admin/vol/mounts/:id/discard {confirm_data_loss: true, reason, wait?}
+  // (vol/discardMount.ts): drop an unflushed or lost mount generation's local
+  // state on its host, with every write it holds that no commit saved. For a
+  // mount whose commit can never land (it retries for as long as its host
+  // keeps it) or whose state its host could not load. The row then ends as a
+  // lost mount does: a live sandbox's next start remounts the volume at head.
+  // Irreversible: refused without confirm_data_loss=true and a reason, and
+  // audited with what it drops. wait (default) answers once the host ran it.
+  .post('/vol/mounts/:id/discard', async (c) => {
+    const body = z.object({
+      confirm_data_loss: z.literal(true, { message: 'confirm_data_loss must be true: the mount\'s unsaved writes are deleted and can not be recovered' }),
+      reason: z.string().trim().min(3).max(500),
+      wait: z.boolean().default(true),
+    }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const { discardMount } = await import('../vol/discardMount');
+    const res = await discardMount(c.req.param('id'), body.data.reason);
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status);
+    const m = res.mount;
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: m.orgId, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.mount.discard', resourceType: 'volume_mount', resourceId: m.id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { volume_id: m.volumeId, sandbox_id: m.sandboxId, host_id: m.hostId, generation: Number(m.generation), state: m.state,
+        dirty_bytes: Number(m.dirtyBytes ?? 0), last_commit_id: m.lastCommitId ?? null, error: m.error ?? null,
+        reason: body.data.reason, command_id: res.commandId, data_lost: res.dataLost, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    const base = { mount_id: m.id, volume_id: m.volumeId, host_id: m.hostId, generation: Number(m.generation), command_id: res.commandId, data_lost: res.dataLost };
+    if (!body.data.wait) return c.json({ ...base, state: 'queued' }, 202);
+    const { waitForCommand } = await import('./_helpers');
+    const done = await waitForCommand(res.commandId, 600_000);
+    if (!done) return c.json({ ...base, state: 'running' }, 202);
+    const { volumeMounts } = await import('../db/schema');
+    const [after] = await db.select({ state: volumeMounts.state, unmountedAt: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
+    return c.json({ ...base, state: done.status, ...(done.errorMessage ? { error: done.errorMessage } : {}), result: done.result ?? null,
+      mount_state: after?.state ?? null, mount_ended: !!after?.unmountedAt }, done.status === 'done' ? 200 : 502);
   })
 
   // POST /internal/admin/vol/convert {volume, org_id?, host_id?, wait?, verify_only?,

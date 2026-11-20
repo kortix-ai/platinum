@@ -15,7 +15,7 @@ import (
 )
 
 // What a sync wrote into a mount (volSynced) goes with the mount: a detach
-// and a replica's close each drop it. Kept, every mount a host ever had held
+// drops it. Kept, every mount a host ever had held
 // one entry per path a sync wrote there, for the agent's whole life.
 func TestVolSyncedGoesWithItsMount(t *testing.T) {
 	const sbx = "sbx_syncedforget"
@@ -51,8 +51,6 @@ func TestVolSyncedGoesWithItsMount(t *testing.T) {
 		case strings.HasSuffix(p, "/close") && strings.HasPrefix(p, "mounts/"):
 			closed[strings.TrimSuffix(strings.TrimPrefix(p, "mounts/"), "/close")] = true
 			_ = json.NewEncoder(w).Encode(vold.CloseResult{Flushed: true})
-		case p == "replicas" && r.Method == http.MethodGet:
-			_, _ = w.Write([]byte(`[]`))
 		default:
 			_, _ = w.Write([]byte(`{}`))
 		}
@@ -81,28 +79,20 @@ func TestVolSyncedGoesWithItsMount(t *testing.T) {
 		volKnownMu.Unlock()
 	})
 
-	// What a sync and the stream leave: a synced file per path written.
+	// What a sync leaves: a synced file per path written.
 	synced := func(id string) {
 		m, _ := volSynced.LoadOrStore(id, map[string]volSyncedFile{})
 		for i := 0; i < 100; i++ {
 			m.(map[string]volSyncedFile)[fmt.Sprintf("d/f%03d", i)] = volSyncedFile{raw: "1|2|regular file|x"}
 		}
-		volSyncedNote(id, "d/streamed", volSyncedFile{raw: "1|3|regular file|y"}, false)
 	}
 	held := func() (n int) {
 		volSynced.Range(func(k, _ any) bool {
-			if strings.HasPrefix(k.(string), "vm_syncedforget") || strings.HasPrefix(k.(string), "vnr_syncedforget") {
+			if strings.HasPrefix(k.(string), "vm_syncedforget") {
 				n++
 			}
 			return true
 		})
-		volSyncedPendMu.Lock()
-		for k := range volSyncedPend {
-			if strings.HasPrefix(k, "vm_syncedforget") || strings.HasPrefix(k, "vnr_syncedforget") {
-				n++
-			}
-		}
-		volSyncedPendMu.Unlock()
 		return n
 	}
 
@@ -115,15 +105,8 @@ func TestVolSyncedGoesWithItsMount(t *testing.T) {
 			t.Fatalf("detach %s: %v", mount, err)
 		}
 		forgetAttachState(mount)
-
-		replica := fmt.Sprintf("vnr_syncedforget%02d", i)
-		synced(replica)
-		payload, _ = json.Marshal(vold.ReplicaCloseReq{ReplicaID: replica, Epoch: 1, Commit: true})
-		if _, err := volCmdReplicaClose(context.Background(), payload); err != nil {
-			t.Fatalf("close replica %s: %v", replica, err)
-		}
 	}
 	if n := held(); n != 0 {
-		t.Fatalf("after 20 detaches and 20 replica closes the agent still holds synced files of %d of them", n)
+		t.Fatalf("after 20 detaches the agent still holds synced files of %d of them", n)
 	}
 }

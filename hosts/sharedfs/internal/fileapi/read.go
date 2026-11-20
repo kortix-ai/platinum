@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
@@ -60,12 +61,13 @@ func randHex(n int) string {
 
 // dial opens a read-only session of vol: as of `at` (a stamp) or, with at
 // "", live. Never creates the volume.
-func dial(addr, vol, at string) (*sess, error) {
-	nc, err := net.DialTimeout("tcp", addr, 5*time.Second)
+func (a *API) dial(vol, at string) (*sess, error) {
+	nc, err := net.DialTimeout("tcp", a.cfg.Metad, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	h := wire2.HelloAt{Hello: wire2.Hello{Volume: vol, ClientID: "files-ro-" + randHex(4), Epoch: randHex(8)}, AtStamp: at}
+	cid := "files-ro-" + randHex(4)
+	h := wire2.HelloAt{Hello: wire2.Hello{Volume: vol, ClientID: cid, Epoch: randHex(8), Cred: a.mint(cid, vol, access.RO)}, AtStamp: at}
 	nc.SetDeadline(time.Now().Add(30 * time.Second))
 	if err := wire.WriteFrame(nc, wire2.FHello, h); err != nil {
 		nc.Close()

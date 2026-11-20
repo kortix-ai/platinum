@@ -398,6 +398,55 @@ func (p *Policy) AllowsDomainAddress(addr netip.Addr) bool {
 	return true
 }
 
+// ResolvesRefusedNames reports whether the proxy may resolve the name of a
+// refused connection to look for an allowed address (AllowedAddress). Both
+// conditions are required:
+//
+//   - an explicit address allow exists. Without one no answer could match, and
+//     a refusal should not cost a lookup.
+//   - the guest can already resolve names itself: the policy opens DNS to the
+//     resolvers (every hostname allow-list does), or it is default-open.
+//     A default-deny policy with an address allow and only transform rules
+//     arms the proxy but grants no DNS. There, a lookup per refused server
+//     name would let the guest make the HOST query any name it likes, which
+//     is a DNS channel out of a sandbox whose policy grants none.
+func (p *Policy) ResolvesRefusedNames() bool {
+	return p != nil && len(p.Allow) > 0 && (len(p.AllowDNS) > 0 || !p.defaultDeny())
+}
+
+// AllowedAddress returns the first of addrs that an explicit address allow
+// covers. The proxy calls it for a NAMED :80/:443 connection that Decide
+// refused, with addrs being the host's own resolution of that name.
+//
+// The guest dials whichever address its own resolver ranked first, and a name
+// with several A records reaches the proxy at a different one from one request
+// to the next. dns.google answers 8.8.8.8 and 8.8.4.4 in rotating order, so
+// under allow ["8.8.8.8"] the same request was admitted or refused on a coin
+// flip: the docs verification of 2026-11-16 saw 2 of 5 refused, and a live
+// re-run 2 of 6, always the tries whose resolver put 8.8.4.4 first. When the
+// name resolves to an allowed address, the proxy dials that address instead of
+// the guest's choice.
+//
+// This widens nothing. The connection lands on an address the policy already
+// admits, one the guest could have dialed directly. A name that resolves to no
+// allowed address stays refused, and claiming a name still never reaches the
+// address the guest dialed. Allows keep their precedence over explicit denies,
+// the same as in Decide.
+func (p *Policy) AllowedAddress(addrs []netip.Addr) (netip.Addr, bool) {
+	if p == nil {
+		return netip.Addr{}, false
+	}
+	for _, a := range addrs {
+		a = canonical(a)
+		for _, pfx := range p.Allow {
+			if pfx.Contains(a) {
+				return a, true
+			}
+		}
+	}
+	return netip.Addr{}, false
+}
+
 // ValidateHeaderName reports whether name may be written by a transform. It is
 // the name half of the check Parse already runs over every rule; exported so
 // the secret store can run it at ARM time, where refusing costs nothing,

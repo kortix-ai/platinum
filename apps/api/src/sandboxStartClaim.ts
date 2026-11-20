@@ -13,15 +13,15 @@ function residentStartFacts(tx: typeof db, id: string) {
   return tx.select({
     taken: columns,
     minSecretPolicyV: sql<number>`CASE WHEN EXISTS (SELECT 1 FROM ${sandboxSecretBindings} b WHERE b.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND b.revoked_at IS NULL) THEN ${SECRETS_WIRE_VERSION} ELSE 0 END`.mapWith(Number),
-    placementRows: sql<Array<{ fp: string | null; format: number | null }>>`(SELECT coalesce(json_agg(p), '[]'::json) FROM
-      (SELECT v.storage_config_fingerprint AS fp, v.vol_format AS format FROM ${volumeMounts} m
+    placementRows: sql<Array<{ fp: string | null; format: number | null; sfs: boolean }>>`(SELECT coalesce(json_agg(p), '[]'::json) FROM
+      (SELECT v.storage_config_fingerprint AS fp, v.vol_format AS format, (v.fs_type = 'sharedfs' AND m.required) AS sfs FROM ${volumeMounts} m
        JOIN ${volumes} v ON v.id = m.volume_id WHERE m.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND m.unmounted_at IS NULL LIMIT ${MAX_MOUNTS_PER_SANDBOX}) p)`,
     rootSandbox: sql<boolean>`EXISTS (SELECT 1 FROM ${volumeMounts} m WHERE m.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND m.mount_path = '/' AND m.unmounted_at IS NULL)`,
     sourceHost: sql<{ id: string; state: string; lastHeartbeat: string | null; secretPolicyV: number | null; volV: number | null; volConfigFingerprint: string | null; family: string | null; metadata: Record<string, unknown> } | null>`(
       SELECT json_build_object('id', h.id, 'state', h.state, 'lastHeartbeat', h.last_heartbeat,
         'secretPolicyV', h.secret_policy_v, 'volV', h.vol_v, 'volConfigFingerprint', h.vol_config_fingerprint, 'family', h.family,
         'metadata', jsonb_strip_nulls(jsonb_build_object('wedgedSandboxes', h.metadata->'wedgedSandboxes',
-          'volChunkV', h.metadata->'volChunkV', 'cordoned', h.metadata->'cordoned',
+          'volChunkV', h.metadata->'volChunkV', 'sharedfsV', h.metadata->'sharedfsV', 'cordoned', h.metadata->'cordoned',
           'cpuFeatures', h.metadata->'cpuFeatures', 'kernelRelease', h.metadata->'kernelRelease')))
       FROM ${hosts} h WHERE h.id = ${sql.raw('"sandboxes"."host_id"')})`,
     neighbour: sql<boolean>`EXISTS (SELECT 1 FROM ${sandboxes} n WHERE n.host_id = ${sql.raw('"sandboxes"."host_id"')}

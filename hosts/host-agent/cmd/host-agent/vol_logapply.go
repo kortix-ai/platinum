@@ -89,21 +89,11 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.replica() {
-		// A node replica (vol_replica_sync.go): applied into its host
-		// filesystem, at the epoch the control plane sent it for.
-		rctx, release, skip := volReplicaApplyBegin(ctx, p)
-		defer release()
-		if skip != "" {
-			return map[string]any{"skipped": skip}, nil
-		}
-		ctx = rctx
-	}
 	volLogCursorLoad(p.MountID)
 	volLogMu.Lock()
 	if _, ok := volLogCursors[p.MountID]; !ok {
 		// No cursor of this host's: where the control plane last saw this
-		// replica, else just before the append that sent this.
+		// mount, else just before the append that sent this.
 		switch {
 		case p.Cursor > 0:
 			volLogCursors[p.MountID] = p.Cursor
@@ -144,12 +134,10 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			go func() { _, _ = volCmdLogApply(context.Background(), p.plain()) }()
 		}
 		// A run that changed the guest, or left entries to the merge, owes
-		// the mount a sync once its log goes quiet (vol_logsettle.go). A
-		// node replica's catch-ups are the control plane's.
+		// the mount a sync once its log goes quiet (vol_logsettle.go).
 		switch {
 		case gone:
 			volLogSettle(p.SandboxID, p.MountID, false)
-		case p.replica():
 		case volLogRunOwesSettle(total):
 			volLogSettle(p.SandboxID, p.MountID, true)
 		}

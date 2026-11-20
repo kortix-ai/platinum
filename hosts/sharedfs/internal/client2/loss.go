@@ -167,6 +167,7 @@ func (c *Client) leaseLost(l *lease, why string, fromFlusher bool) {
 	if j != nil { // the loss record is durable: the journal is done
 		j.close(true)
 	}
+	c.closeLease(l)
 	affected := map[uint64]bool{}
 	for _, ino := range touched {
 		affected[ino] = true

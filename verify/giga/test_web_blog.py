@@ -11,9 +11,13 @@ FEED = ('<?xml version="1.0"?><rss version="2.0"><channel><title>Platinum Blog</
         f'<item><title>Fork &amp; run</title><link>{URL}</link></item></channel></rss>')
 INDEX = '<ol><li><h2><a href="/blog/fork-a-sandbox">Fork &amp; run</a></h2></li></ol>'
 POST = (f'<link rel="canonical" href="{URL}"/><meta property="og:image" content="{O}/blog-og/fork-a-sandbox"/>'
-        '<script type="application/ld+json">{"@type":"BlogPosting","headline":"Fork & run","datePublished":"2026-11-12"}</script>')
+        '<script type="application/ld+json">{"@type":"BlogPosting","headline":"Fork & run","datePublished":"2026-11-12","dateModified":"2026-11-12"}</script>'
+        '<span><time dateTime="2026-11-12">Nov 12, 2026</time></span>')
 MD = "# Fork & run\nOne line.\nURL: /blog/fork-a-sandbox\n"
-SITEMAP = f"<urlset><url><loc>{O}/</loc></url><url><loc>{O}/blog</loc></url><url><loc>{URL}</loc></url></urlset>"
+SITEMAP = (f"<urlset><url><loc>{O}/</loc></url><url><loc>{O}/blog</loc><lastmod>2026-11-12</lastmod></url>"
+           f"<url><loc>{URL}</loc><lastmod>2026-11-12</lastmod></url></urlset>")
+REFRESHED = (POST.replace('"dateModified":"2026-11-12"', '"dateModified":"2026-12-02"')
+             + '<span><time dateTime="2026-12-02">Updated Dec 2, 2026</time></span>')
 LLMS = f"# Platinum Documentation\n\n## Blog\n\n- [Fork & run]({URL}) — 2026-11-12: One line.\n"
 EMPTY_SITEMAP = f"<urlset><url><loc>{O}/</loc></url><url><loc>{O}/docs</loc></url></urlset>"
 
@@ -77,6 +81,33 @@ class WebBlog(unittest.TestCase):
         with self.assertRaisesRegex(Fail, "llms.txt does not list"):
             self.run_check(**{"/llms.txt": (200, {}, "# Platinum Documentation\n")})
 
+    def test_a_refreshed_post_with_matching_dates_passes(self):
+        self.run_check(**{"/blog/fork-a-sandbox": (200, {}, REFRESHED),
+                          "/sitemap.xml": (200, {}, SITEMAP.replace("2026-11-12</lastmod></url></urlset>", "2026-12-02</lastmod></url></urlset>"))})
+
+    def test_dates_that_disagree_fail(self):
+        with self.assertRaisesRegex(Fail, "no dateModified"):
+            self.run_check(**{"/blog/fork-a-sandbox": (200, {}, POST.replace(',"dateModified":"2026-11-12"', ""))})
+        with self.assertRaisesRegex(Fail, "before datePublished"):
+            self.run_check(**{"/blog/fork-a-sandbox": (200, {}, POST.replace('"dateModified":"2026-11-12"', '"dateModified":"2026-11-01"')),
+                              "/sitemap.xml": (200, {}, SITEMAP.replace("2026-11-12</lastmod></url></urlset>", "2026-11-01</lastmod></url></urlset>"))})
+        with self.assertRaisesRegex(Fail, "sitemap lastmod 2026-11-12 differs"):
+            self.run_check(**{"/blog/fork-a-sandbox": (200, {}, REFRESHED)})
+        no_label = REFRESHED.replace("Updated Dec 2, 2026", "Dec 2, 2026")
+        with self.assertRaisesRegex(Fail, "shows no Updated date"):
+            self.run_check(**{"/blog/fork-a-sandbox": (200, {}, no_label),
+                              "/sitemap.xml": (200, {}, SITEMAP.replace("2026-11-12</lastmod></url></urlset>", "2026-12-02</lastmod></url></urlset>"))})
+        with self.assertRaisesRegex(Fail, "never refreshed, yet the page shows Updated"):
+            self.run_check(**{"/blog/fork-a-sandbox": (200, {}, POST + '<time dateTime="2026-12-02">Updated Dec 2</time>')})
+
+    def test_the_card_check_follows_the_apex_redirect(self):
+        apex, www = "https://platinum.dev/blog-og/x", "https://www.platinum.dev/blog-og/x"
+        heads = {apex: (307, {"location": www}), www: (200, {"content-type": "image/png"})}
+        with patch.object(c.brand, "_head", side_effect=lambda u: heads[u]):
+            self.assertEqual(c._head_followed(apex)[0], 200)
+        heads[apex] = (307, {"location": "https://elsewhere.example/x"})
+        with patch.object(c.brand, "_head", side_effect=lambda u: heads[u]):
+            self.assertEqual(c._head_followed(apex)[0], 307, "a redirect off the site is not followed")
 
 if __name__ == "__main__":
     unittest.main()

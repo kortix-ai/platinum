@@ -281,6 +281,15 @@ export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: stri
  * object store (the first create on a fresh deployment kicks off its build).
  */
 export type SyncMode = 'drive' | 'git';
+/**
+ * The one sync mode every new block volume gets: every mount follows the
+ * head, saves on its own, keeps both versions of a file two writers changed
+ * (conflict copies), and every save is a commit (history, tags, restore and
+ * fork read them). A request's sync_mode is accepted and ignored. Volumes
+ * made before keep sync_mode 'git' and sync as before until the converter
+ * moves them (vol/convertSyncMode.ts); the column is that marker.
+ */
+export const SYNC_MODE: SyncMode = 'drive';
 
 /** Volume format 1 stores each block whole; format 2 as a recipe of chunks (vol/chunks.ts). */
 export const VOL_FORMAT_CHUNKED = 2;
@@ -305,14 +314,8 @@ export function assertNewVolumeFormat(format: number): number {
   return format;
 }
 
-/** A sync_mode from a request: absent is drive, the default for new volumes. */
-export function parseSyncMode(v: unknown): SyncMode | null {
-  if (v === undefined || v === null || v === '') return 'drive';
-  return v === 'drive' || v === 'git' ? v : null;
-}
-
 export async function createVolume(orgId: string, opts: {
-  name?: string | null; temporary?: boolean; author: Author; syncMode?: SyncMode;
+  name?: string | null; temporary?: boolean; author: Author;
   /** The volume's type (vol/sharedfs.ts); absent = block. Fixed for the volume's life. */
   fsType?: FsType;
   /** Created to take over a legacy volume's data: its billing ends the instant this one's starts (see handoffLegacyBilling). */
@@ -361,7 +364,7 @@ export async function createVolume(orgId: string, opts: {
       const now = new Date();
       const [v] = await tx.insert(volumes).values({
         id, orgId, name: name!, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
-        sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: opts.syncMode ?? 'drive',
+        sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: SYNC_MODE,
         storageConfigFingerprint: gw.fingerprint, region: gw.region, gatewayHostId: gw.id,
         temporary, tempHeartbeatAt: temporary ? now : null, volFormat: format, createdBy: opts.author.userId ?? null, updatedAt: now,
         createMs: Date.now() - t0,
@@ -407,7 +410,7 @@ async function createSharedfsVolume(orgId: string, name: string, temporary: bool
       const now = new Date();
       const [v] = await tx.insert(volumes).values({
         id, orgId, name, type: 'vol', driver: 'vold', kind: 'volume', fsType: 'sharedfs', state: 'available',
-        sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: 'drive',
+        sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: SYNC_MODE,
         region: PT_REGION || null, temporary, tempHeartbeatAt: temporary ? now : null,
         createdBy: author.userId ?? null, updatedAt: now, createMs: Date.now() - t0,
       }).returning();
@@ -468,7 +471,9 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
       const gib = Math.ceil(ref.sizeBytes / GIB);
       const [v] = await tx.insert(volumes).values({
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
-        sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null, syncMode: src.syncMode ?? 'git',
+        sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null,
+        // A new data volume gets the one mode; a root disk keeps its source's (it is never synced into).
+        syncMode: opts.root ? (src.syncMode ?? 'git') : SYNC_MODE,
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
         // Format 2 whatever the source's format. The head shares the
         // source's blocks: recipes, or a format 1 source's whole blocks,
@@ -516,7 +521,6 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
 const growBlocked = (volumeId: string) => sql`
   SELECT EXISTS (SELECT 1 FROM volume_mounts WHERE volume_id = ${volumeId} AND unmounted_at IS NULL
                     AND (exclusive OR (NOT read_only AND state IN (${sql.join(LIVE_MOUNT_STATES.map((s) => sql`${s}`), sql`, `)}))))
-      OR EXISTS (SELECT 1 FROM volume_node_replicas WHERE volume_id = ${volumeId} AND closed_at IS NULL)
       OR EXISTS (SELECT 1 FROM volume_merge_jobs WHERE volume_id = ${volumeId} AND state IN ('pending', 'running')) AS blocked`;
 
 const growing = new Map<string, Promise<VolumeRecord | null>>();
@@ -669,11 +673,13 @@ export function restored(row: CommitRecord): void {
 }
 
 /**
- * PATCH: a rename and a sync_mode change as one update. Every field is
+ * PATCH: a rename and a durability change as one update. Every field is
  * validated before anything is written, so a request that is refused (a bad
  * or taken name, a temporary volume) changes nothing, not half of itself.
+ * sync_mode is not settable: a volume moves to the one mode only through the
+ * converter (vol/convertSyncMode.ts), which checks it is safe to.
  */
-export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; syncMode?: unknown; durability?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; syncModeChanged: boolean; durabilityChanged?: boolean }> {
+export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; durability?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; durabilityChanged?: boolean }> {
   // What an acknowledged fsync survives (milestone A). It applies from each
   // mount's next start: a running mount keeps the level it opened with.
   let durability: 'async' | 'fsync' | undefined;
@@ -682,11 +688,6 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
     durability = patch.durability;
   }
   const durabilityChanged = durability !== undefined && durability !== (vol.durability ?? 'async');
-  let syncMode: SyncMode | undefined;
-  if (patch.syncMode !== undefined) {
-    if (patch.syncMode !== 'drive' && patch.syncMode !== 'git') throw new VolConflict(400, 'bad_request', 'sync_mode must be "drive" or "git"');
-    syncMode = patch.syncMode;
-  }
   let name: string | undefined;
   if (patch.name !== undefined && patch.name !== vol.name) {
     if (vol.temporary) throw new VolConflict(400, 'bad_request', 'a temporary volume cannot be renamed');
@@ -694,15 +695,14 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
     if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
     name = patch.name as string;
   }
-  const syncModeChanged = syncMode !== undefined && syncMode !== vol.syncMode;
-  if (name === undefined && !syncModeChanged && !durabilityChanged) return { row: vol, renamed: false, syncModeChanged: false, durabilityChanged: false };
+  if (name === undefined && !durabilityChanged) return { row: vol, renamed: false, durabilityChanged: false };
   try {
     const [row] = await db.update(volumes).set({
-      ...(name !== undefined ? { name } : {}), ...(syncModeChanged ? { syncMode } : {}), ...(durabilityChanged ? { durability } : {}), updatedAt: new Date(),
+      ...(name !== undefined ? { name } : {}), ...(durabilityChanged ? { durability } : {}), updatedAt: new Date(),
     }).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt))).returning();
     if (!row) throw new VolConflict(404, 'volume_not_found', 'volume not found');
     if (name !== undefined) void publishVolume(row);
-    return { row, renamed: name !== undefined, syncModeChanged, durabilityChanged };
+    return { row, renamed: name !== undefined, durabilityChanged };
   } catch (e) {
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
     throw e;
@@ -1243,7 +1243,7 @@ const sweepVolumes = (measured: Array<{ id: string; bytes: number; base?: string
       SELECT v.id, v.swept_bytes, v.swept_at, v.deleted_at, v.forked_from_volume_id, x.bytes
         FROM volumes v JOIN jsonb_to_recordset(${JSON.stringify(measured.map((m) => ({ id: m.id, bytes: Math.max(0, Math.trunc(m.bytes)), base: m.base ?? null })))}::jsonb)
                        AS x(id text, bytes bigint, base text) ON x.id = v.id
-       WHERE v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})
+       WHERE v.driver = 'vold' AND v.fs_type = 'block' AND (v.swept_at IS NULL OR v.swept_at < ${swept})
          ${bases ? sql`AND v.swept_at IS NOT DISTINCT FROM x.base::timestamptz` : sql``})`;
 
 /** Every commit of the volumes in v since their last sweep, up to `swept` (and their delete), landing in `within`. */
@@ -1451,7 +1451,7 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
     const free = got.filter((id) => !busy.includes(id));
     if (!free.length) return { got, busy };
     // Still recorded where the read left them: nobody billed this growth since.
-    const unmoved = sql`v.id IN (${sql.join(free.map((id) => sql`${id}`), sql`, `)}) AND v.driver = 'vold'
+    const unmoved = sql`v.id IN (${sql.join(free.map((id) => sql`${id}`), sql`, `)}) AND v.driver = 'vold' AND v.fs_type = 'block'
       AND (v.swept_at IS NULL OR v.swept_at < ${swept}) AND v.swept_at IS NOT DISTINCT FROM b.base::timestamptz`;
     await tx.execute(sql`
       INSERT INTO volume_billing_intervals (org_id, resource_id, resource_kind, source_kind, billable_bytes, started_at, ended_at, settled_through)

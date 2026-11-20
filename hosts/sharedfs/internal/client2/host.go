@@ -96,7 +96,7 @@ func (c *Client) Create(parent uint64, name string, mode uint32, excl, trunc boo
 		return nil, existed, errno
 	}
 	fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	fd.writers++
 	fd.mu.Unlock()
 	if existed && trunc {
@@ -165,7 +165,7 @@ func (c *Client) openFDWith(fd *fileData, in *wire2.Inode, write bool) (*File, s
 		return nil, errno
 	}
 	fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	if write {
 		fd.writers++
 	}
@@ -192,7 +192,7 @@ func (c *Client) openFD(fd *fileData, ino uint64, write bool) (*File, syscall.Er
 		return nil, errno
 	}
 	fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	if write {
 		fd.writers++
 	}
@@ -234,13 +234,13 @@ func (f *File) ReadAt(b []byte, off int64) (int, syscall.Errno) {
 // WriteAt / Append mirror handle.Write (plain / O_APPEND).
 func (f *File) WriteAt(b []byte, off int64) syscall.Errno {
 	if _, err := f.fd.write(b, off); err != nil {
-		return syscall.EIO
+		return ioErrno(err)
 	}
 	return 0
 }
 func (f *File) Append(b []byte) syscall.Errno {
 	if _, err := f.fd.appendWrite(b); err != nil {
-		return syscall.EIO
+		return ioErrno(err)
 	}
 	return 0
 }
@@ -251,6 +251,14 @@ func (f *File) Fsync() syscall.Errno {
 		return errno
 	}
 	return f.c.flushFor(f.fd.ino)
+}
+
+// Truncate mirrors ftruncate(2) (published at the next Fsync or Close).
+func (f *File) Truncate(n int64) syscall.Errno {
+	if err := f.fd.truncate(n); err != nil {
+		return ioErrno(err)
+	}
+	return 0
 }
 
 // Close mirrors Flush + Release: publish (close-to-open), drop the open.
@@ -264,7 +272,7 @@ func (f *File) Close() syscall.Errno {
 		errno = f.fd.publish()
 	}
 	f.fd.mu.Lock()
-	f.fd.opens--
+	f.fd.dropOpen()
 	if f.write {
 		f.fd.writers--
 	}

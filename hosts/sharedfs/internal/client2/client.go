@@ -93,6 +93,14 @@ type Config struct {
 
 	OnEvents func(es []wire2.Event, recvNs int64)
 	OnOp     func(req *wire2.ReqL, pl []byte, resp *wire2.RespL, inv, cmp int64)
+
+	// Cred: the control plane's current credential for this volume (cred.go),
+	// read at every connect and polled every CredPoll; a new one is sent to
+	// metad on the live connection. nil = none. OnCred is told the nonce of
+	// each credential metad accepted.
+	Cred     func() string
+	CredPoll time.Duration
+	OnCred   func(nonce string)
 }
 
 func (c *Config) defaults() {
@@ -140,9 +148,13 @@ func (d *dirc) del(name string)                 { delete(d.ents, name); d.ver++ 
 func (d *dirc) incomplete()                     { d.complete = false; d.ver++ }
 
 type Client struct {
-	cfg     Config
-	epoch   string
-	k       *conn
+	cfg   Config
+	epoch string
+	k     *conn
+
+	omu   sync.Mutex
+	opens map[uint64]opOpen // request ids that may still be sent (opdone.go)
+
 	st      *store
 	log     *log.Logger
 	dataDir string
@@ -151,13 +163,19 @@ type Client struct {
 	inodes map[uint64]*wire2.Inode
 	dirs   map[uint64]*dirc
 	files  map[uint64]*fileData
-	knodes map[uint64]*node
+	// openFiles: the files open on this mount (opens > 0), for the lock
+	// scope (locks.go)
+	openFiles map[*fileData]struct{}
+	knodes    map[uint64]*node
 
 	amu       sync.Mutex
 	allocNxt  uint64
 	allocEnd  uint64
 	allocNext uint64        // a prefetched range (First), 0 = none
 	allocWait chan struct{} // closed when the refill in flight ends
+	// allocErr: the last refill was refused for good (a read-only or
+	// foreign credential): the waiting create fails with it, not a timeout
+	allocErr syscall.Errno
 
 	emu       sync.Mutex
 	econd     *sync.Cond
@@ -232,6 +250,7 @@ type Client struct {
 	server *fuse.Server
 	notif  *notifier
 	stats  stats
+	q      quota // quota.go
 	stop   chan struct{}
 
 	fs  *fetchSched // chunk fetch scheduling and read-ahead (readahead.go)
@@ -339,17 +358,18 @@ func newEpoch() string {
 func New(cfg Config) (*Client, error) {
 	cfg.defaults()
 	c := &Client{
-		cfg:     cfg,
-		epoch:   newEpoch(),
-		st:      newStore(cfg.HTTP, cfg.Vol),
-		log:     log.New(os.Stderr, "sfs2 ", log.LstdFlags|log.Lmicroseconds),
-		dataDir: filepath.Join(cfg.Cache, "data"),
-		inodes:  map[uint64]*wire2.Inode{},
-		dirs:    map[uint64]*dirc{},
-		files:   map[uint64]*fileData{},
-		knodes:  map[uint64]*node{},
-		stop:    make(chan struct{}),
-		fs:      newFetchSched(),
+		cfg:       cfg,
+		epoch:     newEpoch(),
+		st:        newStore(cfg.HTTP, cfg.Vol, cfg.ID),
+		log:       log.New(os.Stderr, "sfs2 ", log.LstdFlags|log.Lmicroseconds),
+		dataDir:   filepath.Join(cfg.Cache, "data"),
+		inodes:    map[uint64]*wire2.Inode{},
+		dirs:      map[uint64]*dirc{},
+		files:     map[uint64]*fileData{},
+		openFiles: map[*fileData]struct{}{},
+		knodes:    map[uint64]*node{},
+		stop:      make(chan struct{}),
+		fs:        newFetchSched(),
 	}
 	if cfg.Record != "" {
 		c.rec = newRecorder()
@@ -411,7 +431,9 @@ func (c *Client) Start() error {
 	go c.notif.replay()
 	go c.renewer()
 	go c.k.health(c.stop)
+	go c.k.credLoop(c.stop)
 	go c.openPublisher()
+	go c.quotaLoop()
 	c.startChanges()
 	// before anything else touches the volume: a new-epoch op inside a
 	// previous run's leased subtree would break that lease (lease.go)
@@ -539,6 +561,11 @@ func (c *Client) allocIno() (uint64, syscall.Errno) {
 			return 0, syscall.ETIMEDOUT
 		}
 		c.amu.Lock()
+		if e := c.allocErr; e != 0 {
+			c.allocErr = 0
+			c.amu.Unlock()
+			return 0, e
+		}
 		if c.allocNxt >= c.allocEnd && c.allocNext == 0 && c.allocWait == nil && time.Now().After(deadline) {
 			c.amu.Unlock()
 			return 0, syscall.ETIMEDOUT
@@ -557,6 +584,9 @@ func (c *Client) refillLocked(deadline time.Time, spare bool) {
 		}
 		r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.OAllocInos}}, dl)
 		c.amu.Lock()
+		if errno == syscall.EROFS || errno == syscall.EACCES {
+			c.allocErr = errno
+		}
 		if errno == 0 {
 			if spare || (c.allocNxt != 0 && c.allocNxt < c.allocEnd) {
 				c.allocNext = r.First

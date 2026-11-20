@@ -139,9 +139,14 @@ var pgStats struct {
 	serFail, deadlock, unknown, compactions, polls, multiPart atomic.Int64
 }
 
-func PgStats() map[string]int64 {
-	return map[string]int64{"ser_fail": pgStats.serFail.Load(), "deadlock": pgStats.deadlock.Load(),
-		"unknown": pgStats.unknown.Load(), "compactions": pgStats.compactions.Load(), "polls": pgStats.polls.Load()}
+// PgStats is "pg" in /stats (a Postgres store only). lock_wait is the
+// partition lock's queue, where Postgres saturated first under load
+// (docs/internal/sharedfs-scaling.md); unknown counts commits whose outcome
+// was lost with the connection.
+func PgStats() map[string]any {
+	return map[string]any{"ser_fail": pgStats.serFail.Load(), "deadlock": pgStats.deadlock.Load(),
+		"unknown": pgStats.unknown.Load(), "compactions": pgStats.compactions.Load(), "polls": pgStats.polls.Load(),
+		"lock_wait": pgLockWait.pcts(), "lock_hold": pgLockHold.pcts()}
 }
 
 const pgSchema = `
@@ -259,9 +264,8 @@ var pgModeKey = []byte("\x01sfs-stamp-mode")
 // isolate differently (SERIALIZABLE vs the partition lock), so a switch
 // would order new log entries below old ones and let a group-mode and an
 // xid-mode metad commit conflicting writes side by side. A store with data
-// but no record predates the record; its mode is read from what each mode
-// leaves behind: group commits write sfs_heads, group and commit take
-// stamps from sfs_stamp_g, xid touches neither.
+// but no record predates the record; its mode is inferred (pgStoreMode).
+// An xid store converts to group with `sharedfs metad-stamp` (kv_pgstamp.go).
 func pgCheckMode(ctx context.Context, pool *pgxpool.Pool) error {
 	mode := pgStampMode
 	switch mode {
@@ -272,37 +276,19 @@ func pgCheckMode(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("pg: SFS_PG_STAMP=%q: want group, commit or xid", mode)
 	}
 	for {
-		var have []byte
-		err := pool.QueryRow(ctx, `SELECT v FROM kv WHERE k = $1`, pgModeKey).Scan(&have)
-		if err == nil {
-			if string(have) != mode {
+		have, recorded, err := pgStoreMode(ctx, pool)
+		if err != nil {
+			return err
+		}
+		if recorded {
+			if have != mode {
 				return fmt.Errorf("pg: this store is written in stamp mode %q; start metad with SFS_PG_STAMP=%s (this process: %q)", have, have, mode)
 			}
 			return nil
 		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		var used bool
-		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kv WHERE k <> $1)`, pgModeKey).Scan(&used); err != nil {
-			return err
-		}
 		rec := mode
-		if used {
-			var heads, seq bool
-			err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sfs_heads WHERE s <> 0),
-				(SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END > 1000000000 FROM sfs_stamp_g)`).Scan(&heads, &seq)
-			if err != nil {
-				return err
-			}
-			switch {
-			case heads:
-				rec = "group"
-			case seq:
-				rec = "commit"
-			default:
-				rec = "xid"
-			}
+		if have != "" {
+			rec = have
 		}
 		if _, err := pool.Exec(ctx, `INSERT INTO kv(k, v) VALUES ($1, $2) ON CONFLICT (k) DO NOTHING`, pgModeKey, []byte(rec)); err != nil {
 			return err
@@ -334,7 +320,7 @@ func (k *pgKV) Close() { k.pool.Close(); k.hi.Close() }
 
 // ---------------- key classes ----------------
 
-var deltaTags = map[string]bool{"stat": true, "nleases": true, "lexp": true, "rqbell": true, "ialloc": true}
+var deltaTags = map[string]bool{"stat": true, "nleases": true, "lexp": true, "rqbell": true, "ialloc": true, "qa": true, "opdone": true} // qa: quota.go; opdone: TrimOps
 
 type keyClass struct{ delta, head, log bool }
 
@@ -1547,9 +1533,8 @@ func (k *pgKV) ReadAt(notBefore int64, fn func(Tx) (any, error)) (any, int64, er
 }
 
 // ReadVersion: xmin of a current snapshot (NOT a clock: xids, not ≈1e6/s).
-// StampAtAge treats versions as ≈1e6/s, so on Postgres an age-based GC
-// cutoff comes out 0 for any age past a few minutes: age GC keeps
-// everything (safe, not working).
+// StampAtAge does not use it on Postgres: it reads the store's clock marks
+// (StampAt, kv_pgclock.go).
 func (k *pgKV) ReadVersion() (int64, error) {
 	var x int64
 	q := sqlXmin

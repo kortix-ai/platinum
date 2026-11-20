@@ -1,6 +1,6 @@
-// Raw markdown for a single page — the "View as Markdown" target and the source
-// for the copy-for-LLM button. Served under /md/* to avoid the /docs/*.md
-// rewrite (which proxies to the control plane's raw repo files).
+// Raw markdown for a single page — the "View as Markdown" target, the source for
+// the copy-for-LLM button, and every /docs/<path>.md twin (lib/api-proxy.ts
+// rewrites those here, top-level guides included since 2026-11-19).
 import { source } from '@/lib/source';
 import { getLLMText, guideParams } from '@/lib/llms';
 import { getPost, posts } from '@/lib/blog-source';

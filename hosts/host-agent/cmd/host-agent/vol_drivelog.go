@@ -676,26 +676,11 @@ func volLogRestore(mi vold.MountInfo) {
 
 // volLogNote records what the log did at paths of a mount.
 func volLogNote(mountID string, recs map[string]volLogRec) {
-	if len(recs) == 0 {
-		return
-	}
-	for p, r := range recs {
-		if r.op == "del" {
-			volSeqHostGone(mountID, p, r.vid)
-		} else {
-			volSeqHostNoted(mountID, p, r.vid)
-		}
-	}
 	volLogNoteRecs(mountID, recs)
 }
 
-// volLogNoteRelabels records relabelled copies: recs as volLogNote, and
-// the stream's table relabels each copy it holds as the stream version
-// streamVid names (volSeqHostRelabeled) instead of dropping it.
-func volLogNoteRelabels(mountID string, recs map[string]volLogRec, streamVid map[string]string) {
-	for p, r := range recs {
-		volSeqHostRelabeled(mountID, p, r.vid, streamVid[p])
-	}
+// volLogNoteRelabels records relabelled copies, as volLogNote.
+func volLogNoteRelabels(mountID string, recs map[string]volLogRec, _ map[string]string) {
 	volLogNoteRecs(mountID, recs)
 }
 

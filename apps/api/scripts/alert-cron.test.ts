@@ -24,7 +24,7 @@ const cfg: Config = {
   volRpoTargetS: 60, volRpoPageX: 5,
   inferenceCheckEnabled: true, inferenceWindowMin: 10, inferenceUnservedMin: 3,
 };
-const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
+const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, unreachableReadyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -451,7 +451,7 @@ type Outcome = 'ok' | 'fail' | 'empty' | { rows: any[] };
 // The order gather() issues its checks in. Pinned by 'CHECK_KEYS matches
 // gather()' below, so this cannot rot without a test going red.
 const CHECK_KEYS = [
-  'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'queueStalled', 'failedCommands', 'fullHosts',
+  'stuckProvisioning', 'silentHosts', 'readyHosts', 'unreachableReadyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'queueStalled', 'failedCommands', 'fullHosts',
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
   'staleBackups', 'diskDaysToValve', 'diskTrendDetail', 'restorableDestroyed', 'destroyedDetail', 'staleBackupDetail',
@@ -706,6 +706,30 @@ describe('shadow-usage retention has to page on the silent failures', () => {
 
   test('a young outbox with no retention window is not yet a finding', () => {
     expect(evaluate({ ...base, usageExportUnprunedAgeSec: 3 * 86400 }, cfg)).toHaveLength(0);
+  });
+});
+
+describe('every host heartbeating yet unreachable from the CP is the CP\'s network', () => {
+  // prod us-east 2026-11-19 07:01-10:11: the CP's private NIC lost its address
+  // after a provider power cycle. The host kept heartbeating, so host_silent and
+  // readyHosts stayed green; the CP could not reach :18048 and placed nothing for
+  // 3 h. The only page was user_denied, which pointed at capacity.
+  const base: Metrics = { ...zero };
+
+  test('THE INCIDENT: the only ready host heartbeats but is unreachable → no_placeable_host, blaming the CP', () => {
+    const a = evaluate({ ...base, readyHosts: 1, unreachableReadyHosts: 1 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['no_placeable_host']);
+    expect(a[0].severity).toBe('critical');
+    expect(a[0].message).toContain(':18048');
+    expect(a[0].message).toContain('private interface');
+  });
+
+  test('one unreachable host among several is not this page (host events cover it)', () => {
+    expect(evaluate({ ...base, readyHosts: 3, unreachableReadyHosts: 1 }, cfg).map((x) => x.key)).not.toContain('no_placeable_host');
+  });
+
+  test('no ready hosts at all is not this page', () => {
+    expect(evaluate({ ...base, readyHosts: 0, unreachableReadyHosts: 0 }, cfg).map((x) => x.key)).not.toContain('no_placeable_host');
   });
 });
 

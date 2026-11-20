@@ -2,6 +2,7 @@ package client2
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -19,6 +20,7 @@ type node struct {
 	c       *Client
 	ino     uint64
 	pageVer atomic.Uint64 // version the kernel page cache holds (KEEP_CACHE)
+	lockVer atomic.Uint64 // version at the last lock grant's barrier (locks.go)
 	lc      atomic.Pointer[listCache]
 	// lastName: the parent and name the kernel last looked this node up by
 	// (reval.go: the kernel's retry walks that name again; the node may have
@@ -277,7 +279,7 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn,
 			return errno
 		}
 		if err := fd.truncate(int64(sz)); err != nil {
-			return syscall.EIO
+			return ioErrno(err)
 		}
 		fd.mu.Lock()
 		w := fd.writers
@@ -328,8 +330,10 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn,
 func (n *node) setattrGone(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
 	c := n.c
 	if sz, ok := sa.GetSize(); ok {
-		if fd := c.fileIf(n.ino); fd != nil && fd.truncate(int64(sz)) != nil {
-			return syscall.EIO
+		if fd := c.fileIf(n.ino); fd != nil {
+			if err := fd.truncate(int64(sz)); err != nil {
+				return ioErrno(err)
+			}
 		}
 	}
 	fd := c.fileIf(n.ino)
@@ -384,18 +388,36 @@ func (n *node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, 
 
 // prepFile makes sure the data cache knows the current version (close-to-
 // open: -cto strict always asks metad; stream trusts the pushed cache).
+//
+// Except for an empty file never written (placeholder): what metad holds
+// between a create in shared mode and its first publish. The writer's
+// close may have published it already while this mount's stream has not
+// delivered that yet, and the kernel would answer reads from the
+// placeholder's size (0). Such an open asks metad (one round trip, only
+// for these files), and if the file has content now the kernel's attrs
+// are dropped before the open returns.
 func (n *node) prepFile(fd *fileData, open bool) syscall.Errno {
 	c := n.c
 	force := open && (c.cfg.CTO == "strict" || !c.fresh())
-	if force {
+	empty := open && !force && isPlaceholder(c.cachedInode(n.ino))
+	if force || empty {
 		c.stats.openGetattr.Add(1)
 	}
-	in, errno := c.getattr(n.ino, force)
+	in, errno := c.getattr(n.ino, force || empty)
 	if errno != 0 {
 		return stale(errno)
 	}
+	if empty && !isPlaceholder(in) {
+		n.NotifyContent(-1, 0) // attrs only, synchronous: the kernel asks again at the read
+	}
 	fd.observe(in)
 	return 0
+}
+
+// isPlaceholder: a regular file as created, never published or truncated
+// (version 1, no bytes).
+func isPlaceholder(in *wire2.Inode) bool {
+	return in != nil && in.Type == "f" && in.Ver <= 1 && in.Size == 0 && in.NChunks == 0
 }
 
 // testFuseOpenDelay: tests only: ns slept at the start of every FUSE OPEN
@@ -439,7 +461,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	acc := flags & syscall.O_ACCMODE
 	h := &handle{n: n, fd: fd, write: acc == syscall.O_WRONLY || acc == syscall.O_RDWR, append: flags&syscall.O_APPEND != 0}
 	fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	if h.write {
 		fd.writers++
 	}
@@ -485,7 +507,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	acc := flags & syscall.O_ACCMODE
 	write := acc == syscall.O_WRONLY || acc == syscall.O_RDWR
 	fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	if write {
 		fd.writers++
 	}
@@ -728,6 +750,10 @@ func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 	if used > total/2 {
 		out.Blocks = used * 2
 	}
+	if errno == 0 && r.Statfs != nil && r.Statfs.Max > 0 {
+		// the volume's quota is its size
+		out.Blocks = max(uint64(r.Statfs.Max)/4096, used)
+	}
 	out.Bfree = out.Blocks - used
 	out.Bavail = out.Bfree
 	out.Files = files + 1<<30
@@ -792,6 +818,9 @@ func (h *handle) Write(ctx context.Context, data []byte, off int64) (uint32, sys
 		n, err = h.fd.write(data, off)
 	}
 	if err != nil {
+		if errors.Is(err, syscall.ENOSPC) {
+			return uint32(n), syscall.ENOSPC
+		}
 		h.n.c.logf("write ino=%d off=%d: %v", h.fd.ino, off, err)
 		return uint32(n), syscall.EIO
 	}
@@ -840,7 +869,7 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 		}
 	}
 	fd.mu.Lock()
-	fd.opens--
+	fd.dropOpen()
 	if h.write {
 		fd.writers--
 	}

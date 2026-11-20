@@ -3,7 +3,7 @@
 //
 // A generation is fenced when another one took its mount over (the sandbox
 // started on another host while this one was cut off, a restore or migrate
-// that moved it on, a lost host's node replica): its commits are refused
+// that moved it on): its commits are refused
 // (mount_fenced), and what it held that no commit took is dropped with its
 // overlays. Its host reports that once (vold commit.go, the mount_fenced
 // branch): the bytes and 1 MiB blocks of its unsaved epochs, counted from
@@ -17,7 +17,6 @@
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { isReplicaId } from './nodeReplicas';
 
 /** Fenced generations recorded and the bytes they dropped (this process), for /metrics. */
 export const fencedDrops = { reports: 0, bytes: 0 };
@@ -33,10 +32,6 @@ export type FencedDrop = {
 
 /** The writer row the reporting host must have held the generation of. */
 async function fencedWriter(mountId: string): Promise<{ volumeId: string; sandboxId: string | null; generation: number; hosts: Array<string | null> } | null> {
-  if (isReplicaId(mountId)) {
-    const [r] = await db.execute(sql`SELECT volume_id, host_id, epoch FROM volume_node_replicas WHERE id = ${mountId}`) as any[];
-    return r ? { volumeId: r.volume_id, sandboxId: null, generation: Number(r.epoch), hosts: [r.host_id] } : null;
-  }
   const [m] = await db.execute(sql`
     SELECT m.volume_id, m.sandbox_id, m.generation, m.host_id, s.prev_host_id
       FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
@@ -46,7 +41,7 @@ async function fencedWriter(mountId: string): Promise<{ volumeId: string; sandbo
 
 /**
  * Records a host's report that its generation of a mount was fenced and what
- * it dropped. Only from the host that held it: the mount's (or replica's)
+ * it dropped. Only from the host that held it: the mount's
  * host, or the host its sandbox left, at a generation no newer than the
  * row's. Once per (mount, generation): a resent report changes nothing.
  * Reports whether the report was taken (a refusal is final for the host).

@@ -88,22 +88,15 @@ func (c *Client) setlk(ctx context.Context, ino, owner uint64, lk *fuse.FileLock
 	kind, space := lockKind(flags)
 	start, ln := lockRange(lk)
 	if lk.Typ == fUnlck {
-		// what was written under the lock is published before the lock is
-		// gone, so the next holder (on any mount) reads it (lockBarrier).
-		// The lock goes even if that publish fails: a lock left in metad
-		// would outlive its owner (the mount's lease is renewed while it
-		// holds any lock), and every other holder would wait for it
-		// forever. The caller still gets the publish's error.
-		var pubErr syscall.Errno
-		if fd := c.fileIf(ino); fd != nil {
-			fd.mu.Lock()
-			dirty := fd.isDirty()
-			fd.mu.Unlock()
-			if dirty {
-				if pubErr = fd.publish(); pubErr != 0 {
-					c.logf("unlock ino=%d: publish before the unlock: %v (unlocking anyway)", ino, pubErr)
-				}
-			}
+		// what was written under the lock is committed before the lock is
+		// gone, so the next holder (on any mount) reads it (lockRelease,
+		// lockBarrier). The lock goes even if that publish fails: a lock
+		// left in metad would outlive its owner (the mount's lease is
+		// renewed while it holds any lock), and every other holder would
+		// wait for it forever. The caller still gets the publish's error.
+		pubErr := c.lockRelease(ino)
+		if pubErr != 0 {
+			c.logf("unlock ino=%d: publish before the unlock: %v (unlocking anyway)", ino, pubErr)
 		}
 		errno := c.unlockRetry(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockStart: start, LockLen: ln, LockOwner: owner})
 		if errno == 0 && start == 0 && ln == 0 {
@@ -114,6 +107,13 @@ func (c *Client) setlk(ctx context.Context, ino, owner uint64, lk *fuse.FileLock
 		}
 		c.logf("unlock ino=%d owner=%d [%d,+%d): failed after %d tries: %v; the lock is still held", ino, owner, start, ln, unlockTries, errno)
 		return errno
+	}
+	if lk.Typ == fRdlck && c.holdsLock(ino, owner, space) {
+		// a write lock turned read lets readers on other mounts in: they
+		// must read what was written under it
+		if errno := c.lockRelease(ino); errno != 0 {
+			return errno
+		}
 	}
 	typ := wire2.LockRead
 	if lk.Typ == fWrlck {
@@ -150,36 +150,113 @@ func (c *Client) setlk(ctx context.Context, ino, owner uint64, lk *fuse.FileLock
 	}
 }
 
+// The scope of a lock is the locked file and the other files of its
+// directory open on this mount. What a lock guards is not always the file
+// it is taken on: SQLite in WAL mode locks its -shm file and writes the
+// -wal file and the database next to it, and a lock file guards what its
+// directory holds. So a release publishes every file of the scope and a
+// grant revalidates every one of them (NFS does both for the locked file
+// alone).
+func (c *Client) lockScope(ino uint64) []*fileData {
+	dir := c.parentOf(ino)
+	c.mu.Lock()
+	var out, open []*fileData
+	if fd := c.files[ino]; fd != nil {
+		out = append(out, fd)
+	}
+	for fd := range c.openFiles {
+		if fd.ino != ino {
+			open = append(open, fd)
+		}
+	}
+	c.mu.Unlock()
+	if dir == 0 || len(open) == 0 {
+		return out
+	}
+	c.dl.lmu.Lock()
+	for _, fd := range open {
+		if c.dl.parent[fd.ino] == dir {
+			out = append(out, fd)
+		}
+	}
+	c.dl.lmu.Unlock()
+	return out
+}
+
+// lockRelease commits what this mount wrote under a lock before the lock
+// goes (an unlock, a write lock turned read, the close that drops it): the
+// files of the lock's scope are published, and the lease batch holding a
+// publish made under a directory lease is committed. A publish under a
+// lease is otherwise sent up to a batch interval later, after metad has
+// handed the lock to another mount, which then reads the bytes as they
+// were before and writes its change over them.
+func (c *Client) lockRelease(ino uint64) syscall.Errno {
+	var first syscall.Errno
+	for _, fd := range c.lockScope(ino) {
+		fd.mu.Lock()
+		dirty := fd.isDirty() || fd.unk != nil
+		fd.mu.Unlock()
+		if !dirty {
+			continue
+		}
+		if errno := fd.publish(); errno != 0 && first == 0 {
+			first = errno
+		}
+	}
+	if errno := c.flushFor(ino); errno != 0 && first == 0 {
+		first = errno
+	}
+	return first
+}
+
 // lockBarrier makes a granted lock a cache barrier, as NFS revalidates a
-// file when a lock is taken. The last holder published what it wrote
-// before it unlocked, but metad's event of that publish may still be on its
-// way here, and until it is applied this mount serves the version it
-// cached: a read-modify-write under the lock (an SQLite commit) then writes
-// back over the other mount's change and drops it. So ask metad for the
-// inode now and, if it is newer than what this mount holds, adopt it and
-// drop the kernel's pages before the lock is returned.
+// file when a lock is taken. The last holder committed what it wrote
+// before it unlocked (lockRelease), but metad's event of that publish may
+// still be on its way here, and until it is applied this mount serves the
+// version it cached: a read-modify-write under the lock (an SQLite commit)
+// then writes back over the other mount's change and drops it. So ask
+// metad for every file of the lock's scope now, adopt a newer version, and
+// drop the kernel's pages of a file unless they are of the version held
+// (a read may have adopted it while the event's invalidation is still
+// queued) before the lock is returned.
 func (c *Client) lockBarrier(ino uint64) {
-	fd := c.fileIf(ino)
-	if fd == nil {
-		return // not open here: the next open reads the current version
-	}
-	in, errno := c.getattr(ino, true) // observes it into fd
-	if errno != 0 {
-		return
-	}
-	fd.mu.Lock()
-	stale := fd.have && in.Ver > fd.ver && !fd.isDirty()
-	if stale {
-		if err := fd.ensureCurrent(); err != nil {
-			c.logf("lock ino=%d: adopt ver %d: %v", ino, in.Ver, err)
+	for _, fd := range c.lockScope(ino) {
+		in, errno := c.getattr(fd.ino, true) // observes it into fd
+		if errno != 0 {
+			continue
 		}
-	}
-	fd.mu.Unlock()
-	if stale {
-		if kn := c.knode(ino); kn != nil {
+		fd.mu.Lock()
+		if !fd.have || fd.isDirty() {
+			fd.mu.Unlock()
+			continue // not read here yet, or ours is the newer version
+		}
+		if in.Ver > fd.ver {
+			if err := fd.ensureCurrent(); err != nil {
+				c.logf("lock ino=%d: adopt ver %d of ino %d: %v", ino, in.Ver, fd.ino, err)
+			}
+		}
+		ver := fd.ver
+		fd.mu.Unlock()
+		// The kernel's attributes of the file may be older than its pages:
+		// an open adopts a version and drops the pages, but keeps the
+		// attributes it cached (up to the attr timeout), and a share
+		// serving this mount to guests decides from them whether a
+		// guest's pages are still good at this grant (nodefs lockCache).
+		// So the kernel's caches are dropped at the first grant after the
+		// version changed.
+		if kn := c.knode(fd.ino); kn != nil && (kn.pageVer.Load() != ver || kn.lockVer.Load() != ver) {
 			kn.NotifyContent(0, 0) // synchronous: no stale page outlives the grant
+			kn.pageVer.Store(ver)
+			kn.lockVer.Store(ver)
 		}
 	}
+}
+
+// holdsLock: owner holds a lock of this space on ino (some range).
+func (c *Client) holdsLock(ino, owner uint64, space string) bool {
+	c.locks.mu.Lock()
+	defer c.locks.mu.Unlock()
+	return c.locks.held[lockKey{ino, owner, space}]
 }
 
 func (c *Client) getlk(ino, owner uint64, lk *fuse.FileLock, flags uint32, out *fuse.FileLock) syscall.Errno {
@@ -216,12 +293,18 @@ func (c *Client) getlk(ino, owner uint64, lk *fuse.FileLock, flags uint32, out *
 
 // dropLocks releases owner's locks on ino (one lock space, or both).
 func (c *Client) dropLocks(ino, owner uint64, spaces ...string) {
+	released := false
 	for _, sp := range spaces {
-		c.locks.mu.Lock()
-		held := c.locks.held[lockKey{ino, owner, sp}]
-		c.locks.mu.Unlock()
-		if !held {
+		if !c.holdsLock(ino, owner, sp) {
 			continue
+		}
+		if !released {
+			// a close drops its locks before its own publish runs (FLUSH
+			// and RELEASE come first): commit what was written under them
+			released = true
+			if errno := c.lockRelease(ino); errno != 0 {
+				c.logf("release ino=%d owner=%d: publish before the unlock: %v (unlocking anyway)", ino, owner, errno)
+			}
 		}
 		kind := wire2.LockPosix
 		if sp == "f" {

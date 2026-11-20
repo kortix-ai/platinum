@@ -12,12 +12,28 @@ import (
 // tailnet, IPv6 ULA). Hosts reach metad over the private network; it is
 // never exposed publicly.
 //
-// TODO(sharedfs): the allow list is the only access control: any allowed
-// host may open any volume. Hosts should present a credential the control
-// plane issues and metad should check each hello's volume against it.
+// The source list is defence in depth. Access to a volume is the control
+// plane's credential (access.go): with the shared secret set, a presented
+// credential is always checked, and the entry "cred" in the list (e.g.
+// "cred,10.0.0.0/8") also refuses a hello that carries none, and a file API
+// call with only the bearer token.
 const DefaultAllow = "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7"
 
-// ParseAllow parses a comma-separated CIDR (or bare IP) list. "" or "any" = allow all.
+// allowCred is the -allow entry that requires a credential.
+const allowCred = "cred"
+
+// AllowRequiresCred: the allow list carries "cred".
+func AllowRequiresCred(s string) bool {
+	for _, f := range strings.Split(s, ",") {
+		if strings.TrimSpace(f) == allowCred {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseAllow parses a comma-separated CIDR (or bare IP) list. "" or "any" =
+// allow all sources ("cred" is not a source and is skipped).
 func ParseAllow(s string) ([]netip.Prefix, error) {
 	s = strings.TrimSpace(s)
 	if s == "" || s == "any" {
@@ -26,7 +42,7 @@ func ParseAllow(s string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	for _, f := range strings.Split(s, ",") {
 		f = strings.TrimSpace(f)
-		if f == "" {
+		if f == "" || f == allowCred || f == "any" {
 			continue
 		}
 		if !strings.Contains(f, "/") {

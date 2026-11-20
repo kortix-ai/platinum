@@ -136,6 +136,9 @@ const ALLOWED: Route[] = [
   // chunks in, and where it stored them.
   'POST /internal/hosts/:hostId/vol/chunks/claim',
   'POST /internal/hosts/:hostId/vol/chunks/stored',
+  // Shared volumes (vol/sharedfsAccess.ts): the per-volume credentials this
+  // host's clients present to metad. Pinned to the caller by hostSelfGuard.
+  'POST /internal/hosts/:hostId/vol/sharedfs/credentials',
 ].map((spec) => {
   const [method, path] = spec.split(' ');
   return { method, segments: path.split('/').filter(Boolean) };

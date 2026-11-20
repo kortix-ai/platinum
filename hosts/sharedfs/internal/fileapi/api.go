@@ -17,9 +17,13 @@
 //	POST   /v1/volumes/{vol}/mkdir?path
 //	POST   /v1/volumes/{vol}/move?src&dst&overwrite
 //	DELETE /v1/volumes/{vol}/file?path&recursive
+//	GET    /v1/volumes/{vol}/usage, PUT …/quota, POST /v1/usage (usage.go)
 //
-// Every request carries "Authorization: Bearer <token>". Errors are JSON
-// {"code", "error"} with the HTTP status the control plane passes on.
+// Every request carries "X-Sfs-Access: <credential>", a short-lived
+// control-plane credential for its volume (package access; read/write for a
+// change), or, while metad's -allow has no "cred", the bearer token
+// "Authorization: Bearer <token>". Errors are JSON {"code", "error"} with
+// the HTTP status the control plane passes on.
 package fileapi
 
 import (
@@ -35,15 +39,38 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
 type Config struct {
 	Metad     string // metad ops addr (host:7600)
 	MetadHTTP string // metad chunk HTTP addr (host:7601)
-	Token     string // bearer token every request must carry
+	Token     string // bearer token (and the shared secret of Keys)
 	Cache     string // dir for the writers' data caches
 	Idle      time.Duration
+	// Keys (metad's): a request may carry X-Sfs-Access, a credential of
+	// host "control-plane" for its volume (read/write for a change), instead
+	// of the bearer; the API also signs its own sessions to metad with them.
+	// RequireCred (metad -allow "cred"): the bearer alone is refused.
+	Keys        *access.Keyring
+	RequireCred bool
+}
+
+// CPHost is the host id of the control plane's file API credentials.
+const CPHost = "control-plane"
+
+// credTTL: the lifetime of the credentials this API signs for its own
+// sessions to metad (a writer refreshes in band well before).
+const credTTL = 10 * time.Minute
+
+// mint signs a credential for one of this API's own metad sessions ("" when
+// metad checks none).
+func (a *API) mint(cid, vol, mode string) string {
+	if a.cfg.Keys == nil {
+		return ""
+	}
+	return a.cfg.Keys.Mint(cid, vol, mode, credTTL)
 }
 
 type API struct {
@@ -152,15 +179,68 @@ func fail(w http.ResponseWriter, err error) {
 	writeJSON(w, ae.status, body)
 }
 
-func (a *API) auth(h http.HandlerFunc) http.HandlerFunc {
-	want := []byte("Bearer " + a.cfg.Token)
+// authAny: the bearer token only, for a route without a volume in its path
+// (the control plane's batch usage call).
+func (a *API) authAny(h http.HandlerFunc) http.HandlerFunc {
+	var wants [][]byte
+	for _, t := range strings.Split(a.cfg.Token, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			wants = append(wants, []byte("Bearer "+t))
+		}
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
-			writeJSON(w, 401, map[string]string{"code": "unauthorized", "error": "a valid bearer token is required"})
+		got := []byte(r.Header.Get("Authorization"))
+		for _, want := range wants {
+			if subtle.ConstantTimeCompare(got, want) == 1 {
+				h(w, r)
+				return
+			}
+		}
+		writeJSON(w, 401, map[string]string{"code": "unauthorized", "error": "a valid bearer token is required"})
+	}
+}
+
+// auth admits a request that carries a control-plane credential for its
+// volume (read/write for a change: write), or, unless RequireCred, the
+// bearer token.
+func (a *API) auth(h http.HandlerFunc, write bool) http.HandlerFunc {
+	var wants [][]byte
+	for _, t := range strings.Split(a.cfg.Token, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			wants = append(wants, []byte("Bearer "+t))
+		}
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		vol := r.PathValue("vol")
+		if !validVol(vol) {
+			writeJSON(w, 400, map[string]string{"code": "bad_request", "error": "bad volume name"})
 			return
 		}
-		if !validVol(r.PathValue("vol")) {
-			writeJSON(w, 400, map[string]string{"code": "bad_request", "error": "bad volume name"})
+		if tok := r.Header.Get("X-Sfs-Access"); tok != "" && a.cfg.Keys != nil {
+			cl, err := a.cfg.Keys.Verify(tok, time.Now())
+			switch {
+			case err != nil:
+				writeJSON(w, 401, map[string]string{"code": "unauthorized", "error": "the access credential is " + strings.TrimPrefix(err.Error(), "credential ")})
+				return
+			case cl.Host != CPHost || cl.Vol != vol:
+				writeJSON(w, 403, map[string]string{"code": "forbidden", "error": "the access credential does not cover this volume"})
+				return
+			case write && cl.ReadOnly():
+				writeJSON(w, 403, map[string]string{"code": "forbidden", "error": "the access credential is read-only"})
+				return
+			}
+			h(w, r)
+			return
+		}
+		got := []byte(r.Header.Get("Authorization"))
+		ok := false
+		for _, want := range wants {
+			if subtle.ConstantTimeCompare(got, want) == 1 {
+				ok = true
+			}
+		}
+		if !ok || a.cfg.RequireCred {
+			writeJSON(w, 401, map[string]string{"code": "unauthorized", "error": "a valid access credential is required"})
 			return
 		}
 		h(w, r)
@@ -189,21 +269,24 @@ func validStamp(s string) bool {
 
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/volumes/{vol}/head", a.auth(a.hHead))
-	mux.HandleFunc("GET /v1/volumes/{vol}/list", a.auth(a.hList))
-	mux.HandleFunc("GET /v1/volumes/{vol}/stat", a.auth(a.hStat))
-	mux.HandleFunc("GET /v1/volumes/{vol}/read", a.auth(a.hRead))
-	mux.HandleFunc("PUT /v1/volumes/{vol}/file", a.auth(a.hPut))
-	mux.HandleFunc("POST /v1/volumes/{vol}/mkdir", a.auth(a.hMkdir))
-	mux.HandleFunc("POST /v1/volumes/{vol}/move", a.auth(a.hMove))
-	mux.HandleFunc("DELETE /v1/volumes/{vol}/file", a.auth(a.hRemove))
+	mux.HandleFunc("GET /v1/volumes/{vol}/head", a.auth(a.hHead, false))
+	mux.HandleFunc("GET /v1/volumes/{vol}/list", a.auth(a.hList, false))
+	mux.HandleFunc("GET /v1/volumes/{vol}/stat", a.auth(a.hStat, false))
+	mux.HandleFunc("GET /v1/volumes/{vol}/read", a.auth(a.hRead, false))
+	mux.HandleFunc("PUT /v1/volumes/{vol}/file", a.auth(a.hPut, true))
+	mux.HandleFunc("POST /v1/volumes/{vol}/mkdir", a.auth(a.hMkdir, true))
+	mux.HandleFunc("POST /v1/volumes/{vol}/move", a.auth(a.hMove, true))
+	mux.HandleFunc("DELETE /v1/volumes/{vol}/file", a.auth(a.hRemove, true))
+	mux.HandleFunc("GET /v1/volumes/{vol}/usage", a.auth(a.hUsage, false))
+	mux.HandleFunc("PUT /v1/volumes/{vol}/quota", a.auth(a.hQuota, true))
+	mux.HandleFunc("POST /v1/usage", a.authAny(a.hUsageBatch))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]bool{"ok": true}) })
 	return mux
 }
 
 // head: the volume's current stamp, "" when metad has no such volume yet.
 func (a *API) head(vol string) (string, error) {
-	s, err := dial(a.cfg.Metad, vol, "")
+	s, err := a.dial(vol, "")
 	if errors.Is(err, errNoVolume) {
 		return "", nil
 	}
@@ -229,7 +312,7 @@ func (a *API) at(r *http.Request) (*sess, error) {
 		}
 		at = h
 	}
-	s, err := dial(a.cfg.Metad, vol, at)
+	s, err := a.dial(vol, at)
 	if errors.Is(err, errNoVolume) {
 		return nil, nil
 	}
