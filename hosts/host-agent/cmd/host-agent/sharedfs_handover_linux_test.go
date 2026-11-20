@@ -106,6 +106,9 @@ func TestSharedfsHandoverReplacesTheClient(t *testing.T) {
 	const vol = "vol_handover"
 	t.Cleanup(func() {
 		sharedfsStop(vol)
+		// the retire watchers read the globals restored below; the stop
+		// ended their clients, so they return within a poll
+		sharedfsRetiring.Wait()
 		srv.Close()
 		volClientMu.Lock()
 		volClientV = prevC

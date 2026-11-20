@@ -55,6 +55,7 @@ var (
 	sharedfsHandoverMu     sync.Mutex
 	sharedfsHandoverFailed = map[string]sharedfsFailure{} // volume -> last failure
 	sharedfsRetireLogged   = map[string]bool{}            // volume/pid -> logged "still draining"
+	sharedfsRetiring       sync.WaitGroup                 // sharedfsWatchRetire goroutines running
 )
 
 type sharedfsFailure struct {
@@ -242,6 +243,7 @@ func sharedfsHandoverLocked(volumeID string, force bool) error {
 	// Retire the old client: nothing holds its mount, so it unmounts,
 	// commits what it holds and exits.
 	_ = syscall.Kill(oldPid, syscall.SIGTERM)
+	sharedfsRetiring.Add(1)
 	go sharedfsWatchRetire(volumeID, cur, oldPid)
 	return nil
 }
@@ -303,6 +305,7 @@ func sharedfsHandoverFail(volumeID, sum string) {
 
 // sharedfsWatchRetire logs how the old client's retirement went.
 func sharedfsWatchRetire(volumeID, slot string, pid int) {
+	defer sharedfsRetiring.Done()
 	defer guard("sharedfsWatchRetire")
 	t0 := time.Now()
 	for time.Since(t0) < sharedfsRetireWait {
