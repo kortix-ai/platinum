@@ -130,6 +130,29 @@ async function pageTargets(link: BrowserLink): Promise<TargetInfo[]> {
   return targetInfos.filter((t) => t.type === 'page');
 }
 
+/**
+ * Wait until `targetId` is no longer listed, up to `withinMs`; false if it still is then.
+ *
+ * Target.closeTarget answers before Chromium has removed the target, so a
+ * Target.getTargets right after can still list it. CI 2026-11-20 (tests / mcp on
+ * main 00373491a): two tabs closed, each answered `closed`, and the next
+ * browser_tab_list saw 3 tabs instead of 1. An agent that closes a tab and lists
+ * them must not see it open.
+ */
+export async function untilTargetGone(
+  list: () => Promise<{ targetId: string }[]>,
+  targetId: string,
+  withinMs = 2_000,
+  sleep: (ms: number) => Promise<unknown> = (ms) => new Promise((r) => setTimeout(r, ms)),
+): Promise<boolean> {
+  const end = Date.now() + withinMs;
+  for (;;) {
+    if (!(await list()).some((t) => t.targetId === targetId)) return true;
+    if (Date.now() >= end) return false;
+    await sleep(25);
+  }
+}
+
 /** The tab the tools act on: the current one, else the first open tab, else a new blank one. */
 async function activePage(link: BrowserLink, notes: string[]): Promise<Page> {
   const pages = await pageTargets(link);
@@ -1147,6 +1170,7 @@ export function registerBrowserTools(
       }
       await link.conn.send('Target.closeTarget', { targetId: target });
       link.sessions.delete(target);
+      if (!(await untilTargetGone(() => pageTargets(link), target))) notes.push(`tab ${target} was still listed 2 s after closing it`);
       const rest = pages.filter((p) => p.targetId !== target);
       if (link.currentTarget === target || !link.currentTarget) link.currentTarget = rest[0]?.targetId;
       if (!rest.length) notes.push('that was the last tab; the next page tool opens a blank one');
