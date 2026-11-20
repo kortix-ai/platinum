@@ -1,6 +1,6 @@
 # @platinum-dev/mcp
 
-The Platinum MCP server — 22 task-shaped tools that let any MCP-capable agent
+The Platinum MCP server — 54 task-shaped tools that let any MCP-capable agent
 (Claude Code, Cursor, Windsurf, Claude Desktop) drive Platinum sandbox microVMs.
 Built on the official `@modelcontextprotocol/sdk` (pinned) over
 `@platinum-dev/sdk` — every call goes through the typed SDK client.
@@ -33,9 +33,9 @@ stops the server instead of starting it with wider access.
 | `--confine-sandbox <id>` | HARD-lock every tool to one box: a foreign `sandbox_id` is rejected, `sandbox_create`/`sandbox_delete` are not registered (env: `PT_MCP_CONFINE_SANDBOX`) |
 | `--sandbox <id>` | Pin all default-sandbox tools to one box; never auto-creates (env: `PT_MCP_SANDBOX`) |
 
-## Tools (23)
+## Tools (54)
 
-Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (14 tools) and `manage` is opt-in.
+Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (39 tools) and `manage` is opt-in.
 
 **read** — `sandbox_list`, `template_list`, `fs_read` (offset/limit paging, `utf8`/`base64`),
 `fs_list`, `fs_search` (`mode: name` glob / `mode: content` regex), `fs_stat`,
@@ -46,6 +46,24 @@ Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (14 tools)
 `sandbox_expose` (returns the full preview URL), `sandbox_unexpose`, `sandbox_revoke_exposure`,
 `sandbox_set_egress` (`block_all`/`allow_only`/`block`/`allow_all`),
 `secret_bind`, `secret_unbind`, `secret_delete`
+
+**browsers** (when the server has browsers on) — read: `browser_list`, `browser_get`;
+exec: `browser_navigate`, `browser_read_page` (text / links / html, paged), `browser_screenshot` (JPEG ≤ 1 MB),
+`browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`,
+`browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`;
+manage: `browser_create`, `browser_delete`
+
+### Browsers: the CDP URL stays in the server
+
+A browser's CDP URL is a full-control credential, so no tool returns it. The page tools take
+`browser_id`; the server mints a 10-minute URL when it needs one (or uses the one `browser_create` /
+`browser_resume` returned), keeps the connection open between calls, and reconnects when the socket
+drops or the URL expires. Connections are keyed by API URL + API key + browser, so under the hosted
+`/mcp` endpoint (a fresh server per request) one key never reaches another key's connection. Connecting
+wakes a paused browser, so the page tools work on a paused browser without `browser_resume`.
+`browser_create` defaults `idle_timeout_minutes` to 15 and says that a browser bills until it is paused
+or deleted. The CDP client is built in (no Playwright or Puppeteer) and uses the runtime's WebSocket:
+Node.js 22+ or Bun. None of the browser tools register under `--confine-sandbox`.
 
 ### Org secrets: what is exposed, and what is not
 

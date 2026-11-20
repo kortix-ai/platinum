@@ -9,7 +9,7 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeOrg, makeTemplate } from './test/factories';
-import { cellRuntimeEnabled, K, loadConfig, setConfig } from './config';
+import { cellRuntimeEnabled, cellRuntimeOrgs, K, loadConfig, setConfig } from './config';
 import { adminRoute } from './api/admin';
 import { authRoute } from './api/auth';
 import { templatesRoute } from './api/templates';
@@ -123,4 +123,23 @@ dbTest('only a boolean is a grant: {"cell": 1} is refused, not read as absent', 
   expect((await patch(ON, { set: { cell: 1 } })).status).toBe(400);
   await loadConfig();
   expect(cellRuntimeEnabled(ON)).toBe(true);
+});
+
+// recreateHostManagedReaped asks the set in its query: it must give the same
+// answer as cellRuntimeEnabled for every org, with the flag off and on.
+dbTest('cellRuntimeOrgs is cellRuntimeEnabled as a set, flag off and on', async () => {
+  const has = (o: string) => { const s = cellRuntimeOrgs(); return 'only' in s ? s.only.includes(o) : !s.except.includes(o); };
+  const NONE = 'org_cellflag_no_override';
+  // At this point ON has `true` and OFF has `false`.
+  for (const flag of [false, true]) {
+    await setConfig(K.CELL_RUNTIME, flag, ACTOR);
+    await loadConfig();
+    for (const o of [ON, OFF, NONE]) expect(has(o), `${o} with the flag ${flag}`).toBe(cellRuntimeEnabled(o));
+  }
+  const on = cellRuntimeOrgs();
+  expect('except' in on && on.except.includes(OFF) && !on.except.includes(ON)).toBe(true);
+  await setConfig(K.CELL_RUNTIME, false, ACTOR);
+  await loadConfig();
+  const off = cellRuntimeOrgs();
+  expect('only' in off && off.only.includes(ON) && !off.only.includes(OFF)).toBe(true);
 });

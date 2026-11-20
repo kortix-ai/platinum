@@ -205,8 +205,13 @@ func TestShutdownCallsOffACutAhead(t *testing.T) {
 func TestFailedCutAheadIsNotRetried(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	r := newUploadingRig(t, ctx, func(_ *Mount, g *stallGuest) { g.fail.Store(true) })
-	before := r.g.n.Load()
+	var before int32
+	r := newUploadingRig(t, ctx, func(_ *Mount, g *stallGuest) {
+		// The helper launches the API commit before it returns. Capture the
+		// baseline here, before that goroutine can count its failed freeze.
+		before = g.n.Load()
+		g.fail.Store(true)
+	})
 	var a cutAnswer
 	select {
 	case a = <-r.second:

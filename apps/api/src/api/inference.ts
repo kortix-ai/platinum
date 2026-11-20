@@ -50,7 +50,7 @@ import { chargeMicros } from '../meterCharge';
 import { recordInferenceRequest, type Attempt, type AttemptOutcome, type InferenceRequestRecord, type RequestStatus } from '../inferenceRequests';
 import {
   acquireSlot, routeOrder, selfSteps,
-  costMicros, INFERENCE_MODELS, inferenceModel, tokenCounts, upstreamAccess, upstreamRequest, upstreamSession,
+  costMicros, inferenceModel, namedInferenceModels, tokenCounts, upstreamAccess, upstreamRequest, upstreamSession,
   AUDIO_MODELS, audioModel, upstreamAuth,
   type AudioModel, type InferenceModel, type TokenCounts, type UpstreamRequest,
 } from '../inferenceModels';
@@ -930,7 +930,7 @@ export function __resetBoxModelsForTest(): void {
 async function listModels(c: any): Promise<Response> {
   const auth = c.get('auth') as AuthCtx;
   const admin = auth.role === 'admin';
-  const named = (admin || namedInferenceAllowed(auth.orgId) ? INFERENCE_MODELS : [])
+  const named = (admin || namedInferenceAllowed(auth.orgId) ? namedInferenceModels() : [])
     .filter((m) => admin || orgMayUseInferenceModel(auth.orgId, m))
     .filter((m) => selfSteps(m.id).length > 0 || m.chain.some((s) => s.upstream !== 'self' && upstreamAccess(s.upstream)))
     .map((m) => ({

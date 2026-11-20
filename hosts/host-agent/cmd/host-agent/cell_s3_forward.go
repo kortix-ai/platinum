@@ -19,6 +19,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -523,19 +524,15 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, r *http.Request, re
 			s3GatewayError(w, http.StatusBadGateway, "InternalError", "upstream truncated")
 			return
 		}
+		// A response we cannot translate must not be forwarded: untranslated
+		// keys are the leak. The backstop runs inside the rewrite (see
+		// rewriteCellS3XMLKeys): it has to know which bytes are the guest's own
+		// keys, and only the rewrite does.
 		out, err := rewriteCellS3XMLKeys(raw, id.fleet())
 		if err != nil {
-			// A response we cannot translate must not be forwarded: untranslated
-			// keys are the leak.
-			s3GatewayError(w, http.StatusBadGateway, "InternalError", "unreadable upstream listing")
-			return
-		}
-		// The backstop. rewriteCellS3XMLKeys translates the elements it knows;
-		// this asks whether anything it did not know is still carrying the host's
-		// namespace. See cellS3LeaksScopedPrefix — the whole point is not to trust
-		// the element list to be complete.
-		if cellS3LeaksScopedPrefix(string(out)) {
-			log.Printf("[cell-s3] refusing a response for sandbox %s: an untranslated key survived the rewrite", id.SandboxID)
+			if errors.Is(err, errCellS3Untranslated) {
+				log.Printf("[cell-s3] refusing a response for sandbox %s: an untranslated key survived the rewrite", id.SandboxID)
+			}
 			s3GatewayError(w, http.StatusBadGateway, "InternalError", "unreadable upstream listing")
 			return
 		}
@@ -792,16 +789,18 @@ var cellS3KeyElements = map[string]bool{
 //
 // These cannot go through cellS3UnscopeKey, which requires the prefix at
 // position 0 and would reject "/bucket/orgs/o/k" outright, turning an honest
-// NoSuchKey into a 502. They are unscoped by substring instead, and the
-// backstop in writeResponse is what makes that safe: substring replacement can
-// MISS, and a miss is caught rather than forwarded.
+// NoSuchKey into a 502. They go through cellS3UnscopeEmbeddedKey instead, and
+// the backstop at the end of rewriteCellS3XMLKeys is what makes that safe: the
+// part the provider wrote is checked, and a miss is caught rather than
+// forwarded.
 var cellS3EmbeddedKeyElements = map[string]bool{
 	"Resource": true,
 }
 
 // cellS3UnscopeEmbedded translates the fleet's own fence wherever it appears in
-// a longer string. Used only for the elements above; a bare key still goes
-// through the strict path, which refuses anything not under the fence.
+// a longer string. Used for response HEADERS, where no part of a value is known
+// to be a key; the XML elements above use cellS3UnscopeEmbeddedKey, and a bare
+// key goes through the strict path, which refuses anything not under the fence.
 //
 // It replaces the whole FENCE (org root + the fleet's folder), never the org
 // root alone. Stripping only `orgs/<org>/` would turn a sibling Worker's
@@ -814,6 +813,37 @@ func cellS3UnscopeEmbedded(f cellS3Fleet, v string) string {
 	}
 	return strings.ReplaceAll(v, cellS3Prefix(f), f.guestRoot())
 }
+
+// cellS3UnscopeEmbeddedKey translates an element that ENDS in one key: an
+// error's <Resource> (`/bucket/<key>`) and a multipart result's <Location> (a
+// URL whose path ends in the key). It returns the translated text and the part
+// of it the provider wrote, which is what the backstop must read.
+//
+// Everything after the fleet's fence is the guest's own key, and a key may
+// itself contain `orgs/`: a Worker can name an object `users/orgs/acme.json`.
+// Everything before the fence is the provider's, and must not name the
+// namespace at all. Replacing every occurrence of the fence (as
+// cellS3UnscopeEmbedded does for headers) would also rewrite a guest key that
+// spells the fence inside itself, so only the first one comes off.
+//
+// No fence at all: the text is the provider's throughout, and proven is false.
+func cellS3UnscopeEmbeddedKey(f cellS3Fleet, v string) (out, provider string, proven bool) {
+	fence := cellS3Prefix(f)
+	i := strings.Index(v, fence)
+	if f.validate() != nil || i < 0 {
+		return v, v, false
+	}
+	return v[:i] + f.guestRoot() + v[i+len(fence):], v[:i], true
+}
+
+// errCellS3Untranslated is the backstop refusing a response: something the
+// rewrite did not prove to be the guest's own key still names the namespace.
+var errCellS3Untranslated = errors.New("an untranslated platform key survived the rewrite")
+
+// cellS3ProvenKey stands in, in the backstop's copy of a response, for text
+// that was proven to be the guest's own key. Any non-empty marker works: it
+// only has to keep the text on either side of it from reading as one string.
+const cellS3ProvenKey = "|"
 
 // cellS3LeaksScopedPrefix reports whether a string bound for the GUEST still
 // names the host's key namespace. This is the BACKSTOP, and it exists because
@@ -838,7 +868,22 @@ func rewriteCellS3XMLKeys(raw []byte, f cellS3Fleet) ([]byte, error) {
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	var out bytes.Buffer
 	enc := xml.NewEncoder(&out)
-	prefix := cellS3Prefix(f)
+	// The backstop's copy: the same tokens through an encoder of its own, with
+	// each proven guest key replaced by cellS3ProvenKey. Asked of the OUTPUT
+	// the guest would get, it used to refuse any listing that held a key like
+	// `users/orgs/acme.json` (502 for every list over it, and for completing a
+	// multipart upload of it, after the object was written). Asked of this copy
+	// it still sees everything the rewrite did not prove: attributes, comments,
+	// a directive, an element nobody listed, text split across CDATA sections,
+	// an entity-encoded slash. Encoded rather than read token by token, so text
+	// that reaches the guest as one string is checked as one string.
+	var shadow bytes.Buffer
+	senc := xml.NewEncoder(&shadow)
+	// A key-bearing element's text must arrive as ONE piece. Real S3 never
+	// splits it; a CDATA section or a comment does, and then the marker would
+	// sit between two halves that reach the guest as one string
+	// (`/bkt/or` + `gs/org_1/…`), and neither half alone names the namespace.
+	keyText := 0
 	var stack []string
 	for {
 		tok, err := dec.Token()
@@ -848,8 +893,12 @@ func rewriteCellS3XMLKeys(raw []byte, f cellS3Fleet) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		// What the backstop's copy gets for this token: the token itself unless
+		// part of it is proven to be the guest's key.
+		var stok xml.Token
 		switch t := tok.(type) {
 		case xml.StartElement:
+			keyText = 0
 			stack = append(stack, t.Name.Local)
 			// Go's decoder RESOLVES the namespace into Name.Space and ALSO keeps
 			// the literal xmlns attribute. Re-encoding that token writes both, so
@@ -873,6 +922,7 @@ func rewriteCellS3XMLKeys(raw []byte, f cellS3Fleet) ([]byte, error) {
 			}
 			tok = t
 		case xml.EndElement:
+			keyText = 0
 			if len(stack) > 0 {
 				stack = stack[:len(stack)-1]
 			}
@@ -881,9 +931,33 @@ func rewriteCellS3XMLKeys(raw []byte, f cellS3Fleet) ([]byte, error) {
 			t.Name.Space = ""
 			tok = t
 		case xml.CharData:
-			if len(stack) > 0 && cellS3EmbeddedKeyElements[stack[len(stack)-1]] {
-				tok = xml.CharData([]byte(cellS3UnscopeEmbedded(f, string(t))))
-			} else if len(stack) > 0 && cellS3KeyElements[stack[len(stack)-1]] {
+			top := ""
+			if len(stack) > 0 {
+				top = stack[len(stack)-1]
+			}
+			if cellS3EmbeddedKeyElements[top] || top == "Location" {
+				// <Location> is a full URL, not a key. Removing the prefix keeps it
+				// consistent with the Key next to it; leaving it would hand back a
+				// URL the guest cannot reproduce from the key it was given.
+				//
+				// The fence is matched WITHOUT a leading separator. Matching
+				// "/"+prefix looked equivalent — a real S3 Location is an absolute
+				// URL, so the prefix always follows a slash — and a fuzzer produced
+				// `<Location>orgs/org_1/</Location>`, which that version passed
+				// through untouched. Depending on a separator the document does not
+				// have to contain is exactly the kind of assumption this translator
+				// cannot afford.
+				if keyText++; keyText > 1 {
+					return nil, errCellS3Untranslated
+				}
+				if v, provider, proven := cellS3UnscopeEmbeddedKey(f, string(t)); proven {
+					tok = xml.CharData([]byte(v))
+					stok = xml.CharData([]byte(provider + cellS3ProvenKey))
+				}
+			} else if cellS3KeyElements[top] {
+				if keyText++; keyText > 1 {
+					return nil, errCellS3Untranslated
+				}
 				v := string(t)
 				if trimmed := strings.TrimSpace(v); trimmed != "" {
 					stripped, ok := cellS3UnscopeKey(f, trimmed)
@@ -891,28 +965,28 @@ func rewriteCellS3XMLKeys(raw []byte, f cellS3Fleet) ([]byte, error) {
 						return nil, fmt.Errorf("upstream returned a key outside the fleet's folder")
 					}
 					tok = xml.CharData([]byte(stripped))
+					stok = xml.CharData([]byte(cellS3ProvenKey))
 				}
-			} else if len(stack) > 0 && stack[len(stack)-1] == "Location" {
-				// A full URL, not a key. Removing the prefix keeps it consistent
-				// with the Key next to it; leaving it would hand back a URL the
-				// guest cannot reproduce from the key it was given.
-				//
-				// The prefix is matched WITHOUT a leading separator. Matching
-				// "/"+prefix looked equivalent — a real S3 Location is an
-				// absolute URL, so the prefix always follows a slash — and a
-				// fuzzer produced `<Location>orgs/org_1/</Location>`, which that
-				// version passed through untouched. Depending on a separator the
-				// document does not have to contain is exactly the kind of
-				// assumption this translator cannot afford.
-				tok = xml.CharData([]byte(strings.Replace(string(t), prefix, f.guestRoot(), 1)))
 			}
 		}
 		if err := enc.EncodeToken(tok); err != nil {
 			return nil, err
 		}
+		if stok == nil {
+			stok = tok
+		}
+		if err := senc.EncodeToken(stok); err != nil {
+			return nil, err
+		}
 	}
 	if err := enc.Flush(); err != nil {
 		return nil, err
+	}
+	if err := senc.Flush(); err != nil {
+		return nil, err
+	}
+	if cellS3LeaksScopedPrefix(shadow.String()) {
+		return nil, errCellS3Untranslated
 	}
 	return out.Bytes(), nil
 }

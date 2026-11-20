@@ -61,6 +61,10 @@ Subscribe with exact event names or `["*"]`. The API rejects patterns like `"san
 | `snapshot.removed` | `DELETE /v1/sandboxes/:id/snapshots/:snapshot_id` deletes a snapshot, or `DELETE /v1/sandboxes/:id` deletes its sandbox (one event per snapshot, sent with `sandbox.deleted`; a snapshot still running at the delete gets it when it finishes). Once per snapshot | `snapshot_id, sandbox_id, reason` (`"deleted"` \| `"sandbox_deleted"`) |
 | `org.usage_alert` | Org spend crosses a configured alert threshold | `spend_micros, alert_micros` |
 | `org.usage_limit_reached` | Org spend crosses 50 / 80 / 90 / 100 % of its hard limit, once per threshold per period | `pct, spend_micros, limit_micros, blocked` (`true` only at ≥100 %) |
+| `sandbox.volume_mount_updated` | A volume mount marked `required: false` changes state: held pending or failed (with its code), attached again, or mounted | `sandbox_id, mount` |
+| `billing.credits_low` | The org's balance drops below the low-balance threshold. Sent once, and again only after the balance recovers | `balance_micros, balance_usd, threshold_usd` |
+| `billing.credits_exhausted` | The balance goes below zero. Running sandboxes stop after the grace period; nothing is deleted | `balance_micros, balance_usd, threshold_usd, negative_since, grace_minutes, grace_deadline, action` (`"sandboxes_stopped_after_grace"`) |
+| `billing.auto_topup_paused` | Auto top-up stops charging the saved card (a decline, an authentication request, or the daily limit). Sent once per pause | `cause, reason, balance_micros, balance_usd, resumes_automatically`; a daily-limit pause adds `daily_cap_usd, resumes_at` |
 
 The `ping` event comes only from the test endpoint.
 

@@ -55,13 +55,22 @@ beforeAll(async () => {
   _setKeyStatusForTests(async (id) => id === 'key_live');
   await patchOrgOverride(orgId, { set: { cell: true } }, 'workerStorage.int');
 });
+// Cleanup is real I/O (every object the tests left in MinIO, then the org's
+// rows), not a unit's few milliseconds: under bun's default 5 s hook timeout it
+// timed out on a loaded CI runner and failed the Dev deploy-hosts run of
+// a9a8827f5 (2026-11-19, "(unnamed) a beforeEach/afterEach hook timed out").
+// The objects go in parallel, and the hook gets the minute the other int files' cleanups get.
 afterAll(async () => {
   if (!pg) return;
-  if (S3) { const c = makeClient(s3Cfg()!); const l = await c.list({ prefix: `orgs/${orgId}/` }); for (const o of (l.contents ?? []) as { key: string }[]) await c.delete(o.key).catch(() => {}); }
+  if (S3) {
+    const c = makeClient(s3Cfg()!);
+    const l = await c.list({ prefix: `orgs/${orgId}/` });
+    await Promise.all(((l.contents ?? []) as { key: string }[]).map((o) => c.delete(o.key).catch(() => {})));
+  }
   await patchOrgOverride(orgId, { unset: ['cell'] }, 'workerStorage.int');
   await cleanupOrg(pg, orgId);
   await pg.end();
-});
+}, 60_000);
 
 dbTest('a credential stops working the moment its org loses Workers', async () => {
   const c = cred('shop');
@@ -469,6 +478,33 @@ s3Test('multipart upload round-trips — R2 puts over 8 MiB and every LTX file o
   expect(done.status).toBe(200);
   expect(await done.text()).not.toContain('orgs/');
   expect((await call(c, 'HEAD', '/shop/r2/b/big.bin')).headers.get('content-length')).toBe(String(part.length));
+});
+
+// The same lifecycle for a key with orgs/ inside it. The provider answers
+// CompleteMultipartUpload with the key in <Location> and a NoSuchKey with it in
+// <Resource>; both were read whole by the backstop, so the upload answered 502
+// after MinIO had written the object, and a missing key 502 instead of 404.
+s3Test('a multipart upload and a NoSuchKey for a key with orgs/ inside it answer as for any key', async () => {
+  const c = cred('shop');
+  const key = 'r2/b/orgs/big.bin';
+  const init = await call(c, 'POST', `/shop/${key}?uploads`);
+  expect(init.status).toBe(200);
+  const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(await init.text())![1];
+  const part = new Uint8Array(5 * 1024 * 1024).fill(5);
+  const p1 = await call(c, 'PUT', `/shop/${key}?partNumber=1&uploadId=${encodeURIComponent(uploadId)}`, { body: part });
+  expect(p1.status).toBe(200);
+  const done = await call(c, 'POST', `/shop/${key}?uploadId=${encodeURIComponent(uploadId)}`,
+    { body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${p1.headers.get('etag')}</ETag></Part></CompleteMultipartUpload>` });
+  const doneXml = await done.text();
+  expect(done.status, doneXml).toBe(200);
+  expect(doneXml).toContain(`<Key>${key}</Key>`);
+  expect(doneXml).not.toContain(orgId);
+  expect((await call(c, 'HEAD', `/shop/${key}`)).headers.get('content-length')).toBe(String(part.length));
+
+  const gone = await call(c, 'GET', '/shop/r2/b/orgs/gone.bin');
+  const goneXml = await gone.text();
+  expect(gone.status, goneXml).toBe(404);
+  expect(goneXml).not.toContain(orgId);
 });
 
 s3Test('a version celld uploads appears in the Workers version index', async () => {

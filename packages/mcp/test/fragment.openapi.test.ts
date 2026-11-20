@@ -102,4 +102,13 @@ describe('MCP schema ⇄ OpenAPI codegen (no drift)', () => {
     const want = reqBodyProp('/v1/sandboxes', 'language').enum;
     expect(driftCheck([{ field: 'sandbox_create.language.enum', got, want }])).toEqual([]);
   });
+
+  it('browser_create name / idle_timeout_minutes bounds match the browser create body', () => {
+    const create = (p: string) => reqBodyProp('/v1/browsers', p);
+    const checks = [];
+    for (const [prop, keys] of [['name', ['minLength', 'maxLength']], ['idle_timeout_minutes', ['minimum', 'maximum']]] as const) {
+      for (const k of keys) checks.push({ field: `browser_create.${prop}.${k}`, got: pubProp('browser_create', prop)?.[k], want: create(prop)?.[k] });
+    }
+    expect(driftCheck(checks)).toEqual([]);
+  });
 });
