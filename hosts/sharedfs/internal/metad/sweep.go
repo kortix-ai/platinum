@@ -710,7 +710,7 @@ func (w *sweeper) rehome(deleted map[volfmt.SHA]bool) error {
 		}
 		bytes += int64(len(raw))
 		batch = append(batch, &upChunk{sha: sha, h: h, raw: raw})
-		if len(batch) >= batchChunks {
+		if len(batch) >= 64 {
 			if err := flush(); err != nil {
 				return err
 			}

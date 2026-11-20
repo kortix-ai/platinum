@@ -33,7 +33,7 @@ import (
 
 const (
 	packWorkers  = 8
-	batchChunks  = packTarget >> 20      // a pack's worth of full chunks
+	batchChunks  = 1024                  // at most this many chunks a batch (and at most packTarget bytes)
 	batchFill    = 50 * time.Millisecond // wait this long for a batch to fill (not with -durability s3)
 	recipePutPar = 16
 )
@@ -76,16 +76,18 @@ func (s *ChunkStore) batcher(quit <-chan struct{}) {
 			return
 		}
 		batch := []string{first}
+		bytes := s.storedSize(first)
 		wait := batchFill
 		if s.durability == "s3" {
 			wait = time.Millisecond
 		}
 		fill := time.NewTimer(wait)
 	collect:
-		for len(batch) < batchChunks {
+		for len(batch) < batchChunks && bytes < packTarget {
 			select {
 			case sha := <-s.upq:
 				batch = append(batch, sha)
+				bytes += s.storedSize(sha)
 			case <-fill.C:
 				break collect
 			case <-quit:
@@ -100,6 +102,16 @@ func (s *ChunkStore) batcher(quit <-chan struct{}) {
 			return
 		}
 	}
+}
+
+// storedSize: a queued chunk's local size (its stored form; 0 if unknown).
+func (s *ChunkStore) storedSize(sha string) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ents[sha]; e != nil {
+		return e.size
+	}
+	return 0
 }
 
 func (s *ChunkStore) uploadBatch(shas []string) {
