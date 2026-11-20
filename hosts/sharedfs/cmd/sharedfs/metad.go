@@ -145,6 +145,7 @@ func runMetad(args []string) error {
 		return err
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.Printf("metad %s", version)
 	if *filesAddr != "" {
 		if err := startFiles(cfg, *filesAddr, *filesCache); err != nil {
 			return err
