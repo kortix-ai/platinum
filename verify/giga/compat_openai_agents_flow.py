@@ -43,6 +43,9 @@ async def main() -> dict[str, object]:
     try:
         first = await client.create(options=_options("a"))
         await first.start()
+        # openai-agents runs every command as `sh -lc`, so a template whose login profile prints (the lane's conda
+        # image prints /opt/conda/bin/xz) prefixes every stdout. Record that prefix once; flow_errors strips it.
+        out["login_banner"] = (await first.exec("true", timeout=30)).stdout.decode()
         t = time.perf_counter()
         r = await first.exec('echo "$GIGA_OAI"; pwd; exit 3', timeout=30)
         out["exec_ms"] = round(1000 * (time.perf_counter() - t))

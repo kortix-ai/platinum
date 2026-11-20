@@ -22,6 +22,15 @@ class OpenAIAgentsProvider(unittest.TestCase):
     def test_a_correct_flow_has_no_errors(self):
         self.assertEqual(c.flow_errors(GOOD), [])
 
+    def test_a_login_profile_banner_is_not_the_providers_output(self):
+        # bench 2026-11-20, lane a25828b16: the conda template's login profile prints /opt/conda/bin/xz under `sh -lc`
+        b = "/opt/conda/bin/xz\n"
+        r = {**GOOD, "login_banner": b, "exec": {"stdout": b + "from-options\n/workspace\n", "exit_code": 3},
+             "hydrated": b + "giga-oai\n"}
+        self.assertEqual(c.flow_errors(r), [])
+        self.assertEqual(len(c.flow_errors({**r, "hydrated": b + "wrong\n"})), 1)
+        self.assertEqual(len(c.flow_errors({**GOOD, "hydrated": b + "giga-oai\n"})), 1)  # unrecorded banner stays an error
+
     def test_each_wrong_observation_is_named(self):
         cases = {
             "exec": {**GOOD, "exec": {"stdout": "\n/\n", "exit_code": 0}},

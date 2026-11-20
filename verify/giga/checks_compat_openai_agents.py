@@ -38,8 +38,18 @@ def parse_flow(stdout: str) -> tuple[list[str], dict | None]:
     return created, result
 
 
+def _unbanner(r: dict, text: object) -> object:
+    """Drop the login profile's output (recorded by the flow as login_banner) from the front of a command's stdout."""
+    b = r.get("login_banner") or ""
+    return text[len(b):] if b and isinstance(text, str) and text.startswith(b) else text
+
+
 def flow_errors(r: dict) -> list[str]:
     """What the flow observed that a correct provider would not."""
+    r = dict(r)
+    if isinstance(r.get("exec"), dict):
+        r["exec"] = {**r["exec"], "stdout": _unbanner(r, r["exec"].get("stdout"))}
+    r["hydrated"] = _unbanner(r, r.get("hydrated"))
     errs = []
     if r.get("exec") != {"stdout": "from-options\n/workspace\n", "exit_code": 3}:
         errs.append(f"exec: wanted the options env, cwd /workspace and exit 3, got {r.get('exec')}")
