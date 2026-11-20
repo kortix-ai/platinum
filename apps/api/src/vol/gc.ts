@@ -2103,6 +2103,17 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     const r = await runRetention();
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), failedCount: r.failed.length, failedVolumes: r.failed.slice(0, 50) });
   });
+  // Shared volumes' history (vol/sharedfsHistory.ts): an automatic commit
+  // per changed volume, expiry by the same rules as block commits, history
+  // GC at most hourly. Only where this control plane reaches the shared
+  // volume service.
+  every(10 * 60_000, 'sharedfs-history', async () => {
+    if (!(await import('./sharedfsFiles')).sharedfsFilesConfigured()) return;
+    const r = await (await import('./sharedfsHistory')).runSharedfsRetention();
+    if (r.auto || r.expired || r.collected || r.failed.length) {
+      console.log(`[sharedfs] retention: volumes=${r.volumes} auto=${r.auto} expired=${r.expired} collected=${r.collected} failed=${r.failed.length}`);
+    }
+  });
   every(10 * 60_000, 'sweep-bills', async () => {
     await retryPendingSweepBills().catch((e) => console.warn(`[vol-gc] pending sweep bills: ${e?.message ?? e}`));
   });

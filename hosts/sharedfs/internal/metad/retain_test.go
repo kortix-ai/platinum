@@ -287,12 +287,18 @@ func TestReachCoversEverySnapshot(t *testing.T) {
 
 	check := func(label string, snapNames []string) {
 		t.Helper()
+		vols, err := Volumes(e.kv, e.prefix)
+		if err != nil || len(vols) != 2 {
+			t.Fatalf("volumes %v %v", vols, err)
+		}
 		reach := map[string]bool{}
-		seen := map[string]bool{}
-		for _, vol := range []string{"rch", "rch-kid"} {
-			if _, err := Reach(e.kv, e.prefix, vol, seen, func(s string) { reach[s] = true }); err != nil {
-				t.Fatal(err)
+		if _, err := ReachAll(e.kv, e.prefix, nil, func(s string) {
+			if reach[s] {
+				t.Fatalf("chunk %.12s reported twice", s)
 			}
+			reach[s] = true
+		}); err != nil {
+			t.Fatal(err)
 		}
 		want := map[string]bool{}
 		chunksAt(t, c, root, want)

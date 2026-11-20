@@ -64,10 +64,11 @@ import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, subPathMaxBytes, volumeLimitsOf,
 import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFolder, mountedFolderSizes, releasePlan } from '../vol/folderUsage';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
-import { storedBytesEstimate, orgStoredBytes, assertNameFree } from '../vol/service';
+import { storedBytesEstimate, orgStoredBytes, assertNameFree, createSharedfsVolume } from '../vol/service';
 import { admitSharedfsWriter, isSharedfs, parseFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, STAMP_RE } from '../vol/sharedfsFiles';
+import { sfsCommitNow, sfsCommitOf, sfsDeleteTag, sfsFork, sfsHistoryPage, sfsListTags, sfsPutTag, sfsResolve, sfsRestore } from '../vol/sharedfsHistory';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
 import { SourceError } from '../vol/source/providers';
@@ -711,7 +712,13 @@ export const volumesRoute = new Hono<Env>()
   // waits on that id (GET .../wait) until its mount shows it.
   .post('/:v/commit', wrap(async (c) => {
     const vol = await loadVolume(c);
-    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
+    // A shared volume has every write live already: its commit is a
+    // snapshot of now (vol/sharedfsHistory.ts), with no mount to wait for.
+    if (isSharedfs(vol)) {
+      const r = await sfsCommitNow(vol);
+      await audit(c, 'volume.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { commit_id: r.commit_id } });
+      return c.json(r);
+    }
     const body = await jsonObjectBody(c.req);
     // A client that sends `Prefer: respond-async` gets 202 with the command
     // ids while a commit is still running and polls with them; one that does
@@ -839,6 +846,7 @@ export const volumesRoute = new Hono<Env>()
   // ── history and tags ──
   .get('/:v/commits', wrap(async (c) => {
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return c.json(await sfsHistoryPage(vol, { limit: clampInt(c.req.query('limit'), 50, 1, 200), before: c.req.query('before') || null }));
     return c.json(await history(vol, {
       limit: clampInt(c.req.query('limit'), 50, 1, 200), before: c.req.query('before') || null, includeSide: boolQ(c.req.query('include_side')),
     }));
@@ -874,6 +882,7 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/:v/commits/:ref', wrap(async (c) => {
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return c.json(await sfsCommitOf(vol, c.req.param('ref')));
     const commit = await resolveOr404(vol, c.req.param('ref'));
     const tags = await tagsFor(vol.id, [commit.id]);
     return c.json(serializeCommit(commit, tags.get(commit.id) ?? [], true));
@@ -881,13 +890,18 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/:v/tags', wrap(async (c) => {
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return c.json({ tags: await sfsListTags(vol) });
     return c.json({ tags: await listTags(vol) });
   }))
 
   .put('/:v/tags/:tag', wrap(async (c) => {
     const vol = await loadVolume(c);
-    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const body = await jsonObjectBody(c.req);
+    if (isSharedfs(vol)) {
+      const tag = await sfsPutTag(vol, c.req.param('tag'), refField(body.commit, 'commit', 'head'));
+      await audit(c, 'volume.tag', { resourceType: 'volume', resourceId: vol.id, metadata: { tag: tag.name, commit_id: tag.commit_id } });
+      return c.json(tag);
+    }
     if (!validTagName(c.req.param('tag'))) return err(c, 400, 'bad_request', TAG_NAME_RULE, { tag: c.req.param('tag') });
     const found = await resolveOr404(vol, refField(body.commit, 'commit', 'head'));
     const commit = await pinnable(vol, found, { auth: c.get('auth'), paced: true });
@@ -898,7 +912,7 @@ export const volumesRoute = new Hono<Env>()
 
   .delete('/:v/tags/:tag', wrap(async (c) => {
     const vol = await loadVolume(c);
-    const gone = await deleteTag(vol, c.req.param('tag'));
+    const gone = isSharedfs(vol) ? await sfsDeleteTag(vol, c.req.param('tag')) : await deleteTag(vol, c.req.param('tag'));
     await audit(c, 'volume.untag', { resourceType: 'volume', resourceId: vol.id, status: gone ? 'ok' : 'error', metadata: { tag: c.req.param('tag') } });
     if (!gone) return err(c, 404, 'tag_not_found', `volume ${vol.name} has no tag ${JSON.stringify(c.req.param('tag'))}`, { tag: c.req.param('tag') });
     return c.body(null, 204);
@@ -907,9 +921,18 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/restore', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
-    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const body = await jsonObjectBody(c.req);
     if (typeof body.to !== 'string' || !body.to) return err(c, 400, 'bad_request', 'to is required (a commit id, a tag or head)');
+    if (body.path !== undefined && body.path !== null && typeof body.path !== 'string') return err(c, 400, 'bad_request', 'path must be a volume path');
+    const rpath = typeof body.path === 'string' ? normalizeVolPath(body.path) : '';
+    // A shared volume restores in place (vol/sharedfsHistory.ts): the whole
+    // volume or one path, as ordinary writes every mount sees live.
+    if (isSharedfs(vol)) {
+      const r = await sfsRestore(vol, body.to, `/${rpath}`);
+      await audit(c, 'volume.restore', { resourceType: 'volume', resourceId: vol.id, metadata: { to: body.to, path: `/${rpath}`, commit_id: r.commit.id } });
+      return c.json({ ...r.commit, restore: r.restore });
+    }
+    if (rpath !== '') return err(c, 422, 'block_unsupported', 'a block volume restores whole: restore without path, or copy the path from the commit');
     const to = await pinnable(vol, await resolveOr404(vol, body.to), { auth, paced: true });
     const row = await restoreVolume(vol, to, authorOf(auth));
     await audit(c, 'volume.restore', { resourceType: 'volume', resourceId: vol.id, metadata: { to: to.id, commit_id: row.id } });
@@ -919,11 +942,19 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/fork', wrap(async (c) => {
     const auth = c.get('auth');
     let vol = await loadVolume(c);
-    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const body = await jsonObjectBody(c.req);
     const atRef = refField(body.at, 'at', 'head');
+    if (isSharedfs(vol)) {
+      const nameProblem = volumeNameProblem(body.name);
+      if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
+      await assertCountQuota(db, vol.orgId, { lock: false });
+      const src = vol;
+      const fork = await sfsFork(src, atRef, (from) => createSharedfsVolume(src.orgId, body.name, false, authorOf(auth), Date.now(), from));
+      await audit(c, 'volume.fork', { resourceType: 'volume', resourceId: fork.id, metadata: { from: vol.id, at: fork.forkedFromCommitId } });
+      return c.json(serializeVolume(fork), 201);
+    }
     // Over the count limit is refused before the head wait and the claim of
     // an expired commit, not after it (forkVolume checks again under its lock).
     await assertCountQuota(db, vol.orgId, { lock: false });
@@ -950,8 +981,7 @@ export const volumesRoute = new Hono<Env>()
     if (isSharedfs(vol)) {
       const pin = unpinSfsCursor(c.req.query('cursor'));
       const atQ = c.req.query('at');
-      if (atQ && atQ.toLowerCase() !== 'head' && !STAMP_RE.test(atQ)) return err(c, 400, 'bad_request', 'at must be head or a shared-volume stamp');
-      const at = pin?.stamp ?? (atQ && atQ.toLowerCase() !== 'head' ? atQ : undefined);
+      const at = pin?.stamp ?? await sfsAt(vol, atQ);
       const path = normalizeVolPath(c.req.query('path') ?? '/');
       const limit = clampInt(c.req.query('limit'), 1000, 1, 10_000);
       const recursive = boolQ(c.req.query('recursive'));
@@ -1043,8 +1073,7 @@ export const volumesRoute = new Hono<Env>()
     if (isSharedfs(vol)) {
       const path = normalizeVolPath(c.req.query('path'));
       const atQ = c.req.query('at');
-      if (atQ && atQ.toLowerCase() !== 'head' && !STAMP_RE.test(atQ)) return err(c, 400, 'bad_request', 'at must be head or a shared-volume stamp');
-      const r = await sfsFiles.stat(vol.id, `/${path}`, atQ && atQ.toLowerCase() !== 'head' ? atQ : undefined);
+      const r = await sfsFiles.stat(vol.id, `/${path}`, await sfsAt(vol, atQ));
       return c.json({ ...sfsEntryOut(r.entry), symlink_target: r.entry.symlink_target ?? null, version: r.entry.fp, commit_id: null, stamp: r.stamp });
     }
     const at = await refForRead(vol, c.req.query('at'));
@@ -1060,9 +1089,8 @@ export const volumesRoute = new Hono<Env>()
     if (isSharedfs(vol)) {
       const path = normalizeVolPath(c.req.query('path'));
       const atQ = c.req.query('at');
-      if (atQ && atQ.toLowerCase() !== 'head' && !STAMP_RE.test(atQ)) return err(c, 400, 'bad_request', 'at must be head or a shared-volume stamp');
       const range = sfsRange(usableRange(c.req.header('range')));
-      const upstream = await sfsFiles.read(vol.id, `/${path}`, { at: atQ && atQ.toLowerCase() !== 'head' ? atQ : undefined, ...(range ?? {}) });
+      const upstream = await sfsFiles.read(vol.id, `/${path}`, { at: await sfsAt(vol, atQ), ...(range ?? {}) });
       const size = Number(upstream.headers.get('x-sfs-size') ?? 0);
       const n = Number(upstream.headers.get('content-length') ?? 0);
       const headers = new Headers({ 'content-type': 'application/octet-stream', 'accept-ranges': 'bytes', etag: `"${upstream.headers.get('x-sfs-fp') ?? ''}"`, 'content-length': String(n) });
@@ -1333,13 +1361,21 @@ const SHAREDFS_BLOCK_ONLY = 'this works on block volumes only; on a shared volum
  * come back as a detached mount (404), and the rest found no commit "head"
  * (404); the answer is given here instead.
  */
-const SHAREDFS_NO_COMMITS = 'a shared volume has no commits: every write is live on every mount, so there is nothing to commit, pull, tag, restore or fork';
+const SHAREDFS_NO_COMMITS = 'a shared volume has no pull: every write is live on every mount already';
 
 /**
  * A mount of a shared volume. Such a mount is node-shared with no replica of
  * its own (SHAREDFS_SHARE_COLUMNS); only then is the volume read, so a block
  * mount's commit costs no extra query.
  */
+/** A shared volume's `at`: undefined for head, a stamp (a commit id) as it is, a tag resolved to its stamp. */
+async function sfsAt(vol: VolumeRecord, atQ: string | undefined): Promise<string | undefined> {
+  if (!atQ || atQ.toLowerCase() === 'head') return undefined;
+  if (STAMP_RE.test(atQ)) return atQ;
+  if (!validTagName(atQ)) throw new VolConflict(400, 'bad_request', 'at must be head, a commit id (a shared-volume stamp) or a tag');
+  return (await sfsResolve(vol, atQ)).stamp ?? undefined;
+}
+
 async function isSharedfsMount(m: { volumeId: string; shareEffective: string | null; replicaId: string | null }): Promise<boolean> {
   if (m.shareEffective !== 'node' || m.replicaId) return false;
   const [v] = await db.select({ fsType: volumes.fsType }).from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
@@ -2002,7 +2038,13 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const [sbx, m] = await Promise.all([loadSandbox(c), findSandboxMount(c.req.param('id'), mountParam(c))]);
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.readOnly) return err(c, 409, 'read_only_mount', 'a read-only mount has nothing to commit');
-    if (await isSharedfsMount(m)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
+    if (await isSharedfsMount(m)) {
+      // every write of a shared mount is live already: its commit is a snapshot of the volume now
+      const [v] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
+      const r = await sfsCommitNow(v as VolumeRecord);
+      await audit(c, 'sandbox.volume.commit', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, commit_id: r.commit_id } });
+      return c.json(toCommitResult({ commit_id: r.commit_id, head_commit_id: r.head_commit_id, outcome: 'fast' }));
+    }
     const body = await jsonObjectBody(c.req);
     const wait = boolField(body.wait, 'wait', true);
     // A node attachment commits through its replica: the one writer every

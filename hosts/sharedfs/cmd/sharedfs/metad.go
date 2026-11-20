@@ -21,6 +21,61 @@ func init() {
 	register("metad-wipe", runMetadWipe)
 	register("metad-kvbytes", runMetadKV)
 	register("metad-gc", runMetadGC)
+	register("metad-reach", runMetadReach)
+}
+
+// runMetadReach prints the chunks (sha256 hex of raw bytes) the volumes'
+// retained history names: the set a chunk collector must keep (metad.Reach).
+// With several -vol (comma list) a chunk shared by them prints once; -all
+// walks every volume of the store (metad.ReachAll, -vol naming any legacy
+// name-keyed ones).
+func runMetadReach(args []string) error {
+	fs := flag.NewFlagSet("metad-reach", flag.ExitOnError)
+	kvName := fs.String("kv", "pg", "store: pg | fdb")
+	cluster := fs.String("cluster", os.Getenv("SFS_PG_DSN"), "pg DSN (default $SFS_PG_DSN) or FDB cluster file")
+	prefix := fs.String("prefix", "sfs", "key prefix")
+	vols := fs.String("vol", "", "volume(s), comma separated")
+	all := fs.Bool("all", false, "every volume of the store")
+	count := fs.Bool("count", false, "print only the counts")
+	fs.Parse(args)
+	if *vols == "" && !*all {
+		return fmt.Errorf("-vol or -all required")
+	}
+	kv, err := metad.OpenKV(*kvName, *cluster)
+	if err != nil {
+		return err
+	}
+	defer kv.Close()
+	if *all {
+		var legacy []string
+		if *vols != "" {
+			legacy = strings.Split(*vols, ",")
+		}
+		st, err := metad.ReachAll(kv, *prefix, legacy, func(sha string) {
+			if !*count {
+				fmt.Println(sha)
+			}
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "reach all: inodes=%d list_blocks=%d chunks=%d\n", st.Inodes, st.ListBlocks, st.Chunks)
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, v := range strings.Split(*vols, ",") {
+		st, err := metad.Reach(kv, *prefix, v, seen, func(sha string) {
+			if !*count {
+				fmt.Println(sha)
+			}
+		})
+		if err != nil {
+			return fmt.Errorf("%s: %w", v, err)
+		}
+		fmt.Fprintf(os.Stderr, "reach %s: inodes=%d list_blocks=%d new_chunks=%d\n", v, st.Inodes, st.ListBlocks, st.Chunks)
+	}
+	fmt.Fprintf(os.Stderr, "reach total: %d chunks\n", len(seen))
+	return nil
 }
 
 // runMetadGC trims MVCC history older than -keep, except versions pinned by

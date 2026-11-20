@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -41,6 +42,10 @@ import (
 type snapMeta struct {
 	Ns   int64  `json:"ns"`
 	Kind string `json:"k,omitempty"`
+	// the volume's statfs counters when it was made (a snapshot of the
+	// head; one at an earlier point carries none)
+	Files int64 `json:"f,omitempty"`
+	Bytes int64 `json:"b,omitempty"`
 }
 
 func (k *keys) snapMeta(name string) []byte { return cat(k.p, pack("snapm", name)) }
@@ -93,11 +98,17 @@ func (v *Volume) snapshotOpt(name, kind string, at []byte, replace bool) (*wire2
 		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: "bad snapshot kind"}}, 0
 	}
 	now := time.Now().UnixNano()
-	meta, _ := json.Marshal(snapMeta{Ns: now, Kind: kind})
+	var files, nbytes int64
 	r, stamp, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
 		if !replace && must(tx.Get(v.k.snap(name))) != nil {
 			return nil, fail(wire2.EEXIST, "snapshot %s exists", name)
 		}
+		m := snapMeta{Ns: now, Kind: kind}
+		if at == nil {
+			m.Files, m.Bytes = leInt(must(tx.SnapGet(v.k.stat("files")))), leInt(must(tx.SnapGet(v.k.stat("bytes"))))
+		}
+		files, nbytes = m.Files, m.Bytes
+		meta, _ := json.Marshal(m)
 		tx.Set(v.k.snapMeta(name), meta)
 		if at == nil {
 			tx.SetVersionstampedValue(v.k.snap(name), make([]byte, stampLen), 0)
@@ -124,7 +135,7 @@ func (v *Volume) snapshotOpt(name, kind string, at []byte, replace bool) (*wire2
 	} else {
 		v.stableAt(stamp)
 	}
-	return &wire2.RespL{Resp: wire2.Resp{Stamp: stampHex(stamp)}, Snaps: []wire2.Snap{{Name: name, Stamp: stampHex(stamp), Ns: now, Kind: kind}}}, n
+	return &wire2.RespL{Resp: wire2.Resp{Stamp: stampHex(stamp)}, Snaps: []wire2.Snap{{Name: name, Stamp: stampHex(stamp), Ns: now, Kind: kind, Files: files, Bytes: nbytes}}}, n
 }
 
 func (v *Volume) unsnapshot(name string) (*wire2.RespL, int) {
@@ -162,7 +173,7 @@ func readSnaps(tx Tx, k *keys) []wire2.Snap {
 	for _, kv := range mustRange(sf) {
 		if n, _, err := decodeStr(kv.Key[len(pre):]); err == nil {
 			m := metas[n]
-			out = append(out, wire2.Snap{Name: n, Stamp: stampHex(kv.Value), Ns: m.Ns, Kind: m.Kind})
+			out = append(out, wire2.Snap{Name: n, Stamp: stampHex(kv.Value), Ns: m.Ns, Kind: m.Kind, Files: m.Files, Bytes: m.Bytes})
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -518,4 +529,65 @@ func Reach(kv KV, prefix, vol string, seen map[string]bool, fn func(sha string))
 		}
 	}
 	return st, nil
+}
+
+// Volumes lists the volumes registered under prefix: every volume created
+// since short ids (volid.go). A volume still keyed by its name (made before
+// short ids) has no registry row and is not listed; a caller that knows of
+// one passes it to ReachAll by name.
+func Volumes(kv KV, prefix string) ([]string, error) {
+	var out []string
+	reg := vidCounterKey(prefix)
+	b, e := prefixRange(reg)
+	for {
+		var last []byte
+		n := 0
+		_, err := kv.Read(func(tx Tx) (any, error) {
+			kvs := mustRange(tx.GetRange(b, e, 2000))
+			n = len(kvs)
+			for _, p := range kvs {
+				last = p.Key
+				if s, _, err := decodeStr(p.Key[len(reg):]); err == nil {
+					out = append(out, s)
+				}
+			}
+			return nil, nil
+		})
+		if err != nil {
+			return out, err
+		}
+		if n < 2000 {
+			return out, nil
+		}
+		b = cat(last, []byte{0x00})
+	}
+}
+
+// ReachAll is a chunk collector's keep set: fn is called once for every
+// chunk (sha256 hex of its raw bytes) any volume of the store can still
+// read (Reach over Volumes, plus the named legacy volumes), so every chunk
+// a retained snapshot, a fork stamp or a head names. A chunk shared by
+// several volumes is reported once. Run it after history GC; a chunk
+// uploaded but not yet published is not in it (the collector's grace
+// window covers those).
+func ReachAll(kv KV, prefix string, legacy []string, fn func(sha string)) (ReachStats, error) {
+	var total ReachStats
+	vols, err := Volumes(kv, prefix)
+	if err != nil {
+		return total, err
+	}
+	seen := map[string]bool{}
+	for _, v := range append(vols, legacy...) {
+		st, err := Reach(kv, prefix, v, seen, fn)
+		if errors.Is(err, errNoVolume) {
+			continue // wiped between the listing and its walk
+		}
+		if err != nil {
+			return total, fmt.Errorf("reach %s: %w", v, err)
+		}
+		total.Inodes += st.Inodes
+		total.ListBlocks += st.ListBlocks
+		total.Chunks += st.Chunks
+	}
+	return total, nil
 }

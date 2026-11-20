@@ -93,4 +93,8 @@ type Snap struct {
 	// made before snapshots carried it. Kind: Snap*, "" for those too.
 	Ns   int64  `json:"ns,omitempty"`
 	Kind string `json:"kind,omitempty"`
+	// Files, Bytes: the volume's file count and bytes when the snapshot
+	// was made (0 for one named at an earlier point)
+	Files int64 `json:"files,omitempty"`
+	Bytes int64 `json:"bytes,omitempty"`
 }

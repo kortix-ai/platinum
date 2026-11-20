@@ -391,12 +391,13 @@ export async function createVolume(orgId: string, opts: {
  * metadata service, which makes it on the first mount; there is no image,
  * no commit and no gateway.
  *
- * TODO(sharedfs): the file API, commits, tags, forks, sync and metering are
- * block-volume paths; each refuses or skips a sharedfs volume until it has a
- * shared-volume counterpart (deletion must also wipe the metadata service's
- * keys and the volume's chunks).
+ * Its history (commits, tags, restore, fork) is the metadata service's
+ * snapshots (vol/sharedfsHistory.ts). TODO(sharedfs): deletion must also
+ * wipe the metadata service's keys and the volume's chunks, and must keep
+ * a volume's keys while a fork of it exists (the fork reads them).
  */
-async function createSharedfsVolume(orgId: string, name: string, temporary: boolean, author: Author, t0: number): Promise<VolumeRecord> {
+export async function createSharedfsVolume(orgId: string, name: string, temporary: boolean, author: Author, t0: number,
+  forkedFrom?: { volumeId: string; stamp: string }): Promise<VolumeRecord> {
   await assertCountQuota(db, orgId, { lock: false });
   if (!temporary) await assertNameFree(orgId, name);
   const id = newVolumeId();
@@ -410,6 +411,7 @@ async function createSharedfsVolume(orgId: string, name: string, temporary: bool
         sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: 'drive',
         region: PT_REGION || null, temporary, tempHeartbeatAt: temporary ? now : null,
         createdBy: author.userId ?? null, updatedAt: now, createMs: Date.now() - t0,
+        ...(forkedFrom ? { forkedFromVolumeId: forkedFrom.volumeId, forkedFromCommitId: forkedFrom.stamp || null } : {}),
       }).returning();
       return v as VolumeRecord;
     });
