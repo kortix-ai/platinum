@@ -440,7 +440,7 @@ MEM_TABS = 14          # 14 x 150 MB of random bytes: past a 2 GB guest's RAM an
 MEM_TAB_MB = 150
 MEM_GAP_S = 3          # one tab every 3 s
 MEM_KILL_WAIT_S = 240  # the tabs are all open after ~45 s; the guard acts after 10 s of stall
-MEM_ALIVE_WAIT_S = 30  # CDP answering again on the same socket after the kill
+MEM_ALIVE_WAIT_S = 30  # Browser.getVersion answering again on the same socket after the kill
 
 # Each Chromium browser process, renderer and the Steel server with its oom_score_adj. The
 # exec's own shell carries this text in its command line but starts with "sh", so it never
@@ -451,69 +451,120 @@ _MEM_PROCS = (
     "case \"$c\" in chromium|chrome) case \"$l\" in *--type=renderer*) echo \"renderer $p $a\";; "
     "*--type=*) ;; *) echo \"browser $p $a\";; esac;; esac; "
     "case \"$l\" in node\\ ./api/build/index.js*) echo \"server $p $a\";; esac; done; true")
-
-# In the guest, with node (the image's): open MEM_TABS tabs through Steel's CDP port, each
-# holding MEM_TAB_MB of random bytes (zram cannot shrink them), one every MEM_GAP_S, until a
-# tab crashes; ask Browser.getVersion every second on the same socket throughout; note every
-# renderer pid seen. One line per event in /tmp/giga-mem.log, epoch ms first.
-_MEM_DRIVER = r"""const fs = require('fs');
-const [TABS, MB, GAP] = process.argv.slice(2).map(Number);
-const log = (s) => fs.appendFileSync('/tmp/giga-mem.log', `${Date.now()} ${s}\n`);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const page = (i) => 'data:text/html,' + encodeURIComponent(`<title>heavy ${i}</title><script>
-let x = ${(Math.random() * 4294967295) >>> 0 || 1}; const keep = [];
-for (let c = 0; c < ${MB} / 16; c++) { const a = new Uint32Array(4 << 20);
-  for (let i = 0; i < a.length; i++) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; a[i] = x; } keep.push(a); }
-window.keep = keep; document.title = 'held ${i}';</script>`);
-const seen = new Set();
-setInterval(() => {
-  for (const p of fs.readdirSync('/proc')) {
-    if (!/^\d+$/.test(p) || seen.has(p)) continue;
-    try {
-      if (/^chrom/.test(fs.readFileSync(`/proc/${p}/comm`, 'latin1'))
-        && fs.readFileSync(`/proc/${p}/cmdline`, 'latin1').includes('--type=renderer')) { seen.add(p); log(`renderer ${p}`); }
-    } catch {}
-  }
-}, 500);
-const ws = new WebSocket('ws://127.0.0.1:3000/');
-let id = 0, crashed = 0;
-const pend = new Map();
-const call = (method, params = {}, ms = 20000) => new Promise((res) => {
-  const i = ++id;
-  const t = setTimeout(() => { pend.delete(i); res(null); }, ms);
-  pend.set(i, (r) => { clearTimeout(t); res(r); });
-  ws.send(JSON.stringify({ id: i, method, params }));
-});
-ws.onmessage = (m) => {
-  let r; try { r = JSON.parse(m.data); } catch { return; }
-  if (r.id && pend.has(r.id)) { const f = pend.get(r.id); pend.delete(r.id); f(r); return; }
-  if (r.method === 'Target.targetCrashed') { crashed++; log(`crashed ${r.params.targetId}`); }
-};
-ws.onclose = () => { log('closed'); process.exit(3); };
-ws.onerror = () => log('error');
-ws.onopen = async () => {
-  log('open');
-  (async () => { for (;;) { const r = await call('Browser.getVersion', {}, 5000); log(r && r.result && r.result.product ? 'alive' : 'noanswer'); await sleep(1000); } })();
-  await call('Target.setDiscoverTargets', { discover: true });
-  for (let i = 0; i < TABS && !crashed; i++) {
-    const r = await call('Target.createTarget', { url: page(i) });
-    log(`tab ${i} ${r && r.result ? r.result.targetId : 'none'}`);
-    await sleep(GAP * 1000);
-  }
-  log('done');
-};
-"""
-
-_MEM_START = ("cat > /tmp/giga-mem.js <<'GIGAMEM'\n" + _MEM_DRIVER + "GIGAMEM\n"
-              f"rm -f /tmp/giga-mem.log; setsid nohup node /tmp/giga-mem.js {MEM_TABS} {MEM_TAB_MB} {MEM_GAP_S} "
-              ">/tmp/giga-mem.out 2>&1 </dev/null & echo $! > /tmp/giga-mem.pid")
-_MEM_STOP = "kill $(cat /tmp/giga-mem.pid 2>/dev/null) 2>/dev/null; true"
-# Everything one look needs: the guard's lines since the start, the kernel's OOM kills, the driver's log.
+# The guard's lines since the start, the kernel's OOM kills, the memory pressure.
 _MEM_LOOK = ("tail -n +$(( {n} + 1 )) /run/pt/events 2>/dev/null; echo ---; "
-             "dmesg 2>/dev/null | grep -E 'Killed process [0-9]+' | tail -5; echo ---; cat /tmp/giga-mem.log 2>/dev/null; true")
+             "dmesg 2>/dev/null | grep -E 'Killed process [0-9]+' | tail -5; echo ---; "
+             "cat /proc/pressure/memory 2>/dev/null; true")
 
 _GUARD_ACT = re.compile(r"\b(slowed|paused|stopped) (\S+) \(pid (\d+)")
 _KERNEL_KILL = re.compile(r"Killed process (\d+) \((\S+)\)")
+_PSI_FULL = re.compile(r"^full avg10=([\d.]+)", re.M)
+
+
+def _heavy_page(i):
+    """A tab holding MEM_TAB_MB of random bytes (zram cannot shrink them)."""
+    seed = int.from_bytes(os.urandom(4), "big") or 1
+    html = (f"<title>heavy {i}</title><script>let x = {seed}; const keep = [];"
+            f"for (let c = 0; c < {MEM_TAB_MB} / 16; c++) {{ const a = new Uint32Array(4 << 20);"
+            "for (let i = 0; i < a.length; i++) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; a[i] = x; } keep.push(a); }"
+            "window.keep = keep;</script>")
+    return "data:text/html," + urllib.parse.quote(html)
+
+
+class _Cdp:
+    """One CDP WebSocket kept open: calls by id with a deadline, events kept, a close seen.
+    Frames are parsed only once whole, so a call that times out leaves the stream in sync."""
+
+    def __init__(self, url, timeout=45):
+        u = urllib.parse.urlparse(url)
+        raw = socket.create_connection((u.hostname, u.port or (443 if u.scheme == "wss" else 80)), timeout=timeout)
+        self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=u.hostname) if u.scheme == "wss" else raw
+        self.sock.settimeout(timeout)
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        head, _, self.buf = buf.partition(b"\r\n\r\n")
+        status = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if " 101 " not in status + " ":
+            raise Fail(f"CDP upgrade refused: {status[:80]}")
+        self.id, self.events, self.closed = 0, [], False
+
+    def _frame(self):
+        b = self.buf
+        if len(b) < 2:
+            return None
+        n, at = b[1] & 0x7F, 2
+        if n == 126:
+            if len(b) < 4:
+                return None
+            n, at = struct.unpack(">H", b[2:4])[0], 4
+        elif n == 127:
+            if len(b) < 10:
+                return None
+            n, at = struct.unpack(">Q", b[2:10])[0], 10
+        if len(b) < at + n:
+            return None
+        self.buf = b[at + n:]
+        return b[0] & 0x0F, b[at:at + n]
+
+    def _send(self, payload):
+        mask, n = os.urandom(4), len(payload)
+        head = bytes([0x81, 0x80 | n]) if n < 126 else (bytes([0x81, 0xFE]) + struct.pack(">H", n) if n < 65536
+                                                         else bytes([0x81, 0xFF]) + struct.pack(">Q", n))
+        self.sock.sendall(head + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(payload)))
+
+    def call(self, method, params=None, timeout=20):
+        """The call's result, or None when it got no answer in time (or the socket closed)."""
+        if self.closed:
+            return None
+        self.id += 1
+        mine = self.id
+        try:
+            self._send(json.dumps({"id": mine, "method": method, "params": params or {}}).encode())
+        except OSError:
+            self.closed = True
+            return None
+        end = time.monotonic() + timeout
+        while True:
+            f = self._frame()
+            if f is not None:
+                op, body = f
+                if op == 0x8:
+                    self.closed = True
+                    return None
+                if op != 0x1:
+                    continue
+                msg = json.loads(body)
+                if msg.get("id") == mine:
+                    return msg.get("result")
+                if msg.get("method"):
+                    self.events.append(msg)
+                continue
+            left = end - time.monotonic()
+            if left <= 0:
+                return None
+            self.sock.settimeout(left)
+            try:
+                chunk = self.sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                return None
+            except OSError:
+                chunk = b""
+            if not chunk:
+                self.closed = True
+                return None
+            self.buf += chunk
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.sock.close()
 
 
 def _mem_procs(out):
@@ -530,37 +581,30 @@ def _mem_procs(out):
 
 
 def _mem_marks_problem(procs):
-    """Why the browser is not marked for memory pressure (None when it is): the server never a
-    victim (-1000), the browser process not marked to go first, every tab's renderer marked."""
+    """Why the browser cannot lose a tab instead of itself (None when it can): one server and
+    one browser process, and every tab's renderer marked to go first (oom_score_adj over 0,
+    which Chromium sets)."""
     if len(procs["server"]) != 1 or len(procs["browser"]) != 1:
         return f"want one server and one browser process, found {procs}"
-    if procs["server"][0][1] != -1000:
-        return f"the server's oom_score_adj is {procs['server'][0][1]}, want -1000"
-    if procs["browser"][0][1] > 0 or procs["browser"][0][1] == -1000:
-        return f"the browser process's oom_score_adj is {procs['browser'][0][1]}, want 0"
     if not procs["renderer"] or any(a <= 0 for _, a in procs["renderer"]):
         return f"a renderer is not marked to go first (oom_score_adj over 0): {procs['renderer']}"
     return None
 
 
 def _mem_look(out):
-    """(guard actions [(verb, comm, pid)], kernel kills [(pid, comm)], driver log [(ms, word, rest)])."""
+    """(guard actions [(verb, comm, pid)], kernel kills [(pid, comm)], memory full avg10 or None)."""
     events, _, rest = out.partition("---\n")
-    kernel, _, log = rest.partition("---\n")
+    kernel, _, psi = rest.partition("---\n")
     acts = [(m.group(1), m.group(2), int(m.group(3))) for m in _GUARD_ACT.finditer(events)]
     kills = [(int(m.group(1)), m.group(2)) for m in _KERNEL_KILL.finditer(kernel)]
-    lines = []
-    for line in log.splitlines():
-        ms, _, tail = line.partition(" ")
-        word, _, arg = tail.partition(" ")
-        if ms.isdigit():
-            lines.append((int(ms), word, arg))
-    return acts, kills, lines
+    m = _PSI_FULL.search(psi)
+    return acts, kills, (float(m.group(1)) if m else None)
 
 
 def _mem_verdict(before, after, renderers, acts, kills, log, kernel_before=()):
     """None when the run shows what a user needs; else what went wrong. before/after are
-    _mem_procs listings, renderers every renderer pid seen, acts/kills/log from _mem_look."""
+    _mem_procs listings, renderers every renderer pid seen, acts/kills from _mem_look, log the
+    CDP client's [(seconds, word)] with words alive, noanswer, crashed, closed."""
     keep = {before["server"][0][0]: "the server", before["browser"][0][0]: "the browser process"}
     kills = [k for k in kills if k not in kernel_before]
     for verb, comm, pid in acts:
@@ -569,7 +613,7 @@ def _mem_verdict(before, after, renderers, acts, kills, log, kernel_before=()):
     for pid, comm in kills:
         if pid in keep:
             return f"the kernel killed {keep[pid]} ({comm}, pid {pid})"
-    if any(w == "closed" for _, w, _ in log):
+    if any(w == "closed" for _, w in log):
         return "the CDP connection closed"
     killed = [pid for verb, _, pid in acts if verb == "stopped"] + [pid for pid, _ in kills]
     if not killed:
@@ -579,8 +623,8 @@ def _mem_verdict(before, after, renderers, acts, kills, log, kernel_before=()):
     for role in ("server", "browser"):
         if [p for p, _ in after[role]] != [p for p, _ in before[role]]:
             return f"{keep[before[role][0][0]]} changed: {before[role]} -> {after[role]}"
-    crash = next((ms for ms, w, _ in log if w == "crashed"), None)
-    if crash is not None and not any(w == "alive" and ms > crash for ms, w, _ in log):
+    crash = next((t for t, w in log if w == "crashed"), None)
+    if crash is not None and not any(w == "alive" and t > crash for t, w in log):
         return "Browser.getVersion did not answer again on the same connection after the tab died"
     return None
 
@@ -599,62 +643,75 @@ def _memory_pressure(ctx):
                             timeout=240, retry_503=False)
     if code != 201 or not isinstance(made, dict) or made.get("status") != "running":
         raise Fail(f"create -> {code}: {str(made)[:200]}")
-    bid, sid = made["id"], made.get("sandbox_id")
+    bid, sid, url = made["id"], made.get("sandbox_id"), made.get("cdp_url") or ""
     if sid:
         ctx.adopt(sid)
+    cdp = None
     try:
+        # The tabs are driven from here, never from a process in the guest, which the guard
+        # could pick under the very pressure the check makes.
+        if not _resolves(url):
+            raise Skip("the browser's preview host does not resolve from this runner")
         t0 = clock()
-        while True:  # the recipe marks Chromium's processes every 2 s
+        while True:
             before = _mem_procs(ctx.exec(sid, _MEM_PROCS)[0])
             problem = _mem_marks_problem(before)
             if problem is None:
                 break
             if clock() - t0 > 20:
-                raise Fail(f"the browser is not marked for memory pressure: {problem}")
+                raise Fail(f"the browser cannot lose a tab instead of itself: {problem}")
             time.sleep(2)
-        n = int((ctx.exec(sid, "wc -l < /run/pt/events 2>/dev/null || echo 0")[0].strip() or "0"))
+        n = int(ctx.exec(sid, "wc -l < /run/pt/events 2>/dev/null || echo 0")[0].strip() or "0")
         _, kernel_before, _ = _mem_look(ctx.exec(sid, _MEM_LOOK.format(n=n))[0])
         renderers = {p for p, _ in before["renderer"]}
-        ctx.exec(sid, _MEM_START)
-        t0 = clock()
-        acts, kills, log = [], [], []
+        cdp = _Cdp(url)
+        cdp.call("Target.setDiscoverTargets", {"discover": True})
+        log, acts, kills, psi, tabs = [], [], [], None, 0
+        t0 = next_tab = clock()
+        killed_at = None
         while True:
-            out, _, _ = ctx.exec(sid, _MEM_LOOK.format(n=n), timeout_ms=60000, check_rc=False)
-            acts, kills, log = _mem_look(out)
-            renderers |= {int(a) for _, w, a in log if w == "renderer" and a.isdigit()}
-            new_kills = [k for k in kills if k not in kernel_before]
-            if any(v == "stopped" for v, _, _ in acts) or new_kills or any(w == "closed" for _, w, _ in log):
+            now = clock()
+            if killed_at is None and tabs < MEM_TABS and now >= next_tab:
+                cdp.call("Target.createTarget", {"url": _heavy_page(tabs)})
+                tabs += 1
+                next_tab = now + MEM_GAP_S
+            log.append((clock() - t0, "alive" if cdp.call("Browser.getVersion", timeout=5) else "noanswer"))
+            log += [(clock() - t0, "crashed") for e in cdp.events if e.get("method") == "Target.targetCrashed"]
+            cdp.events.clear()
+            if cdp.closed:
+                log.append((clock() - t0, "closed"))
                 break
-            if clock() - t0 > MEM_KILL_WAIT_S:
-                tabs = sum(1 for _, w, _ in log if w == "tab")
-                silent = sum(1 for _, w, _ in log if w == "noanswer")
+            out, _, _ = ctx.exec(sid, _MEM_LOOK.format(n=n) + "; echo ---; " + _MEM_PROCS, check_rc=False)
+            look, _, procs = out.rpartition("---\n")
+            acts, kills, psi = _mem_look(look)
+            renderers |= {p for p, _ in _mem_procs(procs)["renderer"]}
+            if killed_at is None and (any(v == "stopped" for v, _, _ in acts)
+                                      or [k for k in kills if k not in kernel_before]):
+                killed_at = clock()
+                ctx.time("memory_victim_after", (killed_at - t0) * 1000)
+            crash = next((t for t, w in log if w == "crashed"), None)
+            if killed_at is not None and (clock() - killed_at > MEM_ALIVE_WAIT_S or (
+                    crash is not None and any(w == "alive" and t > crash for t, w in log))):
+                break
+            if killed_at is None and clock() - t0 > MEM_KILL_WAIT_S:
+                silent = sum(1 for _, w in log if w == "noanswer")
                 raise Fail(f"nothing was killed within {MEM_KILL_WAIT_S} s of opening {tabs} heavy tabs "
-                           f"({silent} pings unanswered; guard: {acts[-3:]})")
-            time.sleep(3)
-        ctx.time("memory_victim_after", (clock() - t0) * 1000)
-        t1 = clock()
-        while not any(w == "closed" for _, w, _ in log):
-            crash = next((ms for ms, w, _ in log if w == "crashed"), None)
-            if crash is not None and any(w == "alive" and ms > crash for ms, w, _ in log):
-                break
-            if clock() - t1 > MEM_ALIVE_WAIT_S:
-                break
-            time.sleep(2)
-            acts, kills, log = _mem_look(ctx.exec(sid, _MEM_LOOK.format(n=n), check_rc=False)[0])
+                           f"({silent} pings unanswered; memory full avg10 {psi}; guard: {acts[-3:]})")
+            time.sleep(1)
         after = _mem_procs(ctx.exec(sid, _MEM_PROCS)[0])
-        verdict = _mem_verdict(before, after, renderers, acts, kills, log, kernel_before=kernel_before)
-        ctx.metric("tabs_opened", sum(1 for _, w, _ in log if w == "tab"))
-        ctx.metric("pings_unanswered", sum(1 for _, w, _ in log if w == "noanswer"))
+        ctx.metric("tabs_opened", tabs)
+        ctx.metric("pings_unanswered", sum(1 for _, w in log if w == "noanswer"))
         ctx.metric("killed_by", "guard" if any(v == "stopped" for v, _, _ in acts) else "kernel")
+        ctx.metric("memory_full_avg10", psi)
+        verdict = _mem_verdict(before, after, renderers, acts, kills, log, kernel_before=kernel_before)
         if verdict:
             raise Fail(verdict)
         code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
         if code != 200 or not isinstance(b, dict) or b.get("status") != "running":
             raise Fail(f"after the tab died the browser reads {code} {str(b)[:160]}, want running")
     finally:
-        if sid:
-            with contextlib.suppress(Exception):
-                ctx.exec(sid, _MEM_STOP, check_rc=False)
+        if cdp:
+            cdp.close()
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:
         raise Fail(f"delete -> {code}: {str(b)[:160]}")
