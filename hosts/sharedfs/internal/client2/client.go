@@ -148,9 +148,13 @@ func (d *dirc) del(name string)                 { delete(d.ents, name); d.ver++ 
 func (d *dirc) incomplete()                     { d.complete = false; d.ver++ }
 
 type Client struct {
-	cfg     Config
-	epoch   string
-	k       *conn
+	cfg   Config
+	epoch string
+	k     *conn
+
+	omu   sync.Mutex
+	opens map[uint64]opOpen // request ids that may still be sent (opdone.go)
+
 	st      *store
 	log     *log.Logger
 	dataDir string

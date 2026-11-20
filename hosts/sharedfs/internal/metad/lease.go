@@ -54,6 +54,9 @@ func (k *keys) rqbell(cid, ep string) []byte   { return cat(k.p, pack("rqbell", 
 func (k *keys) nleases() []byte                { return cat(k.p, pack("nleases")) }
 func (k *keys) lexp(dir uint64) []byte         { return cat(k.p, pack("lexp", dir)) }
 
+// ("opdone", cid, ep) → LE max: the client's Done (ORenew; TrimOps)
+func (k *keys) opDone(cid, ep string) []byte { return cat(k.p, pack("opdone", cid, ep)) }
+
 // The lease row ("lease", dir) changes only on grant and release; renew
 // moves the expiry in ("lexp", dir) (LE unix ns). The effective expiry is the
 // larger of the two. Splitting them lets a batch read its lease's identity
@@ -484,7 +487,7 @@ func (v *Volume) DoL(cid, ep string, at []byte, r *wire2.ReqL) *wire2.RespL {
 		case wire2.OLease:
 			out, attempts = v.grant(cid, ep, r.Ino)
 		case wire2.ORenew:
-			out, attempts = v.renew(cid, ep)
+			out, attempts = v.renew(cid, ep, r.Done)
 		case wire2.OUnlease:
 			out, attempts = v.unlease(cid, ep, r.Ino, r.Gen)
 		case wire2.OBatch:
@@ -642,7 +645,7 @@ func (v *Volume) unlease(cid, ep string, dir, gen uint64) (*wire2.RespL, int) {
 // re-grant must abort it) and moves each expiry with an atomic max, so it
 // conflicts with nothing a data batch or another renew writes. Lock
 // renewal, which reads hot lock rows, runs in its own transaction after.
-func (v *Volume) renew(cid, ep string) (*wire2.RespL, int) {
+func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 	t0 := time.Now()
 	var tStart, tRead time.Time
 	r, _, n, err := v.srv.kv.UpdateHi(func(tx Tx) (any, error) {
@@ -698,11 +701,26 @@ func (v *Volume) renew(cid, ep string) (*wire2.RespL, int) {
 		log.Printf("metad slow renew %v attempts=%d grv=%v read=%v commit=%v", d.Round(time.Millisecond), n,
 			tStart.Sub(t0).Round(time.Millisecond), tRead.Sub(tStart).Round(time.Millisecond), time.Since(tRead).Round(time.Millisecond))
 	}
-	v.srv.kv.UpdateHi(func(tx Tx) (any, error) {
+	// the client's Done (client2/opdone.go): stored when it moved, as an
+	// atomic max, in the lock renewal's transaction
+	sk := cid + "\x00" + ep
+	moved := false
+	if done > 0 {
+		if prev, ok := v.opDone.Load(sk); !ok || prev.(uint64) < done {
+			moved = true
+		}
+	}
+	_, _, _, lerr := v.srv.kv.UpdateHi(func(tx Tx) (any, error) {
 		now := time.Now().UnixNano()
 		v.renewLocks(tx, cid, ep, now, now+int64(v.ttl()))
+		if moved {
+			tx.Max(v.k.opDone(cid, ep), int64(done))
+		}
 		return nil, nil
 	})
+	if moved && lerr == nil {
+		v.opDone.Store(sk, done)
+	}
 	return resultL(r, err), n
 }
 
