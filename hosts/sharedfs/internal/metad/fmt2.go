@@ -267,27 +267,14 @@ func (s *ChunkStore) fetchS3(sha string) ([]byte, error) {
 var errBadRecipe = errors.New("recipe does not assemble its chunk")
 
 // assemble builds chunk sha from its recipe blob (pieces read from S3) and
-// verifies it.
+// verifies it; the result is the chunk's stored form.
 func (s *ChunkStore) assemble(sha string, blob []byte) ([]byte, error) {
-	rec, err := decodeRecipe(blob)
+	raw, rec, err := s.assembleRaw(sha, blob)
 	if err != nil {
-		return nil, fmt.Errorf("chunk %.12s: %w: %v", sha, errBadRecipe, err)
-	}
-	buf := make([]byte, volfmt.BlockSize)
-	for i := 0; i < 3; i++ {
-		if err = rec.Assemble(context.Background(), buf, s.readPieces); err == nil || !retryable(err) {
-			break
-		}
-		time.Sleep(backoff(i))
-	}
-	if err != nil {
-		return nil, fmt.Errorf("chunk %.12s: %w", sha, err)
-	}
-	raw := buf[:recipeLen(rec)]
-	if shaHex(raw) != sha {
-		return nil, fmt.Errorf("chunk %.12s: %w", sha, errBadRecipe)
+		return nil, err
 	}
 	s.s3Gets.Add(1)
+	s.ra.readPacks.Add(int64(len(rec.Packs())))
 	// served (and cached) compressed when its frames were: the loose
 	// layout served the client's compressed object, and a compressible
 	// chunk is a fraction of the bytes on the way to the reader
@@ -303,6 +290,30 @@ func (s *ChunkStore) assemble(sha string, blob []byte) ([]byte, error) {
 		return dedupe.EncodeFast(raw), nil
 	}
 	return rawStored(raw), nil
+}
+
+// assembleRaw builds chunk sha's raw bytes from its recipe blob and
+// verifies them.
+func (s *ChunkStore) assembleRaw(sha string, blob []byte) ([]byte, *volfmt.Recipe, error) {
+	rec, err := decodeRecipe(blob)
+	if err != nil {
+		return nil, nil, fmt.Errorf("chunk %.12s: %w: %v", sha, errBadRecipe, err)
+	}
+	buf := make([]byte, volfmt.BlockSize)
+	for i := 0; i < 3; i++ {
+		if err = rec.Assemble(context.Background(), buf, s.readPieces); err == nil || !retryable(err) {
+			break
+		}
+		time.Sleep(backoff(i))
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("chunk %.12s: %w", sha, err)
+	}
+	raw := buf[:recipeLen(rec)]
+	if shaHex(raw) != sha {
+		return nil, nil, fmt.Errorf("chunk %.12s: %w", sha, errBadRecipe)
+	}
+	return raw, rec, nil
 }
 
 // shaSet is a bounded set of chunk names (dropped whole when full): chunks
