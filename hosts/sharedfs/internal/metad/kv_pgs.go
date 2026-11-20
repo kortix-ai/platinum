@@ -19,6 +19,12 @@ package metad
 //     REPEATABLE READ (a snapshot of whole groups) with no lock.
 //   - A fn touching a second volume is taken out of the group and re-run
 //     alone with both partitions' locks (ascending order).
+//   - A group's transaction writes about pgsGroupBytes at most, so the
+//     partition lock, and the wait of a lease renew queued behind it, stays
+//     bounded however much is queued. The combiner takes as many fns as fit
+//     by the bytes its recent fns wrote; a group that still passes the budget
+//     stops accepting and hands the rest back to the head of the queue, as
+//     never run, for the next group.
 
 import (
 	"bytes"
@@ -30,12 +36,19 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // at most 0xfffe: fn i's stamp is (S, i), and 0xffff marks a reader's head
 var pgsGroupMax = min(pgEnvInt("SFS_PG_GROUP", 256), 0xfffe)
 
 var pgsGroupSize tring // ops per group transaction
+
+// pgsGroupBytes: the bytes (keys + values) one group writes before it stops
+// taking fns. A lease batch of 1,000 creates writes about 2.7 MB, so the
+// default commits about three of them per transaction; without it a group
+// took up to pgsGroupMax batches at once (hundreds of MB, seconds of lock).
+var pgsGroupBytes = pgEnvInt("SFS_PG_GROUP_BYTES", 8<<20)
 
 type gItem struct {
 	fn       func(Tx) (any, error)
@@ -55,6 +68,7 @@ type pgsComb struct {
 	mu      sync.Mutex
 	q       []*gItem
 	running bool
+	perFn   float64 // bytes written per accepted fn, moving average (loop only)
 }
 
 var pgsCombs sync.Map // part -> *pgsComb
@@ -175,6 +189,20 @@ func (c *pgsComb) enqueue(it *gItem) {
 	c.mu.Unlock()
 }
 
+// requeue puts fns a group did not take back at the head of the queue, in
+// their order, behind any priority fn queued meanwhile.
+func (c *pgsComb) requeue(its []*gItem) {
+	c.mu.Lock()
+	n := 0
+	for n < len(c.q) && c.q[n].hi {
+		n++
+	}
+	q := make([]*gItem, 0, len(c.q)+len(its))
+	q = append(append(append(q, c.q[:n]...), its...), c.q[n:]...)
+	c.q = q
+	c.mu.Unlock()
+}
+
 func (c *pgsComb) loop() {
 	for {
 		c.mu.Lock()
@@ -184,15 +212,27 @@ func (c *pgsComb) loop() {
 			return
 		}
 		n := min(len(c.q), pgsGroupMax)
+		if c.perFn > 0 {
+			n = max(1, min(n, int(float64(pgsGroupBytes)/c.perFn)+1))
+		}
 		batch := append([]*gItem(nil), c.q[:n]...)
 		c.q = c.q[n:]
 		c.mu.Unlock()
-		c.k.runGroup([]int{c.part}, batch)
+		rest, wrote, took := c.k.runGroup([]int{c.part}, batch)
+		if len(rest) > 0 {
+			c.requeue(rest)
+		}
+		if took > 0 {
+			c.perFn = 0.7*c.perFn + 0.3*float64(wrote)/float64(took)
+		}
 	}
 }
 
 // runGroup runs items in one transaction holding the locks of parts (sorted).
-func (k *pgKV) runGroup(parts []int, items []*gItem) {
+// It returns the items it did not take (pgsGroupBytes), for the next group
+// (their done channels are still open), and the bytes written by the took
+// items it committed.
+func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took int) {
 	failAll := func(err error) {
 		for _, it := range items {
 			if !isDone(it) {
@@ -208,7 +248,7 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	t0 := time.Now()
-	c, err := k.acquire(ctx, hi)
+	c, err := k.acquireGroup(ctx, hi)
 	if err != nil {
 		failAll(wrapPg(err, false))
 		return
@@ -283,6 +323,11 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) {
 	var wr groupWrites
 	var ok []*gItem
 	for i, it := range items {
+		if wrote >= pgsGroupBytes && len(items) > 1 {
+			rest, items = items[i:], items[:i] // failAll below must not touch them
+			pgTrips.deferred.Add(int64(len(rest)))
+			break
+		}
 		ch := chs[i]
 		res, ferr, pv := runs[i].res, runs[i].err, runs[i].pv
 		if ch == nil || wr.stale(ch) {
@@ -316,7 +361,7 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) {
 				binary.BigEndian.PutUint64(st, uint64(S))
 				binary.BigEndian.PutUint16(st[8:], uint16(i))
 			}
-			ch.mergeInto(base, st)
+			wrote += ch.mergeInto(base, st)
 			wr.add(ch, st)
 			it.res, it.stamp = res, st
 			ok = append(ok, it)
@@ -346,6 +391,26 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) {
 	if base.wrote {
 		k.w.kick()
 	}
+	return rest, wrote, len(ok)
+}
+
+// acquireGroup: a group with a priority fn (a lease renew) takes a
+// connection of the priority pool, or one of the normal pool when that has
+// room and the priority pool has none. Nearly every group of a volume
+// whose mounts hold leases carries a renew, so with the priority pool alone
+// (SFS_PG_HICONNS, 4) those groups queued for its connections while the
+// normal pool sat idle.
+func (k *pgKV) acquireGroup(ctx context.Context, hi bool) (*pgxpool.Conn, error) {
+	if hi && !hasRoom(k.hi) && hasRoom(k.pool) {
+		return k.pool.Acquire(ctx)
+	}
+	return k.acquire(ctx, hi)
+}
+
+// hasRoom: an Acquire of p would not wait (a connection is idle or may be opened).
+func hasRoom(p *pgxpool.Pool) bool {
+	st := p.Stat()
+	return st.IdleConns() > 0 || st.TotalConns() < st.MaxConns()
 }
 
 func isDone(it *gItem) bool {
@@ -727,9 +792,10 @@ func (c *pgsTx) SetVersionstampedValue(key []byte, val []byte, off int) {
 }
 
 // mergeInto replays this fn's writes onto the group's layer, with its stamp
-// written into versionstamped keys and values.
-func (c *pgsTx) mergeInto(b *pgTx, st []byte) {
+// written into versionstamped keys and values. It returns their bytes.
+func (c *pgsTx) mergeInto(b *pgTx, st []byte) (n int) {
 	for _, o := range c.ops {
+		n += len(o.key) + len(o.val)
 		switch o.kind {
 		case 's':
 			b.Set(o.key, o.val)
@@ -749,4 +815,5 @@ func (c *pgsTx) mergeInto(b *pgTx, st []byte) {
 			b.Set(o.key, v)
 		}
 	}
+	return n
 }

@@ -117,7 +117,10 @@ func Decode(stored []byte) ([]byte, error) {
 		case CodecRaw:
 			return stored[5:], nil
 		case CodecZstd:
-			raw, err := decoder().DecodeAll(stored[5:], make([]byte, 0, 256<<10))
+			// no preset buffer: the decoder sizes it from the frame's content
+			// size. A 256 KiB one per call made a readdir page, which decodes
+			// every small file it lists, allocate and clear ~180 MB
+			raw, err := decoder().DecodeAll(stored[5:], nil)
 			if err != nil {
 				return nil, fmt.Errorf("%w: zstd: %v", ErrCodec, err)
 			}
