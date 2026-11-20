@@ -341,7 +341,7 @@ func New(cfg Config) (*Client, error) {
 	c := &Client{
 		cfg:     cfg,
 		epoch:   newEpoch(),
-		st:      newStore(cfg.HTTP, cfg.Vol),
+		st:      newStore(cfg.HTTP, cfg.Vol, cfg.ID),
 		log:     log.New(os.Stderr, "sfs2 ", log.LstdFlags|log.Lmicroseconds),
 		dataDir: filepath.Join(cfg.Cache, "data"),
 		inodes:  map[uint64]*wire2.Inode{},

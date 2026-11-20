@@ -139,9 +139,14 @@ var pgStats struct {
 	serFail, deadlock, unknown, compactions, polls, multiPart atomic.Int64
 }
 
-func PgStats() map[string]int64 {
-	return map[string]int64{"ser_fail": pgStats.serFail.Load(), "deadlock": pgStats.deadlock.Load(),
-		"unknown": pgStats.unknown.Load(), "compactions": pgStats.compactions.Load(), "polls": pgStats.polls.Load()}
+// PgStats is "pg" in /stats (a Postgres store only). lock_wait is the
+// partition lock's queue, where Postgres saturated first under load
+// (docs/internal/sharedfs-scaling.md); unknown counts commits whose outcome
+// was lost with the connection.
+func PgStats() map[string]any {
+	return map[string]any{"ser_fail": pgStats.serFail.Load(), "deadlock": pgStats.deadlock.Load(),
+		"unknown": pgStats.unknown.Load(), "compactions": pgStats.compactions.Load(), "polls": pgStats.polls.Load(),
+		"lock_wait": pgLockWait.pcts(), "lock_hold": pgLockHold.pcts()}
 }
 
 const pgSchema = `
