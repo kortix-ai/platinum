@@ -730,6 +730,9 @@ func (fd *fileData) writeLocked(data []byte, off int64) (int, error) {
 // counted against the quota (an append rebased onto a newer version).
 func (fd *fileData) writeLockedQ(data []byte, off int64, counted bool) (int, error) {
 	end := off + int64(len(data))
+	if counted && end > maxFileSize && end > fd.size {
+		return 0, syscall.EFBIG
+	}
 	if counted && end > fd.size {
 		if err := fd.c.consume(end - fd.size); err != nil {
 			return 0, err
@@ -789,7 +792,28 @@ func (fd *fileData) writeLockedQ(data []byte, off int64, counted bool) (int, err
 	return n, nil
 }
 
+// maxFileSize is the largest size a write or truncate of this mount makes
+// a file (EFBIG past it, as a local file system answers past its own).
+// Growing a file marks every chunk between the old and the new end, one
+// map entry each, before anything is written: without a ceiling a single
+// ftruncate(2) to exabytes (free on a volume whose quota is not set yet,
+// or while metad cannot be asked) took this process's memory, and every
+// guest of the host shares it. The volume's quota is the bound that
+// matters day to day; this one only keeps one call from being unbounded.
+const maxFileSize = 1 << 40
+
 func (fd *fileData) truncate(n int64) error {
+	if n < 0 {
+		return syscall.EINVAL // a size past 2^63 (SETATTR carries a uint64)
+	}
+	if n > maxFileSize {
+		fd.mu.Lock()
+		grows := n > fd.size
+		fd.mu.Unlock()
+		if grows {
+			return syscall.EFBIG
+		}
+	}
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	fd.waitAppend()

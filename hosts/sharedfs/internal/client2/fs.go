@@ -821,6 +821,9 @@ func (h *handle) Write(ctx context.Context, data []byte, off int64) (uint32, sys
 		if errors.Is(err, syscall.ENOSPC) {
 			return uint32(n), syscall.ENOSPC
 		}
+		if errors.Is(err, syscall.EFBIG) {
+			return uint32(n), syscall.EFBIG // past maxFileSize
+		}
 		h.n.c.logf("write ino=%d off=%d: %v", h.fd.ino, off, err)
 		return uint32(n), syscall.EIO
 	}

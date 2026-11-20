@@ -3,6 +3,7 @@ package client2
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -297,6 +298,53 @@ func TestMknodFallocateBlocksStatfsNlink(t *testing.T) {
 	n.Getattr(bg, h, &out)
 	if out.Size != 5<<20 {
 		t.Fatalf("keep-size changed the size: %d", out.Size)
+	}
+	// zeros past the size are an extend, not writes: a ZERO_RANGE of 4 GiB
+	// that starts at the end returns at once
+	t0 := time.Now()
+	if errno := h.Allocate(bg, 5<<20, 4<<30, fallocZeroRange); errno != 0 {
+		t.Fatalf("zero range past the end: %v", errno)
+	}
+	n.Getattr(bg, h, &out)
+	if out.Size != 5<<20+4<<30 {
+		t.Fatalf("size after zero range past the end %d", out.Size)
+	}
+	// zeros inside the (sparse) file are refused past zeroRangeMax, not
+	// written for as long as the range is large
+	if errno := h.Allocate(bg, 0, 4<<30, fallocZeroRange|fallocKeepSize); errno != syscall.EOPNOTSUPP {
+		t.Fatalf("zero range of 4 GiB inside the file: %v, want EOPNOTSUPP", errno)
+	}
+	if errno := h.Allocate(bg, 1<<30, 2<<30, fallocPunchHole|fallocKeepSize); errno != syscall.EOPNOTSUPP {
+		t.Fatalf("punch of 2 GiB: %v, want EOPNOTSUPP", errno)
+	}
+	// no file grows past maxFileSize, however it is asked to
+	if errno := h.Allocate(bg, 0, 1<<50, 0); errno != syscall.EFBIG {
+		t.Fatalf("allocate to 1 PiB: %v, want EFBIG", errno)
+	}
+	if errno := h.Allocate(bg, 1<<50, 1, fallocZeroRange); errno != syscall.EFBIG {
+		t.Fatalf("zero range at 1 PiB: %v, want EFBIG", errno)
+	}
+	if _, errno := h.Write(bg, []byte("x"), 1<<50); errno != syscall.EFBIG {
+		t.Fatalf("write at 1 PiB: %v, want EFBIG", errno)
+	}
+	var sa fuse.SetAttrIn
+	sa.Valid, sa.Size = fuse.FATTR_SIZE, 1<<50
+	if errno := n.Setattr(bg, h, &sa, &out); errno != syscall.EFBIG {
+		t.Fatalf("truncate to 1 PiB: %v, want EFBIG", errno)
+	}
+	if errno := h.Allocate(bg, math.MaxUint64-10, 100, fallocZeroRange); errno != syscall.EFBIG {
+		t.Fatalf("zero range past 2^63: %v, want EFBIG", errno)
+	}
+	if el := time.Since(t0); el > 10*time.Second {
+		t.Fatalf("huge ranges took %v", el)
+	}
+	// a small zero range inside still zeroes
+	if errno := h.Allocate(bg, 0, 16, fallocZeroRange|fallocKeepSize); errno != 0 {
+		t.Fatal(errno)
+	}
+	rr, _ = h.Read(bg, buf, 0)
+	if got, _ := rr.Bytes(buf); string(got) != string(make([]byte, 16)) {
+		t.Fatalf("zeroed range reads %v", got)
 	}
 	h.Release(bg)
 	// statfs from the volume's usage
