@@ -248,6 +248,20 @@ func SetTestGroupHold(f func(dir uint64)) {
 	testGroupHold.Store(&f)
 }
 
+// testRenewHold: tests of other packages (client2) delay every renew
+// before its transaction, as a stalled store would (SetTestRenewHold).
+var testRenewHold atomic.Pointer[func()]
+
+// SetTestRenewHold installs (nil: removes) a hook that runs for every renew
+// metad receives, before its transaction. Tests only.
+func SetTestRenewHold(f func()) {
+	if f == nil {
+		testRenewHold.Store(nil)
+		return
+	}
+	testRenewHold.Store(&f)
+}
+
 // stale: an expired lease row of another client.
 func (c *txc) stale(l *leaseRec) bool { return l != nil && !c.live(l) && !c.mine(l) }
 
@@ -494,6 +508,9 @@ func (v *Volume) DoL(cid, ep string, at []byte, r *wire2.ReqL) *wire2.RespL {
 		case wire2.OLease:
 			out, attempts = v.grant(cid, ep, r.Ino)
 		case wire2.ORenew:
+			if h := testRenewHold.Load(); h != nil {
+				(*h)()
+			}
 			out, attempts = v.renew(cid, ep, r.Done)
 		case wire2.OUnlease:
 			out, attempts = v.unlease(cid, ep, r.Ino, r.Gen)

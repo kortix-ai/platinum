@@ -25,6 +25,14 @@ func (k *conn) silence() (pingAfter, deadAfter time.Duration) {
 	return dead / 4, dead
 }
 
+// alive: metad answered something on this connection lately (any frame;
+// a ping is answered without a transaction, so a metad whose store is
+// stalled still counts as alive, a partitioned or dead one does not).
+func (k *conn) alive() bool {
+	pingAfter, _ := k.silence()
+	return time.Since(time.Unix(0, k.lastRecv.Load())) < 2*pingAfter
+}
+
 // errStopped: the client is shutting down (a batch stays in the journal).
 const errStopped = syscall.ESHUTDOWN
 

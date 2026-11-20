@@ -226,6 +226,13 @@ belongs to the bench-alerts work; this is the list.
 | `gc.last_pass_ns`, max over the metads | older than 3 × `-gc-every` | older than 6 × `-gc-every` | no metad is collecting history |
 | `gc.errors` rate | > 0 | > 0 on 3 passes in a row | a volume's pass failed (metad log: `metad gc:`) |
 
+The client's `-debug` `/stats` carries the lease side of a slow store: `renew_slow` (renews
+answered after 2 s), `renew_late` (after TTL/4, which older clients dropped), `renew_max_us`,
+`lease_fences` (leases that stopped local apply: no renew confirmed for TTL/2, or TTL - TTL/5
+while a renew is in flight and metad answers) and `fence_shared_ops` (ops sent to metad in shared
+mode because their lease was fenced). The client log has one `leases self-fenced:` line per
+second at most, and `leases back after a self-fence:` when they recover.
+
 On the Postgres instance (from Scaleway's metrics, not `/stats`):
 
 - disk used: warn > 70%, page > 85%;

@@ -70,11 +70,12 @@ package client2
 //     writes, xattrs) still recall the lease: this mount flushes, releases,
 //     and the writer's op then applies to the flushed state.
 //   - Window of acknowledged-but-not-durable work: the self-fence stops local
-//     apply when no renew or batch was confirmed for TTL/2 (5 s), and local
+//     apply when no renew or batch was confirmed for TTL/2 (5 s), or for
+//     TTL - TTL/5 (8 s) while a renew is in flight and metad answers on the
+//     connection (a slow store, not a lost lease: see fenceAfter), and local
 //     apply waits for a flush once 10,000 ops or 64 MiB are unflushed. A new
-//     op in a fenced subtree waits up to the request deadline (ReqTimeout,
-//     15 s) for the lease to come back, then fails with ETIMEDOUT and is not
-//     applied.
+//     op in a fenced subtree goes to metad in shared mode at once, after the
+//     lease's queued ops (shared), instead of waiting for the lease.
 //   - Read-your-writes: a read by this mount never shows a state older than
 //     an op it acknowledged under a lease. While the lease is readable, its
 //     loaded subtree is answered from the local cache; a read this mount
@@ -92,6 +93,7 @@ package client2
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"strings"
 	"sync"
@@ -220,9 +222,30 @@ func (l *lease) usableNow() bool {
 	return l.usable()
 }
 
-// usable: local apply allowed (renewed within TTL/2: the self-fence). l.mu held.
+// usable: local apply allowed (renewed within fenceAfter: the self-fence). l.mu held.
 func (l *lease) usable() bool {
-	return l.active && !l.lost && (l.c.testNoFence || time.Since(l.renewedAt) < l.ttl/2)
+	return l.active && !l.lost && (l.c.testNoFence || time.Since(l.renewedAt) < l.fenceAfter())
+}
+
+// fenceAfter: how long after its last confirmed renewal (renewedAt, the send
+// time of the renew or batch metad confirmed) the lease still applies ops
+// locally. metad keeps every other client out until at least renewedAt +
+// TTL (its expiry is set from its own clock when the renew commits, which
+// is after the send), so any bound below TTL acts only on a lease this
+// client provably holds; the bound sets how much time an op acknowledged
+// last has to commit before someone else may break the lease.
+//
+// Normally TTL/2. While a renew is in flight and metad answers on the
+// connection, the silence is a slow store (renews and batches queued
+// behind it), not a lost lease: the bound is TTL - TTL/5, leaving the
+// renew bound (renewBound in metad, TTL/5) for the queued renew, which
+// metad runs ahead of other work, to land. A partition or a dead metad
+// (no frame for 2 ping intervals) gets TTL/2 as before.
+func (l *lease) fenceAfter() time.Duration {
+	if l.c.renewOut.Load() > 0 && l.c.k.alive() {
+		return l.ttl - l.ttl/5
+	}
+	return l.ttl / 2
 }
 
 // readable: the cached subtree is still authoritative for reads (metad
@@ -586,8 +609,10 @@ func (c *Client) loadDir1(dir uint64) syscall.Errno {
 
 // withLease runs fn under the lease covering every dir in dirs, after making
 // those dirs authoritative. handled=false → caller uses shared mode. While
-// the lease is self-fenced (no renew for TTL/2) the op waits for it to come
-// back, up to the request deadline, then fails with ETIMEDOUT unapplied.
+// the lease is self-fenced (no renew confirmed for fenceAfter) the op goes
+// to shared mode at once: the caller's shared() first waits for the
+// lease's queued ops to commit (order), then metad applies the op
+// synchronously (metad fences only other clients' ops by our lease).
 func (c *Client) withLease(dirs []uint64, fn func(l *lease) syscall.Errno) (bool, syscall.Errno) {
 	defer track("c:lease_apply").done()
 	if len(dirs) == 0 {
@@ -603,20 +628,12 @@ func (c *Client) withLease(dirs []uint64, fn func(l *lease) syscall.Errno) (bool
 		}
 	}
 	deadline := c.deadline()
-	waited := false
 	for loads := 0; loads < 4; {
 		l.mu.Lock()
-		for l.active && !l.lost && !l.usable() {
-			if !waited {
-				waited = true
-				c.stats.fenceWaits.Add(1)
-			}
-			if time.Now().After(deadline) {
-				l.mu.Unlock()
-				c.stats.fenceTimeouts.Add(1)
-				return true, syscall.ETIMEDOUT
-			}
-			l.waitUntil(deadline)
+		if l.active && !l.lost && !l.usable() {
+			l.mu.Unlock()
+			c.stats.fenceShared.Add(1)
+			return false, 0
 		}
 		if !l.active || l.lost {
 			l.mu.Unlock()
@@ -1627,11 +1644,18 @@ func (c *Client) releaseAll(why string, deadline time.Time) {
 // renewer: one ORenew for all leases (and locks) every 2 s (every 0.5 s
 // while one is fenced), never blocking the self-fence bookkeeping; journal
 // syncs every JournalSync.
+//
+// A slow store must not look like a lost lease. A renew waits for its
+// answer up to a TTL (a late answer still proves the lease to its send
+// time + TTL; with the old TTL/4 deadline every renew metad committed in
+// more than 2.5 s was thrown away and the leases fenced although metad had
+// renewed them). While renews are unanswered the next one is spaced out
+// (doubling per renew in flight, at most renewMaxOut in flight, ±10%
+// jitter) so a stalled store is not flooded by every client at once.
 func (c *Client) renewer() {
 	t := time.NewTicker(250 * time.Millisecond)
 	defer t.Stop()
-	var last, lastSync time.Time
-	var busy sync.Mutex
+	var last, lastSync, lastFenceLog time.Time
 	for {
 		select {
 		case <-c.stop:
@@ -1642,15 +1666,28 @@ func (c *Client) renewer() {
 		}
 		ls := c.allLeases()
 		fenced := false
+		var newly []uint64
+		var oldest time.Duration
 		for _, l := range ls {
 			l.mu.Lock()
-			f := l.active && !l.lost && !c.testNoFence && time.Since(l.renewedAt) >= l.ttl/2
+			f := l.active && !l.lost && !c.testNoFence && !l.usable()
 			if f && !l.fenceLogged {
-				c.logf("lease dir=%d gen=%d: no renew confirmed for %v: self-fenced (new ops in the subtree wait up to %v)", l.dir, l.gen, l.ttl/2, c.cfg.ReqTimeout)
+				newly = append(newly, l.dir)
+				oldest = max(oldest, time.Since(l.renewedAt))
 			}
 			l.fenceLogged = f
 			fenced = fenced || f
 			l.mu.Unlock()
+		}
+		if len(newly) > 0 {
+			// one line per tick, not one per lease (a store stall fences
+			// every lease of the mount within the same tick)
+			c.stats.leaseFences.Add(int64(len(newly)))
+			if time.Since(lastFenceLog) >= time.Second {
+				lastFenceLog = time.Now()
+				c.logf("leases self-fenced: %d (dirs %s), no renew confirmed for %v (renews in flight %d, metad answering %v, fences so far %d): new ops in them go to metad in shared mode",
+					len(newly), dirList(newly), oldest.Round(time.Millisecond), c.renewOut.Load(), c.k.alive(), c.stats.leaseFences.Load())
+			}
 		}
 		if time.Since(lastSync) >= c.cfg.JournalSync {
 			lastSync = time.Now()
@@ -1672,18 +1709,44 @@ func (c *Client) renewer() {
 		if fenced {
 			every = min(500*time.Millisecond, minTTL/8)
 		}
+		out := c.renewOut.Load()
+		if out >= renewMaxOut {
+			continue // metad has not answered the ones in flight yet
+		}
+		every <<= out // back off while renews are unanswered
+		every = time.Duration(float64(every) * (0.9 + 0.2*rand.Float64()))
 		if (len(ls) == 0 && c.locksHeld() == 0) || c.testNoRenew || time.Since(last) < every {
 			continue
 		}
-		if !busy.TryLock() {
-			continue // the previous renew is still waiting for metad
-		}
 		last = time.Now()
+		c.renewOut.Add(1)
 		go func() {
-			defer busy.Unlock()
-			c.renewOnce(ls, minTTL/4)
+			defer c.renewOut.Add(-1)
+			c.renewOnce(ls, minTTL)
 		}()
 	}
+}
+
+// renewMaxOut: renew requests in flight at once (a late answer of an
+// earlier one still counts; a newer one may be answered first).
+const renewMaxOut = 2
+
+// renewSlowAfter: a renew answered later than this is counted and logged.
+const renewSlowAfter = 2 * time.Second
+
+func dirList(ds []uint64) string {
+	var b strings.Builder
+	for i, d := range ds {
+		if i == 8 {
+			fmt.Fprintf(&b, " +%d", len(ds)-i)
+			break
+		}
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprint(&b, d)
+	}
+	return b.String()
 }
 
 // syncJournal fsyncs the lease journal if it was written since the last
@@ -1715,14 +1778,28 @@ func (l *lease) syncJournal() error {
 func (c *Client) renewOnce(ls []*lease, timeout time.Duration) {
 	t0 := time.Now()
 	r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew, Done: c.doneBelow()}}, t0.Add(timeout))
+	took := time.Since(t0)
 	if errno != 0 {
-		c.vlogf("renew: %v", errno)
+		c.stats.renewFails.Add(1)
+		c.vlogf("renew: %v after %v", errno, took.Round(time.Millisecond))
 		return
+	}
+	if us := took.Microseconds(); us > c.stats.renewMaxUs.Load() {
+		c.stats.renewMaxUs.Store(us) // (racy max: a statistic)
+	}
+	if took > renewSlowAfter {
+		c.stats.renewSlow.Add(1)
+		if took > timeout/4 {
+			c.stats.renewLate.Add(1)
+		}
+		c.logf("renew answered after %v (slow store at metad; slow renews so far %d)", took.Round(time.Millisecond), c.stats.renewSlow.Load())
 	}
 	got := map[uint64]wire2.LeaseInfo{}
 	for _, li := range r.Leases {
 		got[li.Ino] = li
 	}
+	var back []uint64
+	var gap time.Duration
 	for _, l := range ls {
 		li, ok := got[l.dir]
 		if !ok || li.Gen != l.gen || li.Lost {
@@ -1736,9 +1813,9 @@ func (c *Client) renewOnce(ls []*lease, timeout time.Duration) {
 		}
 		l.mu.Lock()
 		if t0.After(l.renewedAt) {
-			if time.Since(l.renewedAt) >= l.ttl/2 {
-				c.logf("lease dir=%d gen=%d: renewed after %v without one%s", l.dir, l.gen,
-					time.Since(l.renewedAt).Round(time.Millisecond), map[bool]string{true: " (expired at metad, reclaimed: nobody else touched the subtree)"}[li.Reclaimed])
+			if l.fenceLogged || li.Reclaimed {
+				back = append(back, l.dir)
+				gap = max(gap, time.Since(l.renewedAt))
 			}
 			l.renewedAt = t0
 		}
@@ -1748,6 +1825,9 @@ func (c *Client) renewOnce(ls []*lease, timeout time.Duration) {
 		l.cond.Broadcast()
 		l.mu.Unlock()
 		l.kickFlush()
+	}
+	if len(back) > 0 {
+		c.logf("leases back after a self-fence: %d (dirs %s), renewed after %v without one (reclaimed so far %d)", len(back), dirList(back), gap.Round(time.Millisecond), c.stats.reclaims.Load())
 	}
 }
 

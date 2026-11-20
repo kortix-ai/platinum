@@ -215,6 +215,18 @@ func (c *pgsComb) loop() {
 		if c.perFn > 0 {
 			n = max(1, min(n, int(float64(pgsGroupBytes)/c.perFn)+1))
 		}
+		if c.q[0].hi {
+			// high-priority items (lease renew, release) sit at the head
+			// (enqueue) and ride a group of their own: a renew waits for
+			// the group in progress, never for a full group of bulk work
+			// queued beside it, so a slow store delays it by one small
+			// transaction rather than two large ones
+			h := 1
+			for h < n && c.q[h].hi {
+				h++
+			}
+			n = h
+		}
 		batch := append([]*gItem(nil), c.q[:n]...)
 		c.q = c.q[n:]
 		c.mu.Unlock()
@@ -233,11 +245,23 @@ func (c *pgsComb) loop() {
 // (their done channels are still open), and the bytes written by the took
 // items it committed.
 func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took int) {
+	// Each item's done channel of THIS attempt. An item handed back early
+	// (it needs another partition) is re-queued by groupUpdate with a new
+	// channel while this group goes on; failing the group later must not
+	// close (or answer) that next attempt: a store stall that failed the
+	// commit then crashed metad with "close of closed channel". (items
+	// only ever shrinks to a prefix, so dones[i] stays aligned.)
+	dones := make([]chan struct{}, len(items))
+	for i, it := range items {
+		dones[i] = it.done
+	}
 	failAll := func(err error) {
-		for _, it := range items {
-			if !isDone(it) {
+		for i, it := range items {
+			select {
+			case <-dones[i]: // answered (or handed back) already
+			default:
 				it.err = err
-				close(it.done)
+				close(dones[i])
 			}
 		}
 	}
@@ -348,7 +372,7 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 			ok = append(ok, it)
 		case ch.needPart >= 0:
 			it.err = &pgErr{err: fmt.Errorf("touches partition %d", ch.needPart), code: "part", retry: true, probe: ch.needPart}
-			close(it.done)
+			close(dones[i])
 		case ferr != nil:
 			// a failed or no-op answer may rest on writes of earlier fns of
 			// this group: it is given only once they are committed
@@ -411,15 +435,6 @@ func (k *pgKV) acquireGroup(ctx context.Context, hi bool) (*pgxpool.Conn, error)
 func hasRoom(p *pgxpool.Pool) bool {
 	st := p.Stat()
 	return st.IdleConns() > 0 || st.TotalConns() < st.MaxConns()
-}
-
-func isDone(it *gItem) bool {
-	select {
-	case <-it.done:
-		return true
-	default:
-		return false
-	}
 }
 
 func runChild(fn func(Tx) (any, error), ch *pgsTx) (res any, err error, pv any) {
