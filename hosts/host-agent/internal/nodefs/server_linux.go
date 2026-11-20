@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -99,6 +100,19 @@ type Config struct {
 	// HandshakeTimeout bounds the wait for HELLO and for INIT. Zero means
 	// 10 seconds.
 	HandshakeTimeout time.Duration
+	// MaxHandlesPerPeer bounds the files and directory streams one peer's
+	// sessions hold open at once; past it OPEN, CREATE and OPENDIR answer
+	// EMFILE. Each holds a host fd in this process, whose fd limit every
+	// guest on the host shares: without a bound one guest opening files
+	// until it runs out of its own limit takes the host's. Zero means 16384.
+	MaxHandlesPerPeer int
+	// MaxSessionsPerPeer bounds the sessions one peer holds (attached,
+	// waiting or dormant). A dormant session keeps its root fd and its
+	// socket pair for DormantTTL, so a guest that connects and drops in a
+	// loop would otherwise pile them up. A new session past the bound
+	// ends the peer's oldest detached one, or is refused if all are
+	// attached. Zero means 64.
+	MaxSessionsPerPeer int
 }
 
 // Hub serves guest channels and groups the sessions that serve the same
@@ -118,6 +132,19 @@ type Hub struct {
 	rerootMu sync.Mutex
 
 	obs observed // observe_linux.go
+
+	// handles: peer -> *atomic.Int64, the files and directory streams its
+	// sessions hold (Config.MaxHandlesPerPeer)
+	handles sync.Map
+}
+
+// peerHandles is the open-handle count of peer's sessions.
+func (h *Hub) peerHandles(peer string) *atomic.Int64 {
+	if v, ok := h.handles.Load(peer); ok {
+		return v.(*atomic.Int64)
+	}
+	v, _ := h.handles.LoadOrStore(peer, new(atomic.Int64))
+	return v.(*atomic.Int64)
 }
 
 // NewHub returns an empty Hub.
@@ -136,6 +163,12 @@ func NewHub(cfg Config) *Hub {
 	}
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 10 * time.Second
+	}
+	if cfg.MaxHandlesPerPeer <= 0 {
+		cfg.MaxHandlesPerPeer = 16384
+	}
+	if cfg.MaxSessionsPerPeer <= 0 {
+		cfg.MaxSessionsPerPeer = 64
 	}
 	return &Hub{cfg: cfg, groups: make(map[string]*group), sessions: make(map[uint64]*Session),
 		alias: make(map[string]string), served: make(map[string]string)}
@@ -161,6 +194,10 @@ type Session struct {
 	token    nodefswire.Token
 	peer     string
 	attachID string
+	born     time.Time
+	// handles counts the open files and directory streams of every
+	// session of peer (Hub.peerHandles), this one's included.
+	handles *atomic.Int64
 
 	// rootp is the O_PATH directory fd of Root/Subdir and its st_dev
 	// (lookups never cross a mount), swapped by a Reroot; rootMu orders a
@@ -351,6 +388,9 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := h.makeRoomFor(peer); err != nil {
+		return nil, err
+	}
 
 	// A root moved by a Reroot is served from where it went; the session
 	// keeps the root its grant names as its share's identity.
@@ -381,6 +421,8 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		subdir:   sub,
 		peer:     peer,
 		attachID: att.ID,
+		born:     time.Now(),
+		handles:  h.peerHandles(peer),
 		files:    make(map[*file]struct{}),
 		dirs:     make(map[*dirStream]struct{}),
 		events:   make(chan event, 4096),
@@ -594,6 +636,7 @@ func (s *Session) tearDown() {
 		s.filesMu.Lock()
 		files, dirs := s.files, s.dirs
 		s.files, s.dirs = nil, nil
+		s.handles.Add(-int64(len(files) + len(dirs)))
 		s.filesMu.Unlock()
 		for f := range files {
 			f.close()
@@ -702,39 +745,100 @@ func (h *Hub) Sessions() int {
 	return len(h.sessions)
 }
 
-func (s *Session) addFile(f *file) bool {
+// ErrTooManySessions refuses a new session of a peer that holds
+// Config.MaxSessionsPerPeer sessions, every one of them attached.
+var ErrTooManySessions = errors.New("nodefs: the peer holds too many sessions")
+
+// makeRoomFor keeps peer under Config.MaxSessionsPerPeer before it opens a
+// new session: past it, the peer's oldest detached session (dormant or
+// waiting for its guest) ends. One still in its handshake is not taken.
+func (h *Hub) makeRoomFor(peer string) error {
+	for {
+		h.mu.Lock()
+		n := 0
+		var victim *Session
+		for _, s := range h.sessions {
+			if s.peer != peer {
+				continue
+			}
+			n++
+			if s.Attached() || time.Since(s.born) < h.cfg.HandshakeTimeout {
+				continue
+			}
+			if victim == nil || s.born.Before(victim.born) {
+				victim = s
+			}
+		}
+		h.mu.Unlock()
+		if n < h.cfg.MaxSessionsPerPeer {
+			return nil
+		}
+		if victim == nil {
+			return ErrTooManySessions
+		}
+		victim.end(nodefswire.RejectClosed, "the guest holds too many sessions") // leaves h.sessions (tearDown)
+	}
+}
+
+// addFile puts f in the session's table: 0, EIO (the session was torn down
+// while the open was in flight) or EMFILE (the peer holds
+// Config.MaxHandlesPerPeer handles).
+func (s *Session) addFile(f *file) syscall.Errno {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
 	if s.files == nil {
-		return false // torn down while the open was in flight
+		return syscall.EIO
+	}
+	if !s.takeHandle() {
+		return syscall.EMFILE
 	}
 	s.files[f] = struct{}{}
+	return 0
+}
+
+// takeHandle counts one more open handle of the peer, unless it holds as
+// many as it may.
+func (s *Session) takeHandle() bool {
+	if s.handles.Add(1) > int64(s.hub.cfg.MaxHandlesPerPeer) {
+		s.handles.Add(-1)
+		return false
+	}
 	return true
+}
+
+// handlesFull: the peer may open no more handles now.
+func (s *Session) handlesFull() bool {
+	return s.handles.Load() >= int64(s.hub.cfg.MaxHandlesPerPeer)
 }
 
 func (s *Session) removeFile(f *file) {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
-	if s.files != nil {
+	if _, ok := s.files[f]; ok {
 		delete(s.files, f)
+		s.handles.Add(-1)
 	}
 }
 
-func (s *Session) addDir(d *dirStream) bool {
+func (s *Session) addDir(d *dirStream) syscall.Errno {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
 	if s.dirs == nil {
-		return false
+		return syscall.EIO
+	}
+	if !s.takeHandle() {
+		return syscall.EMFILE
 	}
 	s.dirs[d] = struct{}{}
-	return true
+	return 0
 }
 
 func (s *Session) removeDir(d *dirStream) {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
-	if s.dirs != nil {
+	if _, ok := s.dirs[d]; ok {
 		delete(s.dirs, d)
+		s.handles.Add(-1)
 	}
 }
 
