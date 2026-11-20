@@ -21,24 +21,26 @@ func TestUnlockCommitsALeasedPublish(t *testing.T) {
 	e := newHenv(t, 5*time.Second)
 	a := e.client("a", "", false, 3*time.Second)
 	b := e.client("b", "", false, 3*time.Second)
-	d := leasedDir(t, a, "db")
-	ino, errno := lcreate(t, a, d, "ctr", "0")
+	// b opens the file before a takes the lease: an open by another mount
+	// recalls a lease over the file (close-to-open), and b's lock grants
+	// below read through metad without one
+	d := sharedMkdir(t, a, 1, "db")
+	ino, errno := a.LibCreateFile(d, "ctr", []byte("0"))
 	if errno != 0 {
 		t.Fatal(errno)
 	}
-	if errno := a.flushFor(ino); errno != 0 {
-		t.Fatal(errno)
-	}
-	fa, errno := a.OpenIno(ino, true)
-	if errno != 0 {
-		t.Fatal(errno)
-	}
-	defer fa.Close()
 	fb, errno := b.OpenIno(ino, false)
 	if errno != 0 {
 		t.Fatal(errno)
 	}
 	defer fb.Close()
+	a.requestLease(d, "test")
+	waitLease(t, a, d)
+	fa, errno := a.OpenIno(ino, true)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	defer fa.Close()
 	stale := 0
 	for i := 1; i <= 20; i++ {
 		if errno := a.setlk(bg, ino, 1, wrAll, 0, true); errno != 0 {

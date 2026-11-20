@@ -259,6 +259,23 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 	return 0
 }
 
+// kernelName: the parent and name the kernel reaches n by: n's place in
+// the node tree (kept by this mount's lookups, creates and renames: a file
+// created here under a temporary name and renamed over its target is found
+// by the target's name), else the name it was last looked up by (n was
+// detached from the tree by an invalidation meanwhile).
+func (n *node) kernelName() (uint64, string) {
+	if name, p := n.Parent(); p != nil {
+		if pn, ok := p.Operations().(*node); ok {
+			return pn.ino, name
+		}
+	}
+	if nn := n.lastName.Load(); nn != nil {
+		return nn.parent, nn.name
+	}
+	return 0, ""
+}
+
 // replacedAttr: metad says n's inode is gone; if the name the kernel last
 // looked n up by now names another file (renamed over: an atomic save
 // elsewhere, not yet in this mount's stream), the attrs this mount last
@@ -273,15 +290,7 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 // before (the retry's LOOKUP then finds it gone: ENOENT).
 func (n *node) replacedAttr(old *wire2.Inode) *wire2.Inode {
 	c := n.c
-	var parent uint64
-	var name string
-	if nn := n.lastName.Load(); nn != nil {
-		parent, name = nn.parent, nn.name
-	} else if nm, p := n.Parent(); p != nil {
-		if pn, ok := p.Operations().(*node); ok {
-			parent, name = pn.ino, nm
-		}
-	}
+	parent, name := n.kernelName()
 	if parent == 0 || name == "" {
 		return nil
 	}
@@ -492,12 +501,8 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		return n.prepFile(fd, true)
 	})
 	if errno == syscall.ESTALE { // the kernel walks again: LOOKUP, OPEN (reval.go)
-		if nn := n.lastName.Load(); nn != nil {
-			c.revalArm(ctx, nn.parent, nn.name)
-		} else if name, p := n.Parent(); p != nil {
-			if pn, ok := p.Operations().(*node); ok {
-				c.revalArm(ctx, pn.ino, name)
-			}
+		if parent, name := n.kernelName(); parent != 0 {
+			c.revalArm(ctx, parent, name)
 		}
 	}
 	if errno != 0 {
