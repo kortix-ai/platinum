@@ -10,7 +10,7 @@ import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from 
 import { inOrder } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
-import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
+import { cfgBool, cfgNumber, K, oneSyncMode, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { subPathImageMaxBytes } from './limits';
@@ -1204,13 +1204,17 @@ export const syncSubimageServed = { behind: 0 };
 
 /**
  * A read-only mount at a tag or commit. Nothing writes through it, so there is
- * no departing writer to wait for. In either sync mode it shows its commit
- * and nothing else: it is never a view (volMountPayload), and volume.sync
- * and the drive log pass it over (driveSync.ts enqueueStale, driveLog.ts).
- * Every new volume is drive-mode, so refusing it there would take mounting
- * history away.
+ * no departing writer to wait for. It shows its commit and nothing else: it
+ * is never a view (volMountPayload), and volume.sync and the drive log pass
+ * it over (driveSync.ts enqueueStale, driveLog.ts). A drive volume takes one
+ * only when its org has one sync mode (config.ts oneSyncMode), where every
+ * new volume is drive and refusing would take mounting history away;
+ * otherwise a drive volume is refused, because its read-only mounts are
+ * views caught up with the head file by file. A pinned mount already open
+ * keeps working either way: a restart re-reads its row (pinnedRefFor), not this.
  */
 async function preparePinned(vol: VolumeRecord, s: MountSpec, subimageWaitMs: number, optional = false): Promise<PreparedMount> {
+  if (vol.syncMode === 'drive' && !oneSyncMode(vol.orgId)) throw new VolConflict(409, 'conflict', `volume ${vol.name} syncs as a drive; mount its head instead of a ref`);
   const c = await resolveRef(vol, s.ref);
   if (!c) throw new VolConflict(404, 'ref_not_found', `${s.ref} is not a tag or commit of volume ${vol.name}`, { volume: vol.name, ref: s.ref });
   if (c.subPath) throw new VolConflict(409, 'conflict', `commit ${c.id} holds only a sub_path mount's subdirectory; mount a tag or a commit of the whole volume`);

@@ -171,7 +171,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'scratchDisk', 'ptxp']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'volOneSyncMode', 'scratchDisk', 'ptxp']);
 
 // Per-org decisions that are a boolean and nothing else, and only mean anything
 // on one org (never in a tier bundle). residentialProxy grants or refuses the
@@ -207,6 +207,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
   'volAsyncIndex', 'volRpo',
+  // One sync mode for new block volumes, per org: flags.vol_one_sync_mode, oneSyncMode().
+  'volOneSyncMode',
   'scratchDisk',
   // PTXP (the Platinum Experience) for one org: flags.ptxp_enabled, ptxpEnabled().
   'ptxp',
@@ -846,6 +848,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.template_publish_prewarm': { type: 'boolean', default: false, category: 'flags', description: 'Pre-assemble a NEW template on every eligible host when it is published (templatePrewarm.ts prewarmFreshTemplates), so the first create on each host clones a ready rootfs instead of fetching and assembling it. Lane 2026-10-17: the first creates after a new 2 GB template took 10-16 s (4-5x warm) because every host pulled it inside the first wave. Bounded: templates created in the last 2 h whose org spawned from any of its templates in the last 24 h (or global ones), newest first; general-pool, healthy hosts under 75% data disk; one template.materialize in flight per host; at most 6 publish prewarms per host per hour and 8 in flight per region; once per (host, template). The host runs it in its background heavy-op slot, behind any user create. Per-org: limits.org_overrides[orgId].templatePublishPrewarm = true/false.' },
   'flags.vol_chunked_format': { type: 'boolean', default: false, category: 'flags', description: 'No effect: every new volume is format 2 whatever this says (vol/service.ts NEW_VOLUME_FORMAT), and so is every fork, whatever its source\'s format. Format 2 (P5, docs/internal/volume-node-share-plan.md) stores each committed block as a recipe of file-aligned, content-defined chunks packed into packs and deduplicated per org through the chunk catalog. A format 2 volume mounts only on hosts that read it (heartbeat volChunkV >= 1), and its commits are chunked only on hosts that write it (volChunkV >= 2); elsewhere they store whole blocks, which a format 2 volume reads as well. Existing format 1 volumes keep their format until converted (vol/convert.ts). Kept, with the inert per-org limits.org_overrides[orgId].volChunked, so stored values still validate.' },
   'flags.vol_async_index_enabled': { type: 'boolean', default: false, category: 'flags', description: 'ptxp-v2 P1 (docs/internal/ptxp-v2.md, component A): a single-writer mount (a root disk; an exclusive data volume) commits without its file index (policy.asyncIndex). A commit is accepted once its blocks and image.json are durable; the host builds the index afterwards, in commit order, and reports it (POST vol/commits/:id/index). A failed or too-large index never fails a save, holds a stop or refuses a start; the files API answers 409 index_pending for a commit whose index has not landed. Only hosts that advertise vol_v >= 12. Per-org: limits.org_overrides[orgId].volAsyncIndex = true/false.' },
+  'flags.vol_one_sync_mode': { type: 'boolean', default: false, category: 'flags', description: 'One sync mode for block volumes (vol/service.ts oneSyncMode, docs/internal/volumes-3585-rollout.md). Off (the default): sync_mode is a per-volume choice as it always was: POST and PUT take it (absent is drive), PUT answers 409 sync_mode_mismatch when it differs from an existing volume\'s, PATCH changes it, a fork keeps its source\'s, and a mount pinned to a ref is refused on a drive volume. On: every new block volume and data-volume fork is drive whatever is asked, PUT never answers sync_mode_mismatch, PATCH sync_mode is accepted and changes nothing, pinned mounts work on drive volumes, and scripts/vol-convert-sync-mode.ts may move the org\'s git volumes to drive. Existing volumes keep their mode either way; only the converter changes it. Per-org: limits.org_overrides[orgId].volOneSyncMode = true/false.' },
   'flags.vol_rpo_enabled': { type: 'boolean', default: true, category: 'flags', description: 'The bounded RPO (M0, docs/internal/vol-rpo.md), on for everyone: every saved mount (a root disk, an exclusive work volume, a writable home/drive mount) loses at most vol.rpo_target_s of acknowledged writes to a host loss while object storage and the control plane accept commits. Its host commits crash-consistently from the host side once the oldest unsaved write is a quarter of the target old (never waiting on the guest), slows writes smoothly (never fails them) as the projected unsaved age nears the target, alerts vold.rpo_at_risk at three quarters and vold.rpo_breach past it, and reports the unsaved age in every heartbeat (volSave): root_disk/work_disk/home_disk.unsaved_age_s and rpo_target_s, ptxp status, the aec_vol_rpo_* metrics, alert-cron vol_rpo_breach. Older hosts (vol_v 12-14) keep the older alert/backpressure limits below. Per-org: limits.org_overrides[orgId].volRpo = true/false (false is an incident switch, not a product setting).' },
   'flags.residential_proxy_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Residential proxy (network.residential_proxy on create and POST /v1/sandboxes/:id/network, residentialProxy.ts): the sandbox\'s :80/:443 leaves through a residential IP from the configured provider (RESIDENTIAL_PROXY_PROVIDER, default iproyal, credential IPROYAL_PROXY_USERNAME/IPROYAL_PROXY_PASSWORD), UDP except DNS is dropped, and the bytes are billed at pricing.residential_proxy_gib_micros. Off: a new request answers 400 residential_proxy_unavailable and hosts are refused the proxy URL within 5 minutes, so every residential sandbox fails its web connections closed (never falls back to its datacenter address). Has no effect while no provider credential is configured. While on, only an org that has paid real money (purchases and auto top-ups net of refunds; trial, promotion and admin credit do not count), an internal or a postpaid org may use it; any other org gets 402 residential_proxy_requires_payment and its hosts are refused the URL the same way. Per-org: limits.org_overrides[orgId].residentialProxy = true allows one org before it has paid, false refuses one org. Neither overrides this flag being off.' },
   'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
@@ -1326,6 +1329,7 @@ export const K = {
   VOL_PREWARM:      'flags.vol_prewarm_enabled',
   VOL_ASYNC_INDEX:  'flags.vol_async_index_enabled',
   VOL_RPO:          'flags.vol_rpo_enabled',
+  VOL_ONE_SYNC_MODE: 'flags.vol_one_sync_mode',
   VOL_RPO_WARN_S:   'vol.rpo_warn_s',
   VOL_RPO_TARGET_S: 'vol.rpo_target_s',
   VOL_RPO_ALERT_S:  'vol.rpo_alert_s',
@@ -2200,6 +2204,17 @@ export function volAsyncIndexEnabled(orgId: string): boolean {
  */
 export function volRpoEnabled(orgId: string): boolean {
   return volOrgFlag(orgId, 'volRpo', K.VOL_RPO);
+}
+
+/**
+ * One sync mode for new block volumes (flags.vol_one_sync_mode): volumes for
+ * the org AND (the org's volOneSyncMode override, else the flag; default
+ * off). The one question every sync_mode decision asks: create, open (PUT),
+ * PATCH, fork, a pinned mount on a drive volume, and the converter. Off is
+ * the per-volume choice; on, a new block volume is always drive.
+ */
+export function oneSyncMode(orgId: string): boolean {
+  return volOrgFlag(orgId, 'volOneSyncMode', K.VOL_ONE_SYNC_MODE);
 }
 
 /**
