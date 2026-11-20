@@ -92,6 +92,8 @@ on:
       - 'infra/scripts/verify-host-input-firewall.sh'
       - 'infra/scripts/verify-nic-pinned.sh'
       - 'infra/test/verify-nic-pinned.test.sh'
+      - 'infra/scripts/verify-boot-units.sh'
+      - 'infra/test/verify-boot-units.test.sh'
       - 'infra/test/verify-host-input-firewall.test.sh'
       - 'infra/test/deploy-hosts-secret-carrier.test.sh'
       - 'infra/scripts/promote-host-secret-carrier.sh'
