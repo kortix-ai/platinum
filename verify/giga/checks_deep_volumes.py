@@ -1805,9 +1805,10 @@ def shared_volume_default(ctx):
     503 sharedfs_unavailable where no host serves them, a skip here); "type": "sharedfs" with a
     sync_mode is refused. Its files API writes live (a
     stamp, no commit): write, read, stat, list, If-Match, move, delete (copy is block only). Two read/write mounts
-    see each other's writes with no commit or pull. Commit and pull, on the volume or a mount, tag,
-    restore and fork answer 422 sharedfs_unsupported, as does the upload protocol; an exclusive
-    mount is refused."""
+    see each other's writes with no commit or pull. History works (vol/sharedfsHistory.ts): a commit,
+    of the volume or a mount, snapshots it as it is now; a tag names that commit, a restore to the tag
+    brings its content back, a fork at it reads it. A mount pull answers 422 sharedfs_unsupported, as
+    does the upload protocol; an exclusive mount is refused."""
     tid, tpl = shared_template(ctx)
     with _VOL:
         vols = Vols(ctx)
@@ -1823,6 +1824,46 @@ def shared_volume_default(ctx):
             _shared_volume(ctx, v, tpl, vols)
         finally:
             vols.cleanup()
+
+
+def _shared_history(ctx, v, data, vols, bad):
+    """A shared volume's history (vol/sharedfsHistory.ts) on /data/bin.dat, which holds `data`: commit,
+    tag the commit, overwrite the file, restore to the tag, fork at the commit."""
+    code, cm, _ = ctx.req("POST", f"/v1/volumes/{v}/commit", {}, retry_503=False)
+    cid = cm.get("commit_id") if isinstance(cm, dict) else None
+    if code != 200 or not cid:
+        bad.append(f"a volume commit on a shared volume -> {code} {str(cm)[:160]}, not 200 with a commit_id")
+        return
+    code, one, _ = ctx.req("GET", f"/v1/volumes/{v}/commits/{g.q(cid)}")
+    if code != 200 or (one or {}).get("id") != cid:
+        bad.append(f"GET the commit {cid} -> {code} {str(one)[:160]}: the commit made no snapshot")
+    code, page, _ = ctx.req("GET", f"/v1/volumes/{v}/commits")
+    if code != 200 or cid not in {x.get("id") for x in (page or {}).get("commits") or []}:
+        bad.append(f"the commit {cid} is not in GET /commits ({code} {str(page)[:160]})")
+    if get(ctx, v, "/data/bin.dat", at=cid)[1] != data:
+        bad.append(f"/data/bin.dat as of the commit {cid} does not read back")
+    code, tg, _ = ctx.req("PUT", f"/v1/volumes/{v}/tags/t1", {"commit": cid}, retry_503=False)
+    if code != 200 or (tg or {}).get("commit_id") != cid:
+        bad.append(f"a tag of the commit -> {code} {str(tg)[:160]}, not 200 naming {cid}")
+    code, tags, _ = ctx.req("GET", f"/v1/volumes/{v}/tags")
+    if code != 200 or not any(x.get("name") == "t1" and x.get("commit_id") == cid for x in (tags or {}).get("tags") or []):
+        bad.append(f"GET /tags -> {code} {str(tags)[:160]}, no t1 at {cid}")
+    code, w, _ = put(ctx, v, "/data/bin.dat", b"overwritten")
+    if code != 201:
+        bad.append(f"overwriting /data/bin.dat before the restore -> {code} {str(w)[:120]}")
+    code, rs, _ = ctx.req("POST", f"/v1/volumes/{v}/restore", {"to": "t1"}, retry_503=False)
+    if code != 200 or not (rs or {}).get("id"):
+        bad.append(f"a restore to the tag -> {code} {str(rs)[:160]}, not 200 with a commit")
+    elif get(ctx, v, "/data/bin.dat")[1] != data:
+        bad.append("after a restore to the tag /data/bin.dat is not the tagged content")
+    name = f"giga-sfs-fork-{uuid.uuid4().hex[:8]}"
+    code, fk, _ = ctx.req("POST", f"/v1/volumes/{v}/fork", {"name": name, "at": cid}, retry_503=False)
+    if code in (200, 201):
+        vols.names.append((fk or {}).get("id") or name)
+    if code != 201 or (fk or {}).get("type") != "sharedfs":
+        bad.append(f"a fork of the shared volume -> {code} {str(fk)[:160]}, not 201 with a shared volume")
+    elif get(ctx, (fk or {}).get("id") or name, "/data/bin.dat")[1] != data:
+        bad.append("the fork at the commit does not read /data/bin.dat as it was")
 
 
 def _shared_volume(ctx, v, tpl, vols):
@@ -1871,14 +1912,7 @@ def _shared_volume(ctx, v, tpl, vols):
     plan = {"path": "/up.bin", "size": 4 * MIB, "blocks": [hashlib.sha256(b"x").hexdigest()]}
     code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload", plan, retry_503=False)
     err_ok(bad, "an upload plan on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
-    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/commit", {}, retry_503=False)
-    err_ok(bad, "a volume commit on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
-    for what, m, path, body in (("a tag", "PUT", "/tags/t1", {}), ("a restore", "POST", "/restore", {"to": "head"}),
-                                ("a fork", "POST", "/fork", {"name": f"giga-sfs-fork-{uuid.uuid4().hex[:8]}"})):
-        code, r, _ = ctx.req(m, f"/v1/volumes/{v}{path}", body, retry_503=False)
-        if code == 201 and m == "POST" and path == "/fork":
-            vols.names.append((r or {}).get("id") or body["name"])
-        err_ok(bad, f"{what} of a shared volume", code, r, {422}, {"sharedfs_unsupported"})
+    _shared_history(ctx, v, data, vols, bad)
     # Two read/write mounts: each sees the other's writes, and the files API sees both, with no commit.
     a, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
     b, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
@@ -1904,7 +1938,8 @@ def _shared_volume(ctx, v, tpl, vols):
     if get(ctx, v, "/a.txt")[1] != b"from-a\n" or get(ctx, v, "/b.txt")[1] != b"from-b\n":
         bad.append("the files API does not see both mounts' writes")
     code, r, _ = ctx.req("POST", f"/v1/sandboxes/{a}/volumes/{ma['id']}/commit", {}, retry_503=False)
-    err_ok(bad, "a mount commit on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
+    if code != 200 or not (r or {}).get("commit_id"):
+        bad.append(f"a mount commit on a shared volume -> {code} {str(r)[:160]}, not 200 with a commit_id")
     code, r, _ = ctx.req("POST", f"/v1/sandboxes/{b}/volumes/{mb['id']}/pull", {}, retry_503=False)
     err_ok(bad, "a mount pull on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
     c, _ = ctx.create(template=tpl)

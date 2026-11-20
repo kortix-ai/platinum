@@ -411,6 +411,9 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Record != "" {
 		c.rec = newRecorder()
 	}
+	// a chunk request waits out a metad restart for as long as a publish
+	// under a lease waits for its batch (journal.go: 4 x ReqTimeout)
+	c.st.attempt, c.st.outage = cfg.ReqTimeout, putMax(c)
 	c.econd = sync.NewCond(&c.emu)
 	c.fqcond = sync.NewCond(&c.fqmu)
 	c.scond = sync.NewCond(&c.smu)
@@ -509,7 +512,9 @@ func (c *Client) reqCtx() (context.Context, context.CancelFunc) {
 // for ReqTimeout, not after a fixed time. The client's PUTs share one
 // connection pool, so a large upload behind the write-behind's queue (or a
 // busy store) takes as long as its bytes take while chunks keep landing;
-// a stalled store still fails it.
+// a stalled store still fails it. A store no metad of which takes requests
+// (restarting, or killed with no other up: store.retry) is waited for up to
+// putMax since its last stored chunk instead.
 func (c *Client) progressCtx() (ctx context.Context, stop func()) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	start := time.Now().UnixNano()
@@ -523,8 +528,12 @@ func (c *Client) progressCtx() (ctx context.Context, stop func()) {
 				return
 			case now := <-t.C:
 				last := max(start, c.st.lastPut.Load())
-				if now.UnixNano()-last > int64(c.cfg.ReqTimeout) {
-					cancel(fmt.Errorf("no chunk stored for %v: %w", c.cfg.ReqTimeout, context.DeadlineExceeded))
+				bound := c.cfg.ReqTimeout
+				if c.st.unavailableFor() > 0 {
+					bound = putMax(c)
+				}
+				if now.UnixNano()-last > int64(bound) {
+					cancel(fmt.Errorf("no chunk stored for %v: %w", bound, context.DeadlineExceeded))
 					return
 				}
 			}

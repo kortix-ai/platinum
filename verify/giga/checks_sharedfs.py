@@ -5,8 +5,8 @@ mount cap, and how fast it all is.
 
 Every check here SKIPS, with the reason, where no host serves shared volumes (a create answers
 503 sharedfs_unavailable: the CI lane's hosts have no PT_SHAREDFS_METAD) or fewer than two do.
-The refusals (commit, pull, tag, restore, fork and the upload protocol answer 422
-sharedfs_unsupported) are volume.deep.shared_volume_default_live_files_and_mounts.
+History (commit, tag, restore, fork) and the refusals (a mount pull and the upload protocol
+answer 422 sharedfs_unsupported) are volume.deep.shared_volume_default_live_files_and_mounts.
 
 Cross-host placement: create has no host pin for a tenant, so a sandbox that lands on a host
 that already has its share is deleted and made again (PLACE_TRIES per host). meta.host_templates
