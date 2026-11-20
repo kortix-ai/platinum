@@ -20,6 +20,9 @@
 #   6. soak that ignores a soft lockup                   -> soak_catches_lockup fails
 #   7. soak failure that does not abort the roll         -> soak_stops_roll fails
 #   8. soak on by default (Dev rolls 5 min/host slower)  -> soak_off_by_default fails
+#   9. unbounded sync                                    -> sync_bounded fails
+#  10. reclaim a cgroup that still holds VMs              -> reclaim_spares_vms fails
+#  11. soak window from the soak start, not the restart   -> soak_from_restart fails
 
 set -euo pipefail
 
@@ -68,17 +71,32 @@ r=$(grep -nF 'sudo systemctl restart platinum-host-agent' <<<"$code" | head -1 |
 # reclaim_scoped: an empty agent_cg would make the path the ROOT cgroup's memory.reclaim
 grep -qF '[ -n "$agent_cg" ] && [ -e "/sys/fs/cgroup$agent_cg/memory.reclaim" ]' <<<"$code" ||
   fail 'memory.reclaim is not scoped to a non-empty agent cgroup'
+# sync_bounded: sync can hang on a host already in this state
+grep -qF 'sudo timeout 120 sync' <<<"$code" || fail 'sync is not bounded'
+# soak_from_restart: the restart epoch is recorded for the soak's kernel-log window
+e=$(grep -nF '/run/pt-roll-restart-epoch' <<<"$code" | head -1 | cut -d: -f1)
+[ -n "$e" ] && [ "$e" -lt "$r" ] || fail 'the restart epoch is not recorded (before the restart) for the soak'
 
 # Behaviour: the guard block from the captured text, against a fixture meminfo and stubs.
 block="$fixture/guard.sh"
-awk '/wbg_max_kb=/{f=1} f{print} /agent cgroup page cache reclaimed/{exit}' "$remote" \
-  | sed -e "s#/proc/meminfo#$fixture/meminfo#g" -e 's/sleep 10/sleep 0/' > "$block"
+{ echo 'ch_pids() { printf "%s\\n" ${FAKE_CH:-}; }'
+  awk '/wbg_max_kb=/{f=1} f{print} /agent cgroup reclaim/{exit}' "$remote" \
+    | sed -e "s#/proc/meminfo#$fixture/meminfo#g" -e "s#/sys/fs/cgroup#$fixture/cg#g" -e 's/sleep 10/sleep 0/'; } > "$block"
+mkdir -p "$fixture/cg/agent"; : > "$fixture/cg/agent/memory.reclaim"; : > "$fixture/cg/agent/cgroup.procs"
 printf '%s\n' '#!/usr/bin/env bash' 'exec "$@"' > "$fixture/stub/sudo"
 printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$fixture/stub/sync"
-printf '%s\n' '#!/usr/bin/env bash' 'cat >/dev/null' > "$fixture/stub/tee"
+printf '%s\n' '#!/usr/bin/env bash' "echo \"\$*\" >> $fixture/tee.calls; cat >/dev/null" > "$fixture/stub/tee"
 chmod +x "$fixture/stub/"*
 printf 'Dirty:             10240 kB\nWriteback:             0 kB\n' > "$fixture/meminfo"
 PATH="$fixture/stub:$PATH" agent_cg='' bash "$block" >/dev/null || fail 'the guard refuses a host with a 10 MiB backlog'
+# reclaim_spares_vms: no VM in the agent cgroup -> reclaimed; a VM in it -> left alone
+rm -f "$fixture/tee.calls"
+out=$(PATH="$fixture/stub:$PATH" agent_cg=/agent bash "$block") || fail 'the guard failed with an empty agent cgroup'
+grep -qF 'memory.reclaim' "$fixture/tee.calls" 2>/dev/null || fail 'the agent cgroup was not reclaimed with no VM in it'
+rm -f "$fixture/tee.calls"; echo 4242 > "$fixture/cg/agent/cgroup.procs"
+out=$(FAKE_CH=4242 PATH="$fixture/stub:$PATH" agent_cg=/agent bash "$block") || fail 'the guard failed with a VM in the agent cgroup'
+! grep -qF 'memory.reclaim' "$fixture/tee.calls" 2>/dev/null || fail 'the agent cgroup was reclaimed while a VM process is in it'
+grep -qF 'skipped (VMs in the agent cgroup)' <<<"$out" || fail 'the skip is not logged'
 # refuses_big_backlog: 5 GiB of dirty pages that never drain
 printf 'Dirty:           5242880 kB\nWriteback:             0 kB\n' > "$fixture/meminfo"
 set +e; out=$(PATH="$fixture/stub:$PATH" agent_cg='' bash "$block" 2>&1); rc=$?; set -e
@@ -95,6 +113,7 @@ soak="$fixture/d1/call.2"
 [ -s "$soak" ] || fail 'PT_ROLL_SOAK_S=3 ran no soak'
 bash -n "$soak" || fail 'the soak program does not parse on the host'
 grep -qF 'soft lockup' "$soak" || fail 'the soak does not look for a soft lockup'
+grep -qF '/run/pt-roll-restart-epoch' "$soak" || fail 'the soak reads the kernel log from the soak start, not the restart'
 
 # Behaviour: the captured soak program against stub journalctl/systemctl.
 sed -i 's/sleep 15/sleep 1/' "$soak"

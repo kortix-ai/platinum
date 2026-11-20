@@ -642,9 +642,14 @@ for H in "${HOSTS[@]}"; do
     # for the dirty+writeback backlog to drain, then reclaim the agent
     # cgroup's page cache, so fewer inodes switch domains at teardown. A
     # backlog that will not drain refuses the restart: nothing was touched.
+    # The dying-memcg count is logged, not gated: no measured threshold yet
+    # (the first guarded rolls record it per host).
     wbg_max_kb=${PT_ROLL_MAX_DIRTY_KB:-1048576}
     wbg_dying=\$(awk '/^nr_dying_descendants/ {print \$2}' /sys/fs/cgroup/cgroup.stat 2>/dev/null)
-    sudo sync
+    # sync itself can hang on a host already in this state: bounded, and a
+    # sync that does not finish refuses the restart.
+    wbg_sync() { sudo timeout 120 sync || { echo \"    GATE FAIL: sync did not finish in 120 s: the writeback backlog is stuck\"; exit 27; }; }
+    wbg_sync
     for wbg_i in \$(seq 1 30); do
       wbg_kb=\$(awk '/^(Dirty|Writeback):/ {s+=\$2} END {print s+0}' /proc/meminfo)
       [ \"\$wbg_kb\" -le \"\$wbg_max_kb\" ] && break
@@ -652,13 +657,28 @@ for H in "${HOSTS[@]}"; do
         echo \"    GATE FAIL: dirty+writeback still \${wbg_kb} kB after 5 min (limit \${wbg_max_kb} kB): a restart now risks the 6.8.0-88 writeback soft lockup\"; exit 27
       fi
       echo \"    writeback guard: waiting, dirty+writeback \${wbg_kb} kB > \${wbg_max_kb} kB\"
-      sudo sync; sleep 10
+      wbg_sync; sleep 10
     done
+    # Reclaim only a cgroup the restart actually tears down. With pt-vms.slice
+    # unloaded, the old agent's cloud-hypervisor children stay in its cgroup:
+    # that cgroup never goes dying, and reclaiming it would only evict live
+    # guests' pages.
+    wbg_reclaim=skipped
     if [ -n \"\$agent_cg\" ] && [ -e \"/sys/fs/cgroup\$agent_cg/memory.reclaim\" ]; then
-      echo 1G | sudo tee \"/sys/fs/cgroup\$agent_cg/memory.reclaim\" >/dev/null 2>&1 || true
+      wbg_vm_in_cg=0
+      for p in \$(ch_pids); do grep -qx \"\$p\" \"/sys/fs/cgroup\$agent_cg/cgroup.procs\" 2>/dev/null && { wbg_vm_in_cg=1; break; }; done
+      if [ \"\$wbg_vm_in_cg\" = 0 ]; then
+        echo 1G | sudo tee \"/sys/fs/cgroup\$agent_cg/memory.reclaim\" >/dev/null 2>&1 || true
+        wbg_reclaim=done
+      else
+        wbg_reclaim='skipped (VMs in the agent cgroup)'
+      fi
     fi
-    echo \"    writeback guard: dirty+writeback \${wbg_kb} kB, dying memcgs \${wbg_dying:-?}, agent cgroup page cache reclaimed\"
+    echo \"    writeback guard: dirty+writeback \${wbg_kb} kB, dying memcgs \${wbg_dying:-?}, agent cgroup reclaim \${wbg_reclaim}\"
     restart_epoch=\$(date +%s)
+    # The post-roll soak reads the kernel log from here, so a lockup during the
+    # gate's own recovery wait is seen too.
+    echo \"\$restart_epoch\" | sudo tee /run/pt-roll-restart-epoch >/dev/null 2>&1 || true
     pre_ch=\$(ch_pids | grep -c . || true)
     pre_vms=\$(live_vms)
     sudo systemctl restart platinum-host-agent
@@ -910,7 +930,8 @@ for H in "${HOSTS[@]}"; do
   if [ "$soak_s" -gt 0 ]; then
     log "$H: post-roll soak ${soak_s}s (kernel soft lockup watch)"
     timeout $((soak_s + 120)) ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$H" "
-      t0=\$(date +%s); end=\$((t0 + $soak_s))
+      end=\$((\$(date +%s) + $soak_s))
+      t0=\$(cat /run/pt-roll-restart-epoch 2>/dev/null || date +%s)
       while [ \$(date +%s) -lt \$end ]; do
         if sudo journalctl -k --since \"@\$t0\" --no-pager -o cat 2>/dev/null | grep -qE 'soft lockup|blocked for more than'; then
           sudo journalctl -k --since \"@\$t0\" --no-pager -o cat 2>/dev/null | grep -E 'soft lockup|blocked for more than' | head -3
