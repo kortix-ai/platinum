@@ -138,7 +138,7 @@ func (c *conn) expire() {
 	c.mu.Lock()
 	c.fatal = access.ErrExpired.Error()
 	c.mu.Unlock()
-	c.wake()                             // the writer sends the error and closes
+	c.wake()                               // the writer sends the error and closes
 	time.AfterFunc(5*time.Second, c.close) // or a stuck writer is cut off
 }
 

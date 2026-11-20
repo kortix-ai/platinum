@@ -29,7 +29,7 @@ type conn struct {
 	hello wire2.Hello
 	at    []byte // time-travel readpoint (read-only session)
 
-	mu      sync.Mutex
+	mu       sync.Mutex
 	resps    []*wire2.RespL
 	recalls  []wire2.Recall
 	credAcks []wire2.Access // FCredOK frames to write (access.go)

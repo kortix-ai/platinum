@@ -52,7 +52,7 @@ type Config struct {
 	// Cred: the control plane's credential for a volume, sent in each
 	// upstream hello (metad/access.go); nil = none. Not refreshed in band:
 	// an upstream metad ends at its credential's expiry reconnects.
-	Cred func(vol string) string
+	Cred      func(vol string) string
 	Upstreams int    // mux connections per volume (default 1)
 	CacheDir  string // chunk cache dir ("" = no cache, pass-through)
 	CacheMax  int64  // chunk cache bytes
