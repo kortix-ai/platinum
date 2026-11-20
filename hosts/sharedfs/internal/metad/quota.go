@@ -181,21 +181,25 @@ func (v *Volume) quotaGrant(cid string, used, want int64) (*wire2.Resp, int, err
 		// U and the applied counters at one snapshot: a publish that lands
 		// meanwhile moves both by the same bytes (no conflict wanted with
 		// every write). The holds are read for real: two grants serialize.
+		// Each applied counter is read by key: a backend may keep atomic
+		// adds as deltas that only a point read folds (kv_pg.go).
 		uF := tx.SnapGet(v.k.stat("bytes"))
-		ab, ae := v.k.qrange("qa")
-		aF := tx.SnapGetRange(ab, ae, 100000)
 		hb, he := v.k.qrange("qh")
-		hF := tx.GetRange(hb, he, 100000)
+		holds := mustRange(tx.GetRange(hb, he, 100000))
+		aF := map[string]Future{cid: tx.SnapGet(v.k.qapplied(cid))}
+		for _, p := range holds {
+			if c, ok := v.k.cidOf(p.Key, "qh"); ok && aF[c] == nil {
+				aF[c] = tx.SnapGet(v.k.qapplied(c))
+			}
+		}
 		u := leInt(must(uF))
 		applied := map[string]int64{}
-		for _, p := range mustRange(aF) {
-			if c, ok := v.k.cidOf(p.Key, "qa"); ok {
-				applied[c] = leInt(p.Value)
-			}
+		for c, f := range aF {
+			applied[c] = leInt(must(f))
 		}
 		var others int64
 		mine := false
-		for _, p := range mustRange(hF) {
+		for _, p := range holds {
 			c, ok := v.k.cidOf(p.Key, "qh")
 			if !ok {
 				continue
