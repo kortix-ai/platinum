@@ -60,7 +60,10 @@ type fileData struct {
 	// spans: the byte ranges (in the chunk) this mount wrote of a dirty
 	// chunk it did not write whole. A rebase onto another writer's
 	// version of that chunk keeps its other bytes (mergeSpans).
-	spans     map[int][]span
+	spans map[int][]span
+	// grown: the size an unpublished truncate that only extended the file
+	// set (no sizeDirty: it is not a rewrite). A rebase keeps at least it.
+	grown     int64
 	sizeDirty bool
 	mtime     int64
 	lastEnd   int64
@@ -245,7 +248,7 @@ func (fd *fileData) isLost() bool {
 func (fd *fileData) markLost() {
 	fd.mu.Lock()
 	fd.lost = true
-	fd.dirty, fd.sizeDirty = map[int]bool{}, false
+	fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
 	fd.appendOnly, fd.appendBuf = false, nil
 	if fd.opens == 0 {
 		fd.dropCache()
@@ -734,11 +737,17 @@ func (fd *fileData) writeLockedQ(data []byte, off int64, counted bool) (int, err
 	}
 	i0, i1 := int(off/cs), int((end-1)/cs)
 	var need []int
-	// partially overwritten chunks keep the rest of their old bytes
-	if off%cs != 0 && fd.absent(i0) {
+	// partially overwritten chunks keep the rest of their old bytes: a
+	// chunk is partial if the write leaves any of its bytes before off or
+	// between end and EOF (a write at a chunk's start that ends inside it
+	// is partial too)
+	partial := func(i int) bool {
+		return off > int64(i)*cs || end < min(int64(i+1)*cs, fd.size)
+	}
+	if fd.absent(i0) && partial(i0) {
 		need = append(need, i0)
 	}
-	if end%cs != 0 && end < fd.size && fd.absent(i1) && i1 != i0 {
+	if i1 != i0 && fd.absent(i1) && partial(i1) {
 		need = append(need, i1)
 	}
 	if off > fd.size && fd.size%cs != 0 {
@@ -790,6 +799,11 @@ func (fd *fileData) truncate(n int64) error {
 		}
 	}
 	fd.appendOnly, fd.appendBuf = false, nil
+	return fd.truncateLocked(n)
+}
+
+// truncateLocked sets the local size to n. fd.mu held.
+func (fd *fileData) truncateLocked(n int64) error {
 	if n == fd.size {
 		return nil
 	}
@@ -810,6 +824,24 @@ func (fd *fileData) truncate(n int64) error {
 	}
 	if err := fd.fhFor(n).Truncate(n); err != nil {
 		return err
+	}
+	if n > fd.size && !fd.sizeDirty {
+		// only extends: zeros past our EOF, like a write past it. The
+		// chunks it zero-fills are holes (another mount's chunks there win
+		// a rebase) and n is a floor on the size, not a rewrite.
+		for i := int(fd.size / cs); int64(i)*cs < n; i++ {
+			if !fd.dirty[i] {
+				if fd.holes == nil {
+					fd.holes = map[int]bool{}
+				}
+				fd.holes[i] = true
+			}
+			fd.dirty[i] = true
+		}
+		fd.size, fd.grown = n, n
+		fd.growPresent()
+		fd.mtime = time.Now().UnixNano()
+		return nil
 	}
 	if n < fd.size {
 		for i := range fd.dirty {
@@ -833,7 +865,7 @@ func (fd *fileData) truncate(n int64) error {
 		}
 	}
 	fd.size = n
-	fd.sizeDirty = true
+	fd.sizeDirty, fd.grown = true, 0
 	fd.growPresent()
 	fd.mtime = time.Now().UnixNano()
 	return nil
@@ -1060,7 +1092,7 @@ func (fd *fileData) appendRound() syscall.Errno {
 func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 	c := fd.c
 	rest := append([]byte(nil), fd.appendBuf[min(alen, len(fd.appendBuf)):]...)
-	fd.dirty, fd.sizeDirty = map[int]bool{}, false
+	fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
 	fd.appendOnly, fd.appendBuf = false, nil
 	fd.mtime = 0
 	if err := fd.adopt(r.Inode); err != nil {
@@ -1097,7 +1129,7 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 // OAppend, or rebases it on the current version (fallback publish).
 // fd.mu held.
 func (fd *fileData) keepPending(rest []byte) {
-	fd.dirty, fd.sizeDirty = map[int]bool{}, false
+	fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
 	fd.appendOnly, fd.appendBuf = false, nil
 	fd.mtime = 0
 	if len(rest) > 0 {
@@ -1198,8 +1230,16 @@ func (fd *fileData) rebasePatch(in *wire2.Inode) error {
 	}
 	emptyBase := fd.baseInline && fd.last != nil && fd.last.Size == 0
 	if in.NChunks == 0 || (fd.baseInline && !emptyBase) || !fd.shasKnown {
-		// the file became inline: publish our whole list over it (as
-		// before patches: last publish wins)
+		// an inline version on either side: no chunk list to patch. Our
+		// written bytes go again onto the other writer's version, unless
+		// this is a truncating rewrite (it replaces the file) or they are
+		// too many to hold: then our whole file goes over it (last
+		// publish wins)
+		if !fd.sizeDirty {
+			if ok, err := fd.rebaseReplay(in); ok || err != nil {
+				return err
+			}
+		}
 		fd.c.logf("publish ino=%d: base became inline; full publish", fd.ino)
 		fd.fullNext = true
 		return nil
@@ -1216,7 +1256,8 @@ func (fd *fileData) rebasePatch(in *wire2.Inode) error {
 	}
 	if !fd.sizeDirty {
 		// keep the other writer's size, but not below our own writes
-		size := in.Size
+		// or the size our extending truncate set
+		size := max(in.Size, fd.grown)
 		for i := range fd.dirty {
 			if end := min(int64(i+1)*cs, fd.size); end > size {
 				size = end
@@ -1310,6 +1351,68 @@ func (fd *fileData) mergeSpans(prev []string) error {
 	return nil
 }
 
+// replayMax bounds the written bytes rebaseReplay holds in memory.
+const replayMax = 64 << 20
+
+// rebaseReplay: rebase onto another writer's version (in) when either side
+// is inline, so there is no list to patch: the byte ranges this mount wrote
+// (spans) are read out, in is adopted, and they are written again over it;
+// the size is at least what our extending truncate set. Chunks we only
+// zero-filled are not ours and are not replayed. Returns false (nothing
+// changed) when the bytes are more than replayMax. fd.mu held.
+func (fd *fileData) rebaseReplay(in *wire2.Inode) (bool, error) {
+	type piece struct {
+		off int64
+		b   []byte
+	}
+	var ps []piece
+	var total int64
+	for i, ss := range fd.spans {
+		if !fd.dirty[i] || fd.holes[i] {
+			continue
+		}
+		for _, s := range ss {
+			if total += s.b - s.a; total > replayMax {
+				return false, nil
+			}
+			off := int64(i)*cs + s.a
+			if off >= fd.size {
+				continue
+			}
+			ps = append(ps, piece{off, make([]byte, min(s.b-s.a, fd.size-off))})
+		}
+	}
+	f := fd.fhFor(fd.size)
+	for _, p := range ps {
+		if _, err := f.ReadAt(p.b, p.off); err != nil && err != io.EOF {
+			return false, err
+		}
+	}
+	grown, mt := fd.grown, fd.mtime
+	fd.dirty, fd.holes, fd.spans, fd.pre, fd.grown = map[int]bool{}, nil, nil, nil, 0
+	if err := fd.adopt(in); err != nil {
+		return true, err
+	}
+	if err := fd.ensureShas(); err != nil {
+		return true, err
+	}
+	sort.Slice(ps, func(x, y int) bool { return ps[x].off < ps[y].off })
+	for _, p := range ps {
+		if _, err := fd.writeLocked(p.b, p.off); err != nil {
+			return true, err
+		}
+	}
+	if grown > fd.size {
+		if err := fd.truncateLocked(grown); err != nil {
+			return true, err
+		}
+	}
+	if mt > 0 {
+		fd.mtime = mt
+	}
+	return true, nil
+}
+
 // rebaseAppend: someone published since our base; re-apply our appended
 // bytes at the end of the latest version. fd.mu held.
 func (fd *fileData) rebaseAppend(r *wire2.Resp) error {
@@ -1332,7 +1435,7 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 		in = r.Inode
 	}
 	fd.dirty, fd.holes, fd.spans = map[int]bool{}, nil, nil
-	fd.sizeDirty = false
+	fd.sizeDirty, fd.grown = false, 0
 	if err := fd.adopt(in); err != nil {
 		return err
 	}
@@ -1355,7 +1458,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		return 0
 	}
 	if fd.gone {
-		fd.dirty, fd.sizeDirty = map[int]bool{}, false
+		fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
 		fd.c.unholdCreate(fd.ino)
 		return 0
 	}
@@ -1391,6 +1494,10 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			return syscall.EIO
 		}
 		req.Data = buf
+		// as for a whole list below: only on the version it was built on,
+		// and on ESTALE our bytes go again onto the other writer's version
+		// (rebaseReplay)
+		mergeFull = !fd.appendOnly && !fd.fullNext && !fd.sizeDirty && fd.have && fd.ver > 0
 	} else {
 		if err := fd.ensureShas(); err != nil {
 			c.logf("publish ino=%d: %v", fd.ino, err)
@@ -1565,7 +1672,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	}
 	fd.present = np
 	fd.dirty, fd.holes, fd.spans = map[int]bool{}, nil, nil
-	fd.sizeDirty = false
+	fd.sizeDirty, fd.grown = false, 0
 	fd.appendOnly, fd.appendBuf = false, nil
 	fd.mtime = 0
 	fd.pre = nil
@@ -1674,7 +1781,7 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	case 0:
 		rest := append([]byte(nil), fd.appendBuf[min(fd.unkLen, len(fd.appendBuf)):]...)
 		fd.unk = nil
-		fd.dirty, fd.sizeDirty = map[int]bool{}, false
+		fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
 		if err := fd.adopt(r.Inode); err != nil {
 			// committed (then or now): only what was appended since is
 			// pending; the old buffer would send the committed bytes again
