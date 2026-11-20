@@ -31,7 +31,7 @@ import (
 //     components and GETATTRs of directories: those keep the armed state
 //     only if they name a directory (observed sequence on Linux 6.x: OPEN
 //     -> ESTALE, LOOKUP of each directory component, LOOKUP of (P, m),
-//     sometimes GETATTR or ACCESS, OPEN);
+//     sometimes GETATTR or ACCESS of it or, with O_CREAT, of P, OPEN);
 //   - use: T's next request is an OPEN of the node that LOOKUP returned (a
 //     GETATTR of that node may come first; it leaves the record in place):
 //     the OPEN uses the record as its close-to-open check instead of
@@ -253,9 +253,13 @@ func (c *Client) revalOther(ctx context.Context, op string, ino uint64) {
 	if h := revalTestOps; h != nil {
 		h(op)
 	}
-	if (op == "getattr" || op == "access") && (s.stage == 2 && s.ino == ino || s.stage == 1 && c.isDirIno(ino)) {
+	if (op == "getattr" || op == "access") && (s.stage == 2 && (s.ino == ino || s.parent == ino) || s.stage == 1 && c.isDirIno(ino)) {
+		// the recorded node's GETATTR/ACCESS, or a path component's (the
+		// daemon checks permissions with nodefperm), or, after the record,
+		// the parent's: an open with O_CREAT checks it may create there
+		// (may_o_create) between its LOOKUP and its OPEN
 		s.at = time.Now() // answered: the bound counts from here
-		return            // the recorded node's GETATTR/ACCESS, or a path component's (the daemon checks permissions with nodefperm)
+		return
 	}
 	if h := revalTestOps; h != nil {
 		h(fmt.Sprintf("drop:%s(stage=%d)", op, s.stage))

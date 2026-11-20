@@ -26,6 +26,10 @@ type Volume struct {
 	name string
 	k    *keys
 
+	merges sync.Map // *wire2.Req -> *mergeMemo: merge publishes in flight, premerged (merge.go)
+	pmu    sync.Mutex
+	pend   map[pendKey]*pendMerge // chunks being premerged (merge.go)
+
 	inoMu   sync.Mutex
 	inoNext uint64
 	inoEnd  uint64
@@ -119,6 +123,7 @@ type txc struct {
 	nl         int64
 	walks      int
 	mut        bool     // a mutation: fencing deletes other clients' expired leases it passes
+	ro         bool     // a read transaction (an open's fence check, Req.CTO): no conflict ranges
 	broke      []uint64 // expired leases this txn deleted (sticky leases, lease.go)
 
 	dFiles, dBytes int64            // batch: statfs deltas, one atomic add each per txn
@@ -262,6 +267,11 @@ func (v *Volume) DoAt(cid, ep string, at []byte, req *wire2.Req) *wire2.Resp {
 	var resp *wire2.Resp
 	var attempts int
 	ok := false
+	if at == nil && req.Op == wire2.OPublish && req.Merge {
+		mm, release := v.premerge(cid, ep, req)
+		v.merges.Store(req, mm)
+		defer func() { v.merges.Delete(req); release() }()
+	}
 	if at == nil && hotEligible(req) {
 		resp, attempts, ok = v.hotDo(cid, ep, req)
 	}
@@ -363,7 +373,9 @@ func (v *Volume) attempt(cid, ep string, at []byte, req *wire2.Req) (*kvResp, in
 	switch req.Op {
 	case wire2.OLookup, wire2.OGetattr, wire2.OReaddir, wire2.OGetChunks, wire2.OStatfs, wire2.OGetxattrs:
 		// reads are never fenced (lease.go): committed state, no recall,
-		// at a shared read version requested after the read arrived (readver.go)
+		// at a shared read version requested after the read arrived
+		// (readver.go). The one exception is an open's getattr (Req.CTO):
+		// it recalls another client's lease over the file first.
 		read := v.srv.kv.Read
 		if at == nil {
 			read = v.clientRead(time.Now())
@@ -379,12 +391,26 @@ func (v *Volume) attempt(cid, ep string, at []byte, req *wire2.Req) (*kvResp, in
 				hF = tx.SnapGet(v.k.head()) // in parallel with the op's own reads
 			}
 			c := &txc{v: v, k: v.k, tx: tx, req: req, cid: cid, ep: ep, now: time.Now().UnixNano(), at: at}
+			if req.CTO && at == nil && req.Op == wire2.OGetattr {
+				le = nil // this attempt's own answer (the txn may run again)
+				c.ro = true
+				c.prefetchCTO(req) // the whole check in one round trip (ctoread.go)
+				if err := c.fenceIno(req.Ino); err != nil {
+					if errors.As(err, &le) {
+						return nil, nil // recalled below, then read again
+					}
+					return nil, err
+				}
+			}
 			res, err := c.read()
 			if hF != nil {
 				stampAt(res, err, must(hF))
 			}
 			return res, err
 		})
+		if le != nil && err == nil {
+			return &kvResp{}, 1, le
+		}
 		return kvr(result(r, err), err), 1, nil
 	case wire2.OQuota:
 		if at != nil {
@@ -1127,6 +1153,9 @@ func (c *txc) setChunk(ino, ver uint64, idx int, sha string) {
 
 func (c *txc) publish() (*wire2.Resp, error) {
 	r := c.req
+	if r.Merge {
+		return c.mergeOne() // applies to the current version (merge.go)
+	}
 	iF := c.vget(kI, r.Ino)
 	in := c.inodeF(iF)
 	if in == nil {

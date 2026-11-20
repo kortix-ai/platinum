@@ -8,8 +8,12 @@ package metad
 //     load and, only there, a switch on the op.
 //   - a session is bound to the hello's volume (conn.v), so "refuse any op on
 //     a volume the session is not scoped to" is the hello check, plus the two
-//     ops that name a second volume (fork, land), which a credentialed
-//     session may not send.
+//     ops that name a second volume (fork, land), which a session with a
+//     one-volume credential may not send.
+//   - a fork credential (access.Claims.Fork: Src read, Vol written) admits a
+//     session on either of its volumes for the reads and the one op between
+//     them: a fork on a session of Src into Vol, a land on a session of Vol
+//     from Src. Nothing else (no write of the session's own volume).
 //   - the session ends when its credential expires without a refresh: the
 //     host-agent stops renewing once the last attachment of the volume left
 //     the host, so a host keeps a volume at most one credential lifetime
@@ -49,6 +53,7 @@ func (a *accessStats) out() map[string]int64 {
 // uncredentialed hello during the rollout).
 type connAccess struct {
 	ro    atomic.Bool // read-only scope: the reader refuses mutations
+	fork  atomic.Bool // a fork credential: reads, and the fork or land it names
 	mu    sync.Mutex
 	has   bool
 	cl    access.Claims
@@ -79,13 +84,17 @@ func (c *conn) checkHello(h *wire2.Hello) error {
 		s.stats.access.refused.Add(1)
 		return err
 	}
-	if cl.ReadOnly() {
-		h.Create = false // a read-only scope never creates the volume
+	if cl.ReadOnly() || (cl.Fork() && h.Volume != cl.Src) {
+		// a read-only scope never creates the volume, nor does a land. A
+		// fork's source may be created (empty, like any volume never
+		// written): a fork of it is of an empty root
+		h.Create = false
 	}
 	c.acc.mu.Lock()
 	c.acc.has, c.acc.cl = true, cl
 	c.acc.mu.Unlock()
 	c.acc.ro.Store(cl.ReadOnly())
+	c.acc.fork.Store(cl.Fork())
 	s.stats.access.credentialed.Add(1)
 	return nil
 }
@@ -95,7 +104,7 @@ func (c *conn) verify(tok, vol, cid string) (access.Claims, error) {
 	if err != nil {
 		return cl, fmt.Errorf("access: %w", err)
 	}
-	if cl.Vol != vol {
+	if cl.Vol != vol && (!cl.Fork() || cl.Src != vol) {
 		return cl, fmt.Errorf("access: the credential is for another volume")
 	}
 	if !access.HostOf(cid, cl.Host) {
@@ -113,7 +122,16 @@ func (c *conn) accessOK() *wire2.Access {
 		return nil
 	}
 	c.armLocked()
-	return &wire2.Access{Mode: c.acc.cl.Mode, Exp: c.acc.cl.Exp, Nonce: c.acc.cl.Nonce}
+	return &wire2.Access{Mode: c.sessionMode(), Exp: c.acc.cl.Exp, Nonce: c.acc.cl.Nonce}
+}
+
+// sessionMode (acc.mu held): the mode on the session's own volume; a fork
+// credential only reads it (its one write is the fork or land itself).
+func (c *conn) sessionMode() string {
+	if c.acc.cl.Fork() {
+		return access.RO
+	}
+	return c.acc.cl.Mode
 }
 
 // armLocked (acc.mu held) ends the session at its credential's expiry.
@@ -176,20 +194,24 @@ func (c *conn) refresh(js []byte) error {
 	c.acc.mu.Lock()
 	c.acc.cl = cl
 	c.armLocked()
+	mode := c.sessionMode()
 	c.acc.mu.Unlock()
 	c.acc.ro.Store(cl.ReadOnly())
 	c.srv.stats.access.refreshed.Add(1)
 	c.mu.Lock()
-	c.credAcks = append(c.credAcks, wire2.Access{Mode: cl.Mode, Exp: cl.Exp, Nonce: cl.Nonce})
+	c.credAcks = append(c.credAcks, wire2.Access{Mode: mode, Exp: cl.Exp, Nonce: cl.Nonce})
 	c.mu.Unlock()
 	c.wake()
 	return nil
 }
 
-// refuseOp: the errno a scoped session gets for op instead of running it
-// (0 = run it). The common case (read/write scope, any op but fork/land) is
-// one atomic load.
-func (c *conn) refuseOp(op string) (int, string) {
+// refuseOp: the errno a scoped session gets for op (naming the second
+// volume name2) instead of running it (0 = run it). The common case
+// (read/write scope, any op but fork/land) is two atomic loads.
+func (c *conn) refuseOp(op, name2 string) (int, string) {
+	if c.acc.fork.Load() {
+		return c.refuseForkOp(op, name2)
+	}
 	if c.acc.ro.Load() && !readOnlyOp(op) {
 		return wire2.EROFS, "the session's credential is read-only"
 	}
@@ -202,6 +224,28 @@ func (c *conn) refuseOp(op string) (int, string) {
 		}
 	}
 	return 0, ""
+}
+
+// refuseForkOp: refuseOp for a session of a fork credential: the reads, and
+// the fork (on its source, into its target) or the land (on its target, of
+// its source) it names. No other volume, no other write.
+func (c *conn) refuseForkOp(op, name2 string) (int, string) {
+	if readOnlyOp(op) {
+		return 0, ""
+	}
+	c.acc.mu.Lock()
+	cl := c.acc.cl
+	c.acc.mu.Unlock()
+	vol := c.hello.Volume
+	switch {
+	case op == wire2.OFork && vol == cl.Src && name2 == cl.Vol:
+		return 0, ""
+	case op == wire2.OLand && vol == cl.Vol && name2 == cl.Src:
+		return 0, ""
+	case op == wire2.OFork || op == wire2.OLand:
+		return wire2.EACCES, "the session's credential does not cover that volume"
+	}
+	return wire2.EACCES, "the session's credential covers only the fork between its two volumes"
 }
 
 // readOnlyOp: an op a read-only scope may send.

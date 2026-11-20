@@ -1,0 +1,237 @@
+// A shared volume's history: commits, tags, restore and fork, in the shapes
+// block volumes answer with, backed by the metadata service's snapshots
+// (hosts/sharedfs/internal/metad/retain.go, served by the file API's
+// /snapshots, /restore, /fork and /retain).
+//
+// Every write to a shared volume already keeps its earlier versions (the
+// metadata service's history rows), so a version is a stamp (20 hex
+// digits) and a commit is a snapshot: a name that pins one stamp, made in
+// one small transaction whatever the volume holds. A commit's id IS its
+// stamp, so `at=<commit id>` reads files as of it, as `at=<stamp>` already
+// did. A tag is a snapshot named `tag:<name>`. Restore and fork never copy
+// a chunk: restore republishes the earlier chunk lists, a fork reads its
+// source as of the stamp (the source keeps those rows pinned).
+//
+// Retention is the block volumes' (vol.retention_commits newest commits,
+// everything younger than vol.retention_days, thinned to one per 10
+// minutes after an hour; tags until removed), applied by the metadata
+// service in a pass this control plane runs every 10 minutes per volume
+// (runSharedfsRetention), which also takes an automatic commit when the
+// volume changed since its newest one. History older than the horizon that
+// no retained commit or fork reads is collected (at most hourly).
+
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import { randomBytes } from 'node:crypto';
+import { db } from '../db/client';
+import { volumes } from '../db/schema';
+import { cfgNumber, K } from '../config';
+import { VolConflict, type VolumeRecord } from './commits';
+import { call, STAMP_RE } from './sharedfsFiles';
+import { mintSharedfsForkCred } from './sharedfsAccess';
+import { TAG_NAME_RULE, validTagName } from './paths';
+
+/** One snapshot as the metadata service lists it (wire2.Snap). */
+export type SfsSnap = { name: string; stamp: string; ns?: number; kind?: string; files?: number; bytes?: number };
+export type SfsRestore = {
+  stamp: string; created: number; updated: number; removed: number; unchanged: number; skipped: number;
+  chunks_referenced: number; bytes_referenced: number;
+};
+export type SfsRetain = {
+  auto?: SfsSnap; expired?: string[]; kept: number; cutoff?: string; gc_ran?: boolean;
+  scanned?: number; deleted?: number; collapsed?: number;
+};
+
+/** The file API's history calls; a test swaps in its own. */
+export interface SfsHistory {
+  snapshots(vol: string): Promise<{ head: string | null; snapshots: SfsSnap[] }>;
+  snapshot(vol: string, o: { name: string; kind: string; at?: string; replace?: boolean }): Promise<SfsSnap>;
+  unsnapshot(vol: string, name: string): Promise<boolean>;
+  fork(vol: string, child: string, at?: string): Promise<{ stamp: string }>;
+  restore(vol: string, at: string, path: string): Promise<SfsRestore>;
+  retain(vol: string, rules: { keep_last: number; days: number; auto?: boolean; gc_every_s?: number; now_ns?: number }): Promise<SfsRetain>;
+}
+
+const json = async <T>(r: Promise<Response>): Promise<T> => (await r).json() as Promise<T>;
+
+export const sfsHistory: SfsHistory = {
+  snapshots(vol) { return json(call('GET', vol, 'snapshots', {})); },
+  snapshot(vol, o) { return json(call('POST', vol, 'snapshots', { name: o.name, kind: o.kind, at: o.at, replace: o.replace })); },
+  async unsnapshot(vol, name) {
+    try { await call('DELETE', vol, 'snapshots', { name }); return true; } catch (e) {
+      if (e instanceof VolConflict && e.code === 'snapshot_not_found') return false;
+      throw e;
+    }
+  },
+  fork(vol, child, at) {
+    // the fork's own credential (vol read, child written) next to the
+    // one-volume one call() sends: a file API that predates it ignores it
+    const cred = mintSharedfsForkCred(vol, child);
+    return json(call('POST', vol, 'fork', { child, at }, cred ? { headers: { 'x-sfs-fork-access': cred.token } } : {}));
+  },
+  // a restore writes every changed entry: as long as the volume is big
+  restore(vol, at, path) { return json(call('POST', vol, 'restore', { at, path }, { timeoutMs: 30 * 60_000 })); },
+  retain(vol, rules) {
+    return json(call('POST', vol, 'retain', {}, {
+      body: new TextEncoder().encode(JSON.stringify(rules)), headers: { 'content-type': 'application/json' }, timeoutMs: 30 * 60_000,
+    }));
+  },
+};
+
+let impl: SfsHistory = sfsHistory;
+/** Test seam (null = the file API). */
+export function __setSfsHistoryForTests(h: SfsHistory | null): void { impl = h ?? sfsHistory; }
+
+const TAG = 'tag:';
+const isTag = (s: SfsSnap) => s.name.startsWith(TAG);
+const tagName = (s: SfsSnap) => s.name.slice(TAG.length);
+const nsIso = (ns?: number) => (ns ? new Date(Math.floor(ns / 1e6)).toISOString() : null);
+const snapName = (kind: string) => `${kind}-${Date.now()}-${randomBytes(4).toString('hex')}`;
+
+/** A commit of a shared volume: one stamp, with every snapshot naming it. */
+type Group = { stamp: string; snaps: SfsSnap[] };
+
+function groups(snaps: SfsSnap[]): Group[] {
+  const by = new Map<string, Group>();
+  for (const s of snaps) {
+    const g = by.get(s.stamp) ?? { stamp: s.stamp, snaps: [] };
+    g.snaps.push(s);
+    by.set(s.stamp, g);
+  }
+  return [...by.values()].sort((a, b) => (a.stamp < b.stamp ? 1 : a.stamp > b.stamp ? -1 : 0)); // newest first
+}
+
+/** The block commit shape (vol/service.ts serializeCommit) of a shared-volume commit. */
+export function serializeSfsCommit(vol: { id: string }, g: Group, parent: string | null, extra: { changed?: number; deleted?: number } = {}) {
+  const commits = g.snaps.filter((s) => !isTag(s));
+  const main = commits.find((s) => s.kind && s.kind !== 'auto') ?? commits[0] ?? g.snaps[0]!;
+  const kind = isTag(main) ? 'tag' : (main.kind || 'api');
+  const withStats = g.snaps.find((s) => s.files || s.bytes);
+  return {
+    id: g.stamp, volume_id: vol.id, seq: null, on_head: true, kind,
+    parent_id: parent, base_id: null, merged_from: [],
+    author: { kind: kind === 'auto' ? 'system' : 'api', id: null, mount_id: null },
+    created_at: nsIso(Math.min(...g.snaps.map((s) => s.ns || Number.MAX_SAFE_INTEGER)) || undefined),
+    logical_bytes: Number(withStats?.bytes ?? 0), file_count: Number(withStats?.files ?? 0),
+    overwritten_count: 0, tags: g.snaps.filter(isTag).map(tagName).sort(),
+    stats: { changed_paths: extra.changed ?? 0, deleted_paths: extra.deleted ?? 0, dirty_blocks: 0, uploaded_blocks: 0, uploaded_bytes: 0, duration_ms: 0 },
+    stamp: g.stamp,
+  };
+}
+
+/** The stamp a ref names: head (null for a volume never written), a commit id (a stamp) or a tag. */
+export async function sfsResolve(vol: VolumeRecord, ref: string | undefined | null, h: SfsHistory = impl): Promise<{ stamp: string | null; head: string | null; snaps: SfsSnap[] }> {
+  const ls = await h.snapshots(vol.id);
+  const head = ls.head;
+  if (!ref || ref.toLowerCase() === 'head') return { stamp: head, head, snaps: ls.snapshots };
+  if (STAMP_RE.test(ref)) return { stamp: ref, head, snaps: ls.snapshots };
+  const t = ls.snapshots.find((s) => s.name === TAG + ref);
+  if (!t) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(ref)}`, { ref });
+  return { stamp: t.stamp, head, snaps: ls.snapshots };
+}
+
+export async function sfsHistoryPage(vol: VolumeRecord, opts: { limit: number; before?: string | null }) {
+  if (opts.before && !STAMP_RE.test(opts.before)) {
+    throw new VolConflict(400, 'bad_request', 'before must be a commit id of this volume (the next_cursor of a previous page)', { before: opts.before });
+  }
+  const all = groups((await impl.snapshots(vol.id)).snapshots);
+  const from = opts.before ? all.findIndex((g) => g.stamp < opts.before!) : 0;
+  const page = from < 0 ? [] : all.slice(from, from + opts.limit);
+  const commits = page.map((g) => serializeSfsCommit(vol, g, all[all.indexOf(g) + 1]?.stamp ?? null));
+  const more = from >= 0 && all.length > from + opts.limit;
+  return { commits, next_cursor: more ? page[page.length - 1]!.stamp : null };
+}
+
+export async function sfsCommitOf(vol: VolumeRecord, ref: string) {
+  const r = await sfsResolve(vol, ref);
+  const all = groups(r.snaps);
+  const i = all.findIndex((g) => g.stamp === r.stamp);
+  if (i < 0) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(ref)}`, { ref });
+  return serializeSfsCommit(vol, all[i]!, all[i + 1]?.stamp ?? null);
+}
+
+/** POST /v1/volumes/:v/commit: a commit of the volume as it is now. */
+export async function sfsCommitNow(vol: VolumeRecord) {
+  const s = await impl.snapshot(vol.id, { name: snapName('api'), kind: 'api' });
+  return { commit_id: s.stamp, head_commit_id: s.stamp, outcome: 'committed', stamp: s.stamp, commits: [] as unknown[] };
+}
+
+export async function sfsListTags(vol: VolumeRecord) {
+  const ls = await impl.snapshots(vol.id);
+  return ls.snapshots.filter(isTag).map((s) => ({ name: tagName(s), commit_id: s.stamp, created_at: nsIso(s.ns) }))
+    .sort((a, b) => (a.name < b.name ? -1 : 1));
+}
+
+export async function sfsPutTag(vol: VolumeRecord, name: string, ref: string | undefined) {
+  if (!validTagName(name) || STAMP_RE.test(name)) throw new VolConflict(400, 'bad_request', `${TAG_NAME_RULE} (and is not a commit id)`, { tag: name });
+  const r = await sfsResolve(vol, ref);
+  const max = Math.max(1, cfgNumber(K.VOL_MAX_TAGS) || 100);
+  const n = r.snaps.filter((s) => isTag(s) && s.name !== TAG + name).length;
+  if (n >= max) throw new VolConflict(403, 'quota_exceeded', `a volume may have at most ${max} tags`, { limit: 'tags', max, used: n, requested: 1 });
+  // a tag of head names the point now, as a commit would
+  const s = await impl.snapshot(vol.id, { name: TAG + name, kind: 'tag', at: r.stamp ?? undefined, replace: true });
+  return { name, commit_id: s.stamp, created_at: nsIso(s.ns) };
+}
+
+export function sfsDeleteTag(vol: VolumeRecord, name: string): Promise<boolean> {
+  return impl.unsnapshot(vol.id, TAG + name);
+}
+
+/**
+ * Restore the volume, or one path of it, to `to`. The state before is kept
+ * as an automatic commit and the result is a `restore` commit, so the
+ * restore can itself be undone.
+ */
+export async function sfsRestore(vol: VolumeRecord, to: string, path: string) {
+  const r = await sfsResolve(vol, to);
+  if (!r.stamp) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(to)}`, { ref: to });
+  if (r.head) await impl.snapshot(vol.id, { name: snapName('pre-restore'), kind: 'auto' });
+  const res = await impl.restore(vol.id, r.stamp, path);
+  const s = await impl.snapshot(vol.id, { name: snapName('restore'), kind: 'restore' });
+  const g: Group = { stamp: s.stamp, snaps: [s] };
+  return { commit: serializeSfsCommit(vol, g, r.head, { changed: res.created + res.updated, deleted: res.removed }), restore: res };
+}
+
+/** Fork a shared volume at `at`: a new shared volume reading the source as of it; nothing copied. */
+export async function sfsFork(src: VolumeRecord, at: string | undefined, create: (forkedFrom: { volumeId: string; stamp: string }) => Promise<VolumeRecord>): Promise<VolumeRecord> {
+  const r = await sfsResolve(src, at);
+  if (at && at.toLowerCase() !== 'head' && !r.stamp) throw new VolConflict(404, 'commit_not_found', `volume ${src.name} has no commit ${JSON.stringify(at)}`, { ref: at });
+  const fork = await create({ volumeId: src.id, stamp: r.stamp ?? '' });
+  try {
+    // the fork credential covers both volumes: both are the caller's org's
+    if (fork.orgId !== src.orgId) throw new VolConflict(403, 'forbidden', 'a fork stays in its source\'s organization');
+    const f = await impl.fork(src.id, fork.id, at && at.toLowerCase() !== 'head' ? r.stamp ?? undefined : undefined);
+    // the point the fork was made at is a commit of the source
+    await impl.snapshot(src.id, { name: `fork-${fork.id}`, kind: 'fork', at: f.stamp }).catch(() => undefined);
+    await db.update(volumes).set({ forkedFromCommitId: f.stamp }).where(eq(volumes.id, fork.id));
+    return { ...fork, forkedFromCommitId: f.stamp };
+  } catch (e) {
+    await db.delete(volumes).where(eq(volumes.id, fork.id)).catch(() => undefined);
+    if (e instanceof VolConflict && e.code === 'fork_refused') throw new VolConflict(422, 'fork_refused', e.message);
+    throw e;
+  }
+}
+
+/**
+ * The retention pass of every live shared volume (every 10 minutes): an
+ * automatic commit when it changed, expiry by the block rules, and history
+ * GC at most hourly. One volume's failure costs only itself.
+ */
+export async function runSharedfsRetention(h: SfsHistory = impl): Promise<{ volumes: number; auto: number; expired: number; collected: number; failed: string[] }> {
+  const rows = await db.select({ id: volumes.id }).from(volumes)
+    .where(and(eq(volumes.fsType, 'sharedfs'), isNull(volumes.deletedAt)));
+  const keepLast = cfgNumber(K.VOL_RETENTION_COMMITS) || 50;
+  const days = cfgNumber(K.VOL_RETENTION_DAYS) || 7;
+  const out = { volumes: rows.length, auto: 0, expired: 0, collected: 0, failed: [] as string[] };
+  for (const r of rows) {
+    try {
+      const x = await h.retain(r.id, { keep_last: keepLast, days, auto: true, gc_every_s: 3600 });
+      if (x.auto) out.auto++;
+      out.expired += x.expired?.length ?? 0;
+      out.collected += x.deleted ?? 0;
+    } catch (e: any) {
+      out.failed.push(r.id);
+      if (out.failed.length <= 3) console.warn(`[sharedfs] retention ${r.id}: ${e?.message ?? e}`);
+    }
+  }
+  return out;
+}

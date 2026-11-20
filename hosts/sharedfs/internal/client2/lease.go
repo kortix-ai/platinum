@@ -181,7 +181,7 @@ type lease struct {
 }
 
 type deleg struct {
-	lmu     sync.Mutex
+	lmu     sync.RWMutex // read-locked by the per-op lookups (leaseFor, parentOf)
 	leases  map[uint64]*lease
 	pending map[uint64]bool      // lease requests in flight
 	backoff map[uint64]time.Time // EBUSY → retry after
@@ -252,8 +252,8 @@ func (c *Client) setParent(ino, parent uint64) {
 // leaseFor returns the lease covering dir (nearest leased ancestor), or nil.
 func (c *Client) leaseFor(dir uint64) *lease {
 	d := c.dl
-	d.lmu.Lock()
-	defer d.lmu.Unlock()
+	d.lmu.RLock()
+	defer d.lmu.RUnlock()
 	if len(d.leases) == 0 {
 		return nil
 	}
@@ -315,9 +315,9 @@ func (c *Client) isLoaded(dir uint64) bool {
 }
 
 func (c *Client) inoLoaded(ino uint64) bool {
-	c.dl.lmu.Lock()
+	c.dl.lmu.RLock()
 	p := c.dl.parent[ino]
-	c.dl.lmu.Unlock()
+	c.dl.lmu.RUnlock()
 	return p != 0 && c.isLoaded(p)
 }
 
@@ -556,7 +556,7 @@ func (c *Client) loadDir1(dir uint64) syscall.Errno {
 		c.putInodeL(dir, &cp)
 	}
 	for i, e := range all {
-		dc.ents[e.Name] = e
+		dc.set(e.Name, e)
 		if old := c.inodes[e.Ino]; old == nil || old.Ver <= inodes[i].Ver { // never an older record over a newer one
 			in := *inodes[i]
 			c.putInodeL(e.Ino, &in)
@@ -1125,6 +1125,8 @@ func (c *Client) sendBatch(l *lease, id uint64, ops []wire2.Req, seqs, touched [
 		}
 		lostWhy := ""
 		switch {
+		case errno == errnoGone && c.isGone():
+			lostWhy = "volume deleted: metad dropped the volume before this batch committed"
 		case errno == syscall.ESTALE:
 			lostWhy = "lease broken: another client changed the subtree (or leased over it) after this client's lease expired; server state wins"
 		case r != nil && strings.HasPrefix(r.Detail, "batch op "):
@@ -1634,6 +1636,8 @@ func (c *Client) renewer() {
 		select {
 		case <-c.stop:
 			return
+		case <-c.gone.ch:
+			return // the volume was deleted: nothing to renew (gone.go)
 		case <-t.C:
 		}
 		ls := c.allLeases()

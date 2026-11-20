@@ -356,3 +356,67 @@ func TestFUSEOpenUnderRenameStress(t *testing.T) {
 		}
 	}
 }
+
+// O_EXCL create answering EEXIST in a dir this mount had leased: the
+// kernel's negative dentry for the name was handed out under the lease
+// (lease-long TTL), another mount's create recalled the lease and made the
+// name, and this mount's create, now shared, got EEXIST from metad. A stat
+// right after must find the file although this mount's stream has not
+// delivered the other create, and before this mount's own queued kernel
+// invalidations ran (the kernel drops the dentry of an EEXIST create).
+func TestFUSELeasedNegThenCreateEEXIST(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		exp  string
+	}{{"default", ""}, {"leasettl", "leasettl"}} {
+		t.Run(mode.name, func(t *testing.T) {
+			m, cs := fuseClients(t, 2, func(c *Config) { c.Exp = mode.exp })
+			a, b := m[0], m[1]
+			bad := 0
+			for i := 0; i < 10; i++ {
+				d := fmt.Sprintf("d%d", i)
+				if err := os.Mkdir(filepath.Join(a, d), 0o755); err != nil { // a leases d
+					t.Fatal(err)
+				}
+				in, errno := cs[0].lookup(1, d)
+				if errno != 0 {
+					t.Fatal(errno)
+				}
+				for k := 0; k < 200 && !cs[0].isLoaded(in.Ino); k++ {
+					os.WriteFile(filepath.Join(a, d, fmt.Sprintf("f%d", k)), []byte("x"), 0o644)
+					time.Sleep(5 * time.Millisecond)
+				}
+				if !cs[0].isLoaded(in.Ino) {
+					t.Fatalf("%s: a never loaded it under a lease", d)
+				}
+				p := filepath.Join(d, "obj")
+				var st syscall.Stat_t
+				if err := syscall.Stat(filepath.Join(a, p), &st); err != syscall.ENOENT { // negative entry under the lease
+					t.Fatalf("stat %s on a: %v", p, err)
+				}
+				cs[0].testHold.Store(true) // a's stream lags: b's create reaches a only through metad's EEXIST
+				fd, err := syscall.Open(filepath.Join(b, p), syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL, 0o644)
+				if err != nil {
+					t.Fatalf("create %s on b: %v", p, err)
+				}
+				syscall.Close(fd)
+				// a's own invalidations wait too: the stat must not depend
+				// on the notifier winning the race against it
+				cs[0].notif.holdQueue(true)
+				_, err = syscall.Open(filepath.Join(a, p), syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL, 0o644)
+				if err != syscall.EEXIST {
+					t.Fatalf("create %s on a: %v, want EEXIST", p, err)
+				}
+				if err := syscall.Stat(filepath.Join(a, p), &st); err != nil {
+					bad++
+					t.Logf("round %d: stat %s right after create EEXIST: %v", i, p, err)
+				}
+				cs[0].notif.holdQueue(false)
+				cs[0].testHold.Store(false)
+			}
+			if bad > 0 {
+				t.Fatalf("%d/10 stats after create EEXIST did not find the file", bad)
+			}
+		})
+	}
+}

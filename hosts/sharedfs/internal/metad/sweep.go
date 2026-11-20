@@ -100,6 +100,7 @@ type SweepStats struct {
 	ListBlocks    int   `json:"list_blocks"`
 	Reach         int   `json:"reach_chunks"`
 	FromSources   int   `json:"reach_from_sources"`
+	FromHistory   int   `json:"reach_from_history"`
 	Claimed       int   `json:"claimed_live"`
 	Recipes       int   `json:"recipes"`
 	Loose         int   `json:"loose"`
@@ -134,7 +135,10 @@ type sweeper struct {
 	now   time.Time
 	st    SweepStats
 	reach map[volfmt.SHA]struct{}
-	rows  map[[33]byte]gstate
+	// volumes still keyed by name (no registry row): the history reach
+	// walks them by name
+	legacy []string
+	rows   map[[33]byte]gstate
 	// listings
 	recipes, loose, packs       map[volfmt.SHA]listed
 	trRecipes, trLoose, trPacks map[volfmt.SHA]listed
@@ -284,6 +288,20 @@ func (w *sweeper) mark() error {
 	if err := w.walkVolumes(); err != nil {
 		return fmt.Errorf("reach: %w", err)
 	}
+	// and the history reach (retain.go): every version a retained snapshot,
+	// a fork stamp or a point after the history floor reads, by the same
+	// rules history GC and a drop's prune keep rows by. The key walk above
+	// already reads those rows; this is the history code's own statement of
+	// them, so the two can only add to what is kept.
+	rs, err := ReachAll(w.kv, w.pfx, w.legacy, func(chunk string) {
+		if h, err := volfmt.ParseSHA(chunk); err == nil {
+			w.reach[h] = struct{}{}
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("history reach: %w", err)
+	}
+	w.st.FromHistory = int(rs.Chunks)
 	reachMu.Lock()
 	srcs := make(map[string]ReachSource, len(reachSources))
 	for n, s := range reachSources {
@@ -342,6 +360,7 @@ func (w *sweeper) walkVolumes() error {
 				return err
 			}
 			vp = pack(w.pfx, name)
+			w.legacy = append(w.legacy, name)
 		} else {
 			id, _, err := decodeInt(rest)
 			if err != nil {

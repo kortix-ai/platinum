@@ -11,6 +11,16 @@
 // renews it before expiry (POST /internal/hosts/:id/vol/sharedfs/credentials).
 // When the last attachment leaves the host nothing is issued, and metad ends
 // the host's session at the expiry of the last one.
+//
+// A fork names two volumes, so it gets a credential of its own (only from
+// this control plane, only for a fork, sharedfsHistory.ts sfsFork):
+//
+//   sfa2.<base64url(json {h, v, s, m: "rw", iat, exp, n, k})>.<hmac>
+//
+// v is the new volume (written), s the source (read). The sfa2 prefix makes
+// a verifier that predates it reject the token instead of reading it as a
+// credential for v alone, and metad admits it for the fork between those two
+// volumes and nothing else.
 
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { sql } from 'drizzle-orm';
@@ -43,15 +53,18 @@ function signingKey(): Key | null {
 }
 
 export type SharedfsMode = 'ro' | 'rw';
-export type SharedfsClaims = { h: string; v: string; m: SharedfsMode; iat: number; exp: number; n: string };
+/** s: a fork credential's source (read; v is then the volume written). */
+export type SharedfsClaims = { h: string; v: string; s?: string; m: SharedfsMode; iat: number; exp: number; n: string };
 
 /** Sign exact claims (k is set to the signing key). null = no secret configured. */
 export function signSharedfsClaims(c: SharedfsClaims): string | null {
   const key = signingKey();
   if (!key) return null;
   // the field order of metad's Claims struct, so both sides produce the same text
-  const js = JSON.stringify({ h: c.h, v: c.v, m: c.m, iat: c.iat, exp: c.exp, n: c.n, k: key.id });
-  const body = `sfa1.${Buffer.from(js, 'utf8').toString('base64url')}`;
+  const fork = !!c.s;
+  if (fork && (c.m !== 'rw' || c.s === c.v)) throw new Error('a fork credential writes its target, a volume other than its source');
+  const js = JSON.stringify({ h: c.h, v: c.v, ...(fork ? { s: c.s } : {}), m: c.m, iat: c.iat, exp: c.exp, n: c.n, k: key.id });
+  const body = `${fork ? 'sfa2' : 'sfa1'}.${Buffer.from(js, 'utf8').toString('base64url')}`;
   return `${body}.${createHmac('sha256', key.k).update(body).digest('base64url')}`;
 }
 
@@ -59,6 +72,16 @@ export function signSharedfsClaims(c: SharedfsClaims): string | null {
 export function mintSharedfsCred(host: string, vol: string, mode: SharedfsMode, ttlS: number, nowMs = Date.now()): { token: string; expiresAt: number } | null {
   const iat = Math.floor(nowMs / 1000);
   const token = signSharedfsClaims({ h: host, v: vol, m: mode, iat, exp: iat + ttlS, n: randomBytes(8).toString('hex') });
+  return token ? { token, expiresAt: iat + ttlS } : null;
+}
+
+/**
+ * A fork credential of this control plane: `src` read, `dst` written, valid
+ * ttlS seconds. The caller has checked both volumes belong to the org.
+ */
+export function mintSharedfsForkCred(src: string, dst: string, ttlS = SHAREDFS_CALL_CRED_TTL_S, nowMs = Date.now()): { token: string; expiresAt: number } | null {
+  const iat = Math.floor(nowMs / 1000);
+  const token = signSharedfsClaims({ h: SHAREDFS_CP_HOST, v: dst, s: src, m: 'rw', iat, exp: iat + ttlS, n: randomBytes(8).toString('hex') });
   return token ? { token, expiresAt: iat + ttlS } : null;
 }
 
@@ -92,6 +115,10 @@ export async function hostSharedfsCredentials(ex: any, hostId: string, body: unk
     return { status: 400, body: { error: 'volumeIds must be an array of at most 1000 volume ids' } };
   }
   if (!signingKey()) return { status: 503, body: { error: 'sharedfs_access_unconfigured' } };
+  // A host id may be any [A-Za-z0-9._-] string its bootstrap names, and
+  // metad's file API takes a credential of host "control-plane" as this
+  // control plane's: a host enrolled under that id must not be handed one.
+  if (hostId === SHAREDFS_CP_HOST) return { status: 403, body: { error: 'reserved_host_id' } };
   const scopes = await sharedfsHostScopes(ex, hostId, [...new Set(ids as string[])]);
   const credentials: Array<{ volumeId: string; mode: SharedfsMode; token: string; expiresAt: number }> = [];
   for (const [volumeId, mode] of scopes) {

@@ -1,6 +1,7 @@
 package client2
 
-// Small files never touch the local disk (exp "memfile"). A new cache entry
+// Small files never touch the local disk (exp "memfile"; always for the files
+// this mount creates: node.Create). A new cache entry
 // starts as an in-memory buffer and spills to <cache>/data/<ino>-<seq> once
 // it grows past memFileMax or the process-wide budget is used up. tar x /
 // bun install / git checkout create tens of thousands of small files; each
@@ -80,11 +81,11 @@ func (m *memFile) Close() error {
 }
 
 // fh returns the cache file, creating it on first use (in memory with
-// "memfile" while the budget lasts, else on disk). fd.mu held (or the
-// caller is the only user).
+// "memfile", or for a file this mount created, while the budget lasts,
+// else on disk). fd.mu held (or the caller is the only user).
 func (fd *fileData) fh() cacheFile {
 	if fd.f == nil {
-		if !fd.onDisk && fd.c.exp("memfile") && memFileBytes.Load() < memFileBudget {
+		if !fd.onDisk && (fd.created || fd.smallRead || fd.c.exp("memfile")) && memFileBytes.Load() < memFileBudget {
 			fd.f = &memFile{}
 		} else {
 			fd.f = fd.diskFile()

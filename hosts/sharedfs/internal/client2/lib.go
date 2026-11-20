@@ -240,6 +240,48 @@ func (c *Client) LibCASHint(ino, base uint64, data []byte) (cur *wire2.Inode, re
 	return cur, retryMs, errno
 }
 
+// LibPublishList makes ino's content a list of chunks it does not upload:
+// chunks (sha256 hex of raw bytes, "" = hole) that the store already holds,
+// as a restore names an earlier version's chunks. size and mtime as for a
+// publish; with no chunks, data is the inline content. Unconditional (base
+// version 0).
+func (c *Client) LibPublishList(ino uint64, size, mtimeNs int64, chunks []string, data []byte) (*wire2.Inode, syscall.Errno) {
+	if fd := c.fileIf(ino); fd != nil {
+		// local writes not yet published would land over this later
+		if errno := fd.publish(); errno != 0 {
+			return nil, errno
+		}
+	}
+	done, e := c.shared(c.parentOf(ino), ino)
+	if e != 0 {
+		return nil, e
+	}
+	r, errno := c.call(wire2.Req{Op: wire2.OPublish, Ino: ino, Size: size, Mtime: mtimeNs, Chunks: chunks, Data: data})
+	if errno == 0 && !c.settle(r.Stamp) {
+		c.applyLate(r.Stamp, func() { c.putInode(r.Inode) })
+	}
+	done()
+	if errno != 0 {
+		return nil, errno
+	}
+	return r.Inode, 0
+}
+
+// LibSymlink mirrors node.Symlink.
+func (c *Client) LibSymlink(parent uint64, name, target string) (uint64, syscall.Errno) {
+	in, _, errno := c.createEntry(wire2.OSymlink, parent, name, 0, 0, 0, false, target, 0)
+	if errno != 0 {
+		return 0, errno
+	}
+	return in.Ino, 0
+}
+
+// LibSetattr: chmod and utimes(2) of the modification time (set: the
+// wire2.SetMode and SetMtime bits; mode: permission bits).
+func (c *Client) LibSetattr(ino uint64, set, mode uint32, mtimeNs int64) (*wire2.Inode, syscall.Errno) {
+	return c.setattrEntry(wire2.Req{Op: wire2.OSetattr, Ino: ino, Set: set & (wire2.SetMode | wire2.SetMtime), Mode: mode, Mtime: mtimeNs})
+}
+
 // LibGetattr: the inode as metad has it now (no cache).
 func (c *Client) LibGetattr(ino uint64) (*wire2.Inode, syscall.Errno) {
 	r, errno := c.call(wire2.Req{Op: wire2.OGetattr, Ino: ino})

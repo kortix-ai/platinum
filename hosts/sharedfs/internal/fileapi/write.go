@@ -66,6 +66,13 @@ func (a *API) acquire(vol string) (*client2.Client, func(), error) {
 		a.w.vols = map[string]*writer{}
 	}
 	w := a.w.vols[vol]
+	if w != nil && w.refs == 0 {
+		if gone, _ := w.c.Gone(); gone { // the volume was deleted: open again (and be refused)
+			w.c.Close()
+			delete(a.w.vols, vol)
+			w = nil
+		}
+	}
 	if w == nil {
 		cache := filepath.Join(a.cfg.Cache, vol)
 		if err := os.MkdirAll(cache, 0o700); err != nil {

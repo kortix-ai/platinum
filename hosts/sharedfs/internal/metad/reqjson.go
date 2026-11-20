@@ -219,6 +219,33 @@ func (s *jscan) reqField(r *wire2.Req, k string) bool {
 	case "dl":
 		i, ok = s.i64(64)
 		r.DataLen = int(i)
+	case "cto":
+		r.CTO, ok = s.boolean()
+	case "hc1":
+		r.HC1, ok = s.str()
+	case "anc":
+		if s.null() {
+			r.Anc, ok = nil, true
+			break
+		}
+		if !s.eat('[') {
+			return false
+		}
+		r.Anc = []uint64{}
+		if s.eat(']') {
+			return true
+		}
+		for {
+			a, ok := s.u64(64)
+			if !ok {
+				return false
+			}
+			r.Anc = append(r.Anc, a)
+			if s.eat(',') {
+				continue
+			}
+			return s.eat(']')
+		}
 	case "c":
 		if s.null() {
 			r.Chunks, ok = nil, true
@@ -263,6 +290,10 @@ func fastReqL(js []byte, r *wire2.ReqL) bool {
 		case "rep":
 			var ok bool
 			r.ReclaimEp, ok = s.str()
+			return ok
+		case "rb":
+			var ok bool
+			r.RB, ok = s.boolean()
 			return ok
 		case "scid":
 			var ok bool

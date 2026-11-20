@@ -119,11 +119,13 @@ var pgPoll = func() time.Duration {
 	return 5 * time.Millisecond
 }()
 
+const pgReadSer = "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY"
+
 var pgReadIso = func() string {
 	if os.Getenv("SFS_PG_READ") == "rr" || pgGroup {
 		return "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
 	}
-	return "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY"
+	return pgReadSer
 }()
 
 func pgEnvInt(n string, d int) int {
@@ -146,7 +148,7 @@ var pgStats struct {
 func PgStats() map[string]any {
 	return map[string]any{"ser_fail": pgStats.serFail.Load(), "deadlock": pgStats.deadlock.Load(),
 		"unknown": pgStats.unknown.Load(), "compactions": pgStats.compactions.Load(), "polls": pgStats.polls.Load(),
-		"lock_wait": pgLockWait.pcts(), "lock_hold": pgLockHold.pcts()}
+		"lock_wait": pgLockWait.pcts(), "lock_hold": pgLockHold.pcts(), "group_deferred": pgTrips.deferred.Load()}
 }
 
 const pgSchema = `
@@ -750,12 +752,27 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 			b.Queue(sqlXmin)
 		}
 	}
+	// point reads go out as one statement: a readdir page or a group's
+	// creates read hundreds of keys at once, and one statement per key cost
+	// more than the reads themselves
+	var gets [][]byte
+	for _, r := range pend {
+		if r.kind == 'g' || r.kind == 'x' {
+			gets = append(gets, r.key)
+		}
+	}
+	multi := len(gets) > 1
+	if multi {
+		b.Queue(`SELECT k, v FROM kv WHERE k = ANY($1::bytea[])`, gets)
+	}
 	for _, r := range pend {
 		switch r.kind {
 		case 'h':
 			// answered from xmin
 		case 'g', 'x':
-			b.Queue(`SELECT v FROM kv WHERE k=$1`, r.key)
+			if !multi {
+				b.Queue(`SELECT v FROM kv WHERE k=$1`, r.key)
+			}
 		case 'd':
 			b.Queue(`SELECT (SELECT v FROM kv WHERE k=$1), (SELECT array_agg(op ORDER BY id) FROM kvd WHERE k=$1), (SELECT array_agg(d ORDER BY id) FROM kvd WHERE k=$1)`, r.key)
 		case 'c':
@@ -807,7 +824,35 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 			t.xmin = uint64(x)
 			t.began = true
 		}
+		if multi {
+			rows, err := br.Query()
+			if err != nil {
+				return err
+			}
+			got := make(map[string][]byte, len(gets))
+			for rows.Next() {
+				var k, v []byte
+				if err := rows.Scan(&k, &v); err != nil {
+					rows.Close()
+					return err
+				}
+				got[string(k)] = v
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for _, r := range pend {
+				if r.kind == 'g' || r.kind == 'x' {
+					r.done, r.val = true, got[string(r.key)]
+				}
+			}
+			pgTrips.multiGets.Add(int64(len(gets)))
+		}
 		for _, r := range pend {
+			if multi && (r.kind == 'g' || r.kind == 'x') {
+				continue
+			}
 			if err := t.readOne(br, r); err != nil {
 				return err
 			}
@@ -1066,7 +1111,7 @@ var pgLockHold, pgLockWait, pgSnapWait tring
 
 // pgTrips: round trips to Postgres (reads inside transactions, commit
 // batches, group starts) and functions run (pgs), for per-op counts
-var pgTrips struct{ read, commit, start, fns, reruns atomic.Int64 }
+var pgTrips struct{ read, commit, start, fns, reruns, deferred, multiGets atomic.Int64 }
 
 func pgStatsLogger() {
 	var lastU, lastR, lastS int64
@@ -1075,9 +1120,9 @@ func pgStatsLogger() {
 		h, w, sw := pgLockHold.pcts(), pgLockWait.pcts(), pgSnapWait.pcts()
 		c := txStats.commit.pcts()
 		log.Printf("pgstat updates=%d retries=%d ser_fail=%d d_updates=%d d_retries=%d d_serfail=%d deadlock=%d unknown=%d multipart=%d "+
-			"commit_us=%d/%d lockhold_us=%d/%d lockwait_us=%d/%d snapwait_us=%d/%d group_fns=%d group_reruns=%d",
+			"commit_us=%d/%d lockhold_us=%d/%d lockwait_us=%d/%d snapwait_us=%d/%d group_fns=%d group_reruns=%d group_deferred=%d",
 			u, r, sf, u-lastU, r-lastR, sf-lastS, pgStats.deadlock.Load(), pgStats.unknown.Load(), pgStats.multiPart.Load(),
-			c["p50_us"], c["p99_us"], h["p50_us"], h["p99_us"], w["p50_us"], w["p99_us"], sw["p50_us"], sw["p99_us"], pgTrips.fns.Load(), pgTrips.reruns.Load())
+			c["p50_us"], c["p99_us"], h["p50_us"], h["p99_us"], w["p50_us"], w["p99_us"], sw["p50_us"], sw["p99_us"], pgTrips.fns.Load(), pgTrips.reruns.Load(), pgTrips.deferred.Load())
 		lastU, lastR, lastS = u, r, sf
 	}
 }
@@ -1512,8 +1557,13 @@ func (k *pgKV) readOnce(fn func(Tx) (any, error), hi bool, pre *[]int) (res any,
 	readStats.grvs.Add(1)
 	txStats.grv.add(time.Since(t0))
 	t := &pgTx{kv: k, conn: c, ctx: ctx, ro: true, w: map[string]*ovl{}, readIso: pgReadIso, prelock: *pre, needPart: -1}
+	endLater := false
 	defer func() {
-		finish(c, t.locked)
+		if endLater {
+			go finish(c, t.locked) // ends the transaction off the caller's path
+		} else {
+			finish(c, t.locked)
+		}
 		if t.needPart >= 0 {
 			*pre = append(*pre, t.needPart)
 		}
@@ -1538,7 +1588,13 @@ func (k *pgKV) readOnce(fn func(Tx) (any, error), hi bool, pre *[]int) (res any,
 		}
 		return res, t.xmin, err, false
 	}
-	if t.began {
+	if t.began && pgReadIso != pgReadSer {
+		// a REPEATABLE READ read-only transaction cannot fail at its end
+		// (nothing to validate): its answer stands, and the round trip that
+		// ends it need not delay the reply (finish rolls it back, which for
+		// a read-only transaction is the same as committing it)
+		endLater = !t.locked
+	} else if t.began {
 		// a SERIALIZABLE read-only transaction can still fail at COMMIT
 		if _, err := c.Exec(ctx, "COMMIT"); err != nil {
 			pe := wrapPg(err, false)

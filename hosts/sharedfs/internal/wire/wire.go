@@ -170,6 +170,8 @@ type Entries struct {
 
 type ErrorMsg struct {
 	Error string `json:"error"`
+	// Code: a machine-readable reason a client acts on (wire2.CodeVolumeDeleted).
+	Code string `json:"code,omitempty"`
 }
 
 type Resync struct {

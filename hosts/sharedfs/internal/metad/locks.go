@@ -29,6 +29,15 @@ type lockEnt struct {
 	Exp   int64  `json:"x"`
 }
 
+// maxLockEnts bounds the entries of one inode's lock row. The row is one
+// value, read and rewritten whole by every lock, unlock and renewal, so an
+// owner locking disjoint ranges of one file (byte 0, byte 2, byte 4, ...)
+// would otherwise grow it without bound: each op costing more than the
+// last, on a store every volume shares. Past the bound a lock answers
+// ENOLCK, as Linux does when its lock table is full. FoundationDB's value
+// limit (100 kB) holds about 900 entries.
+const maxLockEnts = 512
+
 func (k *keys) lk(ino uint64) []byte                   { return cat(k.p, pack("lk", ino)) }
 func (k *keys) lkby(cid, ep string, ino uint64) []byte { return cat(k.p, pack("lkby", cid, ep, ino)) }
 func (k *keys) lkbyPrefix(cid, ep string) []byte       { return cat(k.p, pack("lkby", cid, ep)) }
@@ -170,6 +179,9 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 			}
 			me.Exp = now + int64(v.ttl())
 			ls = append(carve(ls, me), *me)
+			if len(ls) > maxLockEnts {
+				return nil, fail(wire2.ENOLCK, "ino %d holds %d lock entries, the most one file keeps", r.Ino, maxLockEnts)
+			}
 			v.writeLocks(tx, r.Ino, ls, me)
 			return res{out: &wire2.RespL{Expires: me.Exp}}, nil // the holder renews before then
 		})
@@ -213,6 +225,17 @@ func (v *Volume) unlock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 		return resultL(nil, err), n
 	}
 	return &wire2.RespL{}, n
+}
+
+// holdsLocks: (cid, ep) has a lock entry, by a read without the volume's
+// lock. A lock taken after it was read has its own fresh expiry and is
+// extended by the next renew. A failed read says yes (the renew goes on).
+func (v *Volume) holdsLocks(cid, ep string) bool {
+	b, e := prefixRange(v.k.lkbyPrefix(cid, ep))
+	r, err := v.srv.kv.ReadHi(func(tx Tx) (any, error) {
+		return len(mustRange(tx.GetRange(b, e, 1))) > 0, nil
+	})
+	return err != nil || r.(bool)
 }
 
 // renewLocks extends every lock entry of (cid, ep); called from ORenew.

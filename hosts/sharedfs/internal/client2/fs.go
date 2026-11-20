@@ -23,6 +23,7 @@ type node struct {
 	lockVer atomic.Uint64 // version at the last lock grant's barrier (locks.go)
 	lc      atomic.Pointer[listCache]
 	// lastName: the parent and name the kernel last looked this node up by
+	// (or created it by, or renamed it to on this mount)
 	// (reval.go: the kernel's retry walks that name again; the node may have
 	// been detached from its kernel parent by then)
 	lastName atomic.Pointer[nodeName]
@@ -232,11 +233,16 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 		n.c.fillAttr(in, &out.Attr)
 		return 0
 	}
+	prev := n.c.cachedInode(n.ino) // a getattr that finds it gone drops it (distrustInode)
 	in, errno := n.c.getattr(n.ino, false)
 	if errno == syscall.ENOENT {
 		// metad says it is gone before our stream did: an open file keeps
 		// its last attrs (nlink 0) until close, like after the unlink event
 		if in := n.c.goneAttr(n.ino); in != nil {
+			n.c.fillAttr(in, &out.Attr)
+			return 0
+		}
+		if in := n.replacedAttr(prev); in != nil {
 			n.c.fillAttr(in, &out.Attr)
 			return 0
 		}
@@ -252,6 +258,62 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 		out.SetTimeout(n.c.leasedTTL())
 	}
 	return 0
+}
+
+// kernelName: the parent and name the kernel reaches n by: n's place in
+// the node tree (kept by this mount's lookups, creates and renames: a file
+// created here under a temporary name and renamed over its target is found
+// by the target's name), else the name it was last looked up by (n was
+// detached from the tree by an invalidation meanwhile).
+func (n *node) kernelName() (uint64, string) {
+	if name, p := n.Parent(); p != nil {
+		if pn, ok := p.Operations().(*node); ok {
+			return pn.ino, name
+		}
+	}
+	if nn := n.lastName.Load(); nn != nil {
+		return nn.parent, nn.name
+	}
+	return 0, ""
+}
+
+// replacedAttr: metad says n's inode is gone; if the name the kernel last
+// looked n up by now names another file (renamed over: an atomic save
+// elsewhere, not yet in this mount's stream, or applied but not yet
+// invalidated in the kernel), the attrs this mount last had for n (old),
+// else those of the file the name holds now. The kernel's GETATTR of n is
+// then most likely the permission check of an open(2) through that name:
+// an ESTALE here would spend the syscall's one retry on the walk, and a
+// second save before the retry's OPEN failed it. Answered, the walk goes
+// on to the OPEN, which answers ESTALE itself and arms its retry
+// (reval.go), whose LOOKUP asks metad and whose OPEN uses that answer: the
+// new file opens. A stat(2) through the
+// stale name sees the old file's attrs until the invalidation drops the
+// name, as within the attr timeout. A name that is gone answers ESTALE as
+// before (the retry's LOOKUP then finds it gone: ENOENT).
+func (n *node) replacedAttr(old *wire2.Inode) *wire2.Inode {
+	c := n.c
+	parent, name := n.kernelName()
+	if parent == 0 || name == "" {
+		return nil
+	}
+	if old != nil && old.Type != "f" || old == nil && n.StableAttr().Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return nil
+	}
+	in, errno := c.lookupAt(parent, name, true)
+	if errno != 0 || in.Ino == n.ino || in.Type != "f" {
+		return nil
+	}
+	c.stats.replacedAttr.Add(1)
+	if old == nil {
+		// this mount's stream applied the rename already and dropped the
+		// old record (the kernel's dentry invalidation is still queued):
+		// the attrs of the file the name holds, under n's inode number
+		cp := *in
+		cp.Ino = n.ino
+		return &cp
+	}
+	return old
 }
 
 func (n *node) Setattr(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
@@ -386,38 +448,42 @@ func (n *node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, 
 	return &dirHandle{n: n, ents: ents}, ff, 0
 }
 
-// prepFile makes sure the data cache knows the current version (close-to-
-// open: -cto strict always asks metad; stream trusts the pushed cache).
+// prepFile makes sure the data cache knows the current version.
 //
-// Except for an empty file never written (placeholder): what metad holds
-// between a create in shared mode and its first publish. The writer's
-// close may have published it already while this mount's stream has not
-// delivered that yet, and the kernel would answer reads from the
-// placeholder's size (0). Such an open asks metad (one round trip, only
-// for these files), and if the file has content now the kernel's attrs
-// are dropped before the open returns.
+// An open is close-to-open: a close another mount returned before this
+// open began must be visible to it. This mount's caches follow metad's
+// event stream, which may lag a remote commit by tens of milliseconds on a
+// loaded host, so the cache alone cannot tell; nor can metad's committed
+// state, while the writer holds a lease (its close returns before its
+// batch commits). So an open of a file not under this mount's own lease
+// asks metad (one round trip), with Req.CTO: metad recalls another
+// client's lease over the file first. A file under this mount's lease is
+// authoritative here (nobody else can have changed it) and asks nothing.
+//
+// If metad's version is not the one this mount had cached, the kernel's
+// attributes (its size: reads stop there) may be of the older version, so
+// they are dropped before the open returns; the pages go with the open
+// (no FOPEN_KEEP_CACHE for a new version).
 func (n *node) prepFile(fd *fileData, open bool) syscall.Errno {
 	c := n.c
-	force := open && (c.cfg.CTO == "strict" || !c.fresh())
-	empty := open && !force && isPlaceholder(c.cachedInode(n.ino))
-	if force || empty {
-		c.stats.openGetattr.Add(1)
+	var before uint64
+	if open {
+		if in := c.cachedInode(n.ino); in != nil {
+			before = in.Ver
+		}
+		if !c.inoLoaded(n.ino) {
+			c.stats.openGetattr.Add(1)
+		}
 	}
-	in, errno := c.getattr(n.ino, force || empty)
+	in, errno := c.getattrAt(n.ino, open, open)
 	if errno != 0 {
 		return stale(errno)
 	}
-	if empty && !isPlaceholder(in) {
+	if pv := n.pageVer.Load(); open && ((before != 0 && in.Ver != before) || (pv != 0 && pv != in.Ver)) {
 		n.NotifyContent(-1, 0) // attrs only, synchronous: the kernel asks again at the read
 	}
 	fd.observe(in)
 	return 0
-}
-
-// isPlaceholder: a regular file as created, never published or truncated
-// (version 1, no bytes).
-func isPlaceholder(in *wire2.Inode) bool {
-	return in != nil && in.Type == "f" && in.Ver <= 1 && in.Size == 0 && in.NChunks == 0
 }
 
 // testFuseOpenDelay: tests only: ns slept at the start of every FUSE OPEN
@@ -446,12 +512,8 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		return n.prepFile(fd, true)
 	})
 	if errno == syscall.ESTALE { // the kernel walks again: LOOKUP, OPEN (reval.go)
-		if nn := n.lastName.Load(); nn != nil {
-			c.revalArm(ctx, nn.parent, nn.name)
-		} else if name, p := n.Parent(); p != nil {
-			if pn, ok := p.Operations().(*node); ok {
-				c.revalArm(ctx, pn.ino, name)
-			}
+		if parent, name := n.kernelName(); parent != 0 {
+			c.revalArm(ctx, parent, name)
 		}
 	}
 	if errno != 0 {
@@ -504,6 +566,9 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	if errno != 0 {
 		return nil, nil, 0, errno
 	}
+	if !existed && fd.f == nil {
+		fd.created = true // small new files keep their cache in memory (memfile.go)
+	}
 	acc := flags & syscall.O_ACCMODE
 	write := acc == syscall.O_WRONLY || acc == syscall.O_RDWR
 	fd.ensureCurrent()
@@ -515,6 +580,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	fd.mu.Unlock()
 	ch := n.child(ctx, name, in, out)
 	kn := ch.Operations().(*node)
+	kn.lastName.Store(&nodeName{n.ino, name})
 	h := &handle{n: kn, fd: fd, write: write, append: flags&syscall.O_APPEND != 0}
 	kn.pageVer.Store(ver)
 	if existed && flags&syscall.O_TRUNC != 0 {
@@ -637,7 +703,14 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	if !ok {
 		return syscall.EXDEV
 	}
-	return c.renameEntry(n.ino, name, np.ino, newName, flags)
+	ch := n.GetChild(name)
+	errno := c.renameEntry(n.ino, name, np.ino, newName, flags)
+	if errno == 0 && flags&2 == 0 && ch != nil { // not RENAME_EXCHANGE
+		if kn, ok := ch.Operations().(*node); ok {
+			kn.lastName.Store(&nodeName{np.ino, newName}) // the kernel reaches it by the new name now
+		}
+	}
+	return errno
 }
 
 // applyRename updates the dentry caches (own rename response or remote event).
@@ -820,6 +893,9 @@ func (h *handle) Write(ctx context.Context, data []byte, off int64) (uint32, sys
 	if err != nil {
 		if errors.Is(err, syscall.ENOSPC) {
 			return uint32(n), syscall.ENOSPC
+		}
+		if errors.Is(err, syscall.EFBIG) {
+			return uint32(n), syscall.EFBIG // past maxFileSize
 		}
 		h.n.c.logf("write ino=%d off=%d: %v", h.fd.ino, off, err)
 		return uint32(n), syscall.EIO

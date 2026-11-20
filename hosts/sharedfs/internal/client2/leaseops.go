@@ -67,6 +67,11 @@ func (c *Client) leasedNew(kind string, parent uint64, name string, mode, uid, g
 			in, existed = &cp, true
 			return 0
 		}
+		// c.mu is not held across the journal write: every reader of the
+		// cache would wait for the syscall. l.mu still is, and every
+		// namespace change in a loaded leased dir takes it, so the name
+		// stays free until addLocal.
+		c.mu.Unlock()
 		t := nowNs()
 		n := &wire2.Inode{Ino: ino, Mode: mode & 0o7777, Uid: uid, Gid: gid, Nlink: 1, Mtime: t, Ctime: t}
 		req := wire2.Req{Op: kind, Parent: parent, Name: name, Mode: mode & 0o7777, NewIno: ino, Uid: uid, Gid: gid}
@@ -81,9 +86,9 @@ func (c *Client) leasedNew(kind string, parent uint64, name string, mode, uid, g
 			req.Target = target
 		}
 		if errno := l.enqueue(req, ino, parent); errno != 0 { // journaled before it is acknowledged
-			c.mu.Unlock()
 			return errno
 		}
+		c.mu.Lock()
 		c.addLocal(parent, name, n)
 		if kind == wire2.OMkdir {
 			c.putDirL(ino, &dirc{ents: map[string]wire2.Dirent{}, complete: true})
@@ -311,8 +316,8 @@ func (c *Client) childAny(parent uint64, name string) uint64 {
 }
 
 func (c *Client) parentOf(ino uint64) uint64 {
-	c.dl.lmu.Lock()
-	defer c.dl.lmu.Unlock()
+	c.dl.lmu.RLock()
+	defer c.dl.lmu.RUnlock()
 	return c.dl.parent[ino]
 }
 
@@ -428,7 +433,7 @@ func (c *Client) uploadSnap(snap map[string][]byte) error {
 		pctx, stop := c.progressCtx()
 		defer stop()
 		if err == nil {
-			sem := make(chan struct{}, 8)
+			sem := make(chan struct{}, putWidth)
 			var wg sync.WaitGroup
 			var emu sync.Mutex
 			for _, s := range miss {
@@ -454,23 +459,44 @@ func (c *Client) uploadSnap(snap map[string][]byte) error {
 
 // leasedPublish queues a data publish and returns the predicted inode. With
 // upload != nil the chunks are still uploading and the batch carrying the
-// publish waits for the upload first.
+// publish waits for the upload first. A file with several names is never
+// published under a lease (multiLinked): not handled.
 func (c *Client) leasedPublish(req wire2.Req, upload chan error) (*wire2.Inode, bool, syscall.Errno) {
 	p := c.parentOf(req.Ino)
 	if p == 0 {
 		return nil, false, 0
 	}
 	var out *wire2.Inode
+	multi := false
 	handled, errno := c.withLease([]uint64{p}, func(l *lease) syscall.Errno {
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		in := c.inodes[req.Ino]
-		if in == nil {
+		cur := c.inodes[req.Ino]
+		if cur == nil {
+			c.mu.Unlock()
 			return syscall.ENOENT
 		}
+		if multiLinkedL(cur) {
+			c.mu.Unlock()
+			multi = true
+			return 0
+		}
+		was := *cur
+		c.mu.Unlock()
+		// journaled without c.mu (leasedNew): l.mu orders it against every
+		// other leased change of this inode, fd.mu against its publishes
 		req.BaseVer = 0 // sole writer under the lease
 		if errno := l.enqueue(req, req.Ino); errno != 0 {
 			return errno
+		}
+		if upload != nil {
+			l.waitUp[len(l.ops)-1+l.base] = upload
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		in := c.inodes[req.Ino]
+		if in == nil { // dropped from the cache meanwhile (budget)
+			in = &was
+			c.putInodeL(req.Ino, in)
 		}
 		in.Ver++
 		in.Size, in.Mtime, in.Ctime = req.Size, req.Mtime, nowNs()
@@ -485,11 +511,11 @@ func (c *Client) leasedPublish(req wire2.Req, upload chan error) (*wire2.Inode, 
 		}
 		cp := *in
 		out = &cp
-		if upload != nil {
-			l.waitUp[len(l.ops)-1+l.base] = upload
-		}
 		return 0
 	})
+	if multi {
+		return nil, false, 0
+	}
 	return out, handled, errno
 }
 
@@ -501,9 +527,10 @@ func (c *Client) leasedPublish(req wire2.Req, upload chan error) (*wire2.Inode, 
 func (c *Client) multiLinked(ino uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	in := c.inodes[ino]
-	return in != nil && in.Type != "d" && in.Nlink > 1
+	return multiLinkedL(c.inodes[ino])
 }
+
+func multiLinkedL(in *wire2.Inode) bool { return in != nil && in.Type != "d" && in.Nlink > 1 }
 
 // shared prepares a shared-mode mutation: wait until the leases it depends
 // on have committed their queues (ETIMEDOUT after the request deadline) and

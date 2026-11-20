@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,11 +30,17 @@ type ObjInfo struct {
 // bodySha is the hex sha256 of body when the caller has it (a pack is named
 // by it), so the signature costs no second pass over the body ("" = hash).
 func (s *S3) putObject(key string, body []byte, bodySha string, createOnly bool) (bool, error) {
+	return s.putObjectH(key, body, bodySha, createOnly, &s3Hedge)
+}
+
+// putObjectH is putObject hedging after *hedge (s3HedgeAck for a PUT an ack
+// waits on).
+func (s *S3) putObjectH(key string, body []byte, bodySha string, createOnly bool, hedge *atomic.Int64) (bool, error) {
 	var hdr map[string]string
 	if createOnly {
 		hdr = map[string]string{"If-None-Match": "*"}
 	}
-	b, err := hedged(&s3Hedge, func(ctx context.Context) ([]byte, error) {
+	b, err := hedged(hedge, func(ctx context.Context) ([]byte, error) {
 		resp, err := s.doCtx(ctx, http.MethodPut, key, body, bodySha, hdr)
 		if err != nil {
 			return nil, err

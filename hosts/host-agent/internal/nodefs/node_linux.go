@@ -435,9 +435,9 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		return nil, 0, errno
 	}
 	n.s.staleDone(ctx, n.rel())
-	if !n.s.addFile(fh) {
+	if errno := n.s.addFile(fh); errno != 0 {
 		fh.close()
-		return nil, 0, syscall.EIO
+		return nil, 0, errno
 	}
 	if flags&syscall.O_TRUNC != 0 {
 		n.s.changedInode(n.volPath(), nil)
@@ -685,6 +685,9 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	if !validName(name) {
 		return nil, nil, 0, syscall.EINVAL
 	}
+	if n.s.handlesFull() {
+		return nil, nil, 0, syscall.EMFILE // before the file is made, as a local open would
+	}
 	var ch *fs.Inode
 	var fh *file
 	r := n.s.rootGet() // until the handle is in the table (Open)
@@ -731,9 +734,9 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	if errno != 0 {
 		return nil, nil, 0, errno
 	}
-	if !n.s.addFile(fh) {
+	if errno := n.s.addFile(fh); errno != 0 {
 		fh.close()
-		return nil, nil, 0, syscall.EIO
+		return nil, nil, 0, errno
 	}
 	n.s.changedEntry(n.volPath(), name)
 	return ch, fh, openReplyFlags(flags, false), 0
@@ -925,9 +928,9 @@ func (n *node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, 
 	if errno != 0 {
 		return nil, 0, errno
 	}
-	if !n.s.addDir(d) {
+	if errno := n.s.addDir(d); errno != 0 {
 		d.close()
-		return nil, 0, syscall.EIO // torn down while the open was in flight
+		return nil, 0, errno // torn down while the open was in flight, or EMFILE
 	}
 	n.s.setOpendirFlags(ctx, fuseFlags)
 	return d, fuseFlags, 0

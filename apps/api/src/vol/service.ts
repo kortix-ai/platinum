@@ -394,12 +394,15 @@ export async function createVolume(orgId: string, opts: {
  * metadata service, which makes it on the first mount; there is no image,
  * no commit and no gateway.
  *
- * TODO(sharedfs): the file API, commits, tags, forks, sync and metering are
+ * Its history (commits, tags, restore, fork) is the metadata service's
+ * snapshots (vol/sharedfsHistory.ts). TODO(sharedfs): sync and metering are
  * block-volume paths; each refuses or skips a sharedfs volume until it has a
- * shared-volume counterpart (deletion must also wipe the metadata service's
- * keys and the volume's chunks).
+ * shared-volume counterpart. Deleting one drops its metadata in the
+ * background (vol/sharedfsDrop.ts), after which the chunk collector frees
+ * the chunks no other volume names.
  */
-async function createSharedfsVolume(orgId: string, name: string, temporary: boolean, author: Author, t0: number): Promise<VolumeRecord> {
+export async function createSharedfsVolume(orgId: string, name: string, temporary: boolean, author: Author, t0: number,
+  forkedFrom?: { volumeId: string; stamp: string }): Promise<VolumeRecord> {
   await assertCountQuota(db, orgId, { lock: false });
   if (!temporary) await assertNameFree(orgId, name);
   const id = newVolumeId();
@@ -413,6 +416,7 @@ async function createSharedfsVolume(orgId: string, name: string, temporary: bool
         sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: SYNC_MODE,
         region: PT_REGION || null, temporary, tempHeartbeatAt: temporary ? now : null,
         createdBy: author.userId ?? null, updatedAt: now, createMs: Date.now() - t0,
+        ...(forkedFrom ? { forkedFromVolumeId: forkedFrom.volumeId, forkedFromCommitId: forkedFrom.stamp || null } : {}),
       }).returning();
       return v as VolumeRecord;
     });
@@ -739,7 +743,11 @@ export type DeleteResult = { ok: true } | { busy: Array<typeof volumeMounts.$inf
 
 export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolean } = {}): Promise<DeleteResult> {
   const r = await deleteVolumeRow(vol, opts);
-  if ('ok' in r) void unpublishVolume(vol.id);
+  if ('ok' in r) {
+    void unpublishVolume(vol.id);
+    // its metadata, then its chunks: after the response (vol/sharedfsDrop.ts)
+    if (fsTypeOf(vol) === 'sharedfs') void import('./sharedfsDrop').then((m) => m.kickSharedfsDrop(vol.id));
+  }
   return r;
 }
 
@@ -795,7 +803,10 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
     if (busy.length) return { busy };
     const now = new Date();
     // DESTROY(volume-delete)
-    await tx.update(volumes).set({ deletedAt: now, state: 'deleted', updatedAt: now }).where(eq(volumes.id, vol.id));
+    // A shared volume's metadata is dropped after this returns
+    // (vol/sharedfsDrop.ts); deletion_completed_at marks it done.
+    await tx.update(volumes).set({ deletedAt: now, state: 'deleted', updatedAt: now,
+      ...(fsTypeOf(locked) === 'sharedfs' ? { deletionStartedAt: now } : {}) }).where(eq(volumes.id, vol.id));
     // A connected bucket goes with it: its keys are forgotten now, not when
     // the row is purged, and a run still going stops at its next progress
     // write. The rows themselves cascade with the volume's hard delete.

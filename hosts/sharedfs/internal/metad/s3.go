@@ -135,7 +135,11 @@ const emptySha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8
 // on each one (a held GET cost a cold 512 MiB read 10-30 s). The slow attempt is never cut, so a healthy request on a
 // congested uplink just finishes; at most s3HedgeMax hedges run at once,
 // so real congestion is not doubled into a storm.
-var s3Hedge, s3HedgeRead atomic.Int64 // ns
+//
+// A PUT a client's ack waits on (-durability s3) hedges after s3HedgeAck: an
+// fsync waits for its slowest chunk, and a 1 MiB PUT answers in ~60 ms (p99
+// ~0.5 s at 64 in flight), so a held one cost the fsync up to the full 10 s.
+var s3Hedge, s3HedgeRead, s3HedgeAck atomic.Int64 // ns
 
 const s3HedgeMax = 16
 
@@ -144,6 +148,7 @@ var s3HedgeSlots = make(chan struct{}, s3HedgeMax)
 func init() {
 	s3Hedge.Store(int64(10 * time.Second))
 	s3HedgeRead.Store(int64(time.Second))
+	s3HedgeAck.Store(int64(time.Second))
 }
 
 type s3Res struct {

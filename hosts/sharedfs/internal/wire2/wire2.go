@@ -38,6 +38,11 @@ const (
 	FCredOK byte = 30 // metad → client: Access (the session's scope now)
 )
 
+// CodeVolumeDeleted (ErrorMsg.Code, with FError): the volume was deleted.
+// A session to it is closed with it, and a hello for it is refused with it;
+// a client stops reconnecting and fails every call (client2: ENODEV).
+const CodeVolumeDeleted = "volume_deleted"
+
 // Cred: an in-band credential refresh.
 type Cred struct {
 	Cred string `json:"cred"`
@@ -126,10 +131,16 @@ type Inode struct {
 	Writer string `json:"-"`
 }
 
-// PatchEnt: chunk I of a patch publish is S ("" = hole).
+// PatchEnt: chunk I of a patch publish is S ("" = hole). In a merge
+// publish (Req.Merge) an entry with M set is a delta instead: chunk I of
+// the version current at commit, at the length the new size gives it, with
+// the byte ranges R (start, end pairs inside the chunk, ascending,
+// disjoint) replaced by the request's next bytes of Data.
 type PatchEnt struct {
-	I int    `json:"i"`
-	S string `json:"s"`
+	I int     `json:"i"`
+	S string  `json:"s"`
+	M bool    `json:"m,omitempty"`
+	R []int64 `json:"r,omitempty"`
 }
 
 type Dirent struct {
@@ -229,14 +240,38 @@ type Req struct {
 	// re-applies its changed chunks to that list and sends again.
 	BaseRoot string     `json:"br,omitempty"`
 	Patch    []PatchEnt `json:"pt,omitempty"`
-	Cursor   string     `json:"cur,omitempty"`
-	From     int        `json:"from,omitempty"`
+	// Merge publish (no BaseRoot, no BaseVer): Patch applies to the version
+	// current at commit, so it never conflicts with another writer's.
+	// Entries with S are whole chunks this writer wrote; delta entries (M)
+	// carry only the bytes it wrote (in Data, in entry order), laid over
+	// the current chunk by metad. The size becomes max(current size, Size).
+	// Mounts writing disjoint ranges of one chunk all keep their bytes, one
+	// round trip each. Older metads answer EINVAL (nothing done).
+	Merge  bool   `json:"mg,omitempty"`
+	Cursor string `json:"cur,omitempty"`
+	From   int    `json:"from,omitempty"`
 	// Leaves (getchunks): answer the names of the list's leaf blocks
 	// (clist.Fanout chunks each) instead of chunk names; empty for a
 	// version without a list tree. A client that holds an older list
 	// fetches only the leaves whose names changed.
 	Leaves bool `json:"lv,omitempty"`
 	Limit  int  `json:"lim,omitempty"`
+	// CTO (getattr): an open's close-to-open check. If the inode is inside
+	// a subtree another client holds a live lease on, metad recalls that
+	// lease (the holder flushes what it acknowledged, closes included)
+	// before it reads, as a write into the subtree would: a close the
+	// holder returned before this open is then visible. Older metads
+	// ignore it (a plain getattr).
+	CTO bool `json:"cto,omitempty"`
+	// Anc, HC1 (an open's getattr, with CTO): read hints. Anc is the
+	// inode's ancestor dirs as the client knows them (parent first, up to
+	// the root), HC1 the small chunk it expects the file to name. metad
+	// reads the lease rows and parent pointers of those dirs, the inode and
+	// that blob row in one round trip to its store instead of one per
+	// level; it still checks every pointer it follows, so a stale hint only
+	// costs the reads it saved. Older metads ignore them.
+	Anc []uint64 `json:"anc,omitempty"`
+	HC1 string   `json:"hc1,omitempty"`
 	// Done (ORenew): no request of this client epoch with an id below it
 	// will be sent again, so metad may trim their idempotency records
 	// (client2/opdone.go, metad TrimOps). 0 = not given (older clients).
@@ -263,6 +298,7 @@ const (
 	EISDIR    = 21
 	EINVAL    = 22
 	ENOSPC    = 28
+	ENOLCK    = 37 // OLock: the file holds as many lock entries as metad keeps for one
 	ENOTEMPTY = 39
 	EFBIG     = 27  // OAppend: not appendable at metad (see OAppend)
 	ESTALE    = 116 // publish with BaseVer != current Ver

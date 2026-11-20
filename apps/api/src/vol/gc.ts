@@ -1891,6 +1891,12 @@ export async function runReapers(): Promise<void> {
      WHERE v.id = j.volume_id AND v.deleted_at IS NOT NULL
        AND (j.state = 'pending' OR (j.state = 'failed' AND j.superseded_at IS NULL))`));
   await step('temp-volumes', reapTemporaryVolumes);
+  // Deleted shared volumes: their metadata dropped, so their chunks can be
+  // collected (vol/sharedfsDrop.ts). Retried until the service says dropped.
+  await step('sharedfs-drops', async () => {
+    const r = await (await import('./sharedfsDrop')).runSharedfsDrops();
+    if (r.dropped || r.retired || r.failed.length) console.log(`[sharedfs] drops: due=${r.due} dropped=${r.dropped} retired=${r.retired} dropping=${r.dropping} failed=${r.failed.length}`);
+  });
   await step('lost-hosts', async () => {
     const lost = await db.execute(sql`
       SELECT DISTINCT m.host_id FROM volume_mounts m JOIN hosts h ON h.id = m.host_id
@@ -2143,6 +2149,17 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt });
     const r = await runRetention();
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), failedCount: r.failed.length, failedVolumes: r.failed.slice(0, 50) });
+  });
+  // Shared volumes' history (vol/sharedfsHistory.ts): an automatic commit
+  // per changed volume, expiry by the same rules as block commits, history
+  // GC at most hourly. Only where this control plane reaches the shared
+  // volume service.
+  every(10 * 60_000, 'sharedfs-history', async () => {
+    if (!(await import('./sharedfsFiles')).sharedfsFilesConfigured()) return;
+    const r = await (await import('./sharedfsHistory')).runSharedfsRetention();
+    if (r.auto || r.expired || r.collected || r.failed.length) {
+      console.log(`[sharedfs] retention: volumes=${r.volumes} auto=${r.auto} expired=${r.expired} collected=${r.collected} failed=${r.failed.length}`);
+    }
   });
   every(10 * 60_000, 'sweep-bills', async () => {
     await retryPendingSweepBills().catch((e) => console.warn(`[vol-gc] pending sweep bills: ${e?.message ?? e}`));

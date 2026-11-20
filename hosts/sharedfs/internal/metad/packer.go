@@ -405,10 +405,15 @@ func allZero(b []byte) bool {
 	return true
 }
 
-// putRetry is a create-only PUT (412: already there), retried.
+// putRetry is a create-only PUT (412: already there), retried. With
+// -durability s3 a client's ack waits on it, so it hedges sooner.
 func (s *ChunkStore) putRetry(key string, body []byte, bodySha string) error {
+	hedge := &s3Hedge
+	if s.durability == "s3" {
+		hedge = &s3HedgeAck
+	}
 	for i := 0; ; i++ {
-		_, err := s.s3.putObject(key, body, bodySha, true)
+		_, err := s.s3.putObjectH(key, body, bodySha, true, hedge)
 		if err == nil {
 			return nil
 		}

@@ -183,5 +183,8 @@ func ioErrno(err error) syscall.Errno {
 	if errors.Is(err, syscall.ENOSPC) {
 		return syscall.ENOSPC
 	}
+	if errors.Is(err, syscall.EFBIG) || errors.Is(err, syscall.EINVAL) {
+		return err.(syscall.Errno)
+	}
 	return syscall.EIO
 }

@@ -91,6 +91,7 @@ type Server struct {
 	cfg    Config
 	kv     KV
 	chunks *ChunkStore
+	zeros  sync.Map // length -> name of a stored chunk of that many zeros (merge.go)
 
 	mu   sync.Mutex
 	vols map[string]*Volume
@@ -111,9 +112,11 @@ type Server struct {
 
 	lbc lbCache // list blocks by name (chunklist.go)
 
-	lastSweep   atomic.Pointer[sweepResult] // the scheduled S3 sweep's last run (sweep.go)
-	keys        *access.Keyring             // nil: no credential checked (access.go)
-	requireCred bool                        // -allow has "cred": a hello must carry one
+	lastSweep atomic.Pointer[sweepResult] // the scheduled S3 sweep's last run (sweep.go)
+	drops     dropRuns                    // drops this metad is running (drop.go)
+
+	keys        *access.Keyring // nil: no credential checked (access.go)
+	requireCred bool            // -allow has "cred": a hello must carry one
 }
 
 func New(cfg Config, kv KV) (*Server, error) {
@@ -173,6 +176,12 @@ func (s *Server) volumeOpt(name string, create, noHist bool) (*Volume, *wire2.In
 	if !validVolName(name) {
 		return nil, nil, errors.New("bad volume name")
 	}
+	// a deleted volume is never opened again (drop.go); one read per hello
+	if gone, err := volumeDropped(s.kv, s.cfg.Prefix, name); err != nil {
+		return nil, nil, fmt.Errorf("volume %s: %w", name, err)
+	} else if gone {
+		return nil, nil, fmt.Errorf("volume %s: %w", name, errVolumeDropped)
+	}
 	s.mu.Lock()
 	v := s.vols[name]
 	s.mu.Unlock()
@@ -201,6 +210,7 @@ func (s *Server) Serve(opsLn, httpLn net.Listener) {
 	s.lns = append(s.lns, opsLn)
 	go s.trashLoop()
 	go s.gcLoop()
+	go s.dropWatch()
 	if cm, ok := s.kv.(clockMarker); ok {
 		cm.StartClock(s.quit)
 	}
@@ -301,6 +311,9 @@ type srvStats struct {
 	mu         sync.Mutex
 	ops        map[string]*opStats
 	overwrites atomic.Int64
+	// delta chunks merge publishes computed (merge.go; premerge and attempts)
+	mergedChunks atomic.Int64
+	mergedInTxn  atomic.Int64 // of which inside a transaction (another writer changed the chunk after premerge)
 	// list blocks written (chunklist.go; counted per attempt)
 	lbWritten, lbBytes atomic.Int64
 	resyncs            atomic.Int64
@@ -399,7 +412,7 @@ func (s *Server) Stats() map[string]any {
 	s.mu.Unlock()
 	cs := s.chunks
 	out := map[string]any{
-		"ops": ops, "volumes": vols, "overwrites": s.stats.overwrites.Load(), "lb_written": s.stats.lbWritten.Load(), "lb_bytes": s.stats.lbBytes.Load(), "resyncs": s.stats.resyncs.Load(),
+		"ops": ops, "volumes": vols, "overwrites": s.stats.overwrites.Load(), "merged_chunks": s.stats.mergedChunks.Load(), "merged_in_txn": s.stats.mergedInTxn.Load(), "lb_written": s.stats.lbWritten.Load(), "lb_bytes": s.stats.lbBytes.Load(), "resyncs": s.stats.resyncs.Load(),
 		"conns": s.stats.conns.Load(), "mux_conns": s.stats.muxConns.Load(), "durability": cs.Durability(),
 		"recalls": s.stats.recalls.Load(), "recall_wait_us_total": s.stats.recallWaitUs.Load(), "recall_timeouts": s.stats.recallTimeouts.Load(), "recalls_shared": s.stats.recallShared.Load(), "recalls_gone": s.stats.recallGone.Load(), "recall_wait": s.stats.recallLat.pcts(), "reads": readStatsOut(), "batch_ops": s.stats.batchOps.Load(), "kv_retries": s.stats.kvRetries.Load(), "trash_reclaimed": s.stats.trashReclaimed.Load(), "trash_scans": s.stats.trashScans.Load(), "trash_claims": s.stats.trashClaims.Load(),
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(),
@@ -565,6 +578,7 @@ func (s *Server) httpHandler() http.Handler {
 	mux.HandleFunc("/debug/pprof/symbol", loop(pprof.Symbol))
 	mux.HandleFunc("/debug/pprof/trace", loop(pprof.Trace))
 	s.usageHTTP(mux)
+	s.dropHTTP(mux)
 	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.Stats()) })
 	return mux
 }

@@ -129,7 +129,7 @@ func (c *txc) leasesExist() bool {
 	}
 	if !c.nlRead {
 		c.nl = leInt(must(c.tx.SnapGet(c.k.nleases())))
-		if c.nl <= 0 {
+		if c.nl <= 0 && !c.ro {
 			c.tx.AddReadConflictKey(c.k.nleases())
 		}
 		c.nlRead = true
@@ -200,6 +200,13 @@ func (c *txc) fenceIno(ino uint64) error {
 // serialized before the holder's next batch, exactly like a read that ran a
 // moment earlier. Only writes change a leased subtree, so the holder's cache
 // stays authoritative.
+//
+// Except an open (getattr with Req.CTO): close-to-open says a close that
+// returned before the open is visible to it, and the holder returns a close
+// before its batch commits. So an open of a file inside another client's
+// live lease recalls that lease first (the holder flushes and releases), as
+// an NFS delegation is recalled by a conflicting open. The holder works on
+// in shared mode until it earns the lease again.
 
 // breakStale deletes an expired lease of another client because this
 // transaction is about to change its subtree (or lease over it).
@@ -458,7 +465,7 @@ func (v *Volume) DoL(cid, ep string, at []byte, r *wire2.ReqL) *wire2.RespL {
 		v.srv.stats.record(r.Op, time.Since(t0), 1, out.Errno)
 		return out
 	case wire2.OLease, wire2.ORenew, wire2.OUnlease, wire2.OBatch, wire2.OFork, wire2.OSnapshot, wire2.OSnapshots,
-		wire2.OLand, wire2.OLock, wire2.OUnlock:
+		wire2.OLand, wire2.OLock, wire2.OUnlock, wire2.OUnsnapshot, wire2.ORetain:
 		if at != nil && r.Op != wire2.OSnapshots {
 			return &wire2.RespL{Resp: wire2.Resp{ID: r.ID, Errno: wire2.EROFS, Detail: "time-travel session is read-only"}}
 		}
@@ -498,7 +505,15 @@ func (v *Volume) DoL(cid, ep string, at []byte, r *wire2.ReqL) *wire2.RespL {
 		case wire2.OFork:
 			out, attempts = v.fork(cid, ep, r)
 		case wire2.OSnapshot:
-			out, attempts = v.snapshot(r.Name)
+			if sat, err := parseStamp(r.AtStamp); err != nil {
+				out = &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: err.Error()}}
+			} else {
+				out, attempts = v.snapshotOpt(r.Name, r.SnapKind, sat, r.Replace)
+			}
+		case wire2.OUnsnapshot:
+			out, attempts = v.unsnapshot(r.Name)
+		case wire2.ORetain:
+			out, attempts = v.retain(r.Retain)
 		case wire2.OLand:
 			out, attempts = v.land(cid, ep, r)
 		case wire2.OLock:
@@ -709,6 +724,12 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 		if prev, ok := v.opDone.Load(sk); !ok || prev.(uint64) < done {
 			moved = true
 		}
+	}
+	if !moved && !v.holdsLocks(cid, ep) {
+		// nothing to extend or store: no second write transaction (on
+		// Postgres each is a commit under the volume's lock, twice per
+		// renew of every mount)
+		return resultL(r, err), n
 	}
 	_, _, _, lerr := v.srv.kv.UpdateHi(func(tx Tx) (any, error) {
 		now := time.Now().UnixNano()

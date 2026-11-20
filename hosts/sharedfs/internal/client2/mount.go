@@ -263,7 +263,8 @@ func (c *Client) Stats() map[string]any {
 	ni, nd, nf := len(c.inodes), len(c.dirs), len(c.files)
 	ev := map[string]int64{"inodes": c.bud.evictedInodes, "dirs": c.bud.evictedDirs, "lists": c.bud.evictedLists,
 		"dirents": int64(c.bud.dirents), "list_ents": int64(c.bud.listEnts), "max_inodes": int64(c.bud.maxInodes),
-		"max_dirents": int64(c.bud.maxDirents), "max_list_ents": int64(c.bud.maxListEnts)}
+		"max_dirents": int64(c.bud.maxDirents), "max_list_ents": int64(c.bud.maxListEnts),
+		"inline_stripped": c.bud.strippedInline, "max_inline": c.bud.maxInline}
 	c.mu.Unlock()
 	rd := map[string]int64{}
 	for i := range c.stats.rd {
@@ -276,15 +277,16 @@ func (c *Client) Stats() map[string]any {
 		"connected": c.k.connected(), "stamp": c.k.stamp.Load(),
 		"req_rtt_us_p50": r50, "req_rtt_us_p99": r99, "reqs": rn,
 		"publish_us_p50": p50, "publish_us_p99": p99, "publishes": pn,
-		"patches": c.stats.patches.Load(), "patch_stale": c.stats.patchStale.Load(), "leaves_reused": c.stats.leavesReused.Load(), "leaves_fetched": c.stats.leavesFetched.Load(),
+		"patches": c.stats.patches.Load(), "patch_stale": c.stats.patchStale.Load(), "merges": c.stats.merges.Load(), "fills": c.stats.fills.Load(), "leaves_reused": c.stats.leavesReused.Load(), "leaves_fetched": c.stats.leavesFetched.Load(),
 		"append_rounds": c.stats.appendRounds.Load(), "append_fallback": c.stats.appendFallback.Load(), "shed_retries": c.stats.shedRetries.Load(),
 		"apply_lag_us_p50": l50, "apply_lag_us_p99": l99, "events_remote": ln,
 		"events": c.stats.events.Load(), "events_late_skipped": c.stats.eventsLate.Load(), "chunk_fetches": c.stats.chunkFetch.Load(),
 		"bytes_fetched": c.st.bytesFetched.Load(), "bytes_sent": c.st.bytesSent.Load(),
 		"overwrites": c.stats.overwrites.Load(), "reconnects": c.stats.reconnects.Load(),
 		"resyncs": c.stats.resyncs.Load(), "keep_cache_opens": c.stats.keepCache.Load(),
-		"open_getattrs": c.stats.openGetattr.Load(),
-		"leases":        c.stats.leases.Load(), "releases": c.stats.releases.Load(), "recalls": c.stats.recalls.Load(), "trash_rotations": c.stats.trashRotations.Load(),
+		"open_getattrs":  c.stats.openGetattr.Load(),
+		"replaced_attrs": c.stats.replacedAttr.Load(),
+		"leases":         c.stats.leases.Load(), "releases": c.stats.releases.Load(), "recalls": c.stats.recalls.Load(), "trash_rotations": c.stats.trashRotations.Load(),
 		"local_ops": c.stats.localOps.Load(), "batches": c.stats.batches.Load(), "batch_fails": c.stats.batchFails.Load(),
 		"lost_ops_reported": c.stats.lostOps.Load(), "cancelled_ops": c.stats.cancelled.Load(),
 		"backpressure_waits": c.stats.backpressure.Load(), "batch_splits": c.stats.batchSplits.Load(), "shared_outside": c.stats.sharedOutside.Load(), "dropped_stale": c.stats.droppedStale.Load(),

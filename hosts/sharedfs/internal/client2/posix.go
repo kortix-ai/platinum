@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"hash/fnv"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -179,13 +180,7 @@ func (c *Client) dirNlink(ino uint64) uint32 {
 	if d == nil || !d.complete {
 		return 0
 	}
-	n := uint32(2)
-	for name, e := range d.ents {
-		if e.Type == "d" && !isTrashName(name) {
-			n++
-		}
-	}
-	return n
+	return uint32(2 + d.subdirs)
 }
 
 // ---------------- directory listing ----------------
@@ -630,30 +625,56 @@ func (h *handle) Allocate(ctx context.Context, off uint64, size uint64, mode uin
 		if mode&^fallocKeepSize == fallocPunchHole && mode&fallocKeepSize == 0 {
 			return syscall.EINVAL // punch must keep the size (as on Linux)
 		}
-		return fd.zeroRange(int64(off), int64(size), mode&fallocKeepSize == 0)
+		if off > math.MaxInt64 || size > math.MaxInt64-off {
+			return syscall.EFBIG
+		}
+		return fd.zeroRange(ctx, int64(off), int64(size), mode&fallocKeepSize == 0)
 	}
 	return syscall.EOPNOTSUPP
 }
 
-// zeroRange writes zeros over [off, off+n) (clipped to the size unless grow).
-func (fd *fileData) zeroRange(off, n int64, grow bool) syscall.Errno {
+// zeroRangeMax bounds the bytes one PUNCH_HOLE or ZERO_RANGE writes zeros
+// over. The zeros are written (and cached, and published) like data, so
+// without a bound one fallocate(2) of a few bytes from a guest made this
+// client write for as long as the range was large (a file truncated to
+// exabytes, which costs nothing): a request the guest cannot even cancel.
+// Past it the call answers EOPNOTSUPP, which callers of both modes take as
+// "write the zeros yourself" (many Linux file systems answer it).
+const zeroRangeMax = 1 << 30
+
+// zeroRange writes zeros over [off, off+n) (clipped to the size unless
+// grow). Zeros past the size are a truncate up, not writes.
+func (fd *fileData) zeroRange(ctx context.Context, off, n int64, grow bool) syscall.Errno {
 	fd.mu.Lock()
 	size := fd.size
 	fd.mu.Unlock()
 	end := off + n
-	if !grow && end > size {
-		end = size
+	wend := min(end, size) // zeros written; past the size a grow extends
+	if wend-off > zeroRangeMax {
+		return syscall.EOPNOTSUPP
 	}
-	if end <= off {
-		return 0
-	}
-	buf := make([]byte, min(end-off, cs))
-	for p := off; p < end; {
-		m := min(end-p, int64(len(buf)))
-		if _, err := fd.write(buf[:m], p); err != nil {
-			return ioErrno(err)
+	if wend > off {
+		buf := make([]byte, min(wend-off, cs))
+		for p := off; p < wend; {
+			if ctx.Err() != nil {
+				return syscall.EINTR
+			}
+			m := min(wend-p, int64(len(buf)))
+			if _, err := fd.write(buf[:m], p); err != nil {
+				return ioErrno(err)
+			}
+			p += m
 		}
-		p += m
+	}
+	if grow {
+		fd.mu.Lock()
+		cur := fd.size
+		fd.mu.Unlock()
+		if end > cur { // only ever extends (a write may have grown it meanwhile)
+			if err := fd.truncate(end); err != nil {
+				return ioErrno(err)
+			}
+		}
 	}
 	return 0
 }

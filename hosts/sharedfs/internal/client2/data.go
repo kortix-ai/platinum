@@ -1,6 +1,7 @@
 package client2
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	mrand "math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -61,6 +63,23 @@ type fileData struct {
 	// chunk it did not write whole. A rebase onto another writer's
 	// version of that chunk keeps its other bytes (mergeSpans).
 	spans map[int][]span
+	// unfilled: dirty chunks whose cache holds only the ranges this mount
+	// wrote (spans, and those of flights), not the rest of the chunk
+	// (merge.go)
+	unfilled map[int]bool
+	// wseq counts writes and truncates; wlast: the last one per dirty chunk
+	// (and when), so a publish out with fd.mu released can tell the chunks
+	// written again meanwhile (merge.go)
+	wseq  uint64
+	wlast map[int]wmark
+	// merge publishes out (fd.mu released), each with the ranges it
+	// carries, taken out of spans (merge.go)
+	flights   []*mflight
+	mergeCond *sync.Cond
+	bgRun     int // background merge publishers running (merge.go)
+	// known: chunks the cache holds as these names (whole chunks a merge
+	// publish sent), kept present when the list is next read (ensureShas)
+	known map[int]string
 	// grown: the size an unpublished truncate that only extended the file
 	// set (no sizeDirty: it is not a rewrite). A rebase keeps at least it.
 	grown     int64
@@ -79,6 +98,17 @@ type fileData struct {
 	// content, so its first publish commits before it returns (publish),
 	// even when a lease granted meanwhile acknowledges it
 	sharedNew bool
+	// unheld: a publish of it went into a lease queue, which takes a held
+	// create out of hold (lease.enqueue): a later close with nothing to
+	// publish has no create to release (unholdCreate) and takes no lock
+	unheld bool
+	// created: made by a create on this mount (node.Create), so it starts
+	// empty and its cache starts in memory (fh), as with "memfile"
+	created bool
+	// smallRead: the cache holds a small version adopted from metad (at
+	// most InlineMax bytes), so it starts in memory too (fh) and may go at
+	// a close (closeIdle)
+	smallRead bool
 	lost      bool // acknowledged ops on it were lost (loss.go): EIO until closed
 	path      string
 	// O_APPEND-only dirty data: published conditionally (BaseVer) and rebased
@@ -234,7 +264,31 @@ func (fd *fileData) closeIdle() {
 		df.Close() // an in-memory cache file holds no descriptor: it stays
 		fd.f = nil
 	}
+	fd.dropSmallRead()
 	fd.mu.Unlock()
+}
+
+// dropSmallRead forgets the in-memory copy of a small version read from
+// metad once nobody has the file open and the process's memory-file budget
+// is half used: a walk over many small files would otherwise pin it with
+// files read once, and every later one would go to disk. The next open's
+// check brings the bytes again (they ride along with the record). fd.mu
+// held.
+func (fd *fileData) dropSmallRead() {
+	m, ok := fd.f.(*memFile)
+	if !ok || !fd.smallRead || fd.created || memFileBytes.Load() < memFileBudget/2 {
+		return
+	}
+	if fd.opens > 0 || fd.writers > 0 || fd.isDirty() || len(fd.appendBuf) > 0 || fd.unk != nil ||
+		fd.pubRunning || fd.appending || fd.lost || len(fd.pre) > 0 || len(fd.inflight) > 0 {
+		return
+	}
+	m.Close()
+	fd.f, fd.smallRead = nil, false
+	fd.have, fd.ver, fd.size, fd.nbase, fd.baseInline = false, 0, 0, 0, false
+	fd.shas, fd.shasKnown, fd.oldShas = nil, false, nil
+	fd.leaves, fd.oldLeaves = nil, nil
+	fd.present, fd.spec = nil, nil
 }
 
 func (fd *fileData) isLost() bool {
@@ -350,6 +404,9 @@ func (fd *fileData) ensureCurrent() error {
 }
 
 func (fd *fileData) adopt(in *wire2.Inode) error {
+	if fd.f == nil && !fd.onDisk && in.Size > 0 && in.Size <= wire2.InlineMax {
+		fd.smallRead = true // its bytes never touch the local disk (memfile.go)
+	}
 	if in.NChunks == 0 && in.Size == 0 && fd.f == nil {
 		// empty: no cache file needed
 		fd.size = 0
@@ -451,10 +508,12 @@ func (fd *fileData) ensureShas() error {
 			continue
 		}
 		if i >= len(fd.shas) || i >= len(fd.oldShas) || fd.oldShas[i] != fd.shas[i] {
-			fd.present[i] = false
+			if s, ok := fd.known[i]; !ok || i >= len(fd.shas) || s != fd.shas[i] {
+				fd.present[i] = false
+			}
 		}
 	}
-	fd.oldShas, fd.oldLeaves = nil, nil
+	fd.oldShas, fd.oldLeaves, fd.known = nil, nil, nil
 	return nil
 }
 
@@ -615,11 +674,22 @@ func (fd *fileData) read(dest []byte, off int64) (int, error) {
 			end = fd.size
 		}
 		i0, i1 := int(off/cs), int((end-1)/cs)
-		var need []int
+		if fd.have && !fd.shasKnown && !fd.baseInline {
+			// a merge publish moved the version on: read as of it
+			if err := fd.ensureShas(); err != nil {
+				return 0, err
+			}
+		}
+		var need, unfilled []int
 		for i := i0; i <= i1; i++ {
 			if fd.absent(i) {
 				need = append(need, i)
+			} else if fd.unfilled[i] {
+				unfilled = append(unfilled, i)
 			}
+		}
+		if err := fd.fill(unfilled); err != nil {
+			return 0, err
 		}
 		if len(need) > 0 {
 			if err := fd.ensureShas(); err != nil {
@@ -694,7 +764,11 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 		}
 	}
 	fd.appendOnly, fd.appendBuf = false, nil
-	return fd.writeLocked(data, off)
+	n, err := fd.writeLockedL(data, off, true, fd.lazyOK())
+	if err == nil {
+		fd.kickMerge()
+	}
+	return n, err
 }
 
 // appendWrite: an O_APPEND write lands at our EOF (the kernel's offset may
@@ -702,6 +776,7 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 func (fd *fileData) appendWrite(data []byte) (int, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
+	fd.waitMerge()
 	if !fd.isDirty() {
 		// metad places the bytes (OAppend) and the round adopts its
 		// version: no need to fetch a newer version first (each remote
@@ -729,26 +804,51 @@ func (fd *fileData) writeLocked(data []byte, off int64) (int, error) {
 // writeLockedQ: counted = false re-applies bytes this mount already
 // counted against the quota (an append rebased onto a newer version).
 func (fd *fileData) writeLockedQ(data []byte, off int64, counted bool) (int, error) {
+	return fd.writeLockedL(data, off, counted, false)
+}
+
+// writeLockedL: lazy = a partial write into an uncached chunk does not fetch
+// the rest of it first; the chunk is unfilled (merge.go).
+func (fd *fileData) writeLockedL(data []byte, off int64, counted, lazy bool) (int, error) {
 	end := off + int64(len(data))
+	if counted && end > maxFileSize && end > fd.size {
+		return 0, syscall.EFBIG
+	}
 	if counted && end > fd.size {
 		if err := fd.c.consume(end - fd.size); err != nil {
 			return 0, err
 		}
 	}
 	i0, i1 := int(off/cs), int((end-1)/cs)
-	var need []int
+	w0 := i0 // first chunk this write dirties (zero-filled ones past EOF too)
+	if off > fd.size {
+		w0 = min(i0, int(fd.size/cs))
+	}
+	for i := w0; i <= i1; i++ {
+		if !fd.dirty[i] {
+			delete(fd.unfilled, i) // left from before its last publish
+		}
+	}
+	var need, later []int
 	// partially overwritten chunks keep the rest of their old bytes: a
 	// chunk is partial if the write leaves any of its bytes before off or
 	// between end and EOF (a write at a chunk's start that ends inside it
-	// is partial too)
+	// is partial too). Lazy: they are not fetched now (unfilled).
 	partial := func(i int) bool {
 		return off > int64(i)*cs || end < min(int64(i+1)*cs, fd.size)
 	}
+	add := func(i int) {
+		if lazy {
+			later = append(later, i)
+		} else {
+			need = append(need, i)
+		}
+	}
 	if fd.absent(i0) && partial(i0) {
-		need = append(need, i0)
+		add(i0)
 	}
 	if i1 != i0 && fd.absent(i1) && partial(i1) {
-		need = append(need, i1)
+		add(i1)
 	}
 	if off > fd.size && fd.size%cs != 0 {
 		if e := int(fd.size / cs); fd.absent(e) && e != i0 {
@@ -783,16 +883,50 @@ func (fd *fileData) writeLockedQ(data []byte, off int64, counted bool) (int, err
 	if end > fd.size {
 		fd.size = end
 	}
+	if len(later) > 0 && fd.unfilled == nil {
+		fd.unfilled = map[int]bool{}
+	}
+	for _, i := range later {
+		fd.unfilled[i] = true
+	}
+	for i := i0; i <= i1; i++ {
+		if fd.unfilled[i] && fd.spanFull(i) {
+			delete(fd.unfilled, i)
+		}
+	}
+	fd.noteWrite(w0, i1)
 	fd.growPresent()
 	fd.mtime = time.Now().UnixNano()
 	fd.wbAfterWrite(i0, i1, end)
 	return n, nil
 }
 
+// maxFileSize is the largest size a write or truncate of this mount makes
+// a file (EFBIG past it, as a local file system answers past its own).
+// Growing a file marks every chunk between the old and the new end, one
+// map entry each, before anything is written: without a ceiling a single
+// ftruncate(2) to exabytes (free on a volume whose quota is not set yet,
+// or while metad cannot be asked) took this process's memory, and every
+// guest of the host shares it. The volume's quota is the bound that
+// matters day to day; this one only keeps one call from being unbounded.
+const maxFileSize = 1 << 40
+
 func (fd *fileData) truncate(n int64) error {
+	if n < 0 {
+		return syscall.EINVAL // a size past 2^63 (SETATTR carries a uint64)
+	}
+	if n > maxFileSize {
+		fd.mu.Lock()
+		grows := n > fd.size
+		fd.mu.Unlock()
+		if grows {
+			return syscall.EFBIG
+		}
+	}
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	fd.waitAppend()
+	fd.waitMerge()
 	if !fd.isDirty() {
 		if err := fd.ensureCurrent(); err != nil {
 			return err
@@ -811,6 +945,17 @@ func (fd *fileData) truncateLocked(n int64) error {
 		if err := fd.c.consume(n - fd.size); err != nil {
 			return err
 		}
+	}
+	if n < fd.size && n%cs != 0 {
+		// a cut chunk keeps its bytes before n: those of the base too
+		if err := fd.fill([]int{int(n / cs)}); err != nil {
+			return err
+		}
+	}
+	if n < fd.size {
+		fd.noteWrite(int(n/cs), int((fd.size-1)/cs))
+	} else {
+		fd.noteWrite(int(fd.size/cs), int((n-1)/cs))
 	}
 	var need []int
 	if n < fd.size && n%cs != 0 && fd.absent(int(n/cs)) {
@@ -849,6 +994,7 @@ func (fd *fileData) truncateLocked(n int64) error {
 				delete(fd.dirty, i)
 				delete(fd.holes, i)
 				delete(fd.spans, i)
+				delete(fd.unfilled, i)
 			}
 		}
 		if n%cs != 0 {
@@ -1142,10 +1288,19 @@ func (fd *fileData) keepPending(rest []byte) {
 // publishLocked: publish with fd.mu held: conditional publish + rebase for
 // O_APPEND data, last publish wins otherwise.
 func (fd *fileData) publishLocked() syscall.Errno {
+	fd.waitMerge()
 	if fd.unk != nil {
 		if errno := fd.resolveUnknown(); errno != 0 {
 			return errno
 		}
+	}
+	if fd.isDirty() && fd.mergeOK() {
+		return fd.publishMerge()
+	}
+	// the classic publish hashes whole chunks: complete the unfilled ones
+	if err := fd.fillAll(); err != nil {
+		fd.c.logf("publish ino=%d: fill: %v", fd.ino, err)
+		return syscall.EIO
 	}
 	for try := 0; ; try++ {
 		errno := fd.publishOnce()
@@ -1449,17 +1604,34 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 	return nil
 }
 
+// dropGone: metad answered that the inode is gone (another mount unlinked
+// it or renamed a file over it after this open; this mount's stream has not
+// said so yet). As on a local file system, what was written to a file with
+// no name left goes with its last close: not an error of the close. The
+// same as the unlink event would have made it (gone). fd.mu held.
+func (fd *fileData) dropGone(r *wire2.Resp) syscall.Errno {
+	fd.c.vlogf("publish ino=%d: gone at metad: %s (unpublished data dropped)", fd.ino, detail(r))
+	fd.gone = true
+	fd.dirty, fd.sizeDirty = map[int]bool{}, false
+	fd.c.unholdCreate(fd.ino)
+	return 0
+}
+
 func (fd *fileData) publishOnce() syscall.Errno {
 	if fd.lost {
 		return syscall.EIO
 	}
 	if !fd.isDirty() {
-		fd.c.unholdCreate(fd.ino) // closed with nothing to publish
+		if !fd.unheld {
+			fd.c.unholdCreate(fd.ino) // closed with nothing to publish
+		}
 		return 0
 	}
 	if fd.gone {
 		fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
-		fd.c.unholdCreate(fd.ino)
+		if !fd.unheld {
+			fd.c.unholdCreate(fd.ino)
+		}
 		return 0
 	}
 	defer track("c:publish").done()
@@ -1505,18 +1677,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		}
 		shas = make([]string, n)
 		var fresh []int
-		bp := cfrBufs.Get().(*[]byte) // 1 MiB scratch, reused (it only feeds sha + copies)
-		defer cfrBufs.Put(bp)
-		buf := *bp
-		// Under a lease the upload runs in the background from an in-memory
-		// snapshot (≤64 MiB of fresh chunks); the batch carrying this publish
-		// waits for it before it is sent. Otherwise upload synchronously.
-		async := c.leaseFor(c.parentOf(fd.ino)) != nil
-		var snap map[string][]byte
-		var snapBytes int64
-		if async {
-			snap = map[string][]byte{}
-		}
+		var freshBytes int64
 		for i := 0; i < n; i++ {
 			if !fd.dirty[i] && !fd.baseInline && i < len(fd.shas) {
 				shas[i] = fd.shas[i]
@@ -1531,23 +1692,18 @@ func (fd *fileData) publishOnce() syscall.Errno {
 					return syscall.EIO
 				}
 			}
-			ln := cs
-			if rem := fd.size - int64(i)*cs; rem < ln {
-				ln = rem
-			}
-			if _, err := fd.fh().ReadAt(buf[:ln], int64(i)*cs); err != nil && err != io.EOF {
-				return syscall.EIO
-			}
-			shas[i] = shaHexB(buf[:ln])
 			fresh = append(fresh, i)
-			if snap != nil {
-				if snapBytes+ln > 64<<20 {
-					snap = nil // too big to hold: synchronous upload below
-				} else {
-					snap[shas[i]] = append([]byte(nil), buf[:ln]...)
-					snapBytes += ln
-				}
-			}
+			freshBytes += min(cs, fd.size-int64(i)*cs)
+		}
+		// Under a lease the upload runs in the background from an in-memory
+		// snapshot (≤64 MiB of fresh chunks); the batch carrying this publish
+		// waits for it before it is sent. Otherwise upload synchronously.
+		var snap map[string][]byte
+		if freshBytes <= 64<<20 && c.leaseFor(c.parentOf(fd.ino)) != nil {
+			snap = map[string][]byte{}
+		}
+		if err := fd.hashChunks(shas, fresh, snap); err != nil {
+			return syscall.EIO
 		}
 		if len(fresh) > 0 && snap != nil {
 			upload = c.uploadAsync(snap)
@@ -1581,14 +1737,27 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	var in *wire2.Inode
 	var handled bool
 	var lerr syscall.Errno
-	if !c.multiLinked(req.Ino) {
-		in, handled, lerr = c.leasedPublish(req, upload)
+	in, handled, lerr = c.leasedPublish(req, upload) // not handled when multi-linked
+	if handled && lerr == syscall.ENOENT {
+		// the inode is not in this mount's cache: an event of another
+		// mount's unlink or rename over it was applied while this close
+		// waited (its dropFile marks fd gone after us), or the cache let it
+		// go. Gone at metad too: as below, its data goes with the file.
+		// Still there: publish it in shared mode (after the lease's queue).
+		r, errno := c.call(wire2.Req{Op: wire2.OGetattr, Ino: fd.ino})
+		if errno == syscall.ENOENT && r != nil {
+			return fd.dropGone(r)
+		}
+		if errno == 0 {
+			handled = false
+		}
 	}
 	switch {
 	case handled && lerr != 0:
 		return lerr // not applied (e.g. ETIMEDOUT on a fenced lease): data stays dirty
 	case handled:
 		r = &wire2.Resp{Inode: in}
+		fd.unheld = true
 	default:
 		if upload != nil { // the lease went away meanwhile: shared mode needs the chunks first
 			select {
@@ -1638,6 +1807,9 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		c.vlogf("publish ino=%d stale: %s (size %d)", fd.ino, detail(r), fd.size)
 		return errno
 	}
+	if errno == syscall.ENOENT && r != nil {
+		return fd.dropGone(r)
+	}
 	if errno != 0 {
 		c.logf("publish ino=%d size=%d: errno %d %s", fd.ino, fd.size, errno, detail(r))
 		return errno
@@ -1672,6 +1844,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	}
 	fd.present = np
 	fd.dirty, fd.holes, fd.spans = map[int]bool{}, nil, nil
+	fd.unfilled, fd.wlast = nil, nil
 	fd.sizeDirty, fd.grown = false, 0
 	fd.appendOnly, fd.appendBuf = false, nil
 	fd.mtime = 0
@@ -1694,10 +1867,55 @@ func detail(r *wire2.Resp) string {
 	return r.Detail
 }
 
+// hashChunks names chunks idx of the cache file into shas, on up to
+// hashWidth cores (a 1 GiB fsync spent ~0.5 s hashing on one), and copies
+// each into snap when snap is not nil. fd.mu held: nothing writes the file.
+func (fd *fileData) hashChunks(shas []string, idx []int, snap map[string][]byte) error {
+	f := fd.fh()
+	var next atomic.Int64
+	var mu sync.Mutex
+	var first error
+	var wg sync.WaitGroup
+	for w := 0; w < min(hashWidth, len(idx)); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bp := cfrBufs.Get().(*[]byte) // 1 MiB scratch (it only feeds sha + copies)
+			defer cfrBufs.Put(bp)
+			for {
+				k := int(next.Add(1) - 1)
+				if k >= len(idx) {
+					return
+				}
+				i := idx[k]
+				buf := (*bp)[:min(cs, fd.size-int64(i)*cs)]
+				if _, err := f.ReadAt(buf, int64(i)*cs); err != nil && err != io.EOF {
+					mu.Lock()
+					first = cmp.Or(first, err)
+					mu.Unlock()
+					return
+				}
+				shas[i] = shaHexB(buf)
+				if snap != nil {
+					cp := append([]byte(nil), buf...)
+					mu.Lock()
+					snap[shas[i]] = cp
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return first
+}
+
+// hashWidth: cores one publish hashes on.
+var hashWidth = min(runtime.GOMAXPROCS(0), 8)
+
 // putMax bounds one chunk PUT inside a progress-bounded upload.
 func putMax(c *Client) time.Duration { return 4 * c.cfg.ReqTimeout }
 
-// upload PUTs the chunks metad lacks (8-wide), re-reading them from the file.
+// upload PUTs the chunks metad lacks (putWidth wide), re-reading them from the file.
 //
 // Each missing-check (4096 names) has its own ReqTimeout; the PUTs share a
 // progress deadline (progressCtx), never one for the whole upload: a PUT
@@ -1728,7 +1946,7 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 	var wg sync.WaitGroup
 	var emu sync.Mutex
 	var first error
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, putWidth)
 	for _, i := range idx {
 		if !need[shas[i]] {
 			continue

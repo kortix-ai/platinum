@@ -39,7 +39,24 @@ func TestDecodeReqLMatchesJSON(t *testing.T) {
 			t.Fatalf("mismatch on %s:\n%+v\n%+v", js, a, b)
 		}
 	}
-	for _, js := range []string{`{"id":1,"op":"batch","OPS":[]}`, `{"id":-1}`, `{"id":1.5}`, `{"ops":[{"n":"a\u0041"}]}`,
+	for n := 0; n < 200; n++ { // an open's check (getattr with its read hints)
+		in := wire2.ReqL{Req: wire2.Req{ID: r.Uint64(), Op: wire2.OGetattr, Ino: r.Uint64() >> 1, CTO: r.Intn(2) == 0, Dl: r.Int63()}, RB: r.Intn(2) == 0}
+		for i := r.Intn(6); i > 0; i-- {
+			in.Anc = append(in.Anc, r.Uint64()>>uint(r.Intn(64)))
+		}
+		if r.Intn(2) == 0 {
+			in.HC1 = "be446731854b6bc9b441c68e4bae73f0edee22c33dba65e7f860228cba3c85b3"
+		}
+		js, _ := json.Marshal(in)
+		var a, b wire2.ReqL
+		ea := json.Unmarshal(js, &a)
+		eb := decodeReqL(js, &b)
+		if (ea == nil) != (eb == nil) || !reflect.DeepEqual(a, b) {
+			t.Fatalf("mismatch on %s:\n%+v\n%+v", js, a, b)
+		}
+	}
+	for _, js := range []string{`{"anc":[]}`, `{"anc":null}`, `{"anc":[1,-2]}`, `{"anc":[1.5]}`, `{"cto":1}`, `{"rb":true,"cto":false}`,
+		`{"id":1,"op":"batch","OPS":[]}`, `{"id":-1}`, `{"id":1.5}`, `{"ops":[{"n":"a\u0041"}]}`,
 		`{"ops":null,"c":null}`, `{"x":true,"lm":"a"}`, `{}`, `{"id":1}  `, `{"id":1} x`, `[]`, `{"ops":[{"c":["a","b"]}]}`} {
 		var a, b wire2.ReqL
 		ea := json.Unmarshal([]byte(js), &a)

@@ -102,6 +102,83 @@ func TestFileAPICredentials(t *testing.T) {
 	}
 }
 
+// doFork: POST /fork of vol into child with a fork credential (ForkHeader)
+// and, when one is given, a one-volume credential next to it.
+func (r *rig) doFork(vol, child, forkCred, cred string) resp {
+	r.t.Helper()
+	req, _ := http.NewRequest("POST", r.srv.URL+"/v1/volumes/"+vol+"/fork?"+url.Values{"child": {child}}.Encode(), nil)
+	if forkCred != "" {
+		req.Header.Set(ForkHeader, forkCred)
+	}
+	if cred != "" {
+		req.Header.Set("X-Sfs-Access", cred)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	return resp{res.StatusCode, b, res.Header}
+}
+
+// A fork where metad and the file API require credentials: the control
+// plane's fork credential (source read, new volume written) is what admits it.
+func TestFileAPIForkCredential(t *testing.T) {
+	r, keys := credRig(t)
+	if x := r.doCred("PUT", "va", "file", url.Values{"path": {"/a.txt"}}, []byte("hello"), keys.Mint(CPHost, "va", access.RW, time.Minute)); x.status != 201 {
+		t.Fatalf("put: %d %s", x.status, x.body)
+	}
+	ab := keys.MintFork(CPHost, "va", "vb", time.Minute)
+
+	// the one-volume credential, either mode, does not fork
+	for _, c := range []string{keys.Mint(CPHost, "va", access.RW, time.Minute), keys.Mint(CPHost, "va", access.RO, time.Minute)} {
+		if x := r.doFork("va", "vb", "", c); x.status != 401 {
+			t.Fatalf("one-volume credential forked: %d %s", x.status, x.body)
+		}
+	}
+	// a credential for A plus B: not from C, not into C, not a host's
+	if x := r.doFork("vc", "vb", ab, ""); x.status != 403 {
+		t.Fatalf("fork from C: %d %s", x.status, x.body)
+	}
+	if x := r.doFork("va", "vc", ab, ""); x.status != 403 {
+		t.Fatalf("fork into C: %d %s", x.status, x.body)
+	}
+	if x := r.doFork("va", "vb", keys.MintFork("h1", "va", "vb", time.Minute), ""); x.status != 403 {
+		t.Fatalf("a host's fork credential: %d %s", x.status, x.body)
+	}
+	// expired
+	now := time.Now()
+	expired := keys.Sign(access.Claims{Host: CPHost, Vol: "vb", Src: "va", Mode: access.RW, Iat: now.Add(-time.Hour).Unix(), Exp: now.Add(-time.Minute).Unix(), Nonce: "x"})
+	if x := r.doFork("va", "vb", expired, ""); x.status != 401 {
+		t.Fatalf("expired fork credential: %d %s", x.status, x.body)
+	}
+	// a fork credential is good for nothing but the fork
+	if x := r.doCred("PUT", "vb", "file", url.Values{"path": {"/b.txt"}}, []byte("b"), ab); x.status != 403 {
+		t.Fatalf("a fork credential wrote: %d %s", x.status, x.body)
+	}
+	if x := r.doCred("GET", "va", "list", url.Values{"path": {"/"}}, nil, ab); x.status != 403 {
+		t.Fatalf("a fork credential listed: %d %s", x.status, x.body)
+	}
+
+	// the fork, with the one-volume credential next to it as the control
+	// plane sends it
+	if x := r.doFork("va", "vb", ab, keys.Mint(CPHost, "va", access.RW, time.Minute)); x.status != 201 {
+		t.Fatalf("fork: %d %s", x.status, x.body)
+	}
+	x := r.doCred("GET", "vb", "read", url.Values{"path": {"/a.txt"}}, nil, keys.Mint(CPHost, "vb", access.RO, time.Minute))
+	if x.status != 200 || string(x.body) != "hello" {
+		t.Fatalf("read the fork: %d %s", x.status, x.body)
+	}
+	if x := r.doCred("PUT", "vb", "file", url.Values{"path": {"/b.txt"}}, []byte("b"), keys.Mint(CPHost, "vb", access.RW, time.Minute)); x.status != 201 {
+		t.Fatalf("write the fork: %d %s", x.status, x.body)
+	}
+	// a fork of a volume never written: an empty root
+	if x := r.doFork("vnew", "vnew-fork", keys.MintFork(CPHost, "vnew", "vnew-fork", time.Minute), ""); x.status != 201 {
+		t.Fatalf("fork of an empty volume: %d %s", x.status, x.body)
+	}
+}
+
 // A host mount with a credential source: refused without one, and renewed
 // in band across the first credential's expiry.
 func TestMountCredentialRefresh(t *testing.T) {

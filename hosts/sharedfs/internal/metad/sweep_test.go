@@ -254,3 +254,52 @@ func TestSweepRehomesLooseChunks(t *testing.T) {
 		t.Fatalf("read after rehome: %v", err)
 	}
 }
+
+// The sweep keeps what a retained snapshot reads after the head moved on,
+// and what another volume shares with a dropped one; a chunk only the
+// dropped volume named is marked and deleted.
+func TestSweepKeepsHistoryFreesDropped(t *testing.T) {
+	fastDrop(t)
+	e, f := s3Env(t)
+	pub := func(c *tc, name string, b []byte, sha string) {
+		in := c.look(root, name)
+		if in == nil {
+			in = c.ok(create(root, name)).Inode
+		}
+		c.ok(wire2.Req{Op: wire2.OPublish, Ino: in.Ino, Size: int64(len(b)), Chunks: []string{sha}})
+	}
+	h := e.dial("h", "H", false, "")
+	old, cur, shared, onlyX := randChunk(300<<10), randChunk(310<<10), randChunk(320<<10), randChunk(330<<10)
+	so, sc, ss, sx := e.stored(old), e.stored(cur), e.stored(shared), e.stored(onlyX)
+	pub(h, "f", old, so)
+	if r := h.snap("s", wire2.SnapAPI, "", false); r.Errno != 0 {
+		t.Fatal(r.Detail)
+	}
+	pub(h, "f", cur, sc) // the head moves on: only the snapshot reads old
+	pub(h, "g", shared, ss)
+	x := e.dial("x", "X", false, "")
+	pub(x, "g", shared, ss)
+	pub(x, "y", onlyX, sx)
+	x.nc.Close()
+	if res, err := e.s.Drop("x", 0); err != nil || res.State != DropDropped {
+		t.Fatalf("drop x: %+v %v", res, err)
+	}
+	now := time.Now().Add(72 * time.Hour)
+	st := e.sweep(now, nil)
+	if st.FromHistory == 0 || st.Marked != 1 {
+		t.Fatalf("first run marks only the dropped volume's own chunk: %+v", st)
+	}
+	st = e.sweep(now.Add(2*time.Minute), nil)
+	if st.Deleted != 1 || e.recipeIn(f, sx) {
+		t.Fatalf("the dropped volume's own chunk is not deleted: %+v", st)
+	}
+	for _, s := range []string{so, sc, ss} {
+		if !e.recipeIn(f, s) {
+			t.Fatalf("chunk %.12s a volume still reads was deleted: %+v", s, st)
+		}
+	}
+	e.s.chunks.DropCache(true)
+	if got, err := e.s.chunks.GetRaw(so); err != nil || !bytes.Equal(got, old) {
+		t.Fatalf("snapshot's chunk after the sweeps: %v", err)
+	}
+}

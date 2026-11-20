@@ -510,10 +510,19 @@ func (v *Volume) fork(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: err.Error()}}, 0
 	}
 	res, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
+		// a source being dropped takes no new fork (drop.go): read here, so a
+		// fork either commits before the drop's mark (and the drop sees its
+		// pin) or is refused
+		if must(tx.Get(dropKey(v.srv.cfg.Prefix, v.name))) != nil {
+			return nil, fail(wire2.ENOENT, "volume %s deleted", v.name)
+		}
 		if _, err := volKeysTx(tx, v.srv.cfg.Prefix, child, false); err == nil {
 			return nil, fail(wire2.EEXIST, "volume %s exists", child)
 		}
 		ck, err := volKeysTx(tx, v.srv.cfg.Prefix, child, true)
+		if errors.Is(err, errVolumeDropped) {
+			return nil, fail(wire2.EEXIST, "volume %s was deleted; its name is not reused", child)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -571,37 +580,11 @@ func (v *Volume) fork(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 }
 
 func (v *Volume) snapshot(name string) (*wire2.RespL, int) {
-	if !v.mvcc {
-		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: "volume predates MVCC"}}, 0
-	}
-	if name == "" || len(name) > 200 {
-		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: "bad snapshot name"}}, 0
-	}
-	_, stamp, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
-		if must(tx.Get(v.k.snap(name))) != nil {
-			return nil, fail(wire2.EEXIST, "snapshot %s exists", name)
-		}
-		tx.SetVersionstampedValue(v.k.snap(name), make([]byte, stampLen), 0)
-		return &wire2.RespL{}, nil
-	})
-	if err != nil {
-		return resultL(nil, err), n
-	}
-	return &wire2.RespL{Resp: wire2.Resp{Stamp: stampHex(stamp)}}, n
+	return v.snapshotOpt(name, "", nil, false)
 }
 
 func (v *Volume) snapshots() ([]wire2.Snap, error) {
-	r, err := v.srv.kv.Read(func(tx Tx) (any, error) {
-		pre := cat(v.k.p, pack("snap"))
-		b, e := prefixRange(pre)
-		var out []wire2.Snap
-		for _, kv := range mustRange(tx.GetRange(b, e, 0)) {
-			if n, _, err := decodeStr(kv.Key[len(pre):]); err == nil {
-				out = append(out, wire2.Snap{Name: n, Stamp: stampHex(kv.Value)})
-			}
-		}
-		return out, nil
-	})
+	r, err := v.srv.kv.Read(func(tx Tx) (any, error) { return readSnaps(tx, v.k), nil })
 	if err != nil {
 		return nil, err
 	}
