@@ -114,6 +114,9 @@ test('invalidateSbx sweeps by id across org buckets, never a single guessed key'
   const body = fn.slice(0, fn.indexOf('\n}'));
   expect(body).toContain('endsWith');
   expect(body).toContain('sbxCache.delete');
+  // The preview proxy's route too (previewRouteCache.ts): a lifecycle write
+  // that left it would sign the old state into the next preview's route hint.
+  expect(body).toContain('forgetPreviewRoute(id);');
 });
 
 test('the exec route still reads through the cache', () => {

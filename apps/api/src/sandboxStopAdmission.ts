@@ -3,6 +3,7 @@ import { sandboxes, hostCommands } from './db/schema';
 import { policyFor, stopVisibilityTimeoutSql } from './hostCommandPolicy';
 import { ulid } from 'ulid';
 import { wakeHost } from './commandWake';
+import { forgetPreviewRoute } from './previewRouteCache';
 
 type StopState = 'running' | 'starting';
 
@@ -64,6 +65,12 @@ export async function claimAndEnqueueSandboxStop(
     RETURNING id
   `) as Array<{ id: string }>;
   const inserted = rows[0]?.id ?? null;
-  if (inserted) wakeHost(args.hostId);
+  if (inserted) {
+    // The row says `stopping` from here on, so this process stops signing
+    // `running` route hints for it at once, not up to a second later
+    // (previewRouteCache.ts). Every stop path claims here.
+    forgetPreviewRoute(args.sandboxId);
+    wakeHost(args.hostId);
+  }
   return inserted;
 }

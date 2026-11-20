@@ -13,14 +13,19 @@ const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock'
 // The complete tool set by group (current scope).
 const READ = ['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list', 'template_list',
   'secret_list', 'secret_get', 'sandbox_secrets_list',
-  'volume_list', 'volume_ls', 'volume_read', 'volume_history'];
-const EXEC = ['run_command', 'run_code'];
+  'volume_list', 'volume_ls', 'volume_read', 'volume_history',
+  'browser_list', 'browser_get'];
+const EXEC = ['run_command', 'run_code',
+  'browser_pause', 'browser_resume', 'browser_navigate', 'browser_read_page', 'browser_screenshot',
+  'browser_click', 'browser_type', 'browser_press_key', 'browser_evaluate', 'browser_wait_for',
+  'browser_tab_list', 'browser_tab_new', 'browser_tab_switch', 'browser_tab_close'];
 const WRITE = ['fs_write', 'fs_mkdir', 'fs_delete',
   'volume_write', 'volume_remove', 'volume_move', 'sandbox_volume_commit', 'sandbox_volume_pull'];
 const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
   'sandbox_unexpose', 'sandbox_revoke_exposure', 'sandbox_set_egress',
   'secret_bind', 'secret_unbind', 'secret_delete',
-  'volume_create', 'volume_delete', 'volume_restore', 'volume_fork'];
+  'volume_create', 'volume_delete', 'volume_restore', 'volume_fork',
+  'browser_create', 'browser_delete'];
 
 describe('T1 permission defaults', () => {
   it('T1.1 default (no opts) registers exactly read+exec+write — manage ABSENT', async () => {

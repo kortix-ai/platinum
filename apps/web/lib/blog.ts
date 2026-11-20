@@ -33,7 +33,7 @@ export function publishedPosts<E extends BlogEntryLike>(entries: readonly E[]): 
       throw new Error(`blog: "${file}" is not a post file name: use apps/web/blog/<slug>.md, slug = lowercase words joined by "-"`);
     }
     const meta: BlogFrontmatter = {
-      title: entry.title, description: entry.description, date: entry.date, author: entry.author, tags: entry.tags,
+      title: entry.title, description: entry.description, date: entry.date, updated: entry.updated, author: entry.author, tags: entry.tags,
       image: entry.image, imageAlt: entry.imageAlt, draft: entry.draft === true,
     };
     return { ...meta, slug, url: blogPostPath(slug), entry };
@@ -48,6 +48,13 @@ export function requirePosts<P>(posts: readonly P[]): readonly P[] {
   if (posts.length === 0) notFound();
   return posts;
 }
+
+/** The day the post last changed: its `updated` day, else its publication day. */
+export const lastModified = (post: Pick<BlogFrontmatter, 'date' | 'updated'>) => post.updated ?? post.date;
+
+/** The "Updated" day a post shows beside its date: only a refresh later than the publication day. */
+export const shownUpdate = (post: Pick<BlogFrontmatter, 'date' | 'updated'>) =>
+  post.updated && post.updated > post.date ? post.updated : undefined;
 
 /** Static params for /blog/[slug] (with dynamicParams = false, no post = every slug is 404). */
 export const blogParams = (posts: readonly BlogPost[]) => posts.map((p) => ({ slug: p.slug }));
@@ -106,6 +113,7 @@ export function blogPostMetadata(post: BlogPost, origin: string): Metadata {
       description: post.description,
       url: canonical,
       publishedTime: post.date,
+      modifiedTime: lastModified(post),
       authors: [post.author],
       tags: post.tags,
       images: [image],
@@ -132,7 +140,7 @@ export function blogPostJsonLd(post: BlogPost, origin: string) {
     headline: post.title,
     description: post.description,
     datePublished: post.date,
-    dateModified: post.date,
+    dateModified: lastModified(post),
     author: { '@type': 'Person', name: post.author },
     publisher: ORG(origin),
     mainEntityOfPage: { '@type': 'WebPage', '@id': url },
@@ -171,8 +179,8 @@ export const jsonLdScript = (data: unknown) => JSON.stringify(data).replace(/</g
 export function blogSitemapEntries(posts: readonly BlogPost[], origin: string): MetadataRoute.Sitemap {
   if (posts.length === 0) return [];
   return [
-    { url: abs(origin, BLOG_PATH), lastModified: posts[0].date, priority: 0.6, changeFrequency: 'weekly' },
-    ...posts.map((p) => ({ url: abs(origin, p.url), lastModified: p.date, priority: 0.6, changeFrequency: 'monthly' as const })),
+    { url: abs(origin, BLOG_PATH), lastModified: posts.map(lastModified).sort().at(-1), priority: 0.6, changeFrequency: 'weekly' },
+    ...posts.map((p) => ({ url: abs(origin, p.url), lastModified: lastModified(p), priority: 0.6, changeFrequency: 'monthly' as const })),
   ];
 }
 
@@ -186,7 +194,8 @@ export function blogLlmsLines(posts: readonly BlogPost[], origin: string): strin
 export function blogPostMarkdown(post: BlogPost, raw: string): string {
   const tags = post.tags.length ? ` · ${post.tags.join(', ')}` : '';
   const body = stripFrontmatter(raw).trimStart();
-  return `# ${post.title}\n${post.description}\nURL: ${post.url}\nPublished ${post.date} by ${post.author}${tags}\n\n${body}`;
+  const updated = shownUpdate(post) ? `, updated ${post.updated}` : '';
+  return `# ${post.title}\n${post.description}\nURL: ${post.url}\nPublished ${post.date}${updated} by ${post.author}${tags}\n\n${body}`;
 }
 
 const xml = (s: string) =>

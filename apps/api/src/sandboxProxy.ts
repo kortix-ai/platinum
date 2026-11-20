@@ -53,6 +53,7 @@ import { hosts as hostsT } from './db/schema';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
+import { cacheRoute, forgetPreviewRoute, forgottenSince, routeCache, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
@@ -174,6 +175,7 @@ async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow 
 
 async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | undefined): Promise<RouteQueryResult> {
   const now = Date.now();
+  const readSeq = routeReadSeq();
   // LIMIT 2, not 1, so an ambiguous slug is DETECTABLE rather than silently
   // resolved. `apps` is unique on (org_id, slug) — per-org, not global (see
   // apps/schema.ts `apps_org_slug_uniq`) — but this hostname carries no org, so
@@ -227,7 +229,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
   // just an outage.
   if (rows.length > 1 && (rows[0] as any).app_org_id !== (rows[1] as any).app_org_id) {
     console.error(`[app-route] REFUSING ambiguous slug ${JSON.stringify(slug)} — claimed by multiple orgs; routing nowhere until it is resolved`);
-    cacheRoute(key, { row: null, until: now + ROUTE_CACHE_TTL_MS });
+    cacheRoute(key, { row: null, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
     return { row: null, miss: false };
   }
   const r = rows[0] as any;
@@ -243,7 +245,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
     deleted: !!r.deleted_at,
     autoResume: r.auto_resume !== false,
   } : null;
-  cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS });
+  cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
   return { row, miss: !r };
 }
 
@@ -268,9 +270,9 @@ type RouteRow = {
   // stopped? Forwarded in the route hint; the CP's /resume enforces it too.
   autoResume: boolean;
 };
-type RouteCacheEntry = { row: RouteRow | null; until: number };
-const routeCache = new Map<string, RouteCacheEntry>();
-export const ROUTE_CACHE_TTL_MS = 1000;
+// The cache, and how a lifecycle write drops a sandbox from it: previewRouteCache.ts.
+type RouteCacheEntry = CacheEntry<RouteRow>;
+export { ROUTE_CACHE_TTL_MS, ROUTE_CACHE_MAX_ENTRIES };
 
 // What users get from each host edge (edgeFailureWatch.ts, kortix-ai/platinum#3249).
 // A host edge that fails real previews across several sandboxes raises one
@@ -296,29 +298,6 @@ const edgeFailureWatch = makeEdgeFailureWatch({
     })();
   },
 });
-export const ROUTE_CACHE_MAX_ENTRIES = 50_000;
-function cacheRoute(key: string, value: RouteCacheEntry): void {
-  routeCache.delete(key);
-  routeCache.set(key, value);
-  while (routeCache.size > ROUTE_CACHE_MAX_ENTRIES) {
-    const oldest = routeCache.keys().next();
-    if (oldest.done) break;
-    routeCache.delete(oldest.value);
-  }
-}
-
-/**
- * When each sandbox's cached route was last dropped by forgetRoute, by cache key.
- * A lookup that began before the drop can finish after it with the row as it
- * was: it still answers the requests waiting on it, but it is not cached, and a
- * cached row older than the drop is never served stale.
- */
-const routeForgottenAt = new Map<string, number>();
-/** Longer than any route query runs; entries older than this no longer matter. */
-const ROUTE_FORGET_MEMORY_MS = 10 * 60_000;
-function forgottenSince(key: string, t: number): boolean {
-  return (routeForgottenAt.get(key) ?? -Infinity) >= t;
-}
 
 /**
  * Drop a sandbox's cached route now, after a committed write that changes what
@@ -335,14 +314,10 @@ function forgottenSince(key: string, t: number): boolean {
  * through the transaction pooler (authCache.ts, WHY TTL AND NOT PUB/SUB).
  */
 export function forgetRoute(sbxId: string): void {
-  const key = sbxId.replace(/^sbx_/i, '').toLowerCase();
-  const now = Date.now();
-  routeCache.delete(key);
-  routeQueries.delete(key);  // a lookup already running answers its own waiters only
-  routeForgottenAt.set(key, now);
-  if (routeForgottenAt.size > 10_000) {
-    for (const [k, t] of routeForgottenAt) if (now - t > ROUTE_FORGET_MEMORY_MS) routeForgottenAt.delete(k);
-  }
+  forgetPreviewRoute(sbxId);
+  // A lookup already running answers its own waiters only: a request arriving now
+  // starts a new one instead of joining a read that may predate the write.
+  routeQueries.delete(routeShortId(sbxId));
 }
 
 /**
@@ -513,6 +488,7 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean; missKey?: s
 
 async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Promise<RouteQueryResult> {
   const now = Date.now();
+  const readSeq = routeReadSeq();
 
   // Raw SQL — one query, joins a nullable FK, drizzle inference would just
   // add noise. Pull everything the host edge needs so we can hint-forward
@@ -539,8 +515,9 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
        LIMIT 1
     `;
   } catch (e) {
-    // A row cached before a forgetRoute is not served stale: it may grant a revoked token.
-    const usable = c && !forgottenSince(shortId, c.until - ROUTE_CACHE_TTL_MS) ? c : undefined;
+    // A row cached before a forget is not served stale: it may grant a revoked token.
+    // A forget before this read began already removed `c` from the cache; one during it shows in the sequence.
+    const usable = c && !forgottenSince(shortId, readSeq) ? c : undefined;
     return { row: serveStaleRoute(shortId, usable, e), miss: false };
   }
   const r = rows[0] as any;
@@ -555,8 +532,9 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
     deleted: !!r.deleted_at,
     autoResume: r.auto_resume !== false,
   } : null;
-  // Read before a forgetRoute that landed while it ran: may predate the write. Answer, do not keep.
-  if (!forgottenSince(shortId, now)) cacheRoute(shortId, { row, until: now + ROUTE_CACHE_TTL_MS });
+  // A stop, expose or unexpose that committed while this read ran has already
+  // forgotten the sandbox (previewRouteCache.ts): this answer must not undo that.
+  cacheRoute(shortId, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
   return { row, miss: !r };
 }
 
