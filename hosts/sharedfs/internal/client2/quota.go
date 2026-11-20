@@ -46,8 +46,9 @@ type quota struct {
 	// limit: what used may reach under the current grant, until exp
 	used, limit int64
 	exp         time.Time
-	lastUsed    int64 // used at the last grant (growth rate)
-	max, vused  int64 // the volume's quota and logical bytes, as of the last grant
+	lastUsed    int64       // used at the last grant (growth rate)
+	max, vused  int64       // the volume's quota and logical bytes, as of the last grant
+	ahead       atomic.Bool // a renewal ahead of need is in flight
 	refusals    atomic.Int64
 	openGrowth  atomic.Int64 // growth let through with no grant (metad unreachable)
 }
@@ -63,6 +64,14 @@ func (c *Client) consume(n int64) error {
 		defer q.mu.Unlock()
 		if q.used+n <= q.limit && time.Now().Before(q.exp) {
 			q.used += n
+			// three quarters spent: the next grant is asked for now, off
+			// the write path, so a steady writer never waits for one
+			if (q.limit-q.used)*4 < q.limit-q.lastUsed && q.ahead.CompareAndSwap(false, true) {
+				go func() {
+					defer q.ahead.Store(false)
+					c.quotaRenew(0)
+				}()
+			}
 			return true
 		}
 		return false

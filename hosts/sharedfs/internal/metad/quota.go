@@ -42,6 +42,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"sync"
@@ -417,9 +418,20 @@ func (v *Volume) storedScan() (int64, bool, error) {
 }
 
 // usageHTTP: GET /vol/{vol}/usage[?wait=1] and PUT /vol/{vol}/quota?max=N,
-// loopback only (the file API next to this metad proxies them, with its
-// token, for the control plane).
-func (s *Server) usageHTTP(mux *http.ServeMux, loop func(http.HandlerFunc) http.HandlerFunc) {
+// from this host only (the file API next to this metad proxies them, with
+// its token, for the control plane). This host: loopback, or a source
+// address that is the address the request arrived on (metad bound to one
+// interface, and the file API dialling it there).
+func (s *Server) usageHTTP(mux *http.ServeMux) {
+	loop := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !fromThisHost(r) {
+				http.Error(w, "this host only", 403)
+				return
+			}
+			h(w, r)
+		}
+	}
 	mux.HandleFunc("GET /vol/{vol}/usage", loop(func(w http.ResponseWriter, r *http.Request) {
 		vol := r.PathValue("vol")
 		if !validVolName(vol) {
@@ -453,6 +465,22 @@ func (s *Server) usageHTTP(mux *http.ServeMux, loop func(http.HandlerFunc) http.
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]int64{"max": max})
 	}))
+}
+
+func fromThisHost(r *http.Request) bool {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	if a := net.ParseIP(ip); a != nil && a.IsLoopback() {
+		return true
+	}
+	la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	if !ok {
+		return false
+	}
+	lip, _, err := net.SplitHostPort(la.String())
+	return err == nil && lip == ip
 }
 
 // SetStoredEveryForTest: tests only: the least time between stored scans.

@@ -508,7 +508,7 @@ func (s *Server) httpHandler() http.Handler {
 	mux.HandleFunc("/debug/pprof/profile", loop(pprof.Profile))
 	mux.HandleFunc("/debug/pprof/symbol", loop(pprof.Symbol))
 	mux.HandleFunc("/debug/pprof/trace", loop(pprof.Trace))
-	s.usageHTTP(mux, loop)
+	s.usageHTTP(mux)
 	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.Stats()) })
 	return mux
 }
