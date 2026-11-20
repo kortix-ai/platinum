@@ -19,8 +19,8 @@ import (
 // Fixed: the timed-out request is resent with its own id first (resolveUnknown).
 func TestAppendAfterUnknownOutcomeNoDuplicate(t *testing.T) {
 	_, _, mk := realPair(t, func(c *metad.Config) {})
-	c := mk("appender")
-	c.cfg.ReqTimeout = 300 * time.Millisecond
+	// Set before Start: the client's loops read ReqTimeout from then on.
+	c := mkWith(t, mk, "appender", func(c *Config) { c.ReqTimeout = 300 * time.Millisecond })
 	f, _, e := c.Create(wire2.RootIno, "log", 0o644, false, false)
 	if e != 0 {
 		t.Fatal(e)

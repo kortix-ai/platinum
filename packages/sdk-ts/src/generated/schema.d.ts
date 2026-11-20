@@ -3450,7 +3450,7 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
                      * @enum {string}
                      */
                     sync_mode?: "drive" | "git";
@@ -3548,7 +3548,7 @@ export interface operations {
                 "application/json": {
                     name?: string;
                     /**
-                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
                      * @enum {string}
                      */
                     sync_mode?: "drive" | "git";
@@ -5204,12 +5204,12 @@ export interface operations {
                     name?: string;
                     temporary?: boolean;
                     /**
-                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
                      * @enum {string}
                      */
                     sync_mode?: "drive" | "git";
                     /**
-                     * @description The volume type, fixed at create. Default sharedfs (503 sharedfs_unavailable when no host serves shared volumes; never block instead); block when only sync_mode is given.
+                     * @description The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit "sharedfs" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead.
                      * @enum {string}
                      */
                     type?: "sharedfs" | "block";

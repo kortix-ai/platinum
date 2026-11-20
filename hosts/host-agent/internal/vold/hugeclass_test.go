@@ -254,17 +254,25 @@ func TestHugeClassRefusedWithoutLeafPages(t *testing.T) {
 	}
 }
 
+// fakeDisk is the epochs' filesystem as fakeEpochDisk set it: how often it
+// was read, and its free bytes, which a test changes with avail.Store while
+// a commit loop reads them.
+type fakeDisk struct{ calls, avail atomic.Int64 }
+
 // fakeEpochDisk makes the epochs' filesystem total bytes with avail free.
-func fakeEpochDisk(t *testing.T, total, avail int64) *atomic.Int64 {
+// The hook is set once, before any loop reads it: a test that frees space
+// stores a new avail rather than calling this again.
+func fakeEpochDisk(t *testing.T, total, avail int64) *fakeDisk {
 	t.Helper()
-	var calls atomic.Int64
+	fd := &fakeDisk{}
+	fd.avail.Store(avail)
 	old := statEpochDisk
 	statEpochDisk = func(string) (int64, int64, error) {
-		calls.Add(1)
-		return total, avail, nil
+		fd.calls.Add(1)
+		return total, fd.avail.Load(), nil
 	}
 	t.Cleanup(func() { statEpochDisk = old })
-	return &calls
+	return fd
 }
 
 // An open that would leave the disk under its reserve is refused before
@@ -418,13 +426,15 @@ func TestFullHostDiskDegradesWithoutARetryStorm(t *testing.T) {
 	oldMin, oldMax := diskFullBackoffMin, diskFullBackoffMax
 	diskFullBackoffMin, diskFullBackoffMax = 40*time.Millisecond, 160*time.Millisecond
 	t.Cleanup(func() { diskFullBackoffMin, diskFullBackoffMax = oldMin, oldMax })
-	tries := fakeEpochDisk(t, 100<<30, 1<<30)
+	disk := fakeEpochDisk(t, 100<<30, 1<<30)
+	// Runs before the hook is restored, so the loop never reads it mid-swap.
+	t.Cleanup(func() { stopLoopForCleanup(t, m) })
 	if err := m.writeAt(context.Background(), []byte("kept in the open epoch"), 3*UnitSize); err != nil {
 		t.Fatal(err)
 	}
 	m.startLoop()
 	time.Sleep(1500 * time.Millisecond)
-	n := tries.Load()
+	n := disk.calls.Load()
 	// 40, 80, then every 160 ms: about 10 tries in 1.5 s. Every 25 ms (the
 	// flush pace) would be 60; the old 1 s..30 s schedule a handful, each
 	// allocating the whole file.
@@ -450,7 +460,7 @@ func TestFullHostDiskDegradesWithoutARetryStorm(t *testing.T) {
 	if m.ls.Load().active.bm.empty() {
 		t.Fatal("the open epoch lost the guest's write")
 	}
-	fakeEpochDisk(t, 100<<30, 50<<30)
+	disk.avail.Store(50 << 30)
 	deadline := time.Now().Add(5 * time.Second)
 	for m.diskFull.Load() || !m.ls.Load().active.bm.empty() {
 		if time.Now().After(deadline) {

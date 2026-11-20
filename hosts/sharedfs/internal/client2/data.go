@@ -1727,6 +1727,9 @@ func (fd *fileData) publishOnce() syscall.Errno {
 				if errors.Is(err, errNoSpace) {
 					return syscall.ENOSPC
 				}
+				if errors.Is(err, context.DeadlineExceeded) {
+					return syscall.ETIMEDOUT // the store stayed away past its bound: data stays dirty
+				}
 				return syscall.EIO
 			}
 		}
@@ -1931,7 +1934,9 @@ func putMax(c *Client) time.Duration { return 4 * c.cfg.ReqTimeout }
 
 // upload PUTs the chunks metad lacks (putWidth wide), re-reading them from the file.
 //
-// Each missing-check (4096 names) has its own ReqTimeout; the PUTs share a
+// Each missing-check (4096 names) attempt has its own ReqTimeout, and a
+// store that takes none (a metad restarting) is waited for up to putMax
+// (store.retry), as a PUT is; the PUTs share a
 // progress deadline (progressCtx), never one for the whole upload: a PUT
 // may queue behind the mount's other uploads for longer than ReqTimeout
 // while chunks keep landing, and a publish of many GiB takes as long as its
@@ -1944,7 +1949,7 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 	}
 	need := map[string]bool{}
 	for a := 0; a < len(list); a += 4096 {
-		ctx, cancel := fd.c.reqCtx()
+		ctx, cancel := context.WithTimeout(context.Background(), putMax(fd.c))
 		miss, err := fd.c.st.missing(ctx, list[a:min(a+4096, len(list))])
 		cancel()
 		if err != nil {
