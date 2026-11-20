@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"sort"
 	"sync"
 	"time"
 
@@ -33,10 +32,13 @@ import (
 // the batch's unfinished chunks back after a backoff (uploadFailed).
 
 const (
-	packWorkers  = 8
-	batchChunks  = 1024        // at most this many chunks a batch (and at most packTarget bytes)
-	batchFill    = time.Second // wait up to this long for a batch to fill (not with -durability s3)
-	recipePutPar = 16
+	packWorkers = 8
+	// maxReusePacks: a chunk reuses stored pieces from at most this many
+	// packs (beyond, it is stored whole again in the new one)
+	maxReusePacks = 2
+	batchChunks   = 1024        // at most this many chunks a batch (and at most packTarget bytes)
+	batchFill     = time.Second // wait up to this long for a batch to fill (not with -durability s3)
+	recipePutPar  = 16
 )
 
 var cdc = volfmt.NewChunker(volfmt.FileCDC)
@@ -48,8 +50,9 @@ type upChunk struct {
 	done bool
 	err  error
 	// pieces: offset, length and sha of each FastCDC piece
-	cuts []int
-	shas []volfmt.SHA
+	cuts  []int
+	shas  []volfmt.SHA
+	fresh bool // stored whole again (its pieces were spread over too many packs)
 }
 
 // batcher forms batches from the upload queue: one batcher, so chunks that
@@ -172,61 +175,28 @@ func (s *ChunkStore) storeChunks(cs []*upChunk) error {
 	if err != nil {
 		return fmt.Errorf("claim: %w", err)
 	}
+	have, err := s.recipesGet(hs)
+	if err != nil {
+		return fmt.Errorf("recipe rows: %w", err)
+	}
 	var todo []*upChunk
-	var probe sync.WaitGroup
-	var mu sync.Mutex
-	sem := make(chan struct{}, recipePutPar)
 	for i, c := range open {
 		if prev[i] == gsTomb {
 			c.err = errBusy
 			continue
 		}
-		known := prev[i] != gsDeleted
-		if known && s.recipes.fresh(c.sha) {
-			c.done = true
+		if _, ok := have[c.h]; ok && prev[i] != gsDeleted {
+			c.done = true // a whole-chunk dedupe hit: no cut, no PUT
 			s.dedupeChunks.Add(1)
 			continue
 		}
-		if !known {
-			s.recipes.del(c.sha)
-			mu.Lock()
-			todo = append(todo, c)
-			mu.Unlock()
-			continue
-		}
-		probe.Add(1)
-		sem <- struct{}{}
-		go func(c *upChunk) {
-			defer probe.Done()
-			defer func() { <-sem }()
-			_, ok, err := s.s3.head(s.s3.objKey(kRecipes, c.sha))
-			s.recipeHeads.Add(1)
-			mu.Lock()
-			defer mu.Unlock()
-			switch {
-			case err != nil:
-				c.err = err
-			case ok:
-				c.done = true
-				s.dedupeChunks.Add(1)
-				s.recipes.touch(c.sha)
-			default:
-				todo = append(todo, c)
-			}
-		}(c)
+		todo = append(todo, c)
 	}
-	probe.Wait()
 	if len(todo) == 0 {
 		return nil
 	}
-	// back in queue order (the probes finish in any order): a pack keeps
-	// what was written together in the order it was written, which is what
-	// read-ahead along a pack relies on
-	pos := make(map[*upChunk]int, len(open))
-	for i, c := range open {
-		pos[c] = i
-	}
-	sort.Slice(todo, func(i, j int) bool { return pos[todo[i]] < pos[todo[j]] })
+	// todo keeps queue order: a pack holds what was written together in
+	// the order it was written, which read-ahead along a pack relies on
 	return s.packChunks(todo)
 }
 
@@ -273,6 +243,22 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 			}
 		}
 	}
+	// A chunk whose stored pieces sit in more than maxReusePacks packs (a
+	// file patched over many upload batches) is stored whole again: a cold
+	// read of it is then one ranged GET, not one per pack. Its old copies
+	// go when the sweep finds them unnamed.
+	for _, c := range todo {
+		ps := map[volfmt.SHA]bool{}
+		for _, h := range c.shas {
+			if r, ok := have[h]; ok {
+				ps[r.Pack] = true
+			}
+		}
+		if len(ps) > maxReusePacks {
+			c.fresh = true
+			s.rewrites.Add(1)
+		}
+	}
 	// pack the new pieces (each once)
 	var pbs []*volfmt.PackBuilder
 	pb := volfmt.NewPackBuilder()
@@ -284,7 +270,7 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 			h := c.shas[i]
 			piece := c.raw[off : off+n]
 			off += n
-			if _, ok := have[h]; ok || added[h] {
+			if _, ok := have[h]; (ok && !c.fresh) || added[h] {
 				continue
 			}
 			if i < len(c.cuts)-1 && allZero(piece) {
@@ -348,45 +334,25 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 	if err := s.catalogPut(newRefs); err != nil {
 		s.catalogErrs.Add(1) // a hint: dedupe only
 	}
-	// recipes
-	recs := make([][]byte, len(todo))
-	rows := map[volfmt.SHA][]volfmt.SHA{}
-	for i, c := range todo {
+	// recipes: one transaction of rows, no PUT
+	recs := map[volfmt.SHA][]byte{}
+	for _, c := range todo {
 		rec, err := buildRecipe(c, refs)
 		if err != nil {
 			c.err = err
 			continue
 		}
-		recs[i] = volfmt.Encode(volfmt.EncodeRecipe(rec))
-		rows[c.h] = rec.Packs()
+		recs[c.h] = volfmt.EncodeRecipe(rec)
 	}
-	if err := s.recipePacksPut(rows); err != nil {
+	if err := s.recipesPut(recs); err != nil {
 		return fmt.Errorf("recipe rows: %w", err)
 	}
-	sem := make(chan struct{}, recipePutPar)
-	for i, c := range todo {
-		if recs[i] == nil {
-			continue
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(c *upChunk, blob []byte) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			created, err := s.putCreateRetry(s.s3.objKey(kRecipes, c.sha), blob)
-			if err != nil {
-				c.err = fmt.Errorf("recipe put: %w", err)
-				return
-			}
-			s.recipePuts.Add(1)
-			s.s3PutBytes.Add(int64(len(blob)))
-			if created {
-				s.recipes.put(c.sha, blob)
-			}
+	for _, c := range todo {
+		if _, ok := recs[c.h]; ok {
 			c.done = true
-		}(c, recs[i])
+			s.recipePuts.Add(1)
+		}
 	}
-	wg.Wait()
 	return nil
 }
 

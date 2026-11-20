@@ -9,20 +9,31 @@ import (
 	"github.com/kortix-ai/platinum/hosts/volfmt"
 )
 
-// The format 2 tier's rows in the metadata store. Three keyspaces, shared by
+// The format 2 tier's rows in the metadata store. Four keyspaces, shared by
 // every volume of the prefix like the list blocks and blob rows:
 //
+//   (prefix-f2r, chunk sha)       -> the chunk's recipe (u64 ms written · recipe)
+//   (prefix-f2t, chunk sha)       -> a recipe the sweep deleted (u64 ms deleted · recipe)
 //   (prefix-f2c, piece sha)       -> where a piece is stored (the catalog)
-//   (prefix-f2r, chunk sha)       -> the packs the chunk's recipe names
 //   (prefix-f2g, kind, sha)       -> the sweep's per-object state
 //
+// A recipe is format 2's recipe, the bytes volfmt.EncodeRecipe writes, and
+// its row is the recipe's home: the inode rows that name a chunk and the
+// list blocks of its file live in this store, and so does how to read it. A
+// cold read then costs one row read and the ranged GETs of the chunk's
+// frames (no recipe GET in front), and a write costs no PUT per chunk: a
+// batch of chunks is one pack PUT and one transaction of recipe rows. The
+// packs are the S3 objects, exactly as block volumes store them.
+//
 // The catalog is a hint, as the block volumes' chunk catalog is: a piece
-// whose pack is gone is stored again. The recipe rows let the sweep find the
-// packs every retained recipe names without reading the recipes from S3.
-// The state rows are the fence between writers and the sweep (sweep.go).
+// whose pack is gone is stored again. The state rows are the fence between
+// writers and the sweep (sweep.go). A recipe row is written once and kept
+// until the sweep moves it to trash (f2t); a read or a sweep that finds the
+// chunk named again moves it back.
 
 func (s *ChunkStore) f2cKey(h volfmt.SHA) []byte { return cat(pack(s.kvPrefix+"-f2c"), h[:]) }
 func (s *ChunkStore) f2rKey(h volfmt.SHA) []byte { return cat(pack(s.kvPrefix+"-f2r"), h[:]) }
+func (s *ChunkStore) f2tKey(h volfmt.SHA) []byte { return cat(pack(s.kvPrefix+"-f2t"), h[:]) }
 func (s *ChunkStore) f2gKey(kind byte, h volfmt.SHA) []byte {
 	return cat(pack(s.kvPrefix+"-f2g"), []byte{kind}, h[:])
 }
@@ -264,22 +275,69 @@ func (s *ChunkStore) catalogDrop(pk volfmt.SHA, pieces []volfmt.SHA) error {
 
 // ---- recipe rows ----
 
-// recipePacksPut adds packs to the rows of chunks' recipes (a union: a row
-// may name a pack a losing writer's recipe would have named, which only
-// keeps that pack longer).
-func (s *ChunkStore) recipePacksPut(m map[volfmt.SHA][]volfmt.SHA) error {
+// now: the time recipe rows are stamped with (the sweep's clock for the
+// rows its rehome writes).
+func (s *ChunkStore) now() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
+}
+
+func encRecipeRow(atMs int64, rec []byte) []byte {
+	return append(binary.BigEndian.AppendUint64(nil, uint64(atMs)), rec...)
+}
+
+func decRecipeRow(v []byte) (int64, []byte, bool) {
+	if len(v) < 8+4 {
+		return 0, nil, false
+	}
+	return int64(binary.BigEndian.Uint64(v)), v[8:], true
+}
+
+// recipesGet reads the recipe rows of hs (missing ones are absent).
+func (s *ChunkStore) recipesGet(hs []volfmt.SHA) (map[volfmt.SHA][]byte, error) {
+	out := map[volfmt.SHA][]byte{}
+	if s.kv == nil || len(hs) == 0 {
+		return out, nil
+	}
+	for a := 0; a < len(hs); a += 1024 {
+		part := hs[a:min(a+1024, len(hs))]
+		_, err := s.kv.Read(func(tx Tx) (any, error) {
+			fs := make([]Future, len(part))
+			for i, h := range part {
+				fs[i] = tx.SnapGet(s.f2rKey(h))
+			}
+			for i, h := range part {
+				if _, rec, ok := decRecipeRow(must(fs[i])); ok {
+					out[h] = rec
+				}
+			}
+			return nil, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// recipesPut stores recipes (a chunk that has one keeps it: either assembles
+// the chunk).
+func (s *ChunkStore) recipesPut(m map[volfmt.SHA][]byte) error {
 	if s.kv == nil || len(m) == 0 {
 		return nil
 	}
 	type ent struct {
-		h  volfmt.SHA
-		ps []volfmt.SHA
+		h   volfmt.SHA
+		rec []byte
 	}
 	var es []ent
-	for h, ps := range m {
-		es = append(es, ent{h, ps})
+	for h, r := range m {
+		es = append(es, ent{h, r})
 	}
-	return inParts(len(es), 1000, func(a, b int) error {
+	now := s.now().UnixMilli()
+	return inParts(len(es), 512, func(a, b int) error {
 		_, _, _, err := s.kv.Update(func(tx Tx) (any, error) {
 			part := es[a:b]
 			fs := make([]Future, len(part))
@@ -287,27 +345,46 @@ func (s *ChunkStore) recipePacksPut(m map[volfmt.SHA][]volfmt.SHA) error {
 				fs[i] = tx.Get(s.f2rKey(e.h))
 			}
 			for i, e := range part {
-				have := splitShas(must(fs[i]))
-				seen := map[volfmt.SHA]bool{}
-				for _, p := range have {
-					seen[p] = true
-				}
-				add := false
-				for _, p := range e.ps {
-					if !seen[p] {
-						seen[p] = true
-						have = append(have, p)
-						add = true
-					}
-				}
-				if add || len(have) == 0 {
-					tx.Set(s.f2rKey(e.h), joinShas(have))
+				if must(fs[i]) == nil {
+					tx.Set(s.f2rKey(e.h), encRecipeRow(now, e.rec))
 				}
 			}
 			return nil, nil
 		})
 		return err
 	})
+}
+
+// recipeRestore moves a chunk's recipe back from the sweep's trash (a read
+// that needs it); nil when there is none.
+func (s *ChunkStore) recipeRestore(h volfmt.SHA) ([]byte, error) {
+	if s.kv == nil {
+		return nil, nil
+	}
+	r, _, _, err := s.kv.Update(func(tx Tx) (any, error) {
+		if v := must(tx.Get(s.f2rKey(h))); v != nil {
+			_, rec, _ := decRecipeRow(v)
+			return rec, nil
+		}
+		v := must(tx.Get(s.f2tKey(h)))
+		_, rec, ok := decRecipeRow(v)
+		if !ok {
+			return []byte(nil), nil
+		}
+		now := time.Now().UnixMilli()
+		tx.Clear(s.f2tKey(h))
+		tx.Set(s.f2rKey(h), encRecipeRow(now, rec))
+		tx.Set(s.f2gKey(gkChunk, h), encG(gstate{gsClaim, now}))
+		return rec, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	rec, _ := r.([]byte)
+	if rec != nil {
+		s.restored.Add(1)
+	}
+	return rec, nil
 }
 
 func joinShas(hs []volfmt.SHA) []byte {

@@ -18,7 +18,7 @@ func s3Store(t *testing.T, dir, url, durability string, cacheMax int64) (*ChunkS
 	c, _ := NewS3(url, "fr-par", "bkt", "t/", "AK", "SK")
 	c.EnsureBucket() // may fail while the fake is down; uploads retry
 	quit := make(chan struct{})
-	if err := cs.EnableS3(c, durability, cacheMax, NewMemKV(), "t", quit); err != nil {
+	if err := cs.EnableS3(c, durability, cacheMax, storeKV(url), "t", quit); err != nil {
 		t.Fatal(err)
 	}
 	return cs, quit
@@ -73,8 +73,16 @@ func TestS3WriteBehindRetryAndResume(t *testing.T) {
 	defer close(quit2)
 	waitFor(t, "resume after restart", func() bool { return cs2.pending.Load() == 0 && f.count() == 21 })
 	// re-upload of an existing object is a 412 = success
-	if created, err := cs2.s3.putObject(cs2.s3.objKey(kRecipes, shaHex(more)), []byte("x"), true); created || err != nil {
-		t.Fatalf("create-only PUT over an existing recipe: created=%v %v", created, err)
+	f.mu.Lock()
+	var pk string
+	for k := range f.objs {
+		if strings.HasPrefix(k, "/bkt/t/packs/") {
+			pk = strings.TrimPrefix(k, "/bkt/")
+		}
+	}
+	f.mu.Unlock()
+	if created, err := cs2.s3.putObject(pk, []byte("x"), true); created || err != nil {
+		t.Fatalf("create-only PUT over an existing pack: created=%v %v", created, err)
 	}
 	if f.p412.Load() == 0 {
 		t.Fatal("no create-only 412")

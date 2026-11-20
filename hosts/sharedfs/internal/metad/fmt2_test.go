@@ -94,8 +94,8 @@ func TestF2ReadAheadAlongPack(t *testing.T) {
 	}
 }
 
-// A chunk whose recipe and pack the sweep moved to trash still reads (and
-// both are put back), as a block volume's read restores from trash.
+// A chunk whose recipe row and pack the sweep moved to trash still reads
+// (and both are put back), as a block volume's read restores from trash.
 func TestF2ReadRestoresFromTrash(t *testing.T) {
 	f, url := newFakeS3(t)
 	cs, quit := s3Store(t, t.TempDir(), url, "node", 0)
@@ -114,6 +114,16 @@ func TestF2ReadRestoresFromTrash(t *testing.T) {
 		}
 	}
 	f.mu.Unlock()
+	h := mustSHA(sha)
+	cs.kv.Update(func(tx Tx) (any, error) {
+		v := must(tx.Get(cs.f2rKey(h)))
+		tx.Clear(cs.f2rKey(h))
+		tx.Set(cs.f2tKey(h), v)
+		return nil, nil
+	})
+	if f.countKind("recipes") != 0 || f.countKind("trash/recipes") != 1 {
+		t.Fatal("recipe row not in trash")
+	}
 	cs.DropCache(true)
 	got, err := cs.GetRaw(sha)
 	if err != nil || !bytes.Equal(got, b) || f.countKind("recipes") != 1 || f.countKind("packs") != 1 {

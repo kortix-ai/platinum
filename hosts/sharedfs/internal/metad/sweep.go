@@ -173,6 +173,7 @@ func Sweep(kv KV, kvPrefix string, s3 *S3, cfg SweepConfig) (SweepStats, error) 
 	if !cfg.clock.IsZero() {
 		w.now = cfg.clock
 	}
+	w.cs.clock = func() time.Time { return w.now }
 	if err := w.mark(); err != nil {
 		return w.st, fmt.Errorf("sweep aborted before deleting: %w", err)
 	}
@@ -244,8 +245,8 @@ func (w *sweeper) mark() error {
 		m   *map[volfmt.SHA]listed
 	}
 	ls := []lst{
-		{w.cs.s3.Prefix + kRecipes + "/", &w.recipes}, {w.cs.s3.Prefix + kLoose + "/", &w.loose}, {w.cs.s3.Prefix + kPacks + "/", &w.packs},
-		{w.cs.s3.Prefix + "trash/" + kRecipes + "/", &w.trRecipes}, {w.cs.s3.Prefix + "trash/" + kLoose + "/", &w.trLoose}, {w.cs.s3.Prefix + "trash/" + kPacks + "/", &w.trPacks},
+		{w.cs.s3.Prefix + kLoose + "/", &w.loose}, {w.cs.s3.Prefix + kPacks + "/", &w.packs},
+		{w.cs.s3.Prefix + "trash/" + kLoose + "/", &w.trLoose}, {w.cs.s3.Prefix + "trash/" + kPacks + "/", &w.trPacks},
 	}
 	var wg sync.WaitGroup
 	errs := make([]error, len(ls))
@@ -271,6 +272,10 @@ func (w *sweeper) mark() error {
 		if e != nil {
 			return fmt.Errorf("list: %w", e)
 		}
+	}
+	// and the recipe rows (live and trash), with the packs each names
+	if err := w.readRecipes(); err != nil {
+		return err
 	}
 	w.st.Recipes, w.st.Loose, w.st.Packs = len(w.recipes), len(w.loose), len(w.packs)
 	w.st.Trash = len(w.trRecipes) + len(w.trLoose) + len(w.trPacks)
@@ -443,12 +448,42 @@ func (w *sweeper) readRows() error {
 	}); err != nil {
 		return err
 	}
+	return nil
+}
+
+// readRecipes reads every recipe row and trash recipe row: when each was
+// written (or deleted) and the packs it names.
+func (w *sweeper) readRecipes() error {
+	w.recipes, w.trRecipes = map[volfmt.SHA]listed{}, map[volfmt.SHA]listed{}
 	w.recipePacks = map[volfmt.SHA][]volfmt.SHA{}
-	return w.scan(pack(w.pfx+"-f2r"), func(k, v []byte) {
-		if len(k) == 32 {
-			w.recipePacks[volfmt.SHA(k)] = splitShas(v)
+	var bad error
+	for _, t := range []struct {
+		kind string
+		m    map[volfmt.SHA]listed
+	}{{"-f2r", w.recipes}, {"-f2t", w.trRecipes}} {
+		err := w.scan(pack(w.pfx+t.kind), func(k, v []byte) {
+			if len(k) != 32 || bad != nil {
+				return
+			}
+			at, rb, ok := decRecipeRow(v)
+			var rec *volfmt.Recipe
+			var err error
+			if ok {
+				rec, err = volfmt.DecodeRecipe(rb)
+			}
+			if !ok || err != nil {
+				bad = fmt.Errorf("recipe row %x: %v", k, err)
+				return
+			}
+			h := volfmt.SHA(k)
+			t.m[h] = listed{int64(len(rb)), time.UnixMilli(at)}
+			w.recipePacks[h] = append(w.recipePacks[h], rec.Packs()...)
+		})
+		if err != nil {
+			return err
 		}
-	})
+	}
+	return bad
 }
 
 // scan reads every row whose key starts with the tuple pre, by key suffix.
@@ -559,7 +594,6 @@ func (w *sweeper) sweep() error {
 		w.st.LooseRedund++
 	}
 	// trash: live chunks come back, old dead ones go for good
-	restoredRecipes := map[volfmt.SHA]bool{}
 	for _, t := range []struct {
 		kind string
 		m    map[volfmt.SHA]listed
@@ -567,9 +601,6 @@ func (w *sweeper) sweep() error {
 		for h, o := range t.m {
 			_, reached := w.reach[h]
 			if reached || w.claimedLive(gkChunk, h) {
-				if t.kind == kRecipes {
-					restoredRecipes[h] = true
-				}
 				if err := w.restore(t.kind, h); err != nil {
 					return err
 				}
@@ -582,28 +613,11 @@ func (w *sweeper) sweep() error {
 			}
 		}
 	}
-	// packs: live while a retained recipe names them
+	// packs: live while any recipe row names them, a trash row too (so a
+	// recipe put back from trash finds its packs; they go a trash window
+	// after the recipe does)
 	live := map[volfmt.SHA]bool{}
-	for h := range w.recipes {
-		if deleted[h] {
-			continue
-		}
-		ps, ok := w.recipePacks[h]
-		if !ok {
-			var err error
-			if ps, err = w.recipePacksOf(w.cs.s3.objKey(kRecipes, h.String())); err != nil {
-				return fmt.Errorf("recipe %s: %w", h, err)
-			}
-		}
-		for _, p := range ps {
-			live[p] = true
-		}
-	}
-	for h := range restoredRecipes {
-		ps, err := w.recipePacksOf(w.cs.s3.objKey(kRecipes, h.String()))
-		if err != nil {
-			return fmt.Errorf("restored recipe %s: %w", h, err)
-		}
+	for _, ps := range w.recipePacks {
 		for _, p := range ps {
 			live[p] = true
 		}
@@ -835,7 +849,11 @@ func (w *sweeper) deleteChunks(cs []cand, deleted map[volfmt.SHA]bool) error {
 				m    map[volfmt.SHA]listed
 			}{{kRecipes, w.recipes}, {kLoose, w.loose}} {
 				if o, ok := k.m[c.h]; ok {
-					if err := w.trashOne(k.kind, c.h, o); err != nil {
+					trash := w.trashOne
+					if k.kind == kRecipes {
+						trash = w.trashRecipe
+					}
+					if err := trash(k.kind, c.h, o); err != nil {
 						if errors.Is(err, errMoved) {
 							mv = true
 							continue
@@ -917,7 +935,7 @@ func (w *sweeper) untomb(cs []cand) error {
 	})
 }
 
-// markDeleted records the deletions (and drops deleted recipes' rows).
+// markDeleted records the deletions.
 func (w *sweeper) markDeleted(cs []cand, chunks bool) error {
 	now := time.Now().UnixMilli()
 	return inParts(len(cs), 1000, func(a, b int) error {
@@ -926,9 +944,6 @@ func (w *sweeper) markDeleted(cs []cand, chunks bool) error {
 				key := w.cs.f2gKey(c.kind, c.h)
 				if g, ok := decG(must(tx.Get(key))); ok && g.st == gsTomb {
 					tx.Set(key, encG(gstate{gsDeleted, now}))
-				}
-				if chunks {
-					tx.Clear(w.cs.f2rKey(c.h))
 				}
 			}
 			return nil, nil
@@ -964,26 +979,50 @@ func footerShas(b []byte) ([]volfmt.SHA, error) {
 	return out, nil
 }
 
-func (w *sweeper) recipePacksOf(key string) ([]volfmt.SHA, error) {
-	b, err := w.cs.s3.getObject(key, 4<<20)
-	if err != nil {
-		return nil, err
+// trashRecipe moves a tombstoned chunk's recipe row to trash, in one
+// transaction that checks the tombstone is still the sweep's.
+func (w *sweeper) trashRecipe(_ string, h volfmt.SHA, o listed) error {
+	if w.lost.Load() {
+		return errors.New("sweep lease lost")
 	}
-	raw, err := volfmt.Decode(b)
+	r, _, _, err := w.kv.Update(func(tx Tx) (any, error) {
+		if g, ok := decG(must(tx.Get(w.cs.f2gKey(gkChunk, h)))); !w.cfg.noFence && (!ok || g.st != gsTomb) {
+			return false, nil
+		}
+		v := must(tx.Get(w.cs.f2rKey(h)))
+		at, rec, ok := decRecipeRow(v)
+		if !ok {
+			return true, nil // already gone
+		}
+		if at != o.mtime.UnixMilli() {
+			return false, nil // written again since the run read it
+		}
+		tx.Clear(w.cs.f2rKey(h))
+		tx.Set(w.cs.f2tKey(h), encRecipeRow(w.now.UnixMilli(), rec))
+		return true, nil
+	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	rec, err := volfmt.DecodeRecipe(raw)
-	if err != nil {
-		return nil, err
+	if !r.(bool) {
+		w.st.SkippedMoved++
+		return errMoved
 	}
-	return rec.Packs(), nil
+	w.st.DeletedBytes += o.size
+	return nil
 }
 
 // restore puts a live trash object back (if the original is missing) and
 // removes the trash copy.
 func (w *sweeper) restore(kind string, h volfmt.SHA) error {
 	if w.cfg.DryRun {
+		w.st.Restored++
+		return nil
+	}
+	if kind == kRecipes {
+		if _, err := w.cs.recipeRestore(h); err != nil {
+			return err
+		}
 		w.st.Restored++
 		return nil
 	}
@@ -1017,6 +1056,15 @@ func (w *sweeper) purge(kind string, h volfmt.SHA) error {
 	if w.cfg.DryRun {
 		return nil
 	}
+	if kind == kRecipes {
+		_, _, _, err := w.kv.Update(func(tx Tx) (any, error) {
+			if at, _, ok := decRecipeRow(must(tx.Get(w.cs.f2tKey(h)))); ok && at == w.trRecipes[h].mtime.UnixMilli() {
+				tx.Clear(w.cs.f2tKey(h))
+			}
+			return nil, nil
+		})
+		return err
+	}
 	return w.cs.s3.deleteObject(w.cs.s3.trashKey(kind, h.String()))
 }
 
@@ -1047,28 +1095,7 @@ func (w *sweeper) clearRows() error {
 		cs = append(cs, cand{k[0], h, g})
 	}
 	w.st.RowsCleared = len(cs)
-	if err := w.setState(cs, 0, false); err != nil {
-		return err
-	}
-	// recipe rows of recipes that are not stored (a PUT that failed after
-	// its row, or a recipe deleted by hand). Harmless if the recipe lands
-	// later: a recipe without a row has its packs read from S3.
-	var orphans []volfmt.SHA
-	for h := range w.recipePacks {
-		if _, ok := w.recipes[h]; !ok {
-			orphans = append(orphans, h)
-		}
-	}
-	w.st.RowsCleared += len(orphans)
-	return inParts(len(orphans), 1000, func(a, b int) error {
-		_, _, _, err := w.kv.Update(func(tx Tx) (any, error) {
-			for _, h := range orphans[a:b] {
-				tx.Clear(w.cs.f2rKey(h))
-			}
-			return nil, nil
-		})
-		return err
-	})
+	return w.setState(cs, 0, false)
 }
 
 // ---- schedule ----

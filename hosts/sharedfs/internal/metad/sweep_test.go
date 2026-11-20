@@ -19,6 +19,7 @@ func s3Env(t *testing.T) (*tenv, *fakeS3) {
 		c.S3Access, c.S3Secret = "AK", "SK"
 	})
 	e.fake = f
+	useKV(url, e.kv, e.prefix)
 	return e, f
 }
 
@@ -46,7 +47,10 @@ func (e *tenv) sweep(at time.Time, mod func(*SweepConfig)) SweepStats {
 	return st
 }
 
-func (e *tenv) recipeIn(f *fakeS3, sha string) bool { return f.has("t/recipes/" + sha[:2] + "/" + sha) }
+func (e *tenv) recipeIn(f *fakeS3, sha string) bool {
+	m, _ := e.s.chunks.recipesGet([]volfmt.SHA{mustSHA(sha)})
+	return m[mustSHA(sha)] != nil
+}
 
 // A chunk a file names survives every run; one nothing names is marked by
 // one run and deleted by a later one, then its pack; trash comes back when
@@ -68,32 +72,30 @@ func TestSweepMarkAndSweep(t *testing.T) {
 		t.Fatalf("first run must only mark the dead chunk: %+v", st)
 	}
 	st = e.sweep(now.Add(2*time.Minute), nil)
-	if st.Deleted != 1 || st.Marked != 1 || e.recipeIn(f, dead) || !e.recipeIn(f, ls) || f.countKind("trash/recipes") != 1 {
-		t.Fatalf("second run deletes the chunk and marks its pack: %+v", st)
+	if st.Deleted != 1 || e.recipeIn(f, dead) || !e.recipeIn(f, ls) || f.countKind("trash/recipes") != 1 {
+		t.Fatalf("second run moves the dead recipe to trash: %+v", st)
 	}
-	st = e.sweep(now.Add(3*time.Minute), nil)
-	if st.DeletedPacks != 1 || f.countKind("packs") != 1 || f.countKind("trash/packs") != 1 {
-		t.Fatalf("dead chunk's pack: %+v packs=%d", st, f.countKind("packs"))
+	if st.Marked != 0 || f.countKind("packs") != 2 {
+		t.Fatalf("a pack a trash recipe names is kept: %+v", st)
 	}
 	// the live file still reads cold
 	e.s.chunks.DropCache(true)
 	if got, err := e.s.chunks.GetRaw(ls); err != nil || !bytes.Equal(got, live) {
 		t.Fatalf("live chunk after sweeps: %v", err)
 	}
-	// a snapshot (reach source) names the dead chunk: it comes back, packs too
+	// a snapshot (reach source) names the dead chunk: it comes back
 	RegisterReach("test-history", func(_ context.Context, emit func(string)) error { emit(dead); return nil })
 	defer RegisterReach("test-history", nil)
 	st = e.sweep(now.Add(4*time.Minute), nil)
-	if st.FromSources != 1 || !e.recipeIn(f, dead) || f.countKind("packs") != 2 || f.countKind("trash/packs") != 0 {
-		t.Fatalf("restore: %+v packs=%d", st, f.countKind("packs"))
+	if st.FromSources != 1 || st.Restored != 1 || !e.recipeIn(f, dead) || f.countKind("trash/recipes") != 0 {
+		t.Fatalf("restore: %+v", st)
 	}
 	e.s.chunks.DropCache(true)
 	if _, err := e.s.chunks.GetRaw(dead); err != nil {
 		t.Fatalf("restored chunk: %v", err)
 	}
-	// unnamed again: a restored object is young again (its copy is new), so
-	// it is marked and deleted a trash window later, then purged from trash
-	// a window after that
+	// unnamed again: marked, moved to trash, purged a trash window later;
+	// then its pack, which nothing names any more, is marked and deleted
 	RegisterReach("test-history", nil)
 	later := now.Add(60 * time.Hour)
 	e.sweep(later, nil)
@@ -101,9 +103,20 @@ func TestSweepMarkAndSweep(t *testing.T) {
 	if e.recipeIn(f, dead) || f.countKind("trash/recipes") != 1 {
 		t.Fatalf("second deletion: trash %d", f.countKind("trash/recipes"))
 	}
-	st = e.sweep(later.Add(100*time.Hour), nil)
-	if st.Purged < 1 || f.countKind("trash/recipes") != 0 || !e.recipeIn(f, ls) {
+	end := later.Add(100 * time.Hour)
+	if st = e.sweep(end, nil); st.Purged != 1 || f.countKind("trash/recipes") != 0 || !e.recipeIn(f, ls) {
 		t.Fatalf("purge: %+v", st)
+	}
+	if st = e.sweep(end.Add(2*time.Minute), nil); st.Marked != 1 {
+		t.Fatalf("unnamed pack not marked: %+v", st)
+	}
+	st = e.sweep(end.Add(4*time.Minute), nil)
+	if st.DeletedPacks != 1 || f.countKind("packs") != 1 || f.countKind("trash/packs") != 1 {
+		t.Fatalf("dead chunk's pack: %+v packs=%d", st, f.countKind("packs"))
+	}
+	e.s.chunks.DropCache(true)
+	if got, err := e.s.chunks.GetRaw(ls); err != nil || !bytes.Equal(got, live) {
+		t.Fatalf("live chunk after the pack sweep: %v", err)
 	}
 }
 

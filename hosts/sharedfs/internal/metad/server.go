@@ -459,7 +459,11 @@ func (s *Server) httpHandler() http.Handler {
 		sha := r.PathValue("sha")
 		var b []byte
 		var err error
-		b, err = s.getChunkAny(sha, r.URL.Query().Get("local") != "")
+		local := r.URL.Query().Get("local") != ""
+		if !local {
+			s.chunks.noteFetch(sha) // read-ahead along the file (fileahead.go)
+		}
+		b, err = s.getChunkAny(sha, local)
 		if errors.Is(err, ErrNotFound) {
 			http.Error(w, "not found", 404)
 			return

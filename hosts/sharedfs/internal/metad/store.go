@@ -57,11 +57,12 @@ type ChunkStore struct {
 	kv       KV
 	kvPrefix string
 	claims   claimCache
-	recipes  *recipeDir
 	frames   frameCache
-	ra       readAhead // one GET per frame in flight, read-ahead along packs (readahead.go)
+	ra       readAhead   // one GET per frame in flight, read-ahead along packs (readahead.go)
+	fa       fileAheader // read-ahead along a file's chunk list (fileahead.go)
 	legacy   shaSet
 	waiters  map[string][]chan error // -durability s3: PUTs waiting on their upload
+	clock    func() time.Time        // nil: time.Now (fmt2kv.go now)
 
 	mu      sync.Mutex
 	ents    map[string]*centry
@@ -72,11 +73,12 @@ type ChunkStore struct {
 	ups     map[string]*upState // chunks with at least one failed upload
 	quit    <-chan struct{}
 
-	puts, peerPuts, peerFails, gets, peerGets                          atomic.Int64
-	s3Puts, s3PutBytes, s3Retries, s3Gets, s3GetBytes, evicts, s3Errs  atomic.Int64
-	pending, stuck                                                     atomic.Int64
-	packPuts, recipePuts, recipeHeads, recipeGets, packGets, looseGets atomic.Int64
-	dedupeChunks, newPieceBytes, catalogErrs, restored, unconfirmed    atomic.Int64
+	puts, peerPuts, peerFails, gets, peerGets                         atomic.Int64
+	s3Puts, s3PutBytes, s3Retries, s3Gets, s3GetBytes, evicts, s3Errs atomic.Int64
+	pending, stuck                                                    atomic.Int64
+	packPuts, recipePuts, recipeGets, packGets, looseGets             atomic.Int64
+	dedupeChunks, newPieceBytes, catalogErrs, restored, unconfirmed   atomic.Int64
+	rewrites                                                          atomic.Int64
 
 	// dirErr: chunk dirs whose fsync failed (mu). A failed fsync may drop
 	// the dir's unsynced entries and a later fsync returning 0 does not mean
@@ -153,18 +155,13 @@ func (s *ChunkStore) EnableS3(c *S3, durability string, cacheMax int64, kv KV, k
 	}
 	s.s3, s.durability, s.cacheMax, s.quit = c, durability, cacheMax, quit
 	s.kv, s.kvPrefix = kv, kvPrefix
-	rmax := cacheMax / 32
-	if cacheMax > 0 && rmax < 1<<30 {
-		rmax = 1 << 30
-	}
-	s.recipes = newRecipeDir(s.dir+"-recipes", rmax)
 	s.upq = make(chan string, 1<<20)
 	n, unconf, err := s.scan()
 	if err != nil {
 		return err
 	}
-	log.Printf("metad chunks: s3 tier (format 2) on bucket=%s endpoint=%s durability=%s cache_max=%d; local %d chunks, %d pending upload; %d recipes cached",
-		c.Bucket, c.Endpoint, durability, cacheMax, n, unconf, s.recipes.n.Load())
+	log.Printf("metad chunks: s3 tier (format 2) on bucket=%s endpoint=%s durability=%s cache_max=%d; local %d chunks, %d pending upload",
+		c.Bucket, c.Endpoint, durability, cacheMax, n, unconf)
 	go s.batcher(quit)
 	go s.housekeeper(quit)
 	return nil
@@ -315,9 +312,6 @@ func (s *ChunkStore) housekeeper(quit <-chan struct{}) {
 		if s.cacheMax > 0 {
 			s.evict(s.cacheMax * 9 / 10)
 		}
-		if n%60 == 30 {
-			s.recipes.trim()
-		}
 		s.relieveDisk()
 		if n%60 == 59 {
 			var redo []string
@@ -378,9 +372,6 @@ func (s *ChunkStore) DropCache(recipes bool) int {
 	if s.s3 == nil {
 		return 0
 	}
-	if recipes {
-		s.recipes.drop()
-	}
 	s.frames.clear()
 	if recipes { // and the pack footers and read positions: a fresh metad
 		s.ra.mu.Lock()
@@ -389,20 +380,6 @@ func (s *ChunkStore) DropCache(recipes bool) int {
 		s.ra = readAhead{}
 	}
 	return s.evict(-1)
-}
-
-func (s *ChunkStore) recipesCached() int64 {
-	if s.recipes == nil {
-		return 0
-	}
-	return s.recipes.n.Load()
-}
-
-func (s *ChunkStore) recipeCacheBytes() int64 {
-	if s.recipes == nil {
-		return 0
-	}
-	return s.recipes.bytes.Load()
 }
 
 func validSha(s string) bool {
@@ -627,12 +604,7 @@ func (s *ChunkStore) getAny(sha string) ([]byte, error) {
 		}
 	}
 	if s.s3 != nil {
-		b, err := s.fetchS3(sha)
-		if err != nil {
-			return nil, err
-		}
-		s.putLocalC(sha, b, true)
-		return b, nil
+		return s.fetchOnce(sha)
 	}
 	return nil, ErrNotFound
 }
@@ -670,10 +642,9 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"cache_max": s.cacheMax, "s3_pending": s.pending.Load(), "s3_stuck": s.stuck.Load(), "s3_puts": s.s3Puts.Load(), "s3_put_bytes": s.s3PutBytes.Load(),
 		"s3_retries": s.s3Retries.Load(), "s3_hedges": s3Hedges.Load(), "s3_errors": s.s3Errs.Load(), "s3_gets": s.s3Gets.Load(),
 		"s3_get_bytes": s.s3GetBytes.Load(), "evictions": s.evicts.Load(),
-		"f2_pack_puts": s.packPuts.Load(), "f2_recipe_puts": s.recipePuts.Load(), "f2_recipe_heads": s.recipeHeads.Load(),
-		"f2_recipe_gets": s.recipeGets.Load(), "f2_pack_gets": s.packGets.Load(), "f2_loose_gets": s.looseGets.Load(),
+		"f2_pack_puts": s.packPuts.Load(), "f2_recipe_rows": s.recipePuts.Load(), "f2_rewrites": s.rewrites.Load(),
+		"f2_recipe_reads": s.recipeGets.Load(), "f2_pack_gets": s.packGets.Load(), "f2_loose_gets": s.looseGets.Load(),
 		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_catalog_errors": s.catalogErrs.Load(),
-		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(), "f2_recipes_cached": s.recipesCached(),
-		"f2_recipe_cache_bytes": s.recipeCacheBytes(),
-		"f2_prefetched_bytes":   s.ra.prefetched.Load(), "f2_footer_gets": s.ra.footerGets.Load()}
+		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(),
+		"f2_prefetched_bytes": s.ra.prefetched.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load(), "f2_footer_gets": s.ra.footerGets.Load()}
 }
