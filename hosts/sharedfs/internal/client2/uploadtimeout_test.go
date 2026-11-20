@@ -23,8 +23,8 @@ func TestUploadTimeoutPerChunk(t *testing.T) {
 	}
 	t.Cleanup(func() { c.Close(); f.Close() })
 	ino := create(t, c, "big")
-	data := rnd(48 * int(cs))
-	f.PutDelay.Store(int64(100 * time.Millisecond)) // 48 PUTs, 8 wide: ~600 ms in all
+	data := rnd((putWidth + putWidth/2) * int(cs))
+	f.PutDelay.Store(int64(300 * time.Millisecond)) // 1.5 × putWidth PUTs, putWidth wide: ~600 ms in all
 	t0 := time.Now()
 	writeAll(t, c, ino, 0, data)
 	if d := time.Since(t0); d < 500*time.Millisecond {

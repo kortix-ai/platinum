@@ -379,6 +379,16 @@ func Retain(kv KV, prefix, vol string, r wire2.RetainReq, snap func(name string)
 	}); err != nil {
 		return out, err
 	}
+	// On the real clock the store's own stamp clock (StampAtAge: the
+	// PostgreSQL clock marks, FDB's version clock) gives the horizon's
+	// stamp directly; the volume's marks remain the cutoff for a pass on
+	// a given clock (NowNs) and mark the volume as one Retain collects
+	// (gcsched.go skips it).
+	if r.NowNs == 0 {
+		if s, err := StampAtAge(kv, time.Duration(time.Now().UnixNano()-horizon)); err == nil && len(s) == stampLen {
+			cutoff = s
+		}
+	}
 	if cutoff == nil || len(cutoff) != stampLen {
 		return out, nil
 	}

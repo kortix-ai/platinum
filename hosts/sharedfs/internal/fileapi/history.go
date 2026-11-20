@@ -20,29 +20,30 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
 func (a *API) historyRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /v1/volumes/{vol}/snapshots", a.auth(a.hSnapshots))
-	mux.HandleFunc("POST /v1/volumes/{vol}/snapshots", a.auth(a.hSnapshot))
-	mux.HandleFunc("DELETE /v1/volumes/{vol}/snapshots", a.auth(a.hUnsnapshot))
-	mux.HandleFunc("POST /v1/volumes/{vol}/fork", a.auth(a.hFork))
-	mux.HandleFunc("POST /v1/volumes/{vol}/restore", a.auth(a.hRestore))
-	mux.HandleFunc("POST /v1/volumes/{vol}/retain", a.auth(a.hRetain))
+	mux.HandleFunc("GET /v1/volumes/{vol}/snapshots", a.auth(a.hSnapshots, false))
+	mux.HandleFunc("POST /v1/volumes/{vol}/snapshots", a.auth(a.hSnapshot, true))
+	mux.HandleFunc("DELETE /v1/volumes/{vol}/snapshots", a.auth(a.hUnsnapshot, true))
+	mux.HandleFunc("POST /v1/volumes/{vol}/fork", a.auth(a.hFork, true))
+	mux.HandleFunc("POST /v1/volumes/{vol}/restore", a.auth(a.hRestore, true))
+	mux.HandleFunc("POST /v1/volumes/{vol}/retain", a.auth(a.hRetain, true))
 }
 
 // live opens a live (not time-travel) session; with create, a volume never
 // written is created first (a snapshot or fork of it is of an empty root).
-func (a *API) live(vol string, create bool) (*sess, error) {
-	if create {
-		return dialOpt(a.cfg.Metad, vol, "", true)
-	}
-	return dial(a.cfg.Metad, vol, "")
+// mode: the credential it presents (dialOpt). A fork presents none: a
+// credential covers one volume and a fork names two, so where metad
+// requires a credential (-allow cred) a fork through this API is refused.
+func (a *API) live(vol string, create bool, mode string) (*sess, error) {
+	return a.dialOpt(vol, "", create, mode)
 }
 
 func (a *API) hSnapshots(w http.ResponseWriter, r *http.Request) {
-	s, err := a.live(r.PathValue("vol"), false)
+	s, err := a.live(r.PathValue("vol"), false, access.RO)
 	if errors.Is(err, errNoVolume) {
 		writeJSON(w, 200, map[string]any{"head": nil, "snapshots": []wire2.Snap{}})
 		return
@@ -77,7 +78,7 @@ func (a *API) hSnapshot(w http.ResponseWriter, r *http.Request) {
 		fail(w, aerr(400, "bad_request", "at must be a stamp (20 hex digits)"))
 		return
 	}
-	s, err := a.live(r.PathValue("vol"), true)
+	s, err := a.live(r.PathValue("vol"), true, access.RW)
 	if err != nil {
 		fail(w, err)
 		return
@@ -108,7 +109,7 @@ func (a *API) hUnsnapshot(w http.ResponseWriter, r *http.Request) {
 		fail(w, aerr(400, "bad_request", "name is required"))
 		return
 	}
-	s, err := a.live(r.PathValue("vol"), false)
+	s, err := a.live(r.PathValue("vol"), false, access.RW)
 	if errors.Is(err, errNoVolume) {
 		fail(w, aerr(404, "snapshot_not_found", "no such snapshot"))
 		return
@@ -139,7 +140,7 @@ func (a *API) hFork(w http.ResponseWriter, r *http.Request) {
 		fail(w, aerr(400, "bad_request", "at must be a stamp (20 hex digits)"))
 		return
 	}
-	s, err := a.live(r.PathValue("vol"), true)
+	s, err := a.live(r.PathValue("vol"), true, "")
 	if err != nil {
 		fail(w, err)
 		return
@@ -186,7 +187,7 @@ func (a *API) hRetain(w http.ResponseWriter, r *http.Request) {
 		fail(w, aerr(400, "bad_request", "body: {keep_last >= 1, days > 0, auto?, gc_every_s?}"))
 		return
 	}
-	s, err := a.live(r.PathValue("vol"), false)
+	s, err := a.live(r.PathValue("vol"), false, access.RW)
 	if errors.Is(err, errNoVolume) {
 		writeJSON(w, 200, wire2.RetainResult{})
 		return

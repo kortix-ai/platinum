@@ -3,6 +3,7 @@ package client2
 // Kernel-interface experiments (fastfuse branch only). Each name turns one
 // change on; `-x all` turns on the default set (expDefaults). Kept as
 // switches only so each change's contribution can be measured on its own.
+// The names in expOn are on in every mount unless removed (`-x -wbehind`).
 //
 //	noflush    FOPEN_NOFLUSH on read-only opens, and on write opens whose
 //	           publish can wait for RELEASE (under a lease)
@@ -21,8 +22,9 @@ package client2
 //	rmtree     rm -rf collapses into one trash rename per directory
 //	mmapjournal lease journals are written by copying into a MAP_SHARED
 //	           mapping of the file (same crash guarantee, no write(2) per op)
-//	wbehind    a 1 MiB chunk completed by a write is hashed and stored in the
-//	           background; the publish (close/fsync) only waits for those in flight
+//	wbehind    (on by default) a 1 MiB chunk completed by a write is hashed and
+//	           stored in the background; the publish (close/fsync) only waits
+//	           for those in flight
 //	gc400      GOGC 400 for the daemon
 //	noopendir  FUSE_NO_OPENDIR_SUPPORT (go-fuse patch): no OPENDIR/RELEASEDIR
 //	           round trips; the kernel caches every listing, invalidated by
@@ -37,6 +39,9 @@ import (
 	"sync"
 )
 
+// expOn: on unless the mount's -x removes them.
+var expOn = []string{"wbehind"}
+
 var expAll = []string{"noflush", "killpriv", "symlinks", "leasettl", "memfile", "gc400", "cfr", "rmtree", "mmapjournal", "nodefperm", "noopendir"}
 
 type expSet struct {
@@ -47,6 +52,9 @@ type expSet struct {
 func (c *Client) exp(name string) bool {
 	c.exps.once.Do(func() {
 		c.exps.m = map[string]bool{}
+		for _, a := range expOn {
+			c.exps.m[a] = true
+		}
 		for _, x := range strings.Split(c.cfg.Exp, ",") {
 			x = strings.TrimSpace(x)
 			switch {

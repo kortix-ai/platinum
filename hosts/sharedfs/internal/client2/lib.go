@@ -44,12 +44,12 @@ func (c *Client) LibWriteFile(ino uint64, data []byte, trunc bool) syscall.Errno
 		return errno
 	}
 	err := fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	fd.writers++
 	fd.mu.Unlock()
 	defer func() {
 		fd.mu.Lock()
-		fd.opens--
+		fd.dropOpen()
 		fd.writers--
 		fd.mu.Unlock()
 		fd.closeIdle()
@@ -64,7 +64,7 @@ func (c *Client) LibWriteFile(ino uint64, data []byte, trunc bool) syscall.Errno
 	}
 	if len(data) > 0 {
 		if _, err := fd.write(data, 0); err != nil {
-			return syscall.EIO
+			return ioErrno(err)
 		}
 	}
 	return fd.publish()
@@ -107,12 +107,12 @@ func (c *Client) LibWriteFrom(ino uint64, r io.Reader) (int64, syscall.Errno) {
 		return 0, errno
 	}
 	err := fd.ensureCurrent()
-	fd.opens++
+	fd.addOpen()
 	fd.writers++
 	fd.mu.Unlock()
 	defer func() {
 		fd.mu.Lock()
-		fd.opens--
+		fd.dropOpen()
 		fd.writers--
 		fd.mu.Unlock()
 		fd.closeIdle()
@@ -129,7 +129,7 @@ func (c *Client) LibWriteFrom(ino uint64, r io.Reader) (int64, syscall.Errno) {
 		n, rerr := io.ReadFull(r, buf)
 		if n > 0 {
 			if _, err := fd.write(buf[:n], off); err != nil {
-				return off, syscall.EIO
+				return off, ioErrno(err)
 			}
 			off += int64(n)
 		}

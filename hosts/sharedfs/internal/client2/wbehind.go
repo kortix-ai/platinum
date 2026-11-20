@@ -15,9 +15,12 @@ import (
 	"sync"
 )
 
+// wbWorkers keeps putWidth PUTs in flight: with the chunk store acking only
+// once a chunk is in S3 or on a second node (~60 ms a PUT), two workers
+// stored ~30 MiB/s and a writer outran them, leaving the rest to the fsync.
 const (
-	wbWorkers  = 2
-	wbMaxBytes = 32 << 20 // chunk copies queued or in flight, per process
+	wbWorkers  = putWidth
+	wbMaxBytes = putWidth << 20 // chunk copies queued or in flight, per process
 )
 
 type preChunk struct {
@@ -54,6 +57,12 @@ func (fd *fileData) wbAfterWrite(i0, i1 int, end int64) {
 	}
 	for i := i0; i <= i1; i++ {
 		delete(fd.pre, i) // rewritten: earlier work (if any) is stale
+	}
+	// only a write at the end of the file (written front to back): an
+	// overwrite inside the file (a database page) that happens to end on a
+	// chunk boundary would store a 1 MiB chunk the next write replaces
+	if end < fd.size {
+		return
 	}
 	// chunks the write completed (it reached their end); a partial tail
 	// chunk is left to the publish

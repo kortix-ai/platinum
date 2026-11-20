@@ -1,10 +1,10 @@
 ---
 icon: Camera
 title: Snapshots & persistence
-description: Snapshot, restore, clone, fork, and back up a sandbox. See what each operation keeps.
+description: Snapshot, restore, clone and fork a running Platinum sandbox, back it up, and see exactly what each operation keeps.
 ---
 
-A snapshot is a full copy of a sandbox disk at one point in time. Use snapshots to roll a sandbox back, clone it, fork it, or recover it. Manage snapshots in each sandbox's **Snapshots** tab in the [dashboard](https://platinum.dev/dashboard#sandboxes) or with the API below.
+Fork a running Platinum sandbox in one call: the parent keeps running, and the fork boots from a copy of its disk. A snapshot is that copy, a full image of a sandbox's disk at one point in time. Restore rolls a sandbox back to it, and clone boots new sandboxes from it, as many as you need for parallel attempts. Manage snapshots in each sandbox's **Snapshots** tab in the [dashboard](https://platinum.dev/dashboard#sandboxes) or with the API below.
 
 ## Take, list, restore, and delete snapshots
 
@@ -149,4 +149,5 @@ Only `stop`/`start` and `archive` keep memory and running processes. The other o
 - **[Sandboxes](sandboxes.md)** — stop/start, archive, `auto_archive_days`, lifecycle states
 - **[Templates](templates.md)** — build routes, stateful capture, warm spawns
 - **[Volumes](volumes.md)** — persistent, versioned disks shared across sandboxes
+- **[RL environments, cloned per rollout](/blog/rl-environments-fork)** — snapshot a prepared environment once, clone a sandbox per rollout
 - **[API reference](/docs/api)** — full request/response shapes

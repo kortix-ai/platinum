@@ -47,8 +47,6 @@ const BUDGET: Record<Kind, Record<string, number>> = {
     'api/volumes.ts': 3,
     'migration.ts': 3,
     'server.ts': 1,
-    'vol/nodeReplicas.ts': 1,
-    'vol/nodeShareMove.ts': 1,
     'vol/optionalMounts.ts': 1,
   },
   hostsMetadataWhole: {
@@ -56,7 +54,7 @@ const BUDGET: Record<Kind, Record<string, number>> = {
     'api/sandboxes.ts': 2,
     'liveResize.ts': 1,
     'templatePrewarm.ts': 2,
-    'vol/nodeShareMove.ts': 1,
+    'vol/startPins.ts': 1,
   },
 };
 
@@ -134,7 +132,7 @@ test('the root-seed reaper, the dense-recipe gate and the host heartbeat never r
 // one, never raise it without a reason in the PR.
 // DELETE's handler admission now projects only its response/billing fields;
 // it no longer fetches the full sandbox (and its env_vars) through loadSbx.
-const LOADSBX_FULL_BUDGET = 18;
+const LOADSBX_FULL_BUDGET = 17;
 test('api/sandboxes.ts loads the full row (env_vars included) no more often than its frozen budget', () => {
   const n = (code(readFileSync(join(SRC_ROOT, 'api/sandboxes.ts'), 'utf8')).match(/await loadSbx\(c\)/g) ?? []).length;
   expect(n).toBe(LOADSBX_FULL_BUDGET);

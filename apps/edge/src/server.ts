@@ -26,6 +26,7 @@ import { createDirectTcp, type DirectBinding } from './directTcp';
 import { makePeerGate } from './peerGate';
 import { hostBindingOf, parseHostCheckMode, resolveEdgeHostId } from './hostBinding';
 import { parseSandboxHost as parseHost } from './sandboxHost';
+import { dialUnlessStale, isGuestGoneVerdict, makeSharedRecheck, RECHECK_FIRST_MS_DEFAULT, type FreshRoute } from './staleRoute';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -232,6 +233,17 @@ const autoResume = makeAutoResume({
 });
 const wakeIfNeeded = (shortId: string, route: Route): Promise<Route | null> =>
   autoResume.wakeIfNeeded(shortId, route as ResumeRoute) as Promise<Route | null>;
+
+// A guest that has not answered is asked about, not given up on (staleRoute.ts):
+// after EDGE_GUEST_RECHECK_MS of silence, then at doubling intervals, the edge
+// asks the control plane whether the sandbox still runs at the address it
+// dialled, and a route that went stale is judged again (rejudgeStale, after the
+// request handler). One read per sandbox at a time. EDGE_GUEST_RECHECK_MS=0
+// turns it off.
+const GUEST_RECHECK_MS = process.env.EDGE_GUEST_RECHECK_MS?.trim() === '0'
+  ? 0 : msFromEnv(process.env.EDGE_GUEST_RECHECK_MS, RECHECK_FIRST_MS_DEFAULT);
+const recheckRoute = makeSharedRecheck((fullId) => autoResume.currentRoute(fullId));
+console.log(`[edge] silent-guest route recheck ${GUEST_RECHECK_MS ? `after ${GUEST_RECHECK_MS} ms` : 'OFF (EDGE_GUEST_RECHECK_MS=0)'}`);
 
 // The edge is the security-critical VERIFIER of preview tokens. Without a real
 // EDGE_HMAC_SECRET it used to verify with the source-published default — fail
@@ -512,9 +524,10 @@ const server = Bun.serve<WSData>({
     // The token arrives as `?t=`, `x-pt-token`, `x-pt-preview-token` or the
     // Daytona SDKs' `x-daytona-preview-token`
     // (./previewToken, extractPreviewToken).
+    const token = extractPreviewToken(req.headers, url);
     const gate = await gatePreviewRequest({
       route, port: parsed.port,
-      token: extractPreviewToken(req.headers, url),
+      token,
       verifyToken: verifyHmac,
       wake: (r) => wakeIfNeeded(parsed.shortId, r),
     });
@@ -575,18 +588,36 @@ const server = Bun.serve<WSData>({
 
     // ── WebSocket upgrade ──
     if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
-      const upstreamUrl = `ws://${route.internalIp}:${parsed.port}${pathAndQs}`;
+      let upstreamUrl = `ws://${route.internalIp}:${parsed.port}${pathAndQs}`;
       // Contract lives in forwardHeaders.ts so it is testable and cannot drift
       // from the HTTP path below — they disagreed before.
       const fwHeaders = buildForwardHeadersWs(req.headers, host, srv.requestIP(req)?.address ?? '');
-
       const release = admitUpgrade(parsed.shortId);
       if (release instanceof Response) return release;
+      const prepareTo = (url: string, signal: AbortSignal) => prepareWsProxy({
+        upstreamUrl: url, upstreamHeaders: fwHeaders, pendingFromClient: [], pendingBytes: 0,
+      }, { pendingBufferBytes: PENDING_BUFFER_BYTES, sandboxKey: parsed.shortId }, signal);
       let prepared: Awaited<ReturnType<typeof prepareWsProxy>>;
       try {
-        prepared = await prepareWsProxy({
-          upstreamUrl, upstreamHeaders: fwHeaders, pendingFromClient: [], pendingBytes: 0,
-        }, { pendingBufferBytes: PENDING_BUFFER_BYTES, sandboxKey: parsed.shortId }, req.signal);
+        if (justWoke || !GUEST_RECHECK_MS) {
+          prepared = await prepareTo(upstreamUrl, req.signal);
+        } else {
+          // A handshake the guest does not answer: is it still the sandbox's guest (staleRoute.ts)?
+          const dialledIp = route.internalIp;
+          const out = await dialUnlessStale({
+            dial: (signal) => prepareTo(upstreamUrl, signal), dialledIp,
+            recheck: () => recheckRoute(route!.fullId), signal: req.signal, firstMs: GUEST_RECHECK_MS,
+          });
+          if (out.kind === 'stale') {
+            console.log(`[edge-ws] ${host} → ${dialledIp}:${parsed.port} stale: ${out.fresh === 'gone' ? 'gone' : `${out.fresh.state} ${out.fresh.internalIp ?? '-'}`}`);
+            const again = await rejudgeStale(parsed.shortId, route, out.fresh, parsed.port, token);
+            if (!again.ok) { release(); return again.response; }
+            upstreamUrl = `ws://${again.route.internalIp}:${parsed.port}${pathAndQs}`;
+            prepared = await prepareTo(upstreamUrl, req.signal);
+          } else {
+            prepared = out.value;
+          }
+        }
       } catch (e: any) {
         release();
         console.log(`[edge-ws] guest rejected before client acceptance: ${e?.message ?? e}`);
@@ -635,22 +666,51 @@ const server = Bun.serve<WSData>({
       // The request that woke the sandbox may arrive before the guest listens
       // (a resume is a cold boot): wakeRetry.ts retries connect-level failures
       // for GET/HEAD for a few seconds. Every other request forwards once.
-      const upstream = route;
       try { srv.timeout(req, EDGE_HEAD_HOLD_S); } catch {}
-      const resp = await forwardWithWakeRetry(() => forwardViaRawSocket({
+      const bodyless = ['GET', 'HEAD'].includes(req.method);
+      const forwardTo = (ip: string, signal: AbortSignal, woke: boolean) => forwardWithWakeRetry(() => forwardViaRawSocket({
         method:    req.method,
-        hostname:  upstream.internalIp!,
+        hostname:  ip,
         port:      parsed.port,
         pathAndQs,
         headers:   fwHeaders,
-        body:      ['GET', 'HEAD'].includes(req.method) ? null : (req.body ?? null),
-        signal:    req.signal,
+        body:      bodyless ? null : (req.body ?? null),
+        signal,
         sandboxKey: parsed.shortId,
         idle:      { suspend: () => suspendServerIdleTimeout(srv, req), upstreamIdleMs: EDGE_RESPONSE_IDLE_MS },
         headTimeoutMs: EDGE_RESPONSE_HEAD_TIMEOUT_MS,
-      }), { justWoke, method: req.method, log: (l) => console.log(l) });
+      }), { justWoke: woke, method: req.method, log: (l) => console.log(l) });
+      let upstreamIp = route.internalIp!;
+      let resp: Response;
+      if (justWoke || !GUEST_RECHECK_MS) {
+        resp = await forwardTo(upstreamIp, req.signal, justWoke);
+      } else {
+        // A guest that does not answer, or refuses: is it still the sandbox's
+        // guest? A stop that began after this route was read leaves it
+        // `running` here, and a frozen guest never answers (staleRoute.ts).
+        const dialledIp = upstreamIp;
+        const out = await dialUnlessStale({
+          dial: (signal) => forwardTo(dialledIp, signal, false), dialledIp,
+          recheck: () => recheckRoute(route!.fullId), signal: req.signal,
+          guestGone: isGuestGoneVerdict, firstMs: GUEST_RECHECK_MS,
+        });
+        if (out.kind === 'stale') {
+          console.log(`[edge] ${req.method} ${host}${url.pathname} → ${dialledIp}:${parsed.port} stale after ${(performance.now() - start).toFixed(1)}ms: ${out.fresh === 'gone' ? 'gone' : `${out.fresh.state} ${out.fresh.internalIp ?? '-'}`}`);
+          const again = await rejudgeStale(parsed.shortId, route, out.fresh, parsed.port, token);
+          if (!again.ok) return again.response;
+          // Running again: woken here, or by someone else meanwhile. A body
+          // went to the old guest, and a stream cannot be sent twice.
+          if (!bodyless) {
+            return edgeVerdict('The sandbox stopped or moved while this request waited for it. Send it again.', 503, 'guest-changed', { 'retry-after': '1' });
+          }
+          upstreamIp = again.route.internalIp;
+          resp = await forwardTo(upstreamIp, req.signal, again.justWoke);
+        } else {
+          resp = out.value;
+        }
+      }
       const dur = (performance.now() - start).toFixed(1);
-      console.log(`[edge] ${req.method} ${host}${url.pathname} → ${route.internalIp}:${parsed.port} ${resp.status} ${dur}ms`);
+      console.log(`[edge] ${req.method} ${host}${url.pathname} → ${upstreamIp}:${parsed.port} ${resp.status} ${dur}ms`);
       return resp;
     } catch (e: any) {
       console.log(`[edge] ${req.method} ${host} ERR ${e?.message ?? e}`);
@@ -661,5 +721,30 @@ const server = Bun.serve<WSData>({
   // The WebSocket proxy: apps/edge/src/wsProxy.ts, claimed in wsProxy.test.ts.
   websocket: makeWsProxyHandlers({ pendingBufferBytes: PENDING_BUFFER_BYTES }),
 });
+
+type Rejudged = { ok: true; route: Route; justWoke: boolean } | { ok: false; response: Response };
+/**
+ * The guest a request was dialled to is no longer the sandbox's: judge the
+ * request again with the sandbox as the control plane sees it now, through the
+ * same gate. Port and token are judged again against the route the request
+ * arrived with (what it proved access to); only the state and the address come
+ * from now. auto_resume is the stricter of the two: the CP sends false for a
+ * plumbing connection (sandboxProxy.ts isPlumbing), which must never wake.
+ */
+async function rejudgeStale(shortId: string, route: Route, fresh: NonNullable<FreshRoute<ResumeRoute>>, port: number, token: string | null): Promise<Rejudged> {
+  cache.delete(shortId);
+  if (fresh === 'gone' || fresh.deleted) return { ok: false, response: await notFound('no-such-sandbox') };
+  const now: Route = {
+    ...route, state: fresh.state, internalIp: fresh.internalIp ?? '', deleted: fresh.deleted,
+    autoResume: route.autoResume !== false && fresh.autoResume !== false,
+  };
+  const gate = await gatePreviewRequest({ route: now, port, token, verifyToken: verifyHmac, wake: (r) => wakeIfNeeded(shortId, r) });
+  if (!gate.ok) return { ok: false, response: await notFound(gate.reason) };
+  if (!isGuestUpstream(gate.route.internalIp)) {
+    console.error(`[edge] ${shortId} refused after recheck: upstream ${gate.route.internalIp} is not a guest address`);
+    return { ok: false, response: edgeVerdict('Upstream refused', 502, 'upstream-not-guest') };
+  }
+  return { ok: true, route: gate.route, justWoke: gate.justWoke };
+}
 
 console.log(`[edge-proxy] listening on :${server.port}`);

@@ -46,7 +46,7 @@ curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
 curl -X PUT "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-When no host can serve shared volumes, creating one answers `503 sharedfs_unavailable`; a volume is never made `block` in its place. A create that sets `sync_mode` without a type makes a `block` volume, since `sync_mode` applies only to block volumes.
+When no host can serve shared volumes, a create that names no type makes a `block` volume, and one that asks for `type: "sharedfs"` answers `503 sharedfs_unavailable`; a volume that asks for `sharedfs` is never made `block` in its place. A create that sets `sync_mode` without a type makes a `block` volume, since `sync_mode` applies only to block volumes.
 
 ### Use a temporary volume
 

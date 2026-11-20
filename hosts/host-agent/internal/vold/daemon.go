@@ -258,10 +258,6 @@ type Daemon struct {
 	// (requeueMetaFlush), looked up before they are flushed.
 	metaStale sync.Map
 
-	// replicas are the node replicas this host mounts (replica.go); nil
-	// until EnableReplicas.
-	replicas atomic.Pointer[replicaSet]
-
 	// shares serves node shares into guests (shares.go).
 	shares *Shares
 
@@ -925,6 +921,11 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	if m.st.writable() {
 		e, err := openEpoch(dir, 1, img.SizeBytes)
 		if err != nil {
+			if hostDiskFull(err) {
+				// Coded, so the open's caller says why rather than a bare
+				// failure. Nothing was allocated, so a retry costs nothing.
+				return nil, &CodedError{Code: HostDiskFullCode, Msg: err.Error(), Retryable: true}
+			}
 			return nil, err
 		}
 		ls.active = e
@@ -1505,7 +1506,7 @@ func (d *Daemon) unrecovered(dir string, st mountState, cause error) {
 	if err := writeFileDurable(filepath.Join(dir, unrecoveredMarker), []byte(cause.Error())); err != nil {
 		log.Printf("[vold] %s/g%d: mark unrecovered: %v", st.MountID, st.Generation, err)
 	}
-	if st.MountPath == "/" && d.cfg.RootLost != nil && st.SandboxID != "" && !IsReplicaOwner(st.SandboxID) {
+	if st.MountPath == "/" && d.cfg.RootLost != nil && st.SandboxID != "" {
 		d.cfg.RootLost(st.SandboxID)
 	}
 	d.retiring.Add(1)
@@ -1682,12 +1683,6 @@ func (d *Daemon) Shutdown() {
 	}
 	for _, m := range ms {
 		m.freezeMu.Lock() // never leave mid-freeze
-	}
-	// A replica's host filesystem frozen past its commit (a thaw that
-	// failed and waits for its watchdog) must not outlive this process: the
-	// watchdog goes with it.
-	if rs := d.replicas.Load(); rs != nil {
-		rs.thawAll()
 	}
 	d.cancel()
 }

@@ -300,6 +300,61 @@ func TestTrimOpsKeepsLeaseHolders(t *testing.T) {
 	}
 }
 
+// A lease holder's records below the Done its renew carries are trimmed;
+// the ones at or above it still answer a resend.
+func TestTrimOpsBelowHolderDone(t *testing.T) {
+	e := newEnv(t, nil)
+	defer func(r time.Duration) { OpRetain = r }(OpRetain)
+	OpRetain = 0
+	a := e.dial("td", "A", false, "")
+	d := a.ok(mkdir(root, "w")).Inode.Ino
+	gen := a.mustLease(d)
+	batch := func(id uint64, name string) wire2.ReqL {
+		cr := create(d, name)
+		cr.NewIno = a.ok(wire2.Req{Op: wire2.OAllocInos}).First
+		q := wire2.ReqL{Req: wire2.Req{Op: wire2.OBatch, ID: id}, Lease: d, Gen: gen, Ops: []wire2.Req{cr}}
+		if r := a.doLID(q); r.Errno != 0 {
+			t.Fatalf("batch %d: %+v", id, r)
+		}
+		return q
+	}
+	batch(9001, "one")
+	q2 := batch(9002, "two")
+	count := func() int {
+		r, err := e.kv.Read(func(tx Tx) (any, error) {
+			k, _ := volKeysTx(tx, e.prefix, "td", false)
+			b, en := prefixRange(cat(k.p, pack("op", "A", "e1")))
+			return len(mustRange(tx.GetRange(b, en, 0))), nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.(int)
+	}
+	before := count()
+	// no Done yet: a lease holder keeps everything
+	if n, err := TrimOps(e.kv, e.prefix, "td", volHead(t, e, "td")); err != nil || n != 0 {
+		t.Fatalf("trim without Done: %d %v", n, err)
+	}
+	if r := a.doLID(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew, ID: 9500, Done: 9002}}); r.Errno != 0 {
+		t.Fatalf("renew: %+v", r)
+	}
+	n, err := TrimOps(e.kv, e.prefix, "td", volHead(t, e, "td"))
+	if err != nil || n == 0 {
+		t.Fatalf("trim below Done: %d %v", n, err)
+	}
+	if after := count(); after >= before {
+		t.Fatalf("records %d -> %d", before, after)
+	}
+	// 9002 is at Done: kept, so its resend is answered, not applied again
+	if r := a.doLID(q2); r.Errno != 0 || r.Detail != "replayed" {
+		t.Fatalf("resent batch at Done: %+v", r)
+	}
+	if names := a.names(d, 100); strings.Join(names, ",") != "one,two" {
+		t.Fatalf("dir: %v", names)
+	}
+}
+
 // A reader whose position the log trim passed after it subscribed gets
 // errLogTrimmed from readLog (the conn then resyncs), never a gap.
 func TestReadLogBelowFloor(t *testing.T) {

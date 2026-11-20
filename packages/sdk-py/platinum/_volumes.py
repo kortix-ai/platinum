@@ -221,17 +221,12 @@ class VolumeMountSpec:
         return VolumeMountSpec(self.volume, self.subdir_path, True, self.share_mode, self.share_fallback, self.is_required)
 
     def share(self, mode: str, fallback: Optional[str] = None) -> "VolumeMountSpec":
-        """Ask for a share mode (preview, off unless enabled for the
-        organization). ``"node"`` asks for a mount served from one shared copy
-        of the volume per compute node; ``"private"`` (the default) is the
-        mount's own disk (see the mount's ``share_effective``).
-
-        ``fallback`` is what a ``"node"`` request does when node share cannot
-        serve it: ``"refuse"`` (the API answers 409 ``share_unavailable`` and
-        mounts nothing) or ``"private"`` (a private copy, with
-        ``share_fallback_reason``). ``None``: ``"refuse"`` when the volume is
-        node-shared anywhere now, else ``"private"`` (always ``"private"``
-        while node share is switched off or draining)."""
+        """Name a share mode: ``"node"`` or ``"private"``. Accepted for
+        compatibility and ignored, as is ``fallback`` (``"refuse"`` or
+        ``"private"``): a block volume mount is always private (its own disk)
+        and counts toward ``max_mounts_per_sandbox``, ``"node"`` included; a
+        sharedfs volume mount is always shared (see the mount's
+        ``share_effective``)."""
         fb = self.share_fallback if fallback is None else _share_fallback(fallback)
         return VolumeMountSpec(self.volume, self.subdir_path, self.is_read_only, _share_mode(mode), fb, self.is_required)
 
@@ -1238,21 +1233,21 @@ class _Volumes:
         self._c = client
 
     def open(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
-        """The volume called ``name``, created as a ``"block"`` volume (in ``"drive"`` mode unless ``sync_mode`` says otherwise) if it does not exist. With ``sync_mode``, an existing volume in the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`."""
+        """The volume called ``name``, created as a ``"block"`` volume if it does not exist. ``sync_mode`` is accepted and ignored: a new volume is ``"drive"``, and an existing one opens in the mode it has."""
         if _VOLUME_ID.match(str(name or "")):
             return self.get(name)  # an id names an existing volume: missing is a 404, not a create
         return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
 
     def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> Volume:
         """Create a volume: ``"sharedfs"`` (one live file system every mount shares, no commits) unless
-        ``type`` is ``"block"`` (a private copy per mount, shared by commits). ``sync_mode`` (``"drive"``
-        or ``"git"``) applies to block volumes only; a block volume without one is ``"drive"``.
+        ``type`` is ``"block"`` (a private copy per mount, shared by commits). ``sync_mode`` asks for a
+        block volume; its value is ignored (every new block volume is ``"drive"``).
         Raises :class:`VolumeExistsError` when the name is taken."""
         _volume_segment(name)
         return Volume(self._c, self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode)))
 
     def set_sync_mode(self, name_or_id: str, sync_mode: str) -> Volume:
-        """Switch a volume between ``"drive"`` and ``"git"``."""
+        """Deprecated: the control plane accepts this and changes nothing; a volume's mode moves only by the operator's converter."""
         return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
 
     def get(self, name_or_id: str) -> Volume:
@@ -1379,8 +1374,9 @@ class _SandboxVolumes:
         A refused (429/503) or dropped request is sent again: the API answers
         an identical attach with the mount it already made.
 
-        ``share`` (preview): ``"node"`` or ``"private"``; ``share_fallback``:
-        ``"refuse"`` or ``"private"``; see :meth:`VolumeMountSpec.share`.
+        ``share`` (``"node"`` or ``"private"``) and ``share_fallback``
+        (``"refuse"`` or ``"private"``) are accepted and ignored; see
+        :meth:`VolumeMountSpec.share`.
 
         ``required=False``: an attach that cannot be prepared answers with the
         mount held (``state`` ``"pending"`` or ``"failed"`` with a ``code``)

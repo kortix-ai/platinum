@@ -68,9 +68,9 @@ export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: str
   let path = '';
   let readOnly = false;
   let subdir = '';
-  // `:share=node|private` and `:fallback=refuse|private` (preview,
-  // deliberately not in the usage strings while node share is dark). Only
-  // sent when given.
+  // `:share=node|private` and `:fallback=refuse|private`: accepted and
+  // passed on for compatibility (the API ignores both: a block volume mount
+  // is always private). Only sent when given.
   let share: 'node' | 'private' | undefined;
   let fallback: 'refuse' | 'private' | undefined;
   let optional = false;
@@ -354,7 +354,7 @@ const create = defineCommand({
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name' },
     type: { type: 'string', description: 'sharedfs (default: one live file system every mount shares) or block (a private copy per mount, shared by commits)' },
-    mode: { type: 'string', description: 'block volumes only: drive (default: syncs on its own) or git (commit and pull)' },
+    mode: { type: 'string', description: 'accepted and ignored (every new block volume syncs as drive); naming it asks for a block volume' },
     ...SOURCE_ARGS,
   },
   run: handler(async (ctx, args) => {
@@ -446,7 +446,7 @@ const rename = defineCommand({
 });
 
 const mode = defineCommand({
-  meta: { name: 'mode', description: "Show or switch a volume's sync mode: `pt vol mode NAME [drive|git]`." },
+  meta: { name: 'mode', description: "Show a volume's sync mode: `pt vol mode NAME`. Setting it is accepted and changes nothing." },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name or id' },

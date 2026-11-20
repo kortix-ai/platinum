@@ -29,10 +29,14 @@ type conn struct {
 	hello wire2.Hello
 	at    []byte // time-travel readpoint (read-only session)
 
-	mu      sync.Mutex
-	resps   []*wire2.RespL
-	recalls []wire2.Recall
-	rwOnce  sync.Once
+	mu       sync.Mutex
+	resps    []*wire2.RespL
+	recalls  []wire2.Recall
+	credAcks []wire2.Access // FCredOK frames to write (access.go)
+	fatal    string         // the writer sends it as FError and closes
+	fatalCd  string         // its ErrorMsg.Code
+	rwOnce   sync.Once
+	acc      connAccess // the credential's scope (access.go)
 
 	smu      sync.Mutex
 	inflight []*flight
@@ -185,10 +189,17 @@ func (s *Server) serveConn(nc net.Conn) {
 	if err != nil {
 		log.Printf("metad conn %s hello_failed: %v", nc.RemoteAddr(), err)
 		nc.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		wire.WriteFrame(nc, wire2.FError, wire.ErrorMsg{Error: err.Error()})
+		em := wire.ErrorMsg{Error: err.Error()}
+		if errors.Is(err, errVolumeDropped) {
+			em.Code = wire2.CodeVolumeDeleted
+		}
+		wire.WriteFrame(nc, wire2.FError, em)
 		c.close() // releases a writer admission and a subscription taken before the error
 		return
 	}
+	ok.Access = c.accessOK() // arms the session's expiry
+	defer c.stopAccess()
+	s.conns.Store(nc, c) // its volume's drop finds it (drop.go dropLocalSet)
 	if c.hello.Mux {
 		c.sem = make(chan struct{}, maxInflightMux)
 		s.stats.muxConns.Add(1)
@@ -217,6 +228,9 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 	c.hello = ha.Hello
 	if c.hello.ClientID == "" {
 		return nil, errors.New("empty client_id")
+	}
+	if err := c.checkHello(&c.hello); err != nil {
+		return nil, err
 	}
 	v, root, err := c.srv.volumeOpt(c.hello.Volume, c.hello.Create, c.hello.NoHistory)
 	if err != nil {
@@ -274,6 +288,19 @@ func (c *conn) close() {
 	})
 }
 
+// endDeleted ends the session because its volume was deleted (drop.go):
+// the writer sends FError with CodeVolumeDeleted (replies not yet written
+// are dropped: the client fails those calls) and closes.
+func (c *conn) endDeleted() {
+	c.mu.Lock()
+	if c.fatal == "" {
+		c.fatal, c.fatalCd = "volume "+c.hello.Volume+" deleted", wire2.CodeVolumeDeleted
+	}
+	c.mu.Unlock()
+	c.wake()
+	time.AfterFunc(5*time.Second, c.close) // or a stuck writer is cut off
+}
+
 func (c *conn) wake() {
 	select {
 	case c.wakeC <- struct{}{}:
@@ -288,6 +315,21 @@ func (c *conn) reader() {
 		typ, js, payload, err := wire.ReadFrame(br)
 		if err != nil {
 			return
+		}
+		if typ == wire2.FCred {
+			if err := c.refresh(js); err != nil {
+				log.Printf("metad conn %s vol=%s credential refresh refused: %v", c.hello.ClientID, c.hello.Volume, err)
+				c.mu.Lock()
+				c.fatal = err.Error()
+				c.mu.Unlock()
+				c.wake() // the writer sends the error, then closes
+				select {
+				case <-c.closed:
+				case <-time.After(5 * time.Second):
+				}
+				return
+			}
+			continue
 		}
 		if typ != wire2.FReq {
 			log.Printf("metad conn %s unexpected frame %d", c.hello.ClientID, typ)
@@ -324,6 +366,13 @@ func (c *conn) reader() {
 			}
 		} else if req.DataLen > 0 {
 			req.Data = payload[:req.DataLen]
+		}
+		if errno, why := c.refuseOp(req.Op); errno != 0 { // the credential's scope (access.go)
+			c.mu.Lock()
+			c.resps = append(c.resps, &wire2.RespL{Resp: wire2.Resp{ID: upID, Errno: errno, Detail: why}})
+			c.mu.Unlock()
+			c.wake()
+			continue
 		}
 		if req.Op == wire2.ORenew { // lease fast lane: no window, no ordering (liveness.go)
 			go c.fastRenew(reqL, cid, ep, upID)
@@ -440,9 +489,17 @@ func (c *conn) writer(ok *wire2.HelloOK) {
 	// (client2/proof.go), as when the tailer lags the commit.
 	writeResps := func() error {
 		c.mu.Lock()
-		rs, rcs := c.resps, c.recalls
-		c.resps, c.recalls = nil, nil
+		rs, rcs, acks, fatal, fcode := c.resps, c.recalls, c.credAcks, c.fatal, c.fatalCd
+		c.resps, c.recalls, c.credAcks = nil, nil, nil
 		c.mu.Unlock()
+		if fatal != "" {
+			wire.WriteFrame(bw, wire2.FError, wire.ErrorMsg{Error: fatal, Code: fcode})
+			flush()
+			return errors.New(fatal)
+		}
+		if err := writeCredAcks(bw, acks); err != nil {
+			return err
+		}
 		for _, rc := range rcs {
 			if err := wire.WriteFrame(bw, wire2.FRecall, rc); err != nil {
 				return err

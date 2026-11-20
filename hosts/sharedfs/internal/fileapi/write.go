@@ -19,9 +19,26 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
+
+// writerCred: a writer's credential source, signed again once half its
+// lifetime is gone (the client sends the new one to metad in band).
+func (a *API) writerCred(vol string) func() string {
+	var mu sync.Mutex
+	var tok string
+	var at time.Time
+	return func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		if tok == "" || time.Since(at) > credTTL/2 {
+			tok, at = a.mint("files-api", vol, access.RW), time.Now()
+		}
+		return tok
+	}
+}
 
 // tmpPrefix names a file being written; it is renamed over its real name
 // once complete, so no mount ever opens a half-written file.
@@ -49,16 +66,27 @@ func (a *API) acquire(vol string) (*client2.Client, func(), error) {
 		a.w.vols = map[string]*writer{}
 	}
 	w := a.w.vols[vol]
+	if w != nil && w.refs == 0 {
+		if gone, _ := w.c.Gone(); gone { // the volume was deleted: open again (and be refused)
+			w.c.Close()
+			delete(a.w.vols, vol)
+			w = nil
+		}
+	}
 	if w == nil {
 		cache := filepath.Join(a.cfg.Cache, vol)
 		if err := os.MkdirAll(cache, 0o700); err != nil {
 			return nil, nil, err
 		}
-		c, err := client2.New(client2.Config{
+		cfg := client2.Config{
 			Metad: a.cfg.Metad, HTTP: a.cfg.MetadHTTP, Vol: vol, Cache: cache,
 			ID: "files-api/" + vol, Mountpoint: "/files-api",
 			NoLeases: true, CTO: "strict",
-		})
+		}
+		if a.cfg.Keys != nil {
+			cfg.Cred, cfg.CredPoll = a.writerCred(vol), credTTL/20
+		}
+		c, err := client2.New(cfg)
 		if err != nil {
 			return nil, nil, err
 		}

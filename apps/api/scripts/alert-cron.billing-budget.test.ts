@@ -15,7 +15,7 @@ import { readConfig, evaluate, type Metrics, type Config } from './alert-cron';
 
 const cfg: Config = readConfig({});
 const zero = {
-  stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0,
+  stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, unreachableReadyHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0,
   failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0,
   diskCritical: 0, recurringFailure: 0, hostVmLoss: 0, userFacingDenials: 0,
   fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0,

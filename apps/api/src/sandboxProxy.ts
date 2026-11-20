@@ -53,6 +53,7 @@ import { hosts as hostsT } from './db/schema';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
+import { cacheRoute, routeCache, routeReadSeq, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
@@ -174,6 +175,7 @@ async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow 
 
 async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | undefined): Promise<RouteQueryResult> {
   const now = Date.now();
+  const readSeq = routeReadSeq();
   // LIMIT 2, not 1, so an ambiguous slug is DETECTABLE rather than silently
   // resolved. `apps` is unique on (org_id, slug) — per-org, not global (see
   // apps/schema.ts `apps_org_slug_uniq`) — but this hostname carries no org, so
@@ -227,7 +229,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
   // just an outage.
   if (rows.length > 1 && (rows[0] as any).app_org_id !== (rows[1] as any).app_org_id) {
     console.error(`[app-route] REFUSING ambiguous slug ${JSON.stringify(slug)} — claimed by multiple orgs; routing nowhere until it is resolved`);
-    cacheRoute(key, { row: null, until: now + ROUTE_CACHE_TTL_MS });
+    cacheRoute(key, { row: null, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
     return { row: null, miss: false };
   }
   const r = rows[0] as any;
@@ -243,7 +245,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
     deleted: !!r.deleted_at,
     autoResume: r.auto_resume !== false,
   } : null;
-  cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS });
+  cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
   return { row, miss: !r };
 }
 
@@ -268,9 +270,9 @@ type RouteRow = {
   // stopped? Forwarded in the route hint; the CP's /resume enforces it too.
   autoResume: boolean;
 };
-type RouteCacheEntry = { row: RouteRow | null; until: number };
-const routeCache = new Map<string, RouteCacheEntry>();
-export const ROUTE_CACHE_TTL_MS = 1000;
+// The cache, and how a lifecycle write drops a sandbox from it: previewRouteCache.ts.
+type RouteCacheEntry = CacheEntry<RouteRow>;
+export { ROUTE_CACHE_TTL_MS, ROUTE_CACHE_MAX_ENTRIES };
 
 // What users get from each host edge (edgeFailureWatch.ts, kortix-ai/platinum#3249).
 // A host edge that fails real previews across several sandboxes raises one
@@ -296,16 +298,6 @@ const edgeFailureWatch = makeEdgeFailureWatch({
     })();
   },
 });
-export const ROUTE_CACHE_MAX_ENTRIES = 50_000;
-function cacheRoute(key: string, value: RouteCacheEntry): void {
-  routeCache.delete(key);
-  routeCache.set(key, value);
-  while (routeCache.size > ROUTE_CACHE_MAX_ENTRIES) {
-    const oldest = routeCache.keys().next();
-    if (oldest.done) break;
-    routeCache.delete(oldest.value);
-  }
-}
 
 /**
  * How long a route stays usable AFTER its TTL when the database cannot answer.
@@ -472,6 +464,7 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean; missKey?: s
 
 async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Promise<RouteQueryResult> {
   const now = Date.now();
+  const readSeq = routeReadSeq();
 
   // Raw SQL — one query, joins a nullable FK, drizzle inference would just
   // add noise. Pull everything the host edge needs so we can hint-forward
@@ -512,7 +505,9 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
     deleted: !!r.deleted_at,
     autoResume: r.auto_resume !== false,
   } : null;
-  cacheRoute(shortId, { row, until: now + ROUTE_CACHE_TTL_MS });
+  // A stop that committed while this read ran has already forgotten the
+  // sandbox (previewRouteCache.ts): this answer must not undo that.
+  cacheRoute(shortId, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
   return { row, miss: !r };
 }
 

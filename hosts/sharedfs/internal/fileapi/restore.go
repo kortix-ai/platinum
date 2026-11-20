@@ -51,7 +51,7 @@ func (a *API) restore(vol string, parts []string, at string) (*RestoreResult, er
 	mu, _ := restoreLocks.LoadOrStore(vol, &sync.Mutex{})
 	mu.(*sync.Mutex).Lock()
 	defer mu.(*sync.Mutex).Unlock()
-	old, err := dial(a.cfg.Metad, vol, at)
+	old, err := a.dial(vol, at)
 	if err != nil {
 		if err == errNoVolume {
 			return nil, aerr(404, "path_not_found", "the volume has no such version")
@@ -59,7 +59,7 @@ func (a *API) restore(vol string, parts []string, at string) (*RestoreResult, er
 		return nil, err
 	}
 	defer old.close()
-	live, err := dial(a.cfg.Metad, vol, "")
+	live, err := a.dial(vol, "")
 	if err != nil {
 		return nil, err
 	}

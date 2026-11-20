@@ -8,7 +8,7 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { STEEL_SUPERVISOR, STEEL_TEMPLATE_BUILD } from './steel';
+import { STEEL_PORT, STEEL_SUPERVISOR, STEEL_TEMPLATE_BUILD, cdpProbeCmd, cdpProbeOk } from './steel';
 
 test('the supervisor reaches the guest unchanged through the build heredoc and sh -c', () => {
   const dir = mkdtempSync(join(tmpdir(), 'steel-ep-'));
@@ -24,4 +24,16 @@ test('the supervisor reaches the guest unchanged through the build heredoc and s
   const boot = Bun.spawnSync(['sh', printed]);
   expect(boot.stdout.toString()).toBe(STEEL_SUPERVISOR);
   expect(Bun.spawnSync(['sh', '-n', '-c', STEEL_SUPERVISOR]).exitCode).toBe(0);
+});
+
+test('the readiness probe is a CDP WebSocket through the port clients use, and parses', () => {
+  const [sh, c, script] = cdpProbeCmd(15);
+  expect([sh, c]).toEqual(['sh', '-c']);
+  // What node is handed once sh has removed its quoting.
+  const js = Bun.spawnSync(['sh', '-c', script.replace('exec node -e ', 'printf %s ')]).stdout.toString();
+  expect(js).toContain(`new WebSocket('ws://127.0.0.1:${STEEL_PORT}/')`);
+  expect(js).toContain("method:'Browser.getVersion'");
+  expect(() => new Function(js)).not.toThrow();
+  expect(cdpProbeOk({ exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/156.0.8078.79"}\n' })).toBe(true);
+  expect(cdpProbeOk({ exit_code: 1, stdout: '' })).toBe(false);
 });

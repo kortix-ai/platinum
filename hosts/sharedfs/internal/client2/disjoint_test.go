@@ -135,3 +135,113 @@ func TestTruncatingRewriteStillReplaces(t *testing.T) {
 		waitFor(t, func() bool { return bytes.Equal(readAll(t, c, "big"), nb) })
 	}
 }
+
+// A truncate that only extends the file (ftruncate to the final size, as
+// writers that split one output by offset do) is not a rewrite: the other
+// mount's chunks in the range it zero-extends are kept, and so is the size.
+func TestExtendingTruncateKeepsOtherWriters(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		oldLen int64 // b's file before its truncate
+		aOff   int64 // a's write, published while b's truncate is unpublished
+		aLen   int64
+		to     int64
+	}{
+		{"new file", 0, 3 * cs, cs, 8 * cs},
+		{"inside eof chunk", 2*cs + 100, 2*cs + 5000, 3000, 6 * cs},
+		{"other grows further", 2 * cs, 5 * cs, 2*cs + 7, 4*cs + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b, mk := realPair(t, nil)
+			ino := create(t, a, "big")
+			base := rnd(int(tc.oldLen))
+			if tc.oldLen > 0 {
+				writeAll(t, a, ino, 0, base)
+			}
+			_ = readAll(t, b, "big")
+			fb, _ := b.file(ino)
+			if err := fb.truncate(tc.to); err != nil {
+				t.Fatal(err)
+			}
+			pa := rnd(int(tc.aLen))
+			writeAll(t, a, ino, tc.aOff, pa)
+			if errno := fb.publish(); errno != 0 {
+				t.Fatalf("b publish: %v", errno)
+			}
+			want := make([]byte, max(tc.to, tc.aOff+tc.aLen))
+			copy(want, base)
+			copy(want[tc.aOff:], pa)
+			for _, c := range []*Client{mk("c"), a, b} {
+				waitFor(t, func() bool { return bytes.Equal(readAll(t, c, "big"), want) })
+			}
+		})
+	}
+}
+
+// Files small enough to live in the inode record have no chunk list to
+// patch: disjoint writers of one still keep each other's bytes, also when
+// the other writer grew the file past the inline size meanwhile.
+func TestDisjointWritersSmallFile(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		baseLen    int
+		aOff, aLen int64
+		bOff, bLen int64
+	}{
+		{"both inline", 4096, 0, 100, 2000, 100},
+		{"empty base", 0, 0, 3000, 5000, 1000},
+		{"other grows past inline", 5000, 2 * cs, 300, 10, 10},
+		{"b grows past inline", 5000, 10, 10, cs - 50, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b, mk := realPair(t, nil)
+			ino := create(t, a, "small")
+			base := rnd(tc.baseLen)
+			if len(base) > 0 {
+				writeAll(t, a, ino, 0, base)
+			}
+			_ = readAll(t, b, "small")
+			pa, pb := rnd(int(tc.aLen)), rnd(int(tc.bLen))
+			fb, _ := b.file(ino)
+			if _, err := fb.write(pb, tc.bOff); err != nil {
+				t.Fatal(err)
+			}
+			writeAll(t, a, ino, tc.aOff, pa)
+			if errno := fb.publish(); errno != 0 {
+				t.Fatalf("b publish: %v", errno)
+			}
+			want := make([]byte, max(int64(len(base)), tc.aOff+tc.aLen, tc.bOff+tc.bLen))
+			copy(want, base)
+			copy(want[tc.aOff:], pa)
+			copy(want[tc.bOff:], pb)
+			for _, c := range []*Client{mk("c"), a, b} {
+				waitFor(t, func() bool { return bytes.Equal(readAll(t, c, "small"), want) })
+			}
+		})
+	}
+}
+
+// A write at the start of a chunk that does not cover the chunk keeps the
+// rest of its bytes, whether or not this mount had fetched the chunk: a
+// writer that owns the first page of each chunk lost the pages other mounts
+// wrote after it.
+func TestWriteAtChunkStartKeepsRestOfChunk(t *testing.T) {
+	a, b, mk := realPair(t, nil)
+	want := rnd(2*int(cs) + 4096)
+	ino := create(t, a, "big")
+	writeAll(t, a, ino, 0, want)
+	fb, _ := b.file(ino) // b has never read the file: its chunks are absent
+	for _, w := range []struct{ off, n int64 }{{0, 4096}, {cs, 100}, {2 * cs, 10}} {
+		p := rnd(int(w.n))
+		copy(want[w.off:], p)
+		if _, err := fb.write(p, w.off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if errno := fb.publish(); errno != 0 {
+		t.Fatalf("b publish: %v", errno)
+	}
+	for _, c := range []*Client{mk("c"), a, b} {
+		waitFor(t, func() bool { return bytes.Equal(readAll(t, c, "big"), want) })
+	}
+}

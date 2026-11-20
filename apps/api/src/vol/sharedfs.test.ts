@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { fsTypeOf, parseFsType, sharedfsAttachPayload, sharedfsBootEntry, sharedfsSpecProblem } from './sharedfs';
+import { createFsType, fsTypeOf, parseFsType, sharedfsAttachPayload, sharedfsBootEntry, sharedfsSpecProblem } from './sharedfs';
 
 describe('shared volume type', () => {
   test('absent type: sharedfs, whatever the fleet serves', () => {
@@ -37,5 +37,31 @@ describe('shared volume type', () => {
     const p = sharedfsAttachPayload(row);
     expect(p.kind).toBe('sharedfs');
     expect('replicaId' in p).toBe(false);
+  });
+});
+
+describe('createFsType: the type a POST makes on a fleet with or without shared volumes', () => {
+  const on = async () => true;
+  const off = async () => false;
+  test('a create that names no type is sharedfs while a host serves it, block otherwise', async () => {
+    expect(await createFsType({ name: 'a' }, on)).toBe('sharedfs');
+    expect(await createFsType({ name: 'a' }, off)).toBe('block');
+    expect(await createFsType({ name: 'a', type: null }, off)).toBe('block');
+    expect(await createFsType({ name: 'a', type: '' }, off)).toBe('block');
+    expect(await createFsType({ temporary: true }, off)).toBe('block');
+  });
+  test('an explicit sharedfs where no host serves it is refused, never made block', async () => {
+    expect(await createFsType({ name: 'a', type: 'sharedfs' }, off)).toEqual({ unavailable: true });
+    expect(await createFsType({ name: 'a', type: 'sharedfs' }, on)).toBe('sharedfs');
+  });
+  test('block and sync_mode creates never ask the fleet', async () => {
+    let asked = 0;
+    const count = async () => { asked++; return false; };
+    expect(await createFsType({ name: 'a', type: 'block' }, count)).toBe('block');
+    expect(await createFsType({ name: 'a', sync_mode: 'drive' }, count)).toBe('block');
+    expect(asked).toBe(0);
+  });
+  test('a bad type is a 400 problem whatever the fleet', async () => {
+    expect(await createFsType({ name: 'a', type: 'nfs' }, off)).toEqual({ problem: 'type must be "sharedfs" or "block"' });
   });
 });

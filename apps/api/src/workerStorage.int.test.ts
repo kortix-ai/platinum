@@ -55,13 +55,22 @@ beforeAll(async () => {
   _setKeyStatusForTests(async (id) => id === 'key_live');
   await patchOrgOverride(orgId, { set: { cell: true } }, 'workerStorage.int');
 });
+// Cleanup is real I/O (every object the tests left in MinIO, then the org's
+// rows), not a unit's few milliseconds: under bun's default 5 s hook timeout it
+// timed out on a loaded CI runner and failed the Dev deploy-hosts run of
+// a9a8827f5 (2026-11-19, "(unnamed) a beforeEach/afterEach hook timed out").
+// The objects go in parallel, and the hook gets the minute the other int files' cleanups get.
 afterAll(async () => {
   if (!pg) return;
-  if (S3) { const c = makeClient(s3Cfg()!); const l = await c.list({ prefix: `orgs/${orgId}/` }); for (const o of (l.contents ?? []) as { key: string }[]) await c.delete(o.key).catch(() => {}); }
+  if (S3) {
+    const c = makeClient(s3Cfg()!);
+    const l = await c.list({ prefix: `orgs/${orgId}/` });
+    await Promise.all(((l.contents ?? []) as { key: string }[]).map((o) => c.delete(o.key).catch(() => {})));
+  }
   await patchOrgOverride(orgId, { unset: ['cell'] }, 'workerStorage.int');
   await cleanupOrg(pg, orgId);
   await pg.end();
-});
+}, 60_000);
 
 dbTest('a credential stops working the moment its org loses Workers', async () => {
   const c = cred('shop');

@@ -18,7 +18,8 @@ const (
 	// read point for that time (stores with a version clock: FDB); with
 	// Name "" that is all it returns.
 	OVersions = "versions"
-	EROFS     = 30 // mutation on a time-travel session
+	EROFS     = 30 // mutation on a time-travel session, or on a read-only credential
+	EACCES    = 13 // an op the session's credential does not cover
 	// OUnsnapshot: Name → RespL{}: the snapshot is gone (ENOENT if it was
 	// not there). Its pin goes with it: history GC may then collect what
 	// only it held.

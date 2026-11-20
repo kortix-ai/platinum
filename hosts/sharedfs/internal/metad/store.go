@@ -212,10 +212,11 @@ func backoff(i int) time.Duration {
 	return d
 }
 
-// uploadRetry uploads until success (or deadline, if set).
+// uploadRetry uploads until success (or deadline, if set). The caller's ack
+// waits on it (-durability s3).
 func (s *ChunkStore) uploadRetry(sha string, data []byte, deadline time.Time) error {
 	for i := 0; ; i++ {
-		err := s.s3.PutChunk(sha, data)
+		err := s.s3.PutChunkAcked(sha, data)
 		if err == nil {
 			s.s3Puts.Add(1)
 			s.s3PutBytes.Add(int64(len(data)))
@@ -684,7 +685,12 @@ func (s *ChunkStore) Stats() map[string]int64 {
 	s.mu.Lock()
 	used, n := s.used, int64(len(s.ents))
 	s.mu.Unlock()
-	return map[string]int64{"puts": s.puts.Load(), "peer_puts": s.peerPuts.Load(), "peer_fails": s.peerFails.Load(),
+	low := int64(0)
+	if s.diskLow() { // also refreshes disk free / total
+		low = 1
+	}
+	return map[string]int64{"disk_free": int64(s.disk.free.Load()), "disk_total": int64(s.disk.total.Load()), "disk_low": low,
+		"puts": s.puts.Load(), "peer_puts": s.peerPuts.Load(), "peer_fails": s.peerFails.Load(),
 		"peer_gets": s.peerGets.Load(), "local_gets": s.gets.Load(), "local_bytes": used, "local_chunks": n,
 		"cache_max": s.cacheMax, "s3_pending": s.pending.Load(), "s3_stuck": s.stuck.Load(), "s3_puts": s.s3Puts.Load(), "s3_put_bytes": s.s3PutBytes.Load(),
 		"s3_retries": s.s3Retries.Load(), "s3_hedges": s3Hedges.Load(), "s3_errors": s.s3Errs.Load(), "s3_gets": s.s3Gets.Load(),

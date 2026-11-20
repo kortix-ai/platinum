@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
@@ -60,16 +61,23 @@ func randHex(n int) string {
 
 // dial opens a read-only session of vol: as of `at` (a stamp) or, with at
 // "", live. Never creates the volume.
-func dial(addr, vol, at string) (*sess, error) { return dialOpt(addr, vol, at, false) }
+func (a *API) dial(vol, at string) (*sess, error) { return a.dialOpt(vol, at, false, access.RO) }
 
-// dialOpt is dial; with create (a live session only), a volume metad does
-// not have yet is created (empty).
-func dialOpt(addr, vol, at string, create bool) (*sess, error) {
-	nc, err := net.DialTimeout("tcp", addr, 5*time.Second)
+// dialOpt is dial with a credential of mode (access.RO or access.RW; ""
+// presents none, for the one op a credential cannot cover: a fork names a
+// second volume) and, with create (a live session only), a volume metad
+// does not have yet is created (empty).
+func (a *API) dialOpt(vol, at string, create bool, mode string) (*sess, error) {
+	nc, err := net.DialTimeout("tcp", a.cfg.Metad, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	h := wire2.HelloAt{Hello: wire2.Hello{Volume: vol, ClientID: "files-ro-" + randHex(4), Epoch: randHex(8), Create: create && at == ""}, AtStamp: at}
+	cid := "files-ro-" + randHex(4)
+	cred := ""
+	if mode != "" {
+		cred = a.mint(cid, vol, mode)
+	}
+	h := wire2.HelloAt{Hello: wire2.Hello{Volume: vol, ClientID: cid, Epoch: randHex(8), Cred: cred, Create: create && at == ""}, AtStamp: at}
 	nc.SetDeadline(time.Now().Add(30 * time.Second))
 	if err := wire.WriteFrame(nc, wire2.FHello, h); err != nil {
 		nc.Close()

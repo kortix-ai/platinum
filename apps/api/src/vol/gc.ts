@@ -178,8 +178,6 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
   for (const j of jobs) { add(j.c); add(j.b); add(resubmitOf({ resubmit_of: j.o })); add(j.g); }
   if (opts.subimages !== false) for (const s of subs) add(s.c);
   for (const i of intents) { add(i.c); add(i.b); }
-  // A node replica's open commit and its last one: what its next commit diffs against.
-  for (const c of await (await import('./nodeReplicas')).replicaPinnedCommits(volumeId)) add(c);
   return pins;
 }
 
@@ -988,9 +986,30 @@ const sweepBillPendingKey = (org: string) => `vol.gc.block_sweep.bill.${org}`;
  */
 export const sweepDedupKey = (org: string) => `vol.gc.dedup.org.${org}`;
 type SweepDedupRecord = Partial<HeadDedup> & { census?: Census };
-type PendingBill = { id: string; bytes: number; sweptAt: string };
+/**
+ * `fails` counts the retries (retryPendingSweepBills) whose write of this bill did not finish, and
+ * `retryAfter` is when the next retry may try it again. A meter hold is not a failure.
+ */
+type PendingBill = { id: string; bytes: number; sweptAt: string; fails?: number; retryAfter?: string };
 
-/** Add `bills` to the org's pending list; a volume keeps its newest run's figure. */
+/**
+ * How long a pending bill waits after its retry failed for the Nth time: the first failure retries on the
+ * next tick, the second waits an hour, any later one six hours. Prod 2026-11-18: three bills whose catch-up
+ * read never finished were retried every 10 minutes, each a 30 s statement on the request pool, about 9 of
+ * every 10 minutes, and user reads from those two orgs waited 3-11 s behind them.
+ */
+let pendingBillBackoffMs = [0, 60 * 60_000, 6 * 60 * 60_000];
+/** Tests only. */
+export function setPendingBillBackoffForTests(ms: number[] | null): void { pendingBillBackoffMs = ms ?? [0, 60 * 60_000, 6 * 60 * 60_000]; }
+
+function backedOff(b: PendingBill, now: number): PendingBill {
+  const fails = (b.fails ?? 0) + 1;
+  const wait = pendingBillBackoffMs[Math.min(fails, pendingBillBackoffMs.length) - 1] ?? 0;
+  const { retryAfter: _was, ...rest } = b;
+  return wait > 0 ? { ...rest, fails, retryAfter: new Date(now + wait).toISOString() } : { ...rest, fails };
+}
+
+/** Add `bills` to the org's pending list; a volume keeps its newest run's figure (and its retry count). */
 async function savePendingBills(org: string, bills: PendingBill[]): Promise<void> {
   const key = sweepBillPendingKey(org);
   await db.transaction(async (tx: any) => {
@@ -998,7 +1017,12 @@ async function savePendingBills(org: string, bills: PendingBill[]): Promise<void
     const by = new Map<string, PendingBill>();
     for (const b of [...((row?.value?.bills ?? []) as PendingBill[]), ...bills]) {
       const had = by.get(b.id);
-      if (!had || had.sweptAt < b.sweptAt) by.set(b.id, b);
+      // A newer run's figure does not shorten the catch-up (it starts at the volume's swept_at), so the
+      // failures and the wait carry over to it.
+      if (!had) by.set(b.id, b);
+      else if (had.sweptAt < b.sweptAt) {
+        by.set(b.id, { ...b, ...(had.fails ? { fails: had.fails } : {}), ...(had.retryAfter ? { retryAfter: had.retryAfter } : {}) });
+      }
     }
     const value = { bills: [...by.values()] };
     await tx.insert(regionState).values({ key, value, updatedBy: hostname() })
@@ -1006,11 +1030,15 @@ async function savePendingBills(org: string, bills: PendingBill[]): Promise<void
   });
 }
 
-/** Record `bills` (each at its own run's clock); returns the ones still held. */
-async function recordBills(org: string, bills: PendingBill[]): Promise<PendingBill[]> {
+/**
+ * Record `bills` (each at its own run's clock). `left` is every bill not written: the meter held it, or
+ * its write did not finish; `failed` names the latter.
+ */
+async function recordBills(org: string, bills: PendingBill[]): Promise<{ left: PendingBill[]; failed: Set<string> }> {
   const runs = new Map<string, PendingBill[]>();
   for (const b of bills) runs.set(b.sweptAt, [...(runs.get(b.sweptAt) ?? []), b]);
   const left: PendingBill[] = [];
+  const failed = new Set<string>();
   for (const [at, run] of runs) {
     for (let i = 0; i < run.length; i += RECORD_PAGE) {
       const part = run.slice(i, i + RECORD_PAGE);
@@ -1033,12 +1061,13 @@ async function recordBills(org: string, bills: PendingBill[]): Promise<PendingBi
             if (!(isInfrastructureDbError(e1) || connectionReset(e1))) throw e1;
             console.warn(`[vol-gc] sweep ${org}: pending bill of ${b.id} did not finish (${(e1 as Error)?.message ?? e1}); still pending`);
             left.push(b);
+            failed.add(b.id);
           }
         }
       }
     }
   }
-  return left;
+  return { left, failed };
 }
 
 /**
@@ -1047,29 +1076,43 @@ async function recordBills(org: string, bills: PendingBill[]): Promise<PendingBi
  * at that run's clock or by a later run, is skipped (a later run's measurement
  * covers it), and its growth is billed back only from the swept_at it still has.
  */
-export async function retryPendingSweepBills(): Promise<{ written: number; pending: number }> {
-  const out = { written: 0, pending: 0 };
+export async function retryPendingSweepBills(): Promise<{ written: number; pending: number; waiting: number }> {
+  const out = { written: 0, pending: 0, waiting: 0 };
   const rows = await db.execute(sql`SELECT key, value, updated_at::text AS v FROM region_state
     WHERE key LIKE ${sweepBillPendingKey('') + '%'}`) as Array<{ key: string; value: { bills?: PendingBill[] }; v: string }>;
   for (const row of rows) {
     const org = row.key.slice(sweepBillPendingKey('').length);
     const bills = row.value?.bills ?? [];
+    const now = Date.now();
+    // A bill whose last retries did not finish waits out its backoff untouched.
+    const waiting = bills.filter((b) => b.retryAfter && Date.parse(b.retryAfter) > now);
+    const due = bills.filter((b) => !waiting.includes(b));
+    out.waiting += waiting.length;
+    out.pending += waiting.length;
+    if (!due.length) continue;
     try {
-      const left = await recordBills(org, bills);
-      out.written += bills.length - left.length;
+      const { left, failed } = await recordBills(org, due);
+      out.written += due.length - left.length;
       out.pending += left.length;
+      const next = [...waiting, ...left.map((b) => (failed.has(b.id) ? backedOff(b, now) : b))];
+      for (const b of next) {
+        if (failed.has(b.id) && b.retryAfter) console.warn(`[vol-gc] sweep ${org}: pending bill of ${b.id} failed ${b.fails} retries; next try after ${b.retryAfter}`);
+      }
       // Only the list read here: a sweep that added to it meanwhile keeps its own.
-      if (!left.length) await db.execute(sql`DELETE FROM region_state WHERE key = ${row.key} AND updated_at::text = ${row.v}`);
-      else if (left.length < bills.length) {
-        await db.execute(sql`UPDATE region_state SET value = ${JSON.stringify({ bills: left })}::jsonb, updated_by = ${hostname()}, updated_at = now()
+      if (!next.length) await db.execute(sql`DELETE FROM region_state WHERE key = ${row.key} AND updated_at::text = ${row.v}`);
+      else if (left.length < due.length || failed.size) {
+        await db.execute(sql`UPDATE region_state SET value = ${JSON.stringify({ bills: next })}::jsonb, updated_by = ${hostname()}, updated_at = now()
           WHERE key = ${row.key} AND updated_at::text = ${row.v}`);
       }
     } catch (e: any) {
-      out.pending += bills.length;
+      out.pending += due.length;
       console.warn(`[vol-gc] pending sweep bills of ${org}: ${e?.message ?? e}`);
     }
   }
-  if (out.pending) console.warn(`[vol-gc] sweep bills: ${out.pending} volume(s) still pending (held by the meter, or not finished); retried on the next tick`);
+  if (out.pending) {
+    console.warn(`[vol-gc] sweep bills: ${out.pending} volume(s) still pending (held by the meter, or not finished)`
+      + `${out.waiting ? `; ${out.waiting} waiting out a backoff` : ''}; the rest retried on the next tick`);
+  }
   return out;
 }
 
@@ -1390,7 +1433,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
         if (!held.length) break;
         await pause(ms);
         opts.alive?.();
-        held = await recordBills(org, held);
+        held = (await recordBills(org, held)).left;
       }
       if (held.length) {
         // Saved before the progress goes: the run is complete either way.
@@ -1848,6 +1891,12 @@ export async function runReapers(): Promise<void> {
      WHERE v.id = j.volume_id AND v.deleted_at IS NOT NULL
        AND (j.state = 'pending' OR (j.state = 'failed' AND j.superseded_at IS NULL))`));
   await step('temp-volumes', reapTemporaryVolumes);
+  // Deleted shared volumes: their metadata dropped, so their chunks can be
+  // collected (vol/sharedfsDrop.ts). Retried until the service says dropped.
+  await step('sharedfs-drops', async () => {
+    const r = await (await import('./sharedfsDrop')).runSharedfsDrops();
+    if (r.dropped || r.retired || r.failed.length) console.log(`[sharedfs] drops: due=${r.due} dropped=${r.dropped} retired=${r.retired} dropping=${r.dropping} failed=${r.failed.length}`);
+  });
   await step('lost-hosts', async () => {
     const lost = await db.execute(sql`
       SELECT DISTINCT m.host_id FROM volume_mounts m JOIN hosts h ON h.id = m.host_id
@@ -1855,14 +1904,11 @@ export async function runReapers(): Promise<void> {
          AND m.state IN (${sql.join(HOST_LOSABLE_STATES.map((s) => sql`${s}`), sql`, `)})
     `) as any[];
     for (const r of lost) await markHostMountsLost(r.host_id);
-    // And their node replicas, which the mounts query above does not see.
-    await (await import('./nodeReplicas')).fenceLostHostReplicas();
   });
   await step('deleted-sandboxes', reapDeletedSandboxMounts);
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
-  await step('idle-node-replicas', async () => (await import('./nodeReplicas')).reapIdleReplicas());
   await step('merge-fifo', reapMergeJobs);
   await step('drive-sync', reconcileDriveSync);
   await step('drive-log-drain', drainDriveLog);
@@ -2073,6 +2119,11 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     if (r.upserted || r.tombstoned) console.log(`[vol] directory: upserted=${r.upserted} tombstoned=${r.tombstoned}`);
   };
   every(5 * 60_000, 'directory', directory);
+  // Shared volumes' counters, quotas and stored bytes (vol/sharedfsMeter.ts).
+  every(60_000, 'sharedfs-meter', async () => {
+    const r = await (await import('./sharedfsMeter')).meterSharedfs();
+    if (r.errors || r.busy) console.log(`[vol] sharedfs meter: volumes=${r.volumes} measured=${r.measured} billed=${r.billed} busy=${r.busy} errors=${r.errors}`);
+  });
   // The mail at 70% and 90% of an org's stored-bytes budget (vol/storedBudgetAlerts.ts).
   every(15 * 60_000, 'stored-budget-alerts', async () => {
     const r = await (await import('./storedBudgetAlerts')).runStoredBudgetAlerts();
@@ -2092,10 +2143,6 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   // with backoff and attached once they can be. A short tick: a held mount is
   // a sandbox running without a folder its caller asked for.
   every(5_000, 'optional-mounts', async () => { await (await import('./optionalMounts')).retryHeldMounts(); });
-  // flags.vol_node_share_drain: node attachments back to private (a no-op while it is off).
-  every(15_000, 'node-share-drain', async () => (await import('./nodeReplicas')).reconcileNodeShareDrain());
-  // flags.vol_node_share_rebalance (P7): consolidate node attachments onto fewer replica hosts (a no-op while it is off).
-  every(60_000, 'node-share-rebalance', async () => { await (await import('./nodeShareMove')).rebalanceNodeShares(); });
   every(5 * 60_000, 'retention', async () => {
     if (!loopDue(await readLoop(RETENTION_STATE), Date.now(), HOUR, 15 * 60_000)) return;
     const startedAt = Date.now();
