@@ -480,7 +480,8 @@ function budgetedRouteQuery(key: string, missKey: string | undefined, query: () 
     }
     missTokensHeld.set(missKey, (missTokensHeld.get(missKey) ?? 0) + 1);
   }
-  let p: Promise<RouteRow | null>;
+  // Assigned before the body first awaits, so the finally below always sees it.
+  let p!: Promise<RouteRow | null>;
   p = (async () => {
     let miss = false;
     try {
