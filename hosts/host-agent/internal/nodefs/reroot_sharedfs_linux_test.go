@@ -2,6 +2,7 @@ package nodefs
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -83,6 +84,24 @@ func TestRerootOntoANewSharedfsClient(t *testing.T) {
 	hub := newTestHub()
 	g := mountGuest(t, hub, Options{Root: a.mnt})
 	load := startHandoverLoad(t, g)
+	// A directory listing in progress across the move.
+	if err := os.Mkdir(g.path("d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 300; i++ {
+		if err := writeFile(g.path(fmt.Sprintf("d/e%03d", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirf, err := os.Open(g.path("d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dirf.Close()
+	first, err := dirf.Readdirnames(10)
+	if err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(2 * time.Second)
 
 	b := start("b")
@@ -110,6 +129,20 @@ func TestRerootOntoANewSharedfsClient(t *testing.T) {
 	}
 	if fuseMounted(a.mnt) {
 		t.Error("the old client's mount is still there after it exited")
+	}
+
+	rest, err := dirf.Readdirnames(-1)
+	if err != nil {
+		t.Errorf("readdir across the reroot: %v", err)
+	}
+	seen := map[string]int{}
+	for _, n := range append(first, rest...) {
+		seen[n]++
+	}
+	for i := 0; i < 300; i++ {
+		if n := seen[fmt.Sprintf("e%03d", i)]; n != 1 {
+			t.Errorf("e%03d listed %d times by the listing that crossed the reroot", i, n)
+		}
 	}
 
 	time.Sleep(2 * time.Second)

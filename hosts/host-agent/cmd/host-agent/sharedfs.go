@@ -2,9 +2,9 @@ package main
 
 // Shared volumes (volumes.fs_type "sharedfs", apps/api/src/vol/sharedfs.ts):
 // this host runs one shared-volume client per volume it serves, mounted on
-// the host at <dataRoot>/sharedfs/<volumeId>/mnt, and every sandbox's
-// attachment of that volume is served into its guest from that mount through
-// the node-share path (vol_share.go: vold's nodefs hub over vsock, relayed
+// the host at <dataRoot>/sharedfs/<volumeId>/mnt (or b/mnt, its other slot:
+// sharedfsCurrent), and every sandbox's attachment of that volume is served
+// into its guest from that mount through the node-share path (vol_share.go: vold's nodefs hub over vsock, relayed
 // by invm-agent). Nothing new runs in the guest and there is no new
 // transport: a sharedfs attachment is a node attachment whose root is the
 // client's mount instead of a vold replica.
@@ -22,6 +22,11 @@ package main
 // agent restart leaves it serving; the next agent finds it by its mount and
 // its pid file. It is stopped once no attachment on this host names its
 // volume (sharedfsReconcile), after the hub's sessions on its root end.
+//
+// A client whose binary was replaced (a deploy of PT_SHAREDFS_BIN) is not
+// stopped: a client of the new binary takes its volume over in the
+// volume's other slot while the sandboxes keep using it, and the old one
+// retires by itself (sharedfs_handover.go).
 //
 // TODO(sharedfs): changes made through another host's client reach this
 // host's client as events, but the hub hears only of changes made through
