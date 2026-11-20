@@ -412,12 +412,49 @@ export function forwardRequestHeaders(src: Headers): Headers | string {
   return out;
 }
 
-export function forwardResponseHeaders(src: Headers, root: string): Headers {
+/**
+ * Where the provider echoes what the caller stored ON an object: the
+ * representation headers it sent with the PUT (or asked for with a response-*
+ * override), and every x-amz-meta-*. Their values are the caller's own text:
+ * `x-amz-meta-path: users/orgs/a.json` or `content-disposition: attachment;
+ * filename="orgs/q3.pdf"` is ordinary, and such an object answered 502 on every
+ * GET and HEAD after it was stored. Same list as the host gateway's
+ * cellS3OwnMetadataHeaders.
+ */
+const OWN_METADATA_HEADERS = new Set([
+  'cache-control', 'content-disposition', 'content-encoding', 'content-language', 'content-type', 'expires',
+]);
+const ownMetadataHeader = (k: string) => {
+  const l = k.toLowerCase();
+  return l.startsWith('x-amz-meta-') || OWN_METADATA_HEADERS.has(l);
+};
+
+/**
+ * Is this answer one object's own (a GET or HEAD of a key, answered with the
+ * object or as unchanged, not multipart)? Its metadata headers hold what was
+ * stored on that object, under this Worker's root, where nothing but this
+ * Worker writes: the path is scoped and x-amz-copy-source, the one way to bring
+ * another object's metadata in, is refused. Decided from the REQUEST and the
+ * status, as cellS3EchoesObjectMetadata does on the host.
+ */
+export function echoesObjectMetadata(method: string, key: string, q: URLSearchParams, status: number): boolean {
+  return (method === 'GET' || method === 'HEAD') && key !== '' && [200, 206, 304].includes(status)
+    && !q.has('uploads') && !q.has('uploadId');
+}
+
+/**
+ * The root comes off every value. What is left must not name the namespace,
+ * except in an object's own metadata (see echoesObjectMetadata), which is the
+ * caller's text.
+ */
+export function forwardResponseHeaders(src: Headers, root: string, ownObject = false): Headers {
   const out = new Headers();
   for (const [k, v] of src) {
     if (STRIPPED_RESPONSE_HEADERS.has(k.toLowerCase())) continue;
     const unscoped = v.split(root).join('');
-    if (unscoped.includes('orgs/')) throw new Error(`response header ${k} names a namespace outside the worker`);
+    if (unscoped.includes('orgs/') && !(ownObject && ownMetadataHeader(k))) {
+      throw new Error(`response header ${k} names a namespace outside the worker`);
+    }
     out.append(k, unscoped);
   }
   return out;

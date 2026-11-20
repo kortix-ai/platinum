@@ -289,6 +289,15 @@ var cellS3ForbiddenRequestHeaders = map[string]string{
 	"x-amz-grant-read-acp":     "object grants are not the guest's to set on a shared bucket",
 	"x-amz-grant-write-acp":    "object grants are not the guest's to set on a shared bucket",
 	"x-amz-grant-full-control": "object grants are not the guest's to set on a shared bucket",
+	// A retention or legal hold outlives the Worker and the org: neither
+	// deleting the Worker nor closing the account could remove the object, and
+	// its bytes would bill to nobody for good. The CP endpoint refused these
+	// since the 2026-11-18 review (workerStorage.ts FORBIDDEN_REQUEST_HEADERS);
+	// this gateway forwarded them, so a cell could do what its own API could not.
+	"x-amz-object-lock-mode":              "object lock would keep the object past the Worker's and the org's deletion",
+	"x-amz-object-lock-retain-until-date": "object lock would keep the object past the Worker's and the org's deletion",
+	"x-amz-object-lock-legal-hold":        "a legal hold would keep the object past the Worker's and the org's deletion",
+	"x-amz-bypass-governance-retention":   "retention on a shared bucket is not the guest's to bypass",
 }
 
 // forbiddenCellS3Header reports the first refused header present, if any. Header
@@ -540,6 +549,7 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, r *http.Request, re
 		rewritten = true
 		resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(out)))
 	}
+	ownObject := cellS3EchoesObjectMetadata(r, resp)
 	for name, values := range resp.Header {
 		if cellS3StrippedResponseHeaders[strings.ToLower(name)] {
 			continue
@@ -554,7 +564,7 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, r *http.Request, re
 			// unscopes every value rather than a listed few.
 			if cellS3LeaksScopedPrefix(v) {
 				v = cellS3UnscopeEmbedded(id.fleet(), v)
-				if cellS3LeaksScopedPrefix(v) {
+				if cellS3LeaksScopedPrefix(v) && !(ownObject && cellS3OwnMetadataHeader(name)) {
 					// What is left names a namespace that is not this guest's.
 					// Same rule as the body: a response that cannot be translated
 					// is not forwarded.
@@ -705,6 +715,52 @@ func cellS3SourceIsCell(ip string) bool {
 // So the question is asked of the REQUEST, which the gateway issued and
 // therefore knows the meaning of, rather than of the response's content type,
 // which the guest controls.
+// cellS3OwnMetadataHeaders are where a provider echoes what the guest stored ON
+// an object: the representation headers it sent with the PUT (or asked for with
+// a response-* override), plus every x-amz-meta-* (cellS3OwnMetadataHeader).
+// Their values are the guest's own text: `x-amz-meta-path: users/orgs/a.json`
+// or `Content-Disposition: attachment; filename="orgs/q3.pdf"` is ordinary.
+// The backstop read them for `orgs/` like any provider header, so such an
+// object was stored and then answered 502 on every GET and HEAD after.
+var cellS3OwnMetadataHeaders = map[string]bool{
+	"cache-control":       true,
+	"content-disposition": true,
+	"content-encoding":    true,
+	"content-language":    true,
+	"content-type":        true,
+	"expires":             true,
+}
+
+func cellS3OwnMetadataHeader(name string) bool {
+	l := strings.ToLower(name)
+	return strings.HasPrefix(l, "x-amz-meta-") || cellS3OwnMetadataHeaders[l]
+}
+
+// cellS3EchoesObjectMetadata reports a response that is one object's own: a GET
+// or HEAD of a key, answered with the object (200, 206) or as unchanged (304),
+// and not multipart. Its metadata headers hold what was stored on that object,
+// and the object is under this fleet's fence, where nothing but this fleet
+// writes: the path is fenced, and x-amz-copy-source (the one way to bring
+// another object's metadata in) is refused (cellS3ForbiddenRequestHeaders). So
+// those headers are the guest's own text and pass after the fence comes off.
+// Every other header, and every header of every other response (an error, a
+// listing, a redirect's Location), keeps the backstop.
+func cellS3EchoesObjectMetadata(r *http.Request, resp *http.Response) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusPartialContent, http.StatusNotModified:
+	default:
+		return false
+	}
+	if _, key := splitCellS3Path(r.URL.Path); key == "" {
+		return false
+	}
+	q := r.URL.Query()
+	return !q.Has("uploads") && !q.Has("uploadId")
+}
+
 func isCellS3XMLKeyResponse(r *http.Request, resp *http.Response) bool {
 	if !strings.Contains(resp.Header.Get("Content-Type"), "xml") {
 		return false
