@@ -3268,6 +3268,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await hostBlocksFlushed(id, await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
   })
+  // Shared volumes: a credential per volume this host serves an attachment
+  // of, for its clients to present to metad (vol/sharedfsAccess.ts).
+  .post('/:id/vol/sharedfs/credentials', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { hostSharedfsCredentials } = await import('../vol/sharedfsAccess');
+    const r = await hostSharedfsCredentials(db, id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
   // Format 2: the chunk catalog a commit dedups its new chunks against
   // (vol/chunks.ts), and where it stored them.
   .post('/:id/vol/chunks/claim', async (c) => {

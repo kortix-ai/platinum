@@ -166,6 +166,9 @@ type Client struct {
 	allocEnd  uint64
 	allocNext uint64        // a prefetched range (First), 0 = none
 	allocWait chan struct{} // closed when the refill in flight ends
+	// allocErr: the last refill was refused for good (a read-only or
+	// foreign credential): the waiting create fails with it, not a timeout
+	allocErr syscall.Errno
 
 	emu       sync.Mutex
 	econd     *sync.Cond
@@ -548,6 +551,11 @@ func (c *Client) allocIno() (uint64, syscall.Errno) {
 			return 0, syscall.ETIMEDOUT
 		}
 		c.amu.Lock()
+		if e := c.allocErr; e != 0 {
+			c.allocErr = 0
+			c.amu.Unlock()
+			return 0, e
+		}
 		if c.allocNxt >= c.allocEnd && c.allocNext == 0 && c.allocWait == nil && time.Now().After(deadline) {
 			c.amu.Unlock()
 			return 0, syscall.ETIMEDOUT
@@ -566,6 +574,9 @@ func (c *Client) refillLocked(deadline time.Time, spare bool) {
 		}
 		r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.OAllocInos}}, dl)
 		c.amu.Lock()
+		if errno == syscall.EROFS || errno == syscall.EACCES {
+			c.allocErr = errno
+		}
 		if errno == 0 {
 			if spare || (c.allocNxt != 0 && c.allocNxt < c.allocEnd) {
 				c.allocNext = r.First

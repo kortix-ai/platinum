@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,9 +45,25 @@ func TestSharedfsHandoverReplacesTheClient(t *testing.T) {
 
 	// metad on a loopback address of its own: the client finds its chunk
 	// port at <metad host>:7601.
+	// It requires credentials ("cred"), so both slots' clients must present
+	// the one this agent fetched from the (fake) control plane.
 	ip := fmt.Sprintf("127.%d.%d.%d", 1+rand.Intn(250), rand.Intn(250), 1+rand.Intn(250))
+	const secret = "handover-test-secret-0123456789"
 	metad := exec.Command(src, "metad", "-kv", "mem", "-listen", ip+":7600", "-http", ip+":7601",
-		"-chunks", filepath.Join(dir, "chunks"), "-fsync=false", "-allow", "any")
+		"-chunks", filepath.Join(dir, "chunks"), "-fsync=false", "-allow", "cred,any")
+	metad.Env = append(os.Environ(), "SFS_FILES_TOKEN="+secret)
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b struct{ VolumeIds []string }
+		json.NewDecoder(r.Body).Decode(&b)
+		var creds []map[string]any
+		for _, v := range b.VolumeIds {
+			creds = append(creds, map[string]any{"volumeId": v, "mode": "rw", "token": testMintSharedfsCred(secret, hostID, v, "rw", 600)})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"credentials": creds})
+	}))
+	prevCP := cpURL
+	cpURL = cp.URL
+	t.Cleanup(func() { cp.Close(); cpURL = prevCP })
 	mlog, _ := os.Create(filepath.Join(dir, "metad.log"))
 	metad.Stdout, metad.Stderr = mlog, mlog
 	if err := metad.Start(); err != nil {
