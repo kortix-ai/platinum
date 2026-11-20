@@ -287,6 +287,7 @@ type stats struct {
 	catchupBytes   atomic.Int64
 	keepCache      atomic.Int64
 	openGetattr    atomic.Int64
+	replacedAttr   atomic.Int64 // GETATTRs of a renamed-over node answered with its last attrs (fs.go)
 	leases         atomic.Int64
 	releases       atomic.Int64
 	recalls        atomic.Int64

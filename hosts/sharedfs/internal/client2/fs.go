@@ -232,11 +232,16 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 		n.c.fillAttr(in, &out.Attr)
 		return 0
 	}
+	prev := n.c.cachedInode(n.ino) // a getattr that finds it gone drops it (distrustInode)
 	in, errno := n.c.getattr(n.ino, false)
 	if errno == syscall.ENOENT {
 		// metad says it is gone before our stream did: an open file keeps
 		// its last attrs (nlink 0) until close, like after the unlink event
 		if in := n.c.goneAttr(n.ino); in != nil {
+			n.c.fillAttr(in, &out.Attr)
+			return 0
+		}
+		if in := n.replacedAttr(prev); in != nil {
 			n.c.fillAttr(in, &out.Attr)
 			return 0
 		}
@@ -252,6 +257,43 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 		out.SetTimeout(n.c.leasedTTL())
 	}
 	return 0
+}
+
+// replacedAttr: metad says n's inode is gone; if the name the kernel last
+// looked n up by now names another file (renamed over: an atomic save
+// elsewhere, not yet in this mount's stream), the attrs this mount last
+// had for n (old). The kernel's GETATTR of n is then most likely the permission
+// check of an open(2) through that name: an ESTALE here would spend the
+// syscall's one retry on the walk, and a second save before the retry's
+// OPEN failed it. Answered, the walk goes on to the OPEN, which answers
+// ESTALE itself and arms its retry (reval.go), whose LOOKUP asks metad and
+// whose OPEN uses that answer: the new file opens. A stat(2) through the
+// stale name sees the old file's attrs until the invalidation drops the
+// name, as within the attr timeout. A name that is gone answers ESTALE as
+// before (the retry's LOOKUP then finds it gone: ENOENT).
+func (n *node) replacedAttr(old *wire2.Inode) *wire2.Inode {
+	c := n.c
+	var parent uint64
+	var name string
+	if nn := n.lastName.Load(); nn != nil {
+		parent, name = nn.parent, nn.name
+	} else if nm, p := n.Parent(); p != nil {
+		if pn, ok := p.Operations().(*node); ok {
+			parent, name = pn.ino, nm
+		}
+	}
+	if parent == 0 || name == "" {
+		return nil
+	}
+	if old == nil || old.Type != "f" {
+		return nil
+	}
+	in, errno := c.lookupAt(parent, name, true)
+	if errno != 0 || in.Ino == n.ino || in.Type != "f" {
+		return nil
+	}
+	c.stats.replacedAttr.Add(1)
+	return old
 }
 
 func (n *node) Setattr(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
