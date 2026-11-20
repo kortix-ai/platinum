@@ -3,10 +3,30 @@ package main
 import (
 	"flag"
 	"fmt"
+	"net"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
+
+// chunkAddrsOf: the chunk HTTP address of each metad in a comma list (same
+// host, wire2.HTTPPort), in the same order, so the chunk store fails over
+// with the ops connection.
+func chunkAddrsOf(metad string) string {
+	var out []string
+	for _, a := range wire.Addrs(metad) {
+		host, _, err := net.SplitHostPort(a)
+		if err != nil {
+			host = a // no port given
+		}
+		out = append(out, net.JoinHostPort(host, strconv.Itoa(wire2.HTTPPort)))
+	}
+	return strings.Join(out, ",")
+}
 
 func init() {
 	register("mount", runMount)
@@ -45,14 +65,7 @@ func runMount(args []string) error {
 	}
 	c.Mountpoint = fs.Arg(0)
 	if c.HTTP == "" {
-		host := c.Metad
-		for i := len(host) - 1; i >= 0; i-- {
-			if host[i] == ':' {
-				host = host[:i]
-				break
-			}
-		}
-		c.HTTP = fmt.Sprintf("%s:7601", host)
+		c.HTTP = chunkAddrsOf(c.Metad)
 	}
 	if c.CTO != "stream" && c.CTO != "strict" {
 		return fmt.Errorf("-cto must be stream or strict")

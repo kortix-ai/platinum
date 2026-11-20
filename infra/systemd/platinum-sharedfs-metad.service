@@ -1,0 +1,26 @@
+[Unit]
+Description=Platinum shared-volume metadata service (pt-sharedfs metad)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# /etc/platinum/sharedfs-metad.env (mode 0600), see docs/internal/sharedfs-deploy.md:
+#   SFS_PG_DSN=postgres://...           the store (schema sharedfs, made by the CP's migrations)
+#   SFS_FILES_TOKEN=...                 = the CP's PT_SHAREDFS_FILES_TOKEN
+#   S3_ACCESS_KEY=... S3_SECRET_KEY=... when METAD_ARGS names -s3-endpoint
+#   METAD_ARGS=-allow 10.0.0.0/8 -files 0.0.0.0:7602 -chunks /var/platinum/sharedfs/chunks
+EnvironmentFile=/etc/platinum/sharedfs-metad.env
+ExecStart=/usr/local/bin/pt-sharedfs metad $METAD_ARGS
+# metad holds no state of its own: a restart drops its sessions and every
+# client reconnects (to it, or to the next address in its PT_SHAREDFS_METAD
+# list). SIGTERM stops it cleanly.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
