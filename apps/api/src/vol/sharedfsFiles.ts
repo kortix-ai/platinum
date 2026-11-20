@@ -55,7 +55,7 @@ export function sharedfsFilesConfigured(): boolean { return conf() !== null; }
 /** Codes the file API answers with that are the caller's to see; anything else is a public word only. */
 const PASS = new Set([
   'path_not_found', 'not_a_directory', 'is_a_directory', 'is_a_symlink', 'path_exists', 'not_empty', 'precondition_failed',
-  'bad_request', 'range_not_satisfiable', 'too_many_entries', 'read_point_gone', 'sharedfs_writers_full', 'volume_full',
+  'bad_request', 'range_not_satisfiable', 'too_many_entries', 'read_point_gone', 'sharedfs_writers_full',
 ]);
 
 async function call(method: string, vol: string, op: string, q: Record<string, string | number | boolean | undefined>, init: { body?: ReadableStream<Uint8Array> | Uint8Array; headers?: Record<string, string>; timeoutMs?: number } = {}): Promise<Response> {
@@ -78,6 +78,10 @@ async function call(method: string, vol: string, op: string, q: Record<string, s
   let b: any = null;
   try { b = await res.json(); } catch { /* not json */ }
   const code = typeof b?.code === 'string' ? b.code : '';
+  // The volume's byte quota (metad ENOSPC): block's refusal for a full volume.
+  if (code === 'volume_full') {
+    throw new VolConflict(403, 'quota_exceeded', 'the volume is full: it holds as many bytes as its size allows. Remove files or use another volume', { limit: 'bytes', scope: 'volume' });
+  }
   if (PASS.has(code)) {
     const { code: _c, error, ...extra } = b;
     throw new VolConflict(res.status, code, String(error ?? code), extra);
@@ -105,6 +109,44 @@ export const sfsFiles: SfsFiles = {
   move(vol, src, dst, overwrite) { return json(call('POST', vol, 'move', { src, dst, overwrite })); },
   remove(vol, path, recursive) { return json(call('DELETE', vol, 'file', { path, recursive })); },
 };
+
+/**
+ * A shared volume's counters as the metadata service keeps them: inodes
+ * (files, folders and links, the root left out), logical bytes (the sizes of
+ * its files), stored bytes (each distinct chunk once; the logical bytes when
+ * not measured yet: stored_exact false) and its byte quota (max, absent = none).
+ */
+export type SfsMeter = {
+  files: number; bytes: number; stored: number; stored_exact: boolean; stored_at?: number; max?: number; exists: boolean;
+};
+
+async function usageFetch(path: string, init: RequestInit, timeoutMs: number): Promise<any> {
+  const c = conf();
+  if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the shared volume service');
+  let res: Response;
+  try {
+    res = await fetch(`${c.url}${path}`, { ...init, headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
+  } catch {
+    throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
+  }
+  if (!res.ok) throw new VolConflict(503, 'unavailable', `the shared volume service answered ${res.status}`);
+  return res.json();
+}
+
+/** One shared volume's counters (two key reads at the metadata service). */
+export async function sfsMeter(vol: string, timeoutMs = 3_000): Promise<SfsMeter> {
+  return usageFetch(`/v1/volumes/${encodeURIComponent(vol)}/usage`, { method: 'GET' }, timeoutMs);
+}
+
+/**
+ * Set each named volume's byte quota (max_bytes; omitted = left as it is, 0 =
+ * none) and read every volume's counters, in one call. A volume the service
+ * could not answer for is in `errors`.
+ */
+export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
+  const r = await usageFetch('/v1/usage', { method: 'POST', body: JSON.stringify({ volumes: items }) }, 60_000);
+  return { volumes: r?.volumes ?? {}, errors: r?.errors ?? {} };
+}
 
 /** The public listing shape (vol/listEntry.ts) of a shared-volume entry. */
 export function sfsEntryOut(e: SfsEntry) {

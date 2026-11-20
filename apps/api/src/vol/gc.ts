@@ -2073,6 +2073,11 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     if (r.upserted || r.tombstoned) console.log(`[vol] directory: upserted=${r.upserted} tombstoned=${r.tombstoned}`);
   };
   every(5 * 60_000, 'directory', directory);
+  // Shared volumes' counters, quotas and stored bytes (vol/sharedfsMeter.ts).
+  every(60_000, 'sharedfs-meter', async () => {
+    const r = await (await import('./sharedfsMeter')).meterSharedfs();
+    if (r.errors || r.busy) console.log(`[vol] sharedfs meter: volumes=${r.volumes} measured=${r.measured} billed=${r.billed} busy=${r.busy} errors=${r.errors}`);
+  });
   // The mail at 70% and 90% of an org's stored-bytes budget (vol/storedBudgetAlerts.ts).
   every(15 * 60_000, 'stored-budget-alerts', async () => {
     const r = await (await import('./storedBudgetAlerts')).runStoredBudgetAlerts();

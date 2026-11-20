@@ -1,0 +1,151 @@
+// Shared volumes (fs_type 'sharedfs') in the block volumes' usage, limits and
+// bill.
+//
+// The metadata service keeps each shared volume's counters exact as it
+// commits every write (hosts/sharedfs/internal/metad/quota.go): files,
+// logical bytes, and stored bytes (each distinct chunk once, from a scan at
+// most every 10 minutes). Once a minute the region's leader reads them all in
+// one call per 1,000 volumes (sfsMeterBatch) and writes them to the volume
+// rows, in the columns block volumes use:
+//
+//   logical_bytes, file_count   GET /v1/volumes/:v usage, every minute
+//   unique_bytes                the bill and the org's stored-bytes budget:
+//                               volume_billing_record opens a billing
+//                               interval at the volume price when it moves,
+//                               and volume_org_usage sums it per org. Written
+//                               when it moves by 1% or 64 MiB, or hourly, so
+//                               a busy volume does not churn intervals
+//   swept_at, swept_bytes       when and what unique_bytes was last set from
+//                               (the block sweep never records a shared
+//                               volume: recordSweep skips them)
+//
+// The same call sets each volume's byte quota, which every mount enforces
+// (ENOSPC past it): the volume's size cap, lowered to what the org's
+// stored-bytes budget still has room for. The org's room is read once per
+// pass, so several volumes of one org filling at once can take it past its
+// budget by what they write within a pass (about a minute), as block volume
+// mount commits can (assertStoredBudget never refuses those).
+
+import { sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { volLimits } from '../config';
+import { PT_REGION } from '../cpRegion';
+import { volumeSizeCap } from './limits';
+import { orgStoredBytes } from './service';
+import { sfsMeterBatch, sharedfsFilesConfigured, type SfsMeter } from './sharedfsFiles';
+
+type Tx = any;
+const GIB = 1024 ** 3;
+const PAGE = 1000;
+/** unique_bytes moves when it changed by this fraction, or this many bytes, or this long ago. */
+const BILL_FRACTION = 0.01;
+const BILL_BYTES = 64 * 1024 * 1024;
+const BILL_EVERY_MS = 60 * 60_000;
+
+type Row = { id: string; org_id: string; max_bytes: number | null; size_gb: number; logical_bytes: number; unique_bytes: number; swept_at: string | null };
+
+/** The byte quota a shared volume's mounts enforce. `room`: what its org's budget has left (null = no budget). */
+export function sharedfsQuota(v: { maxBytes: number | null; sizeGb: number; logicalBytes: number }, room: number | null): number {
+  const cap = volumeSizeCap({ maxBytes: v.maxBytes, sizeGb: v.sizeGb } as any);
+  if (room === null) return cap;
+  return Math.max(0, Math.min(cap, Number(v.logicalBytes) + Math.max(0, room)));
+}
+
+/** Whether a measured stored figure should be written to unique_bytes (the bill). */
+export function billMoves(prev: number, next: number, sweptAt: Date | null, now = Date.now()): boolean {
+  if (next === prev) return sweptAt === null || now - sweptAt.getTime() >= BILL_EVERY_MS;
+  if (sweptAt === null || now - sweptAt.getTime() >= BILL_EVERY_MS) return true;
+  const d = Math.abs(next - prev);
+  return d >= BILL_BYTES || d >= BILL_FRACTION * Math.max(prev, 1);
+}
+
+/** The billed figure for a measurement: stored when measured, else logical (never less than stored). */
+export function billedBytes(m: SfsMeter): number {
+  return Math.max(0, Math.trunc(m.stored_exact ? Number(m.stored) : Number(m.bytes)));
+}
+
+export type MeterPass = { volumes: number; measured: number; billed: number; busy: number; errors: number };
+
+/**
+ * One pass over this region's live shared volumes: set their quotas, record
+ * their counters, and bill their stored bytes (see the top of this file).
+ */
+export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMeterBatch } = {}): Promise<MeterPass> {
+  const out: MeterPass = { volumes: 0, measured: 0, billed: 0, busy: 0, errors: 0 };
+  const batch = opts.batch ?? sfsMeterBatch;
+  if (!opts.batch && !sharedfsFilesConfigured()) return out;
+  const now = opts.now ?? Date.now();
+  const room = new Map<string, number | null>();
+  let after = '';
+  for (;;) {
+    const rows = await db.execute(sql`
+      SELECT id, org_id, max_bytes, size_gb, logical_bytes, unique_bytes, swept_at FROM volumes
+       WHERE fs_type = 'sharedfs' AND driver = 'vold' AND deleted_at IS NULL AND id > ${after}
+         ${PT_REGION ? sql`AND region IS NOT DISTINCT FROM ${PT_REGION}` : sql``}
+       ORDER BY id LIMIT ${PAGE}`) as Row[];
+    if (!rows.length) break;
+    after = rows[rows.length - 1]!.id;
+    out.volumes += rows.length;
+    for (const r of rows) {
+      if (room.has(r.org_id)) continue;
+      const gib = volLimits(r.org_id).volMaxStoredGiB;
+      room.set(r.org_id, gib === null ? null : gib * GIB - await orgStoredBytes(r.org_id, db, { bounded: true }));
+    }
+    const items = rows.map((r) => ({
+      id: r.id,
+      max_bytes: sharedfsQuota({ maxBytes: r.max_bytes === null ? null : Number(r.max_bytes), sizeGb: Number(r.size_gb), logicalBytes: Number(r.logical_bytes) }, room.get(r.org_id) ?? null),
+    }));
+    const res = await batch(items);
+    out.errors += Object.keys(res.errors).length;
+    const measured = rows.filter((r) => res.volumes[r.id]).map((r) => ({ r, m: res.volumes[r.id]! }));
+    out.measured += measured.length;
+    if (!measured.length) { if (rows.length < PAGE) break; continue; }
+    // The counters: no billing column moves, so the billing trigger answers
+    // at once (0160: its open interval already bills these bytes).
+    await db.execute(sql`
+      UPDATE volumes v SET logical_bytes = x.l, file_count = x.f
+        FROM jsonb_to_recordset(${JSON.stringify(measured.map(({ r, m }) => ({ id: r.id, l: Math.max(0, Math.trunc(Number(m.bytes))), f: Math.max(0, Math.trunc(Number(m.files))) })))}::jsonb)
+             AS x(id text, l bigint, f bigint)
+       WHERE v.id = x.id AND (v.logical_bytes <> x.l OR v.file_count <> x.f)`);
+    const bills = measured
+      .map(({ r, m }) => ({ id: r.id, bytes: billedBytes(m), moves: billMoves(Number(r.unique_bytes), billedBytes(m), r.swept_at ? new Date(r.swept_at) : null, now) }))
+      .filter((b) => b.moves);
+    if (bills.length) {
+      const r = await recordSharedfsBill(bills);
+      out.billed += r.billed;
+      out.busy += r.busy;
+    }
+    if (rows.length < PAGE) break;
+  }
+  return out;
+}
+
+/**
+ * Write measured stored bytes to unique_bytes. As recordSweep: rows locked
+ * in id order SKIP LOCKED, and a volume whose open billing interval the meter
+ * (sampleVolumeBilling) holds is left for the next pass, never waited on.
+ */
+async function recordSharedfsBill(bills: Array<{ id: string; bytes: number }>): Promise<{ billed: number; busy: number }> {
+  return db.transaction(async (tx: Tx) => {
+    await tx.execute(sql`SELECT set_config('platinum.billing_at', date_trunc('milliseconds', clock_timestamp())::text, true)`);
+    const ids = bills.map((b) => b.id).sort();
+    const inIds = sql.join(ids.map((id) => sql`${id}`), sql`, `);
+    const got = (await tx.execute(sql`SELECT id FROM volumes WHERE id IN (${inIds}) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED`) as Array<{ id: string }>).map((r) => r.id);
+    if (!got.length) return { billed: 0, busy: ids.length };
+    const inGot = sql.join(got.map((id) => sql`${id}`), sql`, `);
+    const open = (await tx.execute(sql`SELECT DISTINCT resource_id AS id FROM volume_billing_intervals
+      WHERE source_kind = 'volumes' AND resource_id IN (${inGot}) AND ended_at IS NULL`) as Array<{ id: string }>).map((r) => r.id);
+    const claimed = new Set((await tx.execute(sql`SELECT resource_id AS id FROM volume_billing_intervals
+      WHERE source_kind = 'volumes' AND resource_id IN (${inGot}) AND ended_at IS NULL
+      ORDER BY id FOR UPDATE SKIP LOCKED`) as Array<{ id: string }>).map((r) => r.id));
+    const free = new Set(got.filter((id) => !open.includes(id) || claimed.has(id)));
+    const write = bills.filter((b) => free.has(b.id));
+    if (write.length) {
+      await tx.execute(sql`
+        UPDATE volumes v SET unique_bytes = x.bytes, swept_bytes = x.bytes, swept_at = now()
+          FROM jsonb_to_recordset(${JSON.stringify(write)}::jsonb) AS x(id text, bytes bigint)
+         WHERE v.id = x.id AND v.fs_type = 'sharedfs' AND v.deleted_at IS NULL`);
+    }
+    return { billed: write.length, busy: ids.length - write.length };
+  });
+}
