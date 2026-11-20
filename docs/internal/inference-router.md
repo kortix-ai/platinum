@@ -196,6 +196,65 @@ Edit `INFERENCE_MODELS`: id, limits, `price`, chain. A price change is a
 deploy. Keep `price` equal to what the Kortix catalog bills
 (`packages/llm-catalog` `MANAGED_MODELS[].pricing` in kortix-ai/suna).
 
+## Prototype models: a config entry, no deploy
+
+To try a model on one of our GPU boxes (a fine-tune, a new build), register it
+live instead of adding it to `INFERENCE_MODELS`. Every control-plane node picks
+it up on its next config refresh (20 s); nothing is built or deployed.
+
+1. Serve the model behind an OpenAI-compatible endpoint (vLLM, SGLang) that
+   requires a bearer (vLLM `--api-key`) and is reachable over **https**: the
+   prompts and the bearer cross the internet. A box without its own TLS gets it
+   from a tunnel, e.g. `cloudflared tunnel --url http://localhost:8000`.
+   The box must not log prompts: `/models` lists a prototype as
+   zero-data-retention (vLLM: leave `--enable-log-requests` off).
+2. Once per lane, set the bearer every prototype box requires (a secret config
+   key: redacted in every listing, never audited, sent to no other upstream).
+   The value comes from stdin, never from an argument:
+
+   ```bash
+   jq -Rn '{value: input}' < box.key | curl -sS -X PUT "$API/internal/admin/config/inference.prototype_key" \
+     -H @admin-auth.header -H 'content-type: application/json' --data-binary @-
+   ```
+
+   (`admin-auth.header` holds `authorization: Bearer <admin token>`.)
+3. Register the model (admin, audited). The value is the whole list: send every
+   prototype you keep.
+
+   ```bash
+   curl -sS -X PUT "$API/internal/admin/config/inference.prototype_models" \
+     -H @admin-auth.header -H 'content-type: application/json' --data-binary @- <<'JSON'
+   {"value": [{"id": "hula", "name": "Hula (prototype)",
+     "url": "https://hula-1.example.trycloudflare.com/v1", "model": "hula", "capacity": 16,
+     "contextLength": 131072, "maxOutputTokens": 16384,
+     "price": {"input": 0.1, "cachedInput": 0.01, "output": 0.4},
+     "fallback": "deepseek-v4.1-flash"}]}
+   JSON
+   ```
+
+   `url` is the base before `/chat/completions` (https, or http to
+   127.0.0.1/localhost only); `model` the id the box serves; `capacity`
+   concurrent requests per control-plane node; `price` what the org is billed
+   (USD per 1M tokens); `cost` (optional) what it costs us; `fallback`
+   (optional) a model in code whose vendor chain takes overflow and box
+   failures. Without a fallback the box is the only upstream: a full box
+   answers 503 `model_unavailable`, an unreachable one a 5xx, and one that
+   refuses the bearer a 503 (the box's 401 is our credential problem, never
+   shown to the caller as theirs).
+4. Grant it to the orgs that test it:
+   `PATCH /internal/admin/org-overrides/:orgId` with
+   `{"set": {"inferenceModels": [..., "hula"]}}` (the whole list).
+5. Remove it: PUT the list without it (`DELETE /internal/admin/config/inference.prototype_models`
+   drops every prototype). Its id is then an unknown model again.
+
+Rules: a prototype is always private (listed and served only to granted orgs;
+others get 404), an id a code model already has is ignored and logged, at most
+20 prototypes, and the vendor-count rule (`MIN_VENDORS_PER_MODEL`) covers code
+models only. A prototype that proves itself moves into `INFERENCE_MODELS` with
+two vendors. The giga check `inference.prototype_model_live`
+(`verify/giga/checks_inference.py`) proves the whole path on a lane with a
+sandbox as the box.
+
 ## Own GPUs: fill first, overflow to the vendors
 
 The goal is to keep our own GPUs at 100% utilization around the clock and buy

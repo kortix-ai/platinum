@@ -376,6 +376,52 @@ export function validatePoolRamRatios(v: unknown): string | null {
   return null;
 }
 
+// inference.prototype_models: private models served by one of our own GPU boxes, registered live here instead of
+// in code (inferenceModels.ts prototypes), so a model can be tried without a deploy. No secret lives in this
+// value: every prototype box authenticates with the secret key inference.prototype_key.
+const PROTO_FIELDS = new Set(['id', 'name', 'url', 'model', 'capacity', 'contextLength', 'maxOutputTokens', 'price', 'cost', 'fallback', 'vision']);
+const PROTO_MAX = 20;
+const PROTO_PRICE_MAX = 1000; // USD per 1M tokens: well above any model's list price, so a typo in µ$ is caught
+function protoPriceError(at: string, v: unknown, required: boolean): string | null {
+  if (v === undefined && !required) return null;
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return `${at} must be {"input", "cachedInput", "output"} in USD per 1M tokens, got ${j(v)}`;
+  for (const k of Object.keys(v as object)) if (!['input', 'cachedInput', 'output'].includes(k)) return `${at}.${k} is not a price field (input, cachedInput, output)`;
+  for (const k of ['input', 'cachedInput', 'output']) {
+    const x = (v as Record<string, unknown>)[k];
+    if (x === undefined && !required) continue;
+    if (!isFinNum(x) || x < 0 || x > PROTO_PRICE_MAX) return `${at}.${k} must be USD per 1M tokens in [0, ${PROTO_PRICE_MAX}], got ${j(x)}`;
+  }
+  return null;
+}
+export function validatePrototypeModels(v: unknown): string | null {
+  if (!Array.isArray(v)) return `must be an ARRAY of prototype models, got ${j(v)}`;
+  if (v.length > PROTO_MAX) return `holds at most ${PROTO_MAX} prototype models, got ${v.length}`;
+  const seen = new Set<string>();
+  for (const [i, m] of v.entries()) {
+    const at = `prototype_models[${i}]`;
+    if (m === null || typeof m !== 'object' || Array.isArray(m)) return `${at} must be an object, got ${j(m)}`;
+    const o = m as Record<string, unknown>;
+    for (const k of Object.keys(o)) if (!PROTO_FIELDS.has(k)) return `${at}.${k} is not a prototype model field (${[...PROTO_FIELDS].join(', ')})`;
+    if (typeof o.id !== 'string' || !INFERENCE_MODEL_ID.test(o.id)) return `${at}.id must be a model id (1-64 of [a-z0-9.-], starting with a letter or digit), got ${j(o.id)}`;
+    if (seen.has(o.id)) return `${at}.id ${j(o.id)} is listed twice`;
+    seen.add(o.id);
+    if (typeof o.name !== 'string' || !o.name.trim() || o.name.length > 100) return `${at}.name must be a non-empty string of at most 100 characters, got ${j(o.name)}`;
+    // https, or plain http to a loopback address only (a box behind a local tunnel): a bearer never crosses a network in clear.
+    if (typeof o.url !== 'string' || !/^(https:\/\/[^\s/?#]+|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?)(\/[^\s?#]*)?$/.test(o.url)) {
+      return `${at}.url must be the https:// base of the box's OpenAI-compatible API (the part before /chat/completions; http only to 127.0.0.1 or localhost), got ${j(o.url)}`;
+    }
+    if (typeof o.model !== 'string' || !o.model.trim() || o.model.length > 200) return `${at}.model must be the model id the box serves, got ${j(o.model)}`;
+    if (!Number.isInteger(o.capacity) || (o.capacity as number) < 1 || (o.capacity as number) > 1024) return `${at}.capacity must be an integer in [1, 1024] (concurrent requests per control-plane node), got ${j(o.capacity)}`;
+    if (!Number.isInteger(o.contextLength) || (o.contextLength as number) < 1024 || (o.contextLength as number) > 2_000_000) return `${at}.contextLength must be an integer in [1024, 2000000], got ${j(o.contextLength)}`;
+    if (!Number.isInteger(o.maxOutputTokens) || (o.maxOutputTokens as number) < 1 || (o.maxOutputTokens as number) > (o.contextLength as number)) return `${at}.maxOutputTokens must be an integer in [1, contextLength], got ${j(o.maxOutputTokens)}`;
+    const pe = protoPriceError(`${at}.price`, o.price, true) ?? protoPriceError(`${at}.cost`, o.cost, false);
+    if (pe) return pe;
+    if (o.fallback !== undefined && (typeof o.fallback !== 'string' || !INFERENCE_MODEL_ID.test(o.fallback))) return `${at}.fallback must be the id of a model in code, got ${j(o.fallback)}`;
+    if (o.vision !== undefined && typeof o.vision !== 'boolean') return `${at}.vision must be a boolean, got ${j(o.vision)}`;
+  }
+  return null;
+}
+
 export function validateTierLadder(v: unknown): string | null {
   if (!Array.isArray(v)) return `must be an ARRAY of rungs [{"tier":"t1","rank":1,"requires":{...}}], got ${j(v)}`;
   const tiers = new Set<string>();
@@ -749,6 +795,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Per-pool override of the line above, for DEDICATED pools only (see
   // validatePoolRamRatios). {} (the default) = every host uses the global ratio,
   // byte-for-byte today's placement SQL (scheduler.ts ramAllocRatioSql).
+  'inference.prototype_models': { type: 'json', default: [], validate: validatePrototypeModels, category: 'inference', description: 'Private inference models served by one of our own GPU boxes, registered live instead of in code (inferenceModels.ts INFERENCE_MODELS), so a model can be tried without a deploy. Each entry: {"id", "name", "url" (https base of the box\'s OpenAI-compatible API), "model" (the id the box serves), "capacity" (concurrent requests per control-plane node), "contextLength", "maxOutputTokens", "price" ({"input","cachedInput","output"} USD per 1M, what the org is billed), optional "cost" (what it costs us), "fallback" (a code model whose vendor chain takes the overflow) and "vision"}. Always private: an org sees or calls one only once granted it (org_overrides inferenceModels). An id that a code model already has is ignored. The box authenticates with inference.prototype_key; no secret belongs in this value.' },
+  'inference.prototype_key': { type: 'string', secret: true, default: process.env.PT_INFERENCE_PROTO_KEY ?? '', validate: (v) => (v === '' || (typeof v === 'string' && /^[\x21-\x7e]{32,512}$/.test(v)) ? null : 'must be empty or 32-512 printable characters with no spaces (a bearer token)'), category: 'inference', description: 'The bearer every prototype box (inference.prototype_models) requires, e.g. vLLM --api-key. One value for all prototype boxes; never sent to any other upstream. Empty: prototype requests carry no Authorization header. Defaults to PT_INFERENCE_PROTO_KEY.' },
   'overcommit.ram_alloc_ratio_by_pool': { type: 'json', default: {}, validate: validatePoolRamRatios, category: 'overcommit', description: 'RAM allocation ratio per dedicated host pool, e.g. {"fast": 2.5}: hosts in a listed pool are offered NEW sandboxes while ram_allocated_mb ≤ ram_total_mb × that ratio instead of overcommit.ram_alloc_ratio. Each value 0.5-4.0; "general" is not allowed (it uses overcommit.ram_alloc_ratio). Pools not listed use the global ratio. Meant for pools whose guests promise far more RAM than they touch (CI runners); host_ram_refuse_pct still refuses placement on any host whose MEASURED memory use is high, which is what makes a ratio above 1 safe.' },
   'overcommit.template_hot_hours': { type: 'number', default: 48, min: 1, max: 168, category: 'overcommit', description: 'How many hours a template keeps its CAS chunks pinned on every host after last use or build (also the warmer prefetch window). Lower = less idle-template chunk cache per host. A 72h window pinned multi-TB during the 2026-10-11 libremax ENOSPC (CI floods ~50-90 templates/day). The template rootfs is kept independently by the host, so unpinning chunks earlier only costs a cold-start S3 refetch for a template reused after both its rootfs and chunks are gone (measured: only 5 of 11,680 weekly creates used a template idle over 72h). Read per-call so an operator can retune it live like ram_alloc_ratio.' },
   // Full peer stop-snapshot replicas contain materialized rootfs + memory, not
@@ -1755,6 +1803,17 @@ export function __setPolicyForTest(key: string, value: PolicyValue): void {
   policyOverrides.set(key, value);
 }
 export function __resetPolicyForTest(): void { policyOverrides.clear(); }
+
+// Test seam for a stored config row: sets (or with `undefined` clears) the cached value of a REGISTRY key, after
+// the same validation an admin write gets, so a test can never hold a value the API would refuse.
+export function __setConfigValueForTest(key: string, value: unknown): void {
+  const def = REGISTRY[key];
+  if (!def) throw new Error(`not a config key: ${key}`);
+  if (value === undefined) { cache.delete(key); return; }
+  const bad = configValidationError(def, value);
+  if (bad) throw new Error(`${key}: ${bad}`);
+  cache.set(key, value as any);
+}
 
 /** Is this key a code-owned billing constant (not a stored config row)? */
 export function isBillingPolicyKey(key: string): boolean { return key in BILLING_POLICY; }
