@@ -1891,6 +1891,12 @@ export async function runReapers(): Promise<void> {
      WHERE v.id = j.volume_id AND v.deleted_at IS NOT NULL
        AND (j.state = 'pending' OR (j.state = 'failed' AND j.superseded_at IS NULL))`));
   await step('temp-volumes', reapTemporaryVolumes);
+  // Deleted shared volumes: their metadata dropped, so their chunks can be
+  // collected (vol/sharedfsDrop.ts). Retried until the service says dropped.
+  await step('sharedfs-drops', async () => {
+    const r = await (await import('./sharedfsDrop')).runSharedfsDrops();
+    if (r.dropped || r.retired || r.failed.length) console.log(`[sharedfs] drops: due=${r.due} dropped=${r.dropped} retired=${r.retired} dropping=${r.dropping} failed=${r.failed.length}`);
+  });
   await step('lost-hosts', async () => {
     const lost = await db.execute(sql`
       SELECT DISTINCT m.host_id FROM volume_mounts m JOIN hosts h ON h.id = m.host_id

@@ -1125,6 +1125,8 @@ func (c *Client) sendBatch(l *lease, id uint64, ops []wire2.Req, seqs, touched [
 		}
 		lostWhy := ""
 		switch {
+		case errno == errnoGone && c.isGone():
+			lostWhy = "volume deleted: metad dropped the volume before this batch committed"
 		case errno == syscall.ESTALE:
 			lostWhy = "lease broken: another client changed the subtree (or leased over it) after this client's lease expired; server state wins"
 		case r != nil && strings.HasPrefix(r.Detail, "batch op "):
@@ -1634,6 +1636,8 @@ func (c *Client) renewer() {
 		select {
 		case <-c.stop:
 			return
+		case <-c.gone.ch:
+			return // the volume was deleted: nothing to renew (gone.go)
 		case <-t.C:
 		}
 		ls := c.allLeases()

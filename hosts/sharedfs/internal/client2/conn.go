@@ -108,6 +108,10 @@ func (k *conn) dial() error {
 		var em wire.ErrorMsg
 		json.Unmarshal(js, &em)
 		nc.Close()
+		if em.Code == wire2.CodeVolumeDeleted {
+			k.c.setGone(em.Error)
+			return fmt.Errorf("metad: %s: %w", em.Error, errGone)
+		}
 		return fmt.Errorf("metad: %s", em.Error)
 	default:
 		nc.Close()
@@ -194,9 +198,14 @@ func (k *conn) loop(stop chan struct{}) {
 		}
 		back := 50 * time.Millisecond
 		for {
+			if k.c.isGone() {
+				return // deleted: nothing to reconnect to (gone.go)
+			}
 			k.c.stats.reconnects.Add(1)
 			if err := k.dial(); err == nil {
 				break
+			} else if errors.Is(err, errGone) {
+				return
 			} else {
 				k.c.logf("reconnect: %v (retry in %v)", err, back)
 			}
@@ -262,6 +271,9 @@ func (k *conn) reader(br *bufio.Reader, gen int) {
 		case wire2.FError:
 			var em wire.ErrorMsg
 			json.Unmarshal(js, &em)
+			if em.Code == wire2.CodeVolumeDeleted {
+				k.c.setGone(em.Error)
+			}
 			k.broken(gen, fmt.Errorf("metad error: %s", em.Error))
 			return
 		case wire2.FCredOK:
@@ -387,6 +399,9 @@ func (k *conn) doLD(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 
 // doLD1: one send (and transport-level resends across reconnects) and wait.
 func (k *conn) doLD1(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
+	if k.c.isGone() {
+		return nil, errGone
+	}
 	if req.WallNs == 0 {
 		req.WallNs = WallNow()
 	}
@@ -462,6 +477,11 @@ func (k *conn) doLD1(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 		delete(k.inflight, req.ID)
 		k.pmu.Unlock()
 		return nil, errClosed
+	case <-k.c.gone.ch:
+		k.pmu.Lock()
+		delete(k.inflight, req.ID)
+		k.pmu.Unlock()
+		return nil, errGone
 	}
 }
 

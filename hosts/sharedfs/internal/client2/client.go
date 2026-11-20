@@ -252,6 +252,8 @@ type Client struct {
 	stats  stats
 	q      quota // quota.go
 	stop   chan struct{}
+	gmu    sync.Mutex
+	gone   goneState // the volume was deleted (gone.go)
 
 	fs  *fetchSched // chunk fetch scheduling and read-ahead (readahead.go)
 	rec *recorder   // access recording, nil when off (record.go)
@@ -370,6 +372,7 @@ func New(cfg Config) (*Client, error) {
 		openFiles: map[*fileData]struct{}{},
 		knodes:    map[uint64]*node{},
 		stop:      make(chan struct{}),
+		gone:      goneState{ch: make(chan struct{})},
 		fs:        newFetchSched(),
 	}
 	if cfg.Record != "" {

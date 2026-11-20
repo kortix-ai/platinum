@@ -38,6 +38,11 @@ const (
 	FCredOK byte = 30 // metad → client: Access (the session's scope now)
 )
 
+// CodeVolumeDeleted (ErrorMsg.Code, with FError): the volume was deleted.
+// A session to it is closed with it, and a hello for it is refused with it;
+// a client stops reconnecting and fails every call (client2: ENODEV).
+const CodeVolumeDeleted = "volume_deleted"
+
 // Cred: an in-band credential refresh.
 type Cred struct {
 	Cred string `json:"cred"`

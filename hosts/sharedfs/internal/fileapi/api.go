@@ -18,6 +18,7 @@
 //	POST   /v1/volumes/{vol}/move?src&dst&overwrite
 //	DELETE /v1/volumes/{vol}/file?path&recursive
 //	GET    /v1/volumes/{vol}/usage, PUT …/quota, POST /v1/usage (usage.go)
+//	POST   /v1/volumes/{vol}/drop?wait                 delete its metadata (drop.go)
 //
 // Every request carries "X-Sfs-Access: <credential>", a short-lived
 // control-plane credential for its volume (package access; read/write for a
@@ -280,6 +281,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/volumes/{vol}/usage", a.auth(a.hUsage, false))
 	mux.HandleFunc("PUT /v1/volumes/{vol}/quota", a.auth(a.hQuota, true))
 	mux.HandleFunc("POST /v1/usage", a.authAny(a.hUsageBatch))
+	mux.HandleFunc("POST /v1/volumes/{vol}/drop", a.auth(a.hDrop, true))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]bool{"ok": true}) })
 	return mux
 }
