@@ -17,6 +17,7 @@
 //	POST   /v1/volumes/{vol}/mkdir?path
 //	POST   /v1/volumes/{vol}/move?src&dst&overwrite
 //	DELETE /v1/volumes/{vol}/file?path&recursive
+//	GET    /v1/volumes/{vol}/usage, PUT …/quota, POST /v1/usage (usage.go)
 //
 // Every request carries "Authorization: Bearer <token>". Errors are JSON
 // {"code", "error"} with the HTTP status the control plane passes on.
@@ -152,19 +153,26 @@ func fail(w http.ResponseWriter, err error) {
 	writeJSON(w, ae.status, body)
 }
 
-func (a *API) auth(h http.HandlerFunc) http.HandlerFunc {
+// authAny: the token only (a route without a volume in its path).
+func (a *API) authAny(h http.HandlerFunc) http.HandlerFunc {
 	want := []byte("Bearer " + a.cfg.Token)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
 			writeJSON(w, 401, map[string]string{"code": "unauthorized", "error": "a valid bearer token is required"})
 			return
 		}
+		h(w, r)
+	}
+}
+
+func (a *API) auth(h http.HandlerFunc) http.HandlerFunc {
+	return a.authAny(func(w http.ResponseWriter, r *http.Request) {
 		if !validVol(r.PathValue("vol")) {
 			writeJSON(w, 400, map[string]string{"code": "bad_request", "error": "bad volume name"})
 			return
 		}
 		h(w, r)
-	}
+	})
 }
 
 func validVol(n string) bool {
@@ -197,6 +205,9 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/volumes/{vol}/mkdir", a.auth(a.hMkdir))
 	mux.HandleFunc("POST /v1/volumes/{vol}/move", a.auth(a.hMove))
 	mux.HandleFunc("DELETE /v1/volumes/{vol}/file", a.auth(a.hRemove))
+	mux.HandleFunc("GET /v1/volumes/{vol}/usage", a.auth(a.hUsage))
+	mux.HandleFunc("PUT /v1/volumes/{vol}/quota", a.auth(a.hQuota))
+	mux.HandleFunc("POST /v1/usage", a.authAny(a.hUsageBatch))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]bool{"ok": true}) })
 	return mux
 }

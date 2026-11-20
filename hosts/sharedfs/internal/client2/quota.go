@@ -7,7 +7,9 @@ package client2
 // fails ENOSPC when metad has none to give: the volume is full.
 //
 //   - A volume without a quota costs one atomic load per growing write: the
-//     client stops counting and asks again every quotaProbe.
+//     client stops counting and asks again every quotaProbe, so a quota set
+//     on a mounted volume holds on every mount within that (QuotaChanged:
+//     at once, for a client in the same process as the setter).
 //   - A grant is sized from this mount's recent growth (two renew periods'
 //     worth, between minGrant and maxGrant) and renewed every grantRenew; an
 //     idle mount renews asking for nothing, which hands its unused budget
@@ -32,7 +34,7 @@ var (
 	minGrant   int64 = 16 << 20
 	maxGrant   int64 = 1 << 30
 	grantRenew       = 10 * time.Second
-	quotaProbe       = 30 * time.Second
+	quotaProbe       = 10 * time.Second
 )
 
 type quota struct {
@@ -151,7 +153,14 @@ func (c *Client) quotaLoop() {
 	}
 }
 
-func (c *Client) quotaStats() map[string]any {
+// QuotaChanged: the volume's quota was just set: ask metad now.
+func (c *Client) QuotaChanged() {
+	if err := c.quotaRenew(0); err != nil {
+		c.vlogf("quota renew: %v", err)
+	}
+}
+
+func (c *Client) quotaStats()map[string]any {
 	q := &c.q
 	q.mu.Lock()
 	defer q.mu.Unlock()
