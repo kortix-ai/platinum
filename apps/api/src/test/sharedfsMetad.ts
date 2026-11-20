@@ -7,6 +7,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { __setSharedfsFilesForTests } from '../vol/sharedfsFiles';
+import { __setSharedfsAccessSecretForTests } from '../vol/sharedfsAccess';
 
 const SFS_DIR = resolve(import.meta.dir, '../../../../hosts/sharedfs');
 export const hasGo = spawnSync('go', ['version']).status === 0;
@@ -20,8 +21,12 @@ async function freePort(): Promise<number> {
 
 export type TestMetad = { url: string; token: string; stop(): void };
 
-/** Build and start metad with `-files`, and point the control plane's file client at it. */
-export async function startTestMetad(): Promise<TestMetad> {
+/**
+ * Build and start metad with `-files`, and point the control plane's file
+ * client at it. requireCred: metad and its file API require a credential
+ * ("cred" in -allow), and this control plane signs with the token.
+ */
+export async function startTestMetad(o: { requireCred?: boolean } = {}): Promise<TestMetad> {
   const dir = mkdtempSync(join(tmpdir(), 'sfs-metad-'));
   const bin = join(dir, 'sharedfs');
   const b = spawnSync('go', ['build', '-o', bin, './cmd/sharedfs'], { cwd: SFS_DIR, encoding: 'utf8' });
@@ -29,7 +34,8 @@ export async function startTestMetad(): Promise<TestMetad> {
   const token = `test-${crypto.randomUUID()}`;
   const [ops, http, files] = [await freePort(), await freePort(), await freePort()];
   const p: ChildProcess = spawn(bin, ['metad', '-kv', 'mem', '-listen', `127.0.0.1:${ops}`, '-http', `127.0.0.1:${http}`,
-    '-files', `127.0.0.1:${files}`, '-chunks', join(dir, 'chunks'), '-fsync=false'], {
+    '-files', `127.0.0.1:${files}`, '-chunks', join(dir, 'chunks'), '-fsync=false',
+    ...(o.requireCred ? ['-allow', 'cred,127.0.0.1/32,::1/128'] : [])], {
     env: { ...process.env, SFS_FILES_TOKEN: token }, stdio: ['ignore', 'ignore', 'pipe'],
   });
   let log = '';
@@ -41,10 +47,12 @@ export async function startTestMetad(): Promise<TestMetad> {
     await Bun.sleep(100);
   }
   __setSharedfsFilesForTests({ url, token });
+  if (o.requireCred) __setSharedfsAccessSecretForTests(token);
   return {
     url, token,
     stop() {
       __setSharedfsFilesForTests(null);
+      if (o.requireCred) __setSharedfsAccessSecretForTests(undefined);
       p.kill('SIGTERM');
       rmSync(dir, { recursive: true, force: true });
     },

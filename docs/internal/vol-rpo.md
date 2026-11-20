@@ -202,7 +202,12 @@ agent start (the baseline exec):
    lock and the guard live on `/run/pt` (tmpfs). Host-internal execs use
    `sh -c` with an explicit PATH, not a login shell that reads profile files
    from the disk.
-3. **Pressure guard (throttle first).** `pt-guard` reads PSI. Once io "full"
+3. **Pressure guard (throttle first).** `pt-guard` reads PSI, and counts it
+   only while one of the guest's own virtio disks is busy (`io_ticks` in
+   `/sys/block/vd*/stat`): PSI also counts waits on FUSE and network mounts,
+   such as a shared volume, which a cap on the disks cannot relieve. It only
+   names, caps for or stops a process writing to the disk now, and never one
+   with a FUSE or network mount's file open or mapped. Once io "full"
    stays ≥ 30 % for 10 s it caps `pt-work`'s writes on every virtio disk at
    half the disk's rate (`io.max`); control is never capped. It lifts after
    30 s under 10 %. Each step is a line in `/run/pt/events`, the kernel log and

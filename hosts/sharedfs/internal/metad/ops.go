@@ -26,6 +26,10 @@ type Volume struct {
 	name string
 	k    *keys
 
+	merges sync.Map // *wire2.Req -> *mergeMemo: merge publishes in flight, premerged (merge.go)
+	pmu    sync.Mutex
+	pend   map[pendKey]*pendMerge // chunks being premerged (merge.go)
+
 	inoMu   sync.Mutex
 	inoNext uint64
 	inoEnd  uint64
@@ -263,6 +267,11 @@ func (v *Volume) DoAt(cid, ep string, at []byte, req *wire2.Req) *wire2.Resp {
 	var resp *wire2.Resp
 	var attempts int
 	ok := false
+	if at == nil && req.Op == wire2.OPublish && req.Merge {
+		mm, release := v.premerge(cid, ep, req)
+		v.merges.Store(req, mm)
+		defer func() { v.merges.Delete(req); release() }()
+	}
 	if at == nil && hotEligible(req) {
 		resp, attempts, ok = v.hotDo(cid, ep, req)
 	}
@@ -385,6 +394,7 @@ func (v *Volume) attempt(cid, ep string, at []byte, req *wire2.Req) (*kvResp, in
 			if req.CTO && at == nil && req.Op == wire2.OGetattr {
 				le = nil // this attempt's own answer (the txn may run again)
 				c.ro = true
+				c.prefetchCTO(req) // the whole check in one round trip (ctoread.go)
 				if err := c.fenceIno(req.Ino); err != nil {
 					if errors.As(err, &le) {
 						return nil, nil // recalled below, then read again
@@ -1142,6 +1152,9 @@ func (c *txc) setChunk(ino, ver uint64, idx int, sha string) {
 
 func (c *txc) publish() (*wire2.Resp, error) {
 	r := c.req
+	if r.Merge {
+		return c.mergeOne() // applies to the current version (merge.go)
+	}
 	iF := c.vget(kI, r.Ino)
 	in := c.inodeF(iF)
 	if in == nil {

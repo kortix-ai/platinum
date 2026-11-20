@@ -85,6 +85,22 @@ What you must configure, or it is not safe:
    `store.go:26-38`). Lose that disk first and the file's bytes are gone for every metad. Run two
    metads with `-peer http://<other>:7601 -durability peer`, or any number with
    `-durability s3`. `-peer` names one metad (`store.go:95`), so three or more need `s3`.
+
+   Use `-durability s3` in production. A chunk is acked only once S3 has it, so it survives
+   the loss of any metad, and it works with any number of metads. Measured on allen-metal
+   (2026-11-20), 1 GiB written then fsynced through a client on the host, median of 3:
+
+   | Durability | 8 PUTs in flight, write-behind off | 64 PUTs in flight, write-behind on |
+   |---|---|---|
+   | `node` | 472 MiB/s | 1011 MiB/s |
+   | `s3` | 81 MiB/s | 354 MiB/s |
+   | `peer` (both metads on one host) | 307 MiB/s | 517 MiB/s |
+
+   With the writer held to 400 MiB/s, about what a sandbox writes through its mount: `s3`
+   62 → 299 MiB/s. A `-durability s3` chunk PUT takes ~60 ms (p90 ~110-240 ms, p99 ~0.4-0.6 s
+   measured from that host), so the client keeps 64 PUTs in flight (`client2/http.go`,
+   `putWidth`) and metad hedges an acked S3 PUT after 1 s (`s3.go`, `s3HedgeAck`). `peer`
+   between two hosts was not measured: the rig's tunnels between hosts stalled under load.
 2. **The writer cap is per process** (`admit.go:8-21`): N metads admit N×100 writing mounts per
    volume. The control plane's fleet-wide cap is what holds.
 3. **The control plane's file API is one URL** (`apps/api/src/vol/sharedfsFiles.ts:48`). Run

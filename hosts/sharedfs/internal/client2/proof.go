@@ -223,9 +223,52 @@ func (c *Client) distrustName(dir uint64, name string, at string) {
 	c.notif.entry(dir, name, 0)
 }
 
+// nameExists: the server just answered that dir/name exists (EEXIST,
+// ENOTDIR, EISDIR) without a record for it. A dir loaded under our lease
+// answers lookups from its cache alone (no pin is consulted), so the name
+// must not be dropped from it: the shared op that got the answer may have
+// raced a grant of dir, whose load then read the name from metad (and
+// nobody else can change dir while we hold it). Dropping it made the next
+// lookup on this mount answer ENOENT, and a later O_EXCL create of the
+// name succeed locally. A loaded cache that lacks the name is behind
+// metad: it stops being authoritative until loaded again.
+func (c *Client) nameExists(dir uint64, name string, at string) {
+	if l := c.leaseFor(dir); l != nil {
+		l.mu.Lock()
+		if l.readable() && l.loaded[dir] {
+			c.mu.Lock()
+			ok := false
+			if d := c.dirs[dir]; d != nil {
+				_, ok = d.ents[name]
+			}
+			c.mu.Unlock()
+			if ok {
+				l.mu.Unlock()
+				c.notif.entry(dir, name, 0) // the kernel's (negative) dentry predates the answer
+				return
+			}
+			delete(l.loaded, dir)
+		}
+		l.mu.Unlock()
+	}
+	c.distrustName(dir, name, at)
+}
+
+// unload: dir's cache was contradicted by a direct answer: if it is loaded
+// under our lease, it is no longer authoritative (the next leased op in it
+// loads it again from metad).
+func (c *Client) unload(dir uint64) {
+	if l := c.leaseFor(dir); l != nil {
+		l.mu.Lock()
+		delete(l.loaded, dir)
+		l.mu.Unlock()
+	}
+}
+
 // distrustDir: the server spoke for dir's contents (ENOTEMPTY) or existence
 // (ENOENT for a parent): drop its listing, pin it.
 func (c *Client) distrustDir(dir uint64, at string, gone bool) {
+	c.unload(dir)
 	p, need := c.newPin(at)
 	c.mu.Lock()
 	if d := c.dirs[dir]; d != nil {
@@ -423,10 +466,10 @@ func (c *Client) learnFailed(op string, p1 uint64, n1 string, p2 uint64, n2 stri
 	case syscall.EEXIST, syscall.ENOTDIR, syscall.EISDIR:
 		// the name exists (and is / is not a dir)
 		if op == wire2.ORename {
-			c.distrustName(p2, n2, at)
-			c.distrustName(p1, n1, at)
+			c.nameExists(p2, n2, at)
+			c.nameExists(p1, n1, at)
 		} else {
-			c.distrustName(p1, n1, at)
+			c.nameExists(p1, n1, at)
 		}
 	case syscall.ENOENT:
 		switch op {

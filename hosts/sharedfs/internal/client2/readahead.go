@@ -108,6 +108,11 @@ func (s *fetchSched) stats() map[string]any {
 // getChunkShared: one GET per sha per client at a time. The bytes are
 // shared by the callers: never modify them.
 func (c *Client) getChunkShared(sha string) ([]byte, error) {
+	if sha == "" || sha == zeroSha(cs) {
+		// a list hole, or a whole chunk of zeros (a file grown by
+		// ftruncate before many writers fill it): nothing to fetch
+		return make([]byte, cs), nil
+	}
 	s := c.fs
 	s.mu.Lock()
 	if f := s.flight[sha]; f != nil {

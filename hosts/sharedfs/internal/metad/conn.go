@@ -129,7 +129,16 @@ func conflictKeys(r *wire2.Req) []ckey {
 	switch r.Op {
 	case wire2.OLookup:
 		return []ckey{dn(r.Parent, r.Name, 'R')}
-	case wire2.OGetattr, wire2.OGetChunks:
+	case wire2.OGetChunks:
+		if r.Ver != 0 {
+			// the list of a version the client was answered: it never
+			// changes, so it need not wait for the client's publishes of
+			// the file in flight (a reader on a mount whose writers
+			// publish waited for each of them)
+			return nil
+		}
+		return []ckey{ino(r.Ino, 'R')}
+	case wire2.OGetattr:
 		return []ckey{ino(r.Ino, 'R')}
 	case wire2.OReaddir:
 		return []ckey{dir(r.Ino, 'R')}
@@ -367,7 +376,7 @@ func (c *conn) reader() {
 		} else if req.DataLen > 0 {
 			req.Data = payload[:req.DataLen]
 		}
-		if errno, why := c.refuseOp(req.Op); errno != 0 { // the credential's scope (access.go)
+		if errno, why := c.refuseOp(req.Op, req.Name2); errno != 0 { // the credential's scope (access.go)
 			c.mu.Lock()
 			c.resps = append(c.resps, &wire2.RespL{Resp: wire2.Resp{ID: upID, Errno: errno, Detail: why}})
 			c.mu.Unlock()

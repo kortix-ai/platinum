@@ -245,6 +245,7 @@ type Client struct {
 	testHold        atomic.Bool                       // tests: the applier stalls (a lagging stream)
 	testRecv        recvGate                          // tests: frames held before this client receives them (lag upstream)
 	noAppendOp      atomic.Bool                       // metad answered OAppend "unknown op": publish O_APPEND data instead
+	noMerge         atomic.Bool                       // metad refused a merge publish (EINVAL): classic publishes only (merge.go)
 	testDropPublish atomic.Bool                       // tests: the next publish commits but its response is dropped
 	testAfterBatch  atomic.Pointer[func([]wire2.Req)] // tests: called by the flusher after a lease batch committed
 	testNoUpload    atomic.Bool                       // tests: background chunk uploads never finish (the process dies first)
@@ -298,6 +299,8 @@ type stats struct {
 	publishes      atomic.Int64
 	patches        atomic.Int64 // publishes sent as a patch on the base list
 	patchStale     atomic.Int64 // patches refused (another writer's version): rebased and resent
+	merges         atomic.Int64 // merge publishes (merge.go)
+	fills          atomic.Int64 // unfilled chunks completed from their base (merge.go)
 	leavesReused   atomic.Int64 // list leaves kept from the previous version (same name)
 	leavesFetched  atomic.Int64 // list leaves fetched for a new version
 	appendRounds   atomic.Int64 // OAppend requests (one per round per file)
@@ -836,7 +839,11 @@ func (c *Client) getattrAt(ino uint64, force, cto bool) (*wire2.Inode, syscall.E
 		return nil, errno
 	}
 	gen := c.evGen.Load()
-	r, errno := c.call(wire2.Req{Op: wire2.OGetattr, Ino: ino, CTO: cto})
+	req := wire2.Req{Op: wire2.OGetattr, Ino: ino, CTO: cto}
+	if cto {
+		req.Anc, req.HC1 = c.ctoHints(ino)
+	}
+	r, errno := c.call(req)
 	if errno != 0 {
 		if errno == syscall.ENOENT && r != nil {
 			c.distrustInode(ino, r.At) // and every cached name pointing at it (proof.go)
@@ -849,6 +856,30 @@ func (c *Client) getattrAt(ino uint64, force, cto bool) (*wire2.Inode, syscall.E
 		fd.observe(r.Inode)
 	}
 	return r.Inode, 0
+}
+
+// ctoHints: what an open's check will read at metad besides the inode, as
+// this mount knows it (Req.Anc, Req.HC1): the inode's ancestor dirs up to
+// the root, and the small chunk its cached record names. metad reads them
+// all in one round trip to its store; a hint that is out of date only costs
+// metad the reads it would have made anyway.
+func (c *Client) ctoHints(ino uint64) ([]uint64, string) {
+	var anc []uint64
+	c.dl.lmu.RLock()
+	for p := c.dl.parent[ino]; p != 0 && len(anc) < 64; p = c.dl.parent[p] {
+		anc = append(anc, p)
+		if p == wire2.RootIno {
+			break
+		}
+	}
+	c.dl.lmu.RUnlock()
+	var c1 string
+	c.mu.Lock()
+	if in := c.inodes[ino]; in != nil && in.NChunks == 1 && in.Size <= wire2.InlineMax {
+		c1 = in.C1
+	}
+	c.mu.Unlock()
+	return anc, c1
 }
 
 func (c *Client) lookup(parent uint64, name string) (*wire2.Inode, syscall.Errno) {

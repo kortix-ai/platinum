@@ -88,8 +88,10 @@ func TestCompressedRoundTripAndEditRestore(t *testing.T) {
 	if errno := fd.publish(); errno != 0 {
 		t.Fatal(errno)
 	}
+	// a merge publish sends the edit's bytes alone (metad stores the
+	// chunk); a classic one at most the one chunk it changed
 	re := a.st.bytesSent.Load() - sent0
-	if re <= 0 || re > 1<<20 {
+	if re < 0 || re > 1<<20 {
 		t.Fatalf("1 KiB edit re-stored %d bytes", re)
 	}
 	t.Logf("10 MiB text: %d bytes stored first, 1 KiB edit re-stored %d bytes", sent0, re)

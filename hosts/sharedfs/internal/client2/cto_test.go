@@ -85,6 +85,45 @@ func TestCloseOfAFileReplacedElsewhere(t *testing.T) {
 	}
 }
 
+// An open's check with read hints that are wrong (dirs the file is not in,
+// a chunk it does not name) still finds the lease another mount holds
+// above the file, recalls it, and answers the bytes of that mount's close.
+func TestOpenCheckWithStaleHints(t *testing.T) {
+	a, b, _ := realPair(t, nil)
+	top := sharedMkdir(t, b, 1, "top")
+	mid := sharedMkdir(t, b, top, "mid")
+	other := sharedMkdir(t, b, 1, "other")
+	ino, errno := b.LibCreateFile(mid, "f", []byte("v0"))
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	b.requestLease(top, "test")
+	waitLease(t, b, top)
+	v := "v1 written under the lease, more than InlineKeep bytes long, so it is a small chunk"
+	if errno := b.LibWriteFile(ino, []byte(v), true); errno != 0 {
+		t.Fatal(errno)
+	}
+	for _, h := range []struct {
+		anc []uint64
+		c1  string
+	}{
+		{[]uint64{other, 1}, "be446731854b6bc9b441c68e4bae73f0edee22c33dba65e7f860228cba3c85b3"},
+		{[]uint64{mid}, "zz"},
+		{[]uint64{999999, 888888, 1}, ""},
+	} {
+		r, errno := a.call(wire2.Req{Op: wire2.OGetattr, Ino: ino, CTO: true, Anc: h.anc, HC1: h.c1})
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		if r.Inode.Size != int64(len(v)) || string(r.Inode.Inline) != v {
+			t.Fatalf("hints %v %q: size %d bytes %q, want b's close %q", h.anc, h.c1, r.Inode.Size, r.Inode.Inline, v)
+		}
+	}
+	if b.stats.recalls.Load() == 0 {
+		t.Fatal("the open's check did not recall b's lease")
+	}
+}
+
 // An open of a file under this mount's own lease asks metad nothing.
 func TestOpenUnderOwnLeaseNoRoundTrip(t *testing.T) {
 	a, _, _ := realPair(t, nil)

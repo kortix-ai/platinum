@@ -230,6 +230,87 @@ func TestAllowCredEntry(t *testing.T) {
 	}
 }
 
+// A fork credential (one volume read, another written) admits the fork
+// between its two volumes, and nothing else.
+func TestAccessForkCredential(t *testing.T) {
+	e := accessEnv(t, true)
+	rw := e.dialCred("va", "h1/va", testKeys.Mint("h1", "va", access.RW, time.Minute))
+	rw.ok(create(root, "f"))
+
+	// the one-volume credential, either mode, still may not fork
+	rw.errno(wire2.Req{Op: wire2.OFork, Name2: "vf"}, wire2.EACCES)
+	ro := e.dialCred("va", "h2/va", testKeys.Mint("h2", "va", access.RO, time.Minute))
+	if r := ro.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.OFork, Name2: "vf"}}); r.Errno == 0 {
+		t.Fatal("a read-only credential forked")
+	}
+
+	ab := testKeys.MintFork("cp", "va", "vb", time.Minute)
+	// not admitted on a third volume, nor for another host
+	wantRefused(t, helloResult(t, e.ops, hello("vc", "cp", ab)), "another volume")
+	wantRefused(t, helloResult(t, e.ops, hello("va", "cpx", ab)), "another host")
+
+	s := e.dialCred("va", "cp", ab)
+	if s.hok.Access == nil || s.hok.Access.Mode != access.RO {
+		t.Fatalf("HelloOK.Access = %+v (the source is read only)", s.hok.Access)
+	}
+	s.ok(wire2.Req{Op: wire2.OLookup, Parent: root, Name: "f"})
+	// no write of the source, no fork into another volume
+	s.errno(create(root, "g"), wire2.EACCES)
+	s.errno(wire2.Req{Op: wire2.OFork, Name2: "vc"}, wire2.EACCES)
+	s.errno(wire2.Req{Op: wire2.OLand, Name2: "vb"}, wire2.EACCES)
+	if r := s.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.OLease, Ino: root}}); r.Errno != wire2.EACCES {
+		t.Fatalf("lease: errno %d, want EACCES", r.Errno)
+	}
+	s.fork("vb", "")
+
+	// on the target: not the fork (it reads the source), nor writes
+	tg := e.dialCred("vb", "cp", testKeys.MintFork("cp", "va", "vb", time.Minute))
+	tg.ok(wire2.Req{Op: wire2.OLookup, Parent: root, Name: "f"})
+	tg.errno(wire2.Req{Op: wire2.OFork, Name2: "va"}, wire2.EACCES)
+	tg.errno(create(root, "g"), wire2.EACCES)
+	// a credential for B into A does not fork B into C
+	ba := e.dialCred("vb", "cp", testKeys.MintFork("cp", "vb", "va", time.Minute))
+	ba.errno(wire2.Req{Op: wire2.OFork, Name2: "vc"}, wire2.EACCES)
+
+	// land (on the parent, of the child): parent written, child read
+	pw := e.dialCred("va", "cp", testKeys.MintFork("cp", "vb", "va", time.Minute))
+	if r := pw.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.OLand, Name2: "vb"}, LandMode: wire2.LandCheck}); r.Errno == wire2.EACCES {
+		t.Fatalf("land: %d %s", r.Errno, r.Detail)
+	}
+	pw.errno(wire2.Req{Op: wire2.OLand, Name2: "vc"}, wire2.EACCES)
+	pw.errno(create(root, "g"), wire2.EACCES)
+
+	// the fork is a volume of its own: written with its one-volume credential
+	fw := e.dialCred("vb", "h1/vb", testKeys.Mint("h1", "vb", access.RW, time.Minute))
+	if fw.look(root, "f") == nil {
+		t.Fatal("the fork does not read its source")
+	}
+	fw.ok(create(root, "g"))
+}
+
+// A fork credential's session ends at its expiry, an expired one is refused
+// at hello, and a refresh may not change its volumes.
+func TestAccessForkCredentialExpiry(t *testing.T) {
+	e := accessEnv(t, true)
+	e.dialCred("va", "h1/va", testKeys.Mint("h1", "va", access.RW, time.Minute)).ok(create(root, "f"))
+	now := time.Now()
+	old := testKeys.Sign(access.Claims{Host: "cp", Vol: "vb", Src: "va", Mode: access.RW, Iat: now.Add(-2 * time.Hour).Unix(), Exp: now.Add(-time.Hour).Unix(), Nonce: "old"})
+	wantRefused(t, helloResult(t, e.ops, hello("va", "cp", old)), "expired")
+	c := e.dialCred("va", "cp", testKeys.MintFork("cp", "va", "vb", 2*time.Second))
+	select {
+	case <-c.dead:
+	case <-time.After(8 * time.Second):
+		t.Fatal("session outlived its fork credential")
+	}
+	c2 := e.dialCred("va", "cp", testKeys.MintFork("cp", "va", "vb", time.Minute))
+	sendCred(t, c2, testKeys.Mint("cp", "va", access.RW, 2*time.Minute))
+	select {
+	case <-c2.dead:
+	case <-time.After(8 * time.Second):
+		t.Fatal("a refresh changed the credential's volumes")
+	}
+}
+
 // ---- cost: hello and steady-state ops, with and without a credential ----
 
 func benchEnv(b *testing.B, secret string) (*Server, string) {

@@ -558,6 +558,11 @@ func (f *Fake) do(v *fvol, h *wire2.Hello, r *wire2.Req) *wire2.Resp {
 		if r.BaseVer != 0 && r.BaseVer != in.Ver {
 			return errResp(wire2.ESTALE, fmt.Sprintf("base %d cur %d", r.BaseVer, in.Ver))
 		}
+		if r.Merge {
+			// as a metad without merge publishes answers: the client
+			// falls back to classic publishes
+			return errResp(wire2.EINVAL, "merge publish")
+		}
 		if r.BaseRoot != "" {
 			// patch: compare-and-swap on the current list's root
 			cur := v.chunks[[2]uint64{in.Ino, in.Ver}]

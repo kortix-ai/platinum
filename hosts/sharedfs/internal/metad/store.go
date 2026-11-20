@@ -212,10 +212,11 @@ func backoff(i int) time.Duration {
 	return d
 }
 
-// uploadRetry uploads until success (or deadline, if set).
+// uploadRetry uploads until success (or deadline, if set). The caller's ack
+// waits on it (-durability s3).
 func (s *ChunkStore) uploadRetry(sha string, data []byte, deadline time.Time) error {
 	for i := 0; ; i++ {
-		err := s.s3.PutChunk(sha, data)
+		err := s.s3.PutChunkAcked(sha, data)
 		if err == nil {
 			s.s3Puts.Add(1)
 			s.s3PutBytes.Add(int64(len(data)))

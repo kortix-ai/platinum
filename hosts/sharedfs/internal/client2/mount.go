@@ -263,7 +263,8 @@ func (c *Client) Stats() map[string]any {
 	ni, nd, nf := len(c.inodes), len(c.dirs), len(c.files)
 	ev := map[string]int64{"inodes": c.bud.evictedInodes, "dirs": c.bud.evictedDirs, "lists": c.bud.evictedLists,
 		"dirents": int64(c.bud.dirents), "list_ents": int64(c.bud.listEnts), "max_inodes": int64(c.bud.maxInodes),
-		"max_dirents": int64(c.bud.maxDirents), "max_list_ents": int64(c.bud.maxListEnts)}
+		"max_dirents": int64(c.bud.maxDirents), "max_list_ents": int64(c.bud.maxListEnts),
+		"inline_stripped": c.bud.strippedInline, "max_inline": c.bud.maxInline}
 	c.mu.Unlock()
 	rd := map[string]int64{}
 	for i := range c.stats.rd {
@@ -276,7 +277,7 @@ func (c *Client) Stats() map[string]any {
 		"connected": c.k.connected(), "stamp": c.k.stamp.Load(),
 		"req_rtt_us_p50": r50, "req_rtt_us_p99": r99, "reqs": rn,
 		"publish_us_p50": p50, "publish_us_p99": p99, "publishes": pn,
-		"patches": c.stats.patches.Load(), "patch_stale": c.stats.patchStale.Load(), "leaves_reused": c.stats.leavesReused.Load(), "leaves_fetched": c.stats.leavesFetched.Load(),
+		"patches": c.stats.patches.Load(), "patch_stale": c.stats.patchStale.Load(), "merges": c.stats.merges.Load(), "fills": c.stats.fills.Load(), "leaves_reused": c.stats.leavesReused.Load(), "leaves_fetched": c.stats.leavesFetched.Load(),
 		"append_rounds": c.stats.appendRounds.Load(), "append_fallback": c.stats.appendFallback.Load(), "shed_retries": c.stats.shedRetries.Load(),
 		"apply_lag_us_p50": l50, "apply_lag_us_p99": l99, "events_remote": ln,
 		"events": c.stats.events.Load(), "events_late_skipped": c.stats.eventsLate.Load(), "chunk_fetches": c.stats.chunkFetch.Load(),

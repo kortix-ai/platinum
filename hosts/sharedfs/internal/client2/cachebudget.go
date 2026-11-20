@@ -29,13 +29,30 @@ const (
 	listEntCost = 64
 )
 
-// CacheBudget splits bytes across the three caches (inodes 45%, dir entries
-// 40%, listings 15%) and returns the per-cache entry counts.
+// CacheBudget splits bytes across the caches (inodes 35%, dir entries 30%,
+// listings 10%) and returns the per-cache entry counts. The other 25% is
+// InlineBudget's.
 func CacheBudget(bytes int64) (inodes, dirents, listEnts int) {
 	if bytes <= 0 {
 		return 0, 0, 0
 	}
-	return int(bytes * 45 / 100 / inodeCost), int(bytes * 40 / 100 / direntCost), int(bytes * 15 / 100 / listEntCost)
+	return int(bytes * 35 / 100 / inodeCost), int(bytes * 30 / 100 / direntCost), int(bytes * 10 / 100 / listEntCost)
+}
+
+// InlineBudget: the bytes of small files' contents the inode records may
+// carry (25% of the budget). A small file's record arrives with its bytes
+// (readdirplus, lookup, getattr: metad smallfiles.go) so that reading it
+// costs no chunk fetch. Those bytes are up to InlineMax per record, and
+// counting them as part of a record (inodeCost) let a listing of many
+// small files hold gigabytes the budget never saw. They are a partition of
+// their own: over it, the oldest records lose their bytes (the records
+// stay; the next open's check brings the bytes again), and no other cache
+// gives way.
+func InlineBudget(bytes int64) int64 {
+	if bytes <= 0 {
+		return 0
+	}
+	return bytes * 25 / 100
 }
 
 type clock struct {
@@ -116,6 +133,9 @@ func (k *clock) sweep(n, limit int, live, keep func(uint64) bool) []uint64 {
 
 type budgets struct {
 	maxInodes, maxDirents, maxListEnts int
+	maxInline                          int64 // InlineBudget (0 = unbounded)
+	inlineAdded                        int64 // inline bytes cached since the last count
+	strippedInline                     int64
 	ic, dc, lc                         clock
 	dirents                            int // ents in c.dirs as last counted (+ installs since)
 	listEnts                           int // ents in cached listings (approx: +add, -evict)
@@ -127,7 +147,7 @@ type budgets struct {
 
 func (c *Client) budgetsOn() bool {
 	b := &c.bud
-	return b.maxInodes > 0 || b.maxDirents > 0 || b.maxListEnts > 0
+	return b.maxInodes > 0 || b.maxDirents > 0 || b.maxListEnts > 0 || b.maxInline > 0
 }
 
 func (c *Client) initBudgets() {
@@ -135,6 +155,7 @@ func (c *Client) initBudgets() {
 	b.maxInodes, b.maxDirents, b.maxListEnts = c.cfg.MaxInodes, c.cfg.MaxDirents, c.cfg.MaxListEnts
 	if c.cfg.CacheBytes > 0 {
 		b.maxInodes, b.maxDirents, b.maxListEnts = CacheBudget(c.cfg.CacheBytes)
+		b.maxInline = InlineBudget(c.cfg.CacheBytes)
 	}
 	b.listLen = map[uint64]int{}
 	b.kick = make(chan struct{}, 1)
@@ -153,6 +174,12 @@ func (c *Client) kickEvict() {
 // putInodeL installs an inode record (c.mu held).
 func (c *Client) putInodeL(ino uint64, in *wire2.Inode) {
 	c.inodes[ino] = in
+	if b := &c.bud; b.maxInline > 0 && len(in.Inline) > 0 {
+		b.inlineAdded += int64(len(in.Inline))
+		if b.inlineAdded > b.maxInline/8 {
+			c.kickEvict()
+		}
+	}
 	if b := &c.bud; b.maxInodes > 0 {
 		b.ic.add(ino)
 		if len(c.inodes) > b.maxInodes {
@@ -243,6 +270,7 @@ const evictBatch = 2048
 // FUSE op never waits long for c.mu.
 func (c *Client) evictOnce() {
 	b := &c.bud
+	c.trimInline()
 	if b.maxInodes > 0 {
 		for {
 			c.mu.Lock()
@@ -320,6 +348,57 @@ func (c *Client) evictOnce() {
 				break
 			}
 		}
+	}
+}
+
+// rideAlong: the record carries a small file's bytes besides naming its
+// chunk (metad smallfiles.go), so dropping them loses nothing.
+func rideAlong(in *wire2.Inode) bool {
+	return in != nil && len(in.Inline) > 0 && in.NChunks == 1 && in.C1 != ""
+}
+
+// trimInline brings the small-file bytes the inode records carry down to
+// 90% of InlineBudget once enough were added since the last count: the
+// records the inode clock's hand reaches first lose their bytes (the
+// records stay). A record whose bytes are the file itself (no chunk) keeps
+// them.
+func (c *Client) trimInline() {
+	b := &c.bud
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if b.maxInline <= 0 || b.inlineAdded <= b.maxInline/8 {
+		return
+	}
+	b.inlineAdded = 0
+	var total int64
+	for _, in := range c.inodes {
+		if rideAlong(in) {
+			total += int64(len(in.Inline))
+		}
+	}
+	if total <= b.maxInline {
+		return
+	}
+	target := b.maxInline * 9 / 10
+	strip := func(x uint64) {
+		if in := c.inodes[x]; rideAlong(in) {
+			total -= int64(len(in.Inline))
+			cp := *in
+			cp.Inline = nil
+			c.inodes[x] = &cp
+			b.strippedInline++
+		}
+	}
+	if n := len(b.ic.keys); n > 0 { // oldest first: from the clock's hand on
+		for i := 0; i < n && total > target; i++ {
+			strip(b.ic.keys[(b.ic.hand+i)%n])
+		}
+	}
+	for x := range c.inodes { // records outside the clock (no inode budget)
+		if total <= target {
+			break
+		}
+		strip(x)
 	}
 }
 

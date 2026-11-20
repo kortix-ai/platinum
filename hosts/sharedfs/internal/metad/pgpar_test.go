@@ -128,6 +128,23 @@ func TestPgGroupParallel(t *testing.T) {
 	t.Logf("reruns %d", pgTrips.reruns.Load()-rr0)
 }
 
+// TestPgGroupBytes: with a write budget of one byte every group takes one
+// fn and hands the rest back to the queue; the race above keeps its answers
+// (every name won once, the file count and the events right).
+func TestPgGroupBytes(t *testing.T) {
+	if os.Getenv("SFS_PG") == "" || !pgGroup {
+		t.Skip("needs SFS_PG (group mode)")
+	}
+	old := pgsGroupBytes
+	pgsGroupBytes = 1
+	defer func() { pgsGroupBytes = old }()
+	d0 := pgTrips.deferred.Load()
+	TestPgGroupParallel(t)
+	if pgTrips.deferred.Load() == d0 {
+		t.Fatal("no fn was deferred to a later group")
+	}
+}
+
 // TestPgGroupRMW: read-modify-write of one key by many concurrent Updates
 // (they share groups and run together): none is lost; a range read sees
 // the writes of the fns accepted before it.

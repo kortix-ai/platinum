@@ -42,6 +42,43 @@ acknowledged writes were lost (root cause not established).
 **Not measured:** an improved Postgres design (volume lock first, READ COMMITTED, group commit) is
 being tested separately; update this table when it reports. Datacenter NVMe for Postgres.
 
+### Group mode at production size (Nov 20)
+
+One metad (group stamp mode, the default) on Postgres 16 (podman, 4 GB shared_buffers, 2x NVMe
+RAID1 shared with other work, 6 cores), driven by `hosts/sharedfs/cmd/sfsload` through the real
+client. 17.6M inodes: one volume of 5M files (depth-6 tree, leaf dirs of 50-5,000 files), 304
+volumes of 20k, the rest from the runs. Writers: 200 sessions over 500 volumes, one mount per
+volume; a commit is 20 file writes, one write-and-rename, then fsync of the dir.
+
+| Single op, 5M-file volume, idle (outside a lease) | p50 | p99 |
+|---|---|---|
+| lookup | 0.2 ms | 0.4 ms |
+| getattr | 0.2 ms | 0.6 ms |
+| create / publish / rename / unlink | 2.6-3.1 ms | 7-8 ms |
+| readdir of 5,000 entries, cold mount (5 pages) | 93 ms (152 before the decode fix) | 100 ms (185) |
+| mount attach (connect + root + depth-6 path) | 2.4-9 ms | 18 ms |
+
+| Writers, 500 leased mounts | commits/s | commit p50 / p99 | partition lock wait p50 |
+|---|---|---|---|
+| 55/s (10x the peak), before | 55 | 150 / 435 ms | 65-100 ms |
+| 55/s, after | 55 | 14 / 386 ms | 0.5 ms |
+| 110/s, before | 109 | 254 / 646 ms | 175 ms |
+| 220/s, priority pool 16 | 219 | 50 / 586 ms | 0.6 ms |
+
+Commit p99 moved between 50 and 390 ms from run to run with the other load on the box.
+
+**What saturated first:** the priority connection pool. Every mount with a lease renews every 2 s,
+each renew is a write on its volume's partition, so nearly every group carried a renew and took one
+of the 4 priority connections (`SFS_PG_HICONNS`) while the normal pool sat idle. Groups now fall
+back to the normal pool. Next: the pools themselves (16 + 4 connections; about 620 group commits/s
+at 500 mounts), then the 64 partition locks shared by every volume.
+
+**Storage:** 82M rows, heap 9.1 GB (83% tuples, 4% dead, 5% free), primary key 6.8 GB at 56% leaf
+density. Live rows are 3 per file (`i` 105 B, `d` 45 B, `pa` 23 B of key and value); with tuple
+and index overhead about 510 B per file once history is collapsed. A log row averages 1.3 KB.
+
+**History GC:** a pass collapses 24-31k history rows/s (6.7M rows in 4 min).
+
 ## Where FoundationDB breaks
 
 Same harness. FoundationDB single host, 3–5 processes.
