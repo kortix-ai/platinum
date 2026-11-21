@@ -8,7 +8,15 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { STEEL_PORT, STEEL_SUPERVISOR, STEEL_TEMPLATE_BUILD, cdpProbeCmd, cdpProbeOk } from './steel';
+import { STEEL_ENV, STEEL_PORT, STEEL_SUPERVISOR, STEEL_TEMPLATE_BUILD, cdpProbeCmd, cdpProbeOk } from './steel';
+
+test('the browser launches without the recording extension', () => {
+  // The server drops each launch flag equal to one of FILTER_CHROME_ARGS split on spaces.
+  const dropped = STEEL_ENV.FILTER_CHROME_ARGS.split(' ');
+  for (const flag of ['--load-extension=/app/api/extensions/recorder', '--disable-extensions-except=/app/api/extensions/recorder']) {
+    expect(dropped).toContain(flag);
+  }
+});
 
 test('the supervisor reaches the guest unchanged through the build heredoc and sh -c', () => {
   const dir = mkdtempSync(join(tmpdir(), 'steel-ep-'));
