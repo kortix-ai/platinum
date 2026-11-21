@@ -210,12 +210,49 @@ these bound the translator, not production):
 | 10,000 small PUTs (aws CLI, 10 at once) | 21 s, 479 objects/s |
 | delete 10,000 keys (10 DeleteObjects) | 11 s |
 
-Not verified: block volumes on a real host (no volume gateway runs on macOS;
-the dev rig was down), so block PUT/GET/list/copy through the gateway, the
-`after` cursor on the gateway, and the upload-plan path for big block files are
-reviewed, not run; rclone (not installable here); the signed aws-chunked mode
-from a real client (only the AWS example); a slow-answer `<Error>` inside a
-200; staging against a real bucket.
+### On the dev rig (2026-11-22)
+
+The rig control plane (`:3592`, its own database and hosts allen-metal and
+jang) run from this branch, a block volume and a shared volume, the aws CLI
+2.34 and rclone 1.76. The control plane is a Mac on a home link: measured
+0.5 MB/s up and 1.7 MB/s down, so every throughput number below is that link,
+not the API (each byte crosses it twice: to the staging bucket, then to the
+gateway host).
+
+| | block | shared |
+|---|---|---|
+| PutObject, GetObject, Range, HeadObject | pass | pass |
+| ListObjectsV2: byte order (`a-2/x`, `a.txt`, `a/y`), paged by 1, delimiter, start-after (uses `after=`) | pass | pass |
+| CopyObject in the volume, and to the other volume | pass | pass |
+| DeleteObject, DeleteObjects (`s3 rm --recursive`) | pass | pass |
+| rclone copy, ls, lsd, check, sync (adds and deletes), copy back | pass | pass |
+| 1 GiB multipart (128 parts) through the block upload plan, md5 equal | pass | not run (link) |
+
+- rclone sync re-uploads unchanged files unless `--size-only` (or
+  `--checksum`, which our ETag cannot answer): it keeps a file's mtime in
+  `x-amz-meta-mtime`, which is not stored, and the ETag is not an MD5. With
+  `--size-only` a second sync transfers nothing.
+- 1 GiB into the block volume: 3,624 s up (0.28 MiB/s, including a first
+  completion that failed and was retried, see below), 888 s down (1.2 MiB/s,
+  ranged GETs). The plan used the parts' own block hashes (aligned 8 MiB parts).
+- A 20 MB rclone PUT to the block volume took over the gateway's 300 s write
+  timeout twice while the 1 GiB upload shared the link; alone it took 17 s.
+
+Found on the rig and fixed: one block PUT answered 503 and the whole 1 GiB
+completion failed (the client retried it). A block refused with 429/503 is now
+sent again (5 tries), a plan the gateway lost (404) is planned again (the
+blocks already sent stay in the store, so the new plan asks for the rest),
+staged parts are read 4 at a time, a part with no missing block is not read,
+and a part the object store fails to stage answers 503, not 500.
+After the fix, a 100 MiB multipart into the block volume saw one block PUT
+answer 503; it was sent again and the upload completed. The same file uploaded
+again sent no blocks (the store had them all): completion took 2.5 s.
+
+Still not verified: the signed aws-chunked mode from a real client (only the
+AWS example); a slow-answer `<Error>` inside a 200 read by a client after a
+failure (the retry above shows the CLI reads it and retries, but only as
+inferred from the log); 1 GiB into a shared volume on a real host; any number
+with the control plane next to its hosts and bucket.
 
 ## Open decisions
 

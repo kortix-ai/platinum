@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "volume-s3-api",
   "pr": 3676,
-  "commit": "dde61d80b3210d56989203f19f8f30bc1375fa9e",
+  "commit": "17a6bb3407f199b6aaeeb6bff623ec2a86b69fca",
   "claim": "Volumes become S3 buckets for any S3 client at /v1/s3: a 1 GiB object reads back at 397 MiB/s and 10,000 keys list in 1.2 s on a local control plane.",
   "metrics": [
     {
@@ -45,6 +45,31 @@
       "n": 1,
       "where": "local",
       "source": "bun test src/api/volumeS3.int.test.ts (the isolation test) at 6b020a5d6 (before) and 7d4fd99fb (after), scratch Postgres and a real metad: the swapped body was read back before, the original after"
+    },
+    {
+      "name": "1 GiB multipart upload into a block volume on the dev rig, through the upload plan (128 parts), md5 equal on read-back",
+      "unit": "MiB/s",
+      "after": 0.28,
+      "n": 1,
+      "where": "dev",
+      "source": "aws s3 cp f1g s3://s3proof-block/big/1g against the rig CP :3592 (pt_rig3585, hosts allen-metal and jang) running this branch, 2026-11-22; 3,624 s including one failed completion retried by the client; the CP host's link measured 0.5 MB/s up (speed.cloudflare.com/__up), and the bytes cross it twice"
+    },
+    {
+      "name": "1 GiB GetObject from the block volume on the dev rig (aws CLI ranged GETs)",
+      "unit": "MiB/s",
+      "after": 1.2,
+      "n": 1,
+      "where": "dev",
+      "source": "aws s3 cp s3://s3proof-block/big/1g - | md5, 888 s, link measured 1.7 MB/s down"
+    },
+    {
+      "name": "blocks sent completing a 100 MiB multipart upload whose bytes the store already holds (same file uploaded twice)",
+      "unit": "blocks",
+      "before": 100,
+      "after": 0,
+      "n": 1,
+      "where": "dev",
+      "source": "rig CP log, PUT /v1/volumes/s3proof-block/files/upload/vu_.../blocks counted per plan (vu_01M805WX3WWSM8Z4EMVEXBZ4VC, vu_01M8066SA5GJ32Y8GJGNJQVP9V): first upload 100 blocks (one answered 503 and was sent again, accepted: the retry this branch adds), second 0; completion 2.5 s"
     }
   ],
   "tests": [
@@ -84,6 +109,14 @@
       "command": "GIGA_TARGETS=targets.local.json python3 verify/giga/giga.py run --target local --check volume.s3.object_roundtrip",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "rig matrix: put/get/range/head/list order, paged, delimiter, start-after/copy/delete/batch delete on a block and a shared volume; rclone copy/ls/lsd/check/sync",
+      "kind": "e2e",
+      "command": "python3 matrix.py and rc.sh (session scratchpad) against the rig CP :3592 on this branch",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before 17a6bb3407f199b6aaeeb6bff623ec2a86b69fca, one 503 from the gateway on one block PUT failed the 1 GiB completion (the client saw an error and retried it from the start)."
     }
   ],
   "eval": [
@@ -93,24 +126,31 @@
       "result": "pass",
       "detail": "Against a scratch CP of this branch with a real sharedfs metad: aws CLI 2.34 (sync both ways, multipart, presign, range, mv, rm --recursive, HTTP and HTTPS, /v1/s3 and an s3.localhost endpoint), boto3 1.44 across every served call, a volumes:read key refused writes, a revoked key refused, and the giga check passing.",
       "source": "local runs in the session scratchpad, 2026-11-21"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "17a6bb3407f199b6aaeeb6bff623ec2a86b69fca",
+      "result": "pass",
+      "detail": "The dev rig (CP :3592 on its own database, block and shared volumes on hosts allen-metal and jang) ran this branch: every op in the matrix passed on both volume types, rclone 1.76 copy, ls, check and sync passed on both, and a 1 GiB multipart upload went through the block upload plan and read back md5-equal. The rig CP was put back on feat/volumes afterwards.",
+      "source": "rig CP log ~/.platinum-rig3585/cp.log and session scratchpad outputs, 2026-11-22"
     }
   ],
   "not_measured": [
-    {
-      "what": "block volumes through a real volume gateway host",
-      "why": "No gateway runs on macOS and the dev rig was down; block PUT, GET, list with after=, copy and the upload-plan path for big block files were reviewed against the gateway code, not run."
-    },
     {
       "what": "the pre-prod gate and the Benchmaxxer / dynamic lane run",
       "why": "Not run from here; the lane run of this PR's head gives the first numbers on a real host."
     },
     {
-      "what": "rclone, and the signed aws-chunked mode from a real client",
-      "why": "rclone could not be installed here; the signed mode was checked against AWS's published streaming example only."
-    },
-    {
       "what": "throughput with staging in a real bucket",
       "why": "The CP's object storage was a local S3 stand-in; in production every multipart part is staged in and read back from the bucket."
+    },
+    {
+      "what": "throughput with the control plane next to its hosts and bucket",
+      "why": "The rig control plane is a Mac on a home link (0.5 MB/s up, 1.7 MB/s down); the rig numbers measure that link."
+    },
+    {
+      "what": "1 GiB into a shared volume on a real host, and the signed aws-chunked mode from a real client",
+      "why": "The shared-volume 1 GiB was measured locally only (the link made a second 1 GiB run on the rig take over an hour); the signed chunked mode was checked against AWS's published example."
     }
   ],
   "rollback": "Revert the PR. Nothing is stored: no schema change, credentials are derived; staged parts under s3-multipart/ expire in 24 h or can be deleted.",
