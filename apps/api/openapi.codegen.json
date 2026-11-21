@@ -3363,6 +3363,17 @@
           },
           "ts": {
             "type": "string"
+          },
+          "version": {
+            "type": "string",
+            "description": "The build this process runs, as `git:<sha>`."
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The git commit of that build; null when not a git build."
           }
         },
         "required": [

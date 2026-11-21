@@ -2411,6 +2411,10 @@ export interface components {
         Health: {
             status: string;
             ts: string;
+            /** @description The build this process runs, as `git:<sha>`. */
+            version?: string;
+            /** @description The git commit of that build; null when not a git build. */
+            commit?: string | null;
         };
         SandboxCloneResult: {
             id: string;

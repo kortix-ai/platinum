@@ -157,6 +157,7 @@ import { PREVIEW_WS_SERVE_LIMITS } from '../../edge/src/guestWebSocket';
 import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
 import { cachedProbe } from './probeCache';
+import { buildInfo, healthHandler } from './health';
 import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
@@ -1367,11 +1368,7 @@ const healthProbe = cachedProbe(HEALTH_TTL_MS, async (): Promise<{ ok: boolean; 
 // held to a per-IP rate (429). See src/tlsAsk.ts.
 app.get('/internal/tls-ask', tlsAsk);
 
-app.get('/health', async (c) => {
-  const probe = await healthProbe();
-  if (!probe.ok) return c.json({ status: 'error', error: probe.err }, 500);
-  return c.json({ status: 'ok', ts: new Date().toISOString() });
-});
+app.get('/health', healthHandler(healthProbe, buildInfo(SOURCE_VERSION)));
 
 // /health proves the DB answers a SELECT. It does NOT prove the DB accepts
 // WRITES, and those are not the same failure: a node in recovery (or one with

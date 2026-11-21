@@ -1637,7 +1637,7 @@ export class Platinum {
   };
 
   readonly health = {
-    check: async (): Promise<{ status: string; ts: string }> => this.request('GET', '/health'),
+    check: async (): Promise<{ status: string; ts: string; version?: string; commit?: string | null }> => this.request('GET', '/health'),
   };
 
   /** Identity + role of the current bearer. */

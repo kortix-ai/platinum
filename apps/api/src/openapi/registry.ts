@@ -950,7 +950,12 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   Health: {
     type: 'object',
-    properties: { status: { type: 'string' }, ts: { type: 'string' } },
+    properties: {
+      status: { type: 'string' },
+      ts: { type: 'string' },
+      version: { type: 'string', description: 'The build this process runs, as `git:<sha>`.' },
+      commit: { type: ['string', 'null'], description: 'The git commit of that build; null when not a git build.' },
+    },
     required: ['status', 'ts'],
   },
   SandboxCloneResult: {

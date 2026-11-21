@@ -1039,6 +1039,8 @@ class Identity(BaseModel):
 class Health(BaseModel):
     status: str
     ts: str
+    version: str | None = Field(None, description='The build this process runs, as `git:<sha>`.')
+    commit: str | None = Field(None, description='The git commit of that build; null when not a git build.')
 
 
 class State4(Enum):
