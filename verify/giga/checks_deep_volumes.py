@@ -1801,8 +1801,9 @@ def override_size_class_1tib(ctx):
 
 @check("volume.deep.shared_volume_default_live_files_and_mounts", "volume", needs=("fleet",))
 def shared_volume_default(ctx):
-    """A create with no type makes a shared volume, never a block one (vol/sharedfs.ts parseFsType;
-    503 sharedfs_unavailable where no host serves them, a skip here); "type": "sharedfs" with a
+    """Where a host serves shared volumes, a create with no type makes a shared volume (vol/sharedfs.ts
+    createFsType); where none does it makes a block one and an explicit "sharedfs" answers 503
+    sharedfs_unavailable, a skip here. "type": "sharedfs" with a
     sync_mode is refused. Its files API writes live (a
     stamp, no commit): write, read, stat, list, If-Match, move, delete (copy is block only). Two read/write mounts
     see each other's writes with no commit or pull. History works (vol/sharedfsHistory.ts): a commit,
@@ -1820,7 +1821,16 @@ def shared_volume_default(ctx):
                     raise Skip(f"no host on {ctx.t.name} serves shared volumes: {e}")
                 raise
             if made.get("type") != "sharedfs":
-                raise Fail(f"a create with no type made a {made.get('type')} volume, not sharedfs")
+                # Where no host serves shared volumes a create with no type is block (api/volumes.ts
+                # createFsType); an explicit "sharedfs" then answers 503 sharedfs_unavailable.
+                code, b, _ = ctx.req("POST", "/v1/volumes", {"name": f"giga-sfs-probe-{uuid.uuid4().hex[:8]}", "type": "sharedfs"},
+                                     retry_503=False)
+                if code in (200, 201):
+                    ctx.req("DELETE", f"/v1/volumes/{(b or {}).get('id')}?missing_ok=true")
+                if code == 503 and "sharedfs_unavailable" in str(b):
+                    raise Skip(f"no host on {ctx.t.name} serves shared volumes; a create with no type made a {made.get('type')} volume")
+                raise Fail(f"a create with no type made a {made.get('type')} volume, not sharedfs, "
+                           f"though an explicit sharedfs create answered {code}")
             _shared_volume(ctx, v, tpl, vols)
         finally:
             vols.cleanup()
