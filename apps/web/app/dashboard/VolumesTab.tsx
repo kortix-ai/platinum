@@ -328,10 +328,9 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       onOpen: (v: string) => { load(); setView({ kind: 'vol', id: v }); },
     }),
     view.kind === 'new' && h(CreateVolumeWizard, { api, ui, onClose: () => setView({ kind: 'list' }), onCreated: created }),
-    h(Crumbs, { trail: [{ label: 'Volumes' }] }),
-    h('div', { className: 'flex flex-wrap items-center gap-3 mb-5' },
-      h('h2', { className: 'text-[24px] leading-tight font-medium tracking-[-0.01em] text-zinc-100 mr-auto' }, 'Volumes'),
-      limits?.max_volumes != null && h('span', { className: 'text-[12px] text-zinc-500 tabular-nums', title: 'volumes this organization can keep' },
+    // The top bar already names the page: no breadcrumb or heading repeating it.
+    h('div', { className: 'flex flex-wrap items-center justify-end gap-3 mb-5' },
+      limits?.max_volumes != null && h('span', { className: 'text-[12px] text-zinc-500 tabular-nums mr-auto', title: 'volumes this organization can keep' },
         `${limits.used_volumes ?? vols?.length ?? 0} of ${limits.max_volumes} volumes`),
       !empty && h('div', { className: 'w-full sm:w-[260px] order-last sm:order-none' },
         h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search volumes' })),
