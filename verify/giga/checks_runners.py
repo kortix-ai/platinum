@@ -4,6 +4,8 @@ The label catalog is the part every org can read whether or not the deployment h
 GitHub App: each `runs-on` label with its machine and its price. The repository routes need the
 App; without it they must say so (503 `runners_unconfigured`) rather than fail.
 """
+import urllib.parse
+
 from core import Fail, check
 
 VCPUS = (2, 4, 8, 16, 32)
@@ -144,3 +146,55 @@ def runners_dashboard_gate(ctx):
     if on != served:
         raise Fail(f"runnersEnabled={on} but GET /v1/runners/repos -> {code} {str(b)[:120]}")
     ctx.metric("runners_enabled", on)
+
+
+@check("runners.dashboard_reads", "meta", kind="correctness", cost="light")
+def runners_dashboard_reads(ctx):
+    """What the dashboard's Runners pages compute from holds: Get started reads `empty` on the first
+    page of runs to know whether a job ever ran; Overview and Usage page through view=jobs by `next`
+    and add up duration_ms, queue_ms and state per label; the saving is each label's
+    hosted_price_per_minute_usd against price_per_minute_usd; median boot is ready_at minus
+    create_requested_at on the org's VMs."""
+    code, b, _ = ctx.req("GET", "/v1/runners/runs?limit=1&range=7d", retry_503=False)
+    if code == 503 and isinstance(b, dict) and b.get("code") == "runners_unconfigured":
+        ctx.metric("runners_configured", False)
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 200 or not isinstance(b, dict) or "empty" not in b or "next" not in b:
+        raise Fail(f"GET /v1/runners/runs?limit=1 -> {code}: want rows, next and empty, got {str(b)[:200]}")
+    if b["empty"] not in (None, "never", "filters", "range"):
+        raise Fail(f"runs.empty is {b['empty']!r}, want null, never, filters or range")
+    if bool(b["rows"]) != (b["empty"] is None):
+        raise Fail(f"runs.empty={b['empty']!r} with {len(b['rows'])} rows: empty must be null exactly when a row came back")
+    code, j, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=1d&limit=50", retry_503=False)
+    if code != 200 or not isinstance(j, dict) or not isinstance(j.get("rows"), list):
+        raise Fail(f"GET /v1/runners/runs?view=jobs -> {code}: {str(j)[:200]}")
+    want = ("id", "state", "label", "repo", "name", "created_at", "duration_ms", "queue_ms")
+    for r in j["rows"]:
+        miss = [k for k in want if k not in r]
+        if miss:
+            raise Fail(f"job row {r.get('id')} lacks {miss}")
+        if r["state"] not in ("ok", "fail", "running", "queued", "cancelled"):
+            raise Fail(f"job row {r['id']} state {r['state']!r} is not one the pages draw")
+    if j.get("next"):
+        code, j2, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=1d&limit=50&cursor=" + urllib.parse.quote(j["next"]), retry_503=False)
+        if code != 200 or not isinstance(j2, dict):
+            raise Fail(f"the jobs cursor did not page: {code} {str(j2)[:160]}")
+        overlap = {r["id"] for r in j["rows"]} & {r["id"] for r in j2.get("rows", [])}
+        if overlap:
+            raise Fail(f"page two repeats jobs {sorted(overlap)[:5]}: a usage sum would count them twice")
+    code, lb, _ = ctx.req("GET", "/v1/runners/labels")
+    if code != 200:
+        raise Fail(f"GET /v1/runners/labels -> {code}")
+    for l in lb["labels"]:
+        p, hp = l.get("price_per_minute_usd"), l.get("hosted_price_per_minute_usd")
+        if not (isinstance(p, (int, float)) and isinstance(hp, (int, float)) and 0 < p < hp):
+            raise Fail(f"{l.get('label')}: price {p!r} vs hosted {hp!r}, want 0 < price < hosted")
+    code, v, _ = ctx.req("GET", "/v1/runners/vms", retry_503=False)
+    if code != 200 or not isinstance(v, dict):
+        raise Fail(f"GET /v1/runners/vms -> {code}")
+    for vm in v["vms"]:
+        if "create_requested_at" not in vm or "ready_at" not in vm:
+            raise Fail(f"VM {vm.get('runner_name')} lacks create_requested_at or ready_at")
+    ctx.metric("runners_configured", True)
+    ctx.metric("runner_jobs_1d_page", len(j["rows"]))
