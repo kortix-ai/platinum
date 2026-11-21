@@ -69,7 +69,7 @@ beforeAll(async () => {
   hostId = await makeHost(pg);
   await pg`UPDATE hosts SET metadata = jsonb_build_object('sharedfsV', 1), last_heartbeat = now() + interval '1 hour' WHERE id = ${hostId}`;
   metad = await startTestMetad();
-});
+}, 120_000);   // metad is built from source: a cold Go toolchain takes a while
 afterAll(async () => {
   metad?.stop();
   if (DB_READY) {
@@ -83,7 +83,7 @@ afterAll(async () => {
     if (hostId) await pg`DELETE FROM hosts WHERE id = ${hostId}`;
   }
   await pg.end();
-});
+}, 60_000);
 
 dbTest('an API key\'s S3 credential drives its org\'s shared volume: write, read, list, copy, delete', async () => {
   if (!hasGo) return;
