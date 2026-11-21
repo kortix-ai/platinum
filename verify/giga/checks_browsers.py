@@ -140,6 +140,7 @@ def _lifecycle(ctx):
         raise Fail(f"GET /v1/browsers -> {code}: {str(b)[:200]}")
     ctx.metric("browsers_enabled", True)
 
+    _wait_warm(ctx)
     ctx.reserve()
     key = f"giga-{ctx.run_id}-{os.urandom(4).hex()}"
     body = {"name": f"giga-{os.urandom(4).hex()}"}
@@ -243,8 +244,9 @@ def create_phases(sent, answered, row_created, guest_now, guest_uptime):
     return out
 
 
-def _record_create_phases(ctx, sid, sent, answered):
-    """The create's phases as timings (create_phases); the clocks are only as close as NTP keeps them."""
+def _read_create_phases(ctx, sid, sent, answered):
+    """create_phases of a browser just created, or None (noted) when the guest clock or row is unreadable.
+    The clocks are only as close as NTP keeps them."""
     out, _, _ = ctx.exec(sid, "date +%s.%N; cut -d' ' -f1 /proc/uptime", check_rc=False)
     _, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
     created = _iso_s(isinstance(s, dict) and (s.get("createdAt") or s.get("created_at")))
@@ -254,11 +256,71 @@ def _record_create_phases(ctx, sid, sent, answered):
         guest_now = uptime = None
     if created is None or guest_now is None:
         ctx.note(f"create phases not read (created_at={created!r}, guest clock {str(out)[:40]!r})")
+        return None
+    return create_phases(sent, answered, created, guest_now, uptime)
+
+
+def _record_create_phases(ctx, sid, sent, answered):
+    ph = _read_create_phases(ctx, sid, sent, answered)
+    if ph is None:
         return
-    ph = create_phases(sent, answered, created, guest_now, uptime)
     ctx.metric("browser_create_warm", ph.pop("warm"))
     for k, v in ph.items():
         ctx.time(f"browser_create_{k}", v)
+
+
+WARM_WAIT_S = 300  # after a recipe change: the new template's capture on each host
+WARM_RETRY_S = 15
+
+
+def _wait_warm(ctx):
+    """With the target's operator credential, until a create restores the CURRENT browser template's
+    warm snapshot, so the timed create measures what callers get once a recipe has rolled out. A new
+    recipe is first built (creates use the previous template meanwhile), then captured on each host.
+    Never fails on a cold create: cold is the fallback a host without the snapshot serves; the timed
+    create then says so in browser_create_warm. Without the credential it waits for nothing."""
+    key = _operator_key(ctx)
+    if not key:
+        return
+    op = {"Authorization": f"Bearer {key}"}
+    end = time.monotonic() + TEMPLATE_READY_S
+    while True:
+        code, t, _ = ctx.req("POST", "/v1/browsers/template", {}, retry_503=False, headers=op)
+        if code >= 400:
+            raise Fail(f"POST /v1/browsers/template -> {code}: {str(t)[:160]}")
+        if isinstance(t, dict) and t.get("state") == "ready":
+            break
+        if time.monotonic() > end:
+            raise Fail(f"the current browser template {t.get('name') if isinstance(t, dict) else '?'} "
+                       f"is not ready after {TEMPLATE_READY_S} s")
+        time.sleep(10)
+    end, tries = time.monotonic() + WARM_WAIT_S, 0
+    while True:
+        try:
+            ctx.reserve()
+        except Skip:
+            ctx.note("run budget spent: the timed create may be cold")
+            return
+        tries += 1
+        sent = time.time()
+        code, b, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-warm-{os.urandom(4).hex()}"},
+                             timeout=240, retry_503=False)
+        answered = time.time()
+        if code != 201 or not isinstance(b, dict) or not b.get("id"):
+            raise Fail(f"warm-up create -> {code}: {str(b)[:200]}")
+        try:
+            if b.get("sandbox_id"):
+                ctx.adopt(b["sandbox_id"])
+            ph = b.get("sandbox_id") and _read_create_phases(ctx, b["sandbox_id"], sent, answered)
+        finally:
+            ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)
+        if ph and ph["warm"]:
+            ctx.metric("browser_warm_after_creates", tries)
+            return
+        if time.monotonic() > end:
+            ctx.note(f"no create restored a warm browser in {WARM_WAIT_S} s ({tries} creates)")
+            return
+        time.sleep(WARM_RETRY_S)
 
 
 FLAG = "flags.browsers_enabled"
