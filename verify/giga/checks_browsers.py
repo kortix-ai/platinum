@@ -756,6 +756,39 @@ _PIDS = {
 }
 
 
+# The supervisor's CDP watch, as the template wrote it into the guest's entrypoint (apps/api/src/browsers/steel.ts).
+_HAS_WATCH = "grep -c 'restarting the browser server' /sbin/pt-app 2>/dev/null; true"
+
+
+def _steel_ready(ctx):
+    _, rows, _ = ctx.req("GET", "/v1/templates")
+    rows = rows.get("rows", []) if isinstance(rows, dict) else rows if isinstance(rows, list) else []
+    return {t.get("name") for t in rows if isinstance(t, dict) and t.get("state") == "ready"
+            and str(t.get("name", "")).startswith("steel-browser-")}
+
+
+def _create_watched(ctx):
+    """A running browser on a template whose supervisor has the CDP watch. Right after a deploy that
+    changed the recipe, creates are served from the previous template while the current one builds:
+    such a browser is deleted, and the check waits for the new template and creates again."""
+    ready = _steel_ready(ctx)
+    bid, sid, url = _create_running(ctx)
+    if ctx.exec(sid, _HAS_WATCH)[0].strip() not in ("", "0"):
+        return bid, sid, url
+    ctx.note(f"the first browser came from a template without the CDP watch (ready: {sorted(ready)}); waiting for the new one")
+    ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+    end = time.monotonic() + TEMPLATE_READY_S
+    while not (_steel_ready(ctx) - ready):
+        if time.monotonic() > end:
+            raise Fail(f"no new browser template became ready within {TEMPLATE_READY_S} s")
+        time.sleep(10)
+    bid, sid, url = _create_running(ctx)
+    if ctx.exec(sid, _HAS_WATCH)[0].strip() in ("", "0"):
+        ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        raise Fail("the browser's supervisor has no CDP watch, on the newest template too")
+    return bid, sid, url
+
+
 def _create_running(ctx):
     """A new browser, its sandbox adopted at once (so it is deleted whatever happens): (id, sandbox id, cdp url)."""
     ctx.reserve()
@@ -808,7 +841,7 @@ def browsers_recovers_when_stuck(ctx):
 
 
 def _recovers_when_stuck(ctx):
-    bid, sid, _ = _create_running(ctx)
+    bid, sid, _ = _create_watched(ctx)
     try:
         for which in ("relay", "chromium"):
             pid = _one_pid(ctx, sid, which)
@@ -866,7 +899,7 @@ def browsers_large_screenshot(ctx):
 
 
 def _large_screenshot(ctx):
-    bid, sid, url = _create_running(ctx)
+    bid, sid, url = _create_watched(ctx)
     cdp = None
     try:
         if not url.startswith(("wss://", "ws://")):
