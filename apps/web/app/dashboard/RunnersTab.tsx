@@ -181,8 +181,17 @@ const savedSection = () => {
 const copiedKey = 'pt.runners.snippet-copied';
 const wasCopied = () => { try { return localStorage.getItem(copiedKey) === '1'; } catch { return false; } };
 
+// The sidebar and the page both keep this fresh: one request in flight, and
+// nothing new within 3 s of the last answer, however many of them ask.
+let setupInFlight = null, setupAt = 0;
 /** Where this org stands: GitHub linked, repositories on, the snippet copied, a first job seen, and its live VMs. */
-async function loadSetup(api) {
+function loadSetup(api, { force = false } = {}) {
+  if (setupInFlight) return setupInFlight;
+  if (!force && store.setup && Date.now() - setupAt < 3000) return Promise.resolve(store.setup);
+  setupInFlight = fetchSetup(api).finally(() => { setupInFlight = null; setupAt = Date.now(); });
+  return setupInFlight;
+}
+async function fetchSetup(api) {
   const [insts, repos, runs, vms] = await Promise.all([
     api.get('/v1/runners/installations', { quiet: true }).catch(() => null),
     api.get('/v1/runners/repos', { quiet: true }).catch(() => null),
@@ -242,7 +251,7 @@ const NAV_CSS = `
 
 /** The sidebar while inside Runners: back arrow and live VMs, then the sections. */
 export function RunnersNav({ api, Ico, onBack }) {
-  const s = useSetup(api, { poll: 10_000 });
+  const s = useSetup(api, { poll: 30_000 });
   const setup = s.setup;
   const cur = s.section;
   const live = setup ? setup.busy + setup.starting : 0;
@@ -282,10 +291,11 @@ const TITLES = {
 };
 
 export function RunnersTab({ api, me, ui }) {
-  const s = useSetup(api, { poll: 5000 });
+  const s = useStore();
   const page = s.section;
+  useSetup(api, { poll: page === 'start' ? 5000 : 30_000 });
   const [linked, setLinked] = useState(0);
-  useInstallCallback(api, ui, () => { goRunners(s.setup?.complete ? 'repositories' : 'start'); setLinked((n) => n + 1); loadSetup(api); });
+  useInstallCallback(api, ui, () => { goRunners(s.setup?.complete ? 'repositories' : 'start'); setLinked((n) => n + 1); loadSetup(api, { force: true }); });
   const canManage = me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin';
   const props = { api, ui, canManage, linked, me, setup: s.setup };
   if (!page) return h('div', null, h('style', null, CSS), h(Table, { heads: [['']] }, ui.SkelRows([{ w: 200 }, { w: 80 }], 4)));
@@ -384,9 +394,9 @@ function StartPage({ api, ui, canManage, setup }) {
   const s1 = setup.connected, s2 = setup.reposOn > 0 || setup.firstJob, s3 = setup.copied, s4 = setup.firstJob;
   const active = !s1 ? 1 : !s2 ? 2 : !s3 ? 3 : !s4 ? 4 : 0;
   const connect = () => { setBusy('connect'); api.post('/v1/runners/installations/start').then((r) => { window.location.href = r.url; }).catch(() => setBusy('')); };
-  const toggle = (r) => { setBusy(r.full_name); api.patch(`/v1/runners/repos/${r.full_name}`, { enabled: !r.enabled }).then(() => loadSetup(api)).catch(() => {}).finally(() => setBusy('')); };
+  const toggle = (r) => { setBusy(r.full_name); api.patch(`/v1/runners/repos/${r.full_name}`, { enabled: !r.enabled }).then(() => loadSetup(api, { force: true })).catch(() => {}).finally(() => setBusy('')); };
   const pick = (l) => { setLabel(l); try { localStorage.setItem('pt.runners.label', l); } catch {} };
-  const markCopied = () => { try { localStorage.setItem(copiedKey, '1'); } catch {} loadSetup(api); };
+  const markCopied = () => { try { localStorage.setItem(copiedKey, '1'); } catch {} loadSetup(api, { force: true }); };
   const labels = (cat.data?.labels || []).filter((l) => l.label.endsWith('-ubuntu-2404'));
   const cheapest = labels[0];
   const Step = (n, done, title, right, body) => h('div', { className: 'rn-step' + (done ? ' done' : active === n ? ' on' : '') },
@@ -941,44 +951,19 @@ const MORE_CSS = `
 
 const STATE_NAME = { ok: 'succeeded', fail: 'failed', running: 'running', queued: 'queued', cancelled: 'cancelled' };
 
-/** Every job in a range, page by page (the list caps a page at 200). */
-export const JOB_PAGE_CAP = 3000;
-/** The newest jobs in a range, page by page (a page holds 200), up to JOB_PAGE_CAP; `capped` when more exist. */
-async function fetchJobs(api, range, max = JOB_PAGE_CAP) {
-  let rows = [], cursor = null;
-  do {
-    const r = await api.get(`/v1/runners/runs?view=jobs&range=${range}&limit=200${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}`, { quiet: true });
-    rows = rows.concat(r.rows || []);
-    cursor = r.next;
-  } while (cursor && rows.length < max);
-  return { rows, capped: !!cursor };
-}
-function useJobs(api, range, poll = 0) {
-  const [s, set] = useState({ rows: null, capped: false, err: null });
+/** GET `path` now and every `ms` while the tab is visible; the server adds things up, the page only draws them. */
+function usePoll(api, path, ms) {
+  const [s, set] = useState({ data: null, err: null });
   useEffect(() => {
     let off = false;
-    const load = () => fetchJobs(api, range).then((r) => !off && set({ ...r, err: null })).catch((err) => !off && set((x) => ({ ...x, err })));
+    const load = () => api.get(path, { quiet: true }).then((data) => !off && set({ data, err: null })).catch((err) => !off && set((x) => ({ ...x, err })));
     load();
-    const t = poll ? setInterval(() => { if (!document.hidden) load(); }, poll) : null;
-    return () => { off = true; if (t) clearInterval(t); };
-  }, [api, range, poll]);
+    const t = setInterval(() => { if (!document.hidden) load(); }, ms);
+    return () => { off = true; clearInterval(t); };
+  }, [api, path, ms]);
   return s;
 }
-const median = (xs) => { const a = xs.filter((x) => x != null).sort((p, q) => p - q); return a.length ? a[Math.floor(a.length / 2)] : null; };
 const usd = (n) => n == null ? '—' : '$' + (n >= 100 ? Math.round(n).toLocaleString('en-US') : n.toFixed(2));
-/** Minutes and cost of finished jobs, ours and GitHub-hosted, from the label catalog's prices. */
-function costOf(rows, labels) {
-  const price = new Map((labels || []).map((l) => [l.label, l]));
-  let min = 0, ours = 0, hosted = 0;
-  for (const j of rows) {
-    if (!j.duration_ms || j.state === 'running' || j.state === 'queued') continue;
-    const m = j.duration_ms / MIN;
-    const l = price.get(j.label) || price.get(j.label?.replace(/^vulcan-/, 'platinum-'));
-    min += m;
-    if (l) { ours += m * l.price_per_minute_usd; hosted += m * l.hosted_price_per_minute_usd; }
-  }
-  return { min, ours, hosted, saved: hosted - ours };
-}
 
 function Kpi({ ui, icon, k, v, s, hi }) {
   return h('div', { className: 'rn-kpi' },
@@ -994,36 +979,35 @@ function Card({ title, meta, children, flush }) {
 
 // ── overview ───────────────────────────────────────────────────────────────
 
+const WALL = 200;   // one page of the jobs list: the wall and the recent table, never more
+
 function OverviewPage({ api, ui }) {
-  const day = useJobs(api, '1d', 8000);
-  const week = useJobs(api, '7d', 60_000);
-  const vms = useGet(api, '/v1/runners/vms');
-  const cat = useGet(api, '/v1/runners/labels');
-  if (day.err) return h(Failed, { err: day.err });
-  const rows = day.rows || [];
-  const n = (st) => rows.filter((j) => j.state === st).length;
-  const boot = median((vms.data?.vms || []).filter((v) => v.ready_at && v.create_requested_at).map((v) => Date.parse(v.ready_at) - Date.parse(v.create_requested_at)));
-  const c = week.rows && cat.data ? costOf(week.rows, cat.data.labels) : null;
+  const o = usePoll(api, '/v1/runners/overview', 15_000);
+  const recent = usePoll(api, `/v1/runners/runs?view=jobs&range=1d&limit=${WALL}`, 15_000);
+  if (o.err) return h(Failed, { err: o.err });
+  const d = o.data, rows = recent.data?.rows || [];
+  const jobs = d?.jobs, total = jobs ? jobs.ok + jobs.fail + jobs.cancelled + jobs.running + jobs.queued : null;
+  const shown = rows.reduce((m, j) => { m[j.state] = (m[j.state] || 0) + 1; return m; }, {});
   return h('div', { className: 'rn-page' },
     h('div', { className: 'rn-kpis' },
-      h(Kpi, { ui, icon: 'rows', k: 'Jobs · 24h', v: day.rows ? num(rows.length) : null, s: day.rows && `✓ ${n('ok')} ok · ✕ ${n('fail')} failed · ${n('running') + n('queued')} in flight` }),
-      h(Kpi, { ui, icon: 'timer', k: 'Queue p50 · 24h', v: day.rows ? dur(median(rows.map((j) => j.queue_ms))) : null, s: 'job queued → VM picked it up' }),
-      h(Kpi, { ui, icon: 'cpu', k: 'Median boot', v: dur(boot), s: 'VM requested → runner ready' }),
-      h(Kpi, { ui, icon: 'wallet', k: 'Saved vs GitHub · 7d', v: c ? usd(c.saved) : null, hi: true, s: c && (week.capped ? `newest ${num(week.rows.length)} jobs only` : `${usd(c.ours)} here, ${usd(c.hosted)} hosted`) })),
+      h(Kpi, { ui, icon: 'rows', k: 'Jobs · 24h', v: d ? num(total) : null, s: jobs && `✓ ${num(jobs.ok)} ok · ✕ ${num(jobs.fail)} failed · ${num(jobs.running + jobs.queued)} in flight` }),
+      h(Kpi, { ui, icon: 'timer', k: 'Queue p50 · 24h', v: d ? dur(d.queue_p50_ms) : null, s: 'job queued → VM picked it up' }),
+      h(Kpi, { ui, icon: 'cpu', k: 'Median boot · 24h', v: d ? dur(d.boot_p50_ms) : null, s: 'VM requested → runner ready' }),
+      h(Kpi, { ui, icon: 'wallet', k: 'Saved vs GitHub · 7d', v: d ? usd(d.saved_7d.saved_usd) : null, hi: true, s: d && `${usd(d.saved_7d.cost_usd)} here, ${usd(d.saved_7d.hosted_usd)} hosted` })),
     h('div', { className: 'rn-grid2' },
-      h(Card, { title: 'Fleet wall', meta: day.rows && `last ${Math.min(rows.length, 240)} jobs · newest first` },
-        !day.rows ? h('div', { className: 'rn-hint' }, 'Loading…') : rows.length === 0 ? h('div', { className: 'rn-hint' }, 'No jobs in the last 24 hours.')
+      h(Card, { title: 'Fleet wall', meta: recent.data && `last ${rows.length} jobs · newest first` },
+        !recent.data ? h('div', { className: 'rn-hint' }, 'Loading…') : rows.length === 0 ? h('div', { className: 'rn-hint' }, 'No jobs in the last 24 hours.')
           : h(React.Fragment, null,
-            h('div', { className: 'rn-wall', role: 'list' }, rows.slice(0, 240).map((j) => h('button', {
+            h('div', { className: 'rn-wall', role: 'list' }, rows.map((j) => h('button', {
               key: j.id, type: 'button', role: 'listitem', className: 'rn-sq st-' + j.state, onClick: () => goRunners('runs'),
               title: `${short(j.repo)} · ${j.name} · ${STATE_NAME[j.state] || j.state} · ${dur(j.duration_ms)} · ${ago(j.created_at)}`,
               'aria-label': `${j.repo} ${j.name} ${STATE_NAME[j.state] || j.state}`,
             }))),
             h('div', { className: 'rn-legend' }, ['ok', 'fail', 'running', 'queued', 'cancelled'].map((st) =>
-              h('span', { key: st }, h('i', { className: 'rn-sq st-' + st }), STATE_NAME[st], h('b', null, n(st))))))),
-      h(Card, { title: 'Throughput · 24h', meta: day.rows && `${rows.length} jobs` }, h(Throughput, { rows }))),
+              h('span', { key: st }, h('i', { className: 'rn-sq st-' + st }), STATE_NAME[st], h('b', null, shown[st] || 0)))))),
+      h(Card, { title: 'Throughput · 24h', meta: d && `${num(total)} jobs` }, d ? h(Throughput, { hourly: d.hourly }) : h('div', { className: 'rn-hint' }, 'Loading…'))),
     h(Card, { title: 'Recent jobs', flush: true, meta: h('button', { type: 'button', className: 'hover:text-zinc-200', onClick: () => goRunners('runs') }, 'All runs →') },
-      !day.rows ? null : h('table', { className: 'w-full data-table' },
+      !recent.data ? null : h('table', { className: 'w-full data-table' },
         h('thead', { className: 'text-zinc-500' }, h('tr', null, th('', ''), th('', 'Job'), th('rn-hide-sm', 'Repository'), th('rn-hide-md', 'Machine'), th('rn-hide-sm', 'Author'), th('text-right', 'Started'), th('text-right', 'Duration'))),
         h('tbody', { className: 'divide-y divide-zinc-900' }, rows.slice(0, 10).map((j) => h('tr', { key: j.id },
           td('', Glyph(j.state)),
@@ -1034,18 +1018,12 @@ function OverviewPage({ api, ui }) {
   );
 }
 
-function Throughput({ rows }) {
-  const now = Date.now();
-  const hours = Array.from({ length: 24 }, () => ({ ok: 0, fail: 0, other: 0 }));
-  for (const j of rows) {
-    const i = 23 - Math.floor((now - Date.parse(j.created_at)) / HR);
-    if (i < 0 || i > 23) continue;
-    hours[i][j.state === 'ok' ? 'ok' : j.state === 'fail' ? 'fail' : 'other']++;
-  }
-  const max = Math.max(1, ...hours.map((x) => x.ok + x.fail + x.other));
+function Throughput({ hourly }) {
+  const max = Math.max(1, ...hourly.map((x) => x.ok + x.fail + x.other));
+  const total = hourly.reduce((s, x) => s + x.ok + x.fail + x.other, 0);
   return h(React.Fragment, null,
-    h('div', { className: 'rn-thru', role: 'img', 'aria-label': `${rows.length} jobs in 24 hours, at most ${max} in an hour` },
-      hours.map((x, i) => h('div', { key: i, title: `${24 - i}h ago · ${x.ok} ok · ${x.fail} failed${x.other ? ` · ${x.other} other` : ''}` },
+    h('div', { className: 'rn-thru', role: 'img', 'aria-label': `${total} jobs in 24 hours, at most ${max} in an hour` },
+      hourly.map((x) => h('div', { key: x.t, title: `${new Date(x.t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })} · ${x.ok} ok · ${x.fail} failed${x.other ? ` · ${x.other} other` : ''}` },
         h('i', { className: 'ok', style: { height: (x.ok / max) * 132 } }),
         h('i', { className: 'fail', style: { height: (x.fail / max) * 132 } }),
         h('i', { className: 'oth', style: { height: (x.other / max) * 132 } })))),
@@ -1055,49 +1033,35 @@ function Throughput({ rows }) {
 // ── usage ──────────────────────────────────────────────────────────────────
 
 function UsagePage({ api, ui }) {
-  const week = useJobs(api, '7d');
-  const cat = useGet(api, '/v1/runners/labels');
-  if (week.err) return h(Failed, { err: week.err });
-  if (!week.rows || !cat.data) return h('div', { className: 'rn-hint' }, 'Adding up the week…');
-  const labels = cat.data.labels;
-  const c = costOf(week.rows, labels);
-  const group = (key) => {
-    const m = new Map();
-    for (const j of week.rows) { const k = key(j); if (!m.has(k)) m.set(k, []); m.get(k).push(j); }
-    return [...m.entries()].map(([k, js]) => ({ k, ...costOf(js, labels), jobs: js.length })).sort((a, b) => b.ours - a.ours);
-  };
-  const days = Array.from({ length: 7 }, (_, i) => {
-    const end = Date.now() - (6 - i) * DAY;
-    const js = week.rows.filter((j) => { const t = Date.parse(j.created_at); return t <= end && t > end - DAY; });
-    return { t: end, ...costOf(js, labels) };
-  });
-  const maxDay = Math.max(1e-9, ...days.map((d) => d.hosted));
-  const Breakdown = (title, rows, fmt) => {
-    const top = Math.max(1e-9, ...rows.map((r) => r.ours));
+  const u = usePoll(api, '/v1/runners/usage?range=7d', 300_000);
+  if (u.err) return h(Failed, { err: u.err });
+  if (!u.data) return h('div', { className: 'rn-hint' }, 'Loading…');
+  const { total: c, buckets: days, by_repo, by_label } = u.data;
+  const maxDay = Math.max(1e-9, ...days.map((d) => d.hosted_usd));
+  const Breakdown = (title, rows, key, fmt) => {
+    const top = Math.max(1e-9, ...rows.map((r) => r.cost_usd));
     return h(Card, { title, flush: true, meta: 'minutes · cost' },
-      h('div', { className: 'rn-bars' }, rows.map((r) => h('div', { key: r.k, className: 'rn-bar-row' },
-        h('span', { className: 'truncate text-zinc-300' }, fmt(r.k)),
-        h('span', { className: 'track' }, h('span', { className: 'fill', style: { display: 'block', width: `${(r.ours / top) * 100}%` } })),
-        h('span', { className: 'n dim' }, num(r.min)),
-        h('span', { className: 'n' }, usd(r.ours))))));
+      h('div', { className: 'rn-bars' }, rows.map((r) => h('div', { key: r[key], className: 'rn-bar-row' },
+        h('span', { className: 'truncate text-zinc-300' }, fmt(r[key])),
+        h('span', { className: 'track' }, h('span', { className: 'fill', style: { display: 'block', width: `${(r.cost_usd / top) * 100}%` } })),
+        h('span', { className: 'n dim' }, num(r.minutes)),
+        h('span', { className: 'n' }, usd(r.cost_usd))))));
   };
   return h('div', { className: 'rn-page' },
     h('div', { className: 'rn-kpis' },
-      h(Kpi, { ui, icon: 'timer', k: 'Job minutes · 7d', v: num(c.min), s: week.capped ? `newest ${num(week.rows.length)} jobs only` : `${num(week.rows.length)} jobs` }),
-      h(Kpi, { ui, icon: 'receipt', k: 'On Platinum', v: usd(c.ours), s: 'billed per second' }),
-      h(Kpi, { ui, icon: 'github', k: 'Same minutes on GitHub', v: usd(c.hosted), s: 'GitHub-hosted list price' }),
-      h(Kpi, { ui, icon: 'wallet', k: 'Saved', v: usd(c.saved), hi: true, s: c.hosted ? `${Math.round((c.saved / c.hosted) * 100)}% less` : null })),
+      h(Kpi, { ui, icon: 'timer', k: 'Job minutes · 7d', v: num(c.minutes), s: `${num(c.jobs)} jobs` }),
+      h(Kpi, { ui, icon: 'receipt', k: 'On Platinum', v: usd(c.cost_usd), s: 'per-second job time at list price' }),
+      h(Kpi, { ui, icon: 'github', k: 'Same minutes on GitHub', v: usd(c.hosted_usd), s: 'GitHub-hosted list price' }),
+      h(Kpi, { ui, icon: 'wallet', k: 'Saved', v: usd(c.saved_usd), hi: true, s: c.hosted_usd ? `${Math.round((c.saved_usd / c.hosted_usd) * 100)}% less` : null })),
     h(Card, { title: 'By day', meta: h('span', { className: 'rn-legend', style: { margin: 0 } }, h('span', null, h('i', { className: 'rn-sq', style: { background: 'var(--color-zinc-300)' } }), 'Platinum'), h('span', null, h('i', { className: 'rn-sq', style: { background: 'var(--color-zinc-800)' } }), 'GitHub-hosted')) },
-      h('div', { className: 'rn-thru', style: { height: 150, gap: 14 } }, days.map((d) => h('div', { key: d.t, style: { flexDirection: 'row', alignItems: 'flex-end', gap: 3 }, title: `${new Date(d.t).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })} · ${usd(d.ours)} here · ${usd(d.hosted)} hosted` },
-        h('i', { style: { flex: 1, height: (d.ours / maxDay) * 150, background: 'var(--color-zinc-300)' } }),
-        h('i', { style: { flex: 1, height: (d.hosted / maxDay) * 150, background: 'var(--color-zinc-800)' } })))),
+      h('div', { className: 'rn-thru', style: { height: 150, gap: 14 } }, days.map((d) => h('div', { key: d.t, style: { flexDirection: 'row', alignItems: 'flex-end', gap: 3 }, title: `${new Date(d.t).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })} · ${usd(d.cost_usd)} here · ${usd(d.hosted_usd)} hosted` },
+        h('i', { style: { flex: 1, height: (d.cost_usd / maxDay) * 150, background: 'var(--color-zinc-300)' } }),
+        h('i', { style: { flex: 1, height: (d.hosted_usd / maxDay) * 150, background: 'var(--color-zinc-800)' } })))),
       h('div', { className: 'rn-axis' }, days.map((d) => h('span', { key: d.t }, new Date(d.t).toLocaleDateString(undefined, { weekday: 'short' }))))),
     h('div', { className: 'rn-grid2' },
-      Breakdown('By repository', group((j) => j.repo), short),
-      Breakdown('By machine', group((j) => j.label), labelShort)),
-    h('div', { className: 'rn-note' }, h('span', { className: 'ic' }, ui.Ico.receipt()), week.capped
-      ? `An estimate from the newest ${num(week.rows.length)} jobs this week at the prices on Machines; older jobs are left out.`
-      : 'An estimate from job time at the prices on Machines.'),
+      Breakdown('By repository', by_repo, 'repo', short),
+      Breakdown('By machine', by_label, 'label', labelShort)),
+    h('div', { className: 'rn-note' }, h('span', { className: 'ic' }, ui.Ico.receipt()), 'An estimate from finished job time at the prices on Machines.'),
   );
 }
 

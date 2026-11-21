@@ -10169,7 +10169,10 @@ function App() {
   if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, authedAt });
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
   else if (tab === 'runners')   {
+    // Bounce a #runners link only on the server's own "off": a /me that came
+    // back without features (a hiccup, a restart) must not throw the link away.
     if (!me) body = null;
+    else if (typeof me.features?.runnersEnabled !== 'boolean') body = null;
     else if (!me.features?.runnersEnabled) {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Runners are not set up on this deployment.');
