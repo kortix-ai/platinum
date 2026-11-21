@@ -538,7 +538,10 @@ class ShaRun {
   private n = 0;
   private runs: Array<{ path: string; bytes: number }> = [];
   private lock: Promise<void> = Promise.resolve();
-  constructor(private base: string, private ws: Workspace) {}
+  // `floor`: the spill's disk floor. The sort's runs are files in the spill dir (`<spill>/v<n>-r<k>`); until
+  // 2026-11-21 only Spill.write counted against the floor, so a big org's runs took pt-cp's root disk from
+  // ~6 GB free to 0.75 GB (spill dir 12 GB) while the 4 GiB floor saw a fraction of it.
+  constructor(private base: string, private ws: Workspace, private floor?: SpillFloor) {}
 
   /** Adds count shas from src at `at`; calls are serialized. */
   add(src: Buffer, at: number, count: number): Promise<void> {
@@ -562,6 +565,7 @@ class ShaRun {
   }
   private async writeRun(): Promise<void> {
     const order = sortedUnique(this.ws, this.n);
+    this.floor?.note(order.length * SHA);
     const path = `${this.base}-r${this.runs.length}`;
     const fh = await open(path, 'w');
     try {
@@ -680,10 +684,13 @@ class ReachWriter {
   private hash = createHash('sha256');
   private o = 0;
   private n = 0;
-  private constructor(private fh: FileHandle, private stage: Buffer) {}
-  static async open(path: string, roots: string[], stage: Buffer, version: number): Promise<ReachWriter> {
-    const w = new ReachWriter(await open(path, 'w'), stage);
+  // `floor`: the spill's disk floor. A reach record is written into the spill dir (`<spill>/h<n>-new`),
+  // so its bytes count against the same floor as the spill's own (see ShaRun).
+  private constructor(private fh: FileHandle, private stage: Buffer, private floor?: SpillFloor) {}
+  static async open(path: string, roots: string[], stage: Buffer, version: number, floor?: SpillFloor): Promise<ReachWriter> {
     const head = Buffer.alloc(12 + roots.length * 16);
+    floor?.note(head.length);
+    const w = new ReachWriter(await open(path, 'w'), stage, floor);
     head.writeUInt32LE(REACH_MAGIC, 0);
     head.writeUInt16LE(version, 4);
     head.writeUInt32LE(roots.length, 8);
@@ -700,6 +707,7 @@ class ReachWriter {
   }
   private async flush(): Promise<void> {
     const d = this.stage.subarray(0, this.o);
+    this.floor?.note(d.length);
     this.hash.update(d);
     await this.fh.write(d);
     this.o = 0;
@@ -1523,7 +1531,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       const rid = [rootId(r)];
       await volumesPool.take(VOLUME_BYTES);
       const ws = spare.pop() ?? workspace();
-      const into = new ShaRun(base, ws);
+      const into = new ShaRun(base, ws, spill.floor);
       try {
         let rec: Awaited<ReturnType<typeof checkReach>> = null;
         if (io.loadHead) {
@@ -1552,7 +1560,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
               await into.add(blocks, 0, blocks.length / SHA);
             } finally { ioPool.give(MAP_READ_BYTES); }
           });
-          const save = !opts.dryRun && io.saveHead ? await ReachWriter.open(`${base}-new`, rid, ws.stageB, REACH_VERSION_HEAD) : null;
+          const save = !opts.dryRun && io.saveHead ? await ReachWriter.open(`${base}-new`, rid, ws.stageB, REACH_VERSION_HEAD, spill.floor) : null;
           try {
             await into.drain((b, at) => {
               const a = save?.push(b, at);
@@ -1588,7 +1596,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       // The volume's working memory, held until its reach is in the spill.
       await volumesPool.take(VOLUME_BYTES);
       const ws = spare.pop() ?? workspace();
-      const into = new ShaRun(base, ws);
+      const into = new ShaRun(base, ws, spill.floor);
       try {
         if (v.deleted) {
           await walkRoots(v, roots, into);
@@ -1603,7 +1611,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         // settled roots can still reuse their bounded reach record.
         const pending = roots.filter((r) => r.indexPending);
         if (pending.length) {
-          const fresh = new ShaRun(`${base}-pending`, ws);
+          const fresh = new ShaRun(`${base}-pending`, ws, spill.floor);
           try {
             await walkRoots(v, pending, fresh);
             reached += await fresh.drain(reachSink(v, owner));
@@ -1644,7 +1652,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         // Gained roots only: walk the new ones and merge in the record. Lost
         // any (or no usable record): walk them all.
         await walkRoots(v, usable ? roots.filter((_, i) => !rec!.roots.has(rids[i]!)) : roots, into);
-        const save = !opts.dryRun && io.saveReach ? await ReachWriter.open(`${base}-new`, [...cur], ws.stageB, version) : null;
+        const save = !opts.dryRun && io.saveReach ? await ReachWriter.open(`${base}-new`, [...cur], ws.stageB, version, spill.floor) : null;
         const spillSink = reachSink(v, owner);
         const sink: Sink = save
           ? (b, at) => {
