@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browsers-warm-create",
+  "pr": 3664,
+  "commit": "5b9da3333cd17c40395cf3de8347281fc4e6d3ba",
+  "claim": "A browser create restores a warm memory snapshot of its template. A cold create on prod spends 5.29 s of 6.02 s inside the guest; a memory restore of the same template answers in 1.68 s.",
+  "metrics": [
+    {
+      "name": "browser from call to a running browser with a CDP URL, cold boot vs memory restore of the same template, median",
+      "unit": "s",
+      "before": 6.02,
+      "after": 1.68,
+      "n_before": 8,
+      "n_after": 6,
+      "where": "prod",
+      "source": "Stand-in for the restore, measured 2026-11-21 from one Mac in India against the prod API on main 51c48adad. Before: 8 sequential POST /v1/browsers, min 5.81, median 6.02, max 6.75 s. After: 6 POST /v1/browsers/:id/resume of one paused browser, min 1.31, median 1.68, max 2.35 s. A resume restores that browser's own stop snapshot, not the template's. The real create restore is listed in not_measured."
+    },
+    {
+      "name": "cold browser create, guest kernel start to the 201 at the caller, median",
+      "unit": "s",
+      "before": 5.29,
+      "n_before": 8,
+      "where": "prod",
+      "source": "The same 8 creates. The guest kernel start is the guest clock less /proc/uptime, read by one exec after the 201. Steel's own log puts its first line at 3.27 s, Chromium's launch at 3.92 s and its CDP target attached at 5.06 s (medians). The call to the sandbox row took 0.47 s and the row to the guest kernel 0.16 s."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/template.test.ts::the browser template is stored stateful, captured once Chromium answers, with the browser environment",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/template.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/api/src/browsers/steel.ts from the base commit 51c48adad: 0 pass, 1 fail. The real /from-image route stores capture 'none'."
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.lifecycle",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target scratch --check browsers.lifecycle",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Not a regression test. With an operator credential it now waits until the current browser template is ready and a create comes up restored (at most 300 s), then times one create and records browser_create_warm and the create phases."
+    },
+    {
+      "id": "verify/giga/test_browsers_on.py::WaitWarm::test_waits_for_the_current_template_then_for_a_restored_create",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s verify/giga -p 'test_browsers_on.py'",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "5b9da3333cd17c40395cf3de8347281fc4e6d3ba",
+      "result": "pass",
+      "detail": "apps/api browsers.int.test.ts: 12 pass against a freshly migrated Postgres 16. src/browsers: 3 pass. tsc --noEmit clean. giga test_browsers*.py: 23 pass.",
+      "source": "Local run on a Mac, bun 1.3.14. The scratch Postgres container was removed afterwards."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "POST /v1/browsers restoring the template's warm snapshot",
+      "why": "No host has built the new stateful template yet. The load lane's browsers.lifecycle run on this head reports it as browser_create with browser_create_warm. Building a stand-in template on prod was not allowed."
+    },
+    {
+      "what": "the capture on each host",
+      "why": "This covers the builder boot, the CDP probe and the 2 GB memory dump per host. Only a host running the new template can time it."
+    }
+  ],
+  "rollback": "Revert the PR. The recipe returns to the previous template name, and creates cold-boot it again. The stateful template's snapshots are evicted as an unused template's after 7 days. No schema, config or API change."
+}
