@@ -2161,6 +2161,11 @@ export function startVolumeLoops(isLeader: () => boolean): void {
       console.log(`[sharedfs] retention: volumes=${r.volumes} auto=${r.auto} expired=${r.expired} collected=${r.collected} failed=${r.failed.length}`);
     }
   });
+  // Multipart uploads to the volume S3 API nobody completed or aborted (vol/s3Multipart.ts).
+  every(60 * 60_000, 's3-multipart-expiry', async () => {
+    const n = await (await import('./s3Multipart')).sweepExpiredUploads();
+    if (n) console.log(`[vol] s3 multipart: expired=${n}`);
+  });
   every(10 * 60_000, 'sweep-bills', async () => {
     await retryPendingSweepBills().catch((e) => console.warn(`[vol-gc] pending sweep bills: ${e?.message ?? e}`));
   });

@@ -27,7 +27,7 @@ import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { orgScope, waitForCommand } from './_helpers';
 import { runtimeRefusal } from '../runtimeGate';
 import { suspendServerIdleTimeout } from '../responseStream';
-import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
+import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, apiPath, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
 import { guardedMountUpdate } from '../vol/volumeMountState';
 import { takeVolumeFileToken } from '../vol/fileRate';
@@ -75,6 +75,8 @@ import {
   connectSource, disconnectSource, enqueueRun, listRuns, normalizeSourceInput, serializeRun, sourceOf, sourceView, sourceViews, testSource, type Direction,
 } from '../vol/source/service';
 import { openSourceKeys } from '../vol/source/keys';
+import { VOLUME_S3_PATH, volumeS3Credential } from './volumeS3';
+import { publicApiUrl } from '../publicUrl';
 
 
 /**
@@ -301,6 +303,17 @@ async function resolveOr404(vol: VolumeRecord, ref: string | undefined): Promise
   return found;
 }
 
+/**
+ * `after` on a folder listing: start after this name (the folder's children
+ * come in name order, by bytes), as a cursor would. One name, no '/'.
+ */
+function afterName(raw: string | undefined, recursive: boolean): string | undefined {
+  if (raw === undefined || raw === '') return undefined;
+  if (recursive) throw new VolConflict(400, 'bad_request', 'after lists one folder; it does not combine with recursive');
+  if (raw.includes('/') || raw.includes('\0') || Buffer.byteLength(raw) > 255) throw new VolConflict(400, 'bad_request', 'after must be one file or folder name');
+  return raw;
+}
+
 /** A files-API path under /lost+found reads as missing: the directory is the filesystem's, not the volume's. */
 function hideLostFound(rel: string): void {
   if (isLostFound(rel)) throw new VolConflict(404, 'path_not_found', 'path not found', { path: `/${rel}` });
@@ -428,6 +441,21 @@ export const volumesRoute = new Hono<Env>()
     const view = await connectSource(auth.orgId, vol.id, source, actorId(auth), { tested: true });
     await audit(c, 'volume.source.connect', { resourceType: 'volume', resourceId: vol.id, metadata: sourceAudit(source) });
     return c.json({ ...serializeVolume(vol), source: view }, 201);
+  }))
+
+  // The volume S3 API's credential for the API key making this call
+  // (api/volumeS3.ts): the key's public prefix and a secret derived from it.
+  // The same answer every time, and it lives and dies with the key. A read
+  // key makes a read-only credential (scopes.ts).
+  .post('/s3-credentials', wrap(async (c) => {
+    const auth = c.get('auth');
+    if (!auth.apiKeyId?.startsWith('key_')) {
+      return err(c, 400, 'bad_request', 'S3 credentials act as an API key: call this with the API key they should act as');
+    }
+    const cred = await volumeS3Credential(auth.apiKeyId);
+    if (!cred) return err(c, 404, 'not_found', 'the API key is not live');
+    await audit(c, 'volume.s3_credentials', { resourceType: 'api_key', resourceId: auth.apiKeyId });
+    return c.json({ ...cred, endpoint: `${publicApiUrl(new URL(c.req.url).origin)}${VOLUME_S3_PATH}`, region: 'auto' });
   }))
 
   // Test connection before a volume exists (the create dialog).
@@ -971,7 +999,8 @@ export const volumesRoute = new Hono<Env>()
       const path = normalizeVolPath(c.req.query('path') ?? '/');
       const limit = clampInt(c.req.query('limit'), 1000, 1, 10_000);
       const recursive = boolQ(c.req.query('recursive'));
-      const r = await sfsFiles.list(vol.id, { path: `/${path}`, at, recursive, ...(recursive ? { max: limit } : { limit, cursor: pin?.cursor }) });
+      const after = afterName(c.req.query('after'), recursive);
+      const r = await sfsFiles.list(vol.id, { path: `/${path}`, at, recursive, ...(recursive ? { max: limit } : { limit, cursor: pin?.cursor ?? after }) });
       if (r.stamp) c.header('X-Pt-Stamp', r.stamp);
       return c.json({ entries: r.entries.map(sfsEntryOut), next_cursor: pinSfsCursor(r.stamp, r.next_cursor), commit_id: null, stamp: r.stamp });
     }
@@ -995,9 +1024,11 @@ export const volumesRoute = new Hono<Env>()
     const at = await refForRead(vol, pin.commitId ?? atQ);
     const path = normalizeVolPath(c.req.query('path') ?? '/');
     hideLostFound(path);
+    const recursive = boolQ(c.req.query('recursive'));
+    const after = afterName(c.req.query('after'), recursive);
     const res = await listFiles(vol, at, {
-      path, recursive: boolQ(c.req.query('recursive')),
-      limit: clampInt(c.req.query('limit'), 1000, 1, 10_000), cursor: pin.cursor,
+      path, recursive,
+      limit: clampInt(c.req.query('limit'), 1000, 1, 10_000), cursor: pin.cursor ?? (after === undefined ? undefined : apiPath(path ? `${path}/${after}` : after)),
     });
     c.header('X-Pt-Commit', at.id);
     return c.json({
@@ -1301,10 +1332,7 @@ export const volumesRoute = new Hono<Env>()
 async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Response> {
   const declared = c.req.header('content-length');
   const len = declared === undefined ? undefined : Number(declared);
-  if (len !== undefined && (!Number.isFinite(len) || len < 0 || len > SHAREDFS_PUT_MAX_BYTES)) {
-    return err(c, 413, 'payload_too_large', `a single write is capped at ${SHAREDFS_PUT_MAX_BYTES} bytes`,
-      { limit: 'file_bytes', max: SHAREDFS_PUT_MAX_BYTES, max_bytes: SHAREDFS_PUT_MAX_BYTES, ...(Number.isFinite(len) ? { requested: len } : {}) });
-  }
+  if (len !== undefined && (!Number.isSafeInteger(len) || len < 0)) return err(c, 400, 'bad_request', 'Content-Length must be a byte count');
   const mode = parseModeParam(c.req.query('mode'));
   const overwrite = boolQ(c.req.query('overwrite'), true);
   const ifMatch = c.req.header('if-match')?.trim().replace(/^W\//, '').replace(/^"|"$/g, '');
@@ -1355,11 +1383,10 @@ async function assertSharedfsRoom(vol: VolumeRecord, size: number): Promise<void
   }
 }
 
-/**
- * A shared-volume write streams through (never buffered when its length is
- * declared), so the only cap is the server's request body limit.
- */
-const SHAREDFS_PUT_MAX_BYTES = MAX_REQUEST_BODY_BYTES;
+// A shared-volume write streams through (never buffered when its length is
+// declared), so it has no cap of its own: the server's request body limit
+// bounds a request from outside, and the volume's size (assertSharedfsRoom)
+// bounds one the control plane sends itself (a completed S3 multipart upload).
 
 /** Routes a shared volume answers 422 on: they work on block commits. */
 const SHAREDFS_BLOCK_ONLY = 'this works on block volumes only; on a shared volume write files with PUT /files/content and create folders with POST /files/folder';

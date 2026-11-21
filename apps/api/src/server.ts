@@ -54,6 +54,8 @@ import {
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
+import { volumeS3Front } from './api/volumeS3';
+import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
 import { terminalPreflight } from './terminalPreflight';
@@ -398,6 +400,12 @@ app.use('*', async (c: any, next: any) => {
 // for the contract drifting (242 hand-written error sites, code on ~15) — the
 // envelope can no longer depend on each author remembering. Explicit semantic
 // codes (err()/ErrorCodes) pass through untouched. See src/apiError.ts.
+// The volume S3 API (api/volumeS3.ts): each volume a bucket, on a host named
+// s3.<domain> or under /v1/s3 on this one. Ahead of every route, because on
+// its own host every path is a bucket; it answers in S3's XML, so ahead of
+// ensureErrorCode's JSON envelope too. SigV4 is its authentication.
+app.use('*', volumeS3Front((req) => app.fetch(req)));
+
 app.use('*', ensureErrorCode);
 
 // Global JSON error envelope. Without this, an uncaught throw inside a handler
@@ -1651,7 +1659,9 @@ const authMiddleware = async (c: any, next: any) => {
     return c.json({ error: 'the admin plane answers your session only from the admin panel', code: 'cross_site_forbidden' }, 403);
   }
   const authHeader = c.req.header('authorization');
-  const auth = await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
+  // A request this control plane sent itself (internalRequest.ts) carries
+  // its identity on the Request; every other request presents a credential.
+  const auth = internalAuth(c.req.raw) ?? await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
   if (!auth) {
     c.header('WWW-Authenticate', `Bearer resource_metadata="${discoveryApiUrl()}/.well-known/oauth-protected-resource"`);
     // A refused HOST BOOTSTRAP token says why. The install flow hands out a
@@ -1904,8 +1914,11 @@ app.use('/v1/*', async (c: any, next: any) => {
   //
   // Inference requests are exempt too: each is a priced, metered model call
   // behind the spend gate, and one agent fleet sends far more than 20/s.
+  // A request the volume S3 API sends for one S3 call (internalRequest.ts)
+  // is exempt too: the S3 call was charged once, as it arrived (api/volumeS3.ts).
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
     && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))
+    && !internalAuth(c.req.raw)
     && !c.req.path.startsWith('/v1/inference/')) {
     const d = orgWriteDecision(auth.orgId, method, c.req.path);
     // An expose that finds it changed nothing may hand this token back

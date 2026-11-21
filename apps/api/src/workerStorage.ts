@@ -21,7 +21,8 @@
 //
 // A worker's folder is the tenant's own: what a credential can do here is what
 // celld itself does there, and the worst it can reach is that worker's state.
-import { createHmac, timingSafeEqual, createHash } from 'node:crypto';
+import { createHmac } from 'node:crypto';
+import { awsEncode, credentialKey, parseSigV4, signingKeyIfValid } from './sigv4';
 import { isNull, and, eq } from 'drizzle-orm';
 
 export const WORKER_STORAGE_PATH = '/v1/worker-storage';
@@ -41,15 +42,8 @@ const ORG = /^[A-Za-z0-9_-]{1,128}$/;
 // minting API key (a credential minted by a key dies with that key), and the
 // Worker itself: deleting it revokes every credential issued before the delete.
 
-const DEV_ROOT = 'dev-worker-storage-root-change-in-production';
-function rootSecret(): string {
-  const s = process.env.PT_BAUTH_SECRET;
-  if (s) return s;
-  if (process.env.PT_PRODUCTION === '1') throw new Error('PT_BAUTH_SECRET is required to sign worker storage credentials');
-  return DEV_ROOT;
-}
 function signingKey(): Buffer {
-  return createHmac('sha256', rootSecret()).update('platinum/worker-storage/v1').digest();
+  return credentialKey('platinum/worker-storage/v1');
 }
 
 const B32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -122,80 +116,20 @@ export function grantPredatesDeletion(g: WorkerStorageGrant, deletedAt: number |
 //
 // Header auth only (celld's client never presigns), the payload hash a hex
 // digest or UNSIGNED-PAYLOAD (no aws-chunked: celld does not stream-sign), and
-// every ambiguity refused rather than resolved — two spellings of one field are
-// how a verifier and a forwarder come to read different requests. One answer
-// for every failure, so a probe learns nothing about which half was wrong.
+// the region this endpoint names. The rules shared with the volume S3 API are
+// in sigv4.ts. One answer for every failure, so a probe learns nothing about
+// which half was wrong.
 
-const hex = (b: Buffer) => b.toString('hex');
-const sha256Hex = (v: string | Uint8Array) => createHash('sha256').update(v).digest('hex');
-const hmac = (key: Buffer | string, v: string) => createHmac('sha256', key).update(v).digest();
-
-/** RFC 3986 encoding as SigV4 wants it: everything but unreserved, `~` included. */
-export function awsEncode(v: string): string {
-  return encodeURIComponent(v).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
-}
-
-function canonicalQuery(search: URLSearchParams): string {
-  const parts: string[] = [];
-  for (const [k, v] of search) parts.push(`${awsEncode(k)}=${awsEncode(v)}`);
-  return parts.sort().join('&');
-}
+export { awsEncode };
 
 type VerifiedRequest = { grant: WorkerStorageGrant };
 
 export function verifyWorkerStorageSignature(req: Request, now = Date.now()): VerifiedRequest | null {
-  const h = req.headers;
-  const auth = h.get('authorization') ?? '';
-  // A comma inside a header value is how the Headers API reports a repeat.
-  if (!auth.startsWith('AWS4-HMAC-SHA256 ') || auth.indexOf('AWS4-HMAC-SHA256', 1) >= 0) return null;
-  const fields = new Map<string, string>();
-  for (const part of auth.slice('AWS4-HMAC-SHA256 '.length).split(',')) {
-    const i = part.indexOf('=');
-    if (i < 0) return null;
-    const k = part.slice(0, i).trim();
-    if (fields.has(k)) return null;
-    fields.set(k, part.slice(i + 1).trim());
-  }
-  const cred = (fields.get('Credential') ?? '').split('/');
-  const signedHeaders = fields.get('SignedHeaders') ?? '';
-  const signature = fields.get('Signature') ?? '';
-  if (cred.length !== 5 || cred[3] !== 's3' || cred[4] !== 'aws4_request' || !signedHeaders || !/^[0-9a-f]{64}$/.test(signature)) return null;
-  const [accessKeyId, scopeDate, region] = cred;
-  if (region !== WORKER_STORAGE_REGION) return null;
-  const grant = parseWorkerStorageAccessKey(accessKeyId);
+  const p = parseSigV4(req, { now });
+  if (!p || p.region !== WORKER_STORAGE_REGION) return null;
+  const grant = parseWorkerStorageAccessKey(p.accessKeyId);
   if (!grant || grant.expiresAt * 1000 <= now) return null;
-
-  const amzDate = h.get('x-amz-date') ?? '';
-  if (!/^\d{8}T\d{6}Z$/.test(amzDate) || amzDate.slice(0, 8) !== scopeDate) return null;
-  const t = Date.UTC(+amzDate.slice(0, 4), +amzDate.slice(4, 6) - 1, +amzDate.slice(6, 8), +amzDate.slice(9, 11), +amzDate.slice(11, 13), +amzDate.slice(13, 15));
-  if (now - t > 15 * 60_000 || t - now > 5 * 60_000) return null;
-  const payload = h.get('x-amz-content-sha256') ?? '';
-  if (payload !== 'UNSIGNED-PAYLOAD' && !/^[0-9a-f]{64}$/.test(payload)) return null;
-
-  const names = signedHeaders.split(';');
-  let prev = '';
-  let canonHeaders = '';
-  for (const n of names) {
-    if (!n || n !== n.toLowerCase() || n <= prev) return null;   // sorted, lower-case, no repeats
-    prev = n;
-    // Host is the request's own: a Fetch Request does not carry it as a header,
-    // and Bun.serve's does. Either way it is what the client dialed and signed.
-    const v = n === 'host' ? (h.get('host') ?? new URL(req.url).host) : h.get(n);
-    if (v === null) return null;
-    canonHeaders += `${n}:${v.trim().replace(/\s+/g, ' ')}\n`;
-  }
-  for (const must of ['host', 'x-amz-date', 'x-amz-content-sha256']) if (!names.includes(must)) return null;
-
-  const url = new URL(req.url);
-  const canonical = [req.method, url.pathname || '/', canonicalQuery(url.searchParams), canonHeaders, signedHeaders, payload].join('\n');
-  const scope = `${scopeDate}/${region}/s3/aws4_request`;
-  const sts = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonical)}`;
-  let k = hmac('AWS4' + secretFor(accessKeyId), scopeDate);
-  k = hmac(k, region); k = hmac(k, 's3'); k = hmac(k, 'aws4_request');
-  const want = Buffer.from(hex(hmac(k, sts)));
-  const got = Buffer.from(signature);
-  if (want.length !== got.length || !timingSafeEqual(want, got)) return null;
-  return { grant };
+  return signingKeyIfValid(p, secretFor(p.accessKeyId)) ? { grant } : null;
 }
 
 // ── the fence ───────────────────────────────────────────────────────────────
