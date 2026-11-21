@@ -5447,6 +5447,17 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "code delete_not_recorded: the deletion could not be recorded, so nothing more was deleted (deleted_objects says how much already was) and its storage credentials still work; retry. code storage_unconfigured: no object storage."
+                }
+              }
+            }
           }
         }
       },

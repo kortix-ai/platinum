@@ -37,8 +37,9 @@ const ORG = /^[A-Za-z0-9_-]{1,128}$/;
 // Stateless: the access key id CARRIES its scope and expiry, and the secret is
 // an HMAC of the id under a key derived from the CP's own secret. Nothing is
 // stored, and nothing can be forged — changing one byte of the scope changes
-// the secret a signature has to be made with. Revocation is the expiry, plus
-// the minting API key: a credential minted by a key dies with that key.
+// the secret a signature has to be made with. Revocation is the expiry, the
+// minting API key (a credential minted by a key dies with that key), and the
+// Worker itself: deleting it revokes every credential issued before the delete.
 
 const DEV_ROOT = 'dev-worker-storage-root-change-in-production';
 function rootSecret(): string {
@@ -79,11 +80,16 @@ export type WorkerStorageGrant = {
   expiresAt: number;            // unix seconds
   apiKeyId: string | null;      // the key that minted it; revoking the key revokes this
   userId: string | null;
+  // When it was minted, ms. Deleting the Worker revokes every credential issued
+  // at or before the delete (config.ts workerDeletedAt). A key minted before
+  // this field existed has none: it reads as issued at the earliest moment its
+  // expiry allows (expiresAt - CREDENTIAL_TTL_MAX_S), so a delete never misses it.
+  issuedAt?: number;
 };
 
 export function mintWorkerStorageCredential(g: WorkerStorageGrant) {
   if (!ORG.test(g.orgId) || !WORKER.test(g.worker)) throw new Error('unusable org or worker for a storage credential');
-  const payload = JSON.stringify({ o: g.orgId, w: g.worker, x: g.expiresAt, k: g.apiKeyId, u: g.userId });
+  const payload = JSON.stringify({ o: g.orgId, w: g.worker, x: g.expiresAt, k: g.apiKeyId, u: g.userId, i: g.issuedAt ?? Date.now() });
   const accessKeyId = AKID_PREFIX + b32encode(new TextEncoder().encode(payload));
   return { accessKeyId, secretAccessKey: secretFor(accessKeyId) };
 }
@@ -100,8 +106,16 @@ export function parseWorkerStorageAccessKey(accessKeyId: string): WorkerStorageG
   try {
     const p = JSON.parse(new TextDecoder().decode(raw));
     if (typeof p?.o !== 'string' || !ORG.test(p.o) || typeof p?.w !== 'string' || !WORKER.test(p.w) || !Number.isSafeInteger(p?.x)) return null;
-    return { orgId: p.o, worker: p.w, expiresAt: p.x, apiKeyId: typeof p.k === 'string' ? p.k : null, userId: typeof p.u === 'string' ? p.u : null };
+    const issuedAt = Number.isSafeInteger(p.i) && p.i > 0 ? p.i : (p.x - CREDENTIAL_TTL_MAX_S) * 1000;
+    return { orgId: p.o, worker: p.w, expiresAt: p.x, apiKeyId: typeof p.k === 'string' ? p.k : null, userId: typeof p.u === 'string' ? p.u : null, issuedAt };
   } catch { return null; }
+}
+
+/** A credential issued at or before its Worker's last deletion names a Worker that no longer exists. */
+export function grantPredatesDeletion(g: WorkerStorageGrant, deletedAt: number | null): boolean {
+  if (deletedAt == null) return false;
+  const issued = g.issuedAt ?? (g.expiresAt - CREDENTIAL_TTL_MAX_S) * 1000;
+  return issued <= deletedAt;
 }
 
 // ── SigV4 verification ──────────────────────────────────────────────────────

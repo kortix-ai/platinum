@@ -132,6 +132,20 @@ export function validateOrgIdList(v: unknown): string | null {
   return null;
 }
 
+/** workers.deleted_at — {"<org>/<worker>": <ms since epoch>, ...}, at most WORKER_DELETIONS_MAX entries. */
+export const WORKER_DELETIONS_MAX = 2000;
+const WORKER_DELETION_KEY = /^[A-Za-z0-9_-]{1,128}\/[a-z0-9][a-z0-9-]{0,62}$/;
+export function validateWorkerDeletions(v: unknown): string | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT {"<org>/<worker>": <ms>}, got ${j(v)}`;
+  const entries = Object.entries(v as Record<string, unknown>);
+  if (entries.length > WORKER_DELETIONS_MAX) return `holds ${entries.length} entries, at most ${WORKER_DELETIONS_MAX}`;
+  for (const [k, ms] of entries) {
+    if (!WORKER_DELETION_KEY.test(k)) return `key ${j(k)} must be "<org>/<worker>"`;
+    if (typeof ms !== 'number' || !Number.isSafeInteger(ms) || ms <= 0) return `${k} must be a positive integer of milliseconds, got ${j(ms)}`;
+  }
+  return null;
+}
+
 /** billing.tier_upgrade_mode — exactly "observe" or "enforce" (nothing else). */
 export function validateTierMode(v: unknown): string | null {
   if (v !== 'observe' && v !== 'enforce') return `must be exactly "observe" or "enforce", got ${j(v)}`;
@@ -1242,6 +1256,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   // and turns this on. Snapshotted into the volume billing epochs (migration
   // 0165), so turning it on never reprices hours already settled.
   'billing.worker_storage_charge_enabled': { type: 'boolean', default: false, category: 'billing', description: 'Charge Worker storage (the bytes in each Worker folder, measured every 6 h) at billing.volume_gib_hour_micros. Off (the shipped default): measured and recorded in receipts and GET /v1/billing/events at $0, debited $0. On: charged from the moment it is set; hours already settled keep their $0 price. Turn on only after customers have been told.' },
+  // When each recently deleted Worker was deleted (recordWorkerDeletion). A
+  // Worker storage credential is stateless (workerStorage.ts) and lives up to
+  // CREDENTIAL_TTL_MAX_S, so one minted before DELETE /v1/workers/:name kept
+  // reading and writing that name's folder after the delete, re-creating it.
+  // The gateway refuses a credential issued at or before its Worker's entry.
+  // Code-written, never by an operator; entries older than the longest
+  // credential are pruned on every write, so the map holds only the last 12 h.
+  'workers.deleted_at': { type: 'json', default: {}, category: 'storage', description: 'Internal: {"<org>/<worker>": ms} for Workers deleted in the last 12 h. A Worker storage credential issued at or before its Worker\'s entry is refused (api/workerStorage.ts grantIsLive). Written by DELETE /v1/workers/:name only.', validate: validateWorkerDeletions, internal: true },
   'pricing.worker_storage_gib_micros': { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB a worker-storage PUT stores through the S3 gateway (POST /v1/workers/:name/storage-credentials → /v1/worker-storage). 0 = recorded but not charged (the shipped default), so stock celld deploys are unaffected. Over its hard spend limit a worker-storage credential already refuses writes regardless of this price (apps/api/src/api/workerStorage.ts). Applies to writes completing after the change.' },
   // ── billing: rows owned by code (internal) ─────────────────────────────
   // Projected by setBillingMode. Kept as rows because SQL reads them; see
@@ -1337,6 +1359,7 @@ export const K = {
   SNAPSHOT_PRICE:     'pricing.snapshot_gib_hour_micros',
   WORKER_STORAGE_PRICE: 'pricing.worker_storage_gib_micros',
   WORKER_STORAGE_CHARGE: 'billing.worker_storage_charge_enabled',
+  WORKER_DELETIONS: 'workers.deleted_at',
   COMPETITOR_REF:   'pricing.competitor_reference',
   PLATINUM_FACTOR:  'pricing.platinum_target_factor',
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
@@ -2770,6 +2793,48 @@ export async function patchOrgOverride(
   // untouched too.
   await loadConfig();
   return result;
+}
+
+/** When this org's Worker of that name was last deleted, in ms, or null (never, or more than 12 h ago). */
+export function workerDeletedAt(orgId: string, worker: string): number | null {
+  let map: unknown;
+  try { map = cfgJson<Record<string, unknown>>(K.WORKER_DELETIONS); } catch { map = undefined; }
+  const ms = map && typeof map === 'object' ? (map as Record<string, unknown>)[`${orgId}/${worker}`] : undefined;
+  return typeof ms === 'number' && Number.isSafeInteger(ms) ? ms : null;
+}
+
+/**
+ * Record that a Worker was deleted now, for every control plane.
+ *
+ * The longest a storage credential lives bounds what is kept: a credential
+ * issued before a deletion has expired once that deletion is older than
+ * `keepMs`, so older entries are dropped on every write. Past `max` entries
+ * (a create/delete loop) the oldest go first, and only their own stale
+ * credentials could still be in use. Serialized on the key, like
+ * patchOrgOverride, and written through dbGlobal: app_config is GLOBAL.
+ */
+export async function recordWorkerDeletion(
+  orgId: string, worker: string, opts: { at?: number; keepMs: number; max?: number },
+): Promise<number> {
+  const at = opts.at ?? Date.now();
+  const key = `${orgId}/${worker}`;
+  if (!WORKER_DELETION_KEY.test(key)) throw new Error('invalid org or worker');
+  const max = opts.max ?? WORKER_DELETIONS_MAX;
+  await dbGlobal.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${K.WORKER_DELETIONS}))`);
+    const rows = await tx.execute(sql`SELECT value FROM app_config WHERE key = ${K.WORKER_DELETIONS} FOR UPDATE`) as unknown as Array<{ value: unknown }>;
+    const current = rows[0]?.value;
+    const kept = (current && typeof current === 'object' && !Array.isArray(current) ? Object.entries(current as Record<string, unknown>) : [])
+      .filter(([k, ms]) => k !== key && WORKER_DELETION_KEY.test(k) && typeof ms === 'number' && Number.isSafeInteger(ms) && ms > at - opts.keepMs)
+      .sort((a, b) => (b[1] as number) - (a[1] as number))
+      .slice(0, Math.max(0, max - 1));
+    const next: Record<string, number> = { [key]: at };
+    for (const [k, ms] of kept) next[k] = ms as number;
+    await tx.insert(appConfig).values({ key: K.WORKER_DELETIONS, value: next as any, updatedBy: 'workers.delete', updatedAt: new Date() })
+      .onConflictDoUpdate({ target: appConfig.key, set: { value: next as any, updatedBy: 'workers.delete', updatedAt: new Date() } });
+  });
+  await loadConfig();
+  return at;
 }
 
 // Validated write. Throws on unknown key or out-of-bounds value (caller -> 400).

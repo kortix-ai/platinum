@@ -1571,6 +1571,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/workers/{name}': {
     '200': { type: 'object', properties: { name: { type: 'string' }, deleted_objects: { type: 'integer' }, aborted_uploads: { type: 'integer', description: 'Unfinished multipart uploads in the folder, aborted.' } }, required: ['name', 'deleted_objects', 'aborted_uploads'] },
     '409': { type: 'object', description: 'code worker_has_cells: delete its cells first.' },
+    '503': { type: 'object', description: 'code delete_not_recorded: the deletion could not be recorded, so nothing more was deleted (deleted_objects says how much already was) and its storage credentials still work; retry. code storage_unconfigured: no object storage.' },
   },
   'POST /v1/workers/{name}/versions': { '201': ref('WorkerVersion') },
   'POST /v1/workers/{name}/activate': { '200': ref('WorkerActivation') },

@@ -7,7 +7,7 @@
 import {
   WORKER_STORAGE_PATH, verifyWorkerStorageSignature, parseWorkerStorageTarget, operationAllowed, queryRefusal,
   echoesObjectMetadata, forwardRequestHeaders, forwardResponseHeaders, isProtocolXml, scopeWorkerKey, scopeWorkerPrefix,
-  unscopeWorkerXml, scopeDeleteBody, workerRoot, awsEncode, apiKeyIsLive, DELETE_BODY_MAX,
+  unscopeWorkerXml, scopeDeleteBody, workerRoot, awsEncode, apiKeyIsLive, DELETE_BODY_MAX, grantPredatesDeletion,
   type WorkerStorageGrant,
 } from '../workerStorage';
 import { createHash } from 'node:crypto';
@@ -22,7 +22,7 @@ import { isOrgTombstoned } from '../orgTombstone';
 import { getOrgSuspension } from '../orgSuspension';
 import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
-import { billingSinks, cellRuntimeEnabled, configLoaded, K } from '../config';
+import { billingSinks, cellRuntimeEnabled, configLoaded, K, workerDeletedAt } from '../config';
 import { debitScope, meterPrice, recordCharge } from '../meterCharge';
 import { shipKeys } from '../billingSettlementShip';
 import { db } from '../db/client';
@@ -83,6 +83,11 @@ async function memberIsLive(orgId: string, userId: string): Promise<boolean> {
   return live;
 }
 async function grantIsLive(g: WorkerStorageGrant): Promise<boolean> {
+  // The Worker was deleted after this was minted. Stateless, it named the
+  // Worker for up to 12 h past DELETE /v1/workers/:name, which then re-created
+  // the folder the delete had just erased. In memory: every control plane
+  // holds the map and reloads it within REFRESH_MS of the delete.
+  if (grantPredatesDeletion(g, workerDeletedAt(g.orgId, g.worker))) return false;
   if (await isOrgTombstoned(g.orgId)) return false;
   if (await getOrgSuspension(g.orgId)) return false;
   // The org lost Workers: a credential minted before that stops here, not at its expiry.
