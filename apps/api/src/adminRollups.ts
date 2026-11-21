@@ -267,7 +267,7 @@ export async function rebuildOpDay(ex: Exec, day: string, generalPool: string, t
     await tx.execute(sql`DELETE FROM admin_op_latency_daily WHERE day = ${day}`);
     // The dedicated set is built from the day's own sandboxes, not the whole
     // table. `SELECT id FROM sandboxes WHERE pool <> general` was 112,974 rows
-    // on prod 2026-11-09 (39% of the table, VULCAN's fast pool), a sequential
+    // on prod 2026-11-09 (39% of the table, the CI runners' fast pool), a sequential
     // scan reading 51k pages (~400 MB) from disk, 4.0 s, on every rebuild of
     // today (every 15 min). Restricted to the day's ~9k distinct sandboxes it
     // is primary-key lookups; still hashed once, not joined per command (the

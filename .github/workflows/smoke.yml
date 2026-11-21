@@ -116,7 +116,7 @@ jobs:
           }
           echo "✓ $base/health 200 status:ok (TLS verified)"
 
-          # 000 is no answer at all, not a wrong one: the runner (a Vulcan sandbox since
+          # 000 is no answer at all, not a wrong one: the runner (a CI-runner sandbox since
           # 2026-11-02) lost the response the CP had sent. Prod deploy 41570006033: the CP
           # logged 'GET /v1/sandboxes 401 1ms anon' at 03:33:11, curl timed out with 0 bytes.
           # So 000 is tried up to three times; any status that came back is judged at once.
@@ -160,7 +160,7 @@ jobs:
             echo "::error::$base/status.json has no performance section with create/resume/stop"; exit 1;
           }
           # 000 (no answer at all) is tried up to three times, as in the public smoke:
-          # staging deploy 41578229353 attempt 1 timed out here with 0 bytes on a Vulcan runner.
+          # staging deploy 41578229353 attempt 1 timed out here with 0 bytes on a CI runner.
           code=000; for i in 1 2 3; do
             code=$(curl -sS -m 10 -o /tmp/status.html -w '%{http_code}' "$base/status") || code=000
             [ "$code" != 000 ] && break; sleep 3; done

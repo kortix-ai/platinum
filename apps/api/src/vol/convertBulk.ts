@@ -7,7 +7,7 @@
 //     lost by a stop or archive holds nothing; its next start mounts the
 //     flipped format), head durable, not a root disk unless allowed, not in flight, not
 //     failing repeatedly, not aborted by an operator in the last 24 h.
-//   - priority: Vulcan sticky-disk sources (non-fork volumes of the Vulcan
+//   - priority: CI-runner sticky-disk sources (non-fork volumes of the CI-runner
 //     orgs) first, then Kortix drive-mode volumes; every other class is opt-in.
 //   - limits: per-host and global in-flight counts, and a byte budget per
 //     rolling hour. All three are read from host_commands, so a second runner
@@ -28,14 +28,14 @@ import { resolveVolume } from './service';
 import { abortConversion, passAccepted, preconvertRoot, ROOT_PRECONVERT_MISSES_KEY, startConversion, VOL_CONVERT_OP, VOL_CONVERT_V, writersSql } from './convert';
 import { ROOT_MOUNT_PATH } from './rootVolume';
 
-export type BulkClass = 'vulcan_source' | 'kortix_drive' | 'vulcan_fork' | 'kortix_other' | 'other';
+export type BulkClass = 'ci_source' | 'kortix_drive' | 'ci_fork' | 'kortix_other' | 'other';
 /** Priority order: earlier converts first. */
-export const BULK_CLASS_ORDER: BulkClass[] = ['vulcan_source', 'kortix_drive', 'vulcan_fork', 'kortix_other', 'other'];
-const BULK_DEFAULT_INCLUDE: BulkClass[] = ['vulcan_source', 'kortix_drive'];
+export const BULK_CLASS_ORDER: BulkClass[] = ['ci_source', 'kortix_drive', 'ci_fork', 'kortix_other', 'other'];
+const BULK_DEFAULT_INCLUDE: BulkClass[] = ['ci_source', 'kortix_drive'];
 
 export type BulkOpts = {
   /** Org ids or slugs. */
-  vulcanOrgs: string[];
+  ciOrgs: string[];
   kortixOrgs: string[];
   include: BulkClass[];
   /** Only these volume ids (a hand-picked batch); empty = every volume in scope. */
@@ -56,7 +56,7 @@ export type BulkOpts = {
 };
 
 export const bulkDefaults = (o: Partial<BulkOpts> = {}): BulkOpts => ({
-  vulcanOrgs: [], kortixOrgs: [], include: BULK_DEFAULT_INCLUDE, allowRoot: false, maxPerHost: 2, maxInFlight: 4,
+  ciOrgs: [], kortixOrgs: [], include: BULK_DEFAULT_INCLUDE, allowRoot: false, maxPerHost: 2, maxInFlight: 4,
   budgetBytesPerHour: 200 * 2 ** 30, maxAttempts: 2, maxVolumes: 0, pollMs: 10_000, stuckAfterMs: 5 * 3600_000, ...o,
 });
 
@@ -82,14 +82,14 @@ async function resolveOrgs(names: string[]): Promise<string[]> {
   return [...new Set(rows.map((r) => r.id))];
 }
 
-export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string[]; kortix: string[] }): Promise<BulkRow[]> {
-  const vulcan = orgs?.vulcan ?? await resolveOrgs(opts.vulcanOrgs);
+export async function listBulkCandidates(opts: BulkOpts, orgs?: { ci: string[]; kortix: string[] }): Promise<BulkRow[]> {
+  const ci = orgs?.ci ?? await resolveOrgs(opts.ciOrgs);
   const kortix = orgs?.kortix ?? await resolveOrgs(opts.kortixOrgs);
   const rows = await db.execute(sql`
     SELECT v.id, v.org_id, v.name, v.mount_path, v.sync_mode, v.head_commit_id, v.durable_seq, v.commit_seq,
            c.size_bytes AS image_bytes, v.logical_bytes,
-           CASE WHEN v.org_id = ANY(${arr(vulcan)}) AND v.forked_from_volume_id IS NULL THEN 'vulcan_source'
-                WHEN v.org_id = ANY(${arr(vulcan)}) THEN 'vulcan_fork'
+           CASE WHEN v.org_id = ANY(${arr(ci)}) AND v.forked_from_volume_id IS NULL THEN 'ci_source'
+                WHEN v.org_id = ANY(${arr(ci)}) THEN 'ci_fork'
                 WHEN v.org_id = ANY(${arr(kortix)}) AND v.sync_mode = 'drive' THEN 'kortix_drive'
                 WHEN v.org_id = ANY(${arr(kortix)}) THEN 'kortix_other'
                 ELSE 'other' END AS cls,
@@ -255,7 +255,7 @@ export async function runBulkConvert(
   const sleep = hooks.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const log = hooks.log ?? ((s: string) => console.log(s));
   const settleMs = hooks.settleMs ?? 15_000;
-  const vulcan = await resolveOrgs(opts.vulcanOrgs);
+  const ci = await resolveOrgs(opts.ciOrgs);
   const kortix = await resolveOrgs(opts.kortixOrgs);
   const prog: BulkProgress = { startedAt: new Date().toISOString(), updatedAt: '', started: 0, converted: 0, failed: [], deferred: {}, startedBytes: 0, convertedBytes: 0, inFlight: 0, remaining: 0, done: false };
   const tracked = new Map<string, Tracked>();
@@ -271,7 +271,7 @@ export async function runBulkConvert(
     tracked.delete(t.row.volumeId); prog.converted++; prog.convertedBytes += t.row.bytes;
     log(`[bulk] converted ${t.row.volumeId} (${gib(t.row.bytes)})`);
   };
-  const open = async () => (await listBulkCandidates(opts, { vulcan, kortix })).filter((r) => !r.skip && !deferred.has(r.volumeId) && !failedIds.has(r.volumeId) && !tracked.has(r.volumeId));
+  const open = async () => (await listBulkCandidates(opts, { ci, kortix })).filter((r) => !r.skip && !deferred.has(r.volumeId) && !failedIds.has(r.volumeId) && !tracked.has(r.volumeId));
 
   // What became of the volumes this run started.
   const reconcile = async () => {

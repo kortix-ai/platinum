@@ -106,13 +106,13 @@ run it where the control plane's `DATABASE_URL` is; the flip still happens in th
 host answers. Dry run is the default.
 
 ```
-bun scripts/vol-convert-bulk.ts --vulcan-org <id|slug> --kortix-org <id|slug>              # plan with sizes
-bun scripts/vol-convert-bulk.ts --vulcan-org ... --kortix-org ... --execute \
+bun scripts/vol-convert-bulk.ts --ci-org <id|slug> --kortix-org <id|slug>              # plan with sizes
+bun scripts/vol-convert-bulk.ts --ci-org ... --kortix-org ... --execute \
     --max-per-host 2 --max-in-flight 4 --budget-gib-per-hour 200 --state-file /var/tmp/bulk.json
 ```
 
-- Order: Vulcan sticky-disk sources (non-fork volumes of the Vulcan orgs), then Kortix drive-mode
-  volumes. `--include` adds `vulcan_fork`, `kortix_other`, `other`; nothing else is touched. Within a class
+- Order: CI-runner sticky-disk sources (non-fork volumes of the CI-runner orgs), then Kortix drive-mode
+  volumes. `--include` adds `ci_fork`, `kortix_other`, `other`; nothing else is touched. Within a class
   the smallest volumes go first.
 - Eligible: still format 1, head durable, no writer or node replica (parked and lost rows are fine),
   not a root disk (unless `--allow-root`), no conversion in flight, not aborted in the last 24 h, fewer

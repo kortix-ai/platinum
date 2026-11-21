@@ -52,7 +52,7 @@ test('the create handler marks its phases in order and logs before it waits', ()
   };
   const order = [
     'const timing = createPhaseClock();',
-    // pre, split by what it waits on (Kortix creates: pre p50 715 ms against 49 ms for VULCAN)
+    // pre, split by what it waits on (Kortix creates: pre p50 715 ms against 49 ms for the CI-runner org)
     "timing.mark('p_request');",
     "timing.mark('p_body');",
     "timing.mark('p_template');",

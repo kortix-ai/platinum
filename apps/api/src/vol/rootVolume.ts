@@ -370,7 +370,7 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   // so the same refusal wins; a refusal throws, and the caller's rollback undoes
   // the ownership writes queued behind the checks. Prod 2026-10-30: this was
   // 6-7 round trips in a row inside every create with a mount (w_single_writer
-  // p50 67 ms on VULCAN's creates, 84 ms on Kortix's). Each statement is
+  // p50 67 ms on the CI runners' creates, 84 ms on Kortix's). Each statement is
   // started once (startQuery): a drizzle query awaited after its .catch() ran
   // again, alone, so every check and lock went out two or three times and the
   // batch still cost 8 round trips for a root volume and two mounts.

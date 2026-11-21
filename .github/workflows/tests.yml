@@ -114,6 +114,13 @@ jobs:
       go_digest: ${{ steps.plan.outputs.go_digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Warns on the lines a PR adds; never fails, so it cannot block anyone.
+      - name: retired product names (warning only)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          git fetch -q --depth=1 origin "$GITHUB_BASE_REF" || exit 0
+          bash infra/ci/retired-names.sh "origin/$GITHUB_BASE_REF"
       - name: plan the lanes
         id: plan
         env:
