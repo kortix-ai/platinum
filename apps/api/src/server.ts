@@ -394,18 +394,18 @@ app.use('*', async (c: any, next: any) => {
   try { await next(); } finally { inFlight--; }
 });
 
-// Error-contract guarantee. Registered before auth/routes so it wraps every
-// handler: any 4xx/5xx JSON {error} response that escaped without a `code`
-// gets a stable status-derived one injected here. This is the STRUCTURAL fix
-// for the contract drifting (242 hand-written error sites, code on ~15) — the
-// envelope can no longer depend on each author remembering. Explicit semantic
-// codes (err()/ErrorCodes) pass through untouched. See src/apiError.ts.
 // The volume S3 API (api/volumeS3.ts): each volume a bucket, on a host named
 // s3.<domain> or under /v1/s3 on this one. Ahead of every route, because on
 // its own host every path is a bucket; it answers in S3's XML, so ahead of
 // ensureErrorCode's JSON envelope too. SigV4 is its authentication.
 app.use('*', volumeS3Front((req) => app.fetch(req)));
 
+// Error-contract guarantee. Registered before auth/routes so it wraps every
+// handler: any 4xx/5xx JSON {error} response that escaped without a `code`
+// gets a stable status-derived one injected here. This is the STRUCTURAL fix
+// for the contract drifting (242 hand-written error sites, code on ~15) — the
+// envelope can no longer depend on each author remembering. Explicit semantic
+// codes (err()/ErrorCodes) pass through untouched. See src/apiError.ts.
 app.use('*', ensureErrorCode);
 
 // Global JSON error envelope. Without this, an uncaught throw inside a handler
