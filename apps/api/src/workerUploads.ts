@@ -136,31 +136,38 @@ export function workerUploadsClient(cfg: S3Cfg): UploadsClient {
 export async function sweepUploads(client: UploadsClient, prefix: string, abortBefore: number, group: (key: string) => string | null): Promise<UploadSweep> {
   const out: UploadSweep = { uploads: 0, aborted: 0, failed: 0, bytes: new Map() };
   let marker: { key: string; uploadId: string } | undefined;
+  // SWEEP_CONCURRENCY at a time, not one: an empty upload is free to start, and
+  // one ListParts round trip each (~50 ms) put a million of them 14 h in front
+  // of every org's measurement, which runs after the sweep (2026-11-18 review).
+  const one = async (u: WorkerUpload) => {
+    // The provider is asked for this prefix only; never act on a key outside it.
+    const g = u.key.startsWith(prefix) ? group(u.key) : null;
+    if (g === null) return;
+    out.uploads++;
+    try {
+      // An unreadable start time is kept (and measured) unless everything
+      // goes: aborting on a date we cannot read could end a live upload on
+      // every pass, where keeping it only costs its bytes, which are billed.
+      const old = Number.isFinite(u.initiated) ? u.initiated < abortBefore : abortBefore === Infinity;
+      if (old) {
+        await client.abort(u.key, u.uploadId);
+        out.aborted++;
+      } else {
+        const n = await client.partBytes(u.key, u.uploadId);
+        out.bytes.set(g, (out.bytes.get(g) ?? 0) + n);
+      }
+    } catch (e: any) {
+      out.failed++;
+      console.warn(`[worker-uploads] ${u.key} upload ${u.uploadId.slice(0, 16)}: ${e?.message ?? e}`);
+    }
+  };
   do {
     const page = await client.list(prefix, marker);
-    for (const u of page.uploads) {
-      // The provider is asked for this prefix only; never act on a key outside it.
-      const g = u.key.startsWith(prefix) ? group(u.key) : null;
-      if (g === null) continue;
-      out.uploads++;
-      try {
-        // An unreadable start time is kept (and measured) unless everything
-        // goes: aborting on a date we cannot read could end a live upload on
-        // every pass, where keeping it only costs its bytes, which are billed.
-        const old = Number.isFinite(u.initiated) ? u.initiated < abortBefore : abortBefore === Infinity;
-        if (old) {
-          await client.abort(u.key, u.uploadId);
-          out.aborted++;
-        } else {
-          const n = await client.partBytes(u.key, u.uploadId);
-          out.bytes.set(g, (out.bytes.get(g) ?? 0) + n);
-        }
-      } catch (e: any) {
-        out.failed++;
-        console.warn(`[worker-uploads] ${u.key} upload ${u.uploadId.slice(0, 16)}: ${e?.message ?? e}`);
-      }
+    for (let i = 0; i < page.uploads.length; i += SWEEP_CONCURRENCY) {
+      await Promise.all(page.uploads.slice(i, i + SWEEP_CONCURRENCY).map(one));
     }
     marker = page.next;
   } while (marker);
   return out;
 }
+const SWEEP_CONCURRENCY = 16;

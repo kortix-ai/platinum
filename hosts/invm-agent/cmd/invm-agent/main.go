@@ -63,6 +63,11 @@ type req struct {
 	Size    int64  `json:"size,omitempty"`
 	Mode    uint32 `json:"mode,omitempty"`
 	Recurse bool   `json:"recurse,omitempty"`
+	// write_file / replace_file: SetMode applies Mode to the file exactly
+	// (fchmod, so no umask, and an existing file takes it too). Without it Mode
+	// is only the mode a NEW file is created with, as it always was: an
+	// overwrite keeps the file's mode. Absent from every older caller.
+	SetMode bool `json:"set_mode,omitempty"`
 	// ranged read_file (OPTIONAL). Both absent/0 → whole-file read, byte-for-byte
 	// unchanged. Offset = start byte; Limit = max bytes to stream (>0 to range).
 	Offset int64 `json:"offset,omitempty"`
@@ -164,6 +169,13 @@ type resp struct {
 	// saw a partial file. omitempty keeps every other reply byte-for-byte what
 	// it has always been — write_file must never grow this key.
 	Atomic bool `json:"atomic,omitempty"`
+	// write_file / replace_file: the permission bits (with setuid, setgid and
+	// sticky) the written file has, read back from it after the write. Mode
+	// above is what was ASKED for, which is not what an overwrite without
+	// set_mode leaves (prod 2026-11-16: PUT mode=0755 onto a 0644 file answered
+	// "755" and left 644). A pointer so 0000 is sent; absent from an agent that
+	// predates it, which is how the CP knows to read the mode back itself.
+	FileMode *uint32 `json:"file_mode,omitempty"`
 	// ranged read_file: Returned = bytes actually streamed after this ack (Size
 	// stays the FULL file size). Both omitted on a whole-file read, so that ack
 	// is byte-for-byte identical to before — the reader falls back to Size there.
@@ -1214,11 +1226,50 @@ func handleWriteFile(c net.Conn, r req) {
 			return
 		}
 	}
+	// O_CREATE's mode only reaches a file this open created; an overwrite
+	// keeps the old mode. Applied after the bytes, so a refused chmod cannot
+	// leave a truncated file behind it.
+	got, err := writtenFileMode(f, r.Path, r.SetMode, r.Mode)
+	if err != nil {
+		f.Close()
+		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+		return
+	}
 	if err := f.Close(); err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
-	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode)})
+	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode), FileMode: &got})
+}
+
+// writtenFileMode applies `mode` to an open file when `set` (fchmod: the exact
+// bits, setuid/setgid/sticky included, with no umask) and returns the bits the
+// file then has. Called on the open descriptor, so it is the file just written
+// even when the name is a symlink or was renamed meanwhile.
+func writtenFileMode(f *os.File, path string, set bool, mode uint32) (uint32, error) {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var st syscall.Stat_t
+	var opErr error
+	if err := rc.Control(func(fd uintptr) {
+		if set {
+			if e := syscall.Fchmod(int(fd), mode&0o7777); e != nil {
+				opErr = &os.PathError{Op: "chmod", Path: path, Err: e}
+				return
+			}
+		}
+		if e := syscall.Fstat(int(fd), &st); e != nil {
+			opErr = &os.PathError{Op: "stat", Path: path, Err: e}
+		}
+	}); err != nil {
+		return 0, err
+	}
+	if opErr != nil {
+		return 0, opErr
+	}
+	return st.Mode & 0o7777, nil
 }
 
 // replaceTempName — the name replace_file writes into before the rename.
@@ -1277,8 +1328,8 @@ const replaceTempAttempts = 8
 //   - hard links to the old inode keep the OLD bytes; write_file updates every
 //     link, because it keeps writing the same inode.
 //   - ownership and permissions of the old file are NOT inherited: the new file
-//     is created fresh with the requested mode (0644 by default) and this
-//     agent's uid/gid.
+//     is created fresh with the requested mode (0644 by default, less the
+//     umask; exactly the requested mode with set_mode) and this agent's uid/gid.
 //   - anything holding an open fd on the old file keeps reading the old bytes
 //     forever, since it is now an unlinked inode rather than a truncated one.
 //   - a directory at `path` is an error (EISDIR) — write_file also fails there,
@@ -1381,6 +1432,15 @@ func handleReplaceFile(c net.Conn, r req) {
 			return
 		}
 	}
+	// The mode, on the temp file before it is published: a refused chmod
+	// leaves the target untouched like every other failure here.
+	got, err := writtenFileMode(tmp, r.Path, r.SetMode, r.Mode)
+	if err != nil {
+		tmp.Close()
+		_ = at.remove(tmpPath)
+		fail(err)
+		return
+	}
 	// fsync BEFORE the rename, not after: the rename is what publishes the
 	// bytes, so the winner has to be durable before it becomes visible. The
 	// other order can leave a renamed file full of zeroes after a crash.
@@ -1400,7 +1460,7 @@ func handleReplaceFile(c net.Conn, r req) {
 		fail(err)
 		return
 	}
-	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode), Atomic: true})
+	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode), Atomic: true, FileMode: &got})
 }
 
 func doStatFile(path string) resp {

@@ -263,6 +263,50 @@ dbTest('an org switched off from cells boots none, as create', async () => {
   }
 });
 
+dbTest('an org switched off from cells does not /start or /resume a stopped one either; the edge is refused at once', async () => {
+  // 2026-11-18 review: only create and recreate asked, so /start and the edge's
+  // auto-resume brought a stopped cell back with a fresh host storage identity.
+  const asHost = new Hono<{ Variables: { auth: any } }>();
+  asHost.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId: HOME, orgId: OWN, apiKeyId: null }); await next(); });
+  asHost.route('/v1/sandboxes', sandboxesRoute);
+  await setConfig(K.CELL_RUNTIME, false, 'sandboxes.cell-recreate.int.test');
+  try {
+    for (const [who, a, path, want] of [
+      ['owner', app, 'start', 501], ['owner', app, 'resume', 501], ['edge', asHost, 'resume', 403],
+    ] as const) {
+      const res = await a.request(`/v1/sandboxes/${SMALL}/${path}`, { method: 'POST' });
+      expect(res.status, `${who} /${path}`).toBe(want);
+      expect((await res.json() as any).code, `${who} /${path}`).toBe('runtime_not_enabled');
+    }
+    const [row] = await pg!`SELECT state FROM sandboxes WHERE id = ${SMALL}`;
+    expect(row.state).toBe('stopped');
+    expect(await pg!`SELECT 1 FROM host_commands WHERE sandbox_id = ${SMALL} AND op IN ('sandbox.start', 'sandbox.create')`).toHaveLength(0);
+    // A microVM of the same org is not a cell: its start is not this switch's business.
+    const vm = await app.request(`/v1/sandboxes/${VM}/start`, { method: 'POST' });
+    expect((await vm.json() as any).code).not.toBe('runtime_not_enabled');
+  } finally {
+    await setConfig(K.CELL_RUNTIME, true, 'sandboxes.cell-recreate.int.test');
+  }
+});
+
+dbTest('a cell\'s env is celld\'s configuration: a sandboxes-scoped key cannot change it, a microVM\'s it can', async () => {
+  const scoped = new Hono<{ Variables: { auth: any } }>();
+  scoped.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, apiKeyId: 'key_scoped', userId: 'u_cell_recreate', scopes: ['sandboxes:write'] }); await next(); });
+  scoped.route('/v1/sandboxes', sandboxesRoute);
+  const patch = (a: typeof app, id: string, env: Record<string, string | null>) =>
+    a.request(`/v1/sandboxes/${id}/env`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ env }) });
+  const res = await patch(scoped, SMALL, { CELLD_OTEL: 'https://collector.example' });
+  expect(res.status).toBe(403);
+  expect((await res.json() as any).code).toBe('insufficient_scope');
+  const [row] = await pg!`SELECT env_vars FROM sandboxes WHERE id = ${SMALL}`;
+  expect(row.env_vars.CELLD_OTEL).toBeUndefined();
+  expect((await patch(scoped, VM, { SOME_FLAG: '1' })).status).toBeLessThan(300);
+  // celld's internal listener port is the platform's: refused even with full access.
+  const moved = await patch(app, SMALL, { CELLD_INT_BASE_PORT: '9000' });
+  expect(moved.status).toBe(409);
+  expect((await moved.json() as any).code).toBe('runtime_manages_storage');
+});
+
 dbTest('another org\'s cell is not found', async () => {
   const theirs = await makeSandbox(pg!, { orgId: OWN, templateId: OLD, hostId: HOME }, { state: 'stopped', runtime: 'cell' });
   await pg!`UPDATE sandboxes SET worker = 'theirs' WHERE id = ${theirs}`;

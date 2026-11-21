@@ -689,6 +689,16 @@ func volLogNote(mountID string, recs map[string]volLogRec) {
 	volLogNoteRecs(mountID, recs)
 }
 
+// volLogNoteRelabels records relabelled copies: recs as volLogNote, and
+// the stream's table relabels each copy it holds as the stream version
+// streamVid names (volSeqHostRelabeled) instead of dropping it.
+func volLogNoteRelabels(mountID string, recs map[string]volLogRec, streamVid map[string]string) {
+	for p, r := range recs {
+		volSeqHostRelabeled(mountID, p, r.vid, streamVid[p])
+	}
+	volLogNoteRecs(mountID, recs)
+}
+
 // volLogNoteRecs keeps the records (volLogNote without telling the stream).
 func volLogNoteRecs(mountID string, recs map[string]volLogRec) {
 	if len(recs) == 0 {

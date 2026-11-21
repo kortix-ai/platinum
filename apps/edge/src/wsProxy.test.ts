@@ -37,11 +37,16 @@ test('edge server prepares the guest leg before it upgrades the client — tcp t
   const upgrades = [...source.matchAll(/srv\.upgrade\(req, \{/g)].map((m) => m.index!);
   expect(upgrades.length).toBe(2);
   const tcp = source.indexOf('await prepareTcpTunnel');
-  const ws = source.indexOf('await prepareWsProxy');
+  const ws = source.indexOf('prepareWsProxy({');
   expect(tcp).toBeGreaterThan(-1);
   expect(tcp).toBeLessThan(upgrades[0]!);
   expect(ws).toBeGreaterThan(upgrades[0]!);
   expect(ws).toBeLessThan(upgrades[1]!);
+  // Every WebSocket guest leg is awaited before that upgrade, including the
+  // one re-dialled after a stale route (staleRoute.ts).
+  const branch = source.slice(upgrades[0]!, upgrades[1]!);
+  expect(branch.match(/prepared = await prepareTo\(/g)?.length).toBe(2);
+  expect(branch).toContain('prepared = out.value;');
 });
 
 test('frames sent before the upstream is open are delivered in order once it opens, and echoes come back to the client', async () => {
@@ -67,7 +72,17 @@ test('a client that leaves while the upstream is still connecting leaves nothing
   const before = { ...seen };
   const ws = client('/ok'); h.open(ws); h.close(ws, 1001, 'gone early'); await settle();
   expect(seen.open - before.open).toBe(seen.closed - before.closed);
-  expect(ws.data.upstream!.readyState).toBeGreaterThanOrEqual(WebSocket.CLOSING);
+  // The guest leg that finished connecting after the client left was closed, never attached.
+  expect(ws.data.upstream).toBeUndefined();
+  expect(seen.closeCodes.at(-1)).toBe(1001);
+});
+
+test('every way a connection ends releases its admission slot exactly once', async () => {
+  let released = 0;
+  const ws = client('/ok'); ws.data.release = () => { released++; };
+  h.open(ws); await settle();
+  h.close(ws, 1000, 'done'); h.close(ws, 1000, 'again');
+  expect(released).toBe(1);
 });
 
 test("the guest's close code reaches the client — 4001 stays 4001, a normal close stays 1000", async () => {

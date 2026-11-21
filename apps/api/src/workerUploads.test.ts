@@ -134,3 +134,24 @@ test('a failed abort or part listing is counted and left for the next pass; a fa
   expect(s.live).toHaveLength(3);
   await expect(sweepUploads(store([], { failList: true }).client, 'orgs/', 0, folder)).rejects.toThrow(/SlowDown/);
 });
+
+test('the sweep asks about up to 16 uploads at once, not one at a time', async () => {
+  // 2026-11-18 review: an empty upload is free to start, and one ListParts each,
+  // in series, put a million of them hours in front of every org's measurement.
+  const uploads = Array.from({ length: 40 }, (_, i) => ({ key: `orgs/o1/workers/w1/k${i}`, uploadId: `u${i}`, initiated: NOW, bytes: 2 }));
+  let inFlight = 0, peak = 0;
+  const client: UploadsClient = {
+    async list() { return { uploads: uploads.map(({ key, uploadId, initiated }) => ({ key, uploadId, initiated })) }; },
+    async partBytes() {
+      peak = Math.max(peak, ++inFlight);
+      await Bun.sleep(5);
+      inFlight--;
+      return 2;
+    },
+    async abort() { throw new Error('nothing here is old enough to abort'); },
+  };
+  const r = await sweepUploads(client, 'orgs/', NOW - WORKER_UPLOAD_ABORT_MS, folder);
+  expect(r).toMatchObject({ uploads: 40, aborted: 0, failed: 0 });
+  expect(r.bytes.get('o1/w1')).toBe(80);
+  expect(peak).toBe(16);
+});

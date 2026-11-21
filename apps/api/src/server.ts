@@ -23,7 +23,7 @@ import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from
 import { installRegionBlock } from './installRegion';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
-import { pathToResource, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
+import { pathToResource, regionListAllowed, REGION_PLACED_RESOURCES, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
@@ -78,6 +78,7 @@ import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
+import { runnersRoute } from './api/runners';
 import { startAppDeployReaper } from './apps/rollout';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -102,6 +103,7 @@ import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry'
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
 import { startUsageExport, startBacklogSampler, drainUsageExport, usageExportDiagnostics } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
+import { runnersWebhookHandler } from './api/runnersWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
@@ -113,7 +115,7 @@ import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
-import { getStatus, renderStatusHtml, startStatusSampler, statusWarm, warmStatusCaches } from './status';
+import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
@@ -147,9 +149,11 @@ import { handleMcpHttp } from './mcpHttp';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import {
   matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
-  resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
+  resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream, drainSandboxProxy,
+  prepareSandboxProxyUpstream, abandonSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
+import { PREVIEW_WS_SERVE_LIMITS } from '../../edge/src/guestWebSocket';
 import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
 import { cachedProbe } from './probeCache';
@@ -1798,6 +1802,10 @@ app.all('/mcp', (c: any) => handleMcpHttp(c.req.raw));
 // past it; raw-body routes never call c.req.json() and are untouched.
 app.use('/v1/*', jsonBodyCap());
 app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
+// Runner GitHub App webhook — PUBLIC like Stripe's: GitHub signs the raw body
+// (X-Hub-Signature-256), verified in the handler. 503 until
+// runners.github_app_webhook_secret is set.
+app.post('/v1/runners/webhook/github', runnersWebhookHandler);
 
 // EXPERIMENTAL apps git push-to-deploy — PUBLIC, registered BEFORE the /v1/*
 // authMiddleware (same pattern as Stripe). GitHub authenticates via the
@@ -2046,6 +2054,16 @@ app.use('/v1/*', async (c: any, next: any) => {
   // Only an OAuth '*' reaches here on an excluded resource (carved out of the
   // fast-path above); the exclusion list makes scopeAllows deny it.
   const starExcept = auth.oauth ? OAUTH_EXCLUDED_SCOPE_RESOURCES : undefined;
+  // The region list is for any key that can place something in a region
+  // (scopes.ts regionListAllowed), not for '*' alone.
+  if ((method === 'GET' || method === 'HEAD') && path === '/v1/regions') {
+    if (regionListAllowed(auth.scopes, starExcept)) return next();
+    return c.json({
+      error: `listing regions needs read on one of ${REGION_PLACED_RESOURCES.join(', ')} — this API key's scopes are [${auth.scopes.join(', ')}]`,
+      code: 'insufficient_scope',
+      required: 'sandboxes:read',
+    }, 403);
+  }
   if (resource && scopeAllows(auth.scopes, resource, action, starExcept)) {
     // Object-level confinement for `sandbox:<id>` keys. scopeAllows above only
     // answered "may this key touch the sandboxes route group"; this answers "may
@@ -2161,6 +2179,9 @@ app.route('/v1/apps', appsRoute);
 app.use('/v1/browsers', browsersGate);
 app.use('/v1/browsers/*', browsersGate);
 app.route('/v1/browsers', browsersRoute);
+// Runners: GitHub Actions jobs on sandboxes. No flag: the namespace answers 503
+// (all but the label catalog) until the runner GitHub App is configured.
+app.route('/v1/runners', runnersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
 app.use('/v1/inference', inferenceGate);
@@ -3437,6 +3458,9 @@ regionLeader.runAsLeader(() => {
   // transaction (db/zombieBackends.ts, the 2026-10-31 hosts-lock incident).
   void import('./db/zombieBackends').then(({ startZombieBackendReaper }) => startZombieBackendReaper(dbControl));
   startHostReachabilityProbe();
+  // Watch the other regions' CPs from outside: a region's own alerting runs on
+  // its CP and cannot report that CP's absence (peerRegionWatch.ts, us-east 2026-11-19).
+  void import('./peerRegionWatch').then(({ startPeerRegionWatch }) => startPeerRegionWatch());
   // Metering is regional: the sampler reads this region's sandboxes and
   // hosts, the status sampler this region's components, CAS GC this region's
   // bucket, the usage exporter this region's outbox. Each region runs its own;
@@ -3664,9 +3688,14 @@ const server = Bun.serve(scopeServe({
           // rewritten Host (and the stamped x-pt-peer-ip).
           const r = await resolveSandboxWebSocketUpgrade(mappedReq);
           if (r.kind === 'response') return r.response;
+          // The edge leg first, so the 101 names the guest's subprotocol and an
+          // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
+          const up = await prepareSandboxProxyUpstream(r.data, req.signal);
+          if (!up.ok) { r.data.release?.(); return up.response; }
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the preview/terminal upgrades use. Runtime accepts arbitrary object.
-          const ok = srv.upgrade(req, { data: r.data as any });
+          const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
+          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
@@ -3696,9 +3725,14 @@ const server = Bun.serve(scopeServe({
           // can still use reqWithPeer to see the stamped x-pt-peer-ip.
           const r = await resolveSandboxWebSocketUpgrade(reqWithPeer);
           if (r.kind === 'response') return r.response;
+          // The edge leg first, so the 101 names the guest's subprotocol and an
+          // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
+          const up = await prepareSandboxProxyUpstream(r.data, req.signal);
+          if (!up.ok) { r.data.release?.(); return up.response; }
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the terminal upgrade below uses. Runtime accepts arbitrary object.
-          const ok = srv.upgrade(req, { data: r.data as any });
+          const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
+          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
@@ -3813,6 +3847,10 @@ const server = Bun.serve(scopeServe({
     return app.fetch(reqWithPeer, srv);
   }),
   websocket: {
+    // One config for every socket this server upgrades: the preview relay's
+    // client message size (Bun's 16 MiB) and send buffer, made explicit
+    // (guestWebSocket.ts says why).
+    ...PREVIEW_WS_SERVE_LIMITS,
     async open(ws) {
       liveWS.add(ws);
       // Sandbox-proxy WS tunnel (preview URLs): delegate the whole flow to
@@ -4008,6 +4046,12 @@ const server = Bun.serve(scopeServe({
         } catch {}
       }
     },
+    // The browser drained what Bun.serve was holding for it: a preview tunnel
+    // resumes reading its edge leg, which it paused when the browser fell
+    // behind (sandboxProxy.ts). Terminals keep their own flow control.
+    drain(ws) {
+      if ((ws.data as any)?.kind === 'sandbox-proxy') drainSandboxProxy(ws as any);
+    },
     close(ws, code, reason) {
       liveWS.delete(ws);
       // The terminal's long-held slot (upgradeUnderHold). Idempotent, and a
@@ -4195,6 +4239,8 @@ async function gracefulShutdown(signal: string) {
   try { workerStorageServer?.stop(); } catch {}
   // Same for raw TCP exposures: the new colour already holds every port.
   try { stopTcpIngress(); } catch {}
+  // A status sample taken from here on would read this process's own teardown as an outage (status.ts).
+  stopStatusSampler();
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
   // The block sweep stops at its next progress check, alongside the drain:

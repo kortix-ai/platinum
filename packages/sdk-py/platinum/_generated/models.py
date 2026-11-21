@@ -11,10 +11,11 @@ from pydantic import AwareDatetime, BaseModel, Field, RootModel, conint
 
 class Status(Enum):
     """
-    Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.
+    Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
     """
     starting = 'starting'
     running = 'running'
+    unresponsive = 'unresponsive'
     pausing = 'pausing'
     paused = 'paused'
     resuming = 'resuming'
@@ -25,7 +26,7 @@ class Status(Enum):
 class Browser(BaseModel):
     id: str = Field(..., description='brw_<ulid>')
     name: str | None
-    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.')
+    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.')
     sandbox_id: str | None
     region: str | None
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
@@ -42,6 +43,55 @@ class BrowserCdpUrl(BaseModel):
 class BrowserWithCdpUrl(Browser):
     cdp_url: str
     cdp_url_expires_at: str
+
+
+class BrowserProfile(BaseModel):
+    """
+    A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values.
+    """
+    id: str = Field(..., description='bpf_<ulid>')
+    name: str
+    cookie_count: int
+    origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
+    state_bytes: int = Field(..., description='Size of the stored state JSON.')
+    saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
+    created_at: str
+    updated_at: str
+
+
+class SameSite(Enum):
+    Strict = 'Strict'
+    Lax = 'Lax'
+    None_ = 'None'
+
+
+class Cookie(BaseModel):
+    name: str
+    value: str
+    domain: str
+    path: str | None = None
+    expires: float | None = Field(None, description='Unix seconds; -1 = a session cookie.')
+    httpOnly: bool | None = None
+    secure: bool | None = None
+    sameSite: SameSite | None = None
+
+
+class LocalStorageItem(BaseModel):
+    name: str
+    value: str
+
+
+class Origin(BaseModel):
+    origin: str = Field(..., description='e.g. https://example.com')
+    localStorage: list[LocalStorageItem]
+
+
+class BrowserStorageState(BaseModel):
+    """
+    Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only.
+    """
+    cookies: list[Cookie] | None = None
+    origins: list[Origin] | None = None
 
 
 class Object(Enum):

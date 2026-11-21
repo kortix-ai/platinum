@@ -53,7 +53,7 @@ You can also mint from the dashboard → [API keys](https://platinum.dev/dashboa
 const key = await client.request("POST", "/v1/auth/api-keys", {
   name: "ci-bot",
   scopes: ["sandboxes:*"],
-  expires_at: "2026-10-15T00:00:00Z",
+  expires_at: "2027-06-30T00:00:00Z",
 });
 ```
 
@@ -61,7 +61,7 @@ const key = await client.request("POST", "/v1/auth/api-keys", {
 key = client.request("POST", "/v1/auth/api-keys", json={
     "name": "ci-bot",
     "scopes": ["sandboxes:*"],
-    "expires_at": "2026-10-15T00:00:00Z",
+    "expires_at": "2027-06-30T00:00:00Z",
 })
 ```
 
@@ -73,7 +73,7 @@ pt key create --name ci-bot --scope "sandboxes:*" --expires-in 90
 curl -X POST $PT_API_URL/v1/auth/api-keys \
   -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{ "name": "ci-bot", "scopes": ["sandboxes:*"], "expires_at": "2026-10-15T00:00:00Z" }'
+  -d '{ "name": "ci-bot", "scopes": ["sandboxes:*"], "expires_at": "2027-06-30T00:00:00Z" }'
 ```
 
 | Field | Rules |
@@ -82,11 +82,11 @@ curl -X POST $PT_API_URL/v1/auth/api-keys \
 | `scopes` | optional `string[]`, defaults to `["*"]` |
 | `expires_at` | optional ISO 8601, must be in the future; omit for a key that never expires |
 
-For local dev, `pt login` mints a key and stores it in your OS keychain. In CI, set `PLATINUM_API_KEY` to override it.
+For local dev, `pt login` mints a key and stores it in `~/.config/platinum/credentials`, readable only by you. In CI, set `PLATINUM_API_KEY` to override it.
 
 ## Scope a key
 
-Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard sessions are unscoped. Six resources are scopeable, each matching its `/v1/<resource>` route group:
+Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard sessions are unscoped. Seven resources are scopeable, each matching its `/v1/<resource>` route group:
 
 | Resource | Covers | Actions |
 |---|---|---|
@@ -96,6 +96,7 @@ Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard
 | `apps` | Long-running deployments | `read`, `write` |
 | `secrets` | Organization secrets the egress proxy injects — [secrets](secrets.md) | `read`, `write`, `use` |
 | `inference` | Model inference — [inference](inference.md). `read` lists models and usage; `write` sends completions | `read`, `write` |
+| `browsers` | Headless Chromium driven over CDP — [browsers](browsers.md) | `read`, `write` |
 
 | Scope token | Grants |
 |---|---|
@@ -104,7 +105,7 @@ Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard
 | `<resource>:write` | Write, implies read |
 | `secrets:use` | Bind a secret to a sandbox |
 
-`<resource>` and `<resource>:*` grant every action the resource lists. For `secrets` that includes `use`. Account-level routes — auth, billing, org, audit, key management — require `*`. The one exception is `GET /v1/auth/me`.
+`<resource>` and `<resource>:*` grant every action the resource lists. For `secrets` that includes `use`. Account-level routes — auth, billing, org, audit, key management — require `*`. Three exceptions: any key may call `GET /v1/auth/me`; a key with read on `sandboxes`, `templates`, `apps` or `browsers` may call `GET /v1/regions`; and a key with read on `sandboxes` may call `GET /v1/runtimes`, `GET /v1/capacity` and `GET /v1/gpu/capacity`.
 
 A token naming an action its resource does not list is rejected at mint. `sandboxes:use` is an error.
 

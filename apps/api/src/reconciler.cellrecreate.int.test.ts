@@ -16,14 +16,20 @@
 // The fleet host here is pushed above the new-placement RAM reserve, so a free
 // placement would pick the other host: only the pin keeps the cell with its
 // fleet. A second, lone Worker has no live sibling and is placed freely.
+//
+// And only an org with the cell runtime gets its cells back (2026-11-18 review):
+// every other path that boots a cell asks cellRuntimeEnabled, this one did not,
+// so a host loss booted the cells of an org whose Workers had been turned off.
 import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
+import { patchOrgOverride } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '', DEAD = '', FLEET = '', OTHER = '', SIBLING = '', REAPED = '', LONE = '';
 let RETIRED_TPL = '', RUNNER = '', ON_RETIRED = '';
+let OFF_ORG = '', OFF_CELL = '';
 const REAPED_ENV = { SHOP_API_URL: 'https://shop.example/api', SHOP_MODE: 'live' };
 
 const readyHost = (id: string, ramTotal: number, ramAllocated: number) => pg!`
@@ -41,6 +47,9 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   ORG = await makeOrg(pg);
+  OFF_ORG = await makeOrg(pg);
+  await patchOrgOverride(ORG, { set: { cell: true } }, 'reconciler.cellrecreate.int');
+  await patchOrgOverride(OFF_ORG, { set: { cell: false } }, 'reconciler.cellrecreate.int');
   DEAD = await makeHost(pg, { state: 'dead', region: 'fr-par' });
   FLEET = await makeHost(pg, { state: 'ready', region: 'fr-par' });
   OTHER = await makeHost(pg, { state: 'ready', region: 'fr-par' });
@@ -70,16 +79,23 @@ beforeAll(async () => {
            total_size_bytes = 2147483648 WHERE id = ${RUNNER}`;
   ON_RETIRED = await makeSandbox(pg, { orgId: ORG, templateId: RETIRED_TPL, hostId: DEAD }, { runtime: 'cell' });
   await reap(ON_RETIRED, 'retired');
+
+  // A reaped cell of an org whose Workers are off: it must stay down.
+  OFF_CELL = await makeSandbox(pg, { orgId: OFF_ORG, templateId: TPL, hostId: DEAD }, { runtime: 'cell' });
+  await reap(OFF_CELL, 'revoked');
 });
 
 afterAll(async () => {
   if (!pg) return;
-  await pg`DELETE FROM host_commands WHERE sandbox_id IN (${SIBLING}, ${REAPED}, ${LONE}, ${ON_RETIRED})`.catch(() => {});
-  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (${SIBLING}, ${REAPED}, ${LONE}, ${ON_RETIRED})`.catch(() => {});
-  await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`.catch(() => {});
+  await pg`DELETE FROM host_commands WHERE sandbox_id IN (${SIBLING}, ${REAPED}, ${LONE}, ${ON_RETIRED}, ${OFF_CELL})`.catch(() => {});
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (${SIBLING}, ${REAPED}, ${LONE}, ${ON_RETIRED}, ${OFF_CELL})`.catch(() => {});
+  await pg`DELETE FROM sandboxes WHERE org_id IN (${ORG}, ${OFF_ORG})`.catch(() => {});
+  await patchOrgOverride(ORG, { unset: ['cell'] }, 'reconciler.cellrecreate.int').catch(() => {});
+  await patchOrgOverride(OFF_ORG, { unset: ['cell'] }, 'reconciler.cellrecreate.int').catch(() => {});
   await pg`DELETE FROM templates WHERE id IN (${TPL}, ${RETIRED_TPL}, ${RUNNER})`.catch(() => {});
   await pg`DELETE FROM hosts WHERE id IN (${DEAD}, ${FLEET}, ${OTHER})`.catch(() => {});
   await cleanupOrg(pg, ORG).catch(() => {});
+  await cleanupOrg(pg, OFF_ORG).catch(() => {});
   await pg.end();
 });
 
@@ -136,4 +152,24 @@ dbTest('a recreated cell boots with its own env, delivered from its row', async 
   const [delivered] = await attachEnvByRef([{ sandbox_id: REAPED, payload: cmd!.payload }]);
   expect(delivered.payload.envVars).toEqual(REAPED_ENV);
   expect(delivered.payload[ENV_BY_REF_KEY]).toBeUndefined();
+});
+
+dbTest('a reaped cell of an org without the cell runtime stays down: no boot, no host command', async () => {
+  // The first test ran the pass. Run it again: a second pass must not change that either.
+  const { recreateHostManagedReaped } = await import('./reconciler');
+  await recreateHostManagedReaped();
+  const [row] = await pg!`SELECT state, host_id, metadata->>'autoRestoredAt' AS restored FROM sandboxes WHERE id = ${OFF_CELL}`;
+  expect(row.state).toBe('failed-start');
+  expect(row.host_id).toBe(DEAD);
+  expect(row.restored, 'not fenced as restored: turned back on, the next pass recreates it').toBeNull();
+  expect(await createCommand(OFF_CELL)).toBeUndefined();
+});
+
+dbTest('turned back on within the reap window, the next pass recreates it', async () => {
+  await patchOrgOverride(OFF_ORG, { set: { cell: true } }, 'reconciler.cellrecreate.int');
+  const { recreateHostManagedReaped } = await import('./reconciler');
+  await recreateHostManagedReaped();
+  const [row] = await pg!`SELECT state FROM sandboxes WHERE id = ${OFF_CELL}`;
+  expect(row.state).toBe('provisioning');
+  expect((await createCommand(OFF_CELL))?.payload?.orgId).toBe(OFF_ORG);
 });

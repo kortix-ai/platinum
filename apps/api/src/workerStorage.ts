@@ -217,11 +217,42 @@ export function scopeWorkerPrefix(root: string, raw: string): string {
 }
 
 
-/** Refused outright: each reaches something the path fence cannot see (see cell_s3_forward.go). */
+/**
+ * Refused outright: each reaches something the path fence cannot see (see cell_s3_forward.go).
+ * The object-lock headers would put a retention or legal hold on an object in a
+ * bucket every org shares, past the Worker's and the org's deletion.
+ */
 const FORBIDDEN_REQUEST_HEADERS = new Set([
   'x-amz-copy-source', 'x-amz-acl', 'x-amz-grant-read', 'x-amz-grant-write',
   'x-amz-grant-read-acp', 'x-amz-grant-write-acp', 'x-amz-grant-full-control',
+  'x-amz-object-lock-mode', 'x-amz-object-lock-retain-until-date', 'x-amz-object-lock-legal-hold',
+  'x-amz-bypass-governance-retention',
 ]);
+
+/**
+ * Every query parameter forwarded: the host gateway's list, rule for rule
+ * (cell_s3_forward.go cellS3AllowedQuery). An object get/put/list/delete and a
+ * multipart upload need nothing else. Every other name is an S3 sub-resource,
+ * and several are dangerous on a shared bucket: `PUT k?acl` makes an object
+ * public, `?retention` / `?legal-hold` lock it against deletion, `?tagging`
+ * writes tags, and a GET of the bucket's `?policy` / `?acl` / `?lifecycle` /
+ * `?cors` reads configuration that belongs to no tenant. 2026-11-18 review:
+ * this gateway checked the method only, and forwarded all of them.
+ */
+const ALLOWED_QUERY = new Set([
+  'list-type', 'prefix', 'delimiter', 'continuation-token', 'start-after', 'max-keys', 'encoding-type', 'fetch-owner',
+  'marker', 'key-marker', 'upload-id-marker', 'max-uploads',
+  'uploads', 'uploadId', 'partNumber', 'part-number-marker', 'max-parts',
+  'versionId', 'delete', 'x-id',
+  'response-content-type', 'response-content-disposition', 'response-content-encoding',
+  'response-content-language', 'response-cache-control', 'response-expires',
+]);
+
+/** The first query parameter this gateway does not forward, or null. */
+export function queryRefusal(q: URLSearchParams): string | null {
+  for (const k of q.keys()) if (!ALLOWED_QUERY.has(k)) return k;
+  return null;
+}
 /** Ours, not the provider's: the caller's signature, and hop-by-hop. */
 const STRIPPED_REQUEST_HEADERS = new Set([
   'authorization', 'x-amz-date', 'x-amz-content-sha256', 'host', 'connection',
@@ -254,26 +285,53 @@ const unescapeXml = (s: string) => s.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a
 const escapeXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 const KEY_ELEMENTS = ['Key', 'Prefix', 'KeyMarker', 'NextKeyMarker', 'StartAfter', 'Marker', 'NextMarker'];
+/** Elements that END in a key: an error's /bucket/<key>, a multipart result's URL. */
+const EMBEDDED_KEY_ELEMENTS = ['Resource', 'Location'];
+
+/**
+ * Is "orgs/" in provider text the caller would read? Asked of the text as a
+ * parser joins it: entities decoded, and with CDATA, comment and processing-
+ * instruction markup taken out, so `or<![CDATA[gs/…]]>` reads as one string.
+ * Asked of the raw text too, so a comment's own content is not skipped.
+ */
+function namesPlatform(raw: string): boolean {
+  const joined = raw.replace(/<!\[CDATA\[|\]\]>/g, '').replace(/<!--[\s\S]*?-->|<\?[\s\S]*?\?>/g, '');
+  return unescapeXml(raw).includes('orgs/') || unescapeXml(joined).includes('orgs/');
+}
 
 /**
  * Provider XML back into the caller's namespace. A key outside the worker's
  * root aborts the whole response — it can only mean the forward path failed to
  * scope something. The backstop checks untranslated XML, not validated keys:
- * a tenant can store a key containing "orgs/" inside its own worker.
+ * a tenant can store a key containing "orgs/" inside its own worker
+ * (`users/orgs/acme.json`). That holds for a key element, which must start with
+ * the root, and for the key at the end of a Resource or Location: the text
+ * before the root there is the provider's and is checked; only the first root
+ * comes off, so a key that spells the root inside itself is kept as stored.
+ * Before, Resource and Location lost every copy of the root and were then read
+ * whole, so completing a multipart upload of such a key answered 502 after the
+ * object was written, and so did a NoSuchKey for one.
  */
 export function unscopeWorkerXml(xml: string, root: string): string {
-  const source = xml.replace(/<(Resource|Location)>([^<]*)<\/\1>/g, (_, el: string, text: string) => `<${el}>${text.split(root).join('')}</${el}>`);
+  const untranslated = (raw: string) => {
+    if (namesPlatform(raw)) throw new Error('an untranslated platform key survived the rewrite');
+  };
   let checkedThrough = 0;
-  const out = source.replace(new RegExp(`<(${KEY_ELEMENTS.join('|')})>([^<]*)</\\1>`, 'g'), (whole, el: string, text: string, offset: number) => {
-    const untranslated = source.indexOf('orgs/', checkedThrough);
-    if (untranslated >= 0 && untranslated < offset) throw new Error('an untranslated platform key survived the rewrite');
+  const out = xml.replace(new RegExp(`<(${[...KEY_ELEMENTS, ...EMBEDDED_KEY_ELEMENTS].join('|')})>([^<]*)</\\1>`, 'g'), (whole, el: string, text: string, offset: number) => {
+    untranslated(xml.slice(checkedThrough, offset));
     checkedThrough = offset + whole.length;
     const v = unescapeXml(text);
+    if (EMBEDDED_KEY_ELEMENTS.includes(el)) {
+      const at = v.indexOf(root);
+      if (at < 0) { untranslated(text); return whole; }
+      if (v.slice(0, at).includes('orgs/')) throw new Error('an untranslated platform key survived the rewrite');
+      return `<${el}>${escapeXml(v.slice(0, at) + v.slice(at + root.length))}</${el}>`;
+    }
     if (v.trim() === '') return whole;
     if (!v.startsWith(root)) throw new Error('upstream returned a key outside the worker root');
     return `<${el}>${escapeXml(v.slice(root.length))}</${el}>`;
   });
-  if (source.includes('orgs/', checkedThrough)) throw new Error('an untranslated platform key survived the rewrite');
+  untranslated(xml.slice(checkedThrough));
   return out;
 }
 
@@ -354,12 +412,49 @@ export function forwardRequestHeaders(src: Headers): Headers | string {
   return out;
 }
 
-export function forwardResponseHeaders(src: Headers, root: string): Headers {
+/**
+ * Where the provider echoes what the caller stored ON an object: the
+ * representation headers it sent with the PUT (or asked for with a response-*
+ * override), and every x-amz-meta-*. Their values are the caller's own text:
+ * `x-amz-meta-path: users/orgs/a.json` or `content-disposition: attachment;
+ * filename="orgs/q3.pdf"` is ordinary, and such an object answered 502 on every
+ * GET and HEAD after it was stored. Same list as the host gateway's
+ * cellS3OwnMetadataHeaders.
+ */
+const OWN_METADATA_HEADERS = new Set([
+  'cache-control', 'content-disposition', 'content-encoding', 'content-language', 'content-type', 'expires',
+]);
+const ownMetadataHeader = (k: string) => {
+  const l = k.toLowerCase();
+  return l.startsWith('x-amz-meta-') || OWN_METADATA_HEADERS.has(l);
+};
+
+/**
+ * Is this answer one object's own (a GET or HEAD of a key, answered with the
+ * object or as unchanged, not multipart)? Its metadata headers hold what was
+ * stored on that object, under this Worker's root, where nothing but this
+ * Worker writes: the path is scoped and x-amz-copy-source, the one way to bring
+ * another object's metadata in, is refused. Decided from the REQUEST and the
+ * status, as cellS3EchoesObjectMetadata does on the host.
+ */
+export function echoesObjectMetadata(method: string, key: string, q: URLSearchParams, status: number): boolean {
+  return (method === 'GET' || method === 'HEAD') && key !== '' && [200, 206, 304].includes(status)
+    && !q.has('uploads') && !q.has('uploadId');
+}
+
+/**
+ * The root comes off every value. What is left must not name the namespace,
+ * except in an object's own metadata (see echoesObjectMetadata), which is the
+ * caller's text.
+ */
+export function forwardResponseHeaders(src: Headers, root: string, ownObject = false): Headers {
   const out = new Headers();
   for (const [k, v] of src) {
     if (STRIPPED_RESPONSE_HEADERS.has(k.toLowerCase())) continue;
     const unscoped = v.split(root).join('');
-    if (unscoped.includes('orgs/')) throw new Error(`response header ${k} names a namespace outside the worker`);
+    if (unscoped.includes('orgs/') && !(ownObject && ownMetadataHeader(k))) {
+      throw new Error(`response header ${k} names a namespace outside the worker`);
+    }
     out.append(k, unscoped);
   }
   return out;

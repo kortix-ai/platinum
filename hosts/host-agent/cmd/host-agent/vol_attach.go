@@ -2032,17 +2032,42 @@ func volPullSyncedClean(ctx context.Context, c *vold.Client, g volGuest, sandbox
 // noop on a base other than the request's head: the head once the mount's
 // own commits are on it, else the mount's base, which holds everything the
 // guest shows. Never the request's head alone: it may predate them.
+//
+// A base other than the request's head is either behind it (another
+// writer, a files-API write or a restore moved the head: every pull of a
+// clean git-mode mount that has something to bring in) or ahead of it (a
+// save of the mount's own landed after the control plane read that head,
+// rig 2026-11-08). A settled head other than the request's is taken as it
+// is. The same head as the request's is taken when the mount committed
+// nothing of its own since it opened (its base is then older than that head,
+// #3441), or when the control plane says the base is on it
+// (HeadResp.FromLanded, by its head sequence): then the base is behind and
+// that head was current. Otherwise the base may hold a save of the mount's
+// that is on no head, and the pull opens there.
+//
+// The settled read alone does not prove it: the noop commit's merge wait
+// ends without the mount's side commit on the head when the control plane
+// gave the merge up or does not know the job (vold settleJobs drops both
+// and answers noop), and a settled read counts only queued and running
+// merges. Prod 2026-11-16: with every same-head answer read as stale, a
+// git-mode pull after a files-API write reopened the mount at its own old
+// base, answered noop and left it stale.
 func volPullHeadAfterNoop(ctx context.Context, mountID string, mi vold.MountInfo, base, reqHead *vold.CommitRef) *vold.CommitRef {
 	if mi.SubPath == "" {
 		// Only the mount's own commits move its base off the commit its
 		// generation opened at. Without one, the base is older than the
-		// request's head (another mount committed), not newer.
+		// request's head (another mount committed), not newer (#3441).
 		own := base.CommitID != mi.Mounted.CommitID
-		hr, err := (volCP{}).AwaitSettledHead(ctx, mountID, base.CommitID, 10*time.Second)
-		// The same stale head again is no answer when the base holds the
-		// mount's own commits: the base is newer than it.
-		if err == nil && !hr.Unsettled && hr.Head.ImageSha != "" && (!own || hr.Head.CommitID != reqHead.CommitID) {
-			return &hr.Head
+		hr, err := (volCP{}).AwaitSettledHeadLanded(ctx, mountID, base.CommitID, 10*time.Second)
+		if err == nil && !hr.Unsettled && hr.Head.ImageSha != "" {
+			if hr.Head.CommitID != reqHead.CommitID || !own {
+				return &hr.Head
+			}
+			if hr.FromLanded != nil && *hr.FromLanded {
+				return &hr.Head // the base is on the head: the request's head was current
+			}
+			log.Printf("[host-agent] pull %s: the settled head is the request's %s and the base %s holds the mount's own commits, not known to be on it (fromLanded=%v); opening at the mount's base", mountID, reqHead.CommitID, base.CommitID, fmtLanded(hr.FromLanded))
+			return base
 		}
 		log.Printf("[host-agent] pull %s: no settled head after a noop on %s (%v, unsettled=%v); opening at the mount's base", mountID, base.CommitID, err, hr.Unsettled)
 		return base
@@ -2053,6 +2078,14 @@ func volPullHeadAfterNoop(ctx context.Context, mountID string, mi vold.MountInfo
 		return &hr.Head
 	}
 	return reqHead
+}
+
+// fmtLanded prints HeadResp.FromLanded: true, false, or unknown.
+func fmtLanded(b *bool) string {
+	if b == nil {
+		return "unknown"
+	}
+	return fmt.Sprint(*b)
 }
 
 // volPullLocks serializes pulls per sandbox: a device swap must not race another.
@@ -2183,11 +2216,12 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 		switch {
 		case res.Outcome == "noop" && ref != nil && ref.CommitID != h.CommitID:
 			// Nothing was committed now, but the mount's base is not the head
-			// the request carried: a save of its own landed after the control
-			// plane read that head (rig 2026-11-08: the request carried the
-			// head before the mount's fsync save, and the next generation
-			// opened there showed the guest without its own saved file).
-			// Open at the head once the mount's commits are on it.
+			// the request carried: the mount is behind it (the usual git-mode
+			// pull), or a save of its own landed after the control plane read
+			// that head (rig 2026-11-08: the request carried the head before
+			// the mount's fsync save, and the next generation opened there
+			// showed the guest without its own saved file). Open at the head
+			// once the mount's commits are on it.
 			h = volPullHeadAfterNoop(ctx, mountID, mi, ref, h)
 			steps.mark("head2")
 		case res.Outcome == "noop":

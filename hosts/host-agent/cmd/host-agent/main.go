@@ -2472,6 +2472,9 @@ func reapStaleVM(sandboxID string) {
 			releaseIP((hi << 8) | lo)
 		}
 	}
+	// A cell's storage identity is bound to that address: it dies with it, as in
+	// teardownVM (2026-11-18 review).
+	releaseCellS3Identity(sandboxID)
 	// Release any GPUs the reaped VM was holding back to the pool. Without this,
 	// VFIO group stayed busy in /dev/vfio/<n> (open fd on the dead CH process)
 	// AND gpuInUse still pointed at the sandbox — so the next spawn requesting
@@ -4889,7 +4892,14 @@ func handle(ctx context.Context, c hostCommand) {
 		// triggered from /resume instead of /migrate. No-op when the
 		// local files are already present.
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
-		fetchAuthoritative := func() error {
+		fetchedWarm := &fetchedFullWarm{}
+		defer fetchedWarm.join()
+		fetchAuthoritative := func() (fetchErr error) {
+			defer func() {
+				if fetchErr != nil {
+					fetchedWarm.join()
+				}
+			}()
 			// Refuse a start the address already rules out BEFORE the fetch. Prod
 			// 2026-10: ~8% of all starts ended in "guest IP ... already reserved
 			// on this host", and for a box whose snapshot lives in S3 the refusal
@@ -4901,6 +4911,7 @@ func handle(ctx context.Context, c hostCommand) {
 			log.Printf("[host-agent] sandbox %s: local stop-snap is missing or from another capture; fetching authoritative S3 snap_refs", p.SandboxID)
 			fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseResume}), 30*time.Minute)
 			defer fcancel()
+			fctx = withFetchedFullWarm(fctx, fetchedWarm)
 			if err := downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false); err != nil {
 				return err
 			}
@@ -4920,12 +4931,14 @@ func handle(ctx context.Context, c hostCommand) {
 		startLifecycle, err := runSnapshotStartLifecycleBy(startDeadline, p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
 			// After the source decision, so an authoritative fetch always wins
 			// over booting whatever disk was left behind.
+			// Join on every return before the lifecycle wrapper unlocks on error.
+			defer fetchedWarm.join()
 			recovered, rerr := recoverMissingStopMeta(p.SandboxID, jailDir, p.Cpu, p.RamMb, p.VsockCid)
 			if rerr != nil {
 				return "", fmt.Errorf("recover missing stop-meta: %w", rerr)
 			}
 			recoveredStopMeta = recovered
-			return loadAndResumeLocked(p.SandboxID, p.Egress)
+			return loadAndResumeLocked(p.SandboxID, p.Egress, fetchedWarm)
 		})
 		if err == nil && recoveredStopMeta {
 			if perr := postGuestStateEvent(p.SandboxID, "kept-disk-cold-booted", ""); perr != nil {
@@ -6533,6 +6546,14 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 			delete(vmGpuAssignments, sandboxID)
 		}
 		vmGpuAssignmentsMu.Unlock()
+	}
+	// The address just went back to the pool, so a cell's storage identity
+	// (bound to it) goes too, as teardownVM's does: the next guest given the
+	// address must not inherit it. Not during a cold-boot retry, which re-binds
+	// the same identity to its next address; a later start or recreate mints it
+	// again (prepareCellStorage). 2026-11-18 review.
+	if !retrying {
+		releaseCellS3Identity(sandboxID)
 	}
 
 	// If a cold-boot retry is mid-flight for this sandbox, DON'T publish

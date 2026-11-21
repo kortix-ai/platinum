@@ -52,6 +52,12 @@ export const CELL_REDIRECT_ENV_KEYS = [
   'CELLD_BUCKET',
   'CELLD_ENDPOINT',
   'CELLD_REGION',
+  // Moves celld's internal listener (celld-boot.sh INT_PORT, default 8090) off
+  // the ports the platform knows: the expose refusal (CELLD_INTERNAL_PORTS)
+  // and the host's /state poll (host-agent cellstate.go) name 8090/8091, so a
+  // moved listener could be exposed to the internet and the host would lose
+  // the cell's state. 2026-11-18 review.
+  'CELLD_INT_BASE_PORT',
 ] as const;
 
 // A third group, and a different kind of harm again. These do not touch

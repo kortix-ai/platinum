@@ -55,13 +55,22 @@ beforeAll(async () => {
   _setKeyStatusForTests(async (id) => id === 'key_live');
   await patchOrgOverride(orgId, { set: { cell: true } }, 'workerStorage.int');
 });
+// Cleanup is real I/O (every object the tests left in MinIO, then the org's
+// rows), not a unit's few milliseconds: under bun's default 5 s hook timeout it
+// timed out on a loaded CI runner and failed the Dev deploy-hosts run of
+// a9a8827f5 (2026-11-19, "(unnamed) a beforeEach/afterEach hook timed out").
+// The objects go in parallel, and the hook gets the minute the other int files' cleanups get.
 afterAll(async () => {
   if (!pg) return;
-  if (S3) { const c = makeClient(s3Cfg()!); const l = await c.list({ prefix: `orgs/${orgId}/` }); for (const o of (l.contents ?? []) as { key: string }[]) await c.delete(o.key).catch(() => {}); }
+  if (S3) {
+    const c = makeClient(s3Cfg()!);
+    const l = await c.list({ prefix: `orgs/${orgId}/` });
+    await Promise.all(((l.contents ?? []) as { key: string }[]).map((o) => c.delete(o.key).catch(() => {})));
+  }
   await patchOrgOverride(orgId, { unset: ['cell'] }, 'workerStorage.int');
   await cleanupOrg(pg, orgId);
   await pg.end();
-});
+}, 60_000);
 
 dbTest('a credential stops working the moment its org loses Workers', async () => {
   const c = cred('shop');
@@ -107,6 +116,37 @@ s3Test('a PUT lands under orgs/<org>/workers/<worker>/ and reads back through th
   const h = await call(c, 'HEAD', '/shop/deploy-blobs/assets/sha256/aa/abc');
   expect(h.status).toBe(200);
   expect(h.headers.get('etag')).toBeTruthy();                       // celld treats a write without one as ambiguous
+});
+
+s3Test('an S3 sub-resource (?tagging, ?acl, ?retention, ?policy) never reaches the shared bucket', async () => {
+  // 2026-11-18 review: the method was checked, the query was not, so `PUT k?acl`
+  // could make an object of the platform's bucket public and `?retention` lock
+  // it past deletion. MinIO answers PutObjectTagging with 200, which is what a
+  // forwarded request looks like here.
+  const c = cred('shop');
+  expect((await call(c, 'PUT', '/shop/subres/k', { body: 'v' })).status).toBe(200);
+  const tagging = '<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>';
+  for (const [method, path, body] of [
+    ['PUT', '/shop/subres/k?tagging', tagging],
+    ['PUT', '/shop/subres/k?acl', '<AccessControlPolicy/>'],
+    ['PUT', '/shop/subres/k?retention', '<Retention><Mode>COMPLIANCE</Mode></Retention>'],
+    ['GET', '/shop/subres/k?tagging', undefined],
+    ['GET', '/shop?policy', undefined],
+    ['GET', '/shop?acl', undefined],
+  ] as const) {
+    const r = await call(c, method, path, body === undefined ? {} : { body });
+    expect(r.status, `${method} ${path}`).toBe(403);
+    expect(await r.text(), `${method} ${path}`).toContain('AccessDenied');
+  }
+  // The object-lock headers, on an otherwise ordinary PUT.
+  const locked = await call(c, 'PUT', '/shop/subres/k2', { body: 'v', headers: { 'x-amz-object-lock-mode': 'COMPLIANCE', 'x-amz-object-lock-retain-until-date': '2099-01-01T00:00:00Z' } });
+  expect(locked.status).toBe(501);
+  expect(await makeClient(s3Cfg()!).file(raw('subres/k2')).exists()).toBe(false);
+  // What celld sends still goes through.
+  const g = await call(c, 'GET', '/shop/subres/k?x-id=GetObject&response-content-type=text%2Fplain');
+  expect(g.status).toBe(200);
+  expect(await g.text()).toBe('v');
+  expect((await call(c, 'GET', '/shop?list-type=2&prefix=subres%2F&max-keys=10')).status).toBe(200);
 });
 
 s3Test('a GET ON THE WIRE carries Content-Length — celld refuses an object without one', async () => {
@@ -438,6 +478,49 @@ s3Test('multipart upload round-trips — R2 puts over 8 MiB and every LTX file o
   expect(done.status).toBe(200);
   expect(await done.text()).not.toContain('orgs/');
   expect((await call(c, 'HEAD', '/shop/r2/b/big.bin')).headers.get('content-length')).toBe(String(part.length));
+});
+
+// The same lifecycle for a key with orgs/ inside it. The provider answers
+// CompleteMultipartUpload with the key in <Location> and a NoSuchKey with it in
+// <Resource>; both were read whole by the backstop, so the upload answered 502
+// after MinIO had written the object, and a missing key 502 instead of 404.
+s3Test('a multipart upload and a NoSuchKey for a key with orgs/ inside it answer as for any key', async () => {
+  const c = cred('shop');
+  const key = 'r2/b/orgs/big.bin';
+  const init = await call(c, 'POST', `/shop/${key}?uploads`);
+  expect(init.status).toBe(200);
+  const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(await init.text())![1];
+  const part = new Uint8Array(5 * 1024 * 1024).fill(5);
+  const p1 = await call(c, 'PUT', `/shop/${key}?partNumber=1&uploadId=${encodeURIComponent(uploadId)}`, { body: part });
+  expect(p1.status).toBe(200);
+  const done = await call(c, 'POST', `/shop/${key}?uploadId=${encodeURIComponent(uploadId)}`,
+    { body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${p1.headers.get('etag')}</ETag></Part></CompleteMultipartUpload>` });
+  const doneXml = await done.text();
+  expect(done.status, doneXml).toBe(200);
+  expect(doneXml).toContain(`<Key>${key}</Key>`);
+  expect(doneXml).not.toContain(orgId);
+  expect((await call(c, 'HEAD', `/shop/${key}`)).headers.get('content-length')).toBe(String(part.length));
+
+  const gone = await call(c, 'GET', '/shop/r2/b/orgs/gone.bin');
+  const goneXml = await gone.text();
+  expect(gone.status, goneXml).toBe(404);
+  expect(goneXml).not.toContain(orgId);
+});
+
+s3Test('an object whose own metadata says orgs/ reads back with it, by GET, HEAD and a response override', async () => {
+  const c = cred('shop');
+  const key = 'r2/b/users/orgs/a.json';
+  const own = { 'x-amz-meta-path': 'users/orgs/a.json', 'content-disposition': 'attachment; filename="orgs/q3.pdf"' };
+  expect((await call(c, 'PUT', `/shop/${key}`, { body: '{"a":1}', headers: { 'content-type': 'application/json', ...own } })).status).toBe(200);
+  for (const method of ['GET', 'HEAD']) {
+    const res = await call(c, method, `/shop/${key}`);
+    expect(res.status, `${method}: ${res.status === 200 ? '' : await res.text()}`).toBe(200);
+    for (const [k, v] of Object.entries(own)) expect(res.headers.get(k), `${method} ${k}`).toBe(v);
+  }
+  const over = await call(c, 'GET', `/shop/${key}?response-content-disposition=${encodeURIComponent('inline; filename="orgs/x.json"')}`);
+  expect(over.status).toBe(200);
+  expect(over.headers.get('content-disposition')).toBe('inline; filename="orgs/x.json"');
+  expect(await over.text()).toBe('{"a":1}');
 });
 
 s3Test('a version celld uploads appears in the Workers version index', async () => {

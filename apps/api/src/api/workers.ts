@@ -153,20 +153,54 @@ async function cellsOf(orgId: string, name: string) {
 }
 
 /**
- * Every uploaded version of a Worker, newest first, the active one marked; null
- * without object storage. The Workers API and the admin Workers view both read it.
+ * BOUNDED. A listing reads one index object per version and walks every object
+ * under deploy/, and both are files the tenant can write through
+ * /v1/worker-storage: a million tiny versions/<hex>.json made one GET a million
+ * object reads and a million-entry array on the shared control plane, as often
+ * as anyone asked (2026-11-18 review). Past these the answer says truncated,
+ * and concurrent asks for one Worker share one walk.
  */
-export async function workerVersions(orgId: string, name: string) {
+let VERSIONS_LIST_MAX = 5000;
+const DEPLOY_LIST_PAGES_MAX = 50;
+/** Test seam: the version cap, so a test can cross it without writing 5,000 objects. */
+export function __setVersionsListMaxForTests(n: number | null): void { VERSIONS_LIST_MAX = n ?? 5000; }
+type WorkerVersionList = {
+  active: string | null;
+  versions: { version: string; script_name: string | null; bytes: number | null; uploaded_at: string | null; active: boolean }[];
+  truncated?: true;
+};
+const versionsInFlight = new Map<string, Promise<WorkerVersionList | null>>();
+
+/**
+ * Every uploaded version of a Worker (up to VERSIONS_LIST_MAX), newest first,
+ * the active one marked; null without object storage. The Workers API and the
+ * admin Workers view both read it.
+ */
+export function workerVersions(orgId: string, name: string): Promise<WorkerVersionList | null> {
+  const key = `${orgId}/${name}`;
+  const hit = versionsInFlight.get(key);
+  if (hit) return hit;
+  const walk = readWorkerVersions(orgId, name).finally(() => versionsInFlight.delete(key));
+  versionsInFlight.set(key, walk);
+  return walk;
+}
+
+async function readWorkerVersions(orgId: string, name: string): Promise<WorkerVersionList | null> {
   const client = store();
   if (!client) return null;
+  let truncated = false;
   const [cur, firstPage] = await Promise.all([
     readJson(client, root(orgId, name) + 'deploy/current.json'),
     client.list({ prefix: root(orgId, name) + 'versions/', maxKeys: 1000 }),
   ]);
-  const versions: { version: string; script_name: string | null; bytes: number | null; uploaded_at: string | null; active: boolean }[] = [];
+  const versions: WorkerVersionList['versions'] = [];
   let page = firstPage;
   while (true) {
-    const keys = ((page.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => /\/versions\/[0-9a-f]{16}\.json$/.test(k));
+    let keys = ((page.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => /\/versions\/[0-9a-f]{16}\.json$/.test(k));
+    if (versions.length + keys.length > VERSIONS_LIST_MAX) {
+      keys = keys.slice(0, VERSIONS_LIST_MAX - versions.length);
+      truncated = true;
+    }
     for (let i = 0; i < keys.length; i += 32) {
       versions.push(...await Promise.all(keys.slice(i, i + 32).map(async (k) => {
         const version = k.slice(-21, -5);
@@ -177,7 +211,13 @@ export async function workerVersions(orgId: string, name: string) {
     const token = page.isTruncated ? page.nextContinuationToken : undefined;
     if (page.isTruncated && !token) throw new Error('worker version listing is truncated without a continuation token');
     if (!token) break;
+    if (versions.length >= VERSIONS_LIST_MAX) { truncated = true; break; }
     page = await client.list({ prefix: root(orgId, name) + 'versions/', maxKeys: 1000, continuationToken: token });
+  }
+  // The active version is listed whatever the cap: the page activates from here.
+  if (truncated && cur?.version && VERSION.test(String(cur.version)) && !versions.some((v) => v.version === cur.version)) {
+    const idx = await readJson(client, root(orgId, name) + `versions/${cur.version}.json`);
+    if (idx) versions.push({ version: cur.version, script_name: idx.script_name ?? null, bytes: idx.bytes ?? null, uploaded_at: idx.uploaded_at ?? null, active: true });
   }
   // A version celld deployed straight to the bucket (`celld deploy --bucket`,
   // upstream's own deploy, or one from before /v1/worker-storage indexed them)
@@ -185,18 +225,21 @@ export async function workerVersions(orgId: string, name: string) {
   // it the ACTIVE version could be missing from the list (c62-counter on dev).
   const indexed = new Set(versions.map((v) => v.version));
   let token: string | undefined;
+  let pages = 0;
   do {
+    if (pages++ >= DEPLOY_LIST_PAGES_MAX) { truncated = true; break; }
     const p: any = await client.list({ prefix: root(orgId, name) + 'deploy/', maxKeys: 1000, continuationToken: token });
     for (const o of (p.contents ?? []) as { key: string; lastModified?: string | Date }[]) {
       const m = /\/deploy\/([a-z0-9-]+)\/([0-9a-f]{16})\/manifest\.json$/.exec(o.key);
       if (!m || indexed.has(m[2])) continue;
+      if (versions.length >= VERSIONS_LIST_MAX && cur?.version !== m[2]) { truncated = true; continue; }
       indexed.add(m[2]);
       versions.push({ version: m[2], script_name: m[1], bytes: null, uploaded_at: o.lastModified ? new Date(o.lastModified).toISOString() : null, active: cur?.version === m[2] });
     }
     token = p.isTruncated ? p.nextContinuationToken : undefined;
   } while (token);
   versions.sort((a, b) => (b.uploaded_at ?? '').localeCompare(a.uploaded_at ?? '') || a.version.localeCompare(b.version));
-  return { active: (cur?.version as string | undefined) ?? null, versions };
+  return { active: (cur?.version as string | undefined) ?? null, versions, ...(truncated ? { truncated: true as const } : {}) };
 }
 
 export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -274,7 +317,7 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [v, cells] = await Promise.all([workerVersions(auth.orgId, name), cellsOf(auth.orgId, name)]);
     if (!v) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
     if (v.versions.length === 0 && !v.active && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
-    return c.json({ name, active: v.active, versions: v.versions });
+    return c.json({ name, active: v.active, versions: v.versions, ...(v.truncated ? { truncated: true } : {}) });
   })
   .post('/:name/versions', async (c) => {
     const auth = c.get('auth');
@@ -359,6 +402,10 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const idx = await readJson(client, root(auth.orgId, name) + `versions/${version}.json`);
     if (!idx?.script_name) return c.json({ error: `no such version ${version} for worker ${name}`, code: 'not_found' }, 404);
     const script = String(idx.script_name);
+    // The index is a file the tenant can write through /v1/worker-storage, and the
+    // name becomes part of three keys below (one written): hold it to the rule an
+    // upload is held to, so it can never carry `/` or `..`. 2026-11-18 review.
+    if (!NAME.test(script)) return c.json({ error: `version ${version} names script ${JSON.stringify(script.slice(0, 80))}, which is not 1-63 of [a-z0-9-]`, code: 'bad_request' }, 400);
     const target = await readJson(client, root(auth.orgId, name) + `deploy/${script}/${version}/manifest.json`);
     if (!target) return c.json({ error: `version ${version} has no manifest`, code: 'not_found' }, 404);
     // QUEUE CONSUMERS MOVE WITH THE VERSION. celld refuses to load a deployment

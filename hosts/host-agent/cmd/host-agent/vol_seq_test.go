@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -242,5 +243,69 @@ func TestVolSeqKnowsTheOtherWritersCopies(t *testing.T) {
 	volSeqHostGone(r.id, "g", vid)
 	if g, _ := r.ver.Get("g"); !g.Gone {
 		t.Fatal("a removal is not on record")
+	}
+}
+
+// relabelTarget is a replica's host as far as the stream's applier needs
+// it here: no volume daemon, an empty mount.
+type relabelTarget struct{}
+
+func (relabelTarget) Begin(context.Context, []string) (func(), error) { return func() {}, nil }
+func (relabelTarget) Adopt(context.Context, []volseq.Record) error    { return nil }
+func (relabelTarget) Placed(context.Context, []volseq.Record)         {}
+func (relabelTarget) Changed([]string)                                {}
+func (relabelTarget) Base(p string, st volseq.Stat) (string, bool)    { return "", !st.Exists }
+
+type relabelCursors struct{ m map[string]int64 }
+
+func (c *relabelCursors) Load(id string) (int64, bool) { v, ok := c.m[id]; return v, ok }
+func (c *relabelCursors) Save(id string, v int64)      { c.m[id] = v }
+
+// A writer's commit row linked to the stream row it repeats reaches this
+// replica's change-log run, which records the stream's copy under the
+// commit's version too (the relabel in vol_logapply.go). The writer's next
+// stream change is based on the stream version: it must still apply here.
+// Dropping the stream's record of the copy left every later change of a
+// file that keeps changing to the merge, until the writes stopped.
+func TestVolSeqAChangeLogRelabelKeepsTheStreamChain(t *testing.T) {
+	_, r, root := testSeqHost(t)
+	volSeq.mu.Lock()
+	volSeq.reps[r.id] = r
+	volSeq.mu.Unlock()
+	t.Cleanup(func() { volSeq.mu.Lock(); delete(volSeq.reps, r.id); volSeq.mu.Unlock() })
+	app := volseq.NewApplier(volseq.ApplierConfig{ReplicaID: r.id, FS: volseq.HostFS{Root: root}, Producer: r.prod,
+		Target: relabelTarget{}, Cursors: &relabelCursors{m: map[string]int64{}}})
+	put := func(prev, seq int64, vid, base, body string) volseq.PushResp {
+		t.Helper()
+		e := volseq.Entry{Seq: seq, Path: "f", Op: "put", Vid: vid, BaseVid: base, Size: int64(len(body)), MountID: "vnr_WRITER",
+			Inline: true, Mode: 0o100644, MtimeNs: time.Now().UnixNano(), Data: []byte(body)}
+		resp, err := app.Push(context.Background(), volseq.PushReq{ReplicaID: r.id, Epoch: r.epoch, Prev: prev, Last: seq, Entries: []volseq.Entry{e}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	s0, s1 := volseq.NewVid(), volseq.NewVid()
+	if resp := put(0, 1, s0, "", "v0"); resp.Applied != 1 {
+		t.Fatalf("first version not applied: %+v", resp)
+	}
+	c0 := [16]byte{0x01, 0x9a, 7}
+	volLogNoteRelabels(r.id, map[string]volLogRec{"f": {op: "put", vid: c0, at: time.Now()}}, map[string]string{"f": s0})
+	v, ok := r.ver.Get("f")
+	if !ok || v.Vid != volimg.VidString(c0) || v.Alias != s0 {
+		t.Errorf("the copy is not on record under both names: %+v %v", v, ok)
+	}
+	// Seq 2 is the commit row, which a push never carries.
+	if resp := put(1, 3, s1, s0, "v1"); resp.Applied != 1 {
+		t.Fatalf("the next stream change after a relabel was left to the merge: %+v", resp)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "f")); string(b) != "v1" {
+		t.Fatalf("copy %q", b)
+	}
+	// A relabel of a copy that is not the one here any more leaves the
+	// record alone.
+	volLogNoteRelabels(r.id, map[string]volLogRec{"f": {op: "put", vid: [16]byte{0x01, 0x9a, 8}, at: time.Now()}}, map[string]string{"f": s0})
+	if v, _ := r.ver.Get("f"); v.Vid != s1 {
+		t.Fatalf("a stale relabel changed the record: %+v", v)
 	}
 }
