@@ -10,6 +10,7 @@
 
 import { sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { HOSTED_PRICE_PER_MIN, PRICE_PER_MIN, parseLabel } from './labels';
 
 const H = 3_600_000, D = 24 * H;
 
@@ -125,4 +126,102 @@ export async function repoActivity(orgId: string, now = Date.now()): Promise<Map
     SELECT repo, count(*)::int AS jobs, max(created_at) AS last
     FROM runner_jobs WHERE org_id = ${orgId} AND created_at >= ${at(now - 7 * D)} GROUP BY repo`);
   return new Map(got.map((r) => [r.repo, { jobs: r.jobs, lastJobAt: r.last ? new Date(r.last).toISOString() : null }]));
+}
+
+// ── usage and the overview: totals the dashboard shows, added up here ──────
+//
+// The dashboard used to page every job of a week into the browser and add
+// them up there, again on a timer. These answer in one grouped query each.
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+/** A finished job's run time: started to completed. Cancelled-before-pickup jobs never started. */
+const JOB_MS = msOf(sql`completed_at - started_at`);
+const FINISHED = sql`status = 'completed' AND started_at IS NOT NULL AND completed_at IS NOT NULL`;
+
+/** Minutes and dollars, here and on the GitHub-hosted runner of the same size, for one label's minutes. */
+function priced(label: string, minutes: number) {
+  const l = parseLabel(label);
+  return l ? { cost_usd: minutes * PRICE_PER_MIN[l.vcpu], hosted_usd: minutes * HOSTED_PRICE_PER_MIN[l.vcpu] } : { cost_usd: 0, hosted_usd: 0 };
+}
+
+type Spend = { jobs: number; minutes: number; cost_usd: number; hosted_usd: number };
+const zero = (): Spend => ({ jobs: 0, minutes: 0, cost_usd: 0, hosted_usd: 0 });
+const add = (a: Spend, jobs: number, minutes: number, p: { cost_usd: number; hosted_usd: number }) => {
+  a.jobs += jobs; a.minutes += minutes; a.cost_usd += p.cost_usd; a.hosted_usd += p.hosted_usd;
+};
+const out = (a: Spend) => ({ jobs: a.jobs, minutes: round2(a.minutes), cost_usd: round2(a.cost_usd), hosted_usd: round2(a.hosted_usd), saved_usd: round2(a.hosted_usd - a.cost_usd) });
+
+/**
+ * GET /v1/runners/usage: finished job minutes over the last `range`, and what
+ * they cost here and on GitHub-hosted runners of the same size, in total and
+ * by bucket (hour for 1d, else day), repository and label. An estimate at the
+ * catalog's list prices, not a bill.
+ */
+export async function usage(orgId: string, range: Range, now = Date.now()) {
+  const { ms, bucket } = PERFORMANCE_RANGES[range];
+  const start = now - ms, n = Math.round(ms / bucket);
+  const got = await rows<{ b: number; repo: string; label: string; jobs: number; ms: number }>(sql`
+    SELECT floor(${msOf(sql`created_at - ${at(start)}`)} / ${bucket}::float8)::int AS b, repo, label,
+           count(*)::int AS jobs, COALESCE(sum(${JOB_MS}), 0)::float8 AS ms
+    FROM runner_jobs WHERE org_id = ${orgId} AND created_at >= ${at(start)} AND created_at < ${at(now)} AND ${FINISHED}
+    GROUP BY 1, 2, 3`);
+  const total = zero(), byB = Array.from({ length: n }, zero), byRepo = new Map<string, Spend>(), byLabel = new Map<string, Spend>();
+  for (const r of got) {
+    const minutes = Number(r.ms) / 60_000, p = priced(r.label, minutes);
+    add(total, r.jobs, minutes, p);
+    if (r.b >= 0 && r.b < n) add(byB[r.b]!, r.jobs, minutes, p);
+    if (!byRepo.has(r.repo)) byRepo.set(r.repo, zero());
+    add(byRepo.get(r.repo)!, r.jobs, minutes, p);
+    if (!byLabel.has(r.label)) byLabel.set(r.label, zero());
+    add(byLabel.get(r.label)!, r.jobs, minutes, p);
+  }
+  const ranked = (m: Map<string, Spend>, key: 'repo' | 'label') =>
+    [...m.entries()].map(([k, v]) => ({ [key]: k, ...out(v) })).sort((a, b) => b.cost_usd - a.cost_usd);
+  return {
+    range, start: new Date(start).toISOString(), end: new Date(now).toISOString(), bucket_ms: bucket,
+    total: out(total),
+    buckets: byB.map((v, i) => ({ t: new Date(start + i * bucket).toISOString(), ...out(v) })),
+    by_repo: ranked(byRepo, 'repo'), by_label: ranked(byLabel, 'label'),
+  };
+}
+
+/**
+ * GET /v1/runners/overview: the last 24 hours at a glance. Jobs by state,
+ * queue and boot medians, jobs per hour, and the 7-day saving against
+ * GitHub-hosted runners.
+ */
+export async function overview(orgId: string, now = Date.now()) {
+  const start = now - D;
+  const [states, hours, boot, week] = await Promise.all([
+    rows<{ ok: number; fail: number; cancelled: number; running: number; queued: number; q50: number | null }>(sql`
+      SELECT count(*) FILTER (WHERE status = 'completed' AND conclusion = 'success')::int AS ok,
+             count(*) FILTER (WHERE status = 'completed' AND COALESCE(conclusion, '') <> 'success' AND COALESCE(conclusion, '') NOT IN ('cancelled', 'skipped', 'neutral', 'stale'))::int AS fail,
+             count(*) FILTER (WHERE status = 'completed' AND conclusion IN ('cancelled', 'skipped', 'neutral', 'stale'))::int AS cancelled,
+             count(*) FILTER (WHERE status = 'in_progress')::int AS running,
+             count(*) FILTER (WHERE status NOT IN ('in_progress', 'completed'))::int AS queued,
+             percentile_disc(0.5) WITHIN GROUP (ORDER BY ${msOf(sql`started_at - created_at`)}) FILTER (WHERE started_at IS NOT NULL) AS q50
+      FROM runner_jobs WHERE org_id = ${orgId} AND created_at >= ${at(start)}`),
+    rows<{ h: number; ok: number; fail: number; other: number }>(sql`
+      SELECT floor(${msOf(sql`created_at - ${at(start)}`)} / ${H}::float8)::int AS h,
+             count(*) FILTER (WHERE status = 'completed' AND conclusion = 'success')::int AS ok,
+             count(*) FILTER (WHERE status = 'completed' AND COALESCE(conclusion, '') <> 'success' AND COALESCE(conclusion, '') NOT IN ('cancelled', 'skipped', 'neutral', 'stale'))::int AS fail,
+             count(*) FILTER (WHERE status <> 'completed' OR conclusion IN ('cancelled', 'skipped', 'neutral', 'stale'))::int AS other
+      FROM runner_jobs WHERE org_id = ${orgId} AND created_at >= ${at(start)} GROUP BY 1`),
+    rows<{ p50: number | null }>(sql`
+      SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY ${msOf(sql`ready_at - create_requested_at`)}) AS p50
+      FROM runner_vms WHERE org_id = ${orgId} AND created_at >= ${at(start)} AND ready_at IS NOT NULL AND create_requested_at IS NOT NULL`),
+    usage(orgId, '7d', now),
+  ]);
+  const s = states[0];
+  const byH = new Map(hours.map((x) => [x.h, x]));
+  return {
+    start: new Date(start).toISOString(), end: new Date(now).toISOString(),
+    jobs: { ok: s?.ok ?? 0, fail: s?.fail ?? 0, cancelled: s?.cancelled ?? 0, running: s?.running ?? 0, queued: s?.queued ?? 0 },
+    queue_p50_ms: num(s?.q50), boot_p50_ms: num(boot[0]?.p50),
+    hourly: Array.from({ length: 24 }, (_, i) => {
+      const x = byH.get(i);
+      return { t: new Date(start + i * H).toISOString(), ok: x?.ok ?? 0, fail: x?.fail ?? 0, other: x?.other ?? 0 };
+    }),
+    saved_7d: { cost_usd: week.total.cost_usd, hosted_usd: week.total.hosted_usd, saved_usd: week.total.saved_usd },
+  };
 }
