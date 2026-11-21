@@ -110,10 +110,11 @@ async function main() {
     await tx.unsafe(`set local lock_timeout = '${LOCK_TIMEOUT}'`);
     await tx.unsafe(`set local statement_timeout = 0`);
     const [{ statement_timeout: now }] = await tx.unsafe('show statement_timeout');
-    // The deploy log is where an operator checks this, so say it there (once a run).
+    // The deploy log is where an operator checks this, so say it there (once a run). db-migrations.yml's
+    // shadow-db job greps this exact wording on every run, an empty one included.
     if (!said) {
-      console.log(`[migrate] statement_timeout=${now} for each migration (the role's ${inherited} lifted), `
-        + `lock_timeout=${LOCK_TIMEOUT}, one transaction per migration`);
+      console.log(`[migrate] statement_timeout=${now} for this migration (the role's ${inherited} lifted), `
+        + `lock_timeout=${LOCK_TIMEOUT}; one transaction per migration`);
       said = true;
     }
   };
@@ -122,6 +123,10 @@ async function main() {
   await migrateRetrying(
     () => applyEachInItsOwnTransaction(sql as unknown as MigrationClient, readMigrationFiles({ migrationsFolder }), setup),
     undefined, undefined, () => lockHolders(sql));
+  // Nothing was pending, so no migration transaction ran: prove the lift in one that only sets and reads the
+  // GUCs. drizzle's migrate() opened its batch transaction even when empty, and the deploy log and the
+  // shadow-db job both rely on the line it printed.
+  if (!said) await sql.begin(async (tx) => { await setup(tx as any); });
   await assertNothingWasSkipped();
   // Name what this run applied, so a deploy log shows whether the migration ran.
   const applied = (await journalEntries()).filter((e) => !before.has(e.hash)).map((e) => e.tag);
