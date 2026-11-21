@@ -1,5 +1,6 @@
-// A deadlock or a lock timeout during migrate rolls the whole batch back, so the
-// deploy retries it instead of failing.
+// A deadlock or a lock timeout during migrate rolls the migration it hit back (each
+// pending migration has its own transaction since 2026-11-21, applyEach.ts), so the
+// deploy retries instead of failing; a retry resumes at that migration.
 //
 // Prod 2026-10-18: "[migrate] FAILED: deadlock detected" on EU. Migrations
 // 0138-0140 lock volume_drive_log and volume_mounts plus an FK on volumes while
@@ -81,7 +82,7 @@ export async function migrateRetrying<T>(
         throw e;
       }
       console.warn(
-        `[migrate] ${code} (${String(e?.message ?? e).slice(0, 80)}): the batch rolled back and nothing was applied; ` +
+        `[migrate] ${code} (${String(e?.message ?? e).slice(0, 80)}): that migration rolled back (any before it in this run stay applied); ` +
         `retry ${attempt}/${delays.length} in ${delays[attempt - 1] / 1000}s`,
       );
       await sleep(delays[attempt - 1]);
