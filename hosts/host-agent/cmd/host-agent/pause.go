@@ -1994,7 +1994,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string
 // sandbox.start handler uses it after checking/fetching the exact immutable
 // generation under the same lock, so cleanup cannot enter between publication
 // and CH readiness.
-func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP string, retErr error) {
+func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWarms ...*fetchedFullWarm) (resumeIP string, retErr error) {
 	resumeStartedAt := time.Now()
 	// The caller owns the fence before this function reads or moves anything. A stop that is
 	// still taking its upload clone is reading the live rootfs and the live
@@ -2049,9 +2049,20 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	syncWarmDone := make(chan struct{})
 	warmCancel := make(chan struct{})
 	cancelWarm := sync.OnceFunc(func() { close(warmCancel) })
+	var fetchedWarm *fetchedFullWarm
+	if len(fetchedWarms) == 1 {
+		fetchedWarm = fetchedWarms[0]
+		defer fetchedWarm.join()
+	}
 	if meta.DiskOnly {
+		fetchedWarm.join() // no speculative I/O survives into a disk-only boot
 		close(syncWarmDone)
+	} else if fetchedWarm.matches(snapDir) && resumeRestorePaused() {
+		// Same full-data read as the fetch used to join before publication.
+		// Paused CH may restore beside it; resumeAfterWarm joins before vCPUs.
+		syncWarmDone = fetchedWarm.done
 	} else {
+		fetchedWarm.join() // mismatched inode or nonpaused mode cannot borrow it
 		go func() {
 			defer close(syncWarmDone)
 			warmStopSnapMemorySyncUntil(sandboxID, snapDir, stopSnapSyncWarmBudget(), warmCancel)
@@ -2106,6 +2117,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// (instant CoW; restored on failure so a retry is possible).
 	if meta.DiskOnly {
 		cancelWarm()
+		fetchedWarm.join()
 		timing.mode = "disk_only"
 		timing.begin("disk_only_stage")
 		src := filepath.Join(jailDir, "rootfs-resume-src.ext4")

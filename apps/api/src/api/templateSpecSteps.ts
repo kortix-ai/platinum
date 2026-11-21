@@ -57,17 +57,32 @@ export const captureEnv = z.record(z.string(), z.string()).superRefine((env, ctx
 // these (hosts/host-agent templates.go specToDockerfile). Anything else is
 // refused here: the host would skip it and the build would report `ready` with
 // the step silently missing.
-const packages = z.array(z.string().min(1)).min(1);
+//
+// The host writes most of these values into a Containerfile line as they are
+// (`WORKDIR <path>`, `USER <user>`, `ENV <key>=…`, `COPY inline-N <dst>`,
+// `RUN chmod <mode> …`, the package lists), so a line break in one adds
+// instructions the step list never had, a `RUN --mount=…` among them. A
+// single-line run cmd is written as `RUN <cmd>`, so a leading `--` would be RUN
+// flags. The host refuses both too (specLineField, containerfile_guard.go); this
+// answers 400 first.
+const LINE_BREAK = /[\r\n]/;
+const oneLine = (s: z.ZodString) =>
+  s.refine((v) => !LINE_BREAK.test(v), 'must be a single line: a line break would add lines to the Containerfile');
+const runCmd = z.string().min(1).refine(
+  (cmd) => cmd.includes('\n') || !cmd.trimStart().startsWith('--'),
+  'a single-line cmd starting with "--" would be read as RUN flags (--mount, --network); start it with the command',
+);
+const packages = z.array(oneLine(z.string().min(1))).min(1);
 const specStep = z.discriminatedUnion('op', [
-  z.object({ op: z.literal('env'), key: z.string().min(1), value: z.string() }),
-  z.object({ op: z.literal('workdir'), path: z.string().min(1) }),
-  z.object({ op: z.literal('user'), user: z.string().min(1) }),
-  z.object({ op: z.literal('run'), cmd: z.string().min(1) }),
+  z.object({ op: z.literal('env'), key: oneLine(z.string().min(1)), value: z.string() }),
+  z.object({ op: z.literal('workdir'), path: oneLine(z.string().min(1)) }),
+  z.object({ op: z.literal('user'), user: oneLine(z.string().min(1)) }),
+  z.object({ op: z.literal('run'), cmd: runCmd }),
   z.object({ op: z.literal('pip'), packages }),
   z.object({ op: z.literal('npm'), packages }),
   z.object({ op: z.literal('apt'), packages }),
   z.object({ op: z.literal('kernel_modules'), profile: z.literal('container') }),
-  z.object({ op: z.literal('copy'), content_b64: z.string().min(1).base64(), dst: z.string().min(1), mode: z.string().optional() }),
+  z.object({ op: z.literal('copy'), content_b64: z.string().min(1).base64(), dst: oneLine(z.string().min(1)), mode: oneLine(z.string()).optional() }),
 ]);
 type SpecStep = z.infer<typeof specStep>;
 

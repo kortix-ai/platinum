@@ -127,6 +127,12 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // same bytes and fails the same way. gzip and tar print in either order,
   // hence the bounded window rather than one line.
   { name: 'bad_build_context', re: BAD_BUILD_CONTEXT, sample: 'extract build context: exit status 2: gzip: stdin: invalid compressed data' },
+  // The host refused the tenant's Containerfile before podman ran: a RUN
+  // --mount buildah 1.33 would place outside its cache dir (CVE-2024-9675), or
+  // a spec value that would add Containerfile lines (host-agent
+  // containerfile_guard.go, specLineField). The same file is refused the same
+  // way on every attempt and every host.
+  { name: 'containerfile_refused', re: /containerfile refused( at line \d+)?: /, sample: 'Containerfile refused: line 4: RUN --mount=type=cache: id "../x" has a ".." path component' },
 ];
 
 /**
@@ -306,14 +312,19 @@ export function isTenantBuildTimeout(errorMessage?: string | null): boolean {
   return ceiling != null && active != null && active >= ceiling;
 }
 
+// The host's own verdict on the tenant's Containerfile (containerfile_refused
+// above). Anchored to the start of errorMessage, which the host writes; never
+// read from build output, where a tenant's step could print it.
+const CONTAINERFILE_REFUSED = /^Containerfile refused( at line \d+)?: /;
+
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');
   const both = `${errorMessage ?? ''}\n${logs}`;
   // Their RUN step exited non-zero or hung past the active ceiling, their
-  // image/repo reference was unusable, or the build context they uploaded is
-  // not a .tar.gz.
+  // image/repo reference was unusable, the build context they uploaded is not
+  // a .tar.gz, or the host refused their Containerfile before podman ran.
   return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
-    || isTenantBuildTimeout(errorMessage);
+    || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '');
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {

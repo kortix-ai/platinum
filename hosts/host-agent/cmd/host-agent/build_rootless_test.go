@@ -42,23 +42,37 @@ func launcherDir(t *testing.T) string {
 	return d
 }
 
-// Unset, and anything but 1, is today's command line: rootful podman, the
-// per-build cgroupfs leaf when the slice is loaded, no chown, no wrapper flag.
-func TestPodmanBuildArgvOffIsTodaysCommandLine(t *testing.T) {
+// plainContainerfile writes a Containerfile the guard passes and returns its path.
+func plainContainerfile(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "Dockerfile")
+	if err := os.WriteFile(p, []byte("FROM alpine\nRUN --mount=type=cache,target=/root/.cache true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// Unset, and anything but 1, is rootful podman under the scope's TMPDIR, the
+// per-build cgroupfs leaf when the slice is loaded, no chown, no wrapper flag,
+// and -f naming the Containerfile the guard read.
+func TestPodmanBuildArgvOffIsRootfulPodman(t *testing.T) {
 	chowned := recordChowns(t)
+	cf := plainContainerfile(t)
+	rootful, _ := withBuildCacheDirs(t)
 	for _, v := range []string{"", "0", "true", "yes"} {
 		t.Setenv(buildRootlessEnv, v)
 		for _, slice := range []bool{true, false} {
 			withBuildSlice(t, slice)
-			got, done, err := podmanBuildArgv(t.TempDir())
+			got, done, err := podmanBuildArgv("tpl_test", testCacheScope, t.TempDir(), cf)
 			if err != nil {
 				t.Fatalf("%s=%q slice=%v: %v", buildRootlessEnv, v, slice, err)
 			}
 			done() // a no-op: crun removes a rootful build's leaf itself
-			want := []string{"podman", "build", "--network=host"}
+			want := []string{"env", "TMPDIR=" + filepath.Join(rootful, "s-"+testCacheScope), "podman", "build", "--network=host"}
 			if slice {
 				want = append(want, "--cgroup-manager=cgroupfs", "--cgroup-parent=")
 			}
+			want = append(want, "-f", cf)
 			if len(got) != len(want) {
 				t.Fatalf("%s=%q slice=%v: argv %q, want the shape %q", buildRootlessEnv, v, slice, got, want)
 			}
@@ -89,14 +103,16 @@ func TestPodmanBuildArgvOnRunsTheLauncherInTheGuardCgroup(t *testing.T) {
 	// rootful build's --cgroup-parent does, because pt_build_in pairs a build
 	// only with listeners in its own cgroup one level below the slice.
 	slice := filepath.Join(buildCgroupRoot, l2iso.BuildSlice)
+	cf := plainContainerfile(t)
 	seen := map[string]bool{}
 	for i := 0; i < 200; i++ {
-		got, done, err := podmanBuildArgv(t.TempDir())
+		got, done, err := podmanBuildArgv("tpl_test", testCacheScope, t.TempDir(), cf)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(got) != 6 || got[0] != "bash" || got[1] != launcher || got[2] != "--cgroup" || got[4] != "build" || got[5] != "--network=host" {
-			t.Fatalf("slice on: argv %q, want [bash %s --cgroup <leaf> build --network=host]", got, launcher)
+		if len(got) != 10 || got[0] != "bash" || got[1] != launcher || got[2] != "--cgroup" || got[4] != "--cache-scope" || got[5] != testCacheScope ||
+			got[6] != "build" || got[7] != "--network=host" || got[8] != "-f" || got[9] != cf {
+			t.Fatalf("slice on: argv %q, want [bash %s --cgroup <leaf> --cache-scope %s build --network=host -f %s]", got, launcher, testCacheScope, cf)
 		}
 		leaf := got[3]
 		if filepath.Dir(leaf) != slice || !strings.HasPrefix(filepath.Base(leaf), "r-") {
@@ -126,7 +142,7 @@ func TestPodmanBuildArgvOnRunsTheLauncherInTheGuardCgroup(t *testing.T) {
 	}
 
 	withBuildSlice(t, false)
-	if got, _, _ := podmanBuildArgv(t.TempDir()); !reflect.DeepEqual(got, []string{"bash", launcher, "build", "--network=host"}) {
+	if got, _, _ := podmanBuildArgv("tpl_test", testCacheScope, t.TempDir(), cf); !reflect.DeepEqual(got, []string{"bash", launcher, "--cache-scope", testCacheScope, "build", "--network=host", "-f", cf}) {
 		t.Fatalf("slice off: argv %q, want no --cgroup", got)
 	}
 	if got := builderRootlessArgs(); !reflect.DeepEqual(got, []string{"--rootless"}) {
@@ -145,7 +161,7 @@ func TestPodmanBuildArgvOnWithoutLauncherRefuses(t *testing.T) {
 		t.Skip("this machine has an installed launcher")
 	}
 	chowned := recordChowns(t)
-	got, _, err := podmanBuildArgv(t.TempDir())
+	got, _, err := podmanBuildArgv("tpl_test", testCacheScope, t.TempDir(), plainContainerfile(t))
 	if err == nil || got != nil {
 		t.Fatalf("no launcher: got %q, %v; want an error and no argv", got, err)
 	}
@@ -178,7 +194,7 @@ func TestChownForRootlessBuildNeverFollowsLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	chowned := recordChowns(t)
-	if _, _, err := podmanBuildArgv(work); err != nil {
+	if _, _, err := podmanBuildArgv("tpl_test", testCacheScope, work, filepath.Join(work, "ctx/Dockerfile")); err != nil {
 		t.Fatal(err)
 	}
 	var rel []string
@@ -209,8 +225,13 @@ func TestEveryDockerfileBuildIsRootlessAware(t *testing.T) {
 	if n := strings.Count(text, `"podman", "build"`); n != 0 {
 		t.Fatalf("templates.go builds with a literal podman argv %d time(s); use podmanBuildArgv", n)
 	}
-	if n := strings.Count(text, "podmanBuildArgv(work)"); n != 3 {
-		t.Fatalf("templates.go: %d podmanBuildArgv(work) calls, want 3 (spec, context, git)", n)
+	if n := strings.Count(text, "podmanBuildArgv(templateID, cacheScope, work, "); n != 3 {
+		t.Fatalf("templates.go: %d podmanBuildArgv(templateID, cacheScope, work, <containerfile>) calls, want 3 (spec, context, git)", n)
+	}
+	// podmanBuildArgv ends in -f <the file its guard read>; a second -f from a
+	// caller would build a file the Containerfile guard never saw.
+	if n := strings.Count(text, `"-f"`); n != 0 {
+		t.Fatalf("templates.go passes its own -f %d time(s); the Containerfile comes from podmanBuildArgv", n)
 	}
 	if n := strings.Count(text, "\tbdone()\n"); n != 3 {
 		t.Fatalf("templates.go: %d of 3 podman builds remove their rootless cgroup leaf after they exit", n)

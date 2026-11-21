@@ -542,3 +542,25 @@ describe('B6/B7: random histories match the sweep before records covered chunked
     clock.now = T0;
   }, Math.max(120_000, seeds * 15_000));
 });
+
+// Prod 2026-11-21 06:11-06:16: pt-cp's root disk went from ~6 GB free to 0.75 GB with the sweep's spill dir at
+// 12 GB, and the 4 GiB spill floor never stopped it: only Spill.write counted against the floor, while the sort's
+// runs (ShaRun, `<spill>/v<n>-r<k>`) and the reach records it writes (ReachWriter, `<spill>/h<n>-new`) went to
+// the same disk uncounted. This world writes ~588 kB through all three; the Spill buffers alone are ~396 kB.
+describe('the spill floor counts every byte the sweep writes into its spill dir', () => {
+  const F = 64 * 2 ** 30;
+  const run = (margin: number) => sweepSharded(fakeIO(bigWorld(3000, { vols: 2 }), newSeen()), {
+    now: T0, trashMs: TRASH_MS, shards: 16, shardsPerPass: 16, parallel: 4,
+    // One read of the free space (the sweep's opening check), then the floor estimates from the bytes it counts.
+    spillDisk: { minFreeBytes: F - margin, checkBytes: 2 ** 40, freeBytes: async () => F },
+  });
+
+  test('runs and reach records past the margin stop the sweep, as spill buffers do', async () => {
+    await expect(run(500_000)).rejects.toThrow('spill stopped at the disk floor');
+  }, 60_000);
+
+  test('a margin above everything it writes lets it complete', async () => {
+    const out = await run(64 * 2 ** 20);
+    expect(out.complete).toBe(true);
+  }, 60_000);
+});
