@@ -40,7 +40,10 @@ app.onError((e, c) => c.json({ error: String(e) }, 500));
 const name = () => `plain-${process.pid}-${++seq}`;
 const create = (n = name(), extra: Record<string, unknown> = {}, key?: string | null, suffix = '') => app.request('/v1/sandboxes' + suffix, {
   method: 'POST', headers: { 'content-type': 'application/json', ...(key === null ? {} : { 'idempotency-key': key ?? n }) },
-  body: JSON.stringify({ template: templateName, name: n, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, volumes: { '/a': { volume }, '/b': { volume } }, ...extra }),
+  // These adversaries exercise the concrete-host external gates. Plain
+  // required mounts now use the terminal plan; explicit private keeps this
+  // fixture on the ordinary path (required-private-plan covers the new one).
+  body: JSON.stringify({ template: templateName, name: n, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, volumes: { '/a': { volume, share: 'private' }, '/b': { volume, share: 'private' } }, ...extra }),
 });
 async function counts() {
   const [r] = await pg`SELECT

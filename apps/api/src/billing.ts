@@ -20,6 +20,7 @@ import { db } from './db/client';
 import { billingReadDb } from './billingReadDb';
 import { billingEvents, sandboxes } from './db/schema';
 import { usagePeriod, usageWindow, usageSeries, usageMicros } from './usageSource';
+import { HOUR_MS, rollupCoverage } from './adminRollups';
 import { sql } from 'drizzle-orm';
 export { billingReadDb };
 import { ulid } from 'ulid';
@@ -1622,6 +1623,76 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
     out.total_micros += Number(r.micros_total ?? 0);
   }
   addVolumeSpend(out, await volumeWindowSpend(orgId, since.getTime(), ex));
+  out.total_usd = out.total_micros / 1_000_000;
+  return out;
+}
+
+// The rollup is final for an hour once the forward rebuild has stopped
+// re-writing it: adminRollups.ts redoes the last 2 hours every 30 minutes.
+export const USAGE_ROLLUP_SETTLE_MS = 3 * HOUR_MS;
+// Below this many rollup hours the raw read is cheap anyway.
+const USAGE_ROLLUP_MIN_SPAN_MS = 6 * HOUR_MS;
+
+/** This org's usage rows in [fromMs, toMs) (toMs null: up to now), grouped as getOrgUsage reports them. */
+async function rawUsageRows(orgId: string, fromMs: number, toMs: number | null, ex: { execute: (q: any) => Promise<any> }) {
+  return await ex.execute(sql`
+    SELECT event_type, size_class, SUM(quantity) AS units, SUM(${usageMicros()}) AS micros_total, COUNT(*)::int AS rows
+      FROM ${usageWindow(new Date(fromMs), toMs == null ? null : new Date(toMs), orgId)} usage_events
+     WHERE org_id = ${orgId}
+     GROUP BY event_type, size_class`) as Array<{ event_type: string; size_class: string | null; units: unknown; micros_total: unknown; rows: number }>;
+}
+
+/**
+ * getOrgUsage for GET /v1/billing/usage: the whole settled hours come from the
+ * hourly usage rollup, only the edges are read raw.
+ *
+ * Prod 2026-11-19: an org that calls the inference proxy has one raw
+ * billing_events row per request (inference rows are never compacted; only
+ * uptime goes to segments). org …KSF had 46,795 of them in 30 days, and every
+ * dashboard load re-aggregated all of them: 10-18 s per GET /v1/billing/usage.
+ *
+ * admin_usage_hourly (adminRollups.ts) is built by usageSeries(…, 'hour'), the
+ * same apportioned reader as usageWindow, so its whole hours add up to the
+ * window read (adminRollups.int.test.ts proves the sum on raw events and on a
+ * segment spanning hours). The read is three parts that tile [since, now):
+ * raw [since, lo), rollup [lo, hi) and raw [hi, now), with lo the first whole
+ * hour the rollup covers and hi the last hour it no longer re-writes. Without
+ * coverage, or with fewer than six such hours, it is getOrgUsage itself.
+ *
+ * Same answer, same shape. `rows` counts the records read raw (an operator
+ * number the customer view never shows); `rollup` names the hours served from
+ * the rollup. Only this route reads it: limits and the follower gate keep the
+ * raw read.
+ */
+export async function getOrgUsageFromRollup(orgId: string, sinceMs?: number,
+                                            ex: { execute: (q: any) => Promise<any> } = db, nowMs = Date.now()): Promise<any> {
+  const since = sinceMs ? sinceMs : nowMs - 30 * 24 * 60 * 60 * 1000;   // default 30d, as getOrgUsage
+  const cov = await rollupCoverage(ex as any, 'usage').catch(() => null);
+  const ceilHour = (ms: number) => Math.ceil(ms / HOUR_MS) * HOUR_MS;
+  const floorHour = (ms: number) => Math.floor(ms / HOUR_MS) * HOUR_MS;
+  const lo = cov ? Math.max(ceilHour(since), ceilHour(cov.from)) : NaN;
+  const hi = cov ? Math.min(floorHour(cov.to), floorHour(nowMs) - USAGE_ROLLUP_SETTLE_MS) : NaN;
+  if (!cov || !(hi - lo >= USAGE_ROLLUP_MIN_SPAN_MS)) return getOrgUsage(orgId, sinceMs, ex);
+
+  const out: any = { since: new Date(since).toISOString(), by_event: {}, total_micros: 0,
+                     rollup: { from: new Date(lo).toISOString(), to: new Date(hi).toISOString() } };
+  const add = (type: string, cls: string | null, units: unknown, micros: unknown, rows: number) => {
+    const k = `${type}/${cls || '-'}`;
+    const e = out.by_event[k] ?? (out.by_event[k] = { units: 0, micros: 0, rows: 0 });
+    e.units += Number(units ?? 0);
+    e.micros += Number(micros ?? 0);
+    e.rows += rows;
+    out.total_micros += Number(micros ?? 0);
+  };
+  for (const r of await rawUsageRows(orgId, since, lo, ex)) add(r.event_type, r.size_class, r.units, r.micros_total, r.rows);
+  const rolled = await ex.execute(sql`
+    SELECT event_type, size_class, SUM(quantity) AS units, SUM(micros) AS micros_total
+      FROM admin_usage_hourly
+     WHERE org_id = ${orgId} AND bucket >= ${new Date(lo).toISOString()}::timestamptz AND bucket < ${new Date(hi).toISOString()}::timestamptz
+     GROUP BY event_type, size_class`) as Array<{ event_type: string; size_class: string; units: unknown; micros_total: unknown }>;
+  for (const r of rolled) add(r.event_type, r.size_class, r.units, r.micros_total, 0);
+  for (const r of await rawUsageRows(orgId, hi, null, ex)) add(r.event_type, r.size_class, r.units, r.micros_total, r.rows);
+  addVolumeSpend(out, await volumeWindowSpend(orgId, since, ex));
   out.total_usd = out.total_micros / 1_000_000;
   return out;
 }

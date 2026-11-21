@@ -272,7 +272,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
 
 ## Allow only some destinations
 
-`allowOut` accepts IP addresses, CIDR blocks, hostnames and `*.` wildcards. `denyOut` accepts addresses only.
+`allowOut` accepts IPv4 addresses, IPv4 CIDR blocks, hostnames and `*.` wildcards. `denyOut` accepts addresses only.
 
 Explicit address allows take first precedence. Explicit address denies beat hostname rules. A hostname rule beats only the catch-all default deny.
 
@@ -308,9 +308,15 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
 
 `*.github.com` matches any subdomain of `github.com`. It does not match `github.com` itself.
 
-Platinum reads the hostname from the TLS server name on port 443 and the `Host` header on port 80. Traffic on other ports is filtered by address only. A hostname allow-list also permits DNS to `1.1.1.1` and `8.8.8.8` on port 53.
+A hostname rule admits only the names it matches. A redirect to another host is a new connection that needs its own rule. For example, `https://s3.amazonaws.com/` redirects to `aws.amazon.com`, and `https://raw.githubusercontent.com/` redirects to `github.com`. A client that follows redirects reports the blocked hop as a failure of the first URL.
+
+Platinum reads the hostname from the TLS server name on port 443 and the `Host` header on port 80. A request made by IP address is filtered by address. Traffic on other ports is filtered by address only. A hostname allow-list also permits DNS to `1.1.1.1` and `8.8.8.8` on port 53.
+
+Platinum checks a TLS connection once, by the server name in its first message. Requests inside an admitted connection are not checked again, even for another hostname. A host with a header rule is the exception: each request must name that host. A client using Encrypted Client Hello is checked by the outer name it sends.
 
 Platinum resolves an allowed hostname itself and connects to that result. A sandbox cannot reach a different address by claiming an allowed name.
+
+On ports 80 and 443, a hostname without a rule is allowed when it resolves to an allowed address. Platinum then connects to that address, whichever one the sandbox dialed. A name with several addresses works when any one of them is allowed.
 
 ## Combine secrets with network access
 

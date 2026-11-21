@@ -1,75 +1,49 @@
 ---
 icon: Globe
 title: Browsers
-description: Headless Chromium with a persistent profile, driven over the Chrome DevTools Protocol.
+description: Headless Chromium you drive with Playwright over a CDP URL, with a profile that keeps its logins.
 ---
 
-A browser is one headless Chromium with its own persistent profile, running inside its own [sandbox](sandboxes.md). You drive it with ordinary Playwright over a CDP URL.
+A browser is a headless Chromium that runs in its own isolated [sandbox](sandboxes.md) and keeps its profile on disk. You connect with Playwright, or any Chrome DevTools Protocol (CDP) client, through a private URL. Use browsers to give agents and scripts a real browser that stays signed in between runs.
 
-Browsers are off until an operator turns on `flags.browsers_enabled` in the control plane config. While the flag is off, every `/v1/browsers` call returns `404 not_found` and the dashboard hides the tab.
+Manage browsers with the calls below or in the **Browsers** tab of the [dashboard](https://platinum.dev/dashboard#browsers). If every `/v1/browsers` call returns `404 not_found`, Browsers are not enabled for your organization or deployment.
 
-## Create a browser
+## Quickstart
 
-`create` returns after Chromium accepts connections. The response includes `cdp_url` and `cdp_url_expires_at`. Treat the CDP URL as a credential.
+Install the SDK and Playwright.
 
-An `Idempotency-Key` header (8 to 255 characters) makes a retry safe. A replay returns the same browser with a fresh CDP URL.
+```ts
+npm install @platinum-dev/sdk playwright
+```
+```python
+pip install platinum-sdk playwright
+```
+
+Create a browser, connect, load a page, and clean up. `create` returns when the browser is ready to accept connections.
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
+import { chromium } from "playwright";
 
 const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
-const browser = await client.browsers.create({
-  name: "checkout-bot",
-  idempotencyKey: "checkout-bot-2026-11-11",
-});
-console.log(browser.id, browser.cdp_url);
-```
-```python
-import os
-from platinum import Platinum
-
-client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
-browser = client.browsers.create(
-    name="checkout-bot",
-    idempotency_key="checkout-bot-2026-11-11",
-)
-print(browser["id"], browser["cdp_url"])
-```
-```bash
-# The CLI prints only the CDP URL. It has no idempotency flag.
-pt browser create --name checkout-bot
-```
-```curl
-curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Idempotency-Key: checkout-bot-2026-11-11" \
-  -H "Content-Type: application/json" \
-  -d '{"name": "checkout-bot"}'
-```
-
-A browser has a fixed size: 2 vCPU, 2048 MB of memory, and 10 GB of disk.
-
-### When the browser runs out of memory
-
-A browser short of memory stops its largest process to stay usable. That can be Chromium or the browser server. The browser server restarts by itself within a few seconds and starts a new Chromium. The open tabs are lost. The profile on disk stays.
-
-While Chromium is down, `get` shows the status `unresponsive` with a `last_error`. `cdp-url` fails with `503 browser_not_ready` and a `Retry-After` header. Reconnect when the status is `running` again.
-
-## Connect with Playwright
-
-Pass the CDP URL to `connectOverCDP`. Playwright and Platinum do not need any other setup.
-
-```ts
-import { chromium } from "playwright";
+const browser = await client.browsers.create({ name: "quickstart" });
 
 const pw = await chromium.connectOverCDP(browser.cdp_url);
 const context = pw.contexts()[0] ?? (await pw.newContext());
 const page = await context.newPage();
 await page.goto("https://example.com");
 console.log(await page.title());
-await pw.close(); // disconnects; the browser keeps running
+await pw.close();
+
+await client.browsers.delete(browser.id);
 ```
 ```python
+import os
+from platinum import Platinum
 from playwright.sync_api import sync_playwright
+
+client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
+browser = client.browsers.create(name="quickstart")
 
 with sync_playwright() as p:
     pw = p.chromium.connect_over_cdp(browser["cdp_url"])
@@ -77,8 +51,64 @@ with sync_playwright() as p:
     page = context.new_page()
     page.goto("https://example.com")
     print(page.title())
-    pw.close()  # disconnects; the browser keeps running
+    pw.close()
+
+client.browsers.delete(browser["id"])
 ```
+
+`pw.close()` only disconnects Playwright. The browser keeps running, and keeps being billed, until you pause or delete it.
+
+## Create a browser
+
+The response is the browser plus a ready `cdp_url` and its `cdp_url_expires_at`.
+
+```ts
+const browser = await client.browsers.create({
+  name: "checkout-bot",
+  idle_timeout_minutes: 15,
+  idempotencyKey: "checkout-bot-2026-11-11",
+});
+```
+```python
+browser = client.browsers.create(
+    name="checkout-bot",
+    idle_timeout_minutes=15,
+    idempotency_key="checkout-bot-2026-11-11",
+)
+```
+```bash
+# Prints only the CDP URL, so you can pipe it.
+pt browser create --name checkout-bot --idle-timeout 15
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Idempotency-Key: checkout-bot-2026-11-11" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "checkout-bot", "idle_timeout_minutes": 15}'
+```
+
+| Option | Meaning |
+|---|---|
+| `name` | Optional label, 1 to 64 characters. |
+| `idle_timeout_minutes` | Pause after this many idle minutes. `0` (the default) never pauses. At most 43200. |
+| `region` | Optional [region](regions.md) to run in. |
+| `profile_id` | A [saved profile](#saved-profiles) to start from, already signed in. |
+| `Idempotency-Key` header | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. The CLI has no flag for it. |
+
+## Connect
+
+Pass the CDP URL to Playwright's `connectOverCDP`. No other setup is needed.
+
+```ts
+const pw = await chromium.connectOverCDP(browser.cdp_url);
+const context = pw.contexts()[0] ?? (await pw.newContext());
+```
+```python
+pw = p.chromium.connect_over_cdp(browser["cdp_url"])
+context = pw.contexts[0] if pw.contexts else pw.new_context()
+```
+
+Reuse the first context to see the cookies and storage already in the profile. A new context starts empty.
 
 ## Drive a browser from an AI agent
 
@@ -86,17 +116,17 @@ The [MCP server](agents.md#drive-a-browser) has browser tools. An agent can crea
 
 ## List and get browsers
 
-`list` returns one page of `{ rows, total, has_more }`. Neither `list` nor `get` returns a CDP URL.
+`list` returns one page as `{ rows, total, has_more }`. Neither `list` nor `get` returns a CDP URL.
 
 ```ts
-const page = await client.browsers.list({ limit: 20 });
+const { rows, total } = await client.browsers.list({ limit: 20 });
 const one = await client.browsers.get(browser.id);
-console.log(page.total, one.status);
+console.log(total, one.status);
 ```
 ```python
-page = client.browsers.list(limit=20)
+result = client.browsers.list(limit=20)
 one = client.browsers.get(browser["id"])
-print(page["total"], one["status"])
+print(result["total"], one["status"])
 ```
 ```bash
 pt browser list
@@ -107,13 +137,30 @@ curl "$PT_API_URL/v1/browsers?limit=20" -H "Authorization: Bearer $PT_TOKEN"
 curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-A browser has one of these statuses: `starting`, `running`, `unresponsive`, `pausing`, `paused`, `resuming`, `failed`, or `deleted`. A `failed` or `unresponsive` browser carries `last_error`.
+`get` checks that the browser answers right now. `list` does not, so a browser that `get` reports as `unresponsive` can show as `running` in `list`.
 
-`get` asks Chromium whether it answers. `list` does not ask, so a browser that `get` shows as `unresponsive` is `running` in `list`.
+### Browser statuses
+
+| Status | Meaning |
+|---|---|
+| `starting` | Being created. |
+| `running` | Ready for connections. |
+| `unresponsive` | Running but not answering. It recovers on its own within seconds. |
+| `pausing` | Pause in progress. |
+| `paused` | Paused. Only its disk is billed. |
+| `resuming` | Resume in progress, or waking after a connection. |
+| `failed` | Could not start. See `last_error`. |
+| `deleted` | Deleted. |
+
+`last_error` is set when the status is `failed` or `unresponsive`.
+
+### When a browser runs out of memory
+
+A browser that runs out of memory restarts Chromium within a few seconds. Open tabs are lost. The profile on disk is kept. While it restarts, `get` shows `unresponsive`, and `cdp-url` returns `503 browser_not_ready` with a `Retry-After` header. Reconnect when the status is `running` again.
 
 ## Pause and resume
 
-Pause closes every CDP WebSocket. Reconnect after you resume. `resume` returns after CDP is ready and includes a fresh `cdp_url`.
+Pause a browser you are not using. Pausing closes every open CDP connection. `resume` returns once the browser is ready, with a fresh `cdp_url`.
 
 ```ts
 await client.browsers.pause(browser.id);
@@ -134,30 +181,30 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/pause" -H "Authorization: Bear
 curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/resume" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-### Idle timeout
+You can also skip `resume`. Connecting with a valid CDP URL wakes a paused browser.
 
-A browser never pauses by itself by default. It runs, and its sandbox is billed, until you pause or delete it. Pause browsers you are not using.
+### Set an idle timeout
 
-`idle_timeout_minutes` above 0 pauses the browser after that many idle minutes. The idle timer counts new connections and HTTP requests only. Messages on a CDP connection that is already open do not reset it. A browser in active use over one long connection therefore still pauses when the timer ends, and the connection closes. Connect again with a CDP URL to wake it.
+By default a browser never pauses by itself. Set `idle_timeout_minutes` to pause it after that many idle minutes.
+
+> **Warning:** the idle timer counts new connections and HTTP requests. Traffic on a CDP connection that is already open does not count. A script that works over one long connection still gets paused when the timer runs out. Reconnect with a CDP URL to wake the browser.
 
 ### What a pause keeps
 
-The profile on disk is durable across pause and resume. Anything Chromium wrote to the profile before the pause is there after the resume.
+The profile on disk always survives a pause. Anything the browser wrote to it before the pause is there after the resume.
 
-Memory is best effort. Platinum saves it when the host can, but does not promise it. Do not rely on any of these surviving a pause:
+Memory may not survive. Plan for these to be lost:
 
 - open pages and tabs
-- session cookies that Chromium has not flushed to disk
+- session cookies not yet written to the profile
 - live network connections
-- site logins that depend on the items above
+- logins that depend on any of the above
 
-Design your code to reconnect and, when a login is lost, sign in again.
+Write your code to reconnect, and to sign in again when a login is gone. To keep a login reliably, [save it to a profile](#saved-profiles).
 
 ## Get a fresh CDP URL
 
-`cdp-url` mints a new URL for an existing browser. It works while the browser is paused. Connecting to a valid CDP URL wakes a paused browser.
-
-An invalid or missing token never wakes a browser. The edge checks the token before it wakes anything.
+A CDP URL expires. Mint a new one with `cdp-url`. This works while the browser is paused.
 
 ```ts
 const { cdp_url, expires_at } = await client.browsers.cdpUrl(browser.id, { ttlSeconds: 600 });
@@ -175,11 +222,11 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/cdp-url" \
   -d '{"ttl_seconds": 600}'
 ```
 
-`ttl_seconds` accepts 60 to 86400. The default is 3600.
+`ttl_seconds` accepts 60 to 86400. The default is 3600, which is also the lifetime of the URL that `create` and `resume` return.
 
 ### Rotate CDP URLs
 
-Rotate invalidates every earlier CDP URL for the browser. The browser must be `running`. On any other status the call fails with `409 browser_not_running`.
+Rotating invalidates every earlier CDP URL for the browser and returns a new one. The browser must be `running`.
 
 ```ts
 const fresh = await client.browsers.cdpUrl(browser.id, { rotate: true });
@@ -198,7 +245,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/cdp-url" \
 
 ## Delete a browser
 
-Deleting a browser deletes its sandbox and its disk. Its Chromium profile is gone permanently. To keep its logins, [save them to a profile](#saved-profiles) first. Deleting a browser never deletes a saved profile.
+Deleting a browser deletes its disk and the profile on it, permanently. It never deletes a [saved profile](#saved-profiles). To keep the browser's logins, save them to a profile first.
 
 ```ts
 await client.browsers.delete(browser.id);
@@ -215,11 +262,13 @@ curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $
 
 ## Saved profiles
 
-A saved profile holds a browser's login state under a name: its cookies (including `httpOnly` and session cookies) and the `localStorage` of every site it visited. Start a new browser from a profile and it is already signed in.
+A saved profile stores a browser's login state under a name. Sign in once, save the profile, and start later browsers already signed in.
 
-The stored format is Playwright's [`storageState`](https://playwright.dev/docs/auth) JSON. A file Playwright wrote uploads as is, and a downloaded state works with `browser.newContext({ storageState })`.
+A profile holds the browser's cookies, including `httpOnly` and session cookies, and the `localStorage` of each site. It uses Playwright's [`storageState`](https://playwright.dev/docs/auth) format. A file Playwright wrote uploads as is, and a downloaded state works with `browser.newContext({ storageState })`.
 
-Create a profile, sign in once in a browser, then save that browser into the profile:
+### Save a login to a profile
+
+Create an empty profile, sign in through a running browser, then save the browser into the profile.
 
 ```ts
 const profile = await client.browsers.profiles.create("work");
@@ -244,9 +293,11 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/save-profile" -H "Authorizatio
   -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'"}'
 ```
 
-Saving needs a `running` browser. It overwrites what the profile held, and answers with counts and origins, never values.
+Saving needs a `running` browser and replaces what the profile held. The response shows the cookie count and origins, never the values.
 
-Start a browser from the profile with `profile_id`. The state is loaded after Chromium starts and before `create` returns, so the first page you open is signed in:
+### Start a browser from a profile
+
+Pass `profile_id` to `create`. The state is loaded before `create` returns, so the first page you open is signed in.
 
 ```ts
 const signedIn = await client.browsers.create({ profile_id: profile.id });
@@ -262,16 +313,21 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'"}'
 ```
 
-A missing profile is a `404` before any browser is made. If the state cannot be loaded, the create fails with `browser_profile_load_failed` and Platinum cleans up the browser. The state is written once: pages that change their `localStorage` afterwards keep their changes.
+An unknown profile fails with `404` before any browser is made. If the state cannot be loaded, the create fails with `browser_profile_load_failed` and no browser is left behind. The state is loaded once at start. Later changes made by sites stay in that browser only.
 
-Upload or download a state directly:
+### Upload or download a profile
 
 ```ts
-await client.browsers.profiles.upload(profile.id, JSON.parse(await fs.readFile("state.json", "utf8")));
+import { readFile } from "node:fs/promises";
+
+await client.browsers.profiles.upload(profile.id, JSON.parse(await readFile("state.json", "utf8")));
 const state = await client.browsers.profiles.download(profile.id);
 ```
 ```python
-client.browsers.profiles.upload(profile["id"], json.load(open("state.json")))
+import json
+
+with open("state.json") as f:
+    client.browsers.profiles.upload(profile["id"], json.load(f))
 state = client.browsers.profiles.download(profile["id"])
 ```
 ```bash
@@ -284,29 +340,32 @@ curl -X PUT "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorizati
 curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorization: Bearer $PT_TOKEN" -o state.json
 ```
 
-List, get and delete profiles with `profiles.list`, `profiles.get` and `profiles.delete` (`pt browser profile list | get | rm`). Reads show the name, cookie count, origins, size and `saved_at`, never the values. Deleting a profile does not touch browsers already started from it.
+Downloading needs an API key with `browsers:write`. The CLI writes the file with mode `0600`.
 
-What a profile holds, and what it does not:
+### Manage profiles
 
-- Cookies, including `httpOnly` and session cookies. Partitioned cookies are not saved.
-- `localStorage`, for each origin that has any.
-- Not `sessionStorage`, IndexedDB, service workers, cache or history.
-- At most 4 MiB of state JSON. A larger upload or save is refused with `413 payload_too_large`.
+List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profiles.delete` (`pt browser profile list | get | rm`). Reads show the name, cookie count, origins, size, and `saved_at`, never the values. Deleting a profile does not change browsers already started from it.
 
-A profile is a credential. Its session cookies sign in without a password or a second factor. Platinum stores it encrypted, records every save, upload and download in the audit log, and lets only a key with `browsers:write` download it. A `browsers:read` key sees the metadata only. Keep downloaded state files out of source control.
+| A profile holds | A profile does not hold |
+|---|---|
+| Cookies, including `httpOnly` and session cookies | Partitioned cookies |
+| `localStorage` for each site that has any | `sessionStorage`, IndexedDB, service workers, cache, history |
 
 ## Security
 
-A CDP URL grants full control of the browser, including its cookies and logged-in sessions. Keep it out of logs and source control.
+A CDP URL gives full control of the browser, including its cookies and signed-in sessions. Treat it like a password and keep it out of logs and source control.
 
-- CDP URLs expire. Mint short-lived ones with `ttl_seconds`.
-- Rotate to invalidate every earlier URL.
-- Revoking an [API key](api-keys.md) stops that key from minting new CDP URLs. To cut off URLs already minted, rotate.
-- Platinum never exposes the browser without a token.
+- Mint short-lived URLs with `ttl_seconds`.
+- Rotate to cut off every URL you handed out earlier.
+- Revoking an [API key](api-keys.md) stops it from minting new URLs. URLs it already minted keep working until they expire or you rotate.
+- A browser is never reachable without a valid URL.
 
-## One profile, one writer
+A saved profile is a credential too. Its session cookies can sign in without a password or a second factor.
 
-A browser has exactly one Chromium and one profile, so exactly one Chromium writes the profile. To work in parallel, create more browsers.
+- Profiles are stored encrypted.
+- Every save, upload, and download is recorded in the [audit log](audit.md).
+- A `browsers:read` key sees profile metadata only. Downloading the state needs `browsers:write`.
+- Keep downloaded state files out of source control.
 
 ## Errors
 
@@ -314,24 +373,33 @@ Errors use the standard `{ error, code }` shape.
 
 | Code | Status | Meaning |
 |---|---|---|
-| `not_found` | 404 | No such browser or profile, one in another organization, or browsers are off. |
-| `browser_not_running` | 409 | The call needs a `running` browser (for example `rotate`). |
-| `browser_not_paused` | 409 | The call needs a `paused` browser. |
-| `browser_not_ready` | 503 | Chromium does not answer. The browser server restarts by itself; retry after `Retry-After` seconds. |
-| `browser_init_failed` | 502 | Chromium did not become ready. Platinum cleaned up the browser. |
-| `browser_profile_load_failed` | 502 | The profile's state could not be loaded into the new browser. Platinum cleaned up the browser. |
-| `browser_profile_save_failed` | 502 | The running browser's state could not be read. The profile is unchanged. |
-| `name_taken` | 409 | A profile with that name already exists in the organization. |
-| `payload_too_large` | 413 | A profile state over 4 MiB. |
-| `browser_template_unavailable` | 503 | The browser image is not ready yet. While it builds the response carries `Retry-After`; retry then. |
+| `bad_request` | 400 | A field is invalid, or an uploaded state is not a valid `storageState`. |
+| `idempotency_key_invalid` | 400 | The `Idempotency-Key` is not 8 to 255 characters. |
+| `forbidden` | 403 | Downloading a profile's state needs `browsers:write`. |
+| `not_found` | 404 | No such browser or profile in your organization, or Browsers are not enabled. |
+| `browser_not_running` | 409 | The call needs a `running` browser, such as pause, rotate, or save-profile. |
+| `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
+| `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
+| `name_taken` | 409 | A profile with that name already exists in your organization. |
+| `payload_too_large` | 413 | The profile state is over 4 MiB. |
+| `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
+| `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
+| `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
+| `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
+| `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
+| `browser_template_unavailable` | 503 | Browsers are still being set up. Retry after `Retry-After` seconds. |
 
-Quota and credit errors from the [sandbox](sandboxes.md) layer pass through unchanged.
+Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 
-## Limits of this version
+## Limits
 
-- No managed proxies.
-- No CAPTCHA solving.
-- No session recordings.
-- No compatibility with any other browser provider's API.
+| Limit | Value |
+|---|---|
+| Size of a browser | 2 vCPU, 2048 MB memory, 10 GB disk |
+| Chromium per browser | One, with one profile. Create more browsers to work in parallel. |
+| CDP URL lifetime | 60 to 86400 seconds, default 3600 |
+| Idle timeout | 0 (never) to 43200 minutes |
+| Saved profile size | 4 MiB of state JSON |
+| Page size for `list` | 1 to 200, default 50 |
 
-Billing and quotas are those of the underlying sandbox. See [billing](billing.md).
+A browser is billed as a sandbox of its size. See [billing](billing.md).

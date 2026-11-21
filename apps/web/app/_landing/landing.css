@@ -791,7 +791,8 @@
     font-size: 9.5px;
     letter-spacing: 0.04em;
   }
-  .landing-root .pt-tabbar .pt-tab:last-of-type { border-right: none; }
+  /* the last tab of any element type: page tabs are <a>, section tabs <button> */
+  .landing-root .pt-tabbar .pt-tab:nth-last-child(1 of .pt-tab) { border-right: none; }
   .landing-root .pt-tabbar-cta {
     height: 52px !important;
     padding: 0 12px !important;

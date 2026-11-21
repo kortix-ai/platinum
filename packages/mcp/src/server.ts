@@ -518,8 +518,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'Every result names the sandbox it ran on. Background processes are killed when the command '
       + 'returns — daemonize with setsid if something must keep running. On timeout you get PARTIAL '
       + 'output back. stdout and stderr share one ~50 KB output budget, with the cut clearly marked. '
-      + 'The default pt-base template is busybox-based (sh, nc, wget — no python/git); '
-      + 'use template_list + sandbox_create for richer images.',
+      + 'The default pt-base template is Debian with Python 3.12, pip and bash (no git, node, curl or wget: '
+      + 'apt-get installs them), or use template_list + sandbox_create for richer images.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_command result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       command: z.string().min(1).max(262_144).describe('Shell command line, run via sh -c (max 256 KiB — for a bigger script, write it with fs_write and run `sh /path`).'),
@@ -551,8 +551,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       'Run a code snippet in a Platinum sandbox (python | node | bash | sh). Same sandbox handling '
       + 'as run_command: sandbox_id optional (reuse-or-create the ephemeral default, auto-resume when '
       + 'stopped), capped + signposted output, partial output on timeout. The interpreter must exist '
-      + 'in the guest image — the default pt-base template is busybox-based (sh only); pick a '
-      + 'python/node template via template_list + sandbox_create for those languages.',
+      + 'in the guest image — the default pt-base template has python, bash and sh (no node); '
+      + 'install node with apt-get or pick a template via template_list + sandbox_create.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_code result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       code: z.string().min(1).max(1_048_576).describe('Source code, up to 1 MiB.'),

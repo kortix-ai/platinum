@@ -3,7 +3,7 @@ import { AwsClient } from 'aws4fetch';
 import {
   mintWorkerStorageCredential, parseWorkerStorageAccessKey, verifyWorkerStorageSignature,
   scopeWorkerKey, scopeWorkerPrefix, unscopeWorkerXml, scopeDeleteBody, operationAllowed, queryRefusal,
-  parseWorkerStorageTarget, forwardRequestHeaders, forwardResponseHeaders, workerRoot,
+  parseWorkerStorageTarget, echoesObjectMetadata, forwardRequestHeaders, forwardResponseHeaders, workerRoot,
   WORKER_STORAGE_REGION, isProtocolXml,
 } from './workerStorage';
 
@@ -138,6 +138,37 @@ test('a response header naming the platform namespace is unscoped, or refused if
   expect(() => forwardResponseHeaders(new Headers({ location: 'https://s3/bkt/orgs/org_OTHER/k' }), ROOT)).toThrow();
 });
 
+test('an object\'s own metadata may say orgs/; nothing else may, and no other answer\'s may', () => {
+  const own = {
+    'x-amz-meta-path': 'users/orgs/a.json', 'x-amz-meta-tenant': 'orgs/org_2/workers/x/k',
+    'content-disposition': 'attachment; filename="orgs/q3.pdf"', 'content-type': 'text/plain; profile=orgs/x',
+    'cache-control': 'max-age=60, orgs/x', expires: 'orgs/x', 'content-language': 'orgs', 'content-encoding': 'orgs/x',
+  };
+  const q = (s: string) => new URLSearchParams(s);
+  for (const [method, key, query, status] of [
+    ['GET', 'users/orgs/a.json', '', 200], ['HEAD', 'k', '', 200], ['GET', 'k', '', 206], ['GET', 'k', '', 304],
+    ['GET', 'k', 'response-content-disposition=attachment%3B%20filename%3Dorgs%2Fq3.pdf', 200], ['GET', 'k', 'partNumber=1', 206],
+  ] as const) {
+    expect(echoesObjectMetadata(method, key, q(query), status), `${method} ${key}?${query} ${status}`).toBe(true);
+    const h = forwardResponseHeaders(new Headers(own), ROOT, true);
+    for (const [k, v] of Object.entries(own)) expect(h.get(k)).toBe(v);
+  }
+  // The root still comes off an object's own metadata.
+  expect(forwardResponseHeaders(new Headers({ 'x-amz-meta-src': `${ROOT}log/1.ltx` }), ROOT, true).get('x-amz-meta-src')).toBe('log/1.ltx');
+  // Any other header of an object's answer keeps the backstop.
+  for (const [k, v] of [['location', 'https://s3/bkt/orgs/org_2/k'], ['x-provider-path', 'orgs/org_2/k']]) {
+    expect(() => forwardResponseHeaders(new Headers({ [k]: v }), ROOT, true), k).toThrow();
+  }
+  // And any header of any other answer.
+  for (const [method, key, query, status] of [
+    ['GET', 'k', '', 307], ['GET', 'k', '', 404], ['HEAD', 'k', '', 403], ['GET', '', 'list-type=2', 200],
+    ['GET', 'k', 'uploadId=u1', 200], ['POST', 'k', 'uploads', 200], ['PUT', 'k', '', 200], ['DELETE', 'k', '', 204],
+  ] as const) {
+    expect(echoesObjectMetadata(method, key, q(query), status), `${method} ${key}?${query} ${status}`).toBe(false);
+  }
+  expect(() => forwardResponseHeaders(new Headers({ 'x-amz-meta-a': 'orgs/org_2/k' }), ROOT)).toThrow();
+});
+
 test('a listing comes back in the caller\'s namespace, and a foreign key aborts it', () => {
   const xml = `<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bkt</Name><Prefix>${ROOT}nodes/</Prefix>` +
     `<Contents><Key>${ROOT}nodes/a&amp;b.json</Key></Contents><CommonPrefixes><Prefix>${ROOT}nodes/x/</Prefix></CommonPrefixes><StartAfter></StartAfter></ListBucketResult>`;
@@ -171,6 +202,31 @@ test('validated worker keys retain orgs/ in every translated XML key field', () 
   for (const xml of [`<X>${unknown}${owned}</X>`, `<X>${owned}${unknown}${owned}</X>`, `<X>${owned}${unknown}</X>`, `<X>${unknown}</X>`]) {
     expect(() => unscopeWorkerXml(xml, ROOT)).toThrow('untranslated platform key');
   }
+});
+
+// A tenant key with orgs/ inside it (users/orgs/acme.json) at the END of a
+// Resource or Location: completing a multipart upload of it, or a NoSuchKey for
+// it, answered 502 because those two elements were read whole by the backstop.
+test('a key containing orgs/ comes back in a Resource and a Location, and the provider part is still checked', () => {
+  const k = 'users/orgs/acme.json';
+  expect(unscopeWorkerXml(`<CompleteMultipartUploadResult><Location>http://h/bkt/${ROOT}${k}</Location><Key>${ROOT}${k}</Key></CompleteMultipartUploadResult>`, ROOT))
+    .toBe(`<CompleteMultipartUploadResult><Location>http://h/bkt/${k}</Location><Key>${k}</Key></CompleteMultipartUploadResult>`);
+  expect(unscopeWorkerXml(`<Error><Code>NoSuchKey</Code><Key>${ROOT}${k}</Key><Resource>/bkt/${ROOT}${k}</Resource></Error>`, ROOT))
+    .toBe(`<Error><Code>NoSuchKey</Code><Key>${k}</Key><Resource>/bkt/${k}</Resource></Error>`);
+  // Only the first root comes off: the rest is the key as the tenant stored it.
+  expect(unscopeWorkerXml(`<Error><Resource>/bkt/${ROOT}a/${ROOT}b</Resource></Error>`, ROOT)).toBe(`<Error><Resource>/bkt/a/${ROOT}b</Resource></Error>`);
+  for (const xml of [
+    `<Error><Resource>/bkt/orgs/${ORG}/workers/other/${ROOT}k</Resource></Error>`,   // a sibling before the root
+    `<CompleteMultipartUploadResult><Location>http://h/bkt/orgs/org_OTHER/workers/shop/k</Location></CompleteMultipartUploadResult>`,
+    `<Error><Resource>/bkt/orgs/${ORG}/k</Resource></Error>`,                        // the org root without the worker
+    `<Error><Resource>/bkt/or<![CDATA[gs/org_OTHER/k]]></Resource></Error>`,
+    `<Error><Message>or<![CDATA[gs/org_OTHER/k]]></Message></Error>`,
+    `<Error><Message>orgs&#47;org_OTHER/k</Message></Error>`,
+    `<Error><Message>or<!-- -->gs/org_OTHER/k</Message></Error>`,
+    `<ListBucketResult><!-- orgs/org_OTHER/k --></ListBucketResult>`,
+    `<ListBucketResult a="orgs/org_OTHER/k"></ListBucketResult>`,
+    `<ListBucketResult><Key a="1">${ROOT}k</Key></ListBucketResult>`,
+  ]) expect(() => unscopeWorkerXml(xml, ROOT), xml).toThrow();
 });
 
 test('a DeleteObjects body is fenced key by key', () => {

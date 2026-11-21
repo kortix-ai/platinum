@@ -33,6 +33,7 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
+import { runnerAppConfigured } from '../runners/github';
 import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
@@ -252,6 +253,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Platinum Browsers (flags.browsers_enabled): the same predicate the
       // /v1/browsers namespace 404s behind, so the tab and the API agree.
       browsersEnabled: browsersEnabled(auth.orgId, auth.role === 'admin'),
+      // Runners: this deployment has a runner GitHub App, the same check every
+      // /v1/runners route but the label catalog answers 503 behind.
+      runnersEnabled: runnerAppConfigured(),
       // Volumes: object storage on this control plane and no volV1: false
       // opt-out for the org. Gates the dashboard Volumes tab; the same
       // predicate every /v1/volumes route answers behind. volV1Enabled is the

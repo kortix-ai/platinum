@@ -120,10 +120,14 @@ celld deploy ./my-worker --bucket s3://my-worker --endpoint "$ENDPOINT" --region
 The endpoint (`/v1/worker-storage`) speaks S3 for `orgs/<org>/workers/<name>/` only: the folder a cell created with `worker: <name>` boots from. A deploy moves the Worker's pointer, and running cells adopt the new version **in place within 30 s** — requests in flight finish on the old one.
 
 Object keys are relative to that Worker's folder, including keys with an
-`orgs/` segment of their own. S3 listings and `DeleteObjects` responses preserve
-those caller-owned names; they do not expose another organization's or Worker's
-storage prefix. Provider keys outside the authenticated Worker's folder are
-rejected rather than returned.
+`orgs/` segment of their own. S3 listings, `DeleteObjects` and multipart results
+and error responses preserve those caller-owned names, through this endpoint and
+through the host's gateway a cell uses; they do not expose another organization's
+or Worker's storage prefix. Provider keys outside the authenticated Worker's folder are
+rejected rather than returned. An object's own metadata (`x-amz-meta-*`,
+`Content-Disposition`, `Content-Type` and the other headers set on upload) comes
+back as stored, `orgs/` included. Object lock, retention and legal-hold headers,
+ACL and grant headers, and `x-amz-copy-source` are refused on both paths.
 
 The bytes in a Worker's folder bill as Worker storage, at the volume rate:
 deployed bundles and everything its cells keep there, and the parts of every

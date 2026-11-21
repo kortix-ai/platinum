@@ -1,0 +1,109 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "required-private-terminal-create",
+  "pr": 3568,
+  "commit": "ffb91130559857adf2156e3a862283cc28dc2840",
+  "claim": "Required/private legacy-array named keyed waited CREATE takes 2 database round trips instead of 4; all 17 measured scenarios are no higher.",
+  "metrics": [
+    {
+      "name": "create_kortix_shape_db_rt",
+      "unit": "round trips",
+      "before": 4,
+      "after": 2,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "bench",
+      "source": "bash /workspace/bin/rt with all17 explicit scenarios; control ff19235532b0 run20261117T203710-ff19235532b0-25784; candidate ffb911305598 run20261117T195840-ffb911305598-30275. Each scenario has3 iterations."
+    },
+    {
+      "name": "create_named_idem_mounts_wait_db_rt",
+      "unit": "round trips",
+      "before": 2,
+      "after": 2,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "bench",
+      "source": "Same official17-scenario runs203710-ff19235532b0-25784 and195840-ffb911305598-30275; optional-node waited control, not the required/private target."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.required-private-plan.int.test.ts",
+      "kind": "integration",
+      "command": ". /workspace/bin/env.sh && cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55434/platinum_test bun test src/api/sandboxes.required-private-plan.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Copied suite onto coverage-only9fa1625357a2:10pass8fail, no skips. First test observed reserveHost called1 instead of0; stale-plan tests observed planner attempts0 instead of1. Candidate passes18/18; SQL error, lock timeout, replay, retry and lost COMMIT acknowledgement contracts are covered."
+    },
+    {
+      "id": "required and optional terminal create regression suites and parser/share tests",
+      "kind": "integration",
+      "command": ". /workspace/bin/env.sh && cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55434/platinum_test bun test src/api/sandboxes.required-private-plan.int.test.ts src/api/sandboxes.terminal-mount-plan.int.test.ts src/api/sandboxes.terminal-mounts.int.test.ts src/vol/validate.test.ts src/vol/nodeShare.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api typecheck",
+      "kind": "shell",
+      "command": ". /workspace/bin/env.sh && cd apps/api && bun x tsc --noEmit",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_create_required_private.py::volume.deep.named_keyed_required_private_create",
+      "kind": "giga",
+      "command": "bash /workspace/bin/bench giga-status volume.deep.named_keyed_required_private_create 6190bf4ebfb0",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "dynamic check offline oracle and cleanup",
+      "kind": "unit",
+      "command": "PYTHONPATH=verify/giga python3 -m unittest verify/giga/test_create_required_private.py",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "ffb91130559857adf2156e3a862283cc28dc2840",
+      "result": "pass",
+      "detail": "Official17-scenario comparison: exact Kortix4 to2RT, unnamed required mounted5 to3RT, all15 others unchanged. Pre-enqueue matches response counts. Both sides have the same6 source-guard failures and aborted bench typecheck; local candidate typecheck passes. Host and guest trees unchanged between paired commits.",
+      "source": "bench log20261117T203710-ff19235532b0-25784 and20261117T195840-ffb911305598-30275, both exit0."
+    },
+    {
+      "kind": "live-dev",
+      "commit": "6190bf4ebfb09502bf3a8ceaf3c2d46c9a1f9a78",
+      "result": "pass",
+      "detail": "PASS volume.deep.named_keyed_required_private_create23.9s. Named/keyed template-name legacy-array subpaths retain required/private public defaults, distinct seed bytes, same-box replay and422 on changed keyed body. Dev runs main: proves the test and public behavior, not candidate RT savings.",
+      "source": "bench giga-status volume.deep.named_keyed_required_private_create6190bf4ebfb0; giga run20261117T204352-cc2d14."
+    },
+    {
+      "kind": "ci",
+      "commit": "ffb91130559857adf2156e3a862283cc28dc2840",
+      "result": "pass",
+      "detail": "Local affected tests150pass0fail and tsc clean after merging measured cd67db895d12 into current main. Migration renumbered0192 to retain main0191 ext4 migration.",
+      "source": "Local /tmp/a-required-main-tests.log and /tmp/a-required-main-tsc.log,2026-11-17T19:57Z;5 offline dynamic oracle tests pass at6190bf4ebfb0."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production request latency reduction",
+      "why": "No production access. RT count removes2 network flights; no end-to-end production milliseconds claimed."
+    },
+    {
+      "what": "Preprod lane eval of candidate",
+      "why": "Live Dev check on main supplies public-contract evidence; candidate lane is run after bench ship acceptance by cloud-ships."
+    },
+    {
+      "what": "Bench typecheck success and globally green source guards",
+      "why": "Both paired runs abort bench tsc and fail the same6 source guards: admin-ui-guards,cardLinks,config.policy,dashboard-ui-guards,exec.timeoutcap,vol/sweepChunkedReach. Candidate local tsc and touched tests pass; no new guard failure."
+    }
+  ],
+  "rollback": "Revert API required-private terminal admission and0192 validator migration. Restore0190 function definition if reverting SQL; ordinary mount preparation remains whole-transaction retry fallback. Old callers omit required and remain optional-node-only during rollout.",
+  "links": [
+    "apps/api/src/api/sandboxes.required-private-plan.int.test.ts",
+    "verify/giga/checks_create_required_private.py"
+  ]
+}

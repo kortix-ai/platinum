@@ -96,6 +96,10 @@
 //                         to the spawn commit + round trips after the host's report.
 //                         2026-11-15: all 1,583 prod creates in 6 h used a template
 //                         with a region and no GPU, so those branches stay uncounted.
+// create_kortix_shape      named, keyed, waited; one drive mounted twice using
+//                         legacy array volume_id/mount_path/subpath entries with
+//                         omitted share/required (required, private, read/write).
+//                         The optional node-share fixtures above remain controls.
 // Legacy unnamed / explicit-id creates and unmounted starts remain controls.
 // A request that fails any check fails the run (exit 1): fewer round trips from
 // a request that stopped doing its work are not an improvement.
@@ -528,10 +532,10 @@ async function mountedVolume(t: Tenant): Promise<string> {
  * head is already derived, as in steady state, so no derivation is waited for.
  */
 const SUBPATHS = ['Company', 'Users/cprt'];
-async function subpathVolume(t: Tenant): Promise<string> {
+async function subpathVolume(t: Tenant, subpaths = SUBPATHS): Promise<string> {
   const vol = await mountedVolume(t);
   const [v] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${vol}` as any[];
-  for (const [i, sp] of SUBPATHS.entries()) {
+  for (const [i, sp] of subpaths.entries()) {
     await pg`INSERT INTO volume_subimages (volume_id, commit_id, sub_path, image_sha, index_sha, size_bytes)
              VALUES (${vol}, ${v.head_commit_id}, ${sp}, ${String(i + 1).repeat(64)}, ${String(i + 3).repeat(64)}, 1073741824)`;
   }
@@ -832,39 +836,64 @@ async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<
 // create_mounts_subpath: Kortix's own shape. One drive mounted twice, at
 // /drives/company (Company) and /drives/me (Users/<name>), both optional node
 // shares like create_mounts_opt, with an Idempotency-Key.
-async function createSubpathMountsOnce(label: string, t: Tenant, named = false, wait = false): Promise<Result> {
+async function createSubpathMountsOnce(label: string, t: Tenant, named = false, wait = false, legacyRequired = false): Promise<Result> {
   await resetHost();
-  const drive = await subpathVolume(t);
+  const subpaths = legacyRequired ? ['Company', 'Users/probe'] : SUBPATHS;
+  const drive = await subpathVolume(t, subpaths);
   const extra = { share: 'node', required: false };
   const calls0 = gatewayCalls.length;
   const key = `cprt-${label}-${++seq}`;
   const name = named ? `cprt-named-mount-${RUN}-${++seq}` : undefined;
   const r = await traced(label, () => api.request(`/v1/sandboxes${wait ? WAITED : ''}`, {
     method: 'POST', headers: { ...headers(t), 'idempotency-key': key },
-    body: JSON.stringify({ template: named ? TPL_NAME : TPL, name, cpu: 1, ram_mb: 512, disk_gb: 2, volumes: {
+    body: JSON.stringify({ template: named ? TPL_NAME : TPL, name, cpu: 1, ram_mb: 512, disk_gb: 2, volumes: legacyRequired ? [
+      // Deliberately omit share, required and mode: exercise the actual legacy
+      // defaults, not the optional node-share fast path under another name.
+      { volume_id: drive, mount_path: '/drive/company', subpath: `/${subpaths[0]}` },
+      { volume_id: drive, mount_path: '/drive/me', subpath: `/${subpaths[1]}` },
+    ] : {
       '/drives/company': { volume: drive, subdir: `/${SUBPATHS[0]}`, ...extra },
       '/drives/me': { volume: drive, subdir: `/${SUBPATHS[1]}`, ...extra },
     } }),
   }), wait ? (trace) => slowHostCompletesCreate(trace, t.orgId) : undefined);
   const id = r.body?.id;
-  const cmds = id ? await pg`SELECT op, status, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
-  const rows = id ? await pg`SELECT sub_path, host_id, mounted_commit_id, required, share_requested, share_effective, share_fallback_reason FROM volume_mounts WHERE sandbox_id = ${id} AND unmounted_at IS NULL ORDER BY sub_path` as any[] : [];
+  const cmds = id ? await pg`SELECT op, status, host_id, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
+  const rows = id ? await pg`SELECT id, volume_id, mount_path, sub_path, read_only, host_id, mounted_commit_id, required, retry_at, share_requested, share_effective, share_fallback_reason FROM volume_mounts WHERE sandbox_id = ${id} AND unmounted_at IS NULL ORDER BY sub_path` as any[] : [];
   const ran = id ? (wait ? waitedRunning(r, cmds) : await hostCompletes(id)) : false;
   const [row] = id ? await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[] : [];
   const problems: string[] = [];
   if (r.status !== 201) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
   const mounts = cmds[0]?.payload?.volMounts;
   if (cmds.length !== 1 || cmds[0].op !== 'sandbox.create' || !Array.isArray(mounts) || mounts.length !== 2) problems.push(`commands ${JSON.stringify(cmds.map((c: any) => ({ op: c.op, volMounts: c.payload?.volMounts?.length })))}`);
-  if (rows.length !== 2 || rows.map((m: any) => m.sub_path).join(',') !== [...SUBPATHS].sort().join(',') || rows.some((m: any) => m.host_id !== HOST)) problems.push(`mount rows ${JSON.stringify(rows)}`);
+  if (rows.length !== 2 || rows.map((m: any) => m.sub_path).join(',') !== [...subpaths].sort().join(',') || rows.some((m: any) => m.host_id !== HOST)) problems.push(`mount rows ${JSON.stringify(rows)}`);
   if (named && id) {
     await checkNamedCreate(t, id, name!, key, r.body, problems);
-    if (rows.some((m: any) => m.required !== false || m.share_requested !== 'node'
+    if (!legacyRequired && rows.some((m: any) => m.required !== false || m.share_requested !== 'node'
       || m.share_effective !== 'private' || m.share_fallback_reason !== 'flag_off')) {
       problems.push(`named optional node-share rows ${JSON.stringify(rows)}`);
     }
   }
+  if (legacyRequired) {
+    if (cmds[0]?.host_id !== HOST) problems.push(`command host ${cmds[0]?.host_id}`);
+    if (rows.some((m: any) => m.volume_id !== drive || m.required !== true || m.read_only !== false
+      || m.retry_at !== null || m.share_requested !== null || m.share_effective !== null || m.share_fallback_reason !== null)) {
+      problems.push(`legacy required/private defaults ${JSON.stringify(rows)}`);
+    }
+    for (const [i, sp] of subpaths.entries()) {
+      const expectedPath = i === 0 ? '/drive/company' : '/drive/me';
+      const row = rows.find((m: any) => m.sub_path === sp);
+      const mount = Array.isArray(mounts) ? mounts.find((m: any) => m.subPath === sp) : null;
+      if (row?.mount_path !== expectedPath || !row?.mounted_commit_id || !mount || mount.mountId !== row?.id
+        || mount.volumeId !== drive || mount.mountPath !== expectedPath || mount.readOnly !== false || mount.optional !== undefined) {
+        problems.push(`legacy mount identity/path/required for ${sp}: ${JSON.stringify({ row, mount })}`);
+      }
+    }
+    await flushAudit();
+    const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.create' AND resource_id = ${id ?? ''}` as any[];
+    if (aud.n !== 1) problems.push(`sandbox.create audit rows: ${aud.n}`);
+  }
   // Each mount opens its own folder's image (subpathVolume's fixture shas).
-  for (const [i, sp] of SUBPATHS.entries()) {
+  for (const [i, sp] of subpaths.entries()) {
     const m = Array.isArray(mounts) ? mounts.find((x: any) => x.subPath === sp) : null;
     if (m?.commit?.imageSha !== String(i + 1).repeat(64) || m?.commit?.subPath !== sp) problems.push(`volMount for ${sp} opens ${JSON.stringify(m?.commit ?? null)}`);
   }
@@ -897,11 +926,12 @@ async function stoppedMountedSandbox(t: Tenant): Promise<string> {
 
 const KINDS = ['start', 'get', 'list', 'delete', 'create', 'create_idem', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath',
   'create_named', 'create_named_idem', 'create_named_idem_mounts', 'start_mounts',
-  'create_wait', 'create_named_wait', 'create_named_idem_mounts_wait', 'create_named_secrets'] as const;
+  'create_wait', 'create_named_wait', 'create_named_idem_mounts_wait', 'create_kortix_shape', 'create_named_secrets'] as const;
 type Kind = typeof KINDS[number];
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
   kind === 'create_named_secrets' ? createOnce(label, t, true, true, false, true)
     : kind === 'start_mounts' ? startOnce(label, t, sbx, true)
+    : kind === 'create_kortix_shape' ? createSubpathMountsOnce(label, t, true, true, true)
     : kind === 'create_wait' ? createOnce(label, t, false, false, true)
     : kind === 'create_named_wait' ? createOnce(label, t, false, true, true)
     : kind === 'create_named_idem_mounts_wait' ? createSubpathMountsOnce(label, t, true, true)

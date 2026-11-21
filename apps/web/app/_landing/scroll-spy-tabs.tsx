@@ -22,7 +22,7 @@ export interface Tab {
   id: string;
   label: string;
   short?: string;      // compact label shown on phones, where the full nav overflows
-  href?: string;       // external — opens in same tab as a hard nav
+  href?: string;       // a page, not a section: rendered as a real <a href> so crawlers and new-tab clicks follow it
   wide?: boolean;      // only where the bar has room (≥ 640px); phones reach it elsewhere
 }
 
@@ -93,7 +93,6 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
   }, [tabs, scrollRoot]);
 
   const jump = (t: Tab) => {
-    if (t.href) { window.location.href = t.href; return; }
     const root = scrollRoot.current;
     const target = document.getElementById(t.id);
     if (!root || !target) return;
@@ -122,23 +121,32 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
          and at 0.97 over dark mono content the difference is invisible */
       style={{ background: 'var(--pt-bar)' }}
     >
-      {tabs.map(t => (
-        <button
-          key={t.id}
-          onClick={() => jump(t)}
-          data-active={active === t.id}
-          aria-current={active === t.id ? 'location' : undefined}
-          className={`pt-tab pt-frame-r${t.wide ? ' pt-tab-wide' : ''}`}
-          style={{ borderRightColor: 'var(--pt-800)', flex: '0 0 auto', padding: '0 28px' }}
-        >
-          {t.short ? (
-            <>
-              <span className="sm:hidden">{t.short}</span>
-              <span className="hidden sm:inline">{t.label}</span>
-            </>
-          ) : t.label}
-        </button>
-      ))}
+      {tabs.map(t => {
+        const label = t.short ? (
+          <>
+            <span className="sm:hidden">{t.short}</span>
+            <span className="hidden sm:inline">{t.label}</span>
+          </>
+        ) : t.label;
+        const className = `pt-tab pt-frame-r${t.wide ? ' pt-tab-wide' : ''}`;
+        const style = { borderRightColor: 'var(--pt-800)', flex: '0 0 auto', padding: '0 28px' };
+        // A page tab (Docs, Blog) is a link: Googlebot follows <a href>, never a button's onClick, so as a button
+        // the home page passed no link to /blog at all.
+        return t.href ? (
+          <a key={t.id} href={t.href} className={className} style={style}>{label}</a>
+        ) : (
+          <button
+            key={t.id}
+            onClick={() => jump(t)}
+            data-active={active === t.id}
+            aria-current={active === t.id ? 'location' : undefined}
+            className={className}
+            style={style}
+          >
+            {label}
+          </button>
+        );
+      })}
       {/* spacer pushes the primary CTA to the right edge of the bar (desktop);
           hidden on mobile where the four tabs fill the width instead */}
       <div className="pt-tabbar-spacer" style={{ flex: '1 1 auto' }} />

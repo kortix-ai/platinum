@@ -408,3 +408,278 @@ func TestGuestZramInstall(t *testing.T) {
 		t.Errorf("sh -n: %v %s", err, out)
 	}
 }
+
+// proc writes a fake process: comm, parent, resident pages, oom_score_adj and
+// the kernel's oom_score for it.
+func proc(t *testing.T, root, pid, comm, ppid string, pages int, adj, score string) {
+	t.Helper()
+	writeFile(t, root, "proc/"+pid+"/comm", comm+"\n")
+	writeFile(t, root, "proc/"+pid+"/stat", pid+" ("+comm+") S "+ppid+" "+pid+" "+pid+" 0 -1\n")
+	writeFile(t, root, "proc/"+pid+"/statm", fmt.Sprintf("900000 %d 10 1 0 0 0\n", pages))
+	writeFile(t, root, "proc/"+pid+"/oom_score_adj", adj+"\n")
+	writeFile(t, root, "proc/"+pid+"/oom_score", score+"\n")
+}
+
+var memTicks = []string{"PT_GUARD_MEM_ON_SECS=1", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1"}
+
+// A big unmarked hog beside someone's own browser, whose renderers and GPU
+// process are marked to go first: the hog is slowed, paused and killed as
+// ever, and the browser, outside its tree, is never touched.
+func TestPtGuardLeavesMarkedBystandersAlone(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "91", "chromium", "1", 26000, "0", "700")
+	proc(t, root, "92", "chromium", "91", 26000, "300", "1005")
+	proc(t, root, "93", "chromium", "91", 26000, "200", "905")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n88\n91\n92\n93\n")
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 77" {
+		t.Errorf("killed %q, want only node (77)", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "chromium") || !strings.Contains(ev, "slowed node (pid 77)") {
+		t.Errorf("events:\n%s", ev)
+	}
+}
+
+// A runaway that set its own oom_score_adj to -1000 is still the guard's
+// victim.
+func TestPtGuardStopsAnOomDisabledRunaway(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	writeFile(t, root, "proc/77/oom_score_adj", "-1000\n")
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 77" {
+		t.Errorf("killed %q, want the runaway node (77)", got)
+	}
+}
+
+// nap makes the guard's one-second nap move a fake clock: uptime one second
+// on, the memory "full" total on by $inc microseconds and avg10 to $avg, both
+// set by step, a shell snippet that sees $R, $n (naps so far) and $avg.
+func nap(t *testing.T, root, step string) {
+	t.Helper()
+	writeFile(t, root, "run/pt/clock", "0 0 70")
+	writeFile(t, root, "proc/pressure/memory", "some avg10=70.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=70.00 avg60=30.00 avg300=8.00 total=0\n")
+	writeFile(t, root, "run/pt/sleep", fmt.Sprintf(`#!/bin/sh
+R=%[1]s
+read -r up _ < $R/proc/uptime
+echo "$((${up%%.*} + 1)).00 1.0" > $R/proc/uptime
+read -r n tot avg < $R/run/pt/clock
+inc=0
+%[2]s
+n=$((n + 1)) tot=$((tot + inc))
+echo "$n $tot $avg" > $R/run/pt/clock
+printf 'some avg10=70.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=%%s.00 avg60=30.00 avg300=8.00 total=%%s\n' $avg $tot > $R/proc/pressure/memory
+exec sleep "$1"
+`, root, step))
+	if err := os.Chmod(filepath.Join(root, "run/pt/sleep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// decayAfterKill: tasks stall 90% of the time and avg10 reads 70% until a
+// kill; then the stall ends and avg10 decays as the kernel's does over its
+// 10 s, scaled to a 3 s trigger (x0.72 a second): still 26% when the 3 s
+// after the kill are over.
+const decayAfterKill = `if [ -e $R/run/pt/killed ]; then avg=$((avg * 72 / 100)); else inc=900000 avg=70; fi`
+
+// A browser, in the shape it has in the image: the server (node) started
+// Chromium, whose renderers and GPU process are marked to go first and
+// together hold more than the pick. Whether the browser process or the server
+// is the pick, the heaviest renderer is killed at once and nothing is slowed.
+func TestPtGuardKillsTheHeaviestTabOfAPickedBrowser(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name            string
+		server, browser int
+		pick, pickComm  string
+	}{
+		{"the browser process is the pick", 32768, 153600, "90", "chromium"},
+		{"the server is the pick", 307200, 25600, "77", "node"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			proc(t, root, "77", "node", "1", c.server, "0", "700")
+			proc(t, root, "90", "chromium", "77", c.browser, "0", "780")
+			proc(t, root, "91", "chromium", "90", 128000, "300", "1008")
+			proc(t, root, "92", "chromium", "90", 140800, "300", "1016")
+			proc(t, root, "93", "chromium", "90", 76800, "200", "906")
+			proc(t, root, "94", "chromium", "90", 4096, "300", "1300") // small: not worth a tab
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n93\n94\n")
+			runGuard(t, root, append([]string{"PT_GUARD_TICKS=1"}, memTicks...)...)
+			if got := readFile(t, root, "run/pt/killed"); got != "KILL 92" {
+				t.Errorf("killed %q, want the heaviest tab (92)", got)
+			}
+			if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
+				t.Errorf("pt-hog holds %q: something was slowed", got)
+			}
+			want := "stopped chromium (pid 92, 0.5 GB), a part of " + c.pickComm + " (pid " + c.pick + ") its program marks as the first to give up memory."
+			if ev := readFile(t, root, "run/pt/events"); !strings.Contains(ev, want) {
+				t.Errorf("events lack %q:\n%s", want, ev)
+			}
+		})
+	}
+}
+
+// An agent leaking 1.2 GB that started a browser with a few small tabs: the
+// tabs together hold far less than the agent, so it is the hog, slowed,
+// paused and killed as ever, and no tab is touched.
+func TestPtGuardSlowsAHogWhoseTabsAreSmall(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "77", "python3", "1", 307200, "0", "700")
+	proc(t, root, "90", "chromium", "77", 12800, "0", "670")
+	proc(t, root, "91", "chromium", "90", 17920, "300", "1004")
+	proc(t, root, "92", "chromium", "90", 21760, "300", "1005")
+	proc(t, root, "93", "chromium", "90", 25600, "300", "1006")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n88\n90\n91\n92\n93\n")
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 77" {
+		t.Errorf("killed %q, want only the agent (77)", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "chromium") || !strings.Contains(ev, "slowed python3 (pid 77)") {
+		t.Errorf("events:\n%s", ev)
+	}
+}
+
+// One tab was the hog and its kill ended the stall, while avg10 still reads
+// 48%: no other tab is killed.
+func TestPtGuardKillsOneTabWhenThatEndsTheStall(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "77", "node", "1", 12800, "0", "670")
+	proc(t, root, "90", "chromium", "77", 25600, "0", "680")
+	proc(t, root, "91", "chromium", "90", 25600, "300", "1005")
+	proc(t, root, "92", "chromium", "90", 307200, "300", "1150")
+	proc(t, root, "93", "chromium", "90", 25600, "300", "1005")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n93\n")
+	nap(t, root, decayAfterKill)
+	runGuard(t, root, "PT_GUARD_TICKS=14", "PT_GUARD_MEM_ON_SECS=3", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1")
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 92" {
+		t.Errorf("killed %q, want only the heavy tab (92)", got)
+	}
+}
+
+// The heaviest tab is killed and the stall goes on, but the tabs left hold
+// less than the pick: the pick is the hog now, and is slowed as ever.
+func TestPtGuardFallsBackToTheHogOnceItsTabsAreSmall(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "77", "node", "1", 262144, "0", "700")
+	proc(t, root, "90", "chromium", "77", 12800, "0", "670")
+	proc(t, root, "91", "chromium", "90", 153600, "300", "1010")
+	proc(t, root, "92", "chromium", "90", 179200, "300", "1012")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n")
+	nap(t, root, "inc=900000")
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=2"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 92" {
+		t.Errorf("killed %q, want the heaviest tab (92) alone", got)
+	}
+	if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "77" {
+		t.Errorf("pt-hog holds %q, want the server (77) slowed", got)
+	}
+}
+
+// After a tab kill the stall comes back in bursts, 50% and 15% of each
+// second in turn (33% over the window): the next heavy tab is killed when the
+// window after the kill ends.
+func TestPtGuardKillsTheNextTabOnABurstyStall(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "77", "node", "1", 12800, "0", "670")
+	proc(t, root, "90", "chromium", "77", 25600, "0", "680")
+	proc(t, root, "91", "chromium", "90", 262144, "300", "1140")
+	proc(t, root, "92", "chromium", "90", 307200, "300", "1150")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n")
+	nap(t, root, `avg=35; if [ $((n % 2)) = 0 ]; then inc=500000; else inc=150000; fi`)
+	runGuard(t, root, "PT_GUARD_TICKS=9", "PT_GUARD_MEM_ON_SECS=3", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1")
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 92\nKILL 91" {
+		t.Errorf("killed %q, want the heavy tab (92), then the next (91)", got)
+	}
+}
+
+// After the window that follows a tab kill, the trigger is avg10's again: a
+// stall avg10 keeps reporting (the counter here does not move) is acted on
+// MEM_ON_SECS later, as before.
+func TestPtGuardIsBackOnAvg10AfterTheWindow(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		ticks string
+		want  string
+	}{
+		{"8", "KILL 92"},           // the window, then avg10 not yet held MEM_ON_SECS
+		{"11", "KILL 92\nKILL 91"}, // avg10 held MEM_ON_SECS after the window
+	} {
+		t.Run(c.ticks+" ticks", func(t *testing.T) {
+			root := memRoot(t)
+			proc(t, root, "77", "node", "1", 12800, "0", "670")
+			proc(t, root, "90", "chromium", "77", 25600, "0", "680")
+			proc(t, root, "91", "chromium", "90", 262144, "300", "1140")
+			proc(t, root, "92", "chromium", "90", 307200, "300", "1150")
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n")
+			nap(t, root, `avg=48; [ -e $R/run/pt/killed ] || inc=900000`)
+			runGuard(t, root, "PT_GUARD_TICKS="+c.ticks, "PT_GUARD_MEM_ON_SECS=3", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1")
+			if got := readFile(t, root, "run/pt/killed"); got != c.want {
+				t.Errorf("killed %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// The hog is killed and the pressure stays, from something the guard cannot
+// reach: no idle bystander is picked after it.
+func TestPtGuardDoesNotPickIdleBystandersAfterAKill(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=8"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 77" {
+		t.Errorf("killed %q, want only node (77)", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "eslint") {
+		t.Errorf("an idle bystander was picked after the hog went:\n%s", ev)
+	}
+}
+
+// The hog is killed and a second one is growing: it is picked.
+func TestPtGuardPicksAGrowingSecondHog(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	// The guard's nap; once the first hog is killed, eslint grows 128 MiB per second.
+	writeFile(t, root, "run/pt/sleep", fmt.Sprintf(`#!/bin/sh
+if [ -e %[1]s/run/pt/killed ]; then
+  read -r a b rest < %[1]s/proc/88/statm
+  echo "$a $((b + 32768)) $rest" > %[1]s/proc/88/statm
+fi
+exec sleep "$1"
+`, root))
+	if err := os.Chmod(filepath.Join(root, "run/pt/sleep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=6"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 77" {
+		t.Errorf("killed %q, want node (77)", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); !strings.Contains(ev, "slowed eslint (pid 88)") {
+		t.Errorf("the growing second hog was not picked:\n%s", ev)
+	}
+}
