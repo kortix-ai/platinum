@@ -59,7 +59,7 @@ test('server.ts answers /health and /health/deep through it', () => {
     expect(at).toBeGreaterThan(-1);
     return src.slice(at, src.indexOf('\n});', at));
   };
-  expect(handler('/health')).toContain('await healthProbe()');
+  expect(src).toContain("app.get('/health', healthHandler(healthProbe, ");
   expect(handler('/health/deep')).toContain('await deepProbe()');
   expect(src).toMatch(/const healthProbe = cachedProbe\(HEALTH_TTL_MS,/);
   expect(src).toMatch(/const deepProbe = cachedProbe\(HEALTH_DEEP_TTL_MS,/);

@@ -14,12 +14,21 @@ export const STEEL_PORT = 3000;
 /** Inside the default org caps. */
 export const STEEL_SANDBOX = { cpu: 2, ram_mb: 2048, disk_gb: 10 } as const;
 
+/** Steel loads a session-recording extension into every headless browser. Its content
+ *  script snapshots each page's whole DOM at load (images inlined) and posts it to the
+ *  server, which nothing of ours reads: on a 2-CPU browser it held a heavy page's load
+ *  event back about 2.5x and kept an extension process alive. */
+const STEEL_RECORDER = '/app/api/extensions/recorder';
+
 /** Per sandbox, so a change here needs no new template. The profile lives on the
  *  sandbox root disk so a pause keeps it (Steel's default is /tmp). CHROME_ARGS is
- *  Steel's documented hook for extra Chromium flags: media may autoplay with sound. */
+ *  Steel's documented hook for extra Chromium flags: media may autoplay with sound.
+ *  FILTER_CHROME_ARGS drops launch flags by exact text (space separated): here the two
+ *  that load the recorder. */
 export const STEEL_ENV: Record<string, string> = {
   CHROME_USER_DATA_DIR: '/var/lib/platinum-browser/profile',
   CHROME_ARGS: '--autoplay-policy=no-user-gesture-required',
+  FILTER_CHROME_ARGS: `--load-extension=${STEEL_RECORDER} --disable-extensions-except=${STEEL_RECORDER}`,
 };
 
 /** Steel's app log, which the guest init sends the entrypoint's output to. */

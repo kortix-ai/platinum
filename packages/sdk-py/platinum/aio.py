@@ -643,6 +643,7 @@ class _AsyncHealth:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
     async def check(self) -> dict[str, Any]:
+        """``status`` and ``ts``, plus ``version`` (``git:<sha>``) and ``commit`` (the sha, or None) of the build that answered."""
         return cast("dict[str, Any]", await self._c.request("GET", "/health"))
 
 class _AsyncWebhooks:
