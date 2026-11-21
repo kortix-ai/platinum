@@ -636,8 +636,8 @@ function FolderTree({ api, vol, name, at, cwd, onPick, nonce }: any) {
 /**
  * New volume, guided: name it (and pick a region when there is a choice),
  * optionally sync a bucket, review and create. Beside the steps, a live
- * preview of the volume and the snippet that mounts it. Every volume made
- * here is a shared volume (type sharedfs) that grows as it fills.
+ * preview of the volume and the snippet that mounts it. The API picks the
+ * type: shared (sharedfs) where a host serves shared volumes, block otherwise.
  */
 function CreateVolumeWizard({ api, ui, onClose, onCreated }: any) {
   const { toast } = ui;
@@ -670,7 +670,10 @@ function CreateVolumeWizard({ api, ui, onClose, onCreated }: any) {
   const submit = async () => {
     if (nameErr || srcErr || busy) return;
     setBusy(true); setErr('');
-    const body = { name: name.trim(), type: 'sharedfs', ...(region ? { region } : {}), ...(fromBucket ? { source: sourceBody(src) } : {}) };
+    // No type: the API makes a shared volume where a host serves them and a
+    // block one where none does (api/volumes.ts createFsType). Naming
+    // "sharedfs" here refused every create while shared volumes are off.
+    const body = { name: name.trim(), ...(region ? { region } : {}), ...(fromBucket ? { source: sourceBody(src) } : {}) };
     try { onCreated(await api.post('/v1/volumes', body, { quiet: true })); }
     catch (e: any) { setErr(volErrorText(e)); setBusy(false); }
   };
