@@ -115,7 +115,7 @@ import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
-import { getStatus, renderStatusHtml, startStatusSampler, statusWarm, warmStatusCaches } from './status';
+import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
@@ -4239,6 +4239,8 @@ async function gracefulShutdown(signal: string) {
   try { workerStorageServer?.stop(); } catch {}
   // Same for raw TCP exposures: the new colour already holds every port.
   try { stopTcpIngress(); } catch {}
+  // A status sample taken from here on would read this process's own teardown as an outage (status.ts).
+  stopStatusSampler();
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
   // The block sweep stops at its next progress check, alongside the drain:

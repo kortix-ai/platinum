@@ -1,0 +1,237 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sdk-openai-agents",
+ "pr": 3612,
+ "commit": "7312fb92e6b962f6ce046d63382bfbc8394e550a",
+ "claim": "OpenAI Agents SDK, LangChain Deep Agents, Pydantic AI and Google ADK run their agent tools on Platinum: lane checks pass on Dev for all four (0 before).",
+ "metrics": [
+  {
+   "name": "provider session steps passing on Dev (exec, 1 s timeout, write/read, persist, hydrate)",
+   "unit": "steps",
+   "before": 0,
+   "after": 5,
+   "n": 5,
+   "where_before": "dev",
+   "where_after": "dev",
+   "source": "giga compat.openai_agents_provider on target dev (https://api-dev.platinum.dev): main's tree, with packages/sdk-py/platinum/openai_agents.py absent, run 20261119T113808-7db6a2 FAIL at import; this branch run 20261119T113750-06cb50 PASS in 8.0 s, 2 sandboxes"
+  },
+  {
+   "name": "SandboxAgent Runner tool calls executed in a Platinum sandbox (SDK ScriptedModel)",
+   "unit": "tool calls",
+   "before": 0,
+   "after": 5,
+   "n": 5,
+   "where": "dev",
+   "source": "scratchpad oai-live/run2.log, 2026-11-19 11:27:57: exec_command, apply_patch, exec_command, a tty exec_command, write_stdin; final output 'Done: hello.py written and run in a Platinum sandbox.'; the Runner deleted its sandbox (404)"
+  },
+  {
+   "name": "process alive across a pause_on_exit stop and resume",
+   "unit": "sandboxes",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "dev",
+   "source": "run2.log 11:27:49-52: sbx_01M7SS03GPH9GEPFBKA8EJ6R8V stopped with memory_saved true, counter 4 before stop, 5 at resume, 8 1.2 s later"
+  },
+  {
+   "name": "org secrets attached through secrets=[...]",
+   "unit": "bindings",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "dev",
+   "source": "oai-live/live_secrets.py, sbx_01M7SSAHJ83N5E5NAVHYJT587B: GET /v1/sandboxes/:id/secrets lists one binding with header authorization, implied egress api.openai.com; no KEY or TOKEN variable from the secret in the guest env"
+  },
+  {
+   "name": "Deep Agents backend checks passing on Dev (execute, timeout, upload/download, agent tools)",
+   "unit": "checks",
+   "before": 0,
+   "after": 4,
+   "n": 4,
+   "where_before": "dev",
+   "where_after": "dev",
+   "source": "giga compat.deepagents_backend on target dev: with packages/sdk-py/platinum/deepagents.py removed, run 20261119T143451-a651eb FAIL at import; this branch run 20261119T143432-d5658b PASS in 5.6 s"
+  },
+  {
+   "name": "workspace upload over 16 MiB through the OpenAI provider on Dev",
+   "unit": "uploads",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "dev",
+   "source": "oai-live/big_upload.py, 20 MiB random file: before 727b59503 the provider wrote fixed 64 MiB parts, which Dev's 16 MiB per-write cap refuses (413); after, sha256 in the guest matches and no part directory is left"
+  },
+  {
+   "name": "Pydantic AI WorkspaceBackendSuite rules passing live on Dev",
+   "unit": "rules",
+   "before": 0,
+   "after": 39,
+   "n": 40,
+   "where": "dev",
+   "source": "pydantic-ai's own conformance suite against PlatinumSandboxBackend on api-dev (logs scratchpad live/final_conformance.log); the 40th rule skips because pt-base runs as root"
+  },
+  {
+   "name": "Google ADK agent tool calls executed in a Platinum sandbox (scripted BaseLlm)",
+   "unit": "tool calls",
+   "before": 0,
+   "after": 5,
+   "n": 5,
+   "where": "dev",
+   "source": "adk-live scripts on api-dev, sbx_01M7T98QCFANRB7SXG38F4AF88: an ADK Agent with PlatinumPlugin on the App made 5 tool calls ('hi from an ADK agent on linux'); runner.close() deleted the sandbox in 0.11 s; EnvironmentToolset's WriteFile/EditFile/ReadFile/Execute ran in sbx_01M7T98RNN233749RB3XV7B5KY"
+  },
+  {
+   "name": "LangChain sandbox standard suite (langchain-tests 1.1.9) failures against PlatinumSandbox",
+   "unit": "tests",
+   "before": 10,
+   "after": 0,
+   "n": 86,
+   "where": "dev",
+   "source": "tests/live/test_deepagents_standard.py on api-dev: 76 passed/10 failed before df78d19db; 79 passed, 7 xfailed (strict; contracts deepagents 0.7 changed: absolute glob paths langchain#41511, files-only glob langchain#39948, write overwrites), 0 failed after, two runs; a bare BaseSandbox fails the same 7"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_compat_openai_agents.py::compat.openai_agents_provider",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_OAI_PY=/opt/giga-sdk/oai/bin/python GIGA_TARGETS=targets.json python3 -I giga.py run --target dev --check compat.openai_agents_provider (the venv built from requirements-openai-agents.txt with --require-hashes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "run 20261119T113808-7db6a2 with openai_agents.py removed: FAIL, provider flow exit 1 at 'from platinum.openai_agents import ...'"
+  },
+  {
+   "id": "packages/sdk-py/tests/test_openai_agents.py",
+   "kind": "unit",
+   "command": "cd packages/sdk-py && python -m pytest -q tests/test_openai_agents.py (22 pass, with openai-agents 0.25.0 installed); the full package suite: 267 passed, 1 skipped",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with openai_agents.py removed: 1 error during collection"
+  },
+  {
+   "id": "verify/giga/test_compat_openai_agents.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m pytest -q test_compat_openai_agents.py (6 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with checks_compat_openai_agents.py removed: 1 error during collection"
+  },
+  {
+   "id": "verify/giga/checks_compat_deepagents.py::compat.deepagents_backend",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_DEEPAGENTS_PY=/opt/giga-sdk/deepagents/bin/python GIGA_TARGETS=targets.json python3 -I giga.py run --target dev --check compat.deepagents_backend (venv from requirements-deepagents.txt with --require-hashes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "run 20261119T143451-a651eb with deepagents.py removed: FAIL, provider flow exit 1 at 'from platinum.deepagents import PlatinumSandbox'"
+  },
+  {
+   "id": "packages/sdk-py/tests/test_deepagents.py",
+   "kind": "unit",
+   "command": "cd packages/sdk-py && python -m pytest -q (with the openai-agents and deepagents extras): 292 passed, 1 skipped; test_deepagents.py 24 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with deepagents.py removed: 1 error during collection"
+  },
+  {
+   "id": "verify/giga/checks_compat_pydantic_ai.py::compat.pydantic_ai_backend",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_PYDANTIC_AI_PY=/opt/giga-sdk/pydantic-ai/bin/python GIGA_TARGETS=targets.json python3 -I giga.py run --target dev --check compat.pydantic_ai_backend (venv from requirements-pydantic-ai.txt with --require-hashes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "run 20261119T152736-b339dc with pydantic_ai.py removed: FAIL, ImportError, no sandbox created"
+  },
+  {
+   "id": "packages/sdk-py/tests/test_pydantic_ai.py",
+   "kind": "unit",
+   "command": "cd packages/sdk-py && python -m pytest -q with all three extras: 325 passed, 1 skipped (33 in test_pydantic_ai.py)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with pydantic_ai.py removed: 1 error during collection"
+  },
+  {
+   "id": "verify/giga/checks_compat_adk.py::compat.adk_plugin",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_ADK_PY=/opt/giga-sdk/adk/bin/python GIGA_TARGETS=targets.json python3 -I giga.py run --target dev --check compat.adk_plugin (venv from requirements-adk.txt with --require-hashes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "run 20261119T161226-019bbc with adk.py removed: FAIL, ModuleNotFoundError, no sandbox created"
+  },
+  {
+   "id": "packages/sdk-py/tests/test_adk.py",
+   "kind": "unit",
+   "command": "cd packages/sdk-py && python -m pytest -q with all four extras: 353 passed, 1 skipped (28 in test_adk.py)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with adk.py removed: 1 error during collection"
+  },
+  {
+   "id": "packages/sdk-py/tests/live/test_deepagents_standard.py",
+   "kind": "integration",
+   "command": "cd packages/sdk-py && PT_E2E=1 PT_TOKEN_FILE=~/.config/pt-climb/dev.key pytest tests/live/test_deepagents_standard.py",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on 5208095fa: test_execute_large_stdout_payload (sync+async) FAIL, a 500 KiB burst lost 249,856 bytes to the guest's 256 KiB ring and was cut at 100,000"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "7312fb92e6b962f6ce046d63382bfbc8394e550a",
+   "result": "pass",
+   "detail": "dev run 20261119T113750-06cb50: compat.openai_agents_provider PASS, 8.0 s, openai_agents_exec 176 ms, 2 sandboxes created and deleted",
+   "source": "verify/giga/giga.py on the PTXP box, worktree feat/sdk-py-openai-agents, venv built from requirements-openai-agents.txt with --require-hashes"
+  },
+  {
+   "kind": "live-dev",
+   "commit": "6c30f389edcbc65808bdc0d3f4a35ccbf45a9874",
+   "result": "pass",
+   "detail": "oai-live/live_provider.py twice with identical results: create/exec/files/PTY/exposed port/persist, hydrate into a fresh sandbox, resume of a deleted sandbox (replacement restored), resume after a stop (process survived), a Runner run with 5 tool calls; 13 sandboxes created, all 404 after; latency p50 on Dev: one-request exec 49 ms, agent exec_command 109 ms, managed-process exec 153 ms",
+   "source": "scratchpad oai-live/run1.log and run2.log, 2026-11-19 11:2x UTC"
+  },
+  {
+   "kind": "giga",
+   "commit": "2cdca915908498a531748703897df0c62f096cd5",
+   "result": "pass",
+   "detail": "dev run 20261119T143432-d5658b: compat.deepagents_backend PASS, 5.6 s, execute 113 ms, 1 sandbox created and deleted",
+   "source": "verify/giga/giga.py on the PTXP box, worktree feat/sdk-py-deepagents, venv built from requirements-deepagents.txt with --require-hashes"
+  },
+  {
+   "kind": "giga",
+   "commit": "a083874bfaa5590e4ed2a473f0a4b28dd9e1f755",
+   "result": "pass",
+   "detail": "dev run 20261119T153420-23772e: compat.pydantic_ai_backend PASS, 6.2 s, execute 69 ms, 1 sandbox created and deleted",
+   "source": "verify/giga/giga.py on the PTXP box, worktree feat/sdk-py-deepagents (the #3612 branch), venv built from requirements-pydantic-ai.txt with --require-hashes"
+  },
+  {
+   "kind": "giga",
+   "commit": "f222546b86f7040bf6b05d5d28edc66840d5c7ed",
+   "result": "pass",
+   "detail": "dev run 20261119T161953-60d52d: compat.adk_plugin PASS, 5.7 s, execute 127 ms, 1 sandbox created and deleted",
+   "source": "verify/giga/giga.py on the PTXP box, worktree feat/sdk-py-adk on the #3612 head, venv built from requirements-adk.txt with --require-hashes"
+  },
+  {
+   "kind": "live-dev",
+   "commit": "7e884cce0b96381d936433826ee2c26c32850e8d",
+   "result": "pass",
+   "detail": "LangChain sandbox standard suite 79 passed, 7 xfailed, 0 failed; giga compat.deepagents_backend PASS run 20261119T172933-85c3d5; relay cost: echo 164 ms vs 143 ms median",
+   "source": "worktree wip/da-standard-tests on the PTXP box, langchain-tests 1.1.9, deepagents 0.7.40, Python 3.12, one dastd-* sandbox (1 CPU, 1024 MB) per run, deleted"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "a run with a real OpenAI model",
+   "why": "no OpenAI API key is available to the operator; the ScriptedModel run drives the same tool path the model's calls take"
+  },
+  {
+   "what": "the lane run of compat.openai_agents_provider",
+   "why": "it runs when the bench reaches this head; the bench venv /opt/giga-sdk/oai is provisioned from the same hash-pinned file"
+  },
+  {
+   "what": "installation from PyPI",
+   "why": "the extra ships with the next platinum-sdk release, a separate release PR"
+  }
+ ],
+ "rollback": "revert this PR: platinum.openai_agents, its tests and the giga check go away; import platinum is unaffected either way.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3612",
+  "https://openai.github.io/openai-agents-python/sandbox/custom-providers/"
+ ]
+}

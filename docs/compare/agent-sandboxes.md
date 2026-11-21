@@ -34,6 +34,8 @@ E2B and Vercel Sandbox use Firecracker microVMs. Cloudflare's Linux Containers a
 
 Docker Sandboxes runs each agent in a microVM on a VMM Docker built, on the operating system's hypervisor locally or on Docker's cloud. Fly.io Sprites supplies KVM isolation. Beam offers an opt-in microVM sandbox runtime. Daytona offers VM classes alongside its default containers. Modal offers VM and gVisor runtimes. Do not infer a particular hypervisor from “VM” alone, or assume GPU support applies to the same runtime.
 
+NVIDIA OpenShell is a runtime you operate rather than a provider: it runs each agent in a container or a libkrun microVM on your own hardware, under a default-deny policy ([OpenShell alternatives](/blog/nvidia-openshell-alternatives)).
+
 ## Compare bills and saved state
 
 Active-CPU pricing and reserved-CPU pricing answer different questions. A sandbox waiting on a model may consume little active CPU but still reserve memory. Vercel and Cloudflare bill provisioned memory while the instance runs. Sprites meters actual memory. Modal's requested and actual resource usage affects its bill. Read the linked price pages before estimating a workload.

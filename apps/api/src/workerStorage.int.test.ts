@@ -507,6 +507,22 @@ s3Test('a multipart upload and a NoSuchKey for a key with orgs/ inside it answer
   expect(goneXml).not.toContain(orgId);
 });
 
+s3Test('an object whose own metadata says orgs/ reads back with it, by GET, HEAD and a response override', async () => {
+  const c = cred('shop');
+  const key = 'r2/b/users/orgs/a.json';
+  const own = { 'x-amz-meta-path': 'users/orgs/a.json', 'content-disposition': 'attachment; filename="orgs/q3.pdf"' };
+  expect((await call(c, 'PUT', `/shop/${key}`, { body: '{"a":1}', headers: { 'content-type': 'application/json', ...own } })).status).toBe(200);
+  for (const method of ['GET', 'HEAD']) {
+    const res = await call(c, method, `/shop/${key}`);
+    expect(res.status, `${method}: ${res.status === 200 ? '' : await res.text()}`).toBe(200);
+    for (const [k, v] of Object.entries(own)) expect(res.headers.get(k), `${method} ${k}`).toBe(v);
+  }
+  const over = await call(c, 'GET', `/shop/${key}?response-content-disposition=${encodeURIComponent('inline; filename="orgs/x.json"')}`);
+  expect(over.status).toBe(200);
+  expect(over.headers.get('content-disposition')).toBe('inline; filename="orgs/x.json"');
+  expect(await over.text()).toBe('{"a":1}');
+});
+
 s3Test('a version celld uploads appears in the Workers version index', async () => {
   const c = cred('shop');
   const manifest = JSON.stringify({ schema_version: 2, version: 'fedcba9876543210', script_name: 'shop', main_module: 'index.js', do_classes: [], sqlite_classes: [],

@@ -458,6 +458,87 @@ def storage_subresource_refused(ctx):
         ctx.req("DELETE", path, retry_429=True, retry_503=True)
 
 
+@check("workers.storage_key_with_orgs", "workers")
+def storage_key_with_orgs(ctx):
+    """A Worker may name an object with `orgs/` inside it (`users/orgs/acme.json`). The gateway's
+    leak backstop read whole responses for `orgs/`, so before 2026-11-20 completing a multipart upload
+    of such a key answered 502 after the object was written, and a GET of a missing one answered 502
+    instead of NoSuchKey (#3630). Through the API-issued storage credential: PUT two such keys (one
+    spelled like another tenant's path), LIST shows both exactly and no platform prefix, a multipart
+    upload of one completes 200 with its own key and the object reads back, and a missing one is 404
+    NoSuchKey."""
+    mutating(ctx)
+    require_workers(ctx)
+    name = owned_name(ctx.run_id)
+    path = f"/v1/workers/{name}"
+    code, cred, _ = ctx.req("POST", path + "/storage-credentials", {"ttl_seconds": 600}, retry_503=False)
+    if code != 201 or not isinstance(cred, dict) or not isinstance(cred.get("endpoint"), str):
+        raise Fail(f"Worker storage credential: HTTP {code}")
+    base = f"{cred['endpoint'].rstrip('/')}/{name}"
+
+    def s3(method, key, query=None, data=None):
+        url = f"{base}/{key}" if key else base
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        u = urllib.parse.urlsplit(url)
+        return ctx.req(method, u.path + (("?" + u.query) if u.query else ""), base_url=f"{u.scheme}://{u.netloc}",
+                       raw=True, headers=signed_headers(method, url, cred), data=data, retry_503=False)
+
+    def text(b):
+        return b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else str(b)
+
+    def no_fence(what, body):
+        # The guest sees keys relative to its own folder; the platform's org/worker prefix never reaches it.
+        if f"workers/{name}/" in body:
+            raise Fail(f"{what}: the platform prefix reached the Worker: {body[:300]}")
+
+    mine = ("giga/users/orgs/acme.json", "giga/orgs/org_x/workers/y/k")
+    upload = None
+    try:
+        for key in mine:
+            code, b, _ = s3("PUT", key, data=key.encode())
+            if code != 200:
+                raise Fail(f"PUT {key}: HTTP {code}: {text(b)[:200]}")
+        code, b, _ = s3("GET", "", {"list-type": "2", "prefix": "giga/"})
+        if code != 200:
+            raise Fail(f"LIST of keys with orgs/ inside them: HTTP {code}, expected 200: {text(b)[:200]}")
+        for key in mine:
+            if f"<Key>{key}</Key>" not in text(b):
+                raise Fail(f"LIST lost {key}: {text(b)[:300]}")
+        no_fence("LIST", text(b))
+        big = "giga/orgs/big.bin"
+        code, b, _ = s3("POST", big, {"uploads": ""})
+        found = re.search(r"<UploadId>([^<]+)</UploadId>", text(b))
+        if code != 200 or not found:
+            raise Fail(f"CreateMultipartUpload of {big}: HTTP {code}: {text(b)[:200]}")
+        upload = found.group(1)
+        code, b, _ = s3("PUT", big, {"partNumber": "1", "uploadId": upload}, data=b"o" * 4096)
+        if code != 200:
+            raise Fail(f"UploadPart: HTTP {code}: {text(b)[:200]}")
+        code, b, _ = s3("GET", big, {"uploadId": upload})
+        etag = re.search(r"<ETag>([^<]+)</ETag>", text(b))
+        if code != 200 or not etag:
+            raise Fail(f"ListParts: HTTP {code}: {text(b)[:200]}")
+        done = (f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag.group(1)}</ETag></Part>"
+                f"</CompleteMultipartUpload>").encode()
+        code, b, _ = s3("POST", big, {"uploadId": upload}, data=done)
+        if code != 200 or f"<Key>{big}</Key>" not in text(b):
+            raise Fail(f"CompleteMultipartUpload of {big}: HTTP {code}, expected 200 naming the key: {text(b)[:300]}")
+        upload = None
+        no_fence("CompleteMultipartUpload", text(b))
+        code, b, _ = s3("GET", big)
+        if code != 200 or len(b) != 4096:
+            raise Fail(f"GET {big} after completing: HTTP {code}, {len(b)} bytes, expected 4096")
+        code, b, _ = s3("GET", "giga/orgs/gone.json")
+        if code != 404 or "NoSuchKey" not in text(b):
+            raise Fail(f"GET of a missing key with orgs/ inside it: HTTP {code}, expected 404 NoSuchKey: {text(b)[:200]}")
+        no_fence("NoSuchKey", text(b))
+    finally:
+        if upload:
+            s3("DELETE", "giga/orgs/big.bin", {"uploadId": upload})
+        ctx.req("DELETE", path, retry_429=True, retry_503=True)
+
+
 def _edge_get(url, timeout=20):
     """(status, body) of an unauthenticated GET of a preview URL; a reset or timeout is (0, reason)."""
     req = urllib.request.Request(url, headers={"User-Agent": "giga-eval/1"})

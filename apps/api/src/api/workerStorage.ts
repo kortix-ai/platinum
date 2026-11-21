@@ -6,7 +6,7 @@
 // a bearer token. The signature IS the authentication.
 import {
   WORKER_STORAGE_PATH, verifyWorkerStorageSignature, parseWorkerStorageTarget, operationAllowed, queryRefusal,
-  forwardRequestHeaders, forwardResponseHeaders, isProtocolXml, scopeWorkerKey, scopeWorkerPrefix,
+  echoesObjectMetadata, forwardRequestHeaders, forwardResponseHeaders, isProtocolXml, scopeWorkerKey, scopeWorkerPrefix,
   unscopeWorkerXml, scopeDeleteBody, workerRoot, awsEncode, apiKeyIsLive, DELETE_BODY_MAX,
   type WorkerStorageGrant,
 } from '../workerStorage';
@@ -270,7 +270,7 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
 
     let resHeaders: Headers;
     try {
-      resHeaders = forwardResponseHeaders(upstream.headers, root);
+      resHeaders = forwardResponseHeaders(upstream.headers, root, echoesObjectMetadata(req.method, target.key, q, upstream.status));
       if (viaCloudflare) resHeaders.delete('content-encoding');
     }
     catch (e: any) {

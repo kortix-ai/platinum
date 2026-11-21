@@ -68,6 +68,7 @@ const nextConfig: NextConfig = {
       // /_admin/* → /admin/* — Next's filesystem router treats _-prefixed
       // folders as private (non-routable), so the public URL stays /_admin
       // while the file lives at app/admin/page.tsx.
+      { source: "/hula", destination: "/hula.html" },
       { source: "/_admin", destination: "/admin" },
       { source: "/_admin/", destination: "/admin" },
       { source: "/_admin/:path*", destination: "/admin/:path*" },

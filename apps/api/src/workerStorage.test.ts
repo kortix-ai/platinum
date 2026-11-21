@@ -3,7 +3,7 @@ import { AwsClient } from 'aws4fetch';
 import {
   mintWorkerStorageCredential, parseWorkerStorageAccessKey, verifyWorkerStorageSignature,
   scopeWorkerKey, scopeWorkerPrefix, unscopeWorkerXml, scopeDeleteBody, operationAllowed, queryRefusal,
-  parseWorkerStorageTarget, forwardRequestHeaders, forwardResponseHeaders, workerRoot,
+  parseWorkerStorageTarget, echoesObjectMetadata, forwardRequestHeaders, forwardResponseHeaders, workerRoot,
   WORKER_STORAGE_REGION, isProtocolXml,
 } from './workerStorage';
 
@@ -136,6 +136,37 @@ test('a response header naming the platform namespace is unscoped, or refused if
   expect(ok.get('location')).toBe('https://s3/bkt/k');
   expect(ok.get('x-amz-request-id')).toBeNull();
   expect(() => forwardResponseHeaders(new Headers({ location: 'https://s3/bkt/orgs/org_OTHER/k' }), ROOT)).toThrow();
+});
+
+test('an object\'s own metadata may say orgs/; nothing else may, and no other answer\'s may', () => {
+  const own = {
+    'x-amz-meta-path': 'users/orgs/a.json', 'x-amz-meta-tenant': 'orgs/org_2/workers/x/k',
+    'content-disposition': 'attachment; filename="orgs/q3.pdf"', 'content-type': 'text/plain; profile=orgs/x',
+    'cache-control': 'max-age=60, orgs/x', expires: 'orgs/x', 'content-language': 'orgs', 'content-encoding': 'orgs/x',
+  };
+  const q = (s: string) => new URLSearchParams(s);
+  for (const [method, key, query, status] of [
+    ['GET', 'users/orgs/a.json', '', 200], ['HEAD', 'k', '', 200], ['GET', 'k', '', 206], ['GET', 'k', '', 304],
+    ['GET', 'k', 'response-content-disposition=attachment%3B%20filename%3Dorgs%2Fq3.pdf', 200], ['GET', 'k', 'partNumber=1', 206],
+  ] as const) {
+    expect(echoesObjectMetadata(method, key, q(query), status), `${method} ${key}?${query} ${status}`).toBe(true);
+    const h = forwardResponseHeaders(new Headers(own), ROOT, true);
+    for (const [k, v] of Object.entries(own)) expect(h.get(k)).toBe(v);
+  }
+  // The root still comes off an object's own metadata.
+  expect(forwardResponseHeaders(new Headers({ 'x-amz-meta-src': `${ROOT}log/1.ltx` }), ROOT, true).get('x-amz-meta-src')).toBe('log/1.ltx');
+  // Any other header of an object's answer keeps the backstop.
+  for (const [k, v] of [['location', 'https://s3/bkt/orgs/org_2/k'], ['x-provider-path', 'orgs/org_2/k']]) {
+    expect(() => forwardResponseHeaders(new Headers({ [k]: v }), ROOT, true), k).toThrow();
+  }
+  // And any header of any other answer.
+  for (const [method, key, query, status] of [
+    ['GET', 'k', '', 307], ['GET', 'k', '', 404], ['HEAD', 'k', '', 403], ['GET', '', 'list-type=2', 200],
+    ['GET', 'k', 'uploadId=u1', 200], ['POST', 'k', 'uploads', 200], ['PUT', 'k', '', 200], ['DELETE', 'k', '', 204],
+  ] as const) {
+    expect(echoesObjectMetadata(method, key, q(query), status), `${method} ${key}?${query} ${status}`).toBe(false);
+  }
+  expect(() => forwardResponseHeaders(new Headers({ 'x-amz-meta-a': 'orgs/org_2/k' }), ROOT)).toThrow();
 });
 
 test('a listing comes back in the caller\'s namespace, and a foreign key aborts it', () => {

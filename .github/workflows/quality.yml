@@ -108,8 +108,8 @@ jobs:
         working-directory: packages/sdk-py
         run: |
           python -m pip install --upgrade pip
-          pip install -e '.[test]' mypy
-          python -m mypy platinum/__init__.py platinum/aio.py
+          pip install -e '.[test,openai-agents,deepagents,pydantic-ai,adk]' mypy
+          python -m mypy platinum/__init__.py platinum/aio.py platinum/openai_agents.py platinum/deepagents.py platinum/pydantic_ai.py platinum/adk.py
 
   web:
     needs: changes
