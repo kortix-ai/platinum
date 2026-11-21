@@ -1,8 +1,8 @@
 """Browsers: a headless Chromium in its own sandbox, driven over an authenticated CDP URL.
 
 One check walks what a user's agent does: create (retry-safe), speak CDP through the tokened
-URL, be refused without the token, pause, fail to wake it without the token, resume, rotate the
-URL, delete. Where browsers are switched off and the target gives no operator credential, it
+URL, be refused without the token, time a heavy page's load and a screenshot from inside the
+guest, pause, fail to wake it without the token, resume, rotate the URL, delete. Where browsers are switched off and the target gives no operator credential, it
 asserts the off contract instead: the routes answer 404 exactly like a route that does not exist.
 
 A second creates a browser, kills the browser server inside it and waits for it to come back
@@ -175,6 +175,7 @@ def _lifecycle(ctx):
         else:
             ctx.note("preview host does not resolve from this runner: CDP and token checks not made")
         ctx.metric("cdp_checked", edge)
+        _page_speed(ctx, sid)
 
         code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
         _want(code, b, "paused", "pause")
@@ -214,6 +215,95 @@ def _lifecycle(ctx):
         code, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
         if code == 200 and isinstance(s, dict) and s.get("state") not in ("deleted", "deleting", "destroyed", "destroying"):
             raise Fail(f"the browser's sandbox outlived it: state={s.get('state')!r}")
+
+
+# How fast a page loads and a screenshot comes back, through the browser server's CDP port the
+# way a user's client goes, timed inside the guest so neither the network nor the runner counts.
+# The page is served from the same node process on 127.0.0.1: about 4k DOM nodes, 60 images,
+# 10 scripts and 5 stylesheets, never cached. Three loads in one 1280x720 tab; prints the medians.
+_PAGE_SPEED_JS = r"""
+const http = require('http');
+const R = (n) => Array.from({ length: n }, (_, i) => i);
+const page = '<!doctype html><title>heavy</title>' + R(5).map((i) => `<link rel=stylesheet href=/c${i}.css>`).join('')
+  + R(60).map((i) => `<img width=120 height=80 src=/i${i}.svg>`).join('')
+  + R(800).map((i) => `<p class=c${i % 5}>Paragraph ${i} <a href=#p${i}>link</a> <b>b</b> <i>i</i> lorem ipsum dolor sit amet.</p>`).join('')
+  + '<table>' + R(100).map((r) => '<tr>' + R(10).map((c) => `<td>${r}.${c}</td>`).join('') + '</tr>').join('') + '</table>'
+  + R(10).map((i) => `<script src=/j${i}.js></script>`).join('');
+const body = (k, i) => k === 'c' ? R(200).map((j) => `.c${i} .x${j}{color:#${(j * 4099 + i) % 0xffffff}} p.c${i}:nth-child(${j}n){margin:${j % 7}px}`).join('\n')
+  : k === 'i' ? `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="#${(i * 7919) % 0xfff}"/></svg>`
+  : `(()=>{let s=0;for(let k=0;k<200000;k++)s+=k%${i + 3};document.body.append('j'+s)})()`;
+const type = { c: 'text/css', i: 'image/svg+xml', j: 'text/javascript' };
+const srv = http.createServer((q, r) => {
+  const m = q.url.match(/^\/([cij])(\d+)\./);
+  r.writeHead(m || q.url === '/p' ? 200 : 404, { 'content-type': m ? type[m[1]] : 'text/html', 'cache-control': 'no-store' });
+  r.end(m ? body(m[1], +m[2]) : page);
+}).listen(0, '127.0.0.1', main);
+function main() {
+  const ws = new WebSocket('ws://127.0.0.1:3000/');
+  let id = 0; const wait = new Map(); const on = new Map();
+  ws.onmessage = (e) => { const m = JSON.parse(e.data);
+    if (wait.has(m.id)) { wait.get(m.id)(m); wait.delete(m.id); } else if (on.has(m.method)) on.get(m.method)(m); };
+  const call = (method, params = {}, sessionId) => new Promise((ok, no) => { const i = ++id;
+    wait.set(i, (m) => m.error ? no(new Error(method + ': ' + m.error.message)) : ok(m.result));
+    ws.send(JSON.stringify({ id: i, method, params, sessionId })); });
+  const med = (a) => [...a].sort((x, y) => x - y)[a.length >> 1];
+  ws.onerror = () => { console.log(JSON.stringify({ error: 'no CDP connection on port 3000' })); process.exit(1); };
+  ws.onopen = async () => { try {
+    const { targetId } = await call('Target.createTarget', { url: 'about:blank' });
+    const { sessionId: s } = await call('Target.attachToTarget', { targetId, flatten: true });
+    await call('Page.enable', {}, s);
+    await call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false }, s);
+    const load = [], shot = [];
+    for (let k = 0; k < 3; k++) {
+      let t = performance.now();
+      const loaded = new Promise((ok) => on.set('Page.loadEventFired', ok));
+      await call('Page.navigate', { url: `http://127.0.0.1:${srv.address().port}/p` }, s);
+      await loaded; load.push(performance.now() - t);
+      t = performance.now();
+      const { data } = await call('Page.captureScreenshot', { format: 'png' }, s);
+      shot.push(performance.now() - t);
+      if (!data || data.length < 1000) throw new Error('screenshot came back empty');
+    }
+    await call('Target.closeTarget', { targetId });
+    console.log(JSON.stringify({ load_ms: med(load), screenshot_ms: med(shot), loads: load.map(Math.round), shots: shot.map(Math.round) }));
+    process.exit(0);
+  } catch (e) { console.log(JSON.stringify({ error: String(e.message).slice(0, 200) })); process.exit(1); } };
+  setTimeout(() => { console.log(JSON.stringify({ error: 'no answer within 45 s' })); process.exit(1); }, 45000);
+}
+"""
+
+
+def _page_speed_cmd():
+    b64 = base64.b64encode(_PAGE_SPEED_JS.encode()).decode()
+    return f"node -e \"eval(Buffer.from('{b64}','base64').toString())\""
+
+
+# Chromium processes launched with the image's session-recording extension, which snapshots every
+# page at load (browsers/steel.ts STEEL_ENV). The bracket keeps the pattern from matching this shell.
+_RECORDER_PROCS = ("for d in /proc/[0-9]*; do tr '\\0' ' ' <$d/cmdline 2>/dev/null "
+                   "| grep -q '[l]oad-extension=/app/api/extensions/recorder' && echo ${d#/proc/}; done; true")
+
+
+def _page_speed(ctx, sid):
+    """page_load_heavy_ms and screenshot_ms, measured in the guest (see _PAGE_SPEED_JS), with
+    the recording extension not loaded."""
+    if not sid:
+        ctx.note("no sandbox id on the browser: page speed not measured")
+        return
+    out, rc, _ = ctx.exec(sid, _page_speed_cmd(), timeout_ms=60000, check_rc=False)
+    try:
+        r = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        r = {"error": f"exit {rc}, stdout {out[:120]!r}"}
+    if "error" in r:
+        raise Fail(f"page speed in the guest: {r['error']}")
+    ctx.time("page_load_heavy_ms", r["load_ms"])
+    ctx.time("screenshot_ms", r["screenshot_ms"])
+    ctx.metric("page_load_heavy_runs_ms", r["loads"])
+    ctx.metric("screenshot_runs_ms", r["shots"])
+    pids = ctx.exec(sid, _RECORDER_PROCS)[0].split()
+    if pids:
+        raise Fail(f"Chromium runs with the session-recording extension loaded (pids {pids[:3]})")
 
 
 FLAG = "flags.browsers_enabled"
