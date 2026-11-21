@@ -38,7 +38,16 @@
 // / while vold held it frozen for a commit (prod main2, ext4 WARNING).
 // 5 (2026-11-05): pt-init prefetches the in-VM agent during guest preparation;
 // rebuild default templates so they receive the updated boot path.
-export const GUEST_CONTRACT = 5;
+// 6 (2026-11-21, #3497 + #3560): pt-init no longer exports the image's own
+// /etc/environment when there is no create-time env. On Ubuntu images it put
+// literal quotes into PATH and replaced the image's ENV PATH. The build also
+// creates the image's WORKDIR, which buildah could leave out, and keeps what the
+// image ships in /tmp for pt-init to copy into the fresh /tmp, and HOME is root's
+// home even when the image's own /etc/environment names one (#3560). This rebuilds
+// default templates so they get all four. Merged after every prod host ran the
+// template-from-docker.sh carrying both (Production roll 44863286187, 5435fe12a,
+// 8/8 hosts), so the rebuild cannot bake the old one.
+export const GUEST_CONTRACT = 6;
 
 /** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers.
  *  Digest-only bump 2026-10-23: the build chroot now gets a synthetic /dev
@@ -81,7 +90,7 @@ export const GUEST_CONTRACT = 5;
  *  socket the image left at a path the build writes, instead of opening it as
  *  host root. Such an image used to hang or write into a host device; every
  *  other image's rootfs is byte-identical. */
-/* 2026-11-16 (digest only, GUEST_CONTRACT bump to follow): pt-init exports
+/* 2026-11-16 (digest only; GUEST_CONTRACT 6 followed): pt-init exports
  *  /etc/environment only when it wrote the create-time env there this boot.
  *  With no create-time env it exported the image's own pam_env file, so on
  *  Ubuntu images every command got a PATH with literal quotes that replaced
