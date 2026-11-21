@@ -285,6 +285,9 @@ class WorkerLifecycle:
             rows = self.api("GET", "/v1/workers", 200, cleanup=True).get("workers")
             if not isinstance(rows, list) or any(w.get("name") == self.name for w in rows):
                 raise Fail("owned Worker remains enumerated")
+            # Read what the delete left with a credential minted after it: deleting a Worker is to revoke
+            # the credentials minted before it (#3660), so the old one may be refused here.
+            self.credential = self.api("POST", self.path + "/storage-credentials", 201, cleanup=True, body={"ttl_seconds": 600})
             if self.objects(cleanup=True):
                 raise Fail("owned Worker storage remains")
             if uncertain:
@@ -387,9 +390,19 @@ def unfinished_upload_deleted(ctx):
             raise Fail(f"DELETE {path} of a folder holding only an unfinished upload: HTTP {code}, expected 200: {d}")
         if not isinstance(d.get("aborted_uploads"), int) or d["aborted_uploads"] < 1:
             raise Fail(f"DELETE {path}: aborted_uploads {d.get('aborted_uploads')!r}, expected >= 1; the upload's parts stay in the bucket")
-        # The upload is gone at the store. The credential names the Worker, not the folder's contents,
-        # so it still signs; a 403 here would prove nothing about the upload.
+        # The credential that started the upload may be revoked by the delete (#3660): 403 AccessDenied
+        # then, NoSuchUpload before that change. Either way, one minted after the delete asks the store,
+        # and the upload must be gone there.
         code, b, _ = s3("GET", {"uploadId": upload})
+        if not (code == 404 or (code == 403 and "AccessDenied" in text(b))):
+            raise Fail(f"ListParts with the credential minted before the delete: HTTP {code}, expected 404 NoSuchUpload or 403 AccessDenied: {text(b)[:200]}")
+        code, cred2, _ = ctx.req("POST", path + "/storage-credentials", {"ttl_seconds": 600}, retry_503=False)
+        if code != 201 or not isinstance(cred2, dict):
+            raise Fail(f"Worker storage credential after the delete: HTTP {code}")
+        url = obj + "?" + urllib.parse.urlencode({"uploadId": upload})
+        u = urllib.parse.urlsplit(url)
+        code, b, _ = ctx.req("GET", u.path + "?" + u.query, base_url=f"{u.scheme}://{u.netloc}", raw=True,
+                             headers=signed_headers("GET", url, cred2), retry_503=False)
         if code != 404:
             raise Fail(f"ListParts after the delete: HTTP {code}, expected 404 NoSuchUpload: {text(b)[:200]}")
     finally:
