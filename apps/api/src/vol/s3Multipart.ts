@@ -121,9 +121,12 @@ export async function putPart(org: string, vol: string, id: string, n: number, b
   }));
   const dir = uploadDir(root, org, vol, id);
   // Bun's S3 writer reads the stream itself; a stream error rejects the write.
-  await s3.write(`${dir}${partName(n)}.bin`, new Response(hashed));
+  // A store that fails the write (a 5xx, a dropped connection) is the client's
+  // to retry: the part is not recorded, and S3 clients resend a part on a 503.
+  const failed = (e: any) => new StagingUnavailable(`the part could not be staged (${String(e?.code ?? e?.message ?? e).slice(0, 120)}); retry it`);
+  await s3.write(`${dir}${partName(n)}.bin`, new Response(hashed)).catch((e: unknown) => { throw failed(e); });
   const info: PartInfo = { n, size, etag: md5.digest('hex'), blocks, at: Date.now() };
-  await s3.write(`${dir}${partName(n)}.json`, JSON.stringify(info));
+  await s3.write(`${dir}${partName(n)}.json`, JSON.stringify(info)).catch((e: unknown) => { throw failed(e); });
   return info;
 }
 

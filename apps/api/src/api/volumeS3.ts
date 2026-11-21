@@ -50,6 +50,8 @@ const XML_BODY_MAX = 2 << 20;
 const EMPTY_MD5 = 'd41d8cd98f00b204e9800998ecf8427e';
 /** Block uploads in flight while a big file is written through a block volume's upload plan. */
 const BLOCK_PUTS_IN_FLIGHT = 8;
+/** Sources (staged parts) read at once while a big file is written through an upload plan. */
+const SEGMENTS_IN_FLIGHT = 4;
 /** A slow answer (a completed multipart upload, a big copy) starts its 200 after this, then keeps the connection alive. */
 const SLOW_ANSWER_AFTER_MS = 2_000;
 const KEEPALIVE_MS = 10_000;
@@ -697,54 +699,137 @@ function concat(open: Array<() => ReadableStream<Uint8Array>>): ReadableStream<U
   });
 }
 
+type Segment = { open: () => ReadableStream<Uint8Array>; size: number };
+
+/** At most `n` at once: `take()` resolves to the slot's release once one is free. */
+function slots(n: number) {
+  let busy = 0;
+  const waiting: Array<() => void> = [];
+  return {
+    async take(): Promise<() => void> {
+      while (busy >= n) await new Promise<void>((r) => waiting.push(r));
+      busy++;
+      let done = false;
+      return () => { if (!done) { done = true; busy--; waiting.shift()?.(); } };
+    },
+  };
+}
+
 /**
- * Write `size` bytes from `open()` as the file at `path` of `bucket`,
- * replacing what is there; the file's new version. A shared volume, and a
- * file a block volume takes in one write, is one streamed PUT. A bigger file
- * on a block volume goes through its upload plan: the blocks' hashes
- * (`blocks`, or read from one pass over `open()`), then only the blocks the
- * store lacks, then the commit.
+ * Write the segments, in order, as the file at `path` of `bucket`, replacing
+ * what is there; the file's new version. A shared volume, and a file a block
+ * volume takes in one write, is one streamed PUT. A bigger file on a block
+ * volume goes through its upload plan: the blocks' hashes (`blocks`, else one
+ * pass over the segments), then only the blocks the store lacks, then the
+ * commit. With `blocks` every segment but the last is a whole number of blocks,
+ * so segments are read side by side (a staged part is one object-store read
+ * each, and one stream is slow), and a segment with no missing block is not
+ * read at all.
  */
-async function writeWhole(ctx: Ctx, bucket: string, path: string, size: number, open: () => ReadableStream<Uint8Array>, blocks: string[] | null): Promise<string> {
+async function writeWhole(ctx: Ctx, bucket: string, path: string, segments: Segment[], blocks: string[] | null): Promise<string> {
   const vol = await resolveVolume(ctx.auth.orgId, bucket);
   if (!vol) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
   const c = { ...ctx, bucket };
+  const size = segments.reduce((n, sg) => n + sg.size, 0);
+  const whole = () => concat(segments.map((sg) => sg.open));
   if (isSharedfs(vol) || size <= SINGLE_PUT_MAX_BYTES) {
-    const b = await apiJson(c, 'PUT', '/files/content', { path, overwrite: 'true' }, { headers: { 'content-length': String(size), 'content-type': 'application/octet-stream' }, body: open() });
+    const b = await apiJson(c, 'PUT', '/files/content', { path, overwrite: 'true' }, { headers: { 'content-length': String(size), 'content-type': 'application/octet-stream' }, body: whole() });
     return String(b.version ?? b.commit_id);
   }
   if (!blocks) {
     blocks = [];
-    for await (const b of blocksOf(open())) blocks.push(sha256(b));
+    for await (const b of blocksOf(whole())) blocks.push(sha256(b));
+    segments = [{ open: whole, size }];
   }
-  const plan = await apiJson(c, 'POST', '/files/upload', {}, { json: { overwrite: true, files: [{ path, size, blocks }] } });
+  const all = blocks;
+  // A plan can be lost under us (its gateway restarted, its lease lapsed): the
+  // file is planned again, and the blocks already sent are in the store, so
+  // the new plan asks only for the rest.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await sendPlan(c, path, size, segments, all);
+      break;
+    } catch (e) {
+      if (!(e instanceof PlanLost) || attempt >= PLAN_ATTEMPTS) throw e instanceof PlanLost ? e.cause : e;
+      console.warn(`[volume-s3] upload plan for ${bucket}${path} lost (${(e.cause as any)?.message ?? e.cause}); planning again`);
+    }
+  }
+  return (await statObject(ctx, path, bucket)).version;
+}
+
+/** A plan the gateway no longer has: planning again picks up where it stopped. */
+class PlanLost extends Error {
+  constructor(readonly cause: unknown) { super('upload plan lost'); }
+}
+const PLAN_ATTEMPTS = 3;
+const BLOCK_PUT_TRIES = 5;
+
+/** One block, sent again on a refusal that is the gateway's moment (429, 503); a plan it no longer has is PlanLost. */
+async function putBlock(c: Ctx, id: string, sha: string, b: Uint8Array): Promise<void> {
+  for (let t = 1; ; t++) {
+    const res = await api(c, 'PUT', `/files/upload/${id}/blocks/${sha}`, {}, { headers: { 'content-length': String(b.byteLength) }, body: b });
+    if (res.ok) return;
+    const e = await fromApi(res);
+    if (res.status === 404 || res.status === 410) throw new PlanLost(e);
+    if ((res.status !== 429 && res.status !== 503) || t >= BLOCK_PUT_TRIES) throw e;
+    const wait = Number(res.headers.get('retry-after'));
+    await Bun.sleep(Math.min(10, Number.isFinite(wait) && wait > 0 ? wait : t) * 1000);
+  }
+}
+
+/** Plan the file, send the blocks the store lacks (segments read side by side), commit. */
+async function sendPlan(c: Ctx, path: string, size: number, segments: Segment[], all: string[]): Promise<void> {
+  const plan = await apiJson(c, 'POST', '/files/upload', {}, { json: { overwrite: true, files: [{ path, size, blocks: all }] } });
   const missing = new Set<string>(plan.missing ?? []);
   const id = encodeURIComponent(String(plan.upload_id));
-  try {
-    if (missing.size) {
-      const inflight = new Set<Promise<void>>();
-      let failure: unknown = null;
-      let i = 0;
-      for await (const b of blocksOf(open())) {
-        const sha = blocks[i++]!;
-        if (!missing.delete(sha)) continue;
-        if (b.byteLength !== Math.min(BLOCK, size - (i - 1) * BLOCK)) throw new S3Err(500, 'InternalError', 'the source does not match its declared size');
-        const p = apiJson(c, 'PUT', `/files/upload/${id}/blocks/${sha}`, {}, { headers: { 'content-length': String(b.byteLength) }, body: b })
-          .then(() => {}, (e) => { failure ??= e; }).finally(() => inflight.delete(p));
-        inflight.add(p);
-        if (inflight.size >= BLOCK_PUTS_IN_FLIGHT) await Promise.race(inflight);
-        if (failure || !missing.size) break;
-      }
-      await Promise.all(inflight);
-      if (failure) throw failure;
-      if (missing.size) throw new S3Err(500, 'InternalError', 'the source ended before its declared size');
+  const putSlots = slots(BLOCK_PUTS_IN_FLIGHT);
+  const readSlots = slots(SEGMENTS_IN_FLIGHT);
+  const claimed = new Set<string>();
+  const sendSegment = async (sg: Segment, base: number) => {
+    const count = Math.ceil(sg.size / BLOCK);
+    const mine = all.slice(base, base + count).filter((sha) => missing.has(sha) && !claimed.has(sha));
+    if (!mine.length) return;
+    for (const sha of mine) claimed.add(sha);
+    const want = new Set(mine);
+    const sends: Promise<unknown>[] = [];
+    let failed = false;
+    let j = 0;
+    for await (const b of blocksOf(sg.open())) {
+      const sha = all[base + j]!;
+      const expect = Math.min(BLOCK, size - (base + j) * BLOCK);
+      j++;
+      if (!want.delete(sha)) continue;
+      if (b.byteLength !== expect) throw new S3Err(500, 'InternalError', 'the source does not match its declared size');
+      // A free slot before the next block is read: at most BLOCK_PUTS_IN_FLIGHT blocks in memory.
+      const release = await putSlots.take();
+      const sent = putBlock(c, id, sha, b).finally(release);
+      sent.catch(() => { failed = true; });
+      sends.push(sent);
+      if (!want.size || failed) break;
     }
-    await apiJson(c, 'POST', `/files/upload/${id}/commit`);
+    await Promise.all(sends);
+    if (want.size) throw new S3Err(500, 'InternalError', 'the source ended before its declared size');
+  };
+  try {
+    let base = 0;
+    const work: Promise<void>[] = [];
+    for (const sg of segments) {
+      const at = base;
+      work.push(readSlots.take().then((release) => sendSegment(sg, at).finally(release)));
+      base += Math.ceil(sg.size / BLOCK);
+    }
+    const settled = await Promise.allSettled(work);
+    const failed = settled.find((r) => r.status === 'rejected');
+    if (failed) throw (failed as PromiseRejectedResult).reason;
+    const res = await api(c, 'POST', `/files/upload/${id}/commit`);
+    if (!res.ok) {
+      const e = await fromApi(res);
+      throw res.status === 404 || res.status === 410 ? new PlanLost(e) : e;
+    }
   } catch (e) {
     await api(c, 'DELETE', `/files/upload/${id}`).catch(() => {});
     throw e;
   }
-  return (await statObject(ctx, path, bucket)).version;
 }
 
 /**
@@ -770,7 +855,8 @@ async function slowXml(ctx: Ctx, work: Promise<string>): Promise<Response> {
       if ('xml' in r) c.enqueue(enc.encode(r.xml));
       else {
         const e = r.e instanceof S3Err ? r.e : bodyFailure(r.e) ?? new S3Err(500, 'InternalError', 'internal error');
-        if (!(r.e instanceof S3Err)) console.warn(`[volume-s3] slow answer failed: ${(r.e as any)?.message ?? r.e}`);
+        // Logged whatever it was: the client only sees it inside a 200, and may retry.
+        console.warn(`[volume-s3] slow answer failed: ${e.code} ${(r.e as any)?.message ?? r.e}`);
         c.enqueue(enc.encode(`<Error>${el('Code', e.code)}${el('Message', e.message)}${el('RequestId', ctx.rid)}</Error>`));
       }
       c.close();
@@ -830,10 +916,10 @@ async function copyObject(ctx: Ctx): Promise<Response> {
       // volume has none (422) and is streamed.
       const res = await api(ctx, 'POST', '/files/copy', {}, { json: { src: from.path, dst: dst.path, overwrite: true } });
       if (res.ok) version = (await statObject(ctx, dst.path)).version;
-      else if (res.status === 422) version = await writeWhole(ctx, ctx.bucket, dst.path, from.st.size, sourceStream(ctx, src.bucket, from.path, from.st), null);
+      else if (res.status === 422) version = await writeWhole(ctx, ctx.bucket, dst.path, [{ open: sourceStream(ctx, src.bucket, from.path, from.st), size: from.st.size }], null);
       else throw await fromApi(res);
     } else {
-      version = await writeWhole(ctx, ctx.bucket, dst.path, from.st.size, sourceStream(ctx, src.bucket, from.path, from.st), null);
+      version = await writeWhole(ctx, ctx.bucket, dst.path, [{ open: sourceStream(ctx, src.bucket, from.path, from.st), size: from.st.size }], null);
     }
     return `<CopyObjectResult xmlns="${NS}">${el('LastModified', iso(Date.now()))}${el('ETag', quoted(version))}</CopyObjectResult>`;
   })();
@@ -934,7 +1020,7 @@ async function completeMultipart(ctx: Ctx): Promise<Response> {
   const aligned = parts.every((p, i) => i === parts.length - 1 || p.size % BLOCK === 0);
   const blocks = aligned ? parts.flatMap((p) => p.blocks) : null;
   const work = (async () => {
-    const version = await writeWhole(ctx, ctx.bucket, path, size, () => concat(parts.map((p) => () => partStream(vol.orgId, vol.id, id, p.n))), blocks);
+    const version = await writeWhole(ctx, ctx.bucket, path, parts.map((p) => ({ open: () => partStream(vol.orgId, vol.id, id, p.n), size: p.size })), blocks);
     await dropUpload(vol.orgId, vol.id, id).catch((e) => console.warn(`[volume-s3] upload ${id} written, its parts not deleted: ${e?.message ?? e}`));
     return `<CompleteMultipartUploadResult xmlns="${NS}">${el('Location', `/${ctx.bucket}/${ctx.key}`)}${el('Bucket', ctx.bucket)}${el('Key', ctx.key)}${el('ETag', quoted(version))}</CompleteMultipartUploadResult>`;
   })();
