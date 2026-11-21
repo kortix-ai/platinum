@@ -61,27 +61,6 @@ done`;
  *  (infra/scripts/template-from-docker.sh), so the script goes in escaped for double quotes. */
 export const forDoubleQuotes = (s: string) => s.replace(/[\\"$`]/g, '\\$&');
 
-/** Everything that goes into the template. Any change to it is a new template (below). */
-const STEEL_RECIPE = {
-  image: STEEL_IMAGE,
-  entrypoint: forDoubleQuotes(STEEL_SUPERVISOR),
-  default_cpu: STEEL_SANDBOX.cpu,
-  default_ram_mb: STEEL_SANDBOX.ram_mb,
-  default_disk_gb: STEEL_SANDBOX.disk_gb,
-  size_mb: 4096,
-} as const;
-
-/** Every browser template's name starts with this, whatever its recipe. */
-export const STEEL_TEMPLATE_PREFIX = 'steel-browser-';
-
-/** The global template, named from the pin and the recipe: an install already holding
- *  an older recipe's template builds this one rather than reusing the old one by name. */
-export const STEEL_TEMPLATE = `${STEEL_TEMPLATE_PREFIX}${STEEL_IMAGE.split('@sha256:')[1].slice(0, 8)}-${
-  createHash('sha256').update(JSON.stringify(STEEL_RECIPE)).digest('hex').slice(0, 8)}`;
-
-/** Body for POST /v1/templates/from-image (global, admin only). */
-export const STEEL_TEMPLATE_BUILD = { global: true, name: STEEL_TEMPLATE, ...STEEL_RECIPE } as const;
-
 /** One look, no waiting: does a CDP client get through right now? What a read of a
  *  running browser asks the guest (browsers/service.ts checkedView). */
 export function oneCdpProbe(): { cmd: string[]; timeoutMs: number } {
@@ -125,6 +104,38 @@ export function cdpProbeCmd(waitS: number): string[] {
 export function cdpProbeOk(r: { exit_code?: number; stdout?: string } | null | undefined): boolean {
   return !!r && (r.exit_code ?? 1) === 0 && /"product"/.test(r.stdout ?? '');
 }
+
+/** Everything that goes into the template. Any change to it is a new template (below).
+ *
+ *  It is a stateful template: every host boots it once, waits until a CDP client gets
+ *  through on STEEL_PORT (the probe below), and keeps that VM's memory. A create then
+ *  restores a browser that is already up, instead of booting the guest, starting Steel's
+ *  server and launching Chromium: 5.2 s of a 5.8 s cold create on prod, 2026-11-21.
+ *  The builder runs with STEEL_ENV because processes frozen in the snapshot keep the
+ *  environment they started with. Creates still pass STEEL_ENV for the cold boot that
+ *  stands in on a host without the snapshot, or when a restore fails. */
+const STEEL_RECIPE = {
+  image: STEEL_IMAGE,
+  entrypoint: forDoubleQuotes(STEEL_SUPERVISOR),
+  default_cpu: STEEL_SANDBOX.cpu,
+  default_ram_mb: STEEL_SANDBOX.ram_mb,
+  default_disk_gb: STEEL_SANDBOX.disk_gb,
+  size_mb: 4096,
+  capture: 'stateful',
+  captureCondition: { cmd: cdpProbeCmd(2)[2], timeoutSec: 300 },
+  capture_env: STEEL_ENV,
+} as const;
+
+/** Every browser template's name starts with this, whatever its recipe. */
+export const STEEL_TEMPLATE_PREFIX = 'steel-browser-';
+
+/** The global template, named from the pin and the recipe: an install already holding
+ *  an older recipe's template builds this one rather than reusing the old one by name. */
+export const STEEL_TEMPLATE = `${STEEL_TEMPLATE_PREFIX}${STEEL_IMAGE.split('@sha256:')[1].slice(0, 8)}-${
+  createHash('sha256').update(JSON.stringify(STEEL_RECIPE)).digest('hex').slice(0, 8)}`;
+
+/** Body for POST /v1/templates/from-image (global, admin only). */
+export const STEEL_TEMPLATE_BUILD = { global: true, name: STEEL_TEMPLATE, ...STEEL_RECIPE } as const;
 
 /** Chromium after a cold boot or a resume. */
 export const CDP_READY_TIMEOUT_MS = 90_000;
