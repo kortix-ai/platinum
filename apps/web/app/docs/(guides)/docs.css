@@ -212,13 +212,24 @@
   border: 1px solid var(--color-fd-border);
   text-decoration: none;
   color: inherit;
-  transition: border-color 140ms ease, background 140ms ease, transform 140ms ease;
+  transition: border-color 150ms ease-out, background-color 150ms ease-out;
 }
 .pt-index-start .pt-card { border: 0; }
-.pt-card:hover {
-  border-color: color-mix(in oklab, var(--pt-accent) 45%, var(--color-fd-border));
-  background: color-mix(in oklab, var(--pt-accent) 4%, var(--color-fd-card));
-  transform: translateY(-1px);
+/* Hover is one quiet step in place: the plate lifts a tone, the border, ticks and arrow
+   brighten toward the text. No movement (a lifted card opened a seam in the 1px-gap
+   start grid) and no violet: the accent stays on the index numbers. Pointers only, so a
+   tap on a phone does not leave the card stuck lit. */
+@media (hover: hover) {
+  .pt-card:hover {
+    border-color: color-mix(in oklab, var(--color-fd-foreground) 22%, var(--color-fd-border));
+    background-color: var(--color-fd-muted);
+  }
+  .pt-card:hover::before,
+  .pt-card:hover::after { border-color: color-mix(in oklab, var(--color-fd-foreground) 55%, transparent); }
+  .pt-card:hover .pt-card-arrow { transform: translateX(2px); color: var(--color-fd-foreground); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pt-card:hover .pt-card-arrow { transform: none; }
 }
 /* corner ticks (top-left + bottom-right), engraved into the plate */
 .pt-card::before,
@@ -227,13 +238,11 @@
   position: absolute;
   width: 7px; height: 7px;
   border: 0 solid var(--pt-tick);
-  transition: border-color 140ms ease;
+  transition: border-color 150ms ease-out;
   pointer-events: none;
 }
 .pt-card::before { top: 5px; left: 5px; border-top-width: 1px; border-left-width: 1px; }
 .pt-card::after { bottom: 5px; right: 5px; border-bottom-width: 1px; border-right-width: 1px; }
-.pt-card:hover::before,
-.pt-card:hover::after { border-color: var(--pt-accent); }
 
 .pt-card-k {
   font-family: var(--font-jetbrains, ui-monospace), monospace;
@@ -257,9 +266,8 @@
   right: 1rem; top: 1rem;
   font-family: var(--font-jetbrains, ui-monospace), monospace;
   color: var(--color-fd-muted-foreground);
-  transition: transform 140ms ease, color 140ms ease;
+  transition: transform 150ms ease-out, color 150ms ease-out;
 }
-.pt-card:hover .pt-card-arrow { transform: translateX(3px); color: var(--pt-accent); }
 
 /* ── prose refinements ── */
 .pt-docs-root .prose {

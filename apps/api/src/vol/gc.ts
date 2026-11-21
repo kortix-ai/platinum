@@ -24,7 +24,7 @@ import { db, sql as rawSql } from '../db/client';
 import * as dbClient from '../db/client';
 import { SWEEP_DB_MAX } from '../db/poolSize';
 import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
-import { cfgBool, cfgNumber, K, platformSweepMode, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
+import { cfgBool, cfgNumber, K, platformSweepMode, VOL_EAGER_EMPTY_MAX_GIB, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
 import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, objectBytesLost, isTransientS3Error, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
@@ -178,8 +178,6 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
   for (const j of jobs) { add(j.c); add(j.b); add(resubmitOf({ resubmit_of: j.o })); add(j.g); }
   if (opts.subimages !== false) for (const s of subs) add(s.c);
   for (const i of intents) { add(i.c); add(i.b); }
-  // A node replica's open commit and its last one: what its next commit diffs against.
-  for (const c of await (await import('./nodeReplicas')).replicaPinnedCommits(volumeId)) add(c);
   return pins;
 }
 
@@ -1143,7 +1141,7 @@ async function dbRetry<T>(what: string, fn: () => Promise<T>): Promise<T> {
  * bucket for objects. Exported for the _platform sweep (platformSweep.ts),
  * which walks every org's volumes through it.
  */
-function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): SweepIO {
+export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): SweepIO {
   const sdb = sweepDb();
   const readObj = async (kind: ObjKind, sha: string): Promise<Uint8Array | null> =>
     await getObject(s3, objKey(s3.cfg, org, kind, sha))
@@ -1210,7 +1208,7 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
           // A commit accepted without its index (ptxp-v2 P1) is rooted by its
           // image alone until the index lands: its pages are only uploaded
           // right before the host reports them.
-          roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.image_sha, indexSha: c.index_sha ?? undefined, indexPending: c.index_sha == null });
+          roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.image_sha, indexSha: c.index_sha ?? undefined, indexPending: c.index_sha == null, createdAtMs: Date.parse(c.at) });
         }
         if (page.length < ROOTS_PAGE) break;
         const last = page[page.length - 1]!;
@@ -1893,6 +1891,12 @@ export async function runReapers(): Promise<void> {
      WHERE v.id = j.volume_id AND v.deleted_at IS NOT NULL
        AND (j.state = 'pending' OR (j.state = 'failed' AND j.superseded_at IS NULL))`));
   await step('temp-volumes', reapTemporaryVolumes);
+  // Deleted shared volumes: their metadata dropped, so their chunks can be
+  // collected (vol/sharedfsDrop.ts). Retried until the service says dropped.
+  await step('sharedfs-drops', async () => {
+    const r = await (await import('./sharedfsDrop')).runSharedfsDrops();
+    if (r.dropped || r.retired || r.failed.length) console.log(`[sharedfs] drops: due=${r.due} dropped=${r.dropped} retired=${r.retired} dropping=${r.dropping} failed=${r.failed.length}`);
+  });
   await step('lost-hosts', async () => {
     const lost = await db.execute(sql`
       SELECT DISTINCT m.host_id FROM volume_mounts m JOIN hosts h ON h.id = m.host_id
@@ -1900,14 +1904,11 @@ export async function runReapers(): Promise<void> {
          AND m.state IN (${sql.join(HOST_LOSABLE_STATES.map((s) => sql`${s}`), sql`, `)})
     `) as any[];
     for (const r of lost) await markHostMountsLost(r.host_id);
-    // And their node replicas, which the mounts query above does not see.
-    await (await import('./nodeReplicas')).fenceLostHostReplicas();
   });
   await step('deleted-sandboxes', reapDeletedSandboxMounts);
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
-  await step('idle-node-replicas', async () => (await import('./nodeReplicas')).reapIdleReplicas());
   await step('merge-fifo', reapMergeJobs);
   await step('drive-sync', reconcileDriveSync);
   await step('drive-log-drain', drainDriveLog);
@@ -2076,6 +2077,7 @@ async function bootstrapEmptyImages(): Promise<void> {
   `) as any[];
   for (const r of fps) {
     for (const size of VOL_SIZE_CLASSES_GIB) {
+      if (size > VOL_EAGER_EMPTY_MAX_GIB) continue; // built on its first create
       if (!(await emptyImage(r.fp, size))) await ensureEmptyImage(r.fp, size, r.id);
     }
   }
@@ -2117,6 +2119,11 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     if (r.upserted || r.tombstoned) console.log(`[vol] directory: upserted=${r.upserted} tombstoned=${r.tombstoned}`);
   };
   every(5 * 60_000, 'directory', directory);
+  // Shared volumes' counters, quotas and stored bytes (vol/sharedfsMeter.ts).
+  every(60_000, 'sharedfs-meter', async () => {
+    const r = await (await import('./sharedfsMeter')).meterSharedfs();
+    if (r.errors || r.busy) console.log(`[vol] sharedfs meter: volumes=${r.volumes} measured=${r.measured} billed=${r.billed} busy=${r.busy} errors=${r.errors}`);
+  });
   // The mail at 70% and 90% of an org's stored-bytes budget (vol/storedBudgetAlerts.ts).
   every(15 * 60_000, 'stored-budget-alerts', async () => {
     const r = await (await import('./storedBudgetAlerts')).runStoredBudgetAlerts();
@@ -2136,16 +2143,23 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   // with backoff and attached once they can be. A short tick: a held mount is
   // a sandbox running without a folder its caller asked for.
   every(5_000, 'optional-mounts', async () => { await (await import('./optionalMounts')).retryHeldMounts(); });
-  // flags.vol_node_share_drain: node attachments back to private (a no-op while it is off).
-  every(15_000, 'node-share-drain', async () => (await import('./nodeReplicas')).reconcileNodeShareDrain());
-  // flags.vol_node_share_rebalance (P7): consolidate node attachments onto fewer replica hosts (a no-op while it is off).
-  every(60_000, 'node-share-rebalance', async () => { await (await import('./nodeShareMove')).rebalanceNodeShares(); });
   every(5 * 60_000, 'retention', async () => {
     if (!loopDue(await readLoop(RETENTION_STATE), Date.now(), HOUR, 15 * 60_000)) return;
     const startedAt = Date.now();
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt });
     const r = await runRetention();
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), failedCount: r.failed.length, failedVolumes: r.failed.slice(0, 50) });
+  });
+  // Shared volumes' history (vol/sharedfsHistory.ts): an automatic commit
+  // per changed volume, expiry by the same rules as block commits, history
+  // GC at most hourly. Only where this control plane reaches the shared
+  // volume service.
+  every(10 * 60_000, 'sharedfs-history', async () => {
+    if (!(await import('./sharedfsFiles')).sharedfsFilesConfigured()) return;
+    const r = await (await import('./sharedfsHistory')).runSharedfsRetention();
+    if (r.auto || r.expired || r.collected || r.failed.length) {
+      console.log(`[sharedfs] retention: volumes=${r.volumes} auto=${r.auto} expired=${r.expired} collected=${r.collected} failed=${r.failed.length}`);
+    }
   });
   every(10 * 60_000, 'sweep-bills', async () => {
     await retryPendingSweepBills().catch((e) => console.warn(`[vol-gc] pending sweep bills: ${e?.message ?? e}`));

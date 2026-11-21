@@ -84,7 +84,7 @@ func TestBehindWithoutAnL2RingSkipsTheFastAck(t *testing.T) {
 		t.Fatalf("acknowledged %d blocks with no L2 ring", n)
 	}
 	for blk := int64(1); blk < 3; blk++ {
-		if !r.hasRecipe(r.m.ls.Load().base.Blocks[blk].String()) {
+		if !r.hasRecipe(r.m.ls.Load().base.At(blk).String()) {
 			t.Fatalf("block %d has no recipe", blk)
 		}
 	}

@@ -266,7 +266,7 @@ func fsSeedBase(t *testing.T, ch fsChunker, shas []Sha, gib int64) *ImageMap {
 	t.Helper()
 	nblk := gib << 10
 	img := EmptyImage(16 << 30)
-	copy(img.Blocks[fsBaseFirstBlk:], shas[:nblk])
+	img.setRange(fsBaseFirstBlk, shas[:nblk])
 	view := fsBaseView{size: 16 << 30, last: nblk}
 	const batch = 256
 	for lo := int64(0); lo < nblk; lo += batch {

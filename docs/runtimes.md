@@ -117,6 +117,8 @@ eval "$(pt worker credentials my-worker --env)"
 celld deploy ./my-worker --bucket s3://my-worker --endpoint "$ENDPOINT" --region platinum
 ```
 
+A credential lives up to 12 hours and stops working before that when the API key or membership that minted it is revoked, when the org loses Workers, or when the Worker is deleted: `DELETE /v1/workers/<name>` revokes every credential minted for that Worker before the delete, on every control plane within 20 seconds, so none of them can write the folder back. A credential minted after the delete works on the new Worker of that name.
+
 The endpoint (`/v1/worker-storage`) speaks S3 for `orgs/<org>/workers/<name>/` only: the folder a cell created with `worker: <name>` boots from. A deploy moves the Worker's pointer, and running cells adopt the new version **in place within 30 s** — requests in flight finish on the old one.
 
 Object keys are relative to that Worker's folder, including keys with an

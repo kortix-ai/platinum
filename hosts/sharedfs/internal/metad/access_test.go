@@ -1,0 +1,381 @@
+package metad
+
+import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
+)
+
+const testSecret = "test-shared-secret-0123456789"
+
+var testKeys = access.NewKeyring(testSecret)
+
+// accessEnv: a metad that checks credentials; enforce = -allow has "cred".
+func accessEnv(t *testing.T, enforce bool) *tenv {
+	return newEnv(t, func(c *Config) {
+		c.AccessSecret = testSecret
+		if enforce {
+			c.Allow = "cred," + DefaultAllow
+		}
+	})
+}
+
+// helloResult: "" when metad admitted the hello, else its error.
+func helloResult(t *testing.T, addr string, h wire2.Hello) string {
+	t.Helper()
+	nc := mustDial(t, addr)
+	defer nc.Close()
+	wire.WriteFrame(nc, wire2.FHello, h)
+	nc.SetReadDeadline(time.Now().Add(10 * time.Second))
+	typ, js, _, err := wire.ReadFrame(bufio.NewReader(nc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if typ == wire2.FHelloOK {
+		return ""
+	}
+	var em wire.ErrorMsg
+	json.Unmarshal(js, &em)
+	return em.Error
+}
+
+func hello(vol, cid, cred string) wire2.Hello {
+	return wire2.Hello{Volume: vol, ClientID: cid, Epoch: "e1", Create: true, Subscribe: true, Cred: cred}
+}
+
+func (e *tenv) dialCred(vol, cid, cred string) *tc {
+	return dialHello(e.t, mustDial(e.t, e.ops), hello(vol, cid, cred))
+}
+
+func sendCred(t *testing.T, c *tc, tok string) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if err := wire.WriteFrame(c.nc, wire2.FCred, wire2.Cred{Cred: tok}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wantRefused(t *testing.T, got, sub string) {
+	t.Helper()
+	if got == "" || !strings.Contains(got, sub) {
+		t.Fatalf("hello: got %q, want a refusal containing %q", got, sub)
+	}
+}
+
+func TestAccessHelloWithoutCredential(t *testing.T) {
+	e := accessEnv(t, true)
+	wantRefused(t, helloResult(t, e.ops, hello("va", "h1/va", "")), "credential is required")
+	if n := e.s.stats.access.refused.Load(); n != 1 {
+		t.Fatalf("refused=%d", n)
+	}
+	// rollout: the key without "cred" in -allow admits it and counts it
+	e2 := accessEnv(t, false)
+	if got := helloResult(t, e2.ops, hello("va", "h1/va", "")); got != "" {
+		t.Fatalf("rollout hello refused: %s", got)
+	}
+	if n := e2.s.stats.access.uncredentialed.Load(); n != 1 {
+		t.Fatalf("uncredentialed=%d", n)
+	}
+	// but a credential that is presented is checked even then
+	bad := access.NewKeyring("some-other-secret-abcdefgh").Mint("h1", "va", access.RW, time.Minute)
+	wantRefused(t, helloResult(t, e2.ops, hello("va", "h1/va", bad)), "unknown key")
+}
+
+func TestAccessOtherVolumeOrHost(t *testing.T) {
+	e := accessEnv(t, true)
+	credA := testKeys.Mint("h1", "va", access.RW, time.Minute)
+	if got := helloResult(t, e.ops, hello("va", "h1/va", credA)); got != "" {
+		t.Fatalf("own volume refused: %s", got)
+	}
+	wantRefused(t, helloResult(t, e.ops, hello("vb", "h1/vb", credA)), "another volume")
+	wantRefused(t, helloResult(t, e.ops, hello("va", "h2/va", credA)), "another host")
+	wantRefused(t, helloResult(t, e.ops, hello("va", "h1x/va", credA)), "another host")
+	// both handover slots of one host share the credential
+	if got := helloResult(t, e.ops, hello("va", "h1/va/b", credA)); got != "" {
+		t.Fatalf("slot b refused: %s", got)
+	}
+	// a tampered claim set fails the signature
+	parts := strings.Split(credA, ".")
+	forged := testKeys.Mint("h1", "vb", access.RW, time.Minute)
+	fparts := strings.Split(forged, ".")
+	wantRefused(t, helloResult(t, e.ops, hello("vb", "h1/vb", parts[0]+"."+fparts[1]+"."+parts[2])), "invalid")
+	// a credentialed session may not reach a second volume through fork/land
+	c := e.dialCred("va", "h1/va", credA)
+	for _, op := range []string{wire2.OFork, wire2.OLand} {
+		r := c.doL(wire2.ReqL{Req: wire2.Req{Op: op, Name2: "vb"}})
+		if r.Errno != wire2.EACCES {
+			t.Fatalf("%s: errno %d, want EACCES", op, r.Errno)
+		}
+	}
+}
+
+func TestAccessReadOnly(t *testing.T) {
+	e := accessEnv(t, true)
+	rw := e.dialCred("va", "h1/va", testKeys.Mint("h1", "va", access.RW, time.Minute))
+	rw.ok(create(root, "f"))
+	rw.ok(mkdir(root, "d"))
+
+	ro := e.dialCred("va", "h2/va", testKeys.Mint("h2", "va", access.RO, time.Minute))
+	if ro.hok.Access == nil || ro.hok.Access.Mode != access.RO {
+		t.Fatalf("HelloOK.Access = %+v", ro.hok.Access)
+	}
+	ro.ok(wire2.Req{Op: wire2.OLookup, Parent: root, Name: "f"})
+	ro.ok(wire2.Req{Op: wire2.OReaddir, Ino: root})
+	for _, r := range []wire2.Req{create(root, "g"), mkdir(root, "e"), {Op: wire2.OUnlink, Parent: root, Name: "f"},
+		{Op: wire2.ORename, Parent: root, Name: "f", Parent2: root, Name2: "f2"}, {Op: wire2.OAllocInos}} {
+		ro.errno(r, wire2.EROFS)
+	}
+	if r := ro.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.OLease, Ino: root}}); r.Errno != wire2.EROFS {
+		t.Fatalf("lease: errno %d, want EROFS", r.Errno)
+	}
+	ro.ok(wire2.Req{Op: wire2.OLookup, Parent: root, Name: "f"}) // still served
+	// a read-only scope never creates a volume
+	wantRefused(t, helloResult(t, e.ops, hello("vnew", "h2/vnew", testKeys.Mint("h2", "vnew", access.RO, time.Minute))), "")
+	// widened in band (the host gained a read/write attachment)
+	sendCred(t, ro, testKeys.Mint("h2", "va", access.RW, 2*time.Minute))
+	select {
+	case a := <-ro.credk:
+		if a.Mode != access.RW {
+			t.Fatalf("FCredOK %+v", a)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no FCredOK")
+	}
+	ro.ok(create(root, "g"))
+}
+
+func TestAccessExpiryAndRefresh(t *testing.T) {
+	e := accessEnv(t, true)
+	c := e.dialCred("va", "h1/va", testKeys.Mint("h1", "va", access.RW, 3*time.Second))
+	c.ok(create(root, "f"))
+	time.Sleep(time.Second)
+	sendCred(t, c, testKeys.Mint("h1", "va", access.RW, 6*time.Second))
+	select {
+	case <-c.credk:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no FCredOK")
+	}
+	time.Sleep(3 * time.Second) // past the first credential's expiry
+	c.ok(wire2.Req{Op: wire2.OLookup, Parent: root, Name: "f"})
+	// not renewed (the host's last attachment left): metad ends the session
+	select {
+	case <-c.dead:
+	case <-time.After(8 * time.Second):
+		t.Fatal("session outlived its credential")
+	}
+	select {
+	case msg := <-c.ferr:
+		if !strings.Contains(msg, "expired") {
+			t.Fatalf("ended with %q", msg)
+		}
+	default:
+		t.Fatal("no FError at expiry")
+	}
+	if n := e.s.stats.access.expired.Load(); n != 1 {
+		t.Fatalf("expired=%d", n)
+	}
+}
+
+func TestAccessReplayedOldCredential(t *testing.T) {
+	e := accessEnv(t, true)
+	now := time.Now()
+	old := testKeys.Sign(access.Claims{Host: "h1", Vol: "va", Mode: access.RW, Iat: now.Add(-2 * time.Hour).Unix(), Exp: now.Add(-time.Hour).Unix(), Nonce: "old"})
+	wantRefused(t, helloResult(t, e.ops, hello("va", "h1/va", old)), "expired")
+
+	// an older (still unexpired) credential replayed onto a session that
+	// was refreshed past it is refused and ends the session
+	older := testKeys.Sign(access.Claims{Host: "h1", Vol: "va", Mode: access.RW, Iat: now.Add(-30 * time.Second).Unix(), Exp: now.Add(time.Minute).Unix(), Nonce: "older"})
+	c := e.dialCred("va", "h1/va", testKeys.Mint("h1", "va", access.RW, 2*time.Minute))
+	sendCred(t, c, older)
+	select {
+	case <-c.dead:
+	case <-time.After(8 * time.Second):
+		t.Fatal("replayed credential accepted")
+	}
+	select {
+	case msg := <-c.ferr:
+		if !strings.Contains(msg, "older") {
+			t.Fatalf("ended with %q", msg)
+		}
+	default:
+		t.Fatal("no FError")
+	}
+	// and a refresh for another volume is refused too
+	c2 := e.dialCred("va", "h1/va", testKeys.Mint("h1", "va", access.RW, time.Minute))
+	sendCred(t, c2, testKeys.Mint("h1", "vb", access.RW, 2*time.Minute))
+	select {
+	case <-c2.dead:
+	case <-time.After(8 * time.Second):
+		t.Fatal("refresh for another volume accepted")
+	}
+}
+
+func TestAllowCredEntry(t *testing.T) {
+	if !AllowRequiresCred("cred,10.0.0.0/8") || AllowRequiresCred(DefaultAllow) {
+		t.Fatal("AllowRequiresCred")
+	}
+	ps, err := ParseAllow("cred,10.0.0.0/8")
+	if err != nil || len(ps) != 1 {
+		t.Fatalf("ParseAllow: %v %v", ps, err)
+	}
+	if _, err := New(Config{Allow: "cred", Chunks: t.TempDir()}, NewMemKV()); err == nil {
+		t.Fatal(`-allow "cred" without the secret must not start`)
+	}
+}
+
+// A fork credential (one volume read, another written) admits the fork
+// between its two volumes, and nothing else.
+func TestAccessForkCredential(t *testing.T) {
+	e := accessEnv(t, true)
+	rw := e.dialCred("va", "h1/va", testKeys.Mint("h1", "va", access.RW, time.Minute))
+	rw.ok(create(root, "f"))
+
+	// the one-volume credential, either mode, still may not fork
+	rw.errno(wire2.Req{Op: wire2.OFork, Name2: "vf"}, wire2.EACCES)
+	ro := e.dialCred("va", "h2/va", testKeys.Mint("h2", "va", access.RO, time.Minute))
+	if r := ro.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.OFork, Name2: "vf"}}); r.Errno == 0 {
+		t.Fatal("a read-only credential forked")
+	}
+
+	ab := testKeys.MintFork("cp", "va", "vb", time.Minute)
+	// not admitted on a third volume, nor for another host
+	wantRefused(t, helloResult(t, e.ops, hello("vc", "cp", ab)), "another volume")
+	wantRefused(t, helloResult(t, e.ops, hello("va", "cpx", ab)), "another host")
+
+	s := e.dialCred("va", "cp", ab)
+	if s.hok.Access == nil || s.hok.Access.Mode != access.RO {
+		t.Fatalf("HelloOK.Access = %+v (the source is read only)", s.hok.Access)
+	}
+	s.ok(wire2.Req{Op: wire2.OLookup, Parent: root, Name: "f"})
+	// no write of the source, no fork into another volume
+	s.errno(create(root, "g"), wire2.EACCES)
+	s.errno(wire2.Req{Op: wire2.OFork, Name2: "vc"}, wire2.EACCES)
+	s.errno(wire2.Req{Op: wire2.OLand, Name2: "vb"}, wire2.EACCES)
+	if r := s.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.OLease, Ino: root}}); r.Errno != wire2.EACCES {
+		t.Fatalf("lease: errno %d, want EACCES", r.Errno)
+	}
+	s.fork("vb", "")
+
+	// on the target: not the fork (it reads the source), nor writes
+	tg := e.dialCred("vb", "cp", testKeys.MintFork("cp", "va", "vb", time.Minute))
+	tg.ok(wire2.Req{Op: wire2.OLookup, Parent: root, Name: "f"})
+	tg.errno(wire2.Req{Op: wire2.OFork, Name2: "va"}, wire2.EACCES)
+	tg.errno(create(root, "g"), wire2.EACCES)
+	// a credential for B into A does not fork B into C
+	ba := e.dialCred("vb", "cp", testKeys.MintFork("cp", "vb", "va", time.Minute))
+	ba.errno(wire2.Req{Op: wire2.OFork, Name2: "vc"}, wire2.EACCES)
+
+	// land (on the parent, of the child): parent written, child read
+	pw := e.dialCred("va", "cp", testKeys.MintFork("cp", "vb", "va", time.Minute))
+	if r := pw.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.OLand, Name2: "vb"}, LandMode: wire2.LandCheck}); r.Errno == wire2.EACCES {
+		t.Fatalf("land: %d %s", r.Errno, r.Detail)
+	}
+	pw.errno(wire2.Req{Op: wire2.OLand, Name2: "vc"}, wire2.EACCES)
+	pw.errno(create(root, "g"), wire2.EACCES)
+
+	// the fork is a volume of its own: written with its one-volume credential
+	fw := e.dialCred("vb", "h1/vb", testKeys.Mint("h1", "vb", access.RW, time.Minute))
+	if fw.look(root, "f") == nil {
+		t.Fatal("the fork does not read its source")
+	}
+	fw.ok(create(root, "g"))
+}
+
+// A fork credential's session ends at its expiry, an expired one is refused
+// at hello, and a refresh may not change its volumes.
+func TestAccessForkCredentialExpiry(t *testing.T) {
+	e := accessEnv(t, true)
+	e.dialCred("va", "h1/va", testKeys.Mint("h1", "va", access.RW, time.Minute)).ok(create(root, "f"))
+	now := time.Now()
+	old := testKeys.Sign(access.Claims{Host: "cp", Vol: "vb", Src: "va", Mode: access.RW, Iat: now.Add(-2 * time.Hour).Unix(), Exp: now.Add(-time.Hour).Unix(), Nonce: "old"})
+	wantRefused(t, helloResult(t, e.ops, hello("va", "cp", old)), "expired")
+	c := e.dialCred("va", "cp", testKeys.MintFork("cp", "va", "vb", 2*time.Second))
+	select {
+	case <-c.dead:
+	case <-time.After(8 * time.Second):
+		t.Fatal("session outlived its fork credential")
+	}
+	c2 := e.dialCred("va", "cp", testKeys.MintFork("cp", "va", "vb", time.Minute))
+	sendCred(t, c2, testKeys.Mint("cp", "va", access.RW, 2*time.Minute))
+	select {
+	case <-c2.dead:
+	case <-time.After(8 * time.Second):
+		t.Fatal("a refresh changed the credential's volumes")
+	}
+}
+
+// ---- cost: hello and steady-state ops, with and without a credential ----
+
+func benchEnv(b *testing.B, secret string) (*Server, string) {
+	cfg := DefaultConfig()
+	cfg.Prefix, cfg.Chunks, cfg.Fsync, cfg.AccessSecret = "sfsbench", b.TempDir(), false, secret
+	s, err := New(cfg, NewMemKV())
+	if err != nil {
+		b.Fatal(err)
+	}
+	ol, _ := net.Listen("tcp", "127.0.0.1:0")
+	hl, _ := net.Listen("tcp", "127.0.0.1:0")
+	s.Serve(ol, hl)
+	b.Cleanup(s.Close)
+	return s, ol.Addr().String()
+}
+
+func benchHello(b *testing.B, secret string) {
+	_, addr := benchEnv(b, secret)
+	cred := ""
+	if secret != "" {
+		cred = access.NewKeyring(secret).Mint("h1", "vb", access.RW, time.Hour)
+	}
+	h := wire2.Hello{Volume: "vb", ClientID: "h1/vb", Epoch: "e1", Create: true, Cred: cred}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		nc, err := net.Dial("tcp", addr)
+		if err != nil {
+			b.Fatal(err)
+		}
+		wire.WriteFrame(nc, wire2.FHello, h)
+		if typ, _, _, err := wire.ReadFrame(nc); err != nil || typ != wire2.FHelloOK {
+			b.Fatalf("hello %d %v", typ, err)
+		}
+		nc.Close()
+	}
+}
+
+func BenchmarkHelloNoCredential(b *testing.B) { benchHello(b, "") }
+func BenchmarkHelloCredential(b *testing.B)   { benchHello(b, testSecret) }
+
+func benchOps(b *testing.B, secret string) {
+	_, addr := benchEnv(b, secret)
+	cred := ""
+	if secret != "" {
+		cred = access.NewKeyring(secret).Mint("h1", "vb", access.RW, time.Hour)
+	}
+	t := &testing.T{}
+	c := dialHello(t, mustDialB(b, addr), wire2.Hello{Volume: "vb", ClientID: "h1/vb", Epoch: "e1", Create: true, Cred: cred})
+	r := c.do(create(root, "f"))
+	ino := r.Inode.Ino
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if r := c.do(wire2.Req{Op: wire2.OGetattr, Ino: ino}); r.Errno != 0 {
+			b.Fatal(r.Errno)
+		}
+	}
+}
+
+func mustDialB(b *testing.B, addr string) net.Conn {
+	nc, err := net.Dial("tcp", addr)
+	if err != nil {
+		b.Fatal(err)
+	}
+	return nc
+}
+
+func BenchmarkGetattrNoCredential(b *testing.B) { benchOps(b, "") }
+func BenchmarkGetattrCredential(b *testing.B)   { benchOps(b, testSecret) }

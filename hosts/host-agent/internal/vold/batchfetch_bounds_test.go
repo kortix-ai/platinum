@@ -192,16 +192,15 @@ func TestWarmRecipesBoundedByBlockCount(t *testing.T) {
 	old := recipeWarmBlocks
 	recipeWarmBlocks = 100
 	defer func() { recipeWarmBlocks = old }()
-	base := &ImageMap{SizeBytes: 100000 * BlockSize, Blocks: make([]Sha, 100000)}
-	for i := range base.Blocks {
-		base.Blocks[i][0], base.Blocks[i][1], base.Blocks[i][2] = byte(i), byte(i>>8), byte(i>>16)
-		base.Blocks[i][3] = 1
+	base := EmptyImage(100000 * BlockSize)
+	for i := range int64(100000) {
+		base.Set(i, Sha{byte(i), byte(i >> 8), byte(i >> 16), 1})
 	}
 	d.warmRecipes("org", "k", base, make(chan struct{}))
 	if len(w.shas) != 100 {
 		t.Fatalf("a 100000-block image prefetched %d recipes, want 100", len(w.shas))
 	}
-	if w.shas[0] != base.Blocks[0].String() {
+	if w.shas[0] != base.At(0).String() {
 		t.Fatal("the prefetch is not of the start of the image")
 	}
 }
@@ -212,9 +211,9 @@ func TestWarmRecipesEndsWithMount(t *testing.T) {
 	d, _, _ := prewarmFixture(t)
 	w := &warmRecorder{memStore: memStore{m: map[string][]byte{}}, wait: true}
 	d.cfg.Store = w
-	base := &ImageMap{SizeBytes: 4 * BlockSize, Blocks: make([]Sha, 4)}
-	for i := range base.Blocks {
-		base.Blocks[i][0] = byte(i + 1)
+	base := EmptyImage(4 * BlockSize)
+	for i := range int64(4) {
+		base.Set(i, Sha{byte(i + 1)})
 	}
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -392,7 +391,7 @@ func TestWarmRecipesSkipsCachedBlocks(t *testing.T) {
 	}
 	var other Sha
 	other[0] = 9
-	base := &ImageMap{SizeBytes: 2 * BlockSize, Blocks: []Sha{have, other}}
+	base := mapOfBlocks([]Sha{have, other})
 	d.warmRecipes("org", "k", base, make(chan struct{}))
 	if len(w.shas) != 1 || w.shas[0] != other.String() {
 		t.Fatalf("prefetched %v", w.shas)

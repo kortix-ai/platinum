@@ -1,20 +1,28 @@
 'use client';
-// VOLUMES — persistent files that outlive any sandbox. The list is the
-// Sandboxes table (same primitives, handed over via `ui` from page.tsx). A row
-// opens the shared Drawer: the volume's numbers and live mounts on the left, and
-// a workspace on the right with the file browser (served by the volume's
-// gateway, so it works with no sandbox running) and the commit timeline.
+// VOLUMES — persistent files that outlive any sandbox. Three views in the tab:
+// the list (search, the volumes with their bucket, size, mounts and last
+// change), a guided create (name, an optional bucket, review; a live preview
+// of the volume and its mount snippet beside it), and a volume's workbench
+// (a folder tree, the file browser served without a sandbox, and a rail with
+// its size, dates, bucket and live mounts). Block volumes add a Versions tab.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Box, Calendar, ChevronDown, ChevronRight, CircleCheck, Clock, CloudDownload, Code, Container, Copy, Database, Ellipsis, Eye,
+  File as FileIcon, FileArchive, FileAudio, FileCode, FileImage, FileJson, FileSpreadsheet, FileText, FileVideo, Folder, FolderOpen,
+  FolderPlus, FolderUp, Globe, HardDrive, History as HistoryIcon, Link as LinkIcon, MapPin, Pencil, Plug, Plus, RefreshCw, Share2,
+  SquareTerminal, Trash2, Upload, X,
+} from 'lucide-react';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
-import { PaneTabs } from '@/components/pane-tabs';
 import { PlatinumSelect } from '@/components/platinum-select';
-import { useIsMobile } from '@/lib/use-is-mobile';
+import { ProviderLogo } from '@/components/provider-logos';
+import { BucketFields, RailSection, SourceChip, SourceSection, type TestState } from './VolumeSource';
 import {
   attachMountUrl, buildAttach, collectDrop, commitAuthor, detachMountUrl, mountErrorText, suggestMountPath, commitKindLabel, commitResultLine, fmtVolBytes, hashChunks, joinVolPath,
-  looksBinary, normalizeVolPath, planBatches, previewKind, shortCommit, uploadPlan, volBase, volCrumbs,
-  volErrorText, volFileUrl, volPath, volQuery, volumeNameError, VOL_PREVIEW_TEXT_BYTES,
-  type HashedItem, type UploadPhase,
+  looksBinary, mountSnippet, normalizeVolPath, planBatches, previewKind, sandboxInitials, shortCommit, toneIndex, uploadPlan, volAncestors, volBase, volCrumbs,
+  volErrorText, volFileUrl, volPath, volQuery, volumeNameError, VOL_PREVIEW_TEXT_BYTES, VOL_SUGGESTED_MOUNT, SOURCE_PROVIDERS,
+  type HashedItem, type UploadPhase, emptySourceForm, sourceBody, sourceFormError, sourceLabel, sourceProviderLabel, type SourceForm,
 } from '@/lib/volumes';
 const h = React.createElement as any;
 
@@ -23,11 +31,19 @@ const absTime = (d: any) => { try { return d ? new Date(d).toLocaleString() : ''
 /** Re-throw a failed call with the code and holders in the message, for confirm()'s inline error. */
 const rethrow = (e: any): never => { throw new Error(volErrorText(e)); };
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+const isShared = (v: any) => v?.type === 'sharedfs';
+/** One lucide icon at the dashboard's size and stroke. */
+const ic = (Icon: any, size = 14, cls = '') => h(Icon, { size, strokeWidth: 1.75, className: 'shrink-0 ' + cls, 'aria-hidden': true });
+
+async function copyText(text: string, toast: any, what = 'Copied') {
+  try { await navigator.clipboard.writeText(text); toast.success(what); }
+  catch { toast.error('Copy failed. Select the text and copy it.'); }
+}
 
 // ── empty-state art ──────────────────────────────────────────────────────────
 // Three stacked slabs (the volume) with a single block settling into the top
-// one: the thing a commit does. Reads the .ea palette the EmptyState wrapper
-// declares, so it flips with the theme; the falling block is the one accent.
+// one. Reads the .ea palette the EmptyState wrapper declares, so it flips with
+// the theme; the falling block is the one accent.
 const ART_CSS = `
 @keyframes vol-drop { 0% { transform: translateY(-20px); opacity: 0 } 18% { opacity: 1 } 58% { transform: translateY(0); opacity: 1 } 78%, 100% { transform: translateY(0); opacity: 0 } }
 @keyframes vol-glow { 0%, 52% { opacity: 0 } 62% { opacity: .9 } 100% { opacity: 0 } }
@@ -43,15 +59,15 @@ function slab(y: number, depth: number, top: string, key: string) {
     h('polygon', { points: `70,${y - 18} 106,${y} 70,${y + 18} 34,${y}`, style: s(top) }),
   );
 }
-export function VolumeArt() {
+export function VolumeArt({ still = false }: { still?: boolean } = {}) {
   const yc = 20;   // the block's top-face centre when it has landed on the top slab
   return h('svg', { width: 140, height: 104, viewBox: '0 -10 140 104', fill: 'none', 'aria-hidden': true },
-    h('style', null, ART_CSS),
+    !still && h('style', null, ART_CSS),
     slab(64, 8, '--ea-mid', 'a'),
     slab(48, 8, '--ea-mid', 'b'),
     slab(32, 8, '--ea-top', 'c'),
-    h('polygon', { className: 'vol-glow', points: `70,${yc + 4} 86,${yc + 12} 70,${yc + 20} 54,${yc + 12}`, style: { fill: 'none', stroke: 'var(--ea-accent)', strokeWidth: 1 } }),
-    h('g', { className: 'vol-drop' },
+    !still && h('polygon', { className: 'vol-glow', points: `70,${yc + 4} 86,${yc + 12} 70,${yc + 20} 54,${yc + 12}`, style: { fill: 'none', stroke: 'var(--ea-accent)', strokeWidth: 1 } }),
+    !still && h('g', { className: 'vol-drop' },
       h('polygon', { points: `60,${yc} 70,${yc + 5} 70,${yc + 15} 60,${yc + 10}`, style: { fill: 'var(--ea-p-face)', stroke: 'var(--ea-p-line)', strokeWidth: 1 } }),
       h('polygon', { points: `80,${yc} 70,${yc + 5} 70,${yc + 15} 80,${yc + 10}`, style: { fill: 'var(--ea-accent)', stroke: 'var(--ea-accent)', strokeWidth: 1, fillOpacity: 0.55 } }),
       h('polygon', { points: `70,${yc - 5} 80,${yc} 70,${yc + 5} 60,${yc}`, style: { fill: 'var(--ea-top)', stroke: 'var(--ea-p-line)', strokeWidth: 1 } }),
@@ -59,12 +75,74 @@ export function VolumeArt() {
   );
 }
 
-// Used-of-limit meter. Amber from 80 %, red from 95 %.
-function Meter({ used, limit, width = 64 }: { used: number; limit: number; width?: number }) {
-  const pct = limit > 0 ? Math.min(1, Math.max(0, used / limit)) : 0;
-  const tone = pct >= 0.95 ? 'bg-red-400' : pct >= 0.8 ? 'bg-amber-400' : 'bg-zinc-300';
-  return h('span', { className: 'inline-block h-[3px] bg-zinc-800 align-middle', style: { width }, title: `${(pct * 100).toFixed(pct < 0.1 ? 1 : 0)}% of ${fmtVolBytes(limit)}` },
-    h('span', { className: `block h-full ${tone}`, style: { width: `${Math.max(pct > 0 ? 2 : 0, pct * 100)}%` } }));
+// ── small shared pieces ──────────────────────────────────────────────────────
+
+/** The square tile a volume's drive icon sits in, in the list and the page header. */
+const DriveTile = ({ size = 30 }: { size?: number }) => h('span', {
+  className: 'grid place-items-center shrink-0 border border-zinc-800 bg-zinc-950 text-zinc-400', style: { width: size, height: size },
+}, ic(HardDrive, size >= 40 ? 20 : 15));
+
+/** The page's breadcrumb row: Volumes, then whatever is open. */
+function Crumbs({ trail }: { trail: Array<{ label: string; onClick?: () => void }> }) {
+  return h('nav', { 'aria-label': 'breadcrumb', className: 'flex items-center gap-2 text-[12px] text-zinc-500 mb-5 min-w-0' },
+    ic(HardDrive, 13, 'text-zinc-600'),
+    trail.map((t, i) => h(React.Fragment, { key: i },
+      i > 0 && h('span', { className: 'text-zinc-700', 'aria-hidden': true }, '/'),
+      t.onClick
+        ? h('button', { type: 'button', onClick: t.onClick, className: 'hover:text-zinc-200 transition-colors truncate' }, t.label)
+        : h('span', { className: 'text-zinc-200 truncate', 'aria-current': 'page' }, t.label))));
+}
+
+const AVATAR_TONES = ['bg-violet-300', 'bg-sky-300', 'bg-emerald-300', 'bg-amber-300', 'bg-rose-300', 'bg-teal-300'];
+/** A sandbox as a small round avatar: its initials on a tone its id picks. */
+const SandboxAvatar = ({ s, ring = 'ring-zinc-950' }: { s: { id: string; name?: string | null }; ring?: string }) => h('span', {
+  title: s.name ? `${s.name} · ${s.id}` : s.id,
+  className: `inline-grid place-items-center h-5 w-5 rounded-full ring-2 ${ring} text-[9px] font-semibold uppercase text-zinc-950 ${AVATAR_TONES[toneIndex(s.id, AVATAR_TONES.length)]}`,
+}, sandboxInitials(s));
+
+/**
+ * A ⋯ button and its menu, portalled so a table's overflow cannot clip it.
+ * Items: [label, icon, onSelect, {danger, disabled, title}]; null draws a rule.
+ */
+function ActionMenu({ items, label = 'more actions', size = 'sm' }: { items: Array<null | false | [string, any, () => void, { danger?: boolean; disabled?: boolean; title?: string }?]>; label?: string; size?: 'sm' | 'md' }) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const btn = useRef<HTMLButtonElement | null>(null);
+  const menu = useRef<HTMLDivElement | null>(null);
+  const place = useCallback(() => {
+    const b = btn.current?.getBoundingClientRect();
+    if (!b) return;
+    const mh = menu.current?.offsetHeight ?? 0, mw = menu.current?.offsetWidth ?? 180;
+    const up = mh > 0 && b.bottom + 4 + mh > window.innerHeight && b.top - 4 - mh >= 8;
+    setPos({ top: up ? b.top - 4 - mh : b.bottom + 4, left: Math.max(8, Math.min(b.right - mw, window.innerWidth - mw - 8)) });
+  }, []);
+  useEffect(() => {
+    if (!open) { setPos(null); return; }
+    place();
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    window.addEventListener('scroll', place, true); window.addEventListener('resize', place); window.addEventListener('keydown', onKey);
+    return () => { window.removeEventListener('scroll', place, true); window.removeEventListener('resize', place); window.removeEventListener('keydown', onKey); };
+  }, [open, place]);
+  return h('span', { className: 'relative inline-block align-middle', onClick: (e: any) => e.stopPropagation() },
+    h('button', {
+      ref: btn, type: 'button', onClick: () => setOpen((o) => !o), 'aria-label': label, 'aria-haspopup': 'menu', 'aria-expanded': open, title: 'more',
+      className: size === 'md' ? 'btn-secondary !px-2 inline-flex items-center' : 'icon-btn',
+    }, ic(Ellipsis, 15)),
+    open && typeof document !== 'undefined' && createPortal(h(React.Fragment, null,
+      h('div', { className: 'fixed inset-0 z-[65]', onClick: () => setOpen(false) }),
+      h('div', {
+        ref: menu, role: 'menu', className: 'fixed z-[66] min-w-[180px] border border-zinc-800 bg-zinc-950 py-1 shadow-2xl',
+        style: pos ? { top: pos.top, left: pos.left } : { top: 0, left: 0, visibility: 'hidden' },
+      },
+        items.map((it, i) => !it
+          ? (it === null ? h('div', { key: 'rule' + i, className: 'my-1 border-t border-zinc-900' }) : null)
+          : h('button', {
+              key: it[0], type: 'button', role: 'menuitem', disabled: it[3]?.disabled, title: it[3]?.title,
+              onClick: (e: any) => { e.stopPropagation(); setOpen(false); it[2](); },
+              className: 'flex w-full items-center gap-2.5 text-left px-3 py-1.5 text-[12.5px] disabled:opacity-40 disabled:cursor-not-allowed '
+                + (it[3]?.danger ? 'text-red-400 hover:bg-red-950/30' : 'text-zinc-300 hover:bg-zinc-800/60'),
+            }, ic(it[1], 14, it[3]?.danger ? '' : 'text-zinc-500'), it[0])))),
+      document.body));
 }
 
 // ── list ─────────────────────────────────────────────────────────────────────
@@ -85,14 +163,66 @@ async function fetchVolumes(api: any, opts: { before?: string | null; q?: string
 }
 const mergeRows = (a: any[], b: any[]) => { const seen = new Set(a.map(v => v.id)); return [...a, ...b.filter(v => !seen.has(v.id))]; };
 
+type Usage = { used_bytes: number | null; file_count: number | null; last_change_at: string | null; too_large?: boolean; failed?: boolean };
+/** A block volume's usage is on its row; a shared volume's comes from GET /usage. */
+const rowUsage = (v: any): Usage | null => isShared(v) ? null
+  : { used_bytes: Number(v.logical_bytes ?? 0), file_count: Number(v.file_count ?? 0), last_change_at: v.last_commit_at ?? null };
+
+/**
+ * GET /v1/volumes/:id/usage for the shared volumes on screen, four at a time,
+ * once per list load. `gen` bumps on every reload so the numbers refresh.
+ */
+function useSharedUsage(api: any, rows: any[], gen: number) {
+  const [got, setGot] = useState<Record<string, Usage>>({});
+  const asked = useRef<Set<string>>(new Set());
+  useEffect(() => { asked.current = new Set(); setGot({}); }, [gen]);
+  useEffect(() => {
+    const need = rows.filter((v) => isShared(v) && !asked.current.has(v.id)).map((v) => v.id as string);
+    if (!need.length) return;
+    need.forEach((id) => asked.current.add(id));
+    let next = 0;
+    const run = async () => {
+      while (next < need.length) {
+        const id = need[next++];
+        let u: Usage;
+        try { u = await api.get(volPath(id, '/usage'), { quiet: true }); }
+        catch { u = { used_bytes: null, file_count: null, last_change_at: null, failed: true }; }
+        setGot((g) => ({ ...g, [id]: u }));
+      }
+    };
+    for (let i = 0; i < Math.min(4, need.length); i++) run();
+  }, [api, rows]);
+  return got;
+}
+
+/** The Used cell: bytes, or a dash that says why it is not known. */
+function usedText(u: Usage | null | undefined) {
+  if (!u) return h('span', { className: 'skeleton skel-line inline-block', style: { width: 52 } });
+  if (u.used_bytes == null) return h('span', { className: 'text-zinc-600', title: u.too_large ? 'Too many files to count here' : 'Size not available right now' }, '—');
+  return fmtVolBytes(u.used_bytes);
+}
+
+/** The Mounts cell: up to three sandbox avatars and the count, or "none". */
+function MountsCell({ v }: { v: any }) {
+  const n = Number(v.live_mounts ?? 0);
+  if (!n) return h('span', { className: 'text-zinc-600 font-mono text-[12px]' }, 'none');
+  const who: any[] = Array.isArray(v.mounted_by) ? v.mounted_by : [];
+  return h('span', { className: 'inline-flex items-center', title: `${plural(n, 'sandbox', 'sandboxes')} mounted now` },
+    who.length > 0 && h('span', { className: 'inline-flex -space-x-1.5 mr-2' }, who.map((s) => h(SandboxAvatar, { key: s.id, s, ring: 'ring-zinc-950 group-hover:ring-zinc-900' }))),
+    h('span', { className: 'font-mono text-[12px] text-zinc-300 tabular-nums' }, n.toLocaleString()));
+}
+
+const headIcon = (Icon: any, label: string) => h('span', { className: 'inline-flex items-center gap-1.5 whitespace-nowrap' }, ic(Icon, 13, 'text-zinc-600'), label);
+
+type View = { kind: 'list' } | { kind: 'new' } | { kind: 'vol'; id: string };
 
 export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   const { SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, EmptyState, IconBtn, confirm, toast, fmtDate } = ui;
+  const [view, setView] = useState<View>({ kind: 'list' });
   const [vols, setVols] = useState<any[] | null>(null);
   const [limits, setLimits] = useState<any | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState('');
-  const [open, setOpen] = useState<string | null>(null);
   const [err, setErr] = useState('');
   // Cursor of the next page of the whole list, null once every volume is loaded.
   const [more, setMore] = useState<string | null>(null);
@@ -120,8 +250,17 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     }, 300);
     return () => { alive = false; clearTimeout(t); };
   }, [api, q, serverSearch, listGen]);
-  const { sorted, sort, onSort } = useSorted(visible, 'created_at', 'desc');
+
+  // Used and last change in one place for both types, so they sort together.
+  const [pageRows, setPageRows] = useState<any[]>([]);
+  const shared = useSharedUsage(api, pageRows, listGen);
+  const rows = useMemo(() => visible.map((v) => {
+    const u = rowUsage(v) ?? shared[v.id] ?? null;
+    return { ...v, _u: u, _used: u?.used_bytes ?? -1, _changed: u?.last_change_at ?? '' };
+  }), [visible, shared]);
+  const { sorted, sort, onSort } = useSorted(rows, 'created_at', 'desc');
   const pg = usePaged(sorted, 25, `${sort.key}:${sort.dir}:${query}`);
+  useEffect(() => { setPageRows(pg.slice); }, [pg.slice]);
   if (vols) remRows('vol', vols.length);
 
   const load = useCallback(async () => {
@@ -152,105 +291,119 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   };
 
   const atCap = !!limits && limits.max_volumes != null && (limits.used_volumes ?? vols?.length ?? 0) >= limits.max_volumes;
-  const [creating, setCreating] = useState(false);
-  const create = () => setCreating(true);
+  const create = () => setView({ kind: 'new' });
   const created = (row: any) => {
-    setCreating(false);
     toast.success(`Created ${row.name}`);
     pickerForget('vols');
-    // Open it now from the created row; the list catches up behind the drawer.
+    // Open it now from the created row; the list catches up behind it.
     setVols(vs => vs && !vs.some(x => x.id === row.id) ? [row, ...vs] : vs);
-    setOpen(row.id);
+    setView({ kind: 'vol', id: row.id });
     load();
   };
-  const del = async (v: any) => {
+  const del = async (v: any): Promise<boolean> => {
     const ok = await confirm({
       title: `Delete ${v.name}?`,
-      body: 'Every file and every commit in this volume is deleted. This cannot be undone. A mounted volume cannot be deleted: unmount it first.',
+      body: isShared(v)
+        ? 'Every file in this volume is deleted. This cannot be undone. A mounted volume cannot be deleted: unmount it first.'
+        : 'Every file and every commit in this volume is deleted. This cannot be undone. A mounted volume cannot be deleted: unmount it first.',
       confirmWord: v.name, danger: true, confirmLabel: 'Delete volume',
       action: () => api.del(volPath(v.id), { quiet: true }).catch(rethrow),
     });
-    if (!ok) return;
+    if (!ok) return false;
     toast.success(`Deleted ${v.name}`);
     pickerForget('vols');
     setVols(vs => vs && vs.filter(x => x.id !== v.id));
     load();
+    return true;
   };
+  const [attachFor, setAttachFor] = useState<any | null>(null);
 
-  const headerCreateHidden = (vols === null || vols.length === 0) && !err;
+
+  const empty = vols !== null && vols.length === 0 && !err;
+  const cols = 5;
   return h(React.Fragment, null,
-    h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
-      h('div', { className: 'flex-1 min-w-[260px]' },
-        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search volumes…' }),
-      ),
-      limits?.max_volumes != null && h('span', { className: 'text-[12px] text-zinc-500 tabular-nums px-1', title: 'volumes this organization can keep' },
+    view.kind === 'vol' && h(VolumeWorkbench, {
+      key: view.id, api, ui, volume: view.id, initial: vols?.find(x => x.id === view.id) ?? null,
+      onBack: () => { setView({ kind: 'list' }); load(); }, onChanged: load, onDelete: del,
+      onOpen: (v: string) => { load(); setView({ kind: 'vol', id: v }); },
+    }),
+    view.kind === 'new' && h(CreateVolumeWizard, { api, ui, onClose: () => setView({ kind: 'list' }), onCreated: created }),
+    h(Crumbs, { trail: [{ label: 'Volumes' }] }),
+    h('div', { className: 'flex flex-wrap items-center gap-3 mb-5' },
+      h('h2', { className: 'text-[24px] leading-tight font-medium tracking-[-0.01em] text-zinc-100 mr-auto' }, 'Volumes'),
+      limits?.max_volumes != null && h('span', { className: 'text-[12px] text-zinc-500 tabular-nums', title: 'volumes this organization can keep' },
         `${limits.used_volumes ?? vols?.length ?? 0} of ${limits.max_volumes} volumes`),
+      !empty && h('div', { className: 'w-full sm:w-[260px] order-last sm:order-none' },
+        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search volumes' })),
       h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
-      // The empty state carries the one "New volume" (see the browsers tab).
-      h('button', {
-        className: 'btn-primary' + (headerCreateHidden ? ' invisible' : ''), onClick: create, disabled: atCap,
-        'aria-hidden': headerCreateHidden || undefined, tabIndex: headerCreateHidden ? -1 : undefined,
+      // The empty state carries the one "New volume".
+      !empty && h('button', {
+        className: 'btn-primary inline-flex items-center gap-1.5', onClick: create, disabled: atCap,
         title: atCap ? `This organization has reached its ${limits.max_volumes}-volume limit` : undefined,
-      }, 'New volume'),
+      }, ic(Plus, 14), 'New volume'),
     ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table table-fixed' },
-        // Set widths so the columns line up row to row and spread across a
-        // wide screen instead of the name taking all the slack.
         h('colgroup', null,
           h('col', null),
-          h('col', { className: 'w-[150px] sm:w-[22%]' }),
-          h('col', { className: 'w-[96px] sm:w-[11%]' }),
+          h('col', { className: 'w-[96px] sm:w-[13%]' }),
+          h('col', { className: 'w-[104px] sm:w-[16%]' }),
           h('col', { className: 'hidden sm:table-column sm:w-[15%]' }),
-          h('col', { className: 'hidden md:table-column md:w-[15%]' }),
           h('col', { className: 'w-[52px]' })),
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
-            h(SortTh, { sort, onSort, k: 'name', label: 'volume' }),
-            h(SortTh, { sort, onSort, k: 'logical_bytes', label: 'used' }),
-            h(SortTh, { sort, onSort, k: 'live_mounts', label: 'mounts' }),
-            h(SortTh, { sort, onSort, k: 'last_commit_at', label: 'last commit', className: 'hidden sm:table-cell' }),
-            h(SortTh, { sort, onSort, k: 'created_at', label: 'created', className: 'hidden md:table-cell' }),
-            h('th', { className: 'text-right' }, ''),
+            h(SortTh, { sort, onSort, k: 'name', label: headIcon(HardDrive, 'Name') }),
+            h(SortTh, { sort, onSort, k: '_used', label: headIcon(Database, 'Used') }),
+            h(SortTh, { sort, onSort, k: 'live_mounts', label: headIcon(Container, 'Mounts') }),
+            h(SortTh, { sort, onSort, k: '_changed', label: headIcon(HistoryIcon, 'Last change'), className: 'hidden sm:table-cell' }),
+            h('th', { className: 'text-right' }, h('span', { className: 'sr-only' }, 'actions')),
           ),
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           vols === null
-            ? SkelRows([{ w: 160 }, { w: 120 }, { type: 'badge', w: 40 }, { w: 70, cls: 'hidden sm:table-cell' }, { w: 70, cls: 'hidden md:table-cell' }, { type: 'btns', n: 1, cls: 'text-right' }], rowMemo('vol', 3))
+            ? SkelRows([{ w: 180 }, { w: 60 }, { w: 50 }, { w: 70, cls: 'hidden sm:table-cell' }, { type: 'btns', n: 1, cls: 'text-right' }], rowMemo('vol', 3))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 6, className: 'py-10 text-center' },
+              ? h('tr', null, h('td', { colSpan: cols, className: 'py-10 text-center' },
                   err
                     ? h('span', { className: 'text-zinc-500 text-[13px]' }, 'Volumes could not be loaded. Refresh to try again.')
                     : vols.length === 0
                     ? h(EmptyState, {
                         art: h(VolumeArt), delay: -1.1,
                         title: 'No volumes yet.',
-                        hint: 'A volume keeps files across sandboxes. Mount it when you create a sandbox, or upload files here.',
-                        action: h('button', { className: 'btn-primary', onClick: create, disabled: atCap }, 'New volume'),
+                        hint: 'A volume is a folder every sandbox can mount at once. It grows as you write.',
+                        action: h('button', { className: 'btn-primary inline-flex items-center gap-1.5', onClick: create, disabled: atCap }, ic(Plus, 14), 'New volume'),
                       })
                     : h('span', { className: 'text-zinc-500' }, serverSearch && found?.q !== q ? 'searching…' : 'no matches')))
               : pg.slice.map((v: any) => {
                   const mounts = Number(v.live_mounts ?? 0);
-                  return h('tr', { key: v.id, onClick: () => setOpen(v.id), className: 'cursor-pointer hover:bg-zinc-900/40' },
-                    h('td', { className: 'text-[13px] min-w-0' },
-                      h('div', { className: 'truncate text-zinc-100', title: v.name }, v.name),
-                      h('div', { className: 'hidden sm:block truncate text-zinc-600 font-mono text-[11px]', title: v.id }, v.id)),
-                    h('td', { className: 'whitespace-nowrap' },
-                      h('div', { className: 'flex items-center gap-2.5' },
-                        h('span', { className: 'tabular-nums text-zinc-300 text-[13px] w-[72px] shrink-0' }, fmtVolBytes(v.logical_bytes ?? 0)),
-                        v.size_limit_bytes ? h('span', { className: 'hidden sm:inline-flex' }, h(Meter, { used: v.logical_bytes ?? 0, limit: v.size_limit_bytes })) : null)),
-                    h('td', { className: 'whitespace-nowrap' },
-                      mounts > 0
-                        ? h('span', { className: 'badge b-run', title: 'sandboxes that have it mounted now' }, plural(mounts, 'mount'))
-                        : h('span', { className: 'text-zinc-600 text-[13px]' }, '0')),
-                    h('td', { className: 'hidden sm:table-cell text-zinc-400 text-[13px] whitespace-nowrap', title: absTime(v.last_commit_at) },
-                      v.last_commit_at ? fmtDate(v.last_commit_at) : h('span', { className: 'text-zinc-600' }, 'never')),
-                    h('td', { className: 'hidden md:table-cell text-zinc-500 text-[13px] whitespace-nowrap', title: absTime(v.created_at) }, fmtDate(v.created_at)),
-                    h('td', { className: 'text-right whitespace-nowrap', onClick: (e: any) => e.stopPropagation() },
-                      h(IconBtn, { icon: 'trash', label: mounts > 0 ? 'unmount it from every sandbox first' : 'delete', danger: true, disabled: mounts > 0, onClick: () => del(v) })),
+                  const open = () => setView({ kind: 'vol', id: v.id });
+                  return h('tr', {
+                    key: v.id, onClick: open, tabIndex: 0, onKeyDown: (e: any) => { if (e.key === 'Enter') open(); },
+                    className: 'group cursor-pointer hover:bg-zinc-900/40 focus-visible:outline focus-visible:outline-1 focus-visible:outline-zinc-600',
+                  },
+                    h('td', { className: 'min-w-0 !py-2.5' },
+                      h('div', { className: 'flex items-center gap-3 min-w-0' },
+                        h(DriveTile, null),
+                        h('span', { className: 'truncate text-[14px] text-zinc-100', title: `${v.name} · ${v.id}` }, v.name),
+                        h(SourceChip, { source: v.source }))),
+                    h('td', { className: 'whitespace-nowrap font-mono text-[13px] text-zinc-200 tabular-nums' }, usedText(v._u)),
+                    h('td', { className: 'whitespace-nowrap' }, h(MountsCell, { v })),
+                    h('td', { className: 'hidden sm:table-cell text-zinc-400 text-[13px] whitespace-nowrap', title: absTime(v._changed) },
+                      v._u ? (v._changed ? fmtDate(v._changed) : h('span', { className: 'text-zinc-600' }, 'none')) : h('span', { className: 'skeleton skel-line inline-block', style: { width: 48 } })),
+                    h('td', { className: 'text-right whitespace-nowrap' },
+                      h(ActionMenu, {
+                        label: `actions for ${v.name}`,
+                        items: [
+                          ['Open', FolderOpen, open],
+                          ['Mount to sandbox', Container, () => setAttachFor(v)],
+                          ['Copy id', Copy, () => copyText(v.id, toast, 'Copied the volume id')],
+                          null,
+                          ['Delete', Trash2, () => { del(v); }, { danger: true, disabled: mounts > 0, title: mounts > 0 ? 'Unmount it from every sandbox first' : undefined }],
+                        ],
+                      })),
                   );
                 }),
         ),
@@ -263,89 +416,385 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
         ? `Showing the first ${plural(found!.rows.length, 'match', 'matches')}.`
         : `Showing the newest ${plural(vols.length, 'volume')}${limits?.used_volumes != null ? ` of ${Number(limits.used_volumes).toLocaleString()}` : ''}. Search finds any volume.`),
       h('button', { className: 'btn-ghost', onClick: loadMore, disabled: loadingMore }, loadingMore ? 'Loading…' : 'Load more')),
-
-    creating ? h(CreateVolumeModal, { api, ui, onClose: () => setCreating(false), onCreated: created }) : null,
-    open ? h(VolumeDetail, { key: open, api, ui, volume: open, initial: vols?.find(x => x.id === open) ?? null, onClose: () => setOpen(null), onChanged: load, onOpen: (v: string) => { load(); setOpen(v); } }) : null,
+    attachFor && h(AttachModal, {
+      api, ui, volume: { id: attachFor.id, name: attachFor.name },
+      onClose: () => setAttachFor(null), onDone: () => { setAttachFor(null); load(); },
+    }),
   );
 }
 
-// ── detail drawer ────────────────────────────────────────────────────────────
+// ── volume workbench ─────────────────────────────────────────────────────────
 
-function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: any) {
-  const { Drawer, fmtDate } = ui;
-  const mobile = useIsMobile();
-  // The list row has the same shape as GET /v1/volumes/:id: the drawer paints
+function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete, onOpen }: any) {
+  const { toast, fmtDate } = ui;
+  // The list row has the same shape as GET /v1/volumes/:id: the page paints
   // from it at once and the fetch below only freshens it.
   const [v, setV] = useState<any | null>(initial ?? null);
   const [err, setErr] = useState('');
-  const [tabState, setTab] = useState<string | null>(null);
-  // Files first everywhere: the browser is what a volume is opened for.
-  const tab = tabState ?? 'files';
+  const [tab, setTab] = useState<'files' | 'versions'>('files');
   const [at, setAt] = useState<string | null>(null);     // a commit the file browser is pinned to; null = head
-  const [nonce, setNonce] = useState(0);                   // bumps after every commit this drawer makes
+  const [nonce, setNonce] = useState(0);                   // bumps after every change this page makes
+  const [cwd, setCwd] = useState('/');
+  const [attaching, setAttaching] = useState(false);
+  const [usage, setUsage] = useState<Usage | null>(initial ? rowUsage(initial) : null);
+  const shared = isShared(v);
 
   const load = useCallback(async () => {
     try { setV(await api.get(volPath(volume), { quiet: true })); setErr(''); }
     catch (e: any) { setErr(volErrorText(e)); }
   }, [api, volume]);
   useEffect(() => { load(); }, [load, nonce]);
-  // A mounted sandbox commits on its own; follow the head while the page is
-  // visible so the files and history show its writes without a manual refresh.
+  // A mounted sandbox writes on its own; follow the volume while the page is
+  // visible so the numbers and the files show its writes without a refresh.
   useEffect(() => {
     const t = setInterval(() => { if (document.visibilityState === 'visible') load(); }, 5000);
     return () => clearInterval(t);
   }, [load]);
+  const loadUsage = useCallback(async () => {
+    try { setUsage(await api.get(volPath(volume, '/usage'), { quiet: true })); }
+    catch { setUsage((u) => u ?? { used_bytes: null, file_count: null, last_change_at: null, failed: true }); }
+  }, [api, volume]);
+  // Block usage is on the volume itself; a shared volume's is counted, so it is
+  // read on open, after this page changes something, on focus and every 15 s.
+  useEffect(() => { if (v && !shared) setUsage(rowUsage(v)); }, [v, shared]);
+  useEffect(() => { if (shared) loadUsage(); }, [shared, loadUsage, nonce]);
+  useEffect(() => {
+    if (!shared) return;
+    const tick = () => { if (document.visibilityState === 'visible') loadUsage(); };
+    const t = setInterval(tick, 15_000);
+    window.addEventListener('focus', tick);
+    return () => { clearInterval(t); window.removeEventListener('focus', tick); };
+  }, [shared, loadUsage]);
+
   const head = v?.head_commit_id ?? null;
   const committed = useCallback(() => { setAt(null); setNonce(n => n + 1); onChanged?.(); }, [onChanged]);
   const vid = v?.id || volume;
+  const name = v?.name ?? initial?.name ?? volume;
+  const mounts = Number(v?.live_mounts ?? 0);
+  // Versions are commits: a block volume's. A shared volume is one live file
+  // system with no commit history the API can list, so it has no tab for it.
+  const versions = v !== null && !shared;
 
-  const kv = (label: string, val: any, title?: string) => h('div', { key: label, className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
-    h('span', { className: 'text-zinc-500 shrink-0' }, label),
-    h('span', { className: 'flex items-center min-w-0 justify-end text-zinc-200', title }, h('span', { className: 'truncate' }, val)));
-  const skel = (w: number) => h('span', { className: 'skeleton skel-line', style: { width: w + 'px' } });
-
-  const details = h('div', {
-    className: mobile ? 'flex-1 min-h-0 overflow-y-auto p-5' : 'w-full md:w-[360px] md:shrink-0 overflow-y-auto md:border-r border-zinc-900 p-5',
-  },
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
+  const title = h('div', { className: 'flex items-center gap-3 min-w-0' },
+    h(DriveTile, { size: 36 }),
     h('div', { className: 'min-w-0' },
-      h('div', { className: 'text-zinc-100 text-[15px] font-medium truncate' }, v?.name ?? volume),
-      h('div', { className: 'text-zinc-600 text-[11px] font-mono mt-0.5 truncate' }, v?.id ?? ''),
-    ),
-    v === null
-      ? h('div', { className: 'space-y-3 pt-4' }, skel(240), skel(200), skel(220))
-      : h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
-          h('div', { className: 'flex items-baseline justify-between gap-3 mb-2' },
-            h('span', { className: 'text-zinc-100 text-[20px] tabular-nums' }, fmtVolBytes(v.logical_bytes ?? 0)),
-            v.size_limit_bytes ? h('span', { className: 'text-zinc-500 text-[12px] tabular-nums' }, `of ${fmtVolBytes(v.size_limit_bytes)}`) : null),
-          v.size_limit_bytes ? h('div', { className: 'mb-3' }, h(Meter, { used: v.logical_bytes ?? 0, limit: v.size_limit_bytes, width: '100%' as any })) : null,
-          kv('Created', fmtDate(v.created_at), absTime(v.created_at)),
-          kv('Last commit', v.last_commit_at ? fmtDate(v.last_commit_at) : 'never', absTime(v.last_commit_at)),
-          h(SyncModeRow, { api, ui, v, onChanged: (nv: any) => { setV(nv); onChanged?.(); } }),
-        ),
-    h(MountsSection, { api, ui, vol: vid, volName: v?.name, nonce, onChanged: committed }),
-  );
+      h('div', { className: 'text-[17px] leading-tight font-medium text-zinc-100 truncate' }, name),
+      h('button', {
+        type: 'button', onClick: () => copyText(vid, toast, 'Copied the volume id'), title: 'Copy the volume id',
+        className: 'mt-0.5 inline-flex items-center gap-1.5 font-mono text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors',
+      }, vid, ic(Copy, 11))));
+  const actions = h(React.Fragment, null,
+    h('button', { className: 'btn-primary inline-flex items-center gap-1.5 mr-1', onClick: () => setAttaching(true) }, ic(Container, 14), h('span', { className: 'hidden sm:inline' }, 'Mount to sandbox')),
+    h(ActionMenu, {
+      size: 'md', label: `actions for ${name}`,
+      items: [
+        ['Copy id', Copy, () => copyText(vid, toast, 'Copied the volume id')],
+        ['Copy mount snippet', Code, () => copyText(mountSnippet(name), toast, 'Copied the mount snippet')],
+        ['Refresh', RefreshCw, () => setNonce(n => n + 1)],
+        null,
+        ['Delete volume', Trash2, async () => { if (await onDelete({ id: vid, name, type: v?.type })) onBack(); },
+          { danger: true, disabled: mounts > 0, title: mounts > 0 ? 'Unmount it from every sandbox first' : undefined }],
+      ],
+    }));
 
-  const tabs = [
-    mobile ? { id: 'overview', label: 'Overview' } : null,
-    { id: 'files', label: 'Files' },
-    { id: 'history', label: v?.sync_mode === 'drive' ? 'Versions' : 'History' },
-  ];
-  const workspace = h('div', { className: (mobile ? 'flex ' : 'hidden md:flex bg-zinc-950 ') + 'flex-1 min-h-0 min-w-0 flex-col' },
-    h(PaneTabs, { tabs, active: tab, onSelect: setTab }),
-    tab === 'overview'
-      ? details
-      : tab === 'files'
-        ? h(FileBrowser, { key: 'files-' + vid + (at || ''), api, ui, vol: vid, at, head, onLatest: () => setAt(null), onCommitted: committed })
-        : v?.sync_mode === 'drive'
-          ? h(DriveVersions, { key: 'ver-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed,
-              onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } })
-          : h(History, { key: 'hist-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed, onForked: onOpen,
-              onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } }),
-  );
+  const tabBtn = (id: 'files' | 'versions', Icon: any, label: string) => h('button', {
+    type: 'button', role: 'tab', 'aria-selected': tab === id, onClick: () => setTab(id),
+    className: 'relative inline-flex items-center gap-2 h-10 px-3 text-[12.5px] transition-colors '
+      + (tab === id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-200'),
+    style: tab === id ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined,
+  }, ic(Icon, 14), label);
 
-  return h(Drawer, { title: 'Volume', subtitle: v?.name, onClose, width: 'min(1180px, 94vw)', flush: true },
-    mobile ? workspace : h(React.Fragment, null, details, workspace));
+  const rail = h('aside', { className: 'lg:w-[264px] xl:w-[288px] lg:shrink-0 border-t lg:border-t-0 lg:border-l border-zinc-900 lg:overflow-y-auto' },
+    h(RailSection, { icon: Database, title: 'Used' },
+      h('div', { className: 'flex items-baseline gap-1.5 font-mono text-zinc-100' },
+        (() => {
+          if (!usage) return h('span', { className: 'skeleton skel-line', style: { width: 90, height: 22 } });
+          if (usage.used_bytes == null) return h('span', { className: 'text-[26px] text-zinc-600', title: usage.too_large ? 'Too many files to count here' : 'Size not available right now' }, '—');
+          const [num, unit] = fmtVolBytes(usage.used_bytes).split(' ');
+          return h(React.Fragment, null, h('span', { className: 'text-[26px] leading-none tabular-nums' }, num), h('span', { className: 'text-[13px] text-zinc-500' }, unit));
+        })()),
+      usage?.too_large && h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' }, 'Too many files to count here.'),
+      h('dl', { className: 'grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 mt-4 text-[12.5px]' },
+        h('dt', { className: 'flex items-center gap-2 text-zinc-500' }, ic(Calendar, 13, 'text-zinc-600'), 'Created'),
+        h('dd', { className: 'text-right text-zinc-300', title: absTime(v?.created_at) }, v?.created_at ? fmtDate(v.created_at) : '—'),
+        h('dt', { className: 'flex items-center gap-2 text-zinc-500' }, ic(Clock, 13, 'text-zinc-600'), 'Last change'),
+        h('dd', { className: 'text-right text-zinc-300', title: absTime(usage?.last_change_at) },
+          !usage ? '—' : usage.last_change_at ? fmtDate(usage.last_change_at) : usage.used_bytes == null ? '—' : 'none'),
+        usage?.file_count != null && h(React.Fragment, null,
+          h('dt', { className: 'flex items-center gap-2 text-zinc-500' }, ic(FileIcon, 13, 'text-zinc-600'), 'Files'),
+          h('dd', { className: 'text-right text-zinc-300 tabular-nums' }, usage.file_count.toLocaleString())),
+        v?.region && h(React.Fragment, null,
+          h('dt', { className: 'flex items-center gap-2 text-zinc-500' }, ic(MapPin, 13, 'text-zinc-600'), 'Region'),
+          h('dd', { className: 'text-right text-zinc-300 font-mono text-[12px]' }, v.region))),
+      // A shared volume is always live; sync modes are a block volume's.
+      v && !shared && h(SyncModeRow, { api, ui, v, onChanged: (nv: any) => { setV(nv); onChanged?.(); } })),
+    v !== null && h(SourceSection, { key: 'src-' + vid, api, ui, vol: vid, initial: v.source ?? null, onChanged: committed }),
+    h(MountsSection, { api, ui, vol: vid, nonce, onChanged: committed }),
+    h(RailSection, { icon: SquareTerminal, title: 'Mount in code', right: h('button', {
+      type: 'button', className: 'icon-btn !w-6 !h-6', onClick: () => copyText(mountSnippet(name), toast, 'Copied the mount snippet'), 'aria-label': 'copy the mount snippet', title: 'copy',
+    }, ic(Copy, 12)) },
+      h('pre', { className: 'font-mono text-[11.5px] leading-[1.6] text-zinc-400 whitespace-pre-wrap break-all border-l border-zinc-700 pl-3' }, mountSnippet(name))));
+
+  const center = tab === 'files'
+    ? h('div', { className: 'flex flex-1 min-h-0 min-w-0' },
+        h(FolderTree, { key: 'tree-' + vid + (at || ''), api, vol: vid, name, at, cwd, onPick: setCwd, nonce }),
+        h(FileBrowser, {
+          key: 'files-' + vid + (at || ''), api, ui, vol: vid, name, at, head, shared, cwd, setCwd,
+          onLatest: () => setAt(null), onCommitted: committed,
+        }))
+    : !v
+      ? null
+      : v.sync_mode === 'drive'
+        ? h(DriveVersions, { key: 'ver-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed,
+            onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } })
+        : h(History, { key: 'hist-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed, onForked: onOpen,
+            onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } });
+
+  return h(ui.Drawer, { title, actions, onClose: onBack, width: 'min(1240px, 96vw)', flush: true },
+    h('div', { className: 'flex flex-col flex-1 min-w-0 min-h-0 overflow-y-auto lg:overflow-hidden' },
+    err && h('div', { className: 'border-b border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-4 py-2' }, err),
+    h('div', { className: 'flex flex-col flex-1 min-h-0' },
+      h('div', { role: 'tablist', className: 'flex items-stretch gap-1 px-2 border-b border-zinc-900 shrink-0' },
+        tabBtn('files', Folder, 'Files'),
+        versions && tabBtn('versions', HistoryIcon, v?.sync_mode === 'drive' ? 'Versions' : 'History')),
+      h('div', { className: 'flex flex-col lg:flex-row flex-1 min-h-0' },
+        h('div', { className: 'flex flex-col flex-1 min-h-[420px] max-h-[70vh] lg:max-h-none lg:min-h-0 min-w-0' }, center),
+        rail))),
+    attaching && h(AttachModal, {
+      api, ui, volume: { id: vid, name },
+      onClose: () => setAttaching(false),
+      onDone: () => { setAttaching(false); setNonce(n => n + 1); onChanged?.(); },
+    }),
+  );
+}
+
+// ── folder tree ──────────────────────────────────────────────────────────────
+
+/**
+ * The volume's folders, opened on demand. The folder in view and the ones on
+ * the way to it stay open; picking one shows it in the file browser. Listings
+ * are re-read when the page changes something (`nonce`).
+ */
+function FolderTree({ api, vol, name, at, cwd, onPick, nonce }: any) {
+  const [kids, setKids] = useState<Record<string, string[] | 'loading' | 'error'>>({});
+  const [open, setOpen] = useState<Set<string>>(() => new Set(['/']));
+  const want = useMemo(() => { const s = new Set(open); for (const p of volAncestors(cwd)) s.add(p); return s; }, [open, cwd]);
+  const fetchDir = useCallback(async (dir: string) => {
+    setKids((k) => (k[dir] && k[dir] !== 'error' ? k : { ...k, [dir]: 'loading' }));
+    try {
+      const r = await api.get(volPath(vol, '/files') + volQuery({ path: dir, limit: 1000, at }), { quiet: true });
+      const dirs = (r?.entries || []).filter((e: any) => e.type === 'dir' && !(e.path === '/lost+found'))
+        .map((e: any) => e.path as string).sort((a: string, b: string) => volBase(a).localeCompare(volBase(b), undefined, { numeric: true }));
+      setKids((k) => ({ ...k, [dir]: dirs }));
+    } catch { setKids((k) => ({ ...k, [dir]: 'error' })); }
+  }, [api, vol, at]);
+  // Every open folder is listed once; a change re-lists them in place.
+  useEffect(() => { for (const d of want) if (kids[d] === undefined) fetchDir(d); }, [want, kids, fetchDir]);
+  const seen = useRef(nonce);
+  useEffect(() => { if (seen.current === nonce) return; seen.current = nonce; for (const d of want) fetchDir(d); }, [nonce, want, fetchDir]);
+  // Follow writes from sandboxes: re-list the open folders on focus and every 20 s.
+  useEffect(() => {
+    if (at) return;
+    const tick = () => { if (document.visibilityState === 'visible') for (const d of want) fetchDir(d); };
+    const t = setInterval(tick, 20_000);
+    window.addEventListener('focus', tick);
+    return () => { clearInterval(t); window.removeEventListener('focus', tick); };
+  }, [at, want, fetchDir]);
+
+  const toggle = (p: string) => setOpen((s) => { const n = new Set(s); if (n.has(p)) n.delete(p); else n.add(p); return n; });
+  const row = (p: string, depth: number): any => {
+    const isOpen = want.has(p);
+    const list = kids[p];
+    const sel = p === normalizeVolPath(cwd);
+    const leaf = Array.isArray(list) && list.length === 0;
+    return h(React.Fragment, { key: p },
+      h('div', {
+        className: 'flex items-center gap-1 h-7 pr-2 text-[12.5px] font-mono cursor-pointer select-none '
+          + (sel ? 'bg-zinc-800/60 text-zinc-100' : 'text-zinc-400 hover:bg-zinc-900/60 hover:text-zinc-200'),
+        style: { paddingLeft: 6 + depth * 14 },
+        onClick: () => { onPick(p); if (!isOpen) toggle(p); },
+        role: 'treeitem', 'aria-expanded': leaf ? undefined : isOpen, 'aria-selected': sel,
+      },
+        h('button', {
+          type: 'button', tabIndex: -1, 'aria-label': isOpen ? 'collapse' : 'expand',
+          className: 'grid place-items-center w-4 h-4 text-zinc-600 hover:text-zinc-300 ' + (leaf ? 'invisible' : ''),
+          onClick: (e: any) => { e.stopPropagation(); toggle(p); },
+        }, ic(isOpen ? ChevronDown : ChevronRight, 12)),
+        ic(isOpen && !leaf ? FolderOpen : Folder, 14, sel ? 'text-zinc-300' : 'text-zinc-500'),
+        h('span', { className: 'truncate' }, p === '/' ? name : volBase(p))),
+      isOpen && (list === 'loading'
+        ? h('div', { className: 'h-7 flex items-center', style: { paddingLeft: 26 + depth * 14 } }, h('span', { className: 'skeleton skel-line', style: { width: 70 } }))
+        : Array.isArray(list)
+          ? (list.length === 0 && p === '/' ? h('div', { className: 'h-7 flex items-center text-[12px] text-zinc-600 italic', style: { paddingLeft: 40 } }, 'empty') : list.map((c) => row(c, depth + 1)))
+          : null));
+  };
+  return h('div', { role: 'tree', 'aria-label': 'folders', className: 'hidden lg:block w-[180px] xl:w-[200px] shrink-0 border-r border-zinc-900 overflow-y-auto py-2 px-1' }, row('/', 0));
+}
+
+// ── create ───────────────────────────────────────────────────────────────────
+
+/**
+ * New volume, guided: name it (and pick a region when there is a choice),
+ * optionally sync a bucket, review and create. Beside the steps, a live
+ * preview of the volume and the snippet that mounts it. Every volume made
+ * here is a shared volume (type sharedfs) that grows as it fills.
+ */
+function CreateVolumeWizard({ api, ui, onClose, onCreated }: any) {
+  const { toast } = ui;
+  const [step, setStep] = useState(0);
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  // The regions this org may create in (GET /v1/regions, as the template
+  // dialog uses). One region or none: no picker, the volume lands here.
+  const [regions, setRegions] = useState<any[]>([]);
+  const [region, setRegion] = useState('');
+  useEffect(() => {
+    let active = true;
+    api.get('/v1/regions', { quiet: true }).then((rows: any) => { if (active) setRegions(Array.isArray(rows) ? rows : []); }).catch(() => {});
+    return () => { active = false; };
+  }, [api]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !busy) onClose(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [busy, onClose]);
+  const [fromBucket, setFromBucket] = useState(false);
+  const [src, setSrc] = useState<SourceForm>(emptySourceForm());
+  const [test, setTest] = useState<TestState>({ state: 'idle' });
+  const nameErr = name.trim() ? volumeNameError(name.trim()) : 'Enter a name.';
+  const srcErr = fromBucket ? sourceFormError(src) : null;
+  const regionLabel = region ? (regions.find((r) => r.region === region)?.label || region) : 'Default region';
+  const shownName = name.trim() || 'my-volume';
+
+  const submit = async () => {
+    if (nameErr || srcErr || busy) return;
+    setBusy(true); setErr('');
+    const body = { name: name.trim(), type: 'sharedfs', ...(region ? { region } : {}), ...(fromBucket ? { source: sourceBody(src) } : {}) };
+    try { onCreated(await api.post('/v1/volumes', body, { quiet: true })); }
+    catch (e: any) { setErr(volErrorText(e)); setBusy(false); }
+  };
+  const next = () => {
+    if (step === 0 && nameErr) return;
+    if (step === 1 && srcErr) return;
+    setStep((s) => Math.min(2, s + 1));
+  };
+
+  // A plain function, not a component: a component made here would remount
+  // (and drop the name field's focus) on every keystroke.
+  const step_ = ({ i, title, optional, summary, children }: any) => {
+    const done = step > i, cur = step === i;
+    return h('li', { key: i, className: 'relative grid grid-cols-[32px_1fr] gap-4 pb-8 last:pb-0' },
+      // the rail between nodes: lit once the step is done
+      i < 2 && h('span', { className: 'absolute left-[15px] top-9 bottom-0 w-px ' + (done ? 'bg-zinc-400' : 'bg-zinc-800'), 'aria-hidden': true }),
+      h('span', {
+        className: 'relative z-[1] grid place-items-center h-8 w-8 rounded-full border text-[12px] font-mono '
+          + (done ? 'border-zinc-300 bg-zinc-200 text-zinc-950' : cur ? 'border-zinc-300 text-zinc-100 bg-zinc-950' : 'border-zinc-700 text-zinc-500 bg-zinc-950'),
+        'aria-hidden': true,
+      }, done ? ic(CircleCheck, 15) : String(i + 1)),
+      h('div', { className: 'min-w-0' },
+        h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-1 min-h-8' },
+          h('h3', { className: 'text-[15px] font-medium ' + (cur || done ? 'text-zinc-100' : 'text-zinc-500') }, title),
+          optional && h('span', { className: 'text-[11px] text-zinc-500 border border-zinc-800 px-1.5' }, 'optional'),
+          done && summary && h('span', { className: 'ml-auto flex items-center gap-2 text-[12.5px] text-zinc-400 min-w-0' }, summary),
+          done && h('button', { type: 'button', className: 'btn-ghost text-[12px] inline-flex items-center gap-1 ' + (summary ? '' : 'ml-auto'), onClick: () => setStep(i), disabled: busy }, ic(Pencil, 12), 'Edit')),
+        cur && h('div', { className: 'mt-4' }, children)));
+  };
+
+  const nameStep = h(React.Fragment, null,
+    h('label', { htmlFor: 'vol-name', className: 'sr-only' }, 'Name'),
+    h('div', { className: 'flex items-center gap-3 h-14 px-4 border bg-zinc-950 ' + (name.trim() && nameErr ? 'border-amber-700/70' : 'border-zinc-700 focus-within:border-zinc-300') },
+      ic(HardDrive, 20, 'text-zinc-500'),
+      h('input', {
+        id: 'vol-name', value: name, onChange: (e: any) => setName(e.target.value), maxLength: 63, autoFocus: true,
+        onKeyDown: (e: any) => { if (e.key === 'Enter') next(); },
+        placeholder: 'datasets', spellCheck: false, autoComplete: 'off',
+        // The frame around it shows focus; the global input outline would draw a second box.
+        style: { outline: 'none' },
+        className: 'flex-1 min-w-0 bg-transparent font-mono text-[18px] text-zinc-100 placeholder:text-zinc-700',
+      }),
+      name.trim() && !nameErr && h('span', { className: 'flex items-center gap-1.5 text-[12px] text-emerald-300 shrink-0' }, ic(CircleCheck, 14), 'Valid')),
+    name.trim() && nameErr ? h('div', { className: 'text-[12px] text-amber-400 mt-2' }, nameErr) : null,
+    regions.length > 1 && h('div', { className: 'mt-5' },
+      h('div', { className: 'flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, ic(Globe, 12, 'text-zinc-600'), 'Region'),
+      h('div', { role: 'radiogroup', 'aria-label': 'Volume region', className: 'grid grid-cols-1 sm:grid-cols-3 gap-2' },
+        [{ region: '', label: 'Default region' }, ...regions].map((r: any) => {
+          const on = region === r.region;
+          return h('button', {
+            key: r.region || 'default', type: 'button', role: 'radio', 'aria-checked': on, onClick: () => setRegion(r.region),
+            className: 'flex items-center gap-2 h-10 px-3 border text-left text-[12.5px] transition-colors '
+              + (on ? 'border-zinc-300 bg-zinc-900/60 text-zinc-100' : 'border-zinc-800 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'),
+          }, ic(r.region ? MapPin : Globe, 14, on ? 'text-zinc-200' : 'text-zinc-600'), h('span', { className: 'truncate' }, r.label || r.region));
+        }))),
+    h('div', { className: 'mt-5' }, h('button', { className: 'btn-secondary', onClick: next, disabled: !!nameErr }, 'Continue')));
+
+  const dataCard = (on: boolean, pick: () => void, art: any, title: string, line: string) => h('button', {
+    type: 'button', role: 'radio', 'aria-checked': on, onClick: pick, disabled: busy,
+    className: 'relative flex flex-col items-start gap-3 p-4 border text-left transition-colors '
+      + (on ? 'border-zinc-300 bg-zinc-900/60' : 'border-zinc-800 hover:border-zinc-600'),
+  },
+    on && h(CircleCheck, { size: 14, strokeWidth: 2, className: 'absolute top-3 right-3 text-zinc-200', 'aria-hidden': true }),
+    h('span', { className: 'h-9 flex items-center gap-2 pr-6' }, art),
+    h('span', { className: 'text-[13.5px] text-zinc-100' }, title),
+    h('span', { className: 'text-[12px] text-zinc-500 -mt-2' }, line));
+  const bucketStep = h(React.Fragment, null,
+    h('div', { role: 'radiogroup', 'aria-label': 'Sync a bucket', className: 'grid grid-cols-1 sm:grid-cols-2 gap-2' },
+      dataCard(!fromBucket, () => setFromBucket(false), ic(Box, 26, 'text-zinc-400'), 'Start empty', 'Write to it from any sandbox.'),
+      dataCard(fromBucket, () => setFromBucket(true),
+        h('span', { className: 'flex items-center gap-2' }, ...SOURCE_PROVIDERS.map((p) => h(ProviderLogo, { key: p.id, id: p.id, size: 20 }))),
+        'Sync an existing bucket', 'Import its objects; export changes back.')),
+    fromBucket && h('div', { className: 'mt-5' }, h(BucketFields, { api, value: src, onChange: setSrc, disabled: busy, onTest: setTest })),
+    h('div', { className: 'mt-5' }, h('button', { className: 'btn-secondary', onClick: next, disabled: !!srcErr }, 'Continue')));
+
+  const reviewRow = (Icon: any, k: string, val: any) => h('div', { key: k, className: 'flex items-center gap-3 py-2 border-b border-zinc-900 last:border-b-0 text-[12.5px]' },
+    ic(Icon, 14, 'text-zinc-600'), h('span', { className: 'text-zinc-500 w-24 shrink-0' }, k), h('span', { className: 'text-zinc-200 min-w-0 flex items-center gap-2' }, val));
+  const dataVal = fromBucket
+    ? h(React.Fragment, null, h(ProviderLogo, { id: src.provider, size: 14 }), h('span', { className: 'font-mono truncate' }, src.bucket.trim() ? sourceLabel({ bucket: src.bucket.trim(), prefix: src.prefix.trim() }) : sourceProviderLabel(src.provider)))
+    : h(React.Fragment, null, ic(Box, 13, 'text-zinc-500'), 'Empty');
+  const reviewStep = h(React.Fragment, null,
+    h('div', { className: 'border-y border-zinc-900' },
+      reviewRow(HardDrive, 'Name', h('span', { className: 'font-mono' }, name.trim())),
+      regions.length > 1 && reviewRow(Globe, 'Region', regionLabel),
+      reviewRow(Database, 'Data', dataVal),
+      fromBucket && reviewRow(Plug, 'Connection', test.state === 'ok' ? h('span', { className: 'text-emerald-300' }, 'Tested') : h('span', { className: 'text-zinc-400' }, 'Not tested; checked on create'))),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300 mt-3' }),
+    h('div', { className: 'flex items-center gap-2 mt-5' },
+      h('button', { className: 'btn-primary inline-flex items-center gap-1.5', onClick: submit, disabled: busy || !!nameErr || !!srcErr },
+        ic(fromBucket ? CloudDownload : Plus, 14), h(BusyLabel, { busy, idle: fromBucket ? 'Create and sync' : 'Create volume', working: 'Creating…' })),
+      h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel')));
+
+  const previewRow = (Icon: any, k: string, val: any) => h('div', { key: k, className: 'flex items-center gap-2.5 px-4 py-2.5 border-b border-zinc-900 text-[12.5px]' },
+    ic(Icon, 13, 'text-zinc-600'), h('span', { className: 'text-zinc-500' }, k), h('span', { className: 'ml-auto text-zinc-200 flex items-center gap-1.5 min-w-0 text-right' }, val));
+  const preview = h('aside', { className: 'frame lg:sticky lg:top-6 self-start w-full' },
+    h('div', { className: 'px-4 pt-4 pb-3 border-b border-zinc-900' },
+      h('div', { className: 'flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-zinc-500 mb-3' }, ic(Eye, 12, 'text-zinc-600'), 'Preview'),
+      h('div', { className: 'flex items-center gap-3' },
+        h('span', { className: 'ea shrink-0 -my-3 -ml-3 scale-[0.6] origin-left w-[84px]' }, h(VolumeArt, { still: true })),
+        h('div', { className: 'min-w-0' },
+          h('div', { className: 'font-mono text-[15px] truncate ' + (name.trim() ? 'text-zinc-100' : 'text-zinc-600') }, shownName),
+          h('div', { className: 'font-mono text-[11px] text-zinc-600' }, 'vol_ id on create')))),
+    regions.length > 1 && previewRow(Globe, 'Region', regionLabel),
+    previewRow(Database, 'Data', dataVal),
+    fromBucket && previewRow(Plug, 'Connection', test.state === 'ok' ? h('span', { className: 'text-emerald-300' }, 'Tested') : test.state === 'error' ? h('span', { className: 'text-red-300' }, 'Failed') : 'Not tested'),
+    previewRow(Share2, 'Shared', 'Every sandbox, live'),
+    previewRow(Upload, 'Size', 'Grows as it fills'),
+    h('div', { className: 'px-4 py-3' },
+      h('div', { className: 'flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, ic(SquareTerminal, 12, 'text-zinc-600'), 'Mount it',
+        h('button', { type: 'button', className: 'icon-btn !w-6 !h-6 ml-auto', onClick: () => copyText(mountSnippet(shownName), toast, 'Copied the mount snippet'), 'aria-label': 'copy the mount snippet', title: 'copy' }, ic(Copy, 12))),
+      h('pre', { className: 'font-mono text-[11.5px] leading-[1.6] text-zinc-400 whitespace-pre-wrap break-all border-l border-zinc-700 pl-3' }, mountSnippet(shownName))));
+
+  return h('div', { className: 'fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 sm:p-6 dlg-fade', onMouseDown: (e: any) => { if (e.target === e.currentTarget && !busy) onClose(); } },
+    h('div', { role: 'dialog', 'aria-modal': true, 'aria-label': 'Create a volume', className: 'modal-shell dlg-pop !max-w-[960px] w-full !max-h-[calc(100dvh-2rem)] overflow-y-auto p-5 sm:p-7' },
+    h('div', { className: 'grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_300px] gap-8 items-start' },
+      h('div', { className: 'min-w-0' },
+        h('div', { className: 'flex items-center gap-3 mb-7' },
+          h('h2', { className: 'text-[24px] leading-tight font-medium tracking-[-0.01em] text-zinc-100' }, 'Create a volume'),
+          h('button', { type: 'button', className: 'icon-btn ml-auto', onClick: onClose, disabled: busy, 'aria-label': 'close', title: 'close' }, ic(X, 16))),
+        h('ol', { className: 'relative' },
+          step_({ i: 0, title: 'Name it', children: nameStep, summary: h(React.Fragment, null, ic(HardDrive, 13, 'text-zinc-500'), h('span', { className: 'font-mono truncate' }, name.trim()), regions.length > 1 ? h('span', { className: 'text-zinc-500 truncate' }, '· ' + regionLabel) : null) }),
+          step_({ i: 1, title: 'Sync a bucket', optional: true, summary: dataVal, children: bucketStep }),
+          step_({ i: 2, title: 'Review and create', children: reviewStep }))),
+      h('div', { className: 'hidden lg:block' }, preview))));
 }
 
 // ── live mounts ──────────────────────────────────────────────────────────────
@@ -407,10 +856,11 @@ function usePoll(fn: () => void) {
   }, [fn]);
 }
 
-function MountsSection({ api, ui, vol, volName, nonce, onChanged }: any) {
+
+/** The rail's Live mounts: each sandbox with the volume mounted, with Unmount. */
+function MountsSection({ api, ui, vol, nonce, onChanged }: any) {
   const [mounts, setMounts] = useState<any[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [attaching, setAttaching] = useState(false);
   const load = useCallback(async () => {
     try { setMounts((await api.get(volPath(vol, '/mounts'), { quiet: true }))?.mounts || []); }
     catch { setMounts(m => m ?? []); }
@@ -425,26 +875,358 @@ function MountsSection({ api, ui, vol, volName, nonce, onChanged }: any) {
     load();
   };
 
-  return h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
-    h('div', { className: 'flex items-center gap-2 mb-1.5' },
-      h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'Live mounts'),
-      mounts && mounts.length > 0 && h('span', { className: 'text-[11px] text-zinc-600 tabular-nums' }, mounts.length),
-      h('button', { className: 'btn-ghost text-[11px] ml-auto', onClick: () => setAttaching(true) }, 'Mount to sandbox')),
+  return h(RailSection, { icon: Container, title: 'Live mounts', right: mounts && mounts.length > 0 ? h('span', { className: 'tabular-nums' }, mounts.length) : null },
     mounts === null
-      ? h('div', { className: 'space-y-2 py-1' }, h('span', { className: 'skeleton skel-line', style: { width: '220px' } }))
+      ? h('span', { className: 'skeleton skel-line block', style: { width: 200 } })
       : mounts.length === 0
-        ? h('div', { className: 'text-[12px] text-zinc-600 py-1.5' }, 'No sandbox has this volume mounted.')
-        : h('ul', { className: 'divide-y divide-zinc-900' },
-            mounts.map((m: any) => h(MountRowItem, { key: m.id, m, label: m.sandbox_id, busy: busy === m.id, onUnmount: () => unmount(m) }))),
-    attaching && h(AttachModal, {
-      api, ui, volume: { id: vol, name: volName || vol },
-      onClose: () => setAttaching(false),
-      onDone: (row?: any) => {
-        setAttaching(false);
-        if (row?.id) setMounts(ms => ms && !ms.some(x => x.id === row.id) ? [...ms, row] : ms);
-        load(); onChanged?.();
+        ? h('div', { className: 'text-[12.5px] text-zinc-500' }, 'Not mounted anywhere yet.')
+        : h('ul', { className: 'divide-y divide-zinc-900 -my-2' },
+            mounts.map((m: any) => h(MountRowItem, { key: m.id, m, label: m.sandbox_id, busy: busy === m.id, onUnmount: () => unmount(m) }))));
+}
+
+// ── file browser ─────────────────────────────────────────────────────────────
+
+const EXT_ICON: Array<[RegExp, any]> = [
+  [/\.(png|jpe?g|gif|webp|avif|bmp|ico|svg|heic)$/i, FileImage],
+  [/\.(mp4|mov|mkv|webm|avi)$/i, FileVideo],
+  [/\.(mp3|wav|flac|ogg|m4a)$/i, FileAudio],
+  [/\.(zip|tar|gz|tgz|bz2|xz|zst|7z|rar)$/i, FileArchive],
+  [/\.(json|jsonl|ndjson)$/i, FileJson],
+  [/\.(csv|tsv|parquet|xlsx?|arrow)$/i, FileSpreadsheet],
+  [/\.(js|mjs|cjs|jsx|ts|tsx|py|rb|go|rs|java|kt|c|h|cc|cpp|hpp|cs|php|sh|bash|zsh|sql|ipynb|lua|swift|scala|vue|svelte|toml|ya?ml)$/i, FileCode],
+  [/\.(txt|md|markdown|log|rst|pdf|docx?)$/i, FileText],
+];
+const fileIcon = (e: any) => e.type === 'dir' ? Folder : e.type === 'symlink' ? LinkIcon : (EXT_ICON.find(([re]) => re.test(e.path))?.[1] ?? FileIcon);
+
+const phaseLine = (p: UploadPhase) =>
+  p.phase === 'hashing' ? `Reading ${p.done.toLocaleString()} of ${plural(p.total, 'file')}`
+  : p.phase === 'planning' ? 'Checking which blocks the volume already has'
+  : p.phase === 'uploading' ? (p.total === 0 ? 'Every block is already stored' : `Sending ${p.done.toLocaleString()} of ${plural(p.total, p.unit ?? 'block')} · ${fmtVolBytes(p.bytes ?? 0)}`)
+  : 'Committing';
+
+/** How often the open folder is re-read while the page is visible, to show writes from sandboxes. */
+const FILES_REFRESH_MS = 10_000;
+
+function FileBrowser({ api, ui, vol, name, at, head, shared, cwd, setCwd, onLatest, onCommitted }: any) {
+  const { SkelRows, IconBtn, Ico, confirm, toast, fmtDate } = ui;
+  const [rows, setRows] = useState<any[] | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [err, setErr] = useState('');
+  const [prog, setProg] = useState<UploadPhase | null>(null);
+  const [drag, setDrag] = useState(false);
+  const [preview, setPreview] = useState<any | null>(null);
+  const dragDepth = useRef(0);
+  const fileInput = useRef<HTMLInputElement | null>(null);
+  const dirInput = useRef<HTMLInputElement | null>(null);
+  const readOnly = !!at;
+  const busy = !!prog;
+
+  const fetchPage = useCallback(async (dir: string, after: string | null) =>
+    api.get(volPath(vol, '/files') + volQuery({ path: dir, limit: 1000, cursor: after, at }), { quiet: true }), [api, vol, at]);
+
+  const load = useCallback(async () => {
+    try {
+      const r = await fetchPage(cwd, null);
+      setRows(r?.entries || []); setCursor(r?.next_cursor || null); setErr('');
+    } catch (e: any) {
+      const code = e?.body?.code;
+      // No head commit (a new or shared volume): nothing is committed, so
+      // the root is empty. A pinned commit that is missing is still an error.
+      if (!at && code === 'commit_not_found') { setRows([]); setCursor(null); setErr(''); return; }
+      // A folder that another writer removed, or that does not exist at the
+      // pinned commit: fall back to the root instead of stranding the view.
+      if (cwd !== '/' && (code === 'path_not_found' || code === 'not_a_directory')) { setCwd('/'); return; }
+      setErr(volErrorText(e)); setRows([]); setCursor(null);
+    }
+  }, [fetchPage, cwd, at, setCwd]);
+  useEffect(() => { setRows(null); load(); }, [load]);
+  // The head moved (a sandbox commit, another tab): re-read in place, no skeleton.
+  const seenHead = useRef(head);
+  useEffect(() => {
+    if (at || !head || head === seenHead.current) return;
+    const first = seenHead.current === null;   // the volume's first read, not a move
+    seenHead.current = head;
+    if (first) return;
+    if (!prog) load();
+  }, [head, at, prog, load]);
+  // A shared volume has no head to watch: a sandbox's write shows up only on a
+  // re-read. Re-read in place on focus and every few seconds while visible,
+  // but not over an upload, an open preview, or a second page already loaded.
+  const quiet = useRef({ prog, preview, cursor });
+  quiet.current = { prog, preview, cursor };
+  useEffect(() => {
+    if (at) return;
+    const tick = () => {
+      const s = quiet.current;
+      if (document.visibilityState !== 'visible' || s.prog || s.preview || s.cursor) return;
+      load();
+    };
+    const t = setInterval(tick, FILES_REFRESH_MS);
+    window.addEventListener('focus', tick);
+    return () => { clearInterval(t); window.removeEventListener('focus', tick); };
+  }, [at, load]);
+  const more = async () => {
+    try { const r = await fetchPage(cwd, cursor); setRows(rs => [...(rs || []), ...(r?.entries || [])]); setCursor(r?.next_cursor || null); }
+    catch (e: any) { toast.error(volErrorText(e)); }
+  };
+
+  // A block volume is an ext4 image, so its root carries lost+found. It is not
+  // a user file; listing it only invites a delete the filesystem needs.
+  const sorted = useMemo(() => (rows || []).filter(e => !(e.path === '/lost+found' && e.type === 'dir')).sort((a, b) =>
+    (Number(b.type === 'dir') - Number(a.type === 'dir')) || volBase(a.path).localeCompare(volBase(b.path), undefined, { numeric: true })), [rows]);
+
+  const afterCommit = (verb: string, r: any) => { toast.success(r ? commitResultLine(verb, r) : verb); load(); onCommitted?.(); };
+  const keptNote = shared ? '' : '\n\nThe current versions stay in the volume history.';
+
+  // ── upload ──
+  const upload = async (list: { file: File; rel: string }[], dirs: string[] = []) => {
+    if (readOnly || busy || (!list.length && !dirs.length)) return;
+    if (shared) return uploadShared(list, dirs);
+    const base = cwd;
+    try {
+      const hashed: HashedItem[] = [];
+      setProg({ phase: 'hashing', done: 0, total: list.length });
+      for (const it of list) {
+        hashed.push({ file: it.file, path: joinVolPath(base, it.rel), blocks: await hashChunks(it.file) });
+        setProg({ phase: 'hashing', done: hashed.length, total: list.length });
+      }
+      const batches = planBatches(hashed);
+      if (!batches.length) batches.push([]);
+      let overwrite = false, last: any = null;
+      for (let i = 0; i < batches.length; i++) {
+        try {
+          last = await uploadPlan(api, vol, batches[i], i === 0 ? dirs.map(d => joinVolPath(base, d)) : [], overwrite, setProg);
+        } catch (e: any) {
+          if (!overwrite && e?.body?.code === 'path_exists') {
+            const paths: string[] = e.body.paths || (e.body.path ? [e.body.path] : []);
+            setProg(null);
+            const ok = await confirm({
+              title: paths.length === 1 ? 'Replace 1 existing file?' : `Replace ${paths.length.toLocaleString()} existing files?`,
+              body: paths.slice(0, 8).join('\n') + (paths.length > 8 ? `\n…and ${(paths.length - 8).toLocaleString()} more` : '') + keptNote,
+              confirmLabel: 'Replace', danger: true,
+            });
+            if (!ok) { toast.info('Upload cancelled'); return; }
+            overwrite = true; i--; continue;
+          }
+          throw e;
+        }
+      }
+      const n = list.length;
+      afterCommit(n ? `Uploaded ${plural(n, 'file')}` : `Created ${plural(dirs.length, 'folder')}`, last);
+    } catch (e: any) {
+      toast.error(volErrorText(e));
+    } finally { setProg(null); }
+  };
+  // A shared volume has no commits: each file is one write through the
+  // shared file system (mounted sandboxes see it at once), each folder one
+  // mkdir. An existing file is replaced only after one confirm for all.
+  const uploadShared = async (list: { file: File; rel: string }[], dirs: string[]) => {
+    const base = cwd;
+    let overwrite = false, done = 0, bytes = 0;
+    try {
+      setProg({ phase: 'uploading', done: 0, total: list.length, bytes: 0, unit: 'file' });
+      for (const d of dirs) await api.post(volPath(vol, '/files/folder'), { path: joinVolPath(base, d) }, { quiet: true });
+      for (const it of list) {
+        const path = joinVolPath(base, it.rel);
+        for (;;) {
+          try {
+            await api.put(volPath(vol, '/files/content') + volQuery({ path, overwrite: overwrite ? 'true' : 'false' }), it.file,
+              { quiet: true, headers: { 'content-type': 'application/octet-stream' } });
+            break;
+          } catch (e: any) {
+            if (overwrite || e?.body?.code !== 'path_exists') throw e;
+            setProg(null);
+            const ok = await confirm({
+              title: 'Replace existing files?', body: `${path} already exists, and other files in this upload may too.\n\nSandboxes that have the volume mounted see the new version at once.`,
+              confirmLabel: 'Replace', danger: true,
+            });
+            if (!ok) { toast.info(done ? `Uploaded ${plural(done, 'file')}; stopped at the first existing file` : 'Upload cancelled'); load(); return; }
+            overwrite = true;
+            setProg({ phase: 'uploading', done, total: list.length, bytes, unit: 'file' });
+          }
+        }
+        done++; bytes += it.file.size;
+        setProg({ phase: 'uploading', done, total: list.length, bytes, unit: 'file' });
+      }
+      afterCommit(list.length ? `Uploaded ${plural(list.length, 'file')}` : `Created ${plural(dirs.length, 'folder')}`, null);
+    } catch (e: any) {
+      toast.error(volErrorText(e));
+      if (done) load();
+    } finally { setProg(null); }
+  };
+  const fromInput = (files: FileList | null) => {
+    const list = Array.from(files || []).map(f => ({ file: f, rel: (f as any).webkitRelativePath || f.name }));
+    upload(list);
+  };
+  const onDrop = async (e: any) => {
+    e.preventDefault(); dragDepth.current = 0; setDrag(false);
+    if (readOnly) return;
+    try { const { files, dirs } = await collectDrop(e.dataTransfer); upload(files, dirs); }
+    catch (x: any) { toast.error(String(x?.message || x)); }
+  };
+  const carriesFiles = (e: any) => Array.from(e.dataTransfer?.types || []).includes('Files');
+  const dragHandlers = readOnly ? {} : {
+    onDragEnter: (e: any) => { if (!carriesFiles(e)) return; e.preventDefault(); dragDepth.current++; setDrag(true); },
+    // Every dragover must be cancelled or the browser refuses the drop.
+    onDragOver: (e: any) => { if (carriesFiles(e)) e.preventDefault(); },
+    onDragLeave: () => { dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDrag(false); },
+    onDrop,
+  };
+
+  // ── mutations ──
+  const newFolder = async () => {
+    const folder = await confirm({
+      title: 'New folder', subtitle: cwd,
+      input: { label: 'Name', placeholder: 'reports', validate: (s: string) => !s.trim() ? 'Enter a name.' : /[/\0]/.test(s) ? 'A name cannot contain /.' : s.trim() === '.' || s.trim() === '..' ? 'Pick another name.' : null },
+      confirmLabel: 'Create folder',
+    });
+    if (folder) upload([], [folder]);
+  };
+  const rename = async (entry: any) => {
+    let result: any = null;
+    const dst = await confirm({
+      title: `Rename or move ${entry.type === 'dir' ? 'folder' : 'file'}`,
+      subtitle: entry.path,
+      input: {
+        label: 'New path', defaultValue: entry.path,
+        selection: (() => {
+          const start = entry.path.length - volBase(entry.path).length;
+          const dot = entry.type === 'dir' ? -1 : entry.path.lastIndexOf('.');
+          return [start, dot > start ? dot : entry.path.length];
+        })(),
+        validate: (s: string) => !s.trim().startsWith('/') ? 'Use an absolute path, like /docs/a.txt.' : normalizeVolPath(s) === '/' ? 'Pick a path below /.' : null,
       },
-    }),
+      confirmLabel: 'Move',
+      action: async (s: string) => {
+        const to = normalizeVolPath(s);
+        if (to === entry.path) return;
+        result = await api.post(volPath(vol, '/files/move'), { src: entry.path, dst: to, overwrite: false }, { quiet: true }).catch(rethrow);
+      },
+    });
+    if (dst && result) afterCommit(`Moved to ${normalizeVolPath(dst)}`, shared ? null : result);
+  };
+  const remove = async (entry: any) => {
+    const dir = entry.type === 'dir';
+    let result: any = null;
+    const ok = await confirm({
+      title: dir ? `Delete ${volBase(entry.path)} and everything in it?` : `Delete ${volBase(entry.path)}?`,
+      body: entry.path + (shared
+        ? '\n\nSandboxes that have the volume mounted lose it at once. This cannot be undone.'
+        : '\n\nSandboxes that have the volume mounted keep their copy until they pull. The deleted version stays in the volume history.'),
+      confirmLabel: 'Delete', danger: true,
+      action: async () => { result = await api.del(volPath(vol, '/files') + volQuery({ path: entry.path, recursive: dir ? 'true' : undefined }), { quiet: true }).catch(rethrow); },
+    });
+    if (ok) afterCommit(`Deleted ${volBase(entry.path)}`, shared ? null : result);
+  };
+
+  const crumbs = volCrumbs(cwd);
+  const th = (label: string, cls = '') => h('th', { className: cls }, label);
+  const hidden = (ref: any, dir: boolean) => h('input', {
+    type: 'file', multiple: true, ref, style: { display: 'none' },
+    ...(dir ? { webkitdirectory: '', directory: '' } : {}),
+    onChange: (e: any) => { fromInput(e.target.files); e.target.value = ''; },
+  });
+  // In the toolbar the labels show once there is room for them; the title keeps the name.
+  const btn = (Icon: any, label: string, fn: () => void, cls = 'btn-ghost', compact = false) => h('button', {
+    type: 'button', className: cls + ' text-[12px] inline-flex items-center gap-1.5 whitespace-nowrap', onClick: fn, disabled: busy, title: label, 'aria-label': label,
+  }, ic(Icon, 13), h('span', { className: compact ? 'hidden 2xl:inline' : '' }, label));
+  const pickFolder = () => dirInput.current?.click();
+  const pickFiles = () => fileInput.current?.click();
+  const empty = rows !== null && sorted.length === 0 && !err;
+
+  return h('div', { className: 'relative flex flex-col flex-1 min-h-0 min-w-0', ...dragHandlers },
+    hidden(fileInput, false), hidden(dirInput, true),
+    // Pinned to an older commit: say so, and show the way back.
+    at && h('div', { className: 'flex items-center gap-3 px-4 py-2 border-b border-zinc-900 text-[12px] bg-zinc-900/40' },
+      h('span', { className: 'text-zinc-400' }, 'Viewing commit ', h('span', { className: 'font-mono text-zinc-200' }, shortCommit(at)), '. Files are read-only here.'),
+      h('button', { className: 'btn-ghost text-[12px] ml-auto', onClick: onLatest }, 'Back to latest')),
+    h('div', { className: 'flex flex-wrap items-center gap-2 px-4 py-2 border-b border-zinc-900 min-h-[45px]' },
+      h('nav', { className: 'flex items-center gap-0.5 text-[12.5px] font-mono whitespace-nowrap overflow-x-auto min-w-[140px] flex-1', 'aria-label': 'folder path' },
+        crumbs.map((c, i) => {
+          const last = i === crumbs.length - 1;
+          return h(React.Fragment, { key: c.path },
+            i > 0 ? ic(ChevronRight, 12, 'text-zinc-700') : null,
+            h('button', {
+              type: 'button', onClick: () => setCwd(c.path), disabled: last, 'aria-current': last ? 'location' : undefined,
+              className: 'inline-flex items-center gap-1.5 px-1 py-0.5 ' + (last ? 'text-zinc-100 cursor-default' : 'text-zinc-500 hover:text-zinc-200'),
+            }, i === 0 ? ic(Folder, 13, last ? 'text-zinc-400' : 'text-zinc-600') : null, i === 0 ? name : c.label));
+        })),
+      h('div', { className: 'flex items-center gap-1 shrink-0 ml-auto' },
+        !readOnly && h(React.Fragment, null,
+          btn(FolderPlus, 'New folder', newFolder, 'btn-ghost', true),
+          btn(FolderUp, 'Upload folder', pickFolder, 'btn-ghost', true),
+          btn(Upload, 'Upload files', pickFiles, 'btn-secondary', true)),
+        h(IconBtn, { icon: 'refresh', label: 'refresh', onClick: load, disabled: busy })),
+    ),
+    prog && h('div', { className: 'px-4 py-2 border-b border-zinc-900 text-[12px] text-zinc-400', role: 'status', 'aria-live': 'polite' },
+      h('div', { className: 'flex items-center justify-between gap-3 mb-1.5' },
+        h('span', null, phaseLine(prog)),
+        prog.total > 0 && prog.phase !== 'planning' && prog.phase !== 'committing' && h('span', { className: 'tabular-nums text-zinc-500' }, `${Math.floor((prog.done / prog.total) * 100)}%`)),
+      h('div', { className: 'h-[2px] bg-zinc-800 overflow-hidden' },
+        h('div', {
+          className: 'h-full bg-zinc-200 transition-[width] duration-200',
+          style: { width: prog.phase === 'committing' ? '100%' : prog.total ? `${(prog.done / prog.total) * 100}%` : '100%', opacity: prog.phase === 'planning' ? 0.4 : 1 },
+        }))),
+    err && h('div', { className: 'mx-4 mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
+
+    empty
+      // The empty folder is the drop target, said once and big.
+      ? h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center m-4 border border-dashed border-zinc-800 px-6 py-12 min-h-[260px]' },
+          ic(readOnly ? Folder : Upload, 26, 'text-zinc-500'),
+          h('h3', { className: 'mt-4 text-[14px] font-medium text-zinc-200' },
+            readOnly ? 'This folder was empty at that commit' : cwd === '/' ? 'This volume is empty' : 'This folder is empty'),
+          !readOnly && h('p', { className: 'mt-1.5 text-[12.5px] text-zinc-500 max-w-[380px] leading-relaxed' },
+            cwd === '/'
+              ? h(React.Fragment, null, 'Drop files or a folder here, or write to ', h('code', { className: 'font-mono text-zinc-300' }, VOL_SUGGESTED_MOUNT), ' from any sandbox that mounts it.')
+              : 'Drop files or a folder here.'),
+          !readOnly && h('div', { className: 'flex flex-wrap justify-center items-center gap-2 mt-5' },
+            btn(FolderUp, 'Upload folder', pickFolder, 'btn-secondary'),
+            btn(Upload, 'Upload files', pickFiles, 'btn-secondary')))
+      : h('div', { className: 'flex-1 min-h-0 overflow-y-auto' },
+          h('table', { className: 'w-full data-table table-fixed' },
+            h('thead', { className: 'bg-zinc-950 text-zinc-500 sticky top-0 z-[1]' },
+              h('tr', null, th('Name'), th('Size', 'text-right w-[92px]'), th('Modified', 'hidden xl:table-cell w-[110px]'), th('', 'text-right w-[108px]'))),
+            h('tbody', { className: 'divide-y divide-zinc-900' },
+              rows === null
+                ? SkelRows([{ w: 200 }, { w: 60, num: true }, { w: 80, cls: 'hidden xl:table-cell' }, { type: 'btns', n: 3, cls: 'text-right' }], 6)
+                : sorted.map((e: any) => {
+                    const base = volBase(e.path);
+                    const isDir = e.type === 'dir';
+                    const open = () => isDir ? setCwd(e.path) : e.type === 'file' ? setPreview(e) : null;
+                    return h('tr', { key: e.path, className: 'group hover:bg-zinc-900/40' },
+                      h('td', { className: 'text-[13px] min-w-0' },
+                        h('button', {
+                          type: 'button', onClick: open, disabled: e.type !== 'file' && !isDir,
+                          className: 'flex items-center gap-2.5 min-w-0 max-w-full text-left ' + (isDir ? 'text-zinc-100 hover:text-white' : 'text-zinc-300 hover:text-zinc-100'),
+                          title: e.type === 'symlink' ? `${e.path} (symlink)` : e.path,
+                        },
+                          ic(fileIcon(e), 15, isDir ? 'text-zinc-400' : 'text-zinc-600'),
+                          h('span', { className: 'truncate' }, base))),
+                      h('td', { className: 'text-right text-zinc-500 text-[12px] tabular-nums whitespace-nowrap' }, isDir ? '' : fmtVolBytes(e.size)),
+                      h('td', { className: 'hidden xl:table-cell text-zinc-500 text-[12px] whitespace-nowrap', title: e.mtime ? absTime(e.mtime) : '' }, e.mtime ? fmtDate(e.mtime) : ''),
+                      h('td', { className: 'text-right whitespace-nowrap' },
+                        e.type === 'file'
+                          ? h('a', {
+                              className: 'icon-btn', href: volFileUrl(vol, e.path, at), download: base,
+                              title: `download (${fmtVolBytes(e.size)})`, 'aria-label': `download ${base}`,
+                            }, Ico.download())
+                          // Holds the download's slot so every row's actions line up.
+                          : h('span', { className: 'icon-btn invisible', 'aria-hidden': true }, Ico.download()),
+                        !readOnly && h(IconBtn, { icon: 'edit', label: 'rename or move', onClick: () => rename(e), disabled: busy }),
+                        !readOnly && h(IconBtn, { icon: 'trash', label: 'delete', danger: true, onClick: () => remove(e), disabled: busy })),
+                    );
+                  }),
+            ),
+          ),
+          cursor && h('div', { className: 'p-3 text-center' }, h('button', { className: 'btn-secondary text-[12px]', onClick: more }, 'Load more')),
+        ),
+
+    drag && h('div', { className: 'absolute inset-2 z-10 border border-dashed border-zinc-400 bg-zinc-950/85 flex flex-col items-center justify-center gap-1 pointer-events-none' },
+      ic(Upload, 22, 'text-zinc-300'),
+      h('div', { className: 'text-zinc-100 text-[14px] mt-2' }, 'Drop to upload'),
+      h('div', { className: 'text-zinc-500 text-[12px] font-mono' }, cwd)),
+
+    preview && h(FilePreview, { ui, vol, at, entry: preview, onClose: () => setPreview(null) }),
   );
 }
 
@@ -535,7 +1317,7 @@ function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: 
   // The side that is not fixed: running sandboxes for a volume, volumes for a sandbox.
   const [options, setOptions] = useState<{ id: string; label: string; name: string }[] | null>(null);
   const [pick, setPick] = useState('');
-  const [mountPath, setMountPath] = useState(() => taken.some(t => normalizeVolPath(t) === '/data') ? '' : '/data');
+  const [mountPath, setMountPath] = useState(() => taken.some(t => normalizeVolPath(t) === VOL_SUGGESTED_MOUNT) ? '' : VOL_SUGGESTED_MOUNT);
   const [readOnly, setReadOnly] = useState(false);
   const [subdir, setSubdir] = useState('');
   const [busy, setBusy] = useState(false);
@@ -627,7 +1409,7 @@ function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: 
           h('input', {
             id: 'attach-path', value: mountPath, onChange: (e: any) => setMountPath(e.target.value), onBlur: () => setTouched(true),
             onKeyDown: (e: any) => { if (e.key === 'Enter') submit(); },
-            placeholder: '/data', spellCheck: false, autoComplete: 'off', autoFocus: true, className: fieldCls + ' font-mono',
+            placeholder: VOL_SUGGESTED_MOUNT, spellCheck: false, autoComplete: 'off', autoFocus: true, className: fieldCls + ' font-mono',
           }),
           h('button', {
             type: 'button', 'aria-pressed': readOnly, onClick: () => setReadOnly(r => !r),
@@ -651,273 +1433,6 @@ function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: 
               : 'Writes reach the volume when the sandbox commits: every few seconds, on sync, and on unmount.',
             subdir.trim() && subdir.trim() !== '/' ? ' A missing subdir is created.' : ''),
     ),
-  );
-}
-
-// ── file browser ─────────────────────────────────────────────────────────────
-
-const FolderGlyph = () => h('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinejoin: 'round', 'aria-hidden': true },
-  h('path', { d: 'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z' }));
-const FileGlyph = () => h('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinejoin: 'round', 'aria-hidden': true },
-  h('path', { d: 'M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z' }), h('path', { d: 'M14 2v4a2 2 0 0 0 2 2h4' }));
-const LinkGlyph = () => h('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', 'aria-hidden': true },
-  h('path', { d: 'M9 17H7A5 5 0 0 1 7 7h2' }), h('path', { d: 'M15 7h2a5 5 0 1 1 0 10h-2' }), h('path', { d: 'M8 12h8' }));
-
-const phaseLine = (p: UploadPhase) =>
-  p.phase === 'hashing' ? `Reading ${p.done.toLocaleString()} of ${plural(p.total, 'file')}`
-  : p.phase === 'planning' ? 'Checking which blocks the volume already has'
-  : p.phase === 'uploading' ? (p.total === 0 ? 'Every block is already stored' : `Sending ${p.done.toLocaleString()} of ${plural(p.total, 'block')} · ${fmtVolBytes(p.bytes ?? 0)}`)
-  : 'Committing';
-
-function FileBrowser({ api, ui, vol, at, head, onLatest, onCommitted }: any) {
-  const { SkelRows, IconBtn, Ico, confirm, toast, fmtDate } = ui;
-  const [cwd, setCwd] = useState('/');
-  const [rows, setRows] = useState<any[] | null>(null);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [err, setErr] = useState('');
-  const [prog, setProg] = useState<UploadPhase | null>(null);
-  const [drag, setDrag] = useState(false);
-  const [preview, setPreview] = useState<any | null>(null);
-  const dragDepth = useRef(0);
-  const fileInput = useRef<HTMLInputElement | null>(null);
-  const dirInput = useRef<HTMLInputElement | null>(null);
-  const readOnly = !!at;
-  const busy = !!prog;
-
-  const fetchPage = useCallback(async (dir: string, after: string | null) =>
-    api.get(volPath(vol, '/files') + volQuery({ path: dir, limit: 1000, cursor: after, at }), { quiet: true }), [api, vol, at]);
-
-  const load = useCallback(async () => {
-    try {
-      const r = await fetchPage(cwd, null);
-      setRows(r?.entries || []); setCursor(r?.next_cursor || null); setErr('');
-    } catch (e: any) {
-      const code = e?.body?.code;
-      // A folder that another writer removed, or that does not exist at the
-      // pinned commit: fall back to the root instead of stranding the view.
-      if (cwd !== '/' && (code === 'path_not_found' || code === 'not_a_directory')) { setCwd('/'); return; }
-      setErr(volErrorText(e)); setRows([]); setCursor(null);
-    }
-  }, [fetchPage, cwd]);
-  useEffect(() => { setRows(null); load(); }, [load]);
-  // The head moved (a sandbox commit, another tab): re-read in place, no skeleton.
-  const seenHead = useRef(head);
-  useEffect(() => {
-    if (at || !head || head === seenHead.current) return;
-    const first = seenHead.current === null;   // the volume's first read, not a move
-    seenHead.current = head;
-    if (first) return;
-    if (!prog) load();
-  }, [head, at, prog, load]);
-  const more = async () => {
-    try { const r = await fetchPage(cwd, cursor); setRows(rs => [...(rs || []), ...(r?.entries || [])]); setCursor(r?.next_cursor || null); }
-    catch (e: any) { toast.error(volErrorText(e)); }
-  };
-
-  // The volume is an ext4 image, so its root carries lost+found. It is not a
-  // user file; listing it only invites a delete the filesystem needs.
-  const sorted = useMemo(() => (rows || []).filter(e => !(e.path === '/lost+found' && e.type === 'dir')).sort((a, b) =>
-    (Number(b.type === 'dir') - Number(a.type === 'dir')) || volBase(a.path).localeCompare(volBase(b.path), undefined, { numeric: true })), [rows]);
-
-  const afterCommit = (verb: string, r: any) => { toast.success(commitResultLine(verb, r)); load(); onCommitted?.(); };
-
-  // ── upload ──
-  const upload = async (list: { file: File; rel: string }[], dirs: string[] = []) => {
-    if (readOnly || busy || (!list.length && !dirs.length)) return;
-    const base = cwd;
-    try {
-      const hashed: HashedItem[] = [];
-      setProg({ phase: 'hashing', done: 0, total: list.length });
-      for (const it of list) {
-        hashed.push({ file: it.file, path: joinVolPath(base, it.rel), blocks: await hashChunks(it.file) });
-        setProg({ phase: 'hashing', done: hashed.length, total: list.length });
-      }
-      const batches = planBatches(hashed);
-      if (!batches.length) batches.push([]);
-      let overwrite = false, last: any = null;
-      for (let i = 0; i < batches.length; i++) {
-        try {
-          last = await uploadPlan(api, vol, batches[i], i === 0 ? dirs.map(d => joinVolPath(base, d)) : [], overwrite, setProg);
-        } catch (e: any) {
-          if (!overwrite && e?.body?.code === 'path_exists') {
-            const paths: string[] = e.body.paths || (e.body.path ? [e.body.path] : []);
-            setProg(null);
-            const ok = await confirm({
-              title: paths.length === 1 ? 'Replace 1 existing file?' : `Replace ${paths.length.toLocaleString()} existing files?`,
-              body: paths.slice(0, 8).join('\n') + (paths.length > 8 ? `\n…and ${(paths.length - 8).toLocaleString()} more` : '') +
-                '\n\nThe current versions stay in the volume history.',
-              confirmLabel: 'Replace', danger: true,
-            });
-            if (!ok) { toast.info('Upload cancelled'); return; }
-            overwrite = true; i--; continue;
-          }
-          throw e;
-        }
-      }
-      const n = list.length;
-      afterCommit(n ? `Uploaded ${plural(n, 'file')}` : `Created ${plural(dirs.length, 'folder')}`, last);
-    } catch (e: any) {
-      toast.error(volErrorText(e));
-    } finally { setProg(null); }
-  };
-  const fromInput = (files: FileList | null) => {
-    const list = Array.from(files || []).map(f => ({ file: f, rel: (f as any).webkitRelativePath || f.name }));
-    upload(list);
-  };
-  const onDrop = async (e: any) => {
-    e.preventDefault(); dragDepth.current = 0; setDrag(false);
-    if (readOnly) return;
-    try { const { files, dirs } = await collectDrop(e.dataTransfer); upload(files, dirs); }
-    catch (x: any) { toast.error(String(x?.message || x)); }
-  };
-  const carriesFiles = (e: any) => Array.from(e.dataTransfer?.types || []).includes('Files');
-  const dragHandlers = readOnly ? {} : {
-    onDragEnter: (e: any) => { if (!carriesFiles(e)) return; e.preventDefault(); dragDepth.current++; setDrag(true); },
-    // Every dragover must be cancelled or the browser refuses the drop.
-    onDragOver: (e: any) => { if (carriesFiles(e)) e.preventDefault(); },
-    onDragLeave: () => { dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDrag(false); },
-    onDrop,
-  };
-
-  // ── mutations ──
-  const newFolder = async () => {
-    const name = await confirm({
-      title: 'New folder', subtitle: cwd,
-      input: { label: 'Name', placeholder: 'reports', validate: (s: string) => !s.trim() ? 'Enter a name.' : /[/\0]/.test(s) ? 'A name cannot contain /.' : s.trim() === '.' || s.trim() === '..' ? 'Pick another name.' : null },
-      confirmLabel: 'Create folder',
-    });
-    if (name) upload([], [name]);
-  };
-  const rename = async (entry: any) => {
-    let result: any = null;
-    const dst = await confirm({
-      title: `Rename or move ${entry.type === 'dir' ? 'folder' : 'file'}`,
-      subtitle: entry.path,
-      input: {
-        label: 'New path', defaultValue: entry.path,
-        selection: (() => {
-          const start = entry.path.length - volBase(entry.path).length;
-          const dot = entry.type === 'dir' ? -1 : entry.path.lastIndexOf('.');
-          return [start, dot > start ? dot : entry.path.length];
-        })(),
-        validate: (s: string) => !s.trim().startsWith('/') ? 'Use an absolute path, like /docs/a.txt.' : normalizeVolPath(s) === '/' ? 'Pick a path below /.' : null,
-      },
-      confirmLabel: 'Move',
-      action: async (s: string) => {
-        const to = normalizeVolPath(s);
-        if (to === entry.path) return;
-        result = await api.post(volPath(vol, '/files/move'), { src: entry.path, dst: to, overwrite: false }, { quiet: true }).catch(rethrow);
-      },
-    });
-    if (dst && result) afterCommit(`Moved to ${normalizeVolPath(dst)}`, result);
-  };
-  const remove = async (entry: any) => {
-    const dir = entry.type === 'dir';
-    let result: any = null;
-    const ok = await confirm({
-      title: dir ? `Delete ${volBase(entry.path)} and everything in it?` : `Delete ${volBase(entry.path)}?`,
-      body: entry.path + '\n\nSandboxes that have the volume mounted keep their copy until they pull. The deleted version stays in the volume history.',
-      confirmLabel: 'Delete', danger: true,
-      action: async () => { result = await api.del(volPath(vol, '/files') + volQuery({ path: entry.path, recursive: dir ? 'true' : undefined }), { quiet: true }).catch(rethrow); },
-    });
-    if (ok) afterCommit(`Deleted ${volBase(entry.path)}`, result);
-  };
-
-  const crumbs = volCrumbs(cwd);
-  const th = (label: string, cls = '') => h('th', { className: cls }, label);
-  const hidden = (ref: any, dir: boolean) => h('input', {
-    type: 'file', multiple: true, ref, style: { display: 'none' },
-    ...(dir ? { webkitdirectory: '', directory: '' } : {}),
-    onChange: (e: any) => { fromInput(e.target.files); e.target.value = ''; },
-  });
-
-  return h('div', { className: 'relative flex flex-col flex-1 min-h-0', ...dragHandlers },
-    hidden(fileInput, false), hidden(dirInput, true),
-    // Pinned to an older commit: say so, and show the way back.
-    readOnly && h('div', { className: 'flex items-center gap-3 px-4 py-2 border-b border-zinc-900 text-[12px] bg-zinc-900/40' },
-      h('span', { className: 'text-zinc-400' }, 'Viewing commit ', h('span', { className: 'font-mono text-zinc-200' }, shortCommit(at)), '. Files are read-only here.'),
-      h('button', { className: 'btn-ghost text-[12px] ml-auto', onClick: onLatest }, 'Back to latest')),
-    h('div', { className: 'flex flex-wrap items-center gap-2 px-4 py-2.5 border-b border-zinc-900' },
-      h('nav', { className: 'flex items-center gap-0.5 text-[12px] font-mono flex-wrap min-w-0 flex-1 ' + (readOnly ? '' : 'basis-full sm:basis-0'), 'aria-label': 'folder path' },
-        crumbs.map((c, i) => {
-          const last = i === crumbs.length - 1;
-          return h(React.Fragment, { key: c.path },
-            i > 1 ? h('span', { className: 'text-zinc-700' }, '/') : null,
-            h('button', {
-              type: 'button', onClick: () => setCwd(c.path), disabled: last, 'aria-current': last ? 'location' : undefined,
-              className: 'px-1 py-0.5 ' + (last ? 'text-zinc-100 cursor-default' : 'text-zinc-500 hover:text-zinc-200'),
-            }, c.label));
-        })),
-      h('div', { className: 'flex items-center gap-1 shrink-0 ml-auto' },
-        !readOnly && h(React.Fragment, null,
-          h('button', { className: 'btn-ghost text-[12px]', onClick: newFolder, disabled: busy }, 'New folder'),
-          h('button', { className: 'btn-ghost text-[12px]', onClick: () => dirInput.current?.click(), disabled: busy }, 'Upload folder'),
-          h('button', { className: 'btn-secondary text-[12px]', onClick: () => fileInput.current?.click(), disabled: busy }, 'Upload files')),
-        h(IconBtn, { icon: 'refresh', label: 'refresh', onClick: load, disabled: busy })),
-    ),
-    prog && h('div', { className: 'px-4 py-2 border-b border-zinc-900 text-[12px] text-zinc-400', role: 'status', 'aria-live': 'polite' },
-      h('div', { className: 'flex items-center justify-between gap-3 mb-1.5' },
-        h('span', null, phaseLine(prog)),
-        prog.total > 0 && prog.phase !== 'planning' && prog.phase !== 'committing' && h('span', { className: 'tabular-nums text-zinc-500' }, `${Math.floor((prog.done / prog.total) * 100)}%`)),
-      h('div', { className: 'h-[2px] bg-zinc-800 overflow-hidden' },
-        h('div', {
-          className: 'h-full bg-zinc-200 transition-[width] duration-200',
-          style: { width: prog.phase === 'committing' ? '100%' : prog.total ? `${(prog.done / prog.total) * 100}%` : '100%', opacity: prog.phase === 'planning' ? 0.4 : 1 },
-        }))),
-    err && h('div', { className: 'mx-4 mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
-
-    h('div', { className: 'flex-1 min-h-0 overflow-y-auto' },
-      h('table', { className: 'w-full data-table table-fixed' },
-        h('thead', { className: 'bg-zinc-950 text-zinc-500 sticky top-0 z-[1]' },
-          h('tr', null, th('name'), th('size', 'text-right w-[92px]'), th('modified', 'hidden sm:table-cell w-[124px]'), th('', 'text-right w-[108px]'))),
-        h('tbody', { className: 'divide-y divide-zinc-900' },
-          rows === null
-            ? SkelRows([{ w: 200 }, { w: 60, num: true }, { w: 80, cls: 'hidden sm:table-cell' }, { type: 'btns', n: 3, cls: 'text-right' }], 6)
-            : sorted.length === 0
-              ? (err ? null : h('tr', null, h('td', { colSpan: 4, className: 'py-14 text-center text-[12px] text-zinc-500' },
-                  readOnly ? 'This folder was empty at that commit.'
-                  : h(React.Fragment, null,
-                      h('div', { className: 'text-zinc-300 text-[13px] mb-1' }, cwd === '/' ? 'This volume is empty.' : 'This folder is empty.'),
-                      'Drop files or folders here, or use Upload files.'))))
-              : sorted.map((e: any) => {
-                  const name = volBase(e.path);
-                  const isDir = e.type === 'dir';
-                  const open = () => isDir ? setCwd(e.path) : e.type === 'file' ? setPreview(e) : null;
-                  return h('tr', { key: e.path, className: 'group hover:bg-zinc-900/40' },
-                    h('td', { className: 'text-[13px] min-w-0' },
-                      h('button', {
-                        type: 'button', onClick: open, disabled: e.type !== 'file' && !isDir,
-                        className: 'flex items-center gap-2 min-w-0 max-w-full text-left ' + (isDir ? 'text-zinc-100 hover:text-white' : 'text-zinc-300 hover:text-zinc-100'),
-                        title: e.type === 'symlink' ? `${e.path} (symlink)` : e.path,
-                      },
-                        h('span', { className: 'shrink-0 ' + (isDir ? 'text-zinc-400' : 'text-zinc-600') }, isDir ? h(FolderGlyph) : e.type === 'symlink' ? h(LinkGlyph) : h(FileGlyph)),
-                        h('span', { className: 'truncate' }, name))),
-                    h('td', { className: 'text-right text-zinc-500 text-[12px] tabular-nums whitespace-nowrap' }, isDir ? '' : fmtVolBytes(e.size)),
-                    h('td', { className: 'hidden sm:table-cell text-zinc-500 text-[12px] whitespace-nowrap', title: e.mtime ? absTime(e.mtime) : '' }, e.mtime ? fmtDate(e.mtime) : ''),
-                    h('td', { className: 'text-right whitespace-nowrap' },
-                      e.type === 'file'
-                        ? h('a', {
-                            className: 'icon-btn', href: volFileUrl(vol, e.path, at), download: name,
-                            title: `download (${fmtVolBytes(e.size)})`, 'aria-label': `download ${name}`,
-                          }, Ico.download())
-                        // Holds the download's slot so every row's actions line up.
-                        : h('span', { className: 'icon-btn invisible', 'aria-hidden': true }, Ico.download()),
-                      !readOnly && h(IconBtn, { icon: 'edit', label: 'rename or move', onClick: () => rename(e), disabled: busy }),
-                      !readOnly && h(IconBtn, { icon: 'trash', label: 'delete', danger: true, onClick: () => remove(e), disabled: busy })),
-                  );
-                }),
-        ),
-      ),
-      cursor && h('div', { className: 'p-3 text-center' }, h('button', { className: 'btn-secondary text-[12px]', onClick: more }, 'Load more')),
-      !readOnly && sorted.length > 0 && h('div', { className: 'px-4 py-3 text-[11px] text-zinc-600 [@media(hover:none)]:hidden' },
-        'Drop files or folders anywhere here to upload them into ', h('span', { className: 'font-mono' }, cwd), '.'),
-    ),
-
-    drag && h('div', { className: 'absolute inset-2 z-10 border border-dashed border-zinc-400 bg-zinc-950/85 flex flex-col items-center justify-center gap-1 pointer-events-none' },
-      h('div', { className: 'text-zinc-100 text-[14px]' }, 'Drop to upload'),
-      h('div', { className: 'text-zinc-500 text-[12px] font-mono' }, cwd)),
-
-    preview && h(FilePreview, { ui, vol, at, entry: preview, onClose: () => setPreview(null) }),
   );
 }
 
@@ -1141,56 +1656,6 @@ const SYNC_MODES = [
     blurb: 'You commit and pull: sandboxes see changes when they pull, and the last commit wins a file two changed.' },
 ] as const;
 
-function SyncModePicker({ value, onChange }: { value: string; onChange: (m: string) => void }) {
-  return h('div', { role: 'radiogroup', 'aria-label': 'Sync mode', className: 'grid grid-cols-1 sm:grid-cols-2 gap-2' },
-    SYNC_MODES.map(m => {
-      const on = value === m.id;
-      return h('button', {
-        key: m.id, type: 'button', role: 'radio', 'aria-checked': on, onClick: () => onChange(m.id),
-        className: 'text-left flex flex-col justify-start h-full border px-3 py-2.5 transition-colors ' +
-          (on ? 'border-zinc-300 bg-zinc-900/60' : 'border-zinc-800 hover:border-zinc-600'),
-      },
-        h('div', { className: 'ea flex justify-center py-2 mb-1.5 border-b border-zinc-900' }, m.id === 'drive' ? h(DriveArt) : h(GitArt)),
-        h('div', { className: 'flex items-center gap-2 text-[13px] text-zinc-100' },
-          h('span', { className: 'inline-block h-2.5 w-2.5 rounded-full border ' + (on ? 'border-zinc-200 bg-zinc-200' : 'border-zinc-600') }),
-          m.label, m.id === 'drive' ? h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-500' }, 'default') : null),
-        h('div', { className: 'mt-2 flex flex-wrap gap-1.5', title: m.blurb },
-          m.points.map(pt => h('span', { key: pt, className: 'px-1.5 py-0.5 text-[10.5px] leading-none border border-violet-400/30 bg-violet-400/10 text-violet-200' }, pt))));
-    }));
-}
-
-function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
-  const { Modal } = ui;
-  const [name, setName] = useState('');
-  const [mode, setMode] = useState('drive');
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState('');
-  const nameErr = name.trim() ? volumeNameError(name.trim()) : 'Enter a name.';
-  const submit = async () => {
-    if (nameErr || busy) return;
-    setBusy(true); setErr('');
-    try { onCreated(await api.post('/v1/volumes', { name: name.trim(), sync_mode: mode }, { quiet: true })); }
-    catch (e: any) { setErr(volErrorText(e)); setBusy(false); }
-  };
-  const footer = h(React.Fragment, null,
-    h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
-    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !!nameErr }, h(BusyLabel, { busy, idle: 'Create volume', working: 'Creating…' })));
-  return h(Modal, { title: 'New volume', subtitle: 'Sandboxes mount it as a folder, and the files stay after every sandbox is gone.', onClose: () => { if (!busy) onClose(); }, footer },
-    h('div', { className: 'flex flex-col gap-4' },
-      h('div', null,
-        h('label', { className: labelCls, htmlFor: 'vol-name' }, 'Name'),
-        h('input', {
-          id: 'vol-name', value: name, onChange: (e: any) => setName(e.target.value), maxLength: 63, autoFocus: true,
-          onKeyDown: (e: any) => { if (e.key === 'Enter') submit(); },
-          placeholder: 'data', spellCheck: false, autoComplete: 'off', className: fieldCls + ' font-mono',
-        }),
-        name.trim() && nameErr ? h('div', { className: 'text-[12px] text-amber-400 mt-1.5' }, nameErr) : null),
-      h('div', null,
-        h('div', { className: labelCls }, 'Sync'),
-        h(SyncModePicker, { value: mode, onChange: setMode })),
-      h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300' })));
-}
-
 function SyncModeRow({ api, ui, v, onChanged }: any) {
   const { confirm, toast } = ui;
   const mode = v.sync_mode === 'drive' ? 'drive' : 'git';
@@ -1213,33 +1678,6 @@ function SyncModeRow({ api, ui, v, onChanged }: any) {
     h('span', { className: 'flex items-center gap-2 text-zinc-200' },
       h('span', { title: SYNC_MODES.find(m => m.id === mode)!.blurb }, label),
       h('button', { className: 'btn-ghost text-[11px]', onClick: switchMode }, 'Switch')));
-}
-
-// ── sync mode art ───────────────────────────────────────────────────────────
-// Same grayscale as the empty state with the violet accent, theme via .ea.
-
-
-/** Drive: the volume. */
-function DriveArt() {
-  return h('svg', { width: 112, height: 64, viewBox: '10 2 120 76', fill: 'none', 'aria-hidden': true },
-    slab(52, 8, '--ea-mid', 'a'),
-    slab(38, 8, '--ea-mid', 'b'),
-    slab(24, 8, '--ea-top', 'c'),
-  );
-}
-
-/** Git: the branch mark, a line with a branch leaving it and joining back. */
-function GitArt() {
-  const node = (cx: number, cy: number, key: string, accent = false) => h('circle', {
-    key, cx, cy, r: 6.5,
-    style: { fill: 'var(--ea-top)', stroke: accent ? 'var(--ea-accent)' : 'var(--ea-p-line)', strokeWidth: 1.6 },
-  });
-  const line = { stroke: 'var(--ea-p-line)', strokeWidth: 1.6, strokeLinecap: 'round' as const };
-  return h('svg', { width: 112, height: 64, viewBox: '10 2 120 76', fill: 'none', 'aria-hidden': true },
-    h('line', { x1: 58, y1: 22, x2: 58, y2: 58, style: line }),
-    h('path', { d: 'M 82 32 C 82 46, 58 42, 58 54', style: { ...line, stroke: 'var(--ea-accent)', strokeOpacity: 0.8 } }),
-    node(58, 16, 'top'), node(58, 64, 'base'), node(82, 26, 'branch', true),
-  );
 }
 
 // ── drive versions ──────────────────────────────────────────────────────────

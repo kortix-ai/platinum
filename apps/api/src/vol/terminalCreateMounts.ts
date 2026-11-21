@@ -7,7 +7,7 @@ import { volumeMounts } from '../db/schema';
 import { inOrder } from '../db/pipeline';
 import { volLimits } from '../config';
 import { freshMountRow, volMountPayload, type MountRow, type PreparedMount } from './mounts';
-import { platformOffShareColumns } from './nodeShare';
+import { shareColumns } from './nodeShare';
 import { VOL_V_INLINE_META, VOL_V_CHUNK_BEHIND } from './meta';
 
 /** A required plain private mount has no host-dependent share decision and no
@@ -20,11 +20,12 @@ export function terminalCreateMountPlan(sandboxId: string, orgId: string, hostId
   if (!prepared.length || prepared.length > volLimits(orgId).volMaxMountsPerSandbox) return null;
   const rows: ReturnType<typeof freshMountRow>[] = [];
   for (const p of prepared) {
+    // The plan covers plain required mounts and optional share "node"
+    // requests on block volumes (they run private). Shared volumes never.
     const plain = requiredPrivateMount(p);
-    const share = plain ? {} : platformOffShareColumns(orgId, p.share);
-    if (!share || (!plain && !p.optional) || p.shareFallback === 'refuse' || p.exclusive || p.mountPath === '/'
+    if (p.sharedfs || (!plain && (p.share !== 'node' || !p.optional)) || p.exclusive || p.mountPath === '/'
       || p.vol.deleteWithSandbox !== false || p.pinnedCommitId) return null;
-    rows.push(freshMountRow(p, sandboxId, orgId, hostId, share));
+    rows.push(freshMountRow(p, sandboxId, orgId, hostId, shareColumns(p.share)));
   }
   // All policy thresholds currently end at CHUNK_BEHIND. SQL clamps later
   // capabilities to that threshold; none of the policy arithmetic uses vol_v.

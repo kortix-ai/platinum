@@ -31,7 +31,7 @@ import { mountKey, notifyVol } from './events';
 import { createPhaseClock } from '../createPhaseClock';
 import { classifyMountFailure, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
 import {
-  hostCanMount, isHeld, mountsWithNames, OPTIONAL_DEPARTING_WAIT_MS, optionalSubimageWaitMs, prepareOne, privateMountRefusal,
+  hostCanMount, hostServesSharedfs, hostVolFacts, isHeld, mountsWithNames, OPTIONAL_DEPARTING_WAIT_MS, optionalSubimageWaitMs, prepareOne, privateMountRefusal,
   runsPrivate, volMountPayload, type HeldRequest, type MountRow, type MountSpec,
 } from './mounts';
 import type { ShareMode } from './nodeShare';
@@ -106,14 +106,10 @@ export async function holdAfterHostFailure(mountId: string, f: { code?: string |
   const [got] = await db.update(volumeMounts).set({
     ...holdSet(d, attempts, requestOf(row.m), null), ...(noSupport ? { retryAt: null } : {}), deviceId: null, serial: null, commandId: null,
     shareEffective: null, shareFallbackReason: null, replicaId: null,
-  }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.state, 'unmounting'))).returning({ replicaId: volumeMounts.replicaId });
+  }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.state, 'unmounting'))).returning({ id: volumeMounts.id });
   if (!got) return false;
   optionalMountStats.hostFailed++;
   console.warn(`[vol] optional mount ${mountId} (${row.m.mountPath} on ${row.m.sandboxId}) held ${d.state} after its host failed it: ${code}: ${d.error}`);
-  if (row.m.replicaId) {
-    const { releaseReplica } = await import('./nodeReplicas');
-    await releaseReplica(row.m.replicaId);
-  }
   notifyVol(mountKey(mountId));
   emitMountState(row.m.orgId, row.m.sandboxId, mountId);
   return true;
@@ -200,7 +196,10 @@ async function retryHeld(mountId: string): Promise<boolean> {
     if (!(await hostCanMount(sbx.hostId, prepared.vol.storageConfigFingerprint))) {
       throw withHoldCode(new VolConflict(409, 'conflict', "this sandbox's host cannot mount this volume; a stop and start moves it to one that can"), 'host_cannot_mount');
     }
-    const { nodeShareColumns, shareAttachPayload, SHARE_ATTACH_OP } = await import('./nodeReplicas');
+    if (prepared.sharedfs && !hostServesSharedfs(await hostVolFacts(sbx.hostId))) {
+      throw withHoldCode(new VolConflict(503, 'sharedfs_unavailable', "this sandbox's host does not serve shared volumes right now"), 'host_cannot_mount');
+    }
+    const { shareColumns } = await import('./nodeShare');
     const { enqueueHostCommand } = await import('../hostCommandPolicy');
     const hostId = sbx.hostId;
     const sent = await db.transaction(async (tx: Tx) => {
@@ -210,21 +209,21 @@ async function retryHeld(mountId: string): Promise<boolean> {
       if (!cur || cur.unmountedAt || !isHeld(cur) || (cur.state !== 'pending' && cur.state !== 'failed')) return false;
       // The one-writer checks a hot attach makes, under the same lock.
       await (await import('./rootVolume')).assertAttachBeside(tx, prepared.vol);
-      const share = spec.share
-        ? await nodeShareColumns(m.orgId, spec.share, { hostId, templateId: locked.templateId, vol: prepared.vol, mountPath: m.mountPath, fallback: spec.shareFallback }, tx)
-        : {};
+      const sfs = prepared.sharedfs ? await import('./sharedfs') : null;
+      if (sfs) await sfs.admitSharedfsWriter(tx, prepared.vol.id, prepared.readOnly, [m.id]);
+      const share = sfs ? { ...sfs.SHAREDFS_SHARE_COLUMNS } : shareColumns(spec.share);
       if (runsPrivate(share)) {
         const live = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, m.sandboxId), isNull(volumeMounts.unmountedAt))) as MountRow[];
         const max = volLimits(m.orgId).volMaxMountsPerSandbox;
         if (live.filter((r) => r.id !== m.id && !isHeld(r) && runsPrivate(r)).length >= max) throw privateMountRefusal(max);
       }
       const [row] = await tx.update(volumeMounts).set({
-        state: 'pending', hostId, generation: cur.generation + 1, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId,
+        state: 'pending', hostId, generation: cur.generation + 1, baseCommitId: sfs ? null : prepared.baseCommitId, mountedCommitId: sfs ? null : prepared.commit.commitId,
         pinnedCommitId: prepared.pinnedCommitId ?? null, subCurrentCommitId: null, openedDurability: null, ...share,
         retryAt: null, errorCode: null, error: null, errorDetail: { request: requestOf(cur) }, attempts: cur.attempts + 1, updatedAt: new Date(),
       }).where(eq(volumeMounts.id, m.id)).returning() as MountRow[];
-      const cmd = row!.shareEffective === 'node'
-        ? await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: SHARE_ATTACH_OP, payload: shareAttachPayload(row!) } as any, tx)
+      const cmd = sfs
+        ? await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: sfs.SHARE_ATTACH_OP, payload: sfs.sharedfsAttachPayload(row!) } as any, tx)
         : await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: 'volume.mount', payload: { sandboxId: m.sandboxId, mount: volMountPayload(row!, prepared.commit, volV, prepared.vol.syncMode, volumeFormat(prepared.vol), undefined, prepared.vol.forkedFromVolumeId != null) } } as any, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, m.id));
       return true;

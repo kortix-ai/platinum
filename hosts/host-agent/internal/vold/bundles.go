@@ -25,6 +25,12 @@ type RecipeBundler interface {
 	PutRecipeBundles(ctx context.Context, org string, n int, at func(i int) [32]byte, changed []int64) (int, error)
 }
 
+// sparseHinter is a RecipeBundler that can skip an image's holes when it is
+// named its blocks (volimg.S3Store.HintImageSparse).
+type sparseHinter interface {
+	HintImageSparse(org string, n int, at func(i int) [32]byte, next func(i int) int) uint64
+}
+
 // readImageBlock reads p at off within block sha of base through L1, naming
 // base's blocks to the store first (hintBase).
 func (d *Daemon) readImageBlock(ctx context.Context, org string, base *ImageMap, sha Sha, p []byte, off int64, useL2 bool, format int) (bool, error) {
@@ -43,16 +49,22 @@ func (d *Daemon) ensureImageBlock(ctx context.Context, org string, base *ImageMa
 // generation, before a read of a format 2 block of it: the store takes the
 // recipes of a group from its bundle.
 func (d *Daemon) hintBase(org string, base *ImageMap, format int) {
-	if format != FormatChunked || base == nil || len(base.Blocks) == 0 {
+	if format != FormatChunked || base == nil || int(base.NBlocks()) == 0 {
 		return
 	}
 	rb, ok := d.cfg.Store.(RecipeBundler)
 	if !ok {
 		return
 	}
-	if g := rb.BundleGen() + 1; base.hint.Load() != g {
-		blocks := base.Blocks
-		g = rb.HintImage(org, len(blocks), func(i int) [32]byte { return blocks[i] }) + 1
+	// A map still loading names its blocks once it is whole (the next read
+	// after that hints it): naming them now would load it all here.
+	if g := rb.BundleGen() + 1; base.hint.Load() != g && base.Complete() {
+		at := func(i int) [32]byte { return base.At(int64(i)) }
+		if sp, ok := rb.(sparseHinter); ok {
+			g = sp.HintImageSparse(org, int(base.NBlocks()), at, func(i int) int { return int(base.nextHeld(int64(i))) }) + 1
+		} else {
+			g = rb.HintImage(org, int(base.NBlocks()), at) + 1
+		}
 		base.hint.Store(g)
 	}
 }
@@ -72,7 +84,6 @@ func (d *Daemon) bundleCommit(org, key string, next *ImageMap, changed []int64) 
 	if !ok || next == nil || len(changed) == 0 || d.ctx.Err() != nil {
 		return
 	}
-	blocks := next.Blocks
 	changed = append([]int64(nil), changed...)
 	select {
 	case bundleSlots <- struct{}{}:
@@ -85,7 +96,10 @@ func (d *Daemon) bundleCommit(org, key string, next *ImageMap, changed []int64) 
 		defer cancel()
 		start := time.Now()
 		_ = safely(func() error {
-			n, err := rb.PutRecipeBundles(ctx, org, len(blocks), func(i int) [32]byte { return blocks[i] }, changed)
+			if err := next.LoadAll(ctx, 8); err != nil {
+				return err
+			}
+			n, err := rb.PutRecipeBundles(ctx, org, int(next.NBlocks()), func(i int) [32]byte { return next.At(int64(i)) }, changed)
 			if err != nil && ctx.Err() == nil {
 				log.Printf("[vold] %s: recipe bundles: %d written, %v", key, n, err)
 			} else if n > 0 && time.Since(start) >= time.Second {

@@ -76,6 +76,7 @@ on:
       - 'infra/scripts/cleanup-legacy-volume-units.sh'
       - 'infra/test/cleanup-legacy-volume-units.test.sh'
       - 'infra/test/deploy-hosts-cas-env.test.sh'
+      - 'infra/test/deploy-hosts-sharedfs.test.sh'
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/apply-host-live-resize-env.sh'
       - 'infra/test/deploy-hosts-live-resize-env.test.sh'

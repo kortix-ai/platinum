@@ -506,7 +506,7 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 		return
 	}
 	blks, boot, traced := doc.planned()
-	if nb := int64(len(m.ls.Load().base.Blocks)); len(blks) > 0 {
+	if nb := m.ls.Load().base.NBlocks(); len(blks) > 0 {
 		kept, kb, kt := blks[:0:0], 0, 0
 		for i, b := range blks {
 			if b < nb {
@@ -617,7 +617,7 @@ func (m *Mount) endTrace() {
 	// A prefetch that ran but saw no read still records that it went unused.
 	record := len(read) > 0 || len(t.prefetched) > 0
 	if record {
-		merged = mergeTrace(read, t.inherited, t.prefetched, int64(len(m.ls.Load().base.Blocks)))
+		merged = mergeTrace(read, t.inherited, t.prefetched, m.ls.Load().base.NBlocks())
 		merged.Recent = t.inheritedRecent
 		t.cur.Store(&merged)
 		t.wg.Add(1)
@@ -706,7 +706,7 @@ func (m *Mount) recentAfter(img *ImageMap, dirty []int64) []int64 {
 	t.mu.Lock()
 	own, inherited := t.own, t.inheritedRecent
 	t.mu.Unlock()
-	nb := int64(len(img.Blocks))
+	nb := img.NBlocks()
 	out := make([]int64, 0, min(traceMaxBlocks, len(dirty)+len(own)+len(inherited)))
 	seen := make(map[int64]bool, cap(out))
 	for _, l := range [][]int64{dirty, own, inherited} {
@@ -714,7 +714,9 @@ func (m *Mount) recentAfter(img *ImageMap, dirty []int64) []int64 {
 			if len(out) == traceMaxBlocks {
 				return out
 			}
-			if b >= 0 && b < nb && !seen[b] && !img.Blocks[b].IsZero() {
+			// A block of a map segment not loaded yet is left out: the
+			// hint is a prefetch order, and no load is worth it here.
+			if s, ok := img.Peek(b); b >= 0 && b < nb && !seen[b] && ok && !s.IsZero() {
 				seen[b] = true
 				out = append(out, b)
 			}

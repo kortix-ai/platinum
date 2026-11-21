@@ -21,7 +21,7 @@ func TestColdReadWindow(t *testing.T) {
 	m.d.l2 = newL2Tier(m.d.ctx, &memL2{m: map[string][]byte{}})
 	m.st.Policy.L2 = true
 	base := m.ls.Load().base
-	if err := m.d.l2.put(context.Background(), m.st.OrgID, base.Blocks[9].String(), data[9]); err != nil {
+	if err := m.d.l2.put(context.Background(), m.st.OrgID, base.At(9).String(), data[9]); err != nil {
 		t.Fatal(err)
 	}
 

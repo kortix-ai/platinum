@@ -158,37 +158,33 @@ dbTest('a failed boot retried on another host re-points the root disk the failur
   }
 });
 
-dbTest('a node attachment a stop parked is placed again on the host a root-volume start chose, never listed on its last host\'s replica', async () => {
+dbTest('a block row a retired node share left parked boots private at head on the host a root-volume start chose', async () => {
   const { volMountsForCommand } = await import('./mounts');
   const { db } = await import('../db/client');
   const lastHost = await makeHost(pg, { state: 'ready' });
   const root = await makeVolume(false);
   const shared = await makeVolume(false);
   const sandboxId = `sbx_rpn_${Date.now()}`;
-  const replica = `vnr_rp_${Math.random().toString(36).slice(2, 12)}`;
   const mid = () => `vm_rp_${Math.random().toString(36).slice(2, 12)}`;
   const [mr, mn] = [mid(), mid()];
-  await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${replica}, ${shared.volId}, ${orgId}, ${lastHost}, 1, 'open')`;
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
            VALUES (${mr}, ${root.volId}, ${orgId}, ${sandboxId}, ${hostId}, '/', 2, ${root.headId}, ${root.headId}, 'pending')`;
-  // The stop parked it and kept its replica on the last host.
+  // Parked on the last host, still marked node-shared.
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state,
-                                      share_requested, share_effective, replica_id)
+                                      share_requested, share_effective)
            VALUES (${mn}, ${shared.volId}, ${orgId}, ${sandboxId}, ${lastHost}, '/mnt/n', 1, ${shared.oldId}, ${shared.oldId}, 'parked',
-                   'node', 'node', ${replica})`;
+                   'node', 'node')`;
   try {
     const boot = await volMountsForCommand(db, sandboxId, hostId, 'sandbox.create', true);
     const entry = boot.volMounts!.find((m) => m.mountId === mn) as any;
     expect(entry).toBeDefined();
-    expect(entry.replicaId).not.toBe(replica);
-    const [row] = await pg`SELECT state, host_id, replica_id FROM volume_mounts WHERE id = ${mn}`;
-    expect(row).toMatchObject({ state: 'pending', host_id: hostId });
-    expect(row!.replica_id).not.toBe(replica);
-    // Placed private here (no replica on this host): it opens at head like any private mount.
-    if (!('share' in entry)) expect(entry.commit.commitId).toBe(shared.headId);
+    expect('share' in entry).toBe(false);
+    const [row] = await pg`SELECT state, host_id, share_effective FROM volume_mounts WHERE id = ${mn}`;
+    expect(row).toMatchObject({ state: 'pending', host_id: hostId, share_effective: 'private' });
+    // It opens at head like any private mount.
+    expect(entry.commit.commitId).toBe(shared.headId);
   } finally {
     await pg`DELETE FROM volume_mounts WHERE sandbox_id = ${sandboxId}`;
-    await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${shared.volId}`;
     await pg`DELETE FROM hosts WHERE id = ${lastHost}`;
   }
 });

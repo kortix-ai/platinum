@@ -1,16 +1,15 @@
-// The `share` attach option lands dark (docs/internal/volume-node-share-plan.md,
-// P1c): a "node" request makes exactly the mount it always made, records why it
-// runs private, and takes part in attach replay. Drives the real route against
-// real Postgres; a stand-in host agent completes each volume.mount command.
+// The `share` attach option on a block volume: accepted and ignored. A "node"
+// request makes exactly the private mount it always made, records why it runs
+// private (block_private), counts toward the private cap, and takes part in
+// attach replay. Drives the real route against real Postgres; a stand-in host
+// agent completes each volume.mount command.
 
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { K, setConfig } from '../config';
+import { K, setConfig, volLimits } from '../config';
 import { newCommitId, newVolumeId } from '../vol/paths';
-import { GUEST_NODEFS_CAP, GUEST_VOL_CAP } from '../vol/mounts';
-import { VOL_V_NODE_REPLICA } from '../vol/meta';
 import { sandboxVolumesRoute } from './volumes';
 import { objectStorageForFile } from '../test/objectStorage';
 // Volumes follow object storage; a placeholder bucket turns them on.
@@ -22,8 +21,6 @@ const FP = 'b'.repeat(64);
 let ORG = '', hostId = '', tpl = '', volId = '', volName = '', gitVolId = '';
 const volIds: string[] = [];
 const sbxIds: string[] = [];
-const FLAGS = [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN] as const;
-let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
@@ -69,20 +66,8 @@ async function makeVolume(syncMode: 'drive' | 'git'): Promise<string> {
   return id;
 }
 
-async function withFlags(on: { share?: boolean; drain?: boolean }, fn: () => Promise<void>) {
-  await setConfig(K.VOL_NODE_SHARE, !!on.share, 'volumes.share.int');
-  await setConfig(K.VOL_NODE_SHARE_DRAIN, !!on.drain, 'volumes.share.int');
-  try { await fn(); } finally {
-    await setConfig(K.VOL_NODE_SHARE, false, 'volumes.share.int');
-    await setConfig(K.VOL_NODE_SHARE_DRAIN, false, 'volumes.share.int');
-  }
-}
-
 beforeAll(async () => {
   if (!DB_READY) return;
-  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  await setConfig(K.VOL_NODE_SHARE, false, 'volumes.share.int');
-  await setConfig(K.VOL_NODE_SHARE_DRAIN, false, 'volumes.share.int');
   ORG = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
   // unarchive_refs_v: int files run in parallel and the archive fleet gate reads
@@ -97,9 +82,8 @@ afterAll(async () => {
   hostRunning = false; await hostLoop;
   if (!DB_READY) return pg.end();
   await pg`DELETE FROM volume_mounts WHERE volume_id IN ${pg(volIds)}`;
-  // A node attach now opens a replica on the test host: drop it, then the host,
-  // so no ready host without the fleet's other capabilities outlives this file.
-  await pg`DELETE FROM volume_node_replicas WHERE volume_id IN ${pg(volIds)}`;
+  // Drop the test host so no ready host without the fleet's other
+  // capabilities outlives this file.
   await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
   await pg`DELETE FROM volume_commits WHERE volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM volumes WHERE id IN ${pg(volIds)}`;
@@ -107,12 +91,10 @@ afterAll(async () => {
   await pg`DELETE FROM sandboxes WHERE id IN ${pg(sbxIds)}`;
   await pg`DELETE FROM hosts WHERE id = ${hostId}`;
   await cleanupOrg(pg, ORG);
-  await pg`DELETE FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}`;
-  for (const r of flagsBefore) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${r.key}, ${pg.json(r.value as any)}, 'volumes.share.int')`;
   await pg.end();
 });
 
-dbTest('share "node" with the flag off makes the mount it always made, private for flag_off', async () => {
+dbTest('share "node" on a block volume makes the mount it always made, private for block_private', async () => {
   const plain = await sandbox();
   const node = await sandbox();
   const a = await attach(plain, { mount_path: '/data', volume: volName });
@@ -122,12 +104,12 @@ dbTest('share "node" with the flag off makes the mount it always made, private f
   const ab = await a.json() as any;
   const bb = await b.json() as any;
   expect([ab.share, ab.share_effective, ab.share_fallback_reason]).toEqual(['private', 'private', null]);
-  expect([bb.share, bb.share_effective, bb.share_fallback_reason]).toEqual(['node', 'private', 'flag_off']);
+  expect([bb.share, bb.share_effective, bb.share_fallback_reason]).toEqual(['node', 'private', 'block_private']);
   const [ra] = await mountRow(plain);
   const [rb] = await mountRow(node);
   // A mount that never asked writes no share column at all.
   expect([ra.share_requested, ra.share_effective, ra.share_fallback_reason, ra.replica_id]).toEqual([null, null, null, null]);
-  expect([rb.share_requested, rb.share_effective, rb.share_fallback_reason, rb.replica_id]).toEqual(['node', 'private', 'flag_off', null]);
+  expect([rb.share_requested, rb.share_effective, rb.share_fallback_reason, rb.replica_id]).toEqual(['node', 'private', 'block_private', null]);
   // The host is told exactly what it is told today: the payloads differ only by ids.
   const strip = (p: any) => JSON.stringify(p, (k, v) => (['mountId', 'sandboxId'].includes(k) ? undefined : v));
   const [pa] = await mountPayloads(plain);
@@ -137,7 +119,7 @@ dbTest('share "node" with the flag off makes the mount it always made, private f
   // The list and single-mount reads carry the fields too.
   const list = await (await app.request(`/v1/sandboxes/${node}/volumes`)).json() as any;
   expect(list.mounts[0].share_effective).toBe('private');
-  expect(list.mounts[0].share_fallback_reason).toBe('flag_off');
+  expect(list.mounts[0].share_fallback_reason).toBe('block_private');
 });
 
 dbTest('an identical retry replays (200); a different share at the same path is 409 path_exists', async () => {
@@ -173,36 +155,6 @@ dbTest('a bad share is a 400 and makes nothing', async () => {
   expect((await mountRow(sbx)).length).toBe(0);
 });
 
-dbTest('with the flag on, the fallback names the first thing that does not allow node', async () => {
-  await withFlags({ share: true }, async () => {
-    const at = async (vol: string, path: string) => {
-      const sbx = await sandbox();
-      const r = await attach(sbx, { mount_path: path, volume: vol, share: 'node' });
-      expect(r.status).toBe(201);
-      const b = await r.json() as any;
-      expect(b.share_effective).toBe('private');
-      return b.share_fallback_reason;
-    };
-    expect(await at(gitVolId, '/g')).toBe('not_drive');
-    expect(await at(volName, '/d')).toBe('host_too_old');
-    await pg`UPDATE hosts SET vol_v = ${VOL_V_NODE_REPLICA} WHERE id = ${hostId}`;
-    try {
-      // Caps never observed: unknown counts as lacking nodefs.
-      expect(await at(volName, '/d')).toBe('guest_lacks_nodefs');
-      await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP])}, guest_caps_at = now() WHERE id = ${tpl}`;
-      expect(await at(volName, '/d')).toBe('guest_lacks_nodefs');
-      await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP, GUEST_NODEFS_CAP])}, guest_caps_at = now() WHERE id = ${tpl}`;
-      // Everything allows node now: that runs node (volumes.nodeShare.int.test.ts).
-      await withFlags({ share: true, drain: true }, async () => {
-        expect(await at(volName, '/d')).toBe('draining');
-      });
-    } finally {
-      await pg`UPDATE hosts SET vol_v = 5 WHERE id = ${hostId}`;
-      await pg`UPDATE templates SET guest_caps = NULL, guest_caps_at = NULL WHERE id = ${tpl}`;
-    }
-  });
-});
-
 dbTest('create-time volumes carry share into the mount rows', async () => {
   const { parseSandboxVolumes, prepareMounts, insertMountRows } = await import('../vol/mounts');
   const { db } = await import('../db/client');
@@ -212,22 +164,37 @@ dbTest('create-time volumes carry share into the mount rows', async () => {
   const sandboxId = `sbx_share_${Date.now()}`;
   const rows = await db.transaction((tx: any) => insertMountRows(tx, sandboxId, ORG, hostId, prepared, tpl));
   expect(rows.map((r: any) => [r.mountPath, r.shareRequested, r.shareEffective, r.shareFallbackReason])).toEqual([
-    ['/a', 'node', 'private', 'flag_off'],
+    ['/a', 'node', 'private', 'block_private'],
     ['/b', 'private', 'private', null],
     ['/c', null, null, null],
   ]);
 });
 
-dbTest('the org override turns node share on for one org while the flag is off', async () => {
+dbTest('a retired volNodeShare org override changes nothing: share "node" still runs private', async () => {
   const [before] = await pg`SELECT value FROM app_config WHERE key = ${K.ORG_OVERRIDES}`;
-  await setConfig(K.ORG_OVERRIDES, { ...((before?.value as object) ?? {}), [ORG]: { volNodeShare: true } }, 'volumes.share.int');
+  await setConfig(K.ORG_OVERRIDES, { ...((before?.value as object) ?? {}), [ORG]: { volNodeShare: true, volNodeShareXnode: true } }, 'volumes.share.int');
   try {
     const sbx = await sandbox();
-    const r = await attach(sbx, { mount_path: '/o', volume: volName, share: 'node' });
+    const r = await attach(sbx, { mount_path: '/o', volume: volName, share: 'node', share_fallback: 'refuse' });
     expect(r.status).toBe(201);
-    expect((await r.json() as any).share_fallback_reason).toBe('host_too_old');
+    const b = await r.json() as any;
+    expect([b.share_effective, b.share_fallback_reason]).toEqual(['private', 'block_private']);
   } finally {
     await setConfig(K.ORG_OVERRIDES, before?.value ?? {}, 'volumes.share.int');
     if (!before) await pg`DELETE FROM app_config WHERE key = ${K.ORG_OVERRIDES}`;
   }
+});
+
+dbTest('share "node" counts toward the private cap: one past it is the 403 any private mount gets', async () => {
+  const max = volLimits(ORG).volMaxMountsPerSandbox;
+  const sbx = await sandbox();
+  for (let i = 0; i < max; i++) {
+    const r = await attach(sbx, { mount_path: `/n${i}`, volume: volName, share: 'node' });
+    expect(r.status).toBe(201);
+  }
+  const over = await attach(sbx, { mount_path: '/over', volume: volName, share: 'node' });
+  expect(over.status).toBe(403);
+  const b = await over.json() as any;
+  expect([b.code, b.limit, b.max]).toEqual(['quota_exceeded', 'mounts', max]);
+  expect((await mountRow(sbx)).length).toBe(max);
 });

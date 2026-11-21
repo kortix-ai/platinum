@@ -34,44 +34,11 @@ export const VOL_V_DRIVE_LOG_VIEW = 6;
  */
 export const VOL_V_DRIVE_LOG_SUBDIR = 7;
 /**
- * Hosts from this vol_v on open a volume's node replica (volume.replica.open/
- * close): one host-mounted filesystem that every node-shared attachment on the
- * host serves from (vol/nodeShare.ts). Below it a share "node" request runs
- * private.
- */
-export const VOL_V_NODE_REPLICA = 8;
-/**
- * Hosts from this vol_v on run a node replica as a full drive-sync
- * participant (docs/internal/volume-node-share-plan.md, P2): its host applies
- * other writers' changes into the replica's host filesystem (volume.logapply
- * and volume.sync with a replicaId), keeps its change-log cursor across
- * restarts, and sends the mount generation (a replica's epoch) with each
- * drive log append. A volume is node-shared on a second host only when every
- * host with a live replica of it is at this vol_v (vol/nodeReplicas.ts).
+ * Hosts from this vol_v on send the mount generation with each drive log
+ * append (vol/driveLog.ts fenceDecision) and keep their change-log cursor
+ * across restarts. vol_v 8 and 10-11 were the retired node replica's.
  */
 export const VOL_V_REPLICA_SYNC = 9;
-/**
- * Hosts from this vol_v on take part in a volume's sequencer stream
- * (docs/internal/volume-node-share-plan.md, P3; vol/seqStream.ts): a node
- * replica's host hands the control plane each closed small-file change as it
- * happens (a long poll the control plane holds on the host's :18048 channel),
- * and applies the stream the control plane pushes back in seq order, natively
- * into the replica's host filesystem. A volume streams only when every host
- * with a live replica of it is at this vol_v and flags.vol_seq_stream is on
- * for its org; otherwise its replicas stay on the P2 path.
- */
-export const VOL_V_SEQ_STREAM = 10;
-/**
- * Hosts from this vol_v on resume a memory image whose node share moved to
- * another replica of the same volume (docs/internal/volume-node-share-plan.md,
- * P7; vol/nodeShareMove.ts): the image's share record travels with the S3
- * stop-snap, a share served here from a different replica of the same volume
- * at the same path is not a reason to cold-boot, and the guest's relay, whose
- * session stayed on the old host, is mounted again at once. A sandbox with
- * node attachments moves (POST /move, the rebalancer, a capacity relocation)
- * only onto such a host; elsewhere its memory image would be discarded.
- */
-export const VOL_V_SHARE_MOVE = 11;
 /**
  * ptxp-v2 P1 (docs/internal/ptxp-v2.md): policy.asyncIndex (a single-writer
  * mount's commit may arrive with indexPending and no index, reported later

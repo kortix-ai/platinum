@@ -190,7 +190,7 @@ Owners and admins also see the next rung and what it still needs with `GET /v1/b
 
 Only owners and admins can set limits. Limits reset on the first day of each calendar month (UTC). A limit is independent of the balance: it blocks spend even when credits remain.
 
-An **alert** only warns. A **limit** blocks. After you hit a limit, spend-increasing calls (`POST`/`PUT`/`PATCH`) return `402`. Reads, deletes, `/v1/billing/*`, and calls that only reduce cost (stop, pause, and archive a sandbox) stay open, so you can watch usage, shed cost, or raise the limit. A member's spend includes the volumes that member created.
+An **alert** only warns. A **limit** blocks. After you hit a limit, spend-increasing calls (`POST`/`PUT`/`PATCH`) return `402`. Reads, deletes, `/v1/billing/*`, and calls that only reduce cost (stop, pause, and archive a sandbox) stay open, so you can watch usage, shed cost, or raise the limit. A member's spend includes the volumes that member created. A limit stops new spend through the API, Worker storage uploads included; it does not stop what is already running. Running sandboxes and Worker cells keep running, and a running cell keeps saving its own state. Stop or delete them to shed that cost.
 
 | Setting | Applies to | Notifies at | Blocks at |
 |---|---|---|---|

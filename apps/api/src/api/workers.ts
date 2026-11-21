@@ -29,6 +29,7 @@ import { audit } from '../audit';
 import { workerUploadsClient, sweepUploads, type UploadsClient } from '../workerUploads';
 import { JsonBodyTooLargeError, readBytesCapped } from '../jsonBodyCap';
 import { mintWorkerStorageCredential, WORKER_STORAGE_PATH, WORKER_STORAGE_REGION, CREDENTIAL_TTL_DEFAULT_S, CREDENTIAL_TTL_MAX_S } from '../workerStorage';
+import { recordWorkerDeletion } from '../config';
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const VERSION = /^[0-9a-f]{16}$/;
@@ -286,9 +287,27 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const prefix = root(auth.orgId, name);
     let deleted = 0;
     let token: string | undefined;
+    let recorded = false;
+    // Stateless storage credentials minted for this Worker die with it
+    // (api/workerStorage.ts grantIsLive). Recorded BEFORE the first object
+    // goes, so one still in use cannot write behind the erase, and only once
+    // there is something to delete, so a 404 records nothing. Unrecorded,
+    // nothing is deleted: a delete those credentials could undo is not one.
+    const markDeleted = async () => {
+      if (recorded) return;
+      await recordWorkerDeletion(auth.orgId, name, { keepMs: CREDENTIAL_TTL_MAX_S * 1000 });
+      recorded = true;
+    };
     do {
       const page: any = await client.list({ prefix, maxKeys: 1000, continuationToken: token });
       const keys = ((page?.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => k.startsWith(prefix));
+      if (keys.length) {
+        try { await markDeleted(); }
+        catch (e: any) {
+          console.warn(`[workers] delete ${auth.orgId}/${name}: recording the deletion failed, deleted ${deleted} object(s) so far: ${e?.message ?? e}`);
+          return c.json({ error: 'could not record the deletion; retry the delete', code: 'delete_not_recorded', deleted_objects: deleted }, 503);
+        }
+      }
       for (let i = 0; i < keys.length; i += 32) await Promise.all(keys.slice(i, i + 32).map((k) => client.delete(k)));
       deleted += keys.length;
       token = page?.isTruncated ? page?.nextContinuationToken : undefined;
@@ -301,6 +320,9 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return null;
     }) : null;
     const aborted = sw?.aborted ?? 0;
+    // A folder that held only unfinished uploads: nothing was readable, so the
+    // record can come after; it still revokes the credential that started them.
+    if (aborted > 0 && !recorded) await markDeleted().catch((e: any) => console.warn(`[workers] delete ${auth.orgId}/${name}: recording the deletion failed: ${e?.message ?? e}`));
     if (sw?.failed) console.warn(`[workers] delete ${auth.orgId}/${name}: ${sw.failed} unfinished upload(s) not aborted`);
     if (deleted === 0 && aborted === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
     forgetWorkerList(auth.orgId);

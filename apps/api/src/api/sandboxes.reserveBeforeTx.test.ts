@@ -13,7 +13,7 @@ const handler = SBX.slice(SBX.indexOf("  .post('/', async (c) => {"), SBX.indexO
 
 test('only the unpinned path reserves early, and only behind the flag', () => {
   expect(handler).toContain(
-    'const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);');
+    'const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !tpl.hostId;');
 });
 
 test('the early reservation and the in-transaction schedule() ask for the same placement', () => {

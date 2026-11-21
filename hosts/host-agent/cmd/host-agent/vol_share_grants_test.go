@@ -106,7 +106,7 @@ func volShareGrantsTestEnv(t *testing.T) *volShareCountingDaemon {
 
 func volShareTestAttach(t *testing.T, sid, att string) {
 	t.Helper()
-	p, _ := json.Marshal(map[string]any{"sandboxId": sid, "attachmentId": att, "replicaId": "vnr_1", "volumeId": "vol_1", "mountPath": "/shared"})
+	p, _ := json.Marshal(map[string]any{"sandboxId": sid, "attachmentId": att, "kind": "sharedfs", "volumeId": "vol_1", "mountPath": "/shared"})
 	if _, err := volCmdShareAttach(context.Background(), p); err != nil {
 		t.Fatalf("attach %s/%s: %v", sid, att, err)
 	}

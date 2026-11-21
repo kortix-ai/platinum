@@ -748,11 +748,6 @@ func main() {
 		runVoldChild()
 		return
 	}
-	// A node replica's sync command, run in its jail (vol_replica_local.go).
-	if len(os.Args) > 1 && os.Args[1] == volJailSubcommand {
-		runVolJailChild()
-		return
-	}
 	// One e2fsprogs run over a guest's filesystem, in its jail (guestfs_jail.go).
 	if len(os.Args) > 1 && os.Args[1] == guestFSJailSubcommand {
 		runGuestFSJailChild()
@@ -5160,9 +5155,10 @@ func handle(ctx context.Context, c hostCommand) {
 			SizeMb       int              `json:"sizeMb"`
 			MaxSizeMb    int              `json:"maxSizeMb"`
 			RootfsPath   string           `json:"rootfsPath"`
+			CacheScope   string           `json:"cacheScope"` // the org's RUN --mount=type=cache dir (build_cache.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		res, err := buildTemplateFromSpec(p.TemplateID, p.TemplateName, p.BaseImage, p.Steps, p.Entrypoint, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		res, err := buildTemplateFromSpec(p.TemplateID, p.CacheScope, p.TemplateName, p.BaseImage, p.Steps, p.Entrypoint, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
@@ -5196,6 +5192,7 @@ func handle(ctx context.Context, c hostCommand) {
 			SizeMb       int    `json:"sizeMb"`
 			MaxSizeMb    int    `json:"maxSizeMb"`
 			RootfsPath   string `json:"rootfsPath"`
+			CacheScope   string `json:"cacheScope"` // the org's RUN --mount=type=cache dir (build_cache.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if s3Client == nil {
@@ -5203,7 +5200,7 @@ func handle(ctx context.Context, c hostCommand) {
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
 			break
 		}
-		res, err := buildTemplateFromContext(ctx, p.TemplateID, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		res, err := buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
@@ -5238,9 +5235,10 @@ func handle(ctx context.Context, c hostCommand) {
 			SizeMb       int    `json:"sizeMb"`
 			MaxSizeMb    int    `json:"maxSizeMb"`
 			RootfsPath   string `json:"rootfsPath"`
+			CacheScope   string `json:"cacheScope"` // the org's RUN --mount=type=cache dir (build_cache.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		res, err := buildTemplateFromGit(ctx, p.TemplateID, p.TemplateName, p.Repo, p.Ref, p.Subdir, p.Dockerfile, p.Token, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		res, err := buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Subdir, p.Dockerfile, p.Token, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}

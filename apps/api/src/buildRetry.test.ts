@@ -715,6 +715,40 @@ describe('a corrupt build context is the tenant\'s input, and terminal', () => {
   });
 });
 
+// The host refuses a Containerfile before podman runs when buildah 1.33 would
+// mount outside its cache dir (CVE-2024-9675) or a spec value would add lines
+// (host-agent containerfile_guard.go). The same file is refused on every
+// attempt and host: not retried, filed as the tenant's, never paged.
+describe('a Containerfile the host refused is the tenant\'s input, and terminal', () => {
+  const REFUSED = [
+    'Containerfile refused: line 1: FROM aec-build/acme-web:123 names another build\'s local image; use a registry image (in "FROM aec-build/acme-web:123")',
+    'Containerfile refused: line 4: RUN --mount=type=cache: id "../x" has a ".." path component, which would put the cache outside the build cache directory; use a plain id (id=pip) or an absolute one (id=/root/.cache/pip) (in "RUN --mount=type=cache,id=../x,target=/c true")',
+    'Containerfile refused: a Containerfile whose name ends in .in is run through cpp by this builder, so it is not built as written; rename it (for example to Dockerfile)',
+    'Containerfile refused: step 2 workdir path: a line break would add lines to the Containerfile',
+  ];
+
+  test('not retried, filed as theirs, and kept out of the build_failed page', () => {
+    for (const msg of REFUSED) {
+      const logs = buildLogsForCompletion(false, 'FROM alpine\n', msg) ?? '';
+      expect(isTerminalBuildFailure(msg, logs), msg.slice(0, 60)).toBe(true);
+      expect(isDeterministicInputFailure(msg, logs), msg.slice(0, 60)).toBe(true);
+      expect(isTenantBuildFault(msg, logs), msg.slice(0, 60)).toBe(true);
+      // alert-cron's build_failed filter, evaluated the way Postgres does.
+      expect(/\[build failed\] Containerfile refused( at line [0-9]+)?: [^\n]*$/.test(logs), msg.slice(0, 60)).toBe(true);
+    }
+    const alertSrc = require('fs').readFileSync('scripts/alert-cron.ts', 'utf8');
+    expect(alertSrc).toContain(String.raw`!~ '\\[build failed\\] Containerfile refused( at line [0-9]+)?: [^\\n]*$'`);
+  });
+
+  test('only the host\'s own verdict counts: the phrase in build output does not make a failure theirs', () => {
+    const printed = 'STEP 3/9: RUN make\nContainerfile refused at line 1: nope\nError: creating build container: short-name "x" did not resolve to an alias';
+    expect(isTenantBuildFault('podman build: exit status 125', printed)).toBe(false);
+    // …and a real host failure appended after it still pages.
+    expect(/\[build failed\] Containerfile refused( at line [0-9]+)?: [^\n]*$/.test(
+      buildLogsForCompletion(false, '[build failed] Containerfile refused at line 1: x\nmore output', 'podman build: exit status 125') ?? '')).toBe(false);
+  });
+});
+
 // Lineage health (buildScheduler.ts) holds a failure against the host it ran
 // on. A terminal failure of the input fails on every host and must not; one
 // that can be a single host's fault must.

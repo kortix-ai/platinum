@@ -1605,6 +1605,10 @@ export const volumes = pgTable('volumes', {
   // How mounts stay in step: 'drive' syncs both ways on its own and keeps
   // both versions of a file two writers changed; 'git' is explicit commit and
   // pull with per-file last-writer-wins. Rows from before the column are git.
+  // Mount mechanism, fixed at create (0191): 'block' = the ext4 volume
+  // (vold, every volume before shared volumes); 'sharedfs' = the shared
+  // file system (hosts/sharedfs), served to guests over the node-share path.
+  fsType: text('fs_type').notNull().default('block'),
   syncMode: text('sync_mode').notNull().default('git'),
   // What an acknowledged fsync survives (docs/internal/shared-volumes.md,
   // milestone A). 'async': a host loss loses at most the RPO (M0's bound);
@@ -1637,6 +1641,7 @@ export const volumes = pgTable('volumes', {
   // blocks writes; declared here so the drizzle snapshot stays in sync.
   volOrgLiveIdIdx: index('volumes_vold_org_live_id_idx').on(t.orgId, t.id).where(sql`${t.driver} = 'vold' and ${t.deletedAt} is null`),
   typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared', 'vol')`),
+  fsTypeCk: check('volumes_fs_type_ck', sql`${t.fsType} in ('block', 'sharedfs')`),
   driverCk: check('volumes_driver_ck', sql`${t.driver} is null or (${t.type} = 'local' and ${t.driver} = 'local') or (${t.type} = 'shared' and ${t.driver} in ('object_fuse', 'juicefs')) or (${t.type} = 'vol' and ${t.driver} = 'vold')`),
   inodeQuotaCk: check('volumes_inode_quota_ck', sql`${t.inodeQuota} is null or ${t.inodeQuota} > 0`),
   usageInodesCk: check('volumes_usage_inodes_ck', sql`${t.usageInodes} >= 0 and ${t.generation} > 0`),
@@ -1697,6 +1702,86 @@ export const volumeRetentionMarks = pgTable('volume_retention_marks', {
   visitedAt: timestamp('visited_at', { withTimezone: true }).notNull(),
   nextAt: timestamp('next_at', { withTimezone: true }).notNull(),
 });
+
+// A customer's bucket connected to a volume (vol/source): its objects are
+// copied in as files (import) and changed files copied back (export).
+// keys_enc is the access key pair, sealed with the org-secrets keyring under
+// its own purpose and bound to this row and its endpoint host (vol/source/keys.ts);
+// it is cleared on disconnect and never read by any API.
+export const volumeSources = pgTable('volume_sources', {
+  id: text('id').primaryKey(), // vsrc_<ulid>
+  orgId: text('org_id').notNull(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  provider: text('provider').notNull(), // aws|r2|gcs|tigris|custom
+  endpoint: text('endpoint').notNull(),
+  region: text('region').notNull(),
+  bucket: text('bucket').notNull(),
+  prefix: text('prefix').notNull().default(''),
+  keysEnc: jsonb('keys_enc'),
+  // The commit both sides last agreed at: changes after it (the commit diff)
+  // count as changed in the volume.
+  watermarkCommitId: text('watermark_commit_id'),
+  // An import batch whose commit may have landed before its records were
+  // saved: {commitId, rows}. The next run finishes it (vol/source/mover.ts).
+  pendingBatch: jsonb('pending_batch'),
+  lastImportAt: timestamp('last_import_at', { withTimezone: true }),
+  lastExportAt: timestamp('last_export_at', { withTimezone: true }),
+  createdBy: text('created_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  disconnectedAt: timestamp('disconnected_at', { withTimezone: true }),
+}, (t) => ({
+  // One connected bucket per volume.
+  volumeLive: uniqueIndex('volume_sources_volume_live_uniq').on(t.volumeId).where(sql`${t.disconnectedAt} IS NULL`),
+  org: index('volume_sources_org_idx').on(t.orgId),
+}));
+
+// What each object and its file looked like when the two sides last agreed:
+// the sync rules compare both sides against it (vol/source/decide.ts).
+export const volumeSourceObjects = pgTable('volume_source_objects', {
+  sourceId: text('source_id').notNull().references(() => volumeSources.id, { onDelete: 'cascade' }),
+  key: text('key').notNull(),
+  etag: text('etag'),
+  size: bigint('size', { mode: 'number' }),
+  lastModified: timestamp('last_modified', { withTimezone: true }),
+  // The file as it stood after the sync (null = treat as changed in the volume).
+  fileSize: bigint('file_size', { mode: 'number' }),
+  fileMtime: bigint('file_mtime', { mode: 'number' }),
+  syncedCommitId: text('synced_commit_id'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ name: 'volume_source_objects_pkey', columns: [t.sourceId, t.key] }),
+}));
+
+// One sync run. Postgres is the queue: a run is claimed with a lease and
+// resumed by whichever control plane finds the lease lapsed (vol/source/runs.ts).
+export const volumeSourceRuns = pgTable('volume_source_runs', {
+  id: text('id').primaryKey(), // vsr_<ulid>
+  sourceId: text('source_id').notNull().references(() => volumeSources.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull(),
+  volumeId: text('volume_id').notNull(),
+  direction: text('direction').notNull(), // import|export
+  state: text('state').notNull().default('queued'), // queued|running|done|failed
+  leaseOwner: text('lease_owner'),
+  leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+  attempts: integer('attempts').notNull().default(0),
+  copied: integer('copied').notNull().default(0),
+  copiedBytes: bigint('copied_bytes', { mode: 'number' }).notNull().default(0),
+  unchanged: integer('unchanged').notNull().default(0),
+  skipped: integer('skipped').notNull().default(0),
+  conflicts: integer('conflicts').notNull().default(0),
+  failed: integer('failed').notNull().default(0),
+  // The first problem paths ({path, reason}), bounded by the runner.
+  problems: jsonb('problems').notNull().default([]),
+  error: jsonb('error'),
+  createdBy: text('created_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  startedAt: timestamp('started_at', { withTimezone: true }),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+}, (t) => ({
+  // One run at a time per volume.
+  volumeActive: uniqueIndex('volume_source_runs_volume_active_uniq').on(t.volumeId).where(sql`${t.state} IN ('queued', 'running')`),
+  source: index('volume_source_runs_source_idx').on(t.sourceId, t.createdAt),
+}));
 
 export const volumeCommits = pgTable('volume_commits', {
   id: text('id').primaryKey(),
@@ -1769,6 +1854,23 @@ export const volumeCommitUploads = pgTable('volume_commit_uploads', {
   volCreatedIdx: index('volume_commit_uploads_volume_created_idx').on(t.volumeId, t.createdAt, t.uploadedBytes),
 }));
 
+// What a format 2 commit stored recipes for: the record the incremental sweep
+// (vol/sweepIncremental.ts) needs, because a recipe stored again over other
+// packs changes no map segment. One row per commit (or other writer), written
+// by the writer once its recipes are stored; blocks is their shas, 32 bytes
+// each, or NULL when the writer cannot list them (the volume is then walked
+// whole). A commit with no row is treated the same. Rows are read once their
+// commit is RECORD_SETTLE_MS old and can go after a trash window more.
+export const volumeRecipeWrites = pgTable('volume_recipe_writes', {
+  commitId: text('commit_id').primaryKey(),
+  volumeId: text('volume_id').notNull(),
+  orgId: text('org_id').notNull(),
+  blocks: bytea('blocks'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  createdIdx: index('volume_recipe_writes_created_idx').on(t.createdAt),
+}));
+
 // Commit metadata the host sent inline with the commit (image.json, index.bin,
 // map segments, index and ino pages), held until the same bytes are in S3.
 // Readers fall back to it on an S3 miss (GET /internal/hosts/:id/vol/meta);
@@ -1809,8 +1911,9 @@ export const volumePendingBlocks = pgTable('volume_pending_blocks', {
 }));
 
 // The format 2 chunk catalog (vol/chunks.ts): per org, the frame of a pack
-// that holds each chunk, so a writer dedups a commit's chunks with one claim
-// instead of a HEAD each. Only a hint: a recipe names its own packs, and GC
+// that holds a sample of the chunks (hooks, and one anchor per pack; the
+// pack's footer names the rest), so a writer dedups a commit's chunks with
+// one claim instead of a HEAD each. Only a hint: a recipe names its own packs, and GC
 // follows recipes, never this table. 'pending': upload `owner` (a commit id)
 // claimed the chunk and is storing it; 'stored': where it is. A row whose
 // pack the sweep deleted is dropped with it, or by the next writer to find

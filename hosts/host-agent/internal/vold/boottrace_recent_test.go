@@ -64,7 +64,7 @@ func TestDemandReadsWinOverRecentPrefetch(t *testing.T) {
 			t.Fatalf("block %d reads wrong bytes", b)
 		}
 	}
-	if m.d.l1.Has("org", m.ls.Load().base.Blocks[199].String()) {
+	if m.d.l1.Has("org", m.ls.Load().base.At(199).String()) {
 		t.Fatalf("the prefetch finished before the demand reads: the test proves nothing")
 	}
 }

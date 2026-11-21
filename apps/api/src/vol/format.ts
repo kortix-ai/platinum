@@ -7,6 +7,15 @@ import { decodeEnvelope } from './s3';
 
 export const BLOCK_SIZE = 1_048_576;
 export const SEGMENT_BLOCKS = 4096;
+/**
+ * Whether n is an image size in bytes: a whole number of blocks, 0 allowed
+ * when zeroOk. Past 8 PiB a byte count is no safe integer, but a multiple of
+ * BLOCK_SIZE stays exact as a number (and through JSON) far beyond the
+ * largest ext4 filesystem (2^48 blocks of 4 KiB, 1 EiB), which bounds it here.
+ */
+export function isImageSize(n: number, zeroOk = false): boolean {
+  return Number.isInteger(n) && n >= (zeroOk ? 0 : BLOCK_SIZE) && n <= 2 ** 60 && n % BLOCK_SIZE === 0;
+}
 const ZERO_SHA = '0'.repeat(64);
 
 export type CommitRef = { commitId: string; imageSha: string; indexSha: string; sizeBytes: number; subPath?: string };

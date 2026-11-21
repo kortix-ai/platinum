@@ -59,7 +59,7 @@ func TestCrashFallbackChunkedRoot(t *testing.T) {
 	committedReadsBack := func(want map[int64]string) {
 		t.Helper()
 		base := m.ls.Load().base
-		for _, s := range base.Blocks {
+		for _, s := range base.Range(0, base.NBlocks()) {
 			if s.IsZero() {
 				continue
 			}

@@ -22,7 +22,7 @@ name: Tests
 #   go   — host-agent / invm-agent / pt-ka static build (CGO_ENABLED=0, as
 #          shipped) + tests with -race. Host-only integration tests self-skip
 #          without their env gates (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, …).
-#   go-volfs-trixie — the vol suites (volimg, volgw, volseq, vold) inside
+#   go-volfs-trixie — the vol suites (volimg, volgw, vold) inside
 #          debian:trixie amd64, against the pt-volfs and mke2fs hosts ship
 #          (libext2fs 1.47.2, built as infra/build-host-binaries.sh builds it).
 #   infra-sh — infra/test/*.test.sh: the deploy scripts, host installers and the
@@ -645,7 +645,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [hosts/host-agent, hosts/invm-agent, hosts/pt-ka, clients/ptfs]
+        module: [hosts/host-agent, hosts/invm-agent, hosts/pt-ka, clients/ptfs, hosts/sharedfs]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -851,7 +851,7 @@ jobs:
               # skip, and pt-volfs refuses to serve as root.
               PT_VOLFS_TEST_HELPER=/tmp/pt-volfs setpriv --reuid=65534 --regid=65534 --clear-groups \
                 go test -count=1 -timeout 18m \
-                ./internal/volimg/ ./internal/volgw/ ./internal/volseq/ ./internal/vold/
+                ./internal/volimg/ ./internal/volgw/ ./internal/vold/
             ' 2>&1 | tee "$RUNNER_TEMP/go-volfs.log"
       - name: upload test log
         if: failure()

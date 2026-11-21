@@ -210,7 +210,7 @@ func TestChunkedCommitReadsBack(t *testing.T) {
 			t.Fatalf("round %d stored nothing", round)
 		}
 		// Nothing went up whole: no format 1 block in the store.
-		for _, blk := range m.ls.Load().base.Blocks {
+		for _, blk := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 			if blk.IsZero() {
 				continue
 			}
@@ -219,7 +219,7 @@ func TestChunkedCommitReadsBack(t *testing.T) {
 			}
 		}
 		// Read the whole image back with L1 empty: every block assembles.
-		for _, s := range m.ls.Load().base.Blocks {
+		for _, s := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 			if !s.IsZero() {
 				m.d.l1.Evict("org", s.String())
 			}
@@ -325,7 +325,7 @@ func TestChunkedPolicyWithoutWriter(t *testing.T) {
 	if _, err := m.commitEpoch(ctx, e); err != nil {
 		t.Fatal(err)
 	}
-	blk := m.ls.Load().base.Blocks[1]
+	blk := m.ls.Load().base.At(1)
 	if ok, _ := ms.Has(ctx, "org", blk.String()); !ok {
 		t.Fatal("a mount without a chunk writer did not store the block whole")
 	}
@@ -361,7 +361,7 @@ func TestSetFormatBetweenCommits(t *testing.T) {
 	}
 	write(BlockSize, BlockSize)
 	commit()
-	whole := m.ls.Load().base.Blocks[1]
+	whole := m.ls.Load().base.At(1)
 	if ok, _ := ms.Has(ctx, "org", whole.String()); !ok || len(ch.reqs) != 0 {
 		t.Fatal("format 1 did not store the block whole")
 	}
@@ -378,11 +378,11 @@ func TestSetFormatBetweenCommits(t *testing.T) {
 		t.Fatalf("the commit after the move did not go through the chunk writer (%d)", len(ch.reqs))
 	}
 	for _, blk := range []int{2, 3} {
-		if _, err := ms.GetRecipe(ctx, "org", m.ls.Load().base.Blocks[blk].String()); err != nil {
+		if _, err := ms.GetRecipe(ctx, "org", m.ls.Load().base.At(int64(blk)).String()); err != nil {
 			t.Fatalf("block %d has no recipe: %v", blk, err)
 		}
 	}
-	for _, s := range m.ls.Load().base.Blocks {
+	for _, s := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 		if !s.IsZero() {
 			m.d.l1.Evict("org", s.String())
 		}

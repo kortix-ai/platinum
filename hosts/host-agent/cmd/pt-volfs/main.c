@@ -35,6 +35,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -2410,7 +2411,48 @@ static int mkfs(int argc, char **argv)
 	args[n++] = "-O";
 	args[n++] = (char *)PT_VOLFS_FEATURES;
 	args[n++] = "-E";
-	args[n++] = "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0";
+	/*
+	 * The image is a fresh sparse file, so it reads as zeros already:
+	 * assume_storage_prezeroed has mke2fs mark the inode tables zeroed
+	 * without writing them, and the image comes out the same. Zeroing them
+	 * (lazy_itable_init=0 alone) made the host allocate ~1.6% of the image
+	 * (the inode tables at -i 16384) as zero extents on its scratch disk:
+	 * 514 GB for a 40 TiB class, which the scratch disk did not have. An
+	 * mke2fs older than 1.47.0 refuses the option and is run without it.
+	 */
+	int eopt = n;
+	args[n++] = "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0,assume_storage_prezeroed=1";
+	/*
+	 * Past 40 TiB (the largest class made with the plain geometry, whose
+	 * images stay as they are) the per-group metadata is what grows with the
+	 * size: a group is 128 MiB of 4 KiB blocks, and each costs the guest's
+	 * kernel ~250 bytes at mount (its descriptor and its allocator state)
+	 * and the image a bitmap block every 16 groups. 10,000 TiB is 82M groups:
+	 * ~20 GB of guest memory to mount, and the descriptors no longer fit in
+	 * one group, so mke2fs spreads them over the whole disk (meta_bg), a
+	 * block every 8 GiB. bigalloc allocates in clusters of 2^k blocks and a
+	 * group is 32768 clusters: the cluster is the smallest that keeps the
+	 * filesystem at 2^18 groups (as a 32 TiB one has) or fewer, so 1,000 TiB
+	 * takes 128 KiB clusters and 10,000 TiB 2 MiB. sparse_super2 keeps two
+	 * backup superblocks instead of one per power of 3, 5 and 7, and flex
+	 * groups of 1024 put the bitmaps of 1024 groups together. A file takes
+	 * a cluster of the filesystem's space at least; what is stored is still
+	 * the 4 KiB blocks written.
+	 */
+	char cluster[32];
+	unsigned long long fsblocks = strtoull(size, NULL, 10) / 4096;
+	if (fsblocks > (40ULL << 40) / 4096) {
+		int k = 0;
+		while ((fsblocks >> 15 >> k) > (1ULL << 18) && k < 16)
+			k++;
+		snprintf(cluster, sizeof(cluster), "%llu", 4096ULL << k);
+		args[n++] = "-O";
+		args[n++] = "64bit,bigalloc,sparse_super2";
+		args[n++] = "-C";
+		args[n++] = cluster;
+		args[n++] = "-G";
+		args[n++] = "1024";
+	}
 	if (uuid) {
 		args[n++] = "-U";
 		args[n++] = (char *)uuid;
@@ -2426,6 +2468,24 @@ static int mkfs(int argc, char **argv)
 		return 1;
 	}
 	close(fd);
+	pid_t pid = fork();
+	if (pid < 0) {
+		perror("pt-volfs mkfs: fork");
+		return 1;
+	}
+	if (pid == 0) {
+		int null = open("/dev/null", O_WRONLY);
+		if (null >= 0)
+			dup2(null, 2); /* an old mke2fs's complaint about the option */
+		execvp("mke2fs", args);
+		execv("/usr/sbin/mke2fs", args);
+		execv("/sbin/mke2fs", args);
+		_exit(127);
+	}
+	int status = 0;
+	if (waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		return 0;
+	args[eopt] = "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0";
 	execvp("mke2fs", args);
 	execv("/usr/sbin/mke2fs", args);
 	execv("/sbin/mke2fs", args);

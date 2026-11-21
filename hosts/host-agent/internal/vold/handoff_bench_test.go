@@ -210,7 +210,7 @@ func benchSeqRead(t *testing.T, m *Mount, n, req int64, qd int) time.Duration {
 	wg.Wait()
 	el := time.Since(t0)
 	for i, b := range blocks {
-		if sum(b) != base.Blocks[i] {
+		if sum(b) != base.At(int64(i)) {
 			bad.Add(1)
 		}
 	}

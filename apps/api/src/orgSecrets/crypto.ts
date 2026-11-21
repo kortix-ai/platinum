@@ -85,7 +85,9 @@ export type SecretEnvelopeV2 = { v: 2; kid: string; n: string; c: string };
 
 // One constant per logical column. Adding a column means adding a member here,
 // never reusing an existing one — that is what closes cross-column paste.
-type SecretPurpose = 'org_secret.value';
+// 'volume_source.keys' is volume_sources.keys_enc (vol/source/keys.ts).
+type SecretPurpose = 'org_secret.value' | 'volume_source.keys';
+const SECRET_PURPOSES: readonly string[] = ['org_secret.value', 'volume_source.keys'];
 
 export type SecretOnEcho = 'block' | 'redact';
 
@@ -378,7 +380,7 @@ export function canonicalHeaders(headers: readonly string[]): string[] {
 }
 
 function assertCtx(ctx: SecretCtx): void {
-  if (ctx.purpose !== 'org_secret.value') {
+  if (!SECRET_PURPOSES.includes(ctx.purpose)) {
     throw new SecretCryptoError(`unknown secret purpose ${JSON.stringify(ctx.purpose)}`);
   }
   if (!ctx.orgId) throw new SecretCryptoError('ctx.orgId is required');

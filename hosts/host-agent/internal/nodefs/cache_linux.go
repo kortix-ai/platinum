@@ -104,3 +104,45 @@ func (h *cacheHold) release() {
 		}
 	})
 }
+
+// A granted lock is a cache barrier too, as on NFS. A program that keeps a
+// file open and coordinates through locks (SQLite: read a page, change it,
+// write it back, under one lock) never reopens it, so the open-time check
+// above never runs, and the FUSE_NOTIFY_INVAL_INODE of another writer's
+// change may come late or, for a change made on another host, not at all.
+// So the host compares the object's stamp when the lock is granted with the
+// stamp when this guest last unlocked it (its own writes under the lock are
+// on the host by then: no writeback cache), and drops the guest's pages
+// before the grant is answered when they differ. The relay delivers that
+// invalidation before the reply (nodefsrelay lockReply).
+type lockCache struct {
+	mu    sync.Mutex
+	stamp stamp
+	valid bool
+}
+
+// unlocking records the object's stamp as this guest lets go of a lock.
+func (l *lockCache) unlocking(fd int) {
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) != nil {
+		return
+	}
+	l.mu.Lock()
+	l.stamp, l.valid = stampOf(&st), settled(&st)
+	l.mu.Unlock()
+}
+
+// granted says whether the guest's pages may be stale now that it holds a
+// lock: the object changed since this guest last unlocked it.
+func (l *lockCache) granted(fd int) bool {
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) != nil {
+		return true
+	}
+	now := stampOf(&st)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	stale := !l.valid || l.stamp != now
+	l.stamp, l.valid = now, settled(&st)
+	return stale
+}

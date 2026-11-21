@@ -100,8 +100,9 @@ func lockSnapLifecycleLogged(sandboxID, what string) func() {
 	start := time.Now()
 	log.Printf("[host-agent] sandbox %s: %s waits for the snapshot lifecycle fence (another stop, upload or restore of this sandbox holds it)", sandboxID, what)
 	acquired := make(chan struct{})
+	every := snapLifecycleWaitLogEvery // read here: a test restores it when it ends
 	go func() {
-		t := time.NewTicker(snapLifecycleWaitLogEvery)
+		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
 			select {

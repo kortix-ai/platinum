@@ -219,6 +219,7 @@ console.log(r.commit_id, r.overwritten);
 | `client.volumes` | |
 |---|---|
 | `open(name)` / `create(name)` | Get or create; create only (`VolumeExistsError` when taken) |
+| `create(name, { source })` / `testSource(source)` | Start from a bucket ([Connect your own bucket](../volumes.md#connect-your-own-bucket)); test a bucket's keys first |
 | `get(nameOrId)` | A `Volume` handle |
 | `list({ limit?, before?, includeTemporary? })` | Await for one page `{ volumes, nextCursor }`, or `for await` every volume |
 | `rename(oldName, newName)` / `delete(nameOrId, { missingOk? })` | Rename, or delete (refused while mounted) |
@@ -238,6 +239,7 @@ console.log(r.commit_id, r.overwritten);
 | `subdir(path)` / `readOnly()` / `optional()` | Mount specs for `volumes` and `attach`; `optional()` sends `required: false` ([Optional mounts](../volumes.md#optional-mounts)) |
 | `mounts()` / `refresh()` / `rename(name)` / `delete()` | Live mounts, re-read, rename, delete |
 | `health({ probe? })` | Why the volume is stuck: `status`, `reason`, `reasons` |
+| `source()` / `connectSource(source)` / `testSource()` / `syncSource(direction?)` / `sourceRuns()` / `disconnectSource()` | The connected bucket: show, connect, test, sync (`import` or `export`), runs, disconnect |
 
 | `sbx.volumes` | |
 |---|---|

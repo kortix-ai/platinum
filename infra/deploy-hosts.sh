@@ -305,6 +305,22 @@ for H in "${HOSTS[@]}"; do
     if [ -s /tmp/pt-staging/dist/pt-volfs ]; then
       sudo install -m 0755 /tmp/pt-staging/dist/pt-volfs /usr/local/bin/pt-volfs
     fi
+    # Shared-volume client: staged here beside PT_SHAREDFS_BIN under a name the
+    # agent never runs, and swapped in only after the agent restart is gated
+    # (below). It must run on this host before it is staged: a binary that
+    # cannot would fail every handover. Identical bytes are not staged.
+    sfs_bin=\$(sudo sed -n 's/^PT_SHAREDFS_BIN=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
+    sfs_bin=\${sfs_bin:-/usr/local/bin/pt-sharedfs}
+    sfs_new=\$(dirname \"\$sfs_bin\")/.pt-sharedfs.new
+    sudo rm -f \"\$sfs_new\"
+    if [ -s /tmp/pt-staging/dist/pt-sharedfs ] && ! sudo cmp -s /tmp/pt-staging/dist/pt-sharedfs \"\$sfs_bin\"; then
+      sudo install -m 0755 /tmp/pt-staging/dist/pt-sharedfs \"\$sfs_new\"
+      if ! sfs_ver=\$(sudo \"\$sfs_new\" version 2>&1); then
+        sudo rm -f \"\$sfs_new\"
+        echo \"    GATE FAIL: the new pt-sharedfs does not run on this host: \$sfs_ver\"; exit 38
+      fi
+      echo \"    pt-sharedfs \$sfs_ver staged; swapped in after the agent gate\"
+    fi
     # The systemd unit ExecStart=/usr/local/bin/host-agent — must refresh
     # in lockstep with the source tree under /opt/platinum, otherwise the
     # running daemon stays on an older build (silent drift) while every
@@ -928,6 +944,34 @@ for H in "${HOSTS[@]}"; do
       fi
       echo \"    secret capability stability gate: secretsV=2 survived a full anti-spoof reconciliation\"
       echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed \$carrier_rule_count drop rules; \$carrier_post_ch CH proc(s) intact\"
+    fi
+    # Swap the staged shared-volume client in, by rename: the agent compares
+    # the bytes at PT_SHAREDFS_BIN with what each running client runs, and on
+    # a change hands each volume over to a client of the new binary in the
+    # volume's other slot while its sandboxes keep using it
+    # (sharedfs_handover.go). It does this after the restarts above, so the
+    # agent handing over is the new one. Running clients keep their old inode;
+    # nothing here stops one. A handover that fails leaves the old client
+    # serving and is retried by the agent, so it never fails the roll.
+    if sudo test -s \"\$sfs_new\"; then
+      sfs_epoch=\$(date +%s)
+      sfs_clients=\$(pgrep -xc pt-sharedfs 2>/dev/null || true)
+      sudo mv -f \"\$sfs_new\" \"\$sfs_bin\"
+      echo \"    pt-sharedfs: \$sfs_bin replaced; \${sfs_clients:-0} running client(s) hand over to it\"
+      if [ \"\${sfs_clients:-0}\" -gt 0 ]; then
+        for i in \$(seq 1 \${PT_SHAREDFS_HANDOVER_WAIT_SECONDS:-60}); do
+          sfs_log=\$(journalctl -u platinum-host-agent --since \"@\$sfs_epoch\" --no-pager 2>/dev/null | grep 'sharedfs: handover of ' || true)
+          sfs_done=\$(printf '%s\n' \"\$sfs_log\" | grep -c ' serves; moved ' || true)
+          [ \"\$sfs_done\" -ge \"\$sfs_clients\" ] && break
+          sleep 1
+        done
+        sfs_failed=\$(printf '%s\n' \"\$sfs_log\" | grep -v ' serves; moved \| waits: \| taking over ' | grep -c . || true)
+        echo \"    pt-sharedfs handover: \$sfs_done of \$sfs_clients volume(s) moved to the new client\"
+        if [ \"\$sfs_failed\" -gt 0 ]; then
+          printf '%s\n' \"\$sfs_log\" | grep -v ' serves; moved \| waits: \| taking over ' | tail -5 | sed 's/^/      /'
+          echo \"    WARN: \$sfs_failed handover(s) failed; those volumes keep their old client (retried by the agent)\"
+        fi
+      fi
     fi
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
   " || abort "$H failed health gate (ssh/gate exit non-zero)"

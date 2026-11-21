@@ -19,6 +19,8 @@ class WorkerDetectorTests(unittest.TestCase):
         with patch.object(workers, "owned_name", return_value="owned-worker"):
             self.probe = workers.WorkerLifecycle(self.ctx)
         p = self.probe
+        self.fresh_credential = {"worker": p.name, "endpoint": "http://127.0.0.1:1/v1/worker-storage",
+                                 "access_key_id": "PTW1FRESH", "secret_access_key": "s", "region": "platinum"}
         self.version = workers.version_of(workers.bundle(p.name, "A"))
         entry = {"data": workers.bundle(p.name, "A"), "manifest": workers.manifest(p.name, "A"),
                  "prefix": f"deploy/{p.name}/{self.version}"}
@@ -127,7 +129,7 @@ class WorkerDetectorTests(unittest.TestCase):
         p.pending_upload = self.version
         p.storage = Mock(return_value=(404, b"missing", 1))
         p.request = Mock(return_value=(200, {"name": p.name, "deleted_objects": 1}, 1))
-        p.api = Mock(side_effect=[{"code": "not_found"}, {"code": "not_found"}, {"workers": []}])
+        p.api = Mock(side_effect=[{"code": "not_found"}, {"code": "not_found"}, {"workers": []}, self.fresh_credential])
         p.objects = Mock(return_value=set())
         with self.assertRaisesRegex(core.Fail, "late storage writes unproven"):
             p.cleanup()
@@ -137,11 +139,14 @@ class WorkerDetectorTests(unittest.TestCase):
         p = self.probe
         p.pending_upload = self.version
         p.request = Mock(return_value=(200, {"name": p.name, "deleted_objects": 3}, 1))
-        p.api = Mock(side_effect=[{"code": "not_found"}, {"code": "not_found"}, {"workers": []}])
+        p.api = Mock(side_effect=[{"code": "not_found"}, {"code": "not_found"}, {"workers": []}, self.fresh_credential])
         p.objects = Mock(return_value=set())
         p.cleanup()
         self.assertTrue(self.ctx.metrics["worker_cleanup_verified"])
         self.assertNotIn("worker_lifecycle_verified", self.ctx.metrics)
+        # The delete revoked the credential minted before it: the residue LIST uses one minted after.
+        self.assertEqual(p.api.call_args_list[-1].args[:3], ("POST", p.path + "/storage-credentials", 201))
+        self.assertIs(p.credential, self.fresh_credential)
 
     def test_cleanup_requests_retry_a_refusal_for_now_and_measured_ones_never_do(self):
         p = self.probe
@@ -156,7 +161,7 @@ class WorkerDetectorTests(unittest.TestCase):
     def test_cleanup_refusal_or_independent_residue_is_not_verified(self):
         p = self.probe
         p.request = Mock(return_value=(409, {"code": "worker_has_cells"}, 1))
-        p.api = Mock(side_effect=[{"code": "not_found"}, {"code": "not_found"}, {"workers": []}])
+        p.api = Mock(side_effect=[{"code": "not_found"}, {"code": "not_found"}, {"workers": []}, self.fresh_credential])
         p.objects = Mock(return_value={"deploy/current.json"})
         with self.assertRaisesRegex(core.Fail, "delete HTTP 409.*storage remains"):
             p.cleanup()

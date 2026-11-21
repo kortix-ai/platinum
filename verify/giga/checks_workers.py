@@ -285,6 +285,9 @@ class WorkerLifecycle:
             rows = self.api("GET", "/v1/workers", 200, cleanup=True).get("workers")
             if not isinstance(rows, list) or any(w.get("name") == self.name for w in rows):
                 raise Fail("owned Worker remains enumerated")
+            # Read what the delete left with a credential minted after it: deleting a Worker is to revoke
+            # the credentials minted before it (#3660), so the old one may be refused here.
+            self.credential = self.api("POST", self.path + "/storage-credentials", 201, cleanup=True, body={"ttl_seconds": 600})
             if self.objects(cleanup=True):
                 raise Fail("owned Worker storage remains")
             if uncertain:
@@ -387,9 +390,19 @@ def unfinished_upload_deleted(ctx):
             raise Fail(f"DELETE {path} of a folder holding only an unfinished upload: HTTP {code}, expected 200: {d}")
         if not isinstance(d.get("aborted_uploads"), int) or d["aborted_uploads"] < 1:
             raise Fail(f"DELETE {path}: aborted_uploads {d.get('aborted_uploads')!r}, expected >= 1; the upload's parts stay in the bucket")
-        # The upload is gone at the store. The credential names the Worker, not the folder's contents,
-        # so it still signs; a 403 here would prove nothing about the upload.
+        # The credential that started the upload may be revoked by the delete (#3660): 403 AccessDenied
+        # then, NoSuchUpload before that change. Either way, one minted after the delete asks the store,
+        # and the upload must be gone there.
         code, b, _ = s3("GET", {"uploadId": upload})
+        if not (code == 404 or (code == 403 and "AccessDenied" in text(b))):
+            raise Fail(f"ListParts with the credential minted before the delete: HTTP {code}, expected 404 NoSuchUpload or 403 AccessDenied: {text(b)[:200]}")
+        code, cred2, _ = ctx.req("POST", path + "/storage-credentials", {"ttl_seconds": 600}, retry_503=False)
+        if code != 201 or not isinstance(cred2, dict):
+            raise Fail(f"Worker storage credential after the delete: HTTP {code}")
+        url = obj + "?" + urllib.parse.urlencode({"uploadId": upload})
+        u = urllib.parse.urlsplit(url)
+        code, b, _ = ctx.req("GET", u.path + "?" + u.query, base_url=f"{u.scheme}://{u.netloc}", raw=True,
+                             headers=signed_headers("GET", url, cred2), retry_503=False)
         if code != 404:
             raise Fail(f"ListParts after the delete: HTTP {code}, expected 404 NoSuchUpload: {text(b)[:200]}")
     finally:
@@ -397,6 +410,59 @@ def unfinished_upload_deleted(ctx):
             if upload:
                 s3("DELETE", {"uploadId": upload})  # leave no part behind on a server without the fix
             ctx.req("DELETE", path, retry_429=True, retry_503=True)
+
+
+@check("workers.credential_dies_with_worker", "workers")
+def credential_dies_with_worker(ctx):
+    """Deleting a Worker revokes the storage credentials minted for it before the delete. They are
+    stateless and live up to 12 h, so before 2026-11-21 one minted before DELETE /v1/workers/:name
+    (a deploy secret in CI, say) kept reading and writing that name's folder and re-created what the
+    delete had erased. Through the API-issued credential: PUT an object, DELETE the Worker -> 200, then
+    the old credential's PUT and GET -> 403 AccessDenied; a credential minted after the delete lists
+    an empty folder (the refused PUT wrote nothing) and can store into the Worker of that name again."""
+    mutating(ctx)
+    require_workers(ctx)
+    name = owned_name(ctx.run_id)
+    path = f"/v1/workers/{name}"
+
+    def mint():
+        code, cred, _ = ctx.req("POST", path + "/storage-credentials", {"ttl_seconds": 600}, retry_503=False)
+        if code != 201 or not isinstance(cred, dict) or not isinstance(cred.get("endpoint"), str):
+            raise Fail(f"Worker storage credential: HTTP {code}")
+        return cred
+
+    def s3(cred, method, key, query=None, data=None):
+        url = f"{cred['endpoint'].rstrip('/')}/{name}" + (f"/{key}" if key else "")
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        u = urllib.parse.urlsplit(url)
+        return ctx.req(method, u.path + (("?" + u.query) if u.query else ""), base_url=f"{u.scheme}://{u.netloc}",
+                       raw=True, headers=signed_headers(method, url, cred), data=data, retry_503=False)
+
+    def text(b):
+        return b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else str(b)
+
+    try:
+        old = mint()
+        code, b, _ = s3(old, "PUT", "giga/before.txt", data=b"before")
+        if code != 200:
+            raise Fail(f"PUT through the Worker storage gateway: HTTP {code}: {text(b)[:200]}")
+        code, d, _ = ctx.req("DELETE", path, retry_503=False)
+        if code != 200 or not isinstance(d, dict) or d.get("deleted_objects", 0) < 1:
+            raise Fail(f"DELETE {path}: HTTP {code}: {d}")
+        for method, key, data in (("PUT", "giga/after.txt", b"written behind the delete"), ("GET", "giga/before.txt", None)):
+            code, b, _ = s3(old, method, key, data=data)
+            if code != 403 or "AccessDenied" not in text(b):
+                raise Fail(f"{method} {key} with the credential minted before the delete: HTTP {code}, expected 403 AccessDenied: {text(b)[:200]}")
+        new = mint()
+        code, b, _ = s3(new, "GET", "", {"list-type": "2"})
+        if code != 200 or "<Key>" in text(b):
+            raise Fail(f"LIST with a credential minted after the delete: HTTP {code}, expected an empty folder: {text(b)[:300]}")
+        code, b, _ = s3(new, "PUT", "giga/again.txt", data=b"again")
+        if code != 200:
+            raise Fail(f"PUT with a credential minted after the delete: HTTP {code}: {text(b)[:200]}")
+    finally:
+        ctx.req("DELETE", path, retry_429=True, retry_503=True)
 
 
 @check("workers.storage_subresource_refused", "workers")

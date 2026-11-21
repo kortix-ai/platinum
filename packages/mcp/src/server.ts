@@ -1919,17 +1919,21 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canVolumeRegister('manage')) server.registerTool('volume_create', {
     title: 'Create volume',
-    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. ' + VOLUME_SYNC_NOTE,
+    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. A volume is sharedfs unless type is block: '
+      + 'a sharedfs volume is one live file system every mount reads and writes at once, with no commits; a block volume gives each mount '
+      + 'its own copy, shared by commits, with history, tags and fork. sync_mode applies to block volumes only. ' + VOLUME_SYNC_NOTE,
     inputSchema: {
       name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
-      sync_mode: z.enum(['drive', 'git']).optional().describe('drive (default): mounts sync on their own. git: mounts change only on commit and pull.'),
+      type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs (default): one live file system, no commits. block: a copy per mount, shared by commits.'),
+      sync_mode: z.enum(['drive', 'git']).optional().describe('Block volumes only. drive (default): mounts sync on their own. git: mounts change only on commit and pull. Ignored where one sync mode is on for the organization (the volume is drive).'),
     },
-    outputSchema: { id: z.string(), name: z.string(), sync_mode: z.string() },
+    outputSchema: { id: z.string(), name: z.string(), type: z.string(), sync_mode: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, sync_mode }) => {
+  }, async ({ name, type, sync_mode }) => {
     try {
-      const v = await client.volumes.create(name, sync_mode ? { syncMode: sync_mode } : undefined);
-      return { content: [text(`created volume ${v.name} (${v.id}, ${v.syncMode} mode)`)], structuredContent: { id: v.id, name: v.name, sync_mode: v.syncMode } };
+      const v = await client.volumes.create(name, { ...(type ? { type } : {}), ...(sync_mode ? { syncMode: sync_mode } : {}) });
+      const how = v.type === 'block' ? `block, ${v.syncMode} mode` : v.type;
+      return { content: [text(`created volume ${v.name} (${v.id}, ${how})`)], structuredContent: { id: v.id, name: v.name, type: v.type, sync_mode: v.syncMode } };
     } catch (e) { return errResult(e); }
   });
 

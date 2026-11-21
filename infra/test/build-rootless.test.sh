@@ -165,8 +165,10 @@ launch() {  # [VAR=value ...] -- <launcher args...>
     PT_ROOTLESS_CGROUP_PARENT="$T/l/no-slice" "${envs[@]}" sh "$LAUNCH" "$@"
 }
 rm -f "$T/l/log"
-( cd "$T" && launch -- --cgroup "$T/l/cg" build --network=host -t aec-build/x:1 -f /ctx/Dockerfile /ctx ) > "$T/l/out" 2>&1
+( cd "$T" && launch -- --cgroup "$T/l/cg" --cache-scope 0123456789abcdef build --network=host -t aec-build/x:1 -f /ctx/Dockerfile /ctx ) > "$T/l/out" 2>&1
 rc=$?
+# The build's own cache dir first (infra/test/build-cache-scope.test.sh), then podman.
+got=$(awk '/^>>> setpriv/{n++} n==2' "$T/l/log" 2>/dev/null | sed '1s/procs=[0-9][0-9]*$/procs=PID/')
 want=">>> setpriv cwd=/ procs=PID
 --reuid=pt-builder
 --regid=pt-builder
@@ -175,7 +177,7 @@ want=">>> setpriv cwd=/ procs=PID
 --
 env
 XDG_RUNTIME_DIR=/run/pt-builder
-TMPDIR=/var/lib/pt-builder/tmp
+TMPDIR=/var/lib/pt-builder/tmp/s-0123456789abcdef
 CONTAINERS_CONF=$T/l/etc/pt-builder/containers.conf
 CONTAINERS_STORAGE_CONF=$T/l/etc/pt-builder/storage.conf
 podman
@@ -186,7 +188,6 @@ aec-build/x:1
 -f
 /ctx/Dockerfile
 /ctx"
-got=$(sed '1s/procs=[0-9][0-9]*$/procs=PID/' "$T/l/log" 2>/dev/null)
 if [ "$rc" = 0 ] && [ "$got" = "$want" ]; then pass "the launcher enters the cgroup, then setpriv's to pt-builder (no PAM, no no-new-privs) with the store's config"
 else bad "launcher argv (rc=$rc): $(tr '\n' ' ' < "$T/l/log" 2>/dev/null) $(cat "$T/l/out")"; fi
 grep -q -- '--no-new-privs' "$T/l/log" 2>/dev/null && bad "no-new-privs would block newuidmap"
@@ -209,23 +210,24 @@ fi
 # build's own leaf empties when the build ends; with one alive it goes straight in.
 mkdir -p "$T/l/slice2" "$T/l/run/libpod/tmp"; rm -f "$T/l/log"
 launch PT_ROOTLESS_CGROUP_PARENT="$T/l/slice2" PT_ROOTLESS_RUNDIR="$T/l/run" CG="$T/l/slice2/r-1-1" -- \
-  --cgroup "$T/l/slice2/r-1-1" build /ctx > /dev/null 2>&1
+  --cgroup "$T/l/slice2/r-1-1" --cache-scope 0123456789abcdef build /ctx > /dev/null 2>&1
+# Records: the build's cache dir, the pause pre-start, the build.
 recs=$(grep -c '^>>> setpriv' "$T/l/log" 2>/dev/null)
-first=$(awk '/^>>> setpriv/{n++} n==1' "$T/l/log" | tail -2 | tr '\n' ' ')
-second=$(awk '/^>>> setpriv/{n++} n==2' "$T/l/log" | head -1)
-if [ "$recs" = 2 ] && [ "$first" = "unshare true " ] && [ "$(cat "$T/l/slice2/rootless/cgroup.procs" 2>/dev/null)" = 0 ] \
+first=$(awk '/^>>> setpriv/{n++} n==2' "$T/l/log" | tail -2 | tr '\n' ' ')
+second=$(awk '/^>>> setpriv/{n++} n==3' "$T/l/log" | head -1)
+if [ "$recs" = 3 ] && [ "$first" = "unshare true " ] && [ "$(cat "$T/l/slice2/rootless/cgroup.procs" 2>/dev/null)" = 0 ] \
    && echo "$second" | grep -qE 'procs=[0-9]+$'; then
   pass "no pause process: 'podman unshare true' starts one in <slice>/rootless, then the build enters its own leaf"
 else bad "pause pre-start: recs=$recs first='$first' second='$second' shared=$(cat "$T/l/slice2/rootless/cgroup.procs" 2>/dev/null)"; fi
 echo $$ > "$T/l/run/libpod/tmp/pause.pid"; rm -f "$T/l/log"
 launch PT_ROOTLESS_CGROUP_PARENT="$T/l/slice2" PT_ROOTLESS_RUNDIR="$T/l/run" CG="$T/l/slice2/r-1-2" -- \
-  --cgroup "$T/l/slice2/r-1-2" build /ctx > /dev/null 2>&1
-[ "$(grep -c '^>>> setpriv' "$T/l/log" 2>/dev/null)" = 1 ] && pass "a live pause process is reused: one podman, no pre-start" \
+  --cgroup "$T/l/slice2/r-1-2" --cache-scope 0123456789abcdef build /ctx > /dev/null 2>&1
+[ "$(grep -c '^>>> setpriv' "$T/l/log" 2>/dev/null)" = 2 ] && pass "a live pause process is reused: the cache dir, one podman, no pre-start" \
   || bad "live pause: $(tr '\n' ' ' < "$T/l/log" 2>/dev/null)"
 refuse() {  # <label> <env...>
   local label=$1; shift
   rm -f "$T/l/log"
-  launch "$@" -- build /ctx > "$T/l/out" 2>&1
+  launch "$@" -- --cache-scope 0123456789abcdef build /ctx > "$T/l/out" 2>&1
   local rc=$?
   if [ "$rc" = 125 ] && [ ! -e "$T/l/log" ] && grep -q 'Refusing to build as root' "$T/l/out"; then pass "refuses (125, podman never runs): $label"
   else bad "$label: rc=$rc ran=$([ -e "$T/l/log" ] && echo yes || echo no) $(cat "$T/l/out")"; fi
@@ -246,8 +248,8 @@ call=$(grep -n 'as_builder' "$LAUNCH" | grep -v 'as_builder() {' | head -1 | cut
 [ -n "$chk" ] && [ -n "$call" ] && [ "$chk" -lt "$call" ] && pass "refuses before the drop when newuidmap/newgidmap are missing (uidmap is a podman Recommends)" || bad "no newuidmap check before the first as_builder call (check=$chk call=$call)"
 grep -q 'aardvark-dns uidmap' scripts/host-install.sh && pass "host-install.sh installs uidmap explicitly (podman goes in --no-install-recommends)" || bad "host-install.sh does not install uidmap"
 : > "$T/l/cgfile"
-rm -f "$T/l/log"; launch -- --cgroup "$T/l/cgfile/x" build /ctx > "$T/l/out" 2>&1; rc=$?
-[ "$rc" = 125 ] && [ ! -e "$T/l/log" ] && pass "refuses (125) when it cannot enter the guard cgroup" || bad "cgroup failure: rc=$rc $(cat "$T/l/out")"
+rm -f "$T/l/log"; launch -- --cgroup "$T/l/cgfile/x" --cache-scope 0123456789abcdef build /ctx > "$T/l/out" 2>&1; rc=$?
+[ "$rc" = 125 ] && ! grep -q '^podman$' "$T/l/log" 2>/dev/null && pass "refuses (125) when it cannot enter the guard cgroup" || bad "cgroup failure: rc=$rc $(cat "$T/l/out")"
 
 # --- 4. the wrapper ------------------------------------------------------------
 # Every podman command line goes through _podman (comments and log text aside).

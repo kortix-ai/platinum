@@ -31,7 +31,7 @@ const actor = `mounted_identity_actor_${process.pid}`;
 let volume = '';
 const fp = 'b'.repeat(64);
 const templateName = `mounted-identity-${process.pid}`;
-const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED, K.VOL_NODE_SHARE];
+const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED];
 let saved: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role, orgId: org, scopes: undefined, apiKeyId: actor }); await next(); });
@@ -91,7 +91,7 @@ beforeAll(async () => {
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volume}`;
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
   await setConfig(K.ORG_OVERRIDES, { ...(saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000 } }, 'key-overlap-test');
-  for (const key of keys.filter((k) => k !== K.ORG_OVERRIDES)) await setConfig(key, key !== K.BILLING_ENFORCED && key !== K.VOL_NODE_SHARE, 'key-overlap-test');
+  for (const key of keys.filter((k) => k !== K.ORG_OVERRIDES)) await setConfig(key, key !== K.BILLING_ENFORCED, 'key-overlap-test');
 });
 afterAll(async () => {
   if (!DB_READY) return pg.end();

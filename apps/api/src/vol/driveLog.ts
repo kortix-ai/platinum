@@ -45,46 +45,28 @@
 // host from before then would look the absolute path up as it is: a row it
 // needs that commit for is not served to it (its cursor still moves past).
 //
-// Node replicas (P2). A volume's node replica (vol/nodeReplicas.ts) writes
-// and reads the log as one writable whole-volume drive mount, under its
-// replica id. With volNodeShareXnode on for the org and its host at
-// VOL_V_REPLICA_SYNC it also receives volume.logapply (with replicaId and
-// epoch; its host applies the entries into the replica's host filesystem),
-// so the participants are nodes, not sandboxes: the node attachments behind a
-// replica are never sent one.
+// Fencing. An append carries the generation its host holds (hosts from
+// VOL_V_REPLICA_SYNC on). It is checked inside the append's transaction,
+// with the mount row locked against a re-point: an append from a generation
+// that is no longer the writer (a mount re-pointed to a newer generation) is
+// 409 mount_fenced, and its entries never reach the log.
 //
-// Fencing. An append carries the generation its host holds (a replica's
-// epoch; hosts from VOL_V_REPLICA_SYNC on). It is checked inside the append's
-// transaction, with the mount or replica row locked against a re-point: an
-// append from a generation that is no longer the writer (a replica closed or
-// reopened, a mount re-pointed to a newer generation) is 409 mount_fenced,
-// and its entries never reach the log. A replica host at that vol_v must name
-// its epoch.
-//
-// The sequencer stream (P3, vol/seqStream.ts). A node replica of a streaming
-// volume hands each closed small-file change over as it happens, before any
-// commit: a stream row, with no commit (commit_id ''), under a version the
-// replica made for it, ordered and checked here exactly like an append's
-// entries. Its writer's commit later appends the same change again under the
-// commit's version. When that commit row's bytes and metadata are exactly the
-// stream row the writer appended last at the path, the two are one version:
-// the commit row is based on the stream row (base_vid = its vid) and names it
-// (stream_vid), so a receiver that applied the stream row only relabels it,
-// and a later change based on either version is not a race. A stream row
-// whose inline bytes were compacted away is never served: there is no commit
-// to read it from.
+// Stream rows. Rows with no commit (commit_id '') and the stream_vid link
+// came from a retired stream of node replicas; none are written any more. A
+// receiver still reads any the log holds by the same rules: one whose inline
+// bytes were compacted away is never served.
 
 import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
-import { volumeDriveLog, volumeMounts, volumeNodeReplicas, volumes } from '../db/schema';
-import { volNodeShareXnode, volSeqStream } from '../config';
+import { volumeDriveLog, volumeMounts, volumes } from '../db/schema';
 import { enqueueHostCommand, policyFor } from '../hostCommandPolicy';
 import { startQuery } from '../db/startQuery';
 import { ulid } from 'ulid';
 import { wakeHost } from '../commandWake';
 import { commitById } from './commits';
+import { isImageSize } from './format';
 import { hostVolV } from './fastack';
-import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_INLINE, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_DRIVE_LOG_VIEW, VOL_V_REPLICA_SYNC, VOL_V_SEQ_STREAM } from './meta';
+import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_INLINE, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_DRIVE_LOG_VIEW } from './meta';
 import { normalizeVolPath, VolPathError } from './paths';
 import type { HostReply } from './hostApi';
 
@@ -138,7 +120,7 @@ export type DriveLogEntryIn = {
   /** put/mkdir that a receiver applies from the entry alone; data: a put's bytes. */
   inline?: InlineMeta; data?: Uint8Array;
   /**
-   * Stream entries only (vol/seqStream.ts): the writer could not tell which
+   * Stream entries only (retired): the writer could not tell which
    * version it changed. Such an entry races any other writer's served entry
    * at its paths, whatever version that left.
    */
@@ -207,7 +189,7 @@ export function parseAppend(body: any, prefix = ''): { commit: DriveLogCommit; e
     return 'commit needs commitId, imageSha and indexSha';
   }
   const sizeBytes = Number(c.sizeBytes ?? 0);
-  if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) return 'commit.sizeBytes must be a non-negative integer';
+  if (!(Number.isSafeInteger(sizeBytes) || isImageSize(sizeBytes)) || sizeBytes < 0) return 'commit.sizeBytes must be a non-negative integer';
   if (!Array.isArray(body.entries)) return 'entries must be an array';
   if (body.entries.length > DRIVE_LOG_MAX_ENTRIES) return `at most ${DRIVE_LOG_MAX_ENTRIES} entries`;
   const entries: DriveLogEntryIn[] = [];
@@ -388,62 +370,39 @@ export function planAppend(args: {
 }
 
 async function ownMount(hostId: string, mountId: string) {
-  if (mountId.startsWith('vnr_')) return ownReplica(hostId, mountId);
   const [row] = await db.select({ m: volumeMounts, v: volumes }).from(volumeMounts).innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
     .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.hostId, hostId))).limit(1);
   return row ?? null;
 }
 
-/**
- * A node replica (vol/nodeReplicas.ts) appends and reads the log like a
- * writable whole-volume drive mount: its row stands in for one.
- */
-async function ownReplica(hostId: string, replicaId: string) {
-  const [row] = await db.select({ r: volumeNodeReplicas, v: volumes }).from(volumeNodeReplicas).innerJoin(volumes, eq(volumes.id, volumeNodeReplicas.volumeId))
-    .where(and(eq(volumeNodeReplicas.id, replicaId), eq(volumeNodeReplicas.hostId, hostId))).limit(1);
-  if (!row) return null;
-  return { m: { id: row.r.id, readOnly: false, subPath: '', mountPath: '', unmountedAt: row.r.closedAt }, v: row.v };
-}
-
-/** An append's generation: a positive integer, else null (a host before VOL_V_REPLICA_SYNC sends none). */
+/** An append's generation: a positive integer, else null (an older host sends none). */
 export function appendGeneration(body: unknown): number | null {
   const g = (body as any)?.generation;
   return Number.isSafeInteger(g) && g > 0 ? g : null;
 }
 
 /** The writer's row as an append's fence reads it. */
-type FenceRow = { replica: boolean; generation: number; closed: boolean };
+type FenceRow = { generation: number; closed: boolean };
 
 /**
- * The fence of one append, pure. A replica must be live and at the append's
- * epoch, which a host from VOL_V_REPLICA_SYNC on must name; a mount must not
- * have moved to a newer generation than the append names. Null: the append
- * goes ahead; else why it is fenced.
+ * The fence of one append, pure. The mount must not have moved to a newer
+ * generation than the append names. Null: the append goes ahead; else why it
+ * is fenced.
  */
-export function fenceDecision(w: FenceRow | null, gen: number | null, hostVolV: number): string | null {
+export function fenceDecision(w: FenceRow | null, gen: number | null): string | null {
   if (!w) return 'the mount is gone';
-  if (w.replica) {
-    if (w.closed) return 'the replica was closed';
-    if (gen === null) return hostVolV >= VOL_V_REPLICA_SYNC ? 'the append names no epoch' : null;
-    return gen === w.generation ? null : `epoch ${gen} is not ${w.generation}`;
-  }
   if (gen === null) return null;
   return gen >= w.generation ? null : `generation ${gen} is older than ${w.generation}`;
 }
 
 /**
  * The writer's row, read in the append's transaction and locked FOR SHARE: a
- * re-point of it (a replica's reopen at the next epoch, a mount's next
- * generation) waits for the append to commit, and an append after that sees
+ * re-point of it (the mount's next generation) waits for the append to commit, and an append after that sees
  * the new generation.
  */
 export async function lockedWriter(tx: Tx, mountId: string): Promise<FenceRow | null> {
-  if (mountId.startsWith('vnr_')) {
-    const [r] = await tx.execute(sql`SELECT epoch, closed_at FROM volume_node_replicas WHERE id = ${mountId} FOR SHARE`) as any[];
-    return r ? { replica: true, generation: Number(r.epoch), closed: r.closed_at != null } : null;
-  }
   const [m] = await tx.execute(sql`SELECT generation, unmounted_at FROM volume_mounts WHERE id = ${mountId} FOR SHARE`) as any[];
-  return m ? { replica: false, generation: Number(m.generation), closed: m.unmounted_at != null } : null;
+  return m ? { generation: Number(m.generation), closed: m.unmounted_at != null } : null;
 }
 
 export class Fenced {
@@ -512,7 +471,7 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
       maxSeq(v.id, tx),
       servedAt(tx, v.id, paths, dirs),
     ]);
-    const why = fenceDecision(writer, gen, volV);
+    const why = fenceDecision(writer, gen);
     if (why) return new Fenced(why);
     const existing = new Map<string, number>();
     for (const r of existingRows) existing.set(r.opId, Number(r.seq));
@@ -533,14 +492,14 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
     return { seqs: plan.seqs, last: Math.max(top, ...plan.seqs), from: fresh.length ? fresh[0].seq : 0 };
   });
   if (res instanceof Fenced) {
-    return { status: 409, body: { error: `this ${mountId.startsWith('vnr_') ? 'replica' : 'mount'} generation is no longer the writer: ${res.why}`, code: 'mount_fenced' } };
+    return { status: 409, body: { error: `this mount generation is no longer the writer: ${res.why}`, code: 'mount_fenced' } };
   }
   if (res.from) void fanOutLogApply(v.id, mountId, res.from);
   return ok({ enabled: true, seqs: res.seqs, last: res.last });
 }
 
 /**
- * What a mount's (or node replica's) append needs before anything is read,
+ * What a mount's append needs before anything is read,
  * as its last full append found it: its volume, the volume's org and the
  * mount's subdir. None of them changes for a mount id; the one-round-trip
  * append checks them again in its statement.
@@ -576,7 +535,7 @@ const LOG_APPLY_INLINE_MAX_BYTES = 256 << 10;
 export const LOG_APPLY_INLINE_TOTAL_MAX = 4 << 20;
 
 /**
- * One append in one round trip (vol/seqStream.ts sequenceFresh, for a
+ * One append in one round trip (for a
  * commit's entries): taken when its plan is known before anything is read.
  * Every entry the log does not have yet gets the next seq, in order, and none
  * is contested: no other writer has a served row at an entry's paths or
@@ -590,7 +549,7 @@ export const LOG_APPLY_INLINE_TOTAL_MAX = 4 << 20;
  * together. The statement runs once the lock is held and writes only when
  * every check of the full path holds as well: the mount on this host, live,
  * writable, at the subdir and volume remembered, not exclusive or the root
- * disk, at or past its generation (a replica: live at its epoch); a drive
+ * disk, at or past its generation; a drive
  * volume; the host at the log's vol_v (the subdir one for a subdir); the
  * commit recorded on this volume with this image and index, or not recorded
  * and every entry self-contained; and no stream row at an entry's path for
@@ -601,9 +560,7 @@ async function appendFresh(hostId: string, mountId: string, body: unknown, facts
   const parsed = parseAppend(body, facts.subPath);
   if (typeof parsed === 'string' || parsed instanceof AppendTooLarge || !parsed.entries.length) return null;
   const { commit, entries } = parsed;
-  const replica = mountId.startsWith('vnr_');
   const gen = appendGeneration(body);
-  if (replica && (gen === null || facts.subPath)) return null;
   const opIds = entries.map((e) => `${commit.commitId}:${e.path}`);
   if (new Set(opIds).size !== opIds.length) return null;
   const own = [...new Set(entries.flatMap(entryPaths))];
@@ -628,24 +585,16 @@ async function appendFresh(hostId: string, mountId: string, body: unknown, facts
           SELECT m.id FROM volume_mounts m
             JOIN volumes v ON v.id = m.volume_id
             JOIN hosts h ON h.id = m.host_id
-           WHERE NOT ${replica}::boolean AND m.id = ${mountId} AND m.host_id = ${hostId} AND m.volume_id = ${vol}
+           WHERE m.id = ${mountId} AND m.host_id = ${hostId} AND m.volume_id = ${vol}
              AND m.unmounted_at IS NULL AND NOT m.read_only AND m.mount_path <> '/' AND NOT m.exclusive AND m.sub_path = ${facts.subPath}
              AND (${gen}::int IS NULL OR ${gen}::int >= m.generation)
              AND v.org_id = ${facts.orgId} AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
              AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V} AND (m.sub_path = '' OR h.vol_v >= ${VOL_V_DRIVE_LOG_SUBDIR})
              FOR SHARE OF m),
-        wr AS (
-          SELECT r.id FROM volume_node_replicas r
-            JOIN volumes v ON v.id = r.volume_id
-            JOIN hosts h ON h.id = r.host_id
-           WHERE ${replica}::boolean AND r.id = ${mountId} AND r.host_id = ${hostId} AND r.volume_id = ${vol}
-             AND r.closed_at IS NULL AND r.epoch = ${gen}::int
-             AND v.org_id = ${facts.orgId} AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
-             FOR SHARE OF r),
         cm AS (SELECT volume_id, image_sha, index_sha FROM volume_commits WHERE id = ${commit.commitId}),
         ex AS (SELECT op_id, seq FROM volume_drive_log WHERE volume_id = ${vol} AND op_id = ANY(${sql.param(opIds)}::text[])),
         top AS (SELECT coalesce(max(seq), 0)::bigint AS s FROM volume_drive_log WHERE volume_id = ${vol}),
-        ok AS (SELECT (EXISTS (SELECT 1 FROM wm) OR EXISTS (SELECT 1 FROM wr))
+        ok AS (SELECT EXISTS (SELECT 1 FROM wm)
           AND CASE WHEN EXISTS (SELECT 1 FROM cm)
                    THEN (SELECT cm.volume_id = ${vol} AND cm.image_sha = ${commit.imageSha} AND cm.index_sha IS NOT DISTINCT FROM ${commit.indexSha} FROM cm)
                    ELSE ${entries.every(selfContained)}::boolean END
@@ -686,7 +635,7 @@ async function appendFresh(hostId: string, mountId: string, body: unknown, facts
     });
     [r] = await q;
   } catch (e: any) {
-    // As sequenceFresh: a failed statement wrote nothing; an answer lost after
+    // A failed statement wrote nothing; an answer lost after
     // COMMIT left rows the full path finds by their op ids.
     console.warn(`[vol] one-round-trip drive log append of ${mountId}: ${e?.message ?? e}`);
     return null;
@@ -766,7 +715,7 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
           FROM volume_commits c
          WHERE ${commitId} <> '' AND c.id = ${commitId} AND c.volume_id = ${volumeId}),
       tm AS (
-        SELECT m.id, m.sandbox_id, m.host_id, h.vol_v, 0 AS epoch, NULL::bigint AS applied_seq, false AS replica,
+        SELECT m.id, m.sandbox_id, m.host_id, h.vol_v,
                EXISTS (SELECT 1 FROM host_commands c
                         WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'in_progress'
                           AND c.payload->>'mountId' = m.id) AS busy,
@@ -779,7 +728,7 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
          WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId}
            AND m.unmounted_at IS NULL AND m.state = 'mounted'
            AND m.sub_path = '' AND m.mount_path <> '/'
-           AND m.share_effective IS DISTINCT FROM 'node'
+           AND m.share_effective IS DISTINCT FROM 'node' AND m.pinned_commit_id IS NULL
            AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
            AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
            AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
@@ -788,34 +737,13 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
               WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'pending'
                 AND c.payload->>'mountId' = m.id)
          LIMIT 500),
-      tr AS (
-        SELECT r.id, NULL::text AS sandbox_id, r.host_id, h.vol_v, r.epoch, r.applied_seq, true AS replica,
-               EXISTS (SELECT 1 FROM host_commands c
-                        WHERE c.host_id = r.host_id AND c.op = 'volume.logapply' AND c.status = 'in_progress'
-                          AND c.payload->>'mountId' = r.id) AS busy,
-               false AS held
-          FROM volume_node_replicas r
-          JOIN volumes v ON v.id = r.volume_id
-          JOIN hosts h ON h.id = r.host_id
-         WHERE ${volNodeShareXnode(orgId)}::boolean AND r.volume_id = ${volumeId} AND r.id <> ${writerMountId}
-           AND r.closed_at IS NULL AND r.state = 'open'
-           AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
-           AND h.vol_v >= ${VOL_V_REPLICA_SYNC}
-           AND NOT EXISTS (
-             SELECT 1 FROM host_commands c
-              WHERE c.host_id = r.host_id AND c.op = 'volume.logapply' AND c.status = 'pending'
-                AND c.payload->>'mountId' = r.id)
-         LIMIT 200),
-      t AS (SELECT x.*, row_number() OVER () AS n FROM (SELECT * FROM tm UNION ALL SELECT * FROM tr) x),
+      t AS (SELECT tm.*, row_number() OVER () AS n FROM tm),
       go AS (SELECT t.*, t.vol_v >= ${VOL_V_DRIVE_LOG_INLINE} AND NOT t.busy AND NOT t.held AND t.n <= ${carriers}::int AS inl FROM t),
       ins AS (
         INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
         SELECT 'cmd_' || ${ulid().slice(0, 24)} || substr(${CROCKFORD}, (go.n / 32)::int + 1, 1) || substr(${CROCKFORD}, (go.n % 32)::int + 1, 1),
                go.host_id, go.sandbox_id, 'volume.logapply',
-               CASE WHEN go.replica
-                    THEN jsonb_build_object('replicaId', go.id, 'mountId', go.id, 'epoch', go.epoch, 'from', ${from}::bigint)
-                         || CASE WHEN coalesce(go.applied_seq, 0) > 0 THEN jsonb_build_object('cursor', go.applied_seq) ELSE '{}'::jsonb END
-                    ELSE jsonb_build_object('sandboxId', go.sandbox_id, 'mountId', go.id, 'from', ${from}::bigint) END
+               jsonb_build_object('sandboxId', go.sandbox_id, 'mountId', go.id, 'from', ${from}::bigint)
                || CASE WHEN go.inl THEN jsonb_build_object('prev', ${from - 1}::bigint, 'last', ${last}::bigint, 'entries', ${carried}::jsonb)
                        ELSE '{}'::jsonb END,
                'pending', ${policy.visibilityTimeoutS}::int, ${policy.maxAttempts}::int
@@ -828,13 +756,8 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
       -- the host reads after the carried rows, and that read is empty.
       mk AS (
         UPDATE volume_mounts m SET drive_log_read_seq = ${last}::bigint FROM go
-         WHERE go.inl AND NOT go.replica AND m.id = go.id
+         WHERE go.inl AND m.id = go.id
            AND (m.drive_log_read_seq IS NULL OR m.drive_log_read_seq < ${last}::bigint)
-        RETURNING 1),
-      rk AS (
-        UPDATE volume_node_replicas r SET drive_log_read_seq = ${last}::bigint FROM go
-         WHERE go.inl AND go.replica AND r.id = go.id AND r.closed_at IS NULL AND r.epoch = go.epoch
-           AND (r.drive_log_read_seq IS NULL OR r.drive_log_read_seq < ${last}::bigint)
         RETURNING 1)
       SELECT host_id FROM ins
     `) as Array<{ host_id: string }>;
@@ -965,17 +888,13 @@ export async function maxSeq(volumeId: string, ex: Tx = db): Promise<number> {
  * Every other live whole-volume drive mount gets a volume.logapply: the
  * writable ones, and the read-only ones (views) on hosts that apply the log
  * to a view (vol_v >= VOL_V_DRIVE_LOG_VIEW). A read-only mount only ever
- * reads the log: its appends are refused (hostAppendDriveLog). So does every
- * other open node replica that is a sync participant (replicaLogTargets);
- * the node attachments behind a replica are never sent one: they show it.
- * Never throws.
+ * reads the log: its appends are refused (hostAppendDriveLog). Never throws.
  */
-export async function fanOutLogApply(volumeId: string, writerMountId: string, from: number, opts: { streamOnly?: boolean } = {}): Promise<number> {
+export async function fanOutLogApply(volumeId: string, writerMountId: string, from: number): Promise<number> {
   try {
-    // Both target reads at once, then every command at once, each host woken
-    // as soon as its command is in: a receiver's wake waits for no other's.
-    const [rows, targets] = await Promise.all([
-      db.execute(sql`
+    // Every command at once, each host woken as soon as its command is in:
+    // a receiver's wake waits for no other's.
+    const rows = await db.execute(sql`
       SELECT m.id, m.sandbox_id, m.host_id FROM volume_mounts m
         JOIN volumes v ON v.id = m.volume_id
         JOIN hosts h ON h.id = m.host_id
@@ -983,7 +902,7 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
        WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId}
          AND m.unmounted_at IS NULL AND m.state = 'mounted'
          AND m.sub_path = '' AND m.mount_path <> '/'
-         AND m.share_effective IS DISTINCT FROM 'node'
+         AND m.share_effective IS DISTINCT FROM 'node' AND m.pinned_commit_id IS NULL
          AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
          AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
          AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
@@ -992,17 +911,9 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
             WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'pending'
               AND c.payload->>'mountId' = m.id)
        LIMIT 500
-    `) as Promise<any[]>,
-      replicaLogTargets(volumeId, writerMountId),
-    ]);
-    // Entries from the sequencer stream reach the streaming replicas by
-    // push (vol/seqPump.ts); every other participant reads them as usual.
-    const replicas = targets.filter((r) => !opts.streamOnly || !r.streams);
-    await queueLogApplies([
-      ...rows.map((r: any) => ({ hostId: r.host_id as string, sandboxId: r.sandbox_id as string, payload: { sandboxId: r.sandbox_id, mountId: r.id, from } })),
-      ...replicas.map((r) => ({ hostId: r.hostId, sandboxId: null, payload: replicaLogApplyPayload(r, from) })),
-    ]);
-    return rows.length + replicas.length;
+    `) as any[];
+    await queueLogApplies(rows.map((r: any) => ({ hostId: r.host_id as string, sandboxId: r.sandbox_id as string, payload: { sandboxId: r.sandbox_id, mountId: r.id, from } })));
+    return rows.length;
   } catch (e: any) {
     console.warn(`[vol] drive log fan-out for ${volumeId}: ${e?.message ?? e}`);
     return 0;
@@ -1034,7 +945,7 @@ export async function drainDriveLog(): Promise<number> {
         JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
        WHERE m.unmounted_at IS NULL AND m.state = 'mounted' AND m.drive_log_read_seq IS NOT NULL
          AND m.sub_path = '' AND m.mount_path <> '/'
-         AND m.share_effective IS DISTINCT FROM 'node'
+         AND m.share_effective IS DISTINCT FROM 'node' AND m.pinned_commit_id IS NULL
          AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
          AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
          AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
@@ -1084,44 +995,6 @@ export async function eachLimited<T>(items: T[], limit: number, fn: (x: T) => Pr
   let next = 0;
   const worker = async () => { while (next < items.length) await fn(items[next++]); };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-}
-
-type ReplicaTarget = { id: string; hostId: string; orgId: string; epoch: number; appliedSeq: number | null; streams?: boolean };
-
-/**
- * The open node replicas of a drive volume, other than the writer, that take
- * volume.logapply: on a host at VOL_V_REPLICA_SYNC, for an org with
- * volNodeShareXnode, and with none already waiting.
- */
-async function replicaLogTargets(volumeId: string, writerMountId: string): Promise<ReplicaTarget[]> {
-  const rows = await db.execute(sql`
-    SELECT r.id, r.host_id, r.org_id, r.epoch, r.applied_seq, h.vol_v FROM volume_node_replicas r
-      JOIN volumes v ON v.id = r.volume_id
-      JOIN hosts h ON h.id = r.host_id
-     WHERE r.volume_id = ${volumeId} AND r.id <> ${writerMountId}
-       AND r.closed_at IS NULL AND r.state = 'open'
-       AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
-       AND h.vol_v >= ${VOL_V_REPLICA_SYNC}
-       AND NOT EXISTS (
-         SELECT 1 FROM host_commands c
-          WHERE c.host_id = r.host_id AND c.op = 'volume.logapply' AND c.status = 'pending'
-            AND c.payload->>'mountId' = r.id)
-     LIMIT 200
-  `) as any[];
-  return rows.filter((r) => volNodeShareXnode(r.org_id))
-    .map((r) => ({
-      id: r.id, hostId: r.host_id, orgId: r.org_id, epoch: Number(r.epoch), appliedSeq: r.applied_seq == null ? null : Number(r.applied_seq),
-      streams: Number(r.vol_v) >= VOL_V_SEQ_STREAM && volSeqStream(r.org_id),
-    }));
-}
-
-/**
- * volume.logapply for a replica: mountId is the replica id (vold's mount id
- * for it), epoch fences a host that has moved on, and cursor is the last seq
- * the replica reported applied, where a host that lost its own cursor resumes.
- */
-export function replicaLogApplyPayload(r: Pick<ReplicaTarget, 'id' | 'epoch' | 'appliedSeq'>, from: number): Record<string, unknown> {
-  return { replicaId: r.id, mountId: r.id, epoch: r.epoch, from, ...(r.appliedSeq ? { cursor: r.appliedSeq } : {}) };
 }
 
 /**
@@ -1236,21 +1109,11 @@ function logEntryOut(r: LogRowOut): Record<string, unknown> {
 }
 
 /**
- * The newest change-log row handed to a mount's or a node replica's host
- * (a log read, or a sequencer push to a replica), recorded before the host
- * has it: a version the log hands a writer is one it may remove a copy of
- * before head has it (commits.ts givenRemovedCopies). A replica's mark is its
- * current epoch's (a reopen clears it); `epoch`, when known, keeps a push
- * meant for an earlier epoch from counting.
+ * The newest change-log row handed to a mount's host (a log read), recorded
+ * before the host has it: a version the log hands a writer is one it may
+ * remove a copy of before head has it (commits.ts givenRemovedCopies).
  */
-export async function recordLogHanded(mountId: string, last: number, epoch?: number, ex: Tx = db): Promise<void> {
-  if (mountId.startsWith('vnr_')) {
-    await ex.update(volumeNodeReplicas).set({ driveLogReadSeq: last })
-      .where(and(eq(volumeNodeReplicas.id, mountId), sql`${volumeNodeReplicas.closedAt} IS NULL`,
-        epoch === undefined ? sql`true` : eq(volumeNodeReplicas.epoch, epoch),
-        sql`(${volumeNodeReplicas.driveLogReadSeq} IS NULL OR ${volumeNodeReplicas.driveLogReadSeq} < ${last})`));
-    return;
-  }
+export async function recordLogHanded(mountId: string, last: number, ex: Tx = db): Promise<void> {
   await ex.update(volumeMounts).set({ driveLogReadSeq: last })
     .where(and(eq(volumeMounts.id, mountId), sql`(${volumeMounts.driveLogReadSeq} IS NULL OR ${volumeMounts.driveLogReadSeq} < ${last})`));
 }

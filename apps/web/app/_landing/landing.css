@@ -110,21 +110,25 @@
  * The input is 14px tall (a real hit target). WebKit: the runnable track
  * fills that height and is transparent, so the visible 2px line is the input's
  * own centered background-image (set inline); the 13px thumb centers in the
- * 14px track. Firefox: a native 2px track + progress fill, thumb auto-centers.
+ * 64px track. Firefox: a native 2px track + progress fill, thumb auto-centers.
  * Both put the thumb dead-center on the line. */
+/* Hit area: the input is 64px tall so the 2px line and 13px thumb are easy to grab
+ * (WCAG 2.5.8 asks 24px, 44px is comfortable), and margin-block −25px gives the 50px
+ * back, so the layout still sees the old 14px box. An input has no ::before, so the hit-area utility
+ * cannot do this for it. */
 .landing-root .pt-range {
   -webkit-appearance: none; appearance: none;
-  width: 100%; height: 14px; cursor: pointer; outline: none;
+  width: 100%; height: 64px; margin-block: -25px; cursor: pointer; outline: none;
   background-color: transparent;
 }
 .landing-root .pt-range::-webkit-slider-runnable-track {
-  height: 14px; background: transparent; border: none;
+  height: 64px; background: transparent; border: none;
 }
 .landing-root .pt-range::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none;
   width: 13px; height: 13px; border-radius: 0;
   background: #fff; border: none;
-  margin-top: 0.5px; /* (14 − 13) / 2 → centered in the runnable track */
+  margin-top: 25.5px; /* (64 − 13) / 2 → centered in the runnable track */
 }
 .landing-root .pt-range::-moz-range-track { height: 2px; background: var(--pt-800); border: none; }
 .landing-root .pt-range::-moz-range-progress { height: 2px; background: var(--pt-300); border: none; }

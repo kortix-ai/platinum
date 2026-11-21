@@ -153,7 +153,7 @@ func behindTextBytes(rng *rand.Rand, n int) []byte {
 }
 
 func behindEvictBase(m *Mount) {
-	for _, s := range m.ls.Load().base.Blocks {
+	for _, s := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 		if !s.IsZero() {
 			m.d.l1.Evict("org", s.String())
 		}
@@ -351,7 +351,7 @@ func TestBehindFreshDaemonRecoversFromDisk(t *testing.T) {
 			t.Fatalf("block %s has no recipe after the recovery", sha)
 		}
 	}
-	for _, s := range m.ls.Load().base.Blocks {
+	for _, s := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 		if !s.IsZero() {
 			l1.Evict("org", s.String())
 		}
@@ -468,11 +468,11 @@ func TestBehindMountGateBoundsUnsavedBytes(t *testing.T) {
 	if _, err := m.commitEpoch(ctx, e2); err != nil {
 		t.Fatal(err)
 	}
-	if p := r.cp.reqs[1].PendingBlocks; len(p) != 1 || p[0] != m.ls.Load().base.Blocks[8].String() || m.behind.bytes.Load() != 4*BlockSize {
+	if p := r.cp.reqs[1].PendingBlocks; len(p) != 1 || p[0] != m.ls.Load().base.At(8).String() || m.behind.bytes.Load() != 4*BlockSize {
 		t.Fatalf("second commit: pending %v, mount %d", p, m.behind.bytes.Load())
 	}
 	for blk := int64(9); blk < 11; blk++ {
-		if !r.hasRecipe(m.ls.Load().base.Blocks[blk].String()) {
+		if !r.hasRecipe(m.ls.Load().base.At(blk).String()) {
 			t.Fatalf("block %d has no recipe at the ack of a commit over the bound", blk)
 		}
 	}
@@ -483,7 +483,7 @@ func TestBehindMountGateBoundsUnsavedBytes(t *testing.T) {
 	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.cp.reqs[2].PendingBlocks) != 0 || !r.hasRecipe(m.ls.Load().base.Blocks[12].String()) {
+	if len(r.cp.reqs[2].PendingBlocks) != 0 || !r.hasRecipe(m.ls.Load().base.At(12).String()) {
 		t.Fatalf("a commit at the bound went behind with %d pending", len(r.cp.reqs[2].PendingBlocks))
 	}
 	r.ch.letGo()
@@ -524,7 +524,7 @@ func TestBehindL2RefusalKeepsTheCommitSynchronous(t *testing.T) {
 		t.Fatalf("acknowledged %d blocks the L2 refused", len(r.cp.reqs[0].PendingBlocks))
 	}
 	for blk := int64(1); blk < 3; blk++ {
-		if !r.hasRecipe(r.m.ls.Load().base.Blocks[blk].String()) {
+		if !r.hasRecipe(r.m.ls.Load().base.At(blk).String()) {
 			t.Fatalf("block %d has no recipe", blk)
 		}
 	}

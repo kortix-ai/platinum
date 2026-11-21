@@ -28,7 +28,11 @@ const { MAX_REQUEST_BODY_BYTES } = await import('./limits');
 const { _setFileUploadSpoolDirForTests, _setFileUploadSpoolLimitsForTests, _resetFileUploadSpoolForTests, FILE_UPLOAD_SPOOL_DIR } = await import('./fileUploadSpool');
 const { mintWorkerStorageCredential, WORKER_STORAGE_REGION } = await import('./workerStorage');
 const { s3Cfg, makeClient } = await import('./s3');
-const { patchOrgOverride } = await import('./config');
+const { patchOrgOverride, recordWorkerDeletion, workerDeletedAt, K } = await import('./config');
+const { workersRoute } = await import('./api/workers');
+const { dbGlobal } = await import('./db/global');
+const { appConfig } = await import('./db/schema');
+const { eq } = await import('drizzle-orm');
 const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -81,6 +85,62 @@ dbTest('a credential stops working the moment its org loses Workers', async () =
     expect(await r.text()).toContain('AccessDenied');
   } finally {
     await patchOrgOverride(orgId, { set: { cell: true } }, 'workerStorage.int');
+  }
+});
+
+// DELETE /v1/workers/:name revokes the credentials minted for that Worker
+// before the delete. They are stateless and lived up to 12 h past it: one in a
+// CI secret kept writing, and the folder the delete had erased came back.
+s3Test('a credential minted before its Worker was deleted stops working; one minted after works, and the delete records nothing on a 404', async () => {
+  const app = new Hono();
+  app.use('*', async (c: any, next: any) => { c.set('auth', { orgId, apiKeyId: 'key_live', role: 'org' }); await next(); });
+  app.route('/', workersRoute);
+  const before = cred('gonew');
+  expect((await call(before, 'PUT', '/gonew/data/a.json', { body: '{"v":1}' })).status).toBe(200);
+  expect(workerDeletedAt(orgId, 'gonew')).toBeNull();
+
+  const del = await app.request('/gonew', { method: 'DELETE' });
+  expect(del.status, await del.clone().text()).toBe(200);
+  expect(workerDeletedAt(orgId, 'gonew')).not.toBeNull();
+
+  // Every operation of the old credential is refused, the same answer as any bad credential.
+  for (const [m, path, body] of [['PUT', '/gonew/data/b.json', '{"v":2}'], ['GET', '/gonew/data/a.json', undefined], ['GET', '/gonew?list-type=2', undefined], ['DELETE', '/gonew/data/a.json', undefined]] as const) {
+    const r = await call(before, m, path, body === undefined ? {} : { body });
+    expect(r.status, `${m} ${path}`).toBe(403);
+    expect(await r.text()).toContain('AccessDenied');
+  }
+  const c = makeClient(s3Cfg()!);
+  expect(((await c.list({ prefix: raw('').replace('/shop/', '/gonew/') })).contents ?? []).length).toBe(0);
+
+  // The Worker can be made again, with a credential minted after the delete.
+  const after = cred('gonew');
+  expect((await call(after, 'PUT', '/gonew/data/c.json', { body: '{"v":3}' })).status).toBe(200);
+  expect((await call(after, 'GET', '/gonew/data/c.json')).status).toBe(200);
+
+  // A delete of a Worker that never existed is a 404 and revokes nothing.
+  expect((await app.request('/never-was-here', { method: 'DELETE' })).status).toBe(404);
+  expect(workerDeletedAt(orgId, 'never-was-here')).toBeNull();
+});
+
+s3Test('the deletion record keeps only what a live credential could still need, and a bounded number of entries', async () => {
+  const saved = await dbGlobal.select().from(appConfig).where(eq(appConfig.key, K.WORKER_DELETIONS));
+  try {
+    const keepMs = 12 * 3600_000, now = Date.now();
+    await recordWorkerDeletion(orgId, 'old', { at: now - keepMs - 1, keepMs });
+    await recordWorkerDeletion(orgId, 'recent', { at: now - 1_000, keepMs });
+    expect(workerDeletedAt(orgId, 'old')).toBe(now - keepMs - 1);       // the newest entry is always kept
+    await recordWorkerDeletion(orgId, 'newest', { at: now, keepMs });
+    expect(workerDeletedAt(orgId, 'old')).toBeNull();                   // older than any live credential: pruned
+    expect(workerDeletedAt(orgId, 'recent')).toBe(now - 1_000);
+    expect(workerDeletedAt(orgId, 'newest')).toBe(now);
+    // Past the cap, the oldest go first; the new one always lands.
+    await recordWorkerDeletion(orgId, 'capped', { at: now + 1, keepMs, max: 2 });
+    expect(workerDeletedAt(orgId, 'capped')).toBe(now + 1);
+    expect(workerDeletedAt(orgId, 'newest')).toBe(now);
+    expect(workerDeletedAt(orgId, 'recent')).toBeNull();
+  } finally {
+    if (saved[0]) await dbGlobal.insert(appConfig).values(saved[0]).onConflictDoUpdate({ target: appConfig.key, set: { value: saved[0].value } });
+    else await dbGlobal.delete(appConfig).where(eq(appConfig.key, K.WORKER_DELETIONS));
   }
 });
 

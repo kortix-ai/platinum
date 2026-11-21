@@ -9,7 +9,7 @@
 import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { pipelinedTransaction } from '../db/pipeline';
-import { hostCommands, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
+import { hostCommands, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts } from '../db/schema';
 import { notifyCommand, notifySandbox } from '../sandboxEvents';
 import { cfgNumber, K } from '../config';
 import { enqueueHostCommand, mergeVisibilityTimeoutS, MERGE_VISIBILITY_MAX_S } from '../hostCommandPolicy';
@@ -31,12 +31,8 @@ type Tx = any;
 export type CommitRecord = typeof volumeCommits.$inferSelect;
 export type VolumeRecord = typeof volumes.$inferSelect;
 
-export class VolConflict extends Error {
-  constructor(public status: number, public code: string, message: string, public extra: Record<string, unknown> = {}) {
-    super(message);
-    this.name = 'VolConflict';
-  }
-}
+import { VolConflict } from './volConflict';
+export { VolConflict };
 
 // A commit whose index has not landed (index_sha NULL, ptxp-v2 P1) has the
 // ref's indexSha '': a host opens a mount from the image alone, and its next
@@ -451,7 +447,7 @@ function givenNames(row: GivenRow, generation: number | null | undefined): strin
 
 /**
  * What the control plane knows a committing writer (one generation of a
- * mount, or one epoch of a node replica) was given: the record its commit's
+ * mount) was given: the record its commit's
  * named base and removed copies are judged against (givenBase,
  * givenRemovedCopies).
  */
@@ -468,8 +464,6 @@ type Given = {
   describe: string;
 };
 
-const isReplica = (id: string) => id.startsWith('vnr_'); // nodeReplicas.ts isReplicaId (that module imports this one)
-
 /**
  * The record a commit by `mountId` at `generation` is judged against, or
  * null when it is not judged here: a commit no mount made, a mount without a
@@ -480,44 +474,10 @@ const isReplica = (id: string) => id.startsWith('vnr_'); // nodeReplicas.ts isRe
  * stash's for prev_generation). Its own earlier commits of the committing
  * generation are what it holds (and its commits from before
  * volume_commits.generation).
- *
- * A node replica (vnr_, volume_node_replicas): it has no volume_mounts row,
- * and it commits only at its current epoch (vol/hostApi.ts replicaAuthority
- * fences any other). The row is read FOR SHARE, so a reopen (the next epoch)
- * waits for this commit, and checked again here: a commit of another epoch,
- * of a closed replica or from another host is 409 mount_fenced. What the
- * epoch was given: the commit it opened at (open_commit_id, written with the
- * epoch at dispatch), the head its syncs moved it to (mounted_commit_id,
- * reset by a reopen and only ever set at this epoch), the heads and change-
- * log rows handed to its host (reset by a reopen), and its own commits of
- * this epoch. Not its own commits of an earlier epoch: those may hold files
- * a merge had not brought to head when this epoch opened, so they are not
- * this epoch's to delete.
  */
 export async function givenOf(tx: Tx, volumeId: string, mountId: string, generation: number | null | undefined,
   hostId?: string | null, read?: Promise<GivenRow | null>): Promise<Given | null> {
   const gen = generation == null ? null : Number(generation);
-  if (isReplica(mountId)) {
-    const [r] = await tx.select({
-      hostId: volumeNodeReplicas.hostId, epoch: volumeNodeReplicas.epoch, closedAt: volumeNodeReplicas.closedAt,
-      open: volumeNodeReplicas.openCommitId, mounted: volumeNodeReplicas.mountedCommitId,
-      syncedHeadSeq: volumeNodeReplicas.syncedHeadSeq, driveLogReadSeq: volumeNodeReplicas.driveLogReadSeq,
-    }).from(volumeNodeReplicas).where(and(eq(volumeNodeReplicas.id, mountId), eq(volumeNodeReplicas.volumeId, volumeId))).limit(1).for('share');
-    const fenced = (why: string) => new VolConflict(409, 'mount_fenced', `this replica epoch is no longer the writer: ${why}`,
-      r ? { mountGeneration: r.epoch } : {});
-    if (!r) throw fenced('the replica is gone');
-    if (r.closedAt) throw fenced('the replica was closed');
-    if (gen == null || gen !== Number(r.epoch)) throw fenced(`epoch ${gen ?? 'unknown'} is not ${r.epoch}`);
-    if (hostId && hostId !== r.hostId) throw fenced('the replica is on another host');
-    const epoch = Number(r.epoch);
-    return {
-      names: [...new Set([r.open, r.mounted].filter((x): x is string => !!x))],
-      ownCommit: (g) => g != null && Number(g) === epoch,
-      syncedHeadSeq: r.syncedHeadSeq == null ? null : Number(r.syncedHeadSeq),
-      driveLogReadSeq: r.driveLogReadSeq == null ? null : Number(r.driveLogReadSeq),
-      describe: `replica ${mountId} epoch ${epoch}`,
-    };
-  }
   // `read`: the caller already sent givenRowOf with its other reads.
   const row = await (read ?? givenRowOf(tx, volumeId, mountId));
   if (!row || row.mountPath === '/') return null;
@@ -559,7 +519,7 @@ async function newestGiven(tx: Tx, volumeId: string, mountId: string, names: str
 }
 
 /**
- * The base a mount's (or node replica's) commit is merged against: the one
+ * The base a mount's commit is merged against: the one
  * it names, unless that is a commit this generation was never given.
  *
  * A merge applies Diff(base, side) to head, so the base decides what the
@@ -575,7 +535,7 @@ async function newestGiven(tx: Tx, volumeId: string, mountId: string, names: str
  * chain started from. A named head commit at or before the newest of those
  * is fine (an older base can only make the merge keep or resurrect, never
  * delete what the mount did not see). A newer one, another mount's side
- * commit, or (a replica) its own commit of an earlier epoch, is replaced by
+ * commit is replaced by
  * that newest known commit, and the claim is kept in the commit's stats
  * (declared_base_id) and alerted on. Against the older base nothing the
  * mount never saw can be deleted, and nothing but the mount's own writes is
@@ -585,8 +545,7 @@ async function newestGiven(tx: Tx, volumeId: string, mountId: string, names: str
  * that arrived after the known base, which stays.
  *
  * When nothing is known for the generation (a memory resume of a generation
- * neither the row nor its stash describes, before its report; a replica
- * epoch from before open_commit_id whose open has not completed), the
+ * neither the row nor its stash describes, before its report), the
  * commit is refused (409 base_not_given, which vold retries: the report
  * makes the row describe it again). It is never taken at its word, and an
  * unknown base is never fast-forwarded.
@@ -621,19 +580,18 @@ function baseNotGiven(volumeId: string, mountId: string, baseId: string, generat
 }
 
 /**
- * The removed copies a mount's (or node replica's) commit may hand the
+ * The removed copies a mount's commit may hand the
  * merge: each a copy of a version the writer could have held. The gateway
  * deletes the path from head while head holds exactly that version, whatever
  * the base, so a copy the writer was never given (an adopt record restored
  * into the wrong generation, a buggy host) would delete a file it never saw.
  *
  * A version (vid = the ULID of the commit that wrote it) is the writer's to
- * remove when that commit is its own (givenOf ownCommit: a replica's only at
- * its current epoch), when it reached head at or before the newest head the
+ * remove when that commit is its own (givenOf ownCommit), when it reached head at or before the newest head the
  * writer is known to hold (givenOf names) or a head read handed it
  * (synced_head_seq: a drive sync places copies from the head it reads even
  * when it stops part way, without moving mounted_commit_id), or when a
- * change-log read or a sequencer push handed it out (drive_log_read_seq).
+ * change-log read handed it out (drive_log_read_seq).
  * Anything else is dropped: erring that way leaves a removed file in place,
  * which the writer's next sync shows again; never a deletion of a file the
  * writer did not see. A version of no commit of this volume (a fork's
@@ -712,7 +670,7 @@ const guardFailed = (e: any): boolean => (e?.code ?? e?.cause?.code) === GUARD_F
 /** The hint for a submit that may take the short way: a plain fast-forward of the mount's own tree, nothing for the long way to decide. */
 function soleWriterHint(a: SubmitArgs): SoleWriterHint | null {
   if (!a.mountId || !a.authorize || !a.hostFlags || !a.hostId || a.generation == null || !a.baseCommitId) return null;
-  if (isReplica(a.mountId) || a.finish || a.requireHead || a.requireActiveIntent || a.hostFlags.foreignOnly) return null;
+  if (a.finish || a.requireHead || a.requireActiveIntent || a.hostFlags.foreignOnly) return null;
   if (removedCopiesOf(a.stats).length) return null;
   return soleWriters.get(a.mountId) ?? null;
 }
@@ -771,7 +729,7 @@ export const dirtySeqOf = (generation: SQL | number, seq: SQL | number): SQL =>
  */
 function saveAfterQuery(a: SubmitArgs): SQL | null {
   const s = a.saveAfter;
-  if (!s || !a.mountId || isReplica(a.mountId) || a.generation == null || !a.hostId) return null;
+  if (!s || !a.mountId || a.generation == null || !a.hostId) return null;
   const seq = dirtySeqOf(Number(a.generation), s.seq);
   return sql`
     UPDATE volume_mounts SET dirty_bytes = ${s.dirtyBytes}, unsaved_since = ${s.unsavedSince}::timestamptz, dirty_seq = ${seq}
@@ -876,7 +834,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // did when it was a round trip of its own. The mount's given row (givenOf)
     // goes along on the chance it is needed; a sole writer's commit ignores it.
     const authorize = argsIn.authorize;
-    const wantGiven = !!args.mountId && !isReplica(args.mountId);
+    const wantGiven = !!args.mountId;
     const one = (r: any[] | undefined) => r?.[0] ?? null;
     // BEGIN goes ahead of this batch (tx.send), so it is the transaction's
     // first round trip as well as its reads'.
@@ -952,8 +910,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (args.baseCommitId && (!base || base.volumeId !== vol.id)) {
       throw new VolConflict(409, 'conflict', `base commit ${args.baseCommitId} is not a commit of this volume`);
     }
-    // What the writing mount (or node replica) is known to have been given;
-    // a replica's commit of another epoch or host is fenced here.
+    // What the writing mount is known to have been given.
     // A sole writer (root disk, exclusive mount) was fenced above to commit
     // onto the head it holds: like a root disk it has no given set to judge.
     // An ended one is judged by endedSoleWriter instead: it is never merged,
@@ -1018,7 +975,14 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     const writes: Array<SQL | PromiseLike<unknown>> = [];
     const landed: Array<(rows: any[]) => void> = []; // by write, for each that answers rows
     let out: SubmitResult;
-    if (!keptWhy && vol.headCommitId === baseId && !busy && subPath === '' && (!foreignOnly || foldersOnly)) {
+    // A writer on an image smaller than the head (a mount opened before its
+    // volume grew, service.ts growOnDemand) is merged onto the head, never
+    // fast-forwarded over it: the head would shrink back, and a commit of a
+    // writer on the bigger image would then be merged into an image too small
+    // for it. A sole writer is never merged; a volume never grows under one.
+    const headRow: CommitRecord | null = judged.clampedFrom ? judged.base : base;
+    const shrinks = !root && headRow?.id === vol.headCommitId && Number(args.sizeBytes) < Number(headRow.sizeBytes);
+    if (!keptWhy && vol.headCommitId === baseId && !busy && subPath === '' && (!foreignOnly || foldersOnly) && !shrinks) {
       const seq = Number(vol.commitSeq) + 1;
       writes.push(tx.insert(volumeCommits).values({
         ...common, seq, onHead: true, kind: args.headKind ?? 'fast', parentId: vol.headCommitId,
@@ -1031,7 +995,6 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
       out = { outcome: 'fast', headCommitId: args.commitId, seq, commitId: args.commitId };
       // The same files as the head it replaces: its index is that head's,
       // or its delta against that head (its base, unless clamped) is empty.
-      const headRow: CommitRecord | null = judged.clampedFrom ? judged.base : base;
       if (vol.headCommitId && ((args.indexSha != null && headRow?.id === vol.headCommitId && headRow.indexSha === args.indexSha)
         || (unchanged && !judged.clampedFrom && base?.id === vol.headCommitId))) {
         sameTreeFrom = vol.headCommitId;
@@ -1364,7 +1327,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       }
       const found = new Set(rows.map((m) => m.id));
       for (const s of sides as CommitRecord[]) {
-        if (s.mountId && !isReplica(s.mountId) && !found.has(s.mountId)) givenLost.add(s.mountId);
+        if (s.mountId && !found.has(s.mountId)) givenLost.add(s.mountId);
       }
     }
     const own = await ownCommitsOf(tx, volumeId, sides as CommitRecord[]);

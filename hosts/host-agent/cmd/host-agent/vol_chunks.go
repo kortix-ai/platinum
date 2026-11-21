@@ -84,7 +84,8 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 	if c.cat != nil {
 		// The host's catalog cache in front: a burst of near-identical boxes asks the catalog only
 		// about what is new to this host (volimg/catalogcache.go says why that is safe).
-		cat = hostCatalogCache.Wrap(c.cat(r.VolumeID))
+		footers, _ := c.st.(volimg.PackFooterReader)
+		cat = hostCatalogCache.Wrap(c.cat(r.VolumeID), footers)
 		volCatalogCacheLogStart.Do(func() { go volCatalogCacheLog() })
 	}
 	logf := func(format string, a ...any) {

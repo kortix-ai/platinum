@@ -661,7 +661,11 @@ type MkEmptyResult struct {
 // mke2fs runs on a local sparse file the host made itself, so no guest data
 // is involved; the file index is then read back through pt-volfs.
 func (g *Gateway) MkEmpty(ctx context.Context, sizeGiB int) (*MkEmptyResult, error) {
-	if sizeGiB <= 0 || sizeGiB > 16384 {
+	// Up to ext4's own limit with 4 KiB blocks (2^48 blocks, 1 EiB): mke2fs
+	// keeps the inode count under 2^32 (by raising the bytes per inode), and
+	// past 40 TiB pt-volfs mkfs keeps the groups at 2^18 or fewer (bigalloc),
+	// which the host's ext4 geometry reader (vold ext4meta.go) takes.
+	if sizeGiB <= 0 || sizeGiB > 1<<30 {
 		return nil, badRequest("bad size class")
 	}
 	st := g.cfg.Store

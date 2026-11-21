@@ -29,6 +29,7 @@ import { SAMPLE_CEILING } from '../src/billingSamplerCounters';
 import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
 import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 import { inferenceVendorCheck } from '../src/inferenceVendorHealth';
+import { sharedfsHealthCheck } from '../src/sharedfsHealth';
 
 export type Severity = 'critical' | 'warning';
 
@@ -1119,7 +1120,13 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           -- "did not resolve to an alias" is deliberately NOT here: that means
           -- OUR host is missing unqualified-search-registries (#499) and must
           -- keep paging. The line is who can fix it.
-          AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|Requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'`],
+          AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|Requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'
+          -- …and so is a Containerfile the host refused before podman ran
+          -- (host-agent containerfile_guard.go; buildRetry.ts
+          -- containerfile_refused). Matched on the "[build failed] <error>"
+          -- line the control plane appends last (buildLogsForCompletion), so a
+          -- tenant's step printing the phrase cannot silence a real failure.
+          AND COALESCE(build_logs, '') !~ '\\[build failed\\] Containerfile refused( at line [0-9]+)?: [^\\n]*$'`],
     // A create that named a dedicated pool AND declined a fallback
     // (pool_fallback "none") is the caller's own choice, not a refusal of a
     // customer: Kortix CI (VULCAN) probes its one-host `fast` pool that way and
@@ -3020,6 +3027,8 @@ export interface RunDeps {
   rootDisk?: () => RootDisk | null;
   /** The inference vendor checks (main() passes inferenceVendorCheck); unset = not checked. */
   inference?: (sql: postgres.Sql, cfg: { windowMin: number; unservedMin: number }) => Promise<Alert[]>;
+  /** The shared-volume checks (main() passes sharedfsHealthCheck); unset = not checked. */
+  sharedfs?: (sql: postgres.Sql) => Promise<Alert[]>;
 }
 
 /** Stamp cordonAlertedAt on every ready+cordoned host that has not been
@@ -3295,6 +3304,16 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       console.error('[alert-cron] inference vendor check failed:', (e as Error)?.message ?? e);
     }
   }
+  // Shared volumes (src/sharedfsHealth.ts): the hosts' heartbeats and, where
+  // PT_ALERT_SHAREDFS_METAD_STATS names them, each metad's /stats. Its baseline
+  // lives in region_state, so only on a tick where the database answered.
+  if (deps.sharedfs && !alerts.some((a) => a.key === 'db_unreachable')) {
+    try {
+      alerts.push(...await deps.sharedfs(sql));
+    } catch (e) {
+      console.error('[alert-cron] sharedfs check failed:', (e as Error)?.message ?? e);
+    }
+  }
   if (alerts.length === 0) return alerts;
 
   // The re-notify gate. db_unreachable bypasses it deliberately: if the DB is
@@ -3434,7 +3453,7 @@ async function main() {
   // main already ignores. The event looked like a live queue fault, and nothing
   // in it pointed at the stale box.
   initObservability({ release: alertCronRelease(process.env.PT_SOURCE_VERSION) });
-  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck }); }
+  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s) }); }
   // A throw from sql.end() must not discard a successful run's result.
   finally { try { await sql.end({ timeout: 5 }); } catch {} }
 }

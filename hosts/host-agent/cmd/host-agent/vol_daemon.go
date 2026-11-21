@@ -51,7 +51,6 @@ var (
 	volClientV  *vold.Client
 
 	volCapable    atomic.Bool  // heartbeat volV
-	volReplicaOK  atomic.Bool  // the daemon set node replicas up (volV 8)
 	volL1Bytes    atomic.Int64 // heartbeat volL1Bytes, refreshed by the supervisor
 	volL1MaxBytes atomic.Int64 // the L1 limit: disk the cache may still take
 	volOverlay    atomic.Int64 // bytes in the overlays of read/write mounts
@@ -218,22 +217,6 @@ func volMetaDiskBytes() int64 {
 		}
 	}
 	return 16 << 30
-}
-
-// volReplicaDir holds each node replica's pseudo-jail (device node and state).
-func volReplicaDir() string { return filepath.Join(dataRoot, "vol-replicas") }
-
-// volReplicaMntRoot is where node replicas' filesystems are mounted on the
-// host: outside the data root, so nothing that walks the data root (disk
-// accounting, sweeps, jail binds) ever descends into a volume.
-func volReplicaMntRoot() string {
-	if v := os.Getenv("PT_VOL_REPLICA_MNT_ROOT"); v != "" {
-		return v
-	}
-	if dataRoot == "/var/platinum/data" {
-		return "/var/platinum/vol-replicas"
-	}
-	return dataRoot + "-vol-replicas"
 }
 
 // volRunDir holds the daemon's socket and lock. It is on tmpfs, not the data
@@ -466,6 +449,8 @@ func runVoldChild() {
 				batchMem = 512 << 20
 			}
 			volimg.SetBatchMemory(batchMem)
+			// A full index spills its ino rows to the data disk (fullstream.go).
+			volimg.SetSpillDir(filepath.Join(volDataDir(), "index-spill"))
 			cfg.Store, cfg.Objects, cfg.Index = st, volObjects{st}, volIndexer{st}
 			// Format 2 commits (Policy.Format): recipes of chunks, deduplicated
 			// through the control plane's chunk catalog.
@@ -555,13 +540,6 @@ func runVoldChild() {
 		log.Printf("[vold] recover: %v", err)
 	}
 	log.Printf("[vold] v%s pid=%d recovered %d mounts in %s (l1 max %d bytes)", agentVersion, os.Getpid(), len(ms), time.Since(t0).Round(time.Millisecond), cfg.L1MaxBytes)
-	// Node replicas, after Recover brought their devices back: the replicas
-	// an earlier daemon mounted are still mounted, and are re-adopted.
-	if os.Getenv("PT_VOL_REPLICAS") != "0" {
-		if err := d.EnableReplicas(vold.ReplicaConfig{Dir: volReplicaDir(), MntRoot: volReplicaMntRoot()}); err != nil {
-			log.Printf("[vold] node replicas disabled: %v", err)
-		}
-	}
 	// Every device of this daemon is registered now: one that is not is
 	// an orphan (an earlier daemon's that would not delete), and its opener
 	// may be stuck on I/O it holds.
@@ -661,7 +639,6 @@ func startVolSupervisor(ctx context.Context) {
 				continue
 			}
 			c := volClient()
-			volRecheckReplicas(c)
 			if c == nil {
 				if err := volEnsureDaemon(ctx); err != nil {
 					if !errors.Is(err, errVoldRecovering) || time.Since(recoveringLogged) > 30*time.Second {
@@ -815,28 +792,7 @@ func volSetClient(c *vold.Client) {
 	if c != nil {
 		volWaitsReset()
 	}
-	volReplicaOK.Store(c != nil && volProbeReplicas(c))
 	volCapable.Store(c != nil && volCapabilityOK())
-}
-
-// volRecheckReplicas probes a daemon that answered no replicas when its
-// client was set (one adopted while still recovering its mounts) until it
-// does. Until then the host advertises a capability without replicas, and
-// the control plane opens no node replica and takes no cut stream here.
-func volRecheckReplicas(c *vold.Client) {
-	if c == nil || volReplicaOK.Load() || !volProbeReplicas(c) {
-		return
-	}
-	volReplicaOK.Store(true)
-	log.Printf("[host-agent] volumes: the daemon serves node replicas again (vol_v %d)", volAdvertisedV())
-}
-
-// volProbeReplicas reports whether the daemon serves node replicas.
-func volProbeReplicas(c *vold.Client) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_, err := c.Replicas(ctx)
-	return err == nil
 }
 
 // volEnsureDaemon adopts a running daemon of this build, replaces one of
@@ -1342,6 +1298,7 @@ func volBeatFields(body map[string]any) {
 		// figure, not the list of what the daemon holds.
 		body["volSaveAll"] = volSaveListFresh()
 	}
+	sharedfsBeatFields(body)
 }
 
 // volDiskReserveBytes is data-disk space the volume daemon holds or may take
@@ -1402,10 +1359,7 @@ func volAdvertisedV() int {
 	if !volCapable.Load() {
 		return 0
 	}
-	if volReplicaOK.Load() {
-		return vold.VolCapability
-	}
-	return vold.VolCapabilityNoReplica
+	return vold.VolCapability
 }
 
 // volConfigFingerprint is sha256(endpoint|region|bucket|P/vol/), or "" when S3

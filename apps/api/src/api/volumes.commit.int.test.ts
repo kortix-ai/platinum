@@ -24,7 +24,6 @@ const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'a'.repeat(64);
 let ORG = '', hostId = '', tpl = '', volId = '', volName = '', head = '';
 const sbxIds: string[] = [];
-const nodeVols: string[] = [];
 const extraHosts: string[] = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -82,13 +81,6 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!DB_READY) return pg.end();
   await pg`DELETE FROM volume_mounts WHERE volume_id = ${volId}`;
-  if (nodeVols.length) {
-    await pg`DELETE FROM volume_mounts WHERE volume_id IN ${pg(nodeVols)}`;
-    await pg`DELETE FROM volume_node_replicas WHERE volume_id IN ${pg(nodeVols)}`;
-    await pg`UPDATE volumes SET head_commit_id = NULL WHERE id IN ${pg(nodeVols)}`;
-    await pg`DELETE FROM volume_commits WHERE volume_id IN ${pg(nodeVols)}`;
-    await pg`DELETE FROM volumes WHERE id IN ${pg(nodeVols)}`;
-  }
   await pg`DELETE FROM host_commands WHERE host_id IN ${pg([hostId, ...extraHosts])}`;
   await pg`DELETE FROM volume_commits WHERE volume_id = ${volId}`;
   await pg`DELETE FROM volumes WHERE id = ${volId}`;
@@ -284,105 +276,6 @@ dbTest('a poll names only a commit of this mount', async () => {
   expect(r.status).toBe(404);
 });
 
-// A node attachment has no writer of its own on its host: the host's replica
-// is the one writer of every attachment there. A publish commits each replica
-// once (the command names the replica), never each attachment: those failed
-// mount_gone on the host and the publish answered 404.
-async function nodeVolume(): Promise<{ id: string; name: string; head: string }> {
-  const id = newVolumeId(); const name = id.toLowerCase();
-  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
-             gateway_host_id, vol_format, commit_seq, sync_mode, head_commit_id)
-           VALUES (${id}, ${ORG}, ${name}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 'drive', NULL)`;
-  nodeVols.push(id);
-  const at = newCommitId();
-  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
-           VALUES (${at}, ${id}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true)`;
-  await pg`UPDATE volumes SET head_commit_id = ${at} WHERE id = ${id}`;
-  return { id, name, head: at };
-}
-async function nodeAttachments(vol: { id: string; head: string }, replica: string, host: string, n: number): Promise<string[]> {
-  const out: string[] = [];
-  for (let i = 0; i < n; i++) {
-    const sbx = await makeSandbox(pg, { orgId: ORG, templateId: tpl, hostId: host }, { state: 'running' });
-    sbxIds.push(sbx);
-    const mid = `vm_ns_${Math.random().toString(36).slice(2, 12)}`;
-    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state,
-                                        share_requested, share_effective, replica_id)
-             VALUES (${mid}, ${vol.id}, ${ORG}, ${sbx}, ${host}, '/shared', 1, ${vol.head}, ${vol.head}, 'mounted', 'node', 'node', ${replica})`;
-    out.push(sbx);
-  }
-  return out;
-}
-const nodeReplica = async (vol: { id: string; head: string }, host: string) => {
-  const id = `vnr_ns_${Math.random().toString(36).slice(2, 12)}`;
-  await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state, mounted_commit_id) VALUES (${id}, ${vol.id}, ${ORG}, ${host}, 1, 'open', ${vol.head})`;
-  return id;
-};
-const publishTo = (name: string, body: Record<string, unknown>, headers: Record<string, string> = {}) =>
-  app.request(`/v1/volumes/${name}/commit`, {
-    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
-  });
-const volCommits = (vol: string) =>
-  pg`SELECT c.id, c.host_id, c.sandbox_id, c.payload->>'mountId' AS mount_id FROM host_commands c
-      WHERE c.op = 'volume.commit' AND c.sandbox_id IN (SELECT sandbox_id FROM volume_mounts WHERE volume_id = ${vol}) ORDER BY c.created_at`;
-
-dbTest('a publish of a node-shared volume commits its replica once, not each sandbox on it', async () => {
-  const v = await nodeVolume();
-  const replica = await nodeReplica(v, hostId);
-  await nodeAttachments(v, replica, hostId, 3);
-  const first = await publishTo(v.name, {}, ASYNC);
-  expect(first.status).toBe(202);
-  const a = await first.json() as any;
-  const cmds = await volCommits(v.id);
-  expect(cmds.map((x: any) => [x.mount_id, x.host_id])).toEqual([[replica, hostId]]);
-  expect(a.command_ids).toEqual([cmds[0].id]);
-  expect(a.commits).toEqual([{ replica_id: replica, host_id: hostId, sandbox_id: cmds[0].sandbox_id, command_id: cmds[0].id }]);
-
-  // A repeat while it is pending joins it; the poll by its id answers the commit.
-  expect((await (await publishTo(v.name, {}, ASYNC)).json() as any).command_ids).toEqual(a.command_ids);
-  await finish(a.command_ids[0], 'done', {});
-  const done = await publishTo(v.name, { command_ids: a.command_ids }, ASYNC);
-  expect(done.status).toBe(200);
-  const r = await done.json() as any;
-  expect(r.commit_id).toBe(v.head);
-  expect(r.commits).toEqual([{ replica_id: replica, host_id: hostId, sandbox_id: cmds[0].sandbox_id, commit_id: v.head, outcome: 'noop' }]);
-  expect((await volCommits(v.id)).length).toBe(1);
-}, 90_000);
-
-dbTest('a publish of a volume with replicas on two hosts commits each once, and a failed one names its host', async () => {
-  const v = await nodeVolume();
-  const hostB = await makeHost(pg, { state: 'ready' });
-  extraHosts.push(hostB);
-  const [ra, rb] = [await nodeReplica(v, hostId), await nodeReplica(v, hostB)];
-  await nodeAttachments(v, ra, hostId, 3);
-  await nodeAttachments(v, rb, hostB, 2);
-  const a = await (await publishTo(v.name, {}, ASYNC)).json() as any;
-  const cmds = await volCommits(v.id);
-  expect(cmds.map((x: any) => `${x.mount_id}@${x.host_id}`).sort()).toEqual([`${ra}@${hostId}`, `${rb}@${hostB}`].sort());
-  expect(a.command_ids.slice().sort()).toEqual(cmds.map((x: any) => x.id).sort());
-
-  // Every replica committed: success, one entry per host.
-  for (const x of cmds) await finish(x.id, 'done', {});
-  const ok = await publishTo(v.name, { command_ids: a.command_ids }, ASYNC);
-  expect(ok.status).toBe(200);
-  const body = await ok.json() as any;
-  expect(body.commits.map((x: any) => `${x.replica_id}@${x.host_id}:${x.outcome}`).sort()).toEqual([`${ra}@${hostId}:noop`, `${rb}@${hostB}:noop`].sort());
-
-  // The next publish: host B's replica closed while its commit waited. The
-  // answer is a retryable failure naming host B, not a 404 for the volume.
-  const b = await (await publishTo(v.name, {}, ASYNC)).json() as any;
-  const next = (await volCommits(v.id)).slice(2);
-  expect(next.length).toBe(2);
-  for (const x of next) {
-    if (x.host_id === hostB) await finish(x.id, 'failed', { code: 'mount_gone' }, 'mount_gone: no such mount');
-    else await finish(x.id, 'done', {});
-  }
-  const failed = await publishTo(v.name, { command_ids: b.command_ids }, ASYNC);
-  expect(failed.status).toBe(503);
-  const e = await failed.json() as any;
-  expect(e).toMatchObject({ code: 'commit_failed', retryable: true, host_id: hostB, replica_id: rb });
-  expect(e.error).toContain(hostB);
-}, 90_000);
 
 // A pull runs a commit and a remount and can outlast the request: it is held
 // under the edge budget like a commit, answers 202 to a client that asked,

@@ -4,8 +4,9 @@ import {
   mintWorkerStorageCredential, parseWorkerStorageAccessKey, verifyWorkerStorageSignature,
   scopeWorkerKey, scopeWorkerPrefix, unscopeWorkerXml, scopeDeleteBody, operationAllowed, queryRefusal,
   parseWorkerStorageTarget, echoesObjectMetadata, forwardRequestHeaders, forwardResponseHeaders, workerRoot,
-  WORKER_STORAGE_REGION, isProtocolXml,
+  WORKER_STORAGE_REGION, isProtocolXml, grantPredatesDeletion, CREDENTIAL_TTL_MAX_S,
 } from './workerStorage';
+import { validateWorkerDeletions, WORKER_DELETIONS_MAX } from './config';
 
 const ORG = 'org_01TESTORG0000000000000000';
 const ROOT = workerRoot(ORG, 'shop');
@@ -19,12 +20,52 @@ async function signed(cred: { accessKeyId: string; secretAccessKey: string }, me
 }
 
 test('a credential names exactly one worker and its expiry, and reads back', () => {
-  const c = mintWorkerStorageCredential({ orgId: ORG, worker: 'shop', expiresAt: 1_900_000_000, apiKeyId: 'key_1', userId: null });
-  expect(parseWorkerStorageAccessKey(c.accessKeyId)).toEqual({ orgId: ORG, worker: 'shop', expiresAt: 1_900_000_000, apiKeyId: 'key_1', userId: null });
+  const c = mintWorkerStorageCredential({ orgId: ORG, worker: 'shop', expiresAt: 1_900_000_000, apiKeyId: 'key_1', userId: null, issuedAt: 1_899_996_400_123 });
+  expect(parseWorkerStorageAccessKey(c.accessKeyId)).toEqual({ orgId: ORG, worker: 'shop', expiresAt: 1_900_000_000, apiKeyId: 'key_1', userId: null, issuedAt: 1_899_996_400_123 });
   // No characters a SigV4 Credential field or a URL would mangle.
   expect(c.accessKeyId).toMatch(/^PTW1[0-9A-Z]+$/);
   expect(() => mintWorkerStorageCredential({ orgId: '../x', worker: 'shop', expiresAt: 1, apiKeyId: null, userId: null })).toThrow();
   expect(() => mintWorkerStorageCredential({ orgId: ORG, worker: 'Shop/..', expiresAt: 1, apiKeyId: null, userId: null })).toThrow();
+});
+
+// Deleting a Worker revokes the credentials minted for it before the delete
+// (api/workerStorage.ts grantIsLive). A stateless credential used to name the
+// Worker for up to 12 h after it was gone and re-create the folder.
+test('a credential carries when it was minted; one minted before that field reads as minted as early as its expiry allows', () => {
+  const before = Date.now();
+  const fresh = parseWorkerStorageAccessKey(mintWorkerStorageCredential({ orgId: ORG, worker: 'shop', expiresAt: future(), apiKeyId: 'key_1', userId: null }).accessKeyId)!;
+  expect(fresh.issuedAt!).toBeGreaterThanOrEqual(before);
+  expect(fresh.issuedAt!).toBeLessThanOrEqual(Date.now());
+  // The format every credential minted before this change has: no `i`.
+  const payload = JSON.stringify({ o: ORG, w: 'shop', x: 1_900_000_000, k: 'key_1', u: null });
+  const B32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  let out = '', bits = 0, acc = 0;
+  for (const b of new TextEncoder().encode(payload)) { acc = (acc << 8) | b; bits += 8; while (bits >= 5) { out += B32[(acc >> (bits - 5)) & 31]; bits -= 5; } }
+  if (bits > 0) out += B32[(acc << (5 - bits)) & 31];
+  expect(parseWorkerStorageAccessKey('PTW1' + out)!.issuedAt).toBe((1_900_000_000 - CREDENTIAL_TTL_MAX_S) * 1000);
+});
+
+test('a credential issued at or before its Worker was deleted is revoked; one issued after is not', () => {
+  const g = { orgId: ORG, worker: 'shop', expiresAt: 1_900_000_000, apiKeyId: 'key_1', userId: null, issuedAt: 1_000 };
+  expect(grantPredatesDeletion(g, null)).toBe(false);
+  expect(grantPredatesDeletion(g, 999)).toBe(false);
+  expect(grantPredatesDeletion(g, 1_000)).toBe(true);
+  expect(grantPredatesDeletion(g, 1_001)).toBe(true);
+  // No issuedAt (an old key): the earliest moment its expiry allows.
+  const old = { ...g, issuedAt: undefined };
+  const earliest = (1_900_000_000 - CREDENTIAL_TTL_MAX_S) * 1000;
+  expect(grantPredatesDeletion(old, earliest - 1)).toBe(false);
+  expect(grantPredatesDeletion(old, earliest)).toBe(true);
+});
+
+test('the deletion map holds "<org>/<worker>": ms entries only, and a bounded number of them', () => {
+  expect(validateWorkerDeletions({})).toBeNull();
+  expect(validateWorkerDeletions({ [`${ORG}/shop`]: 1_795_000_000_000 })).toBeNull();
+  for (const bad of [[], null, 'x', { 'shop': 1 }, { [`${ORG}/Shop`]: 1 }, { [`${ORG}/../x`]: 1 }, { [`${ORG}/shop`]: 0 }, { [`${ORG}/shop`]: 1.5 }, { [`${ORG}/shop`]: '1' }]) {
+    expect(validateWorkerDeletions(bad)).not.toBeNull();
+  }
+  const full = Object.fromEntries(Array.from({ length: WORKER_DELETIONS_MAX + 1 }, (_, i) => [`${ORG}/w${i}`, 1 + i]));
+  expect(validateWorkerDeletions(full)).toContain(`at most ${WORKER_DELETIONS_MAX}`);
 });
 
 test('a signature made the way celld makes it verifies, and resolves to its grant', async () => {
