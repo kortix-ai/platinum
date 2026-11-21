@@ -3677,6 +3677,15 @@ export interface operations {
                     "application/json": Record<string, never>;
                 };
             };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
         };
     };
     getHealth: {
