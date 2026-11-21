@@ -369,15 +369,40 @@ async function createBucket(ctx: Ctx): Promise<Response> {
   const res = await api({ ...ctx, bucket: '' }, 'POST', '', {}, { json: { name: ctx.bucket } });
   if (!res.ok) {
     const e = await fromApi(res, 'bucket');
-    throw e.code === 'InvalidArgument' ? new S3Err(400, 'InvalidBucketName', e.message) : e;
+    if (e.code === 'InvalidArgument') throw new S3Err(400, 'InvalidBucketName', e.message);
+    if (e.code === 'QuotaExceeded') throw new S3Err(400, 'TooManyBuckets', e.message);
+    throw e;
   }
   return new Response(null, { status: 200, headers: { location: `/${ctx.bucket}` } });
 }
 
-/** Only an empty volume: S3 deletes a bucket with nothing in it, never its contents. */
+/** Anything but folders anywhere in the volume (a file, a symlink): what S3 would call a non-empty bucket. */
+async function holdsAnything(ctx: Ctx): Promise<boolean> {
+  await rootPeek(ctx);
+  const l = volumeLister(ctx, undefined);
+  const dirs = [''];
+  while (dirs.length) {
+    const dir = dirs.pop()!;
+    let after: string | undefined;
+    for (;;) {
+      const page = await l.list(dir, after, 1000);
+      for (const e of page.entries) {
+        if (e.type !== 'dir') return true;
+        dirs.push(`${dir}${e.name}/`);
+      }
+      if (!page.more || !page.entries.length) break;
+      after = page.entries[page.entries.length - 1]!.name;
+    }
+  }
+  return false;
+}
+
+/**
+ * Only a volume with no files: S3 deletes a bucket with nothing in it, never
+ * its contents. Empty folders are not S3 objects and go with the volume.
+ */
 async function deleteBucket(ctx: Ctx): Promise<Response> {
-  const peek = await rootPeek(ctx);
-  if (peek.entries.length) throw new S3Err(409, 'BucketNotEmpty', 'the bucket (volume) is not empty; delete its files first');
+  if (await holdsAnything(ctx)) throw new S3Err(409, 'BucketNotEmpty', 'the bucket (volume) is not empty; delete its files first');
   const vol = await resolveVolume(ctx.auth.orgId, ctx.bucket);
   const res = await api(ctx, 'DELETE', '');
   if (!res.ok) {
