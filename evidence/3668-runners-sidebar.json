@@ -1,0 +1,81 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-sidebar",
+  "pr": 3668,
+  "commit": "5d6e32070f62b290923fb3674b71918dde7acf59",
+  "claim": "Runners opens into its own sidebar with a first-day flow, an overview, usage and a workflow converter, and GitHub's install redirect lands on Runners so the install links.",
+  "metrics": [
+    {
+      "name": "Runners sections reachable for an org with jobs (the in-page tab strip before, the drilled-in sidebar after)",
+      "unit": "sections",
+      "before": 5,
+      "after": 10,
+      "n": 1,
+      "where": "local",
+      "source": "Chrome on localhost:3094/dashboard#runners (next dev) against a control plane on localhost:3093, scratch Postgres seeded with 449 runs and 1,278 jobs over the week, 11 live VMs and 3 spawn failures; before: the main build's tab strip (Runs, Live, Labels, Repositories, Performance); after: Overview, Runs, Live, Performance, Repositories, Machines, Migrate, Usage, Logs, Cache"
+    },
+    {
+      "name": "GitHub install redirect opens Runners and relays the callback (1 yes, 0 no)",
+      "unit": "yes (0/1)",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "Chrome on localhost:3094/dashboard?installation_id=123&setup_action=install&state=demo&code=x: the page opened #runners, the query was dropped from the URL, and POST /v1/runners/installations/callback was sent (refused by the demo control plane, which has no OAuth client configured)"
+    },
+    {
+      "name": "runs-on lines the converter moves in its sample workflow (5 jobs, one macOS)",
+      "unit": "lines moved",
+      "after": 4,
+      "n": 1,
+      "where": "local",
+      "source": "the Migrate page on the same local stack: 4 jobs move, 1 stays (macos-latest, with the reason)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_runners.py::runners.dashboard_reads",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=<local targets.json> python3 -I verify/giga/giga.py run --target local --check runners.dashboard_reads (control plane on localhost:3093, the seeded org's API key)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/runners-format.test.ts: a workflow moves to Platinum one runs-on line at a time, and macOS stays",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/runners-format.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "convertWorkflow does not exist before this change: the import fails"
+    },
+    {
+      "id": "dashboard Runners sidebar and pages, loaded by hand",
+      "kind": "visual",
+      "command": "NEXT_PUBLIC_API_ORIGIN=http://localhost:3093 bunx next dev -p 3094, one user in two orgs: a day-one org (Get started at 0/4, then 1/4 and 2/4 as GitHub was linked and a repository turned on) and the seeded org (Overview, Runs, Live, Performance, Repositories, Machines, Migrate, Usage, Logs, Cache), in dark and light themes",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "5d6e32070f62b290923fb3674b71918dde7acf59",
+      "result": "pass",
+      "detail": "web typecheck exit 0; web tests 479/479; eslint clean on RunnersTab.tsx; giga runners.dashboard_reads pass against the local control plane (50 jobs on the first 1d page); no API or schema change",
+      "source": "cd apps/web && bun run typecheck && bun test test && bunx eslint app/dashboard/RunnersTab.tsx"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Usage and the saving against GitHub-hosted prices as a bill",
+      "why": "they are estimated in the browser from job history at the Machines prices; runner minutes are not metered by the billing pipeline yet"
+    },
+    {
+      "what": "the install redirect against a real GitHub App",
+      "why": "no deployment has a runner GitHub App configured yet; the redirect was exercised with a fabricated query"
+    }
+  ],
+  "rollback": "git revert of the PR; it changes only the web dashboard",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3668"
+  ]
+}
