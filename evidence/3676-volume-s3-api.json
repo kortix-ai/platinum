@@ -1,0 +1,120 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-s3-api",
+  "pr": 3676,
+  "commit": "dde61d80b3210d56989203f19f8f30bc1375fa9e",
+  "claim": "Volumes become S3 buckets for any S3 client at /v1/s3: a 1 GiB object reads back at 397 MiB/s and 10,000 keys list in 1.2 s on a local control plane.",
+  "metrics": [
+    {
+      "name": "GET of a 1 GiB object through the S3 API (shared volume)",
+      "unit": "MiB/s",
+      "after": 397,
+      "n": 2,
+      "where": "local",
+      "source": "aws s3 cp s3://s3test-a/perf/1g - | md5 against a scratch CP on a Mac with a real sharedfs metad (-kv pg), commit 6b020a5d66844eb97b13221c627ed881e7ea8bda, 2026-11-21; second read 436 MiB/s; md5 equal to the source"
+    },
+    {
+      "name": "PUT of a 1 GiB object through the S3 API (multipart, 128 parts of 8 MiB, from stdin)",
+      "unit": "MiB/s",
+      "after": 43,
+      "n": 1,
+      "where": "local",
+      "source": "head -c 1073741824 /dev/urandom | aws s3 cp - s3://s3test-a/perf/1g, same setup and commit 6b020a5d66844eb97b13221c627ed881e7ea8bda; 23.8 s total: parts staged in 4.5 s, the write into metad 19.3 s; metad alone writes new data at 59 MiB/s there (REST PUT of 120 MiB, 2.0 s)"
+    },
+    {
+      "name": "list a prefix of 10,000 keys, ListObjectsV2 paged by 1,000 (boto3)",
+      "unit": "s",
+      "after": 1.2,
+      "n": 3,
+      "where": "local",
+      "source": "boto3 list_objects_v2 paginator over prefix k10/ (10 folders of 1,000), flat/ (one folder of 10,000) and flat/ with delimiter, same setup and commit 6b020a5d66844eb97b13221c627ed881e7ea8bda: 1.22, 1.16, 1.17 s"
+    },
+    {
+      "name": "10,000 small PutObject calls, aws CLI with 10 in flight",
+      "unit": "objects/s",
+      "after": 479,
+      "n": 1,
+      "where": "local",
+      "source": "aws s3 cp k10 s3://s3test-a/k10 --recursive, 20.9 s, same setup and commit 6b020a5d66844eb97b13221c627ed881e7ea8bda, org write limit lifted on the scratch CP"
+    },
+    {
+      "name": "signed writes whose body was swapped under the signed sha256 and still landed on the shared volume",
+      "unit": "writes",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "bun test src/api/volumeS3.int.test.ts (the isolation test) at 6b020a5d6 (before) and 7d4fd99fb (after), scratch Postgres and a real metad: the swapped body was read back before, the original after"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumeS3.int.test.ts::a credential reaches only its own org, dies with its key, and binds the body it signed",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55611/pt_s3api bun test src/api/volumeS3.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With sigv4.ts checkDigests passing the last chunk through before the digest check (the branch before 7d4fd99fb), a body swapped under a signed sha256 answered XAmzContentSHA256Mismatch but the shared-volume write landed: the later read returned 'something else!' instead of 'org a only'."
+    },
+    {
+      "id": "apps/api/src/api/volumeS3.int.test.ts::an API key's S3 credential drives its org's shared volume: write, read, list, copy, delete",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55611/pt_s3api bun test src/api/volumeS3.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/vol/s3Listing.test.ts::every prefix, with and without a delimiter, paged at every size, lists in S3 order",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/s3Listing.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before resumed levels skipped names sorting before the resume key (the floor), paging at 1-3 keys returned a!/z, a-2/x, a.d/e and a.txt again after a/b/c; the test failed."
+    },
+    {
+      "id": "apps/api/src/sigv4.test.ts::the AWS streaming example verifies, unframes, and fails on one altered byte",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/sigv4.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.object_roundtrip",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.local.json python3 verify/giga/giga.py run --target local --check volume.s3.object_roundtrip",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "dde61d80b3210d56989203f19f8f30bc1375fa9e",
+      "result": "pass",
+      "detail": "Against a scratch CP of this branch with a real sharedfs metad: aws CLI 2.34 (sync both ways, multipart, presign, range, mv, rm --recursive, HTTP and HTTPS, /v1/s3 and an s3.localhost endpoint), boto3 1.44 across every served call, a volumes:read key refused writes, a revoked key refused, and the giga check passing.",
+      "source": "local runs in the session scratchpad, 2026-11-21"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "block volumes through a real volume gateway host",
+      "why": "No gateway runs on macOS and the dev rig was down; block PUT, GET, list with after=, copy and the upload-plan path for big block files were reviewed against the gateway code, not run."
+    },
+    {
+      "what": "the pre-prod gate and the Benchmaxxer / dynamic lane run",
+      "why": "Not run from here; the lane run of this PR's head gives the first numbers on a real host."
+    },
+    {
+      "what": "rclone, and the signed aws-chunked mode from a real client",
+      "why": "rclone could not be installed here; the signed mode was checked against AWS's published streaming example only."
+    },
+    {
+      "what": "throughput with staging in a real bucket",
+      "why": "The CP's object storage was a local S3 stand-in; in production every multipart part is staged in and read back from the bucket."
+    }
+  ],
+  "rollback": "Revert the PR. Nothing is stored: no schema change, credentials are derived; staged parts under s3-multipart/ expire in 24 h or can be deleted.",
+  "links": [
+    "docs/internal/volume-s3-api.md"
+  ]
+}
