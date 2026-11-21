@@ -41,7 +41,8 @@ def named_keyed_node_flag_off(ctx):
                 if m.get("share_effective") == "node":
                     raise Skip("node sharing is enabled; platform-off branch not exercised")
                 if (m.get("share") != "node" or m.get("share_effective") != "private"
-                        or m.get("share_fallback_reason") != "flag_off"
+                        # block_private: a deployment where block share "node" always runs private.
+                        or m.get("share_fallback_reason") not in ("flag_off", "block_private")
                         or m.get("required") is not False or m.get("subdir") != subdir
                         or m.get("volume_id") != made["id"] or m.get("code") is not None
                         or m.get("retry_at") is not None):

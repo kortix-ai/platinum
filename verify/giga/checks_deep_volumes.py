@@ -1810,8 +1810,9 @@ _NODE_PLACEMENT = ("replica_elsewhere", "replica_host_full", "draining")
 
 
 def _node_shared_sandbox(ctx, v):
-    """A sandbox whose /shared mount of v is node-shared. It never skips: a reason that is not
-    placement (flag_off: node sharing is off for the org) fails at once naming it, and placement
+    """A sandbox whose /shared mount of v is node-shared. It skips only where block share "node"
+    always runs private (block_private); any other reason that is not placement (flag_off: node
+    sharing is off for the org) fails at once naming it, and placement
     that never works fails with where each try landed."""
     landed = []
     for _ in range(NODE_PLACE_TRIES):
@@ -1823,6 +1824,9 @@ def _node_shared_sandbox(ctx, v):
             wait_mounted(ctx, sid, m["id"])
             return sid
         why = m.get("share_fallback_reason")
+        if why == "block_private":
+            ctx.delete(sid)
+            raise Skip(f"block share \"node\" always runs private on {ctx.t.name} (block_private): no node replica to test")
         if why not in _NODE_PLACEMENT:
             raise Fail(f"precondition missing on {ctx.t.name}: a node share of {v} runs {m.get('share_effective')!r} "
                        f"(share_fallback_reason {why!r}); the lane's org needs node sharing on")
