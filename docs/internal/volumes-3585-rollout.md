@@ -17,14 +17,14 @@ Run them in every region (EU home and each subscriber region), against the
 
 ```sh
 cd /opt/platinum/apps/api            # at the release commit
-# 1. drizzle lane: 0196_sharedfs_volumes, 0197_vol_sources, 0198_volume_recipe_writes
+# 1. drizzle lane: 0196_vol_sources, 0197_volume_recipe_writes, 0198_sharedfs_volumes
 sudo env DATABASE_URL="$DIRECT_URL" /root/.bun/bin/bun src/db/migrate.ts
 # 2. hand lane (idempotent; this release adds no file, but apply any not yet applied)
 sudo env DATABASE_URL="$DIRECT_URL" bash ../../infra/scripts/apply-hand-migrations.sh
 ```
 
-What the migrator should print: `applied 3: 0196_sharedfs_volumes,
-0197_vol_sources, 0198_volume_recipe_writes`. On a database that is already
+What the migrator should print: `applied 3: 0196_vol_sources,
+0197_volume_recipe_writes, 0198_sharedfs_volumes`. On a database that is already
 at main (through `0195_runner_spawn_failure_job`), these three are the only pending entries.
 A `WAS SILENTLY SKIPPED` line means the journal is wrong. Stop: never set
 `PT_MIGRATE_ALLOW_SKIPPED`.
