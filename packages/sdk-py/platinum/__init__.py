@@ -1352,6 +1352,7 @@ class _Health:
         self._c = client
 
     def check(self) -> dict[str, Any]:
+        """``status`` and ``ts``, plus ``version`` (``git:<sha>``) and ``commit`` (the sha, or None) of the build that answered."""
         return cast("dict[str, Any]", self._c.request("GET", "/health"))
 
 
