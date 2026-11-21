@@ -23,6 +23,9 @@
 #   9. unbounded sync                                    -> sync_bounded fails
 #  10. reclaim a cgroup that still holds VMs              -> reclaim_spares_vms fails
 #  11. soak window from the soak start, not the restart   -> soak_from_restart fails
+#  12. unbounded memory.reclaim write (Dev roll 44846798137, 2026-11-21: 66 min silent on one host)
+#                                                         -> reclaim_bounded fails
+#  13. a reclaim timeout that fails the roll              -> reclaim_best_effort fails
 
 set -euo pipefail
 
@@ -73,6 +76,9 @@ grep -qF '[ -n "$agent_cg" ] && [ -e "/sys/fs/cgroup$agent_cg/memory.reclaim" ]'
   fail 'memory.reclaim is not scoped to a non-empty agent cgroup'
 # sync_bounded: sync can hang on a host already in this state
 grep -qF 'sudo timeout 120 sync' <<<"$code" || fail 'sync is not bounded'
+# reclaim_bounded: a memory.reclaim write that cannot free its 1G retries for as long as it takes
+grep -qF 'sudo timeout -k 5 30 tee "/sys/fs/cgroup$agent_cg/memory.reclaim"' <<<"$code" ||
+  fail 'the memory.reclaim write is not bounded'
 # soak_from_restart: the restart epoch is recorded for the soak's kernel-log window
 e=$(grep -nF '/run/pt-roll-restart-epoch' <<<"$code" | head -1 | cut -d: -f1)
 [ -n "$e" ] && [ "$e" -lt "$r" ] || fail 'the restart epoch is not recorded (before the restart) for the soak'
@@ -97,6 +103,29 @@ rm -f "$fixture/tee.calls"; echo 4242 > "$fixture/cg/agent/cgroup.procs"
 out=$(FAKE_CH=4242 PATH="$fixture/stub:$PATH" agent_cg=/agent bash "$block") || fail 'the guard failed with a VM in the agent cgroup'
 ! grep -qF 'memory.reclaim' "$fixture/tee.calls" 2>/dev/null || fail 'the agent cgroup was reclaimed while a VM process is in it'
 grep -qF 'skipped (VMs in the agent cgroup)' <<<"$out" || fail 'the skip is not logged'
+: > "$fixture/cg/agent/cgroup.procs"
+# The reclaim that finished logs its time.
+out=$(PATH="$fixture/stub:$PATH" agent_cg=/agent bash "$block") || fail 'the guard failed on a reclaim that finished'
+grep -qE 'agent cgroup reclaim done in [0-9]+ s' <<<"$out" || fail "a finished reclaim does not log its time: $out"
+# reclaim_best_effort: a write that hangs past the bound (shortened here from 30 s to 2 s) is stopped,
+# logged, and the guard still lets the restart go ahead; so is one that fails partway (EAGAIN).
+fast="$fixture/guard-fast.sh"
+sed 's/timeout -k 5 30 tee/timeout -k 1 2 tee/' "$block" > "$fast"
+grep -qF 'timeout -k 1 2 tee' "$fast" || fail 'could not shorten the reclaim bound for the test'
+mkdir -p "$fixture/hang"
+printf '%s\n' '#!/usr/bin/env bash' 'sleep 60' > "$fixture/hang/tee"
+chmod +x "$fixture/hang/tee"
+t0=$(date +%s)
+set +e; out=$(PATH="$fixture/hang:$fixture/stub:$PATH" agent_cg=/agent bash "$fast" 2>&1); rc=$?; set -e
+took=$(( $(date +%s) - t0 ))
+[ "$rc" = 0 ] || fail "a reclaim that timed out failed the guard (exit $rc): $out"
+[ "$took" -le 10 ] || fail "a hung reclaim held the guard for ${took} s (bound 2 s)"
+grep -qE 'agent cgroup reclaim timed out after [0-9]+ s \(best effort, rolling on\)' <<<"$out" ||
+  fail "a reclaim timeout is not logged: $out"
+printf '%s\n' '#!/usr/bin/env bash' 'cat >/dev/null; echo "tee: write error: Resource temporarily unavailable" >&2; exit 1' > "$fixture/hang/tee"
+set +e; out=$(PATH="$fixture/hang:$fixture/stub:$PATH" agent_cg=/agent bash "$fast" 2>&1); rc=$?; set -e
+[ "$rc" = 0 ] || fail "a partial reclaim failed the guard (exit $rc): $out"
+grep -qE 'agent cgroup reclaim partial in [0-9]+ s' <<<"$out" || fail "a partial reclaim is not logged: $out"
 # refuses_big_backlog: 5 GiB of dirty pages that never drain
 printf 'Dirty:           5242880 kB\nWriteback:             0 kB\n' > "$fixture/meminfo"
 set +e; out=$(PATH="$fixture/stub:$PATH" agent_cg='' bash "$block" 2>&1); rc=$?; set -e

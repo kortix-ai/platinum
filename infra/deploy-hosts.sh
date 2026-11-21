@@ -663,13 +663,26 @@ for H in "${HOSTS[@]}"; do
     # unloaded, the old agent's cloud-hypervisor children stay in its cgroup:
     # that cgroup never goes dying, and reclaiming it would only evict live
     # guests' pages.
+    # Bounded and best-effort: reclaim only shrinks the inode-switch work, it
+    # is not a gate. Unbounded, a write that cannot free its 1G keeps retrying:
+    # Dev roll 44846798137 (2026-11-21) sat silent on 62.210.94.136 from 01:08
+    # to 02:14 in this write, while the other two hosts took ~3 min each. The
+    # kernel's reclaim loop stops on a pending signal, so timeout ends it. The
+    # elapsed time is logged either way, so the rolls show what is normal.
     wbg_reclaim=skipped
     if [ -n \"\$agent_cg\" ] && [ -e \"/sys/fs/cgroup\$agent_cg/memory.reclaim\" ]; then
       wbg_vm_in_cg=0
       for p in \$(ch_pids); do grep -qx \"\$p\" \"/sys/fs/cgroup\$agent_cg/cgroup.procs\" 2>/dev/null && { wbg_vm_in_cg=1; break; }; done
       if [ \"\$wbg_vm_in_cg\" = 0 ]; then
-        echo 1G | sudo tee \"/sys/fs/cgroup\$agent_cg/memory.reclaim\" >/dev/null 2>&1 || true
-        wbg_reclaim=done
+        wbg_t0=\$(date +%s)
+        wbg_rc=0
+        echo 1G | sudo timeout -k 5 30 tee \"/sys/fs/cgroup\$agent_cg/memory.reclaim\" >/dev/null 2>&1 || wbg_rc=\$?
+        wbg_s=\$(( \$(date +%s) - wbg_t0 ))
+        case \"\$wbg_rc\" in
+          0) wbg_reclaim=\"done in \${wbg_s} s\" ;;
+          124|137) wbg_reclaim=\"timed out after \${wbg_s} s (best effort, rolling on)\" ;;
+          *) wbg_reclaim=\"partial in \${wbg_s} s (could not free 1G; best effort)\" ;;
+        esac
       else
         wbg_reclaim='skipped (VMs in the agent cgroup)'
       fi
