@@ -186,9 +186,9 @@ export class SigV4BodyError extends Error {
  * The request body as the bytes its signature covers, and their length when
  * the request says it (Content-Length, or x-amz-decoded-content-length for an
  * aws-chunked body). A signed sha256 and a Content-MD5 are checked as the
- * bytes pass; a mismatch errors the stream at its end with a SigV4BodyError,
- * before it reports done, so nothing reading it can take a short or altered
- * body for a whole one.
+ * bytes pass; a mismatch errors the stream with a SigV4BodyError, and the
+ * last chunk is held back until they match, so nothing reading it can take an
+ * altered body for a whole one.
  */
 export function verifiedBody(req: Request, p: SigV4Request, signingKey: Buffer): { body: ReadableStream<Uint8Array>; length: number | null } {
   const raw = req.body ?? new ReadableStream<Uint8Array>({ start(c) { c.close(); } });
@@ -207,20 +207,32 @@ export function verifiedBody(req: Request, p: SigV4Request, signingKey: Buffer):
 
 function checkDigests(src: ReadableStream<Uint8Array>, sha256: string | null, md5b64: string | null, length: number | null): ReadableStream<Uint8Array> {
   if (sha256 === null && md5b64 === null && length === null) return src;
+  // A digest is known only once the last byte is in, and by then a consumer
+  // that counts bytes (a fetch sending Content-Length of them) has every one
+  // it was promised and treats the body as whole, error or not. So the last
+  // chunk is held back until the digests match: a body that fails reaches its
+  // consumer short, and nothing that writes it can finish.
+  if (length === 0 && sha256 !== null && sha256 !== EMPTY_SHA256) {
+    return new ReadableStream({ start(c) { c.error(new SigV4BodyError('XAmzContentSHA256Mismatch', 'the body does not match x-amz-content-sha256')); } });
+  }
   const sh = sha256 !== null ? createHash('sha256') : null;
   const mh = md5b64 !== null ? createHash('md5') : null;
   let n = 0;
+  let held: Uint8Array | null = null;
   return src.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, ctl) {
+      if (!chunk.byteLength) return;
       n += chunk.byteLength;
       if (length !== null && n > length) throw new SigV4BodyError('InvalidRequest', 'the body is longer than its declared length');
       sh?.update(chunk); mh?.update(chunk);
-      ctl.enqueue(chunk);
+      if (held) ctl.enqueue(held);
+      held = chunk;
     },
-    flush() {
+    flush(ctl) {
       if (length !== null && n !== length) throw new SigV4BodyError('IncompleteBody', `the body ended after ${n} of ${length} bytes`);
       if (sh && sh.digest('hex') !== sha256) throw new SigV4BodyError('XAmzContentSHA256Mismatch', 'the body does not match x-amz-content-sha256');
       if (mh && mh.digest('base64') !== md5b64) throw new SigV4BodyError('BadDigest', 'the body does not match Content-MD5');
+      if (held) ctl.enqueue(held);
     },
   }));
 }
