@@ -103,37 +103,5 @@ class CreatePhases(unittest.TestCase):
         self.assertAlmostEqual(ph["sandbox_row_to_answer"], 1200, delta=1)
 
 
-class WaitWarm(unittest.TestCase):
-    def test_waits_for_the_current_template_then_for_a_restored_create(self):
-        row = c._iso_s("2026-11-17T08:26:40Z")
-        calls, states, uptimes = [], iter(["building", "ready"]), iter(["5.0", "900.0"])
-
-        def req(method, path, body=None, **kw):
-            calls.append((method, path))
-            if path == "/v1/browsers/template":
-                return 200, {"name": "steel-browser-x", "state": next(states)}, 1
-            if method == "POST" and path == "/v1/browsers":
-                return 201, {"id": f"brw_{len(calls)}", "sandbox_id": "sbx_1"}, 1
-            if path == "/v1/sandboxes/sbx_1":
-                return 200, {"createdAt": "2026-11-17T08:26:40Z"}, 1
-            if method == "DELETE":
-                return 200, {"status": "deleted"}, 1
-            raise AssertionError(path)
-        ctx = Mock()
-        ctx.req.side_effect = req
-        ctx.exec.side_effect = lambda sid, cmd, **kw: (f"{row + 6.0} {next(uptimes)}", 0, None)
-        with patch.object(c, "_operator_key", return_value="op"), patch.object(c.time, "sleep"):
-            c._wait_warm(ctx)
-        self.assertEqual(sum(1 for m, p in calls if m == "POST" and p == "/v1/browsers"), 2)
-        self.assertEqual(sum(1 for m, _ in calls if m == "DELETE"), 2)
-        ctx.metric.assert_called_with("browser_warm_after_creates", 2)
-
-    def test_without_operator_credential_waits_for_nothing(self):
-        ctx = Mock()
-        with patch.object(c, "_operator_key", return_value=None):
-            c._wait_warm(ctx)
-        ctx.req.assert_not_called()
-
-
 if __name__ == "__main__":
     unittest.main()

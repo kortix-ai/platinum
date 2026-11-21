@@ -130,8 +130,18 @@ def browsers_lifecycle(ctx):
         ctx.metric("browsers_enabled", False)
         ctx.note("browsers are switched off on this target: asserted the off contract only")
         return
-    with browsers_on(ctx):
+    with browsers_on(ctx), failure_metric(ctx):
         _lifecycle(ctx)
+
+
+@contextlib.contextmanager
+def failure_metric(ctx):
+    """A failure's message also as the metric `failed`: a lane report carries a check's metrics, not its detail."""
+    try:
+        yield
+    except Fail as e:
+        ctx.metric("failed", str(e)[:300])
+        raise
 
 
 def _lifecycle(ctx):
@@ -140,7 +150,6 @@ def _lifecycle(ctx):
         raise Fail(f"GET /v1/browsers -> {code}: {str(b)[:200]}")
     ctx.metric("browsers_enabled", True)
 
-    _wait_warm(ctx)
     ctx.reserve()
     key = f"giga-{ctx.run_id}-{os.urandom(4).hex()}"
     body = {"name": f"giga-{os.urandom(4).hex()}"}
@@ -232,8 +241,8 @@ def _iso_s(v):
 def create_phases(sent, answered, row_created, guest_now, guest_uptime):
     """Where a browser create's time went, in ms: the caller's clock (sent, answered), the control
     plane's (the sandbox row's created_at) and the guest's (its clock less its uptime is when its
-    kernel started). A guest that started before its own sandbox row was restored from the
-    template's warm memory snapshot; only a cold boot has a boot phase and a startup phase."""
+    kernel started). A guest that started before its own sandbox row was restored from a memory snapshot,
+    not booted; only a boot has a boot phase and a startup phase."""
     boot = guest_now - guest_uptime
     warm = boot < row_created - 1.0
     out = {"warm": warm, "to_sandbox_row": (row_created - sent) * 1000,
@@ -267,60 +276,6 @@ def _record_create_phases(ctx, sid, sent, answered):
     ctx.metric("browser_create_warm", ph.pop("warm"))
     for k, v in ph.items():
         ctx.time(f"browser_create_{k}", v)
-
-
-WARM_WAIT_S = 300  # after a recipe change: the new template's capture on each host
-WARM_RETRY_S = 15
-
-
-def _wait_warm(ctx):
-    """With the target's operator credential, until a create restores the CURRENT browser template's
-    warm snapshot, so the timed create measures what callers get once a recipe has rolled out. A new
-    recipe is first built (creates use the previous template meanwhile), then captured on each host.
-    Never fails on a cold create: cold is the fallback a host without the snapshot serves; the timed
-    create then says so in browser_create_warm. Without the credential it waits for nothing."""
-    key = _operator_key(ctx)
-    if not key:
-        return
-    op = {"Authorization": f"Bearer {key}"}
-    end = time.monotonic() + TEMPLATE_READY_S
-    while True:
-        code, t, _ = ctx.req("POST", "/v1/browsers/template", {}, retry_503=False, headers=op)
-        if code >= 400:
-            raise Fail(f"POST /v1/browsers/template -> {code}: {str(t)[:160]}")
-        if isinstance(t, dict) and t.get("state") == "ready":
-            break
-        if time.monotonic() > end:
-            raise Fail(f"the current browser template {t.get('name') if isinstance(t, dict) else '?'} "
-                       f"is not ready after {TEMPLATE_READY_S} s")
-        time.sleep(10)
-    end, tries = time.monotonic() + WARM_WAIT_S, 0
-    while True:
-        try:
-            ctx.reserve()
-        except Skip:
-            ctx.note("run budget spent: the timed create may be cold")
-            return
-        tries += 1
-        sent = time.time()
-        code, b, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-warm-{os.urandom(4).hex()}"},
-                             timeout=240, retry_503=False)
-        answered = time.time()
-        if code != 201 or not isinstance(b, dict) or not b.get("id"):
-            raise Fail(f"warm-up create -> {code}: {str(b)[:200]}")
-        try:
-            if b.get("sandbox_id"):
-                ctx.adopt(b["sandbox_id"])
-            ph = b.get("sandbox_id") and _read_create_phases(ctx, b["sandbox_id"], sent, answered)
-        finally:
-            ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)
-        if ph and ph["warm"]:
-            ctx.metric("browser_warm_after_creates", tries)
-            return
-        if time.monotonic() > end:
-            ctx.note(f"no create restored a warm browser in {WARM_WAIT_S} s ({tries} creates)")
-            return
-        time.sleep(WARM_RETRY_S)
 
 
 FLAG = "flags.browsers_enabled"
@@ -770,7 +725,6 @@ def _memory_pressure(ctx):
     try:
         if made.get("status") != "running" or not url.startswith(("wss://", "ws://")):
             raise Fail(f"create returned status={made.get('status')!r} cdp_url={url[:24]!r}")
-        _record_create_phases(ctx, sid, sent, answered)
         # The tabs are driven from here, never from a process in the guest, which the guard
         # could pick under the very pressure the check makes.
         if not _resolves(url):
