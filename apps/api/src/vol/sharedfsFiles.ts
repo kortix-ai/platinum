@@ -135,6 +135,8 @@ export const sfsFiles: SfsFiles = {
  */
 export type SfsMeter = {
   files: number; bytes: number; stored: number; stored_exact: boolean; stored_at?: number; max?: number; exists: boolean;
+  /** The volume's head stamp (absent for a volume never written). */
+  head?: string;
 };
 
 async function usageFetch(path: string, init: RequestInit, timeoutMs: number): Promise<any> {

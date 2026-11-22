@@ -19,6 +19,15 @@
 // (runSharedfsRetention), which also takes an automatic commit when the
 // volume changed since its newest one. History older than the horizon that
 // no retained commit or fork reads is collected (at most hourly).
+//
+// A drive moved onto a shared volume (vol/driveToShared.ts) keeps its block
+// history: head_commit_id still names the drive's last commit and its
+// commits stay in volume_commits under the same retention. Such a volume has
+// one timeline, its shared commits (newest) then its block commits: a list
+// pages through both, a block commit id resolves as before, reads at one go
+// to the block side (blockRef), and a restore to one writes that tree into
+// the shared volume as a new commit. A volume made shared has no head
+// commit, so none of this applies to it.
 
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { randomBytes } from 'node:crypto';
@@ -28,7 +37,7 @@ import { historyPolicy, maxTags } from './policy';
 import { VolConflict, type VolumeRecord } from './commits';
 import { call, STAMP_RE } from './sharedfsFiles';
 import { mintSharedfsForkCred } from './sharedfsAccess';
-import { TAG_NAME_RULE, validTagName } from './paths';
+import { COMMIT_ID_RE, TAG_NAME_RULE, validTagName } from './paths';
 
 /** One snapshot as the metadata service lists it (wire2.Snap). */
 export type SfsSnap = { name: string; stamp: string; ns?: number; kind?: string; files?: number; bytes?: number };
@@ -100,6 +109,23 @@ function groups(snaps: SfsSnap[]): Group[] {
   return [...by.values()].sort((a, b) => (a.stamp < b.stamp ? 1 : a.stamp > b.stamp ? -1 : 0)); // newest first
 }
 
+/**
+ * Who a commit's kind says made it, in the block commit's author.kind words:
+ * an automatic commit is the system's, a checkpoint of mounted writers' work
+ * ('sync') is a sandbox's, and one made by an API call (a write, a commit, a
+ * restore, a tag) is the API key's.
+ */
+const AUTHOR: Record<string, string> = { auto: 'system', sync: 'sandbox' };
+
+/**
+ * A ref that names the block history of a drive moved onto a shared volume:
+ * a block commit id, on a volume that kept its block head. Reads, commit
+ * look-ups and restores of it go to the block side.
+ */
+export function blockRef(vol: { headCommitId?: string | null }, ref: string | null | undefined): boolean {
+  return !!vol.headCommitId && !!ref && COMMIT_ID_RE.test(ref);
+}
+
 /** The block commit shape (vol/service.ts serializeCommit) of a shared-volume commit. */
 export function serializeSfsCommit(vol: { id: string }, g: Group, parent: string | null, extra: { changed?: number; deleted?: number } = {}) {
   const commits = g.snaps.filter((s) => !isTag(s));
@@ -109,7 +135,7 @@ export function serializeSfsCommit(vol: { id: string }, g: Group, parent: string
   return {
     id: g.stamp, volume_id: vol.id, seq: null, on_head: true, kind,
     parent_id: parent, base_id: null, merged_from: [],
-    author: { kind: kind === 'auto' ? 'system' : 'api', id: null, mount_id: null },
+    author: { kind: AUTHOR[kind] ?? 'api_key', id: null, mount_id: null },
     created_at: nsIso(Math.min(...g.snaps.map((s) => s.ns || Number.MAX_SAFE_INTEGER)) || undefined),
     logical_bytes: Number(withStats?.bytes ?? 0), file_count: Number(withStats?.files ?? 0),
     overwritten_count: 0, tags: g.snaps.filter(isTag).map(tagName).sort(),
@@ -130,23 +156,37 @@ export async function sfsResolve(vol: VolumeRecord, ref: string | undefined | nu
 }
 
 export async function sfsHistoryPage(vol: VolumeRecord, opts: { limit: number; before?: string | null }) {
+  // Past the shared commits: the drive's block history, newest first.
+  if (blockRef(vol, opts.before)) return (await import('./service')).history(vol, { limit: opts.limit, before: opts.before, includeSide: false });
   if (opts.before && !STAMP_RE.test(opts.before)) {
     throw new VolConflict(400, 'bad_request', 'before must be a commit id of this volume (the next_cursor of a previous page)', { before: opts.before });
   }
   const all = groups((await impl.snapshots(vol.id)).snapshots);
   const from = opts.before ? all.findIndex((g) => g.stamp < opts.before!) : 0;
   const page = from < 0 ? [] : all.slice(from, from + opts.limit);
-  const commits = page.map((g) => serializeSfsCommit(vol, g, all[all.indexOf(g) + 1]?.stamp ?? null));
-  const more = from >= 0 && all.length > from + opts.limit;
-  return { commits, next_cursor: more ? page[page.length - 1]!.stamp : null };
+  // the oldest shared commit's parent is the drive's last block commit
+  const parentOf = (g: Group) => all[all.indexOf(g) + 1]?.stamp ?? vol.headCommitId ?? null;
+  const commits: unknown[] = page.map((g) => serializeSfsCommit(vol, g, parentOf(g)));
+  const sharedMore = from >= 0 && all.length > from + opts.limit;
+  if (sharedMore || !vol.headCommitId) return { commits, next_cursor: sharedMore ? page[page.length - 1]!.stamp : null };
+  if (commits.length === opts.limit) return { commits, next_cursor: page[page.length - 1]!.stamp };
+  const blk = await (await import('./service')).history(vol, { limit: opts.limit - commits.length, before: null, includeSide: false });
+  return { commits: [...commits, ...blk.commits], next_cursor: blk.next_cursor };
 }
 
 export async function sfsCommitOf(vol: VolumeRecord, ref: string) {
+  if (blockRef(vol, ref)) {
+    const svc = await import('./service');
+    const c = await svc.resolveRef(vol, ref);
+    if (!c) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(ref)}`, { ref });
+    const tags = await svc.tagsFor(vol.id, [c.id]);
+    return svc.serializeCommit(c, tags.get(c.id) ?? [], true);
+  }
   const r = await sfsResolve(vol, ref);
   const all = groups(r.snaps);
   const i = all.findIndex((g) => g.stamp === r.stamp);
   if (i < 0) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(ref)}`, { ref });
-  return serializeSfsCommit(vol, all[i]!, all[i + 1]?.stamp ?? null);
+  return serializeSfsCommit(vol, all[i]!, all[i + 1]?.stamp ?? vol.headCommitId ?? null);
 }
 
 /** POST /v1/volumes/:v/commit: a commit of the volume as it is now. */
@@ -182,6 +222,7 @@ export function sfsDeleteTag(vol: VolumeRecord, name: string): Promise<boolean> 
  * restore can itself be undone.
  */
 export async function sfsRestore(vol: VolumeRecord, to: string, path: string) {
+  if (blockRef(vol, to)) return restoreFromBlock(vol, to, path);
   const r = await sfsResolve(vol, to);
   if (!r.stamp) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(to)}`, { ref: to });
   if (r.head) await impl.snapshot(vol.id, { name: snapName('pre-restore'), kind: 'auto' });
@@ -189,6 +230,30 @@ export async function sfsRestore(vol: VolumeRecord, to: string, path: string) {
   const s = await impl.snapshot(vol.id, { name: snapName('restore'), kind: 'restore' });
   const g: Group = { stamp: s.stamp, snaps: [s] };
   return { commit: serializeSfsCommit(vol, g, r.head, { changed: res.created + res.updated, deleted: res.removed }), restore: res };
+}
+
+/**
+ * Restore a drive moved onto a shared volume to one of its block commits: the
+ * commit's tree is written into the shared volume (what differs: files,
+ * links, folders, removals), as ordinary writes every mount sees live, and
+ * the result is a `restore` commit. The whole volume only.
+ */
+async function restoreFromBlock(vol: VolumeRecord, to: string, path: string) {
+  if (path !== '/' && path !== '') throw new VolConflict(422, 'bad_request', 'a restore to a commit from before the volume was shared restores the whole volume: restore without path');
+  const svc = await import('./service');
+  const c = await svc.resolveRef(vol, to);
+  if (!c || c.volumeId !== vol.id) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(to)}`, { ref: to });
+  const ls = await impl.snapshots(vol.id);
+  if (ls.head) await impl.snapshot(vol.id, { name: snapName('pre-restore'), kind: 'auto' });
+  const { copyPass } = await import('./driveToShared');
+  const { gatewayVolumeSide } = await import('./source/volumeSide');
+  const p = await copyPass(vol.id, gatewayVolumeSide(vol.id, vol.orgId, { kind: 'system', id: 'restore' }), c.id, null, 8);
+  const s = await impl.snapshot(vol.id, { name: snapName('restore'), kind: 'restore' });
+  const res: SfsRestore = {
+    stamp: s.stamp, created: 0, updated: p.files + p.links + p.dirs, removed: p.removed, unchanged: 0, skipped: p.skipped,
+    chunks_referenced: 0, bytes_referenced: p.bytes,
+  };
+  return { commit: serializeSfsCommit(vol, { stamp: s.stamp, snaps: [s] }, ls.head, { changed: res.updated, deleted: res.removed }), restore: res };
 }
 
 /** Fork a shared volume at `at`: a new shared volume reading the source as of it; nothing copied. */

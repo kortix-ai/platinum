@@ -42,11 +42,12 @@
 // detached, the changes made on the shared side since the flip are written
 // back to the block volume (files newer than the block head, files and
 // folders added or removed), fs_type turns 'block' again and the detached
-// sandboxes get their block mount back at the head. The block history was
+// sandboxes get their block mount back at the head. The block history is
 // never touched: head_commit_id keeps naming the drive's last commit through
-// the whole shared life, its commits stay retained and reachable, and the
-// block sweep stops billing the volume (it bills fs_type 'block' only) while
-// the shared meter starts (it meters fs_type 'sharedfs').
+// the whole shared life and its commits stay retained, readable and
+// restorable (vol/sharedfsHistory.ts, one timeline with the shared commits);
+// the block sweep stops billing the volume (it bills fs_type 'block' only)
+// while the shared meter starts (it meters fs_type 'sharedfs').
 
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -201,7 +202,7 @@ function driveContent(vol: VolumeRecord, at: CommitRecord, e: TreeEntry): Readab
         if (!cur) {
           if (off >= e.size) { ctl.close(); return; }
           const end = Math.min(e.size, off + READ_RANGE) - 1;
-          const res = await readFile(vol, at, `/${e.path}`, `bytes=${off}-${end}`);
+          const res = await readFile(vol, at, e.path, `bytes=${off}-${end}`);
           if (!res.body) throw new Error(`no body for ${e.path}`);
           cur = res.body.getReader() as ReadableStreamDefaultReader<any>;
           off = end + 1;
@@ -671,14 +672,14 @@ export async function rollbackDrive(volumeId: string, hooks: Hooks = {}): Promis
     const plan = planTree(shr, blk.map(fromVol), changedOnShared);
     links = plan.links.length;
     const ops: any[] = [
-      ...plan.removes.map((p) => ({ op: 'remove', path: `/${p}`, recursive: true })),
-      ...plan.dirs.map((d) => ({ op: 'mkdirs', path: `/${d.path}` })),
+      ...plan.removes.map((p) => ({ op: 'remove', path: p, recursive: true })),
+      ...plan.dirs.map((d) => ({ op: 'mkdirs', path: d.path })),
     ];
     const asBlock = { ...vol, fsType: 'block' } as VolumeRecord;
     if (ops.length) await mutateFiles(asBlock, AUTHOR, ops);
     for (const f of plan.files) {
       const res = await sfsFiles.read(volumeId, `/${f.path}`);
-      await writeFile(asBlock, AUTHOR, `/${f.path}`, res.body!, { overwrite: true, mode: perm(f.mode) || 0o644, contentLength: f.size });
+      await writeFile(asBlock, AUTHOR, f.path, res.body!, { overwrite: true, mode: perm(f.mode) || 0o644, contentLength: f.size });
     }
   } catch (e: any) {
     for (const s of detached) {

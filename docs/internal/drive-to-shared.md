@@ -36,9 +36,9 @@ every path at once, and `/v1/volumes/:id`, the name, `PUT /v1/volumes/{name} {sy
 specs and audit history stay valid. A new row taking over the name would change the id that
 callers store, and the unique index `(org_id, lower(name))` would need the old row renamed first.
 
-What a caller sees change: `type` reads `sharedfs`; `/commits`, tags, restore and fork answer
-from the shared side's history (they start at the flip); `head_commit_id` keeps naming the
-drive's last commit (see §6).
+What a caller sees change: `type` reads `sharedfs`. The history does not change shape: `/commits`
+lists the shared commits made since the flip and then the drive's block commits, as one timeline
+(see §6), and every old commit id still reads, resolves and restores.
 
 ## 3. One volume, forward (`convertDrive`)
 
@@ -112,13 +112,27 @@ flip `fs_type` back to `block`, and give each sandbox its block mount at the hea
 
 ## 6. History, quota, billing, usage
 
-- **History:** kept read-only on the block side. `head_commit_id` keeps naming the drive's last
-  commit; its commits stay in `volume_commits` and S3, retained by the normal retention pass
-  (`gc.ts retainVolume` reads every `vold` volume, `fs_type` aside) and kept reachable by the
-  block sweep. The public API shows the shared side's history while the volume is shared; a
-  rollback makes the drive history visible again. Making the old block history readable while
-  shared would mean a second history read path on a shared volume; not built (nothing in the
-  API asks for it yet). This is the one decision left open for Allen (§10).
+- **History, one timeline** (`vol/sharedfsHistory.ts`, the CompanyOS calls in brackets):
+  - kept on the block side: `head_commit_id` keeps naming the drive's last commit, and its commits
+    stay in `volume_commits` and S3, retained by the normal retention pass (`gc.ts retainVolume`
+    reads every `vold` volume, `fs_type` aside) and kept reachable by the block sweep;
+  - `GET /commits` (Files versions, artifact history) lists the shared commits, newest first, then
+    the block commits; `before` pages across the two; the oldest shared commit's `parent_id` is
+    the drive's last block commit. A volume made shared has no head commit and lists as before;
+  - `GET /commits/:id` with an old id answers the block commit (`blockRef`);
+  - `files`, `files/stat`, `files/content` with `at=<old id>` (file versions, artifacts by old
+    commit id) read the block commit through its gateway, as on the drive;
+  - `POST /restore {to: <old id>}` writes that commit's tree into the shared volume (the
+    converter's reconcile pass: what differs, removals included) between a `pre-restore`
+    automatic commit and a `restore` commit, so it shows as a restore and can be undone. Whole
+    volume only (a `path` restore to an old id is a 422).
+- **New versions** (`vol/sharedfsCheckpoint.ts`): every 5 s the leader reads, in one file-API
+  usage batch, the head of each shared volume with a live read/write mount, a noted files-API
+  write, or a change not yet versioned. A volume gets a commit once its head stands still for
+  10 s, or 60 s into continuous writes; kind `api` (author `api_key`: CompanyOS's edit by the
+  drive) when a files-API write was noted, else `sync` (author `sandbox`: a session's sync). Today's
+  drives make about 13 commits an hour per active drive; this makes one per burst and at most 60
+  an hour, and retention bounds what is kept. A state a commit already names (a restore) gets none.
 - **Billing:** the block sweep bills `fs_type = 'block'` only (`service.ts`, the `unmoved`
   predicate), and the shared meter bills `fs_type = 'sharedfs'` (`sharedfsMeter.ts`), so the
   flip hands the bill over. The retained block history is not billed while the volume is shared.
@@ -179,8 +193,11 @@ Watch while it runs: `pg_stat_activity` count, metad latency, the shared meter, 
 
 ## 10. Open decisions
 
-- Drive history while shared: read-only and hidden (built), or readable through the API (a
-  second history path on a shared volume).
+- Billing of the kept block history: not billed while the volume is shared (the sweep bills
+  `fs_type 'block'` only). Retention keeps the newest 50 block commits for the volume's life, so
+  this is up to about the drive's size per volume. Either bill it (the sweep records the block
+  side's bytes for a converted row, and the shared meter bills metad's stored bytes plus those),
+  or let the block side age out after the 7-day window once a volume is shared.
 - Live switch of a sandbox whose image lacks chattr, python3 and perl: today it waits for the
   stop. A guest agent verb that seals (or a share mount that replaces a hold) would remove that
   wait, at the price of a guest agent change that reaches a sandbox at its next boot.
