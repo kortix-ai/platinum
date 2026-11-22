@@ -33,9 +33,12 @@
 //   installations (+ installation_links) -> runner_installations, link_method 'legacy',
 //     linked_by NULL (source users are not Platinum users). An installation
 //     Platinum already links to another org is skipped.
-//   repos     -> runner_repos, enabled as recorded. A parked rename row
-//     (`name~<id>`) is skipped. A repository whose installation did not land in
-//     the same Platinum org keeps no installation and is disabled.
+//   repos     -> runner_repos, always disabled: a repository is served by one
+//     system at a time and is switched on in Platinum one by one at cutover.
+//     The summary lists the ones the source has enabled. A re-run never
+//     changes an existing row's enabled state. A parked rename row
+//     (`name~<id>`) is skipped. A repository whose installation did not land
+//     in the same Platinum org keeps no installation.
 //   runs      -> runner_runs, as recorded.
 //   jobs      -> runner_jobs, labels as recorded (the old label prefix is an alias).
 //   runners   -> runner_vms, finished ones only (done/failed): a live VM is the
@@ -54,6 +57,7 @@ export type TableStats = {
   newer: number;                    // Platinum's row is newer than the source's: kept
   skip: Record<string, number>;     // not imported, by reason
   notes: Record<string, number>;    // imported with a change, by reason
+  enabledInSource?: string[];       // runner_repos: "<Platinum org> <owner/name>" the source serves
 };
 export type Summary = { mode: 'dry-run' | 'execute'; since: string | null; startedAt: string; tables: Record<string, TableStats> };
 
@@ -97,7 +101,8 @@ const TARGETS = {
   repos: {
     table: 'runner_repos', key: ['org_id', 'full_name'],
     cols: ['org_id', 'full_name', 'repo_id', 'owner_id', 'owner_type', 'private', 'default_branch', 'installation_id', 'enabled', 'added_at'],
-    update: ['repo_id', 'owner_id', 'owner_type', 'private', 'default_branch', 'installation_id', 'enabled'],
+    // Not `enabled`: Platinum owns it once the row exists.
+    update: ['repo_id', 'owner_id', 'owner_type', 'private', 'default_branch', 'installation_id'],
   },
   runs: {
     table: 'runner_runs', key: ['org_id', 'id'], newerBy: 'updated_at',
@@ -273,7 +278,7 @@ export async function runImport(o: Options): Promise<Summary> {
     }
 
     {
-      const s = (tables.runner_repos = newStats());
+      const s = (tables.runner_repos = { ...newStats(), enabledInSource: [] });
       const sel = 'x.full_name, x.org_id, x.private, x.installation_id, x.owner_type, x.enabled, x.added_at, x.repo_id, x.owner_id, x.default_branch';
       for await (const page of pages(src, 'repos x', 'full_name', 'true', [], o.batch, sel)) {
         s.read += page.length;
@@ -283,14 +288,19 @@ export async function runImport(o: Options): Promise<Summary> {
           if (!org) continue;
           if (PARKED.test(String(r.full_name))) { skip(s, 'parked rename row (name~id)'); continue; }
           let inst = r.installation_id == null ? null : String(r.installation_id);
-          let enabled = Boolean(r.enabled);
           if (inst && instOrg.get(inst) !== org) {
-            bump(s.notes, 'its installation is not in the same Platinum org: imported unlinked and disabled');
-            inst = null; enabled = false;
+            bump(s.notes, 'its installation is not in the same Platinum org: imported unlinked');
+            inst = null;
           }
+          if (r.enabled) {
+            bump(s.notes, 'enabled in the source, imported disabled (switch on in Platinum when moved)');
+            s.enabledInSource!.push(`${org} ${r.full_name}`);
+          }
+          // Always disabled: a repository is served by one system at a time, and
+          // switching it on in Platinum is the cutover step, never the import's.
           out.push({
             org_id: org, full_name: r.full_name, repo_id: r.repo_id, owner_id: r.owner_id, owner_type: r.owner_type,
-            private: r.private, default_branch: r.default_branch, installation_id: inst, enabled, added_at: ms(r.added_at),
+            private: r.private, default_branch: r.default_branch, installation_id: inst, enabled: false, added_at: ms(r.added_at),
           });
         }
         await writeBatch(dst, TARGETS.repos, out, s, o.execute);
@@ -390,6 +400,7 @@ function render(s: Summary): string {
     lines.push(`${t.padEnd(w)}${[x.read, x.insert, x.update, x.unchanged, x.newer, skipped].map((n) => String(n).padStart(11)).join('')}`);
     for (const [why, n] of Object.entries(x.skip)) lines.push(`${''.padEnd(w)}  skipped ${n}: ${why}`);
     for (const [why, n] of Object.entries(x.notes)) lines.push(`${''.padEnd(w)}  note ${n}: ${why}`);
+    for (const r of x.enabledInSource ?? []) lines.push(`${''.padEnd(w)}    enabled in the source: ${r}`);
   }
   // Catch-up from a few minutes before this run started: a row written while it ran is read again, never missed.
   const next = new Date(Date.parse(s.startedAt) - 5 * 60_000).toISOString();

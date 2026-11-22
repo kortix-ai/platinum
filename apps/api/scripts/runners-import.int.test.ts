@@ -147,7 +147,11 @@ dbTest('imports two tenants, skips what does not map, re-runs to no change, and 
     skip: { 'source org 3 not mapped': 1, 'its key is held by another Platinum org': 1 } });
   expect(t.runner_repos).toMatchObject({ read: 5, insert: 3,
     skip: { 'source org 3 not mapped': 1, 'parked rename row (name~id)': 1 },
-    notes: { 'its installation is not in the same Platinum org: imported unlinked and disabled': 1 } });
+    notes: {
+      'its installation is not in the same Platinum org: imported unlinked': 1,
+      'enabled in the source, imported disabled (switch on in Platinum when moved)': 2,
+    },
+    enabledInSource: [`${ORG_A} alpha/lib`, `${ORG_A} alpha/web`] });
   expect(t.runner_runs).toMatchObject({ read: 3, insert: 2, skip: { 'source org 3 not mapped': 1 } });
   expect(t.runner_jobs).toMatchObject({ read: 4, insert: 3, skip: { 'source org 3 not mapped': 1 } });
   expect(t.runner_vms).toMatchObject({ read: 5, insert: 2, skip: {
@@ -175,7 +179,8 @@ dbTest('imports two tenants, skips what does not map, re-runs to no change, and 
   const repos = await dst`SELECT org_id, full_name, enabled, installation_id, repo_id, default_branch FROM runner_repos ORDER BY full_name`;
   expect(repos).toEqual([
     { org_id: ORG_A, full_name: 'alpha/lib', enabled: false, installation_id: null, repo_id: 502, default_branch: 'trunk' },
-    { org_id: ORG_A, full_name: 'alpha/web', enabled: true, installation_id: 101, repo_id: 501, default_branch: 'main' },
+    // Enabled in the source, imported disabled: the cutover switches repositories on one by one.
+    { org_id: ORG_A, full_name: 'alpha/web', enabled: false, installation_id: 101, repo_id: 501, default_branch: 'main' },
     { org_id: ORG_B, full_name: 'beta/svc', enabled: false, installation_id: 102, repo_id: 503, default_branch: 'main' },
   ]);
 
@@ -208,6 +213,20 @@ dbTest('imports two tenants, skips what does not map, re-runs to no change, and 
   for (const s of Object.values(run2s.tables)) { expect(s.insert).toBe(0); expect(s.update).toBe(0); }
   expect(run2s.tables.runner_jobs!.unchanged).toBe(3);
   expect(await counts()).toEqual(after1);
+
+  // A re-run never flips enabled: a repository switched on in Platinum stays on
+  // (while its other fields still follow the source), and one the source
+  // switches on stays off in Platinum.
+  await dst`UPDATE runner_repos SET enabled = true WHERE org_id = ${ORG_A} AND full_name = 'alpha/web'`;
+  await src.unsafe(`UPDATE repos SET default_branch = 'develop' WHERE full_name = 'alpha/web';
+                    UPDATE repos SET enabled = true WHERE full_name = 'beta/svc'`);
+  const flip = await importer('--execute');
+  expect(flip.tables.runner_repos).toMatchObject({ insert: 0, update: 1 });
+  expect(await dst`SELECT full_name, enabled, default_branch FROM runner_repos ORDER BY full_name`).toEqual([
+    { full_name: 'alpha/lib', enabled: false, default_branch: 'trunk' },
+    { full_name: 'alpha/web', enabled: true, default_branch: 'develop' },
+    { full_name: 'beta/svc', enabled: false, default_branch: 'main' },
+  ]);
 
   // A row Platinum wrote later is not overwritten by the older source copy.
   await dst`UPDATE runner_jobs SET conclusion = 'cancelled', updated_at = ${new Date(T + 10_000_000)} WHERE id = 1`;
