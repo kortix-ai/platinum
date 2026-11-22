@@ -9,7 +9,11 @@ import urllib.parse
 from core import Fail, check
 
 VCPUS = (2, 4, 8, 16, 32)
-PER_VCPU_MINUTE_USD = 0.0008
+# The sandbox list rates (apps/api/src/config.ts pricing.*): a runner VM is billed as a sandbox,
+# so a label's per-minute price is these over a minute of its size, no separate runner price.
+CPU_SECOND_USD = 9e-6
+RAM_GIB_SECOND_USD = 3e-6
+DISK_GB_HOUR_USD = 72e-6
 
 
 @check("runners.label_catalog", "meta", kind="correctness", cost="light")
@@ -25,12 +29,24 @@ def runners_label_catalog(ctx):
             raise Fail(f"the catalog has no {name}: {sorted(by)[:6]}")
         if l.get("vcpu") != v or l.get("memory_gb") != 4 * v:
             raise Fail(f"{name} is {l.get('vcpu')} vCPU / {l.get('memory_gb')} GB, want {v} / {4 * v}")
-        price = l.get("price_per_minute_usd")
-        if not isinstance(price, (int, float)) or abs(price - v * PER_VCPU_MINUTE_USD) > 1e-9:
-            raise Fail(f"{name} costs {price} a minute, want {v * PER_VCPU_MINUTE_USD}")
+        price, parts, disk_gb = l.get("price_per_minute_usd"), l.get("price_breakdown_per_minute_usd"), l.get("billed_disk_gb")
+        if not isinstance(price, (int, float)) or not isinstance(parts, dict) or not isinstance(disk_gb, int):
+            raise Fail(f"{name} has no billed price: {l}")
+        want = {"cpu": v * 60 * CPU_SECOND_USD, "memory": 4 * v * 60 * RAM_GIB_SECOND_USD}
+        for k, w in want.items():
+            if abs(parts.get(k, -1) - w) > 1e-9:
+                raise Fail(f"{name}: {k} costs {parts.get(k)} a minute, a sandbox of its size is billed {w}")
+        # Disk is billed at the VM's whole disk while disk is metered, else not at all.
+        disk = parts.get("disk")
+        if not isinstance(disk, (int, float)) or (disk != 0 and abs(disk - disk_gb * DISK_GB_HOUR_USD / 60) > 1e-9):
+            raise Fail(f"{name}: disk costs {disk} a minute, want 0 or {disk_gb * DISK_GB_HOUR_USD / 60}")
+        if abs(price - (want["cpu"] + want["memory"] + disk)) > 1e-9:
+            raise Fail(f"{name} costs {price} a minute, its parts add up to {want['cpu'] + want['memory'] + disk}")
         # A label is either runnable or says why not; never neither.
         if l.get("available") is not True and not l.get("unavailable_reason"):
             raise Fail(f"{name} is unavailable without a reason: {l}")
+    if not isinstance(b.get("billing_note"), str) or "per second" not in b["billing_note"]:
+        raise Fail(f"the catalog does not say how its price is billed: {str(b.get('billing_note'))[:200]}")
     ctx.metric("runner_labels", len(by))
     ctx.metric("runner_labels_available", sum(1 for l in by.values() if l.get("available") is True))
 
@@ -194,3 +210,118 @@ def runners_dashboard_reads(ctx):
     ctx.metric("runners_configured", True)
     ctx.metric("runner_jobs_24h", sum(o["jobs"].values()))
     ctx.metric("runner_minutes_7d", t["minutes"])
+
+
+# Why a job's log may not be there, each with its status: any other answer is a fault.
+LOG_REASONS = {"log_unavailable": 404, "log_expired": 410, "repo_not_linked": 409, "log_not_ready": 409}
+
+
+@check("runners.job_logs", "meta", kind="correctness", cost="light")
+def runners_job_logs(ctx):
+    """GET /v1/runners/jobs/:id/logs, as the Logs page and the run drawer read it: a malformed id is a
+    400, a job the org does not hold is a 404 not_found, and the org's newest finished job answers its
+    log (text, bytes, truncated) or one of the named reasons GitHub has none. ?format=text is the
+    same log."""
+    code, b, _ = ctx.req("GET", "/v1/runners/jobs/abc/logs", retry_503=False)
+    if code == 503 and isinstance(b, dict) and b.get("code") == "runners_unconfigured":
+        ctx.metric("runners_configured", False)
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 400 or not isinstance(b, dict) or b.get("code") != "bad_request":
+        raise Fail(f"GET /v1/runners/jobs/abc/logs -> {code}: want 400 bad_request, got {str(b)[:200]}")
+    code, b, _ = ctx.req("GET", "/v1/runners/jobs/9007199254740990/logs", retry_503=False)
+    if code != 404 or not isinstance(b, dict) or b.get("code") != "not_found":
+        raise Fail(f"a job the org does not hold -> {code}: want 404 not_found, got {str(b)[:200]}")
+    ctx.metric("runners_configured", True)
+    code, j, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=7d&limit=50", retry_503=False)
+    if code != 200 or not isinstance(j, dict) or not isinstance(j.get("rows"), list):
+        raise Fail(f"GET /v1/runners/runs?view=jobs -> {code}: {str(j)[:200]}")
+    done = [r for r in j["rows"] if r.get("kind") == "job" and r.get("status") == "completed"]
+    if not done:
+        ctx.metric("runner_job_log_read", False)
+        ctx.note("no finished runner job in the last 7 days: asserted the id and not-found contract only")
+        return
+    job = done[0]
+    code, b, _ = ctx.req("GET", f"/v1/runners/jobs/{job['id']}/logs", retry_503=False)
+    if code != 200:
+        reason = b.get("code") if isinstance(b, dict) else None
+        if LOG_REASONS.get(reason) != code:
+            raise Fail(f"job {job['id']}'s log -> {code} {str(b)[:200]}: want 200 or one of {LOG_REASONS}")
+        ctx.metric("runner_job_log_read", False)
+        ctx.note(f"job {job['id']} has no log on GitHub: {reason}")
+        return
+    if not isinstance(b, dict) or b.get("job_id") != job["id"] or not isinstance(b.get("text"), str):
+        raise Fail(f"job {job['id']}'s log: want job_id and text, got {str(b)[:200]}")
+    if not isinstance(b.get("truncated"), bool) or not isinstance(b.get("bytes"), int) or b["bytes"] < len(b["text"].encode()) - 4:
+        raise Fail(f"job {job['id']}'s log: bytes {b.get('bytes')}, truncated {b.get('truncated')}, for {len(b['text'])} characters")
+    tc, tb, _ = ctx.req("GET", f"/v1/runners/jobs/{job['id']}/logs?format=text", retry_503=False, raw=True)
+    text = tb.decode("utf-8", "replace") if isinstance(tb, (bytes, bytearray)) else tb
+    if tc != 200 or text != b["text"]:
+        raise Fail(f"job {job['id']}'s log as text -> {tc}: not the log the JSON answer carries")
+    ctx.metric("runner_job_log_read", True)
+    ctx.metric("runner_job_log_bytes", b["bytes"])
+
+
+@check("admin.runners_view", "admin", kind="correctness", cost="light")
+def admin_runners_view(ctx):
+    """The operator view of Runners (/internal/admin/runners/*): refused to an org key; with an
+    admin token, live.json, orgs.json and abuse.json answer with their shapes, a bad range is a
+    400, and the actions refuse what they cannot do (an unknown VM 404, a bad job id 400, a bad
+    review 400, an unknown flag 404) without changing anything. Read-only everywhere, prod included."""
+    import gutil as g
+    from checks_card_links import _req
+    from core import Skip
+
+    for path in ("/internal/admin/runners/live.json", "/internal/admin/runners/orgs.json",
+                 "/internal/admin/runners/abuse.json"):
+        status, _, _ = _req(ctx, "GET", path, token=ctx.t.key)
+        if status not in (401, 403):
+            raise Fail(f"an org key on GET {path} -> {status}, wanted 401/403")
+    try:
+        admin = g.admin_token(ctx)
+    except Skip:
+        raise Skip("no admin token for this target: only the org-key refusals ran")
+
+    status, live, ms = _req(ctx, "GET", "/internal/admin/runners/live.json", token=admin)
+    if status != 200 or not isinstance(live, dict):
+        raise Fail(f"GET live.json -> {status}: {str(live)[:200]}")
+    for k in ("health", "vms", "queue", "failures", "failure_reasons"):
+        if k not in live:
+            raise Fail(f"live.json lacks {k}: {sorted(live)}")
+    h = live["health"]
+    if not 0 <= h.get("spawn_failure_rate", -1) <= 1 or not isinstance(h.get("webhooks"), dict):
+        raise Fail(f"live.json health {h!r}")
+    for v in live["vms"]["live"]:
+        if v.get("state") not in VM_STATES - {"done", "failed"}:
+            raise Fail(f"a live VM in state {v.get('state')!r}")
+    if sum(c["n"] for c in live["vms"]["by_state"]) != len(live["vms"]["live"]):
+        raise Fail("live.json by_state does not add up to the live VMs")
+    ctx.metric("admin_runners_live_ms", round(ms, 1))
+    ctx.metric("runner_vms_live", len(live["vms"]["live"]))
+    ctx.metric("runner_jobs_queued", len(live["queue"]))
+
+    status, _, _ = _req(ctx, "GET", "/internal/admin/runners/orgs.json?range=2y", token=admin)
+    if status != 400:
+        raise Fail(f"orgs.json?range=2y -> {status}, wanted 400")
+    status, orgs, _ = _req(ctx, "GET", "/internal/admin/runners/orgs.json?range=7d", token=admin)
+    if status != 200 or not isinstance(orgs, dict) or orgs.get("range") != "7d" or not isinstance(orgs.get("orgs"), list):
+        raise Fail(f"GET orgs.json -> {status}: {str(orgs)[:200]}")
+    for o in orgs["orgs"]:
+        # Every runner label has 2 vCPU or more.
+        if o["repos_enabled"] > o["repos"] or o["job_minutes"] < 0 or o["vcpu_minutes"] + 0.05 < o["job_minutes"] * 2:
+            raise Fail(f"orgs.json row does not add up: {o}")
+
+    status, ab, _ = _req(ctx, "GET", "/internal/admin/runners/abuse.json", token=admin)
+    if status != 200 or not isinstance(ab, dict) or not isinstance(ab.get("flags"), list) or not isinstance(ab.get("fork_refusals"), list):
+        raise Fail(f"GET abuse.json -> {status}: {str(ab)[:200]}")
+    ctx.metric("runner_abuse_flags_open", sum(1 for f in ab["flags"] if f.get("reviewed_at") is None))
+
+    for method, path, body, want in (
+        ("POST", "/internal/admin/runners/vms/sbx_giga_no_such_vm/stop", {"reason": "giga"}, 404),
+        ("POST", "/internal/admin/runners/jobs/org_giga/not-a-number/resync", None, 400),
+        ("POST", "/internal/admin/runners/abuse/raf_giga_none/review", {"resolution": "maybe"}, 400),
+        ("POST", "/internal/admin/runners/abuse/raf_giga_none/review", {"resolution": "dismissed"}, 404),
+    ):
+        status, b, _ = _req(ctx, method, path, body, token=admin)
+        if status != want:
+            raise Fail(f"{method} {path} -> {status}, wanted {want}: {str(b)[:200]}")

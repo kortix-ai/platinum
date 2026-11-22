@@ -1,0 +1,303 @@
+// Sticky disks and debug shells against real Postgres: the lease rules (one
+// fork per VM, last finished successful job wins, failures and foreign jobs
+// discarded, replaced versions deleted), org isolation (another org never
+// sees, forks, deletes or mounts a disk), the /v1/runners routes, and the
+// shell's target and hold release. The volume layer is faked at the
+// StickyVolumes boundary for the lease rules (it needs object storage), and
+// real for the org checks of the volume calls themselves.
+
+import { expect, beforeAll, afterAll } from 'bun:test';
+import { Hono } from 'hono';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { makeOrg, makeSandbox, makeTemplate, cleanupOrg } from '../test/factories';
+import { newVolumeId } from '../vol/paths';
+import { MOUNT_PATH, leaseFor, bindLease, dropLease, settleSticky, deleteDisk, type StickyVolumes } from './sticky';
+import { stickyVolumes } from './stickyVolumes';
+import { releaseHold, shellTarget } from './debugShell';
+import { runnersRoute } from '../api/runners';
+import { resetRunnerTokens } from './github';
+import { generateKeyPairSync } from 'crypto';
+import { K, loadConfig, setConfig } from '../config';
+
+const APP_KEYS = [K.RUNNERS_GITHUB_APP_ID, K.RUNNERS_GITHUB_APP_SLUG, K.RUNNERS_GITHUB_APP_PRIVATE_KEY,
+  K.RUNNERS_GITHUB_APP_CLIENT_ID, K.RUNNERS_GITHUB_APP_CLIENT_SECRET];
+async function configure(on: boolean) {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
+  const values = on ? ['Iv23stickytest', 'platinum-runners-test', privateKey, 'Iv1.test', 'client-secret'] : ['', '', '', '', ''];
+  for (const [i, k] of APP_KEYS.entries()) await setConfig(k, values[i], 'sticky.int.test');
+  await loadConfig();
+  resetRunnerTokens();
+}
+
+const pg = intPg();
+let orgA = '', orgB = '', tpl = '';
+const REPO = 'acme/app';
+
+// A volume layer that remembers whose each volume is and refuses another org's, as the real one does.
+type FakeVol = { org: string; from: string | null; mounted: boolean; deleted: boolean };
+const vols = new Map<string, FakeVol>();
+const calls: string[] = [];
+let n = 0;
+const fake: StickyVolumes = {
+  async create(orgId, name) { const id = `fv_${++n}`; vols.set(id, { org: orgId, from: null, mounted: false, deleted: false }); calls.push(`create ${orgId} ${name}`); return { id }; },
+  async fork(orgId, src, name) {
+    const s = vols.get(src);
+    if (!s || s.org !== orgId || s.deleted) throw new Error(`volume ${src} is not this organization's`);
+    const id = `fv_${++n}`; vols.set(id, { org: orgId, from: src, mounted: false, deleted: false }); calls.push(`fork ${orgId} ${src} ${name}`); return { id };
+  },
+  async remove(orgId, id) {
+    const v = vols.get(id);
+    if (!v || v.org !== orgId) return 'gone';
+    if (v.mounted) return 'busy';
+    v.deleted = true; return 'gone';
+  },
+  async mounted(orgId, id) { const v = vols.get(id); return !!v && v.org === orgId && v.mounted; },
+};
+
+async function repoRow(org: string, repo: string, opts: { sticky?: boolean; enabled?: boolean; private?: boolean } = {}) {
+  await pg`INSERT INTO runner_repos (org_id, full_name, private, enabled, sticky_disk)
+           VALUES (${org}, ${repo}, ${opts.private ?? true}, ${opts.enabled ?? true}, ${opts.sticky ?? true})
+           ON CONFLICT (org_id, full_name) DO UPDATE SET private = EXCLUDED.private, enabled = EXCLUDED.enabled, sticky_disk = EXCLUDED.sticky_disk`;
+}
+let jobSeq = 1000;
+/** A runner VM row that ran one job of `repo`, ended (done) unless `live`. */
+async function vmWithJob(org: string, runnerName: string, repo: string, conclusion: string | null, completedAt: Date, opts: { event?: string; live?: boolean; sandboxId?: string } = {}) {
+  const job = ++jobSeq;
+  await pg`INSERT INTO runner_runs (org_id, id, repo, workflow, status, conclusion, event, created_at)
+           VALUES (${org}, ${job}, ${repo}, 'ci', 'completed', ${conclusion}, ${opts.event ?? 'push'}, now())`;
+  await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, name, label, status, conclusion, created_at, completed_at, runner_name)
+           VALUES (${org}, ${job}, ${job}, ${repo}, 'build', 'platinum-2vcpu-ubuntu-2404', 'completed', ${conclusion}, now(), ${completedAt}, ${runnerName})`;
+  await pg`INSERT INTO runner_vms (sandbox_id, org_id, repo, label, runner_name, state, job_id)
+           VALUES (${opts.sandboxId ?? `sbx_${runnerName}`}, ${org}, ${repo}, 'platinum-2vcpu-ubuntu-2404', ${runnerName}, ${opts.live ? 'busy' : 'done'}, ${job})`;
+  return job;
+}
+const disk = async (org: string, repo = REPO) => (await pg`SELECT * FROM runner_sticky_disks WHERE org_id = ${org} AND repo = ${repo}`)[0];
+const lease = async (id: string) => (await pg`SELECT * FROM runner_sticky_leases WHERE id = ${id}`)[0];
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  orgA = await makeOrg(pg);
+  orgB = await makeOrg(pg);
+  tpl = await makeTemplate(pg);
+});
+afterAll(async () => {
+  if (!DB_READY) return;
+  await configure(false);
+  for (const org of [orgA, orgB]) {
+    await pg`DELETE FROM runner_sticky_leases WHERE org_id = ${org}`;
+    await pg`DELETE FROM runner_sticky_disks WHERE org_id = ${org}`;
+    await pg`DELETE FROM runner_vms WHERE org_id = ${org}`;
+    await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
+    await pg`DELETE FROM runner_runs WHERE org_id = ${org}`;
+    await pg`DELETE FROM runner_repos WHERE org_id = ${org}`;
+    await pg`DELETE FROM volumes WHERE org_id = ${org}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+    await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
+    await cleanupOrg(pg, org);
+  }
+  await pg`DELETE FROM templates WHERE id = ${tpl}`;
+  await pg.end();
+});
+
+dbTest('a repository gets a disk only when it is enabled and opted in', async () => {
+  await repoRow(orgA, 'acme/off', { sticky: false });
+  await repoRow(orgA, 'acme/disabled', { sticky: true, enabled: false });
+  expect(await leaseFor(orgA, 'acme/off', 'r-off', fake)).toBeNull();
+  expect(await leaseFor(orgA, 'acme/disabled', 'r-dis', fake)).toBeNull();
+  expect(await leaseFor(orgA, 'acme/unknown', 'r-unk', fake)).toBeNull();
+  expect((await pg`SELECT 1 FROM runner_sticky_disks WHERE org_id = ${orgA}`).length).toBe(0);
+});
+
+dbTest('the first job gets a new volume, mounted optionally, and its success makes it the first version', async () => {
+  await repoRow(orgA, REPO);
+  const l = await leaseFor(orgA, REPO, 'r1', fake);
+  expect(l).not.toBeNull();
+  expect(l!.volumes).toEqual({ [MOUNT_PATH]: { volume: l!.volumeId, required: false } });
+  expect(calls.at(-1)).toStartWith(`create ${orgA} runner-sticky-`);
+  await bindLease(orgA, l!.leaseId, 'sbx_r1');
+  expect((await lease(l!.leaseId)).state).toBe('leased');
+
+  // Still running: nothing is decided.
+  vols.get(l!.volumeId)!.mounted = true;
+  await vmWithJob(orgA, 'r1', REPO, null, new Date(), { live: true });
+  expect((await settleSticky(orgA, fake)).promoted).toBe(0);
+
+  // Its VM ended, but the mount is still saving: still waits.
+  await pg`UPDATE runner_vms SET state = 'done' WHERE runner_name = 'r1'`;
+  await pg`UPDATE runner_jobs SET conclusion = 'success' WHERE org_id = ${orgA} AND runner_name = 'r1'`;
+  expect((await settleSticky(orgA, fake)).promoted).toBe(0);
+
+  vols.get(l!.volumeId)!.mounted = false;
+  expect((await settleSticky(orgA, fake)).promoted).toBe(1);
+  const d = await disk(orgA);
+  expect(d.volume_id).toBe(l!.volumeId);
+  expect(d.generation).toBe(1);
+  expect((await lease(l!.leaseId)).state).toBe('current');
+});
+
+dbTest('two jobs at once each fork the same version; the one that finished last wins, whatever order the sweep sees them', async () => {
+  const v1 = (await disk(orgA)).volume_id;
+  const x = (await leaseFor(orgA, REPO, 'rx', fake))!;
+  const y = (await leaseFor(orgA, REPO, 'ry', fake))!;
+  // Each VM has its own copy of v1; neither is v1.
+  expect(x.volumeId).not.toBe(y.volumeId);
+  expect(vols.get(x.volumeId)!.from).toBe(v1);
+  expect(vols.get(y.volumeId)!.from).toBe(v1);
+  // Both after the first version's job (which finished at the previous test).
+  const t = Date.now() + 3_600_000;
+  // Y finished first and is swept first: it becomes the version.
+  await vmWithJob(orgA, 'ry', REPO, 'success', new Date(t - 60_000));
+  expect((await settleSticky(orgA, fake)).promoted).toBe(1);
+  expect((await disk(orgA)).volume_id).toBe(y.volumeId);
+  // v1 was replaced: discarded and deleted.
+  expect(vols.get(v1)!.deleted).toBe(true);
+  // X finished after Y: it replaces Y.
+  await vmWithJob(orgA, 'rx', REPO, 'success', new Date(t));
+  await settleSticky(orgA, fake);
+  expect((await disk(orgA)).volume_id).toBe(x.volumeId);
+  expect((await disk(orgA)).generation).toBe(3);
+  expect(vols.get(y.volumeId)!.deleted).toBe(true);
+
+  // Z forked X's version but its job finished before X's: never replaces it.
+  const z = (await leaseFor(orgA, REPO, 'rz', fake))!;
+  await vmWithJob(orgA, 'rz', REPO, 'success', new Date(t - 120_000));
+  await settleSticky(orgA, fake);
+  expect((await disk(orgA)).volume_id).toBe(x.volumeId);
+  const zl = await lease(z.leaseId);
+  expect(zl.state).toBe('discarded');
+  expect(zl.reason).toBe('a job that finished later was kept');
+});
+
+dbTest('a failed job, another repository\'s job, and a public repository\'s pull request never write the disk', async () => {
+  const cur = (await disk(orgA)).volume_id;
+  const cases: Array<[string, () => Promise<number>, string]> = [
+    ['rf', () => vmWithJob(orgA, 'rf', REPO, 'failure', new Date()), 'the job ended failure'],
+    ['ro', () => vmWithJob(orgA, 'ro', 'acme/other', 'success', new Date()), 'the VM ran a job of acme/other, not acme/app'],
+  ];
+  for (const [runner, run, why] of cases) {
+    const l = (await leaseFor(orgA, REPO, runner, fake))!;
+    await run();
+    await settleSticky(orgA, fake);
+    const row = await lease(l.leaseId);
+    expect(row.state).toBe('discarded');
+    expect(row.reason).toBe(why);
+    expect(vols.get(l.volumeId)!.deleted).toBe(true);
+  }
+  await repoRow(orgA, 'acme/public', { private: false });
+  const p = (await leaseFor(orgA, 'acme/public', 'rp', fake))!;
+  await vmWithJob(orgA, 'rp', 'acme/public', 'success', new Date(), { event: 'pull_request' });
+  await settleSticky(orgA, fake);
+  expect((await lease(p.leaseId)).reason).toBe('a pull_request job of a public repository');
+  expect((await disk(orgA, 'acme/public')).volume_id).toBeNull();
+  expect((await disk(orgA)).volume_id).toBe(cur);
+});
+
+dbTest('a copy whose VM never got it is deleted at once; a lease no VM ever ended is given up', async () => {
+  const l = (await leaseFor(orgA, REPO, 'r-dropped', fake))!;
+  await dropLease(orgA, l.leaseId, 'create failed');
+  await settleSticky(orgA, fake);
+  expect((await lease(l.leaseId)).state).toBe('discarded');
+  const s = (await leaseFor(orgA, REPO, 'r-stale', fake))!;
+  await settleSticky(orgA, fake, Date.now() + 16 * 60_000);
+  expect((await lease(s.leaseId)).state).toBe('discarded');
+  expect((await lease(s.leaseId)).reason).toBe('no runner VM has this copy');
+});
+
+dbTest('org isolation: another org with a repository of the same name gets its own disk and never touches this one', async () => {
+  const aDisk = await disk(orgA);
+  await repoRow(orgB, REPO);
+  const b = (await leaseFor(orgB, REPO, 'rb', fake))!;
+  // A new volume of org B, not a fork of org A's version.
+  expect(vols.get(b.volumeId)).toMatchObject({ org: orgB, from: null });
+  expect((await disk(orgB)).id).not.toBe(aDisk.id);
+  // Org B's sweep, deletes and reads never reach org A's rows.
+  const aLeases = await pg`SELECT id, state, updated_at FROM runner_sticky_leases WHERE org_id = ${orgA} ORDER BY id`;
+  await settleSticky(orgB, fake);
+  expect(await deleteDisk(orgB, aDisk.id)).toBe(false);
+  expect([...(await pg`SELECT id, state, updated_at FROM runner_sticky_leases WHERE org_id = ${orgA} ORDER BY id`)]).toEqual([...aLeases]);
+  expect((await disk(orgA)).volume_id).toBe(aDisk.volume_id);
+  // Even a disk row pointing at another org's volume cannot fork it.
+  await pg`UPDATE runner_sticky_disks SET volume_id = ${aDisk.volume_id} WHERE org_id = ${orgB}`;
+  expect(await leaseFor(orgB, REPO, 'rb2', fake)).toBeNull();
+  expect(vols.get(aDisk.volume_id)!.deleted).toBe(false);
+});
+
+dbTest('the real volume calls refuse another org\'s volume', async () => {
+  const id = newVolumeId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, commit_seq)
+           VALUES (${id}, ${orgA}, ${'sticky-iso-' + id.slice(-6).toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 2, 0)`;
+  await expect(stickyVolumes.fork(orgB, id, 'stolen')).rejects.toThrow('is not this organization\'s');
+  expect(await stickyVolumes.remove(orgB, id)).toBe('gone');
+  expect(await stickyVolumes.mounted(orgB, id)).toBe(false);
+  const [row] = await pg`SELECT deleted_at FROM volumes WHERE id = ${id}`;
+  expect(row.deleted_at).toBeNull();
+  // Its own org deletes it.
+  expect(await stickyVolumes.remove(orgA, id)).toBe('gone');
+  expect((await pg`SELECT deleted_at FROM volumes WHERE id = ${id}`)[0].deleted_at).not.toBeNull();
+});
+
+type Who = { orgId: string; orgRole: 'owner' | 'admin' | 'member'; scopes?: string[] };
+const call = async (who: Who, method: string, path: string, body?: unknown) => {
+  const app = new Hono<any>();
+  app.use('*', async (c, next) => { c.set('auth', { apiKeyId: null, role: 'org', ...who }); await next(); });
+  app.route('/v1/runners', runnersRoute);
+  const res = await app.request(path, { method, headers: { 'content-type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+  return { status: res.status, body: await res.json() as any };
+};
+
+dbTest('routes: an org reads only its disks; only an owner or admin deletes one or changes the settings', async () => {
+  // Without the runner App every route but the catalog answers 503.
+  await configure(false);
+  expect((await call({ orgId: orgA, orgRole: 'owner' }, 'GET', '/v1/runners/sticky')).body.code).toBe('runners_unconfigured');
+  await configure(true);
+  const a = await call({ orgId: orgA, orgRole: 'member' }, 'GET', '/v1/runners/sticky');
+  expect(a.status).toBe(200);
+  expect(a.body.disks.every((d: any) => d.repo && d.id)).toBe(true);
+  const b = await call({ orgId: orgB, orgRole: 'owner' }, 'GET', '/v1/runners/sticky');
+  const aIds = new Set(a.body.disks.map((d: any) => d.id));
+  expect(b.body.disks.some((d: any) => aIds.has(d.id))).toBe(false);
+  const target = a.body.disks.find((d: any) => d.repo === 'acme/public').id;
+  expect((await call({ orgId: orgB, orgRole: 'owner' }, 'DELETE', `/v1/runners/sticky/disks/${target}`)).status).toBe(404);
+  expect((await call({ orgId: orgA, orgRole: 'member' }, 'DELETE', `/v1/runners/sticky/disks/${target}`)).status).toBe(403);
+  expect((await call({ orgId: orgA, orgRole: 'member' }, 'PATCH', `/v1/runners/repos/${REPO}`, { sticky_disk: false })).status).toBe(403);
+  expect((await call({ orgId: orgA, orgRole: 'owner' }, 'PATCH', `/v1/runners/repos/${REPO}`, { debug_hold_minutes: 61 })).status).toBe(400);
+  const ok = await call({ orgId: orgA, orgRole: 'owner' }, 'PATCH', `/v1/runners/repos/${REPO}`, { debug_hold_minutes: 15 });
+  expect(ok.status).toBe(200);
+  expect(ok.body).toMatchObject({ full_name: REPO, sticky_disk: true, debug_hold_minutes: 15, enabled: true });
+  expect((await call({ orgId: orgA, orgRole: 'owner' }, 'DELETE', `/v1/runners/sticky/disks/${target}`)).status).toBe(200);
+});
+
+dbTest('deleting a disk discards its current version; the next job starts cold', async () => {
+  const d = await disk(orgA);
+  const cur = d.volume_id;
+  expect(await deleteDisk(orgA, d.id)).toBe(true);
+  await settleSticky(orgA, fake);
+  expect(vols.get(cur)!.deleted).toBe(true);
+  const l = (await leaseFor(orgA, REPO, 'r-cold', fake))!;
+  expect(vols.get(l.volumeId)!.from).toBeNull();
+});
+
+dbTest('a debug shell opens on the org\'s live, running runner VM only, under the terminal\'s rules', async () => {
+  const sbx = await makeSandbox(pg, { orgId: orgA, templateId: tpl }, { state: 'running' });
+  await pg`INSERT INTO runner_vms (sandbox_id, org_id, repo, label, runner_name, state, hold_until)
+           VALUES (${sbx}, ${orgA}, ${REPO}, 'platinum-2vcpu-ubuntu-2404', 'r-shell', 'busy', ${new Date(Date.now() + 10 * 60_000)})`;
+  const owner = { orgId: orgA, apiKeyId: null, role: 'org', orgRole: 'owner' } as any;
+  const t = await shellTarget(owner, sbx);
+  expect(t).toMatchObject({ sandbox_id: sbx, runner_name: 'r-shell', repo: REPO, terminal_path: `/v1/sandboxes/${sbx}/terminal` });
+  expect(typeof t.api_url).toBe('string');
+  // Any member with a shell-capable credential, as for a sandbox terminal.
+  await expect(shellTarget({ ...owner, orgRole: 'member' }, sbx)).resolves.toMatchObject({ sandbox_id: sbx });
+  // A read-only key, another org, a host credential: refused.
+  await expect(shellTarget({ ...owner, apiKeyId: 'k', scopes: ['sandboxes:read'] }, sbx)).rejects.toMatchObject({ status: 403 });
+  await expect(shellTarget({ ...owner, orgId: orgB }, sbx)).rejects.toMatchObject({ status: 404 });
+  await expect(shellTarget({ ...owner, role: 'host' }, sbx)).rejects.toMatchObject({ status: 403 });
+  // Another org's release does nothing; the org's own ends the hold.
+  expect(await releaseHold({ ...owner, orgId: orgB }, sbx)).toBe(false);
+  expect(await releaseHold(owner, sbx)).toBe(true);
+  expect(await releaseHold(owner, sbx)).toBe(false);
+  // Not running: 409; gone: 404.
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sbx}`;
+  await expect(shellTarget(owner, sbx)).rejects.toMatchObject({ status: 409 });
+  await pg`UPDATE runner_vms SET state = 'done' WHERE sandbox_id = ${sbx}`;
+  await expect(shellTarget(owner, sbx)).rejects.toMatchObject({ status: 404 });
+});

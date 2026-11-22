@@ -26,7 +26,7 @@ import {
   ChevronRight, Cpu, MemoryStick, HardDrive,
   Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
   ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
-  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText, UserPlus,
+  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText, UserPlus, Workflow,
 } from 'lucide-react';
 import './cache-statistics.css';
 import { DateTimePicker } from '@/components/date-picker';
@@ -50,6 +50,7 @@ import UserAgentsView from './admin-user-agents';
 import CardLinksView from './admin-card-links';
 import ReferralPayoutsView from './admin-referral-payouts';
 import GrowthView from './admin-growth';
+import RunnersAdminView from './admin-runners';
 
 // Heavy tools are fetched only when their view or dialog is opened.
 const LazyTerminalModal = React.lazy(() => import('./admin-terminal'));
@@ -7445,6 +7446,13 @@ const NAV = [
     { id: 'signups',   label: 'signups' },
     { id: 'campaigns', label: 'campaigns' },
   ] },
+  // The CI runners across every org: live VMs, the queue, spawn failures,
+  // webhook health and usage per org (admin-runners.tsx).
+  { id: 'runners',       label: 'runners',       icon: Workflow, subs: [
+    { id: 'live', label: 'live' },
+    { id: 'orgs', label: 'orgs · usage' },
+    { id: 'abuse', label: 'abuse' },
+  ] },
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
     { id: 'runtime',        label: 'runtime config' },
@@ -7597,6 +7605,10 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'growth':
         if (activeSub === 'campaigns') return html`<${Card} title="campaigns · promo codes + mailed cards"><${GrowthView} key="campaigns" token=${token} view="campaigns" apiJSON=${apiJSON} /><//>`;
         return html`<${Card} title="signups · new users, came back, paid or promo"><${GrowthView} key="signups" token=${token} view="signups" apiJSON=${apiJSON} /><//>`;
+      case 'runners':
+        if (activeSub === 'abuse') return html`<${Card} title="runners · abuse flags and refused fork pull requests"><${RunnersAdminView} key="abuse" token=${token} view="abuse" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
+        if (activeSub === 'orgs') return html`<${Card} title="runners · usage per org"><${RunnersAdminView} key="orgs" token=${token} view="orgs" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
+        return html`<${Card} title="runners · live VMs, queue, spawn failures, webhook health"><${RunnersAdminView} key="live" token=${token} view="live" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
       case 'metrics':   return html`<${Card} title="metrics · op latency, avg + p99"><${MetricsView} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
       case 'inference': return html`<${Card} title="inference · every request, by upstream, model and org"><${InferenceAdminView} token=${token} /><//>`;

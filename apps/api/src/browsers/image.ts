@@ -118,9 +118,9 @@ srv.listen(${BROWSER_PORT}, '0.0.0.0');
 const WATCH_EVERY_S = 5;
 const WATCH_ANSWER_S = 5;
 const WATCH_MISSES = 6;
-/** Misses in a row before the first answer: a Chromium starts in about a second, so one that has
- *  not answered for about a minute is wedged (a stop in its first seconds), not booting. */
-const WATCH_MISSES_UNSEEN = 12;
+/** Until the first answer the watch asks every second and counts no miss, unless this long has
+ *  passed since the start: as long as a create waits for Chromium (CDP_READY_TIMEOUT_MS). */
+const WATCH_BOOT_S = 90;
 /** Memory "full" pressure (avg10, %) at or over which a miss is not counted: a browser stalled for
  *  memory is the memory guard's (pt-guard), which takes its heaviest tab and leaves the session. */
 const WATCH_HOLD_MEM_FULL = 10;
@@ -156,8 +156,9 @@ fi`;
  *
  * A Chromium or proxy that is alive but no longer answers (stopped, wedged, held by the
  * memory guard) never exits, so a watch beside each Chromium asks what a client asks every
- * WATCH_EVERY_S. Once it has answered, WATCH_MISSES misses in a row (about 30 s) act; before its
- * first answer WATCH_MISSES_UNSEEN (about a minute). When Chromium's own port still answers, only
+ * WATCH_EVERY_S, and every second until it first answers, so a browser that wedges right after a
+ * start is caught too. Once it has answered (or WATCH_BOOT_S after the start, for one that never
+ * comes up), WATCH_MISSES misses in a row (about 30 s) act. When Chromium's own port still answers, only
  * the proxy is restarted and the tabs stay; if the misses go on after that, or Chromium does not
  * answer either, both are killed and restart as on an exit. Chromium answers Browser.getVersion
  * on its browser target while a page is busy (a 45 s full-page capture answered every probe within
@@ -193,14 +194,15 @@ while :; do
   rm -f ${PROFILE_DIR}/Singleton*
   ${AS_BROWSER} /usr/bin/chromium ${CHROMIUM_FLAGS.join(' ')} &
   c=$!
-  (most=${WATCH_MISSES_UNSEEN} n=0 soft=1
+  (up= n=0 soft=1 t=$(date +%s)
   while kill -0 $c 2>/dev/null; do
-    sleep ${WATCH_EVERY_S} &
-    if echo '{"id":1,"method":"Browser.getVersion"}' | timeout ${WATCH_ANSWER_S} websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then most=${WATCH_MISSES} n=0 soft=1
-    else p=$(awk '/^full/{split($2,a,"="); print int(a[2])}' /proc/pressure/memory 2>/dev/null)
+    on=$up; [ $(($(date +%s) - t)) -ge ${WATCH_BOOT_S} ] && on=1
+    if [ -n "$on" ]; then sleep ${WATCH_EVERY_S} & else sleep 1 & fi
+    if echo '{"id":1,"method":"Browser.getVersion"}' | timeout ${WATCH_ANSWER_S} websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then up=1 n=0 soft=1
+    elif [ -n "$on" ]; then p=$(awk '/^full/{split($2,a,"="); print int(a[2])}' /proc/pressure/memory 2>/dev/null)
       [ "\${p:-0}" -lt ${WATCH_HOLD_MEM_FULL} ] && n=$((n + 1))
     fi
-    if [ $n -ge $most ]; then
+    if [ $n -ge ${WATCH_MISSES} ]; then
       if [ -n "$soft" ] && curl -sf -m ${WATCH_ANSWER_S} http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1; then
         echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row and Chromium does; restarting the CDP proxy"
         ${KILL_PROXY}; soft= n=0

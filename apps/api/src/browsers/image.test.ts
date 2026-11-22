@@ -40,7 +40,11 @@ test('the guest starts Chromium as the unprivileged user and nothing of the imag
 test('the supervisor watches CDP on the port clients use and kills a browser that stops answering', () => {
   expect(BROWSER_SUPERVISOR).toContain(`websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/`);
   expect(BROWSER_SUPERVISOR).toContain(`echo '{"id":1,"method":"Browser.getVersion"}' | timeout 5 websocat`);
-  expect(BROWSER_SUPERVISOR).toMatch(/most=12 n=0 soft=1[\s\S]*then most=6 n=0 soft=1\n/);
+  // Every second and armed only by a first answer (or 90 s after the start), then every 5 s.
+  expect(BROWSER_SUPERVISOR).toContain('on=$up; [ $(($(date +%s) - t)) -ge 90 ] && on=1');
+  expect(BROWSER_SUPERVISOR).toContain('if [ -n "$on" ]; then sleep 5 & else sleep 1 & fi');
+  expect(BROWSER_SUPERVISOR).toMatch(/then up=1 n=0 soft=1\n    elif \[ -n "\$on" \]; then p=/);
+  expect(BROWSER_SUPERVISOR).toContain('if [ $n -ge 6 ]; then');
   // A miss under memory pressure is the guard's, not counted.
   expect(BROWSER_SUPERVISOR).toContain(`[ "\${p:-0}" -lt 10 ] && n=$((n + 1))`);
   // Chromium still answering on its own port: only the proxy goes, once; else both.

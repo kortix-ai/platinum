@@ -980,32 +980,36 @@ _PIDS = {"relay": _PROXY_PID, "chromium": _CHROMIUM_PID}
 _CURRENT_IMAGE = "grep -c cdp-proxy.js /sbin/pt-app 2>/dev/null; true"
 
 
-def _templates_ready(ctx):
+def _template_states(ctx):
+    """{name: state} of every browser template, of this image and the previous one."""
     _, rows, _ = ctx.req("GET", "/v1/templates")
     rows = rows.get("rows", []) if isinstance(rows, dict) else rows if isinstance(rows, list) else []
-    return {t.get("name") for t in rows if isinstance(t, dict) and t.get("state") == "ready"
-            and str(t.get("name", "")).startswith(TEMPLATE_PREFIXES)}
+    return {t.get("name"): t.get("state") for t in rows
+            if isinstance(t, dict) and str(t.get("name", "")).startswith(TEMPLATE_PREFIXES)}
 
 
 def _create_watched(ctx):
-    """A running browser on the current image (whose supervisor has the CDP watch). Right after a
-    deploy that changed the recipe, creates are served from the previous template while the current
-    one builds: such a browser is deleted, and the check waits for the new template and creates again."""
-    ready = _templates_ready(ctx)
+    """A running browser on the current image, with no template build running beside it.
+
+    Right after a deploy that changed the recipe, the first create starts the current template's
+    build and is served from the previous template; the build also loads the host for minutes. A
+    browser made while a browser template builds is deleted, and the check waits for the build to
+    end and creates again. The browser must run the current image (its supervisor has the watch)."""
     bid, sid, url = _create_running(ctx)
-    if ctx.exec(sid, _CURRENT_IMAGE)[0].strip() not in ("", "0"):
-        return bid, sid, url
-    ctx.note(f"the first browser came from a template of the previous image (ready: {sorted(ready)}); waiting for the new one")
-    ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
-    end = time.monotonic() + TEMPLATE_READY_S
-    while not (_templates_ready(ctx) - ready):
-        if time.monotonic() > end:
-            raise Fail(f"no new browser template became ready within {TEMPLATE_READY_S} s")
-        time.sleep(10)
-    bid, sid, url = _create_running(ctx)
+    states = _template_states(ctx)
+    if "building" in states.values():
+        ctx.note(f"a browser template was building ({sorted(n for n, st in states.items() if st == 'building')}); "
+                 "waiting for it before testing")
+        ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        end = time.monotonic() + TEMPLATE_READY_S
+        while "building" in _template_states(ctx).values():
+            if time.monotonic() > end:
+                raise Fail(f"a browser template was still building after {TEMPLATE_READY_S} s")
+            time.sleep(10)
+        bid, sid, url = _create_running(ctx)
     if ctx.exec(sid, _CURRENT_IMAGE)[0].strip() in ("", "0"):
         ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
-        raise Fail("the browser runs the previous image, on the newest template too")
+        raise Fail(f"the browser runs the previous image (browser templates: {_template_states(ctx)})")
     return bid, sid, url
 
 
