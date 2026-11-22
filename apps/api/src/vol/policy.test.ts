@@ -77,7 +77,7 @@ describe('at the defaults, every derived value is the old default', () => {
     ];
     for (const [k, v] of pairs) expect([k, REGISTRY[k]!.default] as unknown[]).toEqual([k, v]);
     expect([intentLeaseMs(), seedIdleMs(), sharedfsWriterCap(), maxTags(), volStoredBytesFactor(), platformSweepMode(), rootSeedPolicy()])
-      .toEqual([7_200_000, 7 * DAY, 100, 100, 4, 'off', 'eager']);
+      .toEqual([7_200_000, 7 * DAY, 10_000, 100, 4, 'off', 'eager']);
   });
 });
 
