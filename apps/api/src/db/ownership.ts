@@ -105,7 +105,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // The org's GitHub link and repositories sit with them, so one transaction
   // covers a webhook delivery; runners run in the region that holds the link.
   'runner_installations', 'runner_repos', 'runner_runs', 'runner_jobs', 'runner_vms',
-  'runner_webhook_deliveries', 'runner_spawn_failures',
+  'runner_webhook_deliveries', 'runner_spawn_failures', 'runner_abuse_flags',
   // which templates are resident in THIS region's bucket — written by this
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',

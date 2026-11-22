@@ -7,6 +7,8 @@
 //   GET  /runners/orgs.json?range=1d|7d|30d     usage per org
 //   POST /runners/vms/:key/stop      {reason}   stop one runner VM (the controller reaps it)
 //   POST /runners/jobs/:orgId/:jobId/resync     re-read one job from GitHub
+//   GET  /runners/abuse.json                    abuse flags and fork refusals (runners/abuse.ts)
+//   POST /runners/abuse/:id/review {resolution} close one flag: confirmed | dismissed
 
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -14,12 +16,14 @@ import type { AuthCtx } from '../auth';
 import { audit } from '../audit';
 import { cachedAnalytics } from '../analyticsCache';
 import { isRange } from '../runners/insights';
+import { RESOLUTIONS, adminAbuse, reviewAbuseFlag } from '../runners/abuse';
 import { AdminRunnerError, adminRunnersLive, adminRunnersOrgs, resyncRunnerJob, stopRunnerVm } from '../runners/admin';
 
 /** orgs.json is a polled aggregate over every org's jobs: one read per range per half minute. */
 const ORGS_TTL_MS = 30_000;
 
 const StopBody = z.object({ reason: z.string().trim().min(1).max(300) }).strict();
+const ReviewBody = z.object({ resolution: z.enum(RESOLUTIONS) }).strict();
 
 const notAdmin = (c: any) => c.get('auth')?.role !== 'admin';
 const denied = (c: any) => c.json({ error: 'admin only' }, 403);
@@ -81,4 +85,27 @@ export const adminRunnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       sync: true,
     });
     return res;
+  })
+
+  .get('/runners/abuse.json', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    c.header('Cache-Control', 'no-store');
+    return c.json(await adminAbuse());
+  })
+
+  .post('/runners/abuse/:id/review', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    const id = c.req.param('id');
+    const parsed = ReviewBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      await audit(c, 'admin.runner.abuse.review', { resourceType: 'runner_abuse_flag', resourceId: id, status: 'error', metadata: { error: 'bad_request' }, sync: true });
+      return c.json({ error: 'resolution is confirmed or dismissed', code: 'bad_request' }, 400);
+    }
+    const auth = c.get('auth');
+    const row = await reviewAbuseFlag(id, parsed.data.resolution, auth.userId ?? 'admin_token');
+    await audit(c, 'admin.runner.abuse.review', {
+      orgId: row?.orgId, resourceType: 'runner_abuse_flag', resourceId: id, status: row ? 'ok' : 'error',
+      metadata: { resolution: parsed.data.resolution, sandbox_id: row?.sandboxId ?? null, kind: row?.kind ?? null }, sync: true,
+    });
+    return row ? c.json({ ok: true, id, resolution: parsed.data.resolution }) : c.json({ error: 'no open flag with that id', code: 'not_found' }, 404);
   });

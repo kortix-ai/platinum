@@ -38,6 +38,26 @@ export interface OrgUsage {
 }
 export interface OrgsReport { range: string; start: string; end: string; orgs: OrgUsage[] }
 
+export interface AbuseFlag {
+  id: string; org_id: string; org_name: string | null; org_suspended: boolean; sandbox_id: string; vm_state: string | null;
+  repo: string; label: string; job_id: string | null; kind: string; detail: string; flagged_at: string;
+  reviewed_at: string | null; reviewed_by: string | null; resolution: string | null;
+}
+export interface AbuseReport {
+  flags: AbuseFlag[];
+  fork_refusals: Array<{ org_id: string; org_name: string | null; refused: number; repos: number; last_at: string | null }>;
+}
+export const isAbuseReport = (v: unknown): v is AbuseReport =>
+  !!v && typeof v === 'object' && Array.isArray((v as any).flags) && Array.isArray((v as any).fork_refusals);
+/** What each flag kind means, for its badge's title. */
+export const FLAG_KINDS: Record<string, string> = {
+  cpu: 'every vCPU pinned and flat with disk and memory still: the shape of a miner (not stopped; review it)',
+  job_time: 'a job ran past its org\'s time limit: its VM was stopped',
+};
+/** Open flags first, then newest. */
+export const sortFlags = (fs: AbuseFlag[]): AbuseFlag[] =>
+  [...fs].sort((a, b) => Number(a.reviewed_at !== null) - Number(b.reviewed_at !== null) || Date.parse(b.flagged_at) - Date.parse(a.flagged_at));
+
 export const RANGES = ['1d', '7d', '30d'] as const;
 export type RunnersRange = (typeof RANGES)[number];
 

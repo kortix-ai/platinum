@@ -85,6 +85,7 @@ import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { runnersRoute } from './api/runners';
+import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -3469,6 +3470,10 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // so nothing else ever moves them) and settle the apps they left 'deploying'.
 // Region leader: app_deployments is regional. Remove with the apps feature.
 startAppDeployReaper(() => regionLeader.isLeader());
+// Runners' abuse guard (runners/abuse.ts): stops runner VMs past their org's
+// job time limit and flags mining-like ones. Region leader: the runner tables
+// are regional.
+startRunnerGuard(() => regionLeader.isLeader());
 // The capacity plan: this region's allocation per org every 5 minutes, and the
 // hosts it must own against the limits its orgs hold (capacitySampler.ts).
 startCapacityPlanner(() => regionLeader.isLeader());

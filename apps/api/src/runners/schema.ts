@@ -11,7 +11,7 @@
 // Re-exported from db/schema.ts so drizzle-kit and the migrator see it.
 
 import {
-  pgTable, text, bigint, boolean, integer, timestamp, index, primaryKey, foreignKey,
+  pgTable, text, bigint, boolean, integer, timestamp, index, uniqueIndex, primaryKey, foreignKey,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
@@ -192,4 +192,30 @@ export const runnerSpawnFailures = pgTable('runner_spawn_failures', {
   jobId: big('job_id'),
 }, (t) => ({
   orgFailed: index('runner_spawn_failures_org_failed_idx').on(t.orgId, t.failedAt.desc()),
+}));
+
+/**
+ * A runner VM whose usage looked like abuse to the guard (runners/abuse.ts):
+ * one row per VM per kind. Flagged for an operator, never acted on by itself;
+ * the operator reviews it in /_admin (and may stop the VM or suspend the org).
+ */
+export const runnerAbuseFlags = pgTable('runner_abuse_flags', {
+  id: text('id').primaryKey(),                                 // raf_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  sandboxId: text('sandbox_id').notNull(),
+  repo: text('repo').notNull(),
+  label: text('label').notNull(),
+  jobId: big('job_id'),
+  // 'cpu': every vCPU pinned and flat with nothing else moving, the shape of a miner.
+  kind: text('kind').notNull(),
+  detail: text('detail').notNull(),
+  flaggedAt: ts('flagged_at').defaultNow().notNull(),
+  reviewedAt: ts('reviewed_at'),
+  reviewedBy: text('reviewed_by'),
+  // 'confirmed' | 'dismissed', set with reviewed_at.
+  resolution: text('resolution'),
+}, (t) => ({
+  once: uniqueIndex('runner_abuse_flags_sandbox_kind_idx').on(t.sandboxId, t.kind),
+  flagged: index('runner_abuse_flags_flagged_idx').on(t.flaggedAt.desc()),
+  org: index('runner_abuse_flags_org_idx').on(t.orgId, t.flaggedAt.desc()),
 }));

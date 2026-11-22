@@ -4963,7 +4963,7 @@ export { browsers, browserProfiles } from '../browsers/schema';
 // re-export is what makes drizzle-kit and the migrator see the tables.
 export {
   runnerInstallations, runnerRepos, runnerRuns, runnerJobs, runnerVms,
-  runnerWebhookDeliveries, runnerSpawnFailures,
+  runnerWebhookDeliveries, runnerSpawnFailures, runnerAbuseFlags,
 } from '../runners/schema';
 
 // Append-only record of every sandbox tombstone, written by the

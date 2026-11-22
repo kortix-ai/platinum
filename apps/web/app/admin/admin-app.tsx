@@ -7451,6 +7451,7 @@ const NAV = [
   { id: 'runners',       label: 'runners',       icon: Workflow, subs: [
     { id: 'live', label: 'live' },
     { id: 'orgs', label: 'orgs · usage' },
+    { id: 'abuse', label: 'abuse' },
   ] },
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
@@ -7605,6 +7606,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'campaigns') return html`<${Card} title="campaigns · promo codes + mailed cards"><${GrowthView} key="campaigns" token=${token} view="campaigns" apiJSON=${apiJSON} /><//>`;
         return html`<${Card} title="signups · new users, came back, paid or promo"><${GrowthView} key="signups" token=${token} view="signups" apiJSON=${apiJSON} /><//>`;
       case 'runners':
+        if (activeSub === 'abuse') return html`<${Card} title="runners · abuse flags and refused fork pull requests"><${RunnersAdminView} key="abuse" token=${token} view="abuse" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
         if (activeSub === 'orgs') return html`<${Card} title="runners · usage per org"><${RunnersAdminView} key="orgs" token=${token} view="orgs" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
         return html`<${Card} title="runners · live VMs, queue, spawn failures, webhook health"><${RunnersAdminView} key="live" token=${token} view="live" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
       case 'metrics':   return html`<${Card} title="metrics · op latency, avg + p99"><${MetricsView} token=${token} /><//>`;

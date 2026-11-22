@@ -1,19 +1,21 @@
 'use client';
 
-// runners → live / orgs: the CI runners across every org, for operators.
+// runners → live / orgs / abuse: the CI runners across every org, for operators.
 //
 // Read:  GET  /internal/admin/runners/live.json              (health, live VMs, queue, spawn failures)
 //        GET  /internal/admin/runners/orgs.json?range=7d     (usage per org)
 // Write: POST /internal/admin/runners/vms/:key/stop          (behind a confirm, with a reason)
 //        POST /internal/admin/runners/jobs/:org/:job/resync  (re-read one job from GitHub)
+// Abuse: GET  /internal/admin/runners/abuse.json             (flags, fork refusals)
+//        POST /internal/admin/runners/abuse/:id/review       (confirmed | dismissed)
 //
 // API: apps/api/src/api/adminRunners.ts. Typed JSX like admin-card-links.tsx.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Activity, AlertTriangle, Clock, RefreshCw, RotateCw, Square, Webhook } from 'lucide-react';
+import { Activity, AlertTriangle, Check, Clock, RefreshCw, RotateCw, ShieldAlert, Square, Webhook, X } from 'lucide-react';
 import {
-  RANGES, dur, healthTones, isLiveReport, isOrgsReport, orgLabel, pct, since, usd, visibleVms,
-  type LiveReport, type OrgsReport, type RunnersRange, type Tone,
+  FLAG_KINDS, RANGES, dur, healthTones, isAbuseReport, isLiveReport, isOrgsReport, orgLabel, pct, since, sortFlags, usd, visibleVms,
+  type AbuseReport, type LiveReport, type OrgsReport, type RunnersRange, type Tone,
 } from '@/lib/runners-admin';
 
 type ApiFetch = (path: string, token: string, opts?: RequestInit) => Promise<Response>;
@@ -21,7 +23,7 @@ type Prompt = (props: { title: string; subtitle?: string; label?: string; body?:
 
 interface Props {
   token: string;
-  view: 'live' | 'orgs';
+  view: 'live' | 'orgs' | 'abuse';
   apiFetch: ApiFetch;
   uiPrompt: Prompt;
 }
@@ -278,16 +280,85 @@ function OrgsView({ r, now }: { r: OrgsReport; now: number }) {
   );
 }
 
+function AbuseView({ r, now, act, busy }: { r: AbuseReport; now: number; act: (kind: 'stop' | 'review', a: string, b?: string) => void; busy: string | null }) {
+  const flags = sortFlags(r.flags);
+  return (
+    <>
+      <Section icon={<ShieldAlert size={12} />} title={`flags · ${flags.filter((f) => !f.reviewed_at).length} open`} right="open first; reviewed ones for 30 days">
+        {flags.length === 0 ? <Empty>no flags</Empty> : (
+          <div className="table-scroll" role="region" aria-label="abuse flags" tabIndex={0}>
+            <table className="w-full text-xs data-table">
+              <thead className="bg-zinc-950 text-zinc-500"><tr className="text-left">
+                <Th>flagged</Th><Th>org</Th><Th>kind</Th><Th>repo</Th><Th>what the guard saw</Th><Th>VM</Th><Th>review</Th>
+              </tr></thead>
+              <tbody className="divide-y divide-zinc-900">
+                {flags.map((f) => (
+                  <tr key={f.id} className={f.reviewed_at ? 'opacity-60' : ''}>
+                    <td className="whitespace-nowrap text-zinc-500">{since(f.flagged_at, now)}</td>
+                    <td className="max-w-[12rem] truncate text-zinc-200" title={f.org_id}>
+                      {orgLabel(f)}{f.org_suspended && <span className="ml-2 badge b-stop">suspended</span>}
+                    </td>
+                    <td><span className={`badge ${f.kind === 'cpu' ? 'b-stop' : 'b-mut'}`} title={FLAG_KINDS[f.kind] ?? f.kind}>{f.kind}</span></td>
+                    <td className="max-w-[14rem] truncate text-zinc-300" title={`${f.label}${f.job_id ? ` · job ${f.job_id}` : ''}`}>{f.repo}</td>
+                    <td className="max-w-[28rem] truncate text-zinc-400" title={f.detail}>{f.detail}</td>
+                    <td className="whitespace-nowrap font-mono text-[11px] text-zinc-500">
+                      {f.vm_state ?? 'gone'}
+                      {f.vm_state && !['reaping', 'done', 'failed'].includes(f.vm_state) && (
+                        <button type="button" className="btn-ghost ml-2 text-xs" disabled={busy === f.sandbox_id} onClick={() => act('stop', f.sandbox_id)}>
+                          <Square size={12} className="inline" /> stop
+                        </button>
+                      )}
+                    </td>
+                    <td className="whitespace-nowrap">
+                      {f.reviewed_at ? <span className="text-zinc-500">{f.resolution} · {since(f.reviewed_at, now)}</span> : (
+                        <>
+                          <button type="button" className="btn-ghost text-xs" disabled={busy === f.id} onClick={() => act('review', f.id, 'confirmed')}
+                            title="it was abuse: suspend the org from orgs → flags if it should stop running"><Check size={12} className="inline" /> confirm</button>
+                          <button type="button" className="btn-ghost text-xs" disabled={busy === f.id} onClick={() => act('review', f.id, 'dismissed')}>
+                            <X size={12} className="inline" /> dismiss</button>
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Section>
+      <Section title="fork pull requests refused · last 24 h" right="public repositories only; limits.org_overrides[org].runnerForkPrs allows them">
+        {r.fork_refusals.length === 0 ? <Empty>none refused</Empty> : (
+          <div className="table-scroll" role="region" aria-label="fork refusals" tabIndex={0}>
+            <table className="w-full text-xs data-table">
+              <thead className="bg-zinc-950 text-zinc-500"><tr className="text-left"><Th>org</Th><Th num>jobs refused</Th><Th num>repos</Th><Th>latest</Th></tr></thead>
+              <tbody className="divide-y divide-zinc-900">
+                {r.fork_refusals.map((x) => (
+                  <tr key={x.org_id}>
+                    <td className="max-w-[14rem] truncate text-zinc-200" title={x.org_id}>{orgLabel(x)}</td>
+                    <Num>{x.refused}</Num><Num>{x.repos}</Num>
+                    <td className="whitespace-nowrap text-zinc-500">{since(x.last_at, now)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Section>
+    </>
+  );
+}
+
 export default function RunnersAdminView({ token, view, apiFetch, uiPrompt }: Props) {
   const [range, setRange] = useState<RunnersRange>('7d');
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const live = usePoll(view === 'live' ? '/internal/admin/runners/live.json' : '', token, LIVE_POLL_MS, apiFetch, isLiveReport);
   const orgs = usePoll(view === 'orgs' ? `/internal/admin/runners/orgs.json?range=${range}` : '', token, ORGS_POLL_MS, apiFetch, isOrgsReport);
-  const cur = view === 'live' ? live : orgs;
+  const abuse = usePoll(view === 'abuse' ? '/internal/admin/runners/abuse.json' : '', token, ORGS_POLL_MS, apiFetch, isAbuseReport);
+  const cur = view === 'live' ? live : view === 'orgs' ? orgs : abuse;
   const now = Date.now();
 
-  const act = useCallback(async (kind: 'stop' | 'resync', a: string, b?: string) => {
+  const act = useCallback(async (kind: 'stop' | 'resync' | 'review', a: string, b?: string) => {
     let path = '', body: unknown;
     if (kind === 'stop') {
       const reason = await uiPrompt({
@@ -297,19 +368,22 @@ export default function RunnersAdminView({ token, view, apiFetch, uiPrompt }: Pr
       if (!reason?.trim()) return;
       path = `/internal/admin/runners/vms/${encodeURIComponent(a)}/stop`;
       body = { reason: reason.trim() };
+    } else if (kind === 'review') {
+      path = `/internal/admin/runners/abuse/${encodeURIComponent(a)}/review`;
+      body = { resolution: b };
     } else {
       path = `/internal/admin/runners/jobs/${encodeURIComponent(a)}/${encodeURIComponent(b!)}/resync`;
     }
-    const key = kind === 'stop' ? a : `${a}:${b}`;
+    const key = kind === 'resync' ? `${a}:${b}` : a;
     setBusy(key);
     try {
       const r = await apiFetch(path, token, { method: 'POST', ...(body ? { body: JSON.stringify(body) } : {}) });
       const res = await r.json().catch(() => ({})) as any;
       if (!r.ok) setNote({ ok: false, text: res.error ?? `HTTP ${r.status}` });
-      else setNote({ ok: true, text: kind === 'stop' ? 'VM moved to reaping' : `job ${res.job_id}: ${res.before} → ${res.after}${res.woke ? ' (controller woken)' : ''}` });
-      void live.reload();
+      else setNote({ ok: true, text: kind === 'stop' ? 'VM moved to reaping' : kind === 'review' ? `flag ${res.resolution}` : `job ${res.job_id}: ${res.before} → ${res.after}${res.woke ? ' (controller woken)' : ''}` });
+      void cur.reload();
     } finally { setBusy(null); }
-  }, [apiFetch, token, uiPrompt, live]);
+  }, [apiFetch, token, uiPrompt, cur]);
 
   return (
     <div>
@@ -326,6 +400,7 @@ export default function RunnersAdminView({ token, view, apiFetch, uiPrompt }: Pr
       {!cur.data && !cur.err && <div className="p-6 text-center text-xs text-zinc-500" role="status">loading…</div>}
       {view === 'live' && live.data && <LiveView r={live.data} now={now} act={act} busy={busy} />}
       {view === 'orgs' && orgs.data && <OrgsView r={orgs.data} now={now} />}
+      {view === 'abuse' && abuse.data && <AbuseView r={abuse.data} now={now} act={act} busy={busy} />}
     </div>
   );
 }

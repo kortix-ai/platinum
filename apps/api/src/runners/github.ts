@@ -86,6 +86,17 @@ export async function installationJob(installationId: number, repo: string, jobI
   return gh(`/repos/${repo}/actions/jobs/${jobId}`, await installationToken(installationId));
 }
 
+/** The fields of a workflow run the fork check reads. */
+export type GhRunOrigin = {
+  id: number; event?: string | null;
+  repository?: { id?: number | null; full_name?: string | null } | null;
+  head_repository?: { id?: number | null; full_name?: string | null; fork?: boolean | null } | null;
+};
+/** One workflow run as GitHub reports it now (GET /repos/{repo}/actions/runs/{id}), read as the installation. Throws GitHubError. */
+export async function installationRun(installationId: number, repo: string, runId: number): Promise<GhRunOrigin> {
+  return gh(`/repos/${repo}/actions/runs/${runId}`, await installationToken(installationId));
+}
+
 /** The installer's user token for an OAuth code (used once, never stored), or null. */
 export async function userTokenForCode(code: string): Promise<string | null> {
   const oauth = runnerAppOAuth();

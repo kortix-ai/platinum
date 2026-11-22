@@ -1,7 +1,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { dur, healthTones, isLiveReport, isOrgsReport, since, visibleVms, type LiveReport, type RunnerVm } from '../lib/runners-admin';
+import { dur, healthTones, isAbuseReport, isLiveReport, isOrgsReport, since, sortFlags, visibleVms, type AbuseFlag, type LiveReport, type RunnerVm } from '../lib/runners-admin';
 
 const vm = (o: Partial<RunnerVm>): RunnerVm => ({
   sandbox_id: 'sbx', key: 'sbx', org_id: 'o1', org_name: 'Acme', repo: 'acme/api', label: 'platinum-4vcpu-ubuntu-2404',
@@ -54,6 +54,14 @@ describe('runners admin helpers', () => {
     assert.deepEqual(visibleVms(vms, { org: 'o2' }), []);
   });
 
+  test('abuse flags: open ones first, then newest', () => {
+    const f = (id: string, at: string, reviewed: string | null = null) => ({ id, flagged_at: at, reviewed_at: reviewed }) as AbuseFlag;
+    const out = sortFlags([f('old', '2026-11-20T00:00:00Z'), f('done', '2026-11-22T00:00:00Z', '2026-11-22T01:00:00Z'), f('new', '2026-11-21T00:00:00Z')]);
+    assert.deepEqual(out.map((x) => x.id), ['new', 'old', 'done']);
+    assert.equal(isAbuseReport({ flags: [], fork_refusals: [] }), true);
+    assert.equal(isAbuseReport({ flags: [] }), false);
+  });
+
   test('response guards', () => {
     assert.equal(isLiveReport(report()), true);
     assert.equal(isLiveReport({ health: {} }), false);
@@ -63,10 +71,12 @@ describe('runners admin helpers', () => {
 
   test('the panel routes runners → live / orgs to the view, and its actions are POSTs to the admin API', () => {
     const app = readFileSync(new URL('../app/admin/admin-app.tsx', import.meta.url), 'utf8');
-    assert.match(app, /id: 'runners',[\s\S]*?id: 'live'[\s\S]*?id: 'orgs'/);
+    assert.match(app, /id: 'runners',[\s\S]*?id: 'live'[\s\S]*?id: 'orgs'[\s\S]*?id: 'abuse'/);
+    assert.match(app, /<\$\{RunnersAdminView\} key="abuse"/);
     assert.match(app, /<\$\{RunnersAdminView\} key="orgs"/);
     const view = readFileSync(new URL('../app/admin/admin-runners.tsx', import.meta.url), 'utf8');
     assert.match(view, /\/internal\/admin\/runners\/vms\/\$\{encodeURIComponent\(a\)\}\/stop/);
+    assert.match(view, /\/internal\/admin\/runners\/abuse\/\$\{encodeURIComponent\(a\)\}\/review/);
     assert.match(view, /\/internal\/admin\/runners\/jobs\/\$\{encodeURIComponent\(a\)\}\/\$\{encodeURIComponent\(b!\)\}\/resync/);
   });
 });
