@@ -10,10 +10,13 @@ import type { AuthCtx } from '../auth';
 import { runnerAppConfigured } from '../runners/github';
 import { cached, listRuns, parseFilters, runDetail, runsFacets, runsSummary } from '../runners/history';
 import { isRange, overview, performance, usage } from '../runners/insights';
+import { jobLog } from '../runners/logs';
 import {
-  RunnerError, completeInstall, labelCatalog, listInstallations, listRepos, listSpawnFailures, listVms, setRepoEnabled,
+  RunnerError, canManageRunners, completeInstall, labelCatalog, listInstallations, listRepos, listSpawnFailures, listVms, updateRepo,
   startInstall, syncRepos,
 } from '../runners/service';
+import { MAX_HOLD_MINUTES, releaseHold, shellTarget } from '../runners/debugShell';
+import { deleteDisk, stickyView } from '../runners/sticky';
 
 const CallbackBody = z.object({
   installation_id: z.coerce.number().int().positive().optional(),
@@ -21,7 +24,11 @@ const CallbackBody = z.object({
   state: z.string().min(1).max(2048),
   setup_action: z.string().max(32).optional(),
 });
-const EnableBody = z.object({ enabled: z.boolean() }).strict();
+const RepoBody = z.object({
+  enabled: z.boolean().optional(),
+  sticky_disk: z.boolean().optional(),
+  debug_hold_minutes: z.number().int().min(0).max(MAX_HOLD_MINUTES).optional(),
+}).strict().refine((b) => Object.keys(b).length > 0, { message: 'set at least one of enabled, sticky_disk, debug_hold_minutes' });
 
 const bad = (c: any, e: z.ZodError) =>
   c.json({ error: e.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
@@ -99,6 +106,24 @@ export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return d ? c.json(d) : c.json({ error: 'run not found', code: 'not_found' }, 404);
   })
 
+  // One job's log, read from GitHub on demand (runners/logs.ts). ?format=text answers the bare log.
+  .get('/jobs/:id/logs', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isSafeInteger(id) || id <= 0) return c.json({ error: 'the job id is a positive integer', code: 'bad_request' }, 400);
+    if (c.req.query('format') !== 'text') return answer(c, () => jobLog(c.get('auth'), id));
+    try {
+      const log = await jobLog(c.get('auth'), id);
+      return c.body(log.text, 200, {
+        'content-type': 'text/plain; charset=utf-8',
+        'content-disposition': `inline; filename="job-${log.job_id}.log"`,
+        ...(log.truncated ? { 'x-log-truncated': 'true' } : {}),
+      });
+    } catch (e) {
+      if (e instanceof RunnerError) return c.json({ error: e.message, code: e.code }, e.status as any);
+      throw e;
+    }
+  })
+
   .get('/performance', async (c) => {
     const range = c.req.query('range') ?? '7d';
     if (!isRange(range)) return c.json({ error: 'range is one of 1d, 7d, 30d', code: 'bad_request' }, 400);
@@ -118,12 +143,40 @@ export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .patch('/repos/:owner/:repo', async (c) => {
     const fullName = `${c.req.param('owner')}/${c.req.param('repo')}`;
-    const parsed = EnableBody.safeParse(await c.req.json().catch(() => ({})));
+    const parsed = RepoBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) {
       await audit(c, 'runner.repo.update', on('runner_repo', fullName, false));
       return bad(c, parsed.error);
     }
-    const res = await answer(c, () => setRepoEnabled(c.get('auth'), fullName, parsed.data.enabled));
-    await audit(c, 'runner.repo.update', on('runner_repo', fullName, res.status < 400, { enabled: parsed.data.enabled }));
+    const b = parsed.data;
+    const res = await answer(c, () => updateRepo(c.get('auth'), fullName, { enabled: b.enabled, stickyDisk: b.sticky_disk, debugHoldMinutes: b.debug_hold_minutes }));
+    await audit(c, 'runner.repo.update', on('runner_repo', fullName, res.status < 400, b));
+    return res;
+  })
+
+  // Sticky disks: the org's disks and recent job copies; an owner or admin deletes one (the next job starts cold).
+  .get('/sticky', async (c) => c.json(await stickyView(c.get('auth'))))
+  .delete('/sticky/disks/:id', async (c) => {
+    const auth = c.get('auth'), id = c.req.param('id');
+    const res = await answer(c, async () => {
+      if (!canManageRunners(auth)) throw new RunnerError(403, 'forbidden', 'only an org owner or admin can delete a sticky disk');
+      if (!await deleteDisk(auth.orgId, id)) throw new RunnerError(404, 'not_found', 'sticky disk not found');
+      return { ok: true };
+    });
+    await audit(c, 'runner.sticky_disk.delete', on('runner_sticky_disk', id, res.status < 400));
+    return res;
+  })
+
+  // A debug shell: which sandbox to open the terminal on for a live runner VM, under the terminal's own rules.
+  .get('/vms/:sandboxId/shell', async (c) => {
+    const id = c.req.param('sandboxId');
+    const res = await answer(c, () => shellTarget(c.get('auth'), id));
+    await audit(c, 'runner.shell.open', on('sandbox', id, res.status < 400));
+    return res;
+  })
+  .delete('/vms/:sandboxId/hold', async (c) => {
+    const id = c.req.param('sandboxId');
+    const res = await answer(c, async () => ({ released: await releaseHold(c.get('auth'), id) }));
+    await audit(c, 'runner.hold.release', on('sandbox', id, res.status < 400));
     return res;
   });

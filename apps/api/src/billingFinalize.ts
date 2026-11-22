@@ -199,6 +199,16 @@ export function livePrices(): SamplePrices {
   };
 }
 
+/**
+ * The prices a sandbox's running time is settled at, for a price quoted ahead
+ * of the usage (the runner label catalog): livePrices, with disk at 0 while
+ * flags.bill_storage is off, as the sampler and the flushes then bill none.
+ */
+export function quotedPrices(): SamplePrices {
+  const p = livePrices();
+  return cfgBool(K.BILL_STORAGE) ? p : { ...p, storage: 0 };
+}
+
 type SizeClass = 'cpu' | 'ram_gib' | 'storage';
 
 type BillRow = {

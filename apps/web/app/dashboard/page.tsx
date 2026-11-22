@@ -7074,7 +7074,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
           ),
           h(BillingBySandboxTable, {
             rows: (bySandbox && bySandbox.by_sandbox) || null, error: bySandboxErr,
-            truncated: !!bySandbox?.truncated,
+            truncated: !!bySandbox?.truncated, runners: bySandbox?.runners || null,
           }),
           h(BillingByEventTable, { byEvent: ready ? byEvent : null }),
         ),
@@ -7083,12 +7083,15 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
 
 // Per-sandbox cost table — sortable, searchable, default cost desc. Driven by
 // GET /v1/billing/usage?group=sandbox. Lets an org see exactly which sandbox
-// burned what, not just the org total.
-function BillingBySandboxTable({ rows, error = '', truncated = false }) {
+// burned what, not just the org total. Runner VMs (the CI runners) are
+// sandboxes billed like any other; the API marks each with its label and
+// repository and totals them all in `runners`, which the title carries.
+function BillingBySandboxTable({ rows, error = '', truncated = false, runners = null }) {
   const [query, setQuery] = useState('');
   const list = useMemo(() => (rows || []).map(r => ({
     sandbox_id: r.sandbox_id,
     sandbox_name: r.sandbox_name || null,
+    runner: r.runner || null,
     cpu_hours: r.cpu_hours || 0,
     ram_gb_hours: r.ram_gb_hours || 0,
     disk_gb_hours: r.disk_gb_hours || 0,
@@ -7098,13 +7101,14 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return list;
-    return list.filter(r => String(r.sandbox_id).toLowerCase().includes(q) || String(r.sandbox_name || '').toLowerCase().includes(q));
+    return list.filter(r => String(r.sandbox_id).toLowerCase().includes(q) || String(r.sandbox_name || '').toLowerCase().includes(q)
+      || (r.runner && ('runner ' + r.runner.label + ' ' + r.runner.repo).toLowerCase().includes(q)));
   }, [list, query]);
   const { sorted, sort, onSort } = useSorted(filtered, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}:${query}`);
   const exportCsv = () => downloadCsv(`sandbox-costs-${csvStamp()}.csv`,
-    ['Sandbox ID', 'Name', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Disk (GiB-hours)', 'Network requests', 'Cost (USD)'],
-    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.cpu_hours, r.ram_gb_hours, r.disk_gb_hours, r.requests, r.cost_usd]));
+    ['Sandbox ID', 'Name', 'Runner label', 'Runner repository', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Disk (GiB-hours)', 'Network requests', 'Cost (USD)'],
+    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.runner?.label || '', r.runner?.repo || '', r.cpu_hours, r.ram_gb_hours, r.disk_gb_hours, r.requests, r.cost_usd]));
 
   const body = error
     ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, error)
@@ -7140,7 +7144,10 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
                         h('td', { className: 'font-mono text-zinc-300 text-[12px]' },
                           h(CopyButton, { value: r.sandbox_id, label: r.sandbox_id })),
                         h('td', { className: 'text-zinc-300 text-[12px]' },
-                          r.sandbox_name || h('span', { className: 'text-zinc-600' }, '—')),
+                          r.runner
+                            ? h('span', { className: 'inline-flex items-center gap-1.5', title: 'Runner VM · ' + r.runner.label + ' · ' + r.runner.repo },
+                                h('span', { className: 'text-zinc-500' }, Ico.github()), r.runner.repo)
+                            : r.sandbox_name || h('span', { className: 'text-zinc-600' }, '—')),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.disk_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
@@ -7156,6 +7163,11 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
 
   return h(BillingCard, {
     title: 'Cost by sandbox',
+    // Runner VM spend over the whole window, not only the rows listed.
+    meta: runners && runners.sandboxes > 0 && h('span', {
+      className: 'inline-flex items-center gap-1.5 text-[12px] text-zinc-400 tabular-nums',
+      title: runners.sandboxes.toLocaleString() + ' runner VMs, billed as sandboxes',
+    }, h('span', { className: 'text-zinc-500' }, Ico.github()), 'Runners $', Number(runners.cost_usd).toFixed(4)),
     // Honest about a partial list; otherwise the title says it all.
     desc: truncated ? 'Showing the 200 highest-cost sandboxes.' : null,
     className: 'mb-4',
@@ -10206,7 +10218,7 @@ function App() {
     else if (!me.features?.runnersEnabled) {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Runners are not set up on this deployment.');
-    } else body = h(RunnersTab, { api, me, ui: { Drawer, Segmented, SearchInput, EmptyState, EaArt, eaVoxelSvg, SkelRows, CopyButton, Badge, Ico, toast } });
+    } else body = h(RunnersTab, { api, me, ui: { Drawer, Segmented, SearchInput, EmptyState, EaArt, eaVoxelSvg, SkelRows, CopyButton, Badge, Ico, toast, TerminalPane, confirm } });
   }
   else if (tab === 'browsers')  {
     // Flag-gated like apps: decide only once `me` has loaded, then bounce a

@@ -3,7 +3,8 @@
 // plumbing is github/client.ts, shared with the apps feature's own App.
 
 import { cfgString, K } from '../config';
-import { appJwt, callGitHub, exchangeOAuthCode, userHasInstallation } from '../github/client';
+import { GitHubError, appJwt, callGitHub, exchangeOAuthCode, userHasInstallation } from '../github/client';
+import type { GhJob } from './jobs';
 
 const UA = 'Platinum-Runners';
 const PAGE = 100;
@@ -80,6 +81,22 @@ export async function installationRepos(installationId: number): Promise<GhRepo[
   return paged('/installation/repositories', await installationToken(installationId));
 }
 
+/** One workflow job as GitHub reports it now (GET /repos/{repo}/actions/jobs/{id}), read as the installation. Throws GitHubError. */
+export async function installationJob(installationId: number, repo: string, jobId: number): Promise<GhJob> {
+  return gh(`/repos/${repo}/actions/jobs/${jobId}`, await installationToken(installationId));
+}
+
+/** The fields of a workflow run the fork check reads. */
+export type GhRunOrigin = {
+  id: number; event?: string | null;
+  repository?: { id?: number | null; full_name?: string | null } | null;
+  head_repository?: { id?: number | null; full_name?: string | null; fork?: boolean | null } | null;
+};
+/** One workflow run as GitHub reports it now (GET /repos/{repo}/actions/runs/{id}), read as the installation. Throws GitHubError. */
+export async function installationRun(installationId: number, repo: string, runId: number): Promise<GhRunOrigin> {
+  return gh(`/repos/${repo}/actions/runs/${runId}`, await installationToken(installationId));
+}
+
 /** The installer's user token for an OAuth code (used once, never stored), or null. */
 export async function userTokenForCode(code: string): Promise<string | null> {
   const oauth = runnerAppOAuth();
@@ -93,4 +110,37 @@ export const userCanAccessInstallation = (userToken: string, installationId: num
 export async function administeredRepoIds(userToken: string, installationId: number): Promise<Set<number>> {
   const repos = await paged(`/user/installations/${installationId}/repositories`, userToken);
   return new Set(repos.filter((r) => r.permissions?.admin).map((r) => r.id));
+}
+
+/**
+ * A completed job's log, as GitHub serves it: GET .../actions/jobs/{id}/logs
+ * answers a redirect to a short-lived blob URL, followed here by hand so the
+ * installation token never goes to the blob host. The caller reads (or
+ * cancels) the body. Throws GitHubError: 404 when GitHub has no log (not
+ * assembled yet, or the job never ran), 410 past the repository's retention.
+ */
+export async function jobLogResponse(installationId: number, repo: string, jobId: number, signal?: AbortSignal): Promise<Response> {
+  const token = await installationToken(installationId);
+  const res = await fetch(`https://api.github.com/repos/${repo}/actions/jobs/${jobId}/logs`, {
+    redirect: 'manual', signal,
+    headers: {
+      authorization: `Bearer ${token}`, accept: 'application/vnd.github+json',
+      'x-github-api-version': '2022-11-28', 'user-agent': UA,
+    },
+  });
+  const to = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
+  if (to) {
+    await res.body?.cancel();
+    const blob = await fetch(to, { signal, redirect: 'follow', headers: { 'user-agent': UA } });
+    if (!blob.ok) {
+      await blob.body?.cancel();
+      throw new GitHubError(blob.status, `GitHub ${blob.status}: the log download failed`);
+    }
+    return blob;
+  }
+  if (!res.ok) {
+    const data: any = await res.json().catch(() => ({}));
+    throw new GitHubError(res.status, `GitHub ${res.status}: ${data?.message ?? 'request failed'}`);
+  }
+  return res;
 }

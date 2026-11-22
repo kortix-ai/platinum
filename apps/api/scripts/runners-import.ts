@@ -1,0 +1,446 @@
+// One-time import of runner history from the CI-runner service's own database
+// (the source) into Platinum's runner tables (src/runners/schema.ts).
+//
+//   cd apps/api
+//   SOURCE_DATABASE_URL=… DATABASE_URL=… bun scripts/runners-import.ts --orgs map.json            # dry run
+//   SOURCE_DATABASE_URL=… DATABASE_URL=… bun scripts/runners-import.ts --orgs map.json --execute
+//   …                                                    --orgs map.json --execute --since 2026-11-22T10:00:00Z
+//
+// --orgs     JSON object: source org id -> Platinum org id, e.g. {"1": "org_abc"}.
+//            Nothing is guessed: rows of a source org not in the file are
+//            skipped and counted. Every Platinum org it names must exist.
+// --dry-run  (the default) read both sides and print, per table, what would
+//            be inserted, updated, left alone and skipped, with reasons. Writes nothing.
+// --execute  write. Each batch is one destination transaction.
+// --since    ISO time or epoch ms: runs and jobs updated, VMs finished (or
+//            created) and spawn failures recorded at or after it. Installations
+//            and repositories are always read in full (one row each).
+// --batch N  rows per page (default 1000). Memory is one page plus the
+//            installation ids per org.
+// --json     print the summary as JSON instead of a table.
+//
+// Zero downtime: run it with --execute while the source keeps serving, then
+// again with --since (the start time the previous run printed) until the
+// cutover; each run catches up the rows written since. Re-running is safe:
+// every row is upserted on its Platinum key (GitHub ids plus org), a row that
+// matches is left alone, and a run or job is only overwritten by a newer
+// source version (updated_at), so a row Platinum itself wrote later wins.
+//
+// The source is opened read-only (default_transaction_read_only), so no
+// statement of this script can write to it.
+//
+// Mapping (source -> Platinum):
+//   installations (+ installation_links) -> runner_installations, link_method 'legacy',
+//     linked_by NULL (source users are not Platinum users). An installation
+//     Platinum already links to another org is skipped.
+//   repos     -> runner_repos, always disabled: a repository is served by one
+//     system at a time and is switched on in Platinum one by one at cutover.
+//     The summary lists the ones the source has enabled. A re-run never
+//     changes an existing row's enabled state. A parked rename row
+//     (`name~<id>`) is skipped. A repository whose installation did not land
+//     in the same Platinum org keeps no installation.
+//   runs      -> runner_runs, as recorded.
+//   jobs      -> runner_jobs, labels as recorded (the old label prefix is an alias).
+//   runners   -> runner_vms, finished ones only (done/failed): a live VM is the
+//     source's to reap; a later --since run imports it once it finishes.
+//   spawn_failures -> runner_spawn_failures, id rsf_import_<source id>.
+//   Times are epoch milliseconds in the source and timestamptz here.
+
+import postgres from 'postgres';
+import { readFileSync } from 'node:fs';
+
+type Sql = ReturnType<typeof postgres>;
+type Row = Record<string, unknown>;
+
+export type TableStats = {
+  read: number; insert: number; update: number; unchanged: number;
+  newer: number;                    // Platinum's row is newer than the source's: kept
+  skip: Record<string, number>;     // not imported, by reason
+  notes: Record<string, number>;    // imported with a change, by reason
+  enabledInSource?: string[];       // runner_repos: "<Platinum org> <owner/name>" the source serves
+};
+export type Summary = { mode: 'dry-run' | 'execute'; since: string | null; startedAt: string; tables: Record<string, TableStats> };
+
+const LIVE_VM_STATES = new Set(['creating', 'booting', 'idle', 'busy', 'reaping']);
+const DONE_VM_STATES = new Set(['done', 'failed']);
+const PARKED = /~\d+$/;
+
+/** Source columns read, per table. Checked before anything is read. */
+const SOURCE_COLUMNS: Record<string, string[]> = {
+  orgs: ['id', 'slug', 'name'],
+  installations: ['id', 'org_id', 'account_login', 'account_id', 'account_type', 'created_at', 'suspended_at'],
+  repos: ['full_name', 'org_id', 'private', 'installation_id', 'owner_type', 'enabled', 'added_at', 'repo_id', 'owner_id', 'default_branch'],
+  runs: ['id', 'org_id', 'repo', 'workflow', 'run_number', 'run_attempt', 'event', 'title', 'actor', 'actor_avatar', 'head_branch',
+    'head_sha', 'pr_number', 'status', 'conclusion', 'html_url', 'created_at', 'started_at', 'completed_at', 'updated_at'],
+  jobs: ['id', 'org_id', 'run_id', 'repo', 'workflow', 'name', 'label', 'status', 'conclusion', 'html_url', 'head_branch', 'head_sha',
+    'created_at', 'started_at', 'completed_at', 'runner_name', 'sandbox_id', 'seen_at', 'seen_via', 'updated_at'],
+  runners: ['sandbox_id', 'org_id', 'repo', 'label', 'runner_name', 'state', 'created_at', 'ready_at', 'finished_at', 'reason', 'job_id',
+    'pool_requested', 'pool', 'gh_runner_id', 'busy_at', 'held_at', 'decided_at', 'create_requested_at', 'running_at', 'spawn_why', 'guest_vcpu'],
+  spawn_failures: ['id', 'org_id', 't', 'repo', 'label', 'sandbox_id', 'attempts', 'reason'],
+};
+// Optional: who linked each installation and how (absent before the source had onboarding).
+const LINK_COLUMNS = ['installation_id', 'repository_selection', 'linked_at', 'suspended_repos'];
+
+/** How a destination table is written. */
+type Target = {
+  table: string;
+  key: string[];
+  cols: string[];              // every column the importer inserts
+  update: string[];            // the columns an existing row takes from the source
+  globalKey?: boolean;         // the key has no org in it: a row of another org is a conflict
+  newerBy?: string;            // only a strictly newer source row overwrites
+};
+
+const TARGETS = {
+  installations: {
+    table: 'runner_installations', key: ['installation_id'], globalKey: true,
+    cols: ['installation_id', 'org_id', 'account_login', 'account_id', 'account_type', 'repository_selection', 'link_method',
+      'linked_by', 'linked_at', 'suspended_at', 'suspended_repos', 'created_at'],
+    update: ['account_login', 'account_id', 'account_type', 'repository_selection', 'suspended_at', 'suspended_repos'],
+  },
+  repos: {
+    table: 'runner_repos', key: ['org_id', 'full_name'],
+    cols: ['org_id', 'full_name', 'repo_id', 'owner_id', 'owner_type', 'private', 'default_branch', 'installation_id', 'enabled', 'added_at'],
+    // Not `enabled`: Platinum owns it once the row exists.
+    update: ['repo_id', 'owner_id', 'owner_type', 'private', 'default_branch', 'installation_id'],
+  },
+  runs: {
+    table: 'runner_runs', key: ['org_id', 'id'], newerBy: 'updated_at',
+    cols: ['org_id', 'id', 'repo', 'workflow', 'run_number', 'run_attempt', 'event', 'title', 'actor', 'actor_avatar', 'head_branch',
+      'head_sha', 'pr_number', 'status', 'conclusion', 'html_url', 'created_at', 'started_at', 'completed_at', 'updated_at'],
+    update: ['repo', 'workflow', 'run_number', 'run_attempt', 'event', 'title', 'actor', 'actor_avatar', 'head_branch', 'head_sha',
+      'pr_number', 'status', 'conclusion', 'html_url', 'created_at', 'started_at', 'completed_at', 'updated_at'],
+  },
+  jobs: {
+    table: 'runner_jobs', key: ['org_id', 'id'], newerBy: 'updated_at',
+    cols: ['org_id', 'id', 'run_id', 'repo', 'workflow', 'name', 'label', 'status', 'conclusion', 'html_url', 'head_branch', 'head_sha',
+      'created_at', 'started_at', 'completed_at', 'runner_name', 'sandbox_id', 'seen_at', 'seen_via', 'updated_at'],
+    update: ['run_id', 'repo', 'workflow', 'name', 'label', 'status', 'conclusion', 'html_url', 'head_branch', 'head_sha',
+      'created_at', 'started_at', 'completed_at', 'runner_name', 'sandbox_id', 'seen_at', 'seen_via', 'updated_at'],
+  },
+  vms: {
+    table: 'runner_vms', key: ['sandbox_id'], globalKey: true,
+    cols: ['sandbox_id', 'org_id', 'repo', 'label', 'runner_name', 'state', 'decided_at', 'created_at', 'create_requested_at',
+      'running_at', 'ready_at', 'busy_at', 'held_at', 'finished_at', 'reason', 'spawn_why', 'job_id', 'gh_runner_id',
+      'pool_requested', 'pool', 'guest_vcpu'],
+    update: ['repo', 'label', 'runner_name', 'state', 'decided_at', 'created_at', 'create_requested_at', 'running_at', 'ready_at',
+      'busy_at', 'held_at', 'finished_at', 'reason', 'spawn_why', 'job_id', 'gh_runner_id', 'pool_requested', 'pool', 'guest_vcpu'],
+  },
+  spawn_failures: {
+    table: 'runner_spawn_failures', key: ['id'], globalKey: true,
+    cols: ['id', 'org_id', 'failed_at', 'repo', 'label', 'sandbox_id', 'attempts', 'reason', 'job_id'],
+    update: ['failed_at', 'repo', 'label', 'sandbox_id', 'attempts', 'reason'],
+  },
+} satisfies Record<string, Target>;
+
+const ms = (v: unknown): string | null => (v == null ? null : new Date(Number(v)).toISOString());
+const q = (c: string) => `"${c}"`;
+const tuple = (alias: string, cols: string[]) => `(${cols.map((c) => `${alias}.${q(c)}`).join(', ')})`;
+
+function newStats(): TableStats {
+  return { read: 0, insert: 0, update: 0, unchanged: 0, newer: 0, skip: {}, notes: {} };
+}
+const bump = (m: Record<string, number>, reason: string, n = 1) => { m[reason] = (m[reason] ?? 0) + n; };
+const skip = (s: TableStats, reason: string) => bump(s.skip, reason);
+
+/**
+ * Classify one batch against the destination (insert / update / unchanged /
+ * kept because Platinum's row is newer / held by another org), and in execute
+ * mode upsert it. The upsert's WHERE repeats every guard, so a row that
+ * changed between the two statements is still never written across orgs or
+ * backwards in time.
+ */
+async function writeBatch(dst: Sql, t: Target, rows: Row[], s: TableStats, execute: boolean): Promise<Set<string> | void> {
+  if (rows.length === 0) return;
+  const payload = JSON.stringify(rows);
+  const src = `jsonb_populate_recordset(null::${t.table}, $1::text::jsonb)`;
+  const on = t.key.map((k) => `d.${q(k)} = i.${q(k)}`).join(' AND ');
+  const newer = (a: string, b: string) => (t.newerBy ? `${a}.${q(t.newerBy)} > ${b}.${q(t.newerBy)}` : 'true');
+  const differs = (a: string, b: string) => `${tuple(a, t.update)} IS DISTINCT FROM ${tuple(b, t.update)}`;
+  const k0 = q(t.key[0]!);
+  const run = async (tx: Sql) => {
+    const [c] = await tx.unsafe(`
+      SELECT count(*) FILTER (WHERE d.${k0} IS NULL)::int AS ins,
+             count(*) FILTER (WHERE d.${k0} IS NOT NULL AND d.org_id IS DISTINCT FROM i.org_id)::int AS other,
+             count(*) FILTER (WHERE d.org_id = i.org_id AND ${differs('d', 'i')} AND ${newer('i', 'd')})::int AS upd,
+             count(*) FILTER (WHERE d.org_id = i.org_id AND ${differs('d', 'i')} AND NOT (${newer('i', 'd')}))::int AS newer
+      FROM ${src} i LEFT JOIN ${t.table} d ON ${on}`, [payload]);
+    s.insert += c!.ins;
+    s.update += c!.upd;
+    s.newer += c!.newer;
+    if (c!.other) bump(s.skip, 'its key is held by another Platinum org', c!.other);
+    s.unchanged += rows.length - c!.ins - c!.upd - c!.newer - c!.other;
+    if (!execute) return;
+    const target = q(t.table);
+    await tx.unsafe(`
+      INSERT INTO ${t.table} (${t.cols.map(q).join(', ')})
+      SELECT ${t.cols.map(q).join(', ')} FROM ${src}
+      ON CONFLICT (${t.key.map(q).join(', ')}) DO UPDATE SET ${t.update.map((c) => `${q(c)} = excluded.${q(c)}`).join(', ')}
+      WHERE ${target}.org_id = excluded.org_id AND ${differs(target, 'excluded')} AND ${newer('excluded', target)}`, [payload]);
+  };
+  if (execute) await dst.begin((tx) => run(tx as unknown as Sql));
+  else await run(dst);
+}
+
+/** Keyset pages over a source table, in key order: one page in memory at a time. */
+async function* pages(src: Sql, from: string, key: string, where: string, params: unknown[], batch: number, cols: string): AsyncGenerator<Row[]> {
+  let last: string | null = null;
+  for (;;) {
+    const after = last == null ? '' : ` AND x.${key} > $${params.length + 1}`;
+    const rows: Row[] = await src.unsafe(
+      `SELECT ${cols} FROM ${from} WHERE (${where})${after} ORDER BY x.${key} LIMIT ${batch}`,
+      (last == null ? params : [...params, last]) as never[]);
+    if (rows.length === 0) return;
+    yield rows;
+    if (rows.length < batch) return;
+    last = String(rows[rows.length - 1]![key]);
+  }
+}
+
+export type Options = {
+  sourceUrl: string; destUrl: string; orgMap: Record<string, string>;
+  execute: boolean; since: Date | null; batch: number; log?: (line: string) => void;
+};
+
+export async function runImport(o: Options): Promise<Summary> {
+  const log = o.log ?? (() => {});
+  const startedAt = new Date();
+  // Read-only at the session level: the server refuses any write this script could send.
+  const src = postgres(o.sourceUrl, { max: 1, onnotice: () => {}, connection: { default_transaction_read_only: true, application_name: 'runners-import' } as never });
+  const dst = postgres(o.destUrl, { max: 1, onnotice: () => {}, connection: { application_name: 'runners-import' } });
+  try {
+    // Refuse both URLs naming one database: the destination session's random
+    // name is visible from the source only if they share it.
+    const token = `runners-import-${crypto.randomUUID()}`;
+    await dst.unsafe(`SET application_name = '${token}'`);
+    const [shared] = await src`SELECT 1 FROM pg_stat_activity WHERE application_name = ${token} AND datname = current_database()`;
+    if (shared) throw new Error('SOURCE_DATABASE_URL and DATABASE_URL are the same database');
+
+    // Every column the importer reads must be there, before a single row is read.
+    const have = await src<{ table_name: string; column_name: string }[]>`
+      SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema()`;
+    const cols = new Map<string, Set<string>>();
+    for (const r of have) (cols.get(r.table_name) ?? cols.set(r.table_name, new Set()).get(r.table_name)!).add(r.column_name);
+    const missing = Object.entries(SOURCE_COLUMNS).flatMap(([t, cs]) => cs.filter((c) => !cols.get(t)?.has(c)).map((c) => `${t}.${c}`));
+    if (missing.length) throw new Error(`the source database lacks columns this importer reads: ${missing.join(', ')}`);
+    const links = LINK_COLUMNS.every((c) => cols.get('installation_links')?.has(c));
+
+    // The mapping: every source org named must exist, and every Platinum org too.
+    const srcOrgs = new Map((await src<{ id: string; slug: string; name: string }[]>`SELECT id::text, slug, name FROM orgs ORDER BY id`)
+      .map((r) => [r.id, r]));
+    for (const id of Object.keys(o.orgMap)) if (!srcOrgs.has(id)) throw new Error(`--orgs names source org ${id}, which the source does not have`);
+    const targets = [...new Set(Object.values(o.orgMap))];
+    const found = new Map((await dst<{ id: string; name: string }[]>`SELECT id, name FROM bauth_organization WHERE id = ANY(${targets})`).map((r) => [r.id, r.name]));
+    const absent = targets.filter((t) => !found.has(t));
+    if (absent.length) throw new Error(`--orgs names Platinum orgs that do not exist: ${absent.join(', ')}`);
+    for (const [s, p] of Object.entries(o.orgMap)) log(`org ${s} (${srcOrgs.get(s)!.slug}) -> ${p} (${found.get(p)})`);
+    for (const [id, r] of srcOrgs) if (!o.orgMap[id]) log(`org ${id} (${r.slug}) is not mapped: its rows are skipped`);
+
+    const tables: Record<string, TableStats> = {};
+    const orgOf = (s: TableStats, sourceOrg: unknown): string | null => {
+      const p = o.orgMap[String(sourceOrg)];
+      if (!p) skip(s, `source org ${sourceOrg} not mapped`);
+      return p ?? null;
+    };
+    const since = o.since ? o.since.getTime() : null;
+
+    // Installations. Which ones end up in which Platinum org decides the repositories' links.
+    const instOrg = new Map<string, string>();
+    {
+      const s = (tables.runner_installations = newStats());
+      const sel = links
+        ? `x.id, x.org_id, x.account_login, x.account_id, x.account_type, x.created_at, x.suspended_at,
+           l.repository_selection, l.linked_at, l.suspended_repos`
+        : `x.id, x.org_id, x.account_login, x.account_id, x.account_type, x.created_at, x.suspended_at,
+           NULL::text AS repository_selection, NULL::bigint AS linked_at, NULL::text[] AS suspended_repos`;
+      const from = links ? 'installations x LEFT JOIN installation_links l ON l.installation_id = x.id' : 'installations x';
+      for await (const page of pages(src, from, 'id', 'true', [], o.batch, sel)) {
+        s.read += page.length;
+        const out: Row[] = [];
+        for (const r of page) {
+          const org = orgOf(s, r.org_id);
+          if (!org) continue;
+          out.push({
+            installation_id: r.id, org_id: org, account_login: r.account_login, account_id: r.account_id, account_type: r.account_type,
+            repository_selection: r.repository_selection, link_method: 'legacy', linked_by: null,
+            linked_at: ms(r.linked_at ?? r.created_at), suspended_at: ms(r.suspended_at), suspended_repos: r.suspended_repos ?? [],
+            created_at: ms(r.created_at),
+          });
+        }
+        await writeBatch(dst, TARGETS.installations, out, s, o.execute);
+        // Where each installation is (or, in a dry run, would be) in Platinum.
+        const ids = out.map((r) => String(r.installation_id));
+        const existing = await dst<{ id: string; org_id: string }[]>`
+          SELECT installation_id::text AS id, org_id FROM runner_installations WHERE installation_id = ANY(${ids}::bigint[])`;
+        const at = new Map(existing.map((r) => [r.id, r.org_id]));
+        for (const r of out) instOrg.set(String(r.installation_id), at.get(String(r.installation_id)) ?? String(r.org_id));
+      }
+    }
+
+    {
+      const s = (tables.runner_repos = { ...newStats(), enabledInSource: [] });
+      const sel = 'x.full_name, x.org_id, x.private, x.installation_id, x.owner_type, x.enabled, x.added_at, x.repo_id, x.owner_id, x.default_branch';
+      for await (const page of pages(src, 'repos x', 'full_name', 'true', [], o.batch, sel)) {
+        s.read += page.length;
+        const out: Row[] = [];
+        for (const r of page) {
+          const org = orgOf(s, r.org_id);
+          if (!org) continue;
+          if (PARKED.test(String(r.full_name))) { skip(s, 'parked rename row (name~id)'); continue; }
+          let inst = r.installation_id == null ? null : String(r.installation_id);
+          if (inst && instOrg.get(inst) !== org) {
+            bump(s.notes, 'its installation is not in the same Platinum org: imported unlinked');
+            inst = null;
+          }
+          if (r.enabled) {
+            bump(s.notes, 'enabled in the source, imported disabled (switch on in Platinum when moved)');
+            s.enabledInSource!.push(`${org} ${r.full_name}`);
+          }
+          // Always disabled: a repository is served by one system at a time, and
+          // switching it on in Platinum is the cutover step, never the import's.
+          out.push({
+            org_id: org, full_name: r.full_name, repo_id: r.repo_id, owner_id: r.owner_id, owner_type: r.owner_type,
+            private: r.private, default_branch: r.default_branch, installation_id: inst, enabled: false, added_at: ms(r.added_at),
+          });
+        }
+        await writeBatch(dst, TARGETS.repos, out, s, o.execute);
+      }
+    }
+
+    {
+      const s = (tables.runner_runs = newStats());
+      const sel = SOURCE_COLUMNS.runs!.map((c) => `x.${c}`).join(', ');
+      for await (const page of pages(src, 'runs x', 'id', '$1::bigint IS NULL OR x.updated_at >= $1::bigint', [since], o.batch, sel)) {
+        s.read += page.length;
+        const out: Row[] = [];
+        for (const r of page) {
+          const org = orgOf(s, r.org_id);
+          if (!org) continue;
+          out.push({
+            ...r, org_id: org, created_at: ms(r.created_at), started_at: ms(r.started_at), completed_at: ms(r.completed_at),
+            updated_at: ms(r.updated_at),
+          });
+        }
+        await writeBatch(dst, TARGETS.runs, out, s, o.execute);
+      }
+    }
+
+    {
+      const s = (tables.runner_jobs = newStats());
+      const sel = SOURCE_COLUMNS.jobs!.map((c) => `x.${c}`).join(', ');
+      for await (const page of pages(src, 'jobs x', 'id', '$1::bigint IS NULL OR x.updated_at >= $1::bigint', [since], o.batch, sel)) {
+        s.read += page.length;
+        const out: Row[] = [];
+        for (const r of page) {
+          const org = orgOf(s, r.org_id);
+          if (!org) continue;
+          out.push({
+            ...r, org_id: org, created_at: ms(r.created_at), started_at: ms(r.started_at), completed_at: ms(r.completed_at),
+            seen_at: ms(r.seen_at), updated_at: ms(r.updated_at),
+          });
+        }
+        await writeBatch(dst, TARGETS.jobs, out, s, o.execute);
+      }
+    }
+
+    {
+      const s = (tables.runner_vms = newStats());
+      const sel = SOURCE_COLUMNS.runners!.map((c) => `x.${c}`).join(', ');
+      const where = '$1::bigint IS NULL OR COALESCE(x.finished_at, x.created_at) >= $1::bigint';
+      for await (const page of pages(src, 'runners x', 'sandbox_id', where, [since], o.batch, sel)) {
+        s.read += page.length;
+        const out: Row[] = [];
+        for (const r of page) {
+          const org = orgOf(s, r.org_id);
+          if (!org) continue;
+          const state = String(r.state);
+          if (LIVE_VM_STATES.has(state)) { skip(s, 'live in the source (a later --since run imports it once finished)'); continue; }
+          if (!DONE_VM_STATES.has(state)) { skip(s, `unknown state '${state}'`); continue; }
+          if (String(r.sandbox_id).startsWith('pending:')) { skip(s, 'never got a sandbox (pending id)'); continue; }
+          out.push({
+            ...r, org_id: org, decided_at: ms(r.decided_at), created_at: ms(r.created_at), create_requested_at: ms(r.create_requested_at),
+            running_at: ms(r.running_at), ready_at: ms(r.ready_at), busy_at: ms(r.busy_at), held_at: ms(r.held_at),
+            finished_at: ms(r.finished_at),
+          });
+        }
+        await writeBatch(dst, TARGETS.vms, out, s, o.execute);
+      }
+    }
+
+    {
+      const s = (tables.runner_spawn_failures = newStats());
+      const sel = SOURCE_COLUMNS.spawn_failures!.map((c) => `x.${c}`).join(', ');
+      for await (const page of pages(src, 'spawn_failures x', 'id', '$1::bigint IS NULL OR x.t >= $1::bigint', [since], o.batch, sel)) {
+        s.read += page.length;
+        const out: Row[] = [];
+        for (const r of page) {
+          const org = orgOf(s, r.org_id);
+          if (!org) continue;
+          out.push({
+            id: `rsf_import_${r.id}`, org_id: org, failed_at: ms(r.t), repo: r.repo, label: r.label, sandbox_id: r.sandbox_id,
+            attempts: r.attempts, reason: r.reason, job_id: null,
+          });
+        }
+        await writeBatch(dst, TARGETS.spawn_failures, out, s, o.execute);
+      }
+    }
+
+    return { mode: o.execute ? 'execute' : 'dry-run', since: o.since?.toISOString() ?? null, startedAt: startedAt.toISOString(), tables };
+  } finally {
+    await Promise.all([src.end(), dst.end()]);
+  }
+}
+
+function render(s: Summary): string {
+  const lines = [`${s.mode}${s.since ? ` since ${s.since}` : ''}`];
+  const w = 24;
+  lines.push(`${'table'.padEnd(w)}${['read', 'insert', 'update', 'unchanged', 'newer-kept', 'skipped'].map((h) => h.padStart(11)).join('')}`);
+  for (const [t, x] of Object.entries(s.tables)) {
+    const skipped = Object.values(x.skip).reduce((a, b) => a + b, 0);
+    lines.push(`${t.padEnd(w)}${[x.read, x.insert, x.update, x.unchanged, x.newer, skipped].map((n) => String(n).padStart(11)).join('')}`);
+    for (const [why, n] of Object.entries(x.skip)) lines.push(`${''.padEnd(w)}  skipped ${n}: ${why}`);
+    for (const [why, n] of Object.entries(x.notes)) lines.push(`${''.padEnd(w)}  note ${n}: ${why}`);
+    for (const r of x.enabledInSource ?? []) lines.push(`${''.padEnd(w)}    enabled in the source: ${r}`);
+  }
+  // Catch-up from a few minutes before this run started: a row written while it ran is read again, never missed.
+  const next = new Date(Date.parse(s.startedAt) - 5 * 60_000).toISOString();
+  lines.push(s.mode === 'execute' ? `catch up later with: --execute --since ${next}` : 'dry run: nothing was written (add --execute)');
+  return lines.join('\n');
+}
+
+function parseSince(v: string): Date {
+  const d = /^\d+$/.test(v) ? new Date(Number(v)) : new Date(v);
+  if (Number.isNaN(d.getTime())) throw new Error(`--since: not a time: ${v}`);
+  return d;
+}
+
+if (import.meta.main) {
+  const argv = process.argv.slice(2);
+  const flag = (n: string) => argv.includes(`--${n}`);
+  const val = (n: string): string | undefined => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i + 1] : undefined; };
+  const die = (m: string): never => { console.error(`[runners-import] ${m}`); process.exit(2); };
+  try {
+    const sourceUrl = process.env.SOURCE_DATABASE_URL ?? die('SOURCE_DATABASE_URL is required');
+    const destUrl = process.env.DATABASE_URL ?? die('DATABASE_URL is required');
+    if (sourceUrl === destUrl) die('SOURCE_DATABASE_URL and DATABASE_URL are the same');
+    if (flag('execute') && flag('dry-run')) die('--execute and --dry-run together');
+    const mapFile = val('orgs') ?? die('--orgs <mapping.json> is required');
+    const raw = JSON.parse(readFileSync(mapFile, 'utf8')) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) die('--orgs: expected a JSON object {"<source org id>": "<Platinum org id>"}');
+    const orgMap: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (!/^\d+$/.test(k) || typeof v !== 'string' || !v) die(`--orgs: bad entry ${JSON.stringify(k)}: ${JSON.stringify(v)}`);
+      orgMap[k] = v as string;
+    }
+    if (Object.keys(orgMap).length === 0) die('--orgs: the mapping is empty');
+    const batch = Number(val('batch') ?? 1000);
+    if (!Number.isInteger(batch) || batch < 1 || batch > 10_000) die('--batch: 1..10000');
+    const s = await runImport({
+      sourceUrl, destUrl, orgMap, execute: flag('execute'), since: val('since') ? parseSince(val('since')!) : null, batch,
+      log: (l) => console.error(l),
+    });
+    console.log(flag('json') ? JSON.stringify(s) : render(s));
+  } catch (e) {
+    die((e as Error).message);
+  }
+}
