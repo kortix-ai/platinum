@@ -9,12 +9,12 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
-import { GLOBAL_ARGS, handler, ask, note } from '../util';
+import { GLOBAL_ARGS, handler, ask, note, noFlag } from '../util';
 import { setToken, deleteToken } from '../auth';
 import { setProfileSettings, resolveSettings } from '../config';
 import { makeClient } from '../client';
 import { CliError, type Ctx } from '../context';
-import { paint } from '../output';
+import { paint, termSafe } from '../output';
 import { cliAuthUrl, orgLabel, orgMatches } from '../login-org';
 
 function openBrowser(url: string): void {
@@ -71,7 +71,7 @@ export async function performLogin(ctx: Ctx, args: any) {
   const wantedOrg = ((args.org as string | undefined) ?? '').trim();
   let token = (args.token as string | undefined)?.trim();
   if (!token) {
-    const canBrowser = !ctx.noInput && !args['no-browser'] && !process.env.SSH_CONNECTION;
+    const canBrowser = !ctx.noInput && !noFlag(args, 'browser') && !process.env.SSH_CONNECTION;
     if (canBrowser) {
       token = await loopbackLogin(ctx, dash, wantedOrg || undefined);
     } else {
@@ -98,7 +98,7 @@ export async function performLogin(ctx: Ctx, args: any) {
   await INTERNAL?.checkLogin(me);
   const credPath = setToken(profile, token);
   setProfileSettings(profile, { api_url: args['api-url'] as string | undefined });
-  note(ctx, paint.green('✓') + ` logged in as ${me?.user?.email ?? me?.userId} @ ${me?.activeOrg?.name ?? me?.orgId}`
+  note(ctx, paint.green('✓') + ` logged in as ${termSafe(me?.user?.email ?? me?.userId)} @ ${termSafe(me?.activeOrg?.name ?? me?.orgId)}`
     + paint.dim(`  (key in ${credPath})`));
   return me;
 }

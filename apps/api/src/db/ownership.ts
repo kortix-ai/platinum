@@ -42,6 +42,9 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // org-owned definitions edited in the dashboard: apps and secrets (a
   // sandbox's BINDINGS to a secret are regional, see below)
   'apps', 'org_secrets', 'org_secret_versions',
+  // saved browser profiles: an org's credential, loadable by a browser in any
+  // region. Read and written through dbGlobal (browsers/profiles.ts).
+  'browser_profiles',
   // the template catalogue. Residency rows (template_regions) are NOT here:
   // each region writes and reads its own, see the regional list.
   'templates',
@@ -57,6 +60,16 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   'billing_payment_methods', 'billing_promotions', 'billing_promotion_redemptions',
   'billing_refund_requests', 'billing_tier_grants', 'billing_milestone_claims',
   'billing_notifications', 'stripe_webhook_events', 'topup_attempts',
+  // QR card links (platinum.dev/cm/<id>) and their scan records, beside the
+  // printed promo codes: made in the admin surface, and every scan record is
+  // written through dbGlobal (api/cardLinksAdmin.ts), so one list holds them all
+  'card_links', 'card_link_scans',
+  // The referral program (referrals.ts): codes, attributions, landing counts,
+  // earnings and payout requests. Global beside the users and orgs they name and
+  // the credit_ledger rows they are paid from; every write goes through dbGlobal,
+  // and a credits payout writes its payout row and its ledger row in one
+  // dbGlobal transaction.
+  'referral_codes', 'referrals', 'referral_hits', 'referral_earnings', 'referral_payouts',
   // month-to-date usage per org/user is what invoices read: one copy, written by
   // the settlement path through dbGlobal
   'billing_usage_period_org', 'billing_usage_period_user',
@@ -86,6 +99,13 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // in-flight create admissions: counted with this region's sandboxes rows
   'sandbox_spawn_admissions',
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
+  // a browser is its sandbox plus a name: written where the sandbox is
+  'browsers',
+  // a runner VM is its sandbox plus a GitHub job: written where the sandbox is.
+  // The org's GitHub link and repositories sit with them, so one transaction
+  // covers a webhook delivery; runners run in the region that holds the link.
+  'runner_installations', 'runner_repos', 'runner_runs', 'runner_jobs', 'runner_vms',
+  'runner_webhook_deliveries', 'runner_spawn_failures',
   // which templates are resident in THIS region's bucket — written by this
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',
@@ -108,7 +128,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // sub_path images. All keyed to volumes, which is regional.
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
   'volume_drive_log', 'volume_retention_marks',
-  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads',
+  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads', 'volume_ext4_features', 'volume_recipe_writes',
+  // A volume's connected bucket, its per-object sync records and its sync runs.
+  'volume_sources', 'volume_source_objects', 'volume_source_runs',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
   'volume_chunks',
   // metering, produced where the sandboxes run; settled into the global ledger
@@ -153,7 +175,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'leader_lease',
 ]);
 
-export type TableOwner = 'global' | 'regional';
+type TableOwner = 'global' | 'regional';
 
 export function ownerOf(table: string): TableOwner {
   if (GLOBAL_TABLES.has(table)) return 'global';

@@ -2,10 +2,18 @@
 // cannot poll token_revocations, so the gateway enforces revocation before
 // forwarding HTTP or a WebSocket upgrade. HMAC verification stays at the edge;
 // this is an additional deny-list check, not a second verifier.
+//
+// Only a token this CP signed for this sandbox, still unexpired, is looked up.
+// Anything else cannot be on the list (revoke stores only signed tokens) and
+// is refused by the edge's (or the WS pre-upgrade) verifier anyway, so it
+// costs no database round trip: before, any `?t=junk` on a private port ran
+// this SELECT on the shared pool, from an anonymous caller the pre-auth
+// limiter does not meter on preview hosts.
 import { sql } from './db/client';
-import { extractPreviewToken } from '../../edge/src/previewToken';
+import { extractPreviewToken, previewTokenSignedFor } from '../../edge/src/previewToken';
+import { previewTokenSecret } from './hmac';
 
-export async function previewRevocationDenial(req: Request, isPublic: boolean): Promise<Response | null> {
+export async function previewRevocationDenial(req: Request, isPublic: boolean, sandboxId: string): Promise<Response | null> {
   if (isPublic) return null;
   const token = extractPreviewToken(req.headers, new URL(req.url));
   if (!token) return null; // The edge rejects missing/invalid signatures.
@@ -13,6 +21,8 @@ export async function previewRevocationDenial(req: Request, isPublic: boolean): 
     status, headers: { 'x-pt-edge-verdict': verdict, 'cache-control': 'no-store' },
   });
   if (token.length > 8192) return denied(404, 'bad-token');
+  const secret = previewTokenSecret();
+  if (!secret || !(await previewTokenSignedFor(token, secret, sandboxId))) return null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const query = sql`SELECT true AS revoked FROM token_revocations WHERE token = ${token} LIMIT 1`;

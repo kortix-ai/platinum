@@ -7,6 +7,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // heldSubmitCP holds the first submit until released: a commit in flight.
@@ -97,7 +99,7 @@ func TestCutAheadEpochLandedByAFlushAnswersWithItsCommit(t *testing.T) {
 	defer cancel()
 	r := newCutAheadRig(t, ctx, nil)
 	// The loop keeps its callers while held: the flush lands the epoch.
-	r.m.holdUntil.Store(time.Now().Add(time.Minute).UnixNano())
+	r.m.holdUntil.Store(monoclock.Now() + int64(time.Minute))
 	close(r.cp.release)
 	if err := <-r.first; err != nil {
 		t.Fatal(err)

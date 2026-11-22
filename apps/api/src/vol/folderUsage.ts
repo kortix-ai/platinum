@@ -32,12 +32,12 @@ import { listFiles, statFile } from './files';
 import { limitRefusal, subPathMaxBytes } from './limits';
 
 /** Entries one measurement reads at most (pages of 10,000). Past it the size is a lower bound. */
-export const MEASURE_MAX_ENTRIES = 200_000;
+const MEASURE_MAX_ENTRIES = 200_000;
 const PAGE = 10_000;
 /** A folder whose derived image was used within this long counts as mounted. */
-export const MOUNTED_FOLDER_WINDOW_DAYS = 7;
+const MOUNTED_FOLDER_WINDOW_DAYS = 7;
 
-export type FolderUsage = {
+type FolderUsage = {
   bytes: number; files: number; dirs: number;
   /** false: the walk stopped early (`stopped` says why), and bytes is a lower bound. */
   complete: boolean; stopped: 'cap' | 'entries' | null;
@@ -109,7 +109,7 @@ const MOUNTED_TTL_MS = 5_000;
 const mountedCache = new Map<string, { at: number; folders: string[] }>();
 
 /** Folders of a volume that sandboxes mount by sub_path: live mounts, and derived images used lately. */
-export async function mountedFolders(volumeId: string, maxAgeMs = 0): Promise<string[]> {
+async function mountedFolders(volumeId: string, maxAgeMs = 0): Promise<string[]> {
   const hit = mountedCache.get(volumeId);
   if (maxAgeMs > 0 && hit && Date.now() - hit.at < maxAgeMs) return hit.folders;
   const folders = await readMountedFolders(volumeId);
@@ -198,15 +198,23 @@ const inFlight = new Map<string, number>();
 // replica-local: an upload's hold, from its plan to its commit, cancel or lease end.
 const planHolds = new Map<string, { release: () => void; until: number }>();
 
+// Keyed by volume AND upload id: the commit/cancel routes release before (or
+// whether or not) the upload is found on that volume, so an id alone let any
+// caller who knew another org's upload id drop that org's in-flight hold
+// through a volume of their own, and the owner's next writes could pass the
+// folder cap.
+const holdKey = (volumeId: string, uploadId: string) => `${volumeId}\u0000${uploadId}`;
+
 /** Keep a plan's hold until its upload ends (`releasePlan`) or its lease does. */
-export function holdPlan(uploadId: string, release: () => void, expiresAt: string | Date): void {
+export function holdPlan(volumeId: string, uploadId: string, release: () => void, expiresAt: string | Date): void {
   const now = Date.now();
   for (const [id, h] of planHolds) if (h.until <= now) { h.release(); planHolds.delete(id); }
-  planHolds.set(uploadId, { release, until: new Date(expiresAt).getTime() });
+  planHolds.set(holdKey(volumeId, uploadId), { release, until: new Date(expiresAt).getTime() });
 }
-export function releasePlan(uploadId: string): void {
-  planHolds.get(uploadId)?.release();
-  planHolds.delete(uploadId);
+export function releasePlan(volumeId: string, uploadId: string): void {
+  const k = holdKey(volumeId, uploadId);
+  planHolds.get(k)?.release();
+  planHolds.delete(k);
 }
 
 /** What a folder holds at `head`: measured, or its last derived size when it cannot be read. */
@@ -261,5 +269,3 @@ async function checkFolders(vol: VolumeRecord, folders: string[], requested: num
   }
 }
 
-/** For tests. */
-export function resetFolderUsageCache(): void { cache.clear(); mountedCache.clear(); inFlight.clear(); planHolds.clear(); }

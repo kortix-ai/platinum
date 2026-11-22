@@ -31,7 +31,7 @@ const actor = `mounted_identity_actor_${process.pid}`;
 let volume = '';
 const fp = 'b'.repeat(64);
 const templateName = `mounted-identity-${process.pid}`;
-const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED, K.VOL_NODE_SHARE];
+const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED];
 let saved: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role, orgId: org, scopes: undefined, apiKeyId: actor }); await next(); });
@@ -40,7 +40,10 @@ app.onError((e, c) => c.json({ error: String(e) }, 500));
 const name = () => `plain-${process.pid}-${++seq}`;
 const create = (n = name(), extra: Record<string, unknown> = {}, key?: string | null, suffix = '') => app.request('/v1/sandboxes' + suffix, {
   method: 'POST', headers: { 'content-type': 'application/json', ...(key === null ? {} : { 'idempotency-key': key ?? n }) },
-  body: JSON.stringify({ template: templateName, name: n, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, volumes: { '/a': { volume }, '/b': { volume } }, ...extra }),
+  // These adversaries exercise the concrete-host external gates. Plain
+  // required mounts now use the terminal plan; explicit private keeps this
+  // fixture on the ordinary path (required-private-plan covers the new one).
+  body: JSON.stringify({ template: templateName, name: n, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, volumes: { '/a': { volume, share: 'private' }, '/b': { volume, share: 'private' } }, ...extra }),
 });
 async function counts() {
   const [r] = await pg`SELECT
@@ -88,7 +91,7 @@ beforeAll(async () => {
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volume}`;
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
   await setConfig(K.ORG_OVERRIDES, { ...(saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000 } }, 'key-overlap-test');
-  for (const key of keys.filter((k) => k !== K.ORG_OVERRIDES)) await setConfig(key, key !== K.BILLING_ENFORCED && key !== K.VOL_NODE_SHARE, 'key-overlap-test');
+  for (const key of keys.filter((k) => k !== K.ORG_OVERRIDES)) await setConfig(key, key !== K.BILLING_ENFORCED, 'key-overlap-test');
 });
 afterAll(async () => {
   if (!DB_READY) return pg.end();
@@ -423,4 +426,71 @@ for (const queryWait of [false, true]) dbTest(`waiting mounted create reads host
     expect(body.volume_mounts.every((m: any) => m.state === 'mounted' && m.dirty_bytes === 123 && m.volume_name === reportedName)).toBe(true);
     expect(body.volume_mounts).toEqual(await sandboxMounts(body.id));
   } finally { wait.mockRestore(); await pg`UPDATE volumes SET name = ${originalName} WHERE id = ${volume}`; }
+});
+
+for (const queryWait of [false, true]) dbTest(`completion hands waited CREATE the live mount snapshot query=${queryWait}`, async () => {
+  const { hostsRoute } = await import('./hosts');
+  const hostApp = new Hono<{ Variables: { auth: any } }>();
+  hostApp.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId: host }); await next(); });
+  hostApp.route('/h', hostsRoute);
+  hostApp.onError((e, c) => c.json({ error: String(e) }, 500));
+  const originalWait = sandboxEvents.waitForSandboxState;
+  const originalName = volume.toLowerCase(), reportedName = `event-report-${++seq}`;
+  const wait = spyOn(sandboxEvents, 'waitForSandboxState').mockImplementation(async (id: string, timeout: number) => {
+    // A host report landed after CREATE committed, not a copy of its boot rows.
+    await pg`UPDATE volume_mounts SET state = 'mounted', dirty_bytes = 987 WHERE sandbox_id = ${id}`;
+    await pg`UPDATE volumes SET name = ${reportedName} WHERE id = ${volume}`;
+    const [cmd] = await pg`SELECT id FROM host_commands WHERE sandbox_id = ${id}`;
+    const pending = originalWait(id, timeout);
+    const res = await hostApp.request(`/h/${host}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ commandId: cmd.id, status: 'done', result: { ok: true },
+        sandboxStateUpdate: { sandboxId: id, state: 'running', internalIp: '10.77.250.1' } }),
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const event = await pending;
+    expect(event.payload).toHaveProperty('createMounts');
+    return event;
+  });
+  try {
+    const res = await create(name(), { wait: !queryWait }, undefined, queryWait ? '?wait_for_state=running' : '');
+    expect(res.status, await res.clone().text()).toBe(201);
+    const body = await res.json() as any;
+    expect(body.state).toBe('running');
+    expect(body.volume_mounts).toHaveLength(2);
+    expect(body.volume_mounts.every((m: any) => m.state === 'mounted' && m.dirty_bytes === 987 && m.volume_name === reportedName)).toBe(true);
+    expect(body.volume_mounts).toEqual(await sandboxMounts(body.id));
+  } finally { wait.mockRestore(); await pg`UPDATE volumes SET name = ${originalName} WHERE id = ${volume}`; }
+});
+
+dbTest('intermediate mount event never survives a later payloadless/backstop state read', async () => {
+  let wakes = 0;
+  const wait = spyOn(sandboxEvents, 'waitForSandboxState').mockImplementation(async (id: string) => {
+    if (++wakes === 1) return { woken: true, payload: { state: 'starting', createMounts: [] } };
+    await pg`UPDATE volume_mounts SET dirty_bytes = 246 WHERE sandbox_id = ${id}`;
+    await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${id}`;
+    return { woken: false };
+  });
+  try {
+    const r = await create(name(), { wait: true });
+    expect(r.status, await r.clone().text()).toBe(201);
+    const body = await r.json() as any;
+    expect(body.state).toBe('running'); expect(body.volume_mounts).toHaveLength(2);
+    expect(body.volume_mounts.every((m: any) => m.dirty_bytes === 246)).toBe(true);
+    expect(body.volume_mounts).toEqual(await sandboxMounts(body.id));
+  } finally { wait.mockRestore(); }
+});
+
+dbTest('bad event mount decoder remains best effort and never retries committed create', async () => {
+  const wait = spyOn(sandboxEvents, 'waitForSandboxState').mockImplementation(async () => ({
+    woken: true, payload: { state: 'running', createMounts: [{ m: null }] },
+  }));
+  try {
+    const r = await create(name(), { wait: true });
+    expect(r.status, await r.clone().text()).toBe(201);
+    const body = await r.json() as any;
+    expect(body.mounts_unavailable).toBe(true); expect(body.volume_mounts).toBeUndefined();
+    expect((await pg`SELECT count(*)::int AS n FROM audit_events WHERE resource_id = ${body.id} AND action = 'sandbox.create'`)[0].n).toBe(1);
+    expect((await pg`SELECT count(*)::int AS n FROM volume_mounts WHERE sandbox_id = ${body.id}`)[0].n).toBe(2);
+  } finally { wait.mockRestore(); }
 });

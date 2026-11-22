@@ -394,6 +394,16 @@ def _pinnable_origin(configured: str, candidate: Any) -> Optional[str]:
     return o if host == parent or host.endswith("." + parent) else None
 
 
+# Browser create and resume wait server-side for the sandbox (up to 120 s) and
+# then for CDP (up to 90 s), inside the API's 255 s request cap. The client waits
+# past that cap, or longer when its own timeout is longer.
+_BROWSER_WAIT_S = 260.0
+
+
+def _browser_wait(client: Any) -> float:
+    return max(_BROWSER_WAIT_S, float(getattr(client, "_timeout", 0) or 0))
+
+
 class Platinum:
     def __init__(self, token: Optional[str] = None, api_url: Optional[str] = None,
                  timeout: float = _DEFAULT_TIMEOUT,
@@ -460,6 +470,7 @@ class Platinum:
         self.regions = _Regions(self)
         self.health = _Health(self)
         self.webhooks = _Webhooks(self)
+        self.browsers = _Browsers(self)
         self.secrets = _Secrets(self)
         #: Volumes: named, versioned filesystems you mount into sandboxes or
         #: reach directly with ``vol.files``. See :class:`Volume`.
@@ -1242,6 +1253,91 @@ class _Secrets:
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
 
+class _Browsers:
+    """Headless Chromium with a persistent profile, driven over CDP. Off until
+    the operator enables it; every call 404s while it is off."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+        self.profiles = _BrowserProfiles(client)
+
+    def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
+               region: Optional[str] = None, idempotency_key: Optional[str] = None,
+               profile_id: Optional[str] = None) -> dict[str, Any]:
+        """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
+        ``profile_id`` starts it with that saved profile's cookies and localStorage."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", "/v1/browsers",
+            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
+                           "profile_id": profile_id}),
+            headers={"idempotency-key": idempotency_key} if idempotency_key else None,
+            timeout=_browser_wait(self._c)))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/browsers", query={"limit": limit, "offset": offset}))
+
+    def get(self, browser_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    def pause(self, browser_id: str) -> dict[str, Any]:
+        """Closes every CDP WebSocket."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/pause", json={}, timeout=_browser_wait(self._c)))
+
+    def resume(self, browser_id: str) -> dict[str, Any]:
+        """Returns once CDP is ready again, with a fresh ``cdp_url``."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/resume", json={}, timeout=_browser_wait(self._c)))
+
+    def delete(self, browser_id: str) -> dict[str, Any]:
+        """Deletes the profile permanently."""
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    def cdp_url(self, browser_id: str, ttl_seconds: Optional[int] = None,
+                rotate: Optional[bool] = None) -> dict[str, Any]:
+        """Mint a CDP URL (a credential). Works while paused; connecting then wakes the browser."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/cdp-url",
+            json=_compact({"ttl_seconds": ttl_seconds, "rotate": rotate})))
+
+    def save_profile(self, browser_id: str, profile_id: str) -> dict[str, Any]:
+        """Overwrite the profile with this running browser's cookies and
+        localStorage. Answers with counts, not values."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
+            json={"profile_id": profile_id}))
+
+
+class _BrowserProfiles:
+    """Saved browser profiles. A profile holds live session cookies: treat it as a credential."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, name: str) -> dict[str, Any]:
+        """An empty profile; fill it with ``browsers.save_profile`` or ``upload``."""
+        return cast("dict[str, Any]", self._c.request("POST", "/v1/browsers/profiles", json={"name": name}))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset}))
+
+    def get(self, profile_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
+
+    def delete(self, profile_id: str) -> dict[str, Any]:
+        """Browsers started from it keep what they loaded."""
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
+
+    def upload(self, profile_id: str, state: dict[str, Any]) -> dict[str, Any]:
+        """Replace the state with a Playwright storageState (at most 4 MiB)."""
+        return cast("dict[str, Any]", self._c.request(
+            "PUT", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state", json=state))
+
+    def download(self, profile_id: str) -> dict[str, Any]:
+        """The state, ready for ``new_context(storage_state=...)``."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state"))
+
+
 class _Regions:
     def __init__(self, client: "Platinum"):
         self._c = client
@@ -1256,6 +1352,7 @@ class _Health:
         self._c = client
 
     def check(self) -> dict[str, Any]:
+        """``status`` and ``ts``, plus ``version`` (``git:<sha>``) and ``commit`` (the sha, or None) of the build that answered."""
         return cast("dict[str, Any]", self._c.request("GET", "/health"))
 
 

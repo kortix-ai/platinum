@@ -39,9 +39,10 @@ import (
 // and IO limits apply, as for every other build process. from-image builds run
 // no RUN step and stay rootful.
 //
-// Unset is byte-for-byte today's argv. A host missing the user, its range, its
-// config or its store mount refuses the build (pt-builder-podman.sh exits 125);
-// the flag never falls back to building as root.
+// Unset is the rootful argv, with TMPDIR set to the build's cache scope
+// (build_cache.go). A host missing the user, its range, its config or its store
+// mount refuses the build (pt-builder-podman.sh exits 125); the flag never falls
+// back to building as root.
 const buildRootlessEnv = "PT_BUILD_ROOTLESS"
 
 // rootlessBuildUser owns the rootless store and every RUN step's host ids.
@@ -100,16 +101,40 @@ func buildWorkDir(pattern string) (string, error) {
 	return os.MkdirTemp("", pattern)
 }
 
-// podmanBuildArgv is the command a Dockerfile build runs, up to its own -t, -f
-// and context arguments, and what to call once that command has exited. Off it
-// is today's rootful `podman build` with the per-build cgroupfs leaf (crun
-// removes that leaf itself). On it is the launcher, after ctxDir (the build's
-// whole work dir) has been handed to pt-builder; done removes the build's leaf,
-// or leaves it if anything still runs in it.
-func podmanBuildArgv(ctxDir string) (argv []string, done func(), err error) {
+// podmanBuildArgv is the command a Dockerfile build runs, up to its own -t and
+// context arguments, and what to call once that command has exited. Off it is
+// rootful `podman build` with the per-build cgroupfs leaf (crun removes that
+// leaf itself), run through `env TMPDIR=<data>/build-cache/s-<scope>`. On it is
+// the launcher with --cache-scope, after ctxDir (the build's whole work dir) has
+// been handed to pt-builder; done removes the build's leaf, or leaves it if
+// anything still runs in it.
+//
+// cacheScope is the command's, as the CP sent it: resolveBuildCacheScope
+// accepts it only when well formed and otherwise derives one from templateID,
+// so a build's RUN --mount=type=cache never lands in a directory another org's
+// build used (build_cache.go). TMPDIR rides the argv, not cmd.Env: sudo (a
+// non-root agent) resets the environment, and the launcher resets it again.
+//
+// Every Dockerfile build (spec, context, git) gets its argv here, after its
+// heredocs are expanded, so this is where a Containerfile buildah would
+// mishandle is refused (guardContainerfile in containerfile_guard.go; under
+// PT_BUILD_GUARD=observe it is only logged), before anything is chowned or
+// run. The argv ends in `-f containerfile`, the file just checked: callers do
+// not pass their own -f, so podman builds nothing the guard has not read.
+func podmanBuildArgv(templateID, cacheScope, ctxDir, containerfile string) (argv []string, done func(), err error) {
 	done = func() {}
+	if err := guardContainerfile(templateID, containerfile); err != nil {
+		return nil, done, err
+	}
+	scope := resolveBuildCacheScope(cacheScope, templateID)
+	file := []string{"-f", containerfile}
 	if !buildRootless() {
-		return append([]string{"podman", "build", "--network=host"}, podmanCgroupParentArgs()...), done, nil
+		tmp, err := rootfulBuildCacheDir(scope)
+		if err != nil {
+			return nil, done, fmt.Errorf("build cache dir: %w", err)
+		}
+		argv = append([]string{"env", "TMPDIR=" + tmp, "podman", "build", "--network=host"}, podmanCgroupParentArgs()...)
+		return append(argv, file...), done, nil
 	}
 	launcher, err := rootlessLauncher()
 	if err != nil {
@@ -125,7 +150,9 @@ func podmanBuildArgv(ctxDir string) (argv []string, done func(), err error) {
 		argv = append(argv, "--cgroup", leaf)
 		done = func() { _ = os.Remove(leaf) }
 	}
-	return append(argv, "build", "--network=host"), done, nil
+	// The launcher re-checks the scope and runs podman with TMPDIR=$home/tmp/s-<scope>.
+	argv = append(argv, "--cache-scope", scope)
+	return append(append(argv, "build", "--network=host"), file...), done, nil
 }
 
 // builderRootlessArgs is what a template-from-docker.sh argv gains after a

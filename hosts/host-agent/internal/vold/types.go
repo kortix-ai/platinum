@@ -295,10 +295,6 @@ const VolChunkV = 3
 // it, so no host is handed a recipe it would reject.
 const VolRecipeSpansV = 1
 
-// VolCapabilityNoReplica is what a host whose daemon could not set node
-// replicas up advertises: everything VolCapability holds but them.
-const VolCapabilityNoReplica = 7
-
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's
 // own wave, as before. A map segment is 128 KiB raw and a small ext4 change
@@ -635,6 +631,12 @@ type HeadResp struct {
 	Behind       bool   `json:"behind,omitempty"`
 	Deriving     bool   `json:"deriving,omitempty"`
 	HeadCommitID string `json:"headCommitId,omitempty"`
+	// FromLanded (a read that asked for it, fromLanded=1, of a mount without
+	// a sub_path): whether the commit named by from is on Head, as a head
+	// commit at or before it or a side commit whose merge landed at or
+	// before it. Ordered by the control plane's head sequence, never by
+	// commit ids. nil: the control plane did not say (one that predates it).
+	FromLanded *bool `json:"fromLanded,omitempty"`
 }
 
 type MountReport struct {
@@ -643,11 +645,14 @@ type MountReport struct {
 	Code string `json:"code,omitempty"`
 	// GuestCaps are the guest agent's capabilities, sent with a refusal for
 	// lack of support so the CP can mark the template.
-	GuestCaps    []string `json:"guestCaps,omitempty"`
-	DirtyBytes   int64    `json:"dirtyBytes"`
-	LastCommitID string   `json:"lastCommitId,omitempty"`
-	LastCommitAt string   `json:"lastCommitAt,omitempty"`
-	Error        string   `json:"error,omitempty"`
+	GuestCaps  []string `json:"guestCaps,omitempty"`
+	DirtyBytes int64    `json:"dirtyBytes"`
+	// DroppedBlocks: with code mount_fenced, the 1 MiB blocks DirtyBytes
+	// (the unsaved bytes the fenced generation dropped) lie in.
+	DroppedBlocks int64  `json:"droppedBlocks,omitempty"`
+	LastCommitID  string `json:"lastCommitId,omitempty"`
+	LastCommitAt  string `json:"lastCommitAt,omitempty"`
+	Error         string `json:"error,omitempty"`
 	// What the device now serves, sent with "mounted". A memory resume
 	// reopens the generation its snapshot recorded, which is not the one the
 	// start command asked for, so the host is the authority here.
@@ -755,6 +760,13 @@ type L2 interface {
 	Get(ctx context.Context, sha string) ([]byte, error)
 	Put(ctx context.Context, sha string, encoded []byte) error
 	PutProducer(ctx context.Context, sha string, encoded []byte) error
+}
+
+// L2Ready is the optional side of an L2 that says whether it can take a write
+// now (regionalcache.Manager: a ring is selected). An L2 without it is taken
+// as always ready.
+type L2Ready interface {
+	Ready() bool
 }
 
 // ImageView is a read-only view of an image at a point in time.

@@ -32,9 +32,20 @@ class W {
 const cstr = (b: Uint8Array, at: number): [string, number] => { let e = at; while (b[e] !== 0) e++; return [dec.decode(b.subarray(at, e)), e + 1]; };
 const paramCount = (sql: string) => Math.max(0, ...[...sql.matchAll(/\$(\d+)/g)].map((m) => Number(m[1])));
 
-export function startFakePostgres(answer: (sql: string, params: (string | null)[]) => Answer): { port: number; queries: { sql: string; params: (string | null)[] }[]; stop: () => void } {
+/**
+ * `hangIf`: when it returns true for an Execute, the server goes silent on that
+ * connection for good — no rows, no CommandComplete, no ReadyForQuery, nothing
+ * after. That is a pooled connection whose server side died without a reset
+ * reaching the client: the shape that hung two prod edges for 490 s on
+ * 2026-11-11 (kortix-ai/platinum#3249). New connections are served normally.
+ */
+export function startFakePostgres(
+  answer: (sql: string, params: (string | null)[]) => Answer,
+  opts: { hangIf?: (sql: string, params: (string | null)[]) => boolean; port?: number } = {},
+): { port: number; queries: { sql: string; params: (string | null)[] }[]; hung: () => number; stop: () => void } {
+  let hungConns = 0;
   const queries: { sql: string; params: (string | null)[] }[] = [];
-  type St = { buf: Uint8Array; started: boolean; sql: string; params: (string | null)[] };
+  type St = { buf: Uint8Array; started: boolean; sql: string; params: (string | null)[]; hung?: boolean };
   const reply = (s: Socket<St>, ...m: Uint8Array[]) => { for (const x of m) s.write(x); };
   const rowDesc = (cols: Column[]) => {
     if (!cols.length) return msg('n');
@@ -54,6 +65,7 @@ export function startFakePostgres(answer: (sql: string, params: (string | null)[
   };
   const handle = (s: Socket<St>, type: number, body: Uint8Array) => {
     const st = s.data;
+    if (st.hung) return;
     switch (String.fromCharCode(type)) {
       case 'P': { // Parse: name, query, param types
         const [, at] = cstr(body, 0); [st.sql] = cstr(body, at);
@@ -76,7 +88,9 @@ export function startFakePostgres(answer: (sql: string, params: (string | null)[
         }
         reply(s, msg('2')); break;
       }
-      case 'E': run(s, st.sql, st.params); break;
+      case 'E':
+        if (opts.hangIf?.(st.sql, st.params)) { queries.push({ sql: st.sql, params: st.params }); st.hung = true; hungConns++; break; }
+        run(s, st.sql, st.params); break;
       case 'S': reply(s, msg('Z', Uint8Array.of(73))); break; // Sync → ReadyForQuery idle
       case 'Q': { const [q] = cstr(body, 0); run(s, q, []); reply(s, msg('Z', Uint8Array.of(73))); break; }
       case 'X': s.end(); break;
@@ -84,7 +98,7 @@ export function startFakePostgres(answer: (sql: string, params: (string | null)[
     }
   };
   const listener: TCPSocketListener<St> = Bun.listen<St>({
-    hostname: '127.0.0.1', port: 0,
+    hostname: '127.0.0.1', port: opts.port ?? 0,   // a fixed port: verify/edge-fakepg.ts stands in for a host edge's database
     socket: {
       open(s) { s.data = { buf: new Uint8Array(), started: false, sql: '', params: [] }; },
       data(s, chunk) {
@@ -111,5 +125,5 @@ export function startFakePostgres(answer: (sql: string, params: (string | null)[
       },
     },
   });
-  return { port: listener.port, queries, stop: () => listener.stop(true) };
+  return { port: listener.port, queries, hung: () => hungConns, stop: () => listener.stop(true) };
 }

@@ -331,9 +331,53 @@ describe('a Dockerfile that mentions a terminal phrase is still retryable', () =
     expect(isTerminalBuildFailure('podman build: no space left on device',
       'STEP 1/2: RUN echo hi')).toBe(true);
   });
+});
 
-  test('a hung build with a clean log stays retryable', () => {
-    expect(isTerminalBuildFailure(HUNG, 'STEP 1/2: RUN apt-get update\nGet:1 ...')).toBe(false);
+// ── a step that hangs past the active ceiling is the tenant's step failing ───
+//
+// The host kills a build after 45 minutes of unpaused work (buildio.go
+// buildActiveCeiling). That kill was never a tenant fault, so no attempt was
+// billed: 3 x 45 minutes of build-fleet compute per build start for a
+// Dockerfile that never finishes. It stays retried (an apt mirror stall is the
+// case the retry exists for); the attempt that ends the build bills. Same text, two kills that
+// are still ours: the 90-minute wall backstop (the host froze the build for
+// guest boots) and a kill of our own tooling outside `podman build`.
+describe('a podman build killed at the active-time ceiling', () => {
+  const kill = (active: string, wall: string, step = 'podman build') =>
+    `${step}: build killed: exceeded active-time ceiling 45m0s (active≈${active}, wall=${wall}, paused excluded) — treated as hung; signal: killed`;
+  const HUNG = kill('45m0s', '45m0s');   // the production text, 2026-08-05
+  const APT = 'STEP 1/2: RUN apt-get update\nGet:1 http://archive.ubuntu.com/ubuntu jammy InRelease';
+
+  test('is the tenant\'s (the attempt that ends the build is billed) and still retried, for the apt-stall case', () => {
+    for (const msg of [HUNG, kill('45m3s', '46m10s'), kill('1h0m5s', '1h31m0s'),
+      `${kill('45m4s', '45m9s')} — Error: building at STEP "RUN ./run-forever.sh"`]) {
+      expect(isTerminalBuildFailure(msg, APT), msg).toBe(false);
+      expect(isTenantBuildFault(msg, APT), msg).toBe(true);
+      expect(isTenantBuildFault(msg, null), msg).toBe(true);
+    }
+  });
+
+  test('the wall backstop with active time under the ceiling stays ours: retried, free', () => {
+    for (const msg of [kill('20m4s', '1h30m5s'), kill('44m59s', '1h30m1s')]) {
+      expect(isTerminalBuildFailure(msg, APT), msg).toBe(false);
+      expect(isTenantBuildFault(msg, APT), msg).toBe(false);
+    }
+  });
+
+  test('a kill of our tooling outside podman build stays ours', () => {
+    for (const step of ['template build failed', 'rootfs build', 'extract build context', 'nixpacks generate',
+      'git clone failed (private repo without/with a bad token, or ref missing)']) {
+      const msg = kill('45m2s', '45m9s', step);
+      expect(isTerminalBuildFailure(msg, ''), step).toBe(false);
+      expect(isTenantBuildFault(msg, ''), step).toBe(false);
+    }
+  });
+
+  test('tenant output cannot forge it, in the log or as a detail after the host\'s error', () => {
+    expect(isTenantBuildFault('podman: exit status 125', `RUN echo\n${HUNG}`)).toBe(false);
+    expect(isTerminalBuildFailure('podman: exit status 125', `RUN echo\n${HUNG}`)).toBe(false);
+    expect(isTenantBuildFault(`rootfs build: exit status 1 — ${HUNG}`, null)).toBe(false);
+    expect(isTenantBuildFault(`podman build: exit status 125 — ${HUNG}`, null)).toBe(false);
   });
 });
 
@@ -374,7 +418,7 @@ describe('no denylist pattern can be tripped by echoed Dockerfile source', () =>
         `STEP 2/9: RUN if [ -z "$OK" ]; then echo "${p.sample}" >&2; exit 1; fi`,
         'Get:1 http://archive.ubuntu.com/ubuntu jammy InRelease [270 kB]',
       ].join('\n');
-      expect(isTerminalBuildFailure('podman build: build killed: exceeded active-time ceiling', logs)).toBe(false);
+      expect(isTerminalBuildFailure('podman build: exit status 1', logs)).toBe(false);
     });
 
     test(`[${p.name}] is still CAUGHT in real builder output`, () => {
@@ -668,6 +712,40 @@ describe('a corrupt build context is the tenant\'s input, and terminal', () => {
     const download = 'download build context build-contexts/01J.tar.gz: s3.download GET: connection reset by peer';
     expect(isTerminalBuildFailure(download, null)).toBe(false);
     expect(isTenantBuildFault(download, null)).toBe(false);
+  });
+});
+
+// The host refuses a Containerfile before podman runs when buildah 1.33 would
+// mount outside its cache dir (CVE-2024-9675) or a spec value would add lines
+// (host-agent containerfile_guard.go). The same file is refused on every
+// attempt and host: not retried, filed as the tenant's, never paged.
+describe('a Containerfile the host refused is the tenant\'s input, and terminal', () => {
+  const REFUSED = [
+    'Containerfile refused: line 1: FROM aec-build/acme-web:123 names another build\'s local image; use a registry image (in "FROM aec-build/acme-web:123")',
+    'Containerfile refused: line 4: RUN --mount=type=cache: id "../x" has a ".." path component, which would put the cache outside the build cache directory; use a plain id (id=pip) or an absolute one (id=/root/.cache/pip) (in "RUN --mount=type=cache,id=../x,target=/c true")',
+    'Containerfile refused: a Containerfile whose name ends in .in is run through cpp by this builder, so it is not built as written; rename it (for example to Dockerfile)',
+    'Containerfile refused: step 2 workdir path: a line break would add lines to the Containerfile',
+  ];
+
+  test('not retried, filed as theirs, and kept out of the build_failed page', () => {
+    for (const msg of REFUSED) {
+      const logs = buildLogsForCompletion(false, 'FROM alpine\n', msg) ?? '';
+      expect(isTerminalBuildFailure(msg, logs), msg.slice(0, 60)).toBe(true);
+      expect(isDeterministicInputFailure(msg, logs), msg.slice(0, 60)).toBe(true);
+      expect(isTenantBuildFault(msg, logs), msg.slice(0, 60)).toBe(true);
+      // alert-cron's build_failed filter, evaluated the way Postgres does.
+      expect(/\[build failed\] Containerfile refused( at line [0-9]+)?: [^\n]*$/.test(logs), msg.slice(0, 60)).toBe(true);
+    }
+    const alertSrc = require('fs').readFileSync('scripts/alert-cron.ts', 'utf8');
+    expect(alertSrc).toContain(String.raw`!~ '\\[build failed\\] Containerfile refused( at line [0-9]+)?: [^\\n]*$'`);
+  });
+
+  test('only the host\'s own verdict counts: the phrase in build output does not make a failure theirs', () => {
+    const printed = 'STEP 3/9: RUN make\nContainerfile refused at line 1: nope\nError: creating build container: short-name "x" did not resolve to an alias';
+    expect(isTenantBuildFault('podman build: exit status 125', printed)).toBe(false);
+    // …and a real host failure appended after it still pages.
+    expect(/\[build failed\] Containerfile refused( at line [0-9]+)?: [^\n]*$/.test(
+      buildLogsForCompletion(false, '[build failed] Containerfile refused at line 1: x\nmore output', 'podman build: exit status 125') ?? '')).toBe(false);
   });
 });
 

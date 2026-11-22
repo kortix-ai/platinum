@@ -54,7 +54,7 @@ test('a STORED 0 never means unlimited: tier 0 falls to the registry tier, overr
   ]);
   expect(orgPoolLimits(ORG)).toEqual({ maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 16000 });
 
-  // An explicit per-org 0 (VULCAN's shape) inherits its tier, field by field.
+  // An explicit per-org 0 (the CI runners' shape) inherits its tier, field by field.
   await seed([{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'pro', maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 500 } } }]);
   expect(orgPoolLimits(ORG)).toEqual({ maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 500 });
 

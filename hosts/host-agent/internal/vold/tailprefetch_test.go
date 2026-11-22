@@ -165,11 +165,11 @@ func TestImageTail(t *testing.T) {
 	// The fixture's bitmap marks only image block 0 in use: its metadata
 	// (0, 3, 4) comes, and the file in block 8 does not.
 	for _, b := range []int64{0, 3, 4} {
-		if !d.l1.Has("org", m.Blocks[b].String()) {
+		if !d.l1.Has("org", m.At(b).String()) {
 			t.Fatalf("block %d not fetched", b)
 		}
 	}
-	if d.l1.Has("org", m.Blocks[8].String()) {
+	if d.l1.Has("org", m.At(8).String()) {
 		t.Fatal("a block the bitmaps call free was fetched")
 	}
 }
@@ -202,6 +202,32 @@ func TestExt4DataBlocks(t *testing.T) {
 	}
 	if _, ok, _ := g.dataBlocks(context.Background(), read, 4); ok {
 		t.Fatal("5 blocks fit a limit of 4")
+	}
+}
+
+// A bigalloc block bitmap holds a bit a cluster: a cluster of 2 MiB in use
+// names both its image blocks, and one of 64 KiB the image block it is in.
+func TestExt4DataBlocksBigalloc(t *testing.T) {
+	const bs = 4096
+	perImg := int64(BlockSize / bs)
+	for _, c := range []int64{2 * perImg, 16} {
+		perGroup := 8 * bs * c // 32768 clusters
+		g := &ext4Geom{size: 2 * perGroup * bs, bs: bs, perGroup: perGroup, cluster: c, inodeSize: 256, inodesPerGroup: 16,
+			groups: []ext4Group{{blockBitmap: 1, inodeTable: 2}, {blockBitmap: 3, inodeTable: 4}}}
+		bitmaps := map[int64][]byte{1: make([]byte, bs), 3: make([]byte, bs)}
+		var want []int64
+		for _, cl := range []int64{100, 32768 + 7} { // a cluster in each group
+			bitmaps[1+2*(cl/32768)][(cl%32768)/8] |= 1 << (cl % 8)
+			fsb := cl * c
+			for ib := fsb / perImg; ib <= (fsb+c-1)/perImg; ib++ {
+				want = append(want, ib)
+			}
+		}
+		read := func(off int64, p []byte) error { copy(p, bitmaps[off/bs]); return nil }
+		got, ok, err := g.dataBlocks(context.Background(), read, 100)
+		if err != nil || !ok || !slices.Equal(got, want) {
+			t.Fatalf("cluster %d blocks: got %v %v %v, want %v", c, got, ok, err, want)
+		}
 	}
 }
 
@@ -273,7 +299,7 @@ func TestTailProbesTheL2(t *testing.T) {
 	m.d.l2 = newL2Tier(m.d.ctx, l2)
 	base := m.ls.Load().base
 	for _, b := range []int64{1, 2, 3, 4} {
-		if err := m.d.l2.put(context.Background(), m.st.OrgID, base.Blocks[b].String(), data[b]); err != nil {
+		if err := m.d.l2.put(context.Background(), m.st.OrgID, base.At(b).String(), data[b]); err != nil {
 			t.Fatal(err)
 		}
 	}

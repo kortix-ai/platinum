@@ -458,3 +458,36 @@ test('health() reads the verdict, and probe: false skips the gateway', async () 
   await vol.health({ probe: false });
   expect(seen.at(-1)).toBe(`GET /v1/volumes/${VOL.id}/health?probe=false`);
 });
+
+describe('a connected bucket', () => {
+  test('create sends the source in the wire shape; source() is null when none is connected; sync names a direction', async () => {
+    const seen: Array<{ method: string; path: string; body: any }> = [];
+    const pt = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+      const p = new URL(String(url)).pathname;
+      seen.push({ method: init?.method ?? 'GET', path: p, body: init?.body ? JSON.parse(init.body) : undefined });
+      if (p.endsWith('/source') && (init?.method ?? 'GET') === 'GET') return json(404, { error: 'no bucket is connected to this volume', code: 'source_not_found' });
+      if (p.endsWith('/source/sync')) return json(202, { id: 'vsr_1', direction: 'export', state: 'queued' });
+      return json(201, VOL);
+    }) as typeof fetch });
+    const vol = await pt.volumes.create('data', { source: { provider: 'r2', bucket: 'b12', prefix: 'in', endpoint: 'https://x.r2.cloudflarestorage.com', accessKeyId: 'id1', secretAccessKey: 'sk1' } });
+    expect(seen[0]!.body).toEqual({ name: 'data', source: { provider: 'r2', bucket: 'b12', prefix: 'in', endpoint: 'https://x.r2.cloudflarestorage.com', access_key_id: 'id1', secret_access_key: 'sk1' } });
+    expect(await vol.source()).toBeNull();
+    expect((await vol.syncSource('export')).direction).toBe('export');
+    expect(seen.at(-1)).toMatchObject({ method: 'POST', path: `/v1/volumes/${VOL.id}/source/sync`, body: { direction: 'export' } });
+  });
+});
+
+describe('volume type', () => {
+  test('create sends type only when given; type reads back, block when the API names none', async () => {
+    const seen: any[] = [];
+    const pt = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (_url: any, init?: any) => {
+      const body = init?.body ? JSON.parse(init.body) : {};
+      seen.push(body);
+      return json(201, { ...VOL, ...(body.type ? { type: body.type } : {}) });
+    }) as typeof fetch });
+    expect((await pt.volumes.create('data')).type).toBe('block');
+    expect((await pt.volumes.create('data', { type: 'sharedfs' })).type).toBe('sharedfs');
+    expect((await pt.volumes.create('data', { type: 'block', syncMode: 'git' })).type).toBe('block');
+    expect(seen).toEqual([{ name: 'data' }, { name: 'data', type: 'sharedfs' }, { name: 'data', type: 'block', sync_mode: 'git' }]);
+  });
+});

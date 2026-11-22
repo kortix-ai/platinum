@@ -1,0 +1,164 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "referrals",
+  "pr": 3555,
+  "commit": "7d67f6520bbd",
+  "claim": "A referral link now attributes new signups to the referrer (6 of 6 on the e2e run, 0 of 6 on main) and pays 10% of their cash payments, by request or as credits.",
+  "metrics": [
+    {
+      "name": "signups through a referral link attributed to the referrer (e2e run)",
+      "unit": "signups",
+      "before": 0,
+      "after": 6,
+      "n": 6,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=(Postgres 16.16 sandbox, both lanes) WEB_URL=http://localhost:3123 API_PORT=18787 bun scripts/referrals-e2e.ts --n 6 against next dev of this head (4 by the pt_ref cookie, 2 by the body ref); before: the same command with --before --api-src set to a gh/main 35e449a0b worktree's apps/api/src"
+    },
+    {
+      "name": "landings on a ?r= link that set the pt_ref cookie",
+      "unit": "landings",
+      "before": 0,
+      "after": 6,
+      "n_before": 1,
+      "n_after": 6,
+      "where_before": "prod",
+      "where_after": "local",
+      "source": "before: curl -D - 'https://www.platinum.dev/?r=abcd2345' -> 200 with no Set-Cookie and no redirect; after: the 6 landings of the e2e run on next dev of this head, each 307 to the URL without r with pt_ref set (HttpOnly, Max-Age 7776000)"
+    },
+    {
+      "name": "the short link /r/abcd2345",
+      "unit": "HTTP status",
+      "before": 404,
+      "after": 307,
+      "n_before": 1,
+      "n_after": 1,
+      "where_before": "prod",
+      "where_after": "local",
+      "source": "before: curl https://www.platinum.dev/r/abcd2345 -> 404; after: curl http://localhost:3123/r/AbCd2345 on next dev of this head -> 307 Location /?r=abcd2345"
+    },
+    {
+      "name": "POST /v1/referrals/hit with an unknown code",
+      "unit": "HTTP status",
+      "before": 401,
+      "after": 202,
+      "n_before": 1,
+      "n_after": 1,
+      "where_before": "dev",
+      "where_after": "local",
+      "source": "before: curl -X POST https://api-dev.platinum.dev/v1/referrals/hit -> 401 (no route, the /v1 auth gate answers); after: giga referrals.contract against bun src/server.ts at this head -> 202 {ok: true}"
+    },
+    {
+      "name": "GET /v1/referrals on a local control plane",
+      "unit": "ms",
+      "after": 25.6,
+      "n": 1,
+      "where": "local",
+      "source": "giga referrals.signup_attribution metric referral_page_ms, bun src/server.ts at this head (sourceVersion git:7d67f6520bbd) on the Postgres 16.16 sandbox"
+    },
+    {
+      "name": "axe wcag2a/aa violations on the Referrals page (dark, light, 390 px, empty and busy)",
+      "unit": "violations",
+      "after": 0,
+      "n": 6,
+      "where": "local",
+      "source": "Playwright with dashmock route mocks (refshots.mjs) against next dev of this head: 6 renders of /dashboard#referrals, 0 violations and no horizontal scroll in each"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_referrals.py::referrals.contract",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_referrals; live: GIGA_TARGETS=(local target) python3 giga.py run --target local --match referrals.contract against bun src/server.ts at this head",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against bun src/server.ts of gh/main 35e449a0b on the same database: FAIL, GET /v1/referrals -> 404; at this head: pass"
+    },
+    {
+      "id": "verify/giga/checks_referrals.py::referrals.contract",
+      "kind": "giga",
+      "command": "same driver, check referrals.contract (writes nothing, safe on prod)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "gh/main 35e449a0b locally and api-dev today answer POST /v1/referrals/hit 401, which the check fails on; at this head: pass"
+    },
+    {
+      "id": "apps/api/src/referrals.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(Postgres 16.16 sandbox, both lanes) bunx bun@1.4.2 test src/referrals.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the attributeSignup call removed from user.create.after, 'the pt_ref cookie attributes a new user' failed (no referrals row); with afterCashMoved removed from the Stripe grant, 'a card purchase (the webhook path) earns 10%' failed (no earning row)"
+    },
+    {
+      "id": "apps/web/test/referral-proxy.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/referral-proxy.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with gh/main's proxy.ts: 6 of 12 failed (no pt_ref cookie, no redirect, no /r/ short link)"
+    },
+    {
+      "id": "apps/api/scripts/referrals-e2e.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && DATABASE_URL=(sandbox) WEB_URL=http://localhost:3123 API_PORT=18787 bun scripts/referrals-e2e.ts --n 6",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with --before and the API code of gh/main 35e449a0b: 0 of 6 signups attributed; at this head 18 of 18 steps pass, from the landing to the admin marking the payout paid"
+    },
+    {
+      "id": "apps/api/src/referrals.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bunx bun@1.4.2 test src/referrals.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/referrals-tab.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/referrals-tab.test.tsx test/admin-referral-payouts.test.tsx",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "dashmock render of /dashboard#referrals and /_admin#orgs/referral-payouts",
+      "kind": "visual",
+      "command": "node refshots.mjs http://localhost:3123 .scratch/shots (Playwright 1.56.1, axe-core 4.10.3, route mocks, next dev of this head)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7d67f6520bbd",
+      "detail": "referrals.contract and referrals.signup_attribution pass against bun src/server.ts at this head (sourceVersion git:7d67f6520bbd) on Postgres 16.16 with both migration lanes applied",
+      "source": "GIGA_TARGETS=(local target) python3 verify/giga/giga.py run --target local --match referrals. --parallel 1",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "referrals.signup_attribution on the bench lane",
+      "why": "Sign-ups are closed on the lane (signupsOpen false), so it skips there. Attribution at sign-up is proven by referrals.int.test.ts (27 pass, Postgres 16) and the local e2e (6 of 6); referrals.contract passes on the lane."
+    },
+    {
+      "what": "a real Stripe charge, refund and chargeback",
+      "why": "the integration and e2e runs drive the production grant and refund code with events built in the test; no card was charged"
+    },
+    {
+      "what": "email delivery of the payout notices",
+      "why": "the team and user emails were captured at referralHooks.sendEmail; no provider was configured on the test servers and no email was sent"
+    },
+    {
+      "what": "same-card detection between one-off checkout purchases",
+      "why": "fingerprints come from saved cards and a Stripe charge lookup of the referred payment; the referrer's own one-off purchases store no fingerprint to compare with"
+    }
+  ],
+  "rollback": "Revert the four commits, or set referrals.enabled false in the admin runtime config (no new attributions, earnings or links; available balances stay payable). Migration 0199_referrals only adds tables and the hand migration one partial index: both can stay.",
+  "links": [
+    "docs/referrals.md",
+    "apps/api/src/referrals.ts",
+    "apps/web/lib/referral.ts",
+    "verify/giga/checks_referrals.py"
+  ]
+}

@@ -42,7 +42,7 @@ The machine-readable version lives in `packages/compat-matrix.json`.
 |---|---|---|
 | Create, get, list, delete | Supported | List returns `{ items, nextCursor, total }` |
 | Start / stop / pause / archive | Supported | |
-| Fork | Supported | Disk only — the fork cold-boots, so files survive and processes do not ([details](../stateful-fork-snapshots.md)) |
+| Fork | Supported | Disk only — the fork cold-boots, so files survive and processes do not ([details](../snapshots.md#compare-what-survives-what)) |
 | Resize (CPU / memory / disk) | Supported | |
 | Auto-stop timer | Supported | Minute granularity |
 | Auto-archive / auto-delete timers | Supported | Rounded up to Platinum's day granularity |
@@ -64,12 +64,11 @@ The machine-readable version lives in `packages/compat-matrix.json`.
 | Foreground command execution | Supported | `result` is the combined stdout+stderr, returned on completion, not streamed |
 | Code execution | Supported | `argv` and `envs` are honoured |
 | Chart artifacts | Always empty | The call succeeds; `artifacts.charts` is `[]` — nothing is ever extracted |
-| Background / reconnectable sessions | Unsupported | See below |
+| Sessions | Partial | One shell per session, so `cd` and `export` persist between commands. `getSessionCommandLogs` reads back empty strings (read `output` from the exec result instead), and `sendSessionCommandInput` returns `501` |
 | PTY | Unsupported | See below |
 
-> **Sessions and PTY are not available through this compatibility layer.** Use
-> Platinum [managed processes](../processes.md) directly for background or
-> interactive work.
+> **PTY is not available through this compatibility layer.** Use
+> Platinum [managed processes](../processes.md) directly for interactive work.
 
 ### Files
 

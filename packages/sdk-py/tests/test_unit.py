@@ -2398,3 +2398,111 @@ def test_serialize_network_residential_proxy():
     assert serialize_network({"residential_proxy": True}) == {"residential_proxy": True}
     assert serialize_network({"residentialProxy": {"country": "us"}}) == {"residential_proxy": {"country": "us"}}
     assert "residential_proxy" not in serialize_network({"allow_out": ["1.1.1.1"]})
+
+
+def test_browser_create_pause_resume_wait_out_the_server():
+    # The server may take ~120 s for the sandbox plus ~90 s for CDP, inside its
+    # 255 s request cap; a client deadline under that turns a slow success into an error.
+    for client_s, want in ((60.0, 260.0), (600.0, 600.0)):
+        dn = Platinum(token="tok", api_url="http://t", timeout=client_s,
+                      transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})))
+        seen = []
+        real = dn.request
+
+        def spy(method, path, *a, timeout=None, **kw):
+            seen.append(timeout)
+            return {}
+
+        dn.request = spy
+        dn.browsers.create()
+        dn.browsers.pause("brw_1")
+        dn.browsers.resume("brw_1")
+        dn.request = real
+        assert seen == [want, want, want]
+
+
+def test_browsers_namespace_routes_and_idempotency_header():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.query.decode(), req.content, req.headers.get("idempotency-key")))
+        return httpx.Response(200, json={"id": "brw_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(name="x", idle_timeout_minutes=5, idempotency_key="key-12345")
+    dn.browsers.list(limit=2, offset=4)
+    dn.browsers.get("brw_1")
+    dn.browsers.pause("brw_1")
+    dn.browsers.resume("brw_1")
+    dn.browsers.cdp_url("brw_1", ttl_seconds=120, rotate=True)
+    dn.browsers.delete("brw_1")
+    assert [(m, p) for m, p, *_ in seen] == [
+        ("POST", "/v1/browsers"), ("GET", "/v1/browsers"), ("GET", "/v1/browsers/brw_1"),
+        ("POST", "/v1/browsers/brw_1/pause"), ("POST", "/v1/browsers/brw_1/resume"),
+        ("POST", "/v1/browsers/brw_1/cdp-url"), ("DELETE", "/v1/browsers/brw_1"),
+    ]
+    assert json.loads(seen[0][3]) == {"name": "x", "idle_timeout_minutes": 5}
+    assert seen[0][4] == "key-12345"
+    assert seen[1][2] == "limit=2&offset=4"
+    assert json.loads(seen[5][3]) == {"ttl_seconds": 120, "rotate": True}
+
+
+def test_browser_profiles_routes_and_bodies():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.query.decode(), req.content))
+        return httpx.Response(200, json={"id": "bpf_1"})
+
+    dn = make_client(handler)
+    state = {"cookies": [{"name": "a", "value": "b", "domain": "x.test"}], "origins": []}
+    dn.browsers.profiles.create("work")
+    dn.browsers.profiles.list(limit=3)
+    dn.browsers.profiles.get("bpf_1")
+    dn.browsers.profiles.upload("bpf_1", state)
+    dn.browsers.profiles.download("bpf_1")
+    dn.browsers.save_profile("brw_1", "bpf_1")
+    dn.browsers.create(profile_id="bpf_1")
+    dn.browsers.profiles.delete("bpf_1")
+    assert [(m, p) for m, p, *_ in seen] == [
+        ("POST", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles/bpf_1"),
+        ("PUT", "/v1/browsers/profiles/bpf_1/state"), ("GET", "/v1/browsers/profiles/bpf_1/state"),
+        ("POST", "/v1/browsers/brw_1/save-profile"), ("POST", "/v1/browsers"), ("DELETE", "/v1/browsers/profiles/bpf_1"),
+    ]
+    assert json.loads(seen[0][3]) == {"name": "work"}
+    assert seen[1][2] == "limit=3"
+    assert json.loads(seen[3][3]) == state
+    assert json.loads(seen[5][3]) == {"profile_id": "bpf_1"}
+    assert json.loads(seen[6][3]) == {"profile_id": "bpf_1"}
+    with pytest.raises(ValidationError) as error:
+        dn.browsers.profiles.get("../x")
+    assert error.value.code == "invalid_resource_id"
+    assert len(seen) == 8
+
+
+def test_async_browser_profiles_routes():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": "bpf_1"})
+
+    async def go():
+        async with make_async_client(handler) as dn:
+            await dn.browsers.profiles.create("work")
+            await dn.browsers.profiles.list()
+            await dn.browsers.profiles.get("bpf_1")
+            await dn.browsers.profiles.upload("bpf_1", {"cookies": [], "origins": []})
+            await dn.browsers.profiles.download("bpf_1")
+            await dn.browsers.save_profile("brw_1", "bpf_1")
+            await dn.browsers.create(profile_id="bpf_1")
+            await dn.browsers.profiles.delete("bpf_1")
+
+    run(go())
+    assert [(m, p) for m, p, _ in seen] == [
+        ("POST", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles/bpf_1"),
+        ("PUT", "/v1/browsers/profiles/bpf_1/state"), ("GET", "/v1/browsers/profiles/bpf_1/state"),
+        ("POST", "/v1/browsers/brw_1/save-profile"), ("POST", "/v1/browsers"), ("DELETE", "/v1/browsers/profiles/bpf_1"),
+    ]
+    assert json.loads(seen[5][2]) == {"profile_id": "bpf_1"}
+    assert json.loads(seen[6][2]) == {"profile_id": "bpf_1"}

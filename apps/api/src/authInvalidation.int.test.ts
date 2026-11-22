@@ -90,7 +90,7 @@ async function session(userId: string, orgId: string): Promise<string> {
 function appAs(orgId: string, userId: string, orgRole: AuthCtx['orgRole'] = 'owner') {
   const app = new Hono();
   app.use('*', async (c: any, next: any) => {
-    c.set('auth', { orgId, userId, apiKeyId: null, role: 'org', orgRole } as AuthCtx);
+    c.set('auth', { orgId, userId, apiKeyId: null, sessionId: 'sess_test', role: 'org', orgRole } as AuthCtx);
     await next();
   });
   app.route('/v1/auth', authRoute);

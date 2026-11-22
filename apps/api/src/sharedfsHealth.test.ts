@@ -1,0 +1,94 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  metadStatsUrls, nextBaseline, parseMetadStats, sharedfsHealthCheck, sharedfsHostAlerts, sharedfsMetadAlerts,
+  SHAREDFS_WINDOW_MS, type MetadSample,
+} from './sharedfsHealth';
+
+const GiB = 1024 ** 3;
+const sample = (o: Partial<MetadSample> = {}): MetadSample => ({
+  at: 0, s3Pending: 0, s3Stuck: 0, opsTotal: 0, eio: 0, renewErrors: 0, diskFree: 50 * GiB, diskTotal: 100 * GiB, diskLow: false, ...o,
+});
+const keys = (a: { key: string; severity: string }[]) => a.map((x) => `${x.key}/${x.severity}`).sort();
+
+describe('sharedfs host alerts', () => {
+  const ok = { restarts: 0, unmounted: 0, lost: 0, metadUp: true, at: 1000 };
+  test('a healthy fleet raises nothing', () => {
+    expect(sharedfsHostAlerts([{ id: 'h1', health: ok }, { id: 'h2', health: ok }], 1000)).toEqual([]);
+  });
+  test('lost ops, a restart loop and a down mount page per host', () => {
+    const a = sharedfsHostAlerts([{ id: 'h1', health: { ...ok, lost: 3, restarts: 12, unmounted: 1 } }], 1000);
+    expect(keys(a)).toEqual(['sharedfs_client_restart_loop:h1/critical', 'sharedfs_lost_ops:h1/critical', 'sharedfs_mount_down:h1/critical']);
+    expect(a.find((x) => x.key.startsWith('sharedfs_lost_ops'))!.count).toBe(3);
+  });
+  test('metad unreachable: critical from every host, a warning from some', () => {
+    const down = { ...ok, metadUp: false };
+    expect(keys(sharedfsHostAlerts([{ id: 'h1', health: down }, { id: 'h2', health: down }], 1000))).toEqual(['sharedfs_metad_unreachable/critical']);
+    expect(keys(sharedfsHostAlerts([{ id: 'h1', health: down }, { id: 'h2', health: ok }], 1000))).toEqual(['sharedfs_metad_unreachable/warning']);
+  });
+  test('a stale or missing measurement is not read', () => {
+    expect(sharedfsHostAlerts([{ id: 'h1', health: { ...ok, lost: 1, at: 1 } }, { id: 'h2', health: null }], 1000)).toEqual([]);
+  });
+});
+
+describe('sharedfs metad alerts', () => {
+  test('the chunk disk warns under 10% free and is critical once metad refuses chunks', () => {
+    expect(keys(sharedfsMetadAlerts('m:7601', sample({ diskFree: 5 * GiB }), undefined))).toEqual(['sharedfs_chunk_disk_low:m:7601/warning']);
+    expect(keys(sharedfsMetadAlerts('m:7601', sample({ diskFree: 1 * GiB, diskLow: true }), undefined))).toEqual(['sharedfs_chunk_disk_low:m:7601/critical']);
+  });
+  test('s3_pending pages when it grew over the window, not when it is high and falling', () => {
+    const base = sample({ at: 0, s3Pending: 3000 });
+    expect(keys(sharedfsMetadAlerts('m', sample({ at: 5 * 60_000, s3Pending: 9000 }), base))).toEqual(['sharedfs_s3_pending_growing:m/warning']);
+    expect(sharedfsMetadAlerts('m', sample({ at: 5 * 60_000, s3Pending: 2500 }), base)).toEqual([]);
+    expect(keys(sharedfsMetadAlerts('m', sample({ s3Stuck: 2 }), undefined))).toEqual(['sharedfs_s3_pending_growing:m/critical']);
+  });
+  test('the EIO rate and failed renewals page; a metad restart is no rate', () => {
+    const base = sample({ at: 0, opsTotal: 10_000, eio: 0 });
+    expect(keys(sharedfsMetadAlerts('m', sample({ at: 300_000, opsTotal: 11_000, eio: 20 }), base))).toEqual(['sharedfs_error_rate:m/warning']);
+    expect(keys(sharedfsMetadAlerts('m', sample({ at: 300_000, opsTotal: 11_000, eio: 200 }), base))).toEqual(['sharedfs_error_rate:m/critical']);
+    expect(keys(sharedfsMetadAlerts('m', sample({ at: 300_000, opsTotal: 10_010, renewErrors: 1 }), base))).toEqual(['sharedfs_error_rate:m/warning']);
+    expect(sharedfsMetadAlerts('m', sample({ at: 300_000, opsTotal: 50, eio: 50 }), base)).toEqual([]);
+  });
+  test('the baseline rolls once it is a window old, or after a restart', () => {
+    const base = sample({ at: 0, opsTotal: 100 });
+    expect(nextBaseline(sample({ at: 60_000, opsTotal: 200 }), base)).toBe(base);
+    expect(nextBaseline(sample({ at: SHAREDFS_WINDOW_MS, opsTotal: 200 })!, base).at).toBe(SHAREDFS_WINDOW_MS);
+    expect(nextBaseline(sample({ at: 60_000, opsTotal: 5 }), base).opsTotal).toBe(5);
+  });
+  test('parses a real /stats shape', () => {
+    const s = parseMetadStats({ ops_total: 9, eio: 1, live: { renew_errors: 2 },
+      chunks: { s3_pending: 4, s3_stuck: 0, disk_free: 10, disk_total: 100, disk_low: 1 } }, 7)!;
+    expect(s).toEqual({ at: 7, s3Pending: 4, s3Stuck: 0, opsTotal: 9, eio: 1, renewErrors: 2, diskFree: 10, diskTotal: 100, diskLow: true });
+    expect(parseMetadStats({ ops: {} }, 0)).toBeNull();
+  });
+  test('only http(s) URLs are read from the env', () => {
+    expect(metadStatsUrls({ PT_ALERT_SHAREDFS_METAD_STATS: 'http://a:7601/stats, ,ftp://x, https://b/stats' })).toEqual(['http://a:7601/stats', 'https://b/stats']);
+  });
+});
+
+describe('sharedfsHealthCheck', () => {
+  // A fake postgres.js tag: answers by the statement's first words.
+  const fakeSql = (hosts: any[], state: any, saved: any[]) => {
+    const tag: any = (strings: TemplateStringsArray, ...vals: any[]) => {
+      const q = strings.join('?');
+      if (q.includes('FROM hosts')) return Promise.resolve(hosts);
+      if (q.includes('SELECT value FROM region_state')) return Promise.resolve(state ? [{ value: state }] : []);
+      if (q.includes('INSERT INTO region_state')) { saved.push(vals[1]); return Promise.resolve([]); }
+      return Promise.resolve([]);
+    };
+    tag.json = (v: any) => v;
+    return tag;
+  };
+  test('a metad that does not answer pages down, and its baseline is kept', async () => {
+    const saved: any[] = [];
+    const base = { 'm:7601': sample({ at: 0 }) };
+    const a = await sharedfsHealthCheck(fakeSql([], base, saved), {
+      urls: ['http://m:7601/stats'], now: () => 60_000, fetchStats: async () => { throw new Error('connect ECONNREFUSED'); } });
+    expect(keys(a)).toEqual(['sharedfs_metad_down:m:7601/critical']);
+    expect(saved[0]).toEqual(base);
+  });
+  test('the hosts are read even with no metad configured', async () => {
+    const a = await sharedfsHealthCheck(fakeSql([{ id: 'h1', health: { restarts: 0, unmounted: 2, lost: 0, metadUp: true, at: 60 } }], null, []),
+      { urls: [], now: () => 60_000 });
+    expect(keys(a)).toEqual(['sharedfs_mount_down:h1/critical']);
+  });
+});

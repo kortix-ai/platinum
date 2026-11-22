@@ -491,7 +491,13 @@ function orgUploadsFull(e: GatewayError): GatewayError {
   });
 }
 
-export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
+/**
+ * `opts.baseId`: plan only on that commit (head_moved when the head is
+ * another). A caller that decided what to write from a listing at one
+ * commit uses it with commitUpload's, so the files land on exactly that
+ * commit or not at all (vol/source/volumeSide.ts).
+ */
+export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { baseId?: string } = {}) {
   // A plan stages its blocks in the org namespace before any commit exists,
   // so it is bounded by what the volume could ever hold, and the blocks it
   // can write are reserved against the stored-bytes budget until it commits
@@ -518,6 +524,7 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
     }
   }
   const base = await headOf(vol);
+  if (opts.baseId && base.id !== opts.baseId) throw headMoved(vol);
   const commitId = newCommitId();
   const gw = await ensureGateway(vol);
   // The blocks start arriving before the commit exists; the intent is what
@@ -589,7 +596,16 @@ export async function putUploadBlock(vol: VolumeRecord, uploadId: string, sha: s
   return r;
 }
 
-export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: string) {
+/** The commit id an upload plan will commit as (minted when it was planned). */
+export async function uploadCommitId(vol: VolumeRecord, uploadId: string): Promise<string | null> {
+  return (await uploadIntent(vol, uploadId))?.commitId ?? null;
+}
+
+/**
+ * `opts.baseId`: the commit must land with that commit as its parent, on
+ * the head (head_moved otherwise, and nothing changes), never merged.
+ */
+export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: string, opts: { baseId?: string } = {}) {
   // The gateway answers with the plan's base and the commit id minted at plan
   // time; mutate() then CASes against exactly that base.
   const it = await uploadIntent(vol, uploadId);
@@ -629,7 +645,11 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
   }
   const base = built.base?.commitId ? await commitById(built.base.commitId) : null;
   if (!base || base.volumeId !== vol.id) throw new VolConflict(503, 'unavailable', 'the upload does not name its base commit');
-  const res = await mutate(vol, author, async () => built, { base, commitId: built.commit.commitId, uploadIntent: true });
+  if (opts.baseId && base.id !== opts.baseId) {
+    if (it) await finishIntent(it.id, 'released').catch(() => {});
+    throw headMoved(vol);
+  }
+  const res = await mutate(vol, author, async () => built, { base, commitId: built.commit.commitId, uploadIntent: true }, 0, opts.baseId ? base : undefined);
   return { ...res, files: Number(built.files ?? 0) };
 }
 

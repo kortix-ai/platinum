@@ -13,7 +13,7 @@
 import { existsSync, mkdirSync, closeSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-export const DEFAULT_VSOCK_CA_PATH = '/etc/platinum/vsock-ca.pem';
+const DEFAULT_VSOCK_CA_PATH = '/etc/platinum/vsock-ca.pem';
 
 /** The bundle path: PT_VSOCK_PROXY_CA when set, else the default. Never empty. */
 export function vsockCaPath(): string {

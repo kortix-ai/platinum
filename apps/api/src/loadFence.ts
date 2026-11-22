@@ -10,7 +10,7 @@
 //
 // Bounded by concurrent loads: every entry is removed when its load settles.
 
-export type LoadFence<K> = {
+type LoadFence<K> = {
   /** Run `loader` and pass its value to `store`, unless invalidate(key) ran
    *  while it was in flight. The value is returned either way. A throw from
    *  `loader` propagates and stores nothing. */

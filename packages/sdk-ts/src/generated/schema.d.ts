@@ -4,6 +4,38 @@
  */
 
 export interface paths {
+    "/v1/browsers/profiles/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersProfilesId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}": {
         parameters: {
             query?: never;
@@ -164,6 +196,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/source": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVSource"];
+        put?: never;
+        post: operations["postV1VolumesVSource"];
+        delete: operations["deleteV1VolumesVSource"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/tags/{tag}": {
         parameters: {
             query?: never;
@@ -237,6 +285,54 @@ export interface paths {
         };
         get: operations["getV1BillingVolumeusage"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1Browsers"];
+        put?: never;
+        post: operations["postV1Browsers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfiles"];
+        put?: never;
+        post: operations["postV1BrowsersProfiles"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/profiles/{id}/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdState"];
+        put: operations["putV1BrowsersProfilesIdState"];
         post?: never;
         delete?: never;
         options?: never;
@@ -724,6 +820,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/source/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVSourceRuns"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/tags": {
         parameters: {
             query?: never;
@@ -732,6 +844,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1VolumesVTags"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{v}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVUsage"];
         put?: never;
         post?: never;
         delete?: never;
@@ -786,6 +914,70 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["patchV1SandboxesIdEnv"];
+        trace?: never;
+    };
+    "/v1/browsers/{id}/cdp-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdCdpurl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdPause"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdResume"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/save-profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdSaveprofile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/inference/chat/completions": {
@@ -878,6 +1070,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1SandboxesIdFork"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/network": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdNetwork"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1060,6 +1268,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/sources/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesSourcesTest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/commit": {
         parameters: {
             query?: never;
@@ -1172,6 +1396,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/source/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVSourceSync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{v}/source/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVSourceTest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/workers/{name}/activate": {
         parameters: {
             query?: never;
@@ -1256,6 +1512,70 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        Browser: {
+            /** @description brw_<ulid> */
+            id: string;
+            name: string | null;
+            /**
+             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
+             * @enum {string}
+             */
+            status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
+            sandbox_id: string | null;
+            region: string | null;
+            /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
+            idle_timeout_minutes: number;
+            last_error: string | null;
+            created_at: string;
+            updated_at: string;
+        };
+        BrowserCdpUrl: {
+            /** @description wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it. */
+            cdp_url: string;
+            expires_at: string;
+        };
+        BrowserWithCdpUrl: components["schemas"]["Browser"] & {
+            cdp_url: string;
+            cdp_url_expires_at: string;
+        };
+        /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
+        BrowserProfile: {
+            /** @description bpf_<ulid> */
+            id: string;
+            name: string;
+            cookie_count: number;
+            /** @description Origins whose localStorage the profile holds. */
+            origins: string[];
+            /** @description Size of the stored state JSON. */
+            state_bytes: number;
+            /** @description Last save or upload; null until the first. */
+            saved_at: string | null;
+            created_at: string;
+            updated_at: string;
+        };
+        /** @description Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only. */
+        BrowserStorageState: {
+            cookies?: {
+                name: string;
+                value: string;
+                domain: string;
+                path?: string;
+                /** @description Unix seconds; -1 = a session cookie. */
+                expires?: number;
+                httpOnly?: boolean;
+                secure?: boolean;
+                /** @enum {string} */
+                sameSite?: "Strict" | "Lax" | "None";
+            }[];
+            origins?: {
+                /** @description e.g. https://example.com */
+                origin: string;
+                localStorage: {
+                    name: string;
+                    value: string;
+                }[];
+            }[];
+        };
         /** @description A model Inference serves. One fixed price per model at all hours; zero data retention. */
         InferenceModel: {
             /** @description Pass as `model` in chat completions. */
@@ -1641,7 +1961,7 @@ export interface components {
             id: string;
             /** Format: date-time */
             time: string;
-            /** @description start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live. New types may be added; treat an unknown one as informational. */
+            /** @description start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live | unsaved_writes_lost. New types may be added; treat an unknown one as informational. */
             type: string;
             /** @enum {string} */
             severity: "info" | "warn" | "error";
@@ -1816,6 +2136,11 @@ export interface components {
             name: string;
             /** @enum {string} */
             kind: "volume";
+            /**
+             * @description How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.
+             * @enum {string}
+             */
+            type?: "sharedfs" | "block";
             /** @description Deleted 10 minutes after its last heartbeat or live mount. */
             temporary: boolean;
             head_commit_id: string | null;
@@ -1835,6 +2160,82 @@ export interface components {
             updated_at?: string;
             last_commit_at?: string | null;
             live_mounts?: number;
+            /** @description GET /v1/volumes only: up to three of the sandboxes that have the volume mounted now, oldest mount first. */
+            mounted_by?: {
+                id: string;
+                name: string | null;
+            }[];
+            /** @description The connected bucket, when one is. */
+            source?: components["schemas"]["VolumeSource"] | null;
+            /** @description The volume's setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs "commit". Each mount's durability says what it gets. */
+            durability?: string;
+            /** @description GET and PATCH /v1/volumes/{v} only: what the volume's live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then. */
+            durability_effective?: string | null;
+            /** @description GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount's reason; not_mounted); null otherwise. */
+            durability_fallback_reason?: string | null;
+        };
+        /** @description One sync run of a connected bucket: what it copied, kept and refused. */
+        VolumeSourceRun: {
+            /** @description vsr_<ulid> */
+            id: string;
+            /** @enum {string} */
+            direction: "import" | "export";
+            /** @enum {string} */
+            state: "queued" | "running" | "done" | "failed";
+            created_at: string;
+            started_at?: string | null;
+            finished_at?: string | null;
+            copied: number;
+            copied_bytes?: number;
+            unchanged?: number;
+            /** @description Keys that cannot be files, and paths only on one side (deletes are never copied). */
+            skipped?: number;
+            /** @description Changed in both the bucket and the volume since the last sync; neither side was written. */
+            conflicts: number;
+            failed?: number;
+            problems?: {
+                path: string;
+                reason: string;
+            }[];
+            error?: {
+                code?: string;
+                message?: string;
+            } | null;
+        };
+        /** @description A bucket connected to a volume. Its access keys are never returned. */
+        VolumeSource: {
+            /** @description vsrc_<ulid> */
+            id: string;
+            /** @enum {string} */
+            provider: "aws" | "r2" | "gcs" | "tigris" | "custom";
+            endpoint: string;
+            region: string;
+            bucket: string;
+            /** @description Keys under it are the volume files; empty for the whole bucket. */
+            prefix: string;
+            /** @enum {string} */
+            state: "importing" | "exporting" | "ready" | "error";
+            error?: {
+                code?: string;
+                message?: string;
+            } | null;
+            last_import_at?: string | null;
+            last_export_at?: string | null;
+            created_at: string;
+            last_run?: components["schemas"]["VolumeSourceRun"] | null;
+        };
+        /** @description A bucket to connect. Amazon S3, Google Cloud Storage and Tigris fill the endpoint; Cloudflare R2 takes the account endpoint; custom takes any https S3 endpoint. */
+        VolumeSourceInput: {
+            /** @enum {string} */
+            provider: "aws" | "r2" | "gcs" | "tigris" | "custom";
+            bucket: string;
+            prefix?: string;
+            /** @description Default us-east-1 for aws, auto otherwise. */
+            region?: string;
+            /** @description https origin; r2 and custom only. */
+            endpoint?: string;
+            access_key_id: string;
+            secret_access_key: string;
         };
         /** @description A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it. */
         LegacyVolume: {
@@ -1965,19 +2366,21 @@ export interface components {
              */
             share?: "node" | "private";
             /**
-             * @description The share mode the mount actually runs.
+             * @description What the mount runs: "node" for a sharedfs volume (shared), "private" for a block volume (its own disk).
              * @enum {string}
              */
             share_effective?: "node" | "private";
-            /** @description Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise. */
+            /** @description Why a "node" request runs private: "block_private" (a block volume mount is always private). Mounts made earlier may show an older reason. null otherwise. */
             share_fallback_reason?: string | null;
             /** @description The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts. */
             stale?: boolean;
             /**
-             * @description When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.
+             * @description When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume's durability reaches a running mount at its next start.
              * @enum {string}
              */
             durability?: "commit" | "node" | "peer";
+            /** @description Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume's single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise. */
+            durability_fallback_reason?: string | null;
             /** @description The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward. */
             exclusive?: boolean;
             /** @description false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code. */
@@ -2024,7 +2427,7 @@ export interface components {
             /** @description Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume. */
             ref?: string;
             /**
-             * @description Preview, off unless enabled for the organization, and only with root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of the sandbox mounts a copy of it. Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.
+             * @description Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref). Map form only.
              * @default false
              */
             exclusive: boolean;
@@ -2039,13 +2442,13 @@ export interface components {
              */
             required: boolean;
             /**
-             * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
+             * @description Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.
              * @default private
              * @enum {string}
              */
             share: "node" | "private";
             /**
-             * @description What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.
+             * @description Accepted for compatibility and ignored.
              * @enum {string}
              */
             share_fallback?: "refuse" | "private";
@@ -2179,6 +2582,10 @@ export interface components {
         Health: {
             status: string;
             ts: string;
+            /** @description The build this process runs, as `git:<sha>`. */
+            version?: string;
+            /** @description The git commit of that build; null when not a git build. */
+            commit?: string | null;
         };
         SandboxCloneResult: {
             id: string;
@@ -2296,6 +2703,130 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getV1BrowsersProfilesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersProfilesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Browser"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {string} */
+                        status: "deleted";
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1SandboxesId: {
         parameters: {
             query?: never;
@@ -2641,13 +3172,13 @@ export interface operations {
                     /** @description The mount path, when {mount} is not one. */
                     mount_path?: string;
                     /**
-                     * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
+                     * @description Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.
                      * @default private
                      * @enum {string}
                      */
                     share?: "node" | "private";
                     /**
-                     * @description What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.
+                     * @description Accepted for compatibility and ignored.
                      * @enum {string}
                      */
                     share_fallback?: "refuse" | "private";
@@ -2921,7 +3452,13 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    /**
+                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
+                };
             };
         };
         responses: {
@@ -3013,7 +3550,17 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    name: string;
+                    name?: string;
+                    /**
+                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
+                    /**
+                     * @description "fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount's next start.
+                     * @enum {string}
+                     */
+                    durability?: "async" | "fsync";
                 };
             };
         };
@@ -3168,6 +3715,154 @@ export interface operations {
             };
         };
     };
+    getV1VolumesVSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSource"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    postV1VolumesVSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["VolumeSourceInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSource"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    deleteV1VolumesVSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        disconnected: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     putV1VolumesVTagsTag: {
         parameters: {
             query?: never;
@@ -3284,6 +3979,8 @@ export interface operations {
                     "application/json": {
                         name: string;
                         deleted_objects: number;
+                        /** @description Unfinished multipart uploads in the folder, aborted. */
+                        aborted_uploads: number;
                     };
                 };
             };
@@ -3296,6 +3993,15 @@ export interface operations {
             };
             /** @description OK */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description OK */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3376,6 +4082,224 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VolumeUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1Browsers: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["Browser"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1Browsers: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Replaying the same key returns the same browser (200) with a fresh CDP URL. */
+                "Idempotency-Key"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    /**
+                     * @description Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.
+                     * @default 0
+                     */
+                    idle_timeout_minutes?: number;
+                    /** @description Public region, as GET /v1/regions lists them. */
+                    region?: string;
+                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
+                    profile_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserWithCdpUrl"];
+                };
+            };
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserWithCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersProfiles: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["BrowserProfile"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersProfiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Unique in the org. */
+                    name: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersProfilesIdState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserStorageState"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1BrowsersProfilesIdState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["BrowserStorageState"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
                 };
             };
             /** @description Unauthorized */
@@ -3569,8 +4493,32 @@ export interface operations {
                         size_mb?: number;
                     };
                     name?: string;
-                    /** @enum {string} */
-                    type?: "persistent" | "ephemeral";
+                    /** @description A running sandbox of this organization to create this one under (404 if missing). Set once: a sandbox never moves to another parent. GET /v1/sandboxes/{id}/children lists them. */
+                    parent_id?: string;
+                    /** @description Outbound network policy, applied before the sandbox first boots. */
+                    network?: {
+                        /** @description IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out ["0.0.0.0/0"]. */
+                        allow_out?: string[];
+                        /** @description IP addresses and CIDR blocks to block. "0.0.0.0/0" blocks everything allow_out does not name. */
+                        deny_out?: string[];
+                        /** @description Headers injected into requests to one host, keyed by hostname: {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}. At most 8 rules per host. */
+                        rules?: {
+                            [key: string]: {
+                                transform?: {
+                                    headers?: {
+                                        [key: string]: string;
+                                    };
+                                };
+                            }[];
+                        };
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                        residential_proxy?: boolean | {
+                            country?: string;
+                            bypass?: string[];
+                        };
+                    };
+                    /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
+                    allow_internet_access?: boolean;
                     region?: string;
                     /** @description Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
                     pool?: string;
@@ -4268,6 +5216,19 @@ export interface operations {
                 "application/json": {
                     name?: string;
                     temporary?: boolean;
+                    /**
+                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
+                    /**
+                     * @description The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit "sharedfs" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead.
+                     * @enum {string}
+                     */
+                    type?: "sharedfs" | "block";
+                    /** @description Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region. */
+                    region?: string;
+                    source?: components["schemas"]["VolumeSourceInput"];
                 };
             };
         };
@@ -4330,11 +5291,11 @@ export interface operations {
                         commits_per_minute?: number;
                         /** @description Organization budget for stored volume bytes, history and pending uploads included. null = unlimited. */
                         max_stored_bytes?: number | null;
-                        /** @description Private mounts per sandbox (each is a disk in the VM). Mounts with share "node" do not count. */
+                        /** @description Private (block volume) mounts per sandbox, each a disk in the VM, share "node" included. Shared (sharedfs) volume mounts do not count. */
                         max_mounts_per_sandbox?: number;
-                        /** @description Mounts per sandbox of any share. */
+                        /** @description Mounts per sandbox of any engine. */
                         max_total_mounts_per_sandbox?: number;
-                        /** @description True when a share "node" mount can run node-shared for this organization (node share on and not draining). False: such a mount runs private and counts toward max_mounts_per_sandbox. */
+                        /** @description Always false, kept for compatibility: a share "node" mount of a block volume runs private and counts toward max_mounts_per_sandbox. */
                         node_share?: boolean;
                         /** @description The older name of sub_path_max_bytes; the same number. */
                         subdir_max_bytes?: number;
@@ -4818,7 +5779,7 @@ export interface operations {
                         /** @description The code of the worst reason; null when ok. */
                         reason: string | null;
                         reasons: {
-                            /** @description gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed */
+                            /** @description gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, mount_fenced_writes_dropped, mount_host_lost_writes_dropped, ext4_fast_commit_on, ext4_files_api_refused, gateway_unhealthy, gateway_probe_failed */
                             code: string;
                             /** @enum {string} */
                             severity: "stuck" | "degraded" | "notice";
@@ -4955,6 +5916,37 @@ export interface operations {
             };
         };
     };
+    getV1VolumesVSourceRuns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        runs: components["schemas"]["VolumeSourceRun"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1VolumesVTags: {
         parameters: {
             query?: never;
@@ -4974,6 +5966,41 @@ export interface operations {
                 content: {
                     "application/json": {
                         tags: components["schemas"]["VolumeTag"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesVUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        used_bytes: number | null;
+                        file_count: number | null;
+                        /** @description Block: the last commit. Shared: the newest change time of any file or folder. */
+                        last_change_at: string | null;
+                        too_large: boolean;
                     };
                 };
             };
@@ -5092,6 +6119,141 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdCdpurl: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @default 3600 */
+                    ttl_seconds?: number;
+                    /**
+                     * @description Invalidate every earlier CDP URL of this browser. Needs a running browser.
+                     * @default false
+                     */
+                    rotate?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdPause: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Browser"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdResume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserWithCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdSaveprofile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The profile to overwrite with this running browser's cookies and localStorage. */
+                    profile_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -5355,6 +6517,59 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SandboxForkResult"];
                 };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdNetwork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out ["0.0.0.0/0"]. */
+                    allow_out?: string[];
+                    /** @description IP addresses and CIDR blocks to block. "0.0.0.0/0" blocks everything allow_out does not name. */
+                    deny_out?: string[];
+                    /** @description Headers injected into requests to one host, keyed by hostname: {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}. At most 8 rules per host. */
+                    rules?: {
+                        [key: string]: {
+                            transform?: {
+                                headers?: {
+                                    [key: string]: string;
+                                };
+                            };
+                        }[];
+                    };
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                    residential_proxy?: boolean | {
+                        country?: string;
+                        bypass?: string[];
+                    };
+                    /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
+                    allow_internet_access?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unauthorized */
             401: {
@@ -5956,6 +7171,70 @@ export interface operations {
             };
         };
     };
+    postV1VolumesSourcesTest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    source: components["schemas"]["VolumeSourceInput"];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        objects_found?: number;
+                        more?: boolean;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     postV1VolumesVCommit: {
         parameters: {
             query?: never;
@@ -6241,6 +7520,114 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1VolumesVSourceSync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @default import
+                     * @enum {string}
+                     */
+                    direction?: "import" | "export";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSourceRun"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    postV1VolumesVSourceTest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        objects_found?: number;
+                        more?: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

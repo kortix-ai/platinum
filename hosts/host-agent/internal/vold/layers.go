@@ -24,8 +24,12 @@ type epoch struct {
 	crash    bool                    // switched without a guest freeze: publish after journal replay
 	replay   atomic.Pointer[Scratch] // the journal replay of a crash epoch, once done
 	live     atomic.Bool             // a crash epoch whose guest kept running: its replay stays off the device
-	pause    time.Duration           // how long the guest was frozen for it
-	sync     time.Duration           // the guest sync before the freeze
+	// unreplayable: the journal replay of this crash epoch failed for good
+	// (ErrJournalUnreplayable), the error it failed with. Its commit is not
+	// tried again: an epoch cut after it carries its writes (unreplayable.go).
+	unreplayable atomic.Pointer[error]
+	pause        time.Duration // how long the guest was frozen for it
+	sync         time.Duration // the guest sync before the freeze
 	// cut (unix ns): every guest change that completed before it is in
 	// this epoch's image or an earlier one (the freeze or unmount wrote it
 	// back). 0: unknown (a crash epoch, or one from an earlier process).
@@ -48,7 +52,7 @@ type epoch struct {
 	// idxKeep: the file index a failed try built, for the next try of the
 	// same epoch over the same base (idxkeep.go).
 	idxKeep atomic.Pointer[keptIndex]
-	// firstWrite (unix ns): the epoch's first write (noteWrite), the age of
+	// firstWrite (a monoclock stamp; the record holds its wall time): the epoch's first write (noteWrite), the age of
 	// its oldest unsaved byte. 0: none yet, or unknown (see UnsavedSince).
 	firstWrite atomic.Int64
 	// firstWriteNoise: the look found only thaw noise, so state.json holds
@@ -105,7 +109,9 @@ func openEpoch(dir string, id int, size int64) (*epoch, error) {
 	if err != nil {
 		return nil, err
 	}
-	if st, err := f.Stat(); err != nil || st.Size() != size {
+	st, err := f.Stat()
+	fresh := err == nil && st.Size() == 0
+	if err != nil || st.Size() != size {
 		if err := f.Truncate(size); err != nil {
 			f.Close()
 			return nil, err
@@ -114,6 +120,11 @@ func openEpoch(dir string, id int, size int64) (*epoch, error) {
 	bm, err := openBitmap(bp, size/BlockSize)
 	if err != nil {
 		f.Close()
+		if fresh {
+			// A new epoch whose bitmap the disk could not hold: its overlay,
+			// which nothing wrote, goes with it.
+			_ = os.Remove(op)
+		}
 		return nil, err
 	}
 	e := &epoch{id: id, ovl: f, bm: bm}
@@ -314,7 +325,7 @@ func (ls *layerSet) zeroRun(u, lim int64) int64 {
 	if blk >= ls.base.NBlocks() {
 		return 0
 	}
-	if ls.base.Blocks[blk].IsZero() && !ls.blockTouched(blk) {
+	if ls.base.At(blk).IsZero() && !ls.blockTouched(blk) {
 		return min(lim, (blk+1)*unitsPerBlock) - u
 	}
 	if ls.readsZero(u) {
@@ -329,7 +340,7 @@ func (ls *layerSet) zeroRun(u, lim int64) int64 {
 // that u does not read as zero.
 func (ls *layerSet) dataEnd(u, lim int64) int64 {
 	blk := u / unitsPerBlock
-	if blk < ls.base.NBlocks() && !ls.base.Blocks[blk].IsZero() && !ls.blockTouched(blk) {
+	if blk < ls.base.NBlocks() && !ls.base.At(blk).IsZero() && !ls.blockTouched(blk) {
 		return min(lim, (blk+1)*unitsPerBlock)
 	}
 	return u + 1
@@ -370,7 +381,7 @@ func (ls *layerSet) readsZero(u int64) bool {
 	if s.zero {
 		return true
 	}
-	return s.ep == nil && ls.base.Blocks[u/unitsPerBlock].IsZero()
+	return s.ep == nil && ls.base.At(u/unitsPerBlock).IsZero()
 }
 
 // blockReader fetches base blocks: L1, then L2 when enabled, then S3.
@@ -414,11 +425,16 @@ func (ls *layerSet) readAt(ctx context.Context, br blockReader, p []byte, off in
 			}
 		default:
 			blk := off / BlockSize
-			if blk >= int64(len(ls.base.Blocks)) {
+			if blk >= ls.base.NBlocks() {
 				clear(seg)
 				break
 			}
-			sha := ls.base.Blocks[blk]
+			// A map segment that cannot be fetched fails the read: it is
+			// never taken for a hole.
+			sha, err := ls.base.AtErr(ctx, blk)
+			if err != nil {
+				return err
+			}
 			if sha.IsZero() {
 				clear(seg)
 			} else if err := br.readBase(ctx, sha, blk, seg, off%BlockSize); err != nil {

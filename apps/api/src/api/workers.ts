@@ -26,7 +26,10 @@ import { sandboxes } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { s3Cfg, makeClient } from '../s3';
 import { audit } from '../audit';
+import { workerUploadsClient, sweepUploads, type UploadsClient } from '../workerUploads';
+import { JsonBodyTooLargeError, readBytesCapped } from '../jsonBodyCap';
 import { mintWorkerStorageCredential, WORKER_STORAGE_PATH, WORKER_STORAGE_REGION, CREDENTIAL_TTL_DEFAULT_S, CREDENTIAL_TTL_MAX_S } from '../workerStorage';
+import { recordWorkerDeletion } from '../config';
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const VERSION = /^[0-9a-f]{16}$/;
@@ -35,6 +38,18 @@ const MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 256 * 1024;
 
 const RESERVED_MODULE_NAMES = new Set(['manifest.json', '.', '..']);
+// `limits` in the manifest is what `celld deploy` writes for the config's
+// `limits.cpu_ms` and `limits.subrequests`. Platinum's celld (fork pt.10) stops
+// a request at that much CPU (30 s when absent) and refuses its subrequests past
+// that count (10 000 when absent); it ignores a value outside 1 ms-5 min or
+// 1-10 000 000 rather than trust it, so one is refused here instead of silently
+// running at the default.
+const MAX_CPU_MS = 300_000;
+const MAX_SUBREQUESTS = 10_000_000;
+const Limits = z.object({
+  cpu_ms: z.number().int().min(1).max(MAX_CPU_MS).optional(),
+  subrequests: z.number().int().min(1).max(MAX_SUBREQUESTS).optional(),
+}).strict();
 const Manifest = z.object({
   script_name: z.string().regex(NAME, 'script_name is 1-63 of [a-z0-9-]'),
   // The bundle's file name INSIDE the version folder. Two names in that folder
@@ -45,12 +60,25 @@ const Manifest = z.object({
     .refine((v) => !RESERVED_MODULE_NAMES.has(v), { message: 'main_module cannot be manifest.json, "." or ".." — those are not the bundle' }),
   do_classes: z.array(z.string()).default([]),
   sqlite_classes: z.array(z.string()).default([]),
-  raw_metadata: z.record(z.string(), z.unknown()).default({}),
+  raw_metadata: z.record(z.string(), z.unknown()).default({}).superRefine((md, ctx) => {
+    if (md.limits !== undefined && !Limits.safeParse(md.limits).success) {
+      ctx.addIssue({ code: 'custom', path: ['limits'], message: `limits takes cpu_ms (a whole number of milliseconds from 1 to ${MAX_CPU_MS}) and subrequests (a whole number from 1 to ${MAX_SUBREQUESTS}) only` });
+    }
+  }),
 }).strip();
 
 const root = (orgId: string, name: string) => `orgs/${orgId}/workers/${name}/`;
 const pointer = (script: string, version: string) =>
   JSON.stringify({ script_name: script, version, prefix: `deploy/${script}/${version}`, rollout: { percent: 100 } }, null, 2) + '\n';
+
+/** Test seam: the multipart client Worker DELETE aborts uploads with. */
+let uploadsOverride: UploadsClient | null = null;
+export function __setWorkerUploadsClient(c: UploadsClient | null): void { uploadsOverride = c; }
+function uploadsClient(): UploadsClient | null {
+  if (uploadsOverride) return uploadsOverride;
+  const cfg = s3Cfg();
+  return cfg ? workerUploadsClient(cfg) : null;
+}
 
 function store() {
   const cfg = s3Cfg();
@@ -126,20 +154,54 @@ async function cellsOf(orgId: string, name: string) {
 }
 
 /**
- * Every uploaded version of a Worker, newest first, the active one marked; null
- * without object storage. The Workers API and the admin Workers view both read it.
+ * BOUNDED. A listing reads one index object per version and walks every object
+ * under deploy/, and both are files the tenant can write through
+ * /v1/worker-storage: a million tiny versions/<hex>.json made one GET a million
+ * object reads and a million-entry array on the shared control plane, as often
+ * as anyone asked (2026-11-18 review). Past these the answer says truncated,
+ * and concurrent asks for one Worker share one walk.
  */
-export async function workerVersions(orgId: string, name: string) {
+let VERSIONS_LIST_MAX = 5000;
+const DEPLOY_LIST_PAGES_MAX = 50;
+/** Test seam: the version cap, so a test can cross it without writing 5,000 objects. */
+export function __setVersionsListMaxForTests(n: number | null): void { VERSIONS_LIST_MAX = n ?? 5000; }
+type WorkerVersionList = {
+  active: string | null;
+  versions: { version: string; script_name: string | null; bytes: number | null; uploaded_at: string | null; active: boolean }[];
+  truncated?: true;
+};
+const versionsInFlight = new Map<string, Promise<WorkerVersionList | null>>();
+
+/**
+ * Every uploaded version of a Worker (up to VERSIONS_LIST_MAX), newest first,
+ * the active one marked; null without object storage. The Workers API and the
+ * admin Workers view both read it.
+ */
+export function workerVersions(orgId: string, name: string): Promise<WorkerVersionList | null> {
+  const key = `${orgId}/${name}`;
+  const hit = versionsInFlight.get(key);
+  if (hit) return hit;
+  const walk = readWorkerVersions(orgId, name).finally(() => versionsInFlight.delete(key));
+  versionsInFlight.set(key, walk);
+  return walk;
+}
+
+async function readWorkerVersions(orgId: string, name: string): Promise<WorkerVersionList | null> {
   const client = store();
   if (!client) return null;
+  let truncated = false;
   const [cur, firstPage] = await Promise.all([
     readJson(client, root(orgId, name) + 'deploy/current.json'),
     client.list({ prefix: root(orgId, name) + 'versions/', maxKeys: 1000 }),
   ]);
-  const versions: { version: string; script_name: string | null; bytes: number | null; uploaded_at: string | null; active: boolean }[] = [];
+  const versions: WorkerVersionList['versions'] = [];
   let page = firstPage;
   while (true) {
-    const keys = ((page.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => /\/versions\/[0-9a-f]{16}\.json$/.test(k));
+    let keys = ((page.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => /\/versions\/[0-9a-f]{16}\.json$/.test(k));
+    if (versions.length + keys.length > VERSIONS_LIST_MAX) {
+      keys = keys.slice(0, VERSIONS_LIST_MAX - versions.length);
+      truncated = true;
+    }
     for (let i = 0; i < keys.length; i += 32) {
       versions.push(...await Promise.all(keys.slice(i, i + 32).map(async (k) => {
         const version = k.slice(-21, -5);
@@ -150,7 +212,13 @@ export async function workerVersions(orgId: string, name: string) {
     const token = page.isTruncated ? page.nextContinuationToken : undefined;
     if (page.isTruncated && !token) throw new Error('worker version listing is truncated without a continuation token');
     if (!token) break;
+    if (versions.length >= VERSIONS_LIST_MAX) { truncated = true; break; }
     page = await client.list({ prefix: root(orgId, name) + 'versions/', maxKeys: 1000, continuationToken: token });
+  }
+  // The active version is listed whatever the cap: the page activates from here.
+  if (truncated && cur?.version && VERSION.test(String(cur.version)) && !versions.some((v) => v.version === cur.version)) {
+    const idx = await readJson(client, root(orgId, name) + `versions/${cur.version}.json`);
+    if (idx) versions.push({ version: cur.version, script_name: idx.script_name ?? null, bytes: idx.bytes ?? null, uploaded_at: idx.uploaded_at ?? null, active: true });
   }
   // A version celld deployed straight to the bucket (`celld deploy --bucket`,
   // upstream's own deploy, or one from before /v1/worker-storage indexed them)
@@ -158,18 +226,21 @@ export async function workerVersions(orgId: string, name: string) {
   // it the ACTIVE version could be missing from the list (c62-counter on dev).
   const indexed = new Set(versions.map((v) => v.version));
   let token: string | undefined;
+  let pages = 0;
   do {
+    if (pages++ >= DEPLOY_LIST_PAGES_MAX) { truncated = true; break; }
     const p: any = await client.list({ prefix: root(orgId, name) + 'deploy/', maxKeys: 1000, continuationToken: token });
     for (const o of (p.contents ?? []) as { key: string; lastModified?: string | Date }[]) {
       const m = /\/deploy\/([a-z0-9-]+)\/([0-9a-f]{16})\/manifest\.json$/.exec(o.key);
       if (!m || indexed.has(m[2])) continue;
+      if (versions.length >= VERSIONS_LIST_MAX && cur?.version !== m[2]) { truncated = true; continue; }
       indexed.add(m[2]);
       versions.push({ version: m[2], script_name: m[1], bytes: null, uploaded_at: o.lastModified ? new Date(o.lastModified).toISOString() : null, active: cur?.version === m[2] });
     }
     token = p.isTruncated ? p.nextContinuationToken : undefined;
   } while (token);
   versions.sort((a, b) => (b.uploaded_at ?? '').localeCompare(a.uploaded_at ?? '') || a.version.localeCompare(b.version));
-  return { active: (cur?.version as string | undefined) ?? null, versions };
+  return { active: (cur?.version as string | undefined) ?? null, versions, ...(truncated ? { truncated: true as const } : {}) };
 }
 
 export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -199,7 +270,10 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
   // DELETE /:name — `wrangler delete`: the whole folder, which is every version
   // and pointer plus everything its cells wrote (Durable Objects, KV, D1,
-  // queues, R2, node logs — celld keeps all of it under the fleet root).
+  // queues, R2, node logs — celld keeps all of it under the fleet root), and
+  // every unfinished multipart upload in it: their parts are stored and billed
+  // to Platinum but are not objects, so the object loop never saw them
+  // (workerUploads.ts).
   // Refused while any cell, running or stopped, still serves it: it would boot
   // into an empty folder, or write a new one behind the delete.
   .delete('/:name', async (c) => {
@@ -213,17 +287,47 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const prefix = root(auth.orgId, name);
     let deleted = 0;
     let token: string | undefined;
+    let recorded = false;
+    // Stateless storage credentials minted for this Worker die with it
+    // (api/workerStorage.ts grantIsLive). Recorded BEFORE the first object
+    // goes, so one still in use cannot write behind the erase, and only once
+    // there is something to delete, so a 404 records nothing. Unrecorded,
+    // nothing is deleted: a delete those credentials could undo is not one.
+    const markDeleted = async () => {
+      if (recorded) return;
+      await recordWorkerDeletion(auth.orgId, name, { keepMs: CREDENTIAL_TTL_MAX_S * 1000 });
+      recorded = true;
+    };
     do {
       const page: any = await client.list({ prefix, maxKeys: 1000, continuationToken: token });
       const keys = ((page?.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => k.startsWith(prefix));
+      if (keys.length) {
+        try { await markDeleted(); }
+        catch (e: any) {
+          console.warn(`[workers] delete ${auth.orgId}/${name}: recording the deletion failed, deleted ${deleted} object(s) so far: ${e?.message ?? e}`);
+          return c.json({ error: 'could not record the deletion; retry the delete', code: 'delete_not_recorded', deleted_objects: deleted }, 503);
+        }
+      }
       for (let i = 0; i < keys.length; i += 32) await Promise.all(keys.slice(i, i + 32).map((k) => client.delete(k)));
       deleted += keys.length;
       token = page?.isTruncated ? page?.nextContinuationToken : undefined;
     } while (token);
-    if (deleted === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
+    // Every upload goes, whatever its age. A failed abort is left to the
+    // meter's pass, which aborts what is older than seven days.
+    const up = uploadsClient();
+    const sw = up ? await sweepUploads(up, prefix, Infinity, (k) => k.startsWith(prefix) ? name : null).catch((e: any) => {
+      console.warn(`[workers] delete ${auth.orgId}/${name}: listing unfinished uploads failed, left to the meter: ${e?.message ?? e}`);
+      return null;
+    }) : null;
+    const aborted = sw?.aborted ?? 0;
+    // A folder that held only unfinished uploads: nothing was readable, so the
+    // record can come after; it still revokes the credential that started them.
+    if (aborted > 0 && !recorded) await markDeleted().catch((e: any) => console.warn(`[workers] delete ${auth.orgId}/${name}: recording the deletion failed: ${e?.message ?? e}`));
+    if (sw?.failed) console.warn(`[workers] delete ${auth.orgId}/${name}: ${sw.failed} unfinished upload(s) not aborted`);
+    if (deleted === 0 && aborted === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
     forgetWorkerList(auth.orgId);
-    await audit(c, 'worker.delete', { resourceType: 'worker', resourceId: name, metadata: { objects: deleted } });
-    return c.json({ name, deleted_objects: deleted });
+    await audit(c, 'worker.delete', { resourceType: 'worker', resourceId: name, metadata: { objects: deleted, aborted_uploads: aborted } });
+    return c.json({ name, deleted_objects: deleted, aborted_uploads: aborted });
   })
   // GET /:name/versions — every uploaded version, newest first, with the active
   // one marked. The Workers page activates from this list; until it existed the
@@ -235,7 +339,7 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [v, cells] = await Promise.all([workerVersions(auth.orgId, name), cellsOf(auth.orgId, name)]);
     if (!v) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
     if (v.versions.length === 0 && !v.active && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
-    return c.json({ name, active: v.active, versions: v.versions });
+    return c.json({ name, active: v.active, versions: v.versions, ...(v.truncated ? { truncated: true } : {}) });
   })
   .post('/:name/versions', async (c) => {
     const auth = c.get('auth');
@@ -247,9 +351,18 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (Number.isFinite(declared) && declared > MAX_BUNDLE_BYTES + MAX_MANIFEST_BYTES) {
       return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
     }
-    const body = await c.req.parseBody();
-    const bundle = body['bundle'];
-    const manifestRaw = body['manifest'];
+    // Read no further than the caps allow: the Content-Length check above
+    // does not see a chunked body, which parseBody buffered to Bun's 128 MiB.
+    let raw: Uint8Array;
+    try {
+      raw = await readBytesCapped(c.req.raw, MAX_BUNDLE_BYTES + MAX_MANIFEST_BYTES);
+    } catch (e) {
+      if (e instanceof JsonBodyTooLargeError) return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
+      throw e;
+    }
+    const form = await new Response(raw, { headers: { 'content-type': c.req.header('content-type') ?? '' } }).formData().catch(() => null);
+    const bundle = form?.get('bundle');
+    const manifestRaw = form?.get('manifest');
     if (!(bundle instanceof Blob)) return c.json({ error: 'multipart field "bundle" (the built module) is required', code: 'bad_request' }, 400);
     if (bundle.size > MAX_BUNDLE_BYTES) return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
     const manifestText = manifestRaw instanceof Blob ? await manifestRaw.text() : typeof manifestRaw === 'string' ? manifestRaw : '';
@@ -311,6 +424,10 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const idx = await readJson(client, root(auth.orgId, name) + `versions/${version}.json`);
     if (!idx?.script_name) return c.json({ error: `no such version ${version} for worker ${name}`, code: 'not_found' }, 404);
     const script = String(idx.script_name);
+    // The index is a file the tenant can write through /v1/worker-storage, and the
+    // name becomes part of three keys below (one written): hold it to the rule an
+    // upload is held to, so it can never carry `/` or `..`. 2026-11-18 review.
+    if (!NAME.test(script)) return c.json({ error: `version ${version} names script ${JSON.stringify(script.slice(0, 80))}, which is not 1-63 of [a-z0-9-]`, code: 'bad_request' }, 400);
     const target = await readJson(client, root(auth.orgId, name) + `deploy/${script}/${version}/manifest.json`);
     if (!target) return c.json({ error: `version ${version} has no manifest`, code: 'not_found' }, 404);
     // QUEUE CONSUMERS MOVE WITH THE VERSION. celld refuses to load a deployment
@@ -359,6 +476,18 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const name = c.req.param('name');
     if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    // Not through an OAuth grant. Such a credential carried apiKeyId
+    // `oauth:<client>`, which the worker-storage gateway looks up as an API key,
+    // never finds, and refuses: it was dead on arrival (2026-11-15 abuse audit).
+    // Making it live would open a worse hole: revoking the app could not reach
+    // a credential that only names the client, and it lives up to 12 h. Refused
+    // here, by name, so the app is told instead of handed something that fails.
+    if (auth.oauth || (auth.apiKeyId ?? '').startsWith('oauth:')) {
+      return c.json({
+        error: 'Worker storage credentials cannot be minted through an OAuth grant: revoking the app could not reach them. Use an API key or the dashboard.',
+        code: 'oauth_storage_credential',
+      }, 403);
+    }
     if (!s3Cfg()) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
     const body = z.object({ ttl_seconds: z.number().int().min(60).max(CREDENTIAL_TTL_MAX_S).optional() })
       .safeParse(await c.req.json().catch(() => ({})));

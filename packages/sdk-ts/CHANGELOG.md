@@ -1,6 +1,21 @@
 # @platinum-dev/sdk changelog
 
-## Unreleased
+## 0.10.1
+
+### Fixed
+- The npm page linked only to the source repository, which is private, so the link returned 404 for every visitor and the
+  page had no link to the docs. `homepage` now points at platinum.dev/docs/sdk/typescript, and the README links to platinum.dev.
+- The README gave the default API URL as `http://127.0.0.1:3000`; the client defaults to
+  `https://api.platinum.dev`. Its method table now lists `browsers`, `volumes`, `secrets` and `sandbox.events`.
+
+## 0.10.0
+
+### Added
+- `client.browsers`: `create`, `list`, `get`, `pause`, `resume`, `cdpUrl` (`{ ttlSeconds, rotate }`)
+  and `delete`. A browser is headless Chromium with a persistent profile; connect Playwright or
+  Puppeteer to its `cdp_url`, which is a credential.
+- `sandbox.events({ limit, before })` pages the sandbox's event timeline (failed starts,
+  retries, disk pressure), newest first.
 
 ### Changed
 - The client retries a request the server refused before doing any work or asked to be

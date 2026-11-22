@@ -55,7 +55,7 @@ const sbx = await client.sandboxes.create(
     template: "pt-base",              // or image: <Template> for an inline build
     auto_stop_minutes: 15,           // lifecycle timers; 0 disables one
     auto_delete_days: 30,
-    region: "fr-par",
+    region: "eu-west",
     runtime: "microvm",              // see ../runtimes.md
     cpu: 2,
     ram_mb: 2048,
@@ -102,7 +102,7 @@ const p = await sbx.process.start({ cmd: ["npm", "run", "dev"], cwd: "/app" });
 
 for await (const ev of p.stream()) {
   if (ev.type === "stdout") process.stdout.write(ev.text);
-  if (ev.type === "exit") break;
+  if (ev.type === "stdout" && /ready/i.test(ev.text)) break;   // the server is up
 }
 
 await p.signal("SIGTERM");
@@ -118,7 +118,7 @@ See [managed processes](../processes.md) for when to use this API and the
 
 ## Work with files
 
-Keep `write` bodies under 16 MiB. For bulk data, fetch it inside the guest with `exec`, or use a [volume](#volumes).
+One `write` body is at most 100 MiB through `api.platinum.dev` (the edge refuses a larger body with an HTML `413`); the API's own limit, 128 MiB less 4 KiB, gets `413 payload_too_large` with `max_bytes`. Either way nothing is written. For bulk data, fetch it inside the guest with `exec`, or use a [volume](#volumes).
 
 ```ts
 await sbx.files.write("/app/config.json", JSON.stringify({ debug: true }));
@@ -219,6 +219,7 @@ console.log(r.commit_id, r.overwritten);
 | `client.volumes` | |
 |---|---|
 | `open(name)` / `create(name)` | Get or create; create only (`VolumeExistsError` when taken) |
+| `create(name, { source })` / `testSource(source)` | Start from a bucket ([Connect your own bucket](../volumes.md#connect-your-own-bucket)); test a bucket's keys first |
 | `get(nameOrId)` | A `Volume` handle |
 | `list({ limit?, before?, includeTemporary? })` | Await for one page `{ volumes, nextCursor }`, or `for await` every volume |
 | `rename(oldName, newName)` / `delete(nameOrId, { missingOk? })` | Rename, or delete (refused while mounted) |
@@ -238,6 +239,7 @@ console.log(r.commit_id, r.overwritten);
 | `subdir(path)` / `readOnly()` / `optional()` | Mount specs for `volumes` and `attach`; `optional()` sends `required: false` ([Optional mounts](../volumes.md#optional-mounts)) |
 | `mounts()` / `refresh()` / `rename(name)` / `delete()` | Live mounts, re-read, rename, delete |
 | `health({ probe? })` | Why the volume is stuck: `status`, `reason`, `reasons` |
+| `source()` / `connectSource(source)` / `testSource()` / `syncSource(direction?)` / `sourceRuns()` / `disconnectSource()` | The connected bucket: show, connect, test, sync (`import` or `export`), runs, disconnect |
 
 | `sbx.volumes` | |
 |---|---|
@@ -245,6 +247,26 @@ console.log(r.commit_id, r.overwritten);
 | `get(path).commit()` | Commit now, durable on return (`ReadOnlyMountError` on a read-only mount) |
 | `get(path).pull()` | Commit, then switch to the latest version (`VolumeBusyError` with `holders` while files are open) |
 | `get(path).info()` | Mount state and uncommitted bytes |
+
+## Browsers
+
+`client.browsers` manages headless Chromium browsers with persistent profiles. `create` and `resume` wait until CDP is ready, so they allow up to 260 seconds, or the client timeout if that is longer. Return values keep the wire's snake_case fields. See [browsers](../browsers.md).
+
+```ts
+const browser = await client.browsers.create({ name: "checkout-bot", idempotencyKey: "checkout-bot-1" });
+const pw = await chromium.connectOverCDP(browser.cdp_url);
+```
+
+| `client.browsers` | |
+|---|---|
+| `create({ name?, idle_timeout_minutes?, region?, profile_id?, idempotencyKey? })` | Create a browser, signed in from a saved profile when `profile_id` is given; returns it with `cdp_url` and `cdp_url_expires_at` |
+| `list({ limit?, offset? })` / `get(id)` | One page `{ rows, total, has_more }` / one browser; neither returns a CDP URL |
+| `pause(id)` / `resume(id)` | Pause (closes every CDP connection) / resume with a fresh `cdp_url` |
+| `cdpUrl(id, { ttlSeconds?, rotate? })` | Mint `{ cdp_url, expires_at }`; `rotate` invalidates every earlier URL |
+| `delete(id)` | Delete the browser and its profile permanently |
+| `saveProfile(id, profileId)` | Overwrite a saved profile with this running browser's cookies and localStorage |
+| `profiles.create(name)` / `profiles.list({ limit?, offset? })` / `profiles.get(id)` / `profiles.delete(id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values |
+| `profiles.upload(id, state)` / `profiles.download(id)` | Replace or read the state as Playwright `storageState` JSON |
 
 ## Templates
 
@@ -320,7 +342,7 @@ The allowlist is the security boundary: a sandbox can spend the credential again
 
 ## Handle errors
 
-Everything the SDK throws extends `PlatinumError`. It carries `.status`, `.code` (the API's machine-readable code), and `.body`. The SDK does not retry, so handle `RateLimitError` yourself. Branch on the subclass:
+Everything the SDK throws extends `PlatinumError`. It carries `.status`, `.code` (the API's machine-readable code), and `.body`. The SDK retries a `429` or `503` (and a `502` or `504` on a GET or DELETE) up to 3 times with backoff, honoring `Retry-After`; `new Platinum({ retries: 0 })` turns that off. A `RateLimitError` means those retries ran out. Branch on the subclass:
 
 ```ts
 import { NotFoundError, ConflictError, RateLimitError } from "@platinum-dev/sdk";

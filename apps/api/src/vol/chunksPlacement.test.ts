@@ -2,8 +2,9 @@
 // mounts only on a host that reads chunked blocks, and its mounts are told
 // the format and get no write-behind.
 import { describe, expect, test } from 'bun:test';
-import { explicitCommitMount, hostChunkV, hostMeetsVol, mountPlacement, mountPolicy, volHostRefusal, volMountPayload, VOL_CHUNK_READ_V } from './mounts';
+import { explicitCommitMount, hostChunkV, hostMeetsVol, mountPlacement, mountPlacementForRows, mountPolicy, SHAREDFS_HOST_V, volMountPayload, VOL_CHUNK_READ_V } from './mounts';
 import { ChunkClaimBody, ChunkStoredBody } from './chunks';
+import { capacityShortfall, noCapacityMessage } from '../scheduler';
 
 const vol = (volFormat: number | null, fp = 'f'.repeat(64)) => ({ vol: { storageConfigFingerprint: fp, volFormat } as any });
 const host = (volChunkV?: number, volV = 9) => ({ volV, volConfigFingerprint: 'f'.repeat(64), metadata: volChunkV === undefined ? {} : { volChunkV } });
@@ -13,6 +14,12 @@ describe('format 2 placement', () => {
     expect(mountPlacement([vol(1), vol(null)])).toEqual({ minVolV: 1, volFingerprint: 'f'.repeat(64) });
     expect(mountPlacement([vol(1), vol(2)])).toEqual({ minVolV: 1, volFingerprint: 'f'.repeat(64), minVolChunkV: VOL_CHUNK_READ_V });
     expect(mountPlacement([])).toEqual({ minVolV: 0, volFingerprint: null });
+  });
+
+  test('a shared volume has no object store: it mounts beside block volumes of any', () => {
+    const sfs = { vol: { fsType: 'sharedfs', storageConfigFingerprint: null, volFormat: null } as any };
+    expect(mountPlacement([vol(1), sfs]).volFingerprint).toBe('f'.repeat(64));
+    expect(() => mountPlacement([vol(1), vol(1, 'e'.repeat(64)), sfs])).toThrow(/different object stores/);
   });
 
   test('hostMeetsVol checks the host\'s volChunkV only when a format 2 volume is mounted', () => {
@@ -28,8 +35,40 @@ describe('format 2 placement', () => {
     expect(hostChunkV(undefined)).toBe(0);
   });
 
-  test('a format 2 volume refuses with the plain capacity message', () => {
-    expect(volHostRefusal()).toBe('no capacity on a host that can mount these volumes');
+  test('volume hosts that exist but are out of RAM refuse as RAM, not as volumes', () => {
+    const excluded = [{ reason: 'volume_host_unsupported' }, { reason: 'ram_allocation_limit' }, { reason: 'ram_allocation_limit' }, { reason: 'cordoned:edge_down' }];
+    expect(capacityShortfall(excluded)).toBe('ram');
+    expect(noCapacityMessage('ram')).toBe('no capacity: no host has enough free memory (RAM) for this sandbox');
+  });
+
+  test('only a region with no host able to mount the volumes refuses as volumes', () => {
+    const excluded = [{ reason: 'volume_host_unsupported' }, { reason: 'pool_dedicated:fast' }];
+    expect(capacityShortfall(excluded)).toBe('volume_hosts');
+    expect(noCapacityMessage('volume_hosts')).toBe('no capacity on a host that can mount these volumes');
+    expect(capacityShortfall([])).toBeNull();
+    expect(noCapacityMessage(null)).toBe('no capacity');
+    // A pinned create was judged on its one host: the message says so.
+    expect(noCapacityMessage('ram', true)).toBe('no capacity: not enough free memory (RAM) on the host this template is pinned to');
+    expect(noCapacityMessage(null, true)).toBe('no capacity');
+  });
+});
+
+describe('shared-volume placement', () => {
+  const sfs = (optional = false) => ({ vol: { storageConfigFingerprint: 'f'.repeat(64), volFormat: 2, fsType: 'sharedfs' } as any, sharedfs: true as const, optional });
+
+  test('a required shared-volume mount needs a host that reports sharedfsV; an optional one does not', () => {
+    expect(mountPlacement([sfs()]).minSharedfsV).toBe(SHAREDFS_HOST_V);
+    expect(mountPlacement([sfs(true)]).minSharedfsV).toBeUndefined();
+    expect(mountPlacement([vol(2)]).minSharedfsV).toBeUndefined();
+    expect(mountPlacementForRows([{ fp: null, format: 2, sfs: true }]).minSharedfsV).toBe(SHAREDFS_HOST_V);
+    expect(mountPlacementForRows([{ fp: null, format: 2, sfs: false }]).minSharedfsV).toBeUndefined();
+  });
+
+  test('hostMeetsVol refuses a host without the shared-volume client for a required mount', () => {
+    const need = mountPlacement([sfs()]);
+    expect(hostMeetsVol(host(1), need)).toBe(false);
+    expect(hostMeetsVol({ ...host(1), metadata: { volChunkV: 1, sharedfsV: 1 } }, need)).toBe(true);
+    expect(hostMeetsVol(host(1), mountPlacement([sfs(true)]))).toBe(true);
   });
 });
 

@@ -52,9 +52,15 @@ export interface PlatinumOptions {
   retries?: number;
 }
 
+/** Browser create and resume wait server-side for the sandbox (up to 120 s)
+ *  and then for CDP (up to 90 s), inside the API's 255 s request cap. The
+ *  client waits past that cap, or longer when its own timeout is longer. */
+const BROWSER_WAIT_MS = 260_000;
+
 /** @deprecated The API ignores `type`; set `auto_stop_minutes`,
  *  `auto_archive_days` and `auto_delete_days` instead. Removed in the next
  *  minor release. */
+
 export type SandboxType = 'persistent' | 'ephemeral';
 export type ExecLang    = 'python' | 'bash' | 'node' | 'sh';
 
@@ -882,6 +888,87 @@ export type WatchEvent =
   | { event: 'ready' | 'heartbeat'; data: string }
   | { event: 'change'; data: { ts: number; type: 'file' | 'dir' | 'link' | 'other'; path: string } };
 
+/** Lifecycle state of a {@link Browser}. */
+export type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
+
+/** A browser: one headless Chromium with its own persistent profile, inside
+ *  its own sandbox. Wire shape (snake_case). */
+export interface Browser {
+  id: string;
+  name: string | null;
+  status: BrowserStatus;
+  sandbox_id: string | null;
+  region: string | null;
+  /** 0 = never auto-pause. */
+  idle_timeout_minutes: number;
+  /** Set when `status` is `failed` or `unresponsive`. */
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** A CDP URL is a credential: it carries a token and expires. */
+export interface BrowserCdpUrl {
+  cdp_url: string;
+  expires_at: string;
+}
+
+/** What `create` and `resume` return: the browser plus a ready CDP URL. */
+export interface BrowserWithCdp extends Browser {
+  cdp_url: string;
+  cdp_url_expires_at: string;
+}
+
+export interface BrowserCreateOptions {
+  name?: string;
+  /** Minutes idle before the browser pauses itself. 0 = never. */
+  idle_timeout_minutes?: number;
+  region?: string;
+  /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
+   *  loaded before the browser is returned. */
+  profile_id?: string;
+  /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+}
+
+export interface BrowserListOptions { limit?: number; offset?: number }
+
+/** A saved profile: a browser's cookies and localStorage under a name. Reads
+ *  carry counts and origins, never the values. */
+export interface BrowserProfile {
+  id: string;
+  name: string;
+  cookie_count: number;
+  /** Origins whose localStorage the profile holds. */
+  origins: string[];
+  /** Size of the stored state JSON. */
+  state_bytes: number;
+  /** Last save or upload; null until the first. */
+  saved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Playwright's storageState JSON: what `context.storageState()` writes and
+ *  `browser.newContext({ storageState })` reads. Cookies and localStorage only. */
+export interface BrowserStorageState {
+  cookies: Array<{
+    name: string; value: string; domain: string; path?: string;
+    /** Unix seconds; -1 = a session cookie. */
+    expires?: number;
+    httpOnly?: boolean; secure?: boolean; sameSite?: 'Strict' | 'Lax' | 'None';
+  }>;
+  origins: Array<{ origin: string; localStorage: Array<{ name: string; value: string }> }>;
+}
+
+export interface BrowserCdpUrlOptions {
+  /** Lifetime of the URL, 60..86400 seconds (server default 3600). */
+  ttlSeconds?: number;
+  /** Invalidate every earlier CDP URL for this browser. Needs a running browser. */
+  rotate?: boolean;
+}
+
 export interface RegionInfo {
   region: string;
   label?: string;
@@ -917,12 +1004,13 @@ export {
   VOLUME_BLOCK_SIZE, VOLUME_MAX_PUT_BYTES,
 } from './volumes.js';
 export type {
-  VolumeData, SyncMode, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
+  VolumeData, SyncMode, VolumeType, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
   VolumeMount, VolumeShareMode, VolumeShareFallback, VolumeDurability, VolumeTag, VolumeLimits, VolumeHealth, VolumeHealthReason, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
   VolumeUploadOptions, VolumeUploadInfo, VolumeFilePage, VolumeWriteData,
   VolumeDiffSide, VolumeDiffChange, VolumeDiffPage, VolumeDiffOptions,
   VolumeOwnLimits, VolumeMountedFolder, VolumeTransfer, VolumeFolderUsage,
+  VolumeSource, VolumeSourceInput, VolumeSourceProvider, VolumeSourceRun,
 } from './volumes.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export type {
@@ -1308,6 +1396,71 @@ export class Platinum {
    *  directly with `vol.files.*`. See `Volume`. */
   readonly volumes = new Volumes(this);
 
+  /** Browsers: headless Chromium with a persistent profile, driven over CDP
+   *  (`chromium.connectOverCDP(cdpUrl)`). Off until the operator enables it;
+   *  every call 404s while it is off. */
+  readonly browsers = {
+    /** POST /v1/browsers — returns once CDP is ready, with a `cdp_url`. */
+    create: async (opts?: BrowserCreateOptions): Promise<BrowserWithCdp> => {
+      const body: Record<string, unknown> = {};
+      if (opts?.name !== undefined) body.name = opts.name;
+      if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
+      if (opts?.region !== undefined) body.region = opts.region;
+      if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
+      return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
+        timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
+        signal: opts?.signal,
+        headers: opts?.idempotencyKey ? { 'idempotency-key': opts.idempotencyKey } : undefined,
+      });
+    },
+    /** GET /v1/browsers — one page; rows carry no `cdp_url`. */
+    list: async (opts?: BrowserListOptions): Promise<{ rows: Browser[]; total: number; has_more: boolean }> =>
+      this.request('GET', '/v1/browsers', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+    get: async (id: string): Promise<Browser> =>
+      this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+    /** POST /v1/browsers/:id/pause — closes every CDP WebSocket. */
+    pause: async (id: string): Promise<Browser> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/pause`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
+    /** POST /v1/browsers/:id/resume — returns once CDP is ready again, with a fresh `cdp_url`. */
+    resume: async (id: string): Promise<BrowserWithCdp> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/resume`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
+    /** DELETE /v1/browsers/:id — deletes the profile permanently. */
+    delete: async (id: string): Promise<{ id: string; status: 'deleted' }> =>
+      this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+    /** POST /v1/browsers/:id/cdp-url — mint a CDP URL. Works while paused
+     *  (connecting then wakes the browser). */
+    cdpUrl: async (id: string, opts?: BrowserCdpUrlOptions): Promise<BrowserCdpUrl> => {
+      const body: Record<string, unknown> = {};
+      if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+      if (opts?.rotate !== undefined) body.rotate = opts.rotate;
+      return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/cdp-url`, body);
+    },
+    /** POST /v1/browsers/:id/save-profile — overwrite the profile with this
+     *  running browser's cookies and localStorage. Answers with counts, not values. */
+    saveProfile: async (id: string, profileId: string): Promise<BrowserProfile> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, { profile_id: profileId }),
+    /** Saved profiles. A profile holds live session cookies: treat it as a credential. */
+    profiles: {
+      /** POST /v1/browsers/profiles — an empty profile; fill it with `saveProfile` or `upload`. */
+      create: async (name: string): Promise<BrowserProfile> =>
+        this.request('POST', '/v1/browsers/profiles', { name }),
+      /** GET /v1/browsers/profiles — one page. */
+      list: async (opts?: BrowserListOptions): Promise<{ rows: BrowserProfile[]; total: number; has_more: boolean }> =>
+        this.request('GET', '/v1/browsers/profiles', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+      get: async (id: string): Promise<BrowserProfile> =>
+        this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
+      /** DELETE /v1/browsers/profiles/:id — browsers started from it keep what they loaded. */
+      delete: async (id: string): Promise<{ id: string; deleted: true }> =>
+        this.request('DELETE', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
+      /** PUT /v1/browsers/profiles/:id/state — replace the state with a storageState (at most 4 MiB). */
+      upload: async (id: string, state: BrowserStorageState): Promise<BrowserProfile> =>
+        this.request('PUT', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/state`, state),
+      /** GET /v1/browsers/profiles/:id/state — the state, ready for `newContext({ storageState })`. */
+      download: async (id: string): Promise<BrowserStorageState> =>
+        this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/state`),
+    },
+  };
+
   readonly templates = {
     list: async (): Promise<Array<{ id: string; name: string; version: string; state: string; defaultCpu?: number; defaultRamMb?: number; defaultDiskGb?: number; region?: string | null }>> =>
       this.request('GET', '/v1/templates'),
@@ -1485,7 +1638,7 @@ export class Platinum {
   };
 
   readonly health = {
-    check: async (): Promise<{ status: string; ts: string }> => this.request('GET', '/health'),
+    check: async (): Promise<{ status: string; ts: string; version?: string; commit?: string | null }> => this.request('GET', '/health'),
   };
 
   /** Identity + role of the current bearer. */

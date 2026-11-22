@@ -21,7 +21,7 @@ const TPL_CACHE_TTL_MS = 5000;
  * busy template, read on every lookup a create missed the cache with and used by
  * nothing on this path (~34 KB/s of billed PlanetScale egress, prod 2026-11-05,
  * [db.egress]). The spec is the same cost on the create itself: 119 KB for a
- * VULCAN runner template, whose cache miss took 75 ms at p50 against 17-29 ms for
+ * CI runner template, whose cache miss took 75 ms at p50 against 17-29 ms for
  * a template with no spec (prod 2026-11-06). Create needs it only to judge a
  * removed celld env name, which reads it for that one case.
  * getTableColumns for the same reason as SANDBOX_LIST_COLUMNS: a new column is
@@ -39,6 +39,22 @@ export function hasFreshTemplateObservation(row: unknown): boolean {
   if (!row || typeof row !== 'object') return false;
   const asked = freshRows.get(row);
   return asked !== undefined && performance.now() - asked < TEMPLATE_OBSERVATION_REUSE_MS;
+}
+
+/**
+ * The platform's own (org_id IS NULL) ready template of this name, or null.
+ * For a managed runner (a cell's pt-celld), where an org's same-named row must
+ * not win the way it does for an ordinary by-name lookup. Uncached: a cell
+ * create is rare and must see a runner swap at once.
+ */
+export async function lookupGlobalReadyTemplate(name: string) {
+  const n = (name ?? '').trim();
+  if (!n) return null;
+  const [row] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
+    .where(sqlExpr`LOWER(name) = LOWER(${n}) AND state = 'ready' AND org_id IS NULL`)
+    .orderBy(sqlExpr`created_at DESC`)
+    .limit(1);
+  return row ?? null;
 }
 
 export async function lookupTemplate(key: string, auth: AuthCtx) {

@@ -58,24 +58,36 @@ The client starts `pt mcp start` from this entry. The server reads your keychain
 
 ### Tools and permissions
 
-Tools register in four groups. The server never registers a tool outside the granted set, so the model never sees it. A fresh setup grants `read,exec,write` (11 tools).
+Tools register in four groups. The server never registers a tool outside the granted set, so the model never sees it. A fresh setup grants `read,exec,write` (39 tools).
 
 | Group | Default grant | Tools |
 |---|---|---|
-| **read** | yes | list sandboxes and templates; read, list, search, and stat files |
-| **exec** | yes | `run_command` (shell) and `run_code` (python / node / bash / sh) |
-| **write** | yes | write files, make directories, delete paths |
-| **manage** | no | create and delete sandboxes, expose ports, set egress policy |
+| **read** | yes | `sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`, `secret_list`, `secret_get`, `sandbox_secrets_list`, `volume_list`, `volume_ls`, `volume_read`, `volume_history`, `browser_list`, `browser_get` |
+| **exec** | yes | `run_command` (shell), `run_code` (python / node / bash / sh), and the browser page tools: `browser_navigate`, `browser_read_page`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`, `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume` |
+| **write** | yes | `fs_write`, `fs_mkdir`, `fs_delete`, `volume_write`, `volume_remove`, `volume_move`, `sandbox_volume_commit`, `sandbox_volume_pull` |
+| **manage** | no | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork`, `browser_create`, `browser_delete` |
 
 Tune the grant on the `pt mcp start` line:
 
 - `--permissions read,exec,write,manage` picks the groups (env: `PT_MCP_PERMISSIONS`).
 - `--readonly` registers only the read tools.
-- `--confine-sandbox <id>` locks every tool to one sandbox. The server refuses a foreign id and drops create and delete.
+- `--confine-sandbox <id>` locks every tool to one sandbox. The server refuses a foreign id and drops create and delete. It also drops the volume and browser tools.
 
 `sandbox_id` is optional on every file and exec tool. Omit it, and the server reuses or creates a small default sandbox. A read never creates one. Every result names the sandbox it ran on.
 
-The default `pt-base` template contains only busybox: no Python, Node, or git. For `run_code`, use `template_list` and `sandbox_create` to select a template with a runtime. See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), and [Networking](networking.md) for what each tool does.
+The default `pt-base` template is Debian with Python 3.12 and pip, and no Node or git. `run_code` runs Python, bash and sh there. For Node, install it with `apt-get` or select a template with `template_list` and `sandbox_create`. See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), and [Networking](networking.md) for what each tool does.
+
+### Drive a browser
+
+When [browsers](browsers.md) are on, an agent can create a browser and drive it without writing CDP or Playwright code. Grant `manage` so it can create and delete one:
+
+1. `browser_create` returns a browser id. The browser bills until it is paused or deleted. The tool sets `idle_timeout_minutes` to 15 unless you pass another value.
+2. `browser_navigate` opens a URL and reports the final URL, the title, and the HTTP status.
+3. `browser_read_page` returns the visible text, the links, or the HTML, in pages of up to 50 KB. `browser_screenshot` returns a JPEG of at most 1 MB.
+4. `browser_click`, `browser_type`, and `browser_press_key` send real mouse and keyboard events. `browser_evaluate` runs JavaScript in the page.
+5. `browser_pause` stops billing. `browser_delete` removes the browser and its profile.
+
+The tools never show a CDP URL. The server mints a short-lived URL when it needs one. It keeps the connection for the session, and reconnects after a drop or when the URL expires. A page tool wakes a paused browser. When browsers are off, every browser tool returns one message that says so.
 
 ## Install the agent skill
 
@@ -96,19 +108,16 @@ cp <repo>/skills/platinum/SKILL.md .claude/skills/platinum/
 
 ## Automated HTTP clients
 
-Platinum advertises `/automation.md` through `X-Automation-Policy`, the docs
-pages, and model-readable discovery documents. Identify your software in
-`User-Agent`; include a public operator email or contact URL only when
-authorized to disclose it:
+Automated clients MUST include an operator contact email in `User-Agent` on every
+request. Platinum publishes this requirement through `X-Automation-Policy`, the
+docs, and model-readable discovery documents. The full policy is at `/automation.md`.
 
 ```http
-User-Agent: ExampleBot/1.0 (contact: https://example.com/bot)
+User-Agent: ExampleBot/1.0 (contact: operator@example.com)
 ```
 
-An explicitly authorized public address such as `operator@example.com` is also
-suitable. If none is available, omit the contact. Access never depends on
-providing one. Do not look up, infer, or disclose a private account email,
-credentials, or identity from session data to comply.
+Requests without an operator contact email do not comply with this policy.
+Never include credentials, tokens, or private account data in the header.
 
 The control plane records complete header values from all client types before
 authentication, including rejected requests and proxy traffic. The website
@@ -147,4 +156,6 @@ write-error, drop, and buffer counters without raw header values.
 
 - [Webhooks](webhooks.md) — `sandbox.created`, `sandbox.state_updated`, and `sandbox.deleted` drive your agent's state machine. Stops arrive as `sandbox.state_updated`; there is no `sandbox.stopped` event.
 - [Snapshots](snapshots.md) — fork is the agent primitive: snapshot plus clone in one call.
+- [A sandbox for reinforcement learning](/blog/rl-environments-fork) — one snapshot, a fresh clone per rollout, measured.
 - [Templates](templates.md) — build templates with runtimes for `run_code`.
+- [Run Claude Code in a cloud sandbox](claude-code.md) and [Run Codex in a cloud sandbox](codex.md) — one coding agent per task, each in its own microVM, with the API key held outside it.

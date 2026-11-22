@@ -47,7 +47,7 @@ export const ROOT_MOUNT_PATH = '/';
 /** How long a create waits for a seed that is being built before it answers 503. */
 const SEED_WAIT_MS = 60_000;
 
-export type RootVolumeOpt = true | { volume: string; deleteWithSandbox?: boolean };
+type RootVolumeOpt = true | { volume: string; deleteWithSandbox?: boolean };
 
 /**
  * Parse the create option: `true` (a new volume from the template, deleted
@@ -89,14 +89,14 @@ const seedStateKey = (fp: string, key: string) => `${SEED_PREFIX}${fp}.${key}`;
  * it again. Prod 2026-11-05: 1,098 seeds of 894 templates, ~1.4 TB of blocks
  * under _platform, built by every template build for two live root volumes.
  */
-export const seedIdleMs = (): number => Math.max(1, cfgNumber(K.VOL_ROOT_SEED_IDLE_DAYS) || 7) * DAY;
+const seedIdleMs = (): number => Math.max(1, cfgNumber(K.VOL_ROOT_SEED_IDLE_DAYS) || 7) * DAY;
 /**
  * How long a retired seed keeps its image.json and index.bin: the block
  * sweep's trash window. A create that read the seed's row before it was
  * retired copies them seconds later and is a volume, walked by every _platform
  * sweep, long before they go; the _platform sweep roots every seed dir there is.
  */
-export const seedGraceMs = (): number => Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
+const seedGraceMs = (): number => Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
 /**
  * Whether a seed is retired in two steps (marked, then its files a grace
  * period later): under the lazy policy, and whenever the _platform sweep runs,
@@ -329,7 +329,7 @@ async function volumeMountCount(volumeId: string, ex: Tx = db): Promise<number> 
   return Number(r?.n ?? 0);
 }
 
-export type PreparedRootMount = PreparedMount & { ownedRoot: boolean };
+type PreparedRootMount = PreparedMount & { ownedRoot: boolean };
 
 /** The prepared root mount of a create: a new volume from the template, or an existing volume nobody mounts. */
 export async function prepareRootMount(orgId: string, opt: RootVolumeOpt, tpl: TemplateLike, diskGb: number, author: Author): Promise<PreparedRootMount> {
@@ -370,7 +370,7 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   // so the same refusal wins; a refusal throws, and the caller's rollback undoes
   // the ownership writes queued behind the checks. Prod 2026-10-30: this was
   // 6-7 round trips in a row inside every create with a mount (w_single_writer
-  // p50 67 ms on VULCAN's creates, 84 ms on Kortix's). Each statement is
+  // p50 67 ms on the CI runners' creates, 84 ms on Kortix's). Each statement is
   // started once (startQuery): a drizzle query awaited after its .catch() ran
   // again, alone, so every check and lock went out two or three times and the
   // batch still cost 8 round trips for a root volume and two mounts.
@@ -537,10 +537,6 @@ export async function isRootSandbox(sandboxId: string, ex: Tx = db): Promise<boo
   return rows.length > 0;
 }
 
-/** The refusal for a lifecycle operation that has no meaning for a root-volume sandbox. */
-export function rootVolumeRefusal(op: string, hint: string): VolConflict {
-  return new VolConflict(409, 'root_volume', `${op} is not available for a sandbox whose root disk is a volume: ${hint}`);
-}
 
 // ── a root disk whose last session could not be saved ─────────────────────
 //
@@ -564,7 +560,7 @@ export function rootVolumeRefusal(op: string, hint: string): VolConflict {
 
 /** The refusal of a start whose last session's writes could not be saved
  *  because the folder tree is too large to index; null for any other row. */
-export function unsavedRootRefusal(row: {
+function unsavedRootRefusal(row: {
   state: string; error: string | null; hostId: string | null; dirtyBytes: number | null;
   lastCommitAt: Date | null; lastCommitId: string | null;
 }): VolConflict | null {
@@ -585,7 +581,7 @@ export function unsavedRootRefusal(row: {
 export const STRANDED_ROOT_GRACE_MS = 2 * 60_000;
 
 /** volume.status as the host answers it (hosts/host-agent vol_attach.go). */
-export type HostMountStatus = {
+type HostMountStatus = {
   known: boolean; closed?: boolean; clean?: boolean; unflushed?: boolean; generation?: number;
   dirtyBytes?: number; lastError?: string; onDisk?: string[] | null;
 };
@@ -606,7 +602,7 @@ async function askHostMountStatus(hostId: string, mountId: string, waitMs: numbe
  * row is parked; 'held': the host still holds it; 'unknown': no answer;
  * 'skipped': nothing to settle.
  */
-export type SettleOpts = { now?: number; waitMs?: number; ask?: (hostId: string, mountId: string) => Promise<HostMountStatus | null> };
+type SettleOpts = { now?: number; waitMs?: number; ask?: (hostId: string, mountId: string) => Promise<HostMountStatus | null> };
 
 export async function settleStrandedRootMount(sandboxId: string, opts: SettleOpts = {}): Promise<'released' | 'held' | 'unknown' | 'skipped'> {
   return settleStrandedMount(sandboxId, await sandboxRootMount(sandboxId), 'root-volume', opts);
@@ -626,7 +622,7 @@ export async function settleStrandedExclusiveMounts(sandboxId: string, opts: Set
 }
 
 /** A host silent this long is gone for a settle: its mounts are released without its answer. */
-export const LOST_HOST_RELEASE_MS = 10 * 60_000;
+const LOST_HOST_RELEASE_MS = 10 * 60_000;
 
 /**
  * Why a mount may be released without its host's word: its sandbox's restart
@@ -635,7 +631,7 @@ export const LOST_HOST_RELEASE_MS = 10 * 60_000;
  * the start opens next fences any later commit from that host, and what it
  * had not saved is reported lost, never silently merged.
  */
-export function fencedRelease(f: { restartFenced: boolean; hostState: string | null; hostLastHeartbeat: Date | null }, now = Date.now()):
+function fencedRelease(f: { restartFenced: boolean; hostState: string | null; hostLastHeartbeat: Date | null }, now = Date.now()):
   null | 'fenced' | 'host_lost' {
   // A dead host is never asked (the ask would only wait out its timeout).
   const silent = !f.hostLastHeartbeat || now - f.hostLastHeartbeat.getTime() > LOST_HOST_RELEASE_MS;
@@ -786,6 +782,121 @@ export async function repointExclusiveMounts(tx: Tx, sandboxId: string, hostId: 
   return pre.length;
 }
 
+// ── an exclusive mount of a sandbox that boots from its template ──────────
+//
+// A sandbox with no root volume may mount one volume exclusively too (its
+// work volume). It is fenced like any single writer (commits.ts
+// assertRootWriter), but its boots are not a root-volume start's cold boot of
+// the head:
+//  - /start and /resume resume its memory image. The host reopens the
+//    generation the stop saved, at the commit its final save landed
+//    (host-agent vol_attach.go volPrepareForRestore), and reports that
+//    generation back (mounts.ts reportMount). That device is the writer again
+//    only while the head is still that final save. Nothing else moves the
+//    head of a live exclusive mount (the restore of such a volume is refused,
+//    assertRootRestorable; merges park), but a fast-ack rewind can, and such a
+//    resume would have every save refused: the start is refused instead.
+//  - A memory image from another time (a snapshot restore, a backup restore,
+//    a clone) holds the volume as it was then: never paired with it.
+//  - A cold boot (resize) opens the next generation at head, as a root-volume
+//    start does.
+// Every one of them waits, or is refused, while the last session's device or
+// writes are still held, exactly as repointExclusiveMounts does. The boot
+// checks under the rows' locks (mounts.ts volMountsForCommand); the routes
+// check first (awaitExclusiveResume), before anything is reserved, and wait
+// for a stop's close as a root-volume start does.
+
+/** Boot ops that restore a memory image other than the sandbox's own last stop. */
+const FOREIGN_MEMORY_BOOT_OPS = new Set(['sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.clone']);
+
+/** The refusal of a lifecycle operation that would pair a memory image with a volume mounted exclusively. */
+export function exclusiveMountRefusal(op: string, hint: string, extra: Record<string, unknown> = {}): VolConflict {
+  return new VolConflict(409, 'exclusive_volume', `${op} is not available for a sandbox that mounts a volume exclusively: ${hint}`, extra);
+}
+
+/**
+ * Why a boot (`op`, on `hostId`) of a sandbox without a root volume must not
+ * open this exclusive mount now, or null. `headCommitId` is its volume's head.
+ * A cold boot's own pending row (sandbox.create) is not asked.
+ */
+export function exclusiveBootRefusal(row: {
+  id: string; mountPath: string; state: string; error: string | null; hostId: string | null; dirtyBytes: number | null; baseCommitId: string | null;
+}, headCommitId: string | null | undefined, op: string, hostId: string | null): VolConflict | null {
+  const extra = { mount_id: row.id, mount_path: row.mountPath, host_id: row.hostId };
+  if (FOREIGN_MEMORY_BOOT_OPS.has(op)) {
+    return exclusiveMountRefusal(op, `its memory image holds ${row.mountPath} as it was when the image was taken, and only the last session may write the volume`, extra);
+  }
+  if (['mounted', 'unflushed', 'unmounting'].includes(row.state) && row.error?.startsWith('tree_too_large')) {
+    return new VolConflict(409, 'exclusive_volume_unsaved',
+      `the last session's changes to ${row.mountPath} (${(Number(row.dirtyBytes ?? 0) / 1e9).toFixed(1)} GB) could not be saved yet; ` +
+      `they are kept on host ${row.hostId ?? 'unknown'} and the save keeps retrying; the sandbox starts once they are saved`,
+      { ...extra, retry_after: 60, dirty_bytes: Number(row.dirtyBytes ?? 0), detail: row.error });
+  }
+  // On its own host an unflushed generation is reopened, overlays and all.
+  if (row.state === 'unflushed' && row.hostId !== hostId) {
+    return new VolConflict(409, 'exclusive_volume_flushing', `the last session's writes to ${row.mountPath} are still being saved on host ${row.hostId ?? 'unknown'}; retry shortly`,
+      { ...extra, retry_after: 5, dirty_bytes: Number(row.dirtyBytes ?? 0) });
+  }
+  if ((DEVICE_HELD_STATES as readonly string[]).includes(row.state)) {
+    return new VolConflict(409, 'exclusive_volume_busy', `the last session of this sandbox still holds ${row.mountPath}; retry shortly`, { ...extra, retry_after: 5 });
+  }
+  if (op === 'sandbox.start' && headCommitId && row.baseCommitId !== headCommitId) {
+    return new VolConflict(409, 'exclusive_volume_moved',
+      `the volume at ${row.mountPath} moved past the last save of this sandbox (${row.baseCommitId ?? 'none'}, head ${headCommitId}) while it was stopped; ` +
+      `its memory image holds the older files and could never save again. Delete the sandbox and create a new one on the volume`,
+      { ...extra, base_commit_id: row.baseCommitId, head_commit_id: headCommitId });
+  }
+  return null;
+}
+
+/** How long a start waits for the last session to let go of an exclusive mount (a root-volume start waits as long). */
+export const EXCLUSIVE_START_WAIT_MS = 15_000;
+
+/**
+ * Before a /start or /resume of a sandbox without a root volume reserves
+ * anything: wait while its exclusive mounts are still held by the last session
+ * (settling one a lost close left busy, once, as a root-volume start does),
+ * and throw the refusal when they are not free in time or never will be.
+ * `hostId` is the host the sandbox resumes on, as far as is known: an
+ * unflushed mount reopens there. A no-op for a sandbox with none.
+ */
+export async function awaitExclusiveResume(sandboxId: string, hostId: string | null, opts: { waitMs?: number; pollMs?: number; settle?: SettleOpts } = {}): Promise<void> {
+  const by = Date.now() + (opts.waitMs ?? EXCLUSIVE_START_WAIT_MS);
+  let settled = false;
+  for (;;) {
+    const rows = await db.execute(sql`
+      SELECT m.id, m.mount_path, m.state, m.error, m.host_id, m.dirty_bytes, m.base_commit_id, v.head_commit_id, v.deleted_at
+        FROM volume_mounts m JOIN volumes v ON v.id = m.volume_id
+       WHERE m.sandbox_id = ${sandboxId} AND m.exclusive AND m.unmounted_at IS NULL AND m.mount_path <> ${ROOT_MOUNT_PATH}
+       ORDER BY m.volume_id`) as Array<{ id: string; mount_path: string; state: string; error: string | null; host_id: string | null;
+        dirty_bytes: string | number | null; base_commit_id: string | null; head_commit_id: string | null; deleted_at: Date | null }>;
+    let refusal: VolConflict | null = null;
+    for (const r of rows) {
+      if (r.deleted_at) {
+        refusal = new VolConflict(409, 'volume_deleted', `the volume mounted at ${r.mount_path} was deleted`, { mount_id: r.id, mount_path: r.mount_path });
+        break;
+      }
+      refusal = exclusiveBootRefusal({ id: r.id, mountPath: r.mount_path, state: r.state, error: r.error, hostId: r.host_id,
+        dirtyBytes: r.dirty_bytes == null ? null : Number(r.dirty_bytes), baseCommitId: r.base_commit_id }, r.head_commit_id, 'sandbox.start', hostId);
+      if (refusal) break;
+    }
+    if (!refusal) return;
+    if (!settled && ['exclusive_volume_busy', 'exclusive_volume_flushing', 'exclusive_volume_unsaved'].includes(refusal.code)) {
+      settled = true;
+      if (await settleStrandedExclusiveMounts(sandboxId, opts.settle) === 'released') continue;
+    }
+    if (!['exclusive_volume_busy', 'exclusive_volume_flushing'].includes(refusal.code) || Date.now() >= by) throw refusal;
+    await new Promise((r) => setTimeout(r, opts.pollMs ?? 500));
+  }
+}
+
+/** A live exclusive mount of a sandbox, if any (not its root disk). */
+export async function liveExclusiveMount(sandboxId: string, ex: Tx = db): Promise<{ id: string; mountPath: string; volumeId: string } | null> {
+  const [m] = await ex.select({ id: volumeMounts.id, mountPath: volumeMounts.mountPath, volumeId: volumeMounts.volumeId }).from(volumeMounts)
+    .where(and(eq(volumeMounts.sandboxId, sandboxId), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt))).limit(1);
+  return m ?? null;
+}
+
 // ── a fork behind a stop ──────────────────────────────────────────────────
 //
 // A stop answers once the VM is down; the final commit of its root disk (or
@@ -800,7 +911,7 @@ export async function repointExclusiveMounts(tx: Tx, sandboxId: string, hostId: 
 /** Sandbox states in which a single-writer mount's writer is leaving or gone. */
 const WRITER_LEAVING_STATES = ['stopping', 'stopped', 'paused', 'archiving', 'archived', 'failed-start', 'deleting', 'deleted'];
 
-export type WriterSettle = 'settled' | 'closing' | 'flushing';
+type WriterSettle = 'settled' | 'closing' | 'flushing';
 
 /**
  * Where the single writer (root disk or exclusive mount) of a volume stands
@@ -831,7 +942,7 @@ export async function singleWriterState(volumeId: string): Promise<WriterSettle>
 }
 
 /** How long a fork at head waits for a stopped writer's last save (a start waits as long). */
-export const FORK_SETTLE_WAIT_MS = 15_000;
+const FORK_SETTLE_WAIT_MS = 15_000;
 
 /**
  * Wait until a fork at `head` of this volume sees everything its single
@@ -857,8 +968,17 @@ export async function awaitSingleWriterSettled(volumeId: string, opts: { waitMs?
  * next start boots the restored head. While it runs the head belongs to it.
  */
 export async function assertRootRestorable(tx: Tx, volumeId: string): Promise<void> {
-  const [m] = await tx.select({ state: volumeMounts.state, mountPath: volumeMounts.mountPath }).from(volumeMounts)
+  const [m] = await tx.select({ state: volumeMounts.state, mountPath: volumeMounts.mountPath,
+    // Whether the holder boots from a volume (cold, at the head) or from its
+    // template (it resumes a memory image of the head its last stop saved).
+    rootBoot: sql<boolean>`EXISTS (SELECT 1 FROM volume_mounts r WHERE r.sandbox_id = volume_mounts.sandbox_id AND r.mount_path = '/' AND r.unmounted_at IS NULL)` })
+    .from(volumeMounts)
     .where(and(eq(volumeMounts.volumeId, volumeId), or(eq(volumeMounts.mountPath, ROOT_MOUNT_PATH), eq(volumeMounts.exclusive, true)), isNull(volumeMounts.unmountedAt))).limit(1);
+  if (m && m.mountPath !== ROOT_MOUNT_PATH && !m.rootBoot) {
+    // Stopped is not enough: its next start resumes the memory image, which
+    // holds the files as they were, and would never save again (exclusiveBootRefusal).
+    throw new VolConflict(409, 'volume_in_use', 'this volume is mounted exclusively by a sandbox that resumes from memory; delete that sandbox, then restore the volume');
+  }
   if (m && (BUSY_MOUNT_STATES as readonly string[]).includes(m.state) && m.state !== 'parked') {
     if (m.mountPath !== ROOT_MOUNT_PATH) {
       throw new VolConflict(409, 'volume_in_use', 'this volume is mounted exclusively by a running sandbox; stop the sandbox, restore, then start it');
@@ -932,6 +1052,11 @@ export async function reapRootVolumes(opts: { volumeIds?: string[] } = {}): Prom
   if (opts.volumeIds && !opts.volumeIds.length) return 0;
   // One text parameter: drizzle spreads a JS array into a row constructor.
   const only = opts.volumeIds ? sql`AND v.id = ANY(string_to_array(${opts.volumeIds.join(',')}::text, ','))` : sql``;
+  // In volumes_vold_owned_live_idx order (migrations/2026-11-12-volumes-reaper-live-indexes.sql),
+  // so the minute pass reads the live owned volumes only. Unordered, the planner
+  // took a sequential scan of every volume ever made: it judges live and root
+  // apart, and most root volumes are deleted ones, so it expects ten times the
+  // rows the index holds and a LIMIT it would meet early in the heap.
   const rows = await db.execute(sql`
     SELECT v.* FROM volumes v
       LEFT JOIN sandboxes s ON s.id = v.attached_to
@@ -939,6 +1064,7 @@ export async function reapRootVolumes(opts: { volumeIds?: string[] } = {}): Prom
        AND (s.deleted_at IS NOT NULL
             OR (v.attached_to IS NULL AND v.created_at < now() - interval '15 minutes'))
        AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL)
+     ORDER BY v.attached_to
      LIMIT 200
   `) as any[];
   let n = 0;
@@ -1070,7 +1196,7 @@ type SeedTemplate = { id: string; state: string; rootfsPath: string; contentHash
  *   create having used it (usedAt) or built it (at) within idleMs.
  * - From before templateId was recorded: kept; under lazy, retired once idle.
  */
-export function seedRetires(key: string, v: any, templatesById: Map<string, SeedTemplate>, now: number, idleMs: number | null): boolean {
+function seedRetires(key: string, v: any, templatesById: Map<string, SeedTemplate>, now: number, idleMs: number | null): boolean {
   const at = Date.parse(v?.at ?? '');
   const used = Date.parse(v?.usedAt ?? '');
   const lastUse = Math.max(Number.isFinite(at) ? at : 0, Number.isFinite(used) ? used : 0);

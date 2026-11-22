@@ -63,6 +63,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/vol/commits': 'machine channel — every volume commit, up to every few seconds per mount; recorded in volume_commits',
   'hosts.ts:POST:/:id/vol/mounts/:mountId/head': 'machine channel — a read-only long-poll; POST only for helpers that only post',
   'hosts.ts:POST:/:id/vol/mounts/:mountId/report': 'machine channel — mount state reports',
+  'hosts.ts:POST:/:id/vol/mounts/:mountId/ext4-features': 'machine channel — a writer reporting ext4 features its image carries that the host does not read; recorded as a host_event when the set changes',
   'hosts.ts:POST:/:id/vol/mounts/:mountId/log': 'machine channel: drive change log appends',
   'hosts.ts:POST:/:id/vol/merges/complete': 'machine channel — merge hand-off; recorded as a merge commit in volume_commits',
   'hosts.ts:POST:/:id/vol/merges/:commandId/extend': 'machine channel — a running merge renewing its deadline every few minutes; recorded as host_commands.visibility_timeout_s',
@@ -72,6 +73,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/vol/blocks/flushed': 'machine channel — fast-acked blocks reached S3; recorded by deleting their volume_pending_blocks rows',
   'hosts.ts:POST:/:id/vol/chunks/claim': 'machine channel — a format 2 commit asking the chunk catalog which of its chunks the org stores, per batch of chunks; recorded in volume_chunks',
   'hosts.ts:POST:/:id/vol/chunks/stored': 'machine channel — where a format 2 commit stored a pack of chunks; recorded in volume_chunks',
+  'hosts.ts:POST:/:id/vol/sharedfs/credentials': 'machine channel — mints short-lived shared volume credentials for the attachments the host serves, on every refresh; writes nothing',
   // Volume data-plane traffic from a user credential.
   'volumes.ts:POST:/:v/heartbeat': 'a temporary volume\'s keep-alive every 30 s; one row each would bury the log',
   'volumes.ts:PUT:/:v/files/upload/:uploadId/blocks/:sha': 'one request per MiB of an upload; the plan and the commit are audited',
@@ -107,10 +109,20 @@ const EXEMPT: Record<string, string> = {
   'sandboxes.ts:DELETE:/:id/files': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:POST:/:id/files/mkdir': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:POST:/:id/files/replace': 'data-plane file I/O — see NET_SKIP',
+  // Retired: answers 410 gone and changes nothing.
+  'sandboxes.ts:POST:/:id/move': 'retired route — always 410 gone, mutates nothing',
   
   // ── Unauthenticated public form: no AuthCtx to attribute, and org_id-NULL
   // rows from anonymous spam are worse than no rows (audit.ts agrees).
   'contact.ts:POST:/': 'unauthenticated public form — nothing to attribute',
+  // A card link's scan record (platinum.dev/cm/<id>): anonymous, one per page
+  // open or choice. The record IS its card_link_scans row, capped per card per
+  // minute; an audit row each would duplicate it with no actor to name.
+  'cardLinksAdmin.ts:POST:/:id/scan': 'unauthenticated scan record — the card_link_scans row is the record',
+  // A landing on a referral link (platinum.dev/?r=<code>): anonymous, one per
+  // visit. The record IS a count in referral_hits; it stores nothing about the
+  // visitor, so there is no actor to attribute.
+  'referrals.ts:POST:/hit': 'unauthenticated landing count — the referral_hits counter is the record',
   'cluster.ts:POST:/hosts/providers/scaleway/provision': 'design-stage stub — returns 501/planned-shape, mutates nothing',
   // Audio inference, like chat completions on the same router (whose catch-all
   // the scan does not see): one request per spoken sentence or heard turn,

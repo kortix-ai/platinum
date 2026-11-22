@@ -14,6 +14,7 @@ import { readFileSync, writeFileSync, mkdirSync, copyFileSync, rmSync, readdirSy
 import { join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { buildLastmodManifest } from './docs-lastmod.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const webRoot = join(here, '..'); // apps/web
@@ -71,6 +72,15 @@ if (existsSync(DEST)) {
 }
 
 console.log(`[sync:docs] ${srcFiles.length} files → content/docs (excluded ${excluded.size})`);
+
+// Each page's last commit date, for the sitemap's <lastmod>, the docs TechArticle's dateModified and the
+// visible "Last updated" line (scripts/docs-lastmod.mjs: from git, a date git cannot give is left out).
+// PT_LASTMOD_GIT_DIR: the repository to read history from when this tree is a copy without .git (giga's local web
+// build copies the checkout's apps/web and docs/ into a cache and sets it to the checkout).
+const pages = srcFiles.filter((rel) => /\.mdx?$/.test(rel));
+const lastmod = buildLastmodManifest(process.env.PT_LASTMOD_GIT_DIR || join(webRoot, '..', '..'), pages);
+writeFileSync(join(webRoot, 'content', 'lastmod.json'), `${JSON.stringify(lastmod, null, 1)}\n`);
+console.log(`[sync:lastmod] ${Object.keys(lastmod.sources).length}/${pages.length} docs pages and ${Object.keys(lastmod.routes).length} site pages dated from git (${lastmod.state})`);
 
 // Publish the repo's canonical Platinum skill through the Agent Skills
 // Discovery v0.2.0 well-known path. Generate the digest from the exact bytes

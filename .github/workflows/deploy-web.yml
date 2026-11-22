@@ -63,7 +63,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 0 # web-deploy-status.sh diffs the served commit against this one
+          # web-deploy-status.sh diffs the served commit against this one, and the build dates every docs page by its
+          # last commit (apps/web/scripts/docs-lastmod.mjs): a shallow clone would leave the sitemap without lastmod.
+          fetch-depth: 0
       # The Vercel project's Node.js version, and the bun that Vercel installed
       # apps/web/bun.lock with.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0

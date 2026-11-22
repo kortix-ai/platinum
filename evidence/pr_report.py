@@ -30,6 +30,7 @@ def pr_dynamic_embed(d):
     """The runner's result, compact, as a hidden line in the report: a later CI post of the same head keeps it."""
     keep = {"sha": d.get("sha"), "verdict": d.get("verdict"), "proof": d.get("proof"), "at": d.get("at"),
             "baseline": d.get("baseline"), "lifecycle": d.get("lifecycle"), "suite": d.get("suite"), "full": d.get("full"),
+            "edited": d.get("edited"),
             "checks": {c: {k: r.get(k) for k in ("status", "timings", "metrics", "wall_ms", "before")} for c, r in (d.get("checks") or {}).items()}}
     return "<!-- pr-dynamic:" + json.dumps(keep, separators=(",", ":")).replace("--", "- -") + " -->"
 
@@ -580,10 +581,17 @@ def _row_numbers(row, per=8):
 WORSE_RATIO, WORSE_MS = 1.25, 50
 
 
-def before_after_rows(checks):
+EDITED_NOTE = "check edited by this PR, not judged"
+
+
+def before_after_rows(checks, edited=()):
     """[(check, metric, before, after, change cell)] for every number a PR's dynamic test recorded that its
     before (the release gate's reference run of the same check) also has. 🔴 marks a time that got worse past
-    25 % and 50 ms (two lane runs of the same code differ by up to ~25 %); a metric in its own unit shows its change unmarked (its direction is the check's to say)."""
+    25 % and 50 ms (two lane runs of the same code differ by up to ~25 %); a metric in its own unit shows its change unmarked (its direction is the check's to say).
+    A check the PR edits (`edited`, the lane runner's list) is shown but never marked: its before timed other test
+    code. #3300 (2026-11-13) rewrote upload_cap and its helpers, and the report flagged native_crud_contract
+    +245..+503 % and names_symlinks_empty_binary +93 % red."""
+    edited = set(edited or ())
     out = []
     for c, row in (checks or {}).items():
         before = {k: v for k, v, _ in _row_numbers((row or {}).get("before"))}
@@ -593,11 +601,13 @@ def before_after_rows(checks):
             b = before[k]
             d = v - b
             pct = f" ({d / b * 100:+.0f}%)" if b else ""
-            worse = is_time and v > b * WORSE_RATIO and d > WORSE_MS
-            better = is_time and v * WORSE_RATIO < b and -d > WORSE_MS
+            judged = c not in edited
+            worse = judged and is_time and v > b * WORSE_RATIO and d > WORSE_MS
+            better = judged and is_time and v * WORSE_RATIO < b and -d > WORSE_MS
             unit = " ms" if is_time else ""
             mark = "🔴 " if worse else ("🟢 " if better else "")
-            out.append((c.rsplit(".", 1)[-1], k, f"{round(b, 1):g}{unit}", f"{round(v, 1):g}{unit}", f"{mark}{d:+.0f}{unit}{pct}"))
+            note = "" if judged else f" · {EDITED_NOTE}"
+            out.append((c.rsplit(".", 1)[-1], k, f"{round(b, 1):g}{unit}", f"{round(v, 1):g}{unit}", f"{mark}{d:+.0f}{unit}{pct}{note}"))
     return out
 
 
@@ -648,24 +658,131 @@ def lifecycle_chart(lc):
                  colors="#e76f51, #af8de8")
 
 
-def full_suite_row(pr_dyn):
+def _more(items, n, fmt=str):
+    """The first `n` items, then how many were left out: a list cut at 3 of 6 read as if 3 failed (#3268)."""
+    items = list(items)
+    return ", ".join(fmt(x) for x in items[:n]) + (f" … +{len(items) - n} more" if len(items) > n else "")
+
+
+def _and(words):
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def full_suite_part(pr_dyn):
     """The heavy and destructive tiers of this PR's lane run (owner 2026-11-09: every runtime PR runs the whole
-    suite before merge), as the runner judged them: only a check that passes on the reference run fails it."""
+    suite before merge), as the runner judged them: only a check that passes on the reference run fails it.
+    One part of the lane row, '' when the run recorded no suite (an older runner)."""
     if not isinstance(pr_dyn, dict) or not pr_dyn.get("suite"):
         return ""
     if pr_dyn["suite"] == "light":
-        return "| Heavy + destructive on this PR | — light suite only: no runtime code changed |"
+        return "light suite only: no runtime code changed"
     f = pr_dyn.get("full")
     if not isinstance(f, dict):
-        return "| Heavy + destructive on this PR | ⏳ not finished, or the light suite failed first |"
+        return "heavy+destructive not finished, or the light suite failed first"
     ran = (f.get("total") or 0) - (f.get("skip") or 0)
     new = [str(c) for c in f.get("new") or []]
-    known = len(f.get("known") or [])
-    tail = f" · {known} also failing on the reference (not this PR's)" if known else ""
+    known = [str(c) for c in f.get("known") or []]
+    tail = (f" · also failing on the reference, not this PR's: " + _more(known, 3, lambda c: f"`{_cell(c, 60)}`")) if known else ""
     if new:
-        names = ", ".join(f"`{_cell(c.rsplit('.', 1)[-1], 40)}`" for c in new[:6])
-        return f"| Heavy + destructive on this PR | ❌ {len(new)} failing that pass on the reference: {names}{tail} |"
-    return f"| Heavy + destructive on this PR | ✅ {f.get('pass', 0)}/{ran} pass{tail} |"
+        names = _more(new, 6, lambda c: f"`{_cell(c.rsplit('.', 1)[-1], 40)}`")
+        return f"heavy+destructive: {len(new)} failing that pass on the reference: {names}{tail}"
+    return f"heavy+destructive {f.get('pass', 0)}/{ran}{tail}"
+
+
+# The PR runner's status description is ' · ' parts: what it ran or what failed, the light count, the heavy
+# tier, the lane build ("✅ light suite + lifecycle (no named check) · light 166/166 · heavy+destructive 98/98 · lane 6aea43a16").
+HEAVY_PART = re.compile(r"^heavy\s*[+/]\s*destructive\b", re.I)
+LANE_SHA = re.compile(r"^lane [0-9a-f]{7,40}$")
+PASS_COUNT = re.compile(r"^(light|heavy\S*) [\d,]+/[\d,]+$")
+LANE_NOT_RUN = "not run yet: the lane runner rolls this head and runs its dynamic tests before merge"
+
+
+def lane_parts(desc):
+    """The status description's parts, without its leading icon (the row has one) and without the
+    "(no named check)" part: that says only that the light suite ran, which its count says too."""
+    parts = [p.strip() for p in str(desc or "").split(" · ")]
+    if parts:
+        parts[0] = parts[0].lstrip("✅❌⏳⚠️ ")
+    return [p for p in parts if p and "(no named check)" not in p and not p.startswith("your change:")]
+
+
+def tested_change_cell(pr_dyn):
+    """The checks in the categories this PR's diff touches, re-run on the lane (the runner's 'relevant': which word
+    matched, each check's passes over its runs). None for a runner that did not record it. Informational: a failure
+    here is shown, it does not block. 2026-11-12: #3287's race fix passed one lane run and nothing said whether a
+    check had exercised its change."""
+    rel = (pr_dyn or {}).get("relevant") if isinstance(pr_dyn, dict) else None
+    if not isinstance(rel, dict):
+        return None
+    cats = [str(c) for c in rel.get("categories") or []]
+    if not cats:
+        return "— no check category matches this diff (docs, CI or tooling): only the suite above ran"
+    matched = rel.get("matched") or {}
+    why = ", ".join(f"{c} ({'/'.join(map(str, matched.get(c) or []))})" for c in cats)
+    checks = rel.get("checks") or {}
+    if not checks:
+        return f"⚠️ matched {why}, but no check ran"
+    p, n = int(rel.get("pass") or 0), int(rel.get("runs") or 0)
+    bad = sorted(c for c, v in checks.items() if v and v[0] < v[1])
+    icon = "✅" if not bad else "⚠️"
+    shown = bad + [c for c in sorted(checks) if c not in bad]
+    rows = _more(shown, 4, lambda c: f"`{_cell(c.split('.', 1)[-1], 40)}` {checks[c][0]}/{checks[c][1]}")
+    head = f"{icon} {p}/{n} runs pass across {len(checks)} check(s) in {why}"
+    return head + f" · {rows}" + (" · informational: a failure here does not block (yet)" if bad else "")
+
+
+def lane_cell(pdst, desc, pr_dyn):
+    """This PR's lane run in one cell: the light suite, the heavy and destructive tiers and the lane build. The
+    tiers used to repeat in a row of their own ("heavy+destructive 98/98", then "✅ 98/98 pass", #3268)."""
+    icon = {"success": "✅", "failure": "❌", "error": "❌", "pending": "⏳"}.get(pdst, "⏳")
+    parts = lane_parts(desc or LANE_NOT_RUN)
+    heavy = full_suite_part(pr_dyn)
+    # The run's own record replaces the description's heavy part; a run that recorded no result for the
+    # tiers keeps what the description says of them.
+    if heavy and (isinstance(pr_dyn.get("full"), dict) or not any(HEAVY_PART.match(p) for p in parts)):
+        parts = [p for p in parts if not HEAVY_PART.match(p) and p != heavy]
+        at = next((i for i, p in enumerate(parts) if LANE_SHA.match(p)), len(parts))
+        parts.insert(at, heavy)
+    text = " · ".join(parts) or {"success": "passed", "failure": "failed", "error": "errored"}.get(pdst, "running")
+    return f"{icon} {_cell(text, 240)}"
+
+
+def lane_reason(pdst, desc, pr_dyn):
+    """Why the lane run blocks, for the headline: the heavy tier's new failures, else the description's
+    first part that is not a pass count or the lane build."""
+    f = pr_dyn.get("full") if isinstance(pr_dyn, dict) else None
+    new = [str(c).rsplit(".", 1)[-1] for c in (f.get("new") or [])] if isinstance(f, dict) else []
+    if new:
+        return f"lane: heavy+destructive {len(new)} failing ({_more(new, 2)})"
+    what = next((p for p in lane_parts(desc) if not PASS_COUNT.match(p) and not LANE_SHA.match(p)), "")
+    if pdst == "error":
+        return "lane run errored" + (f" ({_cell(what, 80)})" if what else "")
+    return f"lane: {_cell(what, 80)}" if what else "lane run failed"
+
+
+def before_after_section(ba, baseline):
+    """Before → after on the lane: the numbers flagged beyond noise on the screen, one line for the rest, the
+    whole table folded. #3268 showed ten lifecycle rows of -1 ms, +0 ms, -6 ms that said nothing."""
+    ref = f"`{str(baseline)[:12]}`" if baseline else "run"
+    band = f"±{round((WORSE_RATIO - 1) * 100)} % / {WORSE_MS} ms"
+    flagged = [r for r in ba if r[4].startswith(("🔴", "🟢"))]
+    edits = [r for r in ba if r[4].endswith(EDITED_NOTE)]
+    quiet = [r for r in ba if r not in flagged and r not in edits]
+    times = sum(1 for r in quiet if r[2].endswith(" ms"))
+    metrics = len(quiet) - times
+    unjudged = (f"; {_pl(metrics, 'metric')} in {'its' if metrics == 1 else 'their'} own unit, not judged" if metrics else "") + \
+        (f"; {_pl(len(edits), 'number')} from checks this PR edits, not judged (their before timed other test code)" if edits else "")
+    table = lambda rows: ["| Check | Metric | Before | After | Change |", "|---|---|---:|---:|---|"] + \
+        [f"| `{c}` | {k} | {b} | {a} | {d} |" for c, k, b, a, d in rows]
+    if flagged:
+        worse = sum(1 for r in flagged if r[4].startswith("🔴"))
+        what = ", ".join(x for x in [f"🔴 {worse} worse" if worse else "", f"🟢 {len(flagged) - worse} better" if len(flagged) > worse else ""] if x)
+        L = [f"**Before → after on the lane** (against the reference {ref}; informational, never blocks the merge): "
+             f"{what} beyond noise ({band})" + (f"; {_pl(times, 'other lane timing')} within noise" if times else "") + f"{unjudged}.", ""] + table(flagged) + [""]
+    else:
+        lead = f"{_pl(times, 'lane timing')}, all within noise ({band}) of the reference {ref}" if times else f"against the reference {ref}"
+        L = [f"**Before → after on the lane:** {lead}{unjudged}. Informational, never blocks the merge.", ""]
+    return L + [f"<details><summary><b>Before → after</b> ({_pl(len(ba), 'number')})</summary>", ""] + table(ba[:40]) + ["", "</details>", ""]
 
 
 def dynamic_chart(docs, gates):
@@ -720,8 +837,13 @@ def dynamic_chart(docs, gates):
 
 
 def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None, pr_dyn=None, pr_dyn_status=None):
-    """The comment, Markdown: one screen (headline, claim, one table, the panel), the rest folded.
-    `evidence` is [(path, doc, problems)]."""
+    """The comment, Markdown: one screen (a one-word verdict and its reason, the claim, one table, the
+    panel), the rest folded. `evidence` is [(path, doc, problems)].
+
+    The verdict counts only the stages that block the merge: CI, the evidence of a feature PR, this PR's
+    lane run, the release gate and its named dynamic tests. Live staging and before → after are
+    information: #3268 read ❌ with every blocking stage green because staging, which has no hosts,
+    failed 6 checks. They show ⚠️ in their own rows at most."""
     s = summarize_jobs(jobs)
     tt = s["tests"]
     docs = list(evidence)
@@ -729,43 +851,63 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
     # A release gate that carried this PR (--gate): the dynamic tests and latency of the build the
     # PR shipped in, when its own head was not gated.
     gates += [dict(g, release=True) for g in release_gates]
+    gate_name = lambda g: "release gate" if g.get("release") else "pre-prod gate"
     feature = any(l["name"] == "feature" for l in pr.get("labels") or [])
-    ev_ok = all(not probs for _, _, probs in docs) and (bool(docs) or not feature)
-    gate_ok = all(g.get("verdict") == "PASS" for g in gates)
+    problems = sum(len(probs) for _, _, probs in docs)
     dyn = dynamic_results(docs, gates)
-    dyn_bad = [c for c, st, _ in dyn if st is not None and st != "pass"]
-    gate_ok = gate_ok and not dyn_bad
+    dyn_bad = [(c, st) for c, st, _ in dyn if st is not None and st != "pass"]
     # This PR's own head on the lane (the PR runner): every PR merges only once it is green, feature or
     # not (test_lanes.py pr_verdict, owner 2026-11-09). A fix PR with no status yet rendered ✅ while its
     # gate was red (#3173, #3201 on 2026-11-09). A PR merged with no status at all merged before PR-level
     # lane runs existed (#3093, 2026-11-08): nothing will ever run on its head, so it is not outstanding
     # (#3082's report sat at "⏳ on the lane not run yet" after it shipped). A feature's dynamic tests ran
     # at the release gate, the row below.
-    pdst = (pr_dyn_status or (None, ""))[0]
+    pdst, pdesc = pr_dyn_status or (None, "")
     merged_nostatus = bool(pr.get("merged_at")) and not pr_dyn_status
     merged_unrun = feature and merged_nostatus
     pr_dyn_needed = not merged_nostatus
-    pr_dyn_ok = (not pr_dyn_needed) or pdst == "success"
-    ci = (f"{s['ok']}/{s['ran']} CI jobs · {_pl(tt['pass'], 'test')}" if not s["failed"] else
-          f"{_pl(len(s['failed']), 'CI job')} failing: {', '.join(_short(n) for n in s['failed'][:3])}")
-    ev = "evidence valid" if docs and ev_ok else ("evidence invalid" if docs else ("evidence missing" if feature else "no evidence (not a feature PR)"))
-    gt = (f"{'release ' if gates[0].get('release') else ''}gate {gates[0].get('verdict')}" if gates else "no gate run")
-    if dyn and any(st is not None for _, st, _ in dyn):
-        gt += f" · dynamic test{'s' if len(dyn) > 1 else ''} " + ("PASS" if not dyn_bad else f"FAIL ({', '.join(dyn_bad[:2])})")
-    if live:
-        gt += f" · live {live['target']} {'OK' if not live['new'] else str(len(live['new'])) + ' new fail'}"
-    if pr_dyn_needed:
-        gt += " · on the lane " + {"success": "PASS", "failure": "FAIL", "error": "ERROR", "pending": "running"}.get(pdst, "not run yet")
+    # The verdict: a known failure blocks even while CI still runs; cancelled jobs (a newer push
+    # superseded the run) are no result; anything blocking not finished is waited for.
+    blockers, waits, passed = [], [], []
+    if s["failed"]:
+        blockers.append(f"CI: {_pl(len(s['failed']), 'job')} failing ({_more([_short(n) for n in s['failed']], 3)})")
+    elif s["ran"] and not s["pending"] and not s["cancelled"]:
+        passed.append("CI")
     if s["pending"]:
-        icon, head = "⏳", f"CI running: {s['ok']}/{s['ran']} jobs done · {ev} · {gt}"
-    elif s["cancelled"] and not s["failed"]:
-        icon, head = "⚠️", (f"{s['ok']}/{s['ran']} CI jobs passed, {_pl(len(s['cancelled']), 'job')} cancelled"
-                            f" (superseded or stopped: no result) · {ev} · {gt}")
+        waits.append(f"CI running: {s['ok']}/{s['ran']} jobs done")
+    elif not s["ran"]:
+        waits.append("no CI job has run yet")
+    if docs and problems:
+        blockers.append(f"evidence invalid ({_pl(problems, 'problem')})")
+    elif feature and not docs:
+        blockers.append("evidence missing (`feature` label)")
+    elif docs:
+        passed.append("evidence")
+    if pr_dyn_needed:
+        if pdst == "success":
+            passed.append("lane")
+        elif pdst in ("failure", "error"):
+            blockers.append(lane_reason(pdst, pdesc, pr_dyn))
+        else:
+            waits.append("lane run not finished" if pdst == "pending" else "lane run not started yet")
+    if dyn_bad:
+        blockers.append(f"dynamic test{'s' if len(dyn_bad) > 1 else ''}: " + _more([f"{c} {st.upper()}" for c, st in dyn_bad], 2))
+    elif dyn and all(st == "pass" for _, st, _ in dyn):
+        passed.append("dynamic test" + ("s" if len(dyn) > 1 else ""))
+    bad_gate = next((g for g in gates if g.get("verdict") != "PASS"), None)
+    if bad_gate:
+        blockers.append(f"{gate_name(bad_gate)} {bad_gate.get('verdict')}")
+    elif gates:
+        passed.append(gate_name(gates[0]))
+    if blockers:
+        icon, head = "❌", "Blocked — " + "; ".join(blockers)
+    elif s["cancelled"] and not s["pending"]:
+        icon, head = "⚠️", (f"Incomplete — {_pl(len(s['cancelled']), 'CI job')} cancelled (superseded or stopped: no result);"
+                            f" {s['ok']}/{s['ran']} passed")
+    elif waits:
+        icon, head = "⏳", "Waiting — " + "; ".join(waits)
     else:
-        icon = "✅" if not s["failed"] and ev_ok and gate_ok and not (live and live["new"]) and pr_dyn_ok else "❌"
-        if icon == "❌" and pr_dyn_needed and pdst in (None, "pending") and not s["failed"] and ev_ok and gate_ok and not (live and live["new"]):
-            icon = "⏳"   # only the lane run is outstanding
-        head = f"{ci} · {ev} · {gt}"
+        icon, head = "✅", "Ready — " + (f"{_and(passed)} passed" if passed else "nothing blocking")
     sha = (run or {}).get("head_sha") or pr["head"]["sha"]
     run_link = f"[Tests run]({run['html_url']})" if run else "no Tests run yet"
     L = [MARKER, f"## {icon} {head}", "",
@@ -773,9 +915,12 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
     for p, d, _ in docs:
         if d.get("claim"):
             L += [f"> {_cell(d['claim'], 240)}", ""]
-    # One table: the three verdicts.
-    ci_cell = (f"{'⏳' if s['pending'] else ('❌' if s['failed'] else ('⚠️' if s['cancelled'] else '✅'))} "
-               f"{_n(tt['pass'])} pass · {_n(tt['fail'])} fail · {_n(tt['skip'])} skip")
+    # One table, one row per stage, blocking stages first.
+    ci_cell = (f"{'❌' if s['failed'] else ('⏳' if s['pending'] else ('⚠️' if s['cancelled'] else '✅'))} "
+               f"{s['ok']}/{s['ran']} jobs · {_n(tt['pass'])} pass · {_n(tt['fail'])} fail · {_n(tt['skip'])} skip"
+               + (f" · failing: {_more([_short(n) for n in s['failed']], 3)}" if s["failed"] else "")
+               + (f" · {len(s['cancelled'])} cancelled" if s["cancelled"] else "")
+               + (f" · {len(s['pending'])} running" if s["pending"] else "")) if s["ran"] else "⏳ no CI job has run yet"
     if docs:
         p, d, probs = docs[0]
         disc = sum(1 for t in d.get("tests") or [] if isinstance(t, dict) and t.get("fails_without_change"))
@@ -790,31 +935,35 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
                      + (f"latency {steady}/{len(lat)} steady" if lat else "latency not measured")
                      + (f" · release `{str(g.get('commit'))[:9]}` carrying this PR" if g.get('release') else ""))
     else:
-        gate_cell = "— not run"
+        gate_cell = "— not run yet"
     if live:
+        # Information, never a blocker: ⚠️ at most. A cut list says how many it left out.
         lv = live
-        live_cell = (f"{'✅' if not lv['new'] else '❌'} {_n(lv['pass'])} pass · "
-                     + (f"{len(lv['new'])} new fail: {', '.join('`' + c + '`' for c in lv['new'][:3])}" if lv["new"] else "0 new fail")
+        live_cell = (f"{'✅' if not lv['new'] else '⚠️'} {_n(lv['pass'])} pass · "
+                     + (f"{len(lv['new'])} new fail: {_more(lv['new'], 3, lambda c: '`' + c + '`')}" if lv["new"] else "0 new fail")
                      + (f" · {lv['known']} known" if lv["known"] else "") + f" · {_n(lv['skip'])} skip"
                      + (f" · `{str(lv['sha'])[:9]}`" if lv.get("sha") else ""))
-    # One table, one row per stage: what a reviewer reads to know whether this ships.
-    L += ["| Stage | Result |", "|---|---|", f"| CI | {ci_cell} |", f"| Evidence | {ev_cell} |"]
+    # One table, one row per stage: the blocking stages in the order they run, then the information.
+    L += ["| Stage | Result |", "|---|---|", f"| CI | {ci_cell} |"]
     if merged_unrun:
-        L += ["| Dynamic test on this PR | — merged before PR-level lane runs; the release gate ran its dynamic tests |"]
+        L += ["| Lane (this PR) | — merged before PR-level lane runs; the release gate ran its dynamic tests |"]
     if pr_dyn_needed:
-        icon_pd = {"success": "✅", "failure": "❌", "error": "❌", "pending": "⏳"}.get(pdst, "⏳")
-        desc = (pr_dyn_status or (None, ""))[1] or "not run yet: the lane runner rolls this head and runs its dynamic tests before merge"
-        L += [f"| Dynamic test on this PR | {icon_pd} {_cell(desc.lstrip('✅❌ '), 160)} |"]
-        row = full_suite_row(pr_dyn)
-        if row:
-            L += [row]
+        L += [f"| Lane (this PR) | {lane_cell(pdst, pdesc, pr_dyn)} |"]
+        tc = tested_change_cell(pr_dyn)
+        if tc:
+            L += [f"| Tested your change | {tc} |"]
     # This PR's own dynamic tests, as the release gate ran them on the lane: the stage that blocks the release.
     if dyn:
         icon_of = {"pass": "✅ PASS", "fail": "❌ FAIL", "error": "❌ ERROR", "skip": "❌ SKIPPED", "not run": "❌ NOT RUN", None: "⏳ runs at the release gate"}
         L += [f"| Dynamic test | {icon_of.get(st, st)} `{_cell(c, 70)}`" + (f" · {_cell(m, 120)}" if m else "") + " |" for c, st, m in dyn]
     elif feature:
         L += ["| Dynamic test | ❌ none named: a feature names its verify/giga check in its evidence, and the release gate must pass it |"]
-    L += [f"| Pre-prod gate | {gate_cell} |"] + ([f"| Live {live['target']} | {live_cell} |"] if live else []) + [""]
+    L += [f"| {'Pre-prod gate' if gates and not gates[0].get('release') else 'Release gate'} | {gate_cell} |"]
+    if feature or docs:
+        L += [f"| Evidence | {ev_cell} |"]
+    if live:
+        L += [f"| Live {live['target']} (informational) | {live_cell} |"]
+    L += [""]
     # Problems stay visible; everything else folds.
     for p, d, probs in docs:
         if probs:
@@ -823,21 +972,14 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
     # on the lane, else the gate's latency, else the tests per CI job. The rest fold.
     counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
     charts = [effect_chart(d) for _, d, _ in docs]
-    ba = (lifecycle_rows(pr_dyn.get("lifecycle")) + before_after_rows(pr_dyn.get("checks"))) if pr_dyn else []
+    ba = (lifecycle_rows(pr_dyn.get("lifecycle")) + before_after_rows(pr_dyn.get("checks"), pr_dyn.get("edited"))) if pr_dyn else []
     if pr_dyn:
         charts.append(lifecycle_chart(pr_dyn.get("lifecycle")))
     if pr_dyn and pr_dyn.get("checks"):
         named = [(None, {"tests": [{"kind": "giga", "id": f"verify/giga/checks_pr.py::{c}"} for c in pr_dyn["checks"]]}, None)]
         charts.append(dynamic_chart(named, [{"checks": pr_dyn["checks"]}]).replace("Dynamic tests on the lane, release gate", "Dynamic tests on the lane, this PR"))
     if ba:
-        ref = str(pr_dyn.get("baseline") or "")[:12]
-        worse = sum(1 for r in ba if r[4].startswith("🔴"))
-        L += [f"**Before → after on the lane** (before: the release gate's reference run{f' `{ref}`' if ref else ''}; after: this head). "
-              + ("🔴 " + f"{worse} number(s) got worse — " if worse else "")
-              + "informational: a worse number is flagged for the author, never a blocker; only a failing check blocks the merge. "
-              + "🔴 = a time worse by more than 25 % and 50 ms (two lane runs of the same code differ by up to ~25 %).", "",
-              "| Check | Metric | Before | After | Change |", "|---|---|---:|---:|---|"]
-        L += [f"| `{c}` | {k} | {b} | {a} | {d} |" for c, k, b, a, d in ba[:20]] + [""]
+        L += before_after_section(ba, pr_dyn.get("baseline"))
     charts.append(dynamic_chart(docs, gates))
     for g in gates:
         charts.append(tiers_chart(g))

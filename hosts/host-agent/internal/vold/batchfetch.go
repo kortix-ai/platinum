@@ -212,21 +212,30 @@ func (d *Daemon) warmRecipes(org, key string, base *ImageMap, stop <-chan struct
 	case <-d.ctx.Done():
 		return
 	}
+	// The warm walks the map: a base still loading its segments is loaded
+	// whole first, here in the background.
+	lctx, cancel := context.WithTimeout(d.ctx, segLoadTimeout)
+	err := base.LoadAll(lctx, 8)
+	cancel()
+	if err != nil {
+		return
+	}
 	d.hintBase(org, base, FormatChunked)
 	var shas []string
 	seen := map[Sha]bool{}
-	for _, s := range base.Blocks {
+	base.Each(func(_ int64, s Sha) bool {
 		if len(shas) >= recipeWarmBlocks {
-			break
+			return false
 		}
-		if !s.IsZero() && !seen[s] {
+		if !seen[s] {
 			seen[s] = true
 			if d.l1.Has(org, s.String()) {
-				continue // in the cache: its recipe is not wanted
+				return true // in the cache: its recipe is not wanted
 			}
 			shas = append(shas, s.String())
 		}
-	}
+		return true
+	})
 	if len(shas) == 0 {
 		return
 	}

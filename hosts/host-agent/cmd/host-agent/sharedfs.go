@@ -1,0 +1,466 @@
+package main
+
+// Shared volumes (volumes.fs_type "sharedfs", apps/api/src/vol/sharedfs.ts):
+// this host runs one shared-volume client per volume it serves, mounted on
+// the host at <dataRoot>/sharedfs/<volumeId>/mnt (or b/mnt, its other slot:
+// sharedfsCurrent), and every sandbox's attachment of that volume is served
+// into its guest from that mount through the node-share path (vol_share.go: vold's nodefs hub over vsock, relayed
+// by invm-agent). Nothing new runs in the guest and there is no new
+// transport: a sharedfs attachment is a node attachment whose root is the
+// client's mount.
+//
+// The client is the `sharedfs mount` command of the hosts/sharedfs binary
+// (PT_SHAREDFS_BIN). It keeps its chunk cache under
+// <dataRoot>/sharedfs/<volumeId>/cache and its metadata caches within
+// PT_SHAREDFS_CACHE_MB, and talks to the metadata service at
+// PT_SHAREDFS_METAD (comma list, private network only). With
+// PT_SHAREDFS_METAD unset the host does not serve shared volumes: it says so
+// in its heartbeat (sharedfsV 0) and the control plane places no shared
+// mount here.
+//
+// A client is started in its own session (like the volume daemon), so an
+// agent restart leaves it serving; the next agent finds it by its mount and
+// its pid file. It is stopped once no attachment on this host names its
+// volume (sharedfsReconcile), after the hub's sessions on its root end.
+//
+// A client whose binary was replaced (a deploy of PT_SHAREDFS_BIN) is not
+// stopped: a client of the new binary takes its volume over in the
+// volume's other slot while the sandboxes keep using it, and the old one
+// retires by itself (sharedfs_handover.go).
+//
+// TODO(sharedfs): changes made through another host's client reach this
+// host's client as events, but the hub hears only of changes made through
+// itself, so guests here see them at their next open (close-to-open, as
+// nodefs validates at every open) rather than at once. Feed the client's
+// remote-change events into vold's ShareChanged for the volume's root.
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+)
+
+// sharedfsKind is the volShareAtt.Kind of a shared-volume attachment.
+const sharedfsKind = "sharedfs"
+
+// sharedfsV is what the heartbeat advertises when this host serves shared
+// volumes.
+const sharedfsV = 1
+
+var (
+	sharedfsMetad   = strings.TrimSpace(os.Getenv("PT_SHAREDFS_METAD"))
+	sharedfsBin     = envOr("PT_SHAREDFS_BIN", "/usr/local/bin/pt-sharedfs")
+	sharedfsCacheMB = envInt("PT_SHAREDFS_CACHE_MB", sharedfsDefaultCacheMB(hostMemTotalMB()))
+
+	// sharedfsMu serializes starts and stops of clients.
+	sharedfsMu sync.Mutex
+	// sharedfsKickC asks the supervisor to reconcile now.
+	sharedfsKickC = make(chan struct{}, 1)
+)
+
+// sharedfsDefaultCacheMB: each client's metadata cache budget when
+// PT_SHAREDFS_CACHE_MB is unset: 1/64 of the host's memory, at least 256
+// MiB and at most 4 GiB. One client serves every sandbox of its volume on
+// this host, and its budget also holds small files' bytes (a quarter of it:
+// client2 InlineBudget), so a fixed 256 MiB was small for a shared host: a
+// large tree read through it pushed out what the next reader needed. The
+// budget is a cap: a client uses what its volume's working set takes.
+func sharedfsDefaultCacheMB(memMB int) int {
+	return min(max(memMB/64, 256), 4096)
+}
+
+// hostMemTotalMB: MemTotal from /proc/meminfo, in MiB (0 if unreadable).
+func hostMemTotalMB() int {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(l); len(f) >= 2 && f[0] == "MemTotal:" {
+			kb, _ := strconv.Atoi(f[1])
+			return kb >> 10
+		}
+	}
+	return 0
+}
+
+// sharedfsEnabled: this host is configured to serve shared volumes.
+func sharedfsEnabled() bool {
+	if sharedfsMetad == "" {
+		return false
+	}
+	st, err := os.Stat(sharedfsBin)
+	return err == nil && st.Mode().IsRegular()
+}
+
+func sharedfsBeatFields(body map[string]any) {
+	if sharedfsEnabled() {
+		body["sharedfsV"] = sharedfsV
+		if h := sharedfsHealthBeat(); h != nil {
+			body["sharedfsHealth"] = h // sharedfs_health.go
+		}
+	} else {
+		body["sharedfsV"] = 0
+	}
+}
+
+func sharedfsDir(volumeID string) string { return filepath.Join(dataRoot, "sharedfs", volumeID) }
+
+// A volume's client runs in one of two slots, so that a new client can
+// mount and take over while the old one still serves (sharedfsHandover).
+// Slot "a" is the volume's directory itself (the layout from before
+// handovers), slot "b" its subdirectory b; each holds the client's mount
+// (mnt), cache, pid file and log. <dir>/current names the slot that serves
+// the volume's attachments ("a" when it is missing).
+const (
+	sharedfsSlotA = "a"
+	sharedfsSlotB = "b"
+)
+
+func sharedfsSlotDir(volumeID, slot string) string {
+	if slot == sharedfsSlotB {
+		return filepath.Join(sharedfsDir(volumeID), sharedfsSlotB)
+	}
+	return sharedfsDir(volumeID)
+}
+
+func sharedfsOtherSlot(slot string) string {
+	if slot == sharedfsSlotB {
+		return sharedfsSlotA
+	}
+	return sharedfsSlotB
+}
+
+func sharedfsCurrentFile(volumeID string) string {
+	return filepath.Join(sharedfsDir(volumeID), "current")
+}
+
+// sharedfsCurrent is the slot serving the volume.
+func sharedfsCurrent(volumeID string) string {
+	b, _ := os.ReadFile(sharedfsCurrentFile(volumeID))
+	if strings.TrimSpace(string(b)) == sharedfsSlotB {
+		return sharedfsSlotB
+	}
+	return sharedfsSlotA
+}
+
+// sharedfsSlotRoot is a slot's client mount.
+func sharedfsSlotRoot(volumeID, slot string) string {
+	return filepath.Join(sharedfsSlotDir(volumeID, slot), "mnt")
+}
+
+func sharedfsSlotPidFile(volumeID, slot string) string {
+	return filepath.Join(sharedfsSlotDir(volumeID, slot), "client.pid")
+}
+
+// sharedfsRoot is the host mount a volume's attachments are served from:
+// the current slot's.
+func sharedfsRoot(volumeID string) string {
+	return sharedfsSlotRoot(volumeID, sharedfsCurrent(volumeID))
+}
+
+// sharedfsMounted: path is a FUSE mount right now (mountinfo, no syscall
+// into the mount itself, so a wedged client cannot hang the check).
+func sharedfsMounted(path string) bool {
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		// id parent major:minor root mountpoint opts... - fstype source superopts
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 5 || unescapeMountinfo(fields[4]) != path {
+			continue
+		}
+		for i, f := range fields {
+			if f == "-" && i+1 < len(fields) && strings.HasPrefix(fields[i+1], "fuse") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// unescapeMountinfo undoes mountinfo's octal escapes (\040 for a space).
+func unescapeMountinfo(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) {
+			if n, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(n))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// sharedfsReady waits until the volume's client is mounted on this host,
+// starting it if needed. The node-share attach waits on this
+// (volShareGuestMount).
+func sharedfsReady(ctx context.Context, volumeID string) error {
+	if !sharedfsEnabled() {
+		return &vold.CodedError{Code: "sharedfs_unavailable", Msg: "this host does not serve shared volumes (PT_SHAREDFS_METAD or the client binary is missing)", Retryable: false}
+	}
+	sharedfsEnsureCred(volumeID) // before the share is granted (sharedfs_cred.go)
+	if err := sharedfsStart(volumeID); err != nil {
+		return err
+	}
+	delay := 50 * time.Millisecond
+	for !sharedfsMounted(sharedfsRoot(volumeID)) {
+		select {
+		case <-ctx.Done():
+			return &vold.CodedError{Code: "sharedfs_not_mounted", Msg: fmt.Sprintf("the shared-volume client of %s did not mount on this host", volumeID), Retryable: true}
+		case <-time.After(delay):
+		}
+		if delay *= 2; delay > time.Second {
+			delay = time.Second
+		}
+	}
+	return nil
+}
+
+// sharedfsStart starts the volume's client in its current slot unless it
+// is mounted or its process is alive (still mounting).
+func sharedfsStart(volumeID string) error {
+	sharedfsMu.Lock()
+	defer sharedfsMu.Unlock()
+	slot := sharedfsCurrent(volumeID)
+	if sharedfsMounted(sharedfsSlotRoot(volumeID, slot)) || sharedfsSlotAlive(volumeID, slot) > 0 {
+		sharedfsNoteServing(volumeID)
+		return nil
+	}
+	if err := sharedfsStartSlot(volumeID, slot); err != nil {
+		return err
+	}
+	sharedfsNoteStart(volumeID)
+	return nil
+}
+
+// sharedfsStartSlot starts a client in the slot (sharedfsMu held).
+func sharedfsStartSlot(volumeID, slot string) error {
+	root := sharedfsSlotRoot(volumeID, slot)
+	if sharedfsMounted(root) || sharedfsSlotAlive(volumeID, slot) > 0 {
+		return nil
+	}
+	dir := sharedfsSlotDir(volumeID, slot)
+	cache := filepath.Join(dir, "cache")
+	for _, d := range []string{root, cache} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return err
+		}
+	}
+	logf, err := os.OpenFile(filepath.Join(dir, "client.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer logf.Close()
+	// Each slot is its own client of the volume (its own id at metad, its
+	// own cache and journal), as another host's client would be.
+	id := hostID + "/" + volumeID
+	if slot == sharedfsSlotB {
+		id += "/" + sharedfsSlotB
+	}
+	args := []string{"mount",
+		"-metad", sharedfsMetad,
+		"-vol", volumeID,
+		"-cache", cache,
+		"-id", id,
+		"-cache-mb", strconv.Itoa(sharedfsCacheMB)}
+	args = append(append(args, sharedfsCredArgs(volumeID)...), root)
+	cmd := exec.Command(sharedfsBin, args...)
+	cmd.Stdout, cmd.Stderr = logf, logf
+	// Its own session: an agent restart (KillMode=process) leaves it serving.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start the shared-volume client of %s: %w", volumeID, err)
+	}
+	pid := cmd.Process.Pid
+	_ = writeFileAtomic(sharedfsSlotPidFile(volumeID, slot), []byte(strconv.Itoa(pid)), 0o600)
+	go func() { _ = cmd.Wait() }() // reap it; the supervisor restarts it if it was still needed
+	log.Printf("[host-agent] sharedfs: started the client of %s in slot %s (pid %d)", volumeID, slot, pid)
+	return nil
+}
+
+// sharedfsAlive is the pid of the volume's serving client if its process
+// still runs, else 0.
+func sharedfsAlive(volumeID string) int {
+	return sharedfsSlotAlive(volumeID, sharedfsCurrent(volumeID))
+}
+
+// sharedfsSlotAlive is the pid of the slot's client if its process still
+// runs, else 0.
+func sharedfsSlotAlive(volumeID, slot string) int {
+	b, err := os.ReadFile(sharedfsSlotPidFile(volumeID, slot))
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 1 {
+		return 0
+	}
+	if syscall.Kill(pid, 0) != nil {
+		return 0
+	}
+	// The pid may have been reused: it must be our binary.
+	if exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err != nil || !sharedfsIsClientExe(exe) {
+		return 0
+	}
+	return pid
+}
+
+// sharedfsIsClientExe reports whether a /proc/<pid>/exe target is the client
+// binary. Upgrading the binary replaces the file under a running client, and
+// the kernel then shows its exe as "<path> (deleted)": that client is still
+// alive and still owns its mount and cache, so it must count, or a second
+// client starts on the same cache.
+func sharedfsIsClientExe(exe string) bool {
+	return filepath.Base(strings.TrimSuffix(exe, " (deleted)")) == filepath.Base(sharedfsBin)
+}
+
+// sharedfsStop ends the hub's sessions on the volume's root, then stops its
+// clients (a retiring one too) and takes their mounts down.
+func sharedfsStop(volumeID string) {
+	sharedfsMu.Lock()
+	defer sharedfsMu.Unlock()
+	volShareEnd(vold.ShareCloseReq{Root: sharedfsRoot(volumeID)})
+	for _, slot := range []string{sharedfsSlotA, sharedfsSlotB} {
+		root := sharedfsSlotRoot(volumeID, slot)
+		if pid := sharedfsSlotAlive(volumeID, slot); pid > 0 {
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+			for i := 0; i < 50 && sharedfsSlotAlive(volumeID, slot) > 0; i++ {
+				time.Sleep(100 * time.Millisecond)
+			}
+			if pid := sharedfsSlotAlive(volumeID, slot); pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+		if sharedfsMounted(root) {
+			// The client unmounts on SIGTERM; a killed one leaves the mount.
+			_ = exec.Command("umount", "-l", root).Run()
+		}
+		_ = os.Remove(sharedfsSlotPidFile(volumeID, slot))
+	}
+	_ = os.Remove(sharedfsCredFile(volumeID)) // not renewed any more (sharedfs_cred.go)
+	log.Printf("[host-agent] sharedfs: stopped the client of %s", volumeID)
+}
+
+// sharedfsWanted is the shared volumes any attachment on this host names.
+func sharedfsWanted() map[string]bool {
+	volSharesMu.Lock()
+	defer volSharesMu.Unlock()
+	out := map[string]bool{}
+	for _, atts := range volShares {
+		for _, a := range atts {
+			if a.Kind == sharedfsKind {
+				out[a.VolumeID] = true
+			}
+		}
+	}
+	return out
+}
+
+// sharedfsRunning is the volumes with a client directory on this host.
+func sharedfsRunning() []string {
+	ents, err := os.ReadDir(filepath.Join(dataRoot, "sharedfs"))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		for _, slot := range []string{sharedfsSlotA, sharedfsSlotB} {
+			if sharedfsMounted(sharedfsSlotRoot(e.Name(), slot)) || sharedfsSlotAlive(e.Name(), slot) > 0 {
+				out = append(out, e.Name())
+				break
+			}
+		}
+	}
+	return out
+}
+
+// sharedfsReconcile starts the client of every wanted volume that is down
+// and stops every client no attachment names any more. Only after the
+// registry was read: before that every client would look unwanted.
+func sharedfsReconcile() {
+	if !volShareLoaded.Load() {
+		return
+	}
+	want := sharedfsWanted()
+	for _, v := range sharedfsRunning() {
+		if !want[v] {
+			sharedfsStop(v)
+		}
+	}
+	if !sharedfsEnabled() {
+		return
+	}
+	vols := make([]string, 0, len(want))
+	for v := range want {
+		vols = append(vols, v)
+	}
+	sharedfsRenewCreds(vols, false) // those past half-life, in one call
+	for v := range want {
+		if err := sharedfsStart(v); err != nil {
+			log.Printf("[host-agent] sharedfs: %v", err)
+			continue
+		}
+		sharedfsHandoverIfStale(v)
+	}
+	sharedfsMeasure(want)
+}
+
+// sharedfsKick asks the supervisor to reconcile soon (a registry change).
+func sharedfsKick() {
+	select {
+	case sharedfsKickC <- struct{}{}:
+	default:
+	}
+}
+
+// startSharedfsSupervisor reconciles on every registry change and every 30 s
+// (a client that exited is started again while it is wanted, and one whose
+// binary was replaced hands its volume over to a new one).
+//
+// The heartbeat carries the host's restarts and unmounted volumes
+// (sharedfs_health.go), which alert-cron pages on.
+//
+// TODO(sharedfs): back off a client that keeps exiting, and report its state
+// per attachment to the control plane (volReport) instead of only logging.
+func startSharedfsSupervisor(ctx context.Context) {
+	go func() {
+		defer guard("sharedfsSupervisor")
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			sharedfsReconcile()
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			case <-sharedfsKickC:
+			}
+		}
+	}()
+}

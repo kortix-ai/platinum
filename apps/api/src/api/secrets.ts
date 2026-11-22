@@ -124,6 +124,8 @@ import { audit } from '../audit';
 import { scopeAllows } from '../scopes';
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
 import type { AuthCtx } from '../auth';
+import { secretBindPaceWait, secretBindPacedResponse, spendSecretBindPace } from '../secretBindPace';
+import { scopedSandboxIds, inScope } from '../sandboxScope';
 
 // ---------------------------------------------------------------------------
 // Limits + charsets. All of them are STORE-time (design v2 §3, §5).
@@ -185,6 +187,14 @@ export const MAX_HEADER_NAMES = MAX_HEADERS_PER_HOST;
  *  occurrence per binding per request, i.e. ≤16 total. */
 export const MAX_BINDINGS_PER_SANDBOX = 16;
 const MAX_DESCRIPTION_CHARS = 500;
+/** Live (not deleted) secrets one org may hold. Every one is a row, a sealed
+ *  version and a list entry, and nothing bounded the count; prod's largest org
+ *  holds 49. PT_SECRETS_PER_ORG_MAX overrides it, read per call. */
+export const DEFAULT_SECRETS_PER_ORG_MAX = 1000;
+export function secretsPerOrgMax(): number {
+  const n = Number(process.env.PT_SECRETS_PER_ORG_MAX);
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_SECRETS_PER_ORG_MAX;
+}
 const LIST_DEFAULT_LIMIT = 50;
 const LIST_MAX_LIMIT = 200;
 
@@ -551,7 +561,7 @@ async function liveBindingSandboxIds(tx: any, secretId: string): Promise<string[
  *                   that hostname 503s.
  * So it is a 409 at bind time, naming the host and the headers with no room.
  */
-export function headerCollision(
+function headerCollision(
   derived: readonly { host: string; headers: Record<string, string> }[],
   allow: readonly string[], headers: readonly string[],
   /** The binding's explicit `header_name`, when it has one: then the question is
@@ -601,7 +611,7 @@ function capRefusal(e: PolicyCapError): SecretInputError {
  * the ones left installed. Held, the next pusher cannot even read until this
  * one's command has reached a terminal state.
  */
-export async function pushEffectivePolicy(sandboxId: string, waitMs: number): Promise<boolean> {
+export async function pushEffectivePolicy(sandboxId: string, waitMs: number, out?: { shed: boolean }): Promise<boolean> {
   // Capped concurrency around the WHOLE entry — this transaction stays open
   // across a host round trip and asks the pool for a second connection from
   // inside itself (the enqueue below). armWhenRunning fires this per sandbox
@@ -611,8 +621,15 @@ export async function pushEffectivePolicy(sandboxId: string, waitMs: number): Pr
   // Shed returns FALSE rather than throwing: every caller here is a background
   // arm/refresh that already treats false as "not pushed", and they retry. A
   // throw would surface as an unhandled rejection in a fire-and-forget path.
+  // `out.shed` says it was the gate (armWhenRunning tries again on its next poll).
+  //
+  // The slot is the sandbox's org's (one per org, policyApplyGate.ts), read
+  // here on its own short statement, outside the transaction the slot guards.
+  const [owner] = await db.select({ orgId: sandboxes.orgId }).from(sandboxes)
+    .where(eq(sandboxes.id, sandboxId)).limit(1);
+  if (!owner) return false;   // the transaction below would find no target either
   try {
-    return await withPolicyApplySlot(async () => {
+    return await withPolicyApplySlot(owner.orgId, async () => {
   return db.transaction(async (tx): Promise<boolean> => {
     await lockSandboxPolicy(tx, sandboxId);
     const t = await policyTarget(tx, sandboxId);
@@ -649,6 +666,7 @@ export async function pushEffectivePolicy(sandboxId: string, waitMs: number): Pr
   } catch (e: any) {
     if (e instanceof PolicyApplyBusyError) {
       console.warn(`[secrets] policy push for ${sandboxId} shed (apply gate busy) — will retry`);
+      if (out) out.shed = true;
       return false;
     }
     throw e;
@@ -766,8 +784,12 @@ export function armWhenRunning(sandboxId: string): void {
         // this: the wait is what keeps the policy lock held until the command
         // has run, and releasing it at the enqueue would let a request-path
         // apply overtake this one on the host and lose to it.
-        await pushEffectivePolicy(sandboxId, POLICY_APPLY_WAIT_MS);
-        return;
+        const out = { shed: false };
+        await pushEffectivePolicy(sandboxId, POLICY_APPLY_WAIT_MS, out);
+        // Shed by the apply gate: another apply of this org holds its one slot
+        // (sub-100 ms on a healthy host), so try again on the next poll rather
+        // than leave the credential for the next start. Anything else is final.
+        if (!out.shed) return;
       }
       await Bun.sleep(ARM_POLL_MS);
     }
@@ -905,7 +927,7 @@ export async function jsonBody(c: any): Promise<Record<string, unknown>> {
   return raw as Record<string, unknown>;
 }
 
-export const forbidden = (c: any, message: string, code = 'forbidden') => c.json({ error: message, code }, 403);
+const forbidden = (c: any, message: string, code = 'forbidden') => c.json({ error: message, code }, 403);
 const notFound = (c: any) => c.json({ error: 'secret not found', code: 'not_found' }, 404);
 
 export const isSecretId = (id: string): boolean => /^sec_[0-9A-HJKMNP-TV-Z]{26}$/.test(id);
@@ -935,6 +957,21 @@ function denyRoutingEditWithoutUse(c: any, auth: AuthCtx): Response | null {
 // ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
+
+/**
+ * A key confined to sandboxes (`sandbox:<id>` scopes) never changes an org
+ * secret itself: create, PATCH (destinations, headers, echo policy), a new
+ * version, delete. Bind and unbind were confined to the key's own sandboxes
+ * (batch 7), but PATCH was not: a key minted `["sandbox:sbx_A",
+ * "secrets:write","secrets:use"]` could add its own host to any org secret's
+ * allow-list, bind it to sbx_A and curl that host, and the proxy injected the
+ * plaintext there (review 2026-11-16). Reads, and bind/unbind on its own
+ * sandboxes, are unchanged; unconfined sessions and keys are untouched.
+ */
+function denyIfSandboxConfined(c: any, auth: AuthCtx): Response | null {
+  if (scopedSandboxIds(auth.scopes).length === 0) return null;
+  return c.json({ error: 'a key confined to a sandbox cannot change org secrets', code: 'sandbox_out_of_scope' }, 403);
+}
 
 export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -995,11 +1032,21 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const deny = denyUnlessManager(c, auth);
     if (deny) return deny;
+    const paced = secretBindPaceWait(auth);
+    if (paced !== null) return secretBindPacedResponse(paced);
 
     const body = await jsonBody(c);
     const sandboxId = typeof body.sandbox_id === 'string' ? body.sandbox_id
       : (typeof body.sandboxId === 'string' ? body.sandboxId : '');
     if (!sandboxId) throw new SecretInputError('sandbox_id is required');
+    // A `sandbox:<id>` key acts on its own sandbox (and its direct children)
+    // only, as on every /v1/sandboxes/:id route; the sandbox id here rides in
+    // the body, which the scope gate never sees, so a key minted for sandbox A
+    // could arm a credential on sandbox B. Out of scope reads as not found.
+    const bindRoots = scopedSandboxIds(auth.scopes);
+    if (bindRoots.length && !(await inScope(sandboxId, bindRoots))) {
+      return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
+    }
     // `alias` is accepted here too, so one vocabulary works on both surfaces.
     // The default is deliberately NOT applied on this route: POST /v1/secrets/
     // bindings has always required the key explicitly and SDKs ship that
@@ -1104,6 +1151,7 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       };
     });
 
+    if (out.kind === 'ok') spendSecretBindPace(auth);
     if (out.kind === 'no_secret') return notFound(c);
     if (out.kind === 'no_sandbox') return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
     if (out.kind === 'env_taken') {
@@ -1207,6 +1255,17 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (deny) return deny;
     const id = c.req.param('id');
     if (!isBindingId(id)) return c.json({ error: 'binding not found', code: 'not_found' }, 404);
+    // A `sandbox:<id>` key unbinds on its own sandbox (and direct children)
+    // only. Checked before the transaction (a binding's sandbox never changes),
+    // so the scope read never holds a second pool connection inside it.
+    const unbindRoots = scopedSandboxIds(auth.scopes);
+    if (unbindRoots.length) {
+      const [pre] = await db.select({ sandboxId: sandboxSecretBindings.sandboxId }).from(sandboxSecretBindings)
+        .where(and(eq(sandboxSecretBindings.id, id), eq(sandboxSecretBindings.orgId, auth.orgId))).limit(1);
+      if (!pre || !(await inScope(pre.sandboxId, unbindRoots))) {
+        return c.json({ error: 'binding not found', code: 'not_found' }, 404);
+      }
+    }
 
     const out = await db.transaction(async (tx) => {
       const [b] = await tx.select().from(sandboxSecretBindings)
@@ -1261,6 +1320,8 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const deny = denyUnlessManager(c, auth);
     if (deny) return deny;
+    const confined = denyIfSandboxConfined(c, auth);
+    if (confined) return confined;
 
     const body = await jsonBody(c);
     const name = parseSecretName(body.name);
@@ -1279,6 +1340,20 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const envelope = sealSecret(value, ctxFor({ orgId: auth.orgId, id, allow, headers, onEcho }, gen));
 
     const row: SecretRow = await dbGlobal.transaction(async (tx) => {
+      // The count and the insert under one per-org lock: two concurrent
+      // creates at limit - 1 must not both see room.
+      await tx.execute(sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`secret-create:${auth.orgId}`}))`);
+      const max = secretsPerOrgMax();
+      const [live] = await tx.select({ n: sqlExpr<number>`count(*)::int` })
+        .from(orgSecrets)
+        .where(and(eq(orgSecrets.orgId, auth.orgId), isNull(orgSecrets.deletedAt)));
+      const used = Number(live?.n ?? 0);
+      if (used >= max) {
+        throw new SecretInputError(
+          `this organization has ${used} secrets, the most it may hold (${max}); delete one first`,
+          'secret_limit', 409, { limit: max, used },
+        );
+      }
       const [created] = await tx.insert(orgSecrets).values({
         id, orgId: auth.orgId, name, description,
         currentGen: gen, allow, headers, onEcho,
@@ -1364,6 +1439,8 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!isSecretId(id)) return notFound(c);
     const deny = denyUnlessManager(c, auth);
     if (deny) return deny;
+    const confined = denyIfSandboxConfined(c, auth);
+    if (confined) return confined;
 
     const body = await jsonBody(c);
     if (touchesRouting(body)) {
@@ -1486,6 +1563,8 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!isSecretId(id)) return notFound(c);
     const deny = denyUnlessManager(c, auth);
     if (deny) return deny;
+    const confined = denyIfSandboxConfined(c, auth);
+    if (confined) return confined;
 
     const body = await jsonBody(c);
     const value = parseSecretValue(body.value);
@@ -1530,6 +1609,8 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!isSecretId(id)) return notFound(c);
     const deny = denyUnlessManager(c, auth);
     if (deny) return deny;
+    const confined = denyIfSandboxConfined(c, auth);
+    if (confined) return confined;
 
     // TWO DATABASES, IN THE ONLY SAFE ORDER. The bindings and the epoch are
     // REGIONAL; the secret and its ciphertext are GLOBAL (db/ownership.ts), so

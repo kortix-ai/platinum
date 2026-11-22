@@ -45,9 +45,10 @@ import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
+import { ENV_BY_REF_KEY } from './hostCommandEnv';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
-import { poolPlacementForSandbox } from './hostPools';
+import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
@@ -62,7 +63,7 @@ import {
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
-import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks } from './config';
+import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks, cellRuntimeEnabled, cellRuntimeOrgs } from './config';
 import { SANDBOX_PINS_TEMPLATE } from './templatePins';
 import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
@@ -184,6 +185,72 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // and reconcileWedgedTemplateBuilds (§1.55, the template.build_* analogue) —
 // one named constant, one grace period, no drift between the two.
 const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+// How long without a heartbeat before a host is demoted to 'lost'. The SILENT_HOST
+// predicate below reads this; it is named so the listening floor can use it too.
+const HOST_SILENT_MS = 5 * 60 * 1000;
+
+// THE CONTROL PLANE CANNOT TESTIFY TO SILENCE IT WAS NOT RUNNING TO HEAR.
+//
+// prod us-east 2026-11-19: the provider's VPS migration powered the region's only
+// CP off at 05:25 and back on at 07:00. Its first cycle read the host's last
+// heartbeat as 95 min old, demoted it to 'lost' AND failed over every running
+// sandbox on it in the same cycle (both gates key on last_heartbeat, and 95 min
+// clears 5 and 10 alike). The host had been healthy the whole time, its own
+// heartbeats refused only because nothing was listening. Its next beat was told
+// those boxes were stale and it killed 12 live VMs, a paying customer's Apps
+// among them. The fleet-blackout guard did not apply: it needs two hosts, and
+// us-east has one.
+//
+// Heartbeat age measures "time since a heartbeat landed", which equals "time the
+// host was silent" only while some CP was there to receive one. So no verdict on
+// silence is reached until THIS process has listened for the whole window: no
+// demotion in its first HOST_SILENT_MS, no host-loss failover in its first
+// HOST_LOST_GRACE_MS. A host that is really dead loses at most that long once
+// per CP restart; a healthy fleet behind a restarted CP loses nothing.
+// null until startReconciler() runs, so tests that drive these passes directly
+// see the old behaviour.
+//
+// Only after a real gap. The hold is for a region nobody was watching; a leader
+// handover (blue-green swap, restart) where the previous leader was probing hosts
+// until moments ago is continuous observation, and holding there would delay a
+// real failover by 10 min on every deploy and starve it entirely under a crash
+// loop. The evidence is hosts.proxy_checked_at, which the leader's :18048 probe
+// stamps on every host every 30 s: if the freshest stamp written BEFORE this
+// process took over is within OBSERVER_CONTINUITY_MS, there was no gap
+// (initListeningFloor). The incident read 05:25 at 07:01: a 95-min gap, hold.
+let listeningSinceMs: number | null = null;
+const OBSERVER_CONTINUITY_MS = 2 * 60 * 1000;
+
+/**
+ * Decide whether this new leader must hold silence verdicts. Reads the freshest
+ * proxy_checked_at written before `startMs` in this region; clears the hold when
+ * the previous observer was active within OBSERVER_CONTINUITY_MS. Returns the
+ * floor it left in force (null = no hold). Exported for the int test.
+ */
+export async function initListeningFloor(startMs: number): Promise<number | null> {
+  const rows = await db.execute(sql`
+    SELECT EXTRACT(EPOCH FROM MAX(h.proxy_checked_at)) * 1000 AS last_ms
+      FROM hosts h
+     WHERE h.state <> 'gone'
+       AND h.proxy_checked_at < ${new Date(startMs).toISOString()}::timestamptz
+       AND ${regionScope(sql`h.region`)}
+  `) as Array<{ last_ms: number | string | null }>;
+  const lastMs = rows[0]?.last_ms == null ? null : Number(rows[0].last_ms);
+  const gapMs = lastMs === null ? null : startMs - lastMs;
+  if (gapMs !== null && gapMs <= OBSERVER_CONTINUITY_MS) {
+    if (listeningSinceMs === startMs) listeningSinceMs = null;
+    console.log(`[reconciler] previous leader observed hosts ${Math.round(gapMs / 1000)} s before this one took over — no silence hold`);
+    return null;
+  }
+  console.log(`[reconciler] no CP observed this region's hosts for ${gapMs === null ? 'ever' : Math.round(gapMs / 60_000) + ' min'} before this leader — holding silence verdicts while it listens`);
+  return listeningSinceMs;
+}
+/** Has this CP been running long enough to call `ms` of silence real? */
+export function heardSilenceFor(ms: number, nowMs: number = Date.now()): boolean {
+  return listeningSinceMs === null || nowMs - listeningSinceMs >= ms;
+}
+/** Test-only: set when this CP "started listening" (null = never gate). */
+export function __setListeningSinceForTest(ms: number | null): void { listeningSinceMs = ms; }
 // How long after creation a running sandbox waits for its FIRST off-host backup.
 //
 // THE INCIDENT (node-2, hard reset): 10 running sandboxes died with the host and
@@ -726,7 +793,7 @@ export const START_OPS = new Set(['sandbox.start', 'sandbox.resume', 'sandbox.re
 // The longest pre-command branch fetches stop-snap refs inline (45s). Keep
 // enough margin for that legitimate hand-off; anything beyond this is an
 // abandoned claim that the reconciler must recover.
-export const START_CLAIM_GRACE_MS = 90_000;
+const START_CLAIM_GRACE_MS = 90_000;
 
 export function shouldRevertStartWithoutCommand(row: {
   state: unknown;
@@ -777,10 +844,20 @@ export function neverHeldData(row: {
     && row.archive_s3_key == null && row.snap_refs_rootfs_key == null;
 }
 
+// Sandbox `s` mounts a volume exclusively (its one writer). A backup restore
+// would pair it with an image of the volume as it was when the backup was
+// taken, so the recoveries that restore one leave it alone (the boot refuses
+// it too: vol/rootVolume.ts exclusiveBootRefusal). Deleted and created anew,
+// the sandbox gets the volume at its last save.
+const LIVE_EXCLUSIVE_MOUNT_SQL = sql`EXISTS (SELECT 1 FROM volume_mounts xm WHERE xm.sandbox_id = s.id AND xm.exclusive AND xm.unmounted_at IS NULL)`;
+
 // The marks that mean "we released the resource on suspicion" — every automation
 // path that now stops short of destroying. restorePhantomReaped walks these back
 // (req. 4: a destructive-turned-retentive path with no walk-back is just a slower
 // deletion). Kept as one list so a new mark cannot silently escape the recovery.
+// Literal on purpose: reconciler.phantomrestore.int.test.ts inlines this text.
+// The host-loss prefixes must match hostLossMarks.ts, which the heartbeat
+// walk-back composes from; reconciler.listeningfloor.int.test.ts fails if not.
 const RECOVERABLE_MARKS_SQL = sql`(
      s.error_message LIKE 'reaped: VM not in host ownedSandboxes%'
   OR s.error_message LIKE 'host hardware unreachable%'
@@ -820,7 +897,7 @@ let lastCasTierPurgeAt = 0;
 // configured (dev) this is a no-op. Errors are logged, never thrown — the
 // reconciler must not crash because S3 had a hiccup; an operator can re-run
 // infra/scripts/cleanup-orphan-s3.sh against any objects we miss.
-export type S3Ref = { key: string; bucket: string | null };
+type S3Ref = { key: string; bucket: string | null };
 
 /**
  * Group objects by the bucket their row named and delete each group with a
@@ -939,15 +1016,15 @@ const SYSTEM_DESTROYED = sql`EXISTS (
 
 /** Rows whose objects the exemption is holding past the ordinary 30 days, so
  *  the retained set is countable in one query from anywhere. */
-export const HELD_FROM_PURGE = sql`(
+const HELD_FROM_PURGE = sql`(
   deleted_at IS NOT NULL
   AND deleted_at < NOW() - INTERVAL '30 days'
   AND ${RECOVERABLE} AND ${SYSTEM_DESTROYED})`;
 
 /** The ordinary retention, and the bounded extension. Hardcoded, not knobs: a
  *  tunable here is a tunable that gets set to 0 during an incident. */
-export const PURGE_DAYS = 30;
-export const PURGE_DAYS_SYSTEM_DESTROYED = 90;
+const PURGE_DAYS = 30;
+const PURGE_DAYS_SYSTEM_DESTROYED = 90;
 
 // ── The purge must also FINISH ───────────────────────────────────────────────
 //
@@ -970,9 +1047,9 @@ export const PURGE_DAYS_SYSTEM_DESTROYED = 90;
 /** Rows per DELETE. Each one also runs the hard-delete ledger trigger and the
  *  FK actions (volumes.attached_to has no index, so SET NULL scans volumes
  *  once per row), so a batch stays small enough to finish in about a second. */
-export const PURGE_BATCH = 200;
+const PURGE_BATCH = 200;
 /** Wall-clock one pass may spend deleting. A backlog continues next pass. */
-export const PURGE_BUDGET_MS = 10_000;
+const PURGE_BUDGET_MS = 10_000;
 
 /** Tombstoned more than 30 days ago: a constant cutoff, so the index bounds it. */
 const PAST_PURGE_DAYS = sql`(
@@ -1169,8 +1246,16 @@ export async function purgeSoftDeletedSandboxes(
 export function startReconciler(): void {
   if (started) return;
   started = true;
+  // Hold first (conservative), then lift it if the previous leader was watching.
+  // The first cycle below awaits the decision, so it never judges on the default.
+  const startMs = Date.now();
+  listeningSinceMs = startMs;
+  const floorDecided = initListeningFloor(startMs).catch((e: any) => {
+    console.warn(`[reconciler] listening floor: ${e?.message ?? e} — keeping the hold`);
+  });
   console.log('[reconciler] starting (cycle=' + CYCLE_MS + 'ms)');
   (async () => {
+    await floorDecided;
     while (true) {
       try { await cycle(); } catch (e: any) { console.warn(`[reconciler] cycle err: ${e.message}`); }
       await Bun.sleep(CYCLE_MS);
@@ -1238,7 +1323,7 @@ const SILENT_HOST = sql`
   -- ABANDONED install is still reaped rather than lingering forever.
   AND (h.state NOT IN ('installing', 'verifying')
        OR COALESCE(h.last_heartbeat, h.created_at) < NOW() - INTERVAL '2 hours')
-  AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - INTERVAL '5 minutes')
+  AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - (${HOST_SILENT_MS / 1000} || ' seconds')::INTERVAL)
 `;
 
 /** A host that is in service and therefore expected to be heartbeating now. */
@@ -1277,6 +1362,8 @@ export function isFleetWideBlackout(args: { silent: number; expected: number }):
  * predicate that a unit test cannot see is wrong.
  */
 export async function demoteSilentHosts(): Promise<{ id: string; prev_state: string }[]> {
+  // Silence this CP was not running to hear is not evidence (see listeningSinceMs).
+  if (!heardSilenceFor(HOST_SILENT_MS)) return [];
   // Survey before acting. The guard needs the whole in-region picture, and a
   // count taken in a second statement could disagree with the UPDATE.
   const survey = await db.execute(sql`
@@ -1818,7 +1905,7 @@ async function cycle(): Promise<void> {
   // 1.49) A PTXP box on a lost host comes back elsewhere with its volumes
   // (boxRestart.ts recoverLostHostBoxes), before the generic pass below would
   // leave it failed-start behind mounts its dead host can never release.
-  try { await recoverLostHostBoxes(HOST_LOST_GRACE_MS, regionScope(sql`s.region`)); }
+  try { if (heardSilenceFor(HOST_LOST_GRACE_MS)) await recoverLostHostBoxes(HOST_LOST_GRACE_MS, regionScope(sql`s.region`)); }
   catch (e: any) { console.warn(`[reconciler] lost-host boxes: ${e?.message ?? e}`); }
   // 1.5) Host-loss auto-failover — see reconcileLostHostSandboxes().
   await reconcileLostHostSandboxes();
@@ -3251,7 +3338,7 @@ const RESIDUAL_CLOSE_PER_CYCLE = 100;
 // for an interval that ended last month — dated last month, against a balance
 // they have since topped up — is worse than forfeiting it. Bounds the blast
 // radius of this step to one day of deletes.
-export const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
+const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
 
 /**
  * Finalize the metering watermark of every soft-deleted sandbox: bill the
@@ -3560,14 +3647,34 @@ const PARKED_SEGMENT_CLOSE_SECS = 3600;
  * accumulating into a closed row. Nothing else on the watermark moves.
  *
  * `only` scopes it to specific ids, the same test seam closeOrphanWatermarks has.
+ *
+ * THE PARKED SANDBOXES ARE READ FIRST, ON THEIR OWN, and nothing else is read
+ * when there are none. Parked boxes are a handful (prod 2026-11-14: 17 of
+ * 73,112 live, 16 failed-start + 1 archiving), but open segments belong to
+ * every live box. Asked in one statement, the planner walked every open
+ * watermark against every open segment and looked at the sandbox state last:
+ * 73,182 open segments fetched from an 8 GB table to find none parked, 3.7 s
+ * and ~11.5k cold page reads every BILLING_NET_EVERY_MS, and over 5 s (a
+ * [db.silent] line) whenever the disk was busy. Reading the parked ids first
+ * took 252 ms with ~1.1k reads, and the segment probe then runs for those ids
+ * only. The UPDATE re-checks the state, because a box can leave its parked
+ * state between the two statements.
  */
 export async function closeParkedSegments(only?: readonly string[]): Promise<number> {
   if (only && only.length === 0) return 0;
   // Segments are written only in the accumulator modes; an events-mode
   // generation that resumes closes whatever is open with 'reanchor'.
   if (!billingSinks().accumulators) return 0;
-  const scope = only ? sql` AND w.sandbox_id IN (${sql.raw(only.map(lit).join(','))})` : sql``;
+  const scope = only ? sql` AND s.id IN (${sql.raw(only.map(lit).join(','))})` : sql``;
   try {
+    const candidates = (await db.execute(sql`
+      SELECT s.id FROM ${sandboxes} s
+       WHERE s.deleted_at IS NULL
+         AND s.state NOT IN ('running', 'stopping', 'stopped', 'archived')${scope}
+    `) as any as any[]).map((row: any) => String(row.id));
+    if (candidates.length === 0) return 0;
+    // Inlined, VALIDATED ids, as in closeOrphanWatermarks above.
+    const ids = sql.raw(candidates.map(lit).join(','));
     return await db.transaction(async (tx) => {
       const parked = await tx.execute(sql`
         UPDATE sandbox_billing_watermark
@@ -3576,7 +3683,8 @@ export async function closeParkedSegments(only?: readonly string[]): Promise<num
                  SELECT w.sandbox_id
                    FROM sandbox_billing_watermark w
                    JOIN ${sandboxes} s ON s.id = w.sandbox_id
-                  WHERE w.finalized_at IS NULL
+                  WHERE w.sandbox_id IN (${ids})
+                    AND w.finalized_at IS NULL
                     -- Deleted rows belong to the close-out above.
                     AND s.deleted_at IS NULL
                     AND s.state NOT IN ('running', 'stopping', 'stopped', 'archived')
@@ -3584,7 +3692,7 @@ export async function closeParkedSegments(only?: readonly string[]): Promise<num
                       SELECT 1 FROM billing_usage_segments g
                        WHERE g.sandbox_id = w.sandbox_id
                          AND g.ended_at IS NULL
-                         AND g.settled_through < now() - ${sql.raw(`interval '${PARKED_SEGMENT_CLOSE_SECS} seconds'`)})${scope}
+                         AND g.settled_through < now() - ${sql.raw(`interval '${PARKED_SEGMENT_CLOSE_SECS} seconds'`)})
                   ORDER BY w.sandbox_id
                   LIMIT ${RESIDUAL_CLOSE_PER_CYCLE})
         RETURNING sandbox_id
@@ -4300,6 +4408,7 @@ export async function restorePhantomReaped(): Promise<void> {
        AND (s.metadata->>'autoRestoredAt' IS NULL
             OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
        AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
+       AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
      LIMIT 20
   `);
 
@@ -4400,7 +4509,7 @@ export async function restorePhantomReaped(): Promise<void> {
  * backup image, and requires `backup_s3_key IS NOT NULL`. A cell never has one:
  * the automatic backup sweep is restricted to runtimes that declare `snapshot`,
  * because a cell's rootfs is a cache and everything that matters is already
- * replicated to orgs/<org>/. So a cell whose host died was never a candidate
+ * replicated to its Worker's folder (orgs/<org>/workers/<worker>/). So a cell whose host died was never a candidate
  * and stayed down until a human recreated it.
  *
  * Restoring an image would have been the wrong repair anyway. The right one is
@@ -4420,9 +4529,23 @@ export async function restorePhantomReaped(): Promise<void> {
  */
 export async function recreateHostManagedReaped(): Promise<void> {
   if (TEMPLATE_RECOVERABLE_RUNTIMES.length === 0) return;
+  // Only orgs that have the cell runtime. Every other path that boots a cell
+  // asks cellRuntimeEnabled (create, /start, /resume, POST /:id/recreate); this
+  // one did not, so an org whose Workers an operator turned off got its cells
+  // booted again by the next host loss (2026-11-18 review). Its cells stay
+  // failed-start; turned back on within the reap window, the next pass recreates
+  // them. In the query, not a skip in the loop: 20 rows of an org that is off
+  // would fill the LIMIT on every pass and hold back every other org's recovery.
+  const orgs = cellRuntimeOrgs();
+  if ('only' in orgs && orgs.only.length === 0) return;
+  const orgScope = 'only' in orgs
+    ? sql`AND s.org_id IN (${sql.join(orgs.only.map(o => sql`${o}`), sql`, `)})`
+    : orgs.except.length
+      ? sql`AND s.org_id NOT IN (${sql.join(orgs.except.map(o => sql`${o}`), sql`, `)})`
+      : sql``;
   const rows = await db.execute(sql`
     SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
-           s.gpus, s.region, s.runtime, s.stopped_at
+           s.gpus, s.region, s.runtime, s.worker, s.stopped_at
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -4435,35 +4558,81 @@ export async function recreateHostManagedReaped(): Promise<void> {
        AND (s.metadata->>'autoRestoredAt' IS NULL
             OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
        AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
+       ${orgScope}
      LIMIT 20
   `) as any[];
   if (!rows.length) return;
 
-  const { schedule } = await import('./scheduler');
+  const { schedule, scheduleOnHost } = await import('./scheduler');
   const { templates: tpl } = await import('./db/schema');
+  const { workerFleetHost } = await import('./workerFleetHost');
 
   for (const row of rows) {
     const sbxId = row.id as string;
+    // The same question per row: the config may have changed since the set was read.
+    if (!cellRuntimeEnabled(row.org_id)) continue;
     // The template first: its guest kernel bounds the hosts this can go to.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) {
       console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
+    let boot: {
+      id: string; guestKernel: string | null; kernelPath: string | null; rootfsPath: string | null;
+      hostId: string | null; manifestS3Key: string | null; manifestS3Bucket: string | null; totalSizeBytes: number | null;
+    } = {
+      id: tplRow.id, guestKernel: tplRow.guestKernel, kernelPath: (tplRow as any).kernelPath ?? null, rootfsPath: (tplRow as any).rootfsPath ?? null,
+      hostId: tplRow.hostId ?? null, manifestS3Key: tplRow.manifestS3Key ?? null, manifestS3Bucket: tplRow.manifestS3Bucket ?? null,
+      totalSizeBytes: tplRow.totalSizeBytes ?? null,
+    };
+    // A retired runner (DELETE ignores cells, templatePins.ts) has had its rootfs
+    // evicted from the hosts, and a cell's disk is a cache: boot the runner a new
+    // cell of this org would get, as POST /:id/recreate does (cellRecreate.ts).
+    if (tplRow.state === 'deprecated') {
+      const { currentCellRunnerTemplate } = await import('./cellRecreate');
+      const current = await currentCellRunnerTemplate(row.org_id, db);
+      if (!current) {
+        console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} is retired and no runner template replaces it — will retry`);
+        continue;
+      }
+      boot = current;
+    }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
-    // Re-place onto a host that can RUN this runtime, not merely fit it — the
-    // runner-kind gate is what keeps a cell off a host with no isolate runner.
-    const sched = await schedule({
-      // Same host pool as before (src/hostPools.ts).
-      ...(await poolPlacementForSandbox(sbxId, db)),
+    const shape = {
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       runtime: row.runtime,
-      region: normalizeToPublicRegion(row.region) ?? undefined,
       minSecretPolicyV,
-      guestKernel: tplRow.guestKernel,
-    });
+      guestKernel: boot.guestKernel,
+    };
+    // A Worker's cells run on ONE host (workerFleetHost.ts): celld calls each
+    // object's owner at its guest IP, and guest IPs are unique only per host.
+    // Every other start path pins to the host the Worker's live cells are on;
+    // this one placed freely, so a recreated cell could come up partitioned
+    // from its own fleet. With no live sibling (they died with the host) the
+    // first recreate places freely and the rest follow it here.
+    const fleetHost = row.worker ? await workerFleetHost(db, row.org_id, row.worker, sbxId) : null;
+    // A runner never chunked to S3 exists only where it was built: boot it there
+    // or not at all (cellRecreate.ts runnerBuiltOnlyOn). The host that died is
+    // usually the one that had it, so this waits for a runner that can travel.
+    const { runnerBuiltOnlyOn, runnerFetchPayload } = await import('./cellRecreate');
+    const builtOn = runnerBuiltOnlyOn(boot);
+    if (builtOn && fleetHost && builtOn !== fleetHost) {
+      console.warn(`[reconciler] recreate ${sbxId}: runner ${boot.id} exists only on ${builtOn}, but Worker ${row.worker}'s cells run on ${fleetHost} — will retry`);
+      continue;
+    }
+    const target = builtOn ?? fleetHost;
+    // Re-place onto a host that can RUN this runtime, not merely fit it — the
+    // runner-kind gate is what keeps a cell off a host with no isolate runner.
+    const sched = target
+      ? await scheduleOnHost(target, { ...shape, pools: poolTiers(await poolPlacementForSandbox(sbxId, db)) })
+      : await schedule({
+        // Same host pool as before (src/hostPools.ts).
+        ...(await poolPlacementForSandbox(sbxId, db)),
+        ...shape,
+        region: normalizeToPublicRegion(row.region) ?? undefined,
+      });
     if (!sched) {
-      console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime} — will retry`);
+      console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime}${target ? ` on ${target}${builtOn ? ', the only host its runner is on' : `, where Worker ${row.worker}'s cells run`}` : ''} — will retry`);
       continue;
     }
     try {
@@ -4481,7 +4650,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
         }
         await tx.update(sandboxes).set({
           state: 'provisioning', prevHostId: current.host_id, hostId: sched.hostId,
-          vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
+          vsockCid: sched.vsockCid, internalIp: null, errorMessage: null, templateId: boot.id,
           metadata: sql`COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())`,
         }).where(eq(sandboxes.id, sbxId));
         await enqueueHostCommand({
@@ -4490,20 +4659,34 @@ export async function recreateHostManagedReaped(): Promise<void> {
             sandboxId: sbxId,
             cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
             vsockCid: sched.vsockCid,
-            kernelPath: (tplRow as any).kernelPath ?? undefined,
-            rootfsPath: (tplRow as any).rootfsPath ?? undefined,
-            templateId: row.template_id,
-            envVars: {},
-            // The two fields the host needs to mint this sandbox's storage
-            // identity. orgId comes from the ROW, never from anything a caller
-            // supplied, so nothing can move the prefix.
+            kernelPath: boot.kernelPath ?? undefined,
+            rootfsPath: boot.rootfsPath ?? undefined,
+            // What the new host needs to FETCH the runner: it is rarely already
+            // there (the host that had it is the one that died). Without it the
+            // boot failed "template rootfs ... missing on this host".
+            ...runnerFetchPayload(boot),
+            templateId: boot.id,
+            // The cell's env, read from its row when the poll delivers this
+            // command (hostCommandEnv.ts attachEnvByRef), not copied here. It
+            // was `envVars: {}`: a cell brought back after host loss booted
+            // with none of what its owner set — the same "came back
+            // unconfigured" a resume had before #1214. A reference also keeps a
+            // big env out of this transaction and out of host_commands.
+            [ENV_BY_REF_KEY]: 1,
+            // The fields the host needs to mint this sandbox's storage
+            // identity. orgId and worker come from the ROW, never from anything
+            // a caller supplied, so nothing can move the prefix. The WORKER is
+            // the fence (cellS3Prefix: orgs/<org>/workers/<worker>/): without it
+            // the host refuses the cell, and before that it booted it into the
+            // org root, outside its own fleet.
             runtime: row.runtime,
             orgId: current.org_id ?? row.org_id,
+            worker: row.worker ?? undefined,
           },
         }, tx);
       });
       wakeHost(sched.hostId);
-      console.log(`[reconciler] recreate ${sbxId}: ${row.runtime} re-provisioned on ${sched.hostId} from template ${row.template_id}`);
+      console.log(`[reconciler] recreate ${sbxId}: ${row.runtime} re-provisioned on ${sched.hostId} from template ${boot.id}${boot.id !== row.template_id ? ` (its own, ${row.template_id}, is retired)` : ''}`);
     } catch (error: any) {
       await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] recreate ${sbxId}: ${error?.message ?? error}`);
@@ -4527,7 +4710,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
  * still retrying. Sibling of the 2026-09-25 completed-unarchive guard below.
  * Uses host_commands_sbx_idx (sandbox_id).
  */
-export function startAttemptedWithin(window: SQL): SQL {
+function startAttemptedWithin(window: SQL): SQL {
   return sql`EXISTS (
     SELECT 1 FROM ${hostCommands} a
      WHERE a.sandbox_id = s.id
@@ -4739,7 +4922,36 @@ export async function enforceAutoArchive(): Promise<void> {
 //
 // Host-less rows (host_id IS NULL) skip the cap: they enqueue no command, so
 // there is no queue to protect and no reason to slow-walk a pure DB tombstone.
+/**
+ * Whether any archived live box opted into auto-delete could be due: the
+ * predicate of sandboxes_auto_delete_due_idx word for word (so the planner can
+ * read that index alone), and a retention start more than a day old, which every
+ * due box has (auto_delete_days is an integer of at least 1 here).
+ *
+ * enforceAutoDelete runs it first and stops when it finds nothing. Its UPDATE
+ * names the same predicate, but the planner stopped choosing the partial index
+ * for it: prod 2026-11-20, the index held 0 rows and was last scanned
+ * 2026-11-19 09:48, while 48% of all sandbox rows (nearly all deleted) carry
+ * auto_delete_days = 1, so with state and auto_delete_days taken as independent
+ * the planner expected ~7k candidates and read every archived live box through
+ * sandboxes_live_state_idx instead (74.6k rows, 610M index tuples read by then)
+ * on every 10 s cycle, 8-17 s on IO/DataFileRead when cold, on the control pool.
+ * This probe is planned on its own: a first row in the index's own order, which
+ * prod plans as an Index Scan of sandboxes_auto_delete_due_idx with the age
+ * bound as its Index Cond (EXPLAIN 2026-11-20, cost 0.13..1.21), reading the
+ * index's root page while it is empty.
+ */
+export function autoDeleteMaybeDueSql(): SQL {
+  return sql`
+    SELECT 1 AS due FROM ${sandboxes}
+     WHERE state = 'archived' AND deleted_at IS NULL AND auto_delete_days > 0
+       AND COALESCE(stopped_at, created_at) < NOW() - INTERVAL '1 day'
+     ORDER BY host_id, COALESCE(stopped_at, created_at)
+     LIMIT 1`;
+}
+
 export async function enforceAutoDelete(): Promise<void> {
+  if ((await db.execute(autoDeleteMaybeDueSql()) as any[]).length === 0) return;
   // DESTROY(reconciler-auto-delete-days): UNSAFE, tracked. The org configured a
   // retention policy about the ARCHIVE; this purges a live S3 backup with it.
   const delRows = await db.execute(sql`
@@ -4895,10 +5107,12 @@ export async function reapNeverUsedTemplates(): Promise<void> {
 //                                     sweepUnusedSnapshotTemplates; its snapshot
 //                                     dirs need the explicit drop the DELETE path
 //                                     does, which this sweep does not perform.
-//   - nothing PINS it               — SANDBOX_PINS_TEMPLATE, the same predicate
-//                                     DELETE /v1/templates/:id refuses on, so the
-//                                     sweep can never deprecate a template a user
-//                                     would be told is still in use.
+//   - nothing PINS it               — SANDBOX_PINS_TEMPLATE, which is STRICTER
+//                                     than what DELETE /v1/templates/:id refuses
+//                                     on (that one ignores cells), so the sweep
+//                                     can never deprecate a template a user would
+//                                     be told is still in use, and never retires
+//                                     a runner template its cells still run on.
 //
 // Age is measured from COALESCE(last_used_at, created_at): "not used since", with
 // a never-booted template falling back to its build date rather than to NULL.
@@ -5870,11 +6084,13 @@ export const BUILD_HOST_LOSS_EXTRA_ATTEMPTS = safeIntEnv('PT_BUILD_HOST_LOSS_MAX
 // (so a permanently-capacity-starved region still surfaces the failure instead
 // of polling forever). Separate from the retry budget on purpose — one bounds
 // "how many host deaths we survive", this bounds "how long we wait for capacity".
-export const BUILD_CAPACITY_WAIT_MS = safeIntEnv('PT_BUILD_CAPACITY_WAIT_MS', 20 * 60_000, { min: 60_000, max: 6 * 3600_000 });
+const BUILD_CAPACITY_WAIT_MS = safeIntEnv('PT_BUILD_CAPACITY_WAIT_MS', 20 * 60_000, { min: 60_000, max: 6 * 3600_000 });
 
 // Exported for the integration test harness (reconciler.buildhostloss.int.test.ts),
 // same rationale as reconcileStuckTransitions above.
 export async function reconcileWedgedTemplateBuilds(): Promise<void> {
+  // No host-loss verdict on silence this CP did not hear (see listeningSinceMs).
+  if (!heardSilenceFor(HOST_LOST_GRACE_MS)) return;
   // Candidates: a live (pending/in_progress) build command, targeting a
   // template that's still 'building', whose host has been 'lost' past the
   // shared grace period. sandbox_id IS NULL is characteristic of every
@@ -6214,7 +6430,7 @@ export const PT_BUILD_STALL_TIMEOUT_MS = safeIntEnv('PT_BUILD_STALL_TIMEOUT_MS',
 // Case (C) below: a delivered build that never sent a heartbeat. Longer than the
 // host's 15 min build-context download, which runs before the first heartbeat.
 export const PT_BUILD_START_GRACE_MS = safeIntEnv('PT_BUILD_START_GRACE_MS', 1_800_000, { min: 300_000, max: 6 * 3600_000 });
-export const PT_BUILD_ABANDON_TIMEOUT_MS = safeIntEnv('PT_BUILD_ABANDON_TIMEOUT_MS', 1_200_000, { min: 120_000, max: 12 * 3600_000 });
+const PT_BUILD_ABANDON_TIMEOUT_MS = safeIntEnv('PT_BUILD_ABANDON_TIMEOUT_MS', 1_200_000, { min: 120_000, max: 12 * 3600_000 });
 
 // ENFORCEMENT GATE for the stall-detector (Phase-5 rollout control, 2026-07-23).
 // The redesigned detector distinguishes PROGRESS (build_last_output_at — stamped
@@ -6269,6 +6485,10 @@ export function stallEnforcementEnabled(): boolean {
 }
 
 export async function reconcileStalledTemplateBuilds(): Promise<void> {
+  // Every case below judges staleness of what the host REPORTS (output, build
+  // heartbeat, first heartbeat after pickup). Reports this CP was not running to
+  // receive are not staleness (see listeningSinceMs): wait out the longest window.
+  if (!heardSilenceFor(Math.max(PT_BUILD_STALL_TIMEOUT_MS, PT_BUILD_ABANDON_TIMEOUT_MS, PT_BUILD_START_GRACE_MS))) return;
   // Candidates: template still 'building', a live PRODUCING host_command whose
   // host is provably alive (not 'lost'), whose PROGRESS (build_last_output_at)
   // is stale past the threshold WHILE its supervisor is still LIVE
@@ -6493,6 +6713,7 @@ export async function restoreLostStopSnap(): Promise<void> {
        AND (s.error_message LIKE '%stop-meta%'
             OR s.error_message LIKE '%A backup exists but is%')
        AND ${regionScope(sql`s.region`)}
+       AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
      LIMIT 20
   `);
   if (!(rows as any[]).length) return;
@@ -6600,6 +6821,8 @@ export async function restoreLostStopSnap(): Promise<void> {
 // cycle calls it in the same place, and everything it touches was already
 // module scope.
 export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<void> {
+  // No host-loss verdict on silence this CP did not hear (see listeningSinceMs).
+  if (!heardSilenceFor(HOST_LOST_GRACE_MS)) return;
   // `sandboxId` is optional and defaults to fleet-wide: production (cycle(), §1.5)
   // calls it with no argument and behaves exactly as before. It exists for the
   // same reason selectStuckTransitionRows() takes one — every branch below
@@ -6635,7 +6858,10 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
            -- created_by: billing attribution for the residual flush each branch
            -- below now performs. Without it the per-user accumulators would be
            -- blank for every host-loss settlement.
-           s.gpus, s.region, s.org_id, s.created_by, s.backup_s3_key, s.vsock_cid,
+           -- A sandbox with a volume mounted exclusively is never restored from
+           -- a backup: the image holds the volume as it was then, and the one
+           -- writer may not go back in time. It takes the no-backup branch.
+           s.gpus, s.region, s.org_id, s.created_by, CASE WHEN ${LIVE_EXCLUSIVE_MOUNT_SQL} THEN NULL ELSE s.backup_s3_key END AS backup_s3_key, s.vsock_cid,
            s.last_backup_at, s.backup_interval_min,
            -- Which backend to re-place onto. schedule() gates the host on it.
            s.runtime

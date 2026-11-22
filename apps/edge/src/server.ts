@@ -8,21 +8,26 @@
 import postgres from 'postgres';
 import { extractPreviewToken, resolveEdgePreviewSecret, verifyPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
-import { decodeRouteHint, HINT_MAX_AGE_MS_DEFAULT, maxAgeMsFromEnv } from './routeHint';
+import { decodeRouteHint, HINT_MAX_AGE_MS_DEFAULT, maxAgeMsFromEnv, resolveRouteHintSecret } from './routeHint';
+import { makeRouteLookup, msFromEnv, withDeadline, isTimedOut, LOOKUP_TIMEOUT_MS_DEFAULT, LOOKUP_BREAKER_MS_DEFAULT } from './routeLookup';
 import { edgeVerdict } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { gatePreviewRequest } from './previewGate';
 import { makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
+import { PREVIEW_WS_SERVE_LIMITS } from './guestWebSocket';
 import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
-import { forwardViaRawSocket, suspendServerIdleTimeout } from './rawHttpForward';
+import { forwardViaRawSocket, suspendServerIdleTimeout, EDGE_RESPONSE_HEAD_TIMEOUT_MS, EDGE_RESPONSE_IDLE_MS, EDGE_DRAIN_IDLE_TIMEOUT_S } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { isTcpTunnelRequest, isTcpExposure, makeTcpClaimVerifier, prepareTcpTunnel, trustedProxyV1Line, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import { isGuestUpstream } from './upstreamPin';
+import { acquireEdgeUpgrade, EdgeTransportExhausted } from './transportAdmission';
+import { edgeWsBudget } from './wsBudget';
 import { createDirectTcp, type DirectBinding } from './directTcp';
 import { makePeerGate } from './peerGate';
 import { hostBindingOf, parseHostCheckMode, resolveEdgeHostId } from './hostBinding';
 import { parseSandboxHost as parseHost } from './sandboxHost';
+import { dialUnlessStale, isGuestGoneVerdict, makeSharedRecheck, RECHECK_FIRST_MS_DEFAULT, type FreshRoute } from './staleRoute';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -42,7 +47,7 @@ const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
 // can't be reused across pooled connections. Harmless on a direct connection
 // (small per-query parse cost). The timeouts stop a slow query from pinning a
 // pooled connection forever and exhausting the shared connection budget.
-const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum', {
+const makeDb = () => postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum', {
   // 2, not 16. This pool is PER HOST and multiplies by fleet size, against a
   // server whose max_connections is 25. Three hosts at the old ceiling is 48
   // potential connections — more than the whole budget, before the CP takes its
@@ -68,7 +73,19 @@ const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpa
   // already cover connection hygiene. (Same pooler constraint the CP hit.)
   connection: { application_name: 'platinum-edge' } as any,
 });
+// `let`: a route lookup that times out replaces the pool (routeLookup.ts). The
+// old pool is closed at once, which fails every query still waiting on one of
+// its sockets instead of leaving it to the kernel's retransmit timeout (490 s
+// on 2026-11-11). Every reader below reads DB at call time.
+let DB = makeDb();
+function resetDb(): void {
+  const old = DB;
+  DB = makeDb();
+  subscribeRevocations();
+  old.end({ timeout: 0 }).catch(() => {});
+}
 const CACHE_TTL_MS = 200;
+const ROUTE_CACHE_MAX = 10_000;
 
 type Route = {
   fullId: string;
@@ -89,7 +106,10 @@ const cache = new Map<string, { route: Route | null; until: number }>();
 // lookup it forwards the resolved internal-ip + exposed-ports + state +
 // per-port public-flag, signed with EDGE_HINT_SECRET. Edge skips the DB
 // query entirely if the hint is valid.
-const HINT_SECRET = process.env.EDGE_HINT_SECRET ?? '';
+// The key comes from routeHint.ts resolveRouteHintSecret, the same function
+// the CP signs with: EDGE_HINT_SECRET, else derived from EDGE_HMAC_SECRET.
+const HINT_SECRET = resolveRouteHintSecret(process.env);
+console.log(`[edge] route hints ${HINT_SECRET ? `ON (${(process.env.EDGE_HINT_SECRET ?? '').trim() ? 'EDGE_HINT_SECRET' : 'derived from EDGE_HMAC_SECRET'})` : 'OFF: no EDGE_HINT_SECRET and no real EDGE_HMAC_SECRET, every route is a database lookup'}`);
 
 // How long a signed route hint stays usable after the CP issued it. A hint is
 // built per request and consumed on the next hop in milliseconds, so this only
@@ -124,14 +144,45 @@ async function routeFromHint(hintB64: string | null, sigB64u: string | null, exp
   };
 }
 
-async function lookup(shortId: string): Promise<Route | null> {
+// The database lookup, bounded (routeLookup.ts): an answer, `none`, or
+// `unavailable` within EDGE_DB_LOOKUP_TIMEOUT_MS. Never a hang.
+const routeLookup = makeRouteLookup<Route>({
+  query: (shortId) => lookupDB(shortId, Date.now()),
+  timeoutMs: msFromEnv(process.env.EDGE_DB_LOOKUP_TIMEOUT_MS, LOOKUP_TIMEOUT_MS_DEFAULT),
+  breakerMs: msFromEnv(process.env.EDGE_DB_BREAKER_MS, LOOKUP_BREAKER_MS_DEFAULT),
+  resetPool: resetDb,
+});
+
+// Where routes came from, logged once a minute when there was traffic. On a
+// host where the CP's hints verify, db stays near 0; a jump in db or any
+// timeout means the database is back on the request path.
+const routeSources = { hint: 0 };
+setInterval(() => {
+  const s = routeLookup.drainStats();
+  const hint = routeSources.hint; routeSources.hint = 0;
+  if (hint || s.db || s.shed) {
+    console.log(`[edge-route] last 60 s: hint=${hint} db=${s.db} none=${s.none} timeouts=${s.timeouts} errors=${s.errors} shed=${s.shed}`);
+  }
+}, 60_000).unref?.();
+
+// A preview host's id is a sandbox id without its `sbx_`: a ULID (26 Crockford
+// base32 characters), as the API's gateway already requires (sandboxProxy.ts
+// isSandboxShortId). Prod EU and US: 0 live sandboxes with any other id
+// (2026-11-15). parseSandboxHost takes any [a-z0-9]+, so every other shape was a
+// database lookup, and a cache entry keyed by up to a whole Host header, per
+// request.
+const SANDBOX_SHORT_ID = /^[0-9a-hjkmnp-tv-z]{26}$/i;
+export const isSandboxShortId = (shortId: string) => SANDBOX_SHORT_ID.test(shortId);
+
+async function lookup(shortId: string): Promise<Route | null | 'unavailable'> {
+  if (!isSandboxShortId(shortId)) return null;
   const now = Date.now();
   const c = cache.get(shortId);
   if (c && c.until > now) return c.route;
-
-  // Hosts are firewalled away from Postgres — a throwing DB client must not
-  // 500 the request (the CP-signed hint is the primary route source there).
-  try { return await lookupDB(shortId, now); } catch { return null; }
+  const r = await routeLookup.lookup(shortId);
+  if (r.kind === 'route') return r.route;
+  if (r.kind === 'none') return null;
+  return 'unavailable';
 }
 
 async function lookupDB(shortId: string, now: number): Promise<Route | null> {
@@ -158,6 +209,14 @@ async function lookupDB(shortId: string, now: number): Promise<Route | null> {
       hostId: rows[0].host_id ?? null,
     };
   }
+  // Entries live CACHE_TTL_MS but were never deleted, only overwritten: one
+  // per distinct id ever asked about. Past ROUTE_CACHE_MAX, drop the expired
+  // ones (nearly all of them at a 200 ms TTL), and start over if that is not
+  // enough.
+  if (cache.size >= ROUTE_CACHE_MAX) {
+    for (const [k, v] of cache) if (v.until <= now) cache.delete(k);
+    if (cache.size >= ROUTE_CACHE_MAX) cache.clear();
+  }
   cache.set(shortId, { route, until: now + CACHE_TTL_MS });
   return route;
 }
@@ -175,6 +234,17 @@ const autoResume = makeAutoResume({
 });
 const wakeIfNeeded = (shortId: string, route: Route): Promise<Route | null> =>
   autoResume.wakeIfNeeded(shortId, route as ResumeRoute) as Promise<Route | null>;
+
+// A guest that has not answered is asked about, not given up on (staleRoute.ts):
+// after EDGE_GUEST_RECHECK_MS of silence, then at doubling intervals, the edge
+// asks the control plane whether the sandbox still runs at the address it
+// dialled, and a route that went stale is judged again (rejudgeStale, after the
+// request handler). One read per sandbox at a time. EDGE_GUEST_RECHECK_MS=0
+// turns it off.
+const GUEST_RECHECK_MS = process.env.EDGE_GUEST_RECHECK_MS?.trim() === '0'
+  ? 0 : msFromEnv(process.env.EDGE_GUEST_RECHECK_MS, RECHECK_FIRST_MS_DEFAULT);
+const recheckRoute = makeSharedRecheck((fullId) => autoResume.currentRoute(fullId));
+console.log(`[edge] silent-guest route recheck ${GUEST_RECHECK_MS ? `after ${GUEST_RECHECK_MS} ms` : 'OFF (EDGE_GUEST_RECHECK_MS=0)'}`);
 
 // The edge is the security-critical VERIFIER of preview tokens. Without a real
 // EDGE_HMAC_SECRET it used to verify with the source-published default — fail
@@ -221,14 +291,23 @@ console.log(`[edge] host check ${!EDGE_HOST_ID ? 'OFF: no EDGE_HOST_ID (render-e
 // polled every 5 s on every sandbox host, which was 17 280 unnecessary DB
 // round-trips per host per day in the steady state (revokes are rare).
 const revokedTokens = new Set<string>();
+// One refresh at a time, each bounded: a hung query used to stay pending for
+// ever and every 30 s tick added another behind it on the same 2-connection pool.
+let revokedInFlight = false;
+const REVOKED_TIMEOUT_MS = msFromEnv(process.env.EDGE_DB_REVOCATIONS_TIMEOUT_MS, 5_000);
 async function refreshRevoked() {
+  if (revokedInFlight) return;
+  revokedInFlight = true;
   try {
-    const rows = await DB`SELECT token FROM token_revocations`;
+    const q = DB`SELECT token FROM token_revocations`;
+    q.catch(() => {});
+    const rows = await withDeadline(q, REVOKED_TIMEOUT_MS);
+    if (isTimedOut(rows)) { console.error(`[edge] token_revocations refresh gave no answer in ${REVOKED_TIMEOUT_MS} ms; keeping the last set (${revokedTokens.size})`); return; }
     const next = new Set<string>();
     for (const r of rows) next.add(r.token as string);
     revokedTokens.clear();
     for (const t of next) revokedTokens.add(t);
-  } catch {}
+  } catch {} finally { revokedInFlight = false; }
 }
 refreshRevoked();
 // 30s poll is the PRIMARY revocation path. LISTEN/NOTIFY (below) does NOT work
@@ -240,10 +319,13 @@ setInterval(refreshRevoked, 30 * 1000);
 // Best-effort push (works on a direct connection; no-op/dropped behind a pooler,
 // caught below so it's non-fatal). CP's POST /:id/revoke-token emits
 //   NOTIFY pt_token_revoked, '<token>'
-DB.listen('pt_token_revoked', (payload?: string) => {
-  if (payload) revokedTokens.add(payload);
-  refreshRevoked();
-}).catch((e) => console.warn('[edge] LISTEN pt_token_revoked failed:', e?.message));
+function subscribeRevocations(): void {
+  DB.listen('pt_token_revoked', (payload?: string) => {
+    if (payload) revokedTokens.add(payload);
+    refreshRevoked();
+  }).catch((e) => console.warn('[edge] LISTEN pt_token_revoked failed:', e?.message));
+}
+subscribeRevocations();
 
 async function verifyHmac(token: string, sandboxId: string, port: number, expectGeneration = 0): Promise<boolean> {
   if (!HMAC_SECRET || revokedTokens.has(token)) return false;
@@ -259,6 +341,17 @@ async function notFound(reason: string): Promise<Response> {
 </body>`, 404, reason, { 'content-type': 'text/html; charset=utf-8' });
 }
 
+// One upgraded connection's slot in the WebSocket/TCP pool (transportAdmission.ts),
+// or the 503 that refuses it. Taken before the guest is dialled; released by the
+// websocket close handler (wsProxy.ts), or here on any path that never upgrades.
+function admitUpgrade(sandboxKey: string): (() => void) | Response {
+  try { return acquireEdgeUpgrade(sandboxKey); }
+  catch (e) {
+    if (!(e instanceof EdgeTransportExhausted)) throw e;
+    return edgeVerdict('Too many WebSocket connections', 503, `upgrade-${e.scope}-cap`, { 'retry-after': String(e.retryAfterS) });
+  }
+}
+
 // Upgrade-data shape attached when the proxy accepts a WebSocket from the client.
 type WSData = {
   upstreamUrl: string;       // ws://<internalIp>:<port><pathAndQuery>
@@ -267,6 +360,8 @@ type WSData = {
   pendingFromClient: (string | Uint8Array)[]; // buffered before upstream opens
   pendingBytes: number;      // running byte total so we can cap the buffer
   prepared?: PreparedWsProxy;
+  clientClosed?: { code?: number; reason?: string };
+  release?: () => void;
 };
 
 // Bound the pre-open buffer. If the upstream is genuinely down, the client
@@ -355,6 +450,13 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const) {
 // connection mid-resume. Lift it generously. An open guest response body
 // suspends it and uses it for a silent guest instead (rawHttpForward.ts).
 const EDGE_IDLE_TIMEOUT_S = Math.max(30, Math.ceil(AUTO_RESUME_MS / 1000) + 5);
+// A forward gives the guest EDGE_RESPONSE_HEAD_TIMEOUT_MS (100 s) to start its
+// response, and answers 504 past it (rawHttpForward.ts). Bun's idle timer would
+// cut the CP's connection first: a request waiting on a guest's first byte reads
+// and writes nothing, so EDGE_IDLE_TIMEOUT_S (35 s) was the real limit, and the
+// CP turned the closed socket into a 502. Each forward holds the timer above the
+// head limit; an open response body then re-arms it (EdgeIdleControl).
+const EDGE_HEAD_HOLD_S = Math.min(EDGE_DRAIN_IDLE_TIMEOUT_S, Math.ceil(EDGE_RESPONSE_HEAD_TIMEOUT_MS / 1000) + 10);
 
 const server = Bun.serve<WSData>({
   port: PORT,
@@ -394,8 +496,15 @@ const server = Bun.serve<WSData>({
       req.headers.get('x-pt-route-sig'),
       parsed.shortId,
     );
+    if (route) routeSources.hint++;
     if (!route) {
-      route = await lookup(parsed.shortId);
+      const looked = await lookup(parsed.shortId);
+      // The database did not answer in time: say so in milliseconds. A 503 the
+      // CP can retry or report beats a request held until the idle timeout.
+      if (looked === 'unavailable') {
+        return edgeVerdict('Route lookup unavailable', 503, 'route-lookup-unavailable', { 'retry-after': '1' });
+      }
+      route = looked;
       // Our own database knows every sandbox in the region, not only ours: one
       // placed on another host is that host's to dial (hostBinding.ts). Refused
       // before the gate, so it is never woken from here either.
@@ -416,9 +525,10 @@ const server = Bun.serve<WSData>({
     // The token arrives as `?t=`, `x-pt-token`, `x-pt-preview-token` or the
     // Daytona SDKs' `x-daytona-preview-token`
     // (./previewToken, extractPreviewToken).
+    const token = extractPreviewToken(req.headers, url);
     const gate = await gatePreviewRequest({
       route, port: parsed.port,
-      token: extractPreviewToken(req.headers, url),
+      token,
       verifyToken: verifyHmac,
       wake: (r) => wakeIfNeeded(parsed.shortId, r),
     });
@@ -455,11 +565,14 @@ const server = Bun.serve<WSData>({
       // A sandbox this connection just woke may not be listening yet: retry a
       // refused dial for up to 15 s, as wakeRetry.ts does for a GET.
       const deadline = Date.now() + (justWoke ? 15_000 : 0);
+      const release = admitUpgrade(parsed.shortId);
+      if (release instanceof Response) return release;
       let prepared: Awaited<ReturnType<typeof prepareTcpTunnel>>;
       for (;;) {
-        try { prepared = await prepareTcpTunnel(target, { proxyLine }); break; }
+        try { prepared = await prepareTcpTunnel(target, { proxyLine, budget: edgeWsBudget, sandboxKey: parsed.shortId }); break; }
         catch (e: any) {
           if (Date.now() >= deadline || req.signal.aborted) {
+            release();
             console.log(`[edge-tcp] ${host} → ${target.hostname}:${target.port} ${e?.message ?? e}`);
             return edgeVerdict('TCP upstream unavailable', 502, 'upstream-tcp-unavailable');
           }
@@ -467,31 +580,53 @@ const server = Bun.serve<WSData>({
         }
       }
       const ok = srv.upgrade(req, {
-        data: { upstreamUrl: `tcp://${target.hostname}:${target.port}`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared },
+        data: { upstreamUrl: `tcp://${target.hostname}:${target.port}`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared, release },
       });
-      if (!ok) { prepared.close(); return new Response('upgrade failed', { status: 500 }); }
+      if (!ok) { prepared.close(); release(); return new Response('upgrade failed', { status: 500 }); }
       console.log(`[edge-tcp] ${host} → ${target.hostname}:${target.port} open ${(performance.now() - start).toFixed(1)}ms claim=${tcpClaim?.ok ? 'ok' : tcpClaim?.reason}`);
       return undefined as any;
     }
 
     // ── WebSocket upgrade ──
     if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
-      const upstreamUrl = `ws://${route.internalIp}:${parsed.port}${pathAndQs}`;
+      let upstreamUrl = `ws://${route.internalIp}:${parsed.port}${pathAndQs}`;
       // Contract lives in forwardHeaders.ts so it is testable and cannot drift
       // from the HTTP path below — they disagreed before.
       const fwHeaders = buildForwardHeadersWs(req.headers, host, srv.requestIP(req)?.address ?? '');
-
-      let prepared: PreparedWsProxy;
+      const release = admitUpgrade(parsed.shortId);
+      if (release instanceof Response) return release;
+      const prepareTo = (url: string, signal: AbortSignal) => prepareWsProxy({
+        upstreamUrl: url, upstreamHeaders: fwHeaders, pendingFromClient: [], pendingBytes: 0,
+      }, { pendingBufferBytes: PENDING_BUFFER_BYTES, sandboxKey: parsed.shortId }, signal);
+      let prepared: Awaited<ReturnType<typeof prepareWsProxy>>;
       try {
-        prepared = await prepareWsProxy({
-          upstreamUrl, upstreamHeaders: fwHeaders, pendingFromClient: [], pendingBytes: 0,
-        }, { pendingBufferBytes: PENDING_BUFFER_BYTES }, req.signal);
+        if (justWoke || !GUEST_RECHECK_MS) {
+          prepared = await prepareTo(upstreamUrl, req.signal);
+        } else {
+          // A handshake the guest does not answer: is it still the sandbox's guest (staleRoute.ts)?
+          const dialledIp = route.internalIp;
+          const out = await dialUnlessStale({
+            dial: (signal) => prepareTo(upstreamUrl, signal), dialledIp,
+            recheck: () => recheckRoute(route!.fullId), signal: req.signal, firstMs: GUEST_RECHECK_MS,
+          });
+          if (out.kind === 'stale') {
+            console.log(`[edge-ws] ${host} → ${dialledIp}:${parsed.port} stale: ${out.fresh === 'gone' ? 'gone' : `${out.fresh.state} ${out.fresh.internalIp ?? '-'}`}`);
+            const again = await rejudgeStale(parsed.shortId, route, out.fresh, parsed.port, token);
+            if (!again.ok) { release(); return again.response; }
+            upstreamUrl = `ws://${again.route.internalIp}:${parsed.port}${pathAndQs}`;
+            prepared = await prepareTo(upstreamUrl, req.signal);
+          } else {
+            prepared = out.value;
+          }
+        }
       } catch (e: any) {
+        release();
         console.log(`[edge-ws] guest rejected before client acceptance: ${e?.message ?? e}`);
         return edgeVerdict('WebSocket upstream unavailable', 502, 'upstream-websocket-unavailable');
       }
       if (req.signal.aborted) {
         prepared.close();
+        release();
         return edgeVerdict('client aborted', 499, 'client-aborted');
       }
       const ok = srv.upgrade(req, {
@@ -501,10 +636,15 @@ const server = Bun.serve<WSData>({
           pendingFromClient: [],
           pendingBytes: 0,
           prepared,
+          release,
         },
+        // The client is told the subprotocol the guest chose. Without it Bun
+        // answers the first one the client offered, whatever the guest picked.
+        ...(prepared.protocol ? { headers: { 'Sec-WebSocket-Protocol': prepared.protocol } } : {}),
       });
       if (!ok) {
         prepared.close(1011, 'client upgrade failed');
+        release();
         return new Response('upgrade failed', { status: 500 });
       }
       return undefined as any;
@@ -527,20 +667,51 @@ const server = Bun.serve<WSData>({
       // The request that woke the sandbox may arrive before the guest listens
       // (a resume is a cold boot): wakeRetry.ts retries connect-level failures
       // for GET/HEAD for a few seconds. Every other request forwards once.
-      const upstream = route;
-      const resp = await forwardWithWakeRetry(() => forwardViaRawSocket({
+      try { srv.timeout(req, EDGE_HEAD_HOLD_S); } catch {}
+      const bodyless = ['GET', 'HEAD'].includes(req.method);
+      const forwardTo = (ip: string, signal: AbortSignal, woke: boolean) => forwardWithWakeRetry(() => forwardViaRawSocket({
         method:    req.method,
-        hostname:  upstream.internalIp!,
+        hostname:  ip,
         port:      parsed.port,
         pathAndQs,
         headers:   fwHeaders,
-        body:      ['GET', 'HEAD'].includes(req.method) ? null : (req.body ?? null),
-        signal:    req.signal,
+        body:      bodyless ? null : (req.body ?? null),
+        signal,
         sandboxKey: parsed.shortId,
-        idle:      { suspend: () => suspendServerIdleTimeout(srv, req), upstreamIdleMs: EDGE_IDLE_TIMEOUT_S * 1000 },
-      }), { justWoke, method: req.method, log: (l) => console.log(l) });
+        idle:      { suspend: () => suspendServerIdleTimeout(srv, req), upstreamIdleMs: EDGE_RESPONSE_IDLE_MS },
+        headTimeoutMs: EDGE_RESPONSE_HEAD_TIMEOUT_MS,
+      }), { justWoke: woke, method: req.method, log: (l) => console.log(l) });
+      let upstreamIp = route.internalIp!;
+      let resp: Response;
+      if (justWoke || !GUEST_RECHECK_MS) {
+        resp = await forwardTo(upstreamIp, req.signal, justWoke);
+      } else {
+        // A guest that does not answer, or refuses: is it still the sandbox's
+        // guest? A stop that began after this route was read leaves it
+        // `running` here, and a frozen guest never answers (staleRoute.ts).
+        const dialledIp = upstreamIp;
+        const out = await dialUnlessStale({
+          dial: (signal) => forwardTo(dialledIp, signal, false), dialledIp,
+          recheck: () => recheckRoute(route!.fullId), signal: req.signal,
+          guestGone: isGuestGoneVerdict, firstMs: GUEST_RECHECK_MS,
+        });
+        if (out.kind === 'stale') {
+          console.log(`[edge] ${req.method} ${host}${url.pathname} → ${dialledIp}:${parsed.port} stale after ${(performance.now() - start).toFixed(1)}ms: ${out.fresh === 'gone' ? 'gone' : `${out.fresh.state} ${out.fresh.internalIp ?? '-'}`}`);
+          const again = await rejudgeStale(parsed.shortId, route, out.fresh, parsed.port, token);
+          if (!again.ok) return again.response;
+          // Running again: woken here, or by someone else meanwhile. A body
+          // went to the old guest, and a stream cannot be sent twice.
+          if (!bodyless) {
+            return edgeVerdict('The sandbox stopped or moved while this request waited for it. Send it again.', 503, 'guest-changed', { 'retry-after': '1' });
+          }
+          upstreamIp = again.route.internalIp;
+          resp = await forwardTo(upstreamIp, req.signal, again.justWoke);
+        } else {
+          resp = out.value;
+        }
+      }
       const dur = (performance.now() - start).toFixed(1);
-      console.log(`[edge] ${req.method} ${host}${url.pathname} → ${route.internalIp}:${parsed.port} ${resp.status} ${dur}ms`);
+      console.log(`[edge] ${req.method} ${host}${url.pathname} → ${upstreamIp}:${parsed.port} ${resp.status} ${dur}ms`);
       return resp;
     } catch (e: any) {
       console.log(`[edge] ${req.method} ${host} ERR ${e?.message ?? e}`);
@@ -549,7 +720,33 @@ const server = Bun.serve<WSData>({
   },
 
   // The WebSocket proxy: apps/edge/src/wsProxy.ts, claimed in wsProxy.test.ts.
-  websocket: makeWsProxyHandlers({ pendingBufferBytes: PENDING_BUFFER_BYTES }),
+  // Client message size and send buffer: guestWebSocket.ts (PREVIEW_WS_SERVE_LIMITS).
+  websocket: { ...makeWsProxyHandlers({ pendingBufferBytes: PENDING_BUFFER_BYTES }), ...PREVIEW_WS_SERVE_LIMITS },
 });
+
+type Rejudged = { ok: true; route: Route; justWoke: boolean } | { ok: false; response: Response };
+/**
+ * The guest a request was dialled to is no longer the sandbox's: judge the
+ * request again with the sandbox as the control plane sees it now, through the
+ * same gate. Port and token are judged again against the route the request
+ * arrived with (what it proved access to); only the state and the address come
+ * from now. auto_resume is the stricter of the two: the CP sends false for a
+ * plumbing connection (sandboxProxy.ts isPlumbing), which must never wake.
+ */
+async function rejudgeStale(shortId: string, route: Route, fresh: NonNullable<FreshRoute<ResumeRoute>>, port: number, token: string | null): Promise<Rejudged> {
+  cache.delete(shortId);
+  if (fresh === 'gone' || fresh.deleted) return { ok: false, response: await notFound('no-such-sandbox') };
+  const now: Route = {
+    ...route, state: fresh.state, internalIp: fresh.internalIp ?? '', deleted: fresh.deleted,
+    autoResume: route.autoResume !== false && fresh.autoResume !== false,
+  };
+  const gate = await gatePreviewRequest({ route: now, port, token, verifyToken: verifyHmac, wake: (r) => wakeIfNeeded(shortId, r) });
+  if (!gate.ok) return { ok: false, response: await notFound(gate.reason) };
+  if (!isGuestUpstream(gate.route.internalIp)) {
+    console.error(`[edge] ${shortId} refused after recheck: upstream ${gate.route.internalIp} is not a guest address`);
+    return { ok: false, response: edgeVerdict('Upstream refused', 502, 'upstream-not-guest') };
+  }
+  return { ok: true, route: gate.route, justWoke: gate.justWoke };
+}
 
 console.log(`[edge-proxy] listening on :${server.port}`);

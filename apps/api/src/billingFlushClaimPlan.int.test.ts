@@ -45,22 +45,27 @@ async function fixture() {
 function deferred() {
   let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve };
 }
-const isClaim = (text: string) => /UPDATE sandbox_billing_watermark\s+SET billed_through/.test(text);
 const isPlan = (text: string) => /(?:INSERT INTO|UPDATE) billing_usage_segments/.test(text);
 
-dbTest('owned accumulator waits for claim before sending the guarded terminal plan batch', async () => {
+dbTest('owned accumulator sends claim guard before its plan in one terminal batch', async () => {
   const args = await fixture(), release = deferred(), claimed = deferred(), planned = deferred();
   const transaction = db.transaction.bind(db);
   let returned = false;
   const spy = spyOn(db, 'transaction').mockImplementation(((fn: any, ...rest: any[]) => transaction((tx: any) => fn(new Proxy(tx, {
     get(target, prop) {
-      if (prop === 'execute') return (q: SQL) => {
-        const text = tx.dialect.sqlToQuery(q).sql, run = tx.execute(q);
-        if (isClaim(text)) { claimed.resolve(); return run.then(async (r: any) => { await release.promise; return r; }); }
-        return run;
-      };
-      if (prop === 'send') return (queries: SQL[], opts: any) => {
-        if (opts?.commit && queries.some(q => isPlan(tx.dialect.sqlToQuery(q).sql))) planned.resolve();
+      if (prop === 'send') return async (queries: SQL[], opts: any) => {
+        const texts = queries.map(q => tx.dialect.sqlToQuery(q).sql);
+        if (opts?.commit && texts.some(isPlan)) {
+          // The claim reply is no longer a separate client flight. The first
+          // server statement must reject a zero-row/wrong-version claim before
+          // any plan statement can execute or COMMIT can become durable.
+          expect(texts[0]).toContain('UPDATE sandbox_billing_watermark');
+          expect(texts[0]).toContain('AS checked');
+          expect(texts.slice(1).some(isPlan)).toBe(true);
+          claimed.resolve();
+          await release.promise;
+          planned.resolve();
+        }
         return target.send(queries, opts);
       };
       const v = Reflect.get(target, prop); return typeof v === 'function' ? v.bind(target) : v;
@@ -71,7 +76,7 @@ dbTest('owned accumulator waits for claim before sending the guarded terminal pl
     pending = finalizeInterval(args).then(r => { returned = true; return r; });
     await claimed.promise;
     const sent = await Promise.race([planned.promise.then(() => true), Bun.sleep(300).then(() => false)]);
-    expect(sent, 'a plan must not commit before the watermark claim is known to have won').toBe(false);
+    expect(sent, 'the plan must stay behind the guarded claim in its terminal batch').toBe(false);
     expect(returned).toBe(false);
     const [wm] = await pg`SELECT finalized_at FROM sandbox_billing_watermark WHERE sandbox_id=${args.spec.sandboxId}`;
     expect(wm.finalized_at).toBeNull();
@@ -95,14 +100,10 @@ for (const fault of ['claim', 'plan', 'sql'] as const) dbTest(`owned accumulator
   let error: any, result: any;
   try { result = await finalizeInterval(args); } catch (e) { error = e; }
   finally { await pg.unsafe(`DROP TRIGGER ${fn} ON ${table}`); await pg.unsafe(`DROP FUNCTION ${fn}()`); }
-  if (fault === 'claim') {
-    // Main defers every plan write until the claim's answer. A zero-row claim
-    // can therefore return NONE safely rather than roll back speculation.
-    expect(error).toBeUndefined(); expect(result.billed).toBe(false);
-    expect(result.settlement).toBeNull();
-  } else {
-    expect(error).toBeDefined(); expect(error.cause?.code ?? error.code).toBe('22012');
-  }
+  // The owned terminal batch guards the claim's row count server-side. A
+  // zero-row claim must abort the whole flight, just like a plan/SQL fault;
+  // no speculative settlement may survive. The retry below must still win.
+  expect(error).toBeDefined(); expect(error.cause?.code ?? error.code).toBe('22012');
   const [after] = await pg`SELECT finalized_at, billed_through::text AS at, open_ver FROM sandbox_billing_watermark WHERE sandbox_id=${id}`;
   expect(after.at).toBe(before.at); expect(after.open_ver).toBe(before.open_ver); expect(after.finalized_at).toBeNull();
   for (const table of ['billing_usage_segments', 'billing_events', 'billing_settlement_outbox']) {

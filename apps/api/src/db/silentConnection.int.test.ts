@@ -125,3 +125,37 @@ dbTest('a connection busy with a slow statement is not ended: the read behind it
     await pg.end({ timeout: 1 });
   }
 }, 15_000);
+
+dbTest('a transaction whose socket goes silent mid-body fails in seconds instead of waiting on TCP', async () => {
+  // Prod 2026-11-11 17:22-18:51: four backends idle in transaction for 220-456 s during packet loss toward the
+  // database, two holding row locks; the hedge covers only top-level reads, so nothing ended them.
+  _setHedgeForTests({ ms: 300, maxInFlight: 4, perMinute: 30, checkMs: 2000 });
+  const { pg, sockets } = silenceablePool(`txsilent-${process.pid}`, 2);
+  const sql: any = withReadOnlyRetry(pg);
+  try {
+    await Promise.all([sql`SELECT pg_sleep(0.05)`, sql`SELECT pg_sleep(0.05)`]);   // both connections open
+    expect(sockets.length).toBe(2);
+    const t0 = Date.now();
+    let held: { silent: boolean; writes: number } | undefined;
+    const outcome = quiet(() => sql.begin(async (tx: any) => {
+      // The transaction's socket is the one its next statement is written to: silence that one only, so the
+      // silent check can still run on the pool's other connection.
+      const before = sockets.map((s) => s.writes);
+      await tx`SELECT pg_backend_pid() AS pid`;
+      held = sockets.find((s, i) => s.writes > before[i]!);
+      held!.silent = true;
+      await tx`SELECT 1`;                                 // never reaches the server: it sits idle in transaction
+      return 'committed';
+    })).then((v: unknown) => v, (e: any) => `failed: ${e?.code ?? e?.message ?? e}`);
+    const out = await Promise.race([outcome, Bun.sleep(8000).then(() => 'hung' as const)]);
+    expect(held).toBeDefined();
+    expect(sockets.filter((s) => s.silent).length).toBe(1);
+    expect(out).not.toBe('hung');
+    expect(String(out)).toMatch(/^failed:/);
+    expect(Date.now() - t0).toBeLessThan(5000);
+    expect(silentStats.recycled).toBeGreaterThanOrEqual(1);
+  } finally {
+    _setHedgeForTests(null);
+    await pg.end({ timeout: 1 });
+  }
+}, 20_000);

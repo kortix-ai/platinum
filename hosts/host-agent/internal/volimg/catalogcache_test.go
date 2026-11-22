@@ -75,7 +75,7 @@ func catStates(es []CatalogEntry) map[SHA]string {
 func TestCatalogCacheAnswersRepeatedChunksWithoutAskingTheCatalog(t *testing.T) {
 	inner := &countingCatalog{stored: map[string]map[SHA]ChunkRef{"org_a": {
 		catSha(1): catRef(1, 9, 100), catSha(2): catRef(2, 9, 100), catSha(3): catRef(3, 9, 100)}}}
-	cat := NewCatalogCache(1000, time.Hour).Wrap(inner)
+	cat := NewCatalogCache(1000, time.Hour).Wrap(inner, nil)
 	ctx := context.Background()
 
 	got, err := cat.Claim(ctx, "org_a", "vol_1", "up_1", catChunks(100, 1, 2, 3, 4), nil)
@@ -110,7 +110,7 @@ func TestCatalogCacheAsksAgainAfterTheTTLAndForAnotherLength(t *testing.T) {
 	c := NewCatalogCache(1000, time.Minute)
 	now := time.Unix(1_000_000, 0)
 	c.now = func() time.Time { return now }
-	cat := c.Wrap(inner)
+	cat := c.Wrap(inner, nil)
 	ctx := context.Background()
 	if _, err := cat.Claim(ctx, "org_a", "v", "u", catChunks(100, 1), nil); err != nil {
 		t.Fatal(err)
@@ -134,7 +134,7 @@ func TestCatalogCacheAsksAgainAfterTheTTLAndForAnotherLength(t *testing.T) {
 func TestCatalogCacheForgetsAGonePack(t *testing.T) {
 	inner := &countingCatalog{stored: map[string]map[SHA]ChunkRef{"org_a": {catSha(1): catRef(1, 9, 100), catSha(2): catRef(2, 7, 100)}}}
 	c := NewCatalogCache(1000, time.Hour)
-	cat := c.Wrap(inner)
+	cat := c.Wrap(inner, nil)
 	ctx := context.Background()
 	cat.Claim(ctx, "org_a", "v", "u", catChunks(100, 1, 2), nil)
 	if c.Len() != 2 {
@@ -152,7 +152,7 @@ func TestCatalogCacheForgetsAGonePack(t *testing.T) {
 
 func TestCatalogCacheNeverAnswersOneOrgFromAnothers(t *testing.T) {
 	inner := &countingCatalog{stored: map[string]map[SHA]ChunkRef{"org_a": {catSha(1): catRef(1, 9, 100)}}}
-	cat := NewCatalogCache(1000, time.Hour).Wrap(inner)
+	cat := NewCatalogCache(1000, time.Hour).Wrap(inner, nil)
 	ctx := context.Background()
 	cat.Claim(ctx, "org_a", "v", "u", catChunks(100, 1), nil)
 	got, _ := cat.Claim(ctx, "org_b", "v", "u", catChunks(100, 1), nil)
@@ -188,7 +188,7 @@ func TestCatalogCacheFailsAClaimAsTheCatalogDoesAndCachesNoFailedStore(t *testin
 	boom := errors.New("catalog down")
 	inner := &countingCatalog{stored: map[string]map[SHA]ChunkRef{}, fail: boom}
 	c := NewCatalogCache(1000, time.Hour)
-	cat := c.Wrap(inner)
+	cat := c.Wrap(inner, nil)
 	ctx := context.Background()
 	if _, err := cat.Claim(ctx, "org_a", "v", "u", catChunks(100, 1), nil); !errors.Is(err, boom) {
 		t.Fatalf("claim err %v, want the catalog's", err)
@@ -199,7 +199,7 @@ func TestCatalogCacheFailsAClaimAsTheCatalogDoesAndCachesNoFailedStore(t *testin
 	if c.Len() != 0 {
 		t.Fatalf("a report the catalog refused was cached: %d", c.Len())
 	}
-	if NewCatalogCache(10, time.Hour).Wrap(nil) != nil {
+	if NewCatalogCache(10, time.Hour).Wrap(nil, nil) != nil {
 		t.Fatal("no catalog must stay no catalog")
 	}
 }
@@ -208,7 +208,7 @@ func TestCatalogCacheFailsAClaimAsTheCatalogDoesAndCachesNoFailedStore(t *testin
 // for every other host, which this host's cache cannot do.
 func TestCatalogCacheSendsAGonePackWhenEveryChunkIsAHit(t *testing.T) {
 	inner := &countingCatalog{stored: map[string]map[SHA]ChunkRef{"org_a": {catSha(1): catRef(1, 9, 100)}}}
-	cat := NewCatalogCache(1000, time.Hour).Wrap(inner)
+	cat := NewCatalogCache(1000, time.Hour).Wrap(inner, nil)
 	ctx := context.Background()
 	cat.Claim(ctx, "org_a", "v", "u", catChunks(100, 1), nil)
 	got, err := cat.Claim(ctx, "org_a", "v", "u", catChunks(100, 1), []SHA{catSha(7)}) // 7: a pack nothing cached names
@@ -239,7 +239,7 @@ func TestCatalogCacheAnswersHitsWhenTheCatalogAnswersNothing(t *testing.T) {
 	inner := &nothingCatalog{countingCatalog{stored: map[string]map[SHA]ChunkRef{}}}
 	c := NewCatalogCache(1000, time.Hour)
 	c.put("org_a", catRef(1, 9, 100), catRef(2, 9, 100))
-	cat := c.Wrap(inner)
+	cat := c.Wrap(inner, nil)
 	ctx := context.Background()
 	got, err := cat.Claim(ctx, "org_a", "v", "u", catChunks(100, 1, 3), nil)
 	if st := catStates(got); err != nil || len(got) != 1 || st[catSha(1)] != CatalogStored {
@@ -259,7 +259,7 @@ func TestCatalogCacheAnswersHitsWhenTheCatalogAnswersNothing(t *testing.T) {
 		t.Fatalf("nothing count %d, want 2", nothing)
 	}
 	// Another write (its own budget) asks again.
-	c.Wrap(inner).Claim(ctx, "org_a", "v", "u2", catChunks(100, 5), nil)
+	c.Wrap(inner, nil).Claim(ctx, "org_a", "v", "u2", catChunks(100, 5), nil)
 	if inner.claims != 3 {
 		t.Fatalf("a new write did not ask the catalog: claims %d", inner.claims)
 	}
@@ -268,7 +268,7 @@ func TestCatalogCacheAnswersHitsWhenTheCatalogAnswersNothing(t *testing.T) {
 // One nothing answer between answers is a timeout, not a spent budget: the streak starts over.
 func TestCatalogCacheNothingStreakStartsOverOnAnAnswer(t *testing.T) {
 	inner := &flakyCatalog{countingCatalog: countingCatalog{stored: map[string]map[SHA]ChunkRef{}}, nothingOn: map[int]bool{1: true, 3: true}}
-	cat := NewCatalogCache(1000, time.Hour).Wrap(inner)
+	cat := NewCatalogCache(1000, time.Hour).Wrap(inner, nil)
 	for i := 0; i < 5; i++ {
 		cat.Claim(context.Background(), "org_a", "v", "u", catChunks(100, byte(10+i)), nil)
 	}
@@ -299,7 +299,7 @@ func TestCatalogCacheConcurrentClaims(t *testing.T) {
 	c := NewCatalogCache(32, time.Hour) // smaller than the working set: evictions race the hits
 	var mu sync.Mutex
 	inner := &lockedCatalog{mu: &mu, k: &countingCatalog{stored: map[string]map[SHA]ChunkRef{"org_a": stored}}}
-	cat := c.Wrap(inner)
+	cat := c.Wrap(inner, nil)
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)

@@ -115,6 +115,7 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/head',
   'GET /internal/hosts/:hostId/vol/mounts/:mountId/wait',
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/report',
+  'POST /internal/hosts/:hostId/vol/mounts/:mountId/ext4-features',
   // The drive change log: a writer appends its closed-file changes, a reader
   // drains the entries after its cursor (vol/driveLog.ts).
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/log',
@@ -135,6 +136,9 @@ const ALLOWED: Route[] = [
   // chunks in, and where it stored them.
   'POST /internal/hosts/:hostId/vol/chunks/claim',
   'POST /internal/hosts/:hostId/vol/chunks/stored',
+  // Shared volumes (vol/sharedfsAccess.ts): the per-volume credentials this
+  // host's clients present to metad. Pinned to the caller by hostSelfGuard.
+  'POST /internal/hosts/:hostId/vol/sharedfs/credentials',
 ].map((spec) => {
   const [method, path] = spec.split(' ');
   return { method, segments: path.split('/').filter(Boolean) };

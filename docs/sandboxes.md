@@ -1,7 +1,7 @@
 ---
 icon: Box
 title: Sandboxes
-description: "Create, list, rename, stop, start, resize, archive, and delete sandboxes."
+description: "Create, list, rename, stop, start, resize, archive, and delete sandboxes. Stop keeps memory and running processes; a stopped sandbox bills only its disk."
 ---
 
 A sandbox is one isolated microVM, created from a [template](templates.md). Use sandboxes to run untrusted code, agents, or full dev workloads. Manage them in the [dashboard](https://platinum.dev/dashboard#sandboxes) or via the API ([reference](/docs/api)).
@@ -74,7 +74,7 @@ The create body also accepts `ssh_keys` ([Terminal](terminal.md)) and `gpus`. Fu
 | `restoring` | The sandbox cold-boots from a filesystem backup. This also runs automatically after a host is lost. |
 | `running` | The sandbox is live. It accepts commands, code execution, and file operations. Snapshots start from this state. |
 | `stopping` | The sandbox shuts down and writes its state to disk. It becomes `stopped`. |
-| `stopped` | The sandbox is frozen to disk. The filesystem is preserved, and `start` brings it back. |
+| `stopped` | The sandbox's memory, processes and disk are saved, and only the disk is billed. `start` resumes it. |
 | `archiving` | The stopped sandbox's disk moves to cold storage. It becomes `archived`. |
 | `archived` | The disk is in cold storage and the local disk is freed. `start` restores the sandbox. |
 | `failed-start` | The sandbox did not come up. If it ran before, `start` retries it. |
@@ -179,8 +179,8 @@ const kids = await client.sandboxes.children(parent.id);
 ```
 
 ```python
-child = client.sandboxes.create(template="pt-base", parent_id=parent["id"])
-kids = client.sandboxes.children(parent["id"])
+child = client.sandboxes.create(template="pt-base", parent_id=parent.id)
+kids = client.sandboxes.children(parent.id)
 ```
 
 ```bash
@@ -206,7 +206,7 @@ const roots = await client.sandboxes.list({ rootsOnly: true });
 ```
 
 ```python
-children = client.sandboxes.list(parent_id=parent["id"])["rows"]
+children = client.sandboxes.list(parent_id=parent.id)["rows"]
 roots = client.sandboxes.list(roots_only=True)["rows"]
 ```
 
@@ -276,7 +276,7 @@ Each event is `{ id, time, type, severity, message, detail }`. `type` is a stabl
 
 ## Rename
 
-Pass `null` (Python: `None`) to clear the name.
+Pass `null` (Python: `None`) to clear the name. A `PATCH /v1/sandboxes/:id` body without `name` leaves the name unchanged.
 
 ```ts
 await sbx.rename("ci-runner-2");
@@ -343,7 +343,7 @@ For a value the sandbox should never be able to read, use a
 
 ## Stop and start
 
-`stop` saves memory where it can, so `start` resumes with processes intact. `start` also unarchives an `archived` sandbox first.
+`stop` saves the sandbox's memory, CPU state and every running process, and `start` resumes them where they were. A stopped sandbox bills only its disk. Each stop answers `memory_saved` and each start answers `restore`, so you know what came back. `start` also unarchives an `archived` sandbox first.
 
 ```ts
 await sbx.stop({ waitForStopped: true });
@@ -397,7 +397,17 @@ Create follows the same rule. `POST /v1/sandboxes` with `?wait_for_state=running
 
 ### What a stop saved
 
-`stop` saves memory where it can. Sometimes the host can save only the disk: for example a guest that stopped responding, a guest filesystem that would not freeze, a host low on disk, or a sandbox that was itself resumed moments ago and whose memory had not finished loading. The stop still succeeds, and says so:
+`stop` saves memory. The host saves only the disk in these cases:
+
+- The guest stopped responding.
+- The guest filesystem would not freeze.
+- Guest processes are stuck on I/O. A memory image would bring the stuck state back, so the next start boots clean.
+- The host is low on disk.
+- The sandbox was itself resumed moments ago, and its memory had not finished loading.
+- The sandbox boots from a volume (`root_volume`).
+- A backup check found the root filesystem damaged. The next start repairs it with the sandbox down.
+
+The stop still succeeds, and says so:
 
 | Field | Value | Meaning |
 | --- | --- | --- |
@@ -468,7 +478,7 @@ When a sandbox cannot be resized live, `/resize` answers `409 sandbox_not_resiza
  "hint":{"action":"stop_then_resize","applies_at":"restart","steps":["POST /v1/sandboxes/sbx_01K…/stop","POST /v1/sandboxes/sbx_01K…/resize"]}}
 ```
 
-This happens when the sandbox's host does not support live resize yet, when the sandbox booted before it did, when the size is beyond what the sandbox booted with room for, or when its image has an in-VM agent older than live resize. A cold-booted resize gives the sandbox new room to grow live. For a sandbox whose root disk is a volume, `applies_at` is `next_start`: the stopped resize only records the size, and the next start boots at it.
+This happens when the sandbox booted before its host supported live resize, when the size is beyond what the sandbox booted with room for, or when its image has an in-VM agent older than live resize. A host without live resize answers the same code with only `error` and `state`: `a running sandbox can only grow disk_gb; stop it to change cpu or ram_mb`. A cold-booted resize gives the sandbox new room to grow live. For a sandbox whose root disk is a volume, `applies_at` is `next_start`: the stopped resize only records the size, and the next start boots at it.
 
 A `202` with `applies_at: "pending"` means the host has not finished yet. Read the sandbox for its size.
 

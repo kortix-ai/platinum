@@ -18,6 +18,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // journalCase is what a 6.8 guest kernel wrote to a pt-volfs mkfs image
@@ -312,6 +314,7 @@ func TestMountBookkeepingIsNotACommit(t *testing.T) {
 // 25m19s", the age of that thaw, and "no commit error": none had been tried,
 // because nothing but bookkeeping had been there to commit.
 func TestFirstWriteAfterIdleBookkeepingIsNotOld(t *testing.T) {
+	clockApart(t) // the look's stamp is on the first write's clock
 	read := journalUnits(t)["read"]
 	m, _, _ := newFastMount(t, 4232*BlockSize, true) // the fixture's journal is at 4224 MiB
 	var alerts []string
@@ -328,7 +331,7 @@ func TestFirstWriteAfterIdleBookkeepingIsNotOld(t *testing.T) {
 	if !m.onlyThawNoise() {
 		t.Fatal("the fixture's bookkeeping does not read as bookkeeping")
 	}
-	m.ls.Load().active.firstWrite.Store(time.Now().Add(-25 * time.Minute).UnixNano())
+	m.ls.Load().active.firstWrite.Store(monoclock.Now() - int64(25*time.Minute))
 	m.rpoCheck(time.Now())
 
 	// Then a real write.
@@ -395,7 +398,7 @@ func TestThawBookkeepingNeverCutsOrAlertsASmallWrite(t *testing.T) {
 
 			// The last commit's thaw, idle ago; the box has written nothing since.
 			writeUnits(t, m, fz.units)
-			m.ls.Load().active.firstWrite.Store(time.Now().Add(-idle).UnixNano())
+			m.ls.Load().active.firstWrite.Store(monoclock.Now() - int64(idle))
 			time.Sleep(300 * time.Millisecond)
 
 			// A small write (14 units, 57344 bytes), saved by the cadence a
@@ -483,6 +486,11 @@ func reloadMount(t *testing.T, m *Mount) *Mount {
 		t.Fatal(err)
 	}
 	t.Cleanup(got.closeFiles)
+	// Runs before closeFiles and TempDir's removal (cleanups run last-in
+	// first-out): a record save still in flight writes state.json while
+	// TempDir removes the directory
+	// (deploy-cp 43700616092: "unlinkat .../m: directory not empty").
+	t.Cleanup(got.persists.Wait)
 	return got
 }
 
@@ -513,6 +521,7 @@ func firstWriteRecord(m *Mount, id int) int64 {
 func newRpoRestartMount(t *testing.T) (*Mount, *[]string) {
 	t.Helper()
 	m, _, _ := newFastMount(t, 4232*BlockSize, true)
+	t.Cleanup(m.persists.Wait)
 	alerts := &[]string{}
 	m.d.cfg.Alert = func(err error, tags map[string]string) { *alerts = append(*alerts, tags["where"]) }
 	writeUnits(t, m, map[int64][]byte{0: journalUnits(t)["read"].base})

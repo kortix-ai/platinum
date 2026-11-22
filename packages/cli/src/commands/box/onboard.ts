@@ -41,7 +41,7 @@ export interface OnboardOpts {
 }
 
 export interface Phase { name: string; ms: number; detail?: Record<string, unknown> }
-export interface OnboardResult { box: { id: string; name: string }; home: string; nodeShare: boolean; phases: Phase[]; totalMs: number; repos: Array<{ name: string; dest: string; ok: boolean }> }
+export interface OnboardResult { box: { id: string; name: string }; home: string; phases: Phase[]; totalMs: number; repos: Array<{ name: string; dest: string; ok: boolean }> }
 
 /** Where each local agent looks for skills. */
 const SKILL_DIRS: Record<Agent['id'], string> = {
@@ -153,7 +153,7 @@ export async function runOnboarding(ctx: Ctx, opts: OnboardOpts, onStatus: (s: s
   });
   if (opts.hook) installHook();
   box = await wake(ctx, box);
-  return { box: { id: box.id, name: box.name }, home: home.name, nodeShare: home.nodeShare, phases, totalMs: Date.now() - t0, repos };
+  return { box: { id: box.id, name: box.name }, home: home.name, phases, totalMs: Date.now() - t0, repos };
 }
 
 // ── interactive ──────────────────────────────────────────────────────────────
@@ -249,7 +249,6 @@ export async function interactiveOnboarding(ctx: Ctx): Promise<void> {
 export function printResult(res: OnboardResult): void {
   process.stderr.write(`\n  ${paint.green('✓')} ${paint.bold('done')} in ${(res.totalMs / 1000).toFixed(1)}s\n`);
   for (const p of res.phases) process.stderr.write(`    ${p.name.padEnd(28)} ${paint.dim((p.ms / 1000).toFixed(1) + 's')}\n`);
-  if (!res.nodeShare) process.stderr.write(`\n  ${paint.yellow('!')} node share is not on for your organization yet: boxes still share the home, but see each other's changes after a sync (seconds) instead of instantly.\n`);
   for (const r of res.repos) process.stderr.write(`    ${r.ok ? paint.green('✓') : paint.red('✗')} ${r.name} → ${r.dest}\n`);
   process.stderr.write(`\n  open a new terminal window: it is on ${paint.bold(res.box.name)}.  ${paint.dim('PT_LOCAL=1 for a local shell · ptxp open for the web')}\n\n`);
 }

@@ -21,11 +21,15 @@ const TABS: Tab[] = [
   { id: 'pricing',      label: 'Pricing'      },
   { id: 'docs',         label: 'Docs', href: '/docs' },
 ];
+// Blog sits after Docs once a post is published (page.tsx passes lib/blog-source hasPosts), on a wide bar only:
+// the phone bar keeps its five. One constant per case, so the tab bar's effect does not re-run on every render.
+const TABS_WITH_BLOG: Tab[] = [...TABS, { id: 'blog', label: 'Blog', href: '/blog', wide: true }];
+export const siteTabs = (blog: boolean): Tab[] => (blog ? TABS_WITH_BLOG : TABS);
 
 // id lets cta-probe swap it to "Dashboard" for a signed-in visitor
 const CTA = { id: 'nav-cta', label: 'Sign in', href: '/dashboard#login' };
 
-export default function RightPane({ children }: { children: React.ReactNode }) {
+export default function RightPane({ children, blog = false }: { children: React.ReactNode; blog?: boolean }) {
   const scrollRef = useRef<HTMLElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const runwayRef = useRef<HTMLDivElement | null>(null);
@@ -110,7 +114,7 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
         <div ref={runwayRef} className="pt-mobile-runway" aria-hidden />
         {/* display:contents on desktop, opaque backdrop on mobile */}
         <div className="pt-mobile-content">
-          <ScrollSpyTabs tabs={TABS} cta={CTA} scrollRoot={scrollRef} />
+          <ScrollSpyTabs tabs={siteTabs(blog)} cta={CTA} scrollRoot={scrollRef} />
           {children}
         </div>
       </div>

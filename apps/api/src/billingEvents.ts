@@ -12,7 +12,7 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { usageMicros } from './usageSource';
 
-export type EventCursor = { us: number; id: string };
+type EventCursor = { us: number; id: string };
 
 export function decodeEventCursor(raw: string): EventCursor | null {
   const m = /^(\d{1,17})\.(.{1,200})$/.exec(Buffer.from(raw, 'base64url').toString());
@@ -23,10 +23,10 @@ const encodeEventCursor = (us: string | number, id: string) => Buffer.from(`${us
 
 /** The event_type of every volume meter event; size_class names the kind
  *  (volume, volume_snapshot, scratch, worker_storage), as in /v1/billing/usage. */
-export const VOLUME_STORAGE_EVENT = 'volume.storage';
+const VOLUME_STORAGE_EVENT = 'volume.storage';
 
 /** A volume meter event's resource. null on a sandbox meter's event. */
-export type BillingEventResource = {
+type BillingEventResource = {
   kind: string; id: string; name: string | null; region: string | null;
   bytes: number; started_at: string; ended_at: string; debited_micros: number;
 };

@@ -159,7 +159,7 @@ func TestEveryCHLaunchGoesThroughLaunchCH(t *testing.T) {
 		}
 	}
 	if src := readSrc(t, "cgroup.go"); strings.Count(src, "exe := chExecArgvAs(chArgs, id)") != 1 {
-		t.Fatal("launchCH must build both its scope and its direct launch from chExecArgv")
+		t.Fatal("launchCH must build both its scope and its direct launch from chExecArgvAs")
 	}
 }
 

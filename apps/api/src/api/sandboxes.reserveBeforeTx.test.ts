@@ -13,7 +13,7 @@ const handler = SBX.slice(SBX.indexOf("  .post('/', async (c) => {"), SBX.indexO
 
 test('only the unpinned path reserves early, and only behind the flag', () => {
   expect(handler).toContain(
-    'const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);');
+    'const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !tpl.hostId;');
 });
 
 test('the early reservation and the in-transaction schedule() ask for the same placement', () => {
@@ -23,7 +23,8 @@ test('the early reservation and the in-transaction schedule() ask for the same p
   // same round trip as the placed host's reads; no reservation = no capacity.
   // A keyed create sends the same pair behind its lookup, and reuses that answer.
   expect(handler).toContain('earlyPlacement = Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);');
-  expect(handler).toContain('const reads = await (earlyPlacement ?? Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]));');
+  expect(handler).toContain('const placementReads = earlyPlacement ?? Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);');
+  expect(handler).toMatch(/startLockedSecrets\(\);\s+const reads = await placementReads;/);
   expect(handler).toContain('placement = early === null ? null');
 });
 
@@ -44,7 +45,9 @@ test('a create that does not commit returns the reservation, and only once', () 
   // that read-only opening cannot have consumed the reservation. Once the
   // gates and read join, an ambiguous downstream commit must retain it.
   expect(handler).toContain('if (early && !earlyKept && (!spawnTxBegan || keyOnlyTransaction)) await releaseCapacity(early.id,');
-  expect(handler).toMatch(/if \(overlapKeyGates\) \{\s+keyOnlyTransaction = true;\s+const \[key\] = inOrder\(tx, \[authoritativeKeyQuery\(tx\)\]\);/);
+  // Terminal gates own their booking transactionally and skip the external
+  // key-only overlap. The rollback fallback re-enters this guarded branch.
+  expect(handler).toMatch(/if \(overlapKeyGates && !terminalGates\) \{\s+keyOnlyTransaction = true;\s+const \[key\] = inOrder\(tx, \[authoritativeKeyQuery\(tx\)\]\);/);
   expect(handler).toContain('const [gate, read] = await Promise.allSettled([acquireGates(), key]);');
   expect(handler).toMatch(/keyOnlyTransaction = false;\s+spawnTxBegan = true;/);
 });

@@ -15,13 +15,13 @@ import { readConfig, evaluate, type Metrics, type Config } from './alert-cron';
 
 const cfg: Config = readConfig({});
 const zero = {
-  stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0,
+  stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, unreachableReadyHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0,
   failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0,
   diskCritical: 0, recurringFailure: 0, hostVmLoss: 0, userFacingDenials: 0,
   fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0,
   diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0,
   segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0,
-  billingSampleCeilingPct: 0, billingUnsettledSec: 0,
+  billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0,
 } as unknown as Metrics;
 
 const keys = (m: Partial<Metrics>) => evaluate({ ...zero, ...m } as Metrics, cfg).map((a) => a.key);
