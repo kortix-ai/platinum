@@ -1,6 +1,7 @@
 package client2
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"sync"
@@ -16,7 +17,12 @@ import (
 // or widens it to read/write) goes to metad in band (FCred), so a refresh
 // never costs a reconnect. Only to a metad that checked the hello's
 // credential (HelloOK.Access): an older metad would drop the connection on
-// the unknown frame.
+// the unknown frame. A connection made before any credential was issued
+// is remade once one is, so no session stays unscoped (metad refuses those
+// once its -allow carries "cred").
+
+// errCredArrived: the reconnect that hands metad a first credential.
+var errCredArrived = errors.New("a credential was issued: reconnecting to present it")
 
 func (c *Client) cred() string {
 	if c.cfg.Cred == nil {
@@ -52,13 +58,20 @@ func (k *conn) credLoop(stop chan struct{}) {
 		k.wmu.Lock()
 		gen := k.gen
 		var err error
-		if k.up && k.hello.Access != nil && tok != "" && tok != k.credSent {
+		switch {
+		case !k.up || tok == "" || tok == k.credSent:
+		case k.hello.Access != nil:
 			if err = wire.WriteFrame(k.bw, wire2.FCred, wire2.Cred{Cred: tok}); err == nil {
 				err = k.bw.Flush()
 			}
 			if err == nil {
 				k.credSent = tok
 			}
+		case k.credSent == "":
+			// connected without one (none was issued yet): a session cannot
+			// gain a scope in band, so reconnect with it, once (the next
+			// hello carries it, whatever that metad makes of it)
+			err = errCredArrived
 		}
 		k.wmu.Unlock()
 		if err != nil {

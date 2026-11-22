@@ -286,6 +286,9 @@ func (c *conn) close() {
 	c.closeOnce.Do(func() {
 		close(c.closed)
 		c.nc.Close()
+		if c.acc.uncred.Load() {
+			c.srv.stats.access.uncredLive.Add(-1)
+		}
 		if c.admitted {
 			c.srv.writers.release(c.hello.Volume, c.hello.ClientID)
 		}
