@@ -23,7 +23,7 @@ import (
 
 const (
 	frameCacheMax = 256 << 20
-	wholePackMax  = 12 << 20  // a pack whose frames end within this may be read whole (a full pack: volfmt.PackTarget and its last frame)
+	wholePackMax  = 2 << 20   // a pack whose frames end within this may be read whole; a bigger one is read by ranges (frames coalesced, as volimg reads)
 	wholeMin      = 128 << 10 // ... when the read needs at least this much of it
 )
 

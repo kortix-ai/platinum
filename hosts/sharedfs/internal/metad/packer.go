@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 
@@ -208,18 +209,29 @@ func (s *ChunkStore) storeChunks(cs []*upChunk) error {
 }
 
 func (s *ChunkStore) packChunks(todo []*upChunk) error {
-	// 4. cut and look up
+	// 4. cut and hash (the batch's chunks at once: a batch is up to
+	// batchBytes, and an ack may wait on it), then look up
+	var cw sync.WaitGroup
+	csem := make(chan struct{}, runtime.GOMAXPROCS(0))
+	for _, c := range todo {
+		cw.Add(1)
+		csem <- struct{}{}
+		go func(c *upChunk) {
+			defer cw.Done()
+			defer func() { <-csem }()
+			off := 0
+			for _, n := range cdc.Split(c.raw) {
+				c.cuts = append(c.cuts, n)
+				c.shas = append(c.shas, volfmt.Sum(c.raw[off:off+n]))
+				off += n
+			}
+		}(c)
+	}
+	cw.Wait()
 	var all []volfmt.SHA
 	for _, c := range todo {
-		off := 0
-		for _, n := range cdc.Split(c.raw) {
-			c.cuts = append(c.cuts, n)
-			h := volfmt.Sum(c.raw[off : off+n])
-			c.shas = append(c.shas, h)
-			if !c.fresh { // a chunk stored whole again reuses nothing
-				all = append(all, h)
-			}
-			off += n
+		if !c.fresh { // a chunk stored whole again reuses nothing
+			all = append(all, c.shas...)
 		}
 	}
 	have := s.catalog.lookup(all)
