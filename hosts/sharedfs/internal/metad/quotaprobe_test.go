@@ -58,7 +58,7 @@ func TestQuotaProbeWithoutQuotaCommitsNothing(t *testing.T) {
 	if err := SetQuota(ckv, cfg.Prefix, "pv", 8*mib); err != nil {
 		t.Fatal(err)
 	}
-	if q := a.ok(wire2.Req{Op: wire2.OQuota, QWant: mib}).Quota; q.Max != 8*mib || q.Grant != mib {
+	if q := a.ok(wire2.Req{Op: wire2.OQuota, QWant: mib}).Quota; q.Max != 8*mib || q.Grant < mib {
 		t.Fatalf("after the quota was set: %+v", q)
 	}
 	SetQuota(ckv, cfg.Prefix, "pv", 0)

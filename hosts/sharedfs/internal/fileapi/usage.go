@@ -19,6 +19,8 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2"
 )
 
 // usageBatchMax: volumes one POST /v1/usage names, at most.
@@ -53,10 +55,13 @@ func (a *API) metadSetQuota(vol string, max int64) error {
 	}
 	// this API's own writer of the volume learns it now, not at its next probe
 	a.w.mu.Lock()
-	w := a.w.vols[vol]
+	var c *client2.Client
+	if w := a.w.vols[vol]; w != nil {
+		c = w.c
+	}
 	a.w.mu.Unlock()
-	if w != nil {
-		w.c.QuotaChanged()
+	if c != nil {
+		c.QuotaChanged()
 	}
 	return nil
 }
