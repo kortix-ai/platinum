@@ -7,7 +7,7 @@
 //
 // With no image, every x64 image (the ones image.ts RUNNER_TEMPLATES runs). Idempotent:
 // a template already ready (or building) under the recipe's name is adopted,
-// not rebuilt, so this is safe to run on every deploy. A global template needs
+// not rebuilt (found by name first), so this is safe to run on every deploy. A global template needs
 // the platform admin token. arm64 images are refused: no host builds them.
 import { parseArgs } from 'node:util';
 import { recipe } from '../src/runners/images/recipe';
@@ -54,7 +54,13 @@ async function build(image: string): Promise<boolean> {
     console.error(`${image}: arm64, and no Platinum host builds or runs arm64; skipped`);
     return false;
   }
-  const q = await call('POST', '/v1/templates/from-spec', r.spec);
+  // The admin path of from-spec does not adopt a live template of the same
+  // name (it answers 500 on the unique index), so look first.
+  const l = await call('GET', `/v1/templates?name=${encodeURIComponent(r.name)}`);
+  const rows: any[] = Array.isArray(l.body) ? l.body : (l.body?.templates ?? l.body?.data ?? []);
+  const live = rows.find((t) => t?.name === r.name && (t.state === 'ready' || t.state === 'building'));
+  const q = live ? { status: 200, body: { id: live.id, state: live.state, existing: true } }
+    : await call('POST', '/v1/templates/from-spec', r.spec);
   if (q.status >= 400 || typeof q.body?.id !== 'string') {
     console.error(`${image}: from-spec answered ${q.status}: ${JSON.stringify(q.body).slice(0, 400)}`);
     return false;
