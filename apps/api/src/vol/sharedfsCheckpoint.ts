@@ -130,7 +130,10 @@ async function step(id: string, head: string | null, now: number, wrote: boolean
   const kind = st.api ? 'api' : 'sync';
   // what this version changed since the last, as a block commit reports it
   const changes = await d.changes(id, st.done, head);
-  await h.snapshot(id, { name: withChanges(`${kind}-${now}-${randomBytes(4).toString('hex')}`, changes), kind, at: head });
+  // metad's snapshot kind is 'api' for both: kept like a block commit (every
+  // one younger than the retention days, the newest N always), never thinned
+  // as the retention pass's 'auto' ones are; the name says which it is
+  await h.snapshot(id, { name: withChanges(`${kind}-${now}-${randomBytes(4).toString('hex')}`, changes), kind: 'api', at: head });
   st.done = head;
   st.dirtySince = null;
   st.api = false;

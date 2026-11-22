@@ -181,7 +181,8 @@ const CHANGES_RE = /~c(\d+)~d(\d+)(~t)?$/;
 export function serializeSfsCommit(vol: { id: string }, g: Group, parent: string | null, extra: { changed?: number; deleted?: number } = {}) {
   const commits = g.snaps.filter((s) => !isTag(s));
   const main = commits.find((s) => s.kind && s.kind !== 'auto') ?? commits[0] ?? g.snaps[0]!;
-  const kind = isTag(main) ? 'tag' : (main.kind || 'api');
+  // a checkpoint of mounted writers' work is an 'api' snapshot named sync-… (sharedfsCheckpoint.ts)
+  const kind = isTag(main) ? 'tag' : main.name.startsWith('sync-') ? 'sync' : (main.kind || 'api');
   const withStats = g.snaps.find((s) => s.files || s.bytes);
   const counted = g.snaps.map((s) => CHANGES_RE.exec(s.name)).find(Boolean);
   return {

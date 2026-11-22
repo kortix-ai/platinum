@@ -12,7 +12,7 @@ function fake(live: string[] = ['v']) {
     batch: async (items: Array<{ id: string }>) => ({ volumes: Object.fromEntries(items.map((i) => [i.id, { head, exists: true }])), errors: {} }),
     history: {
       snapshots: async () => ({ head, snapshots: snaps }),
-      snapshot: async (_v: string, o: any) => { const s = { name: o.name, stamp: o.at, kind: o.kind }; snaps.push(s); return s; },
+      snapshot: async (_v: string, o: any) => { const s = { name: o.name, stamp: o.at, kind: o.name.split('-')[0] }; snaps.push(s); return s; },
     },
   };
   return { deps, snaps, write: (h: string) => { head = h; } };
