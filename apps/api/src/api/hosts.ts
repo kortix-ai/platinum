@@ -78,6 +78,7 @@ import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, ho
 import { markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
+import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
 
 // Every sandboxes column but env_vars (~17 KB a row on prod, TOASTed). The
 // command-completion path locks and reads one sandbox row per lifecycle
@@ -6257,6 +6258,32 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       for (let i = 0; i < Math.min(n, 10_000); i++) bumpRequests(r.sbx_id, r.org_id, r.user_id ?? null, r.internal_org === true);
     }
     return c.json({ bindings: bindingsFromRows(rows) });
+  })
+  // RUNNER CACHE BINDING (apps/runner-cache): the host's runner cache asks,
+  // with the host's own key, which runner VM is at a guest address on this
+  // host. Only ever about a sandbox placed on the caller's host: the host id
+  // comes from the key (`self`) or is pinned to it, and is in the SQL.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/runner-cache/binding', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host' && auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (auth.role !== 'host' || !auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else if (auth.role === 'host') { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // A cache asks once per VM per few seconds; a burst of new VMs is the most.
+    if (!rateAllow(`runner-cache-binding:${hostId}`, envFloat('PT_RUNNER_CACHE_BINDING_RATE_PER_S', 50), envInt('PT_RUNNER_CACHE_BINDING_BURST', 200))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const body = await c.req.json().catch(() => ({})) as { ip?: unknown };
+    const ip = guestIp(body?.ip);
+    if (!ip) return c.json({ error: 'ip must be an IPv4 address' }, 400);
+    const binding = await cacheBindingFor(hostId, ip);
+    return binding ? c.json({ binding }) : c.json({ error: 'not a runner vm' }, 404);
   })
   .post('/:id/egress-policies', async (c) => {
     const auth = c.get('auth');

@@ -49,9 +49,10 @@ SUITES = {
             # ptxp/, docs/, scripts/ and verify/: everything but what is listed here.
             "api": {"jobs": ["api-unit", "api-int"], "include": ALL,
                     "exclude": INERT + ["clients/", "skills/", "tests/", ".github/"]},
-            # edge imports apps/api/src and tests/socket-receive-buffer.fixture.ts.
-            "edge": {"jobs": ["edge", "native-runtime"],
-                     "include": ["apps/edge/", "apps/api/", "packages/", "tests/"]},
+            # edge imports apps/api/src and tests/socket-receive-buffer.fixture.ts. runner-cache
+            # (the host-side actions/cache service) rides the same lane: a Bun app beside it.
+            "edge": {"jobs": ["edge", "runner-cache", "native-runtime"],
+                     "include": ["apps/edge/", "apps/runner-cache/", "apps/api/", "packages/", "tests/"]},
             # Of apps/api the packages read only the spec (mcp's fragment test, sdk-ts's
             # generator); cli reads skills/ and ptxp/, compat-matrix.json names verify/ and docs/.
             # mastra reads only packages/ (sdk-ts and its own).

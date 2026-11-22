@@ -194,3 +194,23 @@ def runners_dashboard_reads(ctx):
     ctx.metric("runners_configured", True)
     ctx.metric("runner_jobs_24h", sum(o["jobs"].values()))
     ctx.metric("runner_minutes_7d", t["minutes"])
+
+
+@check("runners.cache_binding_confined", "meta", kind="correctness", cost="light")
+def runners_cache_binding_confined(ctx):
+    """The host-side runner cache asks the control plane which runner VM is at a guest
+    address (POST /internal/hosts/<id>/runner-cache/binding) with its host's own key. The
+    route exists, and an org's key gets no answer from it, neither for `self` nor for a
+    named host: no tenant can map addresses to another org's VMs and repositories."""
+    for host in ("self", "host_giga_probe"):
+        path = f"/internal/hosts/{host}/runner-cache/binding"
+        code, b, _ = ctx.req("POST", path, {"ip": "10.42.0.10"}, retry_503=False)
+        if isinstance(b, dict) and "binding" in b:
+            raise Fail(f"POST {path} answered a non-host key with a binding: {str(b)[:200]}")
+        # 401/403 for an org key; an operator's admin key is let in and finds no runner VM
+        # at the probe address of a host that does not exist (400 for `self`, which needs a
+        # host key). Any other 404 is a router's: the route is not deployed here.
+        handled = code in (400, 401, 403) or (code == 404 and isinstance(b, dict) and b.get("error") == "not a runner vm")
+        if not handled:
+            raise Fail(f"POST {path} with the run's key -> {code}: {str(b)[:200]}")
+    ctx.metric("runner_cache_binding_confined", True)
