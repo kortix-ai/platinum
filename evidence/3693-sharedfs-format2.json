@@ -102,8 +102,23 @@
     },
     {
       "id": "verify/giga/checks_sharedfs.py::volume.shared.format2_files_round_trip",
-      "kind": "giga",
+      "kind": "rig",
       "command": "GIGA_TARGETS=scratchpad/sfsf2/targets.json python3 verify/giga/giga.py run --target rig --check volume.shared.format2_files_round_trip (rig run 20261122T104142-af8adc: 1 pass)",
+      "result": "pass",
+      "fails_without_change": false,
+      "note": "needs hosts serving shared volumes; the bench lane has none, so this ran on the rig"
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.large_save_many_paths_reads_back",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.deep.large_save_many_paths_reads_back (block volume save and read back through the format 2 piece reader (LoadFilePieces); bench lane run of 91441c998: pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_big.py::volume.big_class_mount_commit_cold_read",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.big_class_mount_commit_cold_read (block volume commit then cold read of its pieces; bench lane run of 91441c998: pass)",
       "result": "pass",
       "fails_without_change": false
     }
