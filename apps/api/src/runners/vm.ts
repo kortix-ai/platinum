@@ -46,7 +46,7 @@ export const isPendingId = (id: string) => id.startsWith('pending:');
 
 // ── limits ─────────────────────────────────────────────────────────────────
 
-/** Live runner VMs one org may have at once. */
+/** Live runner VMs one org may have at once, unless its limits say otherwise (config.ts orgMaxRunners: limits.org_overrides[org].maxRunners, else its tier's). */
 export const ORG_MAX_RUNNERS = 20;
 /** Spawns in flight at once in this process, every org together. */
 export const MAX_SPAWNING = 16;

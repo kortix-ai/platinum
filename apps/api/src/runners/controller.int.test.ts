@@ -93,7 +93,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
 const names = () => [...registered.values()].map((r) => r.name);
 
 const { passNow, spawnsSettled, resetRunnerController } = await import('./controller');
-const { K, loadConfig, setConfig } = await import('../config');
+const { K, cfgJson, cfgString, loadConfig, setConfig } = await import('../config');
 const { resetRunnerTokens } = await import('./github');
 const { handleDelivery } = await import('./webhooks');
 
@@ -365,4 +365,60 @@ dbTest('a runner taken by a job of a repository the org does not serve is bound 
   // The acme/api job is still queued and has its VM: nothing more.
   expect(rows.length).toBe(3);
   expect((await pg`SELECT status FROM runner_jobs WHERE org_id = ${org} AND id = ${apiJob!}`)[0].status).toBe('queued');
+}, 30_000);
+
+/** Runs `fn` with runners.host_pool and this org's limits.org_overrides entry set, then puts both back. */
+async function withRunnerConfig(hostPool: string, entry: Record<string, unknown> | null, fn: () => Promise<void>) {
+  const prevPool = cfgString(K.RUNNERS_HOST_POOL);
+  const prevOv = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) ?? {};
+  await setConfig(K.RUNNERS_HOST_POOL, hostPool, 'controller.int.test');
+  await setConfig(K.ORG_OVERRIDES, entry ? { ...prevOv, [org]: entry } : prevOv, 'controller.int.test');
+  await loadConfig();
+  try { await fn(); } finally {
+    await setConfig(K.RUNNERS_HOST_POOL, prevPool, 'controller.int.test');
+    await setConfig(K.ORG_OVERRIDES, prevOv, 'controller.int.test');
+    await loadConfig();
+  }
+}
+const createBodies = () => calls.filter((c) => c.method === 'POST' && c.path === '/').map((c) => c.body);
+
+dbTest('a runner VM asks for runners.host_pool first, with the general fleet behind it, only when the org is granted the pool', async () => {
+  // No pool configured: the general fleet, no pool in the create.
+  await queue();
+  await pass();
+  expect(createBodies().length).toBe(1);
+  expect(createBodies()[0]).not.toHaveProperty('pool');
+  expect(createBodies()[0]).not.toHaveProperty('pool_fallback');
+
+  // A pool configured that this org has no grant for: still the general fleet, and no refusal.
+  await withRunnerConfig('fast', null, async () => {
+    calls.length = 0;
+    await queue();
+    await pass();
+    expect(createBodies().length).toBe(1);
+    expect(createBodies()[0]).not.toHaveProperty('pool');
+    expect((await pg`SELECT count(*)::int AS n FROM runner_spawn_failures WHERE org_id = ${org}`)[0].n).toBe(0);
+  });
+
+  // Granted: the pool first, falling back to any host.
+  await withRunnerConfig('fast', { pools: ['fast'] }, async () => {
+    calls.length = 0;
+    await queue();
+    await pass();
+    expect(createBodies().length).toBe(1);
+    expect(createBodies()[0]).toMatchObject({ pool: 'fast', pool_fallback: 'any' });
+  });
+  expect((await vms()).map((r: any) => r.state)).toEqual(['idle', 'idle', 'idle']);
+}, 30_000);
+
+dbTest("an org's maxRunners limit replaces the default cap", async () => {
+  await withRunnerConfig('', { maxRunners: 3 }, async () => {
+    await queue(5);
+    await pass();
+    await pass();
+    expect((await vms()).length).toBe(3);
+  });
+  // Back on the default (20): the two still waiting get theirs.
+  await pass();
+  expect((await vms()).length).toBe(5);
 }, 30_000);

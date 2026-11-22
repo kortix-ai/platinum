@@ -163,6 +163,21 @@ describe('limits.org_overrides product grants', () => {
     }
     expect(ORG_OVERRIDE_PATCH_FIELDS.has('residentialProxy')).toBe(true);
   });
+
+  // orgMaxRunners reads a non-negative integer; a string would read as absent.
+  test('the runner cap is a number, and patchable', () => {
+    ok(K.ORG_OVERRIDES, { org_a: { maxRunners: 40 } });
+    ok(K.ORG_OVERRIDES, { org_a: { maxRunners: 0 } });
+    bad(K.ORG_OVERRIDES, { org_a: { maxRunners: 'many' } });
+    expect(ORG_OVERRIDE_PATCH_FIELDS.has('maxRunners')).toBe(true);
+  });
+});
+
+describe('runners.host_pool', () => {
+  test('empty (the general fleet) or a pool name', () => {
+    for (const v of ['', 'general', 'fast', 'ci-9950x']) ok(K.RUNNERS_HOST_POOL, v);
+    for (const v of ['Fast', '-fast', 'a'.repeat(33), 'fast pool', 3]) bad(K.RUNNERS_HOST_POOL, v);
+  });
 });
 
 describe('billing.enforce_org_allowlist', () => {

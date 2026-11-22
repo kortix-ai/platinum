@@ -10,6 +10,8 @@
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { db } from '../db/client';
 import { templates } from '../db/schema';
+import { K, cfgString, orgMayUsePool } from '../config';
+import { normalizePool } from '../hostPools';
 import type { Label } from './labels';
 
 /** The global template each x64 OS image runs from (runner 2.337.0, Node 22.23.3). An image not here, or not built, cannot run. */
@@ -31,16 +33,29 @@ export const RUNNER_NAME_KEY = 'runner_name';
  * The sandbox create body for one runner of `label`. The controller owns the
  * lifecycle: no auto-stop or archive, no recovery backups (the VM is thrown
  * away after its job), no wake on a preview request. The one-day delete is a
- * backstop for a controller that is gone for good.
+ * backstop for a controller that is gone for good. `pool` (runnerPool) is
+ * asked for first, the general fleet taking the VM when it has no room.
  */
-export function sandboxSpec(templateId: string, l: Label, runnerName: string, repo: string) {
+export function sandboxSpec(templateId: string, l: Label, runnerName: string, repo: string, pool: string | null = null) {
   return {
     template: templateId,
     cpu: l.size.vcpu, ram_mb: l.size.ramMb, disk_gb: l.size.diskGb,
     metadata: { [RUNNER_NAME_KEY]: runnerName, runner_repo: repo, runner_label: l.label },
     auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
     backup_interval_min: 0, auto_resume: false,
+    ...(pool ? { pool, pool_fallback: 'any' as const } : {}),
   };
+}
+
+/**
+ * The dedicated host pool an org's runner VMs ask for: runners.host_pool,
+ * when the org is granted it (limits.org_overrides[org].pools). Otherwise
+ * null, the general fleet: a create naming a pool the org has no grant for
+ * would be refused, and a runner the org could have run on general must not be.
+ */
+export function runnerPool(orgId: string): string | null {
+  const pool = normalizePool(cfgString(K.RUNNERS_HOST_POOL));
+  return pool && orgMayUsePool(orgId, pool) ? pool : null;
 }
 
 /** The managed process that runs the job, and what its stdin gets: the JIT config, then EOF. */

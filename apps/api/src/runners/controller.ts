@@ -59,14 +59,14 @@ import { and, desc, eq, gt, inArray, isNull, min, notInArray, sql, count } from 
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
-import { orgSpecLimits } from '../config';
+import { orgMaxRunners, orgSpecLimits } from '../config';
 import { internalRequest } from '../compat/core/dispatch';
 import type { AuthCtx } from '../auth';
 import { GitHubError } from '../github/client';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerSpawnFailures, runnerVms } from './schema';
 import { LABEL_PREFIX, parseLabel, unavailable, type Label } from './labels';
 import { deleteRunner, generateJitConfig, runnerByName, runnerScope, scopeKey, type JitConfig, type RunnerScope } from './github';
-import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, sandboxSpec } from './image';
+import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, runnerPool, sandboxSpec } from './image';
 import {
   LIVE_STATES, MAX_SPAWNING, ORG_MAX_RUNNERS, QUEUE_LAG_MS, QUEUE_MAX_MS, RUNNING_TIMEOUT_MS, START_GRACE_MS, UNBOUND_STATES,
   cooldownMs, endState, isPendingId, pendingId, planSpawns, runnerExit, sourcesOf, surplusOf, verdict, type Demand, type VmState,
@@ -284,7 +284,7 @@ async function spawn(row: Vm, l: Label, templateId: string, repo: Repo): Promise
   let sandboxId: string | null = null;
   try {
     stillLeader();
-    const res = await sbx(vm.orgId, 'POST', '/', sandboxSpec(templateId, l, vm.runnerName, vm.repo), CREATE_TIMEOUT_MS);
+    const res = await sbx(vm.orgId, 'POST', '/', sandboxSpec(templateId, l, vm.runnerName, vm.repo, runnerPool(vm.orgId)), CREATE_TIMEOUT_MS);
     sandboxId = typeof res.body?.id === 'string' ? res.body.id : null;
     if (res.status >= 400 || !sandboxId) throw new Error(`the sandbox create answered ${answerOf(res)}`);
     if (!await move(vm.sandboxId, 'booting', { sandboxId })) throw new Error('the runner was reaped while its sandbox was being made');
@@ -549,7 +549,7 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
     demand.push({ pool: k, label: p.label, queued: p.n, unbound: unbound.get(k)?.length ?? 0, oldestQueuedAt: p.oldest });
   }
   await recordRefusals(orgId, enabled.map((r) => r.fullName), refused, now);
-  const plan = planSpawns(demand, rows.length - gone, MAX_SPAWNING - spawning.size, ORG_MAX_RUNNERS);
+  const plan = planSpawns(demand, rows.length - gone, MAX_SPAWNING - spawning.size, orgMaxRunners(orgId, ORG_MAX_RUNNERS));
   const decidedAt = new Date(now);
   for (const p of plan) {
     const l = parseLabel(p.label)!;
