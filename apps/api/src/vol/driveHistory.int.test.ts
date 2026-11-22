@@ -244,3 +244,45 @@ t('a volume made shared has no block history: its list is its shared commits alo
   expect(h.commits[0].parent_id).toBeNull();
   expect((await a.request(`/v1/volumes/${vol.id}/commits/${newCommitId()}`)).status).toBe(404);
 }, 60_000);
+
+t('an idle drive converts end to end: same id, the size of a shared volume, a first version, one timeline', async () => {
+  const a = await app();
+  const { newVolumeId } = await import('./paths');
+  const { convertDrive } = await import('./driveToShared');
+  const { volLimits } = await import('../config');
+  const id = newVolumeId();
+  const c0 = newCommitId(), c1 = newCommitId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode, fs_type)
+           VALUES (${id}, ${orgId}, 'idle-drive', 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 2, 'drive', 'block')`;
+  const now = Date.now();
+  for (const [i, cid] of [c0, c1].entries()) {
+    await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, parent_id, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, sub_path, created_at)
+             VALUES (${cid}, ${id}, ${orgId}, ${i + 1}, ${i ? c0 : null}, true, ${i ? 'api' : 'init'}, ${i ? 'api_key' : 'system'},
+                     ${sha(`ii${i}`)}, ${sha(`xx${i}`)}, 1073741824, true, '', ${new Date(now - (2 - i) * 3600_000)})`;
+  }
+  await pg`UPDATE volumes SET head_commit_id = ${c1} WHERE id = ${id}`;
+  trees.set(c0, new Map());
+  trees.set(c1, new Map([['notes/a.md', { body: '# a', mtime: now - 3600_000 }], ['big.bin', { body: 'z'.repeat(40 * 1024 * 1024 + 7), mtime: now - 3600_000 }]]));
+
+  const o = await convertDrive(id, { log: () => {} });
+  expect(o.result).toBe('converted');
+  const [row] = await pg`SELECT fs_type, max_bytes, size_gb, head_commit_id FROM volumes WHERE id = ${id}`;
+  expect(row.fs_type).toBe('sharedfs');
+  expect(row.head_commit_id).toBe(c1); // the block head stays: the drive's history
+  const gib = volLimits(orgId).volMaxGiB;
+  expect(Number(row.max_bytes)).toBe(Math.max(1, gib) * 1024 ** 3); // a shared volume's size, never smaller
+  expect(Number(row.size_gb)).toBe(Math.max(1, gib));
+
+  // the files, read the shared way (a 40 MiB file crossed the 32 MiB read ranges)
+  expect(await (await a.request(`/v1/volumes/${id}/files/content?path=/notes/a.md`)).text()).toBe('# a');
+  const big = await (await a.request(`/v1/volumes/${id}/files/stat?path=/big.bin`)).json() as any;
+  expect(big.size).toBe(40 * 1024 * 1024 + 7);
+
+  // one timeline: the version taken at the flip (no changes), then the block commits
+  const h = await (await a.request(`/v1/volumes/${id}/commits`)).json() as any;
+  expect(h.commits.map((c: any) => c.id).slice(1)).toEqual([c1, c0]);
+  expect(h.commits[0].stats).toMatchObject({ changed_paths: 0, deleted_paths: 0 });
+  expect(h.commits[0].parent_id).toBe(c1);
+  // and the old ids read
+  expect(await (await a.request(`/v1/volumes/${id}/files/content?path=/notes/a.md&at=${c1}`)).text()).toBe('# a');
+}, 180_000);

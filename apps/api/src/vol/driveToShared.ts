@@ -51,6 +51,7 @@
 
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { volLimits } from '../config';
 import { sandboxes, volumeMounts, volumes } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
@@ -69,6 +70,7 @@ import { sfsFiles, sharedfsFilesConfigured, type SfsEntry } from './sharedfsFile
 import { gatewayVolumeSide, type VolEntry, type VolumeSide } from './source/volumeSide';
 
 const AUTHOR: Author = { kind: 'system', id: 'drive-to-shared' };
+const GIB = 1024 ** 3;
 /** The most entries one drive may hold; prod's largest is ~150k. */
 const MAX_ENTRIES = 1_000_000;
 /** Catch-up passes before the fence; a write-heavy drive is fenced after the last one anyway. */
@@ -298,7 +300,9 @@ export async function copyPass(volumeId: string, drive: VolumeSide, at: string, 
   const commit = await commitById(at);
   if (!commit) throw new Error(`commit ${at} is gone`);
   const prev = from ? await commitById(from) : null;
-  let plan = prev ? await deltaPlan(vol, prev, commit) : null;
+  const empty: TreePlan = { removes: [], dirs: [], files: [], links: [], dirAttrs: [], skipped: [] };
+  // the head did not move since the last pass: nothing to do
+  let plan = from === at ? empty : prev ? await deltaPlan(vol, prev, commit) : null;
   if (!plan) {
     const [src, dst] = await Promise.all([retrying(() => drive.list(at, MAX_ENTRIES)), retrying(() => sharedTree(volumeId))]);
     plan = planTree(src.map(fromVol), dst);
@@ -581,7 +585,12 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
       const now = await liveRows(volumeId, tx);
       const held = now.filter((r) => !deviceless(r));
       if (held.length) throw new Error(`a mount came up meanwhile: ${held.map((r) => `${r.id}=${r.state}`).join(', ')}`);
-      await tx.execute(sql`UPDATE volumes SET fs_type = 'sharedfs', updated_at = now() WHERE id = ${volumeId}`);
+      // A shared volume does not grow on demand: it is made at the org's
+      // volMaxGiB (service.ts createSharedfsVolume), and so is a drive that
+      // becomes one, never smaller than it was.
+      const gib = volLimits(vol.orgId).volMaxGiB;
+      await tx.execute(sql`UPDATE volumes SET fs_type = 'sharedfs', size_gb = GREATEST(size_gb, ${gib}),
+        max_bytes = GREATEST(COALESCE(max_bytes, size_gb::bigint * ${GIB}), ${gib}::bigint * ${GIB}), updated_at = now() WHERE id = ${volumeId}`);
       await tx.update(volumeMounts).set({ ...SHAREDFS_SHARE_COLUMNS, updatedAt: new Date() })
         .where(and(eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt)));
       const fresh = (await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1))[0];
