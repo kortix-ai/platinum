@@ -77,12 +77,16 @@ well-behaved writer); none is silently lost.
 
 `driveContent(drive, at, entry)` is the one function that produces a file's content for metad.
 
-- **Primary path, once shared volumes are on format 2** (`feat/sharedfs-format2`, Allen's
-  sign-off 2026-11-22): metadata only. A format 2 drive's file is already a list of chunk refs;
-  this returns them and the sink creates the shared file from them with that branch's
-  create-from-refs call (the same shape as `client2.LibPublishList`, which restore already uses).
-  No byte is read or written. It needs one more read from the drive side: a file's chunk refs at
-  a commit (the gateway has the extents and the recipes; no such endpoint exists today).
+- **Primary path, once shared volumes are on format 2** (`feat/sharedfs-format2`, #3685, Allen's
+  sign-off 2026-11-22): metadata only. #3685's file API takes
+  `POST /v1/volumes/{vol}/adopt?path&org&mtime_ms&mode` with `{size, refs: [{sha, pack, off,
+  stored, frame_raw, at, raw}], spans: [{off, len, ref, ref_off}]}` and stores only recipes. This
+  function then returns that body for a file and the sink calls adopt instead of `PUT`; no byte is
+  read or written. **Missing piece:** nothing produces that body for a drive file today, neither
+  main nor #3685. It needs a gateway read (host-agent `volgw`) that maps a file at a commit to its
+  pieces: index extents (`volimg.Entry.Extents`), the commit's image blocks (`LoadImage`,
+  `BlockSHA`), each block's format 2 recipe, and the pieces' pack locations (`volume_chunks`).
+  That is a host-agent endpoint and a host roll; until it exists the converter uses the fallback.
 - **Fallback, and the only path today:** a shared volume stores its own 1 MiB chunks
   (`hosts/sharedfs/internal/wire/wire.go` `ChunkSize`), so the content is the bytes, streamed from
   the drive's gateway into the file API, which chunks them.
@@ -139,12 +143,13 @@ long round trip and every byte crosses the Mac twice, so these are rig-bound upp
 
 | Scenario | Result |
 |---|---|
-| idle drive, 4 files in 4 folders (files API) | converted in 5.4 s; listing and bytes equal; PUT open, files API, history after: OK |
-| live drive, writer appending every 20 ms | converted, pause 3.4 s; 2651 writes ok, 158 refused (EPERM) in the pause, **0 lost**; tree (types, modes, links, md5) equal |
-| 10k files + 128 MiB, mounted | see the PR |
+| idle drive, 4 files in 4 folders (files API) | converted in 4.9 s; listing and bytes equal; PUT open, files API, history after: OK |
+| live drive, writer appending every 20 ms | converted, pause 2.2 s; 843 writes ok, 96 refused (EPERM) in the pause, **0 lost**; tree (types, modes, links, md5) equal |
+| 10k files + 128 MiB, mounted | 10,004 files / 137 MB first pass 883 s (11 files/s, link-bound); final pass from the diff 0.3 s; pause 4.8 s; tree with md5 of every file equal |
+| CompanyOS-style attach (`share:'node'`, `subdir`), two hosts | both switched live, pause 1.6 s; subtree equal; writes land in the subdir |
 | failAt copy | failed at copy, still block, sandbox's drive untouched |
-| failAt attach | rolled back on its own (pause 1.1 s), block mount back, tree equal |
-| rollback after shared writes | pause 2.4 s; creates, edits, removals, modes all on the drive |
+| failAt attach | rolled back on its own (pause 1.0 s), block mount back, tree equal |
+| rollback after shared writes | pause 3.2 s; creates, edits, removals, modes all on the drive |
 
 ## 9. Runbook (prod)
 

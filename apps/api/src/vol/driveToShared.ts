@@ -176,11 +176,12 @@ async function sharedTree(volumeId: string): Promise<TreeEntry[]> {
  * The content of one drive file for the shared volume: the one seam between
  * the tree (planTree, metadata only) and the data.
  *
- * Primary path, once shared volumes are on format 2 (feat/sharedfs-format2):
- * metadata only. A format 2 drive's file is already a list of chunk refs (its
- * blocks' recipes); this returns those refs and the sink creates the shared
- * file from them with that branch's create-from-refs call, so no byte is read
- * or written.
+ * Primary path, once shared volumes are on format 2 (#3685): metadata only.
+ * A format 2 drive's file is already pieces in the org store; this returns
+ * the file's {size, refs, spans} and the sink calls the file API's adopt
+ * instead of a PUT, so no byte is read or written. It waits on a gateway
+ * read that maps a file at a commit to its pieces (index extents, image
+ * blocks, recipes): neither main nor #3685 has one yet.
  *
  * Fallback, and the only path until then: today a shared volume stores its
  * own 1 MiB chunks (hosts/sharedfs/internal/wire/wire.go ChunkSize), so the
