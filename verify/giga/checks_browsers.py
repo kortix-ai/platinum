@@ -656,14 +656,16 @@ MEM_GAP_S = 3          # one tab every 3 s
 MEM_KILL_WAIT_S = 240  # the tabs are all open after ~45 s; the guard acts after 10 s of stall
 MEM_WATCH_S = 30       # once the tabs are closed after the first kill, no second kill may follow (avg10 decays in ~11 s)
 
-# Each Chromium browser process, renderer and the CDP proxy (the server) with its oom_score_adj. The
+# Each Chromium browser process, renderer and the CDP proxy (the server) with its oom_score_adj. A
+# process whose command line reads empty is exiting (a killed tab not yet reaped) and is left out:
+# it is no second browser process. The
 # exec's own shell carries this text in its command line but starts with "sh", so it never
 # matches the server's pattern.
 _MEM_PROCS = (
     "for d in /proc/[0-9]*; do p=${d#/proc/}; c=$(cat $d/comm 2>/dev/null) || continue; "
     "a=$(cat $d/oom_score_adj 2>/dev/null); l=$(tr '\\0' ' ' <$d/cmdline 2>/dev/null); "
     "case \"$c\" in chromium|chrome) case \"$l\" in *--type=renderer*) echo \"renderer $p $a\";; "
-    "*--type=*) ;; *) echo \"browser $p $a\";; esac;; esac; "
+    "*--type=*|'') ;; *) echo \"browser $p $a\";; esac;; esac; "
     "case \"$l\" in node\\ *cdp-proxy.js*) echo \"server $p $a\";; esac; done; true")
 # The guard's lines since the start, the kernel's OOM kills, the memory pressure.
 _MEM_LOOK = ("tail -n +$(( {n} + 1 )) /run/pt/events 2>/dev/null; echo ---; "
