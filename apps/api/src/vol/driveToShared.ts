@@ -608,6 +608,13 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
     const rb = await rollbackDrive(volumeId, hooks);
     return stop(rb.result === 'rolled_back' ? 'rolled_back' : 'failed', 'attach', `shared attach failed (${bad.join('; ')}); rollback: ${rb.result}${rb.detail ? ` ${rb.detail}` : ''}`);
   }
+  // The first shared version: the drive's head as copied, changing nothing.
+  // Later versions count their changes from it (sharedfsCheckpoint.ts), and
+  // the history shows when the volume moved. Best effort: a missing one
+  // only makes the next version count every file as changed.
+  await (await import('./sharedfsHistory')).sfsHistory.snapshot(volumeId, {
+    name: `converted-${Date.now()}~c0~d0`, kind: 'auto',
+  }).catch((e: any) => log(`[drive-to-shared] ${volumeId}: no first version: ${e?.message ?? e}`));
   out.totalMs = Date.now() - t0;
   log(`[drive-to-shared] ${volumeId}: converted (${out.liveMounts} live mounts, pause ${out.pauseMs} ms, ${out.totalMs} ms)`);
   return out;

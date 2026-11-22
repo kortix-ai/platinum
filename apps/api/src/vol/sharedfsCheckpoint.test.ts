@@ -8,6 +8,7 @@ function fake(live: string[] = ['v']) {
   const snaps: Array<{ name: string; stamp: string; kind: string }> = [];
   const deps: any = {
     live: async () => live,
+    changes: async (_v: string, from: string | null, to: string) => ({ changed: from ? 1 : 3, deleted: 0, truncated: to === 'big' }),
     batch: async (items: Array<{ id: string }>) => ({ volumes: Object.fromEntries(items.map((i) => [i.id, { head, exists: true }])), errors: {} }),
     history: {
       snapshots: async () => ({ head, snapshots: snaps }),
@@ -28,6 +29,7 @@ describe('checkpoints', () => {
     expect(f.snaps.length).toBe(0);
     await runSharedfsCheckpoints(2_000 + IDLE_MS, f.deps);
     expect(f.snaps.map((s) => [s.stamp, s.kind])).toEqual([['h2', 'sync']]);
+    expect(f.snaps[0]!.name).toMatch(/~c3~d0$/); // its change counts, in its name
     await runSharedfsCheckpoints(2_000 + 3 * IDLE_MS, f.deps);
     expect(f.snaps.length).toBe(1);
   });

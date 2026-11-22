@@ -35,7 +35,7 @@ import { db } from '../db/client';
 import { volumes } from '../db/schema';
 import { historyPolicy, maxTags } from './policy';
 import { VolConflict, type VolumeRecord } from './commits';
-import { call, STAMP_RE } from './sharedfsFiles';
+import { call, sfsFiles, STAMP_RE, type SfsEntry, type SfsFiles } from './sharedfsFiles';
 import { mintSharedfsForkCred } from './sharedfsAccess';
 import { COMMIT_ID_RE, TAG_NAME_RULE, validTagName } from './paths';
 
@@ -126,12 +126,49 @@ export function blockRef(vol: { headCommitId?: string | null }, ref: string | nu
   return !!vol.headCommitId && !!ref && COMMIT_ID_RE.test(ref);
 }
 
+/**
+ * What changed between two states of a shared volume, as a commit's stats
+ * count it: changed (files, links and folders added or modified) and
+ * deleted (entries gone). From the two states' listings, compared by
+ * fingerprint, type, size and mtime. A volume past CHANGES_MAX entries is not
+ * compared: truncated, counts 0. `from` null: everything at `to` is new.
+ */
+export const CHANGES_MAX = 20_000;
+export type Changes = { changed: number; deleted: number; truncated: boolean };
+export async function sfsChanges(vol: string, from: string | null, to: string, files: SfsFiles = sfsFiles): Promise<Changes> {
+  const list = async (at: string) => {
+    try {
+      return new Map((await files.list(vol, { path: '/', at, recursive: true, max: CHANGES_MAX })).entries.map((e) => [e.path, e] as const));
+    } catch (e) {
+      if (e instanceof VolConflict && (e.code === 'too_many_entries' || e.code === 'read_point_gone')) return null;
+      throw e;
+    }
+  };
+  const [a, b] = await Promise.all([from ? list(from) : Promise.resolve(new Map<string, SfsEntry>()), list(to)]);
+  if (!a || !b) return { changed: 0, deleted: 0, truncated: true };
+  let changed = 0, deleted = 0;
+  for (const [p, y] of b) {
+    const x = a.get(p);
+    if (!x) changed++;
+    else if (x.type !== y.type || (y.type !== 'dir' && (x.fp !== y.fp || x.size !== y.size || x.mtime !== y.mtime))) changed++;
+  }
+  for (const p of a.keys()) if (!b.has(p)) deleted++;
+  return { changed, deleted, truncated: false };
+}
+
+/** A commit's name carries its change counts (a snapshot has no stats of its own): `<name>~c<changed>~d<deleted>[~t]`. */
+export function withChanges(name: string, c: Changes): string {
+  return `${name}~c${c.changed}~d${c.deleted}${c.truncated ? '~t' : ''}`;
+}
+const CHANGES_RE = /~c(\d+)~d(\d+)(~t)?$/;
+
 /** The block commit shape (vol/service.ts serializeCommit) of a shared-volume commit. */
 export function serializeSfsCommit(vol: { id: string }, g: Group, parent: string | null, extra: { changed?: number; deleted?: number } = {}) {
   const commits = g.snaps.filter((s) => !isTag(s));
   const main = commits.find((s) => s.kind && s.kind !== 'auto') ?? commits[0] ?? g.snaps[0]!;
   const kind = isTag(main) ? 'tag' : (main.kind || 'api');
   const withStats = g.snaps.find((s) => s.files || s.bytes);
+  const counted = g.snaps.map((s) => CHANGES_RE.exec(s.name)).find(Boolean);
   return {
     id: g.stamp, volume_id: vol.id, seq: null, on_head: true, kind,
     parent_id: parent, base_id: null, merged_from: [],
@@ -139,7 +176,11 @@ export function serializeSfsCommit(vol: { id: string }, g: Group, parent: string
     created_at: nsIso(Math.min(...g.snaps.map((s) => s.ns || Number.MAX_SAFE_INTEGER)) || undefined),
     logical_bytes: Number(withStats?.bytes ?? 0), file_count: Number(withStats?.files ?? 0),
     overwritten_count: 0, tags: g.snaps.filter(isTag).map(tagName).sort(),
-    stats: { changed_paths: extra.changed ?? 0, deleted_paths: extra.deleted ?? 0, dirty_blocks: 0, uploaded_blocks: 0, uploaded_bytes: 0, duration_ms: 0 },
+    stats: {
+      changed_paths: extra.changed ?? Number(counted?.[1] ?? 0), deleted_paths: extra.deleted ?? Number(counted?.[2] ?? 0),
+      dirty_blocks: 0, uploaded_blocks: 0, uploaded_bytes: 0, duration_ms: 0,
+      ...(counted?.[3] ? { truncated: true } : {}),
+    },
     stamp: g.stamp,
   };
 }
@@ -227,7 +268,7 @@ export async function sfsRestore(vol: VolumeRecord, to: string, path: string) {
   if (!r.stamp) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(to)}`, { ref: to });
   if (r.head) await impl.snapshot(vol.id, { name: snapName('pre-restore'), kind: 'auto' });
   const res = await impl.restore(vol.id, r.stamp, path);
-  const s = await impl.snapshot(vol.id, { name: snapName('restore'), kind: 'restore' });
+  const s = await impl.snapshot(vol.id, { name: withChanges(snapName('restore'), { changed: res.created + res.updated, deleted: res.removed, truncated: false }), kind: 'restore' });
   const g: Group = { stamp: s.stamp, snaps: [s] };
   return { commit: serializeSfsCommit(vol, g, r.head, { changed: res.created + res.updated, deleted: res.removed }), restore: res };
 }
@@ -248,7 +289,7 @@ async function restoreFromBlock(vol: VolumeRecord, to: string, path: string) {
   const { copyPass } = await import('./driveToShared');
   const { gatewayVolumeSide } = await import('./source/volumeSide');
   const p = await copyPass(vol.id, gatewayVolumeSide(vol.id, vol.orgId, { kind: 'system', id: 'restore' }), c.id, null, 8);
-  const s = await impl.snapshot(vol.id, { name: snapName('restore'), kind: 'restore' });
+  const s = await impl.snapshot(vol.id, { name: withChanges(snapName('restore'), { changed: p.files + p.links + p.dirs, deleted: p.removed, truncated: false }), kind: 'restore' });
   const res: SfsRestore = {
     stamp: s.stamp, created: 0, updated: p.files + p.links + p.dirs, removed: p.removed, unchanged: 0, skipped: p.skipped,
     chunks_referenced: 0, bytes_referenced: p.bytes,

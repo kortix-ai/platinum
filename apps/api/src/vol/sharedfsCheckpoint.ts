@@ -11,6 +11,10 @@
 // while writes keep coming. The version is at the head that was read, so it
 // names exactly the state that settled.
 //
+// It carries what it changed since the previous version (sharedfsHistory.ts
+// sfsChanges: changed and deleted path counts, compared up to 20k entries;
+// past that the counts read 0 with stats.truncated).
+//
 // Its kind says who wrote: 'api' when a files API write was noted since the
 // last version (CompanyOS shows it as an edit by the drive), else 'sync' (a
 // mounted sandbox's work: a session's sync). Retention bounds the count (the
@@ -29,7 +33,7 @@ import { sql } from 'drizzle-orm';
 import { randomBytes } from 'node:crypto';
 import { db } from '../db/client';
 import { sfsMeterBatch } from './sharedfsFiles';
-import { sfsHistory, type SfsHistory } from './sharedfsHistory';
+import { sfsChanges, sfsHistory, withChanges, type SfsHistory } from './sharedfsHistory';
 
 export const CHECK_MS = 5_000;
 export const IDLE_MS = 10_000;
@@ -57,7 +61,7 @@ export function noteSharedfsWrite(volumeId: string): void {
   if (st) st.api = true;
 }
 
-export type Deps = { batch: typeof sfsMeterBatch; history: SfsHistory; live: () => Promise<string[]> };
+export type Deps = { batch: typeof sfsMeterBatch; history: SfsHistory; live: () => Promise<string[]>; changes: typeof sfsChanges };
 
 async function liveWriters(): Promise<string[]> {
   const rows = await db.execute(sql`
@@ -67,7 +71,7 @@ async function liveWriters(): Promise<string[]> {
   return rows.map((r) => r.id);
 }
 
-const defaults: Deps = { batch: sfsMeterBatch, history: sfsHistory, live: liveWriters };
+const defaults: Deps = { batch: sfsMeterBatch, history: sfsHistory, live: liveWriters, changes: sfsChanges };
 
 /** One pass. Returns how many volumes it read and how many versions it made. */
 export async function runSharedfsCheckpoints(now = Date.now(), d: Deps = defaults): Promise<{ read: number; versioned: number; failed: number }> {
@@ -93,7 +97,7 @@ export async function runSharedfsCheckpoints(now = Date.now(), d: Deps = default
       if (heads[id] === undefined) { out.failed++; continue; }
       out.read++;
       try {
-        if (await step(id, head, now, api.has(id), d.history)) out.versioned++;
+        if (await step(id, head, now, api.has(id), d)) out.versioned++;
       } catch (e: any) {
         out.failed++;
         if (out.failed <= 3) console.warn(`[sharedfs] checkpoint ${id}: ${e?.message ?? e}`);
@@ -103,7 +107,8 @@ export async function runSharedfsCheckpoints(now = Date.now(), d: Deps = default
   return out;
 }
 
-async function step(id: string, head: string | null, now: number, wrote: boolean, h: SfsHistory): Promise<boolean> {
+async function step(id: string, head: string | null, now: number, wrote: boolean, d: Deps): Promise<boolean> {
+  const h = d.history;
   let st = state.get(id);
   if (!st) {
     // first sight: what is already versioned is the newest snapshot
@@ -123,7 +128,9 @@ async function step(id: string, head: string | null, now: number, wrote: boolean
     return false;
   }
   const kind = st.api ? 'api' : 'sync';
-  await h.snapshot(id, { name: `${kind}-${now}-${randomBytes(4).toString('hex')}`, kind, at: head });
+  // what this version changed since the last, as a block commit reports it
+  const changes = await d.changes(id, st.done, head);
+  await h.snapshot(id, { name: withChanges(`${kind}-${now}-${randomBytes(4).toString('hex')}`, changes), kind, at: head });
   st.done = head;
   st.dirtySince = null;
   st.api = false;
