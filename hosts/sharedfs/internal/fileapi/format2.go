@@ -5,7 +5,8 @@ package fileapi
 //	GET /v1/volumes/{vol}/reach   every chunk the volume can still read, one
 //	                              sha256 hex per line, then "end" (metad
 //	                              Reach): what the block sweep keeps of the
-//	                              volume's org store (apps/api/src/vol/sweep.ts)
+//	                              volume's org store (apps/api/src/vol/sweep.ts);
+//	                              a volume metad does not have names none
 
 import (
 	"io"
@@ -24,13 +25,14 @@ func (a *API) hReach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == 404 { // metad has no such volume: it names no chunk
+		w.Header().Set("Content-Type", "text/plain")
+		io.WriteString(w, "end\n")
+		return
+	}
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		code := "unavailable"
-		if resp.StatusCode == 404 {
-			code = "not_found"
-		}
-		fail(w, aerr(resp.StatusCode, code, string(b)))
+		fail(w, aerr(503, "unavailable", string(b)))
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain")

@@ -44,6 +44,7 @@ import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFas
 import { directoryPass } from './directory';
 import { PRECONVERT_KEEP_DAYS } from './convert';
 import { fencedDrops } from './fencedDrops';
+import { sharedfsReach } from './sharedfsReach';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -1177,6 +1178,13 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
            WHERE payload->>'volumeId' IN (${sql.join(fmt1.map((id) => sql`${id}`), sql`, `)}) AND op = 'volume.gateway.convert'
              AND created_at > now() - make_interval(days => ${PRECONVERT_KEEP_DAYS}) AND COALESCE((payload->>'noFlip')::boolean, false)`)) as Array<{ id: string }>).map((r) => r.id) : []);
         yield page.map((v) => {
+          // A shared volume: no commits; its chunks (format 2, in this org's
+          // store) are what its metadata service names (sharedfsReach.ts).
+          // Ranked after every block volume, so an object both reach is
+          // billed to the block volume; the shared meter bills its own.
+          if (v.fsType === 'sharedfs') {
+            return { id: v.id, ageKey: `~~${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked: true, sharedfs: true, logicalBytes: Number(v.logicalBytes ?? 0) };
+          }
           const chunked = Number(v.volFormat ?? 1) >= 2;
           // The dedup figure's volumes (sweep.ts HeadDedup): live format 2
           // data volumes, not a sandbox's root disk.
@@ -1251,9 +1259,10 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
       return body ? { packs: recipePacksRaw(body), chunks: () => recipeRefsRaw(body).chunks } : null;
     },
     async chunked() {
-      const [row] = await dbRetry(`${org} format`, () => sdb.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.orgId, org), sql`${volumes.volFormat} >= 2`)).limit(1));
+      const [row] = await dbRetry(`${org} format`, () => sdb.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.orgId, org), sql`(${volumes.volFormat} >= 2 OR ${volumes.fsType} = 'sharedfs')`)).limit(1));
       return !!row;
     },
+    sharedReach: (v) => sharedfsReach(v.id),
     async forgetPacks(shas) { await dbRetry(`${org} forget packs`, () => forgetPacks(org, shas)); },
     // Held metadata and fast-acked blocks not in S3 yet are live whatever
     // the walk saw: a commit may reference them before they land.
@@ -1398,7 +1407,8 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       let held: PendingBill[] = [];
       for await (const page of io.volumes()) {
         for (let at = 0; at < page.length; at += RECORD_PAGE) {
-          const part = page.slice(at, at + RECORD_PAGE).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
+          const part = page.slice(at, at + RECORD_PAGE).filter((v) => !v.sharedfs).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
+          if (!part.length) continue; // shared volumes: billed by their own meter (sharedfsMeter.ts)
           const busy = new Set<string>();
           try {
             for (const id of await dbRetry(`${org} bill`, () => recordSweep(part, sweptAt))) busy.add(id);
