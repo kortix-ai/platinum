@@ -6,8 +6,9 @@
 // ── Runners: GitHub Actions jobs on Platinum runner VMs ─────────────────────
 // Reads /v1/runners: run history (list, summary, facets, one run), the
 // controller's runner VMs and spawn failures, the label catalog with 7-day
-// use, the org's repositories, and performance. Shown when the deployment has
-// a runner GitHub App (me.features.runnersEnabled).
+// use, the org's repositories, and performance. Shown when Runners is switched
+// on (runners.enabled) and the deployment has a runner GitHub App
+// (me.features.runnersEnabled).
 //
 // Only pages with a backend are here. Logs, usage and billing, tests,
 // rightsizing, cache and sticky disks come with their own endpoints.
