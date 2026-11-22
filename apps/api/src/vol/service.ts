@@ -12,7 +12,8 @@ import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-o
 import { db } from '../db/client';
 import { retentionDb } from '../retentionDb';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
-import { cfgBool, cfgNumber, K, oneSyncMode, VOL_EAGER_EMPTY_MAX_GIB, volLimits } from '../config';
+import { K, oneSyncMode, retiredBool, VOL_EAGER_EMPTY_MAX_GIB, volLimits, volStoredBytesFactor } from '../config';
+import { maxTags } from './policy';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, volumeNameProblem, validTagName } from './paths';
@@ -476,7 +477,7 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   // (past about 64 TiB its inode count overflows); a larger class is reached
   // by a create at that class, whose empty image is made for it. A root disk
   // keeps its sandbox's size: that is /resize's to change.
-  const growTo = opts.root || !cfgBool(K.VOL_FORK_GROW) ? 0 : Math.min(volLimits(src.orgId).volNewGiB, VOL_EAGER_EMPTY_MAX_GIB) * GIB;
+  const growTo = opts.root || !retiredBool(K.VOL_FORK_GROW, true) ? 0 : Math.min(volLimits(src.orgId).volNewGiB, VOL_EAGER_EMPTY_MAX_GIB) * GIB;
   const grown = growTo > Number(at.sizeBytes) ? await growCommitFiles(s3, src.orgId, at, srcDir, dstDir, growTo) : null;
   if (!grown) await copyCommitFiles(s3, srcDir, dstDir, !indexPending(at), true);
   const ref = { ...refOf(at), ...(grown ?? {}) };
@@ -913,7 +914,7 @@ export async function putTag(vol: VolumeRecord, name: string, commit: CommitReco
   // whole on every change: bounded per volume. Moving an existing tag is free.
   // The count and the insert run under one per-volume lock: checked apart,
   // concurrent new tags each saw room for themselves and the cap was passed.
-  const max = Math.max(1, cfgNumber(K.VOL_MAX_TAGS) || 100);
+  const max = maxTags();
   const row = await db.transaction(async (tx: Tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`voltags:${vol.id}`}))`);
     const [{ n }] = await tx.execute(sql`
@@ -1531,7 +1532,7 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
  * refusal would drop them rather than defer them.
  */
 export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: Tx = db): Promise<void> {
-  const factor = Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
+  const factor = volStoredBytesFactor();
   const cap = Number(vol.maxBytes ?? vol.sizeGb * GIB) * factor;
   const est = await storedBytesEstimate(vol, ex);
   if (est + Math.max(0, adding) > cap) {

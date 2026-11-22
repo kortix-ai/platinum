@@ -24,7 +24,7 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { randomBytes } from 'node:crypto';
 import { db } from '../db/client';
 import { volumes } from '../db/schema';
-import { cfgNumber, K } from '../config';
+import { historyPolicy, maxTags } from './policy';
 import { VolConflict, type VolumeRecord } from './commits';
 import { call, STAMP_RE } from './sharedfsFiles';
 import { mintSharedfsForkCred } from './sharedfsAccess';
@@ -164,7 +164,7 @@ export async function sfsListTags(vol: VolumeRecord) {
 export async function sfsPutTag(vol: VolumeRecord, name: string, ref: string | undefined) {
   if (!validTagName(name) || STAMP_RE.test(name)) throw new VolConflict(400, 'bad_request', `${TAG_NAME_RULE} (and is not a commit id)`, { tag: name });
   const r = await sfsResolve(vol, ref);
-  const max = Math.max(1, cfgNumber(K.VOL_MAX_TAGS) || 100);
+  const max = maxTags();
   const n = r.snaps.filter((s) => isTag(s) && s.name !== TAG + name).length;
   if (n >= max) throw new VolConflict(403, 'quota_exceeded', `a volume may have at most ${max} tags`, { limit: 'tags', max, used: n, requested: 1 });
   // a tag of head names the point now, as a commit would
@@ -219,8 +219,7 @@ export async function sfsFork(src: VolumeRecord, at: string | undefined, create:
 export async function runSharedfsRetention(h: SfsHistory = impl): Promise<{ volumes: number; auto: number; expired: number; collected: number; failed: string[] }> {
   const rows = await db.select({ id: volumes.id }).from(volumes)
     .where(and(eq(volumes.fsType, 'sharedfs'), isNull(volumes.deletedAt)));
-  const keepLast = cfgNumber(K.VOL_RETENTION_COMMITS) || 50;
-  const days = cfgNumber(K.VOL_RETENTION_DAYS) || 7;
+  const { retentionCommits: keepLast, retentionDays: days } = historyPolicy();
   const out = { volumes: rows.length, auto: 0, expired: 0, collected: 0, failed: [] as string[] };
   for (const r of rows) {
     try {
