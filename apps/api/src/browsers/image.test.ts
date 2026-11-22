@@ -40,8 +40,26 @@ test('the guest starts Chromium as the unprivileged user and nothing of the imag
 test('the supervisor watches CDP on the port clients use and kills a browser that stops answering', () => {
   expect(BROWSER_SUPERVISOR).toContain(`websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/`);
   expect(BROWSER_SUPERVISOR).toContain(`echo '{"id":1,"method":"Browser.getVersion"}' | timeout 5 websocat`);
-  expect(BROWSER_SUPERVISOR).toContain('kill -9 $c $(cat $R/proxy.pid 2>/dev/null)');
-  expect(BROWSER_SUPERVISOR).toMatch(/most=12 n=0[\s\S]*then most=6 n=0; else n=\$\(\(n \+ 1\)\); fi/);
+  expect(BROWSER_SUPERVISOR).toMatch(/most=12 n=0 soft=1[\s\S]*then most=6 n=0 soft=1; else n=\$\(\(n \+ 1\)\); fi/);
+  // Chromium still answering on its own port: only the proxy goes, once; else both.
+  expect(BROWSER_SUPERVISOR).toContain("curl -sf -m 5 http://127.0.0.1:9222/json/version >/dev/null 2>&1; then");
+  expect(BROWSER_SUPERVISOR).toContain("pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'; soft= n=0");
+  expect(BROWSER_SUPERVISOR).toContain("pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'; kill -9 $c 2>/dev/null; exit");
+});
+
+test('root never writes through a path the browser user could have redirected', () => {
+  expect(BROWSER_SUPERVISOR).toContain('rm -rf $R; [ -L /var/lib/platinum-browser/profile ] && rm -f /var/lib/platinum-browser/profile');
+  expect(BROWSER_SUPERVISOR).toContain('chown -h kernel:kernel');
+  expect(BROWSER_SUPERVISOR).not.toMatch(/chown (?!-h)/);
+});
+
+test('the image\'s proxy CA leaves the system bundle and nothing else is dropped', () => {
+  const m = BROWSER_SUPERVISOR.match(/awk -v k="\$k" '([^']+)'/);
+  expect(m).not.toBeNull();
+  const pem = (body: string) => `-----BEGIN CERTIFICATE-----\n${body}\nMORE\n-----END CERTIFICATE-----\n`;
+  const bundle = pem('AAA') + pem('IMAGECA') + pem('BBB');
+  const r = Bun.spawnSync(['awk', '-v', 'k=IMAGECA', m![1]], { stdin: Buffer.from(bundle) });
+  expect(r.stdout.toString()).toBe(pem('AAA') + pem('BBB'));
 });
 
 test('the readiness probe is a CDP WebSocket through the port clients use, and parses', () => {
@@ -105,8 +123,14 @@ test('the proxy joins any path to Chromium\'s browser target and refuses a page 
       s.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
     });
   }).listen(CHROME, '127.0.0.1');
-  proxy = Bun.spawn(['node', join(dir, 'cdp-proxy.js'), join(dir, 'proxy.pid')], { stdout: 'ignore', stderr: 'inherit' });
-  for (let i = 0; i < 100 && !(await Bun.file(join(dir, 'proxy.pid')).exists()); i++) await Bun.sleep(50);
+  proxy = Bun.spawn(['node', join(dir, 'cdp-proxy.js')], { stdout: 'ignore', stderr: 'inherit' });
+  for (let i = 0; i < 100; i++) {
+    const up = await new Promise<boolean>((ok) => {
+      const s = net.connect(PROXY, '127.0.0.1').on('connect', () => { s.destroy(); ok(true); }).on('error', () => ok(false));
+    });
+    if (up) break;
+    await Bun.sleep(50);
+  }
 
   const ok = await upgrade('/?t=abc.def', { ...ws, Cookie: 'x=1', 'X-Pt-Token': 'abc' });
   expect(ok).toStartWith('HTTP/1.1 101');
@@ -117,6 +141,10 @@ test('the proxy joins any path to Chromium\'s browser target and refuses a page 
   // A page in the browser reaching for its own controls carries an Origin from inside the guest.
   const n = seen.length;
   expect(await upgrade('/', { ...ws, Origin: 'https://evil.example' })).toStartWith('HTTP/1.1 403');
+  expect(seen.length).toBe(n);
+  // An Upgrade that is not a WebSocket handshake is not joined to Chromium.
+  expect(await upgrade('/', { Upgrade: 'h2c', Connection: 'Upgrade' })).toStartWith('HTTP/1.1 400');
+  expect(await upgrade('/', { Upgrade: 'websocket', Connection: 'Upgrade', 'Sec-WebSocket-Version': '13' })).toStartWith('HTTP/1.1 400');
   expect(seen.length).toBe(n);
   // Plain HTTP gets nothing.
   expect(await upgrade('/json/version', {})).toStartWith('HTTP/1.1 404');

@@ -20,7 +20,7 @@ import { scopeAllows } from '../scopes';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
-  BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, BROWSER_PORT, BROWSER_SANDBOX,
+  BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, BROWSER_PORT, BROWSER_SANDBOX, envFor,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS,
 } from './image';
@@ -128,23 +128,28 @@ async function currentTemplate() {
 // The newest ready template of an earlier recipe (the name carries the recipe,
 // image.ts), the image before this one included. The current one is not ready
 // when this is asked, so any ready browser template is an older one.
-async function previousTemplateId(): Promise<string | null> {
-  const [t] = await db.select({ id: templates.id }).from(templates)
+async function previousTemplate(): Promise<{ id: string; name: string } | null> {
+  const [t] = await db.select({ id: templates.id, name: templates.name }).from(templates)
     .where(and(isNull(templates.orgId), eq(templates.state, 'ready'), or(...BROWSER_TEMPLATE_PREFIXES.map((p) => like(templates.name, `${p}%`)))))
     .orderBy(desc(templates.createdAt)).limit(1);
-  return t?.id ?? null;
+  return t ?? null;
 }
 
-// An upgrade that changed the recipe: the first create after it starts the
-// build of the current template, as the operator. Only when no build of it was
-// ever made: a failed one is retried by an operator (POST /v1/browsers/template),
-// never by every create.
+/** Between automatic retries of a failed build of the current template. */
+const FAILED_BUILD_RETRY_MS = 10 * 60_000;
+
+// An upgrade that changed the recipe: a create served by the previous template
+// starts the build of the current one, as the operator. Never two at once (the
+// building row stops a second), and a failed build is retried by the next create
+// once FAILED_BUILD_RETRY_MS has passed since it was made, each failure logged,
+// so a build that failed once does not leave creates on the previous image for good.
 let upgrading: Promise<void> | null = null;
 function startUpgradeBuild(): void {
   upgrading ??= (async () => {
-    const [made] = await db.select({ id: templates.id }).from(templates)
-      .where(and(isNull(templates.orgId), eq(templates.name, BROWSER_TEMPLATE))).limit(1);
-    if (made) return;
+    const [last] = await db.select({ state: templates.state, createdAt: templates.createdAt }).from(templates)
+      .where(and(isNull(templates.orgId), eq(templates.name, BROWSER_TEMPLATE))).orderBy(desc(templates.createdAt)).limit(1);
+    if (last && (last.state !== 'failed' || Date.now() - last.createdAt.getTime() < FAILED_BUILD_RETRY_MS)) return;
+    if (last) console.warn(`[browsers] template ${BROWSER_TEMPLATE}: the last build failed; building it again`);
     const r = await buildTemplate({ orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' });
     if (r.status >= 400) console.warn(`[browsers] template ${BROWSER_TEMPLATE} build -> ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
   })().catch((e) => console.warn(`[browsers] template ${BROWSER_TEMPLATE} build: ${(e as Error).message}`))
@@ -156,10 +161,10 @@ function startUpgradeBuild(): void {
 // serves creates until the current one is ready; browsers made from it keep
 // running on it. A missing one needs an operator, so only an admin reads the
 // template and the route that builds it.
-async function readyTemplateId(auth: AuthCtx): Promise<string> {
+async function readyTemplate(auth: AuthCtx): Promise<{ id: string; name: string }> {
   const t = await currentTemplate();
-  if (t?.state === 'ready') return t.id;
-  const previous = await previousTemplateId();
+  if (t?.state === 'ready') return { id: t.id, name: BROWSER_TEMPLATE };
+  const previous = await previousTemplate();
   if (previous) {
     if (!t) startUpgradeBuild();
     return previous;
@@ -297,7 +302,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const replayed = await prior();
   if (replayed) return { status: 200, body: await replay(auth, replayed) };
 
-  const templateId = await readyTemplateId(auth);
+  const template = await readyTemplate(auth);
   const id = `brw_${ulid()}`;
   const inserted = await db.insert(browsers).values({
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
@@ -310,15 +315,16 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     if (winner) return { status: 200, body: await replay(auth, winner) };
     throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is in progress');
   }
-  return { status: 201, body: await initialize(auth, id, templateId, input) };
+  return { status: 201, body: await initialize(auth, id, template, input) };
 }
 
-async function initialize(auth: AuthCtx, id: string, templateId: string, input: CreateInput) {
+async function initialize(auth: AuthCtx, id: string, template: { id: string; name: string }, input: CreateInput) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
   try {
     const res = await sbxCall(auth, 'POST', '/', {
-      template: templateId,
+      template: template.id,
+      envVars: envFor(template.name),
       metadata: { browser_id: id },
       expose: [{ port: BROWSER_PORT, public: false }],
       auto_stop_minutes: input.idle_timeout_minutes ?? 0,

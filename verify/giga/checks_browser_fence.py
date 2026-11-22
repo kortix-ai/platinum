@@ -22,7 +22,7 @@ import os
 import re
 import time
 
-from core import Fail, check, clock
+from core import Fail, Skip, check, clock
 from checks_browsers import _create_watched, _http, _refused, _resolves, browsers_on
 
 # Every port the image's own entrypoint would listen on (API, metrics, WebDriver proxy, WebDriver,
@@ -99,7 +99,13 @@ _PROCS = ("for d in /proc/[0-9]*; do c=$(cat $d/comm 2>/dev/null) || continue; "
           "if [ \"$c\" = chromium ] && ! tr '\\0' ' ' <$d/cmdline | grep -q -- '--[t]ype='; then "
           "echo \"home $(tr '\\0' '\\n' <$d/environ | sed -n 's/^HOME=//p')\"; fi; done; "
           "echo \"mem $(awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}END{print int((t-a)/1024)}' /proc/meminfo)\"; "
-          "setpriv --reuid=kernel --regid=kernel --init-groups -- unshare -U true 2>/dev/null; echo \"userns $?\"; true")
+          "setpriv --reuid=kernel --regid=kernel --init-groups -- unshare -U true 2>/dev/null; echo \"userns $?\"; "
+          # The image's TLS proxy CA, whose key ships in the image: certificates in the system bundle
+          # issued by it, its files, and NSS databases holding it.
+          "echo \"ca $(openssl storeutl -noout -text -certs /etc/ssl/certs/ca-certificates.crt 2>/dev/null "
+          "| grep -c 'Issuer: C *= *US, ST *= *CA, O *= *Kernel, CN *= *localhost') "
+          "$(ls -d /usr/local/share/ca-certificates/kernel-envoy-proxy.crt /etc/ssl/certs/kernel-envoy-proxy.pem "
+          "/etc/envoy/certs /root/.pki/nssdb /home/kernel/.pki/nssdb /var/lib/platinum-browser/.pki/nssdb/cert9.db 2>/dev/null | wc -l)\"; true")
 
 
 def fence_verdict(r, procs):
@@ -131,11 +137,13 @@ def fence_verdict(r, procs):
         return "no Chromium process"
     if procs["home"] != ["/var/lib/platinum-browser"]:
         return f"Chromium's HOME is {procs['home']}, want /var/lib/platinum-browser"
+    if procs["ca"] != (0, 0):
+        return f"the image's TLS proxy CA is still trusted in the guest (bundle certs, files/NSS dbs): {procs['ca']}"
     return None
 
 
 def parse_procs(out):
-    got = {"proc": [], "home": [], "mem": None, "userns": None}
+    got = {"proc": [], "home": [], "mem": None, "userns": None, "ca": None}
     for line in out.splitlines():
         p = line.split(" ", 1)
         if len(p) != 2:
@@ -148,6 +156,8 @@ def parse_procs(out):
             got["home"].append(p[1].strip())
         elif p[0] in ("mem", "userns") and re.fullmatch(r"\d+", p[1].strip()):
             got[p[0]] = int(p[1])
+        elif p[0] == "ca" and re.fullmatch(r"\d+ \d+", p[1].strip()):
+            got["ca"] = tuple(int(x) for x in p[1].split())
     return got
 
 
@@ -202,8 +212,9 @@ def _fence(ctx):
                     raise Fail(f"the browser's token got {code} from port {port} through the edge")
             ctx.metric("edge_checked", True)
         else:
-            ctx.note("preview host does not resolve from this runner: the edge side was not checked")
             ctx.metric("edge_checked", False)
+            raise Skip("the in-guest fence held, but the preview host does not resolve from this runner: "
+                       "the edge side (other ports with the browser's token) was not checked")
     finally:
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:

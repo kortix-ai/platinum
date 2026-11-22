@@ -2,9 +2,11 @@
 import unittest
 
 import checks_browser_fence as f
+import checks_browsers as c
+from core import Fail
 
 PROCS = ("proc chromium 1000\nproc chromium 1000\nproc node 1000\nproc sh 0\n"
-         "home /var/lib/platinum-browser\nmem 290\nuserns 1\n")
+         "home /var/lib/platinum-browser\nmem 290\nuserns 1\nca 0 0\n")
 
 
 def fenced():
@@ -32,8 +34,22 @@ class Verdict(unittest.TestCase):
         self.assertIn("root", f.fence_verdict(fenced(), f.parse_procs(PROCS.replace("chromium 1000", "chromium 0", 1))))
         self.assertIn("HOME", f.fence_verdict(fenced(), f.parse_procs(PROCS.replace("/var/lib/platinum-browser", "/home/kernel"))))
 
+    def test_image_ca_left_fails(self):
+        self.assertIn("CA", f.fence_verdict(fenced(), f.parse_procs(PROCS.replace("ca 0 0", "ca 1 3"))))
+
     def test_other_port_keeps_token(self):
         self.assertEqual(f._other_port("wss://3000-abc.sbx.example/?t=x.y", 10001), "wss://10001-abc.sbx.example/?t=x.y")
+
+
+class Refusal(unittest.TestCase):
+    def test_only_a_4xx_or_a_close_counts_as_refused(self):
+        self.assertEqual(c.refusal(Fail("CDP upgrade refused: HTTP/1.1 401 Unauthorized")), "refused")
+        self.assertEqual(c.refusal(Fail("CDP upgrade refused: ")), "closed")
+        self.assertEqual(c.refusal(ConnectionResetError()), "closed")
+        self.assertEqual(c.refusal(Fail("CDP socket closed before Browser.getVersion answered")), "reached")
+        self.assertIsNone(c.refusal(Fail("CDP upgrade refused: HTTP/1.1 502 Bad Gateway")))
+        self.assertIsNone(c.refusal(TimeoutError("timed out")))
+        self.assertIsNone(c.refusal(OSError("[SSL: CERTIFICATE_VERIFY_FAILED]")))
 
 
 if __name__ == "__main__":

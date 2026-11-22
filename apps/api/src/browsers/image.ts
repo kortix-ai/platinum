@@ -40,6 +40,7 @@ const APP_LOG = '/var/log/pt-app.log';
 const CHROMIUM_FLAGS = [
   '--headless=new', `--remote-debugging-port=${CHROMIUM_CDP_PORT}`, `--user-data-dir=${PROFILE_DIR}`,
   '--window-size=1920,1080', '--autoplay-policy=no-user-gesture-required',
+  '--disable-background-networking', '--disable-component-update',
   '--accept-lang=en-US,en', '--allow-pre-commit-input',
   '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4',
   '--crash-dumps-dir=/tmp/chromium-dumps', '--disable-back-forward-cache', '--disable-background-timer-throttling',
@@ -74,13 +75,11 @@ const CHROMIUM_FLAGS = [
  * very browser (on 127.0.0.1 or the guest's own address) reaching for its controls. Clients
  * without a browser send none, and the edge's connection comes from the host, so the
  * dashboard's live view (which does send one) is let through. Anything that is not an
- * upgrade answers 404: this is the image's only listener reachable from outside the guest.
- *
- * argv: <pid file>.
+ * upgrade answers 404, and an upgrade that is not a WebSocket handshake (no `Upgrade: websocket`
+ * or no Sec-WebSocket-Key) answers 400: this is the only listener reachable from outside the guest.
  */
 const CDP_PROXY_JS = String.raw`
-const http = require('http'), net = require('net'), fs = require('fs');
-const [pidFile] = process.argv.slice(2);
+const http = require('http'), net = require('net');
 const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
 const local = (s) => s.remoteAddress === s.localAddress || /^(::ffff:)?127\./.test(s.remoteAddress || '') || s.remoteAddress === '::1';
 // The browser target's path, as Chromium names it on /json/version; null while it does not answer.
@@ -95,6 +94,7 @@ const refuse = (s, status) => s.end('HTTP/1.1 ' + status + '\r\nConnection: clos
 const srv = http.createServer((q, r) => { r.writeHead(404, { 'content-length': 0 }).end(); });
 srv.on('upgrade', async (q, c, head) => {
   c.on('error', () => {});
+  if (!/^websocket$/i.test(q.headers.upgrade || '') || !q.headers['sec-websocket-key']) return refuse(c, '400 Bad Request');
   if (q.headers.origin && local(c)) return refuse(c, '403 Forbidden');
   const path = await browserPath();
   if (!path) return refuse(c, '503 Service Unavailable');
@@ -110,7 +110,7 @@ srv.on('upgrade', async (q, c, head) => {
     u.pipe(c); c.pipe(u);
   });
 });
-srv.listen(${BROWSER_PORT}, '0.0.0.0', () => fs.writeFileSync(pidFile, String(process.pid)));
+srv.listen(${BROWSER_PORT}, '0.0.0.0');
 `;
 
 /** How the watch asks: Browser.getVersion over a fresh WebSocket through BROWSER_PORT, what a
@@ -124,6 +124,22 @@ const WATCH_MISSES_UNSEEN = 12;
 const LOG_CAP_BYTES = 16 * 1024 * 1024;
 /** A simple command, never a shell function, so `$!` of a backgrounded Chromium is Chromium's own pid. */
 const AS_BROWSER = `HOME=${HOME_DIR} setpriv --reuid=kernel --regid=kernel --init-groups --`;
+/** The proxy, by its command line and the browser user only: no other process can be named. */
+const KILL_PROXY = `pkill -9 -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js'`;
+
+/** The image bakes a TLS proxy CA into the system trust store and both users' NSS databases
+ *  (CA:TRUE, no name constraints), and ships its private key: anyone holding the image could sign
+ *  a certificate for any site that the guest would accept. Removed at boot, before anything
+ *  starts: the file, its links, its PEM in the bundle (the block holding the file's second line,
+ *  which only it has), the key, and the NSS databases. A few ms; nothing in it runs again once
+ *  the file is gone. */
+const CA_FILE = '/usr/local/share/ca-certificates/kernel-envoy-proxy.crt';
+const DROP_IMAGE_CA = `if [ -f ${CA_FILE} ]; then
+  k=$(sed -n 2p ${CA_FILE}) b=/etc/ssl/certs/ca-certificates.crt
+  [ -n "$k" ] && awk -v k="$k" '/-----BEGIN CERTIFICATE-----/{i=1;t="";x=0} i{t=t $0 ORS; if($0==k)x=1; if(/-----END CERTIFICATE-----/){i=0; if(!x)printf "%s",t}; next} {print}' $b >$b.new && mv $b.new $b
+  rm -rf ${CA_FILE} /etc/ssl/certs/kernel-envoy-proxy.pem /kernel-envoy-proxy.crt /etc/envoy/certs /root/.pki/nssdb /home/kernel/.pki/nssdb
+  find /etc/ssl/certs -xtype l -delete
+fi`;
 
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
@@ -137,22 +153,31 @@ const AS_BROWSER = `HOME=${HOME_DIR} setpriv --reuid=kernel --regid=kernel --ini
  *
  * A Chromium or proxy that is alive but no longer answers (stopped, wedged, held by the
  * memory guard) never exits, so a watch beside each Chromium asks what a client asks every
- * WATCH_EVERY_S. Once it has answered, WATCH_MISSES misses in a row (about 30 s) kill both, and
- * they restart as on an exit; before its first answer it takes WATCH_MISSES_UNSEEN (about a minute). Chromium answers Browser.getVersion on its browser target while a
- * page is busy (a 45 s full-page capture answered every probe within 3.2 s), so only a browser
- * that stopped answering is restarted. The loops are `sh`, which the guard never picks.
+ * WATCH_EVERY_S. Once it has answered, WATCH_MISSES misses in a row (about 30 s) act; before its
+ * first answer WATCH_MISSES_UNSEEN (about a minute). When Chromium's own port still answers, only
+ * the proxy is restarted and the tabs stay; if the misses go on after that, or Chromium does not
+ * answer either, both are killed and restart as on an exit. Chromium answers Browser.getVersion
+ * on its browser target while a page is busy (a 45 s full-page capture answered every probe within
+ * 3.2 s), so only a browser that stopped answering is restarted. The loops are `sh`, which the
+ * guard never picks.
+ *
+ * Root writes only into paths the browser user cannot have redirected: the run directory is made
+ * afresh, a symlink put where the profile goes is removed, and ownership is set with `chown -h`.
  *
  * Chromium's log goes to the app log, which is copied aside and truncated past LOG_CAP_BYTES.
  */
 export const BROWSER_SUPERVISOR = `exec >>${APP_LOG} 2>&1
 R=${RUN_DIR}
-mkdir -p ${PROFILE_DIR} $R && chown kernel:kernel ${HOME_DIR} ${PROFILE_DIR} $R || exit 1
+${DROP_IMAGE_CA}
+rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
+mkdir -p ${PROFILE_DIR} $R || exit 1
 echo ${Buffer.from(CDP_PROXY_JS).toString('base64')} | base64 -d >$R/cdp-proxy.js
+chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} $R || exit 1
 (while sleep 10; do
   [ "$(wc -c <${APP_LOG})" -gt ${LOG_CAP_BYTES} ] && cp ${APP_LOG} ${APP_LOG}.1 && : >${APP_LOG}
 done) &
 (while :; do
-  ${AS_BROWSER} node $R/cdp-proxy.js $R/proxy.pid
+  ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
 done) &
@@ -163,13 +188,18 @@ while :; do
   rm -f ${PROFILE_DIR}/Singleton*
   ${AS_BROWSER} /usr/bin/chromium ${CHROMIUM_FLAGS.join(' ')} &
   c=$!
-  (most=${WATCH_MISSES_UNSEEN} n=0
+  (most=${WATCH_MISSES_UNSEEN} n=0 soft=1
   while kill -0 $c 2>/dev/null; do
     sleep ${WATCH_EVERY_S} &
-    if echo '{"id":1,"method":"Browser.getVersion"}' | timeout ${WATCH_ANSWER_S} websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then most=${WATCH_MISSES} n=0; else n=$((n + 1)); fi
+    if echo '{"id":1,"method":"Browser.getVersion"}' | timeout ${WATCH_ANSWER_S} websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then most=${WATCH_MISSES} n=0 soft=1; else n=$((n + 1)); fi
     if [ $n -ge $most ]; then
-      echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row; restarting the browser"
-      kill -9 $c $(cat $R/proxy.pid 2>/dev/null) 2>/dev/null; exit
+      if [ -n "$soft" ] && curl -sf -m ${WATCH_ANSWER_S} http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1; then
+        echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row and Chromium does; restarting the CDP proxy"
+        ${KILL_PROXY}; soft= n=0
+      else
+        echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row; restarting the browser"
+        ${KILL_PROXY}; kill -9 $c 2>/dev/null; exit
+      fi
     fi
     wait $!
   done) &
@@ -198,6 +228,20 @@ const BROWSER_RECIPE = {
  *  prefix, then the one before it, whose ready template serves creates until the current one
  *  is built (service.ts readyTemplateId). */
 export const BROWSER_TEMPLATE_PREFIXES = ['browser-', 'steel-browser-'] as const;
+
+/** The per-sandbox env a create passes for a template of this name. The current image takes
+ *  none: everything is in its recipe. The previous image, whose ready template serves creates
+ *  while the current one builds, read its profile path, extra flags and dropped flags from env;
+ *  without them its profile would live in /tmp and its session recorder would load. */
+export function envFor(templateName: string): Record<string, string> | undefined {
+  if (!templateName.startsWith(BROWSER_TEMPLATE_PREFIXES[1])) return undefined;
+  const recorder = '/app/api/extensions/recorder';
+  return {
+    CHROME_USER_DATA_DIR: PROFILE_DIR,
+    CHROME_ARGS: '--autoplay-policy=no-user-gesture-required',
+    FILTER_CHROME_ARGS: `--load-extension=${recorder} --disable-extensions-except=${recorder}`,
+  };
+}
 
 /** The global template, named from the pin and the recipe: an install already holding
  *  an older recipe's template builds this one rather than reusing the old one by name. */

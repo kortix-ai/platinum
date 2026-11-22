@@ -107,13 +107,35 @@ def _cdp_version(cdp_url, timeout=45):
         sock.close()
 
 
+def refusal(err):
+    """How a failed CDP upgrade ended, from what _cdp_version raised: 'refused' (a 4xx answer),
+    'closed' (closed or reset before any answer), 'reached' (upgraded, then lost) or None (a
+    timeout, a TLS error, a 5xx: says nothing about whether the URL is let in)."""
+    if isinstance(err, (ConnectionResetError, BrokenPipeError)):
+        return "closed"
+    msg = str(err)
+    m = re.match(r"CDP upgrade refused: HTTP/1\.[01] (\d{3})", msg)
+    if m:
+        return "refused" if 400 <= int(m.group(1)) < 500 else None
+    if msg.strip() == "CDP upgrade refused:":
+        return "closed"
+    if isinstance(err, Fail) and "closed before Browser.getVersion answered" in msg:
+        return "reached"
+    return None
+
+
 def _refused(cdp_url):
-    """True when the CDP upgrade at this URL is refused (or the socket fails): nothing reaches the browser."""
+    """True only when the upgrade at this URL is answered with a 4xx or closed before any answer;
+    False when it reaches the browser. Anything else (a timeout, a TLS error, a 5xx) is a Fail:
+    it proves nothing about the token."""
     try:
         _cdp_version(cdp_url, timeout=20)
-    except (Fail, OSError):
-        return True
-    return False
+        return False
+    except (Fail, OSError) as e:
+        how = refusal(e)
+        if how is None:
+            raise Fail(f"no clear answer at {cdp_url[:24]}...: {type(e).__name__}: {str(e)[:120]}")
+        return how != "reached"
 
 
 def _without_token(cdp_url):
@@ -124,6 +146,12 @@ def _want(code, b, status, what):
     if code != 200 and code != 201 or not isinstance(b, dict) or b.get("status") != status:
         raise Fail(f"{what} -> {code}: {str(b)[:200]}")
     return b
+
+
+# Ceilings a regression must not cross, about twice what the lane measured for the previous image
+# (create 5.5 s, first CDP answer through the URL 0.13 s, 2026-11-21) and well above the current one.
+BROWSER_CREATE_MAX_MS = 12000
+CDP_FIRST_ANSWER_MAX_MS = 3000
 
 
 @check("browsers.lifecycle", "browsers", kind="correctness", cost="heavy", serial=True)
@@ -168,7 +196,8 @@ def _lifecycle(ctx):
         raise Skip("the browser template is not built on this target")
     if code != 201 or not isinstance(made, dict) or not str(made.get("id", "")).startswith("brw_"):
         raise Fail(f"create -> {code}: {str(made)[:200]}")
-    ctx.time("browser_create", (clock() - t0) * 1000)
+    created_ms = (clock() - t0) * 1000
+    ctx.time("browser_create", created_ms)
     bid, sid, url = made["id"], made.get("sandbox_id"), made.get("cdp_url") or ""
     if sid:
         ctx.adopt(sid)  # the safety net if this check dies before its own delete
@@ -176,6 +205,8 @@ def _lifecycle(ctx):
         if made.get("status") != "running" or not url.startswith(("wss://", "ws://")):
             raise Fail(f"create returned status={made.get('status')!r} cdp_url={url[:24]!r}")
         _record_create_phases(ctx, sid, sent, answered)
+        if created_ms > BROWSER_CREATE_MAX_MS:
+            raise Fail(f"create took {created_ms:.0f} ms, over {BROWSER_CREATE_MAX_MS}")
 
         code, again, _ = ctx.req("POST", "/v1/browsers", body, timeout=240, headers={"Idempotency-Key": key})
         if code != 200 or not isinstance(again, dict) or again.get("id") != bid:
@@ -185,7 +216,10 @@ def _lifecycle(ctx):
         if edge:
             t0 = clock()
             product = _cdp_version(url)
-            ctx.time("cdp_first_answer", (clock() - t0) * 1000)
+            first_ms = (clock() - t0) * 1000
+            ctx.time("cdp_first_answer", first_ms)
+            if first_ms > CDP_FIRST_ANSWER_MAX_MS:
+                raise Fail(f"the first CDP answer through the URL took {first_ms:.0f} ms, over {CDP_FIRST_ANSWER_MAX_MS}")
             if "Chrome" not in product:
                 raise Fail(f"Browser.getVersion product = {product[:80]!r}")
             for label, u in (("no token", _without_token(url)), ("wrong token", _without_token(url) + "?t=abc.def")):
@@ -199,7 +233,8 @@ def _lifecycle(ctx):
         code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
         _want(code, b, "paused", "pause")
         if edge:
-            _refused(_without_token(url))
+            with contextlib.suppress(Fail):
+                _refused(_without_token(url))
             code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
             _want(code, b, "paused", "an unauthenticated request woke the browser: get")
 
