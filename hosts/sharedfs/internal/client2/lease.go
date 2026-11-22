@@ -1059,8 +1059,20 @@ func (c *Client) flush(l *lease) syscall.Errno {
 		l.inflight, l.inflightSeq = ops, seqs
 		l.cond.Broadcast() // backpressure waiters
 		l.mu.Unlock()
-		for _, ch := range ups { // chunks first, then the batch that names them
-			<-ch // uploadAsync retries until it succeeds or the client stops
+		// chunks first, then the batch that names them. uploadAsync retries
+		// until it succeeds or the client stops; stopped, the chunks are not
+		// on metad, so the batch must not go either (sent on the closing
+		// connection, metad could commit a publish without its content, and
+		// with it the create the publish makes atomic): the journal keeps it
+		// for the next start, which reports what cannot be replayed.
+		var upErr error
+		for _, ch := range ups {
+			if err := <-ch; err != nil && upErr == nil {
+				upErr = err
+			}
+		}
+		if upErr != nil {
+			return syscall.EIO
 		}
 		if errno := c.sendBatch(l, id, ops, seqs, touched, from, lastSeq); errno != 0 {
 			return errno
