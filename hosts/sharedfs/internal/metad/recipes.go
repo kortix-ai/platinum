@@ -46,12 +46,18 @@ import (
 // recipes it read. A piece it does not know is stored again (dedupe, never
 // data).
 
+// dedupRefreshAge and knownTTL are volimg store.go's. Variables only so a
+// rig run of the block sweep with a short trash window can scale them with
+// it (claimscale.go, build tag sfs_claimscale); never set otherwise.
+var (
+	dedupRefreshAge = 24 * time.Hour
+	knownTTL        = 12 * time.Hour
+)
+
 const (
-	dedupRefreshAge = 24 * time.Hour // volimg store.go
-	knownTTL        = 12 * time.Hour // volimg store.go
-	knownMax        = 2 << 20
-	recipeCacheMax  = 256 << 20 // encoded recipes held in memory
-	catalogMax      = 4 << 20   // pieces the catalog remembers (dropped whole when full)
+	knownMax       = 2 << 20
+	recipeCacheMax = 256 << 20 // encoded recipes held in memory
+	catalogMax     = 4 << 20   // pieces the catalog remembers (dropped whole when full)
 )
 
 var errGone = errors.New("object gone")

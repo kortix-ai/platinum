@@ -55,8 +55,9 @@ func main() {
 	imageSha := flag.String("image-sha", "", "the commit's image.json sha")
 	indexSha := flag.String("index-sha", "", "the commit's index.bin sha")
 	all := flag.Bool("all", false, "every file of the commit")
+	blocks := flag.Bool("blocks", false, "print the commit's block shas and the packs their recipes name (\"block <sha>\", \"pack <sha>\"), not files")
 	flag.Parse()
-	if *org == "" || *vol == "" || *commit == "" || (!*all && flag.NArg() == 0) {
+	if *org == "" || *vol == "" || *commit == "" || (!*all && !*blocks && flag.NArg() == 0) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -74,6 +75,25 @@ func main() {
 	m, err := volimg.LoadImage(ctx, st, *org, *vol, cref)
 	if err != nil {
 		log.Fatalf("image: %v", err)
+	}
+	if *blocks {
+		seen := map[volimg.SHA]bool{}
+		for i := int64(0); i < m.NumBlocks(); i++ {
+			b, ok := m.BlockSHA(i)
+			if !ok || seen[b] {
+				continue
+			}
+			seen[b] = true
+			fmt.Println("block", b)
+			rec, err := st.GetRecipe(ctx, *org, b.String())
+			if err != nil {
+				continue // stored whole
+			}
+			for _, p := range rec.Packs() {
+				fmt.Println("pack", p)
+			}
+		}
+		return
 	}
 	x, err := volimg.LoadIndex(ctx, st, *org, *vol, cref)
 	if err != nil {
