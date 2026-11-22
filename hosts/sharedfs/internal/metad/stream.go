@@ -295,9 +295,15 @@ func (t *tailer) run() {
 			}
 			t.events.Add(int64(len(evs)))
 		}
+		// a read that found nothing new (no events, the cursor where it
+		// was) wakes no one: with thousands of subscribers each wake costs
+		// every writer goroutine a turn for nothing
+		moved := len(evs) > 0 || !bytes.Equal(next, t.cursor)
 		t.cursor = next
-		for c := range t.subs {
-			c.wake()
+		if moved {
+			for c := range t.subs {
+				c.wake()
+			}
 		}
 		t.mu.Unlock()
 		if more {

@@ -246,6 +246,13 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 		return nil, err
 	}
 	c.v = v
+	org, err := c.helloOrg()
+	if err != nil {
+		return nil, err
+	}
+	if err := v.setOrg(org); err != nil { // volorg.go
+		return nil, err
+	}
 	if ha.AtSnap != "" {
 		if c.at, err = v.snapStamp(ha.AtSnap); err != nil {
 			return nil, err
@@ -264,7 +271,8 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &wire2.HelloOK{Head: stampHex(c.at), Root: *r}, nil
+		org, _ := v.org()
+		return &wire2.HelloOK{Head: stampHex(c.at), Root: *r, Org: org}, nil
 	}
 	if c.hello.Subscribe && !c.hello.Catchup && !c.hello.Mux {
 		if err := c.srv.writers.admit(c.hello.Volume, c.hello.ClientID); err != nil {
@@ -279,13 +287,17 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &wire2.HelloOK{Head: stampHex(h), Root: *root, BatchMark: true}, nil
+	org, _ = v.org()
+	return &wire2.HelloOK{Head: stampHex(h), Root: *root, BatchMark: true, Org: org}, nil
 }
 
 func (c *conn) close() {
 	c.closeOnce.Do(func() {
 		close(c.closed)
 		c.nc.Close()
+		if c.acc.uncred.Load() {
+			c.srv.stats.access.uncredLive.Add(-1)
+		}
 		if c.admitted {
 			c.srv.writers.release(c.hello.Volume, c.hello.ClientID)
 		}

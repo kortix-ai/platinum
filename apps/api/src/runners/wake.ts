@@ -8,6 +8,8 @@
 // control-plane process) costs one tick of delay, never a job. No
 // LISTEN/NOTIFY: the transaction pooler cannot carry it (db/client.ts).
 
+import { runnersOn } from '../config';
+
 /** A job whose status just moved forward to `status` (queued, in_progress or completed). */
 export type RunnerWake = { orgId: string; repo: string; label: string; jobId: number; status: string };
 
@@ -19,8 +21,13 @@ export function onRunnerWake(fn: (w: RunnerWake) => void): () => void {
   return () => { listeners.delete(fn); };
 }
 
-/** Called after the transaction that moved the job commits. Never throws. */
+/**
+ * Called after the transaction that moved the job commits. Never throws. While
+ * runners.enabled is off a queued job wakes no one; a job starting or finishing
+ * still does, so its VM is bound or freed without waiting for a tick.
+ */
 export function wakeRunners(w: RunnerWake): void {
+  if (w.status === 'queued' && !runnersOn()) return;
   for (const fn of [...listeners]) {
     try { fn(w); } catch { /* a listener's failure is its own; the row is the truth */ }
   }

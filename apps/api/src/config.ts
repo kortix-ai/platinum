@@ -923,19 +923,18 @@ export const REGISTRY: Record<string, CfgDef> = {
   // EXPERIMENTAL on-demand app deployments (/v1/apps). OFF by default → the whole
   // namespace 404s and no apps code, service, or DB query runs (feature invisible).
   // Per-org dark-launch via limits.org_overrides[orgId].apps. See appsEnabled().
-  'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed (vol.root_seed_policy = eager, the default; lazy builds a seed on its template\'s first root_volume create).' },
-  'flags.vol_exclusive_mounts_enabled': { type: 'boolean', default: false, category: 'flags', description: 'A create may mount a volume exclusively (volumes: {"/work": {volume, exclusive: true}}): one writer, fenced like a root disk (generation, host, base = head), commits only fast-forward and never merge, the start waits for the last session\'s writes, and a fork of a root-volume sandbox copies the volume instead of sharing it (docs/internal/ptxp-v2.md, the work volume). Requires volumes for the org. Per-org: limits.org_overrides[orgId].exclusiveMounts = true enables one org while this is off, false disables one org while it is on.' },
+  'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Root volumes (create option root_volume). Rollout switch: per-org limits.org_overrides[orgId].rootVolume stays.', internal: true },
+  'flags.vol_exclusive_mounts_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Exclusive mounts (the work volume). Dormant; per-org exclusiveMounts stays.', internal: true },
   'flags.template_publish_prewarm': { type: 'boolean', default: false, category: 'flags', description: 'Pre-assemble a NEW template on every eligible host when it is published (templatePrewarm.ts prewarmFreshTemplates), so the first create on each host clones a ready rootfs instead of fetching and assembling it. Lane 2026-10-17: the first creates after a new 2 GB template took 10-16 s (4-5x warm) because every host pulled it inside the first wave. Bounded: templates created in the last 2 h whose org spawned from any of its templates in the last 24 h (or global ones), newest first; general-pool, healthy hosts under 75% data disk; one template.materialize in flight per host; at most 6 publish prewarms per host per hour and 8 in flight per region; once per (host, template). The host runs it in its background heavy-op slot, behind any user create. Per-org: limits.org_overrides[orgId].templatePublishPrewarm = true/false.' },
-  'flags.vol_chunked_format': { type: 'boolean', default: false, category: 'flags', description: 'No effect: every new volume is format 2 whatever this says (vol/service.ts NEW_VOLUME_FORMAT), and so is every fork, whatever its source\'s format. Format 2 (P5, docs/internal/volume-node-share-plan.md) stores each committed block as a recipe of file-aligned, content-defined chunks packed into packs and deduplicated per org through the chunk catalog. A format 2 volume mounts only on hosts that read it (heartbeat volChunkV >= 1), and its commits are chunked only on hosts that write it (volChunkV >= 2); elsewhere they store whole blocks, which a format 2 volume reads as well. Existing format 1 volumes keep their format until converted (vol/convert.ts). Kept, with the inert per-org limits.org_overrides[orgId].volChunked, so stored values still validate.' },
-  'flags.vol_async_index_enabled': { type: 'boolean', default: false, category: 'flags', description: 'ptxp-v2 P1 (docs/internal/ptxp-v2.md, component A): a single-writer mount (a root disk; an exclusive data volume) commits without its file index (policy.asyncIndex). A commit is accepted once its blocks and image.json are durable; the host builds the index afterwards, in commit order, and reports it (POST vol/commits/:id/index). A failed or too-large index never fails a save, holds a stop or refuses a start; the files API answers 409 index_pending for a commit whose index has not landed. Only hosts that advertise vol_v >= 12. Per-org: limits.org_overrides[orgId].volAsyncIndex = true/false.' },
+  'flags.vol_async_index_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. A single writer commits without its file index. Dormant; per-org volAsyncIndex stays.', internal: true },
   'flags.vol_one_sync_mode': { type: 'boolean', default: false, category: 'flags', description: 'One sync mode for block volumes (vol/service.ts oneSyncMode, docs/internal/volumes-3585-rollout.md). Off (the default): sync_mode is a per-volume choice as it always was: POST and PUT take it (absent is drive), PUT answers 409 sync_mode_mismatch when it differs from an existing volume\'s, PATCH changes it, a fork keeps its source\'s, and a mount pinned to a ref is refused on a drive volume. On: every new block volume and data-volume fork is drive whatever is asked, PUT never answers sync_mode_mismatch, PATCH sync_mode is accepted and changes nothing, pinned mounts work on drive volumes, and scripts/vol-convert-sync-mode.ts may move the org\'s git volumes to drive. Existing volumes keep their mode either way; only the converter changes it. Per-org: limits.org_overrides[orgId].volOneSyncMode = true/false.' },
-  'flags.vol_rpo_enabled': { type: 'boolean', default: true, category: 'flags', description: 'The bounded RPO (M0, docs/internal/vol-rpo.md), on for everyone: every saved mount (a root disk, an exclusive work volume, a writable home/drive mount) loses at most vol.rpo_target_s of acknowledged writes to a host loss while object storage and the control plane accept commits. Its host commits crash-consistently from the host side once the oldest unsaved write is a quarter of the target old (never waiting on the guest), slows writes smoothly (never fails them) as the projected unsaved age nears the target, alerts vold.rpo_at_risk at three quarters and vold.rpo_breach past it, and reports the unsaved age in every heartbeat (volSave): root_disk/work_disk/home_disk.unsaved_age_s and rpo_target_s, ptxp status, the aec_vol_rpo_* metrics, alert-cron vol_rpo_breach. Older hosts (vol_v 12-14) keep the older alert/backpressure limits below. Per-org: limits.org_overrides[orgId].volRpo = true/false (false is an incident switch, not a product setting).' },
+  'flags.vol_rpo_enabled': { type: 'boolean', default: true, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else on. The bounded RPO is on for everyone; per-org volRpo = false stays as the incident switch.', internal: true },
   'flags.residential_proxy_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Residential proxy (network.residential_proxy on create and POST /v1/sandboxes/:id/network, residentialProxy.ts): the sandbox\'s :80/:443 leaves through a residential IP from the configured provider (RESIDENTIAL_PROXY_PROVIDER, default iproyal, credential IPROYAL_PROXY_USERNAME/IPROYAL_PROXY_PASSWORD), UDP except DNS is dropped, and the bytes are billed at pricing.residential_proxy_gib_micros. Off: a new request answers 400 residential_proxy_unavailable and hosts are refused the proxy URL within 5 minutes, so every residential sandbox fails its web connections closed (never falls back to its datacenter address). Has no effect while no provider credential is configured. While on, only an org that has paid real money (purchases and auto top-ups net of refunds; trial, promotion and admin credit do not count), an internal or a postpaid org may use it; any other org gets 402 residential_proxy_requires_payment and its hosts are refused the URL the same way. Per-org: limits.org_overrides[orgId].residentialProxy = true allows one org before it has paid, false refuses one org. Neither overrides this flag being off.' },
   'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
   'flags.ptxp_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PTXP, the Platinum Experience (the ptxp CLI, `pt box`, /ptxp on the web, docs/internal/ptxp.md). Off: PTXP is invisible — its API surface (POST /v1/sandboxes/:id/layout) answers 404, its web pages, installer and releases answer 404, and the CLIs refuse to start. GET /v1/auth/me features.ptxpEnabled reports it for the caller\'s org. Per-org: limits.org_overrides[orgId].ptxp = true enables one org while this is off, false disables one org while it is on. Generic sandboxes and volumes are never gated by it.' },
-  'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume prewarm (P4, docs/internal/volume-node-share-plan.md): when a node replica opens, or a create or hot attach places a volume on a host, the control plane sends that host volume.prewarm, which pulls the commit\'s blocks (ext4 metadata first) into its block cache in the background, ahead of the first reads. Advisory: nothing waits on it. Only hosts that advertise volPrewarmV >= 1. Per-org: limits.org_overrides[orgId].volPrewarm = true/false.' },
-  'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume blocks are read and filled through the regional L2 cache. Sent to hosts in every mount payload as policy.l2.' },
-  'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'flags', description: 'A volume commit acks once its blocks sit on host L1 plus L2 NVMe and the S3 PUT follows behind. No effect unless flags.vol_l2_enabled is on.' },
+  'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume prewarm (P4). Dormant; per-org volPrewarm stays.', internal: true },
+  'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume blocks through the regional L2 (policy.l2). Rollout switch (on in production since 2026-11-06): flip the code default, then delete.', internal: true },
+  'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Commit ack once blocks are on L1 + L2 (policy.fastAck). Rollout switch (on in production since 2026-11-06): flip the code default, then delete.', internal: true },
   'flags.archive_skip_tarball_when_refs': { type: 'boolean', default: false, category: 'flags', description: 'Stop WRITING archive/<id>.tar.zst when the sandbox already carries a complete, current stop-snapshot in the CAS. Writes nothing new; deletes nothing that exists — that is flags.archive_tarball_reap_enabled, which is separate on purpose so this half can go on without arming any deletion. Measured 2026-09-25: 8,628 of 10,695 archives in one week (80.7%) already had complete refs, 17.77 TiB of duplicate writes against 21.5 TiB of weekly intake. Still requires every host to advertise unarchiveRefsV; the control plane attaches no refs while any lags, so the tarball is written as before. Each refusal on the host falls back to the tarball too.' },
   'flags.archive_tarball_reap_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the archive-tarball reaper DELETE prod/archives/<id>.tar.zst for archived sandboxes that carry complete, current snap_refs. OFF is a hard stop, not a dry run — the reaper returns without listing. Deletion is IRREVERSIBLE: the bucket has no lifecycle rule and versioning was never enabled, so the tarball is the only copy unless the refs restore. Every host must advertise unarchiveRefsV >= the CP constant first; the reaper refuses the whole fleet otherwise. Turn on only after reading a dryRun plan. Coupled to chunks-trash retention — see archiveTarballReap.ts.' },
   'flags.archive_drop_memory': { type: 'boolean', default: false, category: 'flags', description: 'Let the archive memory drop (archiveMemoryDrop.ts) stop referencing the guest-RAM image (memory.manifest) of archived sandboxes older than storage.archive_drop_memory_after_days, so the CAS chunk sweep reclaims it. Such a box then unarchives DISK-ONLY: its rootfs is restored from the CAS and cold-booted, and its processes and in-memory state are gone. Measured 2026-11-05: ~35 TB of the 46 TB live chunk set is RAM of archived boxes; 16 unarchives against 4,913 archives in 7 days. OFF is a hard stop: the pass returns before any query. On, it still writes nothing while storage.archive_drop_memory_dry_run is true (the default) — it only logs which rows it would change. Needs every host at unarchiveRefsV >= 2; at most storage.archive_drop_memory_per_pass rows per 10-minute pass; each row only after its descriptor, rootfs manifest and sidecar answer in S3. The dropped key is kept on the row (snap_refs_mem_dropped_key): POST /internal/admin/archive-memory/restore puts it back while its chunks still exist (turn this flag off first). Tarballs and backups of a disk-only row are kept.' },
@@ -1189,6 +1188,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   // (installation_id, code, state) is relayed by the signed-in browser to
   // POST /v1/runners/installations/callback, and "Request user authorization
   // (OAuth) during installation" must be on so that redirect carries a code.
+  // The one switch for the whole Runners product. OFF = invisible and inert:
+  // /v1/runners answers 404, the dashboard hides Runners, the webhook admits
+  // no new job (it still follows jobs already recorded to their end), and
+  // nothing wakes for one. ON with no App configured still answers 503.
+  'runners.enabled': { type: 'boolean', default: true, category: 'runners', description: 'Platinum Runners on this deployment. OFF = /v1/runners answers 404 for everyone, the dashboard hides Runners, the runner webhook is acknowledged but admits no new job (jobs already recorded are still followed to their end so their history closes), and no runner VM is started for one. Read on every request, so flipping it takes effect without a restart.' },
   'runners.github_app_id':            { type: 'string', default: process.env.RUNNERS_GITHUB_APP_ID ?? '',          category: 'runners', description: 'Runners GitHub App id: iss claim for the App JWT that mints installation tokens.' },
   'runners.github_app_slug':          { type: 'string', default: process.env.RUNNERS_GITHUB_APP_SLUG ?? '',        category: 'runners', description: 'Runners GitHub App slug: the install URL github.com/apps/<slug>/installations/new.' },
   'runners.github_app_private_key':   { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_PRIVATE_KEY ?? '', category: 'runners', description: 'Runners GitHub App private key (PEM). Signs the RS256 App JWT.' },
@@ -1316,35 +1320,35 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Edit to add a region or move a datacenter between regions — live, no deploy.
   // Default seeded from code (regionsDefault.ts); blanking to {} falls back to it.
   // Volumes v1 knobs. Tier-dependent caps live in the tier bundle (volLimits).
-  'vol.root_min_interval_ms': { type: 'number', default: 5000, min: 1000, max: 60000, category: 'volumes', description: 'A root-volume sandbox commits its root disk at most this often (policy.minIntervalMs of a root mount). The bound on what a host crash loses after a guest fsync, against S3 uploads: every commit uploads the 1 MiB blocks it touched, journal included, so a guest that fsyncs all the time uploads a few MiB per commit.' },
-  'vol.drive_log_flush_gap_min_ms': { type: 'number', default: 0, min: 0, max: 5000, category: 'volumes', description: 'A sub_path drive-log mount spaces its flush commits by this much per side commit still waiting for its merge (policy.driveLogFlushGapMinMs; 0 = the host default, 500). Whole-volume mounts keep the host default.' },
-  'vol.drive_log_flush_gap_max_ms': { type: 'number', default: 0, min: 0, max: 10000, category: 'volumes', description: 'The most a sub_path drive-log mount spaces its flush commits (policy.driveLogFlushGapMaxMs; 0 = the host default, 2000).' },
-  'vol.background_commit_ms': { type: 'number', default: 5000, min: 1000, max: 600000, category: 'volumes', description: 'A dirty mount commits in the background at most this often (policy.backgroundMs in every mount payload).' },
-  'vol.rpo_target_s':         { type: 'number', default: 60, min: 20, max: 3600, category: 'volumes', description: 'The bounded RPO (flags.vol_rpo_enabled): the most seconds of acknowledged writes a host loss may cost a saved mount (policy.rpoTargetS). The host cuts a crash-consistent commit at a quarter of it, slows writes from half of it, alerts at three quarters and past it. One value for every saved class (machine root, work, home); scratch and /tmp are never saved.' },
-  'vol.rpo_warn_s':           { type: 'number', default: 45, min: 10, max: 86400, category: 'volumes', description: 'ptxp-v2 work RPO (flags.vol_rpo_enabled): a single-writer mount whose oldest unsaved write is older than this shows a warning (code unsaved_age) in root_disk/work_disk, ptxp status and the box context.' },
-  'vol.rpo_alert_s':          { type: 'number', default: 60, min: 30, max: 86400, category: 'volumes', description: 'ptxp-v2 work RPO: past this many seconds unsaved the host alerts vold.rpo_breach (policy.rpoAlertS), once an hour per mount.' },
-  'vol.rpo_backpressure_s':   { type: 'number', default: 900, min: 60, max: 86400, category: 'volumes', description: 'ptxp-v2 work RPO: past this many seconds unsaved the host slows the mount\'s writes (policy.backpressureS) until a commit lands. Writes never fail. 0 is not allowed; turn the flag off instead.' },
-  'vol.rpo_backpressure_bytes': { type: 'number', default: 4294967296, min: 268435456, max: 1099511627776, category: 'volumes', description: 'ptxp-v2 work RPO: past this many dirty bytes the host slows the mount\'s writes (policy.backpressureBytes) until a commit lands.' },
-  'vol.retention_commits':    { type: 'number', default: 50, min: 1, max: 100000, category: 'volumes', description: 'The newest N head-chain commits of a volume are always retained.' },
-  'vol.retention_days':       { type: 'number', default: 7, min: 1, max: 3650, category: 'volumes', description: 'Head-chain commits younger than this are retained (thinned to one per 10 minutes once older than an hour); side commits younger than this are retained.' },
-  'vol.temp_ttl_s':           { type: 'number', default: 600, min: 60, max: 604800, category: 'volumes', description: 'A temporary volume is deleted this long after its last heartbeat or live mount.' },
-  'vol.intent_lease_s':       { type: 'number', default: 7200, min: 300, max: 86400, category: 'volumes', description: 'Lease of a commit intent. The block sweep never reclaims an object younger than the oldest active intent of its org.' },
-  'vol.gc.block_sweep_paused': { type: 'boolean', default: false, category: 'volumes', description: 'Pause the volume block sweep (vol/gc.ts), read live. A running sweep stops at its next progress check with its finished shards saved and its lease released; no new run starts until this is false. The sweep only deletes unreferenced objects, so a pause only delays reclamation and the unique bytes on volume bills. Prod 2026-10-30: the sweep held ~1.9 GB of S3 listing buffers in the control plane while it degraded.' },
-  'vol.gc_trash_hours':       { type: 'number', default: 48, min: 48, max: 720, category: 'volumes', description: 'Hours an unreferenced volume object must be old before it is quarantined, and how long it stays in trash/ before deletion. Floor 48: a dedup refresh only moves LastModified after 24 h.' },
-  'vol.gc.platform_sweep':    { type: 'string', default: 'off', category: 'volumes', validate: validatePlatformSweepMode, description: 'The _platform block sweep (vol/platformSweep.ts): the shared blocks, map segments and index pages of the root-volume seeds and the empty images, which no org sweep lists. off (default) = never runs. dry_run = walks every retained commit of every volume of every org, every seed and every empty image, and logs and records (region_state vol.gc.platform_sweep) what it would quarantine, deleting nothing. on = quarantines what nothing names to _platform/trash/ as an org sweep does (older than the trash window and the oldest active intent, copied, then the original deleted only if its LastModified did not move), at most vol.gc.platform_sweep_max_quarantine objects a run, restores trash a live commit names again, and deletes trash a window old. Runs every vol.gc.platform_sweep_days under the block sweep lease; a change of mode or cap makes it due at once. Turn on only after the hosts carry the _platform/trash read fallback (host-agent volimg getObject). Any mode but off walks every org and spills one 20-byte record per reachable sha (36 for a chunked block) to the local disk with the most free space of $STATE_DIRECTORY (/var/lib/platinum) and TMPDIR: prod EU 2026-11-06 passed the 13 GB free on the CP root disk and aborted at ENOSPC, and the walk reads every org\'s commits from the database. The spill now stops at PT_VOL_SWEEP_SPILL_MIN_FREE_BYTES, but a run that stops there has reclaimed nothing, so give the sweep a disk that holds the walk first.' },
-  'vol.gc.platform_sweep_days': { type: 'number', default: 7, min: 1, max: 90, category: 'volumes', description: 'Days between runs of the _platform block sweep (vol.gc.platform_sweep). Each run walks every volume of every org (most from the reach records the org sweeps keep), so it runs less often than they do.' },
-  'vol.gc.platform_sweep_max_quarantine': { type: 'number', default: 10000, min: 0, max: 100000000, category: 'volumes', description: 'The most _platform objects one run of the _platform block sweep quarantines while vol.gc.platform_sweep is on (0 = no cap). The rest wait for the next run. For a capped first apply; set 0 once a capped run has been checked.' },
-  'vol.root_seed_policy':     { type: 'string', default: 'eager', category: 'volumes', validate: validateRootSeedPolicy, description: 'When root-volume seeds (vol/rootVolume.ts) are built and retired. eager (default) = as before: while flags.vol_root_volume_enabled is on, every template build prebuilds seeds at its default disk size and PT_ROOT_SEED_SIZES_GB, and a seed is retired only when its template is gone, failed or rebuilt. lazy = a template build prebuilds only the sizes root volumes were made at from that template within vol.root_seed_idle_days (none for a template nobody boots a root volume from: its first create builds the seed and waits up to a minute for it), and a seed no create used within vol.root_seed_idle_days is retired too. A retired seed serves no new create at once, and keeps its image.json and index.bin for a trash window before they go (also while vol.gc.platform_sweep is not off). Volumes made from a seed never depend on the seed\'s files: their commits hold copies, and the _platform sweep keeps every block they name.' },
-  'vol.root_seed_idle_days':  { type: 'number', default: 7, min: 1, max: 365, category: 'volumes', description: 'vol.root_seed_policy = lazy: a seed no root_volume create used (or built) for this many days is retired, and a template rebuild prebuilds only the sizes used within this many days. The next create of a retired seed\'s template builds it again.' },
-  'vol.sharedfs_writers_per_volume': { type: 'number', default: 100, min: 1, max: 100000, category: 'volumes', description: 'Shared volumes (type "sharedfs"): the most read/write mounts of one volume that may be live at once, across the fleet. A mount past it is refused at once (409 sharedfs_writers_full), never queued; read-only mounts do not count. Measured limits: docs/internal/sharedfs-scaling.md.' },
-  'vol.prewarm_max_bytes': { type: 'number', default: 8589934592, min: 1048576, max: 1099511627776, category: 'volumes', description: 'The most one volume.prewarm pulls into a host block cache (bytes); the host also caps it at a quarter of its cache.' },
-  'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Folder cap: the most the file API puts into a folder a sandbox mounts by sub_path (sum of its file sizes), in bytes. A write past it is refused 422 sub_path_too_large. A folder past it, however it got there, still mounts. An org override volSubPathMaxGiB replaces it; a volume never gets more than its own size cap.' },
-  'vol.subimage_settle_ms':   { type: 'number', default: 500, min: 0, max: 20000, category: 'volumes', description: 'How long a new sub_path mount of a drive volume waits for the head\'s sub_path image before it opens on the newest image of the folder derived at an earlier head; volume.sync then catches it up once the sandbox runs (vol/mounts.ts driveSubimage). 20000 = always wait for the head, as before.' },
-  'vol.subimage_fallback_max_age_s': { type: 'number', default: 3600, min: 0, max: 604800, category: 'volumes', description: 'The oldest earlier-head sub_path image (by its commit\'s age, seconds) a new drive mount may open on while the head\'s is derived. 0 = never: every sub_path mount waits for the head\'s image.' },
-  'vol.subimage_failed_fallback': { type: 'boolean', default: true, category: 'volumes', description: 'When a new drive mount\'s wait for the head\'s sub_path image ends without it (the derivation failed, or outlasted the wait), the mount opens on the newest retained image of the folder from an earlier head, whatever its age, instead of the create answering 503; volume.sync catches it up once the sandbox runs (vol/mounts.ts driveSubimage). Prod 2026-10-31: one stalled S3 block failed every derivation of one folder for 37 min and 75 creates answered 503. false = 503 as before.' },
-  'vol.stored_bytes_factor':  { type: 'number', default: 4, min: 1, max: 100, category: 'volumes', description: 'A volume may store at most this many times its size cap in object storage, counting retained history, tags and pending uploads. Counted by the bill\'s measure: the last sweep\'s unique bytes plus every byte commits (a mount\'s included) uploaded since. Past it, file-API writes and upload plans answer quota_exceeded (limit "stored_bytes") until retention or the sweep brings it back under. A mount commit counts from the moment it is accepted but is never refused itself (it carries a guest\'s writes).' },
-  'flags.vol_fork_grow':      { type: 'boolean', default: true, category: 'flags', description: 'A volume fork is made at the org\'s current per-volume size (volMaxGiB) when its source commit is smaller (vol/grow.ts): the new space is holes, blocks stay shared, and the guest grows its ext4 on the next writable mount. Off: a fork keeps its source commit\'s size, as before. Never shrinks; root-volume forks are never grown.' },
-  'vol.max_tags':             { type: 'number', default: 100, min: 1, max: 100000, category: 'volumes', description: 'Tags per volume. Each tag pins its commit (and its blocks) forever.' },
+  'vol.root_min_interval_ms': { type: 'number', default: 5000, min: 1000, max: 60000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/policy.ts: a twelfth of vol.rpo_target_s (5000 ms at 60 s).', internal: true },
+  'vol.drive_log_flush_gap_min_ms': { type: 'number', default: 0, min: 0, max: 5000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else 0 = the host default (500 ms). vol/policy.ts DRIVE_LOG_FLUSH_GAP_MS.', internal: true },
+  'vol.drive_log_flush_gap_max_ms': { type: 'number', default: 0, min: 0, max: 10000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else 0 = the host default (2000 ms). vol/policy.ts DRIVE_LOG_FLUSH_GAP_MS.', internal: true },
+  'vol.background_commit_ms': { type: 'number', default: 5000, min: 1000, max: 600000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/policy.ts: a twelfth of vol.rpo_target_s (5000 ms at 60 s).', internal: true },
+  'vol.rpo_target_s':         { type: 'number', default: 60, min: 20, max: 3600, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/policy.ts RPO_TARGET_S (60). The durability target: the most seconds of acknowledged writes a host loss may cost a saved mount (policy.rpoTargetS); every other RPO point is derived from the effective value in vol/policy.ts.', internal: true },
+  'vol.rpo_warn_s':           { type: 'number', default: 45, min: 10, max: 86400, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/policy.ts: three quarters of vol.rpo_target_s (45 s at 60 s).', internal: true },
+  'vol.rpo_alert_s':          { type: 'number', default: 60, min: 30, max: 86400, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/policy.ts: vol.rpo_target_s.', internal: true },
+  'vol.rpo_backpressure_s':   { type: 'number', default: 900, min: 60, max: 86400, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/policy.ts: 15 x vol.rpo_target_s (900 s at 60 s); only hosts at vol_v 12-14 read it.', internal: true },
+  'vol.rpo_backpressure_bytes': { type: 'number', default: 4294967296, min: 268435456, max: 1099511627776, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/policy.ts RPO_BACKPRESSURE_BYTES (4 GiB).', internal: true },
+  'vol.retention_commits':    { type: 'number', default: 50, min: 1, max: 100000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/policy.ts RETENTION_COMMITS (50).', internal: true },
+  'vol.retention_days':       { type: 'number', default: 7, min: 1, max: 3650, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/policy.ts RETENTION_DAYS (7). Head-chain and side commits younger than this are retained, and the _platform sweep runs this often.', internal: true },
+  'vol.temp_ttl_s':           { type: 'number', default: 600, min: 60, max: 604800, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/gc.ts TEMP_VOLUME_TTL_S (600).', internal: true },
+  'vol.intent_lease_s':       { type: 'number', default: 7200, min: 300, max: 86400, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/commits.ts INTENT_LEASE_S (7200).', internal: true },
+  'vol.gc.block_sweep_paused': { type: 'boolean', default: false, category: 'volumes', description: 'Break-glass, read live: pause background reclamation, the org block sweeps and the _platform sweep alike (vol/gc.ts). A running sweep stops at its next progress check with its finished shards saved and its lease released; no new run starts until this is false. A pause only delays reclamation and the unique bytes on volume bills. Prod 2026-10-30: the sweep held ~1.9 GB of S3 listing buffers in the control plane while it degraded.' },
+  'vol.gc_trash_hours':       { type: 'number', default: 48, min: 48, max: 720, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/policy.ts GC_TRASH_HOURS (48; never below 48: a dedup refresh only moves LastModified after 24 h).', internal: true },
+  'vol.gc.platform_sweep':    { type: 'string', default: 'off', category: 'volumes', validate: validatePlatformSweepMode, description: 'Retired from the admin page: a stored row is still honoured, else off. The _platform sweep mode (off | dry_run | on): rollout state of vol/platformSweep.ts. Paused with the block sweep by vol.gc.block_sweep_paused.', internal: true },
+  'vol.gc.platform_sweep_days': { type: 'number', default: 7, min: 1, max: 90, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/policy.ts: every vol.retention_days days.', internal: true },
+  'vol.gc.platform_sweep_max_quarantine': { type: 'number', default: 10000, min: 0, max: 100000000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/gc.ts PLATFORM_SWEEP_MAX_QUARANTINE (10000).', internal: true },
+  'vol.root_seed_policy':     { type: 'string', default: 'eager', category: 'volumes', validate: validateRootSeedPolicy, description: 'Retired from the admin page: a stored row is still honoured, else eager. When root-volume seeds are built and retired (vol/rootVolume.ts).', internal: true },
+  'vol.root_seed_idle_days':  { type: 'number', default: 7, min: 1, max: 365, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/rootVolume.ts SEED_IDLE_DAYS (7).', internal: true },
+  'vol.sharedfs_writers_per_volume': { type: 'number', default: 10000, min: 1, max: 100000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/sharedfs.ts SHAREDFS_WRITERS_PER_VOLUME (10000). Shared volumes (type "sharedfs"): the most live read/write mounts of one volume at once, across the fleet; parked mounts (stopped sandboxes) do not count. A mount past it is refused at once (409 sharedfs_writers_full), never queued; read-only mounts do not count. Measured limits: docs/internal/sharedfs-scaling.md.' , internal: true },
+  'vol.prewarm_max_bytes': { type: 'number', default: 8589934592, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/prewarm.ts PREWARM_MAX_BYTES (8 GiB).', internal: true },
+  'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else config.ts SUBDIR_MAX_BYTES (10 GiB); per-org volSubPathMaxGiB stays.', internal: true },
+  'vol.subimage_settle_ms':   { type: 'number', default: 500, min: 0, max: 20000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/mounts.ts SUBIMAGE_SETTLE_MS (500).', internal: true },
+  'vol.subimage_fallback_max_age_s': { type: 'number', default: 3600, min: 0, max: 604800, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/mounts.ts SUBIMAGE_FALLBACK_MAX_AGE_S (3600).', internal: true },
+  'vol.subimage_failed_fallback': { type: 'boolean', default: true, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else on. vol/mounts.ts: a failed sub_path derivation opens on an earlier image instead of 503.', internal: true },
+  'vol.stored_bytes_factor':  { type: 'number', default: 4, min: 1, max: 100, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else config.ts STORED_BYTES_FACTOR (4).', internal: true },
+  'flags.vol_fork_grow':      { type: 'boolean', default: true, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else on. A fork is made at the org\'s current volMaxGiB (vol/grow.ts).', internal: true },
+  'vol.max_tags':             { type: 'number', default: 100, min: 1, max: 100000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/service.ts MAX_TAGS (100).', internal: true },
   'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region.' },
   'placement.warm_spare_hosts': { type: 'number', default: 0, min: 0, max: 1000, category: 'placement', description: 'Warm spares (P4, docs/internal/volume-node-share-plan.md): how many healthy hosts with nothing allocated the fleet should keep, because a new bare-metal node takes 3-45 min to join. Below it the admin capacity recommendation says consider. Advisory only: nothing is bought or provisioned. 0 = off.' },
   'placement.resume_flap_host_cap': { type: 'number', default: 3, min: 1, max: 1000, category: 'placement', description: 'A stopped box whose resume keeps being REFUSED for a guest-IP conflict is re-placed onto another host each retry. When the conflict is a stale/leaked host-agent reservation (no live neighbour actually holds the IP) relocating does not help: the reservation follows the box, and each hop tears down its process and leaks the reservation onto one more host (prod 2026-10-13: ~1,003 boxes walking all 5 hosts, 30+ hops). Once a box has (re)started across this many DISTINCT hosts in the last 10 minutes, a further relocate for a stale-IP conflict is suppressed and it is held on its source to settle. A live IP neighbour or a dead/unreachable source still relocates. Read per-call; set very high to disable the guard.' },
@@ -1416,6 +1420,7 @@ export const K = {
   GITHUB_APP_CLIENT_ID:     'github.app_client_id',
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
+  RUNNERS_ENABLED:                   'runners.enabled',
   RUNNERS_GITHUB_APP_ID:             'runners.github_app_id',
   RUNNERS_GITHUB_APP_SLUG:           'runners.github_app_slug',
   RUNNERS_GITHUB_APP_PRIVATE_KEY:    'runners.github_app_private_key',
@@ -1446,7 +1451,6 @@ export const K = {
   PTXP:             'flags.ptxp_enabled',
   SCRATCH_PRICE:    'pricing.scratch_gb_hour_micros',
   TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
-  VOL_CHUNKED:      'flags.vol_chunked_format',
   VOL_PREWARM_MAX_BYTES: 'vol.prewarm_max_bytes',
   VOL_SHAREDFS_WRITERS: 'vol.sharedfs_writers_per_volume',
   VOL_FAST_COMMIT_ACK: 'flags.vol_fast_commit_ack',
@@ -1895,6 +1899,23 @@ export const cfgBool   = (key: string): boolean => Boolean(effective(key));
 export const cfgString = (key: string): string  => String(effective(key));
 export const cfgJson   = <T = any>(key: string): T => effective(key) as T;
 
+/**
+ * A retired setting (REGISTRY entry marked `internal` with a "Retired" note):
+ * the value its stored app_config row holds, when one loaded, else the
+ * caller's own constant or derivation. So retiring a key never changes what a
+ * deployment that had set it runs, while the admin page no longer shows it
+ * and the admin API refuses to write it. Delete the entry once no environment
+ * holds a row for it (SELECT key, value FROM app_config WHERE key = '<key>').
+ */
+function retired<T>(key: string, fallback: T, ok: (v: unknown) => boolean): T {
+  if (!REGISTRY[key]?.internal) throw new Error(`config: '${key}' is not a retired key`); // programmer error
+  const v = cache.get(key);
+  return v !== undefined && ok(v) ? v as T : fallback;
+}
+export const retiredNumber = (key: string, fallback: number): number => retired(key, fallback, (v) => typeof v === 'number' && Number.isFinite(v));
+export const retiredBool   = (key: string, fallback: boolean): boolean => retired(key, fallback, (v) => typeof v === 'boolean');
+export const retiredString = (key: string, fallback: string): string => retired(key, fallback, (v) => typeof v === 'string');
+
 // Per-org capacity limits. Resolution per field is: an explicit number on the
 // org's override entry wins; else the org's named tier (limits.tiers[entry.tier])
 // supplies it; else the global default. So {tier:"pro"} adopts the pro caps,
@@ -2245,6 +2266,9 @@ export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
   } catch { return true; }
 }
 
+/** Platinum Runners is switched on for this deployment (runners.enabled). Off: /v1/runners 404s and nothing new runs. */
+export const runnersOn = (): boolean => cfgBool(K.RUNNERS_ENABLED);
+
 /**
  * /v1/inference gate: the org's explicit `inference` override, else
  * flags.inference_enabled. `true` enables one org while the flag is off (the
@@ -2308,20 +2332,18 @@ export function rootVolumeEnabled(orgId: string): boolean {
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  return cfgBool(K.VOL_ROOT_VOLUME);
+  return retiredBool(K.VOL_ROOT_VOLUME, false);
 }
 
-/** vol.gc.platform_sweep, read live; anything unreadable is off. */
+/** vol.gc.platform_sweep (retired: a stored row only), read live; anything else is off. */
 export function platformSweepMode(): PlatformSweepMode {
-  let v = 'off';
-  try { v = String(cfgString(K.VOL_PLATFORM_SWEEP)); } catch { v = 'off'; }
+  const v = retiredString(K.VOL_PLATFORM_SWEEP, 'off');
   return (PLATFORM_SWEEP_MODES as readonly string[]).includes(v) ? v as PlatformSweepMode : 'off';
 }
 
-/** vol.root_seed_policy, read live; anything unreadable is eager (the behaviour before it existed). */
+/** vol.root_seed_policy (retired: a stored row only), read live; anything else is eager. */
 export function rootSeedPolicy(): RootSeedPolicy {
-  let v = 'eager';
-  try { v = String(cfgString(K.VOL_ROOT_SEED_POLICY)); } catch { v = 'eager'; }
+  const v = retiredString(K.VOL_ROOT_SEED_POLICY, 'eager');
   return v === 'lazy' ? 'lazy' : 'eager';
 }
 
@@ -2337,18 +2359,18 @@ export function exclusiveMountsEnabled(orgId: string): boolean {
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  return cfgBool(K.VOL_EXCLUSIVE_MOUNTS);
+  return retiredBool(K.VOL_EXCLUSIVE_MOUNTS, false);
 }
 
 /** An org's boolean override of a volume flag: true/false, else the flag. */
-function volOrgFlag(orgId: string, field: string, key: string): boolean {
+function volOrgFlag(orgId: string, field: string, flag: () => boolean): boolean {
   if (!orgVolumesEnabled(orgId)) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId]?.[field]; }
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  return cfgBool(key);
+  return flag();
 }
 
 /**
@@ -2357,16 +2379,16 @@ function volOrgFlag(orgId: string, field: string, key: string): boolean {
  * flags.vol_async_index_enabled).
  */
 export function volAsyncIndexEnabled(orgId: string): boolean {
-  return volOrgFlag(orgId, 'volAsyncIndex', K.VOL_ASYNC_INDEX);
+  return volOrgFlag(orgId, 'volAsyncIndex', () => retiredBool(K.VOL_ASYNC_INDEX, false));
 }
 
 /**
- * ptxp-v2 P1, the enforced work RPO (vol/mounts.ts policy.rpo*, the
- * heartbeat's volSave, root_disk.unsaved_age_s): volumes for the org AND
- * (the org's volRpo override, else flags.vol_rpo_enabled).
+ * The bounded RPO (vol/mounts.ts policy.rpo*, the heartbeat's volSave,
+ * root_disk.unsaved_age_s), on for every org with volumes. The org's volRpo
+ * = false is the incident switch. The limits are vol/policy.ts rpoPolicy.
  */
 export function volRpoEnabled(orgId: string): boolean {
-  return volOrgFlag(orgId, 'volRpo', K.VOL_RPO);
+  return volOrgFlag(orgId, 'volRpo', () => retiredBool(K.VOL_RPO, true));
 }
 
 /**
@@ -2377,19 +2399,7 @@ export function volRpoEnabled(orgId: string): boolean {
  * the per-volume choice; on, a new block volume is always drive.
  */
 export function oneSyncMode(orgId: string): boolean {
-  return volOrgFlag(orgId, 'volOneSyncMode', K.VOL_ONE_SYNC_MODE);
-}
-
-/**
- * The RPO limits (seconds, bytes). targetS is the bound; backpressureS is
- * the older hosts' cliff (vol_v 12-14), which hosts that take targetS ignore.
- */
-export function volRpoLimits(): { targetS: number; warnS: number; alertS: number; backpressureS: number; backpressureBytes: number } {
-  return {
-    targetS: cfgNumber(K.VOL_RPO_TARGET_S),
-    warnS: cfgNumber(K.VOL_RPO_WARN_S), alertS: cfgNumber(K.VOL_RPO_ALERT_S),
-    backpressureS: cfgNumber(K.VOL_RPO_BP_S), backpressureBytes: cfgNumber(K.VOL_RPO_BP_BYTES),
-  };
+  return volOrgFlag(orgId, 'volOneSyncMode', () => cfgBool(K.VOL_ONE_SYNC_MODE));
 }
 
 /**
@@ -2477,7 +2487,7 @@ export function volPrewarmEnabled(orgId: string): boolean {
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  return cfgBool(K.VOL_PREWARM);
+  return retiredBool(K.VOL_PREWARM, false);
 }
 
 /**
@@ -2508,7 +2518,7 @@ export function templatePublishPrewarmScope(): { all: boolean; on: string[]; off
 type VolLimits = {
   volMaxCount: number | null; volMaxGiB: number; volCommitsPerMinute: number;
   volMaxMountsPerSandbox: number; volMaxStoredGiB: number | null;
-  /** The folder-mount cap in bytes (sub_path), at most volMaxGiB: volSubPathMaxGiB, else vol.subdir_max_bytes. */
+  /** The folder-mount cap in bytes (sub_path), at most volMaxGiB: volSubPathMaxGiB, else SUBDIR_MAX_BYTES. */
   volSubPathMaxBytes: number;
   /** The size class (GiB) a new volume is made at: volMaxGiB, at most VOL_NEW_MAX_GIB, and grown from there up to volMaxGiB (at most VOL_GROW_MAX_GIB); a class past VOL_GROW_MAX_GIB (an override) is made at its size. */
   volNewGiB: number;
@@ -2606,6 +2616,17 @@ export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinut
 
 const GIB_BYTES = 1024 ** 3;
 
+/**
+ * A volume may store at most this many times its size cap in object storage,
+ * retained history, tags and pending uploads counted (the bill's measure).
+ * Past it, file-API writes and upload plans answer quota_exceeded (limit
+ * "stored_bytes"); a mount commit is never refused. Per org: volMaxStoredGiB.
+ */
+export const STORED_BYTES_FACTOR = 4;
+export const volStoredBytesFactor = (): number => Math.max(1, retiredNumber(K.VOL_STORED_BYTES_FACTOR, STORED_BYTES_FACTOR));
+/** Folder cap for a sub_path mount's folder through the file API. Per org: volSubPathMaxGiB. */
+export const SUBDIR_MAX_BYTES = 10 * GIB_BYTES;
+
 function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): VolLimits {
   const tier = tierBundle(tierName);
   const def = VOL_TIER_DEFAULTS[tierName] ?? VOL_TIER_DEFAULTS.free!;
@@ -2627,7 +2648,7 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
     // nothing about what the org may store, and an override that reaches it
     // must name volMaxStoredGiB to store more than it could at 1024 GiB.
     const n = count > 0 ? count : (def.volMaxCount > 0 ? def.volMaxCount : VOL_TIER_DEFAULTS.free!.volMaxCount);
-    stored = n * Math.min(sizeClass, VOL_GROW_MAX_GIB) * Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
+    stored = n * Math.min(sizeClass, VOL_GROW_MAX_GIB) * volStoredBytesFactor();
   }
   return {
     volMaxCount: count > 0 ? count : null,
@@ -2645,7 +2666,7 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
     // class would only promise what no write can reach.
     volSubPathMaxBytes: Math.min(sizeClass * GIB_BYTES, Math.floor(
       (num(explicit.volSubPathMaxGiB, false) ?? num(tier.volSubPathMaxGiB, false) ?? 0) * GIB_BYTES
-      || cfgNumber(K.VOL_SUBDIR_MAX_BYTES) || 10 * GIB_BYTES)),
+      || retiredNumber(K.VOL_SUBDIR_MAX_BYTES, SUBDIR_MAX_BYTES) || SUBDIR_MAX_BYTES)),
   };
 }
 

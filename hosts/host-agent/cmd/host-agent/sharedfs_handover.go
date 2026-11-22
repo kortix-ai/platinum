@@ -1,7 +1,8 @@
 package main
 
 // Handover: a shared volume's client whose binary was replaced on this host
-// (PT_SHAREDFS_BIN now holds other bytes than the client runs) hands the
+// (PT_SHAREDFS_BIN now holds other bytes than the client runs), or that was
+// started without its credential argument (sharedfs_cred.go), hands the
 // volume over to a client of the new binary, while the volume's sandboxes
 // keep using it:
 //
@@ -35,6 +36,8 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -123,8 +126,24 @@ func sharedfsStale(pid int) (bool, string, error) {
 	return have != want, want, nil
 }
 
+// sharedfsRunsWithoutCred: the client pid was started without -cred
+// although the binary takes it now.
+func sharedfsRunsWithoutCred(pid int) bool {
+	b, err := procCmdline(strconv.Itoa(pid))
+	if err != nil {
+		return false
+	}
+	for _, a := range strings.Split(string(b), "\x00") {
+		if a == "-cred" {
+			return false
+		}
+	}
+	return sharedfsBinTakesCred()
+}
+
 // sharedfsHandoverIfStale hands the volume over to a client of the current
-// binary when its serving client runs another one.
+// binary (started with the credential argument) when its serving client
+// runs another binary or none.
 func sharedfsHandoverIfStale(volumeID string) {
 	if err := sharedfsHandover(volumeID, false); err != nil {
 		log.Printf("[host-agent] sharedfs: handover of %s: %v", volumeID, err)
@@ -159,6 +178,10 @@ func sharedfsHandoverLocked(volumeID string, force bool) error {
 	if err != nil {
 		return fmt.Errorf("compare the client's binary with %s: %w", sharedfsBin, err)
 	}
+	// a client started without the credential argument (by an agent that
+	// predates it) never presents one; metad refuses it once its -allow
+	// has "cred", so it is handed over to one that does
+	stale = stale || sharedfsRunsWithoutCred(oldPid)
 	if !stale && !force {
 		return errSharedfsNoHandover
 	}

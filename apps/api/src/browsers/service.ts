@@ -46,7 +46,7 @@ const passthrough = (res: { status: number; body: any }) =>
 
 /** Why a browser is `unresponsive`: its sandbox runs, Chromium does not answer. */
 const NOT_ANSWERING = 'Chromium is not answering on its CDP endpoint. The browser server restarts by itself '
-  + 'within seconds, without the tabs that were open; retry shortly.';
+  + 'within a minute, without the tabs that were open; retry shortly.';
 /** How long a caller waits before asking again after NOT_ANSWERING. */
 const NOT_ANSWERING_RETRY_S = 5;
 

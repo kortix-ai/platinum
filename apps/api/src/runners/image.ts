@@ -12,16 +12,16 @@ import { db } from '../db/client';
 import { templates } from '../db/schema';
 import { K, cfgString, orgMayUsePool } from '../config';
 import { normalizePool } from '../hostPools';
-import type { Label } from './labels';
+import { RUN_JOB, runnerTemplateName } from './images/recipe';
+import { IMAGES, type Label } from './labels';
 
-/** The global template each x64 OS image runs from (runner 2.337.0, Node 22.23.3). An image not here, or not built, cannot run. */
-export const RUNNER_TEMPLATES: Readonly<Record<string, string>> = {
-  '2404': 'platinum-runner-2404-2.337.0-22.23.3',
-  '2204': 'platinum-runner-2204-2.337.0-22.23.3',
-};
+/** The global template each x64 OS image runs from (images/recipe.ts names it; apps/api/scripts/runner-images.ts builds it). An image not here, or not built, cannot run. */
+export const RUNNER_TEMPLATES: Readonly<Record<string, string>> = Object.fromEntries(
+  Object.entries(IMAGES).filter(([, i]) => i.arch === 'x64').map(([image]) => [image, runnerTemplateName(image)]),
+);
 
-/** The script that runs one job. */
-export const RUN_JOB = '/opt/ci/run-job.sh';
+/** The script that runs one job: the image recipe puts it there. */
+export { RUN_JOB };
 
 /** Where the runner works: the depth GitHub's own runners use, which actions/cache's workspace-relative paths depend on. */
 export const WORK_FOLDER = '/home/runner/work';

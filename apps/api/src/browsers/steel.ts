@@ -43,6 +43,16 @@ const APP_LOG = '/var/log/pt-app.log';
  *   it comes back within about a second. The loop is a `sh`, which the guard never picks.
  * - Chromium outlives a killed server and would keep port 9222 and the profile lock,
  *   so what is left of it is killed before each start. Open tabs are lost either way.
+ * - A server or Chromium that is alive but no longer answers (stopped, wedged, held by
+ *   the guard) never exits, so a watch beside each server asks what a client asks
+ *   (cdpProbeJs: Browser.getVersion over a fresh WebSocket on port 3000) every
+ *   WATCH_EVERY_S, and every second until a new server first answers, so a browser
+ *   that wedges right after a start is caught too. Once it has answered (or
+ *   WATCH_BOOT_S after the start, for a server that never comes up), WATCH_MISSES
+ *   misses in a row (about 30 s without an answer) kill the server, and the loop
+ *   restarts both as on an exit. Chromium answers Browser.getVersion on its browser
+ *   target while a page is busy (a 45 s full-page capture answered every probe within
+ *   3.2 s), so only a browser that stopped answering is restarted.
  * - Steel logs every page event at info and has no level knob in production. The log
  *   is reopened for append and copied aside, then truncated, past LOG_CAP_BYTES: at
  *   most two such files instead of one that grows until the disk is full.
@@ -52,6 +62,14 @@ const APP_LOG = '/var/log/pt-app.log';
  * Chromium's own 9222 stays inside the guest, so port 3000 is the only way in.
  */
 const LOG_CAP_BYTES = 16 * 1024 * 1024;
+/** How often the guest asks while it waits. A refused local connect costs a few
+ *  milliseconds, so this is cheap even while Steel's server is still booting. */
+export const CDP_PROBE_POLL_MS = 100;
+const WATCH_EVERY_S = 5;
+const WATCH_ANSWER_MS = 5_000;
+const WATCH_MISSES = 6;
+/** As long as a create waits for Chromium (CDP_READY_TIMEOUT_MS). */
+const WATCH_BOOT_S = 90;
 export const STEEL_SUPERVISOR = `cd /app || exit 1
 exec >>${APP_LOG} 2>&1
 (while sleep 10; do
@@ -61,8 +79,23 @@ while :; do
   for d in /proc/[0-9]*; do
     case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
   done
-  /app/api/entrypoint.sh --no-nginx
+  /app/api/entrypoint.sh --no-nginx &
+  s=$!
+  (up= n=0 t=$(date +%s)
+  while kill -0 $s 2>/dev/null; do
+    on=$up; [ $(($(date +%s) - t)) -ge ${WATCH_BOOT_S} ] && on=1
+    if [ -n "$on" ]; then sleep ${WATCH_EVERY_S} & else sleep 1 & fi
+    if node -e "${cdpProbeJs(0, WATCH_ANSWER_MS)}" >/dev/null 2>&1; then up=1 n=0; elif [ -n "$on" ]; then n=$((n + 1)); fi
+    if [ $n -ge ${WATCH_MISSES} ]; then
+      echo "[pt-browser] CDP on port ${STEEL_PORT} has not answered for ${WATCH_MISSES} checks in a row; restarting the browser server"
+      kill -9 $s; exit
+    fi
+    wait $!
+  done) &
+  w=$!
+  wait $s
   echo "[pt-browser] the browser server exited ($?); starting it again"
+  kill $w 2>/dev/null
   sleep 1
 done`;
 
@@ -97,9 +130,6 @@ export function oneCdpProbe(): { cmd: string[]; timeoutMs: number } {
   return { cmd: cdpProbeCmd(1), timeoutMs: 1_000 + CDP_PROBE_EXEC_SLACK_MS };
 }
 
-/** How often the guest asks while it waits. A refused local connect costs a few
- *  milliseconds, so this is cheap even while Steel's server is still booting. */
-export const CDP_PROBE_POLL_MS = 100;
 /** The longest one probe exec waits inside the guest before answering "not yet". */
 export const CDP_PROBE_WAIT_MS = 15_000;
 /** Added to a probe's wait for its exec timeout: the exec round trip itself. */
@@ -117,17 +147,22 @@ export const CDP_PROBE_INTERVAL_MS = 250;
  *  a poll rather than one exec round trip per check. Prints the version object and
  *  exits 0 once one does; exits 1 when the wait runs out. */
 export function cdpProbeCmd(waitS: number): string[] {
-  const s = Math.max(1, Math.ceil(waitS));
-  return ['sh', '-c',
-    `exec node -e "const end=Date.now()+${s * 1000};`
+  return ['sh', '-c', `exec node -e "${cdpProbeJs(Math.max(1, Math.ceil(waitS)) * 1000, 2_000)}"`];
+}
+
+/** The probe's program: each try waits up to `answerMs` for the answer; tries repeat
+ *  every CDP_PROBE_POLL_MS until `waitMs` has passed (0: one try). No double quote,
+ *  `$` or backquote, so it goes inside a double-quoted shell word as it is. */
+function cdpProbeJs(waitMs: number, answerMs: number): string {
+  return `const end=Date.now()+${waitMs};`
     + 'const f=()=>{let done=0;'
     + `const w=new WebSocket('ws://127.0.0.1:${STEEL_PORT}/');`
     + 'const fin=(t)=>{if(done)return;done=1;clearTimeout(k);try{w.close()}catch{}'
     + `if(t){console.log(t);process.exit(0)}Date.now()<end?setTimeout(f,${CDP_PROBE_POLL_MS}):process.exit(1)};`
-    + 'const k=setTimeout(()=>fin(),2000);'
+    + `const k=setTimeout(()=>fin(),${answerMs});`
     + "w.onopen=()=>w.send(JSON.stringify({id:1,method:'Browser.getVersion'}));"
     + 'w.onmessage=(m)=>{let r;try{r=JSON.parse(m.data)}catch{}if(r&&r.id===1)fin(r.result&&JSON.stringify(r.result))};'
-    + 'w.onerror=w.onclose=()=>fin()};f()"'];
+    + 'w.onerror=w.onclose=()=>fin()};f()';
 }
 
 /** A probe answered when it exited 0 and printed the browser's version object. */

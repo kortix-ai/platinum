@@ -127,6 +127,25 @@ dbTest('unconfigured: the catalog answers, everything else is a 503', async () =
   }
 });
 
+dbTest('switched off (runners.enabled): every route answers 404, the catalog too, configured or not', async () => {
+  await configure(true);
+  await setConfig(K.RUNNERS_ENABLED, false, 'runners.int.test');
+  await loadConfig();
+  try {
+    for (const [m, p] of [['GET', '/v1/runners/labels'], ['GET', '/v1/runners/repos'], ['POST', '/v1/runners/installations/start'],
+      ['POST', '/v1/runners/installations/callback'], ['GET', '/v1/runners/runs'], ['GET', '/v1/runners/overview']] as const) {
+      const r = await call(ownerA(), m, p, m === 'POST' ? {} : undefined);
+      expect(`${m} ${p} ${r.status} ${r.body.code}`).toBe(`${m} ${p} 404 not_found`);
+    }
+  } finally {
+    // Back on, read per request: no restart between.
+    await setConfig(K.RUNNERS_ENABLED, true, 'runners.int.test');
+    await loadConfig();
+  }
+  expect((await call(ownerA(), 'GET', '/v1/runners/labels')).status).toBe(200);
+  expect((await call(ownerA(), 'GET', '/v1/runners/repos')).status).toBe(200);
+});
+
 dbTest('an installation links only for an installer GitHub vouches for, and to one org', async () => {
   await configure(true);
   granted = [repo(1, 'api'), repo(2, 'web')];

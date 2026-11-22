@@ -111,7 +111,7 @@ func tagRaw(key []byte) []byte {
 	if n1 < 0 || key[0] != 0x02 {
 		return key[:0]
 	}
-	if bytes.HasSuffix(key[:n1-1], []byte("-blob")) {
+	if sharedKeyspace(key[:n1-1]) {
 		return key[:n1]
 	}
 	n2 := tupEnd(key[n1:])

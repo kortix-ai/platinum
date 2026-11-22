@@ -11,7 +11,7 @@ import { db } from '../db/client';
 import { pipelinedTransaction } from '../db/pipeline';
 import { hostCommands, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts } from '../db/schema';
 import { notifyCommand, notifySandbox } from '../sandboxEvents';
-import { cfgNumber, K } from '../config';
+import { K, retiredNumber } from '../config';
 import { enqueueHostCommand, mergeVisibilityTimeoutS, MERGE_VISIBILITY_MAX_S } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { newCommitId, newIntentId, newMergeJobId } from './paths';
@@ -51,8 +51,10 @@ export async function commitById(id: string, ex: Tx = db): Promise<CommitRecord 
 
 // ── intents ───────────────────────────────────────────────────────────────
 
-function intentLeaseMs(): number {
-  return Math.max(300, cfgNumber(K.VOL_INTENT_LEASE_S) || 7200) * 1000;
+/** Lease of a commit intent; the block sweep never reclaims an object younger than its org's oldest active intent. */
+export const INTENT_LEASE_S = 7200;
+export function intentLeaseMs(): number {
+  return Math.max(300, retiredNumber(K.VOL_INTENT_LEASE_S, INTENT_LEASE_S) || INTENT_LEASE_S) * 1000;
 }
 
 /**

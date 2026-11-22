@@ -72,6 +72,7 @@ import { sandboxEventRows } from '../sandboxTimeline';
 // than failing as "unknown key" so the caller learns where it went.
 function notOperatorKey(key: string): string {
   if (isBillingPolicyKey(key)) return `${key} is a billing constant set in code (apps/api/src/config.ts BILLING_POLICY), not a runtime setting`;
+  if (REGISTRY[key]?.description.startsWith('Retired')) return `${key} is retired: ${REGISTRY[key].description}`;
   if (REGISTRY[key]) return `${key} is owned by code and cannot be set directly${key === K.BILLING_ENFORCED || key === K.BILLING_WRITE_MODE ? `; use ${K.BILLING_MODE}` : ''}`;
   return `unknown config key: ${key}`;
 }
@@ -2796,6 +2797,49 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [after] = await db.select({ f: volumes.volFormat, head: volumes.headCommitId }).from(volumes).where(eq(volumes.id, vol.id)).limit(1);
     return c.json({ ...base, state: done.status, vol_format: Number(after?.f ?? 1), head_commit_id: after?.head ?? null,
       ...(done.errorMessage ? { error: done.errorMessage } : {}), result: done.result ?? null }, done.status === 'done' ? 200 : 502);
+  })
+
+  // POST /internal/admin/vol/drive-to-shared: move block drives (sync_mode
+  // 'drive') onto shared volumes in place, live (vol/driveToShared.ts,
+  // docs/internal/drive-to-shared.md). A run in this process: `volumes` (ids)
+  // or `org_ids` (in that order, smallest drive first), at most `max`,
+  // `parallel` volumes at once. `rollback` moves converted ones back.
+  // `dry_run` lists what a run would take. GET …/:id reads a run; POST
+  // …/:id/stop stops it after the volumes in flight.
+  .post('/vol/drive-to-shared', async (c) => {
+    const body = z.object({
+      volumes: z.array(z.string().min(1).max(128)).max(5000).optional(), org_ids: z.array(z.string().min(1).max(64)).max(50).optional(),
+      max: z.number().int().min(1).max(100_000).optional(), parallel: z.number().int().min(1).max(8).optional(),
+      copy_parallel: z.number().int().min(1).max(16).optional(), rollback: z.boolean().default(false), dry_run: z.boolean().default(false),
+      fail_at: z.enum(['copy', 'attach']).optional(),
+    }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const b = body.data;
+    if (!b.volumes?.length && !b.org_ids?.length) return c.json({ error: 'name volumes or org_ids', code: 'bad_request' }, 400);
+    const d2s = await import('../vol/driveToShared');
+    if (b.dry_run) return c.json({ candidates: await d2s.listDriveCandidates({ orgs: b.org_ids, only: b.volumes, limit: b.max, rollback: b.rollback }) });
+    const run = d2s.startDriveBatch({ orgs: b.org_ids, only: b.volumes, max: b.max, parallel: b.parallel, copyParallel: b.copy_parallel, rollback: b.rollback, failAt: b.fail_at });
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: b.org_ids?.length === 1 ? b.org_ids[0]! : null, apiKeyId: auth?.apiKeyId ?? null, action: b.rollback ? 'volume.drive_to_shared.rollback' : 'volume.drive_to_shared',
+      resourceType: 'volume', resourceId: b.volumes?.length === 1 ? b.volumes[0]! : '*', actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { run_id: run.id, volumes: b.volumes?.slice(0, 50) ?? null, org_ids: b.org_ids ?? null, max: b.max ?? null, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ run_id: run.id, state: run.state, status_url: `/internal/admin/vol/drive-to-shared/${run.id}` }, 202);
+  })
+  .get('/vol/drive-to-shared/:id', async (c) => {
+    const run = (await import('../vol/driveToShared')).driveBatch(c.req.param('id'));
+    return run ? c.json(run) : c.json({ error: 'no such run in this process', code: 'not_found' }, 404);
+  })
+  .post('/vol/drive-to-shared/:id/stop', async (c) => {
+    const ok = (await import('../vol/driveToShared')).stopDriveBatch(c.req.param('id'));
+    if (!ok) return c.json({ error: 'no such running run', code: 'not_found' }, 404);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.drive_to_shared.stop', resourceType: 'volume', resourceId: c.req.param('id'),
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok', metadata: { run_id: c.req.param('id'), actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ stopping: true });
   })
 
   .get('/vol/legacy', async (c) => {

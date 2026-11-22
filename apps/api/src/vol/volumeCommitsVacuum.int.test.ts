@@ -37,3 +37,17 @@ dbTest('the migrated volume_commit_uploads wakes autovacuum every 5,000 inserted
   expect(Number(opts.get('autovacuum_vacuum_insert_threshold'))).toBeLessThanOrEqual(5000);
   expect(Number(opts.get('autovacuum_vacuum_scale_factor'))).toBeLessThanOrEqual(0.02);
 });
+
+// volume_chunks is vacuumed in small, frequent passes
+// (migrations/2026-11-22-volume-chunks-autovacuum.sql). PROD 2026-11-22: at the
+// default 20% scale factor it waited for 37.8M dead tuples on a 170M-row,
+// 89 GB table; that autovacuum started at 10:00:52 UTC and the request pool
+// stalled for six minutes. The guard: the migrated table wakes autovacuum at
+// 1% dead or inserted rows.
+dbTest('the migrated volume_chunks wakes autovacuum at 1% dead or inserted rows', async () => {
+  const [row] = await pg!`SELECT reloptions FROM pg_class WHERE oid = 'volume_chunks'::regclass` as any[];
+  const opts = new Map<string, string>((row?.reloptions ?? []).map((o: string) => o.split('=') as [string, string]));
+  expect(Number(opts.get('autovacuum_vacuum_scale_factor'))).toBeLessThanOrEqual(0.01);
+  expect(Number(opts.get('autovacuum_vacuum_insert_scale_factor'))).toBeLessThanOrEqual(0.01);
+  expect(Number(opts.get('autovacuum_vacuum_threshold'))).toBeLessThanOrEqual(100000);
+});

@@ -56,7 +56,11 @@ type Access struct {
 }
 
 type Hello struct {
-	Volume    string `json:"volume"`
+	Volume string `json:"volume"`
+	// Org: the volume's org (the control plane's). Its chunks are stored in
+	// that org's store of the block volumes (metad orgstore.go); "" names
+	// none (a volume stored before orgs keeps the base store).
+	Org       string `json:"org,omitempty"`
 	ClientID  string `json:"client_id"` // stable per mount ("<host>/<name>")
 	Epoch     string `json:"epoch"`     // random per process start
 	Create    bool   `json:"create"`
@@ -101,6 +105,9 @@ type HelloOK struct {
 	// this scope; the client refreshes it with FCred before Exp. Absent: no
 	// credential was checked (FCred must not be sent).
 	Access *Access `json:"acc,omitempty"`
+	// Org: the volume's recorded org (metad volorg.go): a client that was
+	// not told one stores its chunks in that org's store.
+	Org string `json:"org,omitempty"`
 }
 
 // Inode is the attribute record (FDB ("i", ino)). Inline holds file bytes when

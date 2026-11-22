@@ -65,12 +65,19 @@ func TestSharedfsCredRenewal(t *testing.T) {
 	for _, v := range []string{"vol_a", "vol_gone"} {
 		os.MkdirAll(sharedfsDir(v), 0o700)
 	}
-	// vol_a: past half-life; vol_gone: fresh, but its attachment left
-	os.WriteFile(sharedfsCredFile("vol_a"), []byte(fakeSharedfsCred("rw", now-400, now+200, "n1")), 0o600)
+	// vol_a: past the renewal age, most of its lifetime left; vol_gone:
+	// fresh, but its attachment left
+	os.WriteFile(sharedfsCredFile("vol_a"), []byte(fakeSharedfsCred("rw", now-130, now+470, "n1")), 0o600)
 	os.WriteFile(sharedfsCredFile("vol_gone"), []byte(fakeSharedfsCred("rw", now, now+600, "g")), 0o600)
 	if !sharedfsCredStale("vol_a", time.Now()) || sharedfsCredStale("vol_gone", time.Now()) {
-		t.Fatal("half-life rule")
+		t.Fatal("renewal age rule")
 	}
+	// a short-lived credential still renews at half its lifetime
+	os.WriteFile(sharedfsCredFile("vol_gone"), []byte(fakeSharedfsCred("rw", now-40, now+20, "g")), 0o600)
+	if !sharedfsCredStale("vol_gone", time.Now()) {
+		t.Fatal("half-life rule for a short lifetime")
+	}
+	os.WriteFile(sharedfsCredFile("vol_gone"), []byte(fakeSharedfsCred("rw", now, now+600, "g")), 0o600)
 	sharedfsRenewCreds([]string{"vol_a", "vol_gone"}, false)
 	if len(asked) != 1 || asked[0] != "vol_a" {
 		t.Fatalf("asked for %v, want only the stale vol_a", asked)

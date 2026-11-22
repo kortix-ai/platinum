@@ -21,6 +21,9 @@ func (c *Client) createEntry(kind string, parent uint64, name string, mode, uid,
 	// commit first). Other O_EXCL creates stay on the lease (tar and git
 	// create nearly every file O_EXCL)
 	if kind != wire2.OMknod && !(excl && kind == wire2.OCreate && isLockName(name)) {
+		if kind == wire2.OCreate && c.leaseFor(parent) == nil {
+			c.awaitGrant(parent)
+		}
 		in, existed, handled, errno := c.leasedNew(kind, parent, name, mode, uid, gid, excl, target)
 		if handled {
 			return in, existed, errno

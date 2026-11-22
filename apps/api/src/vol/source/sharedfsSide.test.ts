@@ -83,6 +83,7 @@ class MemSfs implements SfsFiles {
     return { entry: this.entries(m).find((x) => x.path === path)!, stamp: await this.head() };
   }
   async mkdir(): Promise<never> { throw new Error('unused'); }
+  async symlink(): Promise<never> { throw new Error('unused'); }
   async move(): Promise<never> { throw new Error('unused'); }
   async remove(): Promise<never> { throw new Error('unused'); }
 }

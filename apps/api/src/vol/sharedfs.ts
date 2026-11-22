@@ -20,7 +20,8 @@
 // it grants the share. A running sandbox attaches and detaches one with
 // volume.share.attach / volume.share.detach (onShareCommandComplete).
 //
-// Admission: at most vol.sharedfs_writers_per_volume (100) read/write mounts
+// Admission: at most SHAREDFS_WRITERS_PER_VOLUME (100; a stored
+// vol.sharedfs_writers_per_volume row still wins) read/write mounts
 // of one volume are live at once, counted here across the fleet under an
 // advisory lock of the volume. Past it a mount is refused at once with 409
 // sharedfs_writers_full, never queued into a timeout.
@@ -28,7 +29,7 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumeMounts } from '../db/schema';
-import { cfgNumber, K } from '../config';
+import { K, retiredNumber } from '../config';
 import { VolConflict } from './commits';
 import { mountKey, notifyVol } from './events';
 
@@ -123,6 +124,17 @@ export function sharedfsSpecProblem(s: { mountPath: string; ref?: unknown; exclu
  * serializes concurrent admissions until that transaction ends, so two
  * creates cannot both take the last slot. Read-only mounts are not counted
  * and always admitted. `exclude` leaves out mount rows being replaced.
+ *
+ * Only live writers count (SHAREDFS_LIVE_WRITER_STATES): a parked row (its
+ * sandbox is stopped) holds no session anywhere, so a drive with a thousand
+ * stopped boxes takes new writers like an idle one. A parked row takes no
+ * slot back here when its box resumes: a required mount goes straight into
+ * the boot (mounts.ts volMountsForCommand), even past the cap, so a resume is
+ * never refused or downgraded to read-only (that would fail the box's
+ * writes); an optional one goes through the attach path, which admits it
+ * here and keeps it held and retried while the volume is at the cap. Resumes
+ * past the cap are bounded by the volume's parked rows; new mounts, attaches
+ * and the drive converter's flip all meet the cap here.
  */
 export async function admitSharedfsWriter(tx: Tx, volumeId: string, readOnly: boolean, exclude: string[] = []): Promise<void> {
   if (readOnly) return;
@@ -132,17 +144,28 @@ export async function admitSharedfsWriter(tx: Tx, volumeId: string, readOnly: bo
   const rows = await tx.execute(sql`
     SELECT count(*)::int AS n FROM volume_mounts
      WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND read_only = false
-       AND state IN ('pending', 'mounted', 'pulling', 'unmounting', 'parked') ${ex}
+       AND state IN (${sql.join(SHAREDFS_LIVE_WRITER_STATES.map((st) => sql`${st}`), sql`, `)}) ${ex}
   `) as Array<{ n: number }>;
   const n = Number(rows[0]?.n ?? 0);
   if (n >= cap) {
-    throw new VolConflict(409, 'sharedfs_writers_full', `volume ${volumeId} already has ${n} read/write mounts (the most a shared volume takes at once is ${cap}); mount it read-only or retry after one ends`, { volume: volumeId, writers: n, cap });
+    throw new VolConflict(409, 'sharedfs_writers_full', `volume ${volumeId} already has ${n} live read/write mounts (the most a shared volume takes at once is ${cap}); mount it read-only or retry after one ends`, { volume: volumeId, writers: n, cap });
   }
 }
 
+/** The mount states that hold a writer slot: a mount on a running box (or on its way on or off one). */
+export const SHAREDFS_LIVE_WRITER_STATES = ['pending', 'mounted', 'pulling', 'unmounting'] as const;
+
+/**
+ * The most live read/write mounts one shared volume takes at once, across
+ * the fleet: a safety limit, not a sizing knob. A host serves all its
+ * sandboxes' mounts of a volume through one client session to metad
+ * (host-agent sharedfs.go), so metad's load grows with hosts, not mounts.
+ */
+export const SHAREDFS_WRITERS_PER_VOLUME = 10_000;
+
 export function sharedfsWriterCap(): number {
-  const n = cfgNumber(K.VOL_SHAREDFS_WRITERS);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 100;
+  const n = retiredNumber(K.VOL_SHAREDFS_WRITERS, SHAREDFS_WRITERS_PER_VOLUME);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : SHAREDFS_WRITERS_PER_VOLUME;
 }
 
 /** A shared-volume attachment as a boot op lists it in volMounts. */

@@ -14,7 +14,8 @@ mock.module('../db/client', () => {
 
 const { mountPolicy, volMountPayload } = await import('./mounts');
 const { rootDiskView } = await import('./rootDisk');
-const { loadConfig, K, volRpoLimits } = await import('../config');
+const { loadConfig, K } = await import('../config');
+const { rpoPolicy } = await import('./policy');
 
 const ORG = 'org_rpo';
 async function seed(rows: Array<{ key: string; value: unknown }> = []) { cfgRows = rows; await loadConfig(); }
@@ -37,7 +38,7 @@ describe('the commit body encoding is advertised', () => {
 
 describe('the bounded RPO is on by default', () => {
   test('the defaults: 60 s target, alert at the target, warn before it', () => {
-    const lim = volRpoLimits();
+    const lim = rpoPolicy();
     expect(lim.targetS).toBe(60);
     expect(lim.alertS).toBe(60);
     expect(lim.warnS).toBeLessThan(lim.targetS);

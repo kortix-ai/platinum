@@ -27,7 +27,7 @@ import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
-import { RunnersTab, RunnersNav } from './RunnersTab';     // gated on me.features.runnersEnabled (a runner GitHub App on this deployment)
+import { RunnersTab, RunnersNav } from './RunnersTab';     // gated on me.features.runnersEnabled (runners.enabled + a runner GitHub App)
 import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
 import { activePromoCredit } from '@/lib/promo-credit';
 import { fullName } from '@/lib/person-name';
@@ -10216,7 +10216,12 @@ function App() {
     if (!me) body = null;
     else if (typeof me.features?.runnersEnabled !== 'boolean') body = null;
     else if (!me.features?.runnersEnabled) {
-      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      // Off (runners.enabled, or no runner App): GitHub's install redirect
+      // lands on Sandboxes, its query dropped so nothing replays it later.
+      if (typeof window !== 'undefined') {
+        if (location.search) history.replaceState(null, '', location.pathname);
+        window.location.hash = 'sandboxes';
+      }
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Runners are not set up on this deployment.');
     } else body = h(RunnersTab, { api, me, ui: { Drawer, Segmented, SearchInput, EmptyState, EaArt, eaVoxelSvg, SkelRows, CopyButton, Badge, Ico, toast, TerminalPane, confirm } });
   }

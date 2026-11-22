@@ -14,6 +14,22 @@ const (
 
 var goldenClaims = Claims{Host: "host_1", Vol: "vol_1", Mode: RW, Iat: 1800000000, Exp: 1800000600, Nonce: "00112233aabbccdd"}
 
+// goldenOrg: a one-volume credential naming the volume's org, as the
+// control plane signs it (sharedfsAccess.test.ts GOLDEN_ORG).
+const goldenOrg = "sfa1.eyJoIjoiaG9zdF8xIiwidiI6InZvbF8xIiwibSI6InJ3IiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA2MDAsIm4iOiIwMDExMjIzM2FhYmJjY2RkIiwiayI6IjMwNDY3NmU5IiwibyI6Im9yZ18xIn0.MXx3O1ycJkG9970hdgyrti-Zq3k26LeMKeBswA-w6hk"
+
+func TestGoldenOrg(t *testing.T) {
+	kr := NewKeyring(goldenSecret)
+	c := goldenClaims
+	c.Org = "org_1"
+	if got := kr.Sign(c); got != goldenOrg {
+		t.Fatalf("token %s", got)
+	}
+	if v, err := kr.Verify(goldenOrg, time.Unix(1800000100, 0)); err != nil || v.Org != "org_1" {
+		t.Fatalf("verify: %+v %v", v, err)
+	}
+}
+
 // goldenFork: a fork credential (vol_1 read, vol_2 written), as the control
 // plane signs it too.
 const goldenFork = "sfa2.eyJoIjoiY29udHJvbC1wbGFuZSIsInYiOiJ2b2xfMiIsInMiOiJ2b2xfMSIsIm0iOiJydyIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMTIwLCJuIjoiMDAxMTIyMzNhYWJiY2NkZCIsImsiOiIzMDQ2NzZlOSJ9.K6n3PlbIFNd1PVzewAKBMH1VVUUfrSz9-obUO2mGCxQ"

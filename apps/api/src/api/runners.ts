@@ -1,5 +1,6 @@
 // /v1/runners: GitHub Actions runners on sandboxes. Thin handlers: validate,
-// call runners/service.ts, audit. The label catalog answers on any
+// call runners/service.ts, audit. With runners.enabled off every route answers
+// 404, as if the namespace did not exist. On, the label catalog answers on any
 // deployment; everything else needs the runner GitHub App
 // (runners.github_app_*) and answers 503 until it is configured.
 
@@ -7,6 +8,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
+import { runnersOn } from '../config';
 import { runnerAppConfigured } from '../runners/github';
 import { cached, listRuns, parseFilters, runDetail, runsFacets, runsSummary } from '../runners/history';
 import { isRange, overview, performance, usage } from '../runners/insights';
@@ -49,6 +51,8 @@ const on = (type: string, id: string | number | null, ok: boolean, metadata?: Re
 const TOTALS_TTL_MS = 30_000;
 
 export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .use('*', async (c, next) => (runnersOn() ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404)))
+
   .get('/labels', async (c) => c.json(await labelCatalog(c.get('auth'))))
 
   .use('*', async (c, next) => {

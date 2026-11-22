@@ -572,3 +572,19 @@ dbTest('a failed job on a repository with a debug hold keeps its VM until the ho
   expect(rows[a.runner_name]).toMatchObject({ state: 'done', reason: 'job finished' });
   expect((await sandboxRow(a.sandbox_id)).deleted_at).toBeInstanceOf(Date);
 }, 30_000);
+
+dbTest('runners.enabled off starts no runner VM for a queued job; switched back on, the job gets one', async () => {
+  await setConfig(K.RUNNERS_ENABLED, false, 'controller.int.test');
+  await loadConfig();
+  try {
+    await queue();
+    await pass();
+    expect(createBodies().length).toBe(0);
+    expect((await vms()).length).toBe(0);
+  } finally {
+    await setConfig(K.RUNNERS_ENABLED, true, 'controller.int.test');
+    await loadConfig();
+  }
+  await pass();
+  expect(createBodies().length).toBe(1);
+}, 30_000);

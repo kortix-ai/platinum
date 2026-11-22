@@ -1,5 +1,6 @@
 ---
 title: "AI agent sandbox providers compared (2026)"
+sidebarTitle: "All providers compared"
 description: "Compare AI agent sandbox providers for production code execution by microVM isolation, memory pause, fork, session limits, deployment and price."
 ---
 

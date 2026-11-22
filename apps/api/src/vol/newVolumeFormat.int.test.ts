@@ -64,7 +64,6 @@ afterAll(async () => {
   await pg`DELETE FROM app_config WHERE key = ${K.VOL_FORK_GROW}`.catch(() => {});
   await setConfig(K.VOL_L2_ENABLED, false, 'newVolumeFormat.int').catch(() => {});
   await setConfig(K.VOL_FAST_COMMIT_ACK, false, 'newVolumeFormat.int').catch(() => {});
-  await setConfig(K.VOL_CHUNKED, false, 'newVolumeFormat.int').catch(() => {});
   for (const v of vols) {
     await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
     await pg`DELETE FROM volumes WHERE id = ${v}`;
@@ -92,10 +91,7 @@ async function eachSetting(fn: (label: string) => Promise<void>): Promise<void> 
       await setConfig(K.VOL_L2_ENABLED, false, 'newVolumeFormat.int');
     }],
     ['org volChunked false', () => patchOrgOverride(orgId, { set: { volChunked: false } }, 'newVolumeFormat.int')],
-    ['global chunked flag off, no override', async () => {
-      await setConfig(K.VOL_CHUNKED, false, 'newVolumeFormat.int');
-      await patchOrgOverride(orgId, { unset: ['volChunked'] }, 'newVolumeFormat.int');
-    }],
+    ['no override', () => patchOrgOverride(orgId, { unset: ['volChunked'] }, 'newVolumeFormat.int')],
   ];
   for (const [label, apply] of cases) {
     await apply();

@@ -17,8 +17,11 @@
 // switch now says; switching a repository off admits no new ones. A new one
 // is admitted when its repository is enabled, or, for a job, when it ran on
 // one of the org's runner VMs (an organization's runner takes any of its
-// repositories' jobs). A new job of a public repository from a fork's pull
-// request is refused (recorded as a refusal, not as a job: runners/abuse.ts).
+// repositories' jobs). With runners.enabled off, every repository counts as
+// switched off: jobs already recorded still close in history (their VMs
+// finish them), no new job is recorded, and nothing is woken. A new job of a
+// public repository from a fork's pull request is refused (recorded as a
+// refusal, not as a job: runners/abuse.ts).
 //
 // Deduplicated on X-GitHub-Delivery. The receipt is written in the same
 // transaction as the delivery's changes, so a redelivery of one that was
@@ -26,6 +29,7 @@
 // again when redelivered. A delivery that changes nothing leaves no receipt.
 
 import { and, eq, isNull, or, sql } from 'drizzle-orm';
+import { runnersOn } from '../config';
 import { db } from '../db/client';
 import type { DbTx } from '../db/global';
 import type { GhRepo } from './github';
@@ -67,9 +71,10 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
     case 'workflow_job': {
       const j = p.workflow_job as GhJob;
       const known = await recorded(runnerJobs, inst, j.id);
-      const fresh = known ? null : await enabledRepo(inst, p.repository);
-      const repo = known ?? fresh ?? await ranOnOurRunner(inst, p.repository, j);
-      if (!repo) return ignored('repository not enabled');
+      const on = runnersOn();
+      const fresh = known || !on ? null : await enabledRepo(inst, p.repository);
+      const repo = known ?? fresh ?? (on ? await ranOnOurRunner(inst, p.repository, j) : null);
+      if (!repo) return ignored(on ? 'repository not enabled' : 'runners are switched off');
       // A job first seen through its enabled repository passes the abuse checks
       // (runners/abuse.ts) before it is recorded. One admitted because it ran on
       // our runner already ran: refusing it would only leave that VM unbound.
@@ -92,7 +97,7 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
       const run = p.workflow_run as GhRun | undefined;
       if (typeof run?.id !== 'number') return ignored('malformed workflow_run');
       const repo = await admitted(runnerRuns, inst, run.id, p.repository);
-      if (!repo) return ignored('repository not enabled');
+      if (!repo) return ignored(runnersOn() ? 'repository not enabled' : 'runners are switched off');
       const r = await once(d, inst, { action }, (tx) => recordRun(tx, repo, run));
       return r === DUPLICATE ? { ok: true, duplicate: true } : done();
     }
@@ -156,9 +161,9 @@ function lifecycle(event: string, action: string | null, p: any): ((tx: DbTx, i:
   }
 }
 
-/** The repository a job's or run's delivery is recorded under: the one its row names, else an enabled one admitting it as new. */
+/** The repository a job's or run's delivery is recorded under: the one its row names, else (runners switched on) an enabled one admitting it as new. */
 const admitted = async (t: typeof runnerJobs | typeof runnerRuns, inst: LinkedInstallation, id: number, r: any): Promise<RepoRef | null> =>
-  await recorded(t, inst, id) ?? await enabledRepo(inst, r);
+  await recorded(t, inst, id) ?? (runnersOn() ? await enabledRepo(inst, r) : null);
 
 /** The repository the org's row for this job or run names, when there is one. */
 async function recorded(t: typeof runnerJobs | typeof runnerRuns, inst: LinkedInstallation, id: number): Promise<RepoRef | null> {

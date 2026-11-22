@@ -28,6 +28,7 @@ type Config struct {
 	Metad      string // host:7600
 	HTTP       string // host:7601
 	Vol        string
+	Org        string // the volume's org: whose store holds its chunks ("" none)
 	Cache      string
 	ID         string
 	Mountpoint string
@@ -396,7 +397,7 @@ func New(cfg Config) (*Client, error) {
 	c := &Client{
 		cfg:       cfg,
 		epoch:     newEpoch(),
-		st:        newStore(cfg.HTTP, cfg.Vol, cfg.ID),
+		st:        newStore(cfg.HTTP, cfg.Vol, cfg.Org, cfg.ID),
 		log:       log.New(os.Stderr, "sfs2 ", log.LstdFlags|log.Lmicroseconds),
 		dataDir:   filepath.Join(cfg.Cache, "data"),
 		inodes:    map[uint64]*wire2.Inode{},
@@ -950,11 +951,14 @@ func (c *Client) lookupSrc1(parent uint64, name string, server bool) (*wire2.Ino
 					return &cp, false, 0
 				}
 				why = rdLookupNoInode
-			} else if d.complete {
-				c.mu.Unlock()
-				c.stats.rd[rdLookupCache].Add(1)
-				return nil, false, syscall.ENOENT
 			} else {
+				// Not in the listing, even a complete one: metad answers. The
+				// stream can be behind a create another mount has already
+				// closed or fsynced by more than fresh() sees (frames metad
+				// has not sent yet), and an open of that name must find it
+				// (close-to-open). Only a leased, loaded dir answers ENOENT
+				// itself (above), as the kernel caches no negative entry in a
+				// shared dir (Config.NegTimeout).
 				why = rdLookupNoEnt
 			}
 		}

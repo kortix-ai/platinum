@@ -420,7 +420,7 @@ func sharedfsReconcile() {
 	for v := range want {
 		vols = append(vols, v)
 	}
-	sharedfsRenewCreds(vols, false) // those past half-life, in one call
+	sharedfsRenewCreds(vols, false) // those due for renewal, in one call
 	for v := range want {
 		if err := sharedfsStart(v); err != nil {
 			log.Printf("[host-agent] sharedfs: %v", err)

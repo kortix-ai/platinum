@@ -64,7 +64,7 @@ import { and, desc, eq, gt, inArray, isNull, min, notInArray, sql, count } from 
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
-import { orgMaxRunners, orgSpecLimits } from '../config';
+import { orgMaxRunners, orgSpecLimits, runnersOn } from '../config';
 import { internalRequest } from '../compat/core/dispatch';
 import type { AuthCtx } from '../auth';
 import { GitHubError } from '../github/client';
@@ -497,7 +497,9 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   // queued job can get. A personal account's repository is its own scope; an
   // organization's repositories share one.
   const poolOfVm = (vm: Vm) => poolOf(placeOf(vm, repos).scope, vm.label);
-  const enabled = [...repos.values()].filter((r) => r.enabled);
+  // runners.enabled off: no repository has demand, so nothing new starts; VMs
+  // already running finish their jobs and are reaped as usual.
+  const enabled = runnersOn() ? [...repos.values()].filter((r) => r.enabled) : [];
   const queued = await queuedDemand(orgId, enabled.map((r) => r.fullName), now);
   const pools = new Map<string, { label: string; n: number; oldest: number; waiting: Array<{ repo: string; n: number; oldest: number }> }>();
   for (const q of queued) {
