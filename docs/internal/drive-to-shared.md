@@ -42,9 +42,13 @@ drive's last commit (see §6).
 
 ## 3. One volume, forward (`convertDrive`)
 
-1. **Copy.** Pass from the head `H0` while the sandboxes write.
-2. **Catch up.** Pass again from each newer head, forcing the paths `diffCommits(prev, head)`
-   names (a rewrite with the same size and mtime), until a pass copies ≤ 200 files (at most 4).
+1. **Copy.** Pass from the head `H0` while the sandboxes write. A run's first pass lists both
+   trees and copies what differs (type, size, mtime, mode, link target), so a rerun resumes
+   whatever an earlier run left.
+2. **Catch up.** Pass again from each newer head. These passes plan from the drive's commit diff
+   alone (`diffCommits(prev, head)`, compared on the gateway from the two indexes), since the
+   shared side already holds `prev`: their cost, and the pause's, is what changed, not the size
+   of the drive. Until a pass copies ≤ 200 files (at most 4 passes).
 3. **Seal.** For each running sandbox with the drive mounted, make the directory *under* the
    mount immutable through the guest exec (`mount --bind` of the parent's file system, then
    `chattr +i`, else a python3 or perl `FS_IOC_SETFLAGS`). Nothing sees it while the drive is
@@ -56,7 +60,8 @@ drive's last commit (see §6).
 4. **Fence.** `volume.unmount` with its final commit for each of those mounts (the same op the
    detach API sends). Busy (a process holds a file or its cwd there) refuses: the mounts that did
    come off are put back as block mounts and the volume answers `busy`.
-5. **Settle and final pass** from the head after the final commits (no merge or intent left).
+5. **Settle and final pass** from the head after the final commits (no merge or intent left), from
+   the commit diff.
 6. **Flip**, one transaction: the head is still the one copied, no row holds a device;
    `fs_type = 'sharedfs'`; every live row (parked by a stopped sandbox, held optional) gets the
    node-share columns, so its next boot mounts the shared volume; each detached sandbox gets a

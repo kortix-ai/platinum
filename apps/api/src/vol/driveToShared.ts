@@ -55,9 +55,10 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { waitForCommand } from '../api/_helpers';
 import { execInvm } from '../invmAgent';
-import { commitById, VolConflict, type VolumeRecord } from './commits';
+import { commitById, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { factsSql } from './convertSyncMode';
-import { mutateFiles, writeFile } from './files';
+import { diffCommits, mutateFiles, readFile, statFile, writeFile } from './files';
+import { GatewayError } from './gateway';
 import { hostVolV } from './fastack';
 import { prepareMountSet, volMountPayload, type MountRow } from './mounts';
 import { newMountId } from './paths';
@@ -188,8 +189,49 @@ async function sharedTree(volumeId: string): Promise<TreeEntry[]> {
  * chunks them. Only this function and the one put in copyPass change when the
  * ref path lands; the plan, the fence, the flip and the rollback do not.
  */
-function driveContent(drive: VolumeSide, at: string, e: TreeEntry): Promise<ReadableStream<Uint8Array>> {
-  return drive.read(at, e.path);
+function driveContent(vol: VolumeRecord, at: CommitRecord, e: TreeEntry): ReadableStream<Uint8Array> {
+  // Range by range: one gateway read is bounded in time (files.ts readFile),
+  // so a big file streamed in one read would be cut off part way.
+  let off = 0;
+  let cur: ReadableStreamDefaultReader<any> | null = null;
+  return new ReadableStream<Uint8Array>({
+    async pull(ctl) {
+      for (;;) {
+        if (!cur) {
+          if (off >= e.size) { ctl.close(); return; }
+          const end = Math.min(e.size, off + READ_RANGE) - 1;
+          const res = await readFile(vol, at, `/${e.path}`, `bytes=${off}-${end}`);
+          if (!res.body) throw new Error(`no body for ${e.path}`);
+          cur = res.body.getReader() as ReadableStreamDefaultReader<any>;
+          off = end + 1;
+        }
+        const { done, value } = await cur!.read();
+        if (done) { cur = null; continue; }
+        ctl.enqueue(value);
+        return;
+      }
+    },
+    cancel() { void cur?.cancel(); },
+  });
+}
+
+/** Bytes per gateway read of a file's content. */
+const READ_RANGE = 32 * 1024 * 1024;
+
+/** A failure worth another try: the service or the gateway was unreachable or busy. */
+const transient = (e: unknown) => (e instanceof VolConflict && (e.status === 503 || e.code === 'unavailable'))
+  || (e instanceof GatewayError && e.status >= 500) || (e instanceof TypeError);
+
+/** fn, again after 1, 2 and 4 s when it fails for a transient reason (each try starts over: a file is read again). */
+async function retrying<T>(fn: () => Promise<T>): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (i >= 3 || !transient(e)) throw e;
+      await Bun.sleep(1000 * 2 ** i);
+    }
+  }
 }
 
 /** One pass: what it wrote, and where its time went (the two listings; the file copies). */
@@ -212,22 +254,65 @@ async function byDepth(es: TreeEntry[], n: number, deepFirst: boolean, fn: (e: T
   for (const d of order) await pool(levels.get(d)!, n, fn);
 }
 
-/** One pass: make the shared namespace hold the drive's commit `at`. */
-export async function copyPass(volumeId: string, drive: VolumeSide, at: string, force: ReadonlySet<string>, parallel: number): Promise<PassStats> {
+/** The most changes a delta pass takes; past it the pass lists both trees instead. */
+const MAX_DELTA = 50_000;
+
+/**
+ * The plan from the drive's commit diff alone: what changed between `from`
+ * (which the shared side already holds: the previous pass copied it and
+ * nothing else writes there before the flip) and `at`. A pause costs what
+ * changed, not the size of the drive. null when the diff is too big or
+ * `from` is gone: the caller lists both trees instead.
+ */
+async function deltaPlan(vol: VolumeRecord, from: CommitRecord, at: CommitRecord): Promise<TreePlan | null> {
+  const src: TreeEntry[] = [];
+  const dst: TreeEntry[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await retrying(() => diffCommits(vol, from, at, { path: '', limit: 10_000, cursor }));
+    for (const c of page.changes) {
+      const rel = (p: string) => p.replace(/^\/+/, '');
+      if (c.after) src.push({ path: rel(c.path), type: c.after.type, size: c.after.size, mtime: c.after.mtime, mode: c.after.mode });
+      if (c.before) dst.push({ path: rel(c.old_path ?? c.path), type: c.before.type, size: c.before.size, mtime: c.before.mtime, mode: c.before.mode });
+    }
+    if (src.length + dst.length > MAX_DELTA) return null;
+    if (!page.next_cursor) break;
+    cursor = page.next_cursor;
+  }
+  // A diff row carries no link target.
+  await pool(src.filter((e) => e.type === 'symlink'), 8, async (e) => { e.target = (await retrying(() => statFile(vol, at, `/${e.path}`))).symlink_target ?? ''; });
+  return planTree(src, dst, new Set(src.map((e) => e.path)));
+}
+
+/**
+ * One pass: make the shared namespace hold the drive's commit `at`. With
+ * `from` (the commit the previous pass copied), from the commit diff;
+ * without, by listing both trees (a run's first pass, so a rerun resumes
+ * whatever an earlier run left).
+ */
+export async function copyPass(volumeId: string, drive: VolumeSide, at: string, from: string | null, parallel: number): Promise<PassStats> {
   const t0 = Date.now();
-  const [src, dst] = await Promise.all([drive.list(at, MAX_ENTRIES), sharedTree(volumeId)]);
-  const plan = planTree(src.map(fromVol), dst, force);
-  const out: PassStats = { files: plan.files.length, bytes: 0, links: plan.links.length, dirs: plan.dirs.length, removed: plan.removes.length, skipped: plan.skipped.length, ms: 0, listMs: Date.now() - t0, filesMs: 0 };
-  await pool(plan.removes, parallel, async (p) => { await sfsFiles.remove(volumeId, `/${p}`, true).catch((e) => { if (!notFound(e)) throw e; }); });
-  await byDepth(plan.dirs, parallel, false, async (e) => { await sfsFiles.mkdir(volumeId, `/${e.path}`); });
+  const vol = (await loadVol(volumeId))!;
+  const commit = await commitById(at);
+  if (!commit) throw new Error(`commit ${at} is gone`);
+  const prev = from ? await commitById(from) : null;
+  let plan = prev ? await deltaPlan(vol, prev, commit) : null;
+  if (!plan) {
+    const [src, dst] = await Promise.all([retrying(() => drive.list(at, MAX_ENTRIES)), retrying(() => sharedTree(volumeId))]);
+    plan = planTree(src.map(fromVol), dst);
+  }
+  const p = plan;
+  const out: PassStats = { files: p.files.length, bytes: 0, links: p.links.length, dirs: p.dirs.length, removed: p.removes.length, skipped: p.skipped.length, ms: 0, listMs: Date.now() - t0, filesMs: 0 };
+  await pool(p.removes, parallel, async (x) => { await retrying(() => sfsFiles.remove(volumeId, `/${x}`, true)).catch((e) => { if (!notFound(e)) throw e; }); });
+  await byDepth(p.dirs, parallel, false, async (e) => { await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`)); });
   const tf = Date.now();
-  await pool(plan.files, parallel, async (e) => {
-    await sfsFiles.put(volumeId, `/${e.path}`, await driveContent(drive, at, e), { mtimeMs: e.mtime, mode: perm(e.mode) || undefined, mkdirs: true, size: e.size });
+  await pool(p.files, parallel, async (e) => {
+    await retrying(() => sfsFiles.put(volumeId, `/${e.path}`, driveContent(vol, commit, e), { mtimeMs: e.mtime, mode: perm(e.mode) || undefined, mkdirs: true, size: e.size }));
     out.bytes += e.size;
   });
   out.filesMs = Date.now() - tf;
-  await pool(plan.links, parallel, async (e) => { await sfsFiles.symlink(volumeId, `/${e.path}`, e.target ?? '', e.mtime); });
-  await byDepth(plan.dirAttrs, parallel, true, async (e) => { await sfsFiles.mkdir(volumeId, `/${e.path}`, { mode: perm(e.mode), mtimeMs: e.mtime }); });
+  await pool(p.links, parallel, async (e) => { await retrying(() => sfsFiles.symlink(volumeId, `/${e.path}`, e.target ?? '', e.mtime)); });
+  await byDepth(p.dirAttrs, parallel, true, async (e) => { await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`, { mode: perm(e.mode), mtimeMs: e.mtime })); });
   out.ms = Date.now() - t0;
   return out;
 }
@@ -423,22 +508,22 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
 
   // 1-2: copy and catch up while the sandboxes write.
   const drive = gatewayVolumeSide(volumeId, vol.orgId, AUTHOR);
-  const pass = async (at: string, force: ReadonlySet<string>) => {
-    const s = await copyPass(volumeId, drive, at, force, parallel);
+  const pass = async (at: string, from: string | null) => {
+    const s = await copyPass(volumeId, drive, at, from, parallel);
     out.passes!.push(s);
-    log(`[drive-to-shared] ${volumeId}: pass ${out.passes!.length} at ${at}: ${s.files} files (${s.bytes} B), ${s.links} links, ${s.dirs} dirs, ${s.removed} removed, ${s.skipped} skipped, ${s.ms} ms`);
+    log(`[drive-to-shared] ${volumeId}: pass ${out.passes!.length} at ${at}${from ? ` (diff from ${from})` : ''}: ${s.files} files (${s.bytes} B), ${s.links} links, ${s.dirs} dirs, ${s.removed} removed, ${s.skipped} skipped, ${s.ms} ms`);
     if (hooks.failAt === 'copy') throw new Error('forced failure after the first pass (failAt copy)');
     return s;
   };
   let at: string;
   try {
     at = await drive.head();
-    let force: ReadonlySet<string> = new Set();
+    let from: string | null = null;
     for (let i = 0; i < MAX_PASSES; i++) {
-      const s = await pass(at, force);
+      const s = await pass(at, from);
       const head = await drive.head();
       if (head === at || (i > 0 && s.files <= SMALL_PASS)) break;
-      force = (await drive.changed(at, head, MAX_ENTRIES)) ?? new Set();
+      from = at;
       at = head;
     }
   } catch (e: any) {
@@ -477,7 +562,7 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
   try {
     if (!(await settle(volumeId))) return putBack('busy', 'settle', 'the final commits did not land in time');
     final = await drive.head();
-    await pass(final, (await drive.changed(at, final, MAX_ENTRIES)) ?? new Set());
+    await pass(final, at);
   } catch (e: any) {
     return putBack('failed', 'final', e?.message ?? String(e));
   }
@@ -648,6 +733,8 @@ export type D2sRun = {
 };
 
 const runs = new Map<string, D2sRun & { stop?: boolean }>();
+/** Volumes a run of this process is moving now: a second run skips them. */
+const inFlight = new Set<string>();
 
 /**
  * Start a batch in this process: `parallel` volumes at a time (default 2), each
@@ -667,10 +754,17 @@ export function startDriveBatch(opts: { orgs?: string[]; only?: string[]; max?: 
         if (run.stop) return;
         const hooks: Hooks = { parallel: opts.copyParallel, failAt: opts.failAt };
         let o: D2sOutcome;
-        try {
-          o = opts.rollback ? await rollbackDrive(c.id, hooks) : await convertDrive(c.id, hooks);
-        } catch (e: any) {
-          o = { volumeId: c.id, orgId: c.org_id, result: 'failed', step: 'unexpected', detail: e?.message ?? String(e) };
+        if (inFlight.has(c.id)) {
+          o = { volumeId: c.id, orgId: c.org_id, result: 'busy', step: 'check', detail: 'another run is moving it' };
+        } else {
+          inFlight.add(c.id);
+          try {
+            o = opts.rollback ? await rollbackDrive(c.id, hooks) : await convertDrive(c.id, hooks);
+          } catch (e: any) {
+            o = { volumeId: c.id, orgId: c.org_id, result: 'failed', step: 'unexpected', detail: e?.message ?? String(e) };
+          } finally {
+            inFlight.delete(c.id);
+          }
         }
         run.outcomes.push(o);
         run.counts[o.result] = (run.counts[o.result] ?? 0) + 1;
