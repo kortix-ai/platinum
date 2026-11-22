@@ -1,0 +1,96 @@
+// Runners: the binding the host-side runner cache (apps/runner-cache) asks for.
+//
+// The cache runs on each host next to its runner VMs and sees a VM only as the
+// address its requests come from on the sandbox bridge. This answers, for one
+// host, "which runner VM is at this address, and what may it cache": the org
+// it runs for (the tenancy), GitHub's id of the job's repository (the other
+// half of it), and the job's event once its run is known (the write trust
+// gate). Nothing here is asserted by the VM. Every fact is a row the control
+// plane wrote: the sandbox's placement and address, the runner_vms row the
+// controller made at spawn, and the job and run GitHub's webhooks recorded.
+//
+// The answer is the same shape as VmBinding in apps/runner-cache/src/auth.ts.
+
+import { and, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { sandboxes } from '../db/schema';
+import { runnerJobs, runnerRepos, runnerRuns, runnerVms } from './schema';
+
+export type CacheBinding = {
+  sandboxId: string;
+  orgId: string;
+  repoId: number;
+  ownerId: number;
+  repo: string;
+  runnerName: string;
+  enriched: boolean;
+  jobId: number | null;
+  runId: number | null;
+  event: string | null;
+  headRepoId: number | null;
+  sha: string | null;
+  ref: string | null;
+  defaultBranch: string | null;
+};
+
+/** A runner VM can have a job (and so a cache) in these states; not before it boots, not once it is being reaped. */
+const CACHE_STATES = ['booting', 'idle', 'busy'];
+
+/** An IPv4 address as the host saw it (an IPv4-mapped IPv6 one is unwrapped). */
+export function guestIp(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const ip = raw.trim().replace(/^::ffff:/i, '');
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  return m && m.slice(1).every((o) => Number(o) <= 255) ? ip : null;
+}
+
+/**
+ * The runner VM at `ip` on `hostId`, or null: no running sandbox there, more
+ * than one (an address the control plane is not sure of answers nothing), a
+ * sandbox that is not a live runner VM, or a repository whose GitHub ids are
+ * not known yet.
+ */
+export async function cacheBindingFor(hostId: string, ip: string): Promise<CacheBinding | null> {
+  const placed = await db.select({ id: sandboxes.id, orgId: sandboxes.orgId }).from(sandboxes).where(and(
+    eq(sandboxes.hostId, hostId), eq(sandboxes.internalIp, ip), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt),
+  )).limit(2);
+  if (placed.length !== 1) return null;
+  const [vm] = await db.select().from(runnerVms).where(and(
+    eq(runnerVms.sandboxId, placed[0]!.id), eq(runnerVms.orgId, placed[0]!.orgId), inArray(runnerVms.state, CACHE_STATES),
+  )).limit(1);
+  if (!vm) return null;
+
+  // The job the runner took, recorded from GitHub's webhook: by the id the
+  // controller saw, else by the runner's name (unique per VM). An org's runner
+  // takes any of its repositories' jobs, so the job's repository, not the one
+  // the VM was spawned for, is the one it caches for once the job is known.
+  const [job] = await db.select({ id: runnerJobs.id, runId: runnerJobs.runId, repo: runnerJobs.repo, headBranch: runnerJobs.headBranch, headSha: runnerJobs.headSha })
+    .from(runnerJobs).where(and(
+      eq(runnerJobs.orgId, vm.orgId),
+      vm.jobId === null ? eq(runnerJobs.runnerName, vm.runnerName)
+        : or(eq(runnerJobs.id, vm.jobId), eq(runnerJobs.runnerName, vm.runnerName)),
+    ))
+    .orderBy(vm.jobId === null ? desc(runnerJobs.createdAt) : sql`${runnerJobs.id} = ${vm.jobId} DESC`, desc(runnerJobs.createdAt))
+    .limit(1);
+  const repoName = job?.repo ?? vm.repo;
+  const [repo] = await db.select({ repoId: runnerRepos.repoId, ownerId: runnerRepos.ownerId, defaultBranch: runnerRepos.defaultBranch })
+    .from(runnerRepos).where(and(eq(runnerRepos.orgId, vm.orgId), eq(runnerRepos.fullName, repoName))).limit(1);
+  if (!repo || repo.repoId === null || repo.ownerId === null) return null;
+  const [run] = job
+    ? await db.select({ event: runnerRuns.event, headSha: runnerRuns.headSha, prNumber: runnerRuns.prNumber })
+      .from(runnerRuns).where(and(eq(runnerRuns.orgId, vm.orgId), eq(runnerRuns.id, job.runId))).limit(1)
+    : [];
+  const event = run?.event ?? null;
+  const ref = run?.prNumber != null && event?.startsWith('pull_request') ? `refs/pull/${run.prNumber}/merge`
+    : job?.headBranch ? `refs/heads/${job.headBranch}` : null;
+  return {
+    sandboxId: vm.sandboxId, orgId: vm.orgId, repoId: repo.repoId, ownerId: repo.ownerId, repo: repoName, runnerName: vm.runnerName,
+    // The write gate needs the event, which only the run carries.
+    enriched: !!job && !!event,
+    jobId: job?.id ?? null, runId: job?.runId ?? null, event,
+    // Not recorded: every event allowed to write a shared scope runs on the
+    // base repository's own refs (apps/runner-cache/src/scope.ts).
+    headRepoId: null,
+    sha: job?.headSha ?? run?.headSha ?? null, ref, defaultBranch: repo.defaultBranch ?? null,
+  };
+}

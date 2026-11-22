@@ -489,6 +489,13 @@ for H in "${HOSTS[@]}"; do
     # a roll never points it at an edge that did not come up.
     sudo systemctl enable --now platinum-edge-watchdog.timer \
       || echo \"    WARN: platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted\"
+    # The runner cache (apps/runner-cache), only on a host that runs it
+    # (install-runner-cache.sh enabled it): the source just synced, so refresh
+    # its lockfile-pinned deps and its unit and restart it. Never fails the
+    # roll: a runner job without the cache still runs.
+    if sudo systemctl is-enabled --quiet platinum-runner-cache.service 2>/dev/null; then
+      { sudo bash /opt/platinum/infra/scripts/install-runner-cache.sh --refresh 2>&1 || echo 'WARN: runner cache refresh failed (see above)'; } | sed 's/^/    /'
+    fi
 
     # Repair incomplete running-kernel module packages before the first agent
     # restart. The restart installs audit-mode counters with the current binary.
