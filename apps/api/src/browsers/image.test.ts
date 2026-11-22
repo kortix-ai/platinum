@@ -40,11 +40,22 @@ test('the guest starts Chromium as the unprivileged user and nothing of the imag
 test('the supervisor watches CDP on the port clients use and kills a browser that stops answering', () => {
   expect(BROWSER_SUPERVISOR).toContain(`websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/`);
   expect(BROWSER_SUPERVISOR).toContain(`echo '{"id":1,"method":"Browser.getVersion"}' | timeout 5 websocat`);
-  expect(BROWSER_SUPERVISOR).toMatch(/most=12 n=0 soft=1[\s\S]*then most=6 n=0 soft=1; else n=\$\(\(n \+ 1\)\); fi/);
+  expect(BROWSER_SUPERVISOR).toMatch(/most=12 n=0 soft=1[\s\S]*then most=6 n=0 soft=1\n/);
+  // A miss under memory pressure is the guard's, not counted.
+  expect(BROWSER_SUPERVISOR).toContain(`[ "\${p:-0}" -lt 10 ] && n=$((n + 1))`);
   // Chromium still answering on its own port: only the proxy goes, once; else both.
   expect(BROWSER_SUPERVISOR).toContain("curl -sf -m 5 http://127.0.0.1:9222/json/version >/dev/null 2>&1; then");
   expect(BROWSER_SUPERVISOR).toContain("pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'; soft= n=0");
   expect(BROWSER_SUPERVISOR).toContain("pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'; kill -9 $c 2>/dev/null; exit");
+});
+
+test('the watch counts a miss only while memory full pressure is under 10 %', () => {
+  const m = BROWSER_SUPERVISOR.match(/p=\$\(awk '([^']+)' \/proc\/pressure\/memory/);
+  expect(m).not.toBeNull();
+  const psi = (full: string) => `some avg10=60.00 avg60=1.00 avg300=0.00 total=1\nfull avg10=${full} avg60=0.50 avg300=0.00 total=1\n`;
+  for (const [full, want] of [['47.82', '47'], ['9.99', '9'], ['0.00', '0']]) {
+    expect(Bun.spawnSync(['awk', m![1]], { stdin: Buffer.from(psi(full)) }).stdout.toString().trim()).toBe(want);
+  }
 });
 
 test('root never writes through a path the browser user could have redirected', () => {

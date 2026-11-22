@@ -179,6 +179,17 @@ def failure_metric(ctx):
         raise
 
 
+def _record_browser_log(ctx, sid):
+    """The guest supervisor's last lines as the metric `browser_log`, for a failure (best effort)."""
+    with contextlib.suppress(Exception):
+        out = ctx.exec(sid, _BROWSER_LOG, check_rc=False, timeout_ms=15000)[0]
+        ctx.metric("browser_log", out.strip().splitlines()[-6:])
+
+
+# The guest supervisor's own lines (restarts and why), from both halves of the capped app log.
+_BROWSER_LOG = "cat /var/log/pt-app.log.1 /var/log/pt-app.log 2>/dev/null | grep '\\[pt-browser\\]' | tail -6; true"
+
+
 def _lifecycle(ctx):
     code, b, _ = ctx.req("GET", "/v1/browsers?limit=1")
     if code != 200 or not isinstance(b, dict) or not isinstance(b.get("rows"), list):
@@ -504,7 +515,7 @@ _PROXY_PID = ("for d in /proc/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = node
 @check("browsers.survive", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_survive(ctx):
     """A browser comes back by itself after its Chromium is killed."""
-    with browsers_on(ctx):
+    with browsers_on(ctx), failure_metric(ctx):
         _survive(ctx)
 
 
@@ -543,6 +554,9 @@ def _survive(ctx):
             raise Fail(f"cdp-url after the restart -> {code}: {str(c)[:160]}")
         if _resolves(url) and "Chrome" not in _cdp_version(url):
             raise Fail("CDP does not answer through the URL after the restart")
+    except Fail:
+        _record_browser_log(ctx, sid)
+        raise
     finally:
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:
@@ -857,7 +871,7 @@ def _mem_verdict(before, after, renderers, acts, kills, log, kernel_before=()):
 def browsers_memory_pressure(ctx):
     """Memory-heavy tabs past what the guest holds: one tab's renderer dies, the browser
     process, the server and the CDP connection stay, and the browser answers again."""
-    with browsers_on(ctx):
+    with browsers_on(ctx), failure_metric(ctx):
         _memory_pressure(ctx)
 
 
@@ -942,6 +956,9 @@ def _memory_pressure(ctx):
         code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
         if code != 200 or not isinstance(b, dict) or b.get("status") != "running":
             raise Fail(f"after the tab died the browser reads {code} {str(b)[:160]}, want running")
+    except Fail:
+        _record_browser_log(ctx, sid)
+        raise
     finally:
         if cdp:
             cdp.close()

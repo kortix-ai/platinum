@@ -121,6 +121,9 @@ const WATCH_MISSES = 6;
 /** Misses in a row before the first answer: a Chromium starts in about a second, so one that has
  *  not answered for about a minute is wedged (a stop in its first seconds), not booting. */
 const WATCH_MISSES_UNSEEN = 12;
+/** Memory "full" pressure (avg10, %) at or over which a miss is not counted: a browser stalled for
+ *  memory is the memory guard's (pt-guard), which takes its heaviest tab and leaves the session. */
+const WATCH_HOLD_MEM_FULL = 10;
 const LOG_CAP_BYTES = 16 * 1024 * 1024;
 /** A simple command, never a shell function, so `$!` of a backgrounded Chromium is Chromium's own pid. */
 const AS_BROWSER = `HOME=${HOME_DIR} setpriv --reuid=kernel --regid=kernel --init-groups --`;
@@ -158,8 +161,10 @@ fi`;
  * the proxy is restarted and the tabs stay; if the misses go on after that, or Chromium does not
  * answer either, both are killed and restart as on an exit. Chromium answers Browser.getVersion
  * on its browser target while a page is busy (a 45 s full-page capture answered every probe within
- * 3.2 s), so only a browser that stopped answering is restarted. The loops are `sh`, which the
- * guard never picks.
+ * 3.2 s), so only a browser that stopped answering is restarted. A miss while memory "full"
+ * pressure is at WATCH_HOLD_MEM_FULL or over is not counted: the memory guard acts on that (it
+ * kills the heaviest tab), and a restart would close every client's connection and every tab.
+ * The loops are `sh`, which the guard never picks.
  *
  * Root writes only into paths the browser user cannot have redirected: the run directory is made
  * afresh, a symlink put where the profile goes is removed, and ownership is set with `chown -h`.
@@ -191,7 +196,10 @@ while :; do
   (most=${WATCH_MISSES_UNSEEN} n=0 soft=1
   while kill -0 $c 2>/dev/null; do
     sleep ${WATCH_EVERY_S} &
-    if echo '{"id":1,"method":"Browser.getVersion"}' | timeout ${WATCH_ANSWER_S} websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then most=${WATCH_MISSES} n=0 soft=1; else n=$((n + 1)); fi
+    if echo '{"id":1,"method":"Browser.getVersion"}' | timeout ${WATCH_ANSWER_S} websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then most=${WATCH_MISSES} n=0 soft=1
+    else p=$(awk '/^full/{split($2,a,"="); print int(a[2])}' /proc/pressure/memory 2>/dev/null)
+      [ "\${p:-0}" -lt ${WATCH_HOLD_MEM_FULL} ] && n=$((n + 1))
+    fi
     if [ $n -ge $most ]; then
       if [ -n "$soft" ] && curl -sf -m ${WATCH_ANSWER_S} http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1; then
         echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row and Chromium does; restarting the CDP proxy"
