@@ -14,7 +14,8 @@
 //	GET    /v1/volumes/{vol}/stat?path&at
 //	GET    /v1/volumes/{vol}/read?path&at&off&len      the bytes
 //	PUT    /v1/volumes/{vol}/file?path&if&mtime_ms&mode&mkdirs   body = bytes
-//	POST   /v1/volumes/{vol}/mkdir?path
+//	POST   /v1/volumes/{vol}/mkdir?path&mode&mtime_ms
+//	POST   /v1/volumes/{vol}/symlink?path&target&mtime_ms   (replaces a link there)
 //	POST   /v1/volumes/{vol}/move?src&dst&overwrite
 //	DELETE /v1/volumes/{vol}/file?path&recursive
 //	GET    /v1/volumes/{vol}/usage, PUT …/quota, POST /v1/usage (usage.go)
@@ -326,6 +327,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("PUT /v1/volumes/{vol}/file", a.auth(a.hPut, true))
 	mux.HandleFunc("POST /v1/volumes/{vol}/mkdir", a.auth(a.hMkdir, true))
 	mux.HandleFunc("POST /v1/volumes/{vol}/move", a.auth(a.hMove, true))
+	mux.HandleFunc("POST /v1/volumes/{vol}/symlink", a.auth(a.hSymlink, true))
 	mux.HandleFunc("DELETE /v1/volumes/{vol}/file", a.auth(a.hRemove, true))
 	mux.HandleFunc("GET /v1/volumes/{vol}/usage", a.auth(a.hUsage, false))
 	mux.HandleFunc("PUT /v1/volumes/{vol}/quota", a.auth(a.hQuota, true))
@@ -555,19 +557,9 @@ func (a *API) hPut(w http.ResponseWriter, r *http.Request) {
 		fail(w, aerr(400, "bad_request", `if must be "absent" or a fingerprint`))
 		return
 	}
-	if v := r.URL.Query().Get("mtime_ms"); v != "" {
-		if o.MtimeMs, err = strconv.ParseInt(v, 10, 64); err != nil || o.MtimeMs <= 0 {
-			fail(w, aerr(400, "bad_request", "mtime_ms must be a positive integer"))
-			return
-		}
-	}
-	if v := r.URL.Query().Get("mode"); v != "" {
-		m, err := strconv.ParseUint(v, 8, 32)
-		if err != nil || m > 0o7777 {
-			fail(w, aerr(400, "bad_request", "mode must be octal permission bits"))
-			return
-		}
-		o.Mode = uint32(m)
+	if o.MtimeMs, o.Mode, err = attrQuery(r); err != nil {
+		fail(w, err)
+		return
 	}
 	e, err := a.put(r.PathValue("vol"), parts, r.Body, o)
 	if err != nil {
@@ -603,12 +595,53 @@ func (a *API) hMkdir(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	e, err := a.mkdir(r.PathValue("vol"), parts)
+	var o dirAttrs
+	if o.MtimeMs, o.Mode, err = attrQuery(r); err != nil {
+		fail(w, err)
+		return
+	}
+	e, err := a.mkdir(r.PathValue("vol"), parts, o)
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	a.answer(w, r, 201, e)
+}
+
+func (a *API) hSymlink(w http.ResponseWriter, r *http.Request) {
+	parts, err := split(r.URL.Query().Get("path"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	mtime, _, err := attrQuery(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	e, err := a.symlink(r.PathValue("vol"), parts, r.URL.Query().Get("target"), mtime)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	a.answer(w, r, 201, e)
+}
+
+// attrQuery reads the optional mtime_ms (unix ms) and mode (octal permission bits).
+func attrQuery(r *http.Request) (mtimeMs int64, mode uint32, err error) {
+	if v := r.URL.Query().Get("mtime_ms"); v != "" {
+		if mtimeMs, err = strconv.ParseInt(v, 10, 64); err != nil || mtimeMs <= 0 {
+			return 0, 0, aerr(400, "bad_request", "mtime_ms must be a positive integer")
+		}
+	}
+	if v := r.URL.Query().Get("mode"); v != "" {
+		m, err := strconv.ParseUint(v, 8, 32)
+		if err != nil || m > 0o7777 {
+			return 0, 0, aerr(400, "bad_request", "mode must be octal permission bits")
+		}
+		mode = uint32(m)
+	}
+	return mtimeMs, mode, nil
 }
 
 func (a *API) hMove(w http.ResponseWriter, r *http.Request) {

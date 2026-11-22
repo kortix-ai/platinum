@@ -386,3 +386,38 @@ func TestMoveMakesDestinationFolders(t *testing.T) {
 		t.Fatalf("move of a missing file: %d %s", x.status, x.body)
 	}
 }
+
+// A converter's tree: links (made, kept, replaced) and a folder's own mode
+// and mtime, set after its children.
+func TestSymlinkAndFolderAttrs(t *testing.T) {
+	r := newRig(t)
+	link := func(path, target string) resp {
+		return r.do("POST", "va", "symlink", url.Values{"path": {path}, "target": {target}, "mtime_ms": {"1700000000123"}}, nil)
+	}
+	if x := link("/d/l", "../t"); x.status != 201 {
+		t.Fatalf("symlink: %d %s", x.status, x.body)
+	}
+	if x := link("/d/l", "../t"); x.status != 201 {
+		t.Fatalf("the same link again: %d %s", x.status, x.body)
+	}
+	if x := link("/d/l", "other"); x.status != 201 {
+		t.Fatalf("a link replaced: %d %s", x.status, x.body)
+	}
+	r.put("va", "/d/f", []byte("x"), nil)
+	if x := link("/d/f", "t"); x.status != 409 {
+		t.Fatalf("a link over a file: %d", x.status)
+	}
+	if x := link("/d/e", ""); x.status != 400 {
+		t.Fatalf("an empty target: %d", x.status)
+	}
+	if x := r.do("POST", "va", "mkdir", url.Values{"path": {"/d"}, "mode": {"700"}, "mtime_ms": {"1600000000000"}}, nil); x.status != 201 {
+		t.Fatalf("mkdir with attrs: %d %s", x.status, x.body)
+	}
+	es := entries(t, r.do("GET", "va", "list", url.Values{"path": {"/"}, "recursive": {"1"}}, nil).json(t))
+	if l := es["/d/l"]; l["type"] != "symlink" || l["symlink_target"] != "other" || int64(l["mtime"].(float64)) != 1700000000123 {
+		t.Fatalf("the link: %v", l)
+	}
+	if d := es["/d"]; int64(d["mode"].(float64))&0o7777 != 0o700 || int64(d["mtime"].(float64)) != 1600000000000 {
+		t.Fatalf("the folder: %v", d)
+	}
+}
