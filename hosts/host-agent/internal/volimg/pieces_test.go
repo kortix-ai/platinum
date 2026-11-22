@@ -56,7 +56,7 @@ func TestLoadFilePieces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fp, err := LoadFilePieces(ctx, st, "o", m, x, "f")
+	fp, err := LoadFilePieces(ctx, st, "o", m, x, nil, "f")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -31,7 +31,7 @@ var ErrWholeBlock = errors.New("volimg: a block of the file is stored whole, not
 
 // LoadFilePieces maps file path of the commit (image map m, index x) to its
 // pieces: its extents to image blocks, each block to its recipe's spans.
-func LoadFilePieces(ctx context.Context, st ChunkStore, org string, m *ImageMap, x *Index, path string) (*FilePieces, error) {
+func LoadFilePieces(ctx context.Context, st ChunkStore, org string, m *ImageMap, x *Index, guard *Ext4Guard, path string) (*FilePieces, error) {
 	e, ok, err := x.Lookup(ctx, path)
 	if err != nil {
 		return nil, err
@@ -41,6 +41,11 @@ func LoadFilePieces(ctx context.Context, st ChunkStore, org string, m *ImageMap,
 	}
 	if e.Type != TypeFile {
 		return nil, fmt.Errorf("volimg: %s is not a file", path)
+	}
+	// The extents answer for the file's bytes only where the ext4 guard says
+	// they may: a file kept inside its inode, or encrypted, is refused here.
+	if err := guard.Content(e); err != nil {
+		return nil, fmt.Errorf("volimg: %s: %w", path, err)
 	}
 	out := &FilePieces{Size: int64(e.Size)}
 	idx := map[SHA]int{}

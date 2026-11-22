@@ -110,9 +110,13 @@ func main() {
 			log.Fatalf("walk: %v", err)
 		}
 	}
+	guard, err := volimg.ImageGuard(ctx, st, *org, m)
+	if err != nil {
+		log.Fatalf("ext4 guard: %v", err)
+	}
 	enc := json.NewEncoder(os.Stdout)
 	for _, p := range paths {
-		fp, err := volimg.LoadFilePieces(ctx, st, *org, m, x, p)
+		fp, err := volimg.LoadFilePieces(ctx, st, *org, m, x, guard, p)
 		if err != nil {
 			log.Fatalf("%s: %v", p, err)
 		}
