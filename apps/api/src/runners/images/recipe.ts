@@ -364,9 +364,12 @@ export function recipe(image: string): Recipe {
   // user, so jobs skip the download with no workflow change.
   const asRunnerHome = 'sudo -u runner -H env HOME=/home/runner';
   const pwBrowsers = [PLAYWRIGHT, ...T.playwrightBrowsers];
+  // Playwright gives a download 30 s to answer, and a build host whose
+  // resolver is slow from the build slice (5 s per lookup on a rig host, two
+  // lookups per redirect) runs it out on every try; curl and apt get through.
   run(
     'cd /tmp',
-    ...pwBrowsers.map((v) => `${asRunnerHome} npm_config_cache=/tmp/pw-npm npx -y playwright@${v} install chromium`),
+    ...pwBrowsers.map((v) => `${asRunnerHome} npm_config_cache=/tmp/pw-npm PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000 npx -y playwright@${v} install chromium`),
     'rm -rf /tmp/pw-npm',
     'du -sh /home/runner/.cache/ms-playwright',
   );
