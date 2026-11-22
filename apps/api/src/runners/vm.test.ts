@@ -1,8 +1,18 @@
 // The demand arithmetic: how many runner VMs a pass starts, within the org's
-// cap and the process's spawn cap, oldest waiting job first.
+// cap and the process's spawn cap, oldest waiting job first. And the one
+// verdict a debug hold changes.
 
 import { test, expect } from 'bun:test';
-import { planSpawns, surplusOf, type Demand } from './vm';
+import { MAX_VM_MS, planSpawns, surplusOf, verdict, type Demand } from './vm';
+
+test('a held VM outlives its finished job, not the age backstop', () => {
+  const v = { state: 'busy' as const, createdAt: 0, readyAt: 1, busyAt: 2, sandbox: 'running', jobStatus: 'completed', spawning: false };
+  expect(verdict(v, 10)).toBe('job finished');
+  expect(verdict({ ...v, held: true }, 10)).toBeNull();
+  expect(verdict({ ...v, held: true, busyAt: MAX_VM_MS - 10 }, MAX_VM_MS + 1)).toBe('outlived VM age limit');
+  // A held VM whose sandbox died still goes.
+  expect(verdict({ ...v, held: true, sandbox: 'stopped' }, 10)).toBe('sandbox stopped');
+});
 
 const d = (pool: string, queued: number, unbound: number, oldestQueuedAt: number, label = 'platinum-2vcpu-ubuntu-2404'): Demand =>
   ({ pool, label, queued, unbound, oldestQueuedAt });

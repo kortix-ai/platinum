@@ -26,11 +26,14 @@
 //               an idle VM in a pool with jobs waiting past QUEUE_LAG_MS is
 //               asked about at GitHub, and is busy if GitHub says so; idle
 //               VMs beyond their pool's queued jobs are surplus (a job
-//               cancelled before pickup, or a repository switched off)
+//               cancelled before pickup, or a repository switched off); a
+//               failed job's VM on a repository with a debug hold is kept
+//               until the hold ends (runners/debugShell.ts)
 //   3. reap     what was judged, and finish reaps an earlier pass left
 //   4. sweep    sandboxes carrying one of our runner names that are not the
 //               live sandbox of its row (a create that answered after its
-//               spawn gave up)
+//               spawn gave up), and the sticky disk copies of VMs now gone
+//               (runners/sticky.ts settleSticky)
 //   5. demand   queued jobs per (repo, label) against VMs that can still take
 //               one, within the org's cap and the process's spawn cap; a label
 //               the org cannot run is recorded once per job instead
@@ -39,6 +42,8 @@
 // registration it makes is named by a row before it exists:
 //
 //   row (creating, a placeholder sandbox id, the runner's name fixed)
+//   → the repository's sticky disk forked for it, if it has one (a lease;
+//     a create that refuses the disk is made once more without it)
 //   → sandbox create → the row takes the real sandbox id (booting)
 //   → at once: wait for running (running_at) and mint the JIT config
 //     (gh_runner_id) → start run-job.sh, its stdin the config (idle, ready_at)
@@ -72,6 +77,9 @@ import {
   cooldownMs, endState, isPendingId, pendingId, planSpawns, runnerExit, sourcesOf, surplusOf, verdict, type Demand, type VmState,
 } from './vm';
 import { onRunnerWake } from './wake';
+import { bindLease, dropLease, leaseFor, settleSticky, type Lease } from './sticky';
+import { stickyVolumes } from './stickyVolumes';
+import { held, holdUntil } from './debugShell';
 
 /** How often a pass covers every org. */
 export const PASS_MS = 10_000;
@@ -88,8 +96,11 @@ const IO_CONCURRENCY = 8;
 const BATCH = 200;
 
 type Vm = typeof runnerVms.$inferSelect;
-/** A repository of the org: the installation that grants it, and the scope its runners register in. */
-type Repo = { fullName: string; installationId: number | null; enabled: boolean; scope: RunnerScope };
+/**
+ * A repository of the org: the installation that grants it, the scope its
+ * runners register in, and its sticky disk and debug hold settings.
+ */
+type Repo = { fullName: string; installationId: number | null; enabled: boolean; scope: RunnerScope; stickyDisk: boolean; debugHoldMinutes: number };
 
 // ── in-process state ───────────────────────────────────────────────────────
 // None of it is truth; all of it is bounded. A fresh process (or a new
@@ -108,7 +119,7 @@ const keyOf = (orgId: string, repo: string, label: string) => `${orgId}|${repo}|
 const poolOf = (scope: RunnerScope, label: string) => `${scopeKey(scope)}|${label}`;
 /** Where a VM's runner is registered: its repository's installation and scope (a repository gone from the org: personal scope, no installation). */
 const placeOf = (vm: Vm, repos: Map<string, Repo>) =>
-  repos.get(vm.repo) ?? { fullName: vm.repo, installationId: null, enabled: false, scope: runnerScope(vm.repo, 'User') };
+  repos.get(vm.repo) ?? { fullName: vm.repo, installationId: null, enabled: false, scope: runnerScope(vm.repo, 'User'), stickyDisk: false, debugHoldMinutes: 0 };
 
 let isLeader: () => boolean = () => false;
 const leading = () => isLeader();
@@ -282,14 +293,27 @@ async function spawn(row: Vm, l: Label, templateId: string, repo: Repo): Promise
   let step = 'create';
   let attempts = 1;
   let sandboxId: string | null = null;
+  let lease: Lease | null = null;
   try {
     stillLeader();
-    const res = await sbx(vm.orgId, 'POST', '/', sandboxSpec(templateId, l, vm.runnerName, vm.repo, runnerPool(vm.orgId)), CREATE_TIMEOUT_MS);
+    // The repository's sticky disk, as this VM's own fork (null: none, or none now).
+    lease = await leaseFor(vm.orgId, vm.repo, vm.runnerName, stickyVolumes);
+    const create = (vols: Lease['volumes'] | null) =>
+      sbx(vm.orgId, 'POST', '/', sandboxSpec(templateId, l, vm.runnerName, vm.repo, runnerPool(vm.orgId), vols), CREATE_TIMEOUT_MS);
+    let res = await create(lease?.volumes ?? null);
+    if (lease && refusedTheDisk(res)) {
+      // The job gets a runner whatever happens to its disk: once more, without it.
+      console.warn(`[runners] ${vm.runnerName}: the create refused the sticky disk (${answerOf(res)}); starting it without one`);
+      await dropLease(vm.orgId, lease.leaseId, `the sandbox create refused the disk: ${answerOf(res)}`);
+      lease = null;
+      res = await create(null);
+    }
     sandboxId = typeof res.body?.id === 'string' ? res.body.id : null;
     if (res.status >= 400 || !sandboxId) throw new Error(`the sandbox create answered ${answerOf(res)}`);
     if (!await move(vm.sandboxId, 'booting', { sandboxId })) throw new Error('the runner was reaped while its sandbox was being made');
     vm = { ...vm, sandboxId, state: 'booting' };
     const id = sandboxId;
+    if (lease) await bindLease(vm.orgId, lease.leaseId, id);
 
     // The sandbox boots while the runner is registered: the JIT runner stays
     // offline (so GitHub gives it no job) until run-job.sh starts it.
@@ -333,8 +357,14 @@ async function spawn(row: Vm, l: Label, templateId: string, repo: Repo): Promise
   } catch (e) {
     const reason = `${step}: ${String((e as Error)?.message ?? e).slice(0, 300)}`;
     await failSpawn(vm, sandboxId, attempts, reason, repo).catch((err) => console.warn(`[runners] spawn cleanup ${vm.runnerName}: ${err?.message ?? err}`));
+    // The fork goes now rather than at the lease's stale timeout (the sweep deletes it once unmounted).
+    if (lease) await dropLease(vm.orgId, lease.leaseId, `spawn failed: ${reason}`).catch((err) => console.warn(`[runners] dropping the sticky disk lease of ${vm.runnerName}: ${err?.message ?? err}`));
   }
 }
+
+/** Sandbox create refusals that a create asking for a volume can get and one without it may not: a volume code, or no capacity. */
+const DISK_REFUSALS = new Set(['template_lacks_volume_support', 'quota_exceeded']);
+const refusedTheDisk = (r: { status: number; body: any }) => r.status === 503 || (r.status >= 400 && DISK_REFUSALS.has(r.body?.code));
 
 /** Record the failure, cool the (repo, label) down, and reap whatever the spawn made. */
 async function failSpawn(vm: Vm, sandboxId: string | null, attempts: number, reason: string, repo: Repo): Promise<void> {
@@ -360,12 +390,17 @@ async function orgRepos(orgId: string): Promise<Map<string, Repo>> {
   const rows = await db.select({
     fullName: runnerRepos.fullName, installationId: runnerRepos.installationId, enabled: runnerRepos.enabled,
     ownerType: runnerRepos.ownerType, suspendedAt: runnerInstallations.suspendedAt,
+    stickyDisk: runnerRepos.stickyDisk, debugHoldMinutes: runnerRepos.debugHoldMinutes,
   })
     .from(runnerRepos).leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
     .where(eq(runnerRepos.orgId, orgId));
   return new Map(rows.map((r) => [r.fullName, {
     fullName: r.fullName, installationId: r.installationId, enabled: r.enabled && r.installationId !== null && !r.suspendedAt,
-    scope: runnerScope(r.fullName, r.ownerType),
+    // A repository with a sticky disk registers its runners at itself even in
+    // an organization: an organization's runner takes any of its repositories'
+    // jobs, and another repository's job must not run with this one's disk.
+    scope: runnerScope(r.fullName, r.stickyDisk ? 'User' : r.ownerType),
+    stickyDisk: r.stickyDisk, debugHoldMinutes: r.debugHoldMinutes,
   }]));
 }
 
@@ -449,7 +484,10 @@ async function eachLimit<T>(items: T[], limit: number, fn: (t: T) => Promise<unk
 async function passOrg(orgId: string, templatesReady: Map<string, string>, now: number): Promise<void> {
   const repos = await orgRepos(orgId);
   await bindJobs(orgId);
-  const rows = await db.select({ vm: runnerVms, sandbox: sandboxes.state, sandboxDeleted: sandboxes.deletedAt, job: runnerJobs.status })
+  const rows = await db.select({
+    vm: runnerVms, sandbox: sandboxes.state, sandboxDeleted: sandboxes.deletedAt,
+    job: runnerJobs.status, jobRepo: runnerJobs.repo, conclusion: runnerJobs.conclusion, completedAt: runnerJobs.completedAt,
+  })
     .from(runnerVms)
     .leftJoin(sandboxes, eq(sandboxes.id, runnerVms.sandboxId))
     .leftJoin(runnerJobs, and(eq(runnerJobs.orgId, runnerVms.orgId), eq(runnerJobs.id, runnerVms.jobId)))
@@ -482,6 +520,18 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   };
 
   // 2. judge
+  // A failed job's VM on a repository with a debug hold is kept until its
+  // end plus the hold (runners/debugShell.ts), once: a hold released (now) is
+  // not taken again.
+  for (const r of rows) {
+    if (r.vm.state !== 'busy' || r.job !== 'completed' || r.vm.holdUntil !== null) continue;
+    const minutes = repos.get(r.jobRepo ?? r.vm.repo)?.debugHoldMinutes ?? 0;
+    const until = holdUntil({ conclusion: r.conclusion, completedAt: r.completedAt }, minutes);
+    if (!until) continue;
+    const [w] = await db.update(runnerVms).set({ holdUntil: until, heldAt: new Date() })
+      .where(and(eq(runnerVms.sandboxId, r.vm.sandboxId), isNull(runnerVms.holdUntil))).returning({ holdUntil: runnerVms.holdUntil });
+    r.vm = { ...r.vm, holdUntil: w?.holdUntil ?? until };
+  }
   const doomed = new Map<string, { vm: Vm; reason: string }>();
   const leftover: Vm[] = [];
   for (const r of rows) {
@@ -490,7 +540,7 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
     const why = verdict({
       state: vm.state as VmState, createdAt: vm.createdAt.getTime(), readyAt: vm.readyAt?.getTime() ?? null,
       busyAt: vm.busyAt?.getTime() ?? null, sandbox: r.sandbox && !r.sandboxDeleted ? r.sandbox : null,
-      jobStatus: r.job, spawning: spawning.has(vm.runnerName),
+      jobStatus: r.job, spawning: spawning.has(vm.runnerName), held: held(vm, now),
     }, now);
     if (why) doomed.set(vm.sandboxId, { vm, reason: why });
   }
@@ -532,8 +582,9 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   await eachLimit([...doomed.values()], IO_CONCURRENCY, async ({ vm, reason }) => { if (await reap(vm, reason, repos)) gone++; });
   await eachLimit(leftover.filter((vm) => !reapingHere.has(vm.sandboxId)), IO_CONCURRENCY, async (vm) => { if (await finishReap(vm, repos)) gone++; });
 
-  // 4. sweep
+  // 4. sweep: orphan sandboxes, and the sticky disk copies of VMs now gone
   await sweepOrphans(orgId);
+  await settleSticky(orgId, stickyVolumes).catch((e: any) => console.warn(`[runners] sticky disks of ${orgId}: ${e?.message ?? e}`));
 
   // 5. demand
   if (!leading()) return;

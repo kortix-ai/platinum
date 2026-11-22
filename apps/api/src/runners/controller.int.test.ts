@@ -23,6 +23,7 @@ type Call = { method: string; path: string; body?: any };
 const calls: Call[] = [];
 const stdin = new Map<string, string>();                  // sandbox id → what run-job.sh was fed
 let refuseStdin = false;
+let refuseDisk = false;                                    // a create that asks for a volume answers 409 template_lacks_volume_support
 const exited = new Set<string>();                          // sandbox ids whose run-job.sh has exited 0
 
 mock.module('../compat/core/dispatch', () => ({
@@ -31,6 +32,7 @@ mock.module('../compat/core/dispatch', () => ({
     calls.push({ method, path, body });
     const id = path.split('/')[1] ?? '';
     if (method === 'POST' && path === '/') {
+      if (refuseDisk && body.volumes) return { status: 409, body: { error: 'no volumes on this template', code: 'template_lacks_volume_support' } };
       const sid = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: 'running' });
       await pg`UPDATE sandboxes SET metadata = ${pg.json(body.metadata)} WHERE id = ${sid}`;
       return { status: 201, body: { id: sid, state: 'provisioning' } };
@@ -47,6 +49,18 @@ mock.module('../compat/core/dispatch', () => ({
     }
     if (method === 'GET' && path === `/${id}/processes`) return { status: 200, body: { procs: [{ cmd: [RUN_JOB], running: !exited.has(id), exit_code: 0 }] } };
     return { status: 404, body: { error: 'not faked', code: 'not_found' } };
+  },
+}));
+
+// ── the volume layer behind sticky disks ──────────────────────────────────
+const volOps: string[] = [];
+let nextVol = 0;
+mock.module('./stickyVolumes', () => ({
+  stickyVolumes: {
+    async create(_org: string, name: string) { volOps.push(`create ${name}`); return { id: `fv_${++nextVol}` }; },
+    async fork(_org: string, src: string, name: string) { volOps.push(`fork ${src} ${name}`); return { id: `fv_${++nextVol}` }; },
+    async remove(_org: string, id: string) { volOps.push(`remove ${id}`); return 'gone' as const; },
+    async mounted() { return false; },
   },
 }));
 
@@ -154,14 +168,17 @@ beforeEach(async () => {
   await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
   await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE org_id = ${org} AND deleted_at IS NULL`;
   await seedRepos();
+  await pg`DELETE FROM runner_sticky_leases WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_sticky_disks WHERE org_id = ${org}`;
   calls.length = 0; stdin.clear(); registered.clear(); busyAtGitHub.clear(); exited.clear(); refuseStdin = false;
+  refuseDisk = false; volOps.length = 0;
 });
 afterAll(async () => {
   globalThis.fetch = realFetch;
   if (!DB_READY) return;
   await spawnsSettled();
   await configure(false);
-  for (const t of ['runner_spawn_failures', 'runner_vms', 'runner_jobs', 'runner_repos', 'runner_installations']) {
+  for (const t of ['runner_sticky_leases', 'runner_sticky_disks', 'runner_spawn_failures', 'runner_vms', 'runner_jobs', 'runner_repos', 'runner_installations']) {
     await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [org]);
   }
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
@@ -457,4 +474,101 @@ dbTest('every finished pass records passed_at in region_state, and a failed one 
   const after = await beat();
   expect(Date.parse(after.passed_at)).toBeGreaterThan(Date.parse(failed.error_at));
   expect(after.error_at).toBe(failed.error_at);
+}, 30_000);
+
+// ── sticky disks and the debug hold ────────────────────────────────────────
+
+const leases = () => pg`SELECT * FROM runner_sticky_leases WHERE org_id = ${org} ORDER BY created_at`;
+const sticky = (repo = 'acme/api') => pg`UPDATE runner_repos SET sticky_disk = true, private = true WHERE org_id = ${org} AND full_name = ${repo}`;
+const finish = (id: number, runner: string, conclusion: string) =>
+  pg`UPDATE runner_jobs SET status = 'completed', conclusion = ${conclusion}, runner_name = ${runner}, completed_at = now() WHERE org_id = ${org} AND id = ${id}`;
+
+dbTest('a repository with a sticky disk: its VM mounts its own fork, registers at the repository, and a successful job promotes the fork', async () => {
+  await seedRepos('Organization');
+  await sticky();
+  const [job] = await queue();
+  await pass();
+  const [vm] = await vms();
+  expect(vm.state).toBe('idle');
+  const [lease] = await leases();
+  expect(lease).toMatchObject({ repo: 'acme/api', runner_name: vm.runner_name, state: 'leased', sandbox_id: vm.sandbox_id });
+  // The create asked for the fork, optional, at the sticky mount.
+  const create = calls.find((c) => c.method === 'POST' && c.path === '/')!;
+  expect(create.body.volumes).toEqual({ '/mnt/sticky': { volume: lease.volume_id, required: false } });
+  // An organization's repository, but registered at the repository: no other repository's job gets this disk.
+  expect([...registered.values()]).toEqual([{ name: vm.runner_name, at: 'repos/acme/api' }]);
+
+  await setJob(job!, 'in_progress', vm.runner_name);
+  await pass();
+  await finish(job!, vm.runner_name, 'success');
+  await pass();
+  expect((await vms())[0]).toMatchObject({ state: 'done', reason: 'job finished' });
+  // The pass's sweep found the VM gone and the fork unmounted: it is the disk's next version.
+  expect((await leases())[0]).toMatchObject({ state: 'current', job_id: String(job) });
+  const [disk] = await pg`SELECT volume_id, generation FROM runner_sticky_disks WHERE org_id = ${org}`;
+  expect(disk).toMatchObject({ volume_id: lease.volume_id, generation: 1 });
+}, 30_000);
+
+dbTest('a create that refuses the disk is tried once more without it, and the fork is dropped', async () => {
+  await sticky();
+  refuseDisk = true;
+  await queue();
+  await pass();
+  const creates = calls.filter((c) => c.method === 'POST' && c.path === '/');
+  expect(creates.length).toBe(2);
+  expect(creates[0]!.body.volumes).toBeDefined();
+  expect(creates[1]!.body).not.toHaveProperty('volumes');
+  expect((await vms()).map((r: any) => r.state)).toEqual(['idle']);
+  expect((await pg`SELECT count(*)::int AS n FROM runner_spawn_failures WHERE org_id = ${org}`)[0].n).toBe(0);
+  const [lease] = await leases();
+  expect(lease.state).toBe('discarding');
+  expect(lease.reason).toContain('template_lacks_volume_support');
+  // The next pass's sweep deletes it.
+  await pass();
+  expect((await leases())[0].state).toBe('discarded');
+  expect(volOps).toContain(`remove ${lease.volume_id}`);
+}, 30_000);
+
+dbTest('a spawn that fails drops its fork', async () => {
+  await sticky();
+  refuseStdin = true;
+  await queue();
+  await pass();
+  expect((await vms())[0].state).toBe('failed');
+  const [lease] = await leases();
+  expect(lease.reason).toContain('spawn failed: start');
+  expect(['discarding', 'discarded']).toContain(lease.state);
+  await pass();
+  expect((await leases())[0].state).toBe('discarded');
+}, 30_000);
+
+dbTest('a failed job on a repository with a debug hold keeps its VM until the hold ends, once', async () => {
+  await pg`UPDATE runner_repos SET debug_hold_minutes = 10 WHERE org_id = ${org} AND full_name = 'acme/api'`;
+  const [job, ok] = await queue(2);
+  await pass();
+  const [a, b] = await vms();
+  await setJob(job!, 'in_progress', a.runner_name);
+  await setJob(ok!, 'in_progress', b.runner_name);
+  await pass();
+  await finish(job!, a.runner_name, 'failure');
+  await finish(ok!, b.runner_name, 'success');
+  await pass();
+  const byName = async () => Object.fromEntries((await vms()).map((r: any) => [r.runner_name, r]));
+  let rows = await byName();
+  // The failed job's VM stays, held until its end plus 10 minutes; the successful one goes.
+  expect(rows[a.runner_name]).toMatchObject({ state: 'busy' });
+  const [{ completed_at }] = await pg`SELECT completed_at FROM runner_jobs WHERE org_id = ${org} AND id = ${job!}`;
+  expect(rows[a.runner_name].hold_until.getTime()).toBe(completed_at.getTime() + 10 * 60_000);
+  expect(rows[a.runner_name].held_at).toBeInstanceOf(Date);
+  expect((await sandboxRow(a.sandbox_id)).deleted_at).toBeNull();
+  expect(rows[b.runner_name]).toMatchObject({ state: 'done', hold_until: null });
+  await pass();
+  expect((await byName())[a.runner_name].state).toBe('busy');
+
+  // Released (hold_until set to now, as the dashboard does): the next pass reaps it, and does not hold it again.
+  await pg`UPDATE runner_vms SET hold_until = now() WHERE sandbox_id = ${a.sandbox_id}`;
+  await pass();
+  rows = await byName();
+  expect(rows[a.runner_name]).toMatchObject({ state: 'done', reason: 'job finished' });
+  expect((await sandboxRow(a.sandbox_id)).deleted_at).toBeInstanceOf(Date);
 }, 30_000);

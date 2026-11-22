@@ -86,6 +86,8 @@ export type VmView = {
   jobStatus: string | null;
   /** A spawn in this process is still working on it: the spawn, not the pass, decides its fate. */
   spawning: boolean;
+  /** A debug hold keeps it past its job's end (runners/debugShell.ts held). */
+  held?: boolean;
 };
 
 const DEAD_SANDBOX = new Set(['failed-start', 'stopped', 'stopping', 'archived', 'archiving']);
@@ -104,7 +106,8 @@ export function verdict(v: VmView, now: number): string | null {
     if (v.sandbox === null) return 'sandbox gone';
     if (DEAD_SANDBOX.has(v.sandbox)) return `sandbox ${v.sandbox}`;
   }
-  if (v.state === 'busy' && v.jobStatus === 'completed') return 'job finished';
+  // A held VM stays for its debug shell; the age backstop below still applies.
+  if (v.state === 'busy' && v.jobStatus === 'completed' && !v.held) return 'job finished';
   if (v.state === 'busy' && now - (v.busyAt ?? now) > MAX_JOB_MS) return 'exceeded job time limit';
   if (now - v.createdAt > MAX_VM_MS) return 'outlived VM age limit';
   if (v.state === 'idle' && now - (v.readyAt ?? now) > IDLE_TTL_MS) return 'idle past TTL';

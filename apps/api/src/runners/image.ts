@@ -35,8 +35,10 @@ export const RUNNER_NAME_KEY = 'runner_name';
  * away after its job), no wake on a preview request. The one-day delete is a
  * backstop for a controller that is gone for good. `pool` (runnerPool) is
  * asked for first, the general fleet taking the VM when it has no room.
+ * `volumes` mounts the VM's sticky disk lease (runners/sticky.ts), optional.
  */
-export function sandboxSpec(templateId: string, l: Label, runnerName: string, repo: string, pool: string | null = null) {
+export function sandboxSpec(templateId: string, l: Label, runnerName: string, repo: string, pool: string | null = null,
+  volumes: Record<string, { volume: string; required: false }> | null = null) {
   return {
     template: templateId,
     cpu: l.size.vcpu, ram_mb: l.size.ramMb, disk_gb: l.size.diskGb,
@@ -44,6 +46,7 @@ export function sandboxSpec(templateId: string, l: Label, runnerName: string, re
     auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
     backup_interval_min: 0, auto_resume: false,
     ...(pool ? { pool, pool_fallback: 'any' as const } : {}),
+    ...(volumes ? { volumes } : {}),
   };
 }
 
