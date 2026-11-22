@@ -314,9 +314,17 @@ sbx.sh("curl -sS https://api.example.com/v1/search?q=platinum")   # the proxy ad
 
 Store the finished header value, scheme prefix and all: the proxy writes it verbatim. A client library that refuses to construct without a key takes any placeholder (`OpenAI(api_key="unused")`) — the proxy overwrites the header the guest set.
 
+To leave client code untouched, use placeholder mode instead. The sandbox's env holds a `pt_secret_…` placeholder, and the proxy swaps it for the value where the client put it. Store the bare key. See [Use placeholder mode](../secrets.md#use-placeholder-mode).
+
+```python
+client.secrets.create("openai", os.environ["OPENAI_API_KEY"], allow=["api.openai.com"], mode="placeholder")
+sbx = client.sandboxes.create(template="pt-base", secrets=[{"secret": "openai", "env": "OPENAI_API_KEY"}])
+sbx.sh('curl -sS https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY"')
+```
+
 | `client.secrets` | |
 |---|---|
-| `create(name, value, *, allow, headers, description?, on_echo?)` | Store a credential; returns metadata |
+| `create(name, value, *, allow, headers?, description?, on_echo?, mode?)` | Store a credential; returns metadata. `mode`: `"header"` (default, `headers` required) or `"placeholder"` |
 | `list(limit?, cursor?)` | `{items, total, cursor}` |
 | `get(id)` | Metadata plus this secret's live bindings |
 | `update(id, description?, allow?, headers?, on_echo?)` | Edit metadata or the routing decision |
