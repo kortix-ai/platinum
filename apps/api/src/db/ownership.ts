@@ -106,6 +106,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // covers a webhook delivery; runners run in the region that holds the link.
   'runner_installations', 'runner_repos', 'runner_runs', 'runner_jobs', 'runner_vms',
   'runner_webhook_deliveries', 'runner_spawn_failures',
+  // a sticky disk and its leases name volumes, which are regional: with the VMs that mount them
+  'runner_sticky_disks', 'runner_sticky_leases',
   // which templates are resident in THIS region's bucket — written by this
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',

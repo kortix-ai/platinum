@@ -9,8 +9,9 @@
 // use, the org's repositories, and performance. Shown when the deployment has
 // a runner GitHub App (me.features.runnersEnabled).
 //
-// Only pages with a backend are here. Logs, usage and billing, tests,
-// rightsizing, cache and sticky disks come with their own endpoints.
+// Only pages with a backend are here. Logs, tests, rightsizing and the cache
+// come with their own endpoints. A live runner VM opens a debug shell (the
+// sandbox terminal, ui.TerminalPane) from Live and from a run's drawer.
 //
 // GitHub's install redirect lands back on the dashboard with installation_id,
 // code, state and setup_action in the query string; the tab relays them to
@@ -157,7 +158,7 @@ const unconfigured = (e) => e?.status === 503 && e?.body?.code === 'runners_unco
 const NAV = [
   [null, [['start', 'Get started', 'flag'], ['overview', 'Overview', 'overview']]],
   ['Activity', [['runs', 'Runs', 'rows'], ['live', 'Live', 'activity'], ['performance', 'Performance', 'gauge']]],
-  ['Setup', [['repositories', 'Repositories', 'repo'], ['machines', 'Machines', 'cpu'], ['migrate', 'Migrate', 'migrate']]],
+  ['Setup', [['repositories', 'Repositories', 'repo'], ['sticky', 'Sticky disks', 'disk'], ['machines', 'Machines', 'cpu'], ['migrate', 'Migrate', 'migrate']]],
   ['Billing', [['usage', 'Usage', 'receipt']]],
   ['Coming next', [['logs', 'Logs', 'logs', 'soon'], ['cache', 'Cache', 'database', 'soon']]],
 ];
@@ -285,7 +286,7 @@ export function RunnersNav({ api, Ico, onBack }) {
 const TITLES = {
   start: ['Get started'], overview: ['Overview', 'The last 24 hours across every repository on Platinum.'],
   runs: ['Runs'], live: ['Live', 'One fresh VM per job, deleted when the job ends.'], performance: ['Performance'],
-  repositories: ['Repositories'], machines: ['Machines', 'Every machine a job can ask for in runs-on.'],
+  repositories: ['Repositories'], sticky: ['Sticky disks', 'A disk per repository that its jobs find as the last successful job left it.'], machines: ['Machines', 'Every machine a job can ask for in runs-on.'],
   migrate: ['Migrate', 'Change one line per job. Paste a workflow to convert it.'], usage: ['Usage', 'Job time on Platinum over the last 7 days, and what the same minutes cost on GitHub-hosted runners.'],
   logs: ['Logs'], cache: ['Cache'],
 };
@@ -309,6 +310,7 @@ export function RunnersTab({ api, me, ui }) {
     page === 'live' && h(LivePage, props),
     page === 'machines' && h(LabelsPage, props),
     page === 'repositories' && h(ReposPage, props),
+    page === 'sticky' && h(StickyPage, props),
     page === 'performance' && h(PerformancePage, props),
     page === 'migrate' && h(MigratePage, props),
     page === 'usage' && h(UsagePage, props),
@@ -592,6 +594,8 @@ const SEG = { queue: ['Queue', 'bg-zinc-600'], boot: ['Boot', 'bg-zinc-500'], pi
 
 function RunDrawer({ api, ui, runId, onClose }) {
   const d = useGet(api, `/v1/runners/runs/${runId}`);
+  const [shell, setShell] = useState(null);
+  if (shell) return h(ShellDrawer, { api, ui, sandboxId: shell, onClose: () => setShell(null) });
   const r = d.data?.run;
   const title = r ? r.workflow : d.data?.workflow || 'Run';
   const longest = Math.max(1, ...(d.data?.jobs || []).map((j) => j.timeline.reduce((a, s) => a + s.ms, 0)));
@@ -609,12 +613,13 @@ function RunDrawer({ api, ui, runId, onClose }) {
           h('a', { href: d.data.html_url, target: '_blank', rel: 'noopener noreferrer', className: 'link' }, 'Open the run'))),
       ),
       h('div', { className: 'rn-h2' }, 'Jobs on Platinum'),
-      h(Table, { heads: [[''], ['Job'], ['Machine', 'rn-hide-sm'], ['Queue', 'text-right'], ['Duration', 'text-right']] },
+      h(Table, { heads: [[''], ['Job'], ['Machine', 'rn-hide-sm'], ['Queue', 'text-right'], ['Duration', 'text-right'], ['', 'text-right']] },
         d.data.jobs.map((j) => h('tr', { key: j.id },
           td('', Glyph(j.state)),
           td('rn-grow', h('span', { className: 'text-zinc-200', title: j.waiting || undefined }, j.name)),
           td('rn-hide-sm rn-dim', j.machine || j.label),
-          td('rn-n rn-dim', dur(j.queue_ms)), td('rn-n', dur(j.duration_ms))))),
+          td('rn-n rn-dim', dur(j.queue_ms)), td('rn-n', dur(j.duration_ms)),
+          td('rn-n', canShell(j.vm_state, j.sandbox_id) && ShellBtn(ui, () => setShell(j.sandbox_id)))))),
       d.data.jobs.some((j) => j.waiting) && h('div', { className: 'rn-hint' }, d.data.jobs.find((j) => j.waiting).waiting),
       d.data.jobs.some((j) => j.timeline.length) && h(React.Fragment, null,
         h('div', { className: 'rn-row' }, h('div', { className: 'rn-h2' }, 'Timeline'),
@@ -711,8 +716,39 @@ function Lines({ series, xl, fmtY }) {
 
 const LIVE = new Set(['creating', 'booting', 'idle', 'busy', 'reaping']);
 
+/** A runner VM a shell can open on: live and past its create (it has a sandbox). */
+export const canShell = (state, sandboxId) => !!sandboxId && ['booting', 'idle', 'busy'].includes(state);
+const ShellBtn = (ui, onClick) => h('button', { type: 'button', className: 'rn-chip', onClick, title: 'Open a root shell in this runner VM' },
+  ui.Ico?.shell?.(), 'Shell');
+
+/**
+ * A debug shell in a runner VM: the sandbox terminal, on the sandbox the
+ * runner API names (only the org's live runner VMs; the terminal checks the
+ * caller again). A VM held after its failed job shows until when, and can be
+ * let go.
+ */
+function ShellDrawer({ api, ui, sandboxId, onClose }) {
+  const t = useGet(api, `/v1/runners/vms/${encodeURIComponent(sandboxId)}/shell`);
+  const [released, setReleased] = useState(false);
+  const release = () => api.del(`/v1/runners/vms/${encodeURIComponent(sandboxId)}/hold`).then(() => { setReleased(true); ui.toast?.success?.('Released: the VM goes on the next pass'); }).catch(() => {});
+  const v = t.data;
+  const holding = v?.hold_until && !released && Date.parse(v.hold_until) > Date.now();
+  return h(ui.Drawer, {
+    title: 'Debug shell', subtitle: v ? `${v.runner_name} · ${v.repo}` : sandboxId, onClose, width: '760px', flush: true,
+    actions: holding ? h('button', { type: 'button', className: 'btn-secondary', onClick: release }, 'Release VM') : null,
+  },
+    t.err ? h('div', { className: 'p-4' }, h(Failed, { err: t.err }))
+      : !v ? h('div', { className: 'rn-hint p-4' }, 'loading…')
+      : h('div', { className: 'flex flex-col', style: { height: 'min(70vh, 560px)' } },
+          h('div', { className: 'rn-hint px-3 py-2' }, 'Root on the job\'s VM. The job runs as ', h('code', null, 'runner'), ' in ', h('code', null, '/home/runner/work'), '.',
+            holding ? ` Held until ${new Date(v.hold_until).toLocaleTimeString()}.` : ''),
+          ui.TerminalPane ? h('div', { className: 'flex-1 min-h-0' }, h(ui.TerminalPane, { sandbox: { id: v.sandbox_id, api_url: v.api_url } }))
+            : h('div', { className: 'rn-hint p-4' }, 'The terminal is not available here.')));
+}
+
 function LivePage({ api, ui }) {
   const [tick, setTick] = useState(0);
+  const [shell, setShell] = useState(null);
   useEffect(() => { const t = setInterval(() => setTick((x) => x + 1), 10_000); return () => clearInterval(t); }, []);
   const vms = useGet(api, '/v1/runners/vms', [tick]);
   const fails = useGet(api, '/v1/runners/spawn-failures', [tick]);
@@ -732,11 +768,14 @@ function LivePage({ api, ui }) {
       vms.data && h('span', { className: 'rn-hint' }, `${busy} running a job · ${live.length - busy} starting or idle`)),
     !vms.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 14 }, { w: 90 }, { w: 80 }, { w: 200 }, { w: 50, num: true }], 3))
       : live.length === 0 ? h('div', { className: 'frame py-8' }, h(ui.EmptyState, { title: 'No runner VMs right now', hint: 'A runner VM shows here while it starts, runs a job or waits for one.' }))
-      : h(Table, { heads: [[''], ['Label'], ['Repository', 'rn-hide-sm'], ['Runner'], ['Job', 'text-right rn-hide-sm'], ['Up', 'text-right']] },
+      : h(Table, { heads: [[''], ['Label'], ['Repository', 'rn-hide-sm'], ['Runner'], ['Job', 'text-right rn-hide-sm'], ['Up', 'text-right'], ['', 'text-right']] },
           live.map((v) => h('tr', { key: v.runner_name },
             td('', Glyph(v.state)), td('', Tag(labelShort(v.label))), td('rn-hide-sm', Tag(short(v.repo))),
-            td('rn-grow', h('code', { className: 'text-[12px] text-zinc-300' }, v.runner_name), ' ', h('span', { className: 'rn-dim' }, G[v.state]?.[1] || v.state)),
-            td('rn-n rn-dim rn-hide-sm', v.job_id ?? '—'), td('rn-n', dur(now - Date.parse(v.created_at)))))),
+            td('rn-grow', h('code', { className: 'text-[12px] text-zinc-300' }, v.runner_name), ' ', h('span', { className: 'rn-dim' }, G[v.state]?.[1] || v.state),
+              v.hold_until && Date.parse(v.hold_until) > now && h('span', { className: 'rn-dim' }, ` · held for debugging until ${new Date(v.hold_until).toLocaleTimeString()}`)),
+            td('rn-n rn-dim rn-hide-sm', v.job_id ?? '—'), td('rn-n', dur(now - Date.parse(v.created_at))),
+            td('rn-n', canShell(v.state, v.sandbox_id) && ShellBtn(ui, () => setShell(v.sandbox_id)))))),
+    shell && h(ShellDrawer, { api, ui, sandboxId: shell, onClose: () => setShell(null) }),
     fails.data?.failures?.length > 0 && h(React.Fragment, null,
       h('div', { className: 'rn-row' }, h('div', { className: 'rn-h2' }, 'Could not start'), h('span', { className: 'rn-hint' }, 'last 24 hours')),
       h(Table, { heads: [[''], ['Label'], ['Repository', 'rn-hide-sm'], ['Why'], ['When', 'text-right']] },
@@ -796,7 +835,8 @@ function ReposPage({ api, ui, canManage, linked }) {
     if (r.errors?.length) ui.toast.error(`GitHub did not answer for ${r.errors.length} installation(s)`);
     setTick((x) => x + 1);
   }).catch(() => {}).finally(() => setBusy('')); };
-  const toggle = (r) => { setBusy(r.full_name); api.patch(`/v1/runners/repos/${r.full_name}`, { enabled: !r.enabled }).then(() => setTick((x) => x + 1)).catch(() => {}).finally(() => setBusy('')); };
+  const patch = (r, body) => { setBusy(r.full_name); api.patch(`/v1/runners/repos/${r.full_name}`, body).then(() => setTick((x) => x + 1)).catch(() => {}).finally(() => setBusy('')); };
+  const toggle = (r) => patch(r, { enabled: !r.enabled });
   const all = repos.data?.repos || [];
   const shown = all.filter((r) => r.full_name.toLowerCase().includes(q.trim().toLowerCase()));
   const accounts = (insts.data?.installations || []);
@@ -821,19 +861,64 @@ function ReposPage({ api, ui, canManage, linked }) {
     ),
     !repos.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 200 }, { w: 50 }, { w: 40, num: true }, { w: 30, num: true }], 4))
       : shown.length === 0 ? h('div', { className: 'frame py-8' }, h(ui.EmptyState, { title: `No repository matches “${q}”` }))
-      : h(Table, { heads: [['Repository'], ['Visibility', 'rn-hide-sm'], ['Jobs, 7d', 'text-right'], ['Last job', 'text-right rn-hide-sm'], ['Enabled', 'text-right']] },
+      : h(Table, { heads: [['Repository'], ['Visibility', 'rn-hide-sm'], ['Jobs, 7d', 'text-right'], ['Last job', 'text-right rn-hide-sm'], ['Sticky disk', 'text-right rn-hide-sm'], ['Hold failed', 'text-right rn-hide-md'], ['Enabled', 'text-right']] },
           shown.map((r) => h('tr', { key: r.full_name, className: r.installation_id === null ? 'rn-dim' : '' },
             td('rn-grow', h('span', { className: r.installation_id === null ? '' : 'text-zinc-200' }, r.full_name),
               r.installation_id === null && h('span', { className: 'rn-dim' }, ' · no longer granted')),
             td('rn-dim rn-hide-sm', r.private ? 'Private' : 'Public'),
             td('rn-n' + (r.jobs_7d ? '' : ' rn-dim'), num(r.jobs_7d || 0)),
             td('rn-n rn-dim rn-hide-sm', ago(r.last_job_at)),
+            td('rn-n rn-hide-sm', h('button', {
+              type: 'button', className: 'rn-switch', role: 'switch', 'aria-checked': !!r.sticky_disk, 'aria-label': `Sticky disk for ${r.full_name}`,
+              title: `Jobs of ${r.full_name} find /mnt/sticky as the last successful job left it`,
+              disabled: !canManage || busy === r.full_name, onClick: () => patch(r, { sticky_disk: !r.sticky_disk }),
+            })),
+            td('rn-n rn-hide-md', h('select', {
+              className: 'bg-transparent text-[12px] text-zinc-300 border border-zinc-800 h-[26px] px-1', 'aria-label': `Keep a failed job's VM of ${r.full_name} for a debug shell`,
+              value: r.debug_hold_minutes || 0, disabled: !canManage || busy === r.full_name,
+              onChange: (e) => patch(r, { debug_hold_minutes: Number(e.target.value) }),
+            }, HOLDS.map(([m, t]) => h('option', { key: m, value: m }, t)))),
             td('rn-n', h('button', {
               type: 'button', className: 'rn-switch', role: 'switch', 'aria-checked': r.enabled, 'aria-label': `Run ${r.full_name} on Platinum`,
               disabled: !canManage || busy === r.full_name || (r.installation_id === null && !r.enabled), onClick: () => toggle(r),
             }))))),
     shown.some((r) => r.enabled && !r.jobs_7d) && h('div', { className: 'rn-hint' },
       'An enabled repository with no jobs this week still runs elsewhere: point its jobs at a label from Labels.'),
+  );
+}
+
+// ── sticky disks ───────────────────────────────────────────────────────────
+
+const HOLDS = [[0, 'Off'], [15, '15 min'], [30, '30 min'], [60, '1 hour']];
+const COPY_STATE = { forking: 'forking', leased: 'in a job', current: 'current version', discarding: 'deleting', discarded: 'discarded' };
+
+function StickyPage({ api, ui, canManage }) {
+  const [tick, setTick] = useState(0);
+  const s = useGet(api, '/v1/runners/sticky', [tick]);
+  if (unconfigured(s.err)) return h(NotSetUp, { ui });
+  if (s.err) return h(Failed, { err: s.err });
+  const del = async (d) => {
+    const go = () => api.del(`/v1/runners/sticky/disks/${d.id}`).then(() => setTick((x) => x + 1));
+    if (ui.confirm) await ui.confirm({ title: `Delete the sticky disk of ${d.repo}?`, body: 'Its next job starts with an empty disk.', confirmLabel: 'Delete', danger: true, action: go });
+    else await go().catch(() => {});
+  };
+  const disks = s.data?.disks || [], copies = s.data?.copies || [];
+  return h('div', { className: 'rn-page' },
+    h('div', { className: 'rn-hint' }, 'Turn one on per repository in Repositories. Every job mounts its own copy at ', h('code', null, s.data?.mount_path || '/mnt/sticky'),
+      '; a successful job\'s copy becomes the next version, the last to finish winning. Failed jobs and pull requests of public repositories never write it.'),
+    !s.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 200 }, { w: 60 }, { w: 60, num: true }], 3))
+      : disks.length === 0 ? h('div', { className: 'frame py-8' }, h(ui.EmptyState, { title: 'No sticky disks yet', hint: 'A repository with a sticky disk gets one at its first job.' }))
+      : h(Table, { heads: [['Repository'], ['Versions', 'text-right'], ['Last version', 'text-right rn-hide-sm'], ['Last used', 'text-right'], ['', 'text-right']] },
+          disks.map((d) => h('tr', { key: d.id },
+            td('rn-grow', h('span', { className: 'text-zinc-200' }, d.repo), d.key !== 'default' && h('span', { className: 'rn-dim' }, ` · ${d.key}`)),
+            td('rn-n', num(d.generation)), td('rn-n rn-dim rn-hide-sm', d.committed_at ? ago(d.committed_at) : 'none yet'), td('rn-n rn-dim', ago(d.last_used_at)),
+            td('rn-n', canManage && h('button', { type: 'button', className: 'rn-chip', onClick: () => del(d), title: 'Delete: the next job starts cold' }, ui.Ico?.trash?.(), 'Delete'))))),
+    copies.length > 0 && h(React.Fragment, null,
+      h('div', { className: 'rn-h2' }, 'Recent job copies'),
+      h(Table, { heads: [['Repository'], ['Runner', 'rn-hide-sm'], ['State'], ['Why', 'rn-hide-md'], ['When', 'text-right']] },
+        copies.slice(0, 20).map((c) => h('tr', { key: c.id },
+          td('', Tag(short(c.repo))), td('rn-hide-sm', h('code', { className: 'text-[12px]' }, c.runner_name)),
+          td('', COPY_STATE[c.state] || c.state), td('rn-grow rn-dim rn-hide-md', c.reason || '—'), td('rn-n rn-dim', ago(c.created_at)))))),
   );
 }
 

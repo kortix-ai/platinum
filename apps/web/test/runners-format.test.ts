@@ -1,7 +1,13 @@
 // node:test like the other web tests: the web tsconfig has no bun types.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { change, convertWorkflow, dur, labelShort } from '../app/dashboard/RunnersTab';
+import { canShell, change, convertWorkflow, dur, labelShort } from '../app/dashboard/RunnersTab';
+
+test('a debug shell is offered only on a live runner VM that has its sandbox', () => {
+  for (const st of ['booting', 'idle', 'busy']) assert.equal(canShell(st, 'sbx_1'), true, st);
+  for (const st of ['creating', 'reaping', 'done', 'failed', null]) assert.equal(canShell(st, 'sbx_1'), false, String(st));
+  assert.equal(canShell('busy', null), false);
+});
 
 test('durations, labels and changes read the way the Runners pages show them', () => {
   assert.deepEqual([dur(null), dur(42_000), dur(125_000), dur(3_725_000)], ['—', '42s', '2m 05s', '1h 02m']);
