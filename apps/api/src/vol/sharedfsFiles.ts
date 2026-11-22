@@ -34,7 +34,10 @@ export interface SfsFiles {
   stat(vol: string, path: string, at?: string): Promise<{ stamp: string | null; entry: SfsEntry }>;
   read(vol: string, path: string, q?: { at?: string; off?: number; len?: number }): Promise<Response>;
   put(vol: string, path: string, body: ReadableStream<Uint8Array> | Uint8Array, o?: PutOpts): Promise<{ entry: SfsEntry; stamp: string | null }>;
-  mkdir(vol: string, path: string): Promise<{ entry: SfsEntry; stamp: string | null }>;
+  /** mkdir -p; `attrs` sets the last folder's mode and mtime (unix ms). */
+  mkdir(vol: string, path: string, attrs?: { mode?: number; mtimeMs?: number }): Promise<{ entry: SfsEntry; stamp: string | null }>;
+  /** Make path a link to target (a link already there is replaced). */
+  symlink(vol: string, path: string, target: string, mtimeMs?: number): Promise<{ entry: SfsEntry; stamp: string | null }>;
   move(vol: string, src: string, dst: string, overwrite: boolean): Promise<{ entry: SfsEntry; stamp: string | null }>;
   remove(vol: string, path: string, recursive: boolean): Promise<{ stamp: string | null }>;
 }
@@ -59,7 +62,7 @@ export function sharedfsFilesConfigured(): boolean { return conf() !== null; }
 const PASS = new Set([
   'path_not_found', 'not_a_directory', 'is_a_directory', 'is_a_symlink', 'path_exists', 'not_empty', 'precondition_failed',
   'bad_request', 'range_not_satisfiable', 'too_many_entries', 'read_point_gone', 'sharedfs_writers_full',
-  'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused',
+  'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused', 'log_trimmed',
 ]);
 
 export async function call(method: string, vol: string, op: string, q: Record<string, string | number | boolean | undefined>, init: { body?: ReadableStream<Uint8Array> | Uint8Array; headers?: Record<string, string>; timeoutMs?: number } = {}): Promise<Response> {
@@ -114,7 +117,12 @@ export const sfsFiles: SfsFiles = {
       headers: { 'content-type': 'application/octet-stream', ...(o.size !== undefined ? { 'content-length': String(o.size) } : {}) },
     }));
   },
-  mkdir(vol, path) { return json(call('POST', vol, 'mkdir', { path })); },
+  mkdir(vol, path, a = {}) {
+    return json(call('POST', vol, 'mkdir', { path, mode: a.mode ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }));
+  },
+  symlink(vol, path, target, mtimeMs) {
+    return json(call('POST', vol, 'symlink', { path, target, mtime_ms: mtimeMs && mtimeMs > 0 ? Math.floor(mtimeMs) : undefined }));
+  },
   move(vol, src, dst, overwrite) { return json(call('POST', vol, 'move', { src, dst, overwrite })); },
   remove(vol, path, recursive) { return json(call('DELETE', vol, 'file', { path, recursive })); },
 };
@@ -127,6 +135,8 @@ export const sfsFiles: SfsFiles = {
  */
 export type SfsMeter = {
   files: number; bytes: number; stored: number; stored_exact: boolean; stored_at?: number; max?: number; exists: boolean;
+  /** The volume's head stamp (absent for a volume never written). */
+  head?: string;
 };
 
 async function usageFetch(path: string, init: RequestInit, timeoutMs: number): Promise<any> {
@@ -149,10 +159,11 @@ export async function sfsMeter(vol: string, timeoutMs = 3_000): Promise<SfsMeter
 
 /**
  * Set each named volume's byte quota (max_bytes; omitted = left as it is, 0 =
- * none) and read every volume's counters, in one call. A volume the service
+ * none) and org (whose store of the block volumes holds its chunks; a
+ * volume's org never changes) and read every volume's counters, in one call. A volume the service
  * could not answer for is in `errors`.
  */
-export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
+export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number; org?: string }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
   const r = await usageFetch('/v1/usage', { method: 'POST', body: JSON.stringify({ volumes: items }) }, 60_000);
   return { volumes: r?.volumes ?? {}, errors: r?.errors ?? {} };
 }

@@ -236,3 +236,35 @@ dbTest('a job names the runner VM it ran on, though the VM was started for anoth
   await deliver('workflow_job', job(31, 'in_progress', { runner: 'runner-pool-2' }));
   expect((await pg`SELECT sandbox_id FROM runner_jobs WHERE org_id = ${org} AND id = 31`)[0].sandbox_id).toBeNull();
 });
+
+async function switchRunners(on: boolean) {
+  await setConfig(K.RUNNERS_ENABLED, on, 'runnersWebhook.int.test');
+  await loadConfig();
+}
+
+dbTest('switched off: no new job is admitted or woken, one already recorded still closes, and GitHub sees no error', async () => {
+  await configure(SECRET);
+  await seed();
+  await deliver('workflow_job', job(30, 'queued'));
+  await deliver('workflow_run', run(610, 'in_progress'));
+  woken.length = 0;
+  await switchRunners(false);
+  try {
+    const fresh = await deliver('workflow_job', job(31, 'queued'));
+    expect(fresh).toEqual({ status: 200, body: { ok: true, ignored: 'runners are switched off' } });
+    expect(await jobRow(31)).toBeUndefined();
+    // A job already running on a runner VM is followed to its end, so its history closes.
+    expect((await deliver('workflow_job', job(30, 'completed'))).body).toMatchObject({ ok: true, job: 30, status: 'completed' });
+    expect((await deliver('workflow_run', run(610, 'completed'))).body).toMatchObject({ ok: true, event: 'workflow_run' });
+    expect(woken).toEqual([]);
+    // No secret on the deployment: still a 200, not the 503 a switched-on deployment answers.
+    await configure('');
+    expect(await deliver('workflow_job', job(32, 'queued'))).toEqual({ status: 200, body: { ok: true, ignored: 'runners are switched off' } });
+  } finally {
+    await switchRunners(true);
+    await configure(SECRET);
+  }
+  // Back on without a restart: a new job is admitted and wakes the controller again.
+  expect((await deliver('workflow_job', job(33, 'queued'))).body).toMatchObject({ ok: true, job: 33, status: 'queued' });
+  expect(woken.map((w) => w.jobId)).toEqual([33]);
+});

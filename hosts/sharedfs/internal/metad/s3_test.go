@@ -3,97 +3,11 @@ package metad
 import (
 	"bytes"
 	"crypto/rand"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
-
-// fakeS3: in-memory bucket honoring If-None-Match: *, with injectable 503s.
-type fakeS3 struct {
-	mu      sync.Mutex
-	objs    map[string][]byte
-	fail    atomic.Int32 // fail the next N requests with 503
-	down    atomic.Bool  // fail everything
-	puts    atomic.Int32
-	p412    atomic.Int32
-	authBad atomic.Int32
-	reject  atomic.Bool  // answer every PUT with a non-transient 400
-	hang    atomic.Int32 // hold the next N requests without answering (the store's 30 s stalls)
-}
-
-func newFakeS3(t *testing.T) (*fakeS3, string) {
-	f := &fakeS3{objs: map[string][]byte{}}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 Credential=AK/") || r.Header.Get("x-amz-content-sha256") == "" {
-			f.authBad.Add(1)
-			w.WriteHeader(403)
-			return
-		}
-		if strings.Count(r.URL.Path, "/") > 1 && r.Method != http.MethodHead && f.hang.Add(-1) >= 0 {
-			select { // longer than any attempt the tests allow
-			case <-r.Context().Done():
-			case <-time.After(3 * time.Second):
-			}
-			w.WriteHeader(503)
-			return
-		}
-		if f.down.Load() || f.fail.Add(-1) >= 0 {
-			w.WriteHeader(503)
-			return
-		}
-		key := r.URL.Path
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		switch r.Method {
-		case http.MethodPut:
-			if strings.Count(key, "/") == 1 { // bucket
-				return
-			}
-			if f.reject.Load() {
-				w.WriteHeader(400)
-				return
-			}
-			if _, ok := f.objs[key]; ok && r.Header.Get("If-None-Match") == "*" {
-				f.p412.Add(1)
-				w.WriteHeader(412)
-				return
-			}
-			b, _ := io.ReadAll(r.Body)
-			if shaHex(b) != r.Header.Get("x-amz-content-sha256") {
-				w.WriteHeader(400)
-				return
-			}
-			f.objs[key] = b
-			f.puts.Add(1)
-		case http.MethodGet, http.MethodHead:
-			if strings.Count(key, "/") == 1 {
-				return
-			}
-			b, ok := f.objs[key]
-			if !ok {
-				w.WriteHeader(404)
-				return
-			}
-			if r.Method == http.MethodGet {
-				w.Write(b)
-			}
-		}
-	}))
-	t.Cleanup(srv.Close)
-	return f, srv.URL
-}
-
-func (f *fakeS3) count() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.objs)
-}
 
 func s3Store(t *testing.T, dir, url, durability string, cacheMax int64) (*ChunkStore, chan struct{}) {
 	t.Helper()
@@ -118,7 +32,7 @@ func randChunk(n int) []byte {
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(45 * time.Second) // uploads wait up to a second for a batch; -race on a busy host is slow
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timeout: %s", what)
@@ -159,7 +73,17 @@ func TestS3WriteBehindRetryAndResume(t *testing.T) {
 	defer close(quit2)
 	waitFor(t, "resume after restart", func() bool { return cs2.pending.Load() == 0 && f.count() == 21 })
 	// re-upload of an existing object is a 412 = success
-	cs2.s3.PutChunk(shaHex(more), more)
+	f.mu.Lock()
+	var pk string
+	for k := range f.objs {
+		if strings.HasPrefix(k, "/bkt/t/packs/") {
+			pk = strings.TrimPrefix(k, "/bkt/")
+		}
+	}
+	f.mu.Unlock()
+	if created, err := cs2.s3.putObject(pk, []byte("x"), "", true); created || err != nil {
+		t.Fatalf("create-only PUT over an existing pack: created=%v %v", created, err)
+	}
 	if f.p412.Load() == 0 {
 		t.Fatal("no create-only 412")
 	}
@@ -206,7 +130,7 @@ func TestS3EvictOnlyConfirmedAndReadBack(t *testing.T) {
 	if cs.s3Gets.Load() == 0 {
 		t.Fatal("no S3 reads")
 	}
-	if n := cs.DropCache(); n == 0 || cs.Stats()["local_chunks"] != 0 {
+	if n := cs.DropCache(true); n == 0 || cs.Stats()["local_chunks"] != 0 {
 		t.Fatalf("drop cache evicted %d", n)
 	}
 }
@@ -248,21 +172,24 @@ func TestS3RealEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := randChunk(1 << 20)
-	sh := shaHex(b)
-	if err := c.PutChunk(sh, b); err != nil {
-		t.Fatal(err)
+	key := c.objKey(kRecipes, shaHex(b))
+	if created, err := c.putObject(key, b, "", true); err != nil || !created {
+		t.Fatal(created, err)
 	}
-	if err := c.PutChunk(sh, b); err != nil { // 412 → success
-		t.Fatal(err)
+	if created, err := c.putObject(key, b, "", true); err != nil || created { // 412: success
+		t.Fatal(created, err)
 	}
-	got, err := c.GetChunk(sh)
-	if err != nil || !bytes.Equal(got, b) {
-		t.Fatalf("get: %v", err)
+	got, err := c.getRange(key, 1000, 5000)
+	if err != nil || !bytes.Equal(got, b[1000:6000]) {
+		t.Fatalf("range get: %v", err)
 	}
-	if ok, err := c.HasChunk(sh); !ok || err != nil {
+	if _, ok, err := c.head(key); !ok || err != nil {
 		t.Fatal("head")
 	}
-	if _, err := c.GetChunk(shaHex([]byte("absent"))); err != ErrNotFound {
+	if err := c.deleteObject(key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.getObject(key, 2<<20); err != ErrNotFound {
 		t.Fatalf("missing: %v", err)
 	}
 }
@@ -283,7 +210,7 @@ func TestS3UploadsEncodedChunk(t *testing.T) {
 		t.Fatal("chunk stored bare: the test needs an encoded one")
 	}
 	waitFor(t, "encoded chunk in S3", func() bool { return cs.pending.Load() == 0 && f.count() == 1 })
-	if cs.DropCache() != 1 {
+	if cs.DropCache(true) != 1 {
 		t.Fatal("chunk not confirmed")
 	}
 	got, err := cs.GetRaw(sha)
@@ -346,7 +273,7 @@ func TestS3StalledPutIsRetried(t *testing.T) {
 	}
 	f.hang.Store(1)
 	t0 = time.Now()
-	got, err := cs.s3.GetChunk(shaHex(b))
+	got, err := cs.fetchS3(shaHex(b))
 	if err != nil || !bytes.Equal(got, b) || time.Since(t0) > 2*time.Second {
 		t.Fatalf("GET past a held request: %v in %v", err, time.Since(t0))
 	}

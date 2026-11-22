@@ -92,7 +92,7 @@ export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMete
       room.set(r.org_id, gib === null ? null : gib * GIB - await orgStoredBytes(r.org_id, db, { bounded: true }));
     }
     const items = rows.map((r) => ({
-      id: r.id,
+      id: r.id, org: r.org_id,
       max_bytes: sharedfsQuota({ maxBytes: r.max_bytes === null ? null : Number(r.max_bytes), sizeGb: Number(r.size_gb), logicalBytes: Number(r.logical_bytes) }, room.get(r.org_id) ?? null),
     }));
     const res = await batch(items);
@@ -148,4 +148,15 @@ async function recordSharedfsBill(bills: Array<{ id: string; bytes: number }>): 
     }
     return { billed: write.length, busy: ids.length - write.length };
   });
+}
+
+/**
+ * Tell the metadata service a new shared volume's org (its chunks go to that
+ * org's store of the block volumes: hosts/sharedfs/internal/metad/orgstore.go)
+ * before its first mount writes any. Best effort: the metering pass names
+ * every live volume's org again within a minute.
+ */
+export async function registerSharedfsOrg(id: string, orgId: string, batch: typeof sfsMeterBatch = sfsMeterBatch): Promise<void> {
+  if (batch === sfsMeterBatch && !sharedfsFilesConfigured()) return;
+  await batch([{ id, org: orgId }]).catch((e: any) => console.warn(`[sharedfs] org of ${id} not registered yet: ${e?.message ?? e}`));
 }

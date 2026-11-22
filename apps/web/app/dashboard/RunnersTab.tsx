@@ -7,7 +7,8 @@
 // Reads /v1/runners: run history (list, summary, facets, one run), the
 // controller's runner VMs and spawn failures, the label catalog with 7-day
 // use, the org's repositories, performance, and a finished job's log. Shown
-// when the deployment has a runner GitHub App (me.features.runnersEnabled).
+// when Runners is switched on (runners.enabled) and the deployment has a
+// runner GitHub App (me.features.runnersEnabled).
 //
 // Only pages with a backend are here. Tests, rightsizing and the cache come
 // with their own endpoints. A live runner VM opens a debug shell (the sandbox

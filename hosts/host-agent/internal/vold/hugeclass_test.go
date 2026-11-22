@@ -220,15 +220,15 @@ func TestLeafAndDenseBitmapsAgree(t *testing.T) {
 	cmp("reopened")
 }
 
-// The image sizes the dense layout keeps (up to the 1024 GiB class),
-// and the first one past it, which gets the leaf layout.
+// The image sizes a new bitmap asked for in the dense layout keeps (up to
+// the 1024 GiB class), and the first one past it, which gets the leaf layout.
 func TestDenseLayoutOnlyUpToItsBound(t *testing.T) {
 	dir := t.TempDir()
 	for _, c := range []struct {
 		gib   int64
 		dense bool
 	}{{1, true}, {1024, true}, {1025, false}, {10 << 20, false}} {
-		b, err := openBitmap(filepath.Join(dir, fmt.Sprint(c.gib)), c.gib<<10)
+		b, err := openBitmapAs(filepath.Join(dir, fmt.Sprint(c.gib)), c.gib<<10, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -275,7 +275,8 @@ func fakeEpochDisk(t *testing.T, total, avail int64) *fakeDisk {
 	return fd
 }
 
-// An open that would leave the disk under its reserve is refused before
+// An open (here of a dense file, the larger allocation) that would leave the
+// disk under its reserve is refused before
 // anything is allocated, and leaves no file; so does one that fails its
 // allocation on a disk that really is full. A file such an open left
 // behind with no header (an older vold's) is started over, not refused.
@@ -285,14 +286,14 @@ func TestEpochBitmapRefusedPastTheReserve(t *testing.T) {
 	const nBlocks = 2048
 	_, _, _, total := bitmapLayout(nBlocks)
 	fakeEpochDisk(t, 100<<30, 5<<30+total-1) // one byte short of the 5% reserve
-	if _, err := openBitmap(path, nBlocks); !hostDiskFull(err) {
+	if _, err := openBitmapAs(path, nBlocks, false); !hostDiskFull(err) {
 		t.Fatalf("open past the reserve: %v", err)
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a refused open left its file: %v", err)
 	}
 	fakeEpochDisk(t, 100<<30, 5<<30+total)
-	b, err := openBitmap(path, nBlocks)
+	b, err := openBitmapAs(path, nBlocks, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +311,7 @@ func TestEpochBitmapRefusedPastTheReserve(t *testing.T) {
 	f.Close()
 	punched := allocatedBytes(t, path)
 	fakeEpochDisk(t, 100<<30, 5<<30)
-	if _, err := openBitmap(path, nBlocks); !hostDiskFull(err) {
+	if _, err := openBitmapAs(path, nBlocks, false); !hostDiskFull(err) {
 		t.Fatalf("reopen of a punched file past the reserve: %v", err)
 	}
 	if a := allocatedBytes(t, path); a != punched {
@@ -328,7 +329,7 @@ func TestEpochBitmapRefusedPastTheReserve(t *testing.T) {
 	}
 	lf.Close()
 	fakeEpochDisk(t, 100<<30, 50<<30)
-	b, err = openBitmap(left, nBlocks)
+	b, err = openBitmapAs(left, nBlocks, false)
 	if err != nil {
 		t.Fatalf("open of a headerless leftover: %v", err)
 	}

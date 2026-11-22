@@ -19,9 +19,9 @@ import (
 )
 
 func fastDrop(t *testing.T) {
-	f, p := dropFence, dropPoll
-	dropFence, dropPoll = 300*time.Millisecond, 50*time.Millisecond
-	t.Cleanup(func() { dropFence, dropPoll = f, p })
+	f, p := dropFence(), dropPoll()
+	SetDropTimingForTest(300*time.Millisecond, 50*time.Millisecond)
+	t.Cleanup(func() { SetDropTimingForTest(f, p) })
 }
 
 // keyspaceReach: every chunk any row under the prefix names, volume by

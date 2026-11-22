@@ -1,0 +1,40 @@
+[Unit]
+Description=Platinum runner cache (actions/cache for this host's runner VMs, Bun)
+Documentation=file:///opt/platinum/docs/internal/runner-cache.md
+# Listens on the sandbox bridge (10.42.0.1), which the host agent brings up.
+After=network-online.target platinum-host-agent.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=platinum
+Group=platinum
+WorkingDirectory=/opt/platinum/apps/runner-cache
+
+# CONTROL_PLANE_URL, ADMIN_TOKEN (this host's own key) and HOST_ID, rendered by
+# render-edge-env.sh on every deploy: the cache asks the control plane which
+# runner VM is at a guest address as this host, exactly as the edge does.
+EnvironmentFile=-/etc/platinum/edge-proxy.env
+# The cache's own settings (infra/runner-cache.env.example), written by
+# infra/scripts/install-runner-cache.sh, mode 0600.
+EnvironmentFile=/etc/platinum/runner-cache.env
+
+# The host input chain admits the guest subnet to the port. Re-asserted on every
+# start, so an `nft flush` or a reboot heals with the next (re)start.
+ExecStartPre=+/bin/bash /opt/platinum/infra/scripts/install-runner-cache.sh --firewall
+ExecStart=/usr/local/bin/bun src/main.ts
+# The bridge may not exist yet right after boot: retry until it does.
+Restart=always
+RestartSec=3
+# A guest's VM is worth more than a cache: under memory pressure this goes first,
+# and a restart loses nothing on disk. Healthy: tens of MiB plus in-flight blocks.
+OOMScoreAdjust=500
+MemoryMax=2G
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

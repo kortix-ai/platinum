@@ -10,7 +10,8 @@ import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from 
 import { inOrder } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
-import { cfgBool, cfgNumber, K, oneSyncMode, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
+import { K, oneSyncMode, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
+import { rpoPolicy } from './policy';
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { subPathImageMaxBytes } from './limits';
@@ -255,12 +256,25 @@ export type HeldMount = HoldDecision & {
 export const OPTIONAL_DEPARTING_WAIT_MS = 2_000;
 
 /**
+ * A drive mount's sub_path image: how long a new mount waits for the head's
+ * before it opens on an earlier head's, how old that earlier one may be, and
+ * whether a failed derivation opens on any retained earlier one instead of a
+ * 503 (prod 2026-10-31: one stalled S3 block failed every derivation of one
+ * folder for 37 min and 75 creates answered 503). volume.sync catches the
+ * mount up once the sandbox runs.
+ */
+export const SUBIMAGE_SETTLE_MS = 500;
+export const SUBIMAGE_FALLBACK_MAX_AGE_S = 3600;
+export const SUBIMAGE_FAILED_FALLBACK = true;
+const subimageSettleMs = (): number => retiredNumber(K.VOL_SUBIMAGE_SETTLE_MS, SUBIMAGE_SETTLE_MS);
+
+/**
  * How long an optional mount waits for its head's sub_path image: the drive
- * settle wait (vol.subimage_settle_ms, 500 ms), at most 2 s. Past it the
+ * settle wait (SUBIMAGE_SETTLE_MS), at most 2 s. Past it the
  * mount opens on an earlier image of the folder (drive volumes) or is held
  * pending; a required mount waits subimageWaitMs (20 s at a create).
  */
-export const optionalSubimageWaitMs = (): number => Math.max(0, Math.min(2_000, cfgNumber(K.VOL_SUBIMAGE_SETTLE_MS)));
+export const optionalSubimageWaitMs = (): number => Math.max(0, Math.min(2_000, subimageSettleMs()));
 
 async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
   const [row] = await ex.select().from(volumeSubimages).where(and(
@@ -984,9 +998,9 @@ export const driveSubimageFallbacks = { behind: 0, waited: 0, stale: 0 };
 
 /**
  * The sub_path image a drive mount opens on. The head's, when it is there or
- * is derived within vol.subimage_settle_ms. Otherwise the newest image of the
+ * is derived within SUBIMAGE_SETTLE_MS. Otherwise the newest image of the
  * folder already derived at an earlier head, no older than
- * vol.subimage_fallback_max_age_s: the sandbox boots on it, and once it runs
+ * SUBIMAGE_FALLBACK_MAX_AGE_S: the sandbox boots on it, and once it runs
  * volume.sync writes the head's changes into the mount file by file
  * (onSandboxState -> scheduleSandboxSync), as for a box resumed on the version
  * it stopped at. The head's derivation keeps running for that sync.
@@ -999,7 +1013,7 @@ export const driveSubimageFallbacks = { behind: 0, waited: 0, stale: 0 };
  *
  * And when that wait ends without the head's image, because its derivation
  * failed or outlasted it, the mount opens on the newest retained image of the
- * folder from any earlier head (vol.subimage_failed_fallback), however old:
+ * folder from any earlier head (SUBIMAGE_FAILED_FALLBACK), however old:
  * a box that boots behind and is caught up beats a create that answers 503.
  * Prod 2026-10-31: one S3 block stalled every derivation of one folder for
  * 37 minutes, and 75 creates answered 503 after their 20 s wait, while the
@@ -1011,7 +1025,7 @@ async function driveSubimage(
   /**
    * `noLateWait` (an optional mount): no second wait for the head's image.
    * After the settle wait it opens on an earlier image, of any age when
-   * vol.subimage_failed_fallback allows, or the caller holds it.
+   * SUBIMAGE_FAILED_FALLBACK allows, or the caller holds it.
    */
   opts: { reuseFailureS?: number; noLateWait?: boolean; known?: CommitRef | null } = {},
 ): Promise<CommitRef | null> {
@@ -1028,14 +1042,14 @@ async function driveSubimage(
       return null;
     }
   };
-  const settleMs = Math.min(waitMs, cfgNumber(K.VOL_SUBIMAGE_SETTLE_MS));
+  const settleMs = Math.min(waitMs, subimageSettleMs());
   const quick = await attempt(settleMs);
   if (quick) return quick;
   if (waitMs <= settleMs && !opts.noLateWait) {
     if (failed) throw failed;
     return null;
   }
-  const older = await newestEarlierSubimage(vol.id, subPath, head.seq, cfgNumber(K.VOL_SUBIMAGE_FALLBACK_MAX_AGE_S));
+  const older = await newestEarlierSubimage(vol.id, subPath, head.seq, retiredNumber(K.VOL_SUBIMAGE_FALLBACK_MAX_AGE_S, SUBIMAGE_FALLBACK_MAX_AGE_S));
   if (older) {
     driveSubimageFallbacks.behind++;
     return older;
@@ -1048,7 +1062,7 @@ async function driveSubimage(
     const late = await attempt(waitMs - settleMs);
     if (late) return late;
   }
-  if (cfgBool(K.VOL_SUBIMAGE_FAILED_FALLBACK)) {
+  if (retiredBool(K.VOL_SUBIMAGE_FAILED_FALLBACK, SUBIMAGE_FAILED_FALLBACK)) {
     const stale = await newestEarlierSubimage(vol.id, subPath, head.seq, Number.POSITIVE_INFINITY);
     if (stale) {
       driveSubimageFallbacks.stale++;
@@ -1093,7 +1107,7 @@ export async function newestEarlierSubimage(volumeId: string, subPath: string, b
  * up to). Never a wait on a derivation past a few seconds:
  *
  *  - the head's image, or a later head's, when it is there (or lands within
- *    vol.subimage_settle_ms);
+ *    SUBIMAGE_SETTLE_MS);
  *  - else the newest image of the folder already derived at an earlier head
  *    that contains `from` (at or after the head that took the mount's
  *    commit). The mount catches up to it, every file whole from that one
@@ -1140,7 +1154,7 @@ export async function syncSubimage(vol: VolumeRecord, head: CommitRecord, subPat
   // at once, a writer never took another writer's changes: each sync
   // committed again, moved head again, and the next derivation was for a
   // head the sync after it had already passed.
-  const wait = now || floor == null ? Math.max(0, Math.min(waitMs, cfgNumber(K.VOL_SUBIMAGE_SETTLE_MS))) : SYNC_SUBIMAGE_WAIT_MS;
+  const wait = now || floor == null ? Math.max(0, Math.min(waitMs, subimageSettleMs())) : SYNC_SUBIMAGE_WAIT_MS;
   let got: CommitRef | null = null;
   try {
     got = await ensureSubimage(vol, head, subPath, wait, { follow: true, ...(floor != null && !now ? { atLeastSeq: floor } : {}) });
@@ -1857,7 +1871,7 @@ type VolPolicy = {
  * caches), and every commit freezes "/" and uploads every 1 MiB block it
  * touched, journal blocks included. Its cadence is slower than a data
  * volume's: a guest fsync is gathered for a second instead of 25 ms, commits
- * are at least vol.root_min_interval_ms apart (5 s: a guest that fsyncs all
+ * are at least rpoPolicy().rootMinIntervalMs apart (5 s: a guest that fsyncs all
  * the time uploads about 1.5 MiB/s instead of 5), and a guest writing hard is
  * not frozen until it eases off (at most 30 s).
  */
@@ -1879,8 +1893,8 @@ const VOL_FLUSH_DEBOUNCE_MS = 25;
  * too: a mount opened before a flag changed follows it from its next commit.
  */
 export function volAckPolicy(): { l2: boolean; fastAck: boolean } {
-  const l2 = cfgBool(K.VOL_L2_ENABLED);
-  return { l2, fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK) };
+  const l2 = retiredBool(K.VOL_L2_ENABLED, false);
+  return { l2, fastAck: l2 && retiredBool(K.VOL_FAST_COMMIT_ACK, false) };
 }
 
 /**
@@ -1893,8 +1907,9 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   const { l2, fastAck } = volAckPolicy();
   const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
   const minIntervalMs = Math.floor(60_000 / perMinute);
+  const rpo = rpoPolicy();
   const policy: VolPolicy = {
-    backgroundMs: cfgNumber(K.VOL_BACKGROUND_COMMIT_MS) || 5000,
+    backgroundMs: rpo.backgroundMs,
     minIntervalMs,
     l2,
     fastAck,
@@ -1934,7 +1949,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   // commit every 10 s at most while dirty, at least 5 s apart).
   if (root || singleWriter) {
     policy.backgroundMs = Math.max(policy.backgroundMs, ROOT_POLICY.backgroundMs);
-    policy.minIntervalMs = Math.max(policy.minIntervalMs, cfgNumber(K.VOL_ROOT_MIN_INTERVAL_MS) || ROOT_POLICY.minIntervalMs);
+    policy.minIntervalMs = Math.max(policy.minIntervalMs, rpo.rootMinIntervalMs || ROOT_POLICY.minIntervalMs);
     policy.flushDebounceMs = ROOT_POLICY.flushDebounceMs;
     policy.syncBudgetMs = ROOT_POLICY.syncBudgetMs;
     policy.maxDeferMs = ROOT_POLICY.maxDeferMs;
@@ -1952,12 +1967,11 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   // M0: every single-writer mount carries the bounded RPO, whatever its
   // format (the cut and the throttle are below the filesystem).
   if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && volRpoEnabled(orgId)) {
-    const lim = volRpoLimits();
     policy.reportSave = true;
-    policy.rpoTargetS = lim.targetS;
-    policy.rpoAlertS = lim.alertS;
-    policy.backpressureS = lim.backpressureS;
-    policy.backpressureBytes = lim.backpressureBytes;
+    policy.rpoTargetS = rpo.targetS;
+    policy.rpoAlertS = rpo.alertS;
+    policy.backpressureS = rpo.backpressureS;
+    policy.backpressureBytes = rpo.backpressureBytes;
   }
   return policy;
 }
@@ -2055,7 +2069,7 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
   // proportion. Read-only views write nothing.
   if (!row.readOnly && policy.rpoTargetS === undefined && hostVolV >= VOL_V_ASYNC_INDEX) {
     if (volRpoEnabled(row.orgId)) {
-      const lim = volRpoLimits();
+      const lim = rpoPolicy();
       policy.reportSave = true;
       policy.rpoTargetS = lim.targetS;
       policy.rpoAlertS = lim.alertS;
@@ -2076,7 +2090,7 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
   // other whole-volume mount; there more commits cost more than they save
   // (dev, 28 writers: 150/750 ms took subdir p50 3.3 → 2.5 s, whole 4.8 → 5.2 s).
   if (policy.driveLog && row.subPath) {
-    const lo = cfgNumber(K.VOL_DRIVE_LOG_FLUSH_GAP_MIN_MS), hi = cfgNumber(K.VOL_DRIVE_LOG_FLUSH_GAP_MAX_MS);
+    const { driveLogFlushGapMinMs: lo, driveLogFlushGapMaxMs: hi } = rpoPolicy();
     if (lo > 0) policy.driveLogFlushGapMinMs = lo;
     if (hi > 0) policy.driveLogFlushGapMaxMs = hi;
   }

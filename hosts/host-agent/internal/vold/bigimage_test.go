@@ -13,9 +13,9 @@ import (
 
 // A mount of the 1024 GiB size class, the largest: the overlay is a sparse
 // file sized to the image, so a write at either end costs what it wrote, and
-// both ends commit and read back. The epoch bitmap is allocated in full by
-// design (openBitmap: a hole would SIGBUS on a full disk), which at 1024 GiB
-// is about 65 MiB of host disk per epoch per mount.
+// both ends commit and read back. The epoch bitmap allocates its header and
+// directory, then one 4 KiB leaf per 64 MiB the writes touched (openBitmap:
+// never a hole under a store), not the 65 MiB its whole image would take.
 func TestMountOfTheLargestSizeClass(t *testing.T) {
 	const size = int64(1024) << 30
 	m := newTestMount(t, size)
@@ -31,7 +31,7 @@ func TestMountOfTheLargestSizeClass(t *testing.T) {
 	if err := m.writeAt(ctx, tail, size-int64(len(tail))); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, bitmapBytes := bitmapLayout(size / BlockSize)
+	_, leafOff, bitmapBytes := leafLayout(size / BlockSize)
 	var bitmaps, other int64
 	if err := filepath.WalkDir(m.dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -45,10 +45,9 @@ func TestMountOfTheLargestSizeClass(t *testing.T) {
 			other += st.Blocks * 512
 			return nil
 		}
-		// Allocated in full: its bytes, plus at most the host filesystem's
-		// own extent blocks.
-		if a := st.Blocks * 512; st.Size != bitmapBytes || a < bitmapBytes || a > bitmapBytes+1<<20 {
-			t.Errorf("%s: size %d, allocated %d, want %d", filepath.Base(p), st.Size, a, bitmapBytes)
+		// The header and directory, plus at most the two leaves written.
+		if a := st.Blocks * 512; st.Size != bitmapBytes || a < leafOff || a > leafOff+2*leafBytes+64<<10 {
+			t.Errorf("%s: size %d, allocated %d, want about %d", filepath.Base(p), st.Size, a, leafOff+2*leafBytes)
 		}
 		bitmaps++
 		return nil

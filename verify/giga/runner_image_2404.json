@@ -1,0 +1,214 @@
+{
+  "name": "platinum-runner-2404-2.338.0-22.23.3-d217b811",
+  "version": "d217b811",
+  "global": true,
+  "base_image": "ubuntu:24.04",
+  "steps": [
+    {
+      "op": "env",
+      "key": "DEBIAN_FRONTEND",
+      "value": "noninteractive"
+    },
+    {
+      "op": "apt",
+      "packages": [
+        "ca-certificates",
+        "curl",
+        "wget",
+        "gnupg",
+        "jq",
+        "unzip",
+        "zip",
+        "zstd",
+        "xz-utils",
+        "sudo",
+        "rsync",
+        "make",
+        "build-essential",
+        "pkg-config",
+        "openssh-client",
+        "iproute2",
+        "procps",
+        "file",
+        "time",
+        "lsb-release",
+        "tzdata",
+        "locales",
+        "kmod",
+        "util-linux",
+        "python3",
+        "python3-pip",
+        "python3-venv",
+        "postgresql-client",
+        "nftables",
+        "xfsprogs",
+        "docker.io",
+        "iptables",
+        "libkrb5-3",
+        "zlib1g",
+        "libicu74",
+        "liblttng-ust1t64",
+        "docker-buildx",
+        "docker-compose-v2"
+      ]
+    },
+    {
+      "op": "copy",
+      "content_b64": "LS0tLS1CRUdJTiBQR1AgUFVCTElDIEtFWSBCTE9DSy0tLS0tCgp4c0ZOQkdZbzJPWUJFQURWUmpJK28yOXU5aXpzbGFWcjBYcWo4aHBtby8yc3UvSWV5MVBnb1M2QTNoTXhSNFI0CmVaM3U5ZFJoL2dSSFhOanhxUk1mS2o4OEc2Y2lxYS83dHk4VmZjMWVLbDN6N3lqTDFwV09FemNHTEthU0I4cWQKTW1zeEN3MzFuRk5FYnpseW1nSzArS1B1YlE1T3JJemVTaWtwZkRWR1Q0SExnTzQycHBHWStjVnkyL2JiTnY2TwptbVBYY3c4Z2t4UkNXRmlHQU81akpZRzFTeUdiaHI5S3JiZjZvK0xEVUplRFlQVFFSTWY3MDJJWVo4QnAwMGl4Ckh5SzJZT1VOTTE0cnI3MDkybzJkdzlHS3huSnN6RjRjRVQrTHhSZGRyUkV1QjNzQmxBWmF2L0kwaFp0UXNLWjMKUVR2cFN0ZjJNd0l5OFltajk0K0JzWmFrdFAwZDM2d2lnR244UldKSHJoU1Z5anVqUzhZeFdSV2RqckxVSTFyYQo0MnB5SVlaaTM5SVh0c1RNNzFyaWhRVnJzRUhiTVE3YTVIR1JLNmVZeUhWUHJ0c1hYeWtOcWhWUGVrTE5pRldtCklla29TSDFFd01zUXY4eStrM25rQ3dUQ2tUSEphdWVCN2F3ZWUwWnM1UUJ3YkNtK3FQeXFDWG9WRExFd2RRT3IKQ0hLQWZOQUR0c0ZRc2sveWlUQy8rTG10dXIvb2twMzhWcEpXWGc4RHBoSEZqZDFLd3FRNUU5cVppK3RYcy9KRApVWGQ5M1ZCVWRvR0dhSEs5ZmovVVJ4VUJPVm9wR2FPWEdWWXRHRldQbjlxOE1hTmNyRVNaNDhzWERmc1ZnVVZEClJKNHB1S0xIaklVdERsQ25NUU82bGVrSWhFbzRzeHRiRG53SVVtUXA3QjlsK1U5OXUrdXpCSTk2Y1FBUkFRQUIKelNoTVlYVnVZMmh3WVdRZ1VGQkJJR1p2Y2lCVlluVnVkSFVnUjJsMElFMWhhVzUwWVdsdVpYSnp3c0dPQkJNQgpDZ0E0RmlFRStSR3JHRU1YWXd4Wmx3bHo0MlBKRDQ4YlloY0ZBbVlvMk9ZQ0d3TUZDd2tJQndJR0ZRb0pDQXNDCkJCWUNBd0VDSGdFQ0Y0QUFDZ2tRNDJQSkQ0OGJZaGR3VVEvL1VGUjNpLzZ6cGl6Sk1UQTltcHo3aEdDOUlKVjgKVURvV29hVmdsK09SMUxkZnoranZyM0s1NUxaeUlNVTFvNmJiTHFiRW5vV2EyVnBSdjJ6YS9TQ2JQcW8xaWdpbwpwOTdFSjJpckd5dEZPaENEZCtvM3MwZGpmc1hwQTdqeWdBSzZDT25NeDNlam5QaGFCQTE5NEhiWURocDdLQTViCmdaY3F2WWVSTjFxazlRTDk5dm9GWWVVV0FQbnFrTExyTnVBY3E5cVRvdG15WVpRSTYxcmRBSDhQNG9kZ010VTcKVWlTNHlMaXJrQWlOQ3FUK1RLMDdFWHZhV1NYY3FaaGd0MUhtUCtCWmhyeC92TFQ0RmxINTJDQ2phbVFXZUZBMgptTEtYL1JTeC9KVHV4MVVEcm9YNkw5SmRVeU16T3JMazIyWno5VGIzRksyeXNIeTcyalJLbVV2ODdjdElNY2dECnU4QlkzTWZlL1J3OHZQTXVCRWFBc1ZmdldsN3VZU3Q4MWR6amt4dHQ2WnZJRkY1UEJSMkloRkpWb3NEYnBTbmsKZzkvYjIySXBqdGEzVUxXOG9PYU5aamRjUk5RNVN0cEFwelpJVW9ab1A4M1pXYWZ3UW9Tclc3UnozS3Z3WUFkTApkM09BZnVpVzlpN1lkTENrdmF1akJ0NktBNHRuNTZmY3NwMTRGekxacmdjais3WFVwVzQveUVKRkhDQ3U1ZjJsCk5Xdk4zN3N1VVRmemJNTFpWUzZyQzFzM3Fyak9EK0MzZHZML2RDVWxjVGZycnNUY3MvVW5hVlhGcTBWNk5MaEEKWlp4T0lWVWVkbjduR0tiYWVjd1R0NnRhSWpweGowakNCeFd5NlJjeXNJa3YyeGx1UmNsMlVZK0hhcEI4eDFEeAo4Z2lIVVN2a1hIcjRjN0k9Cj11R09OCi0tLS0tRU5EIFBHUCBQVUJMSUMgS0VZIEJMT0NLLS0tLS0K",
+      "dst": "/opt/ci/keys/git-core-ppa.asc",
+      "mode": "0644"
+    },
+    {
+      "op": "run",
+      "cmd": "gpg --show-keys --with-colons /opt/ci/keys/git-core-ppa.asc | grep -q \"^fpr:::::::::F911AB184317630C59970973E363C90F8F1B6217:\" && install -d -m 0755 /usr/share/keyrings && gpg --dearmor < /opt/ci/keys/git-core-ppa.asc > /usr/share/keyrings/git-core-ppa.gpg && echo \"deb [arch=amd64 signed-by=/usr/share/keyrings/git-core-ppa.gpg] https://ppa.launchpadcontent.net/git-core/ppa/ubuntu noble main\" > /etc/apt/sources.list.d/git-core-ppa.list && apt-get update -q --error-on=any -o Acquire::Retries=5 && apt-get install -y -q --no-install-recommends -o Acquire::Retries=5 git git-man git-lfs && git --version | awk '{ split($3, v, \".\"); exit !(v[1] > 2 || (v[1] == 2 && v[2] >= 45)) }' && rm -f /etc/apt/sources.list.d/git-core-ppa.list /usr/share/keyrings/git-core-ppa.gpg && rm -rf /var/lib/apt/lists/* /root/.gnupg && git lfs version"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o node-v22.23.3-linux-x64.tar.xz https://nodejs.org/dist/v22.23.3/node-v22.23.3-linux-x64.tar.xz && echo 'df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de  node-v22.23.3-linux-x64.tar.xz' | sha256sum -c - && tar xJf node-v22.23.3-linux-x64.tar.xz -C /usr/local --strip-components=1 && mkdir -p /opt/hostedtoolcache/node/22.23.3/x64 && tar xJf node-v22.23.3-linux-x64.tar.xz -C /opt/hostedtoolcache/node/22.23.3/x64 --strip-components=1 && touch /opt/hostedtoolcache/node/22.23.3/x64.complete && rm -f node-v22.23.3-linux-x64.tar.xz && corepack enable && node --version && corepack --version"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o bun-linux-x64.zip https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-linux-x64.zip && curl -fsSL --retry 3 https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/SHASUMS256.txt | grep -E '[[:space:]]\\*?bun-linux-x64\\.zip$' | sha256sum -c - && unzip -q bun-linux-x64.zip && install -m 0755 bun-linux-x64/bun /usr/local/bin/bun && ln -sf /usr/local/bin/bun /usr/local/bin/bunx && rm -rf bun-linux-x64 bun-linux-x64.zip && bun --version"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o go1.25.1.linux-amd64.tar.gz https://dl.google.com/go/go1.25.1.linux-amd64.tar.gz && echo \"$(curl -fsSL --retry 3 https://dl.google.com/go/go1.25.1.linux-amd64.tar.gz.sha256)  go1.25.1.linux-amd64.tar.gz\" | sha256sum -c - && tar xzf go1.25.1.linux-amd64.tar.gz -C /usr/local && rm -f go1.25.1.linux-amd64.tar.gz && ln -sf /usr/local/go/bin/go /usr/local/bin/go && ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt && go version"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o gh_2.76.0_linux_amd64.tar.gz https://github.com/cli/cli/releases/download/v2.76.0/gh_2.76.0_linux_amd64.tar.gz && curl -fsSL --retry 3 https://github.com/cli/cli/releases/download/v2.76.0/gh_2.76.0_checksums.txt | grep -E '[[:space:]]\\*?gh_2\\.76\\.0_linux_amd64\\.tar\\.gz$' | sha256sum -c - && tar xzf gh_2.76.0_linux_amd64.tar.gz && install -m 0755 gh_2.76.0_linux_amd64/bin/gh /usr/local/bin/gh && rm -rf gh_2.76.0_linux_amd64.tar.gz gh_2.76.0_linux_amd64 && gh --version"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && sb=https://github.com/supabase/cli/releases/download/v2.34.3 && (curl -fsSL --retry 3 $sb/checksums.txt || curl -fsSL --retry 3 $sb/supabase_2.34.3_checksums.txt) > sb.sums && f=supabase_2.34.3_linux_amd64.tar.gz && { awk -v f=\"$f\" '$2==f' sb.sums | grep -q . || f=supabase_linux_amd64.tar.gz; } && curl -fsSL --retry 3 -o \"$f\" \"$sb/$f\" && awk -v f=\"$f\" '$2==f || $2==\"*\"f' sb.sums | grep . | sha256sum -c - && mkdir -p sb && tar xzf \"$f\" -C sb && install -m 0755 sb/supabase /usr/local/bin/supabase && rm -rf sb \"$f\" sb.sums && supabase --version"
+    },
+    {
+      "op": "run",
+      "cmd": "npx -y playwright@1.64.1 install-deps && rm -rf /root/.npm /tmp/*"
+    },
+    {
+      "op": "run",
+      "cmd": "apt-get update -q && apt-get install -y -q --no-install-recommends python3-dev pipx python-is-python3 cmake ninja-build clang clang-format clang-tidy lld autoconf automake libtool m4 bison flex patchelf libssl-dev libffi-dev zlib1g-dev libyaml-dev libsqlite3-dev libpq-dev libreadline-dev libbz2-dev liblzma-dev libicu-dev ruby-full ruby-bundler sqlite3 mysql-client shellcheck ansible-core gnupg p7zip-full bzip2 lz4 pigz brotli tree parallel acl dnsutils iputils-ping netcat-openbsd net-tools sshpass libnss3-tools gettext-base file time uuid-runtime && rm -rf /var/lib/apt/lists/* && cmake --version | head -n 1 && clang --version | head -n 1 && ruby --version && shellcheck --version | head -n 2 && ansible --version | head -n 1"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o python-3.11.17-linux-24.04-x64.tar.gz https://github.com/actions/python-versions/releases/download/3.11.17-36876195594/python-3.11.17-linux-24.04-x64.tar.gz && echo 'ae713815fe406a06f1691856f697a0b1e58b3e986f44e62f0cd0bca2424f1aac  python-3.11.17-linux-24.04-x64.tar.gz' | sha256sum -c - && mkdir -p /opt/hostedtoolcache/Python/3.11.17/x64 && tar xzf python-3.11.17-linux-24.04-x64.tar.gz -C /opt/hostedtoolcache/Python/3.11.17/x64 && rm -f python-3.11.17-linux-24.04-x64.tar.gz /opt/hostedtoolcache/Python/3.11.17/x64/setup.sh && rm -rf /opt/hostedtoolcache/Python/3.11.17/x64/lib/python3.11/test && cd /opt/hostedtoolcache/Python/3.11.17/x64 && ln -sfn ./bin/python3.11 python && cd bin && ln -sfn python3.11 python311 && { [ -e python ] || ln -s python3.11 python; } && PIP_ROOT_USER_ACTION=ignore /opt/hostedtoolcache/Python/3.11.17/x64/python -m pip install --no-index --no-deps --force-reinstall --disable-pip-version-check --no-warn-script-location /opt/hostedtoolcache/Python/3.11.17/x64/lib/python3.11/ensurepip/_bundled/pip-*.whl && /opt/hostedtoolcache/Python/3.11.17/x64/bin/pip --version && touch /opt/hostedtoolcache/Python/3.11.17/x64.complete"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o python-3.12.15-linux-24.04-x64.tar.gz https://github.com/actions/python-versions/releases/download/3.12.15-36805895057/python-3.12.15-linux-24.04-x64.tar.gz && echo 'fcb672b0437c2d8df5565b7cc250b2b0d7455e2b8d6a4a107cfa6f2efe4f7ed8  python-3.12.15-linux-24.04-x64.tar.gz' | sha256sum -c - && mkdir -p /opt/hostedtoolcache/Python/3.12.15/x64 && tar xzf python-3.12.15-linux-24.04-x64.tar.gz -C /opt/hostedtoolcache/Python/3.12.15/x64 && rm -f python-3.12.15-linux-24.04-x64.tar.gz /opt/hostedtoolcache/Python/3.12.15/x64/setup.sh && rm -rf /opt/hostedtoolcache/Python/3.12.15/x64/lib/python3.12/test && cd /opt/hostedtoolcache/Python/3.12.15/x64 && ln -sfn ./bin/python3.12 python && cd bin && ln -sfn python3.12 python312 && { [ -e python ] || ln -s python3.12 python; } && PIP_ROOT_USER_ACTION=ignore /opt/hostedtoolcache/Python/3.12.15/x64/python -m pip install --no-index --no-deps --force-reinstall --disable-pip-version-check --no-warn-script-location /opt/hostedtoolcache/Python/3.12.15/x64/lib/python3.12/ensurepip/_bundled/pip-*.whl && /opt/hostedtoolcache/Python/3.12.15/x64/bin/pip --version && touch /opt/hostedtoolcache/Python/3.12.15/x64.complete"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o python-3.13.16-linux-24.04-x64.tar.gz https://github.com/actions/python-versions/releases/download/3.13.16-36805956071/python-3.13.16-linux-24.04-x64.tar.gz && echo 'd6f5f504043400592e9dcf368ba262c64d998608646cc22281b5a75beecbc872  python-3.13.16-linux-24.04-x64.tar.gz' | sha256sum -c - && mkdir -p /opt/hostedtoolcache/Python/3.13.16/x64 && tar xzf python-3.13.16-linux-24.04-x64.tar.gz -C /opt/hostedtoolcache/Python/3.13.16/x64 && rm -f python-3.13.16-linux-24.04-x64.tar.gz /opt/hostedtoolcache/Python/3.13.16/x64/setup.sh && rm -rf /opt/hostedtoolcache/Python/3.13.16/x64/lib/python3.13/test && cd /opt/hostedtoolcache/Python/3.13.16/x64 && ln -sfn ./bin/python3.13 python && cd bin && ln -sfn python3.13 python313 && { [ -e python ] || ln -s python3.13 python; } && PIP_ROOT_USER_ACTION=ignore /opt/hostedtoolcache/Python/3.13.16/x64/python -m pip install --no-index --no-deps --force-reinstall --disable-pip-version-check --no-warn-script-location /opt/hostedtoolcache/Python/3.13.16/x64/lib/python3.13/ensurepip/_bundled/pip-*.whl && /opt/hostedtoolcache/Python/3.13.16/x64/bin/pip --version && touch /opt/hostedtoolcache/Python/3.13.16/x64.complete"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o python-3.14.8-linux-24.04-x64.tar.gz https://github.com/actions/python-versions/releases/download/3.14.8-36806082737/python-3.14.8-linux-24.04-x64.tar.gz && echo 'fa74abc70a55c10f6631967784878704eef81bbde9b8ec27469534f6ba997cb3  python-3.14.8-linux-24.04-x64.tar.gz' | sha256sum -c - && mkdir -p /opt/hostedtoolcache/Python/3.14.8/x64 && tar xzf python-3.14.8-linux-24.04-x64.tar.gz -C /opt/hostedtoolcache/Python/3.14.8/x64 && rm -f python-3.14.8-linux-24.04-x64.tar.gz /opt/hostedtoolcache/Python/3.14.8/x64/setup.sh && rm -rf /opt/hostedtoolcache/Python/3.14.8/x64/lib/python3.14/test && cd /opt/hostedtoolcache/Python/3.14.8/x64 && ln -sfn ./bin/python3.14 python && cd bin && ln -sfn python3.14 python314 && { [ -e python ] || ln -s python3.14 python; } && PIP_ROOT_USER_ACTION=ignore /opt/hostedtoolcache/Python/3.14.8/x64/python -m pip install --no-index --no-deps --force-reinstall --disable-pip-version-check --no-warn-script-location /opt/hostedtoolcache/Python/3.14.8/x64/lib/python3.14/ensurepip/_bundled/pip-*.whl && /opt/hostedtoolcache/Python/3.14.8/x64/bin/pip --version && touch /opt/hostedtoolcache/Python/3.14.8/x64.complete"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o node-v24.22.0-linux-x64.tar.xz https://nodejs.org/dist/v24.22.0/node-v24.22.0-linux-x64.tar.xz && curl -fsSL --retry 3 https://nodejs.org/dist/v24.22.0/SHASUMS256.txt | grep -E '[[:space:]]\\*?node-v24\\.22\\.0-linux-x64\\.tar\\.xz$' | sha256sum -c - && mkdir -p /opt/hostedtoolcache/node/24.22.0/x64 && tar xJf node-v24.22.0-linux-x64.tar.xz -C /opt/hostedtoolcache/node/24.22.0/x64 --strip-components=1 && rm -f node-v24.22.0-linux-x64.tar.xz && touch /opt/hostedtoolcache/node/24.22.0/x64.complete"
+    },
+    {
+      "op": "run",
+      "cmd": "mkdir -p /opt/hostedtoolcache/go/1.25.1 && ln -sfn /usr/local/go /opt/hostedtoolcache/go/1.25.1/x64 && touch /opt/hostedtoolcache/go/1.25.1/x64.complete"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o go1.27.2.linux-amd64.tar.gz https://dl.google.com/go/go1.27.2.linux-amd64.tar.gz && echo \"$(curl -fsSL --retry 3 https://dl.google.com/go/go1.27.2.linux-amd64.tar.gz.sha256)  go1.27.2.linux-amd64.tar.gz\" | sha256sum -c - && mkdir -p /opt/hostedtoolcache/go/1.27.2/x64 && tar xzf go1.27.2.linux-amd64.tar.gz -C /opt/hostedtoolcache/go/1.27.2/x64 --strip-components=1 && rm -f go1.27.2.linux-amd64.tar.gz && /opt/hostedtoolcache/go/1.27.2/x64/bin/go version && touch /opt/hostedtoolcache/go/1.27.2/x64.complete"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o go1.26.9.linux-amd64.tar.gz https://dl.google.com/go/go1.26.9.linux-amd64.tar.gz && echo \"$(curl -fsSL --retry 3 https://dl.google.com/go/go1.26.9.linux-amd64.tar.gz.sha256)  go1.26.9.linux-amd64.tar.gz\" | sha256sum -c - && mkdir -p /opt/hostedtoolcache/go/1.26.9/x64 && tar xzf go1.26.9.linux-amd64.tar.gz -C /opt/hostedtoolcache/go/1.26.9/x64 --strip-components=1 && rm -f go1.26.9.linux-amd64.tar.gz && /opt/hostedtoolcache/go/1.26.9/x64/bin/go version && touch /opt/hostedtoolcache/go/1.26.9/x64.complete"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o OpenJDK17U-jdk_x64_linux_hotspot_17.0.20.1_1.tar.gz https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.20.1%2B1/OpenJDK17U-jdk_x64_linux_hotspot_17.0.20.1_1.tar.gz && curl -fsSL --retry 3 https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.20.1%2B1/OpenJDK17U-jdk_x64_linux_hotspot_17.0.20.1_1.tar.gz.sha256.txt | grep -E '[[:space:]]\\*?OpenJDK17U-jdk_x64_linux_hotspot_17\\.0\\.20\\.1_1\\.tar\\.gz$' | sha256sum -c - && mkdir -p /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.20-101/x64 && tar xzf OpenJDK17U-jdk_x64_linux_hotspot_17.0.20.1_1.tar.gz -C /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.20-101/x64 --strip-components=1 && rm -f OpenJDK17U-jdk_x64_linux_hotspot_17.0.20.1_1.tar.gz && touch /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.20-101/x64.complete && for b in /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.20-101/x64/bin/*; do ln -sf \"$b\" /usr/local/bin/; done && cd /tmp && curl -fsSL --retry 3 -o apache-maven-3.10.0-bin.tar.gz https://archive.apache.org/dist/maven/maven-3/3.10.0/binaries/apache-maven-3.10.0-bin.tar.gz && echo \"$(curl -fsSL --retry 3 https://archive.apache.org/dist/maven/maven-3/3.10.0/binaries/apache-maven-3.10.0-bin.tar.gz.sha512 | cut -d' ' -f1)  apache-maven-3.10.0-bin.tar.gz\" | sha512sum -c - && tar xzf apache-maven-3.10.0-bin.tar.gz -C /usr/share && rm -f apache-maven-3.10.0-bin.tar.gz && ln -sf /usr/share/apache-maven-3.10.0/bin/mvn /usr/local/bin/mvn && java -version && mvn --version | head -n 1"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o gradle-9.8.1-bin.zip https://services.gradle.org/distributions/gradle-9.8.1-bin.zip && echo \"$(curl -fsSL --retry 3 https://services.gradle.org/distributions/gradle-9.8.1-bin.zip.sha256 | cut -d' ' -f1)  gradle-9.8.1-bin.zip\" | sha256sum -c - && mkdir -p /opt/gradle && unzip -q gradle-9.8.1-bin.zip -d /opt/gradle && rm -f gradle-9.8.1-bin.zip && ln -sf /opt/gradle/gradle-9.8.1/bin/gradle /usr/local/bin/gradle && gradle --version | head -n 12"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o kubectl https://dl.k8s.io/release/v1.37.1/bin/linux/amd64/kubectl && echo \"$(curl -fsSL --retry 3 https://dl.k8s.io/release/v1.37.1/bin/linux/amd64/kubectl.sha256)  kubectl\" | sha256sum -c - && install -m 0755 kubectl /usr/local/bin/kubectl && rm -f kubectl && cd /tmp && curl -fsSL --retry 3 -o helm-v3.22.1-linux-amd64.tar.gz https://get.helm.sh/helm-v3.22.1-linux-amd64.tar.gz && curl -fsSL --retry 3 https://get.helm.sh/helm-v3.22.1-linux-amd64.tar.gz.sha256sum | grep -E '[[:space:]]\\*?helm-v3\\.22\\.1-linux-amd64\\.tar\\.gz$' | sha256sum -c - && tar xzf helm-v3.22.1-linux-amd64.tar.gz && install -m 0755 linux-amd64/helm /usr/local/bin/helm && rm -rf helm-v3.22.1-linux-amd64.tar.gz linux-amd64 && cd /tmp && curl -fsSL --retry 3 -o terraform_1.16.6_linux_amd64.zip https://releases.hashicorp.com/terraform/1.16.6/terraform_1.16.6_linux_amd64.zip && curl -fsSL --retry 3 https://releases.hashicorp.com/terraform/1.16.6/terraform_1.16.6_SHA256SUMS | grep -E '[[:space:]]\\*?terraform_1\\.16\\.6_linux_amd64\\.zip$' | sha256sum -c - && unzip -q -o terraform_1.16.6_linux_amd64.zip terraform -d /usr/local/bin && rm -f terraform_1.16.6_linux_amd64.zip && cd /tmp && curl -fsSL --retry 3 -o yq_linux_amd64 https://github.com/mikefarah/yq/releases/download/v4.54.1/yq_linux_amd64 && col=$(curl -fsSL --retry 3 https://github.com/mikefarah/yq/releases/download/v4.54.1/checksums_hashes_order | grep -nx 'SHA-256' | cut -d: -f1) && [ -n \"$col\" ] && curl -fsSL --retry 3 https://github.com/mikefarah/yq/releases/download/v4.54.1/checksums | awk -v c=$((col + 1)) '$1 == \"yq_linux_amd64\" { print $c \"  \" $1 }' | grep . | sha256sum -c - && install -m 0755 yq_linux_amd64 /usr/local/bin/yq && rm -f yq_linux_amd64 && kubectl version --client && helm version --short && terraform version && yq --version"
+    },
+    {
+      "op": "copy",
+      "content_b64": "LS0tLS1CRUdJTiBQR1AgUFVCTElDIEtFWSBCTE9DSy0tLS0tCgptUUlOQkYyQ3I3VUJFQURKWkhjZ3VzT0psN0VOU3l1bVhoODV6MFRSVjB4Sm9yTTJCL0pMMGtIT3lpZ1FsdVVHClpNTGhFTmFHMGJZYXRkcktQKzNIOTFsdkswNTBwWHduTy9SN2ZCL0ZTVG91a2k0Y2lJeDVPdUxsbkpaSXhTengKUHFHbDBta3hJbUxOYkdXb2k2THRvMExZeHFITjJpUXR6bHdUVm1xOTczM3pkM1hmY1hyWjMrTGJsSEFnRXQ1RwpUZk54RUtKOHNvUEx5V213REg2SFdDbmpaL2FJUVJCVElRMDV1VmVFb1l4U2g2d09haTdzcy9LdmVvU05CYll6CmdiZHpvcUkyWThjZ0gybmJmZ3AzRFNhc2FMWkVkQ1NzSXNLMXUwNUNpbkU3azJxWjdLZ0tBVUljVC9jUi9ncmsKQzZWd3NuRFUwT1VDaWRlWGNROFdlSHV0cXZnWkgxSmdLRGJ6bm9JemVRSEpEMjM4R0V1K2VLaFJIY3o4L2plRwo5NHprY2dKT3ozS2JaR1lNaVRoMjc3RnZqOXp6dlpzYk1CQ2VkVjFCVGczVHFndmRYNGJka2hmNWNIKzdOdFdPCmxyRmo2VXdBc0d1a0JUQU94QzBsL2RuU21aaEo3WjFLbUVXaWxyby9nT3JqdE94cVJRdXRsSXFHMjJUYXFvUEcKZllWTitlbjNad2J0OTdrY2daRHdxYnV5a050NjRvWldjNFhLQ2EzbXByRUdDM0liSlRCRnFnbFhtWjdsOXl3RwpFRVVKWU9sYjJYclN1UFdtbDM5YmVXZEtNOGt6cjFPam5sT202K2xwVFJDQmZvMHdhOUY4WVpSaEhQQWt3S2tYClhEZU9HcFdSajRvaE94MGQyR1dreVY1eHlOMTRwMnRRT0NkT09EbXo4MHlVVGdScFBWUVV0T0VoWFFBUkFRQUIKdENGQlYxTWdRMHhKSUZSbFlXMGdQR0YzY3kxamJHbEFZVzFoZW05dUxtTnZiVDZKQWxRRUV3RUlBRDRDR3dNRgpDd2tJQndJR0ZRb0pDQXNDQkJZQ0F3RUNIZ0VDRjRBV0lRVDdYYmQvMWNFWXVBVVJyYWltTVFyTVJuSkhYQVVDCmFrVjB5Z1VKRHFQNGxRQUtDUkNtTVFyTVJuSkhYRkhqRC85ZXlaTFljS3VRT2xMdnRxU0R0VUJpRVpmNlpaak0KaTN5Z1lIOHJKTnR1VG9VSCtIdlNwZTgxOXVySkNxdVhoRHJsSzZOK2FxVzBoQ0x0TkFCSkcvdnNhZklndklZSgpoU0dncGd0Tm5ReU1WMWpWaVJXcVBqYm91dzhPa1lLQlRoVWZUMWkyWSt3bjU4aWZzNk9EQkNtVGV4V3RYc3BBClNpK0d0NDl4RE9XMEFQbWJPUG5JK2E0SEpXNnRWRW82TVdTMFdqenBpQmF5UjNkMUE0cHQ0WXJQZlNkRGdwTG8KaDJTTFFxbFJxdnZWWkphV0JqaGtFck5GcGZzQkEwNnNEY1BFT2IwRzhMQlViUjRXT2NkdmhlNUx1YkpiWnV4QwpBRzlrTlBDVmVRUDFpeHdqZ2pYS3lzYXhlUTZydjBWeklRZ1JwNnRMVkxXaHk2QUtETnZMakZTc21YWjFXbDA4ClkvUmxPSFhsekx1UU1SRTZzUjF3T2RSeGM5VHNyTldUR2lCSzY1Y3ZTV095MDNKZUJrUVE4cGVzcWx0aXl4STkKVTIxa2tnaVh0VFNLTkdmS0s4cE8yN0Q4MVlBTmhScVBLN2lUcDZrdUZpWTJXdE9nOTBLVE1ObElUK0ZmODVZMgpiMXJIajZaMFNyQ2tKdWpoV2szSUJQaWMvd0pnejAxTEVjL09BZFVQbGJ5OTBSSlpjSUJoU2xXaFQ3bVhuWElPCmMwSFdsTlFybnMyczNDVHlZd1pTaVNsWWU5QXBlTHdoakRvOE5oYkZ1Q0F5NjFsNk81VXNSNEFmWnh4L3JHS3YKMndGYjEvUk4vUDRnTmU2dm14WkFQalIwQVFjd0QzdGMyTWNpbU9Mci8yMmttUHo4SUgzSTBYN1dvU0ZyMEJpegpFOTFHN2JiMGhPYi9jQT09Cj1rbnY3Ci0tLS0tRU5EIFBHUCBQVUJMSUMgS0VZIEJMT0NLLS0tLS0K",
+      "dst": "/opt/ci/keys/aws-cli.asc",
+      "mode": "0644"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && curl -fsSL --retry 3 -o awscli-exe-linux-x86_64-2.38.1.zip https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.38.1.zip && curl -fsSL --retry 3 -o awscli-exe-linux-x86_64-2.38.1.zip.sig https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.38.1.zip.sig && gpg --dearmor < /opt/ci/keys/aws-cli.asc > /tmp/aws-cli.gpg && gpgv --keyring /tmp/aws-cli.gpg awscli-exe-linux-x86_64-2.38.1.zip.sig awscli-exe-linux-x86_64-2.38.1.zip && unzip -q awscli-exe-linux-x86_64-2.38.1.zip && ./aws/install -i /usr/local/aws-cli -b /usr/local/bin && rm -rf aws awscli-exe-linux-x86_64-2.38.1.zip awscli-exe-linux-x86_64-2.38.1.zip.sig /tmp/aws-cli.gpg /root/.gnupg && aws --version"
+    },
+    {
+      "op": "copy",
+      "content_b64": "LS0tLS1CRUdJTiBQR1AgUFVCTElDIEtFWSBCTE9DSy0tLS0tClZlcnNpb246IEJTTiBQZ3AgdjEuMS4wLjAKCm1RRU5CRll4V0l3QkNBREFLb1poWmxKeEdOR1d6cVYrMU9HMXhpUWVvb3dLaHNzR0FLdmQrYnVYQ0dJU1pKd1QKTFhacUljSWlMUDdwcWRjWld0RTliU2M3eUJZMk1hbERwOUxpdTBLZWt5d1E2VlZYMVQ3Mk5QZjVFdjZ4NkRMVgo3YVZXc0N6VUFGK2ViN0RDOWZQdUZMRWR4bU9FWW9QanpyUTdjQ25TVjRKUXhBcWhVNFQ2T2pidlJhekdsM2FnCk9laXpQWG1SbGpNdFVVdHRIUVpuUmh0bHprbXdJclVpdmJmRlBEK2ZFb0hKMSt1SWRmT3paWDgvb0tIS0xlMmoKSDYzMmt2c056SkZsUk9WdkdMWUFrMldSY0x1K1JqamdnaXhod2lCK011L0E4VGY0VjZiK1lwcFM0NHE4RXZWcgpNK1F2WTdMTlNPZmZTTzZTbHN5OW9pc0dUZGZFMzluQzdwVlJBQkVCQUFHME4wMXBZM0p2YzI5bWRDQW9VbVZzClpXRnpaU0J6YVdkdWFXNW5LU0E4WjNCbmMyVmpkWEpwZEhsQWJXbGpjbTl6YjJaMExtTnZiVDZKQVRRRUV3RUkKQUI0RkFsWXhXSXdDR3dNR0N3a0lCd01DQXhVSUF3TVdBZ0VDSGdFQ0Y0QUFDZ2tRNno2VXJiNFNLYytQOWdmLwpkaVkyOTAwd3ZXRWdWN2lNZ3J0R3p4NzlXL1Bid1dpT2tLb0Q5c2R6aEFSWFdpUDhRNXRlTC90NVRVSDZUWjNCCkVOYm9EandyNzA1akxMUHd1RUR0UEk5ano0a3ZkVDg2Snd3RzZOOGduV004TGRpNTZTZEpFdFhyend0bEIvRmUKNnR5Zk1UMUUvUHJKZmdBTFVHOU1XVElKa2MwR2hSSm95UHBHWjZZV1NMR1huazRjMEhsdFlLREZSN3E0d3RJOAo0Y0J1NG1qWkhaYnhJTzZyOENjaSt4eHVKa3BPVElwcjRwZHBRS3BFQ002eDVTYVQyZ1Zuc2NiTjBQRTE5S0s5Cm5Qc0J4eUs0d1cwQXZBaGVkMnFsZEJQVGlwZ3pQaHFCMmd1MGpTcnlpbDk1YktyU21sWUpkMVkxWGZOSG5vNUQKeGZuNUp3Z3lTQklkV1d2dE9JMDVndz09Cj16UGZkCi0tLS0tRU5EIFBHUCBQVUJMSUMgS0VZIEJMT0NLLS0tLS0K",
+      "dst": "/opt/ci/keys/microsoft.asc",
+      "mode": "0644"
+    },
+    {
+      "op": "copy",
+      "content_b64": "LS0tLS1CRUdJTiBQR1AgUFVCTElDIEtFWSBCTE9DSy0tLS0tCgptUUVOQkdDUnQ3TUJDQURrWUpISFFRb0w2dEtyVy9MYm1mUjlsano3aWIyYVdubzRKTzNWS1F2THdqeVVNUHBxCi9TWFhNT254OGpYd2dXaXpwUHhRWURSSjBTUVhTOVVMSjFoWFJML09nTW5aQVl2WURlVjJqQm5Lc0FJRWRpRy8KZTFxbThQNFc5cXBXSmMraE5xN0ZPVDEzUnpHV1J4NTdTZExXU1hvMEtlWTM4cjlsdmpqT21UL2N1T2NtandsRApUOVhZZi9SU08reUovQXN5TWRBcitaYkRlUVVkOUhZSmlQZEkwNGxHYUdNMDJNakRNbngrbW9uYyt5NTR0K1orCnJ5MVd0UWR6b1F0OWRIbElQbFYxdFIreFY1REhIc2VqQ1p4dTlUV3p6U2xMNXdmQkJlRXo3Ui9PSXppdkdKcFcKUWRKemQrMlFEWFNSZzlxMlhZV1A1WlZ0U2dqVlZKak5sYjZaQUJFQkFBRzBWRUZ5ZEdsbVlXTjBJRkpsWjJsegpkSEo1SUZKbGNHOXphWFJ2Y25rZ1UybG5ibVZ5SUR4aGNuUnBabUZqZEMxeVpXZHBjM1J5ZVMxeVpYQnZjMmwwCmIzSjVMWE5wWjI1bGNrQm5iMjluYkdVdVkyOXRQb2tCVGdRVEFRb0FPQlloQkRXNm9MTStuck9XOVp5b09NQzYKWE9iY1l4V2pCUUpna2JlekFoc0RCUXNKQ0FjQ0JoVUtDUWdMQWdRV0FnTUJBaDRCQWhlQUFBb0pFTUM2WE9iYwpZeFdqK2lnSUFNRmg2RHJBWU1lcTlzYloxWkc2b0FNcmluVWhlR1FiRXFlNzZuSURRTnNabmhEd1oyd1dxZ1ZDCjdEZ09NcWxoUW1PbXptN002TnptcTJkdlB3cTN4QzJPZUk5ZlF5empUNzJkZUJUekxQN1BKb2s5UEpGT01kTGYKSUxTc1VubU1zaGVRdDREVU8wallBWDJLVXVXT0lYWEphWjMxOVF5b1JOQlBZYTVxejdxWFM3d0hMT1k4OUlEcQpmSHQ2QXVkOEVSNXpoeU95aHl0Y1lNZWFHQzFnMUlLV21nZXduaEVxMDJGYW50TUpHbG1tRmkyZUEwRVBEMDJHCkMzNzQyUUdxUnhMd2pXc201L1RweXVVMjRFWUtSR0NSbTdRZFZJbzN1Z0ZTZXRLcm4wYnlPeFdHQnZ0dTRmSDgKWFd2WmtSVCt1K3l6SDFzNXlGWUJxYzJKVHJySnZSVT0KPXp3QjIKLS0tLS1FTkQgUEdQIFBVQkxJQyBLRVkgQkxPQ0stLS0tLQo=",
+      "dst": "/opt/ci/keys/google-cloud.asc",
+      "mode": "0644"
+    },
+    {
+      "op": "run",
+      "cmd": "install -d -m 0755 /usr/share/keyrings && for k in microsoft:BC528686B50D79E339D3721CEB3E94ADBE1229CF google-cloud:35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3; do n=${k%%:*}; f=${k##*:}; gpg --show-keys --with-colons /opt/ci/keys/$n.asc | grep -q \"^fpr:::::::::$f:\" && gpg --dearmor < /opt/ci/keys/$n.asc > /usr/share/keyrings/$n.gpg; done && ls /usr/share/keyrings/microsoft.gpg /usr/share/keyrings/google-cloud.gpg && echo \"deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/azure-cli/ noble main\" > /etc/apt/sources.list.d/azure-cli.list && echo \"deb [arch=amd64 signed-by=/usr/share/keyrings/google-cloud.gpg] https://packages.cloud.google.com/apt cloud-sdk main\" > /etc/apt/sources.list.d/google-cloud-sdk.list && apt-get update -q && apt-get install -y -q --no-install-recommends azure-cli google-cloud-cli && rm -rf /var/lib/apt/lists/* /root/.gnupg /root/.azure /root/.config && az version && gcloud --version | head -n 1"
+    },
+    {
+      "op": "run",
+      "cmd": "useradd -m -s /bin/bash runner && usermod -aG docker runner && docker buildx version && docker compose version && echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner && chmod 0440 /etc/sudoers.d/runner && mkdir -p /home/runner/actions-runner && cd /home/runner/actions-runner && curl -fsSL --retry 3 -o actions-runner-linux-x64-2.338.0.tar.gz 'https://github.com/actions/runner/releases/download/v2.338.0/actions-runner-linux-x64-2.338.0.tar.gz' && echo 'af4b794c1bc41d73d40535e3fe092a39f9679cd8d965954c2aca25a05ca41d32  actions-runner-linux-x64-2.338.0.tar.gz' | sha256sum -c - && tar xzf actions-runner-linux-x64-2.338.0.tar.gz && rm actions-runner-linux-x64-2.338.0.tar.gz && chown -R runner:runner /home/runner && mkdir -p /opt/ci && printf '%s\\n' 'LANG=C.UTF-8' 'COREPACK_ENABLE_DOWNLOAD_PROMPT=0' 'DOTNET_CLI_TELEMETRY_OPTOUT=1' 'RUNNER_TOOL_CACHE=/opt/hostedtoolcache' 'AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache' 'ImageOS=ubuntu24' 'JAVA_HOME=/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.20-101/x64' 'GRADLE_HOME=/opt/gradle/gradle-9.8.1' 'JAVA_HOME_17_X64=/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.20-101/x64' 'PIPX_HOME=/opt/pipx' 'PIPX_BIN_DIR=/opt/pipx_bin' 'CARGO_HOME=/home/runner/.cargo' 'RUSTUP_HOME=/home/runner/.rustup' 'XDG_CONFIG_HOME=/home/runner/.config' 'DEBIAN_FRONTEND=noninteractive' 'ACCEPT_EULA=Y' 'PATH=/home/runner/.local/bin:/opt/pipx_bin:/home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin' > /opt/ci/runner-base.env && install -d -o runner -g runner /opt/pipx /opt/pipx_bin && chown -R runner:runner /opt/hostedtoolcache"
+    },
+    {
+      "op": "run",
+      "cmd": "mkdir -p /tmp/rustup && cd /tmp/rustup && curl -fsSL --retry 3 -o rustup-init https://static.rust-lang.org/rustup/archive/1.29.1/x86_64-unknown-linux-gnu/rustup-init && curl -fsSL --retry 3 https://static.rust-lang.org/rustup/archive/1.29.1/x86_64-unknown-linux-gnu/rustup-init.sha256 | sed 's|[^ ]*rustup-init$|rustup-init|' | sha256sum -c - && chmod 0755 rustup-init && sudo -u runner -H env RUSTUP_HOME=/home/runner/.rustup CARGO_HOME=/home/runner/.cargo /tmp/rustup/rustup-init -y -q --no-modify-path --profile minimal --default-toolchain stable -c rustfmt -c clippy && cd / && rm -rf /tmp/rustup && sudo -u runner -H env RUSTUP_HOME=/home/runner/.rustup CARGO_HOME=/home/runner/.cargo /home/runner/.cargo/bin/cargo --version"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && sudo -u runner -H env HOME=/home/runner npm_config_cache=/tmp/pw-npm PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000 npx -y playwright@1.64.1 install chromium && rm -rf /tmp/pw-npm && du -sh /home/runner/.cache/ms-playwright"
+    },
+    {
+      "op": "run",
+      "cmd": "cd /tmp && { sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g pnpm@10.34.7 || sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g pnpm@10.34.7; } && { sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g pnpm@11.28.6 || sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g pnpm@11.28.6; } && { sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g pnpm@12.14.0 || sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g pnpm@12.14.0; } && { sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g yarn@1.22.22 || sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g yarn@1.22.22; } && { sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g yarn@4.18.1 || sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g yarn@4.18.1; } && sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm@10.34.7 --version && sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm@11.28.6 --version && sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm@12.14.0 --version && sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack yarn@1.22.22 --version && sudo -u runner -H env HOME=/home/runner COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack yarn@4.18.1 --version && rm -f /home/runner/.cache/node/corepack/lastKnownGood.json"
+    },
+    {
+      "op": "run",
+      "cmd": "install -d -o runner -g runner /home/runner/.bun /home/runner/.bun/bin && ln -sfn /usr/local/bin/bun /home/runner/.bun/bin/bun && ln -sfn bun /home/runner/.bun/bin/bunx && chown -h runner:runner /home/runner/.bun/bin/bun /home/runner/.bun/bin/bunx"
+    },
+    {
+      "op": "copy",
+      "content_b64": "IyEvYmluL2Jhc2gKIyBSdW5zIE9ORSBHaXRIdWIgQWN0aW9ucyBqb2IgaW5zaWRlIGEgcnVubmVyIHNhbmRib3gsIHRoZW4gZXhpdHMuCiMKIyBUaGUgY29udHJvbGxlciBzdGFydHMgdGhpcyBhcyBhIG1hbmFnZWQgcHJvY2VzcyBhbmQgd3JpdGVzIHRoZSBydW5uZXIncwojIGp1c3QtaW4tdGltZSBjb25maWcgdG8gaXRzIHN0ZGluIChuZXZlciBhcmd2IG9yIGVudjogdGhlIGNvbmZpZyBpcyBhCiMgY3JlZGVudGlhbCBhbmQgd291bGQgc2hvdyBpbiB0aGUgcHJvY2VzcyBsaXN0KS4gVGhlIHJ1bm5lciByZWdpc3RlcnMsCiMgdGFrZXMgYSBzaW5nbGUgam9iLCBkZXJlZ2lzdGVycyBpdHNlbGYgYW5kIGV4aXRzOyB0aGUgY29udHJvbGxlciBzZWVzIHRoZQojIGV4aXQgYW5kIGRlbGV0ZXMgdGhlIHNhbmRib3guCiMKIyBSVU5fSk9CX1JPT1QgKGVtcHR5IGluIGEgVk0pIHByZWZpeGVzIGV2ZXJ5IGFic29sdXRlIHBhdGgsIHNvIHRoZSB0ZXN0CiMgKHJ1bi1qb2IudGVzdC50cykgY2FuIHJ1biB0aGlzIHNjcmlwdCB1bmRlciBhIHRlbXBvcmFyeSByb290IHdpdGggc3R1YnMuCnNldCAtZXVvIHBpcGVmYWlsClJPT1Q9IiR7UlVOX0pPQl9ST09UOi19IgoKSklUQ09ORklHPQpyZWFkIC1yIEpJVENPTkZJRyB8fCB0cnVlClsgLW4gIiRKSVRDT05GSUciIF0gfHwgeyBlY2hvICJydW4tam9iOiBubyBKSVQgY29uZmlnIG9uIHN0ZGluIiA+JjI7IGV4aXQgMjsgfQoKY2QgIiRST09UL2hvbWUvcnVubmVyL2FjdGlvbnMtcnVubmVyIgoKIyAvdG1wIG9uIHRoZSBWTSdzIHJvb3QgZGlzay4gVGhlIGd1ZXN0IG1vdW50cyAvdG1wIGZyb20gYSBzbWFsbCBsb29wLWJhY2tlZAojIGZpbGUsIHNlcGFyYXRlIGZyb20gdGhlIHJvb3QgZGlzazsgR2l0SHViJ3MgcnVubmVycyBrZWVwIC90bXAgb24gdGhlIHJvb3QKIyBkaXNrLCBhbmQgdGVzdCBzdWl0ZXMgdGhhdCB3cml0ZSB3b3JrdHJlZXMgb3IgZGF0YWJhc2VzIHVuZGVyIC90bXAgZmlsbCB0aGUKIyBzbWFsbCBvbmUgd2l0aCB0ZW5zIG9mIEdCIGZyZWUgb24gLy4gU28gYSBkaXJlY3Rvcnkgb24gdGhlIHJvb3QgZGlzayBpcwojIGJpbmQtbW91bnRlZCBvdmVyIC90bXAsIHdoYXQgd2FzIGluIC90bXAgY29waWVkIGluIGZpcnN0LiBPbmx5IHdoZW4gL3RtcCBpcwojIGl0cyBvd24sIHNtYWxsZXIgZmlsZXN5c3RlbTsgbmV2ZXIgZmF0YWwuCnRtcF9vbl9yb290KCkgewogIFsgLXogIiRST09UIiBdIHx8IHJldHVybiAwCiAgY29tbWFuZCAtdiBmaW5kbW50ID4vZGV2L251bGwgMj4mMSB8fCByZXR1cm4gMAogIGxvY2FsIHRzcmMgcnNyYyB0c2l6ZSByc2l6ZSBkaXI9L3Zhci9jaS10bXAKICB0c3JjPSIkKGZpbmRtbnQgLW5vIFNPVVJDRSAvdG1wIDI+L2Rldi9udWxsKSIgfHwgcmV0dXJuIDAKICByc3JjPSIkKGZpbmRtbnQgLW5vIFNPVVJDRSAvIDI+L2Rldi9udWxsKSIgfHwgcmV0dXJuIDAKICBbIC1uICIkdHNyYyIgXSAmJiBbICIkdHNyYyIgIT0gIiRyc3JjIiBdIHx8IHJldHVybiAwCiAgdHNpemU9IiQoZGYgLVAgLUIxIC90bXAgMj4vZGV2L251bGwgfCBhd2sgJ05SPT0ye3ByaW50ICQyfScpIgogIHJzaXplPSIkKGRmIC1QIC1CMSAvIDI+L2Rldi9udWxsIHwgYXdrICdOUj09MntwcmludCAkMn0nKSIKICBbIC1uICIkdHNpemUiIF0gJiYgWyAtbiAiJHJzaXplIiBdICYmIFsgIiR0c2l6ZSIgLWx0ICIkcnNpemUiIF0gfHwgcmV0dXJuIDAKICBta2RpciAtcCAiJGRpciIgfHwgcmV0dXJuIDEKICBjcCAtYSAvdG1wLy4gIiRkaXIvIiAyPi9kZXYvbnVsbCB8fCB0cnVlCiAgY2htb2QgMTc3NyAiJGRpciIgfHwgcmV0dXJuIDEKICBtb3VudCAtLWJpbmQgIiRkaXIiIC90bXAgfHwgcmV0dXJuIDEKICBlY2hvICJydW4tam9iOiAvdG1wIG5vdyBvbiB0aGUgcm9vdCBkaXNrIiA+JjIKfQp0bXBfb25fcm9vdCB8fCBlY2hvICJydW4tam9iOiB3YXJuOiAvdG1wIGxlZnQgb24gaXRzIG93biBmaWxlc3lzdGVtIiA+JjIKCiMgSm9icyB3aXRoIGBzZXJ2aWNlczpgIGFuZCBhbnkgYGRvY2tlcmAgc3RlcCBuZWVkIHRoZSBkYWVtb24uIFN0YXJ0ZWQgaGVyZQojIGJ1dCBub3Qgd2FpdGVkIGZvcjogdGhlIHJ1bm5lciBzdGFydHMgYWxvbmdzaWRlIGl0LCBhbmQgdGhlIGpvYi1zdGFydGVkCiMgaG9vayBiZWxvdyBob2xkcyB0aGUgam9iJ3MgZmlyc3Qgc3RlcCB1bnRpbCB0aGUgZGFlbW9uIGFuc3dlcnMuClJFQURZX0RJUj0iJFJPT1QvcnVuL2NpLWRvY2tlciIKcm0gLXJmICIkUkVBRFlfRElSIgpta2RpciAtcCAiJFJFQURZX0RJUiIKY2htb2QgMDc1NSAiJFJFQURZX0RJUiIKRE9DS0VSRF9QSUQ9CmlmICEgZG9ja2VyIGluZm8gPi9kZXYvbnVsbCAyPiYxOyB0aGVuCiAgZG9ja2VyZCA+IiRST09UL3Zhci9sb2cvZG9ja2VyZC5sb2ciIDI+JjEgJgogIERPQ0tFUkRfUElEPSQhCmZpCgojIGBzdWRvIC11IHJ1bm5lcmAgZHJvcHMgdGhpcyBwcm9jZXNzJ3MgZW52aXJvbm1lbnQ7IHRoZSBydW5uZXIgcmVhZHMgZXh0cmEKIyB2YXJpYWJsZXMgZnJvbSBpdHMgLmVudi4gVGhlIGltYWdlJ3MgYmFzZWxpbmUgZmlyc3QsIHRoZW4gYW55dGhpbmcgYWxyZWFkeQojIHRoZXJlLCBzbyB0aGF0IHdpbnMuCnsgY2F0ICIkUk9PVC9vcHQvY2kvcnVubmVyLWJhc2UuZW52IiAyPi9kZXYvbnVsbCB8fCB0cnVlOyBjYXQgLmVudiAyPi9kZXYvbnVsbCB8fCB0cnVlOyB9ID4gLmVudi5uZXcKbXYgLmVudi5uZXcgLmVudgoKIyBBQ1RJT05TX1JVTk5FUl9IT09LX0pPQl9TVEFSVEVEOiB3YWl0cyAoYm91bmRlZCkgZm9yIHRoZSBkYWVtb24gc3RhcnRlZAojIGFib3ZlLCB0aGVuIHJ1bnMgdGhlIGhvb2sgaXQgcmVwbGFjZWQuIE9ubHkgZm9yIGEgZGFlbW9uIHN0YXJ0ZWQgaGVyZS4KZG9ja2VyX2hvb2soKSB7CiAgbG9jYWwgaG9vaz0iJFJFQURZX0RJUi9qb2Itc3RhcnRlZC5zaCIgcHJldgogIHByZXY9IiQoc2VkIC1uICdzL15BQ1RJT05TX1JVTk5FUl9IT09LX0pPQl9TVEFSVEVEPS8vcCcgLmVudiB8IHRhaWwgLW4gMSkiCiAgY2F0ID4gIiRob29rIiA8PEhPT0sgfHwgcmV0dXJuIDEKIyEvYmluL2Jhc2gKIyBkb2NrZXJkIHN0YXJ0cyBhbG9uZ3NpZGUgdGhlIHJ1bm5lcjogdXAgdG8gNjAgcyBmb3IgaXQgYmVmb3JlIHRoZSBmaXJzdCBzdGVwLiBOZXZlciBmYWlscyB0aGUgam9iLgpmb3IgXyBpbiBcJChzZXEgNjAwKTsgZG8gWyAtZSAnJFJFQURZX0RJUi9yZWFkeScgXSAmJiBicmVhazsgc2xlZXAgMC4xOyBkb25lClsgLWUgJyRSRUFEWV9ESVIvcmVhZHknIF0gfHwgZWNobyAiRG9ja2VyOiB0aGUgZGFlbW9uIGlzIG5vdCBhbnN3ZXJpbmcgeWV0OyBzdGVwcyB0aGF0IHVzZSBpdCBtYXkgZmFpbCIKcHJldj0nJHByZXYnCmlmIFsgLW4gIlwkcHJldiIgXSAmJiBbIC1mICJcJHByZXYiIF07IHRoZW4gZXhlYyBiYXNoICJcJHByZXYiOyBmaQpleGl0IDAKSE9PSwogIGNobW9kIDA3NTUgIiRob29rIgogIHsgZ3JlcCAtdiAnXkFDVElPTlNfUlVOTkVSX0hPT0tfSk9CX1NUQVJURUQ9JyAuZW52IHx8IHRydWU7IH0gPiAuZW52Lmhvb2sgJiYgbXYgLWYgLmVudi5ob29rIC5lbnYKICBwcmludGYgJ0FDVElPTlNfUlVOTkVSX0hPT0tfSk9CX1NUQVJURUQ9JXNcbicgIiRob29rIiA+PiAuZW52Cn0KaWYgWyAtbiAiJERPQ0tFUkRfUElEIiBdOyB0aGVuCiAgZG9ja2VyX2hvb2sgfHwgZWNobyAicnVuLWpvYjogd2FybjogZG9ja2VyIHdhaXQgaG9vayBub3QgaW5zdGFsbGVkOyBhIHN0ZXAgbWF5IHJ1biBiZWZvcmUgZG9ja2VyZCBhbnN3ZXJzIiA+JjIKZmkKaWYgWyAteiAiJFJPT1QiIF07IHRoZW4gY2hvd24gcnVubmVyOnJ1bm5lciAuZW52OyBmaQpjaG1vZCAwNjAwIC5lbnYKCiMgSW4gdGhlIGJhY2tncm91bmQsIHdoZXJlIGJhc2ggd291bGQgaWdub3JlIFNJR0lOVCBhbmQgU0lHUVVJVCBmb3IgaXQgKGFuZAojIGV2ZXJ5IHN0ZXAgd291bGQgaW5oZXJpdCB0aGF0KSB1bmxlc3MgcmVzZXQuCiggdHJhcCAtIElOVCBRVUlUOyBleGVjIHN1ZG8gLXUgcnVubmVyIC1IIC4vcnVuLnNoIC0taml0Y29uZmlnICIkSklUQ09ORklHIiApICYKUlVOTkVSX1BJRD0kIQp1bnNldCBKSVRDT05GSUcKCiMgQSBkYWVtb24gdGhhdCBuZXZlciBhbnN3ZXJzIG1lYW5zIG5vIGpvYiBoZXJlOiB0aGUgcnVubmVyIGlzIHN0b3BwZWQKIyBiZWZvcmUgaXQgY2FuIGZpbmlzaCBvbmUsIHNvIHRoZSBqb2Igd2FpdHMgZm9yIGFub3RoZXIgVk0uCmZvciBfIGluICQoc2VxIDYwMCk7IGRvIGRvY2tlciBpbmZvID4vZGV2L251bGwgMj4mMSAmJiBicmVhazsgc2xlZXAgMC4xOyBkb25lCmlmICEgZG9ja2VyIGluZm8gPi9kZXYvbnVsbCAyPiYxOyB0aGVuCiAgZWNobyAicnVuLWpvYjogZG9ja2VyZCBkaWQgbm90IGNvbWUgdXAiID4mMgogIHRhaWwgLW4gNDAgIiRST09UL3Zhci9sb2cvZG9ja2VyZC5sb2ciID4mMiB8fCB0cnVlCiAgcGtpbGwgLVRFUk0gLVAgIiRSVU5ORVJfUElEIiAyPi9kZXYvbnVsbCB8fCB0cnVlCiAga2lsbCAtVEVSTSAiJFJVTk5FUl9QSUQiIDI+L2Rldi9udWxsIHx8IHRydWUKICBpZiBbIC16ICIkUk9PVCIgXTsgdGhlbiBwa2lsbCAtVEVSTSAteCBSdW5uZXIuTGlzdGVuZXIgMj4vZGV2L251bGwgfHwgdHJ1ZTsgZmkKICB3YWl0ICIkUlVOTkVSX1BJRCIgMj4vZGV2L251bGwgfHwgdHJ1ZQogIGV4aXQgMwpmaQp0b3VjaCAiJFJFQURZX0RJUi9yZWFkeSIKCnJjPTAKd2FpdCAiJFJVTk5FUl9QSUQiIHx8IHJjPSQ/CmV4aXQgIiRyYyIK",
+      "dst": "/opt/ci/run-job.sh",
+      "mode": "0755"
+    },
+    {
+      "op": "copy",
+      "content_b64": "W2dsb2JhbF0KYnJlYWstc3lzdGVtLXBhY2thZ2VzID0gdHJ1ZQo=",
+      "dst": "/etc/pip.conf",
+      "mode": "0644"
+    },
+    {
+      "op": "copy",
+      "content_b64": "eyJpbWFnZSI6IjI0MDQiLCJhcmNoIjoieDY0IiwicmVsZWFzZSI6IjI0LjA0IiwicnVubmVyIjoiMi4zMzguMCIsIm5vZGUiOiIyMi4yMy4zIiwiYnVuIjoiMS4zLjE0IiwiZ28iOiIxLjI1LjEiLCJnaCI6IjIuNzYuMCIsInN1cGFiYXNlIjoiMi4zNC4zIiwicGxheXdyaWdodCI6IjEuNjQuMSIsInRvb2xjaGFpbiI6eyJub2RlQ2FjaGUiOlsiMjQuMjIuMCJdLCJnb0NhY2hlIjpbIjEuMjcuMiIsIjEuMjYuOSJdLCJwbGF5d3JpZ2h0QnJvd3NlcnMiOltdLCJwYWNrYWdlTWFuYWdlcnMiOlsicG5wbUAxMC4zNC43IiwicG5wbUAxMS4yOC42IiwicG5wbUAxMi4xNC4wIiwieWFybkAxLjIyLjIyIiwieWFybkA0LjE4LjEiXSwia3ViZWN0bCI6IjEuMzcuMSIsImhlbG0iOiIzLjIyLjEiLCJ0ZXJyYWZvcm0iOiIxLjE2LjYiLCJ5cSI6IjQuNTQuMSIsImF3c2NsaSI6IjIuMzguMSIsInJ1c3R1cCI6IjEuMjkuMSIsIm1hdmVuIjoiMy4xMC4wIiwiZ3JhZGxlIjoiOS44LjEiLCJidWlsZHgiOiIwLjI2LjEiLCJjb21wb3NlIjoiMi4zOS4yIiwiamF2YTE3Ijp7InRhZyI6Impkay0xNy4wLjIwLjErMSIsImZpbGUiOiIxNy4wLjIwLjFfMSIsImNhY2hlIjoiMTcuMC4yMC0xMDEifSwicHl0aG9uIjpbIjMuMTEuMTciLCIzLjEyLjE1IiwiMy4xMy4xNiIsIjMuMTQuOCJdLCJydXN0Ijoic3RhYmxlIn19Cg==",
+      "dst": "/opt/ci/image.json",
+      "mode": "0644"
+    },
+    {
+      "op": "kernel_modules",
+      "profile": "container"
+    },
+    {
+      "op": "run",
+      "cmd": "echo 'ImageVersion=d217b811' >> /opt/ci/runner-base.env"
+    }
+  ],
+  "default_cpu": 2,
+  "default_ram_mb": 8192,
+  "default_disk_gb": 16,
+  "size_mb": 14336
+}

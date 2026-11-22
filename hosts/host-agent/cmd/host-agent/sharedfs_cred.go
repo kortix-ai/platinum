@@ -9,8 +9,13 @@ package main
 // id); each client re-reads the file when it changes and hands the new one
 // to metad in band, so a renewal never costs a reconnect.
 //
-// Renewed at half-life on every reconcile (one call for all volumes), and at
-// once when an attachment needs read/write and the file holds read-only.
+// Renewed on the reconcile (every 30 s, one call for all volumes) once it is
+// sharedfsCredRenewAge old (or half its lifetime, if that is shorter), and at
+// once when an attachment needs read/write and the file holds read-only. So
+// a mount rides out a control plane outage of its lifetime less that age
+// and one reconcile (10 min - 2 min - 30 s = 7.5 min at least), and a host
+// keeps a volume at most one lifetime (10 min) after the control plane
+// stopped vouching for it.
 // Once no attachment of a volume is left the file is removed and nothing is
 // renewed: metad ends the clients' sessions at expiry, if the client was not
 // stopped first. A control plane that issues none (older, or no shared
@@ -30,6 +35,11 @@ import (
 )
 
 func sharedfsCredFile(volumeID string) string { return filepath.Join(sharedfsDir(volumeID), "cred") }
+
+// sharedfsCredRenewAge: a credential this old is renewed. Far ahead of its
+// expiry, so most of its lifetime is left to ride out a control plane
+// outage; its lifetime (the control plane's) bounds revocation.
+const sharedfsCredRenewAge = 2 * time.Minute
 
 // sharedfsCredClaims is what this agent reads back from a credential.
 type sharedfsCredClaims struct {
@@ -79,7 +89,11 @@ func sharedfsCredStale(volumeID string, now time.Time) bool {
 	if c.Mode != "rw" && sharedfsNeedsRW(volumeID) {
 		return true
 	}
-	return now.Unix() >= c.Iat+(c.Exp-c.Iat)/2
+	age := (c.Exp - c.Iat) / 2
+	if r := int64(sharedfsCredRenewAge / time.Second); r < age {
+		age = r
+	}
+	return now.Unix() >= c.Iat+age
 }
 
 var (

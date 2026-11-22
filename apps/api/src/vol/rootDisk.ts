@@ -28,13 +28,14 @@
 //     backpressure,     // the host is slowing the disk's writes until a save lands
 //     rpo_target_s,     // M0: the bounded RPO, the most seconds of saved work a host loss may cost (vol.rpo_target_s)
 //   }
-// and `warning.code` "unsaved_age" when unsaved_age_s passes vol.rpo_warn_s.
+// and `warning.code` "unsaved_age" when unsaved_age_s passes rpoPolicy().warnS (three quarters of vol.rpo_target_s).
 
 import { and, eq, inArray, isNull, like, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { ATTACHED_MOUNT_STATES } from './volumeMountState';
 import { hosts, sandboxes, volumeMounts } from '../db/schema';
-import { diskAutogrowMaxGb as autogrowMaxGb, rootDiskCapGb, volRpoEnabled, volRpoLimits } from '../config';
+import { diskAutogrowMaxGb as autogrowMaxGb, rootDiskCapGb, volRpoEnabled } from '../config';
+import { rpoPolicy } from './policy';
 import { VOL_V_ASYNC_INDEX } from './meta';
 
 /** The mount row fields root_disk is derived from. */
@@ -301,7 +302,7 @@ async function rootDisksFor(sandboxIds: readonly string[]): Promise<Map<string, 
 
 export function rootDisksFromRows(rows: RootPageRow[]): Map<string, RootDisk> {
   const out = new Map<string, RootDisk>();
-  const { warnS, targetS } = volRpoLimits();
+  const { warnS, targetS } = rpoPolicy();
   for (const r of rows) {
     const rpo: RpoView = volRpoEnabled(r.orgId) ? { warnS, targetS } : null;
     out.set(r.sandboxId!, { ...rootDiskView(r, rpo), ...rootDiskSize(r as RootSandboxLike) });
@@ -358,7 +359,7 @@ async function workDisksFor(sandboxIds: readonly string[]): Promise<Map<string, 
 export function workDisksFromRows(rows: WorkPageRow[]): Map<string, WorkDisk> {
   const out = new Map<string, WorkDisk>();
   rows.sort((a: any, b: any) => (a.path === '/work' ? -1 : b.path === '/work' ? 1 : String(a.path).localeCompare(String(b.path))));
-  const { warnS, targetS } = volRpoLimits();
+  const { warnS, targetS } = rpoPolicy();
   for (const r of rows) {
     if (r.path === '/' || out.has(r.sandboxId!)) continue;
     const rpo: RpoView = volRpoEnabled(r.orgId) ? { warnS, targetS } : null;
@@ -396,7 +397,7 @@ async function homeDisksFor(sandboxIds: readonly string[]): Promise<Map<string, 
 export function homeDisksFromRows(rows: WorkPageRow[]): Map<string, WorkDisk> {
   const out = new Map<string, WorkDisk>();
   rows.sort((a: any, b: any) => (a.path === '/home/dev' ? -1 : b.path === '/home/dev' ? 1 : String(a.path).localeCompare(String(b.path))));
-  const { warnS, targetS } = volRpoLimits();
+  const { warnS, targetS } = rpoPolicy();
   for (const r of rows) {
     if (r.exclusive === true || out.has(r.sandboxId!)) continue;
     const rpo: RpoView = volRpoEnabled(r.orgId) ? { warnS, targetS } : null;

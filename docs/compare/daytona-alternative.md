@@ -1,5 +1,6 @@
 ---
 title: "Daytona alternative: run the Daytona SDK on Platinum microVMs"
+sidebarTitle: "Daytona alternative"
 description: "A Daytona alternative that runs Daytona SDK code unchanged on KVM microVMs, at lower published rates, in Platinum's cloud or self-hosted."
 ---
 

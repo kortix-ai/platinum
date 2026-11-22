@@ -185,8 +185,8 @@ type lease struct {
 type deleg struct {
 	lmu     sync.RWMutex // read-locked by the per-op lookups (leaseFor, parentOf)
 	leases  map[uint64]*lease
-	pending map[uint64]bool      // lease requests in flight
-	backoff map[uint64]time.Time // EBUSY → retry after
+	pending map[uint64]chan struct{} // lease requests in flight; closed when answered
+	backoff map[uint64]time.Time     // EBUSY → retry after
 	counts  map[uint64]*opCount
 	parent  map[uint64]uint64 // ino → parent dir (last seen)
 	// recalled while the grant was in flight → never activate it
@@ -207,7 +207,7 @@ type opCount struct {
 }
 
 func newDeleg() *deleg {
-	d := &deleg{leases: map[uint64]*lease{}, pending: map[uint64]bool{}, backoff: map[uint64]time.Time{},
+	d := &deleg{leases: map[uint64]*lease{}, pending: map[uint64]chan struct{}{}, backoff: map[uint64]time.Time{},
 		counts: map[uint64]*opCount{}, parent: map[uint64]uint64{},
 		recalled: map[uint64]bool{}, hot: map[uint64]time.Time{},
 		inflight: map[uint64]bool{}, bstamps: map[string]struct{}{}}
@@ -385,7 +385,7 @@ func (c *Client) requestLease(dir uint64, why string) {
 	}
 	d := c.dl
 	d.lmu.Lock()
-	if d.pending[dir] || d.leases[dir] != nil || time.Now().Before(d.backoff[dir]) {
+	if d.pending[dir] != nil || d.leases[dir] != nil || time.Now().Before(d.backoff[dir]) {
 		d.lmu.Unlock()
 		return
 	}
@@ -401,16 +401,46 @@ func (c *Client) requestLease(dir uint64, why string) {
 		}
 		cur = d.parent[cur]
 	}
-	d.pending[dir] = true
+	d.pending[dir] = make(chan struct{})
 	delete(d.recalled, dir)
 	d.lmu.Unlock()
 	go c.grant(dir, why)
+}
+
+// grantWait bounds how long a file create waits for a lease request on its
+// dir that is already in flight (awaitGrant).
+const grantWait = time.Second
+
+// awaitGrant: a lease request on dir is in flight (a dir just made asks for
+// one at once): wait for its answer, at most grantWait. A file created in
+// shared mode commits empty and is visible so to every mount and snapshot
+// until its content is published; created under the lease, it commits
+// together with its first publish (atomic create). Without a request in
+// flight it returns at once.
+func (c *Client) awaitGrant(dir uint64) {
+	d := c.dl
+	d.lmu.RLock()
+	ch := d.pending[dir]
+	d.lmu.RUnlock()
+	if ch == nil {
+		return
+	}
+	t := time.NewTimer(grantWait)
+	defer t.Stop()
+	select {
+	case <-ch:
+	case <-t.C:
+	case <-c.stop:
+	}
 }
 
 func (c *Client) grant(dir uint64, why string) {
 	d := c.dl
 	defer func() {
 		d.lmu.Lock()
+		if ch := d.pending[dir]; ch != nil {
+			close(ch)
+		}
 		delete(d.pending, dir)
 		d.lmu.Unlock()
 	}()
@@ -1059,8 +1089,20 @@ func (c *Client) flush(l *lease) syscall.Errno {
 		l.inflight, l.inflightSeq = ops, seqs
 		l.cond.Broadcast() // backpressure waiters
 		l.mu.Unlock()
-		for _, ch := range ups { // chunks first, then the batch that names them
-			<-ch // uploadAsync retries until it succeeds or the client stops
+		// chunks first, then the batch that names them. uploadAsync retries
+		// until it succeeds or the client stops; stopped, the chunks are not
+		// on metad, so the batch must not go either (sent on the closing
+		// connection, metad could commit a publish without its content, and
+		// with it the create the publish makes atomic): the journal keeps it
+		// for the next start, which reports what cannot be replayed.
+		var upErr error
+		for _, ch := range ups {
+			if err := <-ch; err != nil && upErr == nil {
+				upErr = err
+			}
+		}
+		if upErr != nil {
+			return syscall.EIO
 		}
 		if errno := c.sendBatch(l, id, ops, seqs, touched, from, lastSeq); errno != 0 {
 			return errno
@@ -1593,7 +1635,7 @@ func (c *Client) onRecall(rc wire2.Recall) {
 	d.hot[rc.Ino] = time.Now().Add(30 * time.Second) // someone else works here
 	l := d.leases[rc.Ino]
 	if l == nil || (rc.Gen != 0 && l.gen != rc.Gen) {
-		if d.pending[rc.Ino] {
+		if d.pending[rc.Ino] != nil {
 			d.recalled[rc.Ino] = true // the grant in flight must not activate
 		}
 		d.lmu.Unlock()
