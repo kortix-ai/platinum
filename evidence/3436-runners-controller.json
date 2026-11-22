@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-controller",
   "pr": 3436,
-  "commit": "74dd647a4e099880e92716b79886b08ba343c8b0",
+  "commit": "c3581ee150831448f7cffe92ae07b741f9a9870e",
   "claim": "A queued runner job now gets one runner VM from the controller, or, when its label cannot run here, one recorded refusal with the reason (0 before, 1 per job after).",
   "metrics": [
     {
@@ -46,36 +46,51 @@
       "command": "cd apps/api && bun test on each file, one file per process: 3/3, 10/10, 5/5, 5/5, 5/5, 4/4, 6/6",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: a runner VM asks for runners.host_pool first, with the general fleet behind it, only when the org is granted the pool; an org's maxRunners limit replaces the default cap",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_ctl_fc699eec bun test src/runners/controller.int.test.ts (Postgres 16.11, bun 1.3.14, GitHub and the sandbox API faked): 10/10 in 3 consecutive runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with controller.ts passing no pool to sandboxSpec and ORG_MAX_RUNNERS as the cap: 8 pass, 2 fail (the create carried no pool for the granted org; maxRunners 3 still started 5 VMs)"
     }
   ],
   "eval": [
     {
       "kind": "ci",
-      "commit": "74dd647a4e099880e92716b79886b08ba343c8b0",
+      "commit": "d265b4f9c40d649f91642a4612f388de86436bbf",
       "result": "pass",
       "detail": "no migration in this PR (0192 is #3446's); typecheck exit 0; migration index lint clean over 271 files at the time; the test files above pass",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit4 bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
     },
     {
       "kind": "ci",
-      "commit": "74dd647a4e099880e92716b79886b08ba343c8b0",
+      "commit": "d265b4f9c40d649f91642a4612f388de86436bbf",
       "result": "pass",
       "detail": "rebased onto main 3cc6169e8 with the stack below (migrations now 0191 and 0192, none in this PR): migrate applied 184 entries on a fresh database, typecheck exit 0, migration lint clean over 272 files, every runner test file passes incl. controller.int 8/8 and vm.test 3/3",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_mig3 bun run db:migrate && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
     },
     {
       "kind": "ci",
-      "commit": "74dd647a4e099880e92716b79886b08ba343c8b0",
+      "commit": "d265b4f9c40d649f91642a4612f388de86436bbf",
       "result": "pass",
       "detail": "rebased onto the re-measured read side (#3446, migrations 0193 and 0194): fresh database migrated through 0194, assert-journal-applied clean, re-migrate no-op, db:gen no changes, migration lint clean (276); typecheck exit 0; controller.int 8/8, vm 3/3, runnersWebhook.int 10/10, runnersHistory.int 5/5, runners.int 5/5, each file in its own process",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3436 bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
     },
     {
       "kind": "ci",
-      "commit": "74dd647a4e099880e92716b79886b08ba343c8b0",
+      "commit": "d265b4f9c40d649f91642a4612f388de86436bbf",
       "result": "pass",
       "detail": "rebased onto main after #3433, #3434 and #3446 merged (migrations 0194 and 0195): fresh database migrated 187 entries, assert-journal-applied clean, re-migrate no-op, db:gen no changes, migration lint clean (278); typecheck exit 0; controller.int 8/8, vm 3/3, runnersWebhook.int 10/10, runnersHistory.int 5/5",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3436b bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "c3581ee150831448f7cffe92ae07b741f9a9870e",
+      "result": "pass",
+      "detail": "rebased onto main b4947b3e5 (no migration here). Runner creates carry pool=fast, pool_fallback=any only for a granted org (unset: 0/1, set without grant: 0/1 and 0 spawn failures, granted: 1/1). maxRunners 3 caps 5 queued jobs at 3 VMs; default 20 starts the other 2. typecheck exit 0; controller.int 10/10 x3, vm 3/3, runners.int 5/5, runnersHistory.int 7/7, runnersWebhook.int 10/10, config tests 36/36",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_ctl_fc699eec bun src/db/migrate.ts && psql -f each migrations/*.sql && bunx tsc --noEmit -p . && bun test per file"
     }
   ],
   "not_measured": [
