@@ -6,6 +6,33 @@
   "claim": "Shared volumes store file contents as volume format 2 in the block volumes' org store; Postgres per GiB stays within 1% of the old layout and the block sweep collects both kinds.",
   "metrics": [
     {
+      "name": "sequential 1 GiB write, durable in S3, shared volume (8 MiB packs)",
+      "unit": "MiB/s",
+      "before": 376.8,
+      "after": 348.3,
+      "n": 1,
+      "where": "bench",
+      "source": "~/.platinum-rig3585/sfsf2b-bench/sfsf2b-bench.sh b3bab28d56c7 1ac52ce18533 1 on allen-metal, real S3, durability s3 (one interleaved old/new run)"
+    },
+    {
+      "name": "cold sequential read, shared volume (8 MiB packs)",
+      "unit": "MiB/s",
+      "before": 221.3,
+      "after": 486.7,
+      "n": 1,
+      "where": "bench",
+      "source": "same run; cold = client remounted on an empty cache and metad's local chunks, recipes and frames dropped"
+    },
+    {
+      "name": "metad CPU per MiB written, shared volume (8 MiB packs)",
+      "unit": "ms/MiB",
+      "before": 2.236,
+      "after": 2.861,
+      "n": 1,
+      "where": "bench",
+      "source": "same run: utime+stime of metad over the write phase, to the durable point"
+    },
+    {
       "name": "metad Postgres bytes per GiB of file data stored (shared volume)",
       "unit": "MiB/GiB",
       "before": 2.807,
@@ -95,6 +122,13 @@
       "result": "pass",
       "detail": "old 1 MiB loose layout vs format 2, 3 interleaved runs on allen-metal with real S3; table in the PR",
       "source": "~/.platinum-rig3585/sfsf2b-bench/sfsf2b-bench.sh b3bab28d56c7 9da7568eebe9 3"
+    },
+    {
+      "kind": "bench",
+      "commit": "1ac52ce18533c2978cf6981125b612839967e2c9",
+      "result": "pass",
+      "detail": "8 MiB packs, one interleaved run: write -8%, durable 128 KiB creates +24%, cold reads +21% to +120%, metad write CPU +28%, Postgres per GiB +0.8%, S3 objects +21%",
+      "source": "~/.platinum-rig3585/sfsf2b-bench/sfsf2b-bench.sh b3bab28d56c7 1ac52ce18533 1"
     }
   ],
   "not_measured": [
