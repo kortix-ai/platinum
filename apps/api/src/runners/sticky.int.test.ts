@@ -214,7 +214,7 @@ dbTest('org isolation: another org with a repository of the same name gets its o
   const aLeases = await pg`SELECT id, state, updated_at FROM runner_sticky_leases WHERE org_id = ${orgA} ORDER BY id`;
   await settleSticky(orgB, fake);
   expect(await deleteDisk(orgB, aDisk.id)).toBe(false);
-  expect(await pg`SELECT id, state, updated_at FROM runner_sticky_leases WHERE org_id = ${orgA} ORDER BY id`).toEqual(aLeases);
+  expect([...(await pg`SELECT id, state, updated_at FROM runner_sticky_leases WHERE org_id = ${orgA} ORDER BY id`)]).toEqual([...aLeases]);
   expect((await disk(orgA)).volume_id).toBe(aDisk.volume_id);
   // Even a disk row pointing at another org's volume cannot fork it.
   await pg`UPDATE runner_sticky_disks SET volume_id = ${aDisk.volume_id} WHERE org_id = ${orgB}`;
