@@ -69,8 +69,10 @@ async function build(image: string): Promise<boolean> {
       return false;
     }
     await Bun.sleep(15_000);
-    const g = await call('GET', `/v1/templates/${id}`);
-    if (g.status === 404) continue;
+    // The build runs on a host: a control plane restart or a blip while it
+    // does is a missed poll, not a failed build.
+    const g = await call('GET', `/v1/templates/${id}`).catch((e) => ({ status: 0, body: String(e) }));
+    if (g.status === 0 || g.status === 404 || g.status >= 500) continue;
     if (g.status >= 400) throw new Error(`GET /v1/templates/${id} answered ${g.status}`);
     state = g.body.state;
     if (state === 'failed') console.error(String(g.body.buildLogs ?? g.body.build_logs ?? '(no build logs)').slice(-6000));
