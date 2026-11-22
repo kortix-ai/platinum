@@ -167,6 +167,18 @@ func (v *Volume) quotaGrant(cid string, used, want int64) (*wire2.Resp, int, err
 	if used < 0 || want < 0 {
 		return &wire2.Resp{Errno: wire2.EINVAL, Detail: "quota: negative"}, 0, nil
 	}
+	// A volume without a quota, and no grant of this client's to clear:
+	// answered from a read. Every mount asks every quotaProbe, and as an
+	// update each ask was a commit through the volume's write queue (idle
+	// mounts' probes alone filled it near 8,000 sessions on one volume).
+	if none, err := v.srv.kv.Read(func(tx Tx) (any, error) {
+		qF, hF := tx.Get(quotaKey(v.srv.cfg.Prefix, v.name)), tx.Get(v.k.qhold(cid))
+		return leInt(must(qF)) <= 0 && must(hF) == nil, nil
+	}); err == nil && none.(bool) {
+		v.q.max.Store(0)
+		v.q.at.Store(time.Now().UnixNano())
+		return &wire2.Resp{Quota: &wire2.Quota{}}, 0, nil
+	}
 	ttl := grantTTL
 	r, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
 		now := time.Now().UnixNano()
