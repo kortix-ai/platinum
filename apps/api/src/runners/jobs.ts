@@ -98,6 +98,9 @@ export async function recordJob(tx: DbTx, repo: RepoRef, j: GhJob, via: 'webhook
   return { id: j.id, label: row!.label, prev: p?.status ?? null, status: row!.status };
 }
 
+/** The change put a job in the queue. */
+export const newlyQueued = (c: JobChange): boolean => c.status === 'queued' && statusRank(c.prev) < 1;
+
 /**
  * The change is one the controller acts on: the job entered the queue (a
  * runner to start), or started or finished (a runner to bind, or to remove;

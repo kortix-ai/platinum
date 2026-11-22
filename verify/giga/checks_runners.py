@@ -336,6 +336,12 @@ def runners_controller_refusals(ctx):
     code, cat, _ = ctx.req("GET", "/v1/runners/labels")
     if code != 200:
         raise Fail(f"GET /v1/runners/labels -> {code}: {str(cat)[:200]}")
+    # The catalog the refusals are judged by is the billed one: every label carries its priced breakdown and billed disk.
+    if not isinstance(cat.get("billing_note"), str):
+        raise Fail(f"GET /v1/runners/labels without billing_note: {str(cat)[:200]}")
+    for l in cat.get("labels", []):
+        if not isinstance(l.get("price_breakdown_per_minute_usd"), dict) or not isinstance(l.get("billed_disk_gb"), (int, float)):
+            raise Fail(f"catalog label {l.get('label')} lacks price_breakdown_per_minute_usd or billed_disk_gb: {str(l)[:200]}")
     unavailable = {l["label"] for l in cat.get("labels", []) if l.get("available") is False}
     code, b, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=1h&status=queued&limit=200", retry_503=False)
     if code == 503:
