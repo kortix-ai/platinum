@@ -141,7 +141,18 @@ func decodeRecipe(rec []byte) (*volfmt.Recipe, error) { return volfmt.DecodeReci
 // readPieces fetches the pieces refs name (ranged GETs of their frames,
 // adjacent frames of a pack in one request, one GET per frame however many
 // readers want it: readahead.go), each verified.
-func (s *ChunkStore) readPieces(_ context.Context, refs []volfmt.ChunkRef) ([][]byte, error) {
+func (s *ChunkStore) readPieces(ctx context.Context, refs []volfmt.ChunkRef) ([][]byte, error) {
+	return s.readPiecesV(refs, true)
+}
+
+// readPiecesTrusted is readPieces without hashing each piece: for a chunk
+// whose assembled bytes are checked against its name (assembleRaw), one
+// hash of the chunk instead of one of every piece and then the chunk.
+func (s *ChunkStore) readPiecesTrusted(_ context.Context, refs []volfmt.ChunkRef) ([][]byte, error) {
+	return s.readPiecesV(refs, false)
+}
+
+func (s *ChunkStore) readPiecesV(refs []volfmt.ChunkRef, verify bool) ([][]byte, error) {
 	frames := map[frameID][]byte{}
 	var miss []volfmt.ChunkRef
 	for _, r := range refs {
@@ -178,7 +189,11 @@ func (s *ChunkStore) readPieces(_ context.Context, refs []volfmt.ChunkRef) ([][]
 	}
 	out := make([][]byte, len(refs))
 	for i, r := range refs {
-		c, err := volfmt.ChunkOf(r, frames[frameID{r.Pack, r.Off}])
+		of := volfmt.SliceOf
+		if verify {
+			of = volfmt.ChunkOf
+		}
+		c, err := of(r, frames[frameID{r.Pack, r.Off}])
 		if err != nil {
 			return nil, err
 		}
@@ -309,7 +324,7 @@ func (s *ChunkStore) assembleRaw(sha string, blob []byte) ([]byte, *volfmt.Recip
 	}
 	buf := make([]byte, volfmt.BlockSize)
 	for i := 0; i < 3; i++ {
-		if err = rec.Assemble(context.Background(), buf, s.readPieces); err == nil || !retryable(err) {
+		if err = rec.Assemble(context.Background(), buf, s.readPiecesTrusted); err == nil || !retryable(err) {
 			break
 		}
 		time.Sleep(backoff(i))

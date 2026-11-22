@@ -286,26 +286,34 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 	if pb.Count() > 0 {
 		pbs = append(pbs, pb)
 	}
-	// 5. PUT the packs
+	// 5. finish the packs (their names and the refs of their pieces are
+	// known before they are sent), then PUT the packs and the recipes
+	// together: a chunk is done once its recipe and every new pack it
+	// names are stored. A recipe whose pack PUT failed names a pack that
+	// is not there: nothing relies on it (the chunk is not confirmed, and
+	// claimChunk checks a recipe's packs before it relies on one), and the
+	// retry stores the chunk again over it.
 	refs := map[volfmt.SHA]volfmt.ChunkRef{}
 	for h, r := range have {
 		refs[h] = r
 	}
+	type built struct {
+		body [][]byte
+		sha  volfmt.SHA
+		n    int
+		ok   bool
+	}
+	packs := make([]*built, len(pbs))
 	var newRefs []volfmt.ChunkRef
-	var wg sync.WaitGroup
+	var fw sync.WaitGroup
 	var mu sync.Mutex
-	var putErr error
-	for _, b := range pbs {
-		wg.Add(1)
-		go func(b *volfmt.PackBuilder) {
-			defer wg.Done()
+	for i, b := range pbs {
+		fw.Add(1)
+		go func(i int, b *volfmt.PackBuilder) {
+			defer fw.Done()
 			// zstd's default level, the level clients compressed chunks at
-			// before: on a toolchain tree (150 MB of files over 64 KiB) it
-			// stores 0.2% less than the old per-chunk objects, fastest 4.5%
-			// more, for ~10% more metad CPU (about 7 core seconds per GiB
-			// of new compressible bytes, cutting and hashing included).
-			// Frames that do not compress are stored bare (the
-			// incompressible sample), so random data costs no zstd pass.
+			// before. Frames that do not compress are stored bare (the
+			// incompressible sample), so random data costs no zstd pass;
 			// in segments: frames stored raw are the chunks' own bytes,
 			// sent without a copy
 			body, psha, prs := b.FinishParts(zstd.SpeedDefault)
@@ -313,51 +321,88 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 			for _, seg := range body {
 				n += len(seg)
 			}
-			err := s.putRetry(s.s3.objKey(kPacks, psha.String()), body, psha.String(), true)
 			mu.Lock()
 			defer mu.Unlock()
-			if err != nil {
-				if putErr == nil {
-					putErr = fmt.Errorf("pack put: %w", err)
-				}
-				return
-			}
-			s.packPuts.Add(1)
-			s.known.put(okPack, psha)
-			s.s3PutBytes.Add(int64(n))
+			packs[i] = &built{body: body, sha: psha, n: n}
 			for _, r := range prs {
 				refs[r.Sha] = r
 				newRefs = append(newRefs, r)
 			}
-		}(b)
+		}(i, b)
 	}
-	wg.Wait()
-	if putErr != nil {
-		return putErr
-	}
+	fw.Wait()
 	s.newPieceBytes.Add(int64(newBytes))
-	s.catalog.add(newRefs)
-	// the recipes, once every pack they name is stored or claimed
+	var wg sync.WaitGroup
+	for _, p := range packs {
+		wg.Add(1)
+		go func(p *built) {
+			defer wg.Done()
+			if err := s.putRetry(s.s3.objKey(kPacks, p.sha.String()), p.body, p.sha.String(), true); err != nil {
+				log.Printf("metad chunks: pack %.12s put: %v", p.sha, err)
+				return
+			}
+			s.packPuts.Add(1)
+			s.known.put(okPack, p.sha)
+			s.s3PutBytes.Add(int64(p.n))
+			p.ok = true
+		}(p)
+	}
+	newPack := map[volfmt.SHA]*built{}
+	for _, p := range packs {
+		newPack[p.sha] = p
+	}
 	sem := make(chan struct{}, recipePutPar)
-	for _, c := range todo {
+	stored := make([]bool, len(todo))
+	var needs [][]*built
+	for i, c := range todo {
 		rec, err := buildRecipe(c, refs)
 		if err != nil {
 			c.err = err
+			needs = append(needs, nil)
 			continue
 		}
+		var mine []*built
+		for _, pk := range rec.Packs() {
+			if p := newPack[pk]; p != nil {
+				mine = append(mine, p)
+			}
+		}
+		needs = append(needs, mine)
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(c *upChunk, raw []byte) {
+		go func(i int, c *upChunk, raw []byte) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			if err := s.recipePut(c.h, raw); err != nil {
 				c.err = fmt.Errorf("recipe put: %w", err)
 				return
 			}
-			c.done = true
-		}(c, volfmt.EncodeRecipe(rec))
+			stored[i] = true
+		}(i, c, volfmt.EncodeRecipe(rec))
 	}
 	wg.Wait()
+	var okRefs []volfmt.ChunkRef
+	for _, r := range newRefs {
+		if p := newPack[r.Pack]; p != nil && p.ok {
+			okRefs = append(okRefs, r)
+		}
+	}
+	s.catalog.add(okRefs)
+	for i, c := range todo {
+		if !stored[i] {
+			continue
+		}
+		ok := true
+		for _, p := range needs[i] {
+			ok = ok && p.ok
+		}
+		if ok {
+			c.done = true
+		} else {
+			s.known.del(okRecipe, c.h)
+			c.err = errors.New("pack put failed")
+		}
+	}
 	return nil
 }
 

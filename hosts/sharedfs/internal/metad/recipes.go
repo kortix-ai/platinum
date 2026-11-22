@@ -37,9 +37,9 @@ import (
 //   - a claim refreshes the LastModified of an object older than
 //     dedupRefreshAge (a metadata-replacing self copy) and puts back one the
 //     sweep moved to trash;
-//   - a recipe another writer stored is relied on as is only while it is
-//     younger than knownTTL (the packs it names were written or claimed with
-//     it); an older one is claimed with its packs.
+//   - a recipe another writer stored is relied on only once each pack it
+//     names is claimed (a writer PUTs a recipe beside its packs, so a pack
+//     it names may be missing if that PUT failed).
 //
 // The piece catalog (which pieces this store holds, and where) is a hint
 // kept in memory: the pieces of the packs this process wrote and of the
@@ -323,12 +323,9 @@ func (s *ChunkStore) claimChunk(h volfmt.SHA) (bool, error) {
 	if err != nil || !ok {
 		return false, err
 	}
-	if time.Since(oi.MTime) < knownTTL {
-		// written with its packs moments ago (by any writer): the packs it
-		// names were written or claimed with it
-		s.known.put(okRecipe, h)
-		return true, nil
-	}
+	// its packs are checked (claimed) whatever its age: a writer PUTs a
+	// recipe beside its packs, so a young recipe may name a pack whose PUT
+	// failed
 	s.recipes.del(h) // read it as stored now
 	raw, err := s.recipeGet(h)
 	if err != nil || raw == nil {
@@ -344,13 +341,15 @@ func (s *ChunkStore) claimChunk(h volfmt.SHA) (bool, error) {
 			return false, err
 		}
 	}
-	if err := s.s3.touch(key); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return false, nil
+	if time.Since(oi.MTime) >= dedupRefreshAge {
+		if err := s.s3.touch(key); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return false, nil
+			}
+			return false, err
 		}
-		return false, err
+		s.refreshes.Add(1)
 	}
-	s.refreshes.Add(1)
 	s.known.put(okRecipe, h)
 	return true, nil
 }

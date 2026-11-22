@@ -755,6 +755,15 @@ func ChunkOf(ref ChunkRef, frame []byte) ([]byte, error) {
 	return c, nil
 }
 
+// SliceOf slices a chunk out of its decoded frame without hashing it: for a
+// reader that verifies the bytes it assembles from it by their own sha.
+func SliceOf(ref ChunkRef, frame []byte) ([]byte, error) {
+	if uint64(ref.At)+uint64(ref.Raw) > uint64(len(frame)) {
+		return nil, fmt.Errorf("volfmt: chunk %s is past its frame", ref.Sha)
+	}
+	return frame[ref.At : ref.At+ref.Raw], nil
+}
+
 // packRange is one ranged read of a pack covering one or more frames.
 type packRange struct {
 	pack     SHA
