@@ -36,6 +36,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -128,7 +129,7 @@ func sharedfsStale(pid int) (bool, string, error) {
 // sharedfsRunsWithoutCred: the client pid was started without -cred
 // although the binary takes it now.
 func sharedfsRunsWithoutCred(pid int) bool {
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	b, err := procCmdline(strconv.Itoa(pid))
 	if err != nil {
 		return false
 	}
