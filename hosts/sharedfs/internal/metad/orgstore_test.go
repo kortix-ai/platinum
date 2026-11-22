@@ -280,3 +280,72 @@ func TestReachRoute(t *testing.T) {
 		t.Fatalf("reach of a missing volume: %v", r)
 	}
 }
+
+// A file made of pieces a block volume stored (FastCDC along the whole
+// file, across the shared volumes' 1 MiB chunk boundaries, with a zero run
+// no piece covers) becomes a shared file by its recipes alone: no pack is
+// written, and every chunk reads back.
+func TestAdoptBlockPieces(t *testing.T) {
+	e, f := s3Env(t, testVolRoot)
+	file := append(randChunk(1<<20+300<<10), make([]byte, 200<<10)...)
+	file = append(file, randChunk(700<<10)...) // 2.2 MiB: chunks of 1, 1, 0.2 MiB
+	pb := volfmt.NewPackBuilder()
+	var req AdoptReq
+	req.Size = int64(len(file))
+	off := 0
+	for _, n := range volfmt.NewChunker(volfmt.FileCDC).Split(file) {
+		piece := file[off : off+n]
+		if !allZero(piece) {
+			pb.Add(volfmt.Sum(piece), piece)
+			req.Spans = append(req.Spans, AdoptSpan{Off: uint64(off), Len: uint32(n), Ref: len(req.Spans)})
+		}
+		off += n
+	}
+	body, psha, refs := pb.Finish()
+	for _, r := range refs {
+		req.Refs = append(req.Refs, AdoptRef{Sha: r.Sha.String(), Pack: r.Pack.String(), Off: r.Off, Stored: r.Stored, FrameRaw: r.FrameRaw, At: r.At, Raw: r.Raw})
+	}
+	s3 := *e.s.chunks.s3
+	s3.Prefix = testVolRoot + "/org_a/"
+	if _, err := s3.putObject(s3.objKey(kPacks, psha.String()), body, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SetVolOrg("v", "org_a"); err != nil {
+		t.Fatal(err)
+	}
+	c := e.dial("v", "A", false, "")
+	js, _ := json.Marshal(req)
+	resp, err := http.Post("http://"+e.http+"/vol/v/adopt", "application/json", bytes.NewReader(js))
+	if err != nil || resp.StatusCode != 200 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("adopt: %v %v %s", err, resp, b)
+	}
+	var out struct{ Chunks []string }
+	json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	if len(out.Chunks) != 3 {
+		t.Fatalf("%d chunks", len(out.Chunks))
+	}
+	if n := f.countUnder("r/vol/org_a/packs/"); n != 1 {
+		t.Fatalf("%d packs after adopt: file bytes stored again", n)
+	}
+	if n := f.countUnder("r/vol/org_a/recipes/"); n != 3 {
+		t.Fatalf("%d recipes", n)
+	}
+	fi := c.ok(create(root, "f")).Inode.Ino
+	c.ok(wire2.Req{Op: wire2.OPublish, Ino: fi, Size: req.Size, Chunks: out.Chunks})
+	e.s.orgs.DropCache(true)
+	var got []byte
+	for _, sha := range out.Chunks {
+		got = append(got, e.orgGet("org_a", sha)...)
+	}
+	if !bytes.Equal(got, file) {
+		t.Fatal("adopted file reads back different bytes")
+	}
+	// a span past the file, or a piece gone from the store, is refused
+	req.Spans[0].Len = 1 << 30
+	js, _ = json.Marshal(req)
+	if r, _ := http.Post("http://"+e.http+"/vol/v/adopt", "application/json", bytes.NewReader(js)); r == nil || r.StatusCode != 400 {
+		t.Fatalf("bad span: %v", r)
+	}
+}

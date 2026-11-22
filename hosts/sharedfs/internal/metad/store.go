@@ -86,7 +86,7 @@ type ChunkStore struct {
 	pending, stuck                                                    atomic.Int64
 	packPuts, recipePuts, recipeGets, packGets, looseGets             atomic.Int64
 	dedupeChunks, newPieceBytes, claims, refreshes, restored          atomic.Int64
-	rewrites, unconfirmed, legacyReads                                atomic.Int64
+	rewrites, unconfirmed, legacyReads, adopted                       atomic.Int64
 
 	// dirErr: chunk dirs whose fsync failed (mu). A failed fsync may drop
 	// the dir's unsynced entries and a later fsync returning 0 does not mean
@@ -675,7 +675,7 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"s3_get_bytes": s.s3GetBytes.Load(), "evictions": s.evicts.Load(),
 		"f2_pack_puts": s.packPuts.Load(), "f2_recipe_puts": s.recipePuts.Load(), "f2_rewrites": s.rewrites.Load(),
 		"f2_recipe_reads": s.recipeGets.Load(), "f2_pack_gets": s.packGets.Load(), "f2_loose_gets": s.looseGets.Load(),
-		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_claims": s.claims.Load(), "f2_refreshes": s.refreshes.Load(), "f2_legacy_reads": s.legacyReads.Load(),
+		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_claims": s.claims.Load(), "f2_refreshes": s.refreshes.Load(), "f2_legacy_reads": s.legacyReads.Load(), "f2_adopted_chunks": s.adopted.Load(),
 		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(),
 		"f2_whole_pack_gets": s.ra.wholeGets.Load(), "f2_extra_frames": s.ra.extraFrames.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load(),
 		"f2_range_gets": s.ra.rangeGets.Load(), "f2_read_packs": s.ra.readPacks.Load()}
