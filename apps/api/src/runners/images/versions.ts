@@ -41,8 +41,9 @@ export const TOOLCHAIN = {
   nodeCache: ['24.22.0'],
   /** setup-go finds these in the tool cache next to TOOLS.go (the two Go releases upstream supports). */
   goCache: ['1.27.2', '1.26.9'],
-  /** Older Playwright releases whose Chromium is in the image next to TOOLS.playwright's. */
-  playwrightBrowsers: ['1.63.0'],
+  /** Older Playwright releases whose Chromium is in the image next to TOOLS.playwright's
+   *  (~700 MB each). None for now: 1.63's Chromium download hangs from the build slice. */
+  playwrightBrowsers: [] as string[],
   /** In the runner's corepack cache, so a project pinned to one of them does not download it. */
   packageManagers: ['pnpm@10.34.7', 'pnpm@11.28.6', 'pnpm@12.14.0', 'yarn@1.22.22', 'yarn@4.18.1'],
   kubectl: '1.37.1', helm: '3.22.1', terraform: '1.16.6', yq: '4.54.1', awscli: '2.38.1', rustup: '1.29.1',

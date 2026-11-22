@@ -20,7 +20,7 @@
 // setup-java (temurin) and setup-go find a preinstalled version instead of
 // downloading it, and the runner gets GitHub's environment (ImageOS,
 // ImageVersion, AGENT_TOOLSDIRECTORY, JAVA_HOME_17_X64, ...). Pre-warmed:
-// Chromium for two Playwright minors, pnpm and yarn in corepack's cache, the
+// Chromium for the pinned Playwright, pnpm and yarn in corepack's cache, the
 // image's Bun where setup-bun looks first. 22.04 and 24.04 get the same
 // toolchain; only the package names that changed between releases differ.
 //
