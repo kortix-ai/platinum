@@ -43,7 +43,7 @@ const (
 	// batchFillAck: with -durability s3 an ack waits for its batch, so a
 	// batch fills for at most this long: the most batching adds to a
 	// durable write's ack (beside the PUTs it then waits for)
-	batchFillAck = 5 * time.Millisecond
+	batchFillAck = time.Millisecond
 	recipePutPar = 16
 )
 
