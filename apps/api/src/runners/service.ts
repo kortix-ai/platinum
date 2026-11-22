@@ -17,7 +17,8 @@ import { orgSpecLimits } from '../config';
 import type { AuthCtx } from '../auth';
 import { GitHubError } from '../github/client';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerRuns, runnerSpawnFailures, runnerVms } from './schema';
-import { CANONICAL_LABELS, catalogEntry, parseLabel } from './labels';
+import { CANONICAL_LABELS, billingNote, catalogEntry, parseLabel } from './labels';
+import { quotedPrices } from '../billingFinalize';
 import { readyRunnerTemplates } from './image';
 import { labelUsage, repoActivity } from './insights';
 import { LIVE_STATES, isPendingId } from './vm';
@@ -43,12 +44,14 @@ export function canManageRunners(auth: AuthCtx): boolean {
 /** Every label with its machine, price and availability, and the org's jobs on it over 7 days. */
 export async function labelCatalog(auth: AuthCtx) {
   const limits = orgSpecLimits(auth.orgId);
+  const prices = quotedPrices();
   const [ready, used] = await Promise.all([readyRunnerTemplates(), labelUsage(auth.orgId)]);
   return {
     labels: CANONICAL_LABELS.map((name) => {
       const l = parseLabel(name)!, u = used.get(name);
-      return { ...catalogEntry(l, limits, ready.has(l.image)), jobs_7d: u?.jobs ?? 0, queue_p50_ms: u?.queueP50Ms ?? null };
+      return { ...catalogEntry(l, limits, prices, ready.has(l.image)), jobs_7d: u?.jobs ?? 0, queue_p50_ms: u?.queueP50Ms ?? null };
     }),
+    billing_note: billingNote(prices.storage > 0),
   };
 }
 

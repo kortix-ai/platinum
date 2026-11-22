@@ -1830,9 +1830,17 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
   // rows ~30d after soft-delete while these usage rows stay for audit, so
   // s.name is NULL for long-gone sandboxes (the client falls back to the id).
   // org_id exists on BOTH tables, so it must be qualified (be.org_id).
+  //
+  // A runner VM (runners/, the CI runners) is an ordinary sandbox of the org,
+  // billed like any other; its runner_vms row (keyed by sandbox id, written by
+  // the runner controller, never deleted) marks it, so its row carries the
+  // label and repository it ran for, and `runners` totals every runner VM in
+  // the window, past the row limit too.
   const rows = await ex.execute(sql`
     SELECT be.sandbox_id,
            s.name AS sandbox_name,
+           rv.label AS runner_label,
+           rv.repo AS runner_repo,
            COALESCE(SUM(CASE WHEN be.size_class = 'cpu' THEN be.quantity END), 0) AS cpu_seconds,
            COALESCE(SUM(CASE WHEN be.size_class = 'requests' THEN be.quantity END), 0) AS requests,
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
@@ -1841,20 +1849,30 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
            COALESCE(SUM(${usageMicros('be')}), 0)                                         AS micros
       FROM ${usageWindow(since)} be
       LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id
+      LEFT JOIN runner_vms rv ON rv.sandbox_id = be.sandbox_id AND rv.org_id = be.org_id
      WHERE be.org_id = ${orgId}
        AND be.sandbox_id IS NOT NULL
        AND be.event_type IN ('sandbox.uptime', 'sandbox.requests')
-     GROUP BY be.sandbox_id, s.name
+     GROUP BY be.sandbox_id, s.name, rv.label, rv.repo
      ORDER BY micros DESC
      LIMIT ${lim + 1}
   `);
+  const [runners] = await ex.execute(sql`
+    SELECT count(DISTINCT be.sandbox_id)::int AS sandboxes, COALESCE(SUM(${usageMicros('be')}), 0) AS micros
+      FROM ${usageWindow(since)} be
+      JOIN runner_vms rv ON rv.sandbox_id = be.sandbox_id AND rv.org_id = be.org_id
+     WHERE be.org_id = ${orgId}
+       AND be.event_type IN ('sandbox.uptime', 'sandbox.requests')
+  `) as any[];
   const truncated = (rows as any[]).length > lim;
   return {
     since: since.toISOString(),
     truncated,
+    runners: { sandboxes: Number(runners?.sandboxes ?? 0), cost_usd: +(Number(runners?.micros ?? 0) / 1_000_000).toFixed(6) },
     by_sandbox: (rows as any[]).slice(0, lim).map((r) => ({
       sandbox_id: r.sandbox_id,
       sandbox_name: r.sandbox_name ?? null,
+      runner: r.runner_label ? { label: r.runner_label, repo: r.runner_repo } : null,
       cpu_seconds: Number(r.cpu_seconds),
       requests: Number(r.requests ?? 0),
       cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),

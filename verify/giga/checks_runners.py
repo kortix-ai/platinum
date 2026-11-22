@@ -9,7 +9,11 @@ import urllib.parse
 from core import Fail, check
 
 VCPUS = (2, 4, 8, 16, 32)
-PER_VCPU_MINUTE_USD = 0.0008
+# The sandbox list rates (apps/api/src/config.ts pricing.*): a runner VM is billed as a sandbox,
+# so a label's per-minute price is these over a minute of its size, no separate runner price.
+CPU_SECOND_USD = 9e-6
+RAM_GIB_SECOND_USD = 3e-6
+DISK_GB_HOUR_USD = 72e-6
 
 
 @check("runners.label_catalog", "meta", kind="correctness", cost="light")
@@ -25,12 +29,24 @@ def runners_label_catalog(ctx):
             raise Fail(f"the catalog has no {name}: {sorted(by)[:6]}")
         if l.get("vcpu") != v or l.get("memory_gb") != 4 * v:
             raise Fail(f"{name} is {l.get('vcpu')} vCPU / {l.get('memory_gb')} GB, want {v} / {4 * v}")
-        price = l.get("price_per_minute_usd")
-        if not isinstance(price, (int, float)) or abs(price - v * PER_VCPU_MINUTE_USD) > 1e-9:
-            raise Fail(f"{name} costs {price} a minute, want {v * PER_VCPU_MINUTE_USD}")
+        price, parts, disk_gb = l.get("price_per_minute_usd"), l.get("price_breakdown_per_minute_usd"), l.get("billed_disk_gb")
+        if not isinstance(price, (int, float)) or not isinstance(parts, dict) or not isinstance(disk_gb, int):
+            raise Fail(f"{name} has no billed price: {l}")
+        want = {"cpu": v * 60 * CPU_SECOND_USD, "memory": 4 * v * 60 * RAM_GIB_SECOND_USD}
+        for k, w in want.items():
+            if abs(parts.get(k, -1) - w) > 1e-9:
+                raise Fail(f"{name}: {k} costs {parts.get(k)} a minute, a sandbox of its size is billed {w}")
+        # Disk is billed at the VM's whole disk while disk is metered, else not at all.
+        disk = parts.get("disk")
+        if not isinstance(disk, (int, float)) or (disk != 0 and abs(disk - disk_gb * DISK_GB_HOUR_USD / 60) > 1e-9):
+            raise Fail(f"{name}: disk costs {disk} a minute, want 0 or {disk_gb * DISK_GB_HOUR_USD / 60}")
+        if abs(price - (want["cpu"] + want["memory"] + disk)) > 1e-9:
+            raise Fail(f"{name} costs {price} a minute, its parts add up to {want['cpu'] + want['memory'] + disk}")
         # A label is either runnable or says why not; never neither.
         if l.get("available") is not True and not l.get("unavailable_reason"):
             raise Fail(f"{name} is unavailable without a reason: {l}")
+    if not isinstance(b.get("billing_note"), str) or "per second" not in b["billing_note"]:
+        raise Fail(f"the catalog does not say how its price is billed: {str(b.get('billing_note'))[:200]}")
     ctx.metric("runner_labels", len(by))
     ctx.metric("runner_labels_available", sum(1 for l in by.values() if l.get("available") is True))
 
