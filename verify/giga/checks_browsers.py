@@ -395,7 +395,7 @@ def _wait_template(ctx, deadline):
     while True:
         _, rows, _ = ctx.req("GET", "/v1/templates")
         rows = rows.get("rows", []) if isinstance(rows, dict) else rows if isinstance(rows, list) else []
-        mine = [t for t in rows if isinstance(t, dict) and str(t.get("name", "")).startswith("steel-browser-")]
+        mine = [t for t in rows if isinstance(t, dict) and str(t.get("name", "")).startswith(TEMPLATE_PREFIXES)]
         if any(t.get("state") == "ready" for t in mine):
             return
         seen = sorted({str(t.get("state")) for t in mine})
@@ -438,12 +438,15 @@ def browsers_on(ctx):
             _set_flag(ctx, key, False)
 
 
-# The Steel server's own process, found by its command line. The bracket keeps the
-# pattern from matching the shell that carries it.
-_KILL_SERVER = ("for d in /proc/[0-9]*; do tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q '[n]ode ./api/build/index.js' "
-                "&& { echo ${d#/proc/}; kill -9 ${d#/proc/}; }; done; true")
-_SERVER_PID = ("for d in /proc/[0-9]*; do tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q '[n]ode ./api/build/index.js' "
-               "&& echo ${d#/proc/}; done; true")
+# The browser server on :3000, of either browser image: the current one's node server, or the
+# next one's CDP proxy. A node process whose command line starts with either; the exec's own shell
+# (comm sh) and the next image's supervisor shell, whose script names the proxy, never match.
+_SERVER_MATCH = ("[ \"$(cat $d/comm 2>/dev/null)\" = node ] && tr '\\0' ' ' <$d/cmdline 2>/dev/null "
+                 "| grep -q -e '^node ./api/build/index.js' -e '^node /run/pt-browser/cdp-proxy.js'")
+_KILL_SERVER = f"for d in /proc/[0-9]*; do {_SERVER_MATCH} && {{ echo ${{d#/proc/}}; kill -9 ${{d#/proc/}}; }}; done; true"
+_SERVER_PID = f"for d in /proc/[0-9]*; do {_SERVER_MATCH} && echo ${{d#/proc/}}; done; true"
+# Every browser template's name starts with one of these: the next image's, the current one's.
+TEMPLATE_PREFIXES = ("browser-", "steel-browser-")
 
 
 @check("browsers.survive", "browsers", kind="correctness", cost="heavy", serial=True)
@@ -465,7 +468,7 @@ def _survive(ctx):
     try:
         before, _, _ = ctx.exec(sid, _SERVER_PID)
         if not before.strip():
-            raise Fail("no Steel server process in the guest")
+            raise Fail("no browser server process in the guest")
         ctx.exec(sid, _KILL_SERVER)
         t0 = clock()
         seen = set()
@@ -594,15 +597,16 @@ MEM_GAP_S = 3          # one tab every 3 s
 MEM_KILL_WAIT_S = 240  # the tabs are all open after ~45 s; the guard acts after 10 s of stall
 MEM_WATCH_S = 30       # once the tabs are closed after the first kill, no second kill may follow (avg10 decays in ~11 s)
 
-# Each Chromium browser process, renderer and the Steel server with its oom_score_adj. The
-# exec's own shell carries this text in its command line but starts with "sh", so it never
-# matches the server's pattern.
+# Each Chromium browser process, renderer and the browser server (of either image) with its
+# oom_score_adj. The exec's own shell carries this text in its command line but starts with "sh",
+# so it never matches the server's pattern. A process whose command line reads empty is exiting (a
+# killed tab not yet reaped) and is left out: it is no second browser process.
 _MEM_PROCS = (
     "for d in /proc/[0-9]*; do p=${d#/proc/}; c=$(cat $d/comm 2>/dev/null) || continue; "
     "a=$(cat $d/oom_score_adj 2>/dev/null); l=$(tr '\\0' ' ' <$d/cmdline 2>/dev/null); "
     "case \"$c\" in chromium|chrome) case \"$l\" in *--type=renderer*) echo \"renderer $p $a\";; "
-    "*--type=*) ;; *) echo \"browser $p $a\";; esac;; esac; "
-    "case \"$l\" in node\\ ./api/build/index.js*) echo \"server $p $a\";; esac; done; true")
+    "*--type=*|'') ;; *) echo \"browser $p $a\";; esac;; esac; "
+    "case \"$l\" in node\\ ./api/build/index.js*|node\\ /run/pt-browser/cdp-proxy.js*) echo \"server $p $a\";; esac; done; true")
 # The guard's lines since the start, the kernel's OOM kills, the memory pressure.
 _MEM_LOOK = ("tail -n +$(( {n} + 1 )) /run/pt/events 2>/dev/null; echo ---; "
              "dmesg 2>/dev/null | grep -E 'Killed process [0-9]+' | tail -5; echo ---; "
@@ -899,7 +903,7 @@ def _memory_pressure(ctx):
 
 STUCK_BACK_S = 150   # the guest's watch restarts after ~30 s without an answer; the server boots in ~15 s
 
-# The pid of the relay (Steel's server on :3000) or of Chromium's browser process. The
+# The pid of the relay (the browser server on :3000) or of Chromium's browser process. The
 # brackets keep each pattern from matching the exec's own shell.
 _PIDS = {
     "relay": _SERVER_PID,
@@ -908,16 +912,17 @@ _PIDS = {
 }
 
 
-# The supervisor's CDP watch, as the template wrote it into the guest's entrypoint (apps/api/src/browsers/steel.ts).
-_HAS_WATCH = "grep -c 'restarting the browser server' /sbin/pt-app 2>/dev/null; true"
+# The supervisor's CDP watch, as the template wrote it into the guest's entrypoint: the current
+# image's restart line, or the next image's supervisor (which runs the CDP proxy and watches it).
+_HAS_WATCH = "grep -c -e 'restarting the browser server' -e 'cdp-proxy.js' /sbin/pt-app 2>/dev/null; true"
 
 
-def _steel_states(ctx):
+def _template_states(ctx):
     """{name: state} of every browser template."""
     _, rows, _ = ctx.req("GET", "/v1/templates")
     rows = rows.get("rows", []) if isinstance(rows, dict) else rows if isinstance(rows, list) else []
     return {t.get("name"): t.get("state") for t in rows
-            if isinstance(t, dict) and str(t.get("name", "")).startswith("steel-browser-")}
+            if isinstance(t, dict) and str(t.get("name", "")).startswith(TEMPLATE_PREFIXES)}
 
 
 def _create_watched(ctx):
@@ -928,20 +933,20 @@ def _create_watched(ctx):
     browser made while a browser template builds is deleted, and the check waits for the build to
     end and creates again. The browser's supervisor must carry the CDP watch."""
     bid, sid, url = _create_running(ctx)
-    states = _steel_states(ctx)
+    states = _template_states(ctx)
     if "building" in states.values():
         ctx.note(f"a browser template was building ({sorted(n for n, st in states.items() if st == 'building')}); "
                  "waiting for it before testing")
         ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
         end = time.monotonic() + TEMPLATE_READY_S
-        while "building" in _steel_states(ctx).values():
+        while "building" in _template_states(ctx).values():
             if time.monotonic() > end:
                 raise Fail(f"a browser template was still building after {TEMPLATE_READY_S} s")
             time.sleep(10)
         bid, sid, url = _create_running(ctx)
     if ctx.exec(sid, _HAS_WATCH)[0].strip() in ("", "0"):
         ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
-        raise Fail(f"the browser's supervisor has no CDP watch (browser templates: {_steel_states(ctx)})")
+        raise Fail(f"the browser's supervisor has no CDP watch (browser templates: {_template_states(ctx)})")
     return bid, sid, url
 
 
@@ -974,10 +979,11 @@ def _one_pid(ctx, sid, which, wait_s=30):
 
 # What the guest shows about the watch, for a failure: its restart lines, the server and browser
 # process states (T = stopped), and how many supervisor shells run.
-_STUCK_LOOK = ("echo watch=$(cat /var/log/pt-app.log.1 /var/log/pt-app.log 2>/dev/null | grep -c 'restarting the browser server'); "
-               "echo exits=$(cat /var/log/pt-app.log.1 /var/log/pt-app.log 2>/dev/null | grep -c 'browser server exited'); "
+_STUCK_LOOK = ("echo watch=$(cat /var/log/pt-app.log.1 /var/log/pt-app.log 2>/dev/null | grep -c 'restarting the'); "
+               "echo exits=$(cat /var/log/pt-app.log.1 /var/log/pt-app.log 2>/dev/null "
+               "| grep -c -E 'browser server exited|Chromium exited|CDP proxy exited'); "
                "for d in /proc/[0-9]*; do l=$(tr '\\0' ' ' <$d/cmdline 2>/dev/null); c=$(cat $d/comm 2>/dev/null); "
-               "case \"$c:$l\" in node:node\\ ./api/build/index.js*) echo relay=${d#/proc/}:$(awk '{print $3}' $d/stat);; "
+               "case \"$c:$l\" in node:node\\ ./api/build/index.js*|node:node\\ /run/pt-browser/cdp-proxy.js*) echo relay=${d#/proc/}:$(awk '{print $3}' $d/stat);; "
                "chromium:*--type=*) ;; chromium:*) echo chromium=${d#/proc/}:$(awk '{print $3}' $d/stat);; "
                "sh:*restarting*) echo sh=${d#/proc/};; esac; done; true")
 
