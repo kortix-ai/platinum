@@ -56,7 +56,7 @@ import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
 import { envInt, rateCheck } from '../rateLimit';
-import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
+import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, parseModeValue, parseMtimeValue, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
 import { throwIfElsewhere } from '../vol/directory';
 import { volumeHealth } from '../vol/health';
 import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, limitRefusal, subPathMaxBytes, volumeLimitsOf, volumeSizeCap } from '../vol/limits';
@@ -1000,7 +1000,7 @@ export const volumesRoute = new Hono<Env>()
       const limit = clampInt(c.req.query('limit'), 1000, 1, 10_000);
       const recursive = boolQ(c.req.query('recursive'));
       const after = afterName(c.req.query('after'), recursive);
-      const r = await sfsFiles.list(vol.id, { path: `/${path}`, at, recursive, ...(recursive ? { max: limit } : { limit, cursor: pin?.cursor ?? after }) });
+      const r = await sfsFiles.list(vol.id, { path: `/${path}`, at, recursive, limit, cursor: pin?.cursor ?? after });
       if (r.stamp) c.header('X-Pt-Stamp', r.stamp);
       return c.json({ entries: r.entries.map(sfsEntryOut), next_cursor: pinSfsCursor(r.stamp, r.next_cursor), commit_id: null, stamp: r.stamp });
     }
@@ -1273,7 +1273,13 @@ export const volumesRoute = new Hono<Env>()
     if (!path) return err(c, 400, 'bad_request', 'path must name a folder below the root');
     assertNotLostFound(path);
     if (isSharedfs(vol)) {
-      const r = await sfsFiles.mkdir(vol.id, `/${path}`);
+      // The new folder's mode and modification time (unix ms), when given:
+      // a drive copied between volumes keeps them.
+      const attrs = {
+        ...(b.mode !== undefined ? { mode: parseModeValue(b.mode, 'mode') } : {}),
+        ...(b.mtime_ms !== undefined ? { mtimeMs: parseMtimeValue(b.mtime_ms, 'mtime_ms') } : {}),
+      };
+      const r = await sfsFiles.mkdir(vol.id, `/${path}`, attrs);
       await audit(c, 'volume.file.mkdir', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
       return c.json({ outcome: 'created', commit_id: null, stamp: r.stamp, path: `/${path}` }, 201);
     }
@@ -1334,6 +1340,10 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
   const len = declared === undefined ? undefined : Number(declared);
   if (len !== undefined && (!Number.isSafeInteger(len) || len < 0)) return err(c, 400, 'bad_request', 'Content-Length must be a byte count');
   const mode = parseModeParam(c.req.query('mode'));
+  // The file's modification time (unix ms), kept as given: a drive copied
+  // between volumes keeps its files' mtimes. Absent = now.
+  const mtimeQ = c.req.query('mtime_ms');
+  const mtimeMs = mtimeQ === undefined ? undefined : parseMtimeValue(/^\d+$/.test(mtimeQ) ? Number(mtimeQ) : mtimeQ, 'mtime_ms');
   const overwrite = boolQ(c.req.query('overwrite'), true);
   const ifMatch = c.req.header('if-match')?.trim().replace(/^W\//, '').replace(/^"|"$/g, '');
   const cond = ifMatch && ifMatch !== '*' ? ifMatch : overwrite ? undefined : 'absent';
@@ -1348,7 +1358,7 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
   await assertSharedfsRoom(vol, size);
   const r = await withTransfer(vol.orgId, vol.id, size, async () => {
     try {
-      return await sfsFiles.put(vol.id, `/${path}`, body, { if: cond, mode, mkdirs: true, size });
+      return await sfsFiles.put(vol.id, `/${path}`, body, { if: cond, mode, mtimeMs, mkdirs: true, size });
     } catch (e) {
       if (e instanceof VolConflict && e.code === 'precondition_failed' && cond === 'absent') {
         throw new VolConflict(409, 'path_exists', `/${path} already exists; pass overwrite=true to replace it`, { path: `/${path}`, paths: [`/${path}`] });
