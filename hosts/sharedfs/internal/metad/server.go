@@ -39,7 +39,6 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
-	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -65,6 +64,10 @@ type Config struct {
 	// <= InlineMax inline, the pre-dedupe behaviour).
 	InlineKeep int
 
+	// SweepEvery: how often this metad tries to run the S3 sweep (sweep.go;
+	// one metad of a prefix runs it at a time; 0 = never). SweepTrash is
+	// its trash window (0 = 48 h).
+	SweepEvery, SweepTrash time.Duration
 	// AccessSecret: the secret shared with the control plane (comma list:
 	// first signs, any verifies), from which the credential key is derived
 	// (package access). "" = no credential is checked. Set from
@@ -109,7 +112,8 @@ type Server struct {
 
 	lbc lbCache // list blocks by name (chunklist.go)
 
-	drops dropRuns // drops this metad is running (drop.go)
+	lastSweep atomic.Pointer[sweepResult] // the scheduled S3 sweep's last run (sweep.go)
+	drops     dropRuns                    // drops this metad is running (drop.go)
 
 	keys        *access.Keyring // nil: no credential checked (access.go)
 	requireCred bool            // -allow has "cred": a hello must carry one
@@ -143,7 +147,7 @@ func New(cfg Config, kv KV) (*Server, error) {
 			// S3 down at start is not fatal: uploads retry until it is back
 			log.Printf("metad chunks: s3 bucket check failed (uploads will retry): %v", err)
 		}
-		if err := cs.EnableS3(c, cfg.Durability, cfg.CacheMax, s.quit); err != nil {
+		if err := cs.EnableS3(c, cfg.Durability, cfg.CacheMax, kv, cfg.Prefix, s.quit); err != nil {
 			return nil, err
 		}
 	} else if cfg.Durability == "s3" {
@@ -291,6 +295,7 @@ func Run(cfg Config) error {
 	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q access=%q",
 		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow, accessMode)
 	s.Serve(opsLn, httpLn)
+	go s.sweepLoop(cfg.SweepEvery, cfg.SweepTrash)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	got := <-sig
@@ -444,20 +449,21 @@ func (s *Server) httpHandler() http.Handler {
 			http.Error(w, "bad sha", 400)
 			return
 		}
-		b, err := io.ReadAll(io.LimitReader(r.Body, dedupe.MaxStored+1))
+		b, err := readChunkBody(r)
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		if b, err = acceptChunk(sha, b, r.Header); err != nil {
+		var fc *freshChunk
+		if b, fc, err = acceptChunk(sha, b, r.Header); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
 		if r.Header.Get("X-Sfs-Replica") != "" {
-			err = s.chunks.putLocal(sha, b)
+			err = s.chunks.putLocalF(sha, b, false, false, fc)
 			w.Header().Set("X-Sfs-Durability", "node")
 		} else {
-			err = s.chunks.putReplicated(sha, b)
+			err = s.chunks.putReplicatedF(sha, b, false, fc)
 			w.Header().Set("X-Sfs-Durability", s.chunks.Durability())
 		}
 		if errors.Is(err, ErrDiskLow) {
@@ -474,7 +480,11 @@ func (s *Server) httpHandler() http.Handler {
 		sha := r.PathValue("sha")
 		var b []byte
 		var err error
-		b, err = s.getChunkAny(sha, r.URL.Query().Get("local") != "")
+		local := r.URL.Query().Get("local") != ""
+		if !local {
+			s.chunks.noteFetch(sha) // read-ahead along the file (fileahead.go)
+		}
+		b, err = s.getChunkAny(sha, local)
 		if errors.Is(err, ErrNotFound) {
 			http.Error(w, "not found", 404)
 			return
@@ -501,13 +511,15 @@ func (s *Server) httpHandler() http.Handler {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		missing := []string{}
-		for _, sh := range shas {
-			if !s.chunks.Has(sh) {
-				missing = append(missing, sh)
-			}
+		missing, err := s.chunks.Missing(shas)
+		if err != nil {
+			http.Error(w, err.Error(), 503)
+			return
 		}
 		writeJSON(w, missing)
+	})
+	mux.HandleFunc("GET /sweep", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, s.lastSweep.Load())
 	})
 	mux.HandleFunc("GET /chunks/s3status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, s.chunks.S3Status(1000))
@@ -517,7 +529,7 @@ func (s *Server) httpHandler() http.Handler {
 			http.Error(w, "loopback only", 403)
 			return
 		}
-		writeJSON(w, map[string]int{"evicted": s.chunks.DropCache()})
+		writeJSON(w, map[string]int{"evicted": s.chunks.DropCache(r.URL.Query().Get("recipes") != "")})
 	})
 	// profiling, loopback only
 	loop := func(h http.HandlerFunc) http.HandlerFunc {

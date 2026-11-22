@@ -652,6 +652,7 @@ func (c *txc) read() (any, error) {
 		if err != nil {
 			return nil, fail(wire2.EIO, "getchunks: %v", err)
 		}
+		c.v.srv.chunks.noteOrder(from, out) // read-ahead along the file (fileahead.go)
 		return &wire2.Resp{Chunks: out, Inode: in}, nil
 	case wire2.OGetxattrs:
 		return c.getxattrs()

@@ -180,19 +180,21 @@ func (c *txc) attachSmallTx(ins []wire2.Inode) {
 // acceptChunk checks a PUT body (bare or enveloped) against its name (the
 // sha of the RAW bytes) and returns the form to store: a bare body from an
 // older client (no X-Sfs-Codec header) is compressed here.
-func acceptChunk(sha string, b []byte, h http.Header) ([]byte, error) {
+func acceptChunk(sha string, b []byte, h http.Header) ([]byte, *freshChunk, error) {
 	if len(b) > dedupe.MaxStored {
-		return nil, errors.New("chunk too big")
+		return nil, nil, errors.New("chunk too big")
 	}
-	raw, err := dedupe.Verify(sha, b)
+	raw, state, err := verifyState(sha, b)
 	if err != nil {
-		return nil, errors.New("sha mismatch")
+		return nil, nil, errors.New("sha mismatch")
 	}
 	if len(raw) > wire2.ChunkSize {
-		return nil, errors.New("chunk too big")
+		return nil, nil, errors.New("chunk too big")
 	}
 	if len(b) == len(raw) && h.Get("X-Sfs-Replica") == "" && h.Get("X-Sfs-Codec") == "" {
 		b = dedupe.Encode(raw)
 	}
-	return b, nil
+	// stored as its raw bytes: whoever encoded it (the client, its peer,
+	// or the line above) found that it does not compress
+	return b, &freshChunk{raw: raw, bare: len(b) == len(raw), state: state}, nil
 }

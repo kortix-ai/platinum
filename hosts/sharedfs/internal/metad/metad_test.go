@@ -46,6 +46,7 @@ func testKV(t *testing.T) (KV, string) {
 }
 
 type tenv struct {
+	fake   *fakeS3 // s3Env (sweep_test.go)
 	t      *testing.T
 	s      *Server
 	kv     KV
