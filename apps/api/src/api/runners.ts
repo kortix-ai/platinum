@@ -1,5 +1,6 @@
 // /v1/runners: GitHub Actions runners on sandboxes. Thin handlers: validate,
-// call runners/service.ts, audit. The label catalog answers on any
+// call runners/service.ts, audit. With runners.enabled off every route answers
+// 404, as if the namespace did not exist. On, the label catalog answers on any
 // deployment; everything else needs the runner GitHub App
 // (runners.github_app_*) and answers 503 until it is configured.
 
@@ -7,9 +8,10 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
+import { runnersOn } from '../config';
 import { runnerAppConfigured } from '../runners/github';
-import { listRuns, parseFilters, runDetail, runsFacets, runsSummary } from '../runners/history';
-import { isRange, performance } from '../runners/insights';
+import { cached, listRuns, parseFilters, runDetail, runsFacets, runsSummary } from '../runners/history';
+import { isRange, overview, performance, usage } from '../runners/insights';
 import {
   RunnerError, completeInstall, labelCatalog, listInstallations, listRepos, listSpawnFailures, listVms, setRepoEnabled,
   startInstall, syncRepos,
@@ -38,7 +40,12 @@ async function answer(c: any, fn: () => unknown) {
 const on = (type: string, id: string | number | null, ok: boolean, metadata?: Record<string, unknown>) =>
   ({ resourceType: type, resourceId: id === null ? null : String(id), status: ok ? 'ok' as const : 'error' as const, metadata });
 
+// The dashboard polls these; one org's many open tabs share one answer for this long.
+const TOTALS_TTL_MS = 30_000;
+
 export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .use('*', async (c, next) => (runnersOn() ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404)))
+
   .get('/labels', async (c) => c.json(await labelCatalog(c.get('auth'))))
 
   .use('*', async (c, next) => {
@@ -100,6 +107,17 @@ export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const range = c.req.query('range') ?? '7d';
     if (!isRange(range)) return c.json({ error: 'range is one of 1d, 7d, 30d', code: 'bad_request' }, 400);
     return c.json(await performance(c.get('auth').orgId, range));
+  })
+
+  .get('/usage', async (c) => {
+    const range = c.req.query('range') ?? '7d';
+    if (!isRange(range)) return c.json({ error: 'range is one of 1d, 7d, 30d', code: 'bad_request' }, 400);
+    const org = c.get('auth').orgId;
+    return c.json(await cached(`usage:${org}:${range}`, TOTALS_TTL_MS, () => usage(org, range)));
+  })
+  .get('/overview', async (c) => {
+    const org = c.get('auth').orgId;
+    return c.json(await cached(`overview:${org}`, TOTALS_TTL_MS, () => overview(org)));
   })
 
   .patch('/repos/:owner/:repo', async (c) => {

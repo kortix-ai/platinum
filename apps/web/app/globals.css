@@ -1447,3 +1447,8 @@ html.pt-boot-light body { background: #ffffff; }
 @keyframes brw-toast-in { from { transform: translateY(-14px); opacity: 0; } }
 @keyframes brw-toast-out { to { transform: translateY(-10px); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .brw-dot.on, .brw-tl-row.first, .brw-lb, .modal-shell.brw-win, .brw-toast { animation: none; } }
+
+/* Dashboard sidebar: coming back out of a drilled-in section (Runners). */
+@keyframes rn-slide-back { from { transform: translateX(-24px); opacity: 0; } to { transform: none; opacity: 1; } }
+.rn-nav-return { animation: rn-slide-back .22s cubic-bezier(.2,.7,.2,1); }
+@media (prefers-reduced-motion: reduce) { .rn-nav-return { animation: none; } }

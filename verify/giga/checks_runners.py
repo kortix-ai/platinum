@@ -3,8 +3,24 @@
 The label catalog is the part every org can read whether or not the deployment has a runner
 GitHub App: each `runs-on` label with its machine and its price. The repository routes need the
 App; without it they must say so (503 `runners_unconfigured`) rather than fail.
+
+`runners.enabled` off switches the whole product off: every /v1/runners route answers 404 as if it
+did not exist, /v1/auth/me says runnersEnabled false, and the webhook acknowledges a delivery
+without admitting a job. Each check below asserts that off contract when it finds it.
 """
-from core import Fail, check
+import os
+import time
+import urllib.parse
+
+from core import Fail, Skip, check
+
+SWITCH = "runners.enabled"
+SWITCH_S = 90   # the config refresh is ~20 s on every control-plane instance
+
+
+def _switched_off(code, b):
+    """A /v1/runners answer that says Runners is switched off on this target."""
+    return code == 404 and isinstance(b, dict) and b.get("code") == "not_found"
 
 VCPUS = (2, 4, 8, 16, 32)
 PER_VCPU_MINUTE_USD = 0.0008
@@ -13,6 +29,10 @@ PER_VCPU_MINUTE_USD = 0.0008
 @check("runners.label_catalog", "meta", kind="correctness", cost="light")
 def runners_label_catalog(ctx):
     code, b, _ = ctx.req("GET", "/v1/runners/labels")
+    if _switched_off(code, b):
+        ctx.metric("runners_switched_on", False)
+        ctx.note(f"{SWITCH} is off on this target: the catalog is a 404 like every runner route")
+        return
     if code != 200 or not isinstance(b, dict) or not isinstance(b.get("labels"), list):
         raise Fail(f"GET /v1/runners/labels -> {code}: {str(b)[:200]}")
     by = {l.get("label"): l for l in b["labels"] if isinstance(l, dict)}
@@ -55,6 +75,10 @@ def runners_webhook_signature(ctx):
         if sig:
             h["X-Hub-Signature-256"] = sig
         code, b, _ = ctx.req("POST", "/v1/runners/webhook/github", data=body, headers=h, retry_503=False)
+        if code == 200 and isinstance(b, dict) and b.get("ignored") == "runners are switched off":
+            ctx.metric("runners_webhook_configured", False)
+            ctx.note(f"{SWITCH} is off and no webhook secret is set: acknowledged, nothing applied")
+            return
         if code == 503:
             if not isinstance(b, dict) or b.get("code") != "runners_unconfigured":
                 raise Fail(f"{name} delivery -> 503 without runners_unconfigured: {str(b)[:200]}")
@@ -74,6 +98,9 @@ def runners_vm_reads(ctx):
     """The org reads its runner VMs and the last day's spawn
     failures, each with a reason a customer can act on. Without the runner App: 503 runners_unconfigured."""
     code, b, _ = ctx.req("GET", "/v1/runners/vms", retry_503=False)
+    if _switched_off(code, b):
+        ctx.note(f"{SWITCH} is off on this target: asserted the off contract")
+        return
     if code == 503:
         if not isinstance(b, dict) or b.get("code") != "runners_unconfigured":
             raise Fail(f"GET /v1/runners/vms -> 503 without runners_unconfigured: {str(b)[:200]}")
@@ -102,6 +129,9 @@ def runners_run_history(ctx):
     """An org reads its runner history: the run list, the chart's summary, performance over a
     range, and each label's 7-day use. Without the runner App: 503 runners_unconfigured."""
     code, b, _ = ctx.req("GET", "/v1/runners/runs?range=1d&limit=20", retry_503=False)
+    if _switched_off(code, b):
+        ctx.note(f"{SWITCH} is off on this target: asserted the off contract")
+        return
     if code == 503:
         if not isinstance(b, dict) or b.get("code") != "runners_unconfigured":
             raise Fail(f"GET /v1/runners/runs -> 503 without runners_unconfigured: {str(b)[:200]}")
@@ -132,7 +162,8 @@ def runners_run_history(ctx):
 @check("runners.dashboard_gate", "meta", kind="correctness", cost="light")
 def runners_dashboard_gate(ctx):
     """The dashboard shows Runners exactly when the API serves it: /v1/auth/me's
-    features.runnersEnabled is true if and only if GET /v1/runners/repos is not 503 runners_unconfigured."""
+    features.runnersEnabled is true if and only if GET /v1/runners/repos is neither 503
+    runners_unconfigured nor 404 (switched off)."""
     code, me, _ = ctx.req("GET", "/v1/auth/me")
     if code != 200 or not isinstance(me, dict) or not isinstance(me.get("features"), dict):
         raise Fail(f"GET /v1/auth/me -> {code}: {str(me)[:200]}")
@@ -140,7 +171,130 @@ def runners_dashboard_gate(ctx):
     if not isinstance(on, bool):
         raise Fail(f"features.runnersEnabled is {on!r}, want a boolean")
     code, b, _ = ctx.req("GET", "/v1/runners/repos", retry_503=False)
-    served = not (code == 503 and isinstance(b, dict) and b.get("code") == "runners_unconfigured")
+    served = not (code == 503 and isinstance(b, dict) and b.get("code") == "runners_unconfigured") and not _switched_off(code, b)
     if on != served:
         raise Fail(f"runnersEnabled={on} but GET /v1/runners/repos -> {code} {str(b)[:120]}")
     ctx.metric("runners_enabled", on)
+
+
+@check("runners.dashboard_reads", "meta", kind="correctness", cost="light")
+def runners_dashboard_reads(ctx):
+    """What the dashboard's Runners pages draw adds up: Get started reads `empty` on the first page of
+    runs to know whether a job ever ran; Overview draws /overview and one page of view=jobs; Usage
+    draws /usage, whose buckets, repositories and labels each sum to its total, with the saving equal
+    to the hosted price less ours and never negative; the 7-day saving on Overview is Usage's."""
+    code, b, _ = ctx.req("GET", "/v1/runners/runs?limit=1&range=7d", retry_503=False)
+    if _switched_off(code, b):
+        ctx.metric("runners_switched_on", False)
+        ctx.note(f"{SWITCH} is off on this target: asserted the off contract")
+        return
+    if code == 503 and isinstance(b, dict) and b.get("code") == "runners_unconfigured":
+        ctx.metric("runners_configured", False)
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 200 or not isinstance(b, dict) or "empty" not in b:
+        raise Fail(f"GET /v1/runners/runs?limit=1 -> {code}: want rows and empty, got {str(b)[:200]}")
+    if b["empty"] not in (None, "never", "filters", "range"):
+        raise Fail(f"runs.empty is {b['empty']!r}, want null, never, filters or range")
+    if bool(b["rows"]) != (b["empty"] is None):
+        raise Fail(f"runs.empty={b['empty']!r} with {len(b['rows'])} rows: empty must be null exactly when a row came back")
+    code, j, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=1d&limit=200", retry_503=False)
+    if code != 200 or not isinstance(j, dict) or not isinstance(j.get("rows"), list):
+        raise Fail(f"GET /v1/runners/runs?view=jobs -> {code}: {str(j)[:200]}")
+    for r in j["rows"]:
+        miss = [k for k in ("id", "state", "label", "repo", "name", "created_at", "duration_ms") if k not in r]
+        if miss:
+            raise Fail(f"job row {r.get('id')} lacks {miss}")
+        if r["state"] not in ("ok", "fail", "running", "queued", "cancelled"):
+            raise Fail(f"job row {r['id']} state {r['state']!r} is not one the pages draw")
+    code, u, _ = ctx.req("GET", "/v1/runners/usage?range=7d", retry_503=False)
+    if code != 200 or not isinstance(u, dict) or not isinstance(u.get("total"), dict):
+        raise Fail(f"GET /v1/runners/usage -> {code}: {str(u)[:200]}")
+    t = u["total"]
+    if abs(t["saved_usd"] - (t["hosted_usd"] - t["cost_usd"])) > 0.011 or t["saved_usd"] < 0:
+        raise Fail(f"usage total {t}: saved must be hosted less ours, and not negative")
+    for part, rows in (("buckets", u["buckets"]), ("by_repo", u["by_repo"]), ("by_label", u["by_label"])):
+        jobs, mins = sum(r["jobs"] for r in rows), sum(r["minutes"] for r in rows)
+        if jobs != t["jobs"] or abs(mins - t["minutes"]) > 0.01 * len(rows) + 0.01:
+            raise Fail(f"usage.{part} adds up to {jobs} jobs, {mins:.2f} min; total says {t['jobs']} jobs, {t['minutes']} min")
+    code, o, _ = ctx.req("GET", "/v1/runners/overview", retry_503=False)
+    if code != 200 or not isinstance(o, dict) or len(o.get("hourly") or []) != 24:
+        raise Fail(f"GET /v1/runners/overview -> {code}: want 24 hourly buckets, got {str(o)[:200]}")
+    if sum(o["jobs"].values()) != sum(x["ok"] + x["fail"] + x["other"] for x in o["hourly"]):
+        raise Fail(f"overview jobs {o['jobs']} do not match its hourly buckets")
+    if abs(o["saved_7d"]["saved_usd"] - t["saved_usd"]) > 0.011 * 2:
+        raise Fail(f"overview's 7-day saving {o['saved_7d']} is not usage's {t}")
+    ctx.metric("runners_configured", True)
+    ctx.metric("runner_jobs_24h", sum(o["jobs"].values()))
+    ctx.metric("runner_minutes_7d", t["minutes"])
+
+
+def _operator_key(ctx):
+    """The target's operator credential (meta.admin_key_file), read, never printed; None without one."""
+    p = ctx.t.meta.get("admin_key_file")
+    if not p or not os.path.exists(os.path.expanduser(p)):
+        return None
+    return open(os.path.expanduser(p)).read().strip() or None
+
+
+def _set_switch(ctx, key, value):
+    code, b, _ = ctx.req("PUT", f"/internal/admin/config/{SWITCH}", {"value": value}, retry_503=False,
+                         headers={"Authorization": f"Bearer {key}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PUT /internal/admin/config/{SWITCH} {value} -> {code}: {str(b)[:160]}")
+    return b.get("old")
+
+
+def _wait_labels(ctx, want_off):
+    end = time.monotonic() + SWITCH_S
+    while True:
+        code, b, _ = ctx.req("GET", "/v1/runners/labels", retry_503=False)
+        if _switched_off(code, b) == want_off and (want_off or code == 200):
+            return
+        if time.monotonic() > end:
+            raise Fail(f"{SWITCH}={not want_off} but GET /v1/runners/labels still -> {code} after {SWITCH_S} s: {str(b)[:120]}")
+        time.sleep(2)
+
+
+def _assert_off(ctx):
+    """Everything a customer or GitHub can reach says Runners is not there."""
+    for m, p in (("GET", "/v1/runners/labels"), ("GET", "/v1/runners/repos"), ("GET", "/v1/runners/runs?limit=1"),
+                 ("POST", "/v1/runners/installations/start")):
+        code, b, _ = ctx.req(m, p, retry_503=False)
+        if not _switched_off(code, b):
+            raise Fail(f"{SWITCH} off, but {m} {p} -> {code}, want 404 not_found: {str(b)[:160]}")
+    code, me, _ = ctx.req("GET", "/v1/auth/me")
+    if code != 200 or (me.get("features") or {}).get("runnersEnabled") is not False:
+        raise Fail(f"{SWITCH} off, but /v1/auth/me features.runnersEnabled is {(me.get('features') or {}).get('runnersEnabled')!r}")
+    # GitHub signs every delivery; an unsigned one is answered 401 where a secret is set (and never
+    # applied), else acknowledged. Never the 503 a switched-on deployment without a secret answers.
+    code, b, _ = ctx.req("POST", "/v1/runners/webhook/github", data=b'{"action":"queued","installation":{"id":1}}',
+                         headers={"X-GitHub-Event": "workflow_job", "X-GitHub-Delivery": "giga-runners-off"}, retry_503=False)
+    acked = code == 200 and isinstance(b, dict) and b.get("ignored") == "runners are switched off"
+    if not (acked or (code == 401 and isinstance(b, dict) and b.get("code") == "bad_signature")):
+        raise Fail(f"{SWITCH} off, but an unsigned webhook delivery -> {code}: {str(b)[:160]}")
+
+
+@check("runners.switch", "meta", kind="correctness", cost="light", serial=True)
+def runners_switch(ctx):
+    """runners.enabled is the one switch for the product. Found off: assert the off contract. Found on
+    with an operator credential: switch it off, assert the off contract, switch it back on and see the
+    catalog answer again, without a restart. On without a credential: Skip (nothing to flip with)."""
+    code, b, _ = ctx.req("GET", "/v1/runners/labels", retry_503=False)
+    if _switched_off(code, b):
+        _assert_off(ctx)
+        ctx.metric("runners_switched_on", False)
+        ctx.note(f"{SWITCH} is off on this target: asserted the off contract only")
+        return
+    key = _operator_key(ctx)
+    if not key:
+        raise Skip(f"{SWITCH} is on and this target gives no operator credential (meta.admin_key_file) to switch it off for the check")
+    old = _set_switch(ctx, key, False)
+    ctx.note(f"{SWITCH} switched off for this check (was {old!r})")
+    try:
+        _wait_labels(ctx, want_off=True)
+        _assert_off(ctx)
+    finally:
+        _set_switch(ctx, key, True if old is None else bool(old))
+    _wait_labels(ctx, want_off=False)
+    ctx.metric("runners_switched_on", True)

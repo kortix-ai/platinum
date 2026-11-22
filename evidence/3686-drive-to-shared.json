@@ -1,0 +1,100 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "drive-to-shared",
+  "pr": 3686,
+  "commit": "05b49c5bd104f0ae3bb5baa2d764a1b73c79aa68",
+  "claim": "An admin run moves drive volumes onto shared volumes in place while sandboxes write to them: 0 lost writes, a 1.6 to 4.8 s writers' pause on the rig, rollback per volume.",
+  "metrics": [
+    {
+      "name": "mounted drives moved onto a shared volume with no sandbox restart, rig scenarios",
+      "unit": "volumes",
+      "before": 0,
+      "after": 7,
+      "n": 7,
+      "where": "dev",
+      "source": "rig3585 (CP :3592, hosts allen-metal and jang): before, the rig CP built from main answers POST /internal/admin/vol/drive-to-shared with 404; after, d2s_e2e.py live, subdir (2 sandboxes), big, fail (twice) and the giga check each converted a mounted drive"
+    },
+    {
+      "name": "writes a guest writer saw succeed that are missing after the switch (appends every 20 ms during the run)",
+      "unit": "writes",
+      "after": 0,
+      "n": 843,
+      "where": "dev",
+      "source": "d2s_e2e.py live on rig3585: /root/ok.txt (843 acknowledged appends) against /drives/w/log.txt after the switch; 96 appends were refused with EPERM during the pause"
+    },
+    {
+      "name": "writers' pause, first detach sent to the last shared attach answered",
+      "unit": "ms",
+      "after": 2156,
+      "n": 1,
+      "where": "dev",
+      "source": "the run outcome's pauseMs, d2s_e2e.py live on rig3585 (1.6 s for the two-sandbox subdir drive, 1.7 s in the giga check, 4.8 s for the 10k-file drive)"
+    },
+    {
+      "name": "giga check volume.drive_to_shared.live passing on the rig (1 pass, 0 fail)",
+      "unit": "pass",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "GIGA_TARGETS=<rig targets.json> python3 verify/giga/giga.py run --target rig --check volume.drive_to_shared.live: run 20261122T091552-b1d9f9 against the rig's own CP failed (route 404), run 20261122T091700-e397eb against this branch passed"
+    },
+    {
+      "name": "busiest moment of the control plane's Postgres connections during a run (the whole CP)",
+      "unit": "connections",
+      "after": 3,
+      "n": 5,
+      "where": "dev",
+      "source": "pg_stat_activity on pt_rig3585, state active or idle in transaction, application_name platinum-cp%, sampled every 200 ms through each scenario"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_drive_to_shared.py::volume.drive_to_shared.live",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=<rig targets.json> python3 verify/giga/giga.py run --target rig --check volume.drive_to_shared.live",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against the rig CP without this change the admin route answers 404 and the check fails"
+    },
+    {
+      "id": "apps/api/src/vol/driveToShared.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && PT_SKIP_INT_TESTS=1 bun test src/vol/driveToShared.test.ts: 6/6",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "planTree does not exist before this change: the import fails"
+    },
+    {
+      "id": "hosts/sharedfs/internal/fileapi/fileapi_test.go::TestSymlinkAndFolderAttrs",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/fileapi/ -run TestSymlinkAndFolderAttrs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "POST /v1/volumes/{vol}/symlink is not a route before this change: 404"
+    },
+    {
+      "id": "d2s_e2e.py idle live subdir big fail (rig scenario script)",
+      "kind": "e2e",
+      "command": "python3 d2s_e2e.py idle live subdir fail; python3 d2s_e2e.py big (rig3585, this branch's CP)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the change no run exists to call: the admin route answers 404"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "05b49c5bd104f0ae3bb5baa2d764a1b73c79aa68",
+      "detail": "rig3585: idle drive converted in 4.9 s; live drive with a writer converted with 0 lost writes and an equal tree (types, modes, links, md5); 10,004-file drive converted with an equal md5 tree; forced copy failure left the drive block; forced attach failure rolled back on its own; rollback after shared writes carried every create, edit and removal back",
+      "source": "d2s_e2e.py output and the CP log lines [drive-to-shared] on the rig",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {"what": "the pre-prod gate", "why": "the converter is admin-driven and needs shared volumes served; it was proven on the rig, and the gate run on this head is pending the bench lane"},
+    {"what": "prod copy rate per GB and per file", "why": "the rig control plane runs on a Mac 158 ms from the hosts with about 1 MB/s of uplink, so the rig rate (11 files/s) measures that link, not the converter"},
+    {"what": "metad load on the prod Postgres at full batch rate", "why": "shared volumes are off in prod; the batch is bounded by parallel and copy_parallel"}
+  ],
+  "rollback": "Per volume: POST /internal/admin/vol/drive-to-shared {\"volumes\": [id], \"rollback\": true} writes the shared side's changes back and flips fs_type to block. The code: revert the PR; no migration, no host change."
+}

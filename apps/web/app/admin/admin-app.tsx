@@ -854,7 +854,7 @@ const HostL2Toggle = ({ host, token, onAction }) => {
 
 // Host pool (apps/api/src/hostPools.ts). PATCH /v1/admin/hosts/:id/pool.
 // 'general' is the shared fleet; any other name is a DEDICATED pool that only
-// creates naming it (e.g. Vulcan's `pool: 'fast'`) are placed into. Moving a
+// creates naming it (e.g. the CI runners' `pool: 'fast'`) are placed into. Moving a
 // host never evicts the sandboxes already on it — it changes where NEW work goes.
 const HostPoolButton = ({ host, token, onAction }) => {
   const [busy, setBusy] = useState(false);
@@ -3710,7 +3710,7 @@ const CapacityPlanView = ({ token }) => {
   </div>`;
 };
 
-// Retries of one refused create arrive as a burst of identical rows (VULCAN's CI
+// Retries of one refused create arrive as a burst of identical rows (the CI runners' CI
 // runners: 15 in a minute). One row per (org, shape, pool, reasons), newest first,
 // with the count, the time span and the source IPs.
 const groupRejections = (rows) => {
@@ -3743,7 +3743,7 @@ const CapacityView = ({ token }) => {
   const rejectionSummary = data.rejection_summary;
   // A refusal whose caller pinned a dedicated pool with pool_fallback 'none'
   // is that pool being full, not the fleet: the caller declined the general
-  // hosts. VULCAN's CI runners do it on purpose (fast 4 vCPU first, then 2 vCPU
+  // hosts. the CI runners do it on purpose (fast 4 vCPU first, then 2 vCPU
   // on general ~0.3 s later), so counting them here raised the amber banner
   // hundreds of times a day over hosts that were 70% free.
   const optedOut = rejectionSummary?.last_5_min_opted_out || 0;

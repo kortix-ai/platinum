@@ -154,7 +154,7 @@ function search(view: View, q: string): SQL {
 // ── per-org facts (cached a minute) ────────────────────────────────────────
 
 const cache = new Map<string, { at: number; v: Promise<unknown> }>();
-function cached<T>(key: string, ttl: number, fn: () => Promise<T>): Promise<T> {
+export function cached<T>(key: string, ttl: number, fn: () => Promise<T>): Promise<T> {
   const now = Date.now();
   const hit = cache.get(key);
   if (hit && now - hit.at < ttl) return hit.v as Promise<T>;

@@ -12,7 +12,7 @@
 //
 // Dedicated-pool traffic is left out: a command on a non-general host, or for a
 // sandbox that asked for a dedicated pool (and may have spilled onto general).
-// VULCAN's CI runners are that traffic: 65% of prod creates on 2026-10-27,
+// the CI runners are that traffic: 65% of prod creates on 2026-10-27,
 // ~2x slower to clone, so the mix alone took create avg 1.9 -> 2.4 s and p99
 // 3.6 -> 12.0 s while every other org stayed flat. The chart is the fleet as
 // customers see it; `excluded` says how much was left out.

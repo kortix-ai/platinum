@@ -314,8 +314,16 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 	return entryOf(path, in), nil
 }
 
-// mkdir: mkdir -p.
-func (a *API) mkdir(vol string, parts []string) (Entry, error) {
+// dirAttrs: a folder's permission bits and modification time to set (zero =
+// leave it). A converter sets them after the folder's children are written,
+// since a child's create moves the folder's mtime.
+type dirAttrs struct {
+	Mode    uint32
+	MtimeMs int64
+}
+
+// mkdir: mkdir -p, then the attributes asked for on the last folder.
+func (a *API) mkdir(vol string, parts []string, o dirAttrs) (Entry, error) {
 	if len(parts) == 0 {
 		return Entry{}, aerr(400, "bad_request", "the root always exists")
 	}
@@ -342,7 +350,79 @@ func (a *API) mkdir(vol string, parts []string) (Entry, error) {
 	if in.Type != "d" {
 		return Entry{}, aerr(409, "path_exists", joinPath(parts)+" exists and is not a folder")
 	}
+	if in, err = setAttrs(c, in, o.Mode, o.MtimeMs, joinPath(parts)); err != nil {
+		return Entry{}, err
+	}
 	return entryOf(joinPath(parts), in), nil
+}
+
+// setAttrs applies a mode (permission bits) and an mtime (unix ms) when given.
+func setAttrs(c *client2.Client, in *wire2.Inode, mode uint32, mtimeMs int64, path string) (*wire2.Inode, error) {
+	var set uint32
+	if mode != 0 {
+		set |= wire2.SetMode
+	}
+	if mtimeMs > 0 {
+		set |= wire2.SetMtime
+	}
+	if set == 0 {
+		return in, nil
+	}
+	out, e := c.LibSetattr(in.Ino, set, mode, mtimeMs*1e6)
+	if e != 0 {
+		return nil, errnoError(e, path)
+	}
+	return out, nil
+}
+
+// symlink makes path a symbolic link to target, replacing a link already
+// there (a file or folder there is path_exists). Missing parents are made.
+func (a *API) symlink(vol string, parts []string, target string, mtimeMs int64) (Entry, error) {
+	if len(parts) == 0 {
+		return Entry{}, aerr(400, "bad_request", "the root is a folder")
+	}
+	name := parts[len(parts)-1]
+	if hidden(name) {
+		return Entry{}, aerr(400, "bad_request", "the path names a reserved file")
+	}
+	if target == "" || len(target) > 4095 {
+		return Entry{}, aerr(400, "bad_request", "target must be 1 to 4095 bytes")
+	}
+	c, release, err := a.acquire(vol)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer release()
+	dir, err := dirOf(c, parts[:len(parts)-1], true)
+	if err != nil {
+		return Entry{}, err
+	}
+	path := joinPath(parts)
+	if cur, e := c.LibServerLookup(dir, name); e == 0 {
+		if cur.Type != "l" {
+			return Entry{}, aerr(409, "path_exists", path+" exists and is not a symbolic link")
+		}
+		if cur.Target == target {
+			if cur, err = setAttrs(c, cur, 0, mtimeMs, path); err != nil {
+				return Entry{}, err
+			}
+			return entryOf(path, cur), nil
+		}
+		if e := c.LibUnlink(dir, name); e != 0 && !isErr(e, wire2.ENOENT, syscall.ENOENT) {
+			return Entry{}, errnoError(e, path)
+		}
+	}
+	if _, e := c.LibSymlink(dir, name, target); e != 0 {
+		return Entry{}, errnoError(e, path)
+	}
+	in, e := c.LibServerLookup(dir, name)
+	if e != 0 {
+		return Entry{}, errnoError(e, path)
+	}
+	if in, err = setAttrs(c, in, 0, mtimeMs, path); err != nil {
+		return Entry{}, err
+	}
+	return entryOf(path, in), nil
 }
 
 // remove deletes a file, a link or (recursive, or empty) a folder.

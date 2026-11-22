@@ -34,7 +34,10 @@ export interface SfsFiles {
   stat(vol: string, path: string, at?: string): Promise<{ stamp: string | null; entry: SfsEntry }>;
   read(vol: string, path: string, q?: { at?: string; off?: number; len?: number }): Promise<Response>;
   put(vol: string, path: string, body: ReadableStream<Uint8Array> | Uint8Array, o?: PutOpts): Promise<{ entry: SfsEntry; stamp: string | null }>;
-  mkdir(vol: string, path: string): Promise<{ entry: SfsEntry; stamp: string | null }>;
+  /** mkdir -p; `attrs` sets the last folder's mode and mtime (unix ms). */
+  mkdir(vol: string, path: string, attrs?: { mode?: number; mtimeMs?: number }): Promise<{ entry: SfsEntry; stamp: string | null }>;
+  /** Make path a link to target (a link already there is replaced). */
+  symlink(vol: string, path: string, target: string, mtimeMs?: number): Promise<{ entry: SfsEntry; stamp: string | null }>;
   move(vol: string, src: string, dst: string, overwrite: boolean): Promise<{ entry: SfsEntry; stamp: string | null }>;
   remove(vol: string, path: string, recursive: boolean): Promise<{ stamp: string | null }>;
 }
@@ -114,7 +117,12 @@ export const sfsFiles: SfsFiles = {
       headers: { 'content-type': 'application/octet-stream', ...(o.size !== undefined ? { 'content-length': String(o.size) } : {}) },
     }));
   },
-  mkdir(vol, path) { return json(call('POST', vol, 'mkdir', { path })); },
+  mkdir(vol, path, a = {}) {
+    return json(call('POST', vol, 'mkdir', { path, mode: a.mode ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }));
+  },
+  symlink(vol, path, target, mtimeMs) {
+    return json(call('POST', vol, 'symlink', { path, target, mtime_ms: mtimeMs && mtimeMs > 0 ? Math.floor(mtimeMs) : undefined }));
+  },
   move(vol, src, dst, overwrite) { return json(call('POST', vol, 'move', { src, dst, overwrite })); },
   remove(vol, path, recursive) { return json(call('DELETE', vol, 'file', { path, recursive })); },
 };

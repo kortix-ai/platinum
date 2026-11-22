@@ -20,7 +20,8 @@
 // it grants the share. A running sandbox attaches and detaches one with
 // volume.share.attach / volume.share.detach (onShareCommandComplete).
 //
-// Admission: at most vol.sharedfs_writers_per_volume (100) read/write mounts
+// Admission: at most SHAREDFS_WRITERS_PER_VOLUME (100; a stored
+// vol.sharedfs_writers_per_volume row still wins) read/write mounts
 // of one volume are live at once, counted here across the fleet under an
 // advisory lock of the volume. Past it a mount is refused at once with 409
 // sharedfs_writers_full, never queued into a timeout.
@@ -28,7 +29,7 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumeMounts } from '../db/schema';
-import { cfgNumber, K } from '../config';
+import { K, retiredNumber } from '../config';
 import { VolConflict } from './commits';
 import { mountKey, notifyVol } from './events';
 
@@ -140,9 +141,12 @@ export async function admitSharedfsWriter(tx: Tx, volumeId: string, readOnly: bo
   }
 }
 
+/** The most read/write mounts one shared volume takes at once. Measured limits: docs/internal/sharedfs-scaling.md. */
+export const SHAREDFS_WRITERS_PER_VOLUME = 100;
+
 export function sharedfsWriterCap(): number {
-  const n = cfgNumber(K.VOL_SHAREDFS_WRITERS);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 100;
+  const n = retiredNumber(K.VOL_SHAREDFS_WRITERS, SHAREDFS_WRITERS_PER_VOLUME);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : SHAREDFS_WRITERS_PER_VOLUME;
 }
 
 /** A shared-volume attachment as a boot op lists it in volMounts. */

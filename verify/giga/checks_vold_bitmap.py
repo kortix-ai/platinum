@@ -46,14 +46,18 @@ def epoch_bitmap(ctx, sid, mount_id):
         "f=$(ls \"$d\"/epoch-*.bitmap 2>/dev/null | sort -V | tail -1); "
         "[ -n \"$f\" ] || exit 0; echo file=$f; echo magic=$(head -c 4 \"$f\"); "
         "echo blocks=$(od -An -t u8 -j 8 -N 8 \"$f\" | tr -d \" \"); "
-        "echo size=$(stat -c %s \"$f\"); echo alloc=$(( $(stat -c %b \"$f\") * 512 ))"
+        "echo size=$(stat -c %s \"$f\"); echo alloc=$(( $(stat -c %b \"$f\") * 512 )); "
+        # Every epoch's bitmap of the generation: a guest flush switches epochs, so the epoch that
+        # took a write may already be frozen (committing) behind a fresh active one.
+        "t=0; n=0; for e in \"$d\"/epoch-*.bitmap; do t=$(( t + $(stat -c %b \"$e\") * 512 )); n=$(( n + 1 )); done; "
+        "echo all=$t; echo epochs=$n"
     )
     out = g.host_ssh(f"sudo -n sh -c '{script}'", timeout=60, ctx=ctx, sid=sid)
-    vals = dict(re.findall(r"^(file|magic|blocks|size|alloc)=(\S*)$", out, re.M))
-    if set(vals) != {"file", "magic", "blocks", "size", "alloc"} or not vals["blocks"].isdigit():
+    vals = dict(re.findall(r"^(file|magic|blocks|size|alloc|all|epochs)=(\S*)$", out, re.M))
+    if set(vals) != {"file", "magic", "blocks", "size", "alloc", "all", "epochs"} or not vals["blocks"].isdigit():
         return None
-    return {"file": vals["file"], "magic": vals["magic"], "blocks": int(vals["blocks"]),
-            "size": int(vals["size"]), "alloc": int(vals["alloc"])}
+    return {"file": vals["file"], "magic": vals["magic"], "blocks": int(vals["blocks"]), "size": int(vals["size"]),
+            "alloc": int(vals["alloc"]), "all": int(vals["all"]), "epochs": int(vals["epochs"])}
 
 
 def mounted_bitmap(ctx, vols, tag, path="/data"):
@@ -100,5 +104,40 @@ def epoch_bitmap_layout_served(ctx):
             if hashlib.sha256(get(ctx, made["id"], "/bm.bin")[1]).hexdigest() != want_sum:
                 raise Fail(f"the file written through a {bm['magic']} epoch did not read back after its commit")
             ctx.note(f"8 MiB written through the {bm['magic']} epoch committed and read back")
+        finally:
+            vols.cleanup()
+
+
+@check("volume.epoch_bitmap_leaf_sparse", "volume", kind="correctness", cost="heavy")
+def epoch_bitmap_leaf_sparse(ctx):
+    """A new mount's active epoch bitmap is created in the leaf layout (PTVL) and its host disk follows the
+    data written, not the volume size: at mount at most an eighth of what the dense layout allocates for the
+    same image, and after 256 MiB written and synced in the guest the mount's epoch bitmaps together (the
+    flush switched epochs: the written one and the new active one) still at most a quarter of one dense
+    epoch."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            _, sid, mount, bm = mounted_bitmap(ctx, vols, "bitmap-leaf")
+            dense = dense_bytes(bm["blocks"])
+            off, want = leaf_layout(bm["blocks"])
+            ctx.note(f"{mount['id']} at mount: {describe(bm)}; dense would allocate {dense / MIB:.2f} MiB")
+            ctx.metric("bitmap_alloc_kib_at_mount", bm["alloc"] // 1024)
+            if bm["magic"] != "PTVL":
+                raise Fail(f"new epoch created as {describe(bm)}, want the leaf layout PTVL")
+            if bm["size"] != want or bm["alloc"] < off:
+                raise Fail(f"leaf bitmap {describe(bm)}, want size {want} with its {off} bytes of header and directory allocated")
+            if bm["alloc"] * 8 > dense:
+                raise Fail(f"at mount {describe(bm)}, want at most an eighth of the dense {dense} bytes")
+            ctx.exec(sid, "dd if=/dev/urandom of=/data/leaf.bin bs=1M count=256 conv=fsync status=none && sync", timeout_ms=180000)
+            after = epoch_bitmap(ctx, sid, mount["id"])
+            if after is None:
+                raise Fail(f"{mount['id']}: no epoch bitmap on the host after the write")
+            ctx.note(f"after 256 MiB written: active {describe(after)}; {after['epochs']} epoch bitmaps allocate "
+                     f"{after['all'] / 1024:.0f} KiB together")
+            ctx.metric("bitmap_alloc_kib_after_256mib", after["all"] // 1024)
+            if after["magic"] != "PTVL" or after["all"] * 4 > dense:
+                raise Fail(f"after 256 MiB written: active {describe(after)}, {after['epochs']} epoch bitmaps allocate "
+                           f"{after['all']} bytes, want PTVL and at most a quarter of the dense {dense} bytes")
         finally:
             vols.cleanup()

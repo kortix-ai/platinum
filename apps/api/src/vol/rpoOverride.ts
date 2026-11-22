@@ -13,7 +13,8 @@
 import { and, eq, isNull } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumeMounts } from '../db/schema';
-import { volRpoEnabled, volRpoLimits } from '../config';
+import { volRpoEnabled } from '../config';
+import { rpoPolicy } from './policy';
 
 const VOL_RPO_OP = 'volume.rpo';
 export const RPO_OVERRIDE_MIN_S = 5;
@@ -31,7 +32,7 @@ export function validRpoOverride(v: unknown): v is number | null {
  */
 function effectiveRpoTarget(orgId: string, override: number | null): number {
   if (override !== null) return override;
-  return volRpoEnabled(orgId) ? volRpoLimits().targetS : -1;
+  return volRpoEnabled(orgId) ? rpoPolicy().targetS : -1;
 }
 
 type RpoOverrideResult =

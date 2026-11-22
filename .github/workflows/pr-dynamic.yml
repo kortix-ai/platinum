@@ -38,7 +38,7 @@ jobs:
     if: >-
       vars.PR_DYNAMIC_CONTROLLER == 'on' || vars.RELEASE_GATE_CONTROLLER == 'on' ||
       (vars.RELEASE_TRAIN_CONTROLLER == 'on' && github.event_name != 'pull_request_target')
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read

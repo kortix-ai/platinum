@@ -1,0 +1,792 @@
+// Drive to shared: moves a block volume in drive mode (sync_mode 'drive',
+// fs_type 'block') onto a shared volume (fs_type 'sharedfs'), in place: the
+// same row, id, name, size and mount paths, so a caller of /v1/volumes or a
+// mount spec naming the volume sees no change but the type. Admin-driven
+// (api/admin.ts /vol/drive-to-shared), one volume at a time or in batches;
+// every step is idempotent and a rerun resumes. docs/internal/drive-to-shared.md
+// has the design and the runbook.
+//
+// One volume, forward (convertDrive):
+//
+//   1. copy   the drive's head into the shared namespace of the same id
+//             (metad names a volume by volumes.id), while every sandbox keeps
+//             writing to the drive. The tree comes from the head commit's
+//             file index (the gateway's listing of index.bin); file bytes
+//             come from driveContent, the one seam for content (see there).
+//             A pass is a reconcile of the two listings, so it is resumable
+//             and idempotent: what already matches is skipped.
+//   2. catch  passes again from each newer head, forcing the paths the
+//             drive's commit diff names, until a pass is small.
+//   3. fence  the running sandboxes' drive mounts are detached
+//             (volume.unmount with its final commit). A busy mount (a process
+//             with a file or cwd on it) refuses: the volume stays block, the
+//             mounts that did come off are put back, and the volume converts
+//             on a later run, when its sandbox has stopped (its mount parked).
+//   4. final  the last pass, from the head after the final commits.
+//   5. flip   one transaction: the head is still the one copied and nothing
+//             holds a device, so fs_type turns 'sharedfs'; parked and held
+//             rows become node shares (their next boot mounts the shared
+//             volume); each detached sandbox gets a shared attachment at the
+//             same path (volume.share.attach).
+//
+// The writers' pause is step 3 to the attach's answer. Between the guest's
+// unmount and the shared mount the path is the root disk's own directory: a
+// write there would succeed and then be hidden by the shared mount. So before
+// any detach the directory under each mount is sealed (immutable, through the
+// guest exec, as the guest agent seals a share's mount point): in the pause a
+// create there fails (EPERM) instead of vanishing. A mount whose directory
+// cannot be sealed (no chattr in the image, exec refused) is not switched
+// live: the volume waits for that sandbox to stop.
+//
+// Rollback (rollbackDrive): the reverse flip. Shared attachments are
+// detached, the changes made on the shared side since the flip are written
+// back to the block volume (files newer than the block head, files and
+// folders added or removed), fs_type turns 'block' again and the detached
+// sandboxes get their block mount back at the head. The block history was
+// never touched: head_commit_id keeps naming the drive's last commit through
+// the whole shared life, its commits stay retained and reachable, and the
+// block sweep stops billing the volume (it bills fs_type 'block' only) while
+// the shared meter starts (it meters fs_type 'sharedfs').
+
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { sandboxes, volumeMounts, volumes } from '../db/schema';
+import { enqueueHostCommand } from '../hostCommandPolicy';
+import { wakeHost } from '../commandWake';
+import { waitForCommand } from '../api/_helpers';
+import { execInvm } from '../invmAgent';
+import { commitById, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
+import { factsSql } from './convertSyncMode';
+import { diffCommits, mutateFiles, readFile, statFile, writeFile } from './files';
+import { GatewayError } from './gateway';
+import { hostVolV } from './fastack';
+import { prepareMountSet, volMountPayload, type MountRow } from './mounts';
+import { newMountId } from './paths';
+import { volumeFormat, type Author } from './service';
+import { admitSharedfsWriter, hostSharedfsV, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from './sharedfs';
+import { sfsFiles, sharedfsFilesConfigured, type SfsEntry } from './sharedfsFiles';
+import { gatewayVolumeSide, type VolEntry, type VolumeSide } from './source/volumeSide';
+
+const AUTHOR: Author = { kind: 'system', id: 'drive-to-shared' };
+/** The most entries one drive may hold; prod's largest is ~150k. */
+const MAX_ENTRIES = 1_000_000;
+/** Catch-up passes before the fence; a write-heavy drive is fenced after the last one anyway. */
+const MAX_PASSES = 4;
+/** A pass that copied at most this many files is small enough to fence after. */
+const SMALL_PASS = 200;
+/** How long the fence waits for each detach (its final commit) and each attach. */
+const COMMAND_WAIT_MS = 120_000;
+/** How long the final commits may take to land on the head after the detaches. */
+const SETTLE_WAIT_MS = 60_000;
+
+// ── the tree ───────────────────────────────────────────────────────────────
+
+/** One file, folder or link, relative path (no leading '/'), mtime in unix ms. */
+export type TreeEntry = { path: string; type: string; size: number; mtime: number; mode?: number; target?: string };
+
+export type TreePlan = {
+  /** Paths to remove from the target (top-most only: a folder takes what is under it). */
+  removes: string[];
+  /** Folders to make, parents first. */
+  dirs: TreeEntry[];
+  files: TreeEntry[];
+  links: TreeEntry[];
+  /** Folders whose mode or mtime to set, deepest first (after their children are written). */
+  dirAttrs: TreeEntry[];
+  /** Entries a shared volume cannot hold: devices, fifos, sockets, reserved names. */
+  skipped: TreeEntry[];
+};
+
+const COPIED = new Set(['file', 'dir', 'symlink']);
+/** Names the shared volume's file API reserves (its trash and in-flight writes). */
+const RESERVED = ['.sfs-trash-', '.pt-put-'];
+const parentOf = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
+const depth = (p: string) => p.split('/').length;
+const perm = (m: number | undefined) => (m === undefined ? undefined : m & 0o7777);
+const ms = (t: number) => Math.floor(Number(t));
+
+/** What can be copied: a file, folder or link with a usable name (ext4's lost+found is the file system's own). */
+function copyable(e: TreeEntry): boolean {
+  if (!COPIED.has(e.type)) return false;
+  if (e.path === 'lost+found') return false;
+  return !e.path.split('/').some((n) => RESERVED.some((r) => n.startsWith(r)));
+}
+
+/**
+ * What to do to `dst` so it holds `src`: a pure function of the two
+ * listings. A file differs when its type, size, mtime (ms) or permission bits
+ * do, or when its path is in `force` (a commit diff named it: same size and
+ * mtime, other bytes). A folder that gains or loses a child has its mtime set
+ * again after.
+ */
+export function planTree(src: TreeEntry[], dst: TreeEntry[], force: ReadonlySet<string> = new Set()): TreePlan {
+  const plan: TreePlan = { removes: [], dirs: [], files: [], links: [], dirAttrs: [], skipped: [] };
+  const want = new Map<string, TreeEntry>();
+  for (const e of src) {
+    if (!e.path) continue;
+    if (copyable(e)) want.set(e.path, e);
+    else if (e.path !== 'lost+found') plan.skipped.push(e);
+  }
+  // What the target has that no copy names (its lost+found, a fifo) is left alone.
+  const have = new Map(dst.filter((e) => e.path && copyable(e)).map((e) => [e.path, e] as const));
+  const touched = new Set<string>();
+  const removed = new Set<string>();
+  for (const [p, d] of [...have].sort(([a], [b]) => a.localeCompare(b))) {
+    const s = want.get(p);
+    if (s && s.type === d.type) continue;
+    if ([...removed].some((r) => p.startsWith(r + '/'))) continue;
+    plan.removes.push(p);
+    removed.add(p);
+    touched.add(parentOf(p));
+  }
+  const gone = (p: string) => removed.has(p) || [...removed].some((r) => p.startsWith(r + '/'));
+  for (const [p, s] of want) {
+    const d = gone(p) ? undefined : have.get(p);
+    if (s.type === 'dir') {
+      if (!d) { plan.dirs.push(s); touched.add(parentOf(p)); }
+      if (!d || perm(s.mode) !== undefined && perm(s.mode) !== perm(d.mode) || ms(s.mtime) !== ms(d.mtime)) touched.add(p);
+      continue;
+    }
+    const differs = !d || force.has(p) || (s.type === 'symlink'
+      ? s.target !== d.target
+      : Number(s.size) !== Number(d.size) || ms(s.mtime) !== ms(d.mtime) || (perm(s.mode) !== undefined && perm(s.mode) !== perm(d.mode)));
+    if (!differs) continue;
+    (s.type === 'symlink' ? plan.links : plan.files).push(s);
+    if (!d) touched.add(parentOf(p));
+  }
+  plan.removes.sort();
+  plan.dirs.sort((a, b) => depth(a.path) - depth(b.path) || a.path.localeCompare(b.path));
+  plan.dirAttrs = [...touched].map((p) => want.get(p)).filter((e): e is TreeEntry => !!e && e.type === 'dir')
+    .sort((a, b) => depth(b.path) - depth(a.path) || a.path.localeCompare(b.path));
+  return plan;
+}
+
+const fromVol = (e: VolEntry): TreeEntry => ({ path: e.path, type: e.type, size: Number(e.size), mtime: Number(e.mtime), mode: e.mode, target: e.target });
+const fromSfs = (e: SfsEntry): TreeEntry => ({
+  path: e.path.replace(/^\/+/, ''), type: e.type, size: Number(e.size), mtime: Number(e.mtime), mode: Number(e.mode),
+  ...(e.symlink_target ? { target: e.symlink_target } : {}),
+});
+
+async function sharedTree(volumeId: string): Promise<TreeEntry[]> {
+  const r = await sfsFiles.list(volumeId, { path: '/', recursive: true, max: MAX_ENTRIES });
+  return r.entries.map(fromSfs);
+}
+
+/**
+ * The content of one drive file for the shared volume: the one seam between
+ * the tree (planTree, metadata only) and the data.
+ *
+ * Primary path, once shared volumes are on format 2 (#3685): metadata only.
+ * A format 2 drive's file is already pieces in the org store; this returns
+ * the file's {size, refs, spans} and the sink calls the file API's adopt
+ * instead of a PUT, so no byte is read or written. It waits on a gateway
+ * read that maps a file at a commit to its pieces (index extents, image
+ * blocks, recipes): neither main nor #3685 has one yet.
+ *
+ * Fallback, and the only path until then: today a shared volume stores its
+ * own 1 MiB chunks (hosts/sharedfs/internal/wire/wire.go ChunkSize), so the
+ * content is the file's bytes, read from the drive's commit through its
+ * gateway (index extents to blocks) and written by the file API, which
+ * chunks them. Only this function and the one put in copyPass change when the
+ * ref path lands; the plan, the fence, the flip and the rollback do not.
+ */
+function driveContent(vol: VolumeRecord, at: CommitRecord, e: TreeEntry): ReadableStream<Uint8Array> {
+  // Range by range: one gateway read is bounded in time (files.ts readFile),
+  // so a big file streamed in one read would be cut off part way.
+  let off = 0;
+  let cur: ReadableStreamDefaultReader<any> | null = null;
+  return new ReadableStream<Uint8Array>({
+    async pull(ctl) {
+      for (;;) {
+        if (!cur) {
+          if (off >= e.size) { ctl.close(); return; }
+          const end = Math.min(e.size, off + READ_RANGE) - 1;
+          const res = await readFile(vol, at, `/${e.path}`, `bytes=${off}-${end}`);
+          if (!res.body) throw new Error(`no body for ${e.path}`);
+          cur = res.body.getReader() as ReadableStreamDefaultReader<any>;
+          off = end + 1;
+        }
+        const { done, value } = await cur!.read();
+        if (done) { cur = null; continue; }
+        ctl.enqueue(value);
+        return;
+      }
+    },
+    cancel() { void cur?.cancel(); },
+  });
+}
+
+/** Bytes per gateway read of a file's content. */
+const READ_RANGE = 32 * 1024 * 1024;
+
+/** A failure worth another try: the service or the gateway was unreachable or busy. */
+const transient = (e: unknown) => (e instanceof VolConflict && (e.status === 503 || e.code === 'unavailable'))
+  || (e instanceof GatewayError && e.status >= 500) || (e instanceof TypeError);
+
+/** fn, again after 1, 2 and 4 s when it fails for a transient reason (each try starts over: a file is read again). */
+async function retrying<T>(fn: () => Promise<T>): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (i >= 3 || !transient(e)) throw e;
+      await Bun.sleep(1000 * 2 ** i);
+    }
+  }
+}
+
+/** One pass: what it wrote, and where its time went (the two listings; the file copies). */
+export type PassStats = { files: number; bytes: number; links: number; dirs: number; removed: number; skipped: number; ms: number; listMs: number; filesMs: number };
+
+const notFound = (e: unknown) => e instanceof VolConflict && e.code === 'path_not_found';
+
+async function pool<T>(items: T[], n: number, fn: (x: T) => Promise<void>): Promise<void> {
+  const q = [...items];
+  await Promise.all(Array.from({ length: Math.min(n, q.length) }, async () => {
+    for (let x = q.shift(); x !== undefined; x = q.shift()) await fn(x);
+  }));
+}
+
+/** Folders of one depth together, shallow first (or deepest first). */
+async function byDepth(es: TreeEntry[], n: number, deepFirst: boolean, fn: (e: TreeEntry) => Promise<void>): Promise<void> {
+  const levels = new Map<number, TreeEntry[]>();
+  for (const e of es) levels.set(depth(e.path), [...(levels.get(depth(e.path)) ?? []), e]);
+  const order = [...levels.keys()].sort((a, b) => (deepFirst ? b - a : a - b));
+  for (const d of order) await pool(levels.get(d)!, n, fn);
+}
+
+/** The most changes a delta pass takes; past it the pass lists both trees instead. */
+const MAX_DELTA = 50_000;
+
+/**
+ * The plan from the drive's commit diff alone: what changed between `from`
+ * (which the shared side already holds: the previous pass copied it and
+ * nothing else writes there before the flip) and `at`. A pause costs what
+ * changed, not the size of the drive. null when the diff is too big or
+ * `from` is gone: the caller lists both trees instead.
+ */
+async function deltaPlan(vol: VolumeRecord, from: CommitRecord, at: CommitRecord): Promise<TreePlan | null> {
+  const src: TreeEntry[] = [];
+  const dst: TreeEntry[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await retrying(() => diffCommits(vol, from, at, { path: '', limit: 10_000, cursor }));
+    for (const c of page.changes) {
+      const rel = (p: string) => p.replace(/^\/+/, '');
+      if (c.after) src.push({ path: rel(c.path), type: c.after.type, size: c.after.size, mtime: c.after.mtime, mode: c.after.mode });
+      if (c.before) dst.push({ path: rel(c.old_path ?? c.path), type: c.before.type, size: c.before.size, mtime: c.before.mtime, mode: c.before.mode });
+    }
+    if (src.length + dst.length > MAX_DELTA) return null;
+    if (!page.next_cursor) break;
+    cursor = page.next_cursor;
+  }
+  // A diff row carries no link target.
+  await pool(src.filter((e) => e.type === 'symlink'), 8, async (e) => { e.target = (await retrying(() => statFile(vol, at, `/${e.path}`))).symlink_target ?? ''; });
+  return planTree(src, dst, new Set(src.map((e) => e.path)));
+}
+
+/**
+ * One pass: make the shared namespace hold the drive's commit `at`. With
+ * `from` (the commit the previous pass copied), from the commit diff;
+ * without, by listing both trees (a run's first pass, so a rerun resumes
+ * whatever an earlier run left).
+ */
+export async function copyPass(volumeId: string, drive: VolumeSide, at: string, from: string | null, parallel: number): Promise<PassStats> {
+  const t0 = Date.now();
+  const vol = (await loadVol(volumeId))!;
+  const commit = await commitById(at);
+  if (!commit) throw new Error(`commit ${at} is gone`);
+  const prev = from ? await commitById(from) : null;
+  let plan = prev ? await deltaPlan(vol, prev, commit) : null;
+  if (!plan) {
+    const [src, dst] = await Promise.all([retrying(() => drive.list(at, MAX_ENTRIES)), retrying(() => sharedTree(volumeId))]);
+    plan = planTree(src.map(fromVol), dst);
+  }
+  const p = plan;
+  const out: PassStats = { files: p.files.length, bytes: 0, links: p.links.length, dirs: p.dirs.length, removed: p.removes.length, skipped: p.skipped.length, ms: 0, listMs: Date.now() - t0, filesMs: 0 };
+  await pool(p.removes, parallel, async (x) => { await retrying(() => sfsFiles.remove(volumeId, `/${x}`, true)).catch((e) => { if (!notFound(e)) throw e; }); });
+  await byDepth(p.dirs, parallel, false, async (e) => { await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`)); });
+  const tf = Date.now();
+  await pool(p.files, parallel, async (e) => {
+    await retrying(() => sfsFiles.put(volumeId, `/${e.path}`, driveContent(vol, commit, e), { mtimeMs: e.mtime, mode: perm(e.mode) || undefined, mkdirs: true, size: e.size }));
+    out.bytes += e.size;
+  });
+  out.filesMs = Date.now() - tf;
+  await pool(p.links, parallel, async (e) => { await retrying(() => sfsFiles.symlink(volumeId, `/${e.path}`, e.target ?? '', e.mtime)); });
+  await byDepth(p.dirAttrs, parallel, true, async (e) => { await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`, { mode: perm(e.mode), mtimeMs: e.mtime })); });
+  out.ms = Date.now() - t0;
+  return out;
+}
+
+// ── the mounts ─────────────────────────────────────────────────────────────
+
+type LiveRow = { id: string; sandbox_id: string; host_id: string | null; mount_path: string; sub_path: string; read_only: boolean; required: boolean | null; state: string; exclusive: boolean; retry_at: Date | null; share_effective: string | null; sandbox_state: string | null; sandbox_host: string | null };
+
+async function liveRows(volumeId: string, ex: any = db): Promise<LiveRow[]> {
+  return await ex.execute(sql`
+    SELECT m.id, m.sandbox_id, m.host_id, m.mount_path, m.sub_path, m.read_only, m.required, m.state, m.exclusive, m.retry_at, m.share_effective,
+           s.state AS sandbox_state, s.host_id AS sandbox_host
+      FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+     WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL
+     ORDER BY m.id`) as LiveRow[];
+}
+
+/** A row with no device anywhere: a stopped sandbox's (parked) or a held optional one. */
+const deviceless = (r: LiveRow) => r.state === 'parked' || r.state === 'failed' || (r.state === 'pending' && r.retry_at != null);
+/** A row the fence can take off a running guest. */
+const switchable = (r: LiveRow) => r.state === 'mounted' && r.sandbox_state === 'running' && !!r.host_id && r.host_id === r.sandbox_host;
+
+/** Where a detached mount goes back to (the same sandbox, path, sub path and flags). */
+type Slot = { sandboxId: string; hostId: string; mountPath: string; subPath: string; readOnly: boolean; required: boolean | null };
+const slotOf = (r: LiveRow): Slot => ({ sandboxId: r.sandbox_id, hostId: r.host_id!, mountPath: r.mount_path, subPath: r.sub_path ?? '', readOnly: r.read_only, required: r.required });
+
+async function enqueue(hostId: string, sandboxId: string, op: string, payload: unknown, tx: any): Promise<string> {
+  return enqueueHostCommand({ hostId, sandboxId, op, payload } as any, tx);
+}
+
+/**
+ * Make the directory under a live mount immutable, in the guest: a bind of the
+ * parent's file system (no submounts) shows it, and chattr +i seals it. Under
+ * the mount nothing sees it; once the mount comes off, creates there fail.
+ * The guest agent unseals a share's mount point when the share comes off.
+ */
+// FS_IOC_GETFLAGS / FS_IOC_SETFLAGS and FS_IMMUTABLE_FL, as the guest agent
+// seals a share's mount point; chattr, else python3, else perl (images differ).
+const SEAL_PY = 'import fcntl,os,struct,sys\nfd=os.open(sys.argv[1],os.O_RDONLY)\nb=bytearray(8)\nfcntl.ioctl(fd,0x80086601,b)\n'
+  + 'v=struct.unpack("<q",b)[0]|0x10\nfcntl.ioctl(fd,0x40086602,struct.pack("<q",v))\nb=bytearray(8)\nfcntl.ioctl(fd,0x80086601,b)\nassert struct.unpack("<q",b)[0]&0x10';
+const SEAL_PL = 'use Fcntl; sysopen(my $f,$ARGV[0],O_RDONLY) or die; my $b=pack("q",0); ioctl($f,0x80086601,$b) or die; '
+  + 'ioctl($f,0x40086602,pack("q",unpack("q",$b)|0x10)) or die; $b=pack("q",0); ioctl($f,0x80086601,$b) or die; die unless unpack("q",$b)&0x10';
+const SEAL_SH = 'set -e; MP="$1"; T=/run/pt-d2s-seal-$$; mkdir -p "$T"; mount --bind "$(dirname "$MP")" "$T"; '
+  + 'trap \'umount "$T"; rmdir "$T"\' EXIT; D="$T/$(basename "$MP")"; test -d "$D"; '
+  + 'if command -v chattr >/dev/null; then chattr +i "$D"; elif command -v python3 >/dev/null; then python3 -c "$2" "$D"; '
+  + 'elif command -v perl >/dev/null; then perl -e "$3" "$D"; else echo "no chattr, python3 or perl" >&2; exit 127; fi';
+
+async function seal(sandboxId: string, mountPath: string): Promise<string | null> {
+  try {
+    const r = await execInvm(sandboxId, ['sh', '-c', SEAL_SH, 'sh', mountPath, SEAL_PY, SEAL_PL], 15_000);
+    return r.ok && Number(r.exit_code ?? 0) === 0 ? null : `seal failed: exit ${r.exit_code ?? '?'} ${(r.stderr ?? r.error ?? '').trim().slice(0, 200)}`;
+  } catch (e: any) {
+    return `seal failed: ${e?.message ?? e}`;
+  }
+}
+
+/** Detach one mount from its running guest, with a final commit (or a share, with none). */
+async function detach(r: LiveRow): Promise<{ ok: true } | { ok: false; code: string; detail: string }> {
+  const share = r.share_effective === 'node';
+  const id = await db.transaction(async (tx: any) => {
+    const cmd = share
+      ? await enqueue(r.host_id!, r.sandbox_id, SHARE_DETACH_OP, { sandboxId: r.sandbox_id, attachmentId: r.id, mountPath: r.mount_path }, tx)
+      : await enqueue(r.host_id!, r.sandbox_id, 'volume.unmount', { sandboxId: r.sandbox_id, mountId: r.id, commit: true }, tx);
+    const moved = await tx.update(volumeMounts).set({ state: 'unmounting', commandId: cmd, updatedAt: new Date() })
+      .where(and(eq(volumeMounts.id, r.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, 'mounted'))).returning({ id: volumeMounts.id });
+    if (!moved.length) throw new VolConflict(409, 'mount_state_changed', `mount ${r.id} changed state`);
+    return cmd;
+  });
+  wakeHost(r.host_id!);
+  const c = await waitForCommand(id, COMMAND_WAIT_MS);
+  if (!c) return { ok: false, code: 'timeout', detail: `detach ${id} still running` };
+  if (c.status !== 'done') {
+    const holders = (c.result as any)?.holders;
+    return { ok: false, code: (c.result as any)?.code ?? 'failed', detail: `${c.errorMessage ?? c.status}${holders ? ` holders=${JSON.stringify(holders).slice(0, 300)}` : ''}` };
+  }
+  return { ok: true };
+}
+
+/** Insert a mount row for `s` and send its attach, in `tx`. Shared: a node share; block: the device at the head. */
+async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 'block', prepared?: any): Promise<string | null> {
+  const [sbx] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt })
+    .from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1).for('update');
+  if (!sbx || sbx.deletedAt || sbx.state !== 'running' || sbx.hostId !== s.hostId) return null; // stopped or moved: its next boot mounts the volume
+  const base = {
+    id: newMountId(), volumeId: vol.id, orgId: vol.orgId, sandboxId: s.sandboxId, hostId: s.hostId, mountPath: s.mountPath,
+    subPath: s.subPath, readOnly: s.readOnly, generation: 1, pinnedCommitId: null, state: 'pending',
+    ...(s.required === false ? { required: false } : {}),
+  };
+  if (kind === 'sharedfs') {
+    await admitSharedfsWriter(tx, vol.id, s.readOnly);
+    const [row] = await tx.insert(volumeMounts).values({ ...base, baseCommitId: null, mountedCommitId: null, ...SHAREDFS_SHARE_COLUMNS }).returning();
+    const cmd = await enqueue(s.hostId, s.sandboxId, SHARE_ATTACH_OP, sharedfsAttachPayload(row), tx);
+    await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
+    return cmd;
+  }
+  const [row] = await tx.insert(volumeMounts).values({ ...base, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId }).returning() as MountRow[];
+  const cmd = await enqueue(s.hostId, s.sandboxId, 'volume.mount', {
+    sandboxId: s.sandboxId,
+    mount: volMountPayload(row, prepared.commit, await hostVolV(s.hostId, tx), prepared.vol.syncMode, volumeFormat(prepared.vol), undefined, prepared.vol.forkedFromVolumeId != null),
+  }, tx);
+  await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
+  return cmd;
+}
+
+/** Put block mounts back (a fence that could not finish, or a rollback). Best effort, each on its own. */
+async function reattachBlock(volumeId: string, slots: Slot[]): Promise<string[]> {
+  const failed: string[] = [];
+  for (const s of slots) {
+    try {
+      const [vol] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+      const set = await prepareMountSet(vol!.orgId, [{ mountPath: s.mountPath, volume: volumeId, readOnly: s.readOnly, subdir: s.subPath, ...(s.required === false ? { required: false } : {}) }],
+        { subimageWaitMs: 30_000, mayCreateSubdirs: false });
+      const p = set.prepared[0];
+      if (!p) throw set.held[0]?.cause ?? new Error('not prepared');
+      const cmd = await db.transaction((tx: any) => attachTx(tx, vol!, s, 'block', p));
+      if (!cmd) continue;
+      wakeHost(s.hostId);
+      const c = await waitForCommand(cmd, COMMAND_WAIT_MS);
+      if (!c || c.status !== 'done') throw new Error(c?.errorMessage ?? 'mount not answered');
+    } catch (e: any) {
+      failed.push(`${s.sandboxId}:${s.mountPath}: ${e?.message ?? e}`);
+    }
+  }
+  return failed;
+}
+
+/** Wait until nothing can still move the drive's head: no merge to land, no commit in flight. */
+async function settle(volumeId: string): Promise<boolean> {
+  const until = Date.now() + SETTLE_WAIT_MS;
+  for (;;) {
+    const [f] = await db.execute(sql`SELECT ${factsSql(sql`${volumeId}`)}`) as any[];
+    if (Number(f.unmerged) === 0 && Number(f.intents) === 0 && Number(f.ended_unsaved) === 0) return true;
+    if (Date.now() > until) return false;
+    await Bun.sleep(250);
+  }
+}
+
+// ── one volume ─────────────────────────────────────────────────────────────
+
+export type D2sOutcome = {
+  volumeId: string; orgId?: string;
+  /** converted: shared now. already: was shared. blocked: not a candidate (why in detail). busy: a mount could not be fenced now; retried by a later run. failed: left block (or rolled back). */
+  result: 'converted' | 'already' | 'blocked' | 'busy' | 'failed' | 'rolled_back';
+  step?: string; detail?: string;
+  passes?: PassStats[];
+  /** Running sandboxes moved live. */
+  liveMounts?: number;
+  /** From the first detach sent to the last shared attach answered. */
+  pauseMs?: number;
+  totalMs?: number;
+};
+
+/** failAt: a fault point for the e2e (the copy throws after its first pass; every shared attach reads as failed). */
+type Hooks = { parallel?: number; log?: (s: string) => void; failAt?: 'copy' | 'attach' };
+
+async function loadVol(volumeId: string): Promise<VolumeRecord | undefined> {
+  const [v] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+  return v && !v.deletedAt ? v : undefined;
+}
+
+/** Why a volume cannot be moved, or null. */
+export function driveBlocker(v: Pick<VolumeRecord, 'syncMode' | 'mountPath' | 'driver' | 'deletedAt'>): string | null {
+  if (v.deletedAt) return 'deleted';
+  if (v.driver !== 'vold') return 'not_a_vold_volume';
+  if (v.mountPath === '/') return 'root_disk';
+  if (v.syncMode !== 'drive') return 'not_drive_mode';
+  return null;
+}
+
+/** Move one drive to a shared volume. Idempotent; a rerun resumes at the copy (which skips what matches). */
+export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise<D2sOutcome> {
+  const t0 = Date.now();
+  const log = hooks.log ?? ((s: string) => console.log(s));
+  const parallel = Math.max(1, Math.min(16, hooks.parallel ?? 8));
+  const vol = await loadVol(volumeId);
+  const out: D2sOutcome = { volumeId, orgId: vol?.orgId, result: 'converted', passes: [] };
+  const stop = (result: D2sOutcome['result'], step: string, detail: string) => {
+    Object.assign(out, { result, step, detail, totalMs: Date.now() - t0 });
+    log(`[drive-to-shared] ${volumeId}: ${result} at ${step}: ${detail}`);
+    return out;
+  };
+  if (!vol) return stop('blocked', 'check', 'no such volume');
+  if (vol.fsType === 'sharedfs') return { ...out, result: 'already', totalMs: Date.now() - t0 };
+  const why = driveBlocker(vol);
+  if (why) return stop('blocked', 'check', why);
+  if (!sharedfsFilesConfigured()) return stop('blocked', 'check', 'this control plane has no shared volume file API (PT_SHAREDFS_FILES_URL)');
+  if (!(await sharedfsServed(db))) return stop('blocked', 'check', 'no live host serves shared volumes');
+  const rows0 = await liveRows(volumeId);
+  if (rows0.some((r) => r.exclusive)) return stop('blocked', 'check', 'an exclusive mount holds it');
+  for (const r of rows0.filter(switchable)) {
+    const [h] = await db.execute(sql`SELECT metadata FROM hosts WHERE id = ${r.host_id}`) as any[];
+    if (hostSharedfsV(h) < 1) return stop('blocked', 'check', `host ${r.host_id} (sandbox ${r.sandbox_id}) does not serve shared volumes`);
+  }
+
+  // 1-2: copy and catch up while the sandboxes write.
+  const drive = gatewayVolumeSide(volumeId, vol.orgId, AUTHOR);
+  const pass = async (at: string, from: string | null) => {
+    const s = await copyPass(volumeId, drive, at, from, parallel);
+    out.passes!.push(s);
+    log(`[drive-to-shared] ${volumeId}: pass ${out.passes!.length} at ${at}${from ? ` (diff from ${from})` : ''}: ${s.files} files (${s.bytes} B), ${s.links} links, ${s.dirs} dirs, ${s.removed} removed, ${s.skipped} skipped, ${s.ms} ms`);
+    if (hooks.failAt === 'copy') throw new Error('forced failure after the first pass (failAt copy)');
+    return s;
+  };
+  let at: string;
+  try {
+    at = await drive.head();
+    let from: string | null = null;
+    for (let i = 0; i < MAX_PASSES; i++) {
+      const s = await pass(at, from);
+      const head = await drive.head();
+      if (head === at || (i > 0 && s.files <= SMALL_PASS)) break;
+      from = at;
+      at = head;
+    }
+  } catch (e: any) {
+    // Nothing flipped: the volume is block as it was; the shared namespace
+    // keeps what was copied and the next run reconciles it.
+    return stop('failed', 'copy', e?.message ?? String(e));
+  }
+
+  // 3: fence the running writers.
+  const rows = await liveRows(volumeId);
+  const other = rows.filter((r) => !deviceless(r) && !switchable(r));
+  if (other.length) return stop('busy', 'fence', `mounts not settled: ${other.map((r) => `${r.id}=${r.state}`).join(', ')}`);
+  const live = rows.filter(switchable);
+  const unsealed: string[] = [];
+  for (const r of live) {
+    const why = await seal(r.sandbox_id, r.mount_path);
+    if (why) unsealed.push(`${r.sandbox_id}:${r.mount_path}: ${why}`);
+  }
+  if (unsealed.length) return stop('busy', 'seal', `not switched live, converts once its sandbox stops: ${unsealed.join('; ')}`);
+  const tFence = Date.now();
+  const detached: Slot[] = [];
+  const refusals: string[] = [];
+  for (const r of live) {
+    const d = await detach(r);
+    if (d.ok) detached.push(slotOf(r));
+    else refusals.push(`${r.sandbox_id}:${r.mount_path}: ${d.code} ${d.detail}`);
+  }
+  const putBack = async (result: D2sOutcome['result'], step: string, detail: string) => {
+    const failed = await reattachBlock(volumeId, detached);
+    return stop(result, step, `${detail}${failed.length ? `; NOT put back: ${failed.join('; ')}` : ''}`);
+  };
+  if (refusals.length) return putBack('busy', 'fence', `a mount could not be detached (it converts once its sandbox stops): ${refusals.join('; ')}`);
+
+  // 4: the final pass, from the head after the final commits.
+  let final: string;
+  try {
+    if (!(await settle(volumeId))) return putBack('busy', 'settle', 'the final commits did not land in time');
+    final = await drive.head();
+    await pass(final, at);
+  } catch (e: any) {
+    return putBack('failed', 'final', e?.message ?? String(e));
+  }
+
+  // 5: flip, and attach the shared volume where the drive was.
+  let attaches: Array<{ cmd: string; slot: Slot }> = [];
+  try {
+    attaches = await db.transaction(async (tx: any) => {
+      const [v] = await tx.execute(sql`SELECT fs_type, head_commit_id, deleted_at FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
+      if (!v || v.deleted_at) throw new Error('deleted meanwhile');
+      if (v.fs_type !== 'block') throw new Error(`fs_type is ${v.fs_type}`);
+      if (v.head_commit_id !== final) throw new Error('the head moved after the final pass');
+      const now = await liveRows(volumeId, tx);
+      const held = now.filter((r) => !deviceless(r));
+      if (held.length) throw new Error(`a mount came up meanwhile: ${held.map((r) => `${r.id}=${r.state}`).join(', ')}`);
+      await tx.execute(sql`UPDATE volumes SET fs_type = 'sharedfs', updated_at = now() WHERE id = ${volumeId}`);
+      await tx.update(volumeMounts).set({ ...SHAREDFS_SHARE_COLUMNS, updatedAt: new Date() })
+        .where(and(eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt)));
+      const fresh = (await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1))[0];
+      const sent: Array<{ cmd: string; slot: Slot }> = [];
+      for (const s of detached) {
+        const cmd = await attachTx(tx, fresh, s, 'sharedfs');
+        if (cmd) sent.push({ cmd, slot: s });
+      }
+      return sent;
+    });
+  } catch (e: any) {
+    return putBack('failed', 'flip', e?.message ?? String(e));
+  }
+  for (const h of new Set(attaches.map((a) => a.slot.hostId))) wakeHost(h);
+  const bad: string[] = [];
+  await Promise.all(attaches.map(async (a) => {
+    const c = await waitForCommand(a.cmd, COMMAND_WAIT_MS);
+    if (!c || c.status !== 'done' || hooks.failAt === 'attach') bad.push(`${a.slot.sandboxId}:${a.slot.mountPath}: ${hooks.failAt === 'attach' ? 'forced (failAt attach)' : c?.errorMessage ?? 'not answered'}`);
+  }));
+  out.liveMounts = attaches.length;
+  out.pauseMs = live.length ? Date.now() - tFence : 0;
+  if (bad.length) {
+    // A sandbox without its drive is worse than a drive not moved: back.
+    const rb = await rollbackDrive(volumeId, hooks);
+    return stop(rb.result === 'rolled_back' ? 'rolled_back' : 'failed', 'attach', `shared attach failed (${bad.join('; ')}); rollback: ${rb.result}${rb.detail ? ` ${rb.detail}` : ''}`);
+  }
+  out.totalMs = Date.now() - t0;
+  log(`[drive-to-shared] ${volumeId}: converted (${out.liveMounts} live mounts, pause ${out.pauseMs} ms, ${out.totalMs} ms)`);
+  return out;
+}
+
+/**
+ * Move a converted volume back to its block drive. Changes made on the
+ * shared side since the flip are written to the drive first: files whose
+ * mtime is newer than the drive's head commit or that the drive lacks,
+ * folders the drive lacks, and paths the shared side removed. Links made on
+ * the shared side are not carried (the block file API makes none) and are
+ * reported in detail.
+ */
+export async function rollbackDrive(volumeId: string, hooks: Hooks = {}): Promise<D2sOutcome> {
+  const t0 = Date.now();
+  const log = hooks.log ?? ((s: string) => console.log(s));
+  const vol = await loadVol(volumeId);
+  const out: D2sOutcome = { volumeId, orgId: vol?.orgId, result: 'rolled_back' };
+  const stop = (result: D2sOutcome['result'], step: string, detail: string) => {
+    Object.assign(out, { result, step, detail, totalMs: Date.now() - t0 });
+    log(`[drive-to-shared] rollback ${volumeId}: ${result} at ${step}: ${detail}`);
+    return out;
+  };
+  if (!vol) return stop('blocked', 'check', 'no such volume');
+  if (vol.fsType !== 'sharedfs') return { ...out, result: 'already', totalMs: Date.now() - t0 };
+  if (!vol.headCommitId) return stop('blocked', 'check', 'not a converted drive (no block head)');
+  const head = await commitById(vol.headCommitId);
+  if (!head) return stop('blocked', 'check', 'the block head is gone');
+
+  // Fence the shared writers first, so what is written back is final.
+  const rows = await liveRows(volumeId);
+  const other = rows.filter((r) => !deviceless(r) && !switchable(r));
+  if (other.length) return stop('busy', 'fence', `mounts not settled: ${other.map((r) => `${r.id}=${r.state}`).join(', ')}`);
+  const tFence = Date.now();
+  const detached: Slot[] = [];
+  const refusals: string[] = [];
+  for (const r of rows.filter(switchable)) {
+    const d = await detach(r);
+    if (!d.ok) { refusals.push(`${r.sandbox_id}:${r.mount_path}: ${d.code} ${d.detail}`); continue; }
+    detached.push(slotOf(r));
+    // The guest agent unseals a share's mount point as it comes off: sealed
+    // again at once, so the pause until the block mount is back refuses
+    // writes (the gap between the two is the one window a rollback has).
+    await seal(r.sandbox_id, r.mount_path);
+  }
+  if (refusals.length) {
+    // Put the shared attachments that did come off back on.
+    for (const s of detached) {
+      const cmd = await db.transaction((tx: any) => attachTx(tx, vol, s, 'sharedfs'));
+      if (cmd) { wakeHost(s.hostId); await waitForCommand(cmd, COMMAND_WAIT_MS); }
+    }
+    return stop('busy', 'fence', refusals.join('; '));
+  }
+
+  // Write back what changed on the shared side.
+  const sinceMs = new Date(head.createdAt).getTime();
+  let links = 0;
+  try {
+    const drive = gatewayVolumeSide(volumeId, vol.orgId, AUTHOR);
+    const [blk, shr] = await Promise.all([drive.list(vol.headCommitId, MAX_ENTRIES), sharedTree(volumeId)]);
+    const changedOnShared = new Set(shr.filter((e) => e.type === 'file' && e.mtime > sinceMs).map((e) => e.path));
+    const plan = planTree(shr, blk.map(fromVol), changedOnShared);
+    links = plan.links.length;
+    const ops: any[] = [
+      ...plan.removes.map((p) => ({ op: 'remove', path: `/${p}`, recursive: true })),
+      ...plan.dirs.map((d) => ({ op: 'mkdirs', path: `/${d.path}` })),
+    ];
+    const asBlock = { ...vol, fsType: 'block' } as VolumeRecord;
+    if (ops.length) await mutateFiles(asBlock, AUTHOR, ops);
+    for (const f of plan.files) {
+      const res = await sfsFiles.read(volumeId, `/${f.path}`);
+      await writeFile(asBlock, AUTHOR, `/${f.path}`, res.body!, { overwrite: true, mode: perm(f.mode) || 0o644, contentLength: f.size });
+    }
+  } catch (e: any) {
+    for (const s of detached) {
+      const cmd = await db.transaction((tx: any) => attachTx(tx, vol, s, 'sharedfs'));
+      if (cmd) { wakeHost(s.hostId); await waitForCommand(cmd, COMMAND_WAIT_MS); }
+    }
+    return stop('failed', 'write_back', e?.message ?? String(e));
+  }
+
+  await db.transaction(async (tx: any) => {
+    await tx.execute(sql`UPDATE volumes SET fs_type = 'block', updated_at = now() WHERE id = ${volumeId} AND fs_type = 'sharedfs'`);
+    // A boot turns a node row of a block volume private on its own (mounts.ts); written here too so the rows read right.
+    await tx.update(volumeMounts).set({ shareRequested: null, shareEffective: null, replicaId: null, shareFallbackReason: null, updatedAt: new Date() })
+      .where(and(eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt)));
+  });
+  const failed = await reattachBlock(volumeId, detached);
+  out.liveMounts = detached.length - failed.length;
+  out.pauseMs = detached.length ? Date.now() - tFence : 0;
+  out.totalMs = Date.now() - t0;
+  if (failed.length) return stop('failed', 'reattach', `rolled back, but NOT put back: ${failed.join('; ')}`);
+  if (links) out.detail = `${links} link(s) changed on the shared side were not carried back`;
+  log(`[drive-to-shared] rollback ${volumeId}: done (${out.liveMounts} live mounts, pause ${out.pauseMs} ms)`);
+  return out;
+}
+
+// ── batches ────────────────────────────────────────────────────────────────
+
+export type D2sCandidate = { id: string; org_id: string; name: string; logical_bytes: number; file_count: number; live: number };
+
+/**
+ * Block drives of `orgs` (all orgs when empty; listed in that org order),
+ * smallest first, or just `only`. For a rollback: the converted ones.
+ */
+export async function listDriveCandidates(opts: { orgs?: string[]; only?: string[]; limit?: number; rollback?: boolean }): Promise<D2sCandidate[]> {
+  const arr = (xs: string[]) => sql`ARRAY[${sql.join(xs.map((x) => sql`${x}`), sql`, `)}]::text[]`;
+  const orgs = opts.orgs ?? [];
+  return await db.execute(sql`
+    SELECT v.id, v.org_id, v.name, v.logical_bytes::bigint AS logical_bytes, v.file_count::bigint AS file_count,
+           (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL AND m.state = 'mounted') AS live
+      FROM volumes v
+     WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND v.sync_mode = 'drive' AND v.mount_path IS DISTINCT FROM '/'
+       AND v.fs_type = ${opts.rollback ? 'sharedfs' : 'block'}
+       ${opts.rollback ? sql`AND v.head_commit_id IS NOT NULL` : sql``}
+       ${orgs.length ? sql`AND v.org_id = ANY(${arr(orgs)})` : sql``}
+       ${opts.only?.length ? sql`AND v.id = ANY(${arr(opts.only)})` : sql``}
+     ORDER BY ${orgs.length ? sql`array_position(${arr(orgs)}, v.org_id),` : sql``} v.logical_bytes, v.id
+     ${opts.limit ? sql`LIMIT ${opts.limit}` : sql``}
+  `) as D2sCandidate[];
+}
+
+export type D2sRun = {
+  id: string; state: 'running' | 'done' | 'stopped'; startedAt: string; finishedAt?: string;
+  total: number; outcomes: D2sOutcome[]; counts: Record<string, number>;
+};
+
+const runs = new Map<string, D2sRun & { stop?: boolean }>();
+/** Volumes a run of this process is moving now: a second run skips them. */
+const inFlight = new Set<string>();
+
+/**
+ * Start a batch in this process: `parallel` volumes at a time (default 2), each
+ * copying with `copyParallel` files in flight. Its state is in memory (GET it by
+ * id); a run lost to a restart is simply run again: converted volumes answer
+ * 'already' and the rest resume.
+ */
+export function startDriveBatch(opts: { orgs?: string[]; only?: string[]; max?: number; parallel?: number; copyParallel?: number; rollback?: boolean; failAt?: Hooks['failAt'] }): D2sRun {
+  const run: D2sRun & { stop?: boolean } = { id: `d2s_${Date.now().toString(36)}`, state: 'running', startedAt: new Date().toISOString(), total: 0, outcomes: [], counts: {} };
+  runs.set(run.id, run);
+  while (runs.size > 50) runs.delete(runs.keys().next().value!);
+  void (async () => {
+    try {
+      const todo = await listDriveCandidates({ orgs: opts.orgs, only: opts.only, limit: opts.max, rollback: opts.rollback });
+      run.total = todo.length;
+      await pool(todo, Math.max(1, Math.min(8, opts.parallel ?? 2)), async (c) => {
+        if (run.stop) return;
+        const hooks: Hooks = { parallel: opts.copyParallel, failAt: opts.failAt };
+        let o: D2sOutcome;
+        if (inFlight.has(c.id)) {
+          o = { volumeId: c.id, orgId: c.org_id, result: 'busy', step: 'check', detail: 'another run is moving it' };
+        } else {
+          inFlight.add(c.id);
+          try {
+            o = opts.rollback ? await rollbackDrive(c.id, hooks) : await convertDrive(c.id, hooks);
+          } catch (e: any) {
+            o = { volumeId: c.id, orgId: c.org_id, result: 'failed', step: 'unexpected', detail: e?.message ?? String(e) };
+          } finally {
+            inFlight.delete(c.id);
+          }
+        }
+        run.outcomes.push(o);
+        run.counts[o.result] = (run.counts[o.result] ?? 0) + 1;
+      });
+      run.state = run.stop ? 'stopped' : 'done';
+    } catch (e: any) {
+      run.state = 'done';
+      run.outcomes.push({ volumeId: '*', result: 'failed', step: 'list', detail: e?.message ?? String(e) });
+    }
+    run.finishedAt = new Date().toISOString();
+  })();
+  return run;
+}
+
+export function driveBatch(id: string): D2sRun | undefined { return runs.get(id); }
+
+/** Stop a run after the volumes in flight (each finishes or puts its mounts back). */
+export function stopDriveBatch(id: string): boolean {
+  const r = runs.get(id);
+  if (!r || r.state !== 'running') return false;
+  r.stop = true;
+  return true;
+}

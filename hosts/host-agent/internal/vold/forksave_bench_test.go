@@ -38,11 +38,11 @@ import (
 //
 //	PT_FORKSAVE_BENCH=1 PT_S3_*=... TMPDIR=/tmp/vn-x go test -run '^TestForkSaveBench$' -v ./internal/vold
 //
-// PT_FORKSAVE_SCENARIO: "vulcan" (a few GiB of large files written over about
+// PT_FORKSAVE_SCENARIO: "ci" (a few GiB of large files written over about
 // 45 s into an empty fork) or "docker" (a fork of a PT_FORKSAVE_BASE_GIB
 // source whose format 2 blocks are already in S3, and a docker-like job:
 // layer tarballs, many small extracted files, and in-place edits of source
-// files). PT_FORKSAVE_GIB (3, vulcan only), PT_FORKSAVE_SECS (45 / 30, the
+// files). PT_FORKSAVE_GIB (3, ci only), PT_FORKSAVE_SECS (45 / 30, the
 // time the job spends writing), PT_FORKSAVE_RUNS (2), PT_FORKSAVE_RTT_MS (14,
 // a control plane round trip, also the chunk catalog's), PT_FORKSAVE_L2_MS (3,
 // one regional cache write). Everything goes under <PT_S3_PREFIX>/vfs-<random>/
@@ -329,10 +329,10 @@ func fsMeta(t *testing.T, m *Mount, p *fsPacer, r *mrand.Rand, i int, last bool)
 	}
 }
 
-// fsVulcan: gib GiB in 256 MiB files, half text-like and half incompressible,
+// fsCI: gib GiB in 256 MiB files, half text-like and half incompressible,
 // written in order from 1 GiB in 1 MiB writes.
-func fsVulcan(gib int64, secs time.Duration) fsJob {
-	return fsJob{name: "vulcan", size: 8 << 30, bytes: gib << 30, run: func(t *testing.T, m *Mount, p *fsPacer, seed uint64) []FileExtents {
+func fsCI(gib int64, secs time.Duration) fsJob {
+	return fsJob{name: "ci", size: 8 << 30, bytes: gib << 30, run: func(t *testing.T, m *Mount, p *fsPacer, seed uint64) []FileExtents {
 		r := mrand.New(mrand.NewPCG(seed, 5))
 		var files []FileExtents
 		off := int64(1 << 30)
@@ -447,7 +447,7 @@ func TestForkSaveBench(t *testing.T) {
 	if !cfg.Enabled() {
 		t.Fatal("PT_S3_* not set")
 	}
-	scen := envStr("PT_FORKSAVE_SCENARIO", "vulcan")
+	scen := envStr("PT_FORKSAVE_SCENARIO", "ci")
 	runs := int(benchEnvInt("PT_FORKSAVE_RUNS", 2))
 	rtt := time.Duration(benchEnvInt("PT_FORKSAVE_RTT_MS", 14)) * time.Millisecond
 	l2delay := time.Duration(benchEnvInt("PT_FORKSAVE_L2_MS", 3)) * time.Millisecond
@@ -455,9 +455,9 @@ func TestForkSaveBench(t *testing.T) {
 	var job fsJob
 	var secs time.Duration
 	switch scen {
-	case "vulcan":
+	case "ci":
 		secs = time.Duration(benchEnvInt("PT_FORKSAVE_SECS", 45)) * time.Second
-		job = fsVulcan(benchEnvInt("PT_FORKSAVE_GIB", 3), secs)
+		job = fsCI(benchEnvInt("PT_FORKSAVE_GIB", 3), secs)
 		baseGiB = 0
 	case "docker":
 		secs = time.Duration(benchEnvInt("PT_FORKSAVE_SECS", 30)) * time.Second

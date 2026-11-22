@@ -32,14 +32,14 @@ jobs:
   # the benchmark host, (2) recover label events replaced in the concurrency
   # queue, and (3) submit a labelled PR's merge commit after it merges. All
   # three leave a labelled PR whose current candidate lacks a settled
-  # Benchmaxxer status, so this read-only check on a GitHub-hosted runner
-  # decides from the GitHub API alone whether `feedback` needs a CI runner.
+  # Benchmaxxer status, so this read-only check on the small runner decides
+  # from the GitHub API alone whether `feedback` needs to run.
   # It fails open: if the check errors, `feedback` runs.
   # Not named `gate`: tests.yml's `gate` is the main ruleset's required check, and this job's
   # skipped run lands on every PR head under the same name, where a skip reads as a pass.
   outstanding:
     if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
