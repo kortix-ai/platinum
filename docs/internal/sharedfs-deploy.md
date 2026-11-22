@@ -41,7 +41,7 @@ writes that are only in its journal.
 SFS_PG_DSN=postgres://...      # the store: schema sharedfs, created by the control plane's migrations
 SFS_FILES_TOKEN=...            # equal to the control plane's PT_SHAREDFS_FILES_TOKEN
 S3_ACCESS_KEY=... S3_SECRET_KEY=...   # only with -s3-endpoint
-METAD_ARGS=-allow <private CIDRs> -files 0.0.0.0:7602 -chunks /var/platinum/sharedfs/chunks
+METAD_ARGS=-allow cred,<private CIDRs> -files 0.0.0.0:7602 -chunks /var/platinum/sharedfs/chunks
 ```
 
 Ports: 7600 ops (clients), 7601 chunk HTTP (clients), 7602 file API (the control plane's
@@ -50,6 +50,38 @@ Ports: 7600 ops (clients), 7601 chunk HTTP (clients), 7602 file API (the control
 Hosts name metad with `PT_SHAREDFS_METAD` in `host.env`, a comma list (`a:7600,b:7600`). A
 client's chunk store uses port 7601 on each host of that list, starting with the metad its ops
 connection starts on.
+
+## Access control: per-volume credentials
+
+The control plane signs a credential per host and volume (host id, volume id, ro/rw, 10 minutes;
+`apps/api/src/vol/sharedfsAccess.ts`) and issues it only while that host has a live mount of the
+volume, and never for a deleted volume. The host-agent renews it once it is 2 minutes old
+(`hosts/host-agent/cmd/host-agent/sharedfs_cred.go`); the client presents it at connect and hands
+renewals to metad in band (`hosts/sharedfs/internal/client2/cred.go`); metad checks it at hello
+and ends the session at its expiry (`hosts/sharedfs/internal/metad/access.go`).
+
+- A mount rides out a control plane outage of at least 7.5 minutes (up to 10). After that its
+  operations wait until the control plane is back and the next renewal reconnects it; nothing is
+  remounted or lost.
+- A host loses a volume at most 10 minutes after its last mount there ends. A delete ends every
+  session at once when metad drops the volume, and no credential is issued for it afterwards.
+
+Turning it on is one entry in the existing `-allow` list, no other setting. Order for a fleet that
+runs without it:
+
+1. Control plane with `PT_SHAREDFS_FILES_TOKEN` set (it starts minting), and metad with the same
+   value in `SFS_FILES_TOKEN` and no `cred` in `-allow`: a credential that is presented is checked,
+   a hello without one is still admitted.
+2. Host-agent and `pt-sharedfs` on every host. A running client that has no credential is handed
+   over to one that has (the usual binary handover), and a client that connected before its first
+   credential reconnects with it.
+3. Check `access.uncredentialed_live` in `GET :7601/stats` reads 0 on every metad (journal:
+   `metad access: uncredentialed hello` names the client).
+4. Add `cred` to `-allow` (`-allow cred,10.0.0.0/8,...`) and restart the metads one at a time.
+   From then on a hello without a valid credential for that host and volume is refused, and the
+   file API refuses the bearer token alone.
+
+Rolling back is the reverse: drop `cred` from `-allow` first.
 
 ## Several metads on one store
 

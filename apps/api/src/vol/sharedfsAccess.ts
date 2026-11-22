@@ -9,8 +9,9 @@
 // SFS_FILES_TOKEN; a comma list signs with the first), never the secret
 // itself. A host gets one only for a volume it has a live attachment of, and
 // renews it before expiry (POST /internal/hosts/:id/vol/sharedfs/credentials).
-// When the last attachment leaves the host nothing is issued, and metad ends
-// the host's session at the expiry of the last one.
+// When the last attachment leaves the host, or the volume is deleted, nothing
+// is issued, and metad ends the host's session at the expiry of the last one
+// (a delete also ends it at once, when metad drops the volume).
 //
 // A fork names two volumes, so it gets a credential of its own (only from
 // this control plane, only for a fork, sharedfsHistory.ts sfsFork):
@@ -25,7 +26,12 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 
-/** Lifetime of a host credential. The host renews it at half-life. */
+/**
+ * Lifetime of a host credential: the bound on how long a host keeps a volume
+ * after it stopped serving it. The host renews it once it is 2 minutes old
+ * (hosts/host-agent/cmd/host-agent/sharedfs_cred.go), so a mount rides out a
+ * control plane outage of at least 7.5 minutes.
+ */
 export const SHAREDFS_CRED_TTL_S = 600;
 /** Lifetime of a credential this control plane signs for one file API call. */
 export const SHAREDFS_CALL_CRED_TTL_S = 120;
@@ -94,7 +100,7 @@ export async function sharedfsHostScopes(ex: any, hostId: string, volumeIds: str
       FROM volume_mounts m JOIN volumes v ON v.id = m.volume_id
      WHERE m.host_id = ${hostId} AND m.unmounted_at IS NULL
        AND m.state IN ('pending', 'mounted', 'pulling', 'unmounting', 'parked')
-       AND v.fs_type = 'sharedfs'
+       AND v.fs_type = 'sharedfs' AND v.deleted_at IS NULL
        AND m.volume_id IN (${sql.join(volumeIds.map((id) => sql`${id}`), sql`, `)})
      GROUP BY m.volume_id
   `) as Array<{ volume_id: string; rw: boolean }>;

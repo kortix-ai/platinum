@@ -22,7 +22,9 @@ package metad
 // Rollout (one release accepting both): with no key (SFS_FILES_TOKEN unset)
 // nothing is checked. With a key, a credential that is presented must be
 // valid, and a hello without one is still admitted (counted in /stats
-// access.uncredentialed) unless -allow carries "cred", which refuses it.
+// access.uncredentialed; access.uncredentialed_live is how many such
+// sessions are open now) unless -allow carries "cred", which refuses it.
+// uncredentialed_live at 0 on every metad is the gate for adding "cred".
 
 import (
 	"encoding/json"
@@ -41,23 +43,26 @@ import (
 
 type accessStats struct {
 	credentialed, uncredentialed, refused, refreshed, expired atomic.Int64
-	logged                                                    sync.Map // client id -> struct{}: uncredentialed hello logged once
+	uncredLive                                                atomic.Int64 // open sessions admitted without a credential
+	logged                                                    sync.Map     // client id -> struct{}: uncredentialed hello logged once
 }
 
 func (a *accessStats) out() map[string]int64 {
 	return map[string]int64{"credentialed": a.credentialed.Load(), "uncredentialed": a.uncredentialed.Load(),
-		"refused": a.refused.Load(), "refreshed": a.refreshed.Load(), "expired": a.expired.Load()}
+		"refused": a.refused.Load(), "refreshed": a.refreshed.Load(), "expired": a.expired.Load(),
+		"uncredentialed_live": a.uncredLive.Load()}
 }
 
 // connAccess: a session's scope (zero = unscoped: no key, or an
 // uncredentialed hello during the rollout).
 type connAccess struct {
-	ro    atomic.Bool // read-only scope: the reader refuses mutations
-	fork  atomic.Bool // a fork credential: reads, and the fork or land it names
-	mu    sync.Mutex
-	has   bool
-	cl    access.Claims
-	timer *time.Timer
+	ro     atomic.Bool // read-only scope: the reader refuses mutations
+	fork   atomic.Bool // a fork credential: reads, and the fork or land it names
+	uncred atomic.Bool // admitted without a credential (counted live until close)
+	mu     sync.Mutex
+	has    bool
+	cl     access.Claims
+	timer  *time.Timer
 }
 
 var errCredRequired = errors.New("access: a credential is required")
@@ -74,6 +79,8 @@ func (c *conn) checkHello(h *wire2.Hello) error {
 			return errCredRequired
 		}
 		s.stats.access.uncredentialed.Add(1)
+		s.stats.access.uncredLive.Add(1)
+		c.acc.uncred.Store(true) // conn.close takes it off the live count
 		if _, seen := s.stats.access.logged.LoadOrStore(h.ClientID, struct{}{}); !seen {
 			log.Printf("metad access: uncredentialed hello client=%s vol=%s remote=%s (admitted: -allow has no \"cred\")", h.ClientID, h.Volume, c.nc.RemoteAddr())
 		}
