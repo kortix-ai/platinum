@@ -18,6 +18,18 @@ export const source = loader(
   {
     baseUrl: '/docs',
     plugins: [openapi.loaderPlugin()],
+    // A page's `sidebarTitle` labels it in the sidebar: the compare pages' titles are written for search
+    // ("Daytona alternative: run the Daytona SDK on Platinum microVMs") and wrapped to three lines there.
+    pageTree: {
+      transformers: [
+        {
+          file(node, file) {
+            const data = file ? (this.storage.read(file) as { data?: { sidebarTitle?: unknown } } | undefined)?.data : undefined;
+            return typeof data?.sidebarTitle === 'string' ? { ...node, name: data.sidebarTitle } : node;
+          },
+        },
+      ],
+    },
     // Sidebar icons: pages name a lucide icon in frontmatter (`icon: Rocket`).
     icon(icon) {
       if (icon && icon in icons) return createElement(icons[icon as keyof typeof icons]);
