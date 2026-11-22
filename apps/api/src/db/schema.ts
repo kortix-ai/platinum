@@ -4920,9 +4920,23 @@ export const statusSamples = pgTable('status_samples', {
 // boolean | string) validated against the config registry before write. Tiny,
 // append-rarely table read into an in-memory cache — never queried on the hot
 // path.
+//
+// value is NOT drizzle's jsonb(). The postgres driver already decodes jsonb
+// (its built-in parser for oid 3802), and drizzle's jsonb column then runs
+// JSON.parse a second time on any string it is handed. For a string scalar
+// that looks like JSON that second parse changes the type: the stored string
+// "123456" came back as the number 123456, "true" as a boolean, "null" as
+// null, so a string key such as runners.github_app_id was refused on every
+// load and fell back to its default. This column takes the driver's decoded
+// value as is; writes encode once, exactly like jsonb().
+const configValue = customType<{ data: unknown; driverData: unknown }>({
+  dataType: () => 'jsonb',
+  toDriver: (v) => JSON.stringify(v),
+  fromDriver: (v) => v,
+});
 export const appConfig = pgTable('app_config', {
   key: text('key').primaryKey(),
-  value: jsonb('value').notNull(),
+  value: configValue('value').notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   updatedBy: text('updated_by'),
 });
