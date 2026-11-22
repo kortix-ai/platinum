@@ -2134,7 +2134,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{v}/files/stat': [q('path', 'string', true), q('at')],
   'GET /v1/volumes/{v}/files/usage': [q('path'), q('at')],
   'GET /v1/volumes/{v}/files/content': [q('path', 'string', true), q('at')],
-  'PUT /v1/volumes/{v}/files/content': [q('path', 'string', true), q('overwrite', 'boolean'), q('mode')],
+  'PUT /v1/volumes/{v}/files/content': [q('path', 'string', true), q('overwrite', 'boolean'), q('mode'), q('mtime_ms', 'integer', false, { minimum: 0, description: 'Shared volumes: the file\'s modification time, unix milliseconds (default now).' })],
   'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean')],
   'DELETE /v1/sandboxes/{id}/volumes/{mount}': [q('commit', 'boolean')],
 };
