@@ -128,14 +128,29 @@ export function blockRef(vol: { headCommitId?: string | null }, ref: string | nu
 
 /**
  * What changed between two states of a shared volume, as a commit's stats
- * count it: changed (files, links and folders added or modified) and
- * deleted (entries gone). From the two states' listings, compared by
- * fingerprint, type, size and mtime. A volume past CHANGES_MAX entries is not
- * compared: truncated, counts 0. `from` null: everything at `to` is new.
+ * count it: changed (entries made, written or moved) and deleted. From the
+ * volume's own log (the file API's /changes, metad changes.go): the cost is
+ * the number of changes, whatever the volume holds. Only when the log no
+ * longer reaches back to `from` (GC trimmed it), or the file API predates
+ * /changes, are the two states' listings compared instead, up to
+ * CHANGES_MAX entries (past that: truncated, counts 0). `from` null: every
+ * entry at `to` is new (listings).
  */
 export const CHANGES_MAX = 20_000;
 export type Changes = { changed: number; deleted: number; truncated: boolean };
 export async function sfsChanges(vol: string, from: string | null, to: string, files: SfsFiles = sfsFiles): Promise<Changes> {
+  if (from) {
+    try {
+      const r = await (await call('GET', vol, 'changes', { from, to })).json() as { changed: number; deleted: number; truncated?: boolean };
+      return { changed: Number(r.changed ?? 0), deleted: Number(r.deleted ?? 0), truncated: !!r.truncated };
+    } catch (e) {
+      if (!(e instanceof VolConflict) || !['log_trimmed', 'unavailable'].includes(e.code)) throw e;
+    }
+  }
+  return listingChanges(vol, from, to, files);
+}
+
+async function listingChanges(vol: string, from: string | null, to: string, files: SfsFiles): Promise<Changes> {
   const list = async (at: string) => {
     try {
       return new Map((await files.list(vol, { path: '/', at, recursive: true, max: CHANGES_MAX })).entries.map((e) => [e.path, e] as const));

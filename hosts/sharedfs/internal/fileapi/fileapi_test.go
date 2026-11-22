@@ -421,3 +421,30 @@ func TestSymlinkAndFolderAttrs(t *testing.T) {
 		t.Fatalf("the folder: %v", d)
 	}
 }
+
+// What changed between two stamps, from the log: each entry once, however
+// often written; made-then-removed counts nothing.
+func TestChangesBetweenStamps(t *testing.T) {
+	r := newRig(t)
+	head := func() string { return r.do("GET", "vc", "head", nil, nil).json(t)["stamp"].(string) }
+	r.put("vc", "/a.txt", []byte("1"), nil)
+	r.put("vc", "/b.txt", []byte("1"), nil)
+	r.put("vc", "/m.txt", []byte("1"), nil)
+	s1 := head()
+	for i := 0; i < 5; i++ {
+		r.put("vc", "/a.txt", []byte(fmt.Sprint(i)), nil) // edited 5 times: 1 change
+	}
+	r.put("vc", "/c.txt", []byte("new"), nil)                                                       // created
+	r.do("DELETE", "vc", "file", url.Values{"path": {"/b.txt"}}, nil)                               // deleted
+	r.do("POST", "vc", "move", url.Values{"src": {"/m.txt"}, "dst": {"/d/m.txt"}}, nil)             // moved (and /d made)
+	r.put("vc", "/tmp.txt", []byte("x"), nil)
+	r.do("DELETE", "vc", "file", url.Values{"path": {"/tmp.txt"}}, nil) // made and removed: nothing
+	s2 := head()
+	c := r.do("GET", "vc", "changes", url.Values{"from": {s1}, "to": {s2}}, nil).json(t)
+	if c["changed"] != float64(4) || c["deleted"] != float64(1) { // a, c, d, d/m.txt; b
+		t.Fatalf("changes: %v", c)
+	}
+	if z := r.do("GET", "vc", "changes", url.Values{"from": {s2}, "to": {s2}}, nil).json(t); z["changed"] != float64(0) || z["deleted"] != float64(0) {
+		t.Fatalf("no changes: %v", z)
+	}
+}

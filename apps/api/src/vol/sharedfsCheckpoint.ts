@@ -12,8 +12,8 @@
 // names exactly the state that settled.
 //
 // It carries what it changed since the previous version (sharedfsHistory.ts
-// sfsChanges: changed and deleted path counts, compared up to 20k entries;
-// past that the counts read 0 with stats.truncated).
+// sfsChanges: changed and deleted path counts from the volume's log, so the
+// cost is the changes, not the tree).
 //
 // Its kind says who wrote: 'api' when a files API write was noted since the
 // last version (CompanyOS shows it as an edit by the drive), else 'sync' (a
