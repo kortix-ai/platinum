@@ -42,14 +42,16 @@
 // detached, the changes made on the shared side since the flip are written
 // back to the block volume (files newer than the block head, files and
 // folders added or removed), fs_type turns 'block' again and the detached
-// sandboxes get their block mount back at the head. The block history was
+// sandboxes get their block mount back at the head. The block history is
 // never touched: head_commit_id keeps naming the drive's last commit through
-// the whole shared life, its commits stay retained and reachable, and the
-// block sweep stops billing the volume (it bills fs_type 'block' only) while
-// the shared meter starts (it meters fs_type 'sharedfs').
+// the whole shared life and its commits stay retained, readable and
+// restorable (vol/sharedfsHistory.ts, one timeline with the shared commits);
+// the block sweep stops billing the volume (it bills fs_type 'block' only)
+// while the shared meter starts (it meters fs_type 'sharedfs').
 
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { volLimits } from '../config';
 import { sandboxes, volumeMounts, volumes } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
@@ -68,6 +70,7 @@ import { sfsFiles, sharedfsFilesConfigured, type SfsEntry } from './sharedfsFile
 import { gatewayVolumeSide, type VolEntry, type VolumeSide } from './source/volumeSide';
 
 const AUTHOR: Author = { kind: 'system', id: 'drive-to-shared' };
+const GIB = 1024 ** 3;
 /** The most entries one drive may hold; prod's largest is ~150k. */
 const MAX_ENTRIES = 1_000_000;
 /** Catch-up passes before the fence; a write-heavy drive is fenced after the last one anyway. */
@@ -201,7 +204,7 @@ function driveContent(vol: VolumeRecord, at: CommitRecord, e: TreeEntry): Readab
         if (!cur) {
           if (off >= e.size) { ctl.close(); return; }
           const end = Math.min(e.size, off + READ_RANGE) - 1;
-          const res = await readFile(vol, at, `/${e.path}`, `bytes=${off}-${end}`);
+          const res = await readFile(vol, at, e.path, `bytes=${off}-${end}`);
           if (!res.body) throw new Error(`no body for ${e.path}`);
           cur = res.body.getReader() as ReadableStreamDefaultReader<any>;
           off = end + 1;
@@ -297,7 +300,9 @@ export async function copyPass(volumeId: string, drive: VolumeSide, at: string, 
   const commit = await commitById(at);
   if (!commit) throw new Error(`commit ${at} is gone`);
   const prev = from ? await commitById(from) : null;
-  let plan = prev ? await deltaPlan(vol, prev, commit) : null;
+  const empty: TreePlan = { removes: [], dirs: [], files: [], links: [], dirAttrs: [], skipped: [] };
+  // the head did not move since the last pass: nothing to do
+  let plan = from === at ? empty : prev ? await deltaPlan(vol, prev, commit) : null;
   if (!plan) {
     const [src, dst] = await Promise.all([retrying(() => drive.list(at, MAX_ENTRIES)), retrying(() => sharedTree(volumeId))]);
     plan = planTree(src.map(fromVol), dst);
@@ -580,7 +585,12 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
       const now = await liveRows(volumeId, tx);
       const held = now.filter((r) => !deviceless(r));
       if (held.length) throw new Error(`a mount came up meanwhile: ${held.map((r) => `${r.id}=${r.state}`).join(', ')}`);
-      await tx.execute(sql`UPDATE volumes SET fs_type = 'sharedfs', updated_at = now() WHERE id = ${volumeId}`);
+      // A shared volume does not grow on demand: it is made at the org's
+      // volMaxGiB (service.ts createSharedfsVolume), and so is a drive that
+      // becomes one, never smaller than it was.
+      const gib = volLimits(vol.orgId).volMaxGiB;
+      await tx.execute(sql`UPDATE volumes SET fs_type = 'sharedfs', size_gb = GREATEST(size_gb, ${gib}),
+        max_bytes = GREATEST(COALESCE(max_bytes, size_gb::bigint * ${GIB}), ${gib}::bigint * ${GIB}), updated_at = now() WHERE id = ${volumeId}`);
       await tx.update(volumeMounts).set({ ...SHAREDFS_SHARE_COLUMNS, updatedAt: new Date() })
         .where(and(eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt)));
       const fresh = (await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1))[0];
@@ -607,6 +617,13 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
     const rb = await rollbackDrive(volumeId, hooks);
     return stop(rb.result === 'rolled_back' ? 'rolled_back' : 'failed', 'attach', `shared attach failed (${bad.join('; ')}); rollback: ${rb.result}${rb.detail ? ` ${rb.detail}` : ''}`);
   }
+  // The first shared version: the drive's head as copied, changing nothing.
+  // Later versions count their changes from it (sharedfsCheckpoint.ts), and
+  // the history shows when the volume moved. Best effort: a missing one
+  // only makes the next version count every file as changed.
+  await (await import('./sharedfsHistory')).sfsHistory.snapshot(volumeId, {
+    name: `converted-${Date.now()}~c0~d0`, kind: 'auto',
+  }).catch((e: any) => log(`[drive-to-shared] ${volumeId}: no first version: ${e?.message ?? e}`));
   out.totalMs = Date.now() - t0;
   log(`[drive-to-shared] ${volumeId}: converted (${out.liveMounts} live mounts, pause ${out.pauseMs} ms, ${out.totalMs} ms)`);
   return out;
@@ -671,14 +688,14 @@ export async function rollbackDrive(volumeId: string, hooks: Hooks = {}): Promis
     const plan = planTree(shr, blk.map(fromVol), changedOnShared);
     links = plan.links.length;
     const ops: any[] = [
-      ...plan.removes.map((p) => ({ op: 'remove', path: `/${p}`, recursive: true })),
-      ...plan.dirs.map((d) => ({ op: 'mkdirs', path: `/${d.path}` })),
+      ...plan.removes.map((p) => ({ op: 'remove', path: p, recursive: true })),
+      ...plan.dirs.map((d) => ({ op: 'mkdirs', path: d.path })),
     ];
     const asBlock = { ...vol, fsType: 'block' } as VolumeRecord;
     if (ops.length) await mutateFiles(asBlock, AUTHOR, ops);
     for (const f of plan.files) {
       const res = await sfsFiles.read(volumeId, `/${f.path}`);
-      await writeFile(asBlock, AUTHOR, `/${f.path}`, res.body!, { overwrite: true, mode: perm(f.mode) || 0o644, contentLength: f.size });
+      await writeFile(asBlock, AUTHOR, f.path, res.body!, { overwrite: true, mode: perm(f.mode) || 0o644, contentLength: f.size });
     }
   } catch (e: any) {
     for (const s of detached) {

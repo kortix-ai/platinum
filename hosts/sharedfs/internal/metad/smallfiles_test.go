@@ -30,7 +30,7 @@ func TestSmallFilesStoredAsDedupedChunks(t *testing.T) {
 	if len(gc.Chunks) != 1 || gc.Chunks[0] != a.C1 {
 		t.Fatalf("chunk rows %v", gc.Chunks)
 	}
-	raw, err := e.s.getChunkRaw(a.C1)
+	raw, err := e.s.getChunkRaw(e.s.chunks, a.C1)
 	if err != nil || !bytes.Equal(raw, body) {
 		t.Fatalf("getChunkRaw: %v", err)
 	}

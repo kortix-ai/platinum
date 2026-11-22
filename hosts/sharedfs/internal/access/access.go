@@ -66,6 +66,10 @@ type Claims struct {
 	Exp   int64  `json:"exp"`
 	Nonce string `json:"n"`
 	Kid   string `json:"k"`
+	// Org: the volume's org, whose store of the block volumes holds its
+	// chunks (metad orgstore.go). "" = not named (a control plane that
+	// predates it).
+	Org string `json:"o,omitempty"`
 }
 
 func (c Claims) ReadOnly() bool { return c.Mode != RW }

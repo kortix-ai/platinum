@@ -7,6 +7,7 @@ package fileapi
 //	POST   /v1/volumes/{vol}/snapshots?name&kind&at&replace   Snap
 //	DELETE /v1/volumes/{vol}/snapshots?name              {"deleted": true}
 //	POST   /v1/volumes/{vol}/fork?child&at               {"stamp"}
+//	GET    /v1/volumes/{vol}/changes?from&to             {"changed", "deleted", ...} (hChanges)
 //	POST   /v1/volumes/{vol}/restore?at&path             RestoreResult
 //	POST   /v1/volumes/{vol}/retain     body RetainReq   RetainResult
 //
@@ -18,6 +19,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
@@ -26,6 +29,7 @@ import (
 
 func (a *API) historyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/volumes/{vol}/snapshots", a.auth(a.hSnapshots, false))
+	mux.HandleFunc("GET /v1/volumes/{vol}/changes", a.auth(a.hChanges, false))
 	mux.HandleFunc("POST /v1/volumes/{vol}/snapshots", a.auth(a.hSnapshot, true))
 	mux.HandleFunc("DELETE /v1/volumes/{vol}/snapshots", a.auth(a.hUnsnapshot, true))
 	mux.HandleFunc("POST /v1/volumes/{vol}/fork", a.authFork(a.hFork))
@@ -205,4 +209,32 @@ func (a *API) hRetain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, resp.Retained)
+}
+
+// hChanges: GET /v1/volumes/{vol}/changes?from=STAMP&to=STAMP: what the
+// volume's writes changed between two stamps, from its log (metad
+// changes.go): {changed, deleted, created, modified, moved, events,
+// truncated}. 409 log_trimmed when the log no longer reaches back to from.
+func (a *API) hChanges(w http.ResponseWriter, r *http.Request) {
+	q := url.Values{"from": {r.URL.Query().Get("from")}, "to": {r.URL.Query().Get("to")}}
+	resp, err := a.hc.Get(a.httpBase + "/vol/" + url.PathEscape(r.PathValue("vol")) + "/changes?" + q.Encode())
+	if err != nil {
+		fail(w, aerr(503, "unavailable", err.Error()))
+		return
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	switch resp.StatusCode {
+	case 200:
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(b)
+	case 409:
+		fail(w, aerr(409, "log_trimmed", "the volume's log no longer reaches back to from"))
+	case 404:
+		fail(w, aerr(404, "path_not_found", "no such volume"))
+	case 400:
+		fail(w, aerr(400, "bad_request", strings.TrimSpace(string(b))))
+	default:
+		fail(w, aerr(503, "unavailable", strings.TrimSpace(string(b))))
+	}
 }

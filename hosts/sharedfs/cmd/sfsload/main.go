@@ -883,7 +883,7 @@ var mu sync.Mutex
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: sfsload tree|many|probe|mount|writers [flags]")
+		fmt.Fprintln(os.Stderr, "usage: sfsload tree|many|probe|mount|writers|mounts [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -898,6 +898,8 @@ func main() {
 		err = runMount(os.Args[2:])
 	case "writers":
 		err = runWriters(os.Args[2:])
+	case "mounts":
+		err = runMounts(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown mode %q", os.Args[1])
 	}

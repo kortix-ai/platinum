@@ -7,6 +7,7 @@ require (
 	github.com/hanwen/go-fuse/v2 v2.12.1
 	github.com/jackc/pgx/v5 v5.7.1
 	github.com/klauspost/compress v1.18.0
+	github.com/kortix-ai/platinum/hosts/volfmt v0.0.0
 	golang.org/x/sys v0.28.0
 )
 
@@ -22,3 +23,6 @@ require (
 // client2 needs node adoption, fd swaps and change hooks that upstream
 // go-fuse does not have yet; the patched copy lives in third_party.
 replace github.com/hanwen/go-fuse/v2 => ./third_party/go-fuse
+
+// volume format 2 (shared with the block volumes) lives beside this module.
+replace github.com/kortix-ai/platinum/hosts/volfmt => ../volfmt

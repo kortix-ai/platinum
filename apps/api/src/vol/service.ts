@@ -437,6 +437,7 @@ export async function createSharedfsVolume(orgId: string, name: string, temporar
       return v as VolumeRecord;
     });
     void publishVolume(row);
+    void import('./sharedfsMeter').then((m) => m.registerSharedfsOrg(row.id, orgId)).catch(() => {});
     return row;
   } catch (e) {
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });

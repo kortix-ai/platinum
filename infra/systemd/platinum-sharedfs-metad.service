@@ -12,6 +12,15 @@ Type=simple
 #   METAD_ARGS=-allow cred,10.0.0.0/8 -files 0.0.0.0:7602 -chunks /var/platinum/sharedfs/chunks
 #     ("cred" refuses a client without a credential; add it only once every metad
 #     reports access.uncredentialed_live 0, see the runbook's access control section)
+# Set here (the env file can override):
+#   SFS_PG_CONNS=6 SFS_PG_HICONNS=2   Postgres connections (code default 16 + 4)
+#   SFS_PG_POLL=20ms                  the store watch poll (code default 5 ms)
+# Prod metad shares the control plane's Postgres (max_connections 100, 97 usable;
+# others hold ~18 and the CP up to 52), so one metad at 8 connections keeps the
+# worst steady case at 78 of 97.
+Environment=SFS_PG_CONNS=6
+Environment=SFS_PG_HICONNS=2
+Environment=SFS_PG_POLL=20ms
 EnvironmentFile=/etc/platinum/sharedfs-metad.env
 ExecStart=/usr/local/bin/pt-sharedfs metad $METAD_ARGS
 # metad holds no state of its own: a restart drops its sessions and every

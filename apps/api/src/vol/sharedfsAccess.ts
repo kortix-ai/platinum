@@ -60,7 +60,8 @@ function signingKey(): Key | null {
 
 export type SharedfsMode = 'ro' | 'rw';
 /** s: a fork credential's source (read; v is then the volume written). */
-export type SharedfsClaims = { h: string; v: string; s?: string; m: SharedfsMode; iat: number; exp: number; n: string };
+/** o: the volume's org (metad stores its chunks in that org's store and takes the org from here, not the client). */
+export type SharedfsClaims = { h: string; v: string; s?: string; m: SharedfsMode; iat: number; exp: number; n: string; o?: string };
 
 /** Sign exact claims (k is set to the signing key). null = no secret configured. */
 export function signSharedfsClaims(c: SharedfsClaims): string | null {
@@ -69,15 +70,15 @@ export function signSharedfsClaims(c: SharedfsClaims): string | null {
   // the field order of metad's Claims struct, so both sides produce the same text
   const fork = !!c.s;
   if (fork && (c.m !== 'rw' || c.s === c.v)) throw new Error('a fork credential writes its target, a volume other than its source');
-  const js = JSON.stringify({ h: c.h, v: c.v, ...(fork ? { s: c.s } : {}), m: c.m, iat: c.iat, exp: c.exp, n: c.n, k: key.id });
+  const js = JSON.stringify({ h: c.h, v: c.v, ...(fork ? { s: c.s } : {}), m: c.m, iat: c.iat, exp: c.exp, n: c.n, k: key.id, ...(c.o ? { o: c.o } : {}) });
   const body = `${fork ? 'sfa2' : 'sfa1'}.${Buffer.from(js, 'utf8').toString('base64url')}`;
   return `${body}.${createHmac('sha256', key.k).update(body).digest('base64url')}`;
 }
 
 /** A fresh credential for host on vol, valid ttlS seconds from now. */
-export function mintSharedfsCred(host: string, vol: string, mode: SharedfsMode, ttlS: number, nowMs = Date.now()): { token: string; expiresAt: number } | null {
+export function mintSharedfsCred(host: string, vol: string, mode: SharedfsMode, ttlS: number, nowMs = Date.now(), org?: string): { token: string; expiresAt: number } | null {
   const iat = Math.floor(nowMs / 1000);
-  const token = signSharedfsClaims({ h: host, v: vol, m: mode, iat, exp: iat + ttlS, n: randomBytes(8).toString('hex') });
+  const token = signSharedfsClaims({ h: host, v: vol, m: mode, iat, exp: iat + ttlS, n: randomBytes(8).toString('hex'), ...(org ? { o: org } : {}) });
   return token ? { token, expiresAt: iat + ttlS } : null;
 }
 
@@ -94,17 +95,24 @@ export function mintSharedfsForkCred(src: string, dst: string, ttlS = SHAREDFS_C
 /** The volumes (of `volumeIds`) this host serves an attachment of now, and whether any of them writes. */
 export async function sharedfsHostScopes(ex: any, hostId: string, volumeIds: string[]): Promise<Map<string, SharedfsMode>> {
   const out = new Map<string, SharedfsMode>();
+  for (const [id, s] of await sharedfsHostScopesOrg(ex, hostId, volumeIds)) out.set(id, s.mode);
+  return out;
+}
+
+/** sharedfsHostScopes with each volume's org. */
+export async function sharedfsHostScopesOrg(ex: any, hostId: string, volumeIds: string[]): Promise<Map<string, { mode: SharedfsMode; org: string }>> {
+  const out = new Map<string, { mode: SharedfsMode; org: string }>();
   if (volumeIds.length === 0) return out;
   const rows = await ex.execute(sql`
-    SELECT m.volume_id, bool_or(NOT m.read_only) AS rw
+    SELECT m.volume_id, bool_or(NOT m.read_only) AS rw, min(v.org_id) AS org_id
       FROM volume_mounts m JOIN volumes v ON v.id = m.volume_id
      WHERE m.host_id = ${hostId} AND m.unmounted_at IS NULL
        AND m.state IN ('pending', 'mounted', 'pulling', 'unmounting', 'parked')
        AND v.fs_type = 'sharedfs' AND v.deleted_at IS NULL
        AND m.volume_id IN (${sql.join(volumeIds.map((id) => sql`${id}`), sql`, `)})
      GROUP BY m.volume_id
-  `) as Array<{ volume_id: string; rw: boolean }>;
-  for (const r of rows) out.set(r.volume_id, r.rw ? 'rw' : 'ro');
+  `) as Array<{ volume_id: string; rw: boolean; org_id: string }>;
+  for (const r of rows) out.set(r.volume_id, { mode: r.rw ? 'rw' : 'ro', org: r.org_id });
   return out;
 }
 
@@ -125,10 +133,10 @@ export async function hostSharedfsCredentials(ex: any, hostId: string, body: unk
   // metad's file API takes a credential of host "control-plane" as this
   // control plane's: a host enrolled under that id must not be handed one.
   if (hostId === SHAREDFS_CP_HOST) return { status: 403, body: { error: 'reserved_host_id' } };
-  const scopes = await sharedfsHostScopes(ex, hostId, [...new Set(ids as string[])]);
+  const scopes = await sharedfsHostScopesOrg(ex, hostId, [...new Set(ids as string[])]);
   const credentials: Array<{ volumeId: string; mode: SharedfsMode; token: string; expiresAt: number }> = [];
-  for (const [volumeId, mode] of scopes) {
-    const c = mintSharedfsCred(hostId, volumeId, mode, SHAREDFS_CRED_TTL_S);
+  for (const [volumeId, { mode, org }] of scopes) {
+    const c = mintSharedfsCred(hostId, volumeId, mode, SHAREDFS_CRED_TTL_S, Date.now(), org);
     if (c) credentials.push({ volumeId, mode, ...c });
   }
   return { status: 200, body: { credentials, ttlS: SHAREDFS_CRED_TTL_S } };
