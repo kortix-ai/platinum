@@ -88,7 +88,7 @@ dbTest('a 0.6.2 template with no removed name is not refused by this rule', asyn
   expect(body.code).not.toBe('runtime_env_removed');
 });
 
-// A VULCAN runner template carries a 119 KB build spec, and every create that
+// A CI runner template carries a 119 KB build spec, and every create that
 // missed the 5 s template cache read all of it: 75 ms at p50 against 17-29 ms for
 // a template with no spec (prod 2026-11-06). The order below matters: the plain
 // create runs first, so this org's lookup is a real cache miss and goes to the

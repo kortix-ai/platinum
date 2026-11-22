@@ -4,6 +4,8 @@ The label catalog is the part every org can read whether or not the deployment h
 GitHub App: each `runs-on` label with its machine and its price. The repository routes need the
 App; without it they must say so (503 `runners_unconfigured`) rather than fail.
 """
+import urllib.parse
+
 from core import Fail, check
 
 VCPUS = (2, 4, 8, 16, 32)
@@ -144,3 +146,51 @@ def runners_dashboard_gate(ctx):
     if on != served:
         raise Fail(f"runnersEnabled={on} but GET /v1/runners/repos -> {code} {str(b)[:120]}")
     ctx.metric("runners_enabled", on)
+
+
+@check("runners.dashboard_reads", "meta", kind="correctness", cost="light")
+def runners_dashboard_reads(ctx):
+    """What the dashboard's Runners pages draw adds up: Get started reads `empty` on the first page of
+    runs to know whether a job ever ran; Overview draws /overview and one page of view=jobs; Usage
+    draws /usage, whose buckets, repositories and labels each sum to its total, with the saving equal
+    to the hosted price less ours and never negative; the 7-day saving on Overview is Usage's."""
+    code, b, _ = ctx.req("GET", "/v1/runners/runs?limit=1&range=7d", retry_503=False)
+    if code == 503 and isinstance(b, dict) and b.get("code") == "runners_unconfigured":
+        ctx.metric("runners_configured", False)
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 200 or not isinstance(b, dict) or "empty" not in b:
+        raise Fail(f"GET /v1/runners/runs?limit=1 -> {code}: want rows and empty, got {str(b)[:200]}")
+    if b["empty"] not in (None, "never", "filters", "range"):
+        raise Fail(f"runs.empty is {b['empty']!r}, want null, never, filters or range")
+    if bool(b["rows"]) != (b["empty"] is None):
+        raise Fail(f"runs.empty={b['empty']!r} with {len(b['rows'])} rows: empty must be null exactly when a row came back")
+    code, j, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=1d&limit=200", retry_503=False)
+    if code != 200 or not isinstance(j, dict) or not isinstance(j.get("rows"), list):
+        raise Fail(f"GET /v1/runners/runs?view=jobs -> {code}: {str(j)[:200]}")
+    for r in j["rows"]:
+        miss = [k for k in ("id", "state", "label", "repo", "name", "created_at", "duration_ms") if k not in r]
+        if miss:
+            raise Fail(f"job row {r.get('id')} lacks {miss}")
+        if r["state"] not in ("ok", "fail", "running", "queued", "cancelled"):
+            raise Fail(f"job row {r['id']} state {r['state']!r} is not one the pages draw")
+    code, u, _ = ctx.req("GET", "/v1/runners/usage?range=7d", retry_503=False)
+    if code != 200 or not isinstance(u, dict) or not isinstance(u.get("total"), dict):
+        raise Fail(f"GET /v1/runners/usage -> {code}: {str(u)[:200]}")
+    t = u["total"]
+    if abs(t["saved_usd"] - (t["hosted_usd"] - t["cost_usd"])) > 0.011 or t["saved_usd"] < 0:
+        raise Fail(f"usage total {t}: saved must be hosted less ours, and not negative")
+    for part, rows in (("buckets", u["buckets"]), ("by_repo", u["by_repo"]), ("by_label", u["by_label"])):
+        jobs, mins = sum(r["jobs"] for r in rows), sum(r["minutes"] for r in rows)
+        if jobs != t["jobs"] or abs(mins - t["minutes"]) > 0.01 * len(rows) + 0.01:
+            raise Fail(f"usage.{part} adds up to {jobs} jobs, {mins:.2f} min; total says {t['jobs']} jobs, {t['minutes']} min")
+    code, o, _ = ctx.req("GET", "/v1/runners/overview", retry_503=False)
+    if code != 200 or not isinstance(o, dict) or len(o.get("hourly") or []) != 24:
+        raise Fail(f"GET /v1/runners/overview -> {code}: want 24 hourly buckets, got {str(o)[:200]}")
+    if sum(o["jobs"].values()) != sum(x["ok"] + x["fail"] + x["other"] for x in o["hourly"]):
+        raise Fail(f"overview jobs {o['jobs']} do not match its hourly buckets")
+    if abs(o["saved_7d"]["saved_usd"] - t["saved_usd"]) > 0.011 * 2:
+        raise Fail(f"overview's 7-day saving {o['saved_7d']} is not usage's {t}")
+    ctx.metric("runners_configured", True)
+    ctx.metric("runner_jobs_24h", sum(o["jobs"].values()))
+    ctx.metric("runner_minutes_7d", t["minutes"])

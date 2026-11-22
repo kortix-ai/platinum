@@ -200,3 +200,26 @@ dbTest('runner VMs and spawn failures: each org reads its own', async () => {
   expect((await get('/v1/runners/spawn-failures')).body.failures.map((f: any) => `${f.id}:${f.job_id}`)).toEqual(['rsf_hist_a:4']);
   expect((await get('/v1/runners/spawn-failures', other)).body.failures.map((f: any) => f.id)).toEqual(['rsf_hist_b']);
 });
+
+dbTest('usage adds up finished job minutes and their price here and on GitHub-hosted runners, for this org only', async () => {
+  // Org A's finished jobs ran 9 + 3 + 8 + 0 minutes (the last one was cancelled at pickup); org B's never count.
+  const { status, body } = await get('/v1/runners/usage?range=7d');
+  expect(status).toBe(200);
+  expect(body.total).toEqual({ jobs: 4, minutes: 20, cost_usd: 0.06, hosted_usd: 0.24, saved_usd: 0.18 });
+  expect(body.buckets.length).toBe(7);
+  expect(body.buckets.reduce((s: number, b: any) => s + b.minutes, 0)).toBe(20);
+  expect(body.by_repo.map((r: any) => [r.repo, r.minutes])).toEqual([['acme/api', 12], ['acme/web', 8]]);
+  expect(body.by_label).toEqual([{ label: LABEL, jobs: 4, minutes: 20, cost_usd: 0.06, hosted_usd: 0.24, saved_usd: 0.18 }]);
+  expect((await get('/v1/runners/usage?range=2d')).status).toBe(400);
+});
+
+dbTest('the overview counts the last 24 hours by state, per hour, with the queue median and the 7-day saving', async () => {
+  const { status, body } = await get('/v1/runners/overview');
+  expect(status).toBe(200);
+  expect(body.jobs).toEqual({ ok: 2, fail: 1, cancelled: 1, running: 0, queued: 1 });
+  expect(body.hourly.length).toBe(24);
+  expect(body.hourly.reduce((s: number, x: any) => s + x.ok + x.fail + x.other, 0)).toBe(5);
+  expect(body.queue_p50_ms).toBeCloseTo(60_000, -2);
+  expect(body.boot_p50_ms).toBeNull();   // the seeded VM has no create_requested_at
+  expect(body.saved_7d).toEqual({ cost_usd: 0.06, hosted_usd: 0.24, saved_usd: 0.18 });
+});

@@ -82,7 +82,7 @@
 //        policy. Checked: 201, one sandbox.create on the host, one audit row;
 //        the fake host then reports it running.
 // Real traffic shapes (operator's Nov 7 sample) are included by default:
-// create_named             named, unkeyed, no mounts (VULCAN)
+// create_named             named, unkeyed, no mounts (the CI-runner org)
 // create_named_idem        named AND keyed, no mounts
 // create_named_idem_mounts named AND keyed, optional folder drives (Kortix)
 //                         Both named creates and mounted creates resolve the
@@ -745,7 +745,7 @@ const waitedRunning = (r: Result, cmds: any[]) =>
 // create_named_secrets exercises the same named/keyed first-create contract
 // with two bound credentials. No observed production share is claimed.
 // Both rules must already carry persisted placeholders when boot is enqueued.
-// Legacy unnamed creates remain controls. Nov 7 traffic is named: VULCAN
+// Legacy unnamed creates remain controls. Nov 7 traffic is named: the CI-runner org
 // unkeyed, Kortix keyed AND named (almost always mounted).
 async function createOnce(label: string, t: Tenant, idem = false, named = false, wait = false, secrets = false): Promise<Result> {
   await resetHost();

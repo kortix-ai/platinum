@@ -147,31 +147,303 @@ function useGet(api, path, deps = []) {
 
 const unconfigured = (e) => e?.status === 503 && e?.body?.code === 'runners_unconfigured';
 
+// ── sections: the sidebar drills into Runners ──────────────────────────────
+//
+// Inside Runners the dashboard's sidebar swaps to this section list (RunnersNav)
+// behind a back arrow; the page body follows the selected section. Both read
+// one module store, so the sidebar and the page never disagree. Icons are the
+// dashboard's own Ico set (page.tsx), passed in.
+
+const NAV = [
+  [null, [['start', 'Get started', 'flag'], ['overview', 'Overview', 'overview']]],
+  ['Activity', [['runs', 'Runs', 'rows'], ['live', 'Live', 'activity'], ['performance', 'Performance', 'gauge']]],
+  ['Setup', [['repositories', 'Repositories', 'repo'], ['machines', 'Machines', 'cpu'], ['migrate', 'Migrate', 'migrate']]],
+  ['Billing', [['usage', 'Usage', 'receipt']]],
+  ['Coming next', [['logs', 'Logs', 'logs', 'soon'], ['cache', 'Cache', 'database', 'soon']]],
+];
+const SECTION_KEYS = NAV.flatMap(([, items]) => items.map(([k]) => k));
+
+const store = { section: null, setup: null, subs: new Set() };
+const emit = () => store.subs.forEach((f) => f({ ...store }));
+function useStore() {
+  const [s, set] = useState(() => ({ ...store }));
+  useEffect(() => { store.subs.add(set); return () => { store.subs.delete(set); }; }, []);
+  return s;
+}
+export function goRunners(k) {
+  store.section = k;
+  try { localStorage.setItem('pt.runners.page', k); } catch {}
+  emit();
+}
+const savedSection = () => {
+  try { const p = localStorage.getItem('pt.runners.page'); return SECTION_KEYS.includes(p) ? p : null; } catch { return null; }
+};
+const copiedKey = 'pt.runners.snippet-copied';
+const wasCopied = () => { try { return localStorage.getItem(copiedKey) === '1'; } catch { return false; } };
+
+// The sidebar and the page both keep this fresh: one request in flight, and
+// nothing new within 3 s of the last answer, however many of them ask.
+let setupInFlight = null, setupAt = 0;
+/** Where this org stands: GitHub linked, repositories on, the snippet copied, a first job seen, and its live VMs. */
+function loadSetup(api, { force = false } = {}) {
+  if (setupInFlight) return setupInFlight;
+  if (!force && store.setup && Date.now() - setupAt < 3000) return Promise.resolve(store.setup);
+  setupInFlight = fetchSetup(api).finally(() => { setupInFlight = null; setupAt = Date.now(); });
+  return setupInFlight;
+}
+async function fetchSetup(api) {
+  const [insts, repos, runs, vms] = await Promise.all([
+    api.get('/v1/runners/installations', { quiet: true }).catch(() => null),
+    api.get('/v1/runners/repos', { quiet: true }).catch(() => null),
+    api.get('/v1/runners/runs?limit=1&range=7d', { quiet: true }).catch(() => null),
+    api.get('/v1/runners/vms', { quiet: true }).catch(() => null),
+  ]);
+  const accounts = insts?.installations || [];
+  const repoList = repos?.repos || [];
+  const firstJob = !!runs && runs.empty !== 'never';
+  const live = (vms?.vms || []).filter((v) => LIVE.has(v.state));
+  const s = {
+    accounts, repos: repoList, firstJob,
+    connected: accounts.length > 0 || firstJob,
+    reposOn: repoList.filter((r) => r.enabled).length,
+    copied: wasCopied() || firstJob,
+    busy: live.filter((v) => v.state === 'busy').length,
+    starting: live.filter((v) => v.state !== 'busy').length,
+  };
+  s.done = [s.connected, s.reposOn > 0 || firstJob, s.copied, firstJob].filter(Boolean).length;
+  s.complete = firstJob;
+  store.setup = s;
+  if (store.section == null) {
+    const saved = savedSection();
+    store.section = !s.complete ? 'start' : !saved || saved === 'start' ? 'overview' : saved;
+  } else if (s.complete && store.section === 'start') store.section = 'overview';   // the first job just landed, or another org
+  emit();
+  return s;
+}
+function useSetup(api, { poll = 0 } = {}) {
+  const s = useStore();
+  useEffect(() => {
+    let off = false;
+    const tick = () => { if (!off) loadSetup(api).catch(() => {}); };
+    tick();
+    const t = poll ? setInterval(() => { if (!document.hidden) tick(); }, poll) : null;
+    return () => { off = true; if (t) clearInterval(t); };
+  }, [api, poll]);
+  return s;
+}
+
+const NAV_CSS = `
+@keyframes rn-slide-in { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+.rn-nav { animation: rn-slide-in .22s cubic-bezier(.2,.7,.2,1); }
+@media (prefers-reduced-motion: reduce) { .rn-nav { animation: none; } }
+.rn-nav-back { width: 100%; display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 16px; color: var(--color-zinc-100); font-size: 14px; font-weight: 500; }
+.rn-nav-back .arr { color: var(--color-zinc-500); transition: transform .15s, color .15s; display: inline-flex; }
+.rn-nav-back:hover .arr { color: var(--color-zinc-100); transform: translateX(-3px); }
+.rn-nav-live { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font: 500 10.5px var(--font-mono); color: var(--color-zinc-500); letter-spacing: .04em; }
+.rn-nav-live i { width: 6px; height: 6px; background: var(--color-zinc-600); }
+.rn-nav-live.on i { background: var(--color-brand-500); animation: rn-blink 1.6s ease-in-out infinite; }
+@keyframes rn-blink { 50% { opacity: .3; } }
+@media (prefers-reduced-motion: reduce) { .rn-nav-live.on i { animation: none; } }
+.rn-nav-grp { padding: 14px 16px 4px; font-size: 10px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-zinc-600); }
+.rn-nav-prog { margin-left: auto; font: 500 10.5px var(--font-mono); color: var(--color-zinc-500); }
+.rn-nav-soon { margin-left: auto; font-size: 9.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--color-zinc-600); }
+`;
+
+/** The sidebar while inside Runners: back arrow and live VMs, then the sections. */
+export function RunnersNav({ api, Ico, onBack }) {
+  const s = useSetup(api, { poll: 30_000 });
+  const setup = s.setup;
+  const cur = s.section;
+  const live = setup ? setup.busy + setup.starting : 0;
+  return h('div', { className: 'rn-nav' },
+    h('style', null, NAV_CSS),
+    h('button', { type: 'button', className: 'rn-nav-back', onClick: onBack, 'aria-label': 'Back to the main menu' },
+      h('span', { className: 'arr', 'aria-hidden': 'true' }, Ico.back()), 'Runners',
+      setup?.complete && h('span', { className: 'rn-nav-live' + (live ? ' on' : ''), title: `${setup.busy} running a job, ${setup.starting} starting or idle` },
+        h('i', { 'aria-hidden': 'true' }), live ? `${live} live` : 'idle')),
+    NAV.map(([grp, items]) => {
+      const shown = items.filter(([k]) => (k === 'start' ? !setup?.complete : k === 'overview' ? !!setup?.complete : true));
+      if (!shown.length) return null;
+      return h(React.Fragment, { key: grp || 'top' },
+        grp && h('div', { className: 'rn-nav-grp' }, grp),
+        shown.map(([k, label, icon, soon]) => h('button', {
+          key: k, type: 'button', onClick: () => goRunners(k), 'aria-current': cur === k ? 'page' : undefined,
+          style: cur === k ? { boxShadow: 'inset 2px 0 0 var(--color-brand-500)' } : undefined,
+          className: 'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 ' + (cur === k ? 'bg-brand-500/10 text-brand-400' : soon ? 'text-zinc-500 hover:text-zinc-300' : 'text-zinc-400 hover:text-zinc-100'),
+        },
+          h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico[icon]?.()),
+          h('span', { className: 'truncate' }, label),
+          k === 'start' && setup && h('span', { className: 'rn-nav-prog' }, `${setup.done}/4`),
+          soon && h('span', { className: 'rn-nav-soon' }, 'Soon'),
+        )));
+    }),
+  );
+}
+
 // ── the tab ────────────────────────────────────────────────────────────────
 
-const PAGES = [['runs', 'Runs'], ['live', 'Live'], ['labels', 'Labels'], ['repositories', 'Repositories'], ['performance', 'Performance']];
+const TITLES = {
+  start: ['Get started'], overview: ['Overview', 'The last 24 hours across every repository on Platinum.'],
+  runs: ['Runs'], live: ['Live', 'One fresh VM per job, deleted when the job ends.'], performance: ['Performance'],
+  repositories: ['Repositories'], machines: ['Machines', 'Every machine a job can ask for in runs-on.'],
+  migrate: ['Migrate', 'Change one line per job. Paste a workflow to convert it.'], usage: ['Usage', 'Job time on Platinum over the last 7 days, and what the same minutes cost on GitHub-hosted runners.'],
+  logs: ['Logs'], cache: ['Cache'],
+};
 
 export function RunnersTab({ api, me, ui }) {
-  const [page, setPage] = useState(() => {
-    if (typeof window === 'undefined') return 'runs';
-    try { const p = localStorage.getItem('pt.runners.page'); return PAGES.some(([k]) => k === p) ? p : 'runs'; } catch { return 'runs'; }
-  });
-  const go = (p) => { setPage(p); try { localStorage.setItem('pt.runners.page', p); } catch {} };
+  const s = useStore();
+  const page = s.section;
+  useSetup(api, { poll: page === 'start' ? 5000 : 30_000 });
   const [linked, setLinked] = useState(0);
-  useInstallCallback(api, ui, () => { go('repositories'); setLinked((n) => n + 1); });
+  useInstallCallback(api, ui, () => { goRunners(s.setup?.complete ? 'repositories' : 'start'); setLinked((n) => n + 1); loadSetup(api, { force: true }); });
   const canManage = me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin';
-  const props = { api, ui, canManage, linked };
-  return h('div', null,
-    h('style', null, CSS),
-    h('nav', { className: 'rn-tabs', 'aria-label': 'Runners' },
-      PAGES.map(([k, n]) => h('button', {
-        key: k, type: 'button', className: 'rn-tab' + (page === k ? ' on' : ''), 'aria-current': page === k ? 'page' : undefined, onClick: () => go(k),
-      }, n))),
+  const props = { api, ui, canManage, linked, me, setup: s.setup };
+  if (!page) return h('div', null, h('style', null, CSS), h(Table, { heads: [['']] }, ui.SkelRows([{ w: 200 }, { w: 80 }], 4)));
+  const [title, sub] = TITLES[page] || [page];
+  return h('div', { key: page, className: 'rn-fade' },
+    h('style', null, CSS + START_CSS + MORE_CSS),
+    page !== 'start' && h('div', { className: 'rn-head' }, h('h1', null, title), sub && h('p', null, sub)),
+    page === 'start' && h(StartPage, props),
+    page === 'overview' && h(OverviewPage, props),
     page === 'runs' && h(RunsPage, props),
     page === 'live' && h(LivePage, props),
-    page === 'labels' && h(LabelsPage, props),
+    page === 'machines' && h(LabelsPage, props),
     page === 'repositories' && h(ReposPage, props),
     page === 'performance' && h(PerformancePage, props),
+    page === 'migrate' && h(MigratePage, props),
+    page === 'usage' && h(UsagePage, props),
+    ['logs', 'cache'].includes(page) && h(SoonPage, { ui, page }),
+  );
+}
+
+// A rack of three VM slabs, the top one lit: the Runners piece in the
+// dashboard's voxel family (EaArt).
+const rackArt = (ui, maxH = 118) => {
+  const cells = [];
+  for (let l = 0; l < 3; l++) for (let x = 0; x < 3; x++) for (let y = 0; y < 2; y++) cells.push({ x, y, l, p: l === 2 ? 1 : 0 });
+  return ui.eaVoxelSvg ? ui.eaVoxelSvg(cells, maxH) : ui.EaArt?.layers?.();
+};
+
+function SoonPage({ ui, page }) {
+  const what = {
+    logs: ['Job logs are next', 'Every step of every job, streamed live while it runs.', ui.EaArt?.layers?.()],
+    cache: ['A cache next to your runners is next', 'actions/cache and Docker layers restored over the local network, so a warm job skips the download.', rackArt(ui)],
+  }[page];
+  return h('div', { className: 'frame py-14' }, h(ui.EmptyState, { art: what[2], title: what[0], hint: what[1] }));
+}
+
+// ── get started: the first-day flow ────────────────────────────────────────
+
+const START_CSS = `
+.rn-fade { animation: rn-fade .18s ease-out; }
+@keyframes rn-fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .rn-fade { animation: none; } }
+.rn-head { margin-bottom: 20px; }
+.rn-head h1 { font: 500 18px/1.3 var(--font-mono); color: var(--color-zinc-100); margin: 0; }
+.rn-head p { margin: 4px 0 0; color: var(--color-zinc-500); font-size: 13px; }
+.rn-start { max-width: 820px; display: flex; flex-direction: column; gap: 24px; }
+.rn-hero { display: flex; align-items: center; gap: 28px; }
+.rn-hero h1 { font: 500 22px/1.3 var(--font-mono); color: var(--color-zinc-100); margin: 0; }
+.rn-hero p { margin: 8px 0 0; color: var(--color-zinc-400); font-size: 13.5px; line-height: 1.55; max-width: 520px; }
+.rn-hero .art { flex: none; margin-left: auto; }
+@media (max-width: 860px) { .rn-hero .art { display: none; } }
+.rn-facts { display: flex; gap: 22px; margin-top: 14px; font-size: 12px; color: var(--color-zinc-500); flex-wrap: wrap; }
+.rn-facts b { color: var(--color-zinc-200); font: 500 13px var(--font-mono); margin-right: 6px; }
+.rn-steps { border: 1px solid var(--color-zinc-800); }
+.rn-step { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 0 14px; padding: 16px 18px; border-top: 1px solid var(--color-zinc-900); transition: background .2s; }
+.rn-step:first-child { border-top: 0; }
+.rn-step.on { background: color-mix(in srgb, var(--color-zinc-900) 45%, transparent); }
+.rn-dot { width: 24px; height: 24px; border: 1px solid var(--color-zinc-700); display: grid; place-items: center; font: 500 11px var(--font-mono); color: var(--color-zinc-500); }
+.rn-step.on .rn-dot { border-color: var(--color-zinc-200); color: var(--color-zinc-100); }
+.rn-step.done .rn-dot { border-color: var(--color-zinc-100); background: var(--color-zinc-100); color: var(--color-zinc-950); }
+.rn-step-t { display: flex; align-items: center; gap: 10px; min-height: 24px; font-size: 14px; color: var(--color-zinc-400); }
+.rn-step.on .rn-step-t { color: var(--color-zinc-100); }
+.rn-step.done .rn-step-t { color: var(--color-zinc-300); }
+.rn-step-t .rn-push { margin-left: auto; font: 12px var(--font-mono); color: var(--color-zinc-500); }
+.rn-step-b { grid-column: 2; margin-top: 12px; display: flex; flex-direction: column; gap: 12px; }
+.rn-gh { display: inline-flex; align-items: center; gap: 10px; height: 38px; padding: 0 16px; background: var(--color-zinc-100); color: var(--color-zinc-950); font-size: 13.5px; font-weight: 500; }
+.rn-gh:hover { background: #fff; } .rn-gh:disabled { opacity: .5; cursor: not-allowed; }
+.rn-mach { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 8px; }
+.rn-mc { border: 1px solid var(--color-zinc-800); padding: 10px 12px; text-align: left; display: flex; flex-direction: column; gap: 3px; transition: border-color .15s; }
+.rn-mc:hover { border-color: var(--color-zinc-600); }
+.rn-mc.sel { border-color: var(--color-zinc-100); box-shadow: inset 0 0 0 1px var(--color-zinc-100); }
+.rn-mc .top { display: flex; align-items: center; gap: 8px; color: var(--color-zinc-500); }
+.rn-mc .v { font: 500 15px var(--font-mono); color: var(--color-zinc-100); }
+.rn-mc .m { font-size: 11.5px; color: var(--color-zinc-500); font-variant-numeric: tabular-nums; }
+.rn-mc:disabled { opacity: .45; cursor: not-allowed; }
+.rn-yaml { position: relative; background: var(--color-zinc-950); border: 1px solid var(--color-zinc-800); padding: 12px 14px; font: 12.5px/1.65 var(--font-mono); color: var(--color-zinc-500); white-space: pre; overflow-x: auto; }
+.rn-yaml b { color: var(--color-zinc-100); font-weight: 500; }
+.rn-yaml .cp { position: absolute; top: 8px; right: 8px; }
+.rn-wait { display: flex; align-items: center; gap: 14px; font-size: 13px; color: var(--color-zinc-400); }
+.rn-radar { width: 10px; height: 10px; background: var(--color-brand-500); position: relative; flex: none; }
+.rn-radar::after { content: ""; position: absolute; inset: -6px; border: 1px solid var(--color-brand-500); animation: rn-ping 1.6s ease-out infinite; }
+@keyframes rn-ping { from { transform: scale(.5); opacity: 1; } to { transform: scale(1.7); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .rn-radar::after { animation: none; } }
+.rn-repo-row { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-top: 1px solid var(--color-zinc-900); font-size: 13px; color: var(--color-zinc-300); }
+.rn-repo-row:first-child { border-top: 0; }
+.rn-repo-row .ic { color: var(--color-zinc-500); display: inline-flex; }
+.rn-repo-row .rn-push { margin-left: auto; }
+`;
+
+function StartPage({ api, ui, canManage, setup }) {
+  const Ico = ui.Ico;
+  const [busy, setBusy] = useState('');
+  const [label, setLabel] = useState(() => { try { return localStorage.getItem('pt.runners.label') || 'platinum-4vcpu-ubuntu-2404'; } catch { return 'platinum-4vcpu-ubuntu-2404'; } });
+  const cat = useGet(api, '/v1/runners/labels');
+  if (!setup) return null;
+  const s1 = setup.connected, s2 = setup.reposOn > 0 || setup.firstJob, s3 = setup.copied, s4 = setup.firstJob;
+  const active = !s1 ? 1 : !s2 ? 2 : !s3 ? 3 : !s4 ? 4 : 0;
+  const connect = () => { setBusy('connect'); api.post('/v1/runners/installations/start').then((r) => { window.location.href = r.url; }).catch(() => setBusy('')); };
+  const toggle = (r) => { setBusy(r.full_name); api.patch(`/v1/runners/repos/${r.full_name}`, { enabled: !r.enabled }).then(() => loadSetup(api, { force: true })).catch(() => {}).finally(() => setBusy('')); };
+  const pick = (l) => { setLabel(l); try { localStorage.setItem('pt.runners.label', l); } catch {} };
+  const markCopied = () => { try { localStorage.setItem(copiedKey, '1'); } catch {} loadSetup(api, { force: true }); };
+  const labels = (cat.data?.labels || []).filter((l) => l.label.endsWith('-ubuntu-2404'));
+  const cheapest = labels[0];
+  const Step = (n, done, title, right, body) => h('div', { className: 'rn-step' + (done ? ' done' : active === n ? ' on' : '') },
+    h('div', { className: 'rn-dot' }, done ? Ico.check() : n),
+    h('div', { className: 'rn-step-t' }, title, right && h('span', { className: 'rn-push' }, right)),
+    active === n && body && h('div', { className: 'rn-step-b' }, body));
+  const accounts = setup.accounts.map((a) => a.account_login).join(', ');
+  const yaml = h('div', { className: 'rn-yaml' },
+    'jobs:\n  build:\n    ', h('b', null, 'runs-on: ' + label), '\n    steps:\n      - uses: actions/checkout@v4\n      - run: make test',
+    h('span', { className: 'cp', onClick: markCopied }, ui.CopyButton && h(ui.CopyButton, { value: 'runs-on: ' + label })));
+  return h('div', { className: 'rn-start' },
+    h('div', { className: 'rn-hero' },
+      h('div', null,
+        h('h1', null, 'Run your GitHub Actions on Platinum'),
+        h('p', null, 'Every job gets its own fresh VM that boots in seconds and is deleted when the job ends. Change one line in a workflow and it runs here.'),
+        h('div', { className: 'rn-facts' },
+          cheapest && h('span', null, h('b', null, `${Math.round((1 - cheapest.price_per_minute_usd / cheapest.hosted_price_per_minute_usd) * 100)}%`), 'less than GitHub-hosted'),
+          h('span', null, h('b', null, '4'), 'steps, about five minutes'))),
+      h('div', { className: 'art ea' }, rackArt(ui, 128))),
+    h('div', { className: 'rn-steps' },
+      Step(1, s1, h(React.Fragment, null, Ico.github(15), 'Connect GitHub'), s1 && accounts,
+        h(React.Fragment, null,
+          h('div', { className: 'rn-hint' }, 'Install the Platinum Runners app on your GitHub organization and choose which repositories it can see.'),
+          h('div', null, h('button', { type: 'button', className: 'rn-gh', disabled: !canManage || busy === 'connect', onClick: connect },
+            Ico.github(16), busy === 'connect' ? 'Opening GitHub…' : 'Connect GitHub')),
+          !canManage && h('div', { className: 'rn-hint' }, 'Only an owner or admin of this organization can connect GitHub. Ask one of them, or have them make you an admin.'))),
+      Step(2, s2, h(React.Fragment, null, Ico.repo(), 'Choose repositories'), s2 && !setup.firstJob && `${setup.reposOn} on`,
+        h(React.Fragment, null,
+          h('div', { className: 'rn-hint' }, 'Turn on the repositories whose jobs should run here. Everything else keeps running where it does today.'),
+          h('div', null, setup.repos.map((r) => h('div', { key: r.full_name, className: 'rn-repo-row' },
+            h('span', { className: 'ic' }, Ico.repo()), r.full_name, h('span', { className: 'rn-dim' }, r.private ? 'Private' : 'Public'),
+            h('span', { className: 'rn-push' }, h('button', { type: 'button', className: 'rn-switch', role: 'switch', 'aria-checked': r.enabled, 'aria-label': `Run ${r.full_name} on Platinum`, disabled: !canManage || busy === r.full_name, onClick: () => toggle(r) }))))))),
+      Step(3, s3, h(React.Fragment, null, Ico.cpu(), 'Point a workflow at Platinum'), s3 && !setup.firstJob && labelShort(label),
+        h(React.Fragment, null,
+          h('div', { className: 'rn-hint' }, 'Pick a machine and set it as runs-on in a job. Billed per second.'),
+          h('div', { className: 'rn-mach' }, labels.map((l) => h('button', {
+            key: l.label, type: 'button', className: 'rn-mc' + (label === l.label ? ' sel' : ''), onClick: () => pick(l.label),
+          }, h('span', { className: 'top' }, Ico.cpu(), h('span', { className: 'v' }, `${l.vcpu} vCPU`)),
+            h('span', { className: 'm' }, `${l.memory_gb} GB RAM`), h('span', { className: 'm' }, `$${l.price_per_minute_usd.toFixed(4)}/min`)))),
+          yaml,
+          h('div', { className: 'rn-row' },
+            h('button', { type: 'button', className: 'btn-primary', onClick: markCopied }, 'I added it'),
+            h('button', { type: 'button', className: 'btn-ghost', onClick: () => goRunners('migrate') }, 'Convert a whole workflow')))),
+      Step(4, s4, h(React.Fragment, null, Ico.activity(), 'Run your first job'), null,
+        h('div', { className: 'rn-wait' }, h('span', { className: 'rn-radar', 'aria-hidden': 'true' }),
+          'Waiting for a job. Push a commit to a turned-on repository and it shows up here within seconds.')),
+    ),
   );
 }
 
@@ -450,7 +722,12 @@ function LivePage({ api, ui }) {
   const live = all.filter((v) => LIVE.has(v.state)), past = all.filter((v) => !LIVE.has(v.state));
   const now = Date.now();
   const busy = live.filter((v) => v.state === 'busy').length;
+  const byState = (st) => live.filter((v) => v.state === st).length;
   return h('div', { className: 'rn-page' },
+    vms.data && live.length > 0 && h(Card, { title: 'Slots', meta: `${live.length} live VM${live.length === 1 ? '' : 's'}` },
+      h('div', { className: 'rn-slots' }, live.map((v) => h('i', { key: v.runner_name, className: 'rn-sq st-' + v.state, title: `${v.runner_name} · ${G[v.state]?.[1] || v.state} · ${labelShort(v.label)}` }))),
+      h('div', { className: 'rn-legend' }, [['busy', 'running a job'], ['booting', 'booting'], ['idle', 'idle'], ['reaping', 'stopping']].map(([st, t]) =>
+        h('span', { key: st }, h('i', { className: 'rn-sq st-' + st }), t, h('b', null, byState(st)))))),
     h('div', { className: 'rn-row' }, h('div', { className: 'rn-h2' }, 'Running now'),
       vms.data && h('span', { className: 'rn-hint' }, `${busy} running a job · ${live.length - busy} starting or idle`)),
     !vms.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 14 }, { w: 90 }, { w: 80 }, { w: 200 }, { w: 50, num: true }], 3))
@@ -612,5 +889,259 @@ function PerformancePage({ api, ui }) {
               td('rn-n ' + (w.change != null && w.change >= 0.2 ? 'b-stop' : 'rn-dim'), w.change == null ? '—' : (w.change >= 0.2 ? '↑ ' : '') + change(w.p50_ms, w.previous_p50_ms)),
               td('rn-n rn-hide-sm', w.runs ? Math.round((w.failed / w.runs) * 100) + '%' : '—')))),
     ),
+  );
+}
+
+// ── shared: job pages, prices, state colours ───────────────────────────────
+
+const MORE_CSS = `
+.rn-kpis { border: 1px solid var(--color-zinc-800); display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+.rn-kpi { padding: 14px 16px 13px; border-left: 1px solid var(--color-zinc-900); min-width: 0; }
+.rn-kpi:first-child { border-left: 0; }
+.rn-kpi .k { display: flex; align-items: center; gap: 7px; font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--color-zinc-500); }
+.rn-kpi .k svg { width: 13px; height: 13px; }
+.rn-kpi .v { font: 500 24px/1.25 var(--font-mono); font-variant-numeric: tabular-nums; margin-top: 6px; color: var(--color-zinc-100); }
+.rn-kpi .v.hi { color: var(--color-brand-400); }
+.rn-kpi .s { font-size: 11.5px; color: var(--color-zinc-500); margin-top: 2px; font-variant-numeric: tabular-nums; }
+@media (max-width: 860px) { .rn-kpi { border-left: 0; border-top: 1px solid var(--color-zinc-900); } .rn-kpi:first-child { border-top: 0; } }
+.rn-grid2 { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; }
+@media (max-width: 1100px) { .rn-grid2 { grid-template-columns: minmax(0, 1fr); } }
+.rn-card { border: 1px solid var(--color-zinc-800); min-width: 0; }
+.rn-card-h { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--color-zinc-900); }
+.rn-card-h .t { font: 500 11px var(--font-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--color-zinc-400); }
+.rn-card-h .m { margin-left: auto; font-size: 11.5px; color: var(--color-zinc-500); }
+.rn-card-b { padding: 14px; }
+.rn-wall { display: flex; flex-wrap: wrap; gap: 3px; }
+.rn-sq { width: 11px; height: 11px; display: block; transition: transform .1s; }
+.rn-sq:hover { transform: scale(1.5); position: relative; z-index: 1; }
+.st-ok { background: var(--rn-ok); } .st-fail { background: var(--rn-fail); } .st-running { background: var(--rn-run); animation: rn-blink 1.6s ease-in-out infinite; }
+.st-queued { background: transparent; box-shadow: inset 0 0 0 1px var(--rn-queue); } .st-cancelled { background: var(--color-zinc-700); }
+.st-busy { background: var(--rn-run); } .st-booting, .st-creating { background: transparent; box-shadow: inset 0 0 0 1px var(--rn-run); } .st-idle { background: var(--color-zinc-600); } .st-reaping { background: var(--color-zinc-800); }
+@keyframes rn-blink { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .st-running { animation: none; } }
+.rn-page, .rn-start { --rn-ok: var(--color-zinc-500); --rn-fail: #f87171; --rn-run: var(--color-brand-500); --rn-queue: #fbbf24; }
+.pt-light .rn-page, .pt-light .rn-start { --rn-fail: #dc2626; --rn-queue: #d97706; }
+.rn-legend { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 12px; font: 11px var(--font-mono); color: var(--color-zinc-500); }
+.rn-legend span { display: inline-flex; align-items: center; gap: 6px; } .rn-legend b { color: var(--color-zinc-300); font-weight: 500; }
+.rn-legend .rn-sq { width: 9px; height: 9px; }
+.rn-thru { display: flex; align-items: flex-end; gap: 3px; height: 132px; }
+.rn-thru > div { flex: 1; display: flex; flex-direction: column-reverse; min-width: 0; }
+.rn-thru i { display: block; } .rn-thru .ok { background: var(--color-zinc-400); } .rn-thru .fail { background: var(--rn-fail); } .rn-thru .oth { background: var(--rn-run); }
+.rn-thru > div:last-child .ok { background: var(--color-zinc-200); }
+.rn-axis { display: flex; justify-content: space-between; margin-top: 6px; font: 10px var(--font-mono); color: var(--color-zinc-600); }
+.rn-bars { display: flex; flex-direction: column; }
+.rn-bar-row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 2fr) 76px 76px; gap: 12px; align-items: center; padding: 8px 14px; border-top: 1px solid var(--color-zinc-900); font-size: 12.5px; }
+.rn-bar-row:first-child { border-top: 0; }
+.rn-bar-row .n { text-align: right; font-variant-numeric: tabular-nums; color: var(--color-zinc-300); }
+.rn-bar-row .n.dim { color: var(--color-zinc-500); }
+.rn-bar-row .track { height: 6px; background: var(--color-zinc-900); }
+.rn-bar-row .fill { height: 100%; background: var(--color-zinc-300); }
+.rn-mig { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+@media (max-width: 1100px) { .rn-mig { grid-template-columns: minmax(0, 1fr); } }
+.rn-code { width: 100%; min-height: 420px; resize: vertical; background: var(--color-zinc-950); border: 0; outline: 0; padding: 12px 14px; font: 12.5px/1.7 var(--font-mono); color: var(--color-zinc-300); white-space: pre; tab-size: 2; }
+.rn-diff { font: 12.5px/1.7 var(--font-mono); padding: 12px 0; min-height: 420px; overflow-x: auto; white-space: pre; }
+.rn-diff div { padding: 0 14px; color: var(--color-zinc-500); }
+.rn-diff .ch { background: color-mix(in srgb, var(--color-brand-500) 14%, transparent); color: var(--color-zinc-100); box-shadow: inset 2px 0 0 var(--color-brand-500); }
+.rn-diff .sk { background: color-mix(in srgb, #fbbf24 10%, transparent); color: var(--color-zinc-300); box-shadow: inset 2px 0 0 #fbbf24; }
+.rn-note { display: flex; gap: 10px; align-items: flex-start; font-size: 12.5px; color: var(--color-zinc-400); }
+.rn-note .ic { color: var(--color-zinc-500); display: inline-flex; margin-top: 1px; }
+.rn-slots { display: flex; flex-wrap: wrap; gap: 4px; }
+.rn-slots .rn-sq { width: 14px; height: 14px; }
+`;
+
+const STATE_NAME = { ok: 'succeeded', fail: 'failed', running: 'running', queued: 'queued', cancelled: 'cancelled' };
+
+/** GET `path` now and every `ms` while the tab is visible; the server adds things up, the page only draws them. */
+function usePoll(api, path, ms) {
+  const [s, set] = useState({ data: null, err: null });
+  useEffect(() => {
+    let off = false;
+    const load = () => api.get(path, { quiet: true }).then((data) => !off && set({ data, err: null })).catch((err) => !off && set((x) => ({ ...x, err })));
+    load();
+    const t = setInterval(() => { if (!document.hidden) load(); }, ms);
+    return () => { off = true; clearInterval(t); };
+  }, [api, path, ms]);
+  return s;
+}
+const usd = (n) => n == null ? '—' : '$' + (n >= 100 ? Math.round(n).toLocaleString('en-US') : n.toFixed(2));
+
+function Kpi({ ui, icon, k, v, s, hi }) {
+  return h('div', { className: 'rn-kpi' },
+    h('div', { className: 'k' }, icon && ui.Ico[icon]?.(), k),
+    h('div', { className: 'v' + (hi ? ' hi' : '') }, v ?? '—'),
+    s && h('div', { className: 's' }, s));
+}
+function Card({ title, meta, children, flush }) {
+  return h('section', { className: 'rn-card' },
+    h('div', { className: 'rn-card-h' }, h('span', { className: 't' }, title), meta && h('span', { className: 'm' }, meta)),
+    flush ? children : h('div', { className: 'rn-card-b' }, children));
+}
+
+// ── overview ───────────────────────────────────────────────────────────────
+
+const WALL = 200;   // one page of the jobs list: the wall and the recent table, never more
+
+function OverviewPage({ api, ui }) {
+  const o = usePoll(api, '/v1/runners/overview', 15_000);
+  const recent = usePoll(api, `/v1/runners/runs?view=jobs&range=1d&limit=${WALL}`, 15_000);
+  if (o.err) return h(Failed, { err: o.err });
+  const d = o.data, rows = recent.data?.rows || [];
+  const jobs = d?.jobs, total = jobs ? jobs.ok + jobs.fail + jobs.cancelled + jobs.running + jobs.queued : null;
+  const shown = rows.reduce((m, j) => { m[j.state] = (m[j.state] || 0) + 1; return m; }, {});
+  return h('div', { className: 'rn-page' },
+    h('div', { className: 'rn-kpis' },
+      h(Kpi, { ui, icon: 'rows', k: 'Jobs · 24h', v: d ? num(total) : null, s: jobs && `✓ ${num(jobs.ok)} ok · ✕ ${num(jobs.fail)} failed · ${num(jobs.running + jobs.queued)} in flight` }),
+      h(Kpi, { ui, icon: 'timer', k: 'Queue p50 · 24h', v: d ? dur(d.queue_p50_ms) : null, s: 'job queued → VM picked it up' }),
+      h(Kpi, { ui, icon: 'cpu', k: 'Median boot · 24h', v: d ? dur(d.boot_p50_ms) : null, s: 'VM requested → runner ready' }),
+      h(Kpi, { ui, icon: 'wallet', k: 'Saved vs GitHub · 7d', v: d ? usd(d.saved_7d.saved_usd) : null, hi: true, s: d && `${usd(d.saved_7d.cost_usd)} here, ${usd(d.saved_7d.hosted_usd)} hosted` })),
+    h('div', { className: 'rn-grid2' },
+      h(Card, { title: 'Fleet wall', meta: recent.data && `last ${rows.length} jobs · newest first` },
+        !recent.data ? h('div', { className: 'rn-hint' }, 'Loading…') : rows.length === 0 ? h('div', { className: 'rn-hint' }, 'No jobs in the last 24 hours.')
+          : h(React.Fragment, null,
+            h('div', { className: 'rn-wall', role: 'list' }, rows.map((j) => h('button', {
+              key: j.id, type: 'button', role: 'listitem', className: 'rn-sq st-' + j.state, onClick: () => goRunners('runs'),
+              title: `${short(j.repo)} · ${j.name} · ${STATE_NAME[j.state] || j.state} · ${dur(j.duration_ms)} · ${ago(j.created_at)}`,
+              'aria-label': `${j.repo} ${j.name} ${STATE_NAME[j.state] || j.state}`,
+            }))),
+            h('div', { className: 'rn-legend' }, ['ok', 'fail', 'running', 'queued', 'cancelled'].map((st) =>
+              h('span', { key: st }, h('i', { className: 'rn-sq st-' + st }), STATE_NAME[st], h('b', null, shown[st] || 0)))))),
+      h(Card, { title: 'Throughput · 24h', meta: d && `${num(total)} jobs` }, d ? h(Throughput, { hourly: d.hourly }) : h('div', { className: 'rn-hint' }, 'Loading…'))),
+    h(Card, { title: 'Recent jobs', flush: true, meta: h('button', { type: 'button', className: 'hover:text-zinc-200', onClick: () => goRunners('runs') }, 'All runs →') },
+      !recent.data ? null : h('table', { className: 'w-full data-table' },
+        h('thead', { className: 'text-zinc-500' }, h('tr', null, th('', ''), th('', 'Job'), th('rn-hide-sm', 'Repository'), th('rn-hide-md', 'Machine'), th('rn-hide-sm', 'Author'), th('text-right', 'Started'), th('text-right', 'Duration'))),
+        h('tbody', { className: 'divide-y divide-zinc-900' }, rows.slice(0, 10).map((j) => h('tr', { key: j.id },
+          td('', Glyph(j.state)),
+          td('rn-grow', h('span', { className: 'text-zinc-200' }, j.name), h('span', { className: 'rn-dim' }, ' · ' + j.workflow)),
+          td('rn-hide-sm', Tag(short(j.repo))), td('rn-hide-md', Tag(labelShort(j.label))),
+          td('rn-dim rn-hide-sm', j.actor || '—'), td('rn-n rn-dim', ago(j.created_at)),
+          td('rn-n', j.state === 'queued' ? '—' : dur(j.duration_ms))))))),
+  );
+}
+
+function Throughput({ hourly }) {
+  const max = Math.max(1, ...hourly.map((x) => x.ok + x.fail + x.other));
+  const total = hourly.reduce((s, x) => s + x.ok + x.fail + x.other, 0);
+  return h(React.Fragment, null,
+    h('div', { className: 'rn-thru', role: 'img', 'aria-label': `${total} jobs in 24 hours, at most ${max} in an hour` },
+      hourly.map((x) => h('div', { key: x.t, title: `${new Date(x.t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })} · ${x.ok} ok · ${x.fail} failed${x.other ? ` · ${x.other} other` : ''}` },
+        h('i', { className: 'ok', style: { height: (x.ok / max) * 132 } }),
+        h('i', { className: 'fail', style: { height: (x.fail / max) * 132 } }),
+        h('i', { className: 'oth', style: { height: (x.other / max) * 132 } })))),
+    h('div', { className: 'rn-axis' }, h('span', null, '−24h'), h('span', null, '−12h'), h('span', null, 'now')));
+}
+
+// ── usage ──────────────────────────────────────────────────────────────────
+
+function UsagePage({ api, ui }) {
+  const u = usePoll(api, '/v1/runners/usage?range=7d', 300_000);
+  if (u.err) return h(Failed, { err: u.err });
+  if (!u.data) return h('div', { className: 'rn-hint' }, 'Loading…');
+  const { total: c, buckets: days, by_repo, by_label } = u.data;
+  const maxDay = Math.max(1e-9, ...days.map((d) => d.hosted_usd));
+  const Breakdown = (title, rows, key, fmt) => {
+    const top = Math.max(1e-9, ...rows.map((r) => r.cost_usd));
+    return h(Card, { title, flush: true, meta: 'minutes · cost' },
+      h('div', { className: 'rn-bars' }, rows.map((r) => h('div', { key: r[key], className: 'rn-bar-row' },
+        h('span', { className: 'truncate text-zinc-300' }, fmt(r[key])),
+        h('span', { className: 'track' }, h('span', { className: 'fill', style: { display: 'block', width: `${(r.cost_usd / top) * 100}%` } })),
+        h('span', { className: 'n dim' }, num(r.minutes)),
+        h('span', { className: 'n' }, usd(r.cost_usd))))));
+  };
+  return h('div', { className: 'rn-page' },
+    h('div', { className: 'rn-kpis' },
+      h(Kpi, { ui, icon: 'timer', k: 'Job minutes · 7d', v: num(c.minutes), s: `${num(c.jobs)} jobs` }),
+      h(Kpi, { ui, icon: 'receipt', k: 'On Platinum', v: usd(c.cost_usd), s: 'per-second job time at list price' }),
+      h(Kpi, { ui, icon: 'github', k: 'Same minutes on GitHub', v: usd(c.hosted_usd), s: 'GitHub-hosted list price' }),
+      h(Kpi, { ui, icon: 'wallet', k: 'Saved', v: usd(c.saved_usd), hi: true, s: c.hosted_usd ? `${Math.round((c.saved_usd / c.hosted_usd) * 100)}% less` : null })),
+    h(Card, { title: 'By day', meta: h('span', { className: 'rn-legend', style: { margin: 0 } }, h('span', null, h('i', { className: 'rn-sq', style: { background: 'var(--color-zinc-300)' } }), 'Platinum'), h('span', null, h('i', { className: 'rn-sq', style: { background: 'var(--color-zinc-800)' } }), 'GitHub-hosted')) },
+      h('div', { className: 'rn-thru', style: { height: 150, gap: 14 } }, days.map((d) => h('div', { key: d.t, style: { flexDirection: 'row', alignItems: 'flex-end', gap: 3 }, title: `${new Date(d.t).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })} · ${usd(d.cost_usd)} here · ${usd(d.hosted_usd)} hosted` },
+        h('i', { style: { flex: 1, height: (d.cost_usd / maxDay) * 150, background: 'var(--color-zinc-300)' } }),
+        h('i', { style: { flex: 1, height: (d.hosted_usd / maxDay) * 150, background: 'var(--color-zinc-800)' } })))),
+      h('div', { className: 'rn-axis' }, days.map((d) => h('span', { key: d.t }, new Date(d.t).toLocaleDateString(undefined, { weekday: 'short' }))))),
+    h('div', { className: 'rn-grid2' },
+      Breakdown('By repository', by_repo, 'repo', short),
+      Breakdown('By machine', by_label, 'label', labelShort)),
+    h('div', { className: 'rn-note' }, h('span', { className: 'ic' }, ui.Ico.receipt()), 'An estimate from finished job time at the prices on Machines.'),
+  );
+}
+
+// ── migrate ────────────────────────────────────────────────────────────────
+
+const SAMPLE_WORKFLOW = `name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci && npm test
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - run: make build
+  e2e:
+    runs-on: ubuntu-latest-8-cores
+    steps:
+      - run: npm run e2e
+  arm:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - run: make build-arm
+  mac:
+    runs-on: macos-latest
+    steps:
+      - run: xcodebuild
+`;
+const SIZES = [2, 4, 8, 16, 32];
+const fit = (n) => SIZES.find((s) => s >= n) || 32;
+
+/** One runs-on value to its Platinum label, or why it stays. */
+export function convertRunsOn(v, vcpu) {
+  const m = /^vulcan-(.+)$/.exec(v);
+  if (m) return { to: 'platinum-' + m[1] };
+  if (/^platinum-/.test(v)) return { same: true };
+  if (/^(macos|windows)/.test(v)) return { why: `no ${v.startsWith('macos') ? 'macOS' : 'Windows'} runners on Platinum; it stays on GitHub` };
+  const cores = /^ubuntu-(?:latest|24\.04|22\.04)-(\d+)-cores?$/.exec(v);
+  if (cores) return { to: `platinum-${fit(Number(cores[1]))}vcpu-ubuntu-${v.includes('22.04') ? '2204' : '2404'}` };
+  const os = { 'ubuntu-latest': '2404', 'ubuntu-24.04': '2404', 'ubuntu-22.04': '2204', 'ubuntu-24.04-arm': '2404-arm', 'ubuntu-22.04-arm': '2204-arm' }[v];
+  if (os) return { to: `platinum-${vcpu}vcpu-ubuntu-${os}` };
+  if (v.startsWith('${{')) return { why: 'an expression; set the matrix value instead' };
+  return { why: 'not a GitHub-hosted label this page knows' };
+}
+export function convertWorkflow(yaml, vcpu) {
+  const changes = [], skipped = [];
+  const lines = yaml.split('\n').map((line, i) => {
+    const m = /^(\s*runs-on:\s*)(['"]?)([^'"\s#]+)\2(\s*(#.*)?)$/.exec(line);
+    if (!m) return line;
+    const r = convertRunsOn(m[3], vcpu);
+    if (r.to) { changes.push({ line: i, from: m[3], to: r.to }); return m[1] + m[2] + r.to + m[2] + m[4]; }
+    if (r.why) skipped.push({ line: i, value: m[3], why: r.why });
+    return line;
+  });
+  return { yaml: lines.join('\n'), changes, skipped };
+}
+
+function MigratePage({ ui, setup }) {
+  const [yaml, setYaml] = useState(SAMPLE_WORKFLOW);
+  const [vcpu, setVcpu] = useState(4);
+  const res = useMemo(() => convertWorkflow(yaml, vcpu), [yaml, vcpu]);
+  const changed = new Set(res.changes.map((c) => c.line)), skipped = new Map(res.skipped.map((s) => [s.line, s]));
+  const prompt = `In every workflow under .github/workflows, change runs-on from GitHub-hosted Ubuntu labels to Platinum runners: ubuntu-latest and ubuntu-24.04 become platinum-${vcpu}vcpu-ubuntu-2404, ubuntu-22.04 becomes platinum-${vcpu}vcpu-ubuntu-2204, ubuntu-*-arm becomes the matching -arm label, and ubuntu-latest-N-cores becomes platinum-Nvcpu-ubuntu-2404. Leave macOS and Windows jobs alone. Open one pull request.`;
+  return h('div', { className: 'rn-page' },
+    h('div', { className: 'rn-row' },
+      h('span', { className: 'rn-hint' }, 'Default machine'),
+      h(ui.Segmented, { ariaLabel: 'Default machine', value: String(vcpu), onChange: (v) => setVcpu(Number(v)), options: SIZES.map((s) => ({ key: String(s), label: `${s} vCPU` })) }),
+      h('span', { className: 'rn-hint rn-push' }, `${res.changes.length} job${res.changes.length === 1 ? '' : 's'} move · ${res.skipped.length} stay`)),
+    h('div', { className: 'rn-mig' },
+      h(Card, { title: 'Your workflow', flush: true, meta: 'paste .github/workflows/*.yml' },
+        h('textarea', { className: 'rn-code', value: yaml, spellCheck: false, onChange: (e) => setYaml(e.target.value), 'aria-label': 'Workflow YAML' })),
+      h(Card, { title: 'On Platinum', flush: true, meta: ui.CopyButton && h(ui.CopyButton, { value: res.yaml, label: 'copy yaml' }) },
+        h('div', { className: 'rn-diff' }, res.yaml.split('\n').map((l, i) => h('div', {
+          key: i, className: changed.has(i) ? 'ch' : skipped.has(i) ? 'sk' : '', title: skipped.get(i)?.why,
+        }, l || ' '))))),
+    res.skipped.length > 0 && h('div', { className: 'rn-note' }, h('span', { className: 'ic' }, ui.Ico.flag()),
+      h('div', null, res.skipped.map((s) => h('div', { key: s.line }, h('code', null, s.value), ' — ', s.why)))),
+    h(Card, { title: 'Or hand it to your coding agent', meta: ui.CopyButton && h(ui.CopyButton, { value: prompt, label: 'copy prompt' }) },
+      h('div', { className: 'text-[12.5px] text-zinc-400 leading-relaxed' }, prompt)),
   );
 }

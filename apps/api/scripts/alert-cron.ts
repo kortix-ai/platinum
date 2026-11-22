@@ -963,7 +963,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // "add a host NOW" about a fleet that is placing fine.
     //
     // Only the GENERAL pool: it is where ordinary creates can land. A host in a
-    // dedicated pool (Vulcan's 'fast') takes only creates that name that pool,
+    // dedicated pool (the CI runners' 'fast') takes only creates that name that pool,
     // so its headroom cannot absorb a general create; counting it would let a
     // packed dedicated host (more so with overcommit.ram_alloc_ratio_by_pool)
     // hide a general fleet that is refusing creates, and no page would fire.
@@ -1129,7 +1129,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           AND COALESCE(build_logs, '') !~ '\\[build failed\\] Containerfile refused( at line [0-9]+)?: [^\\n]*$'`],
     // A create that named a dedicated pool AND declined a fallback
     // (pool_fallback "none") is the caller's own choice, not a refusal of a
-    // customer: Kortix CI (VULCAN) probes its one-host `fast` pool that way and
+    // customer: Kortix CI probes its one-host `fast` pool that way and
     // retries on general. On 2026-10-30 those probes were 100 of 129 "refused
     // requests" while the fast host was drained, and the page read as an outage.
     ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events

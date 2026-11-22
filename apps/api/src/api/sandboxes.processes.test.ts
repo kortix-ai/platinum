@@ -318,6 +318,26 @@ test('signalling an exited process is a 409, not a 500', async () => {
   expect((await jsonOf(r)).code).toBe('process_not_running');
 });
 
+test('stdin to an exited process is a 409 process_not_running, not a 502 the edge replaces', async () => {
+  // procmgr.go returns the write error verbatim; an exited reader means EPIPE.
+  replies.procStdin = { ok: false, error: 'write |1: broken pipe', written: 0 };
+  const r = await req('POST', `/${ID}/processes/p_00112233445566aa/stdin`, { data: 'hi\n' });
+  expect(r.status).toBe(409);
+  const body = await jsonOf(r);
+  expect(body.code).toBe('process_not_running');
+  expect(body.written).toBe(0);
+  expect(String(body.message ?? body.error)).toContain('broken pipe');
+});
+
+test('a stdin write the process is not reading is a 409 stdin_not_read with the bytes written', async () => {
+  replies.procStdin = { ok: false, error: 'stdin write timed out after 10s: the process is not reading its input', written: 65536 };
+  const r = await req('POST', `/${ID}/processes/p_00112233445566aa/stdin`, { data: 'x'.repeat(70000) });
+  expect(r.status).toBe(409);
+  const body = await jsonOf(r);
+  expect(body.code).toBe('stdin_not_read');
+  expect(body.written).toBe(65536);
+});
+
 test('resize on a non-PTY process is a 409 that says why', async () => {
   replies.procResize = { ok: false, error: 'not a pty' };
   const r = await req('POST', `/${ID}/processes/p_00112233445566aa/resize`, { cols: 120, rows: 40 });

@@ -21,7 +21,7 @@ const TPL_CACHE_TTL_MS = 5000;
  * busy template, read on every lookup a create missed the cache with and used by
  * nothing on this path (~34 KB/s of billed PlanetScale egress, prod 2026-11-05,
  * [db.egress]). The spec is the same cost on the create itself: 119 KB for a
- * VULCAN runner template, whose cache miss took 75 ms at p50 against 17-29 ms for
+ * CI runner template, whose cache miss took 75 ms at p50 against 17-29 ms for
  * a template with no spec (prod 2026-11-06). Create needs it only to judge a
  * removed celld env name, which reads it for that one case.
  * getTableColumns for the same reason as SANDBOX_LIST_COLUMNS: a new column is

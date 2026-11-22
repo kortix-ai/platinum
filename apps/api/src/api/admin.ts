@@ -1756,7 +1756,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // below can't fire on real-CPU saturation, only on declared-vCPU.
     //
     // General-pool hosts only. A dedicated pool's host runs one tenant at its
-    // own limits (the `fast` host sits at ~95% CPU from VULCAN's CI runners all
+    // own limits (the `fast` host sits at ~95% CPU from the CI runners all
     // day) and says nothing about room for anyone else; its own bars still
     // show it under the pool's tab.
     const fleetHosts = hosts.filter(h => !h.pool || h.pool === GENERAL_POOL);

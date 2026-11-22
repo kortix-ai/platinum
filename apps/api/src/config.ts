@@ -2652,7 +2652,7 @@ export function orgMayUseRegion(orgId: string | null | undefined, region: string
  *  limits.org_overrides[orgId].pools, e.g. {"pools":["fast"]}.
  *
  *  Same opt-in posture as regions. A dedicated pool exists to be reserved for
- *  the caller it was bought for (Vulcan's CI runners on the fast hosts); if any
+ *  the caller it was bought for (the CI runners on the fast hosts); if any
  *  org could name it, the first customer to guess "fast" would take the
  *  capacity the pool exists to keep free. Absent or malformed = no grant. */
 export function grantedPoolsFrom(map: unknown, orgId: string | null | undefined): string[] {

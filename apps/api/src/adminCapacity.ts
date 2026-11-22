@@ -51,7 +51,7 @@ export function allocationHeadroom<H extends Host>(hosts: H[], ramRatio: number 
  *
  * `last_5_min_opted_out` counts the refusals whose caller pinned a dedicated
  * pool with pool_fallback 'none': that pool was full and the caller declined
- * the general fleet. It is not a fleet shortage. VULCAN (Kortix's CI runners)
+ * the general fleet. It is not a fleet shortage. Kortix's CI-runner org
  * does this on purpose, asking `fast` for 4 vCPU first and retrying 2 vCPU on
  * general ~0.3 s later, which put hundreds of these a day under the same
  * amber banner as a real outage. */

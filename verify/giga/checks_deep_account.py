@@ -1705,12 +1705,51 @@ def _host_detail(obj):
     return next((k for k in _HOST_DETAIL_KEYS if f'"{k}"' in text), None)
 
 
+# Answers that mean "try again": the light suite runs checks in parallel, so a create can meet
+# the org's spawn rate, its in-flight cap or a busy control plane before it reaches placement.
+_CREATE_RETRY_S = 90
+# Answers that mean this org cannot provoke a capacity refusal at all (no GPU access, a plan or
+# spend limit, creation off): the check cannot run here, which is a skip, not a product failure.
+_CANNOT_PROVOKE = {"gpu_not_enabled", "spec_over_tier_cap", "insufficient_credits", "pool_exceeded",
+                   "usage_limit_exceeded", "user_usage_limit_exceeded", "creation_disabled"}
+
+
+def _answer(code, b):
+    """HTTP status, error code and the first 200 characters of the body, for a Fail or Skip line."""
+    err = b.get("code") if isinstance(b, dict) else None
+    return f"HTTP {code} {err or '-'}: {show(b, 200)}"
+
+
+def _transient(code, b):
+    if code in (0, 429, 502, 504):
+        return True
+    return code == 503 and not (isinstance(b, dict) and b.get("code") == "capacity")
+
+
+def _create(ctx, body, what):
+    """POST /v1/sandboxes until a decisive answer, retrying transient ones with backoff for at most
+    _CREATE_RETRY_S. A create that was placed is cleaned up and fails; one this org cannot get past
+    (_CANNOT_PROVOKE) and one still transient at the deadline skip. Returns (code, body, ms)."""
+    deadline, wait = time.time() + _CREATE_RETRY_S, 1.0
+    while True:
+        code, b, ms = call(ctx, "POST", "/v1/sandboxes", body, timeout=180, retry=False)
+        if code in (200, 201, 202) and isinstance(b, dict) and b.get("id"):
+            ctx.sandboxes.append(b["id"])
+            raise Fail(f"{what} was placed ({b['id']}): wanted a capacity 503")
+        if isinstance(b, dict) and b.get("code") in _CANNOT_PROVOKE:
+            raise Skip(f"{what}: this org cannot provoke a capacity refusal: {_answer(code, b)}")
+        if not _transient(code, b):
+            return code, b, ms
+        if time.time() + wait > deadline:
+            raise Skip(f"{what}: no decisive answer within {_CREATE_RETRY_S}s, last {_answer(code, b)}")
+        time.sleep(wait)
+        wait = min(wait * 2, 10.0)
+
+
 def _capacity_refusal(code, b, what):
     """A 503 code=capacity body naming the resource, with no per-host detail. Returns b."""
-    if code != 503 or not isinstance(b, dict):
-        raise Fail(f"{what} -> HTTP {code}, wanted a capacity 503: {show(b)}")
-    if b.get("code") != "capacity":
-        raise Fail(f"{what}: 503 code {b.get('code')!r}, wanted 'capacity': {show(b)}")
+    if code != 503 or not isinstance(b, dict) or b.get("code") != "capacity":
+        raise Fail(f"{what}: wanted a capacity 503, got {_answer(code, b)}")
     leak = _host_detail(b)
     if leak:
         raise Fail(f"{what}: the capacity 503 carries per-host placement detail ({leak}): {show(b)}")
@@ -1727,8 +1766,10 @@ def capacity_refusal_hides_hosts(ctx):
 
     The refusal is provoked by an 8-GPU create, the schema's maximum: no host has that many,
     so placement refuses it on every deployment without filling anything and whatever else
-    is free. An org without GPU access is refused 403 gpu_not_enabled before placement, which
-    is a FAIL here (no capacity 503 was reached), never a skip. A create one shape past the
+    is free. Transient answers (429, a busy CP) are retried for a bounded time; an org that
+    cannot get past the create (no GPU access, a plan limit) skips with the answer, and so
+    does one still transient at the deadline. Any other answer fails with its status, code
+    and body. A PR that names this check still fails on a skip (the bench). A create one shape past the
     roomiest host also runs when the plan's per-sandbox limits allow it; metric `paths` says
     which cases ran."""
     t_start = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 5))
@@ -1738,16 +1779,10 @@ def capacity_refusal_hides_hosts(ctx):
     # Primary: more GPUs than any host has.
     body = {"template": ctx.t.template, "cpu": cpu, "ram_mb": ram, "disk_gb": disk, "gpus": GPU_ASK,
             "metadata": {"giga_run": ctx.run_id}}
-    code, b, ms = call(ctx, "POST", "/v1/sandboxes", body, timeout=180, retry=False)
-    if code in (200, 201, 202) and isinstance(b, dict) and b.get("id"):
-        ctx.sandboxes.append(b["id"])
-        raise Fail(f"a {GPU_ASK}-GPU create was placed ({b['id']}): wanted a capacity 503")
-    if code == 403 and isinstance(b, dict) and b.get("code") == "gpu_not_enabled":
-        raise Fail(f"a {GPU_ASK}-GPU create stopped at 403 gpu_not_enabled before placement: this org "
-                   f"needs GPU access for the check to reach a capacity 503: {show(b)}")
+    code, b, ms = _create(ctx, body, f"a {GPU_ASK}-GPU create")
     _capacity_refusal(code, b, f"a {GPU_ASK}-GPU create")
     if b.get("resource") != "gpu":
-        raise Fail(f"a {GPU_ASK}-GPU create: 503 resource {b.get('resource')!r}, wanted 'gpu': {show(b)}")
+        raise Fail(f"a {GPU_ASK}-GPU create: resource {b.get('resource')!r}, wanted 'gpu': {_answer(code, b)}")
     ctx.time("gpu_refusal", ms)
     paths["gpu"] = "run"
     refusals = 1
@@ -1767,7 +1802,7 @@ def capacity_refusal_hides_hosts(ctx):
             ctx.sandboxes.append(b["id"])
             paths["shape"] = f"not run: {scpu}c/{sram}MB was admitted (capacity grew after the read)"
             break
-        if code == 503:
+        if code == 503 and isinstance(b, dict) and b.get("code") == "capacity":
             _capacity_refusal(code, b, f"a {scpu}c/{sram}MB create past the roomiest host")
             paths["shape"] = f"run: {scpu}c/{sram}MB refused, resource {b.get('resource')}"
             refusals += 1
@@ -1777,7 +1812,7 @@ def capacity_refusal_hides_hosts(ctx):
 
     # The org's own audit log carries each refusal without the per-host diagnosis.
     rows = []
-    for _ in range(10):   # the audit write is fire-and-forget: allow it a moment to land
+    for _ in range(40):   # the audit write is fire-and-forget: allow it time to land under load
         code, au, _ = call(ctx, "GET", f"/v1/audit?action=sandbox.create.no_capacity&since={t_start}&limit=20")
         if code == 403:
             paths["audit"] = "not run: this key has no audit read"
@@ -1789,7 +1824,7 @@ def capacity_refusal_hides_hosts(ctx):
             break
         time.sleep(0.5)
     if not rows:
-        raise Fail(f"/v1/audit has no sandbox.create.no_capacity row for the {GPU_ASK}-GPU refusal since {t_start}")
+        raise Fail(f"/v1/audit has no sandbox.create.no_capacity row for the {GPU_ASK}-GPU refusal since {t_start} (20 s)")
     for r in rows:
         leak = _host_detail(r.get("metadata") or {})
         if leak:

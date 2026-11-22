@@ -1380,7 +1380,7 @@ function departingColumns(volumeId: string, opts: { subdir?: string; among?: Dep
  * had not is listed as departing, and the caller waits and reads the row
  * again. prepareOne read the two one after the other, the row only so that it
  * came after the check: two round trips in every create with a mount (prod
- * 2026-11-03, pm_departing p50 51 ms on VULCAN's, 53 ms on Kortix's).
+ * 2026-11-03, pm_departing p50 51 ms on the CI runners', 53 ms on Kortix's).
  * The row is the live one of this org with this id (resolveVolume's filter);
  * null when there is none (deleted since): the caller then takes the old path.
  */
