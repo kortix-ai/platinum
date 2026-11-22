@@ -393,7 +393,8 @@ async function detach(r: LiveRow): Promise<{ ok: true } | { ok: false; code: str
 
 /** Insert a mount row for `s` and send its attach, in `tx`. Shared: a node share; block: the device at the head. */
 async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 'block', prepared?: any): Promise<string | null> {
-  const [sbx] = await tx.select().from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1).for('update');
+  const [sbx] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt })
+    .from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1).for('update');
   if (!sbx || sbx.deletedAt || sbx.state !== 'running' || sbx.hostId !== s.hostId) return null; // stopped or moved: its next boot mounts the volume
   const base = {
     id: newMountId(), volumeId: vol.id, orgId: vol.orgId, sandboxId: s.sandboxId, hostId: s.hostId, mountPath: s.mountPath,

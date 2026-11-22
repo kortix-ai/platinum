@@ -2830,7 +2830,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
   .post('/vol/drive-to-shared/:id/stop', async (c) => {
     const ok = (await import('../vol/driveToShared')).stopDriveBatch(c.req.param('id'));
-    return ok ? c.json({ stopping: true }) : c.json({ error: 'no such running run', code: 'not_found' }, 404);
+    if (!ok) return c.json({ error: 'no such running run', code: 'not_found' }, 404);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.drive_to_shared.stop', resourceType: 'volume', resourceId: c.req.param('id'),
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok', metadata: { run_id: c.req.param('id'), actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ stopping: true });
   })
 
   .get('/vol/legacy', async (c) => {
