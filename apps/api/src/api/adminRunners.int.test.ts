@@ -13,6 +13,8 @@ import { _resetAnalyticsCache } from '../analyticsCache';
 import { resetRunnerTokens } from '../runners/github';
 import { onRunnerJobQueued, type QueuedJob } from '../runners/wake';
 import { adminRunnersRoute } from './adminRunners';
+import { pricePerMinute } from '../runners/labels';
+import { quotedPrices } from '../billingFinalize';
 
 const pg = intPg();
 const tag = randomUUID().slice(0, 8);
@@ -160,7 +162,8 @@ dbTest('orgs.json: usage per org over the range', async () => {
     org_name: `radmin A ${tag}`, installations: 1, repos: 2, repos_enabled: 1, live_vms: 2, jobs: 4, failed: 1,
     job_minutes: 10, vcpu_minutes: 40, spawn_failures: 1, refusals: 1,
   });
-  expect(a.list_usd).toBe(0.03);   // 40 vCPU-minutes at the list price, to the cent
+  // 10 job minutes on 4 vCPU at the catalog price: what billing charges a sandbox of that size.
+  expect(a.list_usd).toBe(Math.round(10 * pricePerMinute(4, quotedPrices()) * 100) / 100);
   // 20 + 12 minutes of live VMs, and the finished one's 30.
   expect(a.vm_minutes).toBeGreaterThan(61);
   expect(a.vm_minutes).toBeLessThan(63);

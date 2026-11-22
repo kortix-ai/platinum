@@ -13,7 +13,8 @@ import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { adminReadDb } from '../adminReadDb';
 import { PERFORMANCE_RANGES, type Range } from './insights';
-import { PRICE_PER_MIN, parseLabel } from './labels';
+import { parseLabel, pricePerMinute } from './labels';
+import { quotedPrices } from '../billingFinalize';
 import { newlyQueued, recordJob, type GhJob } from './jobs';
 import { runnerJobs, runnerRepos, runnerVms } from './schema';
 import { LIVE_STATES, isPendingId } from './vm';
@@ -205,11 +206,12 @@ export async function adminRunnersOrgs(range: Range, now = Date.now()) {
       GROUP BY 1, 2`),
   ]);
   const spend = new Map<string, { minutes: number; vcpu_minutes: number; cost_usd: number }>();
+  const prices = quotedPrices();   // the catalog's price: what billing charges a sandbox of that size
   for (const r of labels) {
     const minutes = Number(r.ms) / MIN, l = parseLabel(r.label);
     const s = spend.get(r.org_id) ?? { minutes: 0, vcpu_minutes: 0, cost_usd: 0 };
     s.minutes += minutes;
-    if (l) { s.vcpu_minutes += minutes * l.vcpu; s.cost_usd += minutes * PRICE_PER_MIN[l.vcpu]; }
+    if (l) { s.vcpu_minutes += minutes * l.vcpu; s.cost_usd += minutes * pricePerMinute(l.vcpu, prices); }
     spend.set(r.org_id, s);
   }
   const out = orgs.map((o) => {
