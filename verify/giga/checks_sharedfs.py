@@ -407,3 +407,35 @@ def throughput(ctx):
         ctx.metric("shared_create_1w_per_s", _num(ctx, w, f(CREATE, w=1, per=1000)))
         ctx.metric("shared_create_16w_per_s", _num(ctx, w, f(CREATE, w=16, per=125)))
     _run(ctx, body)
+
+
+@check("volume.shared.format2_files_round_trip", "volume", cost="light")
+def format2_files_round_trip(ctx):
+    """A shared volume stores file contents in volume format 2, in its org's store beside the block
+    volumes' (hosts/sharedfs/internal/metad/orgstore.go): files of 1 byte, one chunk and several
+    chunks (with a tail and a zero run) written through the files API read back byte for byte, and
+    the same bytes written to a block volume of the org read back the same."""
+    from checks_deep_volumes import get, put
+    import hashlib, os
+    vols = Vols(ctx)
+    try:
+        v = _volume(ctx, vols, "f2")
+        name, blk = vols.make("f2blk", type="block")
+        big = os.urandom((2 << 20) + 300_000) + bytes(200_000) + os.urandom(150_000)
+        files = {"/one.bin": b"x", "/chunk.bin": os.urandom(1 << 20), "/big/multi.bin": big}
+        for p, data in files.items():
+            code, b, _ = put(ctx, v, p, data, mkdirs="true")
+            if code not in (200, 201):
+                raise Fail(f"shared PUT {p} -> {code}: {str(b)[:160]}")
+        code, b, _ = put(ctx, blk.get("id") or name, "/multi.bin", big)
+        if code not in (200, 201):
+            raise Fail(f"block PUT -> {code}: {str(b)[:160]}")
+        for p, data in files.items():
+            code, body, _ = get(ctx, v, p)
+            if code != 200 or hashlib.sha256(body).digest() != hashlib.sha256(data).digest():
+                raise Fail(f"shared GET {p} -> {code}, {len(body or b'')} bytes, not the {len(data)} written")
+        code, body, _ = get(ctx, blk.get("id") or name, "/multi.bin")
+        if code != 200 or body != big:
+            raise Fail(f"block GET -> {code}, {len(body or b'')} bytes")
+    finally:
+        vols.cleanup()

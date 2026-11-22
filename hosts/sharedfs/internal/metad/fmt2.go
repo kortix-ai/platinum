@@ -48,15 +48,12 @@ const (
 	kLoose   = "chunks"
 )
 
-// packTarget: raw bytes of new pieces per pack, about one chunk. Any pack
-// size is format 2 (the block writers cut theirs at volfmt.PackTarget, 8
-// MiB, for a commit's throughput); a shared volume's ack waits on its pack
-// PUT (-durability s3) and its cold reads on GETs of it, and on the rig's
-// store 8 MiB packs measured -37% sequential write, -72% cold sequential
-// read and -70% durable small-file creates against the old 1 MiB objects,
-// where 1 MiB packs are at or above them (evidence/3685-*.json). A pack
-// this size is read whole as fast as a loose chunk was.
-const packTarget = 1 << 20
+// packTarget: raw bytes of new pieces per pack: the block writers' pack
+// size (volfmt.PackTarget, as volimg's), so a 1 GiB write is about 128
+// pack PUTs, and small files written together share a pack. A pack is cut
+// at whatever a batch holds: with -durability s3 a batch fills for at most
+// batchFillAck, so an ack never waits for a pack to fill.
+const packTarget = volfmt.PackTarget
 
 // batchBytes: stored bytes of queued chunks one upload batch takes (its
 // metadata transactions are per batch, its packs per packTarget).

@@ -23,7 +23,7 @@ import (
 
 const (
 	frameCacheMax = 256 << 20
-	wholePackMax  = 4 << 20   // a pack whose frames end within this may be read whole; a bigger one is read by ranges (frames coalesced, as volimg reads)
+	wholePackMax  = 12 << 20  // a pack whose frames end within this may be read whole (a full pack: volfmt.PackTarget and its last frame)
 	wholeMin      = 128 << 10 // ... when the read needs at least this much of it
 )
 
@@ -36,6 +36,7 @@ type frameFlight struct {
 type readAhead struct {
 	mu      sync.Mutex
 	flights map[frameID]*frameFlight
+	whole   map[volfmt.SHA]chan struct{} // whole-pack GETs in flight: one per pack
 
 	wholeGets, extraFrames atomic.Int64
 	// rangeGets: GETs of part of a pack; readPacks: the packs each chunk
@@ -115,6 +116,40 @@ func (s *ChunkStore) fetchFrames(refs []volfmt.ChunkRef) {
 }
 
 func (s *ChunkStore) fetchWhole(pk volfmt.SHA, rs []volfmt.ChunkRef) {
+	// one GET of a pack however many readers want its frames: a reader of
+	// a pack already being fetched waits for it and takes its frames from
+	// the cache (by ranges, for any the cache did not keep)
+	ra := &s.ra
+	ra.mu.Lock()
+	if ra.whole == nil {
+		ra.whole = map[volfmt.SHA]chan struct{}{}
+	}
+	if ch := ra.whole[pk]; ch != nil {
+		ra.mu.Unlock()
+		<-ch
+		var miss []volfmt.ChunkRef
+		for _, r := range rs {
+			id := frameID{r.Pack, r.Off}
+			if b := s.frames.get(id); b != nil {
+				s.landFrame(id, b, nil)
+			} else {
+				miss = append(miss, r)
+			}
+		}
+		if len(miss) > 0 {
+			s.fetchRanges(miss)
+		}
+		return
+	}
+	ch := make(chan struct{})
+	ra.whole[pk] = ch
+	ra.mu.Unlock()
+	defer func() {
+		ra.mu.Lock()
+		delete(ra.whole, pk)
+		ra.mu.Unlock()
+		close(ch)
+	}()
 	body, err := s.packRange(pk.String(), -1, wholePackMax+(1<<20))
 	if err == nil {
 		s.packGets.Add(1)

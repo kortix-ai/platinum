@@ -17,7 +17,7 @@ import (
 // Concurrent fetches of one chunk from S3 share one fetch (fetchOnce).
 
 const (
-	fileAhead      = 32      // chunks fetched ahead of a sequential reader
+	fileAhead      = 64      // chunks fetched ahead of a sequential reader (8 packs of volfmt.PackTarget)
 	fileAheadWidth = 32      // read-ahead fetches in flight, process-wide
 	fileSeqSlack   = 8       // a read at most this many chunks past the last is sequential
 	fileSeqMax     = 1 << 21 // chunk positions remembered (dropped whole when full)
