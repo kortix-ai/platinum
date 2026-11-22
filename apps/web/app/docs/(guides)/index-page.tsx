@@ -77,7 +77,7 @@ export function DocsIndex() {
         <h1 className="pt-index-title">The sandbox cloud for AI agents.</h1>
         <p className="pt-index-lede">
           Give an agent its own microVM: own kernel, own disk, hardware-isolated. Boot one in
-          milliseconds, run any code, and keep the state between calls. From the SDK, API, or CLI.
+          under a second, run any code, and keep the state between calls. From the SDK, API, or CLI.
         </p>
       </header>
 
