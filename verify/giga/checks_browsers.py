@@ -804,11 +804,33 @@ def _create_running(ctx):
     return made["id"], sid, made.get("cdp_url") or ""
 
 
-def _one_pid(ctx, sid, which):
-    pids = ctx.exec(sid, _PIDS[which])[0].split()
-    if len(pids) != 1:
-        raise Fail(f"want one {which} process in the guest, found {pids}")
-    return pids[0]
+def _one_pid(ctx, sid, which, wait_s=30):
+    """The one process of that kind; a server that just restarted gets wait_s to settle on one."""
+    end = clock() + wait_s
+    while True:
+        pids = ctx.exec(sid, _PIDS[which], check_rc=False)[0].split()
+        if len(pids) == 1:
+            return pids[0]
+        if clock() > end:
+            raise Fail(f"want one {which} process in the guest, found {pids}")
+        time.sleep(2)
+
+
+# What the guest shows about the watch, for a failure: its restart lines, the server and browser
+# process states (T = stopped), and how many supervisor shells run.
+_STUCK_LOOK = ("echo watch=$(cat /var/log/pt-app.log.1 /var/log/pt-app.log 2>/dev/null | grep -c 'restarting the browser server'); "
+               "echo exits=$(cat /var/log/pt-app.log.1 /var/log/pt-app.log 2>/dev/null | grep -c 'browser server exited'); "
+               "for d in /proc/[0-9]*; do l=$(tr '\\0' ' ' <$d/cmdline 2>/dev/null); c=$(cat $d/comm 2>/dev/null); "
+               "case \"$c:$l\" in node:node\\ ./api/build/index.js*) echo relay=${d#/proc/}:$(awk '{print $3}' $d/stat);; "
+               "chromium:*--type=*) ;; chromium:*) echo chromium=${d#/proc/}:$(awk '{print $3}' $d/stat);; "
+               "sh:*restarting*) echo sh=${d#/proc/};; esac; done; true")
+
+
+def _stuck_look(ctx, sid):
+    """A compact "watch=N exits=N relay=pid:S chromium=pid:S sh=K" (no spaces in values)."""
+    out = ctx.exec(sid, _STUCK_LOOK, check_rc=False, timeout_ms=20000)[0].split()
+    sh = sum(1 for w in out if w.startswith("sh="))
+    return ",".join([w for w in out if not w.startswith("sh=")] + [f"sh={sh}"])
 
 
 def _wait_back(ctx, bid, sid, which, old_pid, bound_s):
@@ -827,7 +849,7 @@ def _wait_back(ctx, bid, sid, which, old_pid, bound_s):
                 return clock() - t0, seen
         if clock() - t0 > bound_s:
             raise Fail(f"the browser did not come back within {bound_s} s after its {which} stopped "
-                       f"answering (statuses {seen})")
+                       f"answering (statuses {seen}; guest {_stuck_look(ctx, sid)})")
         time.sleep(2)
 
 
@@ -841,12 +863,16 @@ def browsers_recovers_when_stuck(ctx):
 
 
 def _recovers_when_stuck(ctx):
+    step = "create"
     bid, sid, _ = _create_watched(ctx)
     try:
         for which in ("relay", "chromium"):
+            step = f"{which}_find"
             pid = _one_pid(ctx, sid, which)
             ctx.exec(sid, f"kill -STOP {pid}")
+            step = f"{which}_back"
             took, seen = _wait_back(ctx, bid, sid, which, pid, STUCK_BACK_S)
+            step = f"{which}_cdp"
             ctx.time(f"back_after_{which}_stopped", took * 1000)
             ctx.metric(f"unresponsive_seen_{which}", "unresponsive" in seen)
             code, c, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"ttl_seconds": 300})
@@ -855,6 +881,15 @@ def _recovers_when_stuck(ctx):
                 raise Fail(f"cdp-url after the {which} restart -> {code}: {str(c)[:160]}")
             if _resolves(url) and "Chrome" not in _cdp_version(url):
                 raise Fail(f"CDP does not answer through the URL after the {which} restart")
+        step = None
+    except Fail as e:
+        # The lane publishes metrics, not the failure text: the step and what the guest showed.
+        ctx.metric("failed", step)
+        ctx.metric("failed_detail", re.sub(r"\s+", "_", str(e))[:240])
+        if step and step != "create":
+            with contextlib.suppress(Fail, OSError):
+                ctx.metric("failed_guest", _stuck_look(ctx, sid))
+        raise
     finally:
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:
