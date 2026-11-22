@@ -193,7 +193,8 @@ dbTest('resync: a job GitHub finished is settled; one still queued wakes the con
     const q = await call('admin', 'POST', `/runners/jobs/${orgA}/1003/resync`);
     expect(q.status).toBe(200);
     expect(q.body).toMatchObject({ before: 'queued', after: 'queued', woke: true });
-    expect(woken).toEqual([{ orgId: orgA, repo: 'acme/api', label: LABEL, jobId: 1003 }]);
+    expect(woken).toHaveLength(1);
+    expect(woken[0]).toMatchObject({ orgId: orgA, repo: 'acme/api', label: LABEL, jobId: 1003 });
 
     ghJobs.set(1003, { id: 1003, ...base, status: 'completed', conclusion: 'cancelled', completed_at: new Date().toISOString() });
     const done = await call('admin', 'POST', `/runners/jobs/${orgA}/1003/resync`);

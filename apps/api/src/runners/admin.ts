@@ -269,6 +269,8 @@ export async function resyncRunnerJob(orgId: string, jobId: number) {
   const change = await db.transaction((tx) => recordJob(tx, { orgId, fullName: job.repo }, gh, 'poll'));
   if (!change) throw new AdminRunnerError(409, 'not_a_runner_job', 'GitHub no longer lists a runner label for this job');
   const woke = change.status === 'queued';
-  if (woke) wakeRunners({ orgId, repo: job.repo, label: change.label, jobId });
+  // Built apart from the call: the controller's wake also takes the status.
+  const wake = { orgId, repo: job.repo, label: change.label, jobId, status: change.status };
+  if (woke) wakeRunners(wake);
   return { ok: true as const, job_id: String(jobId), before: job.status, after: change.status, github_status: gh.status, newly_queued: newlyQueued(change), woke };
 }
