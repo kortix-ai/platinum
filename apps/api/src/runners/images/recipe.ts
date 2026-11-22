@@ -374,7 +374,10 @@ export function recipe(image: string): Recipe {
     'du -sh /home/runner/.cache/ms-playwright',
   );
   run(
-    `cd /tmp && ${asRunnerHome} COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g ${T.packageManagers.join(' ')}`,
+    // One at a time, each tried twice: all at once, a slow resolver runs one
+    // of the downloads out of time.
+    'cd /tmp',
+    ...T.packageManagers.map((pm) => `{ ${asRunnerHome} COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g ${pm} || ${asRunnerHome} COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g ${pm}; }`),
     ...T.packageManagers.map((pm) => `${asRunnerHome} COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack ${pm} --version`),
     // Without it a project with no packageManager gets corepack's own default, as without the warm cache.
     'rm -f /home/runner/.cache/node/corepack/lastKnownGood.json',
