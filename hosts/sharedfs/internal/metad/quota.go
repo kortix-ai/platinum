@@ -185,15 +185,27 @@ func (v *Volume) quotaGrant(cid string, used, want int64) (*wire2.Resp, int, err
 	// answered from a read. Every mount asks every quotaProbe, and as an
 	// update each ask was a commit through the volume's write queue (idle
 	// mounts' probes alone filled it near 8,000 sessions on one volume).
-	if none, err := v.srv.kv.Read(func(tx Tx) (any, error) {
+	//
+	// The quota is read here, not in the grant's transaction: its key is
+	// outside the volume's keys (another partition of a partitioned store,
+	// kv_pg.go partOf), and a transaction across two partitions first
+	// fails on the second and retries with both locked. A grant made
+	// against a quota changed meanwhile is off by that change for at most
+	// its TTL, as every grant already out is.
+	rd, err := v.srv.kv.Read(func(tx Tx) (any, error) {
 		qF, hF := tx.Get(quotaKey(v.srv.cfg.Prefix, v.name)), tx.Get(v.k.qhold(cid))
-		return leInt(must(qF)) <= 0 && must(hF) == nil, nil
-	}); err == nil && none.(bool) {
+		return [2]int64{leInt(must(qF)), int64(len(must(hF)))}, nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	max, held := rd.([2]int64)[0], rd.([2]int64)[1] > 0
+	if max <= 0 && !held {
 		v.q.max.Store(0)
 		v.q.at.Store(time.Now().UnixNano())
 		return &wire2.Resp{Quota: &wire2.Quota{}}, 0, nil
 	}
-	req := &grantReq{cid: cid, used: used, want: want, done: make(chan struct{})}
+	req := &grantReq{cid: cid, used: used, want: want, max: max, done: make(chan struct{})}
 	q := &v.q
 	q.gmu.Lock()
 	q.gq = append(q.gq, req)
@@ -210,6 +222,7 @@ func (v *Volume) quotaGrant(cid string, used, want int64) (*wire2.Resp, int, err
 type grantReq struct {
 	cid        string
 	used, want int64
+	max        int64 // the volume's quota, as read for this ask
 
 	resp *wire2.Resp
 	n    int
@@ -260,7 +273,7 @@ func (v *Volume) grantRun(batch []*grantReq) {
 	r, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
 		out := make([]*wire2.Resp, len(batch))
 		now := time.Now().UnixNano()
-		max := leInt(must(tx.Get(quotaKey(v.srv.cfg.Prefix, v.name))))
+		max := batch[len(batch)-1].max // the latest read
 		if max <= 0 {
 			for i, r := range batch {
 				if must(tx.SnapGet(v.k.qhold(r.cid))) != nil {

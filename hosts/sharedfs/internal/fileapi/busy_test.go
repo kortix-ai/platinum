@@ -113,7 +113,7 @@ func TestBusyVolumeFailsFast(t *testing.T) {
 	busy(x, time.Since(t0), "put")
 	// the hot volume's writer is still opening: another volume writes
 	t0 = time.Now()
-	if x := gr.put("cold", "/b.txt", []byte("b"), nil); x.status != 200 {
+	if x := gr.put("cold", "/b.txt", []byte("b"), nil); x.status != 201 {
 		t.Fatalf("put of another volume: %d %s", x.status, x.body)
 	}
 	if d := time.Since(t0); d > 5*time.Second {

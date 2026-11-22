@@ -16,10 +16,19 @@ import (
 
 // Many clients ask for grants of one volume at once and consume all they
 // are given: the volume's growth never passes the quota, they fill it, and
-// no grant ever retried in the store (a volume's grants on one metad run
-// one transaction at a time). With SFS_PG the store is real PostgreSQL,
-// where two grants in flight at once conflicted and retried.
+// with grants alone in the store none retried (a volume's grants on one
+// metad run one transaction at a time; with SFS_PG, real PostgreSQL, two in
+// flight at once conflicted). publish: each client also publishes what it
+// consumed (the volume's bytes and its applied growth, as a mutation's
+// statAdd), so later grants count it as used, not outstanding; the
+// commit/xid PostgreSQL modes may retry a grant against a publish.
 func TestQuotaGrantsConcurrent(t *testing.T) {
+	for _, publish := range []bool{false, true} {
+		t.Run(fmt.Sprintf("publish=%v", publish), func(t *testing.T) { grantsConcurrent(t, publish) })
+	}
+}
+
+func grantsConcurrent(t *testing.T, publish bool) {
 	e := newEnv(t, nil)
 	e.dial("gv", "A", false, "")
 	v, _, err := e.s.volume("gv", false)
@@ -60,15 +69,15 @@ func TestQuotaGrantsConcurrent(t *testing.T) {
 				if d > want {
 					generous.Add(1)
 				}
-				// consume it all and publish it: the volume's bytes and
-				// this client's applied growth, as a mutation's statAdd
-				if _, _, _, err := e.kv.Update(func(tx Tx) (any, error) {
-					tx.Add(v.k.stat("bytes"), d)
-					tx.Add(v.k.qapplied(cid), d)
-					return nil, nil
-				}); err != nil {
-					t.Errorf("%s: apply: %v", cid, err)
-					return
+				if publish {
+					if _, _, _, err := e.kv.Update(func(tx Tx) (any, error) {
+						tx.Add(v.k.stat("bytes"), d)
+						tx.Add(v.k.qapplied(cid), d)
+						return nil, nil
+					}); err != nil {
+						t.Errorf("%s: publish: %v", cid, err)
+						return
+					}
 				}
 				used += d
 				if c := consumed.Add(d); c > q {
@@ -82,7 +91,7 @@ func TestQuotaGrantsConcurrent(t *testing.T) {
 	if c := consumed.Load(); c != q {
 		t.Fatalf("consumed %d, want the quota %d (every grant consumed, the last ones exact)", c, q)
 	}
-	if n := retries.Load(); n != 0 {
+	if n := retries.Load(); n != 0 && (!publish || pgGroup || os.Getenv("SFS_PG") == "") {
 		t.Fatalf("%d grant transactions retried in the store", n)
 	}
 	if generous.Load() == 0 {
