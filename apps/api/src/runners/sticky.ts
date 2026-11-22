@@ -1,0 +1,276 @@
+// Runners: sticky disks. A repository's runner VMs get a disk that persists
+// between jobs (node_modules, build caches, Docker's data root): a volume per
+// (org, repository, key), mounted at MOUNT_PATH before the VM boots.
+//
+// No job ever writes the disk itself. Each runner VM mounts its own fork of
+// the disk's current version (a lease), so two jobs of one repository at once
+// never share a writable copy, and neither can corrupt the version the next
+// job starts from. Once the VM is gone and its fork is no longer mounted, the
+// sweep (settleSticky) decides:
+//
+//   promote  the fork becomes the disk's next version when its job succeeded,
+//            the job is of the disk's own repository, the job may write the
+//            cache (trusted), and no job that finished later was promoted
+//            already: the last writer wins, by job completion time, whole.
+//            Copies never merge, so a version is always exactly what one
+//            successful job left.
+//   discard  anything else: a failed or cancelled job, a job of another
+//            repository, an untrusted one, one older than the version.
+//
+// The replaced version is discarded too. Every volume a disk owns is one
+// lease's, so the lease row is also how a volume is deleted: state
+// `discarding`, retried until the volume layer confirms (a delete is refused
+// while a mount still holds the volume).
+//
+// The volumes are ordinary volumes of the org (vol/service.ts): made with the
+// type a new volume gets, forked the way the volume API forks, counted against
+// the org's volume limits. Every lookup is by (org, id), so a lease can only
+// ever name a volume of its own org, and a disk of one org is never mounted by
+// another's VM.
+//
+// Nothing about a sticky disk may fail a job: leaseFor answers null on any
+// failure and the VM boots without a disk; the mount it returns is optional.
+//
+// The controller (runners/controller.ts) calls leaseFor before the sandbox
+// create and puts `volumes` in the create body, bindLease once the sandbox
+// exists, dropLease when the create failed for good, and settleSticky once a
+// pass per org.
+
+import { and, desc, eq, inArray, lt, sql } from 'drizzle-orm';
+import { ulid } from 'ulid';
+import { db } from '../db/client';
+import type { AuthCtx } from '../auth';
+import { runnerJobs, runnerRepos, runnerRuns, runnerStickyDisks, runnerStickyLeases, runnerVms } from './schema';
+
+/** Where a runner VM finds its sticky disk. Volumes refuse mounts under /var. */
+export const MOUNT_PATH = '/mnt/sticky';
+/** The one key a repository's runners use: the VM boots before it knows its job, so the disk is chosen by repository. */
+export const DEFAULT_KEY = 'default';
+/** Forks alive at once per org (leases forking or leased): each is a volume against the org's limits. */
+export const MAX_OPEN_LEASES = 20;
+/** A fork still being made, or a lease no VM ever ended, this long after it began is given up. */
+export const LEASE_STALE_MS = 15 * 60_000;
+/** Discards tried per org per sweep. */
+const DISCARD_BATCH = 50;
+
+/** Events whose jobs may run code the repository's maintainers did not merge. */
+const UNTRUSTED_EVENTS = new Set(['pull_request', 'pull_request_target', 'pull_request_review', 'pull_request_review_comment']);
+
+export type LeaseState = 'forking' | 'leased' | 'current' | 'discarding' | 'discarded';
+
+/** The volume calls a sticky disk needs, each scoped to one org. runners/stickyVolumes.ts is the real one. */
+export interface StickyVolumes {
+  /** A new empty volume named `name`. */
+  create(orgId: string, name: string): Promise<{ id: string }>;
+  /** A new volume named `name` from the head of `sourceId`, which must be the org's. */
+  fork(orgId: string, sourceId: string, name: string): Promise<{ id: string }>;
+  /** Delete the org's volume (by id or name): 'gone' once it is (or never was), 'busy' while a mount still holds it. */
+  remove(orgId: string, idOrName: string): Promise<'gone' | 'busy'>;
+  /** Whether a mount still holds the org's volume (its VM's last writes not saved yet). */
+  mounted(orgId: string, id: string): Promise<boolean>;
+}
+
+/** The volume name a lease's fork has, known before the fork exists so one that outlives its caller is still found. */
+export const leaseVolumeName = (leaseId: string) => `runner-sticky-${leaseId.toLowerCase().replace(/^rsl_/, '')}`;
+
+const now = () => new Date();
+
+async function setLease(id: string, orgId: string, set: Partial<typeof runnerStickyLeases.$inferInsert>, from?: LeaseState[]) {
+  const rows = await db.update(runnerStickyLeases).set({ ...set, updatedAt: now() })
+    .where(and(eq(runnerStickyLeases.id, id), eq(runnerStickyLeases.orgId, orgId), from ? inArray(runnerStickyLeases.state, from) : undefined))
+    .returning({ id: runnerStickyLeases.id });
+  return rows.length > 0;
+}
+
+export type Lease = {
+  leaseId: string; volumeId: string; mountPath: string;
+  /** For the sandbox create body: an optional mount, so a disk that cannot mount never fails the create. */
+  volumes: Record<string, { volume: string; required: false }>;
+};
+
+/**
+ * A fork of the repository's sticky disk for the runner VM `runnerName`, or
+ * null when the repository has no sticky disk or the fork cannot be made now.
+ * Never throws.
+ */
+export async function leaseFor(orgId: string, repo: string, runnerName: string, vols: StickyVolumes, key = DEFAULT_KEY): Promise<Lease | null> {
+  let leaseId: string | null = null;
+  try {
+    const [r] = await db.select({ fullName: runnerRepos.fullName }).from(runnerRepos).where(and(
+      eq(runnerRepos.orgId, orgId), eq(runnerRepos.fullName, repo), eq(runnerRepos.enabled, true), eq(runnerRepos.stickyDisk, true),
+    )).limit(1);
+    if (!r) return null;
+    const [{ open }] = await db.select({ open: sql<number>`count(*)::int` }).from(runnerStickyLeases)
+      .where(and(eq(runnerStickyLeases.orgId, orgId), inArray(runnerStickyLeases.state, ['forking', 'leased'])));
+    if (Number(open) >= MAX_OPEN_LEASES) {
+      console.warn(`[runners] sticky disk: ${repo} boots without one, the org has ${open} job copies open`);
+      return null;
+    }
+    const [disk] = await db.insert(runnerStickyDisks).values({ id: `rsd_${ulid()}`, orgId, repo: r.fullName, key })
+      .onConflictDoUpdate({ target: [runnerStickyDisks.orgId, runnerStickyDisks.repo, runnerStickyDisks.key], set: { lastUsedAt: now() } })
+      .returning();
+    leaseId = `rsl_${ulid()}`;
+    await db.insert(runnerStickyLeases).values({
+      id: leaseId, orgId, diskId: disk!.id, repo: r.fullName, key, baseGeneration: disk!.generation, runnerName, state: 'forking',
+    });
+    const name = leaseVolumeName(leaseId);
+    const vol = disk!.volumeId ? await vols.fork(orgId, disk!.volumeId, name) : await vols.create(orgId, name);
+    if (!await setLease(leaseId, orgId, { volumeId: vol.id, state: 'leased' }, ['forking'])) {
+      // Given up on while the fork was being made (a sweep past LEASE_STALE_MS): it is the sweep's to delete.
+      return null;
+    }
+    return { leaseId, volumeId: vol.id, mountPath: MOUNT_PATH, volumes: { [MOUNT_PATH]: { volume: vol.id, required: false } } };
+  } catch (e: any) {
+    console.warn(`[runners] sticky disk for ${repo}: ${e?.message ?? e}; the VM boots without one`);
+    if (leaseId) await setLease(leaseId, orgId, { state: 'discarding', reason: `fork failed: ${String(e?.message ?? e).slice(0, 200)}` }, ['forking']).catch(() => {});
+    return null;
+  }
+}
+
+/** The sandbox the lease's fork is mounted in. */
+export async function bindLease(orgId: string, leaseId: string, sandboxId: string): Promise<void> {
+  await setLease(leaseId, orgId, { sandboxId }, ['leased']);
+}
+
+/** The VM never got the fork (its create failed for good): delete it now rather than at the stale timeout. */
+export async function dropLease(orgId: string, leaseId: string, reason: string): Promise<void> {
+  await setLease(leaseId, orgId, { state: 'discarding', reason: reason.slice(0, 300) }, ['forking', 'leased']);
+}
+
+type JobFacts = { repo: string; conclusion: string | null; completedAt: Date | null; event: string | null; repoPrivate: boolean | null };
+
+/** Why a finished job's copy may not become the disk's next version, or null when it may. Pure. */
+export function refusal(lease: { repo: string }, job: JobFacts | null): string | null {
+  if (!job) return 'no job ran on the VM';
+  if (job.conclusion !== 'success') return `the job ended ${job.conclusion ?? 'without a conclusion'}`;
+  if (job.repo.toLowerCase() !== lease.repo.toLowerCase()) return `the VM ran a job of ${job.repo}, not ${lease.repo}`;
+  // A pull request may run a fork's code: on a public repository it never
+  // writes the cache the default branch builds from. A private repository's
+  // forks cannot run its workflows by default.
+  if (job.repoPrivate !== true && job.event && UNTRUSTED_EVENTS.has(job.event)) return `a ${job.event} job of a public repository`;
+  if (job.repoPrivate !== true && !job.event) return 'the job\'s event is unknown and the repository is public';
+  return null;
+}
+
+/** Whether a copy from a job that finished at `finishedAt` may replace a version committed by a job that finished at `committedAt`. Pure. */
+export const newerThan = (finishedAt: Date | null, committedAt: Date | null) =>
+  committedAt === null || (finishedAt !== null && finishedAt.getTime() >= committedAt.getTime());
+
+/** Make the lease's fork the disk's current version, if it is still newer. The replaced version is discarded. */
+async function promote(orgId: string, leaseId: string, diskId: string, finishedAt: Date | null): Promise<string | null> {
+  return db.transaction(async (tx: any) => {
+    const [disk] = await tx.select().from(runnerStickyDisks)
+      .where(and(eq(runnerStickyDisks.id, diskId), eq(runnerStickyDisks.orgId, orgId))).limit(1).for('update');
+    if (!disk) return 'the disk was deleted';
+    if (!newerThan(finishedAt, disk.committedAt)) return 'a job that finished later was kept';
+    const [lease] = await tx.select().from(runnerStickyLeases)
+      .where(and(eq(runnerStickyLeases.id, leaseId), eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.state, 'leased'))).limit(1).for('update');
+    if (!lease?.volumeId) return 'the copy is gone';
+    const t = now();
+    await tx.update(runnerStickyLeases).set({ state: 'discarding', reason: `replaced by ${leaseId}`, updatedAt: t })
+      .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.diskId, diskId), eq(runnerStickyLeases.state, 'current')));
+    await tx.update(runnerStickyLeases).set({ state: 'current', reason: null, updatedAt: t }).where(eq(runnerStickyLeases.id, leaseId));
+    await tx.update(runnerStickyDisks).set({ volumeId: lease.volumeId, generation: disk.generation + 1, committedAt: finishedAt ?? t })
+      .where(eq(runnerStickyDisks.id, diskId));
+    return null;
+  });
+}
+
+/**
+ * One org's sweep: decide every lease whose VM is gone, give up stale ones,
+ * and delete what is discarding. Each step is safe to repeat.
+ */
+export async function settleSticky(orgId: string, vols: StickyVolumes, at = Date.now()): Promise<{ promoted: number; discarded: number }> {
+  let promoted = 0, discarded = 0;
+  const stale = new Date(at - LEASE_STALE_MS);
+  // A fork never finished (its caller died): whatever landed is deleted by name.
+  await db.update(runnerStickyLeases).set({ state: 'discarding', reason: 'the fork never finished', updatedAt: now() })
+    .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.state, 'forking'), lt(runnerStickyLeases.createdAt, stale)));
+
+  const open = await db.select({ lease: runnerStickyLeases, vm: { state: runnerVms.state, jobId: runnerVms.jobId } })
+    .from(runnerStickyLeases)
+    .leftJoin(runnerVms, and(eq(runnerVms.orgId, runnerStickyLeases.orgId), eq(runnerVms.runnerName, runnerStickyLeases.runnerName)))
+    .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.state, 'leased')));
+  for (const { lease, vm } of open) {
+    if (!vm) {
+      if (lease.createdAt < stale) await setLease(lease.id, orgId, { state: 'discarding', reason: 'no runner VM has this copy' }, ['leased']);
+      continue;
+    }
+    if (vm.state !== 'done' && vm.state !== 'failed') continue;
+    // Its VM is deleted; the mount may still be saving its last writes.
+    if (lease.volumeId && await vols.mounted(orgId, lease.volumeId)) continue;
+    let job: JobFacts | null = null;
+    if (vm.jobId !== null) {
+      const [j] = await db.select({
+        repo: runnerJobs.repo, conclusion: runnerJobs.conclusion, completedAt: runnerJobs.completedAt,
+        event: runnerRuns.event, repoPrivate: runnerRepos.private,
+      }).from(runnerJobs)
+        .leftJoin(runnerRuns, and(eq(runnerRuns.orgId, runnerJobs.orgId), eq(runnerRuns.id, runnerJobs.runId)))
+        .leftJoin(runnerRepos, and(eq(runnerRepos.orgId, runnerJobs.orgId), eq(runnerRepos.fullName, runnerJobs.repo)))
+        .where(and(eq(runnerJobs.orgId, orgId), eq(runnerJobs.id, vm.jobId))).limit(1);
+      job = j ?? null;
+    }
+    await setLease(lease.id, orgId, { jobId: vm.jobId, conclusion: job?.conclusion ?? null }, ['leased']);
+    let why = refusal(lease, job);
+    if (!why && !lease.diskId) why = 'the disk was deleted';
+    if (!why) why = await promote(orgId, lease.id, lease.diskId!, job!.completedAt);
+    if (why) await setLease(lease.id, orgId, { state: 'discarding', reason: why }, ['leased']);
+    else promoted++;
+  }
+
+  const trash = await db.select().from(runnerStickyLeases)
+    .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.state, 'discarding')))
+    .orderBy(runnerStickyLeases.updatedAt).limit(DISCARD_BATCH);
+  for (const l of trash) {
+    try {
+      const r = await vols.remove(orgId, l.volumeId ?? leaseVolumeName(l.id));
+      if (r === 'gone') { await setLease(l.id, orgId, { state: 'discarded' }, ['discarding']); discarded++; }
+      else await setLease(l.id, orgId, { attempts: l.attempts + 1 }, ['discarding']);
+    } catch (e: any) {
+      await setLease(l.id, orgId, { attempts: l.attempts + 1 }, ['discarding']).catch(() => {});
+      console.warn(`[runners] sticky copy ${l.id}: delete failed: ${e?.message ?? e}`);
+    }
+  }
+  return { promoted, discarded };
+}
+
+// ── what the dashboard reads and does ─────────────────────────────────────
+
+const iso = (d: Date | null) => d?.toISOString() ?? null;
+
+/** The org's sticky disks and its most recent job copies. */
+export async function stickyView(auth: AuthCtx) {
+  const [disks, leases] = await Promise.all([
+    db.select().from(runnerStickyDisks).where(eq(runnerStickyDisks.orgId, auth.orgId)).orderBy(desc(runnerStickyDisks.lastUsedAt)),
+    db.select().from(runnerStickyLeases).where(eq(runnerStickyLeases.orgId, auth.orgId)).orderBy(desc(runnerStickyLeases.createdAt)).limit(50),
+  ]);
+  return {
+    mount_path: MOUNT_PATH,
+    disks: disks.map((d) => ({
+      id: d.id, repo: d.repo, key: d.key, volume_id: d.volumeId, generation: d.generation,
+      committed_at: iso(d.committedAt), last_used_at: d.lastUsedAt.toISOString(), created_at: d.createdAt.toISOString(),
+    })),
+    copies: leases.map((l) => ({
+      id: l.id, disk_id: l.diskId, repo: l.repo, key: l.key, volume_id: l.volumeId, runner_name: l.runnerName, sandbox_id: l.sandboxId,
+      job_id: l.jobId, conclusion: l.conclusion, state: l.state, reason: l.reason, base_generation: l.baseGeneration,
+      created_at: l.createdAt.toISOString(), updated_at: l.updatedAt.toISOString(),
+    })),
+  };
+}
+
+/**
+ * Delete one of the org's sticky disks: the next job starts cold. Its current
+ * version is discarded by the sweep; copies still mounted are discarded when
+ * their VM ends (their disk is gone). False when the org has no such disk.
+ */
+export async function deleteDisk(orgId: string, diskId: string): Promise<boolean> {
+  return db.transaction(async (tx: any) => {
+    const [d] = await tx.select({ id: runnerStickyDisks.id }).from(runnerStickyDisks)
+      .where(and(eq(runnerStickyDisks.id, diskId), eq(runnerStickyDisks.orgId, orgId))).limit(1).for('update');
+    if (!d) return false;
+    await tx.update(runnerStickyLeases).set({ state: 'discarding', reason: 'the disk was deleted', updatedAt: now() })
+      .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.diskId, diskId), eq(runnerStickyLeases.state, 'current')));
+    await tx.delete(runnerStickyDisks).where(and(eq(runnerStickyDisks.id, diskId), eq(runnerStickyDisks.orgId, orgId)));
+    return true;
+  });
+}

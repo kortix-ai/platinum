@@ -45,3 +45,15 @@ test('the readiness probe is a CDP WebSocket through the port clients use, and p
   expect(cdpProbeOk({ exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/156.0.8078.79"}\n' })).toBe(true);
   expect(cdpProbeOk({ exit_code: 1, stdout: '' })).toBe(false);
 });
+
+test('the supervisor watches CDP on the port clients use and kills a server that stops answering', () => {
+  // The watch's program as node gets it once sh has removed the double quotes.
+  const watch = STEEL_SUPERVISOR.match(/node -e "([^"]*)"/);
+  expect(watch).not.toBeNull();
+  const js = watch![1];
+  expect(js).toContain(`new WebSocket('ws://127.0.0.1:${STEEL_PORT}/')`);
+  expect(js).toContain("method:'Browser.getVersion'");
+  expect(js).toContain('setTimeout(()=>fin(),5000)');
+  expect(() => new Function(js)).not.toThrow();
+  expect(STEEL_SUPERVISOR).toContain('kill -9 $s');
+});

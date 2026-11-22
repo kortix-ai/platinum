@@ -82,5 +82,26 @@ class BrowsersOn(unittest.TestCase):
         self.assertTrue(state["on"])
 
 
+class CreatePhases(unittest.TestCase):
+    # A cold create measured on prod 2026-11-21: row 0.42 s after the call, guest kernel
+    # 0.18 s after the row, 201 5.18 s after the kernel.
+    def test_cold_create_splits_into_boot_and_startup(self):
+        row = c._iso_s("2026-11-21T11:00:00.420Z")
+        ph = c.create_phases(sent=row - 0.42, answered=row + 0.18 + 5.18, row_created=row,
+                             guest_now=row + 0.18 + 6.0, guest_uptime=6.0)
+        self.assertFalse(ph["warm"])
+        self.assertAlmostEqual(ph["to_sandbox_row"], 420, delta=1)
+        self.assertAlmostEqual(ph["sandbox_row_to_guest_boot"], 180, delta=1)
+        self.assertAlmostEqual(ph["guest_boot_to_answer"], 5180, delta=1)
+
+    def test_restored_guest_is_older_than_its_row(self):
+        row = 1_795_000_000.0
+        ph = c.create_phases(sent=row - 0.4, answered=row + 1.2, row_created=row,
+                             guest_now=row + 2.0, guest_uptime=900.0)
+        self.assertTrue(ph["warm"])
+        self.assertNotIn("guest_boot_to_answer", ph)
+        self.assertAlmostEqual(ph["sandbox_row_to_answer"], 1200, delta=1)
+
+
 if __name__ == "__main__":
     unittest.main()

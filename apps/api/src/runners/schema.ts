@@ -11,7 +11,7 @@
 // Re-exported from db/schema.ts so drizzle-kit and the migrator see it.
 
 import {
-  pgTable, text, bigint, boolean, integer, timestamp, index, primaryKey, foreignKey,
+  pgTable, text, bigint, boolean, integer, timestamp, index, uniqueIndex, primaryKey, foreignKey,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
@@ -55,6 +55,10 @@ export const runnerRepos = pgTable('runner_repos', {
   installationId: big('installation_id'),
   enabled: boolean('enabled').notNull().default(false),
   addedAt: ts('added_at').defaultNow().notNull(),
+  // Its runner VMs mount the repository's sticky disk (runners/sticky.ts).
+  stickyDisk: boolean('sticky_disk').notNull().default(false),
+  // Minutes a runner VM is kept after a failed job, for a debug shell; 0 is off (runners/debugShell.ts).
+  debugHoldMinutes: integer('debug_hold_minutes').notNull().default(0),
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.fullName], name: 'runner_repos_pkey' }),
   // Named: the generated name runs past Postgres's 63 characters.
@@ -148,6 +152,8 @@ export const runnerVms = pgTable('runner_vms', {
   readyAt: ts('ready_at'),
   busyAt: ts('busy_at'),
   heldAt: ts('held_at'),
+  // A debug hold keeps the VM until then; a release sets it to now (runners/debugShell.ts).
+  holdUntil: ts('hold_until'),
   finishedAt: ts('finished_at'),
   reason: text('reason'),
   // What asked for it ('webhook', 'poll', 'warm', ...).
@@ -192,4 +198,87 @@ export const runnerSpawnFailures = pgTable('runner_spawn_failures', {
   jobId: big('job_id'),
 }, (t) => ({
   orgFailed: index('runner_spawn_failures_org_failed_idx').on(t.orgId, t.failedAt.desc()),
+}));
+
+/**
+ * A sticky disk: a volume per (org, repository, key) that persists between
+ * jobs (runners/sticky.ts). volume_id is the current version. No job ever
+ * mounts it: each job mounts its own fork (a lease), and the fork of a job
+ * that succeeded becomes the next version, the last finished job winning.
+ */
+export const runnerStickyDisks = pgTable('runner_sticky_disks', {
+  id: text('id').primaryKey(),                                 // rsd_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  repo: text('repo').notNull(),
+  key: text('key').notNull(),
+  // Null until a first job's copy is promoted.
+  volumeId: text('volume_id'),
+  generation: integer('generation').notNull().default(0),
+  // When the job whose copy is the current version finished: orders last-writer-wins.
+  committedAt: ts('committed_at'),
+  lastUsedAt: ts('last_used_at').defaultNow().notNull(),
+  createdAt: ts('created_at').defaultNow().notNull(),
+}, (t) => ({
+  orgRepoKey: uniqueIndex('runner_sticky_disks_org_repo_key_idx').on(t.orgId, t.repo, t.key),
+}));
+
+/**
+ * One job's copy of a sticky disk: a fork made at spawn and mounted into one
+ * runner VM. Every volume a sticky disk ever owns is one lease's, so the
+ * lease is also how a replaced or discarded copy is deleted (state discarding,
+ * retried until the volume layer confirms).
+ *
+ *   forking     the row exists; the fork is being made
+ *   leased      the fork exists and is (or is about to be) mounted in its VM
+ *   current     promoted: it is the disk's volume_id
+ *   discarding  to delete (a failed job, a replaced version, a deleted disk)
+ *   discarded   deleted
+ */
+export const runnerStickyLeases = pgTable('runner_sticky_leases', {
+  id: text('id').primaryKey(),                                 // rsl_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  diskId: text('disk_id').references(() => runnerStickyDisks.id, { onDelete: 'set null' }),
+  repo: text('repo').notNull(),
+  key: text('key').notNull(),
+  volumeId: text('volume_id'),
+  baseGeneration: integer('base_generation').notNull(),
+  runnerName: text('runner_name').notNull(),
+  sandboxId: text('sandbox_id'),
+  jobId: big('job_id'),
+  conclusion: text('conclusion'),
+  state: text('state').notNull(),
+  reason: text('reason'),
+  attempts: integer('attempts').notNull().default(0),
+  createdAt: ts('created_at').defaultNow().notNull(),
+  updatedAt: ts('updated_at').defaultNow().notNull(),
+}, (t) => ({
+  orgCreated: index('runner_sticky_leases_org_created_idx').on(t.orgId, t.createdAt.desc()),
+  open: index('runner_sticky_leases_open_idx').on(t.state).where(sql`state IN ('forking', 'leased', 'discarding')`),
+  runner: index('runner_sticky_leases_runner_name_idx').on(t.runnerName),
+}));
+
+/**
+ * A runner VM whose usage looked like abuse to the guard (runners/abuse.ts):
+ * one row per VM per kind. Flagged for an operator, never acted on by itself;
+ * the operator reviews it in /_admin (and may stop the VM or suspend the org).
+ */
+export const runnerAbuseFlags = pgTable('runner_abuse_flags', {
+  id: text('id').primaryKey(),                                 // raf_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  sandboxId: text('sandbox_id').notNull(),
+  repo: text('repo').notNull(),
+  label: text('label').notNull(),
+  jobId: big('job_id'),
+  // 'cpu': every vCPU pinned and flat with nothing else moving, the shape of a miner.
+  kind: text('kind').notNull(),
+  detail: text('detail').notNull(),
+  flaggedAt: ts('flagged_at').defaultNow().notNull(),
+  reviewedAt: ts('reviewed_at'),
+  reviewedBy: text('reviewed_by'),
+  // 'confirmed' | 'dismissed', set with reviewed_at.
+  resolution: text('resolution'),
+}, (t) => ({
+  once: uniqueIndex('runner_abuse_flags_sandbox_kind_idx').on(t.sandboxId, t.kind),
+  flagged: index('runner_abuse_flags_flagged_idx').on(t.flaggedAt.desc()),
+  org: index('runner_abuse_flags_org_idx').on(t.orgId, t.flaggedAt.desc()),
 }));

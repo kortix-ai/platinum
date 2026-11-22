@@ -17,7 +17,8 @@ import { orgSpecLimits } from '../config';
 import type { AuthCtx } from '../auth';
 import { GitHubError } from '../github/client';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerRuns, runnerSpawnFailures, runnerVms } from './schema';
-import { CANONICAL_LABELS, catalogEntry, parseLabel } from './labels';
+import { CANONICAL_LABELS, billingNote, catalogEntry, parseLabel } from './labels';
+import { quotedPrices } from '../billingFinalize';
 import { readyRunnerTemplates } from './image';
 import { labelUsage, repoActivity } from './insights';
 import { LIVE_STATES, isPendingId } from './vm';
@@ -43,12 +44,14 @@ export function canManageRunners(auth: AuthCtx): boolean {
 /** Every label with its machine, price and availability, and the org's jobs on it over 7 days. */
 export async function labelCatalog(auth: AuthCtx) {
   const limits = orgSpecLimits(auth.orgId);
+  const prices = quotedPrices();
   const [ready, used] = await Promise.all([readyRunnerTemplates(), labelUsage(auth.orgId)]);
   return {
     labels: CANONICAL_LABELS.map((name) => {
       const l = parseLabel(name)!, u = used.get(name);
-      return { ...catalogEntry(l, limits, ready.has(l.image)), jobs_7d: u?.jobs ?? 0, queue_p50_ms: u?.queueP50Ms ?? null };
+      return { ...catalogEntry(l, limits, prices, ready.has(l.image)), jobs_7d: u?.jobs ?? 0, queue_p50_ms: u?.queueP50Ms ?? null };
     }),
+    billing_note: billingNote(prices.storage > 0),
   };
 }
 
@@ -65,6 +68,7 @@ function vmView(v: typeof runnerVms.$inferSelect) {
     state: v.state, job_id: v.jobId, reason: v.reason, spawn_why: v.spawnWhy,
     decided_at: iso(v.decidedAt), created_at: v.createdAt.toISOString(), create_requested_at: iso(v.createRequestedAt),
     running_at: iso(v.runningAt), ready_at: iso(v.readyAt), busy_at: iso(v.busyAt), finished_at: iso(v.finishedAt),
+    held_at: iso(v.heldAt), hold_until: iso(v.holdUntil),
   };
 }
 
@@ -396,6 +400,7 @@ function repoView(r: typeof runnerRepos.$inferSelect) {
   return {
     full_name: r.fullName, repo_id: r.repoId, private: r.private, default_branch: r.defaultBranch,
     installation_id: r.installationId, enabled: r.enabled, added_at: r.addedAt.toISOString(),
+    sticky_disk: r.stickyDisk, debug_hold_minutes: r.debugHoldMinutes,
   };
 }
 
@@ -436,8 +441,12 @@ export async function syncRepos(auth: AuthCtx) {
   return { ...(await listRepos(auth)), errors };
 }
 
-export async function setRepoEnabled(auth: AuthCtx, fullName: string, enabled: boolean) {
+/** A repository's runner settings; any left out stay as they are. */
+export type RepoSettings = { enabled?: boolean; stickyDisk?: boolean; debugHoldMinutes?: number };
+
+export async function updateRepo(auth: AuthCtx, fullName: string, set: RepoSettings) {
   if (!canManageRunners(auth)) throw forbidden();
+  const enabled = set.enabled === true;
   const [r] = await db.select({ repo: runnerRepos, suspendedAt: runnerInstallations.suspendedAt }).from(runnerRepos)
     .leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
     .where(and(eq(runnerRepos.orgId, auth.orgId), sql`lower(${runnerRepos.fullName}) = lower(${fullName})`)).limit(1);
@@ -446,7 +455,11 @@ export async function setRepoEnabled(auth: AuthCtx, fullName: string, enabled: b
     throw new RunnerError(409, 'repo_not_granted', `${r.repo.fullName} is not in a linked installation of the runner GitHub App: grant it on GitHub, then sync`);
   }
   if (enabled && r.suspendedAt) throw new RunnerError(409, 'installation_suspended', 'the installation granting this repository is suspended on GitHub');
-  const [row] = await db.update(runnerRepos).set({ enabled })
+  const [row] = await db.update(runnerRepos).set({
+    ...(set.enabled !== undefined ? { enabled: set.enabled } : {}),
+    ...(set.stickyDisk !== undefined ? { stickyDisk: set.stickyDisk } : {}),
+    ...(set.debugHoldMinutes !== undefined ? { debugHoldMinutes: set.debugHoldMinutes } : {}),
+  })
     .where(and(eq(runnerRepos.orgId, auth.orgId), eq(runnerRepos.fullName, r.repo.fullName))).returning();
   return repoView(row!);
 }
