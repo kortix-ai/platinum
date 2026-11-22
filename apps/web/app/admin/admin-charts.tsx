@@ -51,3 +51,29 @@ export const LatencyChart = ({ data, avgKey, p99Key, theme, ct, fmtMetricDay, fm
       <//>
     </div>`;
 };
+
+// Admin → GEO (admin-geo.tsx): the share of panel answers that named Platinum, per engine per week (lines, percent),
+// and Google's non-brand impressions and clicks per week (bars). A week label ending in * is still running.
+export const GeoNamedChart = ({ data, engines, labels, ct, palette }) => html`
+<${ResponsiveContainer} width="100%" height="100%">
+  <${LineChart} data=${data} margin=${{ top: 8, right: 12, left: 0, bottom: 0 }}>
+    <${CartesianGrid} strokeDasharray="3 3" stroke=${ct.grid} vertical=${false} />
+    <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${{ stroke: ct.grid }} tickLine=${false} />
+    <${YAxis} tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} width=${40} tickFormatter=${(v) => v + '%'} allowDecimals=${false} />
+    <${Tooltip} cursor=${{ stroke: ct.grid }} contentStyle=${{ background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12 }}
+      labelStyle=${{ color: ct.ttLabel }} formatter=${(v, name) => [v === null || v === undefined ? '—' : v + '%', labels[name] || name]} />
+    ${engines.map((e, i) => html`<${Line} key=${e} type="linear" dataKey=${e} name=${e} stroke=${palette[i % palette.length]} strokeWidth=${1.5} dot=${{ r: 2 }} connectNulls isAnimationActive=${false} />`)}
+  <//>
+<//>`;
+
+export const GeoSearchChart = ({ data, ct }) => html`
+<${ResponsiveContainer} width="100%" height="100%">
+  <${BarChart} data=${data} margin=${{ top: 8, right: 12, left: 0, bottom: 0 }}>
+    <${CartesianGrid} strokeDasharray="3 3" stroke=${ct.grid} vertical=${false} />
+    <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${{ stroke: ct.grid }} tickLine=${false} />
+    <${YAxis} tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} width=${40} allowDecimals=${false} />
+    <${Tooltip} cursor=${{ fill: ct.cursor }} contentStyle=${{ background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12 }} labelStyle=${{ color: ct.ttLabel }} />
+    <${Bar} dataKey="nonbrand_impressions" name="non-brand impressions" fill="#7c3aed" maxBarSize=${36} />
+    <${Bar} dataKey="nonbrand_clicks" name="non-brand clicks" fill="#a8902f" maxBarSize=${36} />
+  <//>
+<//>`;

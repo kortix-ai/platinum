@@ -68,6 +68,7 @@ import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { cardLinksAdminRoute, cardLinksPublicRoute } from './api/cardLinksAdmin';
 import { referralsRoute, referralsPublicRoute } from './api/referrals';
+import { geoIngestRoute } from './api/adminGeo';
 import { referralsAdminRoute } from './api/referralsAdmin';
 import { accrueAfterCash, startReferralSweep } from './referrals';
 import { setAfterCashMoved } from './referralHook';
@@ -1845,6 +1846,13 @@ app.route('/v1/public/card-links', cardLinksPublicRoute);
 // token bucket in the route; the record is a count per code per day, nothing
 // about the visitor (api/referrals.ts).
 app.route('/v1/referrals', referralsPublicRoute);
+
+// GEO progress push (POST /v1/geo/weekly) — registered BEFORE the /v1/*
+// authMiddleware: the caller is the platinum-geo agent in the Kortix Company
+// project, which holds no Platinum credential, only Bearer PT_GEO_INGEST_TOKEN
+// (a token that writes the geo_weekly rows and nothing else). 404 while the
+// token is unset; per-IP token bucket in the route (api/adminGeo.ts).
+app.route('/v1/geo', geoIngestRoute);
 
 // PTXP agent links — the check is PUBLIC (the web gate holds only the link,
 // verified by its HMAC and the org's PTXP flag), so it sits before the /v1/*

@@ -26,7 +26,7 @@ import {
   ChevronRight, Cpu, MemoryStick, HardDrive,
   Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
   ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
-  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText, UserPlus, Workflow,
+  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText, UserPlus, Workflow, Radar,
 } from 'lucide-react';
 import './cache-statistics.css';
 import { DateTimePicker } from '@/components/date-picker';
@@ -50,6 +50,8 @@ import UserAgentsView from './admin-user-agents';
 import CardLinksView from './admin-card-links';
 import ReferralPayoutsView from './admin-referral-payouts';
 import GrowthView from './admin-growth';
+import GeoView from './admin-geo';
+import { engineLabel as geoEngineLabel } from '@/lib/geo-admin';
 import RunnersAdminView from './admin-runners';
 
 // Heavy tools are fetched only when their view or dialog is opened.
@@ -58,6 +60,8 @@ const LazySpawnSandboxModal = React.lazy(() => import('@/components/spawn-sandbo
 const RevenueChart = dynamic(() => import('./admin-charts').then(m => m.RevenueChart), { ssr: false });
 const InferenceChart = dynamic(() => import('./admin-charts').then(m => m.InferenceChart), { ssr: false });
 const LatencyChart = dynamic(() => import('./admin-charts').then(m => m.LatencyChart), { ssr: false });
+const GeoNamedChart = dynamic(() => import('./admin-charts').then(m => m.GeoNamedChart), { ssr: false });
+const GeoSearchChart = dynamic(() => import('./admin-charts').then(m => m.GeoSearchChart), { ssr: false });
 
 const html = htm.bind(React.createElement as any) as any;
 
@@ -7406,6 +7410,29 @@ const SETTINGS_SUBS = [
   { id: 'runtime', label: 'runtime config', hint: 'flags · limits · pricing' },
 ];
 
+// Admin → GEO's two trend charts (recharts, client only): the share of answers naming Platinum per engine, and
+// Google's non-brand impressions and clicks, one point per week.
+const GEO_PALETTE = ['#7c3aed', '#0ea5e9', '#f59e0b', '#10b981', '#ef4444', '#a1a1aa', '#ec4899'];
+const GeoCharts = ({ rows, engines }) => {
+  const ct = chartTheme(React.useContext(ChartThemeCtx));
+  const labels = Object.fromEntries(engines.map((e) => [e, geoEngineLabel(e)]));
+  return html`
+    <div class="grid grid-cols-1 gap-px border-b border-zinc-800 bg-zinc-800 lg:grid-cols-2">
+      <div class="bg-zinc-950 p-3">
+        <div class="label mb-1">share of answers naming Platinum, by engine</div>
+        <div style=${{ height: 180 }}><${GeoNamedChart} data=${rows} engines=${engines} labels=${labels} ct=${ct} palette=${GEO_PALETTE} /></div>
+        <div class="mt-1 flex flex-wrap gap-3 text-[10px] text-zinc-500">
+          ${engines.map((e, i) => html`<span key=${e}><span style=${{ color: GEO_PALETTE[i % GEO_PALETTE.length] }}>■</span> ${labels[e]}</span>`)}
+        </div>
+      </div>
+      <div class="bg-zinc-950 p-3">
+        <div class="label mb-1">Google, non-brand impressions and clicks</div>
+        <div style=${{ height: 180 }}><${GeoSearchChart} data=${rows} ct=${ct} /></div>
+      </div>
+    </div>`;
+};
+const geoCharts = (rows, engines) => html`<${GeoCharts} rows=${rows} engines=${engines} />`;
+
 const NAV = [
   { id: 'overview',      label: 'overview',      icon: Gauge },
   { id: 'fleet',         label: 'fleet',         icon: Server, subs: [
@@ -7446,6 +7473,9 @@ const NAV = [
     { id: 'signups',   label: 'signups' },
     { id: 'campaigns', label: 'campaigns' },
   ] },
+  // Is Platinum the answer AI engines and Google give, week by week: the platinum-geo agent's weekly pushes
+  // (admin-geo.tsx, apps/api/src/adminGeo.ts).
+  { id: 'geo',           label: 'GEO',           icon: Radar },
   // The CI runners across every org: live VMs, the queue, spawn failures,
   // webhook health and usage per org (admin-runners.tsx).
   { id: 'runners',       label: 'runners',       icon: Workflow, subs: [
@@ -7605,6 +7635,8 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'growth':
         if (activeSub === 'campaigns') return html`<${Card} title="campaigns · promo codes + mailed cards"><${GrowthView} key="campaigns" token=${token} view="campaigns" apiJSON=${apiJSON} /><//>`;
         return html`<${Card} title="signups · new users, came back, paid or promo"><${GrowthView} key="signups" token=${token} view="signups" apiJSON=${apiJSON} /><//>`;
+      case 'geo':
+        return html`<${Card} title="GEO · AI answers and Google search, week by week"><${GeoView} token=${token} apiJSON=${apiJSON} charts=${geoCharts} /><//>`;
       case 'runners':
         if (activeSub === 'abuse') return html`<${Card} title="runners · abuse flags and refused fork pull requests"><${RunnersAdminView} key="abuse" token=${token} view="abuse" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
         if (activeSub === 'orgs') return html`<${Card} title="runners · usage per org"><${RunnersAdminView} key="orgs" token=${token} view="orgs" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;

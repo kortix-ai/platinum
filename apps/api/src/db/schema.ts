@@ -4704,6 +4704,21 @@ export const cardLinks = pgTable('card_links', {
   createdIdx: index('card_links_created_idx').on(t.createdAt.desc()),
 }));
 
+// GEO progress (adminGeo.ts, Admin → GEO): one row per ISO week, the document the platinum-geo agent's
+// `pgeo weekly --push` sends (AI answers that name Platinum by engine, Google search, pages, spend). Global and tiny:
+// one row a week, read whole by the panel (newest 52 by starts_on).
+export const geoWeekly = pgTable('geo_weekly', {
+  week:      text('week').primaryKey(),                        // ISO week, 2026-W47
+  startsOn:  date('starts_on', { mode: 'string' }).notNull(),  // its Monday
+  complete:  boolean('complete').notNull(),                    // false while the week is running
+  data:      jsonb('data').notNull(),
+  source:    text('source').notNull(),                         // 'ingest' (the agent's token) | 'admin:<user>'
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  weekCk: check('geo_weekly_week_ck', sql`${t.week} ~ '^[0-9]{4}-W[0-9]{2}$'`),
+  startsIdx: index('geo_weekly_starts_on_idx').on(t.startsOn.desc()),
+}));
+
 // One row per recorded open of a card's page ('open'), or per choice a person
 // clicked on it ('book' a call, 'email' us, start on their own: 'self'). Coarse
 // on purpose: the device family and Vercel's city/country geo headers. No IP

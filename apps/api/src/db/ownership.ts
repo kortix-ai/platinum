@@ -70,6 +70,8 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // and a credits payout writes its payout row and its ledger row in one
   // dbGlobal transaction.
   'referral_codes', 'referrals', 'referral_hits', 'referral_earnings', 'referral_payouts',
+  // GEO progress, one row per ISO week pushed by the platinum-geo agent (adminGeo.ts).
+  'geo_weekly',
   // month-to-date usage per org/user is what invoices read: one copy, written by
   // the settlement path through dbGlobal
   'billing_usage_period_org', 'billing_usage_period_user',
