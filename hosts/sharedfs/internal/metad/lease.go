@@ -885,6 +885,9 @@ func (c *txc) prefetchMany(opss [][]wire2.Req, leases []uint64) {
 			case wire2.OSetattr, wire2.OPublish:
 				ino(c.k.inode(o.Ino), o.Ino)
 				pa(o.Ino)
+				if o.Op == wire2.OPublish {
+					ino(c.k.writer(o.Ino), o.Ino) // a record from before the writer moved into the inode (publish)
+				}
 			}
 		}
 	}

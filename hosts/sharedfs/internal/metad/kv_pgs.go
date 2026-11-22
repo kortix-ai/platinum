@@ -25,11 +25,21 @@ package metad
 //     by the bytes its recent fns wrote; a group that still passes the budget
 //     stops accepting and hands the rest back to the head of the queue, as
 //     never run, for the next group.
+//   - A group that runs out of its time (pgsGroupTimeout) failed for one
+//     slow fn or a slow store, not for a conflict: running the same fns
+//     together again fails the same way, holding the partition lock all the
+//     while (it was re-run up to pgRetryLimit times). So its fns are re-run
+//     each in a group of its own, and a fn that runs out of time alone is
+//     not re-run: its caller gets errTxnTime, soon enough to answer a
+//     client before the client's request deadline (15 s). One fn the store
+//     cannot finish in time no longer holds every other write of its
+//     volume with it, retry after retry.
 
 import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -50,6 +60,17 @@ var pgsGroupSize tring // ops per group transaction
 // took up to pgsGroupMax batches at once (hundreds of MB, seconds of lock).
 var pgsGroupBytes = pgEnvInt("SFS_PG_GROUP_BYTES", 8<<20)
 
+// pgsGroupTimeout: the time one group transaction has, from taking a
+// connection to its commit.
+var pgsGroupTimeout = 5 * time.Second
+
+// errTxnTime: a fn ran out of time in a group of its own before its commit;
+// nothing of it committed. Not retried by the store: the same work takes as
+// long again. A caller that can split its work does (a lease batch: its
+// client sends it in halves on "too large", client2 tooBig); any other
+// retries it as it does any store error.
+var errTxnTime = errors.New("transaction too large: ran out of time before its commit")
+
 type gItem struct {
 	fn       func(Tx) (any, error)
 	hi       bool
@@ -60,6 +81,8 @@ type gItem struct {
 	done     chan struct{}
 	attempts int
 	parts    []int // partitions this fn needs (>1: run alone)
+	alone    bool  // run in a group of its own (its last group ran out of time)
+	grouped  bool  // its last attempt ran in a group with other fns
 }
 
 type pgsComb struct {
@@ -148,6 +171,15 @@ func (k *pgKV) groupUpdate(fn func(Tx) (any, error), hi bool) (any, []byte, int,
 			panic(it.panicV)
 		}
 		var pe *pgErr
+		if asPgErr(it.err, &pe) && pe.retry && errors.Is(pe, context.DeadlineExceeded) {
+			// out of time: not a conflict that a re-run in the same
+			// company resolves (see the top of this file)
+			if it.grouped {
+				it.alone = true
+			} else {
+				it.err = &pgErr{err: fmt.Errorf("%w (%v)", errTxnTime, pe.err), code: pe.code} // not retried
+			}
+		}
 		if asPgErr(it.err, &pe) && pe.retry && it.attempts < pgRetryLimit {
 			if pe.code == "part" {
 				it.parts = mergeParts(it.parts, pe.probe)
@@ -215,14 +247,25 @@ func (c *pgsComb) loop() {
 		if c.perFn > 0 {
 			n = max(1, min(n, int(float64(pgsGroupBytes)/c.perFn)+1))
 		}
-		if c.q[0].hi {
+		if c.q[0].alone {
+			n = 1
+		} else {
+			// an item to run alone ends the group before it
+			for i := 1; i < n; i++ {
+				if c.q[i].alone {
+					n = i
+					break
+				}
+			}
+		}
+		if c.q[0].hi && !c.q[0].alone {
 			// high-priority items (lease renew, release) sit at the head
 			// (enqueue) and ride a group of their own: a renew waits for
 			// the group in progress, never for a full group of bulk work
 			// queued beside it, so a slow store delays it by one small
 			// transaction rather than two large ones
 			h := 1
-			for h < n && c.q[h].hi {
+			for h < n && c.q[h].hi && !c.q[h].alone {
 				h++
 			}
 			n = h
@@ -268,8 +311,9 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 	hi := false
 	for _, it := range items {
 		hi = hi || it.hi
+		it.grouped = len(items) > 1
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), pgsGroupTimeout)
 	defer cancel()
 	t0 := time.Now()
 	c, err := k.acquireGroup(ctx, hi)
