@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { STEEL_TEMPLATE, STEEL_TEMPLATE_BUILD } from '../browsers/steel';
+import { BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD } from '../browsers/image';
 
 // Profiles are sealed under secrets.ts's key.
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
@@ -123,7 +123,7 @@ beforeAll(async () => {
   orgA = await makeOrg(pg);
   orgB = await makeOrg(pg);
   templateId = await makeTemplate(pg);
-  await pg`UPDATE templates SET name = ${STEEL_TEMPLATE}, org_id = NULL WHERE id = ${templateId}`;
+  await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE}, org_id = NULL WHERE id = ${templateId}`;
 });
 afterAll(async () => {
   if (!DB_READY) return;
@@ -292,10 +292,10 @@ dbTest('after an upgrade changes the recipe, creates use the previous template a
     }
     expect(calls.filter((c) => c.method === 'POST' && c.path === '/').map((c) => c.body.template)).toEqual([templateId, templateId]);
     // Once: the first build's row stops the second create from starting another.
-    expect(builds.map((b) => b.body)).toEqual([STEEL_TEMPLATE_BUILD]);
+    expect(builds.map((b) => b.body)).toEqual([BROWSER_TEMPLATE_BUILD]);
   } finally {
     for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
-    await pg`UPDATE templates SET name = ${STEEL_TEMPLATE} WHERE id = ${templateId}`;
+    await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE} WHERE id = ${templateId}`;
   }
 }, 20_000);
 
