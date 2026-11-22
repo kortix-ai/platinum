@@ -1,0 +1,413 @@
+// Runners: the runner image recipe. One global template per OS image key
+// (labels.ts IMAGES), as a from-spec build (POST /v1/templates/from-spec),
+// and the name that template has. The name hashes the whole spec, so any
+// change here, in versions.ts or in a file the image copies in is a new
+// template, and image.ts (which takes its names from here) waits for it to
+// be built. Pure apart from reading the files it copies in.
+//
+// Built by apps/api/scripts/runner-images.ts (by hand, or by the
+// runner-images workflow).
+//
+// Close to GitHub's ubuntu-24.04 / ubuntu-22.04 images for what workflows
+// call WITHOUT a setup-* action: Docker (engine, buildx, compose; service
+// containers), git from the git-core PPA with git-lfs, Node 22 with corepack,
+// Bun, Python 3 with pip/pipx/venv, Go, Temurin 17 (default java) with Maven
+// and Gradle, Rust (rustup, stable), Ruby, the C/C++ toolchain, database
+// clients, the AWS, Azure and Google Cloud CLIs, kubectl, Helm, Terraform,
+// jq/yq, shellcheck, ansible-core, the Playwright system libraries, the
+// Supabase and GitHub CLIs, and the Actions runner. The tool cache
+// (/opt/hostedtoolcache) has GitHub's layout, so setup-node, setup-python,
+// setup-java (temurin) and setup-go find a preinstalled version instead of
+// downloading it, and the runner gets GitHub's environment (ImageOS,
+// ImageVersion, AGENT_TOOLSDIRECTORY, JAVA_HOME_17_X64, ...). Pre-warmed:
+// Chromium for the pinned Playwright, pnpm and yarn in corepack's cache, the
+// image's Bun where setup-bun looks first. 22.04 and 24.04 get the same
+// toolchain; only the package names that changed between releases differ.
+//
+// Integrity: apt packages by apt's signed archive; git, Azure and Google
+// Cloud by their apt repositories' committed signing keys (keys/, fingerprint
+// checked); the AWS CLI by its PGP signature; the runner, Node and the
+// tool-cache Pythons by the hashes in versions.ts; everything else against
+// the vendor's checksum file for that exact version.
+
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { IMAGES } from '../labels';
+import { archNames, NODE_SHA256, PYTHON_CACHE, RUNNER, TOOLCHAIN, TOOLS, type Arch } from './versions';
+
+/** The script that runs one job: reads the JIT config on stdin (run-job.sh). */
+export const RUN_JOB = '/opt/ci/run-job.sh';
+/** What the image says about itself, for the smoke check and for debugging a job. */
+export const IMAGE_JSON = '/opt/ci/image.json';
+
+const PER_RELEASE: Record<string, { version: string; codename: string; imageOS: string; pkgs: string[] }> = {
+  // The t64 transition in 24.04; 22.04's docker.io has no buildx or compose
+  // v2 package, so those come from Docker's release binaries there.
+  '2404': { version: '24.04', codename: 'noble', imageOS: 'ubuntu24', pkgs: ['libicu74', 'liblttng-ust1t64', 'docker-buildx', 'docker-compose-v2'] },
+  '2204': { version: '22.04', codename: 'jammy', imageOS: 'ubuntu22', pkgs: ['libicu70', 'liblttng-ust1'] },
+};
+
+// From Ubuntu's archive, without recommends: GitHub's image is ~80 GB, this
+// one has to boot in seconds.
+const TOOL_PKGS = [
+  'python3-dev', 'pipx', 'python-is-python3',
+  'cmake', 'ninja-build', 'clang', 'clang-format', 'clang-tidy', 'lld', 'autoconf', 'automake', 'libtool', 'm4',
+  'bison', 'flex', 'patchelf', 'libssl-dev', 'libffi-dev', 'zlib1g-dev', 'libyaml-dev', 'libsqlite3-dev', 'libpq-dev',
+  'libreadline-dev', 'libbz2-dev', 'liblzma-dev', 'libicu-dev',
+  'ruby-full', 'ruby-bundler', 'sqlite3', 'mysql-client', 'shellcheck', 'ansible-core',
+  'gnupg', 'p7zip-full', 'bzip2', 'lz4', 'pigz', 'brotli', 'tree', 'parallel', 'acl', 'dnsutils', 'iputils-ping',
+  'netcat-openbsd', 'net-tools', 'sshpass', 'libnss3-tools', 'gettext-base', 'file', 'time', 'uuid-runtime',
+];
+
+// The runner's PATH: sudo's secure_path plus where GitHub's image puts
+// per-user tools (pip --user, pipx, cargo install).
+const RUNNER_PATH = '/home/runner/.local/bin:/opt/pipx_bin:/home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin';
+// Fingerprints of the apt signing keys in keys/.
+const MS_KEY_FPR = 'BC528686B50D79E339D3721CEB3E94ADBE1229CF'; // gitleaks:allow (a public key's fingerprint)
+const GCLOUD_KEY_FPR = '35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3'; // gitleaks:allow (a public key's fingerprint)
+const GIT_PPA_KEY_FPR = 'F911AB184317630C59970973E363C90F8F1B6217'; // gitleaks:allow (a public key's fingerprint)
+const GIT_PPA_URL = 'https://ppa.launchpadcontent.net/git-core/ppa/ubuntu';
+/** The oldest git an image may ship: partial clones that set GIT_NO_LAZY_FETCH need 2.45 (the archive has 2.43 / 2.34). */
+const GIT_MIN: [number, number] = [2, 45];
+/** pip into the system Python on 24.04 despite PEP 668, as on GitHub's image. */
+const PIP_CONF = '[global]\nbreak-system-packages = true\n';
+
+/** Template sizes: the smallest runner (labels.ts sizeFor(2) grows the disk per label). */
+const SIZES = { default_cpu: 2, default_ram_mb: 8192, default_disk_gb: 16, size_mb: 14336 };
+
+type Step =
+  | { op: 'env'; key: string; value: string }
+  | { op: 'run'; cmd: string }
+  | { op: 'apt'; packages: string[] }
+  | { op: 'copy'; content_b64: string; dst: string; mode: string }
+  | { op: 'kernel_modules'; profile: 'container' };
+
+export type RunnerSpec = {
+  name: string; version: string; global: true; base_image: string; steps: Step[];
+} & typeof SIZES;
+
+export type Recipe = { image: string; arch: Arch; release: string; name: string; spec: RunnerSpec };
+
+const sha8 = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 8);
+const file = (f: string) => readFileSync(join(import.meta.dir, f));
+
+/** The recipe for one image key of labels.ts IMAGES. */
+export function recipe(image: string): Recipe {
+  const img = IMAGES[image];
+  const release = image.replace(/-arm$/, '');
+  const rel = PER_RELEASE[release];
+  if (!img || !rel) throw new Error(`unknown runner image ${image}; one of ${Object.keys(IMAGES).join(', ')}`);
+  const arch = img.arch;
+  const a = archNames(arch);
+  const T = TOOLCHAIN;
+  const { node: NODE, bun: BUN, go: GO, gh: GH, supabase: SUPABASE, playwright: PLAYWRIGHT } = TOOLS;
+  const steps: Step[] = [];
+  const run = (...cmds: string[]) => steps.push({ op: 'run', cmd: cmds.join(' && ') });
+  const copy = (body: Buffer | string, dst: string, mode = '0644') =>
+    steps.push({ op: 'copy', content_b64: Buffer.from(body).toString('base64'), dst, mode });
+
+  /** Download `url` to /tmp/`f` and check it against `f`'s line in the vendor's checksum list at `sums`. */
+  const fetchChecked = (url: string, sums: string, f: string) => [
+    `cd /tmp && curl -fsSL --retry 3 -o ${f} ${url}`,
+    `curl -fsSL --retry 3 ${sums} | grep -E '[[:space:]]\\*?${f.replaceAll('.', '\\.')}$' | sha256sum -c -`,
+  ].join(' && ');
+
+  steps.push({ op: 'env', key: 'DEBIAN_FRONTEND', value: 'noninteractive' });
+  steps.push({ op: 'apt', packages: [
+    'ca-certificates', 'curl', 'wget', 'gnupg', 'jq', 'unzip', 'zip', 'zstd', 'xz-utils',
+    'sudo', 'rsync', 'make', 'build-essential', 'pkg-config', 'openssh-client', 'iproute2',
+    'procps', 'file', 'time', 'lsb-release', 'tzdata', 'locales', 'kmod', 'util-linux',
+    'python3', 'python3-pip', 'python3-venv', 'postgresql-client', 'nftables', 'xfsprogs',
+    'docker.io', 'iptables', 'libkrb5-3', 'zlib1g', ...rel.pkgs,
+  ] });
+
+  // git from the git-core PPA, as on GitHub's images, with the PPA dropped
+  // again afterwards so a job's `apt-get update` never waits on Launchpad.
+  copy(file('keys/git-core-ppa.asc'), '/opt/ci/keys/git-core-ppa.asc');
+  run(
+    `gpg --show-keys --with-colons /opt/ci/keys/git-core-ppa.asc | grep -q "^fpr:::::::::${GIT_PPA_KEY_FPR}:"`,
+    'install -d -m 0755 /usr/share/keyrings',
+    'gpg --dearmor < /opt/ci/keys/git-core-ppa.asc > /usr/share/keyrings/git-core-ppa.gpg',
+    `echo "deb [arch=${a.go} signed-by=/usr/share/keyrings/git-core-ppa.gpg] ${GIT_PPA_URL} ${rel.codename} main" > /etc/apt/sources.list.d/git-core-ppa.list`,
+    'apt-get update -q --error-on=any -o Acquire::Retries=5',
+    'apt-get install -y -q --no-install-recommends -o Acquire::Retries=5 git git-man git-lfs',
+    `git --version | awk '{ split($3, v, "."); exit !(v[1] > ${GIT_MIN[0]} || (v[1] == ${GIT_MIN[0]} && v[2] >= ${GIT_MIN[1]})) }'`,
+    'rm -f /etc/apt/sources.list.d/git-core-ppa.list /usr/share/keyrings/git-core-ppa.gpg',
+    'rm -rf /var/lib/apt/lists/* /root/.gnupg',
+    'git lfs version',
+  );
+
+  // Node 22, also in the tool cache so setup-node finds it; corepack puts
+  // pnpm and yarn on PATH at the version a project's packageManager pins.
+  const node = `node-v${NODE}-linux-${a.node}.tar.xz`;
+  run(
+    `cd /tmp && curl -fsSL --retry 3 -o ${node} https://nodejs.org/dist/v${NODE}/${node} && echo '${NODE_SHA256[arch]}  ${node}' | sha256sum -c -`,
+    `tar xJf ${node} -C /usr/local --strip-components=1`,
+    `mkdir -p /opt/hostedtoolcache/node/${NODE}/${a.node}`,
+    `tar xJf ${node} -C /opt/hostedtoolcache/node/${NODE}/${a.node} --strip-components=1`,
+    `touch /opt/hostedtoolcache/node/${NODE}/${a.node}.complete && rm -f ${node}`,
+    'corepack enable',
+    'node --version && corepack --version',
+  );
+  const bunDir = `bun-linux-${a.bun}`;
+  run(
+    fetchChecked(`https://github.com/oven-sh/bun/releases/download/bun-v${BUN}/${bunDir}.zip`,
+      `https://github.com/oven-sh/bun/releases/download/bun-v${BUN}/SHASUMS256.txt`, `${bunDir}.zip`),
+    `unzip -q ${bunDir}.zip && install -m 0755 ${bunDir}/bun /usr/local/bin/bun`,
+    `ln -sf /usr/local/bin/bun /usr/local/bin/bunx && rm -rf ${bunDir} ${bunDir}.zip`,
+    'bun --version',
+  );
+  // Go, linked into /usr/local/bin (on sudo's secure_path, the runner's PATH).
+  const go = `go${GO}.linux-${a.go}.tar.gz`;
+  run(
+    `cd /tmp && curl -fsSL --retry 3 -o ${go} https://dl.google.com/go/${go}`,
+    `echo "$(curl -fsSL --retry 3 https://dl.google.com/go/${go}.sha256)  ${go}" | sha256sum -c -`,
+    `tar xzf ${go} -C /usr/local && rm -f ${go}`,
+    'ln -sf /usr/local/go/bin/go /usr/local/bin/go && ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt',
+    'go version',
+  );
+  const gh = `gh_${GH}_linux_${a.go}`;
+  run(
+    fetchChecked(`https://github.com/cli/cli/releases/download/v${GH}/${gh}.tar.gz`,
+      `https://github.com/cli/cli/releases/download/v${GH}/gh_${GH}_checksums.txt`, `${gh}.tar.gz`),
+    `tar xzf ${gh}.tar.gz && install -m 0755 ${gh}/bin/gh /usr/local/bin/gh && rm -rf ${gh}.tar.gz ${gh}`,
+    'gh --version',
+  );
+  // Newer Supabase releases name the tarball with the version and list it in
+  // checksums.txt; older ones use supabase_linux_<arch>.tar.gz.
+  run(
+    `cd /tmp && sb=https://github.com/supabase/cli/releases/download/v${SUPABASE}`,
+    `(curl -fsSL --retry 3 $sb/checksums.txt || curl -fsSL --retry 3 $sb/supabase_${SUPABASE}_checksums.txt) > sb.sums`,
+    `f=supabase_${SUPABASE}_linux_${a.go}.tar.gz && { awk -v f="$f" '$2==f' sb.sums | grep -q . || f=supabase_linux_${a.go}.tar.gz; }`,
+    `curl -fsSL --retry 3 -o "$f" "$sb/$f" && awk -v f="$f" '$2==f || $2=="*"f' sb.sums | grep . | sha256sum -c -`,
+    `mkdir -p sb && tar xzf "$f" -C sb && install -m 0755 sb/supabase /usr/local/bin/supabase && rm -rf sb "$f" sb.sums`,
+    'supabase --version',
+  );
+  if (!rel.pkgs.includes('docker-compose-v2')) {
+    const bx = `buildx-v${T.buildx}.linux-${a.go}`;
+    const dc = `docker-compose-linux-${a.gnu}`;
+    run(
+      'mkdir -p /usr/local/lib/docker/cli-plugins',
+      fetchChecked(`https://github.com/docker/buildx/releases/download/v${T.buildx}/${bx}`,
+        `https://github.com/docker/buildx/releases/download/v${T.buildx}/checksums.txt`, bx),
+      `install -m 0755 /tmp/${bx} /usr/local/lib/docker/cli-plugins/docker-buildx && rm -f /tmp/${bx}`,
+      fetchChecked(`https://github.com/docker/compose/releases/download/v${T.compose}/${dc}`,
+        `https://github.com/docker/compose/releases/download/v${T.compose}/checksums.txt`, dc),
+      `install -m 0755 /tmp/${dc} /usr/local/lib/docker/cli-plugins/docker-compose && rm -f /tmp/${dc}`,
+    );
+  }
+  // Browser system libraries; the browsers are pre-warmed further down.
+  run(`npx -y playwright@${PLAYWRIGHT} install-deps`, 'rm -rf /root/.npm /tmp/*');
+  run(
+    'apt-get update -q',
+    `apt-get install -y -q --no-install-recommends ${TOOL_PKGS.join(' ')}`,
+    'rm -rf /var/lib/apt/lists/*',
+    'cmake --version | head -n 1 && clang --version | head -n 1 && ruby --version && shellcheck --version | head -n 2 && ansible --version | head -n 1',
+  );
+
+  // Tool cache: Pythons from actions/python-versions laid out as their
+  // setup.sh does, with bin/pip written by reinstalling the bundled pip wheel
+  // offline (the archive ships only pip3).
+  for (const py of PYTHON_CACHE) {
+    const sha = py.sha256[`${rel.version}-${a.node}`];
+    if (!sha) throw new Error(`no pinned hash for Python ${py.version} on ${rel.version} ${a.node}`);
+    const f = `python-${py.version}-linux-${rel.version}-${a.node}.tar.gz`;
+    const mm = py.version.split('.').slice(0, 2).join('.');
+    const d = `/opt/hostedtoolcache/Python/${py.version}/${a.node}`;
+    run(
+      `cd /tmp && curl -fsSL --retry 3 -o ${f} https://github.com/actions/python-versions/releases/download/${py.release}/${f}`,
+      `echo '${sha}  ${f}' | sha256sum -c -`,
+      `mkdir -p ${d} && tar xzf ${f} -C ${d} && rm -f ${f} ${d}/setup.sh && rm -rf ${d}/lib/python${mm}/test`,
+      `cd ${d} && ln -sfn ./bin/python${mm} python && cd bin && ln -sfn python${mm} python${mm.replace('.', '')} && { [ -e python ] || ln -s python${mm} python; }`,
+      `PIP_ROOT_USER_ACTION=ignore ${d}/python -m pip install --no-index --no-deps --force-reinstall --disable-pip-version-check --no-warn-script-location ${d}/lib/python${mm}/ensurepip/_bundled/pip-*.whl`,
+      `${d}/bin/pip --version`,
+      `touch ${d}.complete`,
+    );
+  }
+  for (const v of T.nodeCache.filter((v) => v !== NODE)) {
+    const nf = `node-v${v}-linux-${a.node}.tar.xz`;
+    run(
+      fetchChecked(`https://nodejs.org/dist/v${v}/${nf}`, `https://nodejs.org/dist/v${v}/SHASUMS256.txt`, nf),
+      `mkdir -p /opt/hostedtoolcache/node/${v}/${a.node} && tar xJf ${nf} -C /opt/hostedtoolcache/node/${v}/${a.node} --strip-components=1`,
+      `rm -f ${nf} && touch /opt/hostedtoolcache/node/${v}/${a.node}.complete`,
+    );
+  }
+  run(`mkdir -p /opt/hostedtoolcache/go/${GO} && ln -sfn /usr/local/go /opt/hostedtoolcache/go/${GO}/${a.node} && touch /opt/hostedtoolcache/go/${GO}/${a.node}.complete`);
+  for (const v of T.goCache.filter((v) => v !== GO)) {
+    const gf = `go${v}.linux-${a.go}.tar.gz`;
+    const d = `/opt/hostedtoolcache/go/${v}/${a.node}`;
+    run(
+      `cd /tmp && curl -fsSL --retry 3 -o ${gf} https://dl.google.com/go/${gf}`,
+      `echo "$(curl -fsSL --retry 3 https://dl.google.com/go/${gf}.sha256)  ${gf}" | sha256sum -c -`,
+      `mkdir -p ${d} && tar xzf ${gf} -C ${d} --strip-components=1 && rm -f ${gf}`,
+      `${d}/bin/go version && touch ${d}.complete`,
+    );
+  }
+
+  // Java: Temurin 17 in the tool cache under setup-java's folder name and the
+  // default `java`; Maven from Apache (Ubuntu's would pull in a second JDK).
+  const J = T.java17;
+  const jdk = `OpenJDK17U-jdk_${a.temurin}_linux_hotspot_${J.file}.tar.gz`;
+  const jdkUrl = `https://github.com/adoptium/temurin17-binaries/releases/download/${J.tag.replace('+', '%2B')}/${jdk}`;
+  const JAVA_HOME = `/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/${J.cache}/${a.node}`;
+  const GRADLE_HOME = `/opt/gradle/gradle-${T.gradle}`;
+  const mvn = `apache-maven-${T.maven}-bin.tar.gz`;
+  const mvnUrl = `https://archive.apache.org/dist/maven/maven-3/${T.maven}/binaries/${mvn}`;
+  run(
+    fetchChecked(jdkUrl, `${jdkUrl}.sha256.txt`, jdk),
+    `mkdir -p ${JAVA_HOME} && tar xzf ${jdk} -C ${JAVA_HOME} --strip-components=1 && rm -f ${jdk} && touch ${JAVA_HOME}.complete`,
+    `for b in ${JAVA_HOME}/bin/*; do ln -sf "$b" /usr/local/bin/; done`,
+    `cd /tmp && curl -fsSL --retry 3 -o ${mvn} ${mvnUrl}`,
+    `echo "$(curl -fsSL --retry 3 ${mvnUrl}.sha512 | cut -d' ' -f1)  ${mvn}" | sha512sum -c -`,
+    `tar xzf ${mvn} -C /usr/share && rm -f ${mvn} && ln -sf /usr/share/apache-maven-${T.maven}/bin/mvn /usr/local/bin/mvn`,
+    'java -version && mvn --version | head -n 1',
+  );
+  const gradle = `gradle-${T.gradle}-bin.zip`;
+  const gradleUrl = `https://services.gradle.org/distributions/${gradle}`;
+  run(
+    `cd /tmp && curl -fsSL --retry 3 -o ${gradle} ${gradleUrl}`,
+    `echo "$(curl -fsSL --retry 3 ${gradleUrl}.sha256 | cut -d' ' -f1)  ${gradle}" | sha256sum -c -`,
+    `mkdir -p /opt/gradle && unzip -q ${gradle} -d /opt/gradle && rm -f ${gradle}`,
+    `ln -sf ${GRADLE_HOME}/bin/gradle /usr/local/bin/gradle`,
+    'gradle --version | head -n 12',
+  );
+
+  // Cloud and deploy CLIs.
+  const helm = `helm-v${T.helm}-linux-${a.go}.tar.gz`;
+  const tf = `terraform_${T.terraform}_linux_${a.go}.zip`;
+  const yq = `yq_linux_${a.go}`;
+  const yqBase = `https://github.com/mikefarah/yq/releases/download/v${T.yq}`;
+  const k8s = `https://dl.k8s.io/release/v${T.kubectl}/bin/linux/${a.go}/kubectl`;
+  run(
+    `cd /tmp && curl -fsSL --retry 3 -o kubectl ${k8s}`,
+    `echo "$(curl -fsSL --retry 3 ${k8s}.sha256)  kubectl" | sha256sum -c -`,
+    'install -m 0755 kubectl /usr/local/bin/kubectl && rm -f kubectl',
+    fetchChecked(`https://get.helm.sh/${helm}`, `https://get.helm.sh/${helm}.sha256sum`, helm),
+    `tar xzf ${helm} && install -m 0755 linux-${a.go}/helm /usr/local/bin/helm && rm -rf ${helm} linux-${a.go}`,
+    fetchChecked(`https://releases.hashicorp.com/terraform/${T.terraform}/${tf}`, `https://releases.hashicorp.com/terraform/${T.terraform}/terraform_${T.terraform}_SHA256SUMS`, tf),
+    `unzip -q -o ${tf} terraform -d /usr/local/bin && rm -f ${tf}`,
+    // yq's checksum file has one column per hash; the order file says which is SHA-256.
+    `cd /tmp && curl -fsSL --retry 3 -o ${yq} ${yqBase}/${yq}`,
+    `col=$(curl -fsSL --retry 3 ${yqBase}/checksums_hashes_order | grep -nx 'SHA-256' | cut -d: -f1) && [ -n "$col" ]`,
+    `curl -fsSL --retry 3 ${yqBase}/checksums | awk -v c=$((col + 1)) '$1 == "${yq}" { print $c "  " $1 }' | grep . | sha256sum -c -`,
+    `install -m 0755 ${yq} /usr/local/bin/yq && rm -f ${yq}`,
+    'kubectl version --client && helm version --short && terraform version && yq --version',
+  );
+  const aws = `awscli-exe-linux-${a.gnu}-${T.awscli}.zip`;
+  copy(file('keys/aws-cli.asc'), '/opt/ci/keys/aws-cli.asc');
+  run(
+    `cd /tmp && curl -fsSL --retry 3 -o ${aws} https://awscli.amazonaws.com/${aws} && curl -fsSL --retry 3 -o ${aws}.sig https://awscli.amazonaws.com/${aws}.sig`,
+    'gpg --dearmor < /opt/ci/keys/aws-cli.asc > /tmp/aws-cli.gpg',
+    `gpgv --keyring /tmp/aws-cli.gpg ${aws}.sig ${aws}`,
+    `unzip -q ${aws} && ./aws/install -i /usr/local/aws-cli -b /usr/local/bin && rm -rf aws ${aws} ${aws}.sig /tmp/aws-cli.gpg /root/.gnupg`,
+    'aws --version',
+  );
+  copy(file('keys/microsoft.asc'), '/opt/ci/keys/microsoft.asc');
+  copy(file('keys/google-cloud.asc'), '/opt/ci/keys/google-cloud.asc');
+  run(
+    'install -d -m 0755 /usr/share/keyrings',
+    `for k in microsoft:${MS_KEY_FPR} google-cloud:${GCLOUD_KEY_FPR}; do n=\${k%%:*}; f=\${k##*:}; ` +
+      'gpg --show-keys --with-colons /opt/ci/keys/$n.asc | grep -q "^fpr:::::::::$f:" && gpg --dearmor < /opt/ci/keys/$n.asc > /usr/share/keyrings/$n.gpg; done',
+    'ls /usr/share/keyrings/microsoft.gpg /usr/share/keyrings/google-cloud.gpg',
+    `echo "deb [arch=${a.go} signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/azure-cli/ ${rel.codename} main" > /etc/apt/sources.list.d/azure-cli.list`,
+    `echo "deb [arch=${a.go} signed-by=/usr/share/keyrings/google-cloud.gpg] https://packages.cloud.google.com/apt cloud-sdk main" > /etc/apt/sources.list.d/google-cloud-sdk.list`,
+    'apt-get update -q',
+    'apt-get install -y -q --no-install-recommends azure-cli google-cloud-cli',
+    'rm -rf /var/lib/apt/lists/* /root/.gnupg /root/.azure /root/.config',
+    'az version && gcloud --version | head -n 1',
+  );
+
+  // The runner user, the runner itself, and its baseline environment
+  // (run-job.sh writes it into the runner's .env): what GitHub's image sets
+  // that actions and scripts read.
+  const runner = `actions-runner-linux-${arch}-${RUNNER.version}.tar.gz`;
+  const baseEnv = [
+    'LANG=C.UTF-8', 'COREPACK_ENABLE_DOWNLOAD_PROMPT=0', 'DOTNET_CLI_TELEMETRY_OPTOUT=1',
+    'RUNNER_TOOL_CACHE=/opt/hostedtoolcache', 'AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache',
+    `ImageOS=${rel.imageOS}`, `JAVA_HOME=${JAVA_HOME}`, `GRADLE_HOME=${GRADLE_HOME}`, `JAVA_HOME_17_${a.javaEnv}=${JAVA_HOME}`,
+    'PIPX_HOME=/opt/pipx', 'PIPX_BIN_DIR=/opt/pipx_bin',
+    'CARGO_HOME=/home/runner/.cargo', 'RUSTUP_HOME=/home/runner/.rustup',
+    'XDG_CONFIG_HOME=/home/runner/.config', 'DEBIAN_FRONTEND=noninteractive', 'ACCEPT_EULA=Y',
+    `PATH=${RUNNER_PATH}`,
+  ];
+  run(
+    'useradd -m -s /bin/bash runner',
+    'usermod -aG docker runner',
+    'docker buildx version && docker compose version',
+    "echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner && chmod 0440 /etc/sudoers.d/runner",
+    'mkdir -p /home/runner/actions-runner && cd /home/runner/actions-runner',
+    `curl -fsSL --retry 3 -o ${runner} '${RUNNER.url(arch)}'`,
+    `echo '${RUNNER.sha256[arch]}  ${runner}' | sha256sum -c -`,
+    `tar xzf ${runner} && rm ${runner}`,
+    'chown -R runner:runner /home/runner',
+    'mkdir -p /opt/ci',
+    `printf '%s\\n' ${baseEnv.map((l) => `'${l}'`).join(' ')} > /opt/ci/runner-base.env`,
+    'install -d -o runner -g runner /opt/pipx /opt/pipx_bin',
+    'chown -R runner:runner /opt/hostedtoolcache',
+  );
+
+  // Rust: rustup in the runner's home as on GitHub's image, stable with
+  // rustfmt and clippy; rustup checks every component against the manifest.
+  const rustupUrl = `https://static.rust-lang.org/rustup/archive/${T.rustup}/${a.gnu}-unknown-linux-gnu/rustup-init`;
+  const asRunner = 'sudo -u runner -H env RUSTUP_HOME=/home/runner/.rustup CARGO_HOME=/home/runner/.cargo';
+  run(
+    `mkdir -p /tmp/rustup && cd /tmp/rustup && curl -fsSL --retry 3 -o rustup-init ${rustupUrl}`,
+    `curl -fsSL --retry 3 ${rustupUrl}.sha256 | sed 's|[^ ]*rustup-init$|rustup-init|' | sha256sum -c -`,
+    'chmod 0755 rustup-init',
+    `${asRunner} /tmp/rustup/rustup-init -y -q --no-modify-path --profile minimal --default-toolchain stable -c rustfmt -c clippy`,
+    'cd / && rm -rf /tmp/rustup',
+    `${asRunner} /home/runner/.cargo/bin/cargo --version`,
+  );
+
+  // Pre-warmed downloads, each where its tool looks by default for the runner
+  // user, so jobs skip the download with no workflow change.
+  const asRunnerHome = 'sudo -u runner -H env HOME=/home/runner';
+  const pwBrowsers = [PLAYWRIGHT, ...T.playwrightBrowsers];
+  // Playwright gives a download 30 s to answer, and a build host whose
+  // resolver is slow from the build slice (5 s per lookup on a rig host, two
+  // lookups per redirect) runs it out on every try; curl and apt get through.
+  run(
+    'cd /tmp',
+    ...pwBrowsers.map((v) => `${asRunnerHome} npm_config_cache=/tmp/pw-npm PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000 npx -y playwright@${v} install chromium`),
+    'rm -rf /tmp/pw-npm',
+    'du -sh /home/runner/.cache/ms-playwright',
+  );
+  run(
+    // One at a time, each tried twice: all at once, a slow resolver runs one
+    // of the downloads out of time.
+    'cd /tmp',
+    ...T.packageManagers.map((pm) => `{ ${asRunnerHome} COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g ${pm} || ${asRunnerHome} COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack install -g ${pm}; }`),
+    ...T.packageManagers.map((pm) => `${asRunnerHome} COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack ${pm} --version`),
+    // Without it a project with no packageManager gets corepack's own default, as without the warm cache.
+    'rm -f /home/runner/.cache/node/corepack/lastKnownGood.json',
+  );
+  // setup-bun keeps a ~/.bun/bin/bun whose version is exactly the requested one.
+  run(
+    'install -d -o runner -g runner /home/runner/.bun /home/runner/.bun/bin',
+    'ln -sfn /usr/local/bin/bun /home/runner/.bun/bin/bun && ln -sfn bun /home/runner/.bun/bin/bunx',
+    'chown -h runner:runner /home/runner/.bun/bin/bun /home/runner/.bun/bin/bunx',
+  );
+
+  // The entrypoint the controller starts, and what the image is.
+  copy(file('run-job.sh'), RUN_JOB, '0755');
+  if (rel.version !== '22.04') copy(PIP_CONF, '/etc/pip.conf');
+  copy(JSON.stringify({
+    image, arch, release: rel.version, runner: RUNNER.version, ...TOOLS,
+    toolchain: { ...T, python: PYTHON_CACHE.map((p) => p.version), rust: 'stable' },
+  }) + '\n', IMAGE_JSON);
+  // dockerd for `services:` and docker steps.
+  steps.push({ op: 'kernel_modules', profile: 'container' });
+
+  // Platinum reuses a template by name, so the name hashes the whole spec.
+  // ImageVersion (GitHub's spelling) is that hash; it is the last step, so
+  // it is not part of what it hashes.
+  const base = { base_image: `ubuntu:${rel.version}`, steps, ...SIZES };
+  const hash = sha8(JSON.stringify(base));
+  run(`echo 'ImageVersion=${hash}' >> /opt/ci/runner-base.env`);
+  const name = `platinum-runner-${image}-${RUNNER.version}-${NODE}-${hash}`;
+  return { image, arch, release: rel.version, name, spec: { name, version: hash, global: true, ...base } };
+}
+
+/** The global template name per OS image key: what image.ts looks up and the build makes. */
+export const runnerTemplateName = (image: string): string => recipe(image).name;
