@@ -131,8 +131,8 @@ export function blockRef(vol: { headCommitId?: string | null }, ref: string | nu
  * count it: changed (entries made, written or moved) and deleted. From the
  * volume's own log (the file API's /changes, metad changes.go): the cost is
  * the number of changes, whatever the volume holds. Only when the log no
- * longer reaches back to `from` (GC trimmed it), or the file API predates
- * /changes, are the two states' listings compared instead, up to
+ * longer reaches back to `from` (GC trimmed it), or the file API or metad
+ * predates /changes, are the two states' listings compared instead, up to
  * CHANGES_MAX entries (past that: truncated, counts 0). `from` null: every
  * entry at `to` is new (listings).
  */
@@ -143,8 +143,8 @@ export async function sfsChanges(vol: string, from: string | null, to: string, f
     try {
       const r = await (await call('GET', vol, 'changes', { from, to })).json() as { changed: number; deleted: number; truncated?: boolean };
       return { changed: Number(r.changed ?? 0), deleted: Number(r.deleted ?? 0), truncated: !!r.truncated };
-    } catch (e) {
-      if (!(e instanceof VolConflict) || !['log_trimmed', 'unavailable'].includes(e.code)) throw e;
+    } catch {
+      // trimmed past from, or a file API / metad without /changes: compare the two states
     }
   }
   return listingChanges(vol, from, to, files);
@@ -181,7 +181,8 @@ const CHANGES_RE = /~c(\d+)~d(\d+)(~t)?$/;
 export function serializeSfsCommit(vol: { id: string }, g: Group, parent: string | null, extra: { changed?: number; deleted?: number } = {}) {
   const commits = g.snaps.filter((s) => !isTag(s));
   const main = commits.find((s) => s.kind && s.kind !== 'auto') ?? commits[0] ?? g.snaps[0]!;
-  const kind = isTag(main) ? 'tag' : (main.kind || 'api');
+  // a checkpoint of mounted writers' work is an 'api' snapshot named sync-… (sharedfsCheckpoint.ts)
+  const kind = isTag(main) ? 'tag' : main.name.startsWith('sync-') ? 'sync' : (main.kind || 'api');
   const withStats = g.snaps.find((s) => s.files || s.bytes);
   const counted = g.snaps.map((s) => CHANGES_RE.exec(s.name)).find(Boolean);
   return {

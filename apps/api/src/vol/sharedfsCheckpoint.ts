@@ -6,9 +6,11 @@
 // Every CHECK_MS the leader reads the head stamp of each shared volume that
 // can be changing (a read/write mount is live, a files API write was noted,
 // or a change is not versioned yet), all in one usage batch of the file API.
-// A volume whose head moved since its last version gets one when the head
-// has stood still for IDLE_MS, or MAX_MS after its first unversioned change
-// while writes keep coming. The version is at the head that was read, so it
+// A volume whose files changed since its last version gets one when no
+// file has changed for IDLE_MS, or MAX_MS after its first unversioned change
+// while writes keep coming. A head that moves with no file changed (a
+// mounted client's bookkeeping) is not a change: each move is counted from
+// the log (sfsChanges), which costs what changed. The version is at the head that was read, so it
 // names exactly the state that settled.
 //
 // It carries what it changed since the previous version (sharedfsHistory.ts
@@ -114,13 +116,22 @@ async function step(id: string, head: string | null, now: number, wrote: boolean
     // first sight: what is already versioned is the newest snapshot
     const ls = await h.snapshots(id);
     const done = ls.snapshots.reduce<string | null>((m, s) => (m === null || s.stamp > m ? s.stamp : m), null);
-    st = { head, since: now, done, dirtySince: null, api: false };
+    st = { head: done, since: now, done, dirtySince: null, api: false };
     state.set(id, st);
   }
   if (wrote) st.api = true;
-  if (head !== st.head) { st.head = head; st.since = now; }
-  if (!head || head === st.done) { st.dirtySince = null; st.api = false; return false; }
-  st.dirtySince ??= now;
+  if (!head || head === st.done) { st.head = head; st.dirtySince = null; st.api = false; return false; }
+  if (head !== st.head) {
+    // A mounted client moves the head with bookkeeping that changes no file:
+    // only a real change restarts the idle clock or makes the volume dirty.
+    const c = await d.changes(id, st.head, head);
+    st.head = head;
+    if (c.changed + c.deleted > 0 || c.truncated) {
+      st.since = now;
+      st.dirtySince ??= now;
+    }
+  }
+  if (st.dirtySince === null) return false;
   if (now - st.since < IDLE_MS && now - st.dirtySince < MAX_MS) return false;
   // a commit already names this state (a restore, a commit through the API): it is the version
   if ((await h.snapshots(id)).snapshots.some((s) => s.stamp === head)) {
@@ -130,7 +141,10 @@ async function step(id: string, head: string | null, now: number, wrote: boolean
   const kind = st.api ? 'api' : 'sync';
   // what this version changed since the last, as a block commit reports it
   const changes = await d.changes(id, st.done, head);
-  await h.snapshot(id, { name: withChanges(`${kind}-${now}-${randomBytes(4).toString('hex')}`, changes), kind, at: head });
+  // metad's snapshot kind is 'api' for both: kept like a block commit (every
+  // one younger than the retention days, the newest N always), never thinned
+  // as the retention pass's 'auto' ones are; the name says which it is
+  await h.snapshot(id, { name: withChanges(`${kind}-${now}-${randomBytes(4).toString('hex')}`, changes), kind: 'api', at: head });
   st.done = head;
   st.dirtySince = null;
   st.api = false;

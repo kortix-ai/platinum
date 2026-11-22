@@ -8,11 +8,12 @@ function fake(live: string[] = ['v']) {
   const snaps: Array<{ name: string; stamp: string; kind: string }> = [];
   const deps: any = {
     live: async () => live,
-    changes: async (_v: string, from: string | null, to: string) => ({ changed: from ? 1 : 3, deleted: 0, truncated: to === 'big' }),
+    // a head named noise-… moved with no file changed
+    changes: async (_v: string, from: string | null, to: string) => ({ changed: to.startsWith('noise') ? 0 : from ? 1 : 3, deleted: 0, truncated: false }),
     batch: async (items: Array<{ id: string }>) => ({ volumes: Object.fromEntries(items.map((i) => [i.id, { head, exists: true }])), errors: {} }),
     history: {
       snapshots: async () => ({ head, snapshots: snaps }),
-      snapshot: async (_v: string, o: any) => { const s = { name: o.name, stamp: o.at, kind: o.kind }; snaps.push(s); return s; },
+      snapshot: async (_v: string, o: any) => { const s = { name: o.name, stamp: o.at, kind: o.name.split('-')[0] }; snaps.push(s); return s; },
     },
   };
   return { deps, snaps, write: (h: string) => { head = h; } };
@@ -56,6 +57,15 @@ describe('checkpoints', () => {
     await runSharedfsCheckpoints(IDLE_MS + 1, f.deps);
     await runSharedfsCheckpoints(3 * IDLE_MS, f.deps);
     expect(f.snaps.map((s) => s.kind)).toEqual(['api', 'restore']);
+  });
+
+  test('a head that moves with no file changed neither delays a version nor makes one', async () => {
+    const f = fake();
+    await runSharedfsCheckpoints(0, f.deps); // h0, never versioned: dirty
+    for (let t = 2_000; t < IDLE_MS + 2_000; t += 2_000) { f.write(`noise${t}`); await runSharedfsCheckpoints(t, f.deps); }
+    expect(f.snaps.length).toBe(1); // h0's change settled at IDLE_MS despite the moving head
+    for (let t = 20_000; t < 120_000; t += 5_000) { f.write(`noise${t}`); await runSharedfsCheckpoints(t, f.deps); }
+    expect(f.snaps.length).toBe(1); // bookkeeping alone is never a version
   });
 
   test('an unmounted volume with nothing pending is not read', async () => {
