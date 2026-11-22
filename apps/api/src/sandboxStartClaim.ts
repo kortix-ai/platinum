@@ -3,16 +3,24 @@
 // blocked claim completed; READ COMMITTED takes a fresh snapshot for this read.
 import { eq, getTableColumns, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
-import { sandboxes, hosts, volumeMounts, volumes, sandboxSecretBindings } from './db/schema';
+import { sandboxes, hosts, volumeMounts, volumes, sandboxSecretBindings, orgSecrets } from './db/schema';
 import { pipelinedTransaction } from './db/pipeline';
-import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
+import { SECRETS_PLACEHOLDER_WIRE_VERSION, SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import { MAX_MOUNTS_PER_SANDBOX } from './vol/mounts';
 
 const { envVars: _env, ...columns } = getTableColumns(sandboxes);
 function residentStartFacts(tx: typeof db, id: string) {
   return tx.select({
     taken: columns,
-    minSecretPolicyV: sql<number>`CASE WHEN EXISTS (SELECT 1 FROM ${sandboxSecretBindings} b WHERE b.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND b.revoked_at IS NULL) THEN ${SECRETS_WIRE_VERSION} ELSE 0 END`.mapWith(Number),
+    // The same floor requiredSecretPolicyVForSandbox computes (scheduler.ts):
+    // a live placeholder-mode binding needs a v3 host, any other a v2 one.
+    minSecretPolicyV: sql<number>`CASE
+      WHEN EXISTS (SELECT 1 FROM ${sandboxSecretBindings} b JOIN ${orgSecrets} s ON s.id = b.secret_id
+                    WHERE b.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND b.revoked_at IS NULL AND s.mode = 'placeholder')
+        THEN ${SECRETS_PLACEHOLDER_WIRE_VERSION}
+      WHEN EXISTS (SELECT 1 FROM ${sandboxSecretBindings} b WHERE b.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND b.revoked_at IS NULL)
+        THEN ${SECRETS_WIRE_VERSION}
+      ELSE 0 END`.mapWith(Number),
     placementRows: sql<Array<{ fp: string | null; format: number | null; sfs: boolean }>>`(SELECT coalesce(json_agg(p), '[]'::json) FROM
       (SELECT v.storage_config_fingerprint AS fp, v.vol_format AS format, (v.fs_type = 'sharedfs' AND m.required) AS sfs FROM ${volumeMounts} m
        JOIN ${volumes} v ON v.id = m.volume_id WHERE m.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND m.unmounted_at IS NULL LIMIT ${MAX_MOUNTS_PER_SANDBOX}) p)`,

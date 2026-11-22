@@ -715,8 +715,10 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 	}
 
 	headers := map[string]string(nil)
+	var substitute []string
 	if sni != "" {
 		headers = ent.policy.RuleFor(sni)
+		substitute = ent.policy.ExactSubstituteFor(sni)
 	}
 
 	armed := armedFor(ent.sandboxID)
@@ -742,7 +744,7 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 	// simply read off-box), so terminating every host bought a guarantee we did
 	// not have at a cost the header spells out. This is deliberate. Do not
 	// "fix" it by widening the gate back to the sandbox.
-	mustTerminate := credentialDest(transformCarriesPlaceholder(headers), armed, sni, 443)
+	mustTerminate := credentialDest(hostCarriesCredential(headers, substitute), armed, sni, 443)
 	// Fail closed: with no authority there is no leaf, so there is nothing to
 	// terminate a credential destination with, and splicing it is precisely what
 	// must not happen.
@@ -831,7 +833,7 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 	_ = client.SetDeadline(time.Time{})
 	defer client.Close()
 
-	proxyLog(ent, "transform", sni, dst, fmt.Sprintf("%d header(s) credential=%v", len(headers), mustTerminate))
+	proxyLog(ent, "transform", sni, dst, fmt.Sprintf("%d header(s) %d substitute credential=%v", len(headers), len(substitute), mustTerminate))
 	pumpHTTP(client, ent, verdict, sni, dst, 443, headers)
 }
 
@@ -931,6 +933,10 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// a key that flipped with each request would tear down and re-handshake
 		// the upstream TLS session on every alternation.
 		forcedByName bool
+		// basicScrub collects the exact encoded Basic credentials written on
+		// this connection (substituteGuestRequest), so a verbatim echo of the
+		// Authorization header is redacted like a raw value would be.
+		basicScrub []scrubExtra
 	)
 	closeUp := func() {
 		if up != nil {
@@ -1035,12 +1041,24 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if pinnedHost == "" {
 			headers = ent.policy.RuleFor(host)
 		}
+		// Placeholder mode's grant for this host: header names in which a
+		// placeholder the GUEST wrote may be resolved. Read per request, like
+		// `headers` on :80; on a terminated :443 connection host is pinned to
+		// the SNI, so it is fixed for the connection exactly as `headers` is.
+		var substitute []string
+		if host != "" {
+			substitute = ent.policy.ExactSubstituteFor(host)
+		}
 		// headerCarries is the marker for "a credential would go out on this
 		// request". Hoisted above the plaintext guard because that guard is the
 		// first of the three decisions taken off it — the 426 here, the health
 		// gate below, and hygiene — and all three have to read the same bit from
 		// the same rule.
 		headerCarries := transformCarriesPlaceholder(headers)
+		// credentialHost is the static bit the plaintext guard and hygiene read:
+		// a transform that writes a placeholder, OR a substitution grant. Both
+		// are properties of the applied policy, so both hold before arming.
+		credentialHost := headerCarries || len(substitute) > 0
 		// A transform rule is written onto the connection to the ORIGIN, and on
 		// :80 that connection is plaintext: anything Set here leaves the header
 		// value in the clear. What must not leave that way is a CREDENTIAL, and
@@ -1077,7 +1095,14 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// while every other host is spliced — a far louder signal than a 426.
 		// Naming it is worth more to the tenant debugging a rule than the bit is
 		// worth to a guest that already has it.
-		if headerCarries && port != 443 {
+		//
+		// A substitution grant is refused on :80 the same way, and statically
+		// rather than only when this request happens to carry a placeholder: the
+		// grant says a credential may go to this host, a credential never goes
+		// out in the clear, and an answer that varied with the request's bytes
+		// would be one more thing for a tenant to puzzle over. The guest's
+		// placeholder stays off the clear wire as a side effect.
+		if credentialHost && port != 443 {
 			proxyLog(ent, "transform-refused-plaintext", host, dst, proxyLogRequest(req))
 			writeProxyError(bw, http.StatusUpgradeRequired,
 				fmt.Sprintf("egress to %q is blocked: this sandbox's policy puts a secret in a request header for this host, and that requires HTTPS", host))
@@ -1113,8 +1138,15 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// `why` is for THIS host's log only. "your lease expired" and "your host
 		// is still rehydrating" are different facts about the platform, and a
 		// guest that can tell them apart can time an attack against the window.
-		if headerCarries || secretsArmed(ent.sandboxID) {
-			if blocked, why := secretsBlocked(ent.sandboxID, headerCarries); blocked {
+		//
+		// In placeholder mode "this request would carry a credential" is a fact
+		// about the REQUEST, not the rule: the guest decides whether to send its
+		// placeholder. guestCarriesPlaceholder reads only the shape of the
+		// guest's own headers, never the lease, so the gate it opens is not an
+		// oracle for whether any particular token is live.
+		guestCarries := len(substitute) > 0 && guestCarriesPlaceholder(req.Header, substitute)
+		if headerCarries || guestCarries || secretsArmed(ent.sandboxID) {
+			if blocked, why := secretsBlocked(ent.sandboxID, headerCarries || guestCarries); blocked {
 				secretLog("refusing %s %s: %s", ent.sandboxID, label, why)
 				proxyLog(ent, "secret-unavailable", label, dst, proxyLogRequest(req))
 				writeProxyError(bw, http.StatusServiceUnavailable,
@@ -1127,7 +1159,10 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		}
 		cur := armedFor(ent.sandboxID)
 		if cur != nil {
-			sticky = cur
+			// basicScrub: the encoded Basic credentials this connection has
+			// written so far, carried into every later exchange on it, the same
+			// way sticky itself never turns scrubbing off mid-connection.
+			sticky = cur.withExtra(basicScrub)
 		}
 		// ── request/response hygiene ────────────────────────────────────────
 		//
@@ -1154,12 +1189,31 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// is never cleared. So hygiene can only ever turn ON mid-connection,
 		// never off — which matters because the responses still in flight when a
 		// lease is revoked are exactly the ones that may carry what was injected.
-		hygiene := credentialDest(headerCarries, sticky, host, port)
+		hygiene := credentialDest(credentialHost, sticky, host, port)
 		wantsContinue := false
 		if hygiene {
 			wantsContinue = sanitizeArmedRequest(req)
 		}
 		substituted, unresolved := cur.substituteRequest(req, headers, host, port, pinnedHost)
+		guestSubstituted, extra := cur.substituteGuestRequest(req, substitute, headers, host, port, pinnedHost)
+		substituted += guestSubstituted
+		if len(extra) > 0 {
+			if room := maxBasicScrubPerConn - len(basicScrub); room > 0 {
+				if len(extra) > room {
+					extra = extra[:room]
+				}
+				basicScrub = append(basicScrub, extra...)
+			}
+			sticky = sticky.withExtra(extra)
+		}
+		if guestCarries && guestSubstituted == 0 {
+			// Forwarded verbatim (see substituteGuestRequest for why it is not
+			// refused). Logged on the HOST only, by shape: the most common cause
+			// is a client that read the variable before the binding existed, or a
+			// fork running a process restored from its parent's memory, and the
+			// guest's own symptom — a 401 from the origin — names neither.
+			proxyLog(ent, "secret-placeholder-unresolved", host, dst, proxyLogRequest(req))
+		}
 		if substituted > 0 {
 			// Dial the NAME from here on, whatever verdict admitted this
 			// connection. A guest that points an allow-listed hostname at an
@@ -1902,7 +1956,8 @@ func proxyLog(ent *proxyEntry, event, host string, dst netip.AddrPort, detail st
 			return
 		}
 	case "deny", "deny-resolved", "dial-fail",
-		"transform-refused-plaintext", "secret-unavailable", "secret-unsubstituted":
+		"transform-refused-plaintext", "secret-unavailable", "secret-unsubstituted",
+		"secret-placeholder-unresolved":
 		// The guest chooses how often these happen: a denied or refused request
 		// keeps its connection alive for the next one, and a dial to a dead
 		// address fails as fast as it can be retried.

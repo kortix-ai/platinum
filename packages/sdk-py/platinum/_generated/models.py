@@ -1138,6 +1138,14 @@ class OnEcho(Enum):
     redact = 'redact'
 
 
+class Mode(Enum):
+    """
+    header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.
+    """
+    header = 'header'
+    placeholder = 'placeholder'
+
+
 class Secret(BaseModel):
     id: str
     name: str = Field(..., description='Org-unique, lowercase: ^[a-z][a-z0-9_-]{0,63}$')
@@ -1146,6 +1154,7 @@ class Secret(BaseModel):
     allow: list[str] = Field(..., description='EXACT destination hostnames. Wildcards (*.example.com) are rejected.', max_length=32)
     headers: list[str] = Field(..., description='Request header names the proxy may write the value into. Framing headers are rejected.', max_length=16)
     on_echo: OnEcho
+    mode: Mode | None = Field(None, description='header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.')
     created_at: str
     created_by: str | None = None
     last_used_at: str | None = None
@@ -1164,12 +1173,18 @@ class SecretBinding(BaseModel):
 
 class SecretAttach1(BaseModel):
     secret: str = Field(..., description='Secret id (sec_…) or name. `secret_id` and `name` are accepted spellings of this field.')
-    alias: str | None = Field(None, description='Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling.')
+    alias: str | None = Field(None, description='Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling. For a placeholder-mode secret this IS the env var the guest reads (default: the secret name in upper snake case).')
+    env: str | None = Field(None, description='Placeholder mode: the env var holding the placeholder, e.g. OPENAI_API_KEY. The same field as `alias`.')
     header: str | None = Field(None, description='Which of the secret’s own headers[] the value is written into. A header outside that list is refused: the ciphertext does not authorize it.')
 
 
 class SecretAttach(RootModel[str | SecretAttach1]):
     root: str | SecretAttach1
+
+
+class Mode1(Enum):
+    header = 'header'
+    placeholder = 'placeholder'
 
 
 class OnEcho1(Enum):
@@ -1194,7 +1209,10 @@ class AttachedSecret(BaseModel):
     alias: str
     env_name: str = Field(..., description='Always equal to `alias`.')
     hosts: list[str] = Field(..., description='EXACT hostnames this credential may be spent against.')
-    header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
+    header: str | None = Field(None, description='Header mode: the header the derive actually placed it in — the outcome, not the request. Placeholder mode: null.')
+    mode: Mode1 | None = None
+    env: str | None = Field(None, description='Placeholder mode only: the env var holding the placeholder. Never the placeholder itself.')
+    headers: list[str] | None = Field(None, description='Placeholder mode only: the headers the placeholder may be swapped in.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
     state: State8 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')

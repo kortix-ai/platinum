@@ -339,6 +339,19 @@ export interface NetworkView {
  *  for an origin that echoes by accident, not defences against a hostile one. */
 export type SecretOnEcho = 'block' | 'redact';
 
+/** How a secret reaches a request.
+ *
+ *  `header` (the default): the egress proxy writes the stored value into one of
+ *  `headers` on every request to an `allow` host. The sandbox holds nothing.
+ *  Store the full header value, scheme included (`Bearer sk-…`).
+ *
+ *  `placeholder`: the sandbox's env holds a placeholder (`pt_secret_…`) under
+ *  the binding's name, e.g. `OPENAI_API_KEY`. An unmodified client reads it and
+ *  builds its own request; the proxy swaps the placeholder for the value inside
+ *  the headers the client put it in (one of `headers`, Basic auth included), on
+ *  `allow` hosts only. Store the bare credential, without a scheme. */
+export type SecretMode = 'header' | 'placeholder';
+
 export interface SecretSpec {
   /** Org-unique label: lowercase, starts with a letter, ≤64 chars. */
   name:         string;
@@ -349,11 +362,15 @@ export interface SecretSpec {
    *  is refused client-side and server-side. Required and non-empty: a secret
    *  with no destination can never be spent. */
   allow:        string[];
-  /** Request headers the proxy may write the value into (e.g. `authorization`).
-   *  Required and non-empty. Header names only — there is no body or query
-   *  substitution. */
-  headers:      string[];
+  /** Header mode: the request headers the proxy may write the value into (e.g.
+   *  `authorization`). Placeholder mode: the headers a client may put the
+   *  placeholder in. Required in header mode; placeholder mode defaults to
+   *  `['authorization', 'x-api-key']`. Header names only — there is no body or
+   *  query substitution in either mode. */
+  headers?:     string[];
   on_echo?:     SecretOnEcho;
+  /** `header` (default) or `placeholder`. Fixed at create. See SecretMode. */
+  mode?:        SecretMode;
 }
 
 /** PATCH body. `value` is deliberately absent: a new value is a rotation
@@ -379,6 +396,7 @@ export interface Secret {
   allow:        string[];
   headers:      string[];
   on_echo:      SecretOnEcho;
+  mode:         SecretMode;
   created_at:   string | null;
   created_by:   string | null;
   last_used_at: string | null;
@@ -448,9 +466,14 @@ export type SecretAttach = string | {
   /** Secret id (`sec_…`) or name. */
   secret:  string;
   /** Key this binding is addressed by. Defaults to the secret's own name.
-   *  `^[A-Za-z_][A-Za-z0-9_-]{0,63}$` — and NOT an env var: nothing of this
-   *  name exists in the guest. */
+   *  `^[A-Za-z_][A-Za-z0-9_-]{0,63}$`. For a header-mode secret it is NOT an env
+   *  var: nothing of this name exists in the guest. For a placeholder-mode
+   *  secret it IS the env var (see `env`). */
   alias?:  string;
+  /** Placeholder mode: the env var the guest reads the placeholder from, e.g.
+   *  `OPENAI_API_KEY`. The same field as `alias`, spelled for what it is.
+   *  Defaults to the secret's name in upper snake case. */
+  env?:    string;
   /** Which of the secret's own `headers[]` the value is written into. Must be
    *  one of them; anything else is refused (the ciphertext does not authorize
    *  a header outside that list). */
@@ -481,8 +504,14 @@ export interface AttachedSecret {
   env_name:    string;
   /** Exact hostnames this credential may be spent against. */
   hosts:       string[];
-  /** Header the derive actually placed it in — the outcome, not the request. */
+  /** Header mode: the header the derive actually placed it in — the outcome,
+   *  not the request. Placeholder mode: null (the client picks; see `headers`). */
   header:      string | null;
+  mode:        SecretMode;
+  /** Placeholder mode: the env var holding the placeholder. Absent otherwise. */
+  env?:        string;
+  /** Placeholder mode: the headers the placeholder may be swapped in. */
+  headers?:    string[];
   on_echo:     SecretOnEcho | null;
   gen:         number | null;
   state:       SecretBindingState;
@@ -555,6 +584,7 @@ function toSecret(raw: unknown): Secret {
     allow:        strList(r.allow),
     headers:      strList(r.headers),
     on_echo:      r.on_echo === 'redact' ? 'redact' : 'block',
+    mode:         r.mode === 'placeholder' ? 'placeholder' : 'header',
     created_at:   strOrNull(r.created_at),
     created_by:   strOrNull(r.created_by),
     last_used_at: strOrNull(r.last_used_at),
@@ -599,9 +629,10 @@ function secretPath(id: string): string {
  *  key so a stray field cannot ride along into the request. */
 export function serializeSecretAttach(entry: SecretAttach): unknown {
   if (typeof entry === 'string') return entry;
-  const e = (entry ?? {}) as { secret?: string; alias?: string; header?: string };
+  const e = (entry ?? {}) as { secret?: string; alias?: string; env?: string; header?: string };
   const out: Record<string, unknown> = { secret: e.secret };
   if (e.alias !== undefined) out.alias = e.alias;
+  if (e.env !== undefined) out.env = e.env;
   if (e.header !== undefined) out.header = e.header;
   return out;
 }
@@ -621,6 +652,9 @@ function toAttachedSecret(raw: unknown): AttachedSecret {
     env_name:    alias,
     hosts:       strList(r.hosts),
     header:      strOrNull(r.header),
+    mode:        r.mode === 'placeholder' ? 'placeholder' : 'header',
+    ...(typeof r.env === 'string' && r.env !== '' ? { env: r.env } : {}),
+    ...(Array.isArray(r.headers) ? { headers: strList(r.headers) } : {}),
     on_echo:     r.on_echo === 'redact' ? 'redact' : (r.on_echo === 'block' ? 'block' : null),
     gen:         typeof r.gen === 'number' ? r.gen : null,
     state,
@@ -1538,10 +1572,13 @@ export class Platinum {
         name:    spec.name,
         value:   spec.value,
         allow:   checkAllow(spec.allow),
-        headers: spec.headers,
       };
+      // Omitted rather than sent as undefined: placeholder mode has a server-side
+      // default, and header mode's "headers required" refusal is the server's.
+      if (spec.headers !== undefined) body.headers = spec.headers;
       if (spec.description !== undefined) body.description = spec.description;
       if (spec.on_echo !== undefined) body.on_echo = spec.on_echo;
+      if (spec.mode !== undefined) body.mode = spec.mode;
       return toSecret(await this.request('POST', '/v1/secrets', body));
     },
     /** GET /v1/secrets — one cursor page. Pass the returned `cursor` back for

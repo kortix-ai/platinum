@@ -88,6 +88,7 @@ export async function rewrapBatch(opts: {
     allow: orgSecrets.allow,
     headers: orgSecrets.headers,
     onEcho: orgSecrets.onEcho,
+    mode: orgSecrets.mode,
   })
     .from(orgSecretVersions)
     .innerJoin(orgSecrets, eq(orgSecrets.id, orgSecretVersions.secretId))
@@ -121,6 +122,7 @@ export async function rewrapBatch(opts: {
       allow: (r.allow ?? []) as string[],
       headers: (r.headers ?? []) as string[],
       onEcho: r.onEcho,
+      mode: r.mode,
     };
 
     let next: SecretEnvelopeV2;

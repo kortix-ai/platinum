@@ -288,7 +288,7 @@ test('publicSecret projects an explicit field list - an extra column cannot leak
   expect(JSON.stringify(out)).not.toContain('sk-live_LEAK');
   expect(Object.keys(out).sort()).toEqual([
     'allow', 'created_at', 'created_by', 'current_gen', 'description',
-    'headers', 'id', 'last_used_at', 'name', 'on_echo',
+    'headers', 'id', 'last_used_at', 'mode', 'name', 'on_echo',
   ]);
 });
 

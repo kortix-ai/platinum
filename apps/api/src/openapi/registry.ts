@@ -1043,6 +1043,12 @@ export const COMPONENTS: Record<string, JSON> = {
         description: 'Request header names the proxy may write the value into. Framing headers are rejected.',
       },
       on_echo: { type: 'string', enum: ['block', 'redact'] },
+      mode: {
+        type: 'string', enum: ['header', 'placeholder'],
+        description: 'header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. '
+          + 'placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, '
+          + 'in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.',
+      },
       created_at: { type: 'string' },
       created_by: { type: ['string', 'null'] },
       last_used_at: { type: ['string', 'null'] },
@@ -1075,7 +1081,8 @@ export const COMPONENTS: Record<string, JSON> = {
         type: 'object',
         properties: {
           secret: { type: 'string', description: 'Secret id (sec_…) or name. `secret_id` and `name` are accepted spellings of this field.' },
-          alias: { type: 'string', description: 'Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling.' },
+          alias: { type: 'string', description: 'Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling. For a placeholder-mode secret this IS the env var the guest reads (default: the secret name in upper snake case).' },
+          env: { type: 'string', description: 'Placeholder mode: the env var holding the placeholder, e.g. OPENAI_API_KEY. The same field as `alias`.' },
           header: { type: 'string', description: 'Which of the secret’s own headers[] the value is written into. A header outside that list is refused: the ciphertext does not authorize it.' },
         },
         required: ['secret'],
@@ -1095,7 +1102,10 @@ export const COMPONENTS: Record<string, JSON> = {
       alias: { type: 'string' },
       env_name: { type: 'string', description: 'Always equal to `alias`.' },
       hosts: { type: 'array', items: { type: 'string' }, description: 'EXACT hostnames this credential may be spent against.' },
-      header: { type: ['string', 'null'], description: 'Header the derive actually placed it in — the outcome, not the request.' },
+      header: { type: ['string', 'null'], description: 'Header mode: the header the derive actually placed it in — the outcome, not the request. Placeholder mode: null.' },
+      mode: { type: 'string', enum: ['header', 'placeholder'] },
+      env: { type: 'string', description: 'Placeholder mode only: the env var holding the placeholder. Never the placeholder itself.' },
+      headers: { type: 'array', items: { type: 'string' }, description: 'Placeholder mode only: the headers the placeholder may be swapped in.' },
       on_echo: { type: ['string', 'null'], enum: ['block', 'redact', null] },
       gen: { type: ['integer', 'null'] },
       state: {
@@ -1506,10 +1516,17 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         description: 'The credential. Write-only: no endpoint ever returns it. Printable ASCII, space or tab only (it is written verbatim into a request header).',
       },
       allow: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 32, description: 'Exact hostnames. No wildcards.' },
-      headers: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16 },
+      headers: {
+        type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16,
+        description: 'Required in header mode. Placeholder mode defaults to ["authorization", "x-api-key"].',
+      },
       on_echo: { type: 'string', enum: ['block', 'redact'], default: 'block' },
+      mode: {
+        type: 'string', enum: ['header', 'placeholder'], default: 'header',
+        description: 'See Secret.mode. In placeholder mode store the bare credential: the client writes the scheme, and a value starting with Bearer/Basic/token/Bot is refused (value_has_scheme).',
+      },
     },
-    required: ['name', 'value', 'allow', 'headers'],
+    required: ['name', 'value', 'allow'],
   },
   'PATCH /v1/secrets/{id}': {
     type: 'object',

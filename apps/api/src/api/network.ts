@@ -242,8 +242,11 @@ export interface NetworkPolicy {
   /** Resolver CIDRs auto-allowed on port 53 ONLY (tighter than E2B's blanket
    *  8.8.8.8 allow, which also opens DoH on :443 to the same address). */
   allowDns: string[];
-  /** Per-host request transforms, applied by the proxy. */
-  rules: Array<{ host: string; headers: Record<string, string> }>;
+  /** Per-host request transforms, applied by the proxy. `substitute` is
+   *  CP-DERIVED only (never accepted from a tenant): the header names in which
+   *  the proxy may swap a placeholder the guest wrote, for a placeholder-mode
+   *  org secret's exact hosts. Names only — no value, no placeholder. */
+  rules: Array<{ host: string; headers: Record<string, string>; substitute?: string[] }>;
   /** Whether the host must redirect :80/:443 into the egress proxy. False keeps
    *  the pure-nft path: no proxy in the datapath, no added latency, no MITM. */
   proxy: boolean;
@@ -488,7 +491,12 @@ function publicHeaders(headers: Record<string, string>): Record<string, string> 
 
 /** E2B-shaped `rules` from the canonical list, with CP-owned values redacted. */
 function rulesView(rules: NetworkPolicy['rules']): Record<string, unknown> {
-  return Object.fromEntries(rules.map((r) => [r.host, [{ transform: { headers: publicHeaders(r.headers) } }]]));
+  return Object.fromEntries(rules.map((r) => [r.host, [{
+    transform: { headers: publicHeaders(r.headers) },
+    // Header NAMES only: which headers a placeholder-mode secret may be swapped
+    // into on this host. Shown so a read-back reports the policy in force.
+    ...(r.substitute?.length ? { substitute: r.substitute } : {}),
+  }]]));
 }
 
 /**
@@ -561,7 +569,10 @@ function managedView(t: NetworkPolicy, eff: NetworkPolicy) {
       credentials.add(v);
       headers[name] = v;
     }
-    if (Object.keys(headers).length > 0) rules.push({ host: r.host, headers });
+    // A substitution grant is CP-owned by construction (the tenant schema has
+    // no field for it), and it is a credential destination.
+    const substitute = r.substitute?.length ? r.substitute : undefined;
+    if (Object.keys(headers).length > 0 || substitute) rules.push({ host: r.host, headers, ...(substitute ? { substitute } : {}) });
   }
   return {
     allow_out: eff.domains.filter((d) => !tenantDomains.has(d.toLowerCase())),
@@ -713,7 +724,7 @@ function healStoredRules(p: NetworkPolicy): NetworkPolicy {
 //     per-host caps can be — and are — enforced.
 
 /** One host's request transforms. Same shape as `NetworkPolicy['rules'][n]`. */
-type TransformRule = { host: string; headers: Record<string, string> };
+type TransformRule = { host: string; headers: Record<string, string>; substitute?: string[] };
 
 /**
  * A merged policy the HOST would reject. Thrown rather than clamped: silently
@@ -802,6 +813,17 @@ export function withDerivedRules(
     // match, so a duplicate host entry is a rule that is silently never applied.
     if (!rule) { rule = { host: d.host, headers: {} }; rules.push(rule); }
     for (const [name, value] of Object.entries(d.headers)) rule.headers[name] = value;
+    if (d.substitute?.length) {
+      // A substitution grant WINS over a tenant header of the same name, the
+      // same way a derived header does: the proxy Sets a rule header over the
+      // guest's, so a tenant value there would overwrite every placeholder the
+      // guest wrote, and the host refuses to arm a binding in that state.
+      const granted = new Set(d.substitute.map((n) => n.toLowerCase()));
+      for (const name of Object.keys(rule.headers)) {
+        if (granted.has(name.toLowerCase()) && !isPlaceholder(rule.headers[name])) delete rule.headers[name];
+      }
+      rule.substitute = [...new Set([...(rule.substitute ?? []), ...granted])].sort();
+    }
   }
   if (rules.length > MAX_RULE_HOSTS) {
     throw new PolicyCapError('rule_hosts', MAX_RULE_HOSTS,
@@ -812,6 +834,14 @@ export function withDerivedRules(
     if (n > MAX_HEADERS_PER_HOST) {
       throw new PolicyCapError('headers_per_host', MAX_HEADERS_PER_HOST,
         `the merged egress policy would set ${n} headers on ${r.host}, and a host enforces at most ${MAX_HEADERS_PER_HOST} per host`,
+        r.host);
+    }
+    // The host caps `substitute` at the same per-host number (egresspolicy
+    // parseSubstitute) and refuses the WHOLE policy past it.
+    const ns = r.substitute?.length ?? 0;
+    if (ns > MAX_HEADERS_PER_HOST) {
+      throw new PolicyCapError('headers_per_host', MAX_HEADERS_PER_HOST,
+        `the merged egress policy would grant placeholder substitution in ${ns} headers on ${r.host}, and a host enforces at most ${MAX_HEADERS_PER_HOST} per host`,
         r.host);
     }
   }
@@ -866,7 +896,10 @@ export function withDerivedRules(
  *  `headerName` is optional so the many literals in the tests (and any caller
  *  that predates the column) keep meaning "no explicit claim". */
 type BindingRuleRow = { id: string; secretId: string; placeholder: string; headerName?: string | null };
-type SecretRuleRow = { id: string; allow: string[] | null; headers: string[] | null };
+type SecretRuleRow = { id: string; allow: string[] | null; headers: string[] | null; mode?: string | null };
+
+/** Placeholder mode — the guest writes the placeholder, the proxy swaps it. */
+const isPlaceholderMode = (s: SecretRuleRow | undefined): boolean => s?.mode === 'placeholder';
 
 /**
  * Which header this binding lands in on `host`, or null when it has nowhere to
@@ -889,9 +922,15 @@ export function freeHeaderFor(
   derived: readonly TransformRule[], host: string, headers: readonly string[],
   claim?: string | null,
 ): string | null {
-  const taken = derived.find((r) => r.host === host.toLowerCase())?.headers ?? {};
-  if (claim) return headers.includes(claim) && taken[claim] === undefined ? claim : null;
-  return headers.find((h) => taken[h] === undefined) ?? null;
+  const rule = derived.find((r) => r.host === host.toLowerCase());
+  const taken = rule?.headers ?? {};
+  // A header a placeholder-mode binding may be swapped into on this host is
+  // TAKEN for a header-mode binding: Setting it would overwrite the guest's
+  // placeholder on every request.
+  const granted = new Set(rule?.substitute ?? []);
+  const free = (h: string) => taken[h] === undefined && !granted.has(h);
+  if (claim) return headers.includes(claim) && free(claim) ? claim : null;
+  return headers.find(free) ?? null;
 }
 
 /**
@@ -927,9 +966,26 @@ export function deriveRules(
   // differ.
   const ordered = [...bindings].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const byHost = new Map<string, Record<string, string>>();
+  // ── placeholder mode first ───────────────────────────────────────────────
+  // A placeholder-mode binding claims no header; it GRANTS substitution in
+  // every header its secret names, on every host it allows. Granted before the
+  // header-mode pass so that pass sees the grants as taken (freeHeaderFor):
+  // the result is the same whatever order the rows were created in, and bind
+  // refuses a header-mode binding that would have needed one of them.
+  const substByHost = new Map<string, Set<string>>();
   for (const b of ordered) {
     const s = byId.get(b.secretId);
-    if (!s) continue;
+    if (!s || !isPlaceholderMode(s)) continue;
+    for (const rawHost of s.allow ?? []) {
+      const host = rawHost.toLowerCase();
+      let set = substByHost.get(host);
+      if (!set) { set = new Set(); substByHost.set(host, set); }
+      for (const h of s.headers ?? []) set.add(h.toLowerCase());
+    }
+  }
+  for (const b of ordered) {
+    const s = byId.get(b.secretId);
+    if (!s || isPlaceholderMode(s)) continue;
     for (const rawHost of s.allow ?? []) {
       const host = rawHost.toLowerCase();
       let headers = byHost.get(host);
@@ -939,17 +995,23 @@ export function deriveRules(
       // check uses, so the refusal and the derive can never disagree about which
       // header a binding would land in.
       const free = freeHeaderFor(
-        [{ host, headers }], host, s.headers ?? [], b.headerName ?? null,
+        [{ host, headers, substitute: [...(substByHost.get(host) ?? [])] }], host, s.headers ?? [], b.headerName ?? null,
       );
       if (free === null) continue;
       headers[free] = b.placeholder;
     }
   }
-  return [...byHost.entries()]
+  const hosts = new Set([...byHost.keys(), ...substByHost.keys()]);
+  return [...hosts]
+    .map((host) => {
+      const headers = byHost.get(host) ?? {};
+      const substitute = [...(substByHost.get(host) ?? [])].sort();
+      return { host, headers, ...(substitute.length ? { substitute } : {}) };
+    })
     // A host every one of whose claimants was unplaceable leaves an empty map;
-    // the host-agent drops a rule with no headers, so do not emit one.
-    .filter(([, headers]) => Object.keys(headers).length > 0)
-    .map(([host, headers]) => ({ host, headers }))
+    // the host-agent drops a rule with neither headers nor a grant, so do not
+    // emit one.
+    .filter((r) => Object.keys(r.headers).length > 0 || (r.substitute?.length ?? 0) > 0)
     .sort((a, b) => (a.host < b.host ? -1 : a.host > b.host ? 1 : 0));
 }
 
@@ -978,7 +1040,7 @@ async function bindingRows(dbOrTx: any, sandboxIds: readonly string[]): Promise<
   if (bindings.length === 0) return { bindings, secrets: [] };
   const secretIds = [...new Set(bindings.map((b) => b.secretId))];
   const secrets: SecretRuleRow[] = await dbOrTx
-    .select({ id: orgSecrets.id, allow: orgSecrets.allow, headers: orgSecrets.headers })
+    .select({ id: orgSecrets.id, allow: orgSecrets.allow, headers: orgSecrets.headers, mode: orgSecrets.mode })
     .from(orgSecrets)
     .where(and(inArray(orgSecrets.id, secretIds), isNull(orgSecrets.deletedAt)));
   return { bindings, secrets };
@@ -1063,7 +1125,16 @@ export function unplacedBindings(d: DerivedForSandbox): Array<{ bindingId: strin
     if (!s) continue;                                    // deleted: the lease drops it too
     for (const rawHost of s.allow ?? []) {
       const host = rawHost.toLowerCase();
-      const headers = d.rules.find((r) => r.host === host)?.headers ?? {};
+      const rule = d.rules.find((r) => r.host === host);
+      const headers = rule?.headers ?? {};
+      if (isPlaceholderMode(s)) {
+        // The host's arming condition for this mode (placeholderBindingSupported):
+        // every named header granted, none of them Set by the rule.
+        const granted = new Set(rule?.substitute ?? []);
+        const names = (s.headers ?? []).map((h) => h.toLowerCase());
+        if (!names.every((h) => granted.has(h) && headers[h] === undefined)) out.push({ bindingId: b.id, host });
+        continue;
+      }
       if (!(s.headers ?? []).some((h) => headers[h] === b.placeholder)) {
         out.push({ bindingId: b.id, host });
       }

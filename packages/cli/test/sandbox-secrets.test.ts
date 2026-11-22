@@ -117,6 +117,15 @@ describe('pt sandbox create --secret', () => {
     expect(lastCreate().secrets).toEqual(['stripe-live', 'openai']);
   });
 
+  // `name=ENV` is the placeholder-mode form: the secret, and the env var the
+  // guest reads its placeholder from. A bare name next to it stays a string.
+  test('name=ENV names the variable a placeholder-mode secret is delivered as', async () => {
+    posted = [];
+    expectOk(await pt(['sandbox', 'create', '-t', 'pt-base', '--no-wait',
+      '--secret', 'openai=OPENAI_API_KEY', '--secret', 'stripe-live']));
+    expect(lastCreate().secrets).toEqual([{ secret: 'openai', env: 'OPENAI_API_KEY' }, 'stripe-live']);
+  });
+
   // An empty `secrets: []` on a create is not the same request as no `secrets`
   // key at all, and sending one where the user asked for nothing is a change to
   // a body the control plane parses.

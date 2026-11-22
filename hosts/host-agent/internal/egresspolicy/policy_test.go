@@ -609,3 +609,67 @@ func TestAllowedAddressPicksOnlyAnExplicitAllow(t *testing.T) {
 		t.Fatal("a nil policy admitted an address")
 	}
 }
+
+// ── placeholder-mode substitution grants ────────────────────────────────────
+
+func TestParseSubstitute(t *testing.T) {
+	p, err := Parse(Wire{V: 2, Proxy: true, Rules: []Rule{
+		{Host: "API.Example.com", Substitute: []string{"X-Api-Key", "authorization", "x-api-key"}},
+	}})
+	if err != nil {
+		t.Fatalf("a substitute-only rule must parse: %v", err)
+	}
+	if got := p.ExactSubstituteFor("api.example.com"); strings.Join(got, ",") != "authorization,x-api-key" {
+		t.Fatalf("substitute = %v, want lowercased, deduplicated, sorted", got)
+	}
+	if !p.NeedsCA() {
+		t.Fatal("a substitute-only rule terminates TLS, so it needs the CA")
+	}
+	if got := p.RuleFor("api.example.com"); len(got) != 0 {
+		t.Fatalf("a substitute-only rule must set no headers, got %v", got)
+	}
+	if got := p.ExactSubstituteFor("other.example.com"); got != nil {
+		t.Fatalf("an unrelated host got a grant: %v", got)
+	}
+
+	// The proxy flag must agree: a substitute-only rule is a rule.
+	if _, err := Parse(Wire{V: 2, Proxy: false, Rules: []Rule{{Host: "a.example.com", Substitute: []string{"authorization"}}}}); err == nil {
+		t.Fatal("proxy=false with a substitute rule must be refused")
+	}
+	for name, w := range map[string]Wire{
+		"wildcard host":    {V: 2, Proxy: true, Rules: []Rule{{Host: "*.example.com", Substitute: []string{"authorization"}}}},
+		"forbidden header": {V: 2, Proxy: true, Rules: []Rule{{Host: "a.example.com", Substitute: []string{"host"}}}},
+		"bad header name":  {V: 2, Proxy: true, Rules: []Rule{{Host: "a.example.com", Substitute: []string{"x api key"}}}},
+	} {
+		if _, err := Parse(w); err == nil {
+			t.Fatalf("%s: must be refused", name)
+		}
+	}
+	many := make([]string, maxHeadersPerHost+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("x-h%d", i)
+	}
+	if _, err := Parse(Wire{V: 2, Proxy: true, Rules: []Rule{{Host: "a.example.com", Substitute: many}}}); err == nil {
+		t.Fatal("more substitute headers than the per-host cap must be refused")
+	}
+}
+
+// A rule without substitute must fingerprint exactly as before the field
+// existed: a changed fingerprint re-applies the policy, and a re-apply tears
+// down the sandbox's live connections — on every host roll, for every sandbox.
+func TestFingerprintUnchangedWithoutSubstitute(t *testing.T) {
+	p, err := Parse(Wire{V: 2, Proxy: true, Rules: []Rule{{Host: "a.example.com", Headers: map[string]string{"X-K": "v"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp := p.Fingerprint(); strings.Contains(fp, "{") {
+		t.Fatalf("fingerprint of a rule without substitute changed shape: %q", fp)
+	}
+	q, err := Parse(Wire{V: 2, Proxy: true, Rules: []Rule{{Host: "a.example.com", Headers: map[string]string{"X-K": "v"}, Substitute: []string{"authorization"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Fingerprint() == q.Fingerprint() {
+		t.Fatal("adding a substitution grant must change the fingerprint, or it would never be applied")
+	}
+}
