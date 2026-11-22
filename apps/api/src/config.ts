@@ -1653,6 +1653,18 @@ export async function refreshAutoTierOrg(orgId: string): Promise<void> {
  * A validator that itself throws is reported as invalid rather than propagating:
  * this runs on the config LOAD path too, and loadConfig must never die.
  */
+/**
+ * A stored row's value as its key's type. A number, boolean or json key may
+ * hold its value as a jsonb STRING ("true", "25", "{...}"): rows written as
+ * text-then-cast, which used to load only because the column parsed every
+ * string a second time. Those keep loading. A string key's value is taken as
+ * stored, so "123456" stays the string it was saved as.
+ */
+export function storedValue(def: CfgDef, v: unknown): unknown {
+  if (def.type === 'string' || typeof v !== 'string') return v;
+  try { return JSON.parse(v); } catch { return v; }
+}
+
 export function configValidationError(def: CfgDef, v: unknown): string | null {
   if (def.type === 'number') {
     if (typeof v !== 'number' || !Number.isFinite(v)) return `expected a finite number, got ${j(v)}`;
@@ -1727,7 +1739,7 @@ async function loadConfigOnce(): Promise<void> {
     for (const r of rows) {
       const def = REGISTRY[r.key];
       if (!def) continue; // unknown/retired key — ignore
-      const v = r.value as unknown;
+      const v = storedValue(def, r.value);
       const why = configValidationError(def, v);
       if (!why) { next.set(r.key, v as any); rejectedKeys.delete(r.key); continue; }
       // ── A REJECTED ROW MUST NOT SILENTLY BECOME THE SHIPPED DEFAULT ───────

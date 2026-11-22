@@ -65,3 +65,16 @@ dbTest('non-numeric strings and real numbers still load', async () => {
   expect(row.value).toBe(250);
   for (const k of KEYS) expect(rejectedConfigKeys()).not.toContain(k);
 });
+
+dbTest('number and boolean rows stored as jsonb strings still load as their type', async () => {
+  // Rows written text-then-cast ('"250"'::jsonb) loaded only because the old
+  // column parsed strings twice; they must keep loading.
+  await clear();
+  await db.execute(sql`
+    INSERT INTO app_config (key, value, updated_by, updated_at)
+    VALUES (${RATE}, '"250"'::jsonb, 'cfg-digits-test', now())
+  `);
+  await loadConfig();
+  expect(cfgNumber(RATE)).toBe(250);
+  expect(rejectedConfigKeys()).not.toContain(RATE);
+});
