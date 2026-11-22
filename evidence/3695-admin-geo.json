@@ -1,0 +1,104 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "admin-geo",
+  "pr": 3695,
+  "commit": "5f5dd97f14380243265eb71f68a0d6baeea0d9ae",
+  "claim": "Admins get a GEO section: AI answers naming Platinum by engine, Google non-brand search and pages indexed, week by week, pushed by the platinum-geo agent under its own write-only token.",
+  "metrics": [
+    {
+      "name": "weeks of GEO progress an admin can read in the panel (GET /internal/admin/geo.json)",
+      "unit": "weeks",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "local control plane (bun 1.4.2, Postgres 18, both migration lanes): before = base 265736a5d446, geo.json answers 404 no such route; after = this commit, the platinum-geo agent's own pgeo weekly --push sent 2 weeks to POST /v1/geo/weekly with the token and the admin read returned both (source ingest, 50 queries each)"
+    },
+    {
+      "name": "admin.geo_report live check, passes",
+      "unit": "runs",
+      "before": 0,
+      "after": 3,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "local",
+      "source": "verify/giga giga.py run --target local-geo --check admin.geo_report --out: base 265736a5d446 FAIL (GET /internal/admin/geo.json -> 404); this commit PASS 3 of 3 (runs 20261122T145359 and the two after it)"
+    },
+    {
+      "name": "geo.json admin read through the live API",
+      "unit": "ms",
+      "after": 10.3,
+      "n": 3,
+      "where": "local",
+      "source": "admin.geo_report metric geo_read_ms on this commit: 59.1 (first read after a restart), 6.2, 10.3; median 10.3"
+    },
+    {
+      "name": "POST /v1/geo/weekly, two weeks stored",
+      "unit": "ms",
+      "after": 3.2,
+      "n": 5,
+      "where": "local",
+      "source": "five pushes of two weeks with the ingest token from Python urllib on the same host: 2.9, 3.1, 3.2, 3.5, 3.6 ms; a wrong token and an org key both 401"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_geo.py::admin.geo_report",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_geo; live: GIGA_TARGETS=targets.json python3 giga.py run --target local-geo --check admin.geo_report --out geo.jsonl (bun src/server.ts at this commit, Postgres 18)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against the base commit 265736a5d446 the check failed: GET /internal/admin/geo.json -> 404 no such route; at this commit it passed 3 of 3 (org key refused, push refused without the token, a 1999 week written, read back, replaced, deleted)"
+    },
+    {
+      "id": "apps/api/src/api/adminGeo.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://pt@127.0.0.1:55441/platinum_test bun test src/api/adminGeo.int.test.ts (bun 1.4.2, Postgres 18, both migration lanes)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "mutant: the bearer compare always true -> 'refuses a wrong one before touching the table' fails; mutant: the upsert without onConflictDoUpdate -> the replace and the admin tests fail (duplicate key); restored: 4 pass"
+    },
+    {
+      "id": "apps/api/src/adminGeo.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/adminGeo.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "mutant: the own-Monday check removed from parseGeoPush -> 'refuses a week that does not start on its Monday' fails; restored: 15 pass"
+    },
+    {
+      "id": "apps/web/test/geo-admin.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/geo-admin.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "mutant: pickWeeks compares the newest week even while it is running -> 3 of 12 fail (the tiles would show a half week as last week); restored: 12 pass"
+    },
+    {
+      "id": "admin GEO section rendered with report-shaped data",
+      "kind": "visual",
+      "command": "next dev on localhost with the admin API mocked by Playwright serving geo.json shaped like the 2026-W47 report; headless Chromium at 1440x900 and 390x844, dark and light, plus the empty state",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5f5dd97f14380243265eb71f68a0d6baeea0d9ae",
+      "result": "pass",
+      "detail": "admin.geo_report passed 3 of 3 against the API built from this commit (local control plane, Postgres 18), and failed on the base commit with 404; the agent's real push code (pgeo weekly --push) stored two weeks through the token route, read back by the admin route",
+      "source": "scratch control plane on the PTXP machine: bun 1.4.2 src/server.ts with ADMIN_TOKEN and PT_GEO_INGEST_TOKEN from mode-600 files, giga.py run --out after-final-1..3.jsonl"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the lane run and the first real push on prod",
+      "why": "the lane run comes from Benchmaxxer / dynamic on this PR head; the agent's first push lands after the promotion carries PT_GEO_INGEST_TOKEN to prod (the daily platinum-geo-track run pushes the week in progress)"
+    }
+  ],
+  "rollback": "git revert of this PR; geo_weekly stays as an unused table (drop it in a follow-up if wanted). Reverting also removes PT_GEO_INGEST_TOKEN from .env.prod, so that deploy needs PT_ENV_ALLOW_REMOVE=1, or keep the line: with the route gone it is unused",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3695"
+  ]
+}
