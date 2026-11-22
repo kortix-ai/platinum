@@ -449,6 +449,32 @@ func (s *Server) usageHTTP(mux *http.ServeMux) {
 		}
 		writeJSON(w, u)
 	}))
+	// GET /vol/{vol}/changes?from=STAMP&to=STAMP[&max=N]: Changes (changes.go);
+	// 409 when the log was trimmed past from, 404 for a volume this store lacks.
+	mux.HandleFunc("GET /vol/{vol}/changes", loop(func(w http.ResponseWriter, r *http.Request) {
+		vol := r.PathValue("vol")
+		from, err1 := parseStamp(r.URL.Query().Get("from"))
+		to, err2 := parseStamp(r.URL.Query().Get("to"))
+		max, err3 := strconv.Atoi(r.URL.Query().Get("max"))
+		if err3 != nil || max <= 0 {
+			max, err3 = 200_000, nil
+		}
+		if !validVolName(vol) || err1 != nil || err2 != nil {
+			http.Error(w, "bad volume name or stamp", 400)
+			return
+		}
+		c, err := s.Changes(vol, from, to, max)
+		switch {
+		case errors.Is(err, errLogTrimmed):
+			http.Error(w, "log trimmed past from", 409)
+		case errors.Is(err, errNoVolume):
+			http.Error(w, "no such volume", 404)
+		case err != nil:
+			http.Error(w, err.Error(), 503)
+		default:
+			writeJSON(w, c)
+		}
+	}))
 	mux.HandleFunc("PUT /vol/{vol}/quota", loop(func(w http.ResponseWriter, r *http.Request) {
 		vol := r.PathValue("vol")
 		max, err := strconv.ParseInt(r.URL.Query().Get("max"), 10, 64)

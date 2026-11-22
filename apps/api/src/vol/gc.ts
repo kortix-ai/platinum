@@ -2130,6 +2130,12 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     if (r.upserted || r.tombstoned) console.log(`[vol] directory: upserted=${r.upserted} tombstoned=${r.tombstoned}`);
   };
   every(5 * 60_000, 'directory', directory);
+  // Versions of shared volumes as their writes settle (vol/sharedfsCheckpoint.ts).
+  every(5_000, 'sharedfs-checkpoint', async () => {
+    if (!(await import('./sharedfsFiles')).sharedfsFilesConfigured()) return;
+    const r = await (await import('./sharedfsCheckpoint')).runSharedfsCheckpoints();
+    if (r.failed) console.log(`[sharedfs] checkpoints: read=${r.read} versioned=${r.versioned} failed=${r.failed}`);
+  });
   // Shared volumes' counters, quotas and stored bytes (vol/sharedfsMeter.ts).
   every(60_000, 'sharedfs-meter', async () => {
     const r = await (await import('./sharedfsMeter')).meterSharedfs();

@@ -62,7 +62,7 @@ export function sharedfsFilesConfigured(): boolean { return conf() !== null; }
 const PASS = new Set([
   'path_not_found', 'not_a_directory', 'is_a_directory', 'is_a_symlink', 'path_exists', 'not_empty', 'precondition_failed',
   'bad_request', 'range_not_satisfiable', 'too_many_entries', 'read_point_gone', 'sharedfs_writers_full',
-  'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused',
+  'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused', 'log_trimmed',
 ]);
 
 export async function call(method: string, vol: string, op: string, q: Record<string, string | number | boolean | undefined>, init: { body?: ReadableStream<Uint8Array> | Uint8Array; headers?: Record<string, string>; timeoutMs?: number } = {}): Promise<Response> {
@@ -135,6 +135,8 @@ export const sfsFiles: SfsFiles = {
  */
 export type SfsMeter = {
   files: number; bytes: number; stored: number; stored_exact: boolean; stored_at?: number; max?: number; exists: boolean;
+  /** The volume's head stamp (absent for a volume never written). */
+  head?: string;
 };
 
 async function usageFetch(path: string, init: RequestInit, timeoutMs: number): Promise<any> {
