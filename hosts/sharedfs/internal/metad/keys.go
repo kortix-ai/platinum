@@ -107,6 +107,21 @@ func prefixRange(p []byte) ([]byte, []byte) {
 	return cat(p, []byte{0x00}), cat(p, []byte{0xff})
 }
 
+// prefixEnd is the first key after every key that begins with p (p with
+// its last byte below 0xff incremented, the 0xff bytes after it dropped):
+// the end of a range over p followed by raw bytes. nil: no such key (p is
+// all 0xff), the range is unbounded.
+func prefixEnd(p []byte) []byte {
+	e := append([]byte(nil), p...)
+	for i := len(e) - 1; i >= 0; i-- {
+		if e[i] != 0xff {
+			e[i]++
+			return e[:i+1]
+		}
+	}
+	return nil
+}
+
 const (
 	stampLen   = 10
 	logBuckets = 16

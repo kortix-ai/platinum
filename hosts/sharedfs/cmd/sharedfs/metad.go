@@ -191,6 +191,7 @@ func runMetad(args []string) error {
 	fs.StringVar(&cfg.S3Prefix, "s3-prefix", "", "key prefix inside the bucket")
 	fs.StringVar(&cfg.Durability, "durability", "", "chunk PUT ack after: node | peer | s3")
 	fs.IntVar(&cfg.InlineKeep, "inline-keep", 0, "files up to this size stay inline; larger ones up to 8 KiB become deduped chunks (0 = 64, -1 = old: all <= 8 KiB inline)")
+	fs.StringVar(&cfg.VolRoot, "vol-root", "", "the block volumes' store root in the bucket (the control plane's PT_S3_PREFIX + \"/vol\"): a volume's chunks go to its org's store there, deduplicated and collected with the block volumes' (\"\" = under -s3-prefix)")
 	fs.DurationVar(&cfg.GCKeep, "gc-keep", 24*time.Hour, "scheduled history GC: keep this much history (0 = no scheduled GC); snapshots and forks keep what they read")
 	fs.DurationVar(&cfg.GCEvery, "gc-every", time.Hour, "scheduled history GC: one pass per this, across every metad of the store")
 	cacheMax := fs.String("cache-max", "0", "local chunk cache size (e.g. 200G; 0 = unbounded)")

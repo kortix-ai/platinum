@@ -57,7 +57,7 @@ const ENDED_UNSAVED_SQL = sql.raw(`m.unmounted_at IS NOT NULL AND m.unmounted_at
 const UNRESOLVED_SQL = sql.raw(`(j.state IN ('pending', 'running') OR (j.state = 'failed' AND j.superseded_at IS NULL))`);
 
 /** Per-volume facts the decision reads, as one SQL row: the counts behind each blocker. */
-function factsSql(volumeId: ReturnType<typeof sql>) {
+export function factsSql(volumeId: ReturnType<typeof sql>) {
   return sql`
     (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${LIVE_SQL}) AS live_mounts,
     (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND ${LIVE_SQL} AND NOT m.read_only AND m.pinned_commit_id IS NULL) AS live_writers,
@@ -66,7 +66,7 @@ function factsSql(volumeId: ReturnType<typeof sql>) {
     (SELECT count(*)::int FROM volume_commit_intents i WHERE i.volume_id = ${volumeId} AND i.state = 'active') AS intents`;
 }
 
-type Facts = { live_mounts: number; live_writers: number; ended_unsaved: number; unmerged: number; intents: number };
+export type Facts = { live_mounts: number; live_writers: number; ended_unsaved: number; unmerged: number; intents: number };
 
 /** 'one_sync_mode_off' when a move to drive is for an org without one sync mode and is not forced. */
 function switchBlocker(orgId: string, to: SyncModeTarget, force: boolean | undefined): ConvertBlocker | null {

@@ -6,19 +6,21 @@ import (
 )
 
 // MaxWritersPerVolume caps the writing mounts of one volume that one metad
-// process serves at once. A writing mount is a subscribed, live (not
-// time-travel, not catch-up) session; each host runs one client per volume,
-// so in practice this counts hosts. Past the cap the hello is refused with
-// a clear error at once, never queued.
+// process serves at once: a safety limit, not a sizing knob. A writing mount
+// is a subscribed, live (not time-travel, not catch-up) session; each host
+// runs one client per volume (its sandboxes share it through the node
+// share), so in practice this counts hosts, far below the cap. Past it the
+// hello is refused with a clear error at once, never queued.
 //
-// The control plane enforces the same number across the fleet when it
-// admits a sandbox's mount (it sees every attachment); this guard is the
-// per-process backstop.
+// The control plane admits sandboxes' read/write mounts against its own
+// fleet-wide cap (apps/api/src/vol/sharedfs.ts); this guard is the
+// per-process backstop. Mux (hostd) sessions are not counted.
 //
-// TODO(sharedfs): a fleet-wide count in the KV (writer rows with an
-// expiry) so the cap holds across metad processes without the control
-// plane; mux (hostd) sessions are not counted yet.
-var MaxWritersPerVolume = 100
+// 4,000 is the most direct sessions one volume was measured to serve with
+// writes still flowing (sfsload mounts, Postgres store): idle sessions'
+// quota renewals fill the volume's commit queue, so attaches start timing
+// out near 8,000 and writes stall before that.
+var MaxWritersPerVolume = 4_000
 
 type writerAdmit struct {
 	mu   sync.Mutex

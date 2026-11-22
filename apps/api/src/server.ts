@@ -2202,8 +2202,9 @@ app.route('/v1/apps', appsRoute);
 app.use('/v1/browsers', browsersGate);
 app.use('/v1/browsers/*', browsersGate);
 app.route('/v1/browsers', browsersRoute);
-// Runners: GitHub Actions jobs on sandboxes. No flag: the namespace answers 503
-// (all but the label catalog) until the runner GitHub App is configured.
+// Runners: GitHub Actions jobs on sandboxes. runners.enabled off: every route
+// 404s. On: all but the label catalog answer 503 until the runner GitHub App
+// is configured.
 app.route('/v1/runners', runnersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
@@ -3216,6 +3217,7 @@ const hiddenApiPrefixes = (): string[] => [
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
   ...(cfgBool(K.BROWSERS_ENABLED) ? [] : ['/v1/browsers']),
+  ...(cfgBool(K.RUNNERS_ENABLED) ? [] : ['/v1/runners']),
   // Workers: per org at runtime (cellRuntimeEnabled), so the spec hides the
   // namespace unless the runtime is on for everyone.
   ...(cfgBool(K.CELL_RUNTIME) ? [] : ['/v1/workers']),

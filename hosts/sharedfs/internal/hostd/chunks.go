@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -212,19 +213,29 @@ func (c *chunkCache) do(method, path string, body []byte, hdr http.Header) (*htt
 	return nil, nil, lastErr
 }
 
-// fetch: one upstream GET per sha at a time.
-func (c *chunkCache) fetch(sha string) ([]byte, int, error) {
+// orgQuery passes a chunk request's org (?o=, the store metad keeps the
+// volume's chunks in) on to metad.
+func orgQuery(r *http.Request) string {
+	if o := r.URL.Query().Get("o"); o != "" {
+		return "?o=" + url.QueryEscape(o)
+	}
+	return ""
+}
+
+// fetch: one upstream GET per sha (and org) at a time.
+func (c *chunkCache) fetch(sha, q string) ([]byte, int, error) {
+	fk := sha + q
 	c.mu.Lock()
-	if f := c.flight[sha]; f != nil {
+	if f := c.flight[fk]; f != nil {
 		c.mu.Unlock()
 		c.s.st.cacheCoalesced.Add(1)
 		<-f.done
 		return f.data, f.code, f.err
 	}
 	f := &cfetch{done: make(chan struct{})}
-	c.flight[sha] = f
+	c.flight[fk] = f
 	c.mu.Unlock()
-	resp, b, err := c.do("GET", "/chunk/"+sha, nil, nil)
+	resp, b, err := c.do("GET", "/chunk/"+sha+q, nil, nil)
 	f.err = err
 	if err == nil {
 		f.code = resp.StatusCode
@@ -240,7 +251,7 @@ func (c *chunkCache) fetch(sha string) ([]byte, int, error) {
 		}
 	}
 	c.mu.Lock()
-	delete(c.flight, sha)
+	delete(c.flight, fk)
 	c.mu.Unlock()
 	close(f.done)
 	return f.data, f.code, f.err
@@ -262,7 +273,7 @@ func (c *chunkCache) handler() http.Handler {
 			st.cacheMisses.Add(1)
 			var code int
 			var err error
-			b, code, err = c.fetch(sha)
+			b, code, err = c.fetch(sha, orgQuery(r))
 			if err != nil {
 				http.Error(w, err.Error(), 503)
 				return
@@ -284,7 +295,7 @@ func (c *chunkCache) handler() http.Handler {
 			w.WriteHeader(200)
 			return
 		}
-		resp, _, err := c.do("HEAD", "/chunk/"+sha, nil, nil)
+		resp, _, err := c.do("HEAD", "/chunk/"+sha+orgQuery(r), nil, nil)
 		if err != nil {
 			w.WriteHeader(503)
 			return
@@ -310,7 +321,7 @@ func (c *chunkCache) handler() http.Handler {
 		if v := r.Header.Get(codecHeader); v != "" {
 			hdr = http.Header{codecHeader: {v}} // already encoded by the guest: metad stores it as sent
 		}
-		resp, rb, err := c.do("PUT", "/chunk/"+sha, b, hdr)
+		resp, rb, err := c.do("PUT", "/chunk/"+sha+orgQuery(r), b, hdr)
 		if err != nil {
 			http.Error(w, err.Error(), 503)
 			return
@@ -331,7 +342,7 @@ func (c *chunkCache) handler() http.Handler {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		resp, rb, err := c.do("POST", "/chunks/missing", body, http.Header{"Content-Type": {"application/json"}})
+		resp, rb, err := c.do("POST", "/chunks/missing"+orgQuery(r), body, http.Header{"Content-Type": {"application/json"}})
 		if err != nil {
 			http.Error(w, err.Error(), 503)
 			return

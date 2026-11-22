@@ -1019,13 +1019,48 @@ func (t *pgTx) mergeRange(r *pgRead, db []KVPair) []KVPair {
 // and one sequence each). A volume's keys start with (prefix, vol).
 const pgParts = 64
 
+// sharedKeyspace: a keyspace of rows no volume owns, written blind (each
+// write is the whole truth of its row): small-file blobs, and the S3 tier's
+// recipe and catalog rows (fmt2kv.go). They take no partition lock: they
+// carry no stamp, and a transaction that writes many of them (an upload
+// batch) must not lock every partition.
+func sharedKeyspace(first []byte) bool {
+	for _, suf := range [][]byte{[]byte("-blob"), []byte("-f2r"), []byte("-f2c")} {
+		if bytes.HasSuffix(first, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// fenceKeyspace: the S3 tier's state rows, trash recipe rows and sweep
+// lease (fmt2kv.go, sweep.go), read and written together by the writers'
+// claims and the sweep's tombstones. In group mode a transaction is
+// isolated by its partition's lock, so all of them share one partition:
+// one lock, whatever rows a batch touches.
+func fenceKeyspace(first []byte) ([]byte, bool) {
+	for _, suf := range [][]byte{[]byte("-f2g-lease"), []byte("-f2g"), []byte("-f2t")} {
+		if bytes.HasSuffix(first, suf) {
+			return first[:len(first)-len(suf)], true
+		}
+	}
+	return nil, false
+}
+
 func partOf(key []byte) int {
 	if len(key) == 0 || key[0] != 0x02 {
 		return -1
 	}
 	n1 := tupEnd(key)
-	if n1 <= 0 || bytes.HasSuffix(key[:n1-1], []byte("-blob")) {
+	if n1 <= 0 || sharedKeyspace(key[:n1-1]) {
 		return -1
+	}
+	if base, ok := fenceKeyspace(key[:n1-1]); ok {
+		// one partition for the prefix's fence rows: hash the prefix alone
+		h := fnv.New32a()
+		h.Write(base)
+		h.Write([]byte("-f2fence"))
+		return int(h.Sum32() % pgParts)
 	}
 	n2 := tupEnd(key[n1:])
 	if n2 <= 0 {

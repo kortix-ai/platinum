@@ -7,6 +7,8 @@
 // another control-plane process) costs one tick of delay, never a job. No
 // LISTEN/NOTIFY: the transaction pooler cannot carry it (db/client.ts).
 
+import { runnersOn } from '../config';
+
 /** A job that just entered the queue: what to start a runner for. */
 export type QueuedJob = { orgId: string; repo: string; label: string; jobId: number };
 
@@ -18,8 +20,9 @@ export function onRunnerJobQueued(fn: (j: QueuedJob) => void): () => void {
   return () => { listeners.delete(fn); };
 }
 
-/** Called after the transaction that queued the job commits. Never throws. */
+/** Called after the transaction that queued the job commits. Never throws. Wakes no one while runners.enabled is off. */
 export function wakeRunners(j: QueuedJob): void {
+  if (!runnersOn()) return;
   for (const fn of [...listeners]) {
     try { fn(j); } catch { /* a listener's failure is its own; the row is the truth */ }
   }

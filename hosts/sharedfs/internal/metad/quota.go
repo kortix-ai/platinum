@@ -167,6 +167,18 @@ func (v *Volume) quotaGrant(cid string, used, want int64) (*wire2.Resp, int, err
 	if used < 0 || want < 0 {
 		return &wire2.Resp{Errno: wire2.EINVAL, Detail: "quota: negative"}, 0, nil
 	}
+	// A volume without a quota, and no grant of this client's to clear:
+	// answered from a read. Every mount asks every quotaProbe, and as an
+	// update each ask was a commit through the volume's write queue (idle
+	// mounts' probes alone filled it near 8,000 sessions on one volume).
+	if none, err := v.srv.kv.Read(func(tx Tx) (any, error) {
+		qF, hF := tx.Get(quotaKey(v.srv.cfg.Prefix, v.name)), tx.Get(v.k.qhold(cid))
+		return leInt(must(qF)) <= 0 && must(hF) == nil, nil
+	}); err == nil && none.(bool) {
+		v.q.max.Store(0)
+		v.q.at.Store(time.Now().UnixNano())
+		return &wire2.Resp{Quota: &wire2.Quota{}}, 0, nil
+	}
 	ttl := grantTTL
 	r, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
 		now := time.Now().UnixNano()
@@ -449,6 +461,32 @@ func (s *Server) usageHTTP(mux *http.ServeMux) {
 		}
 		writeJSON(w, u)
 	}))
+	// GET /vol/{vol}/changes?from=STAMP&to=STAMP[&max=N]: Changes (changes.go);
+	// 409 when the log was trimmed past from, 404 for a volume this store lacks.
+	mux.HandleFunc("GET /vol/{vol}/changes", loop(func(w http.ResponseWriter, r *http.Request) {
+		vol := r.PathValue("vol")
+		from, err1 := parseStamp(r.URL.Query().Get("from"))
+		to, err2 := parseStamp(r.URL.Query().Get("to"))
+		max, err3 := strconv.Atoi(r.URL.Query().Get("max"))
+		if err3 != nil || max <= 0 {
+			max, err3 = 200_000, nil
+		}
+		if !validVolName(vol) || err1 != nil || err2 != nil {
+			http.Error(w, "bad volume name or stamp", 400)
+			return
+		}
+		c, err := s.Changes(vol, from, to, max)
+		switch {
+		case errors.Is(err, errLogTrimmed):
+			http.Error(w, "log trimmed past from", 409)
+		case errors.Is(err, errNoVolume):
+			http.Error(w, "no such volume", 404)
+		case err != nil:
+			http.Error(w, err.Error(), 503)
+		default:
+			writeJSON(w, c)
+		}
+	}))
 	mux.HandleFunc("PUT /vol/{vol}/quota", loop(func(w http.ResponseWriter, r *http.Request) {
 		vol := r.PathValue("vol")
 		max, err := strconv.ParseInt(r.URL.Query().Get("max"), 10, 64)
@@ -468,6 +506,37 @@ func (s *Server) usageHTTP(mux *http.ServeMux) {
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]int64{"max": max})
+	}))
+	// the volume's org: whose block-volume store holds its chunks (volorg.go)
+	mux.HandleFunc("PUT /vol/{vol}/org", loop(func(w http.ResponseWriter, r *http.Request) {
+		vol, org := r.PathValue("vol"), r.URL.Query().Get("org")
+		if !validVolName(vol) || !validOrg(org) {
+			http.Error(w, "bad volume name or org", 400)
+			return
+		}
+		if err := s.SetVolOrg(vol, org); err != nil {
+			code := 503
+			if errors.Is(err, errOrgMismatch) {
+				code = 409
+			}
+			http.Error(w, err.Error(), code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"org": org})
+	}))
+	// every chunk a volume can still read (retain.go Reach), one sha256 hex
+	// per line: what the block sweep keeps of the volume's org store
+	// (apps/api/src/vol/sweep.ts). An error ends the body without the last
+	// line "end", so a reader never takes a cut reach for the whole.
+	mux.HandleFunc("POST /vol/{vol}/adopt", loop(s.adoptHTTP)) // adopt.go
+	mux.HandleFunc("GET /vol/{vol}/reach", loop(func(w http.ResponseWriter, r *http.Request) {
+		vol := r.PathValue("vol")
+		if !validVolName(vol) {
+			http.Error(w, "bad volume name", 400)
+			return
+		}
+		s.serveReach(w, vol)
 	}))
 }
 

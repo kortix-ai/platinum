@@ -155,7 +155,7 @@ func mergeBytes(cur []byte, ln int64, rs []int64, data []byte) []byte {
 }
 
 // runMerges computes and stores the jobs, mergeWidth at once.
-func (s *Server) runMerges(jobs []*mergeJob) {
+func (s *Server) runMerges(cs *ChunkStore, jobs []*mergeJob) {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, mergeWidth)
 	for _, j := range jobs {
@@ -177,7 +177,7 @@ func (s *Server) runMerges(jobs []*mergeJob) {
 			}
 			cur := j.curB
 			if j.k.cur != "" {
-				b, err := s.getChunkRaw(j.k.cur)
+				b, err := s.getChunkRaw(cs, j.k.cur)
 				if err != nil {
 					j.err = err
 					return
@@ -190,7 +190,7 @@ func (s *Server) runMerges(jobs []*mergeJob) {
 				return
 			}
 			j.sha = shaHex(buf)
-			j.err = s.chunks.putRaw(j.sha, buf)
+			j.err = cs.putRaw(j.sha, buf)
 		}(j)
 	}
 	wg.Wait()
@@ -266,7 +266,11 @@ func (s *Server) mergePlan(c *txc, in *wire2.Inode, size int64, r *wire2.Req, ds
 			continue
 		}
 		if len(d.rs) == 0 && j.k.cur == "" && j.curB == nil {
-			sha, err := s.zeroChunk(j.k.ln)
+			zs, err := c.v.chunks()
+			if err != nil {
+				return nil, nil, fail(wire2.EIO, "merge: zero chunk: %v", err)
+			}
+			sha, err := s.zeroChunk(zs, j.k.ln)
 			if err != nil {
 				return nil, nil, fail(wire2.EIO, "merge: zero chunk: %v", err)
 			}
@@ -306,7 +310,11 @@ func (c *txc) mergeOne() (*wire2.Resp, error) {
 		return nil, err
 	}
 	if len(jobs) > 0 { // another publish changed these chunks after the premerge
-		s.runMerges(jobs)
+		cs, err := c.v.chunks()
+		if err != nil {
+			return nil, err
+		}
+		s.runMerges(cs, jobs)
 		s.stats.mergedInTxn.Add(int64(len(jobs)))
 		got := make(map[int]clist.Hash, len(jobs))
 		for _, j := range jobs {
@@ -380,6 +388,10 @@ func (v *Volume) premerge(cid, ep string, req *wire2.Req) (*mergeMemo, func()) {
 	if len(jobs) == 0 {
 		return mm, func() {}
 	}
+	cs, err := v.chunks()
+	if err != nil {
+		return mm, func() {} // left to the transaction
+	}
 	type own struct {
 		pk pendKey
 		e  *pendMerge
@@ -404,7 +416,7 @@ func (v *Volume) premerge(cid, ep string, req *wire2.Req) (*mergeMemo, func()) {
 		mine = append(mine, own{pk, e})
 	}
 	v.pmu.Unlock()
-	v.srv.runMerges(jobs)
+	v.srv.runMerges(cs, jobs)
 	for _, j := range jobs {
 		if j.err == nil {
 			mm.put(j.k, j.sha)
@@ -435,15 +447,22 @@ func (p *pendMerge) result() string {
 }
 
 // zeroChunk: the name of ln zero bytes, stored (once per length).
-func (s *Server) zeroChunk(ln int64) (string, error) {
-	if v, ok := s.zeros.Load(ln); ok {
+func (s *Server) zeroChunk(cs *ChunkStore, ln int64) (string, error) {
+	k := zeroKey{cs.org, ln}
+	if v, ok := s.zeros.Load(k); ok {
 		return v.(string), nil
 	}
 	b := make([]byte, ln)
 	sha := shaHex(b)
-	if err := s.chunks.putRaw(sha, b); err != nil {
+	if err := cs.putRaw(sha, b); err != nil {
 		return "", err
 	}
-	s.zeros.Store(ln, sha)
+	s.zeros.Store(k, sha)
 	return sha, nil
+}
+
+// zeroKey names a stored zero chunk: its store's org and its length.
+type zeroKey struct {
+	org string
+	ln  int64
 }

@@ -80,7 +80,11 @@ function uploadsClient(): UploadsClient | null {
   return cfg ? workerUploadsClient(cfg) : null;
 }
 
+/** Test seam: the object-store client the Workers reads and writes go through. */
+let storeOverride: any = null;
+export function __setWorkerStoreForTests(c: any): void { storeOverride = c; }
 function store() {
+  if (storeOverride) return storeOverride;
   const cfg = s3Cfg();
   return cfg ? makeClient(cfg) : null;
 }
@@ -99,9 +103,19 @@ async function readJson(client: any, key: string): Promise<any | null> {
 // 3-5 s on dev for a single worker, while GET /v1/sandboxes took 90 ms. A
 // write through this API (a version upload, an activation) drops the org's
 // entry, so the page never shows a stale version after its own deploy.
+//
+// The same write ends the sharing of every versions walk of the org that began
+// before it (versionsInFlight, below): a read made after the write starts its
+// own walk, so it sees the write. 2026-11-22, the bench light proof (#3667's
+// run): workers.read_contract's GET …/versions began a walk, then
+// deploy_version_and_activate activated version B and asked for versions,
+// joined that walk and got active=A (GET /v1/workers/{name} already said B).
 const LIST_TTL_MS = 30_000;
 const listCache = new Map<string, { at: number; workers: Promise<any[]> }>();
-export function forgetWorkerList(orgId: string): void { listCache.delete(orgId); }
+export function forgetWorkerList(orgId: string): void {
+  listCache.delete(orgId);
+  for (const key of versionsInFlight.keys()) if (key.startsWith(`${orgId}/`)) versionsInFlight.delete(key);
+}
 export function listWorkers(client: any, orgId: string): Promise<any[]> {
   const hit = listCache.get(orgId);
   if (hit && Date.now() - hit.at < LIST_TTL_MS) return hit.workers;
@@ -181,7 +195,9 @@ export function workerVersions(orgId: string, name: string): Promise<WorkerVersi
   const key = `${orgId}/${name}`;
   const hit = versionsInFlight.get(key);
   if (hit) return hit;
-  const walk = readWorkerVersions(orgId, name).finally(() => versionsInFlight.delete(key));
+  // Only this walk's own entry: after a write (forgetWorkerList) a newer walk may hold the key.
+  const walk: Promise<WorkerVersionList | null> = readWorkerVersions(orgId, name)
+    .finally(() => { if (versionsInFlight.get(key) === walk) versionsInFlight.delete(key); });
   versionsInFlight.set(key, walk);
   return walk;
 }

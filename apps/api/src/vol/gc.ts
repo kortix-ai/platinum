@@ -24,7 +24,8 @@ import { db, sql as rawSql } from '../db/client';
 import * as dbClient from '../db/client';
 import { SWEEP_DB_MAX } from '../db/poolSize';
 import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
-import { cfgBool, cfgNumber, K, platformSweepMode, VOL_EAGER_EMPTY_MAX_GIB, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
+import { cfgBool, K, platformSweepMode, retiredNumber, VOL_EAGER_EMPTY_MAX_GIB, VOL_SIZE_CLASSES_GIB } from '../config';
+import { historyPolicy, rpoPolicy } from './policy';
 import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, objectBytesLost, isTransientS3Error, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
@@ -44,6 +45,7 @@ import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFas
 import { directoryPass } from './directory';
 import { PRECONVERT_KEEP_DAYS } from './convert';
 import { fencedDrops } from './fencedDrops';
+import { sharedfsReach } from './sharedfsReach';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -212,8 +214,7 @@ export async function mountImagePins(volumeId: string, now = Date.now()): Promis
     .from(volumeSubimages)
     .where(and(eq(volumeSubimages.volumeId, volumeId), sql`${volumeSubimages.lastUsedAt} > ${new Date(now - SUBIMAGE_PIN_DAYS * DAY).toISOString()}::timestamptz`));
   if (!subs.length) return null;
-  const keepLast = cfgNumber(K.VOL_RETENTION_COMMITS) || 50;
-  const days = cfgNumber(K.VOL_RETENTION_DAYS) || 7;
+  const { retentionCommits: keepLast, retentionDays: days } = historyPolicy();
   const rows = await db.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
     createdAt: volumeCommits.createdAt, logical: volumeCommits.logicalBytes })
     .from(volumeCommits).where(and(eq(volumeCommits.volumeId, volumeId), isNull(volumeCommits.purgedAt)));
@@ -366,7 +367,8 @@ async function retentionDueVolumes(now: number, all: boolean, only?: string): Pr
 export async function retainVolumeIfDue(volumeId: string, now = Date.now()): Promise<{ volumes: number; expired: number }> {
   const due = await retentionDueVolumes(now, false, volumeId);
   if (!due.length) return { volumes: 0, expired: 0 };
-  const expired = await retainVolume(volumeId, now, { keepLast: cfgNumber(K.VOL_RETENTION_COMMITS) || 50, days: cfgNumber(K.VOL_RETENTION_DAYS) || 7 });
+  const h = historyPolicy();
+  const expired = await retainVolume(volumeId, now, { keepLast: h.retentionCommits, days: h.retentionDays });
   return { volumes: 1, expired };
 }
 
@@ -376,9 +378,7 @@ export async function retainVolumeIfDue(volumeId: string, now = Date.now()): Pro
  * `all` reads every one, for an operator's run.
  */
 export async function runRetention(now = Date.now(), retain: typeof retainVolume = retainVolume, opts: { all?: boolean } = {}): Promise<{ volumes: number; expired: number; purged: number; reaped: number; failed: string[] }> {
-  const keepLast = cfgNumber(K.VOL_RETENTION_COMMITS) || 50;
-  const days = cfgNumber(K.VOL_RETENTION_DAYS) || 7;
-  const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
+  const { retentionCommits: keepLast, retentionDays: days, trashMs } = historyPolicy();
   const vols = await retentionDueVolumes(now, opts.all === true);
   let expired = 0;
   const failed: string[] = [];
@@ -1177,6 +1177,13 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
            WHERE payload->>'volumeId' IN (${sql.join(fmt1.map((id) => sql`${id}`), sql`, `)}) AND op = 'volume.gateway.convert'
              AND created_at > now() - make_interval(days => ${PRECONVERT_KEEP_DAYS}) AND COALESCE((payload->>'noFlip')::boolean, false)`)) as Array<{ id: string }>).map((r) => r.id) : []);
         yield page.map((v) => {
+          // A shared volume: no commits; its chunks (format 2, in this org's
+          // store) are what its metadata service names (sharedfsReach.ts).
+          // Ranked after every block volume, so an object both reach is
+          // billed to the block volume; the shared meter bills its own.
+          if (v.fsType === 'sharedfs') {
+            return { id: v.id, ageKey: `~~${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked: true, sharedfs: true, logicalBytes: Number(v.logicalBytes ?? 0) };
+          }
           const chunked = Number(v.volFormat ?? 1) >= 2;
           // The dedup figure's volumes (sweep.ts HeadDedup): live format 2
           // data volumes, not a sandbox's root disk.
@@ -1251,9 +1258,10 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
       return body ? { packs: recipePacksRaw(body), chunks: () => recipeRefsRaw(body).chunks } : null;
     },
     async chunked() {
-      const [row] = await dbRetry(`${org} format`, () => sdb.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.orgId, org), sql`${volumes.volFormat} >= 2`)).limit(1));
+      const [row] = await dbRetry(`${org} format`, () => sdb.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.orgId, org), sql`(${volumes.volFormat} >= 2 OR ${volumes.fsType} = 'sharedfs')`)).limit(1));
       return !!row;
     },
+    sharedReach: (v) => sharedfsReach(v.id),
     async forgetPacks(shas) { await dbRetry(`${org} forget packs`, () => forgetPacks(org, shas)); },
     // Held metadata and fast-acked blocks not in S3 yet are live whatever
     // the walk saw: a commit may reference them before they land.
@@ -1329,7 +1337,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
   const res: OrgSweepResult = { org, ran: false, live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0 };
   const s3 = volS3();
   if (!s3) return { ...res, reason: 'object storage not configured' };
-  const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
+  const trashMs = historyPolicy().trashMs;
   const io = orgSweepIO(s3, org, trashMs, now);
   if (opts.detached) {
     // Apart from the org's real runs: neither resumes their progress nor
@@ -1398,7 +1406,8 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       let held: PendingBill[] = [];
       for await (const page of io.volumes()) {
         for (let at = 0; at < page.length; at += RECORD_PAGE) {
-          const part = page.slice(at, at + RECORD_PAGE).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
+          const part = page.slice(at, at + RECORD_PAGE).filter((v) => !v.sharedfs).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
+          if (!part.length) continue; // shared volumes: billed by their own meter (sharedfsMeter.ts)
           const busy = new Set<string>();
           try {
             for (const id of await dbRetry(`${org} bill`, () => recordSweep(part, sweptAt))) busy.add(id);
@@ -1972,8 +1981,10 @@ async function settleStuckMountCommands(): Promise<void> {
  * between the two (its mount row not yet visible to the scan) committed and
  * then had the volume deleted under its running sandbox.
  */
+/** A temporary volume is deleted this long after its last heartbeat or live mount. */
+export const TEMP_VOLUME_TTL_S = 600;
 export async function reapTemporaryVolumes(): Promise<void> {
-  const ttl = cfgNumber(K.VOL_TEMP_TTL_S) || 600;
+  const ttl = retiredNumber(K.VOL_TEMP_TTL_S, TEMP_VOLUME_TTL_S) || TEMP_VOLUME_TTL_S;
   const stale = await db.select().from(volumes).where(and(
     eq(volumes.driver, 'vold'), eq(volumes.temporary, true), isNull(volumes.deletedAt),
     sql`COALESCE(${volumes.tempHeartbeatAt}, ${volumes.createdAt}) < now() - make_interval(secs => ${ttl})`,
@@ -2119,6 +2130,12 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     if (r.upserted || r.tombstoned) console.log(`[vol] directory: upserted=${r.upserted} tombstoned=${r.tombstoned}`);
   };
   every(5 * 60_000, 'directory', directory);
+  // Versions of shared volumes as their writes settle (vol/sharedfsCheckpoint.ts).
+  every(5_000, 'sharedfs-checkpoint', async () => {
+    if (!(await import('./sharedfsFiles')).sharedfsFilesConfigured()) return;
+    const r = await (await import('./sharedfsCheckpoint')).runSharedfsCheckpoints();
+    if (r.failed) console.log(`[sharedfs] checkpoints: read=${r.read} versioned=${r.versioned} failed=${r.failed}`);
+  });
   // Shared volumes' counters, quotas and stored bytes (vol/sharedfsMeter.ts).
   every(60_000, 'sharedfs-meter', async () => {
     const r = await (await import('./sharedfsMeter')).meterSharedfs();
@@ -2338,7 +2355,7 @@ export async function sweepPlatform(opts: { dryRun?: boolean; now?: number; aliv
   const res: PlatformSweepResult = { org: PLATFORM_ORG, ran: false, dryRun, live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0 };
   const s3 = volS3();
   if (!s3) return { ...res, reason: 'object storage not configured' };
-  const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
+  const trashMs = historyPolicy().trashMs;
   const sdb = sweepDb();
   const io = platformSweepIO(s3, {
     async orgs() {
@@ -2403,9 +2420,10 @@ function platformSweepSummary(r: PlatformSweepResult, at = Date.now()): Platform
   };
 }
 
-/** vol.gc.platform_sweep_max_quarantine; 0 is no cap. */
+/** The most _platform objects one run quarantines while the mode is on (0 is no cap); the rest wait for the next run. */
+export const PLATFORM_SWEEP_MAX_QUARANTINE = 10_000;
 const platformQuarantineMax = (): number | undefined => {
-  const n = Math.max(0, Math.floor(cfgNumber(K.VOL_PLATFORM_SWEEP_MAX_QUARANTINE) || 0));
+  const n = Math.max(0, Math.floor(retiredNumber(K.VOL_PLATFORM_SWEEP_MAX_QUARANTINE, PLATFORM_SWEEP_MAX_QUARANTINE) || 0));
   return n > 0 ? n : undefined;
 };
 
@@ -2421,7 +2439,7 @@ export async function runPlatformSweepIfDue(opts: { onStall?: () => void | Promi
   if (mode === 'off') return null;
   const cap = mode === 'on' ? platformQuarantineMax() : undefined;
   const st = await readLoop(PLATFORM_SWEEP_STATE);
-  const every = Math.max(1, cfgNumber(K.VOL_PLATFORM_SWEEP_DAYS) || 7) * DAY;
+  const every = historyPolicy().platformSweepEveryMs;
   const sig = `${mode}:${cap ?? 0}`;
   // A mode or cap never tried yet runs at once (an operator's step of the
   // rollout); one tried and failed waits out the retry, as any run does.
@@ -2674,7 +2692,7 @@ const RPO_METRIC_MOUNTS = 50;
  * RPO_METRIC_MOUNTS oldest that hold unsaved writes (bounded cardinality).
  */
 async function rpoMetricsLines(): Promise<string[]> {
-  const targetS = volRpoLimits().targetS;
+  const targetS = rpoPolicy().targetS;
   const [f] = await db.execute(sql`
     SELECT
       COALESCE(max(EXTRACT(EPOCH FROM now() - unsaved_since)), 0)::int AS age_max,
