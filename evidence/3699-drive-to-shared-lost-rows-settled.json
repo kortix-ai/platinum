@@ -6,13 +6,14 @@
  "claim": "The drive-to-shared converter converts a drive held only by mount rows lost under sandboxes that no longer run, instead of answering busy forever.",
  "metrics": [
   {
-   "name": "prod: Kortix drives held only by lost rows under non-running sandboxes",
+   "name": "prod: Kortix drives the converter answers busy on before a sandbox starts (fence rule over open mount rows)",
    "unit": "drives",
    "before": 202,
+   "after": 0,
    "n": 1009,
    "where": "prod",
-   "window": "2026-11-22T20:45:00Z",
-   "source": "prod DB read-only: volume_mounts open rows by state for kd- drives (1,794 lost rows, sandboxes archived or stopped); converter run on vol_01M45P1MHGWDANRJ69GA3QSMCA answered busy"
+   "window": "2026-11-22T20:50:00Z",
+   "source": "prod DB read-only: the old and the new deviceless rule applied in SQL to every open volume_mounts row of the 1,009 kd- drives; before=202 matches the converter's busy answer on vol_01M45P1MHGWDANRJ69GA3QSMCA"
   }
  ],
  "tests": [
