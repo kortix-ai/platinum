@@ -1,0 +1,178 @@
+// Where the volume S3 API keeps a multipart upload's parts until it completes.
+//
+// A volume takes a file whole: a block volume as one write (or an upload plan
+// that names every 1 MiB block up front), a shared volume as one stream. S3
+// sends a big file as parts, in any order, over hours, to any control plane
+// behind the balancer. So the parts wait in the control plane's own object
+// storage, under s3-multipart/<org>/<volume>/<upload id>/, and completing the
+// upload writes the file once from them. Nothing about an upload is in the
+// database: its id carries its creation time, meta.json its key, and each part
+// a sidecar with its size, MD5 (its ETag) and the SHA-256 of each 1 MiB block
+// (what a block volume's upload plan names, so completing needs no second read
+// to hash).
+//
+// Bounded three ways: MAX_UPLOADS_PER_VOLUME open at once, MAX_PARTS parts
+// each no bigger than a request body, and UPLOAD_TTL_MS, after which the sweep
+// (vol/gc.ts startVolumeLoops) deletes an upload nobody completed or aborted.
+import { createHash, randomBytes } from 'node:crypto';
+import { makeClient, s3Cfg } from '../s3';
+
+export const UPLOAD_TTL_MS = 24 * 3600_000;
+export const MAX_UPLOADS_PER_VOLUME = 100;
+export const MAX_PARTS = 10_000;
+export const BLOCK = 1024 * 1024;
+
+const UPLOAD_ID_RE = /^[0-9a-z]{9}[0-9a-f]{32}$/;
+export const validUploadId = (id: string) => UPLOAD_ID_RE.test(id);
+const createdAt = (id: string) => parseInt(id.slice(0, 9), 36);
+
+export class StagingUnavailable extends Error {}
+
+function store() {
+  const cfg = s3Cfg();
+  if (!cfg) throw new StagingUnavailable('object storage is not configured');
+  return { s3: makeClient(cfg), root: `${cfg.prefix ? `${cfg.prefix}/` : ''}s3-multipart/` };
+}
+
+const volumeDir = (root: string, org: string, vol: string) => `${root}${org}/${vol}/`;
+const uploadDir = (root: string, org: string, vol: string, id: string) => `${volumeDir(root, org, vol)}${id}/`;
+const partName = (n: number) => `parts/${String(n).padStart(5, '0')}`;
+
+export type UploadMeta = { key: string; created: number };
+export type PartInfo = { n: number; size: number; etag: string; blocks: string[]; at: number };
+
+async function listAll(s3: any, prefix: string, delimiter?: string): Promise<{ keys: string[]; prefixes: string[] }> {
+  const keys: string[] = [], prefixes: string[] = [];
+  let token: string | undefined;
+  for (let i = 0; i < 1000; i++) {
+    const r = await s3.list({ prefix, ...(delimiter ? { delimiter } : {}), ...(token ? { continuationToken: token } : {}), maxKeys: 1000 });
+    for (const c of r.contents ?? []) keys.push(c.key);
+    for (const p of r.commonPrefixes ?? []) prefixes.push(p.prefix);
+    if (!r.isTruncated || !r.nextContinuationToken) break;
+    token = r.nextContinuationToken;
+  }
+  return { keys, prefixes };
+}
+
+async function deleteAll(s3: any, keys: string[]): Promise<void> {
+  for (let i = 0; i < keys.length; i += 16) await Promise.all(keys.slice(i, i + 16).map((k) => s3.delete(k)));
+}
+
+/** The volume's open uploads, oldest first; an expired one found here is deleted. */
+export async function openUploads(org: string, vol: string): Promise<Array<{ id: string; meta: UploadMeta | null }>> {
+  const { s3, root } = store();
+  const { prefixes } = await listAll(s3, volumeDir(root, org, vol), '/');
+  const out: Array<{ id: string; meta: UploadMeta | null }> = [];
+  for (const p of prefixes) {
+    const id = p.slice(0, -1).split('/').pop()!;
+    if (!validUploadId(id)) continue;
+    if (Date.now() - createdAt(id) > UPLOAD_TTL_MS) { await dropUpload(org, vol, id); continue; }
+    out.push({ id, meta: await uploadMeta(org, vol, id) });
+  }
+  return out.sort((a, b) => (a.id < b.id ? -1 : 1));
+}
+
+/** A new upload of `key`, or null when the volume already has MAX_UPLOADS_PER_VOLUME open. */
+export async function createUpload(org: string, vol: string, key: string): Promise<string | null> {
+  if ((await openUploads(org, vol)).length >= MAX_UPLOADS_PER_VOLUME) return null;
+  const { s3, root } = store();
+  const id = Date.now().toString(36).padStart(9, '0') + randomBytes(16).toString('hex');
+  const meta: UploadMeta = { key, created: createdAt(id) };
+  await s3.write(`${uploadDir(root, org, vol, id)}meta.json`, JSON.stringify(meta));
+  return id;
+}
+
+/** The upload's meta, or null when there is no such upload (never made, completed, aborted or expired). */
+export async function uploadMeta(org: string, vol: string, id: string): Promise<UploadMeta | null> {
+  if (!validUploadId(id) || Date.now() - createdAt(id) > UPLOAD_TTL_MS) return null;
+  const { s3, root } = store();
+  const f = s3.file(`${uploadDir(root, org, vol, id)}meta.json`);
+  try {
+    return await f.json() as UploadMeta;
+  } catch (e: any) {
+    if (e?.code === 'NoSuchKey' || /NoSuchKey|not found|404/i.test(String(e?.message ?? e))) return null;
+    throw e;
+  }
+}
+
+/**
+ * Store part `n` from `body`, hashing as it passes: the part's MD5 (its ETag)
+ * and each 1 MiB block's SHA-256. The body must end where its signature says
+ * (verifiedBody errors it otherwise), and a part that fails is not recorded.
+ */
+export async function putPart(org: string, vol: string, id: string, n: number, body: ReadableStream<Uint8Array>): Promise<PartInfo> {
+  const { s3, root } = store();
+  const md5 = createHash('md5');
+  const blocks: string[] = [];
+  let block = createHash('sha256'), inBlock = 0, size = 0;
+  const hashed = body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, ctl) {
+      md5.update(chunk);
+      size += chunk.byteLength;
+      for (let o = 0; o < chunk.byteLength;) {
+        const take = Math.min(BLOCK - inBlock, chunk.byteLength - o);
+        block.update(chunk.subarray(o, o + take));
+        inBlock += take; o += take;
+        if (inBlock === BLOCK) { blocks.push(block.digest('hex')); block = createHash('sha256'); inBlock = 0; }
+      }
+      ctl.enqueue(chunk);
+    },
+    flush() { if (inBlock > 0) blocks.push(block.digest('hex')); },
+  }));
+  const dir = uploadDir(root, org, vol, id);
+  // Bun's S3 writer reads the stream itself; a stream error rejects the write.
+  // A store that fails the write (a 5xx, a dropped connection) is the client's
+  // to retry: the part is not recorded, and S3 clients resend a part on a 503.
+  const failed = (e: any) => new StagingUnavailable(`the part could not be staged (${String(e?.code ?? e?.message ?? e).slice(0, 120)}); retry it`);
+  await s3.write(`${dir}${partName(n)}.bin`, new Response(hashed)).catch((e: unknown) => { throw failed(e); });
+  const info: PartInfo = { n, size, etag: md5.digest('hex'), blocks, at: Date.now() };
+  await s3.write(`${dir}${partName(n)}.json`, JSON.stringify(info)).catch((e: unknown) => { throw failed(e); });
+  return info;
+}
+
+/** Every part's sidecar, by part number. */
+export async function partInfos(org: string, vol: string, id: string): Promise<PartInfo[]> {
+  const { s3, root } = store();
+  const dir = uploadDir(root, org, vol, id);
+  const { keys } = await listAll(s3, `${dir}parts/`);
+  const json = keys.filter((k) => k.endsWith('.json'));
+  const out: PartInfo[] = [];
+  for (let i = 0; i < json.length; i += 16) {
+    out.push(...await Promise.all(json.slice(i, i + 16).map((k) => s3.file(k).json() as Promise<PartInfo>)));
+  }
+  return out.sort((a, b) => a.n - b.n);
+}
+
+/** Part `n`'s bytes. */
+export function partStream(org: string, vol: string, id: string, n: number): ReadableStream<Uint8Array> {
+  const { s3, root } = store();
+  return s3.file(`${uploadDir(root, org, vol, id)}${partName(n)}.bin`).stream();
+}
+
+/** Delete an upload and every part it holds. */
+export async function dropUpload(org: string, vol: string, id: string): Promise<void> {
+  const { s3, root } = store();
+  const dir = uploadDir(root, org, vol, id);
+  const { keys } = await listAll(s3, dir);
+  // meta.json last: while it is there the upload can still be found and aborted.
+  await deleteAll(s3, keys.filter((k) => !k.endsWith('/meta.json')));
+  await deleteAll(s3, keys.filter((k) => k.endsWith('/meta.json')));
+}
+
+/** Delete every upload older than UPLOAD_TTL_MS, in every org. Returns how many. */
+export async function sweepExpiredUploads(now = Date.now()): Promise<number> {
+  if (!s3Cfg()) return 0;
+  const { s3, root } = store();
+  const { keys } = await listAll(s3, root);
+  const stale = new Map<string, string[]>();
+  for (const k of keys) {
+    const parts = k.slice(root.length).split('/');   // org / vol / id / ...
+    const id = parts[2];
+    if (parts.length < 4 || !id || !validUploadId(id) || now - createdAt(id) <= UPLOAD_TTL_MS) continue;
+    const dir = `${root}${parts[0]}/${parts[1]}/${id}/`;
+    if (!stale.has(dir)) stale.set(dir, []);
+    stale.get(dir)!.push(k);
+  }
+  for (const ks of stale.values()) await deleteAll(s3, ks);
+  return stale.size;
+}

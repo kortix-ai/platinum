@@ -213,6 +213,25 @@ jobs:
             echo "::endgroup::"
           done
 
+      # Every NIC a CP's netplan addresses is matched by MAC, not by its kernel
+      # name. prod us-east 2026-11-19: a provider VPS migration brought the CP's
+      # private NIC back as ens4 instead of ens8; its name-matched netplan
+      # configured nothing, the CP could not reach its host on :18048 and the
+      # region placed nothing for three hours. Read-only (renders into a scratch
+      # root), and before anything is written, so a refused node is untouched.
+      - name: NIC naming preflight (netplan pinned by MAC)
+        run: |
+          set -euo pipefail
+          for pair in ${{ steps.target.outputs.hosts }}; do
+            alias="${pair%%=*}"
+            if ! out=$(ssh -o BatchMode=yes -o ConnectTimeout=15 "$alias" "sudo -n bash -s" < infra/scripts/verify-nic-pinned.sh 2>&1); then
+              echo "$out"
+              echo "::error title=$alias NIC matched by kernel name::$out"
+              exit 1
+            fi
+            echo "$alias: $out"
+          done
+
       # infra/env.sh (called by deploy-bundle.sh) needs a JS runtime for
       # dotenvx. Only exercised when a DOTENV_PRIVATE_KEY_* secret is set.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0

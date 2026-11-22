@@ -1,0 +1,157 @@
+// The volume S3 API end to end: an independent SigV4 client (aws4fetch)
+// against the S3 front, the real files-API routes and schema, and a real
+// `sharedfs metad` behind them. What it guards is what would leak or lose
+// data if it broke: a credential reaches its own org's volumes and nothing
+// else, dies with its key, cannot be replayed onto another body, and the core
+// object calls do what S3 says. Multipart (which stages in object storage) is
+// exercised by the client runs in docs/internal/volume-s3-api.md.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { createHash, randomBytes } from 'node:crypto';
+import { objectStorageForFile } from '../test/objectStorage';
+objectStorageForFile();
+
+const { Hono } = await import('hono');
+const { AwsClient } = await import('aws4fetch');
+const { dbTest, intPg, DB_READY } = await import('../test/integration');
+const { cleanupOrg, makeHost, makeOrg } = await import('../test/factories');
+const { loadConfig } = await import('../config');
+const { hasGo, startTestMetad } = await import('../test/sharedfsMetad');
+const { volumesRoute } = await import('./volumes');
+const { volumeS3Front, volumeS3Credential } = await import('./volumeS3');
+const { internalAuth } = await import('../internalRequest');
+
+const pg = intPg();
+const orgs: string[] = [];
+let hostId = '';
+let metad: Awaited<ReturnType<typeof startTestMetad>> | null = null;
+
+// The S3 front, then the files API it sends its requests to, as server.ts
+// mounts them (minus the /v1 gates, which take the same AuthCtx).
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', volumeS3Front((req) => app.fetch(req)));
+app.use('/v1/*', async (c, next) => {
+  const a = internalAuth(c.req.raw);
+  if (!a) return c.json({ error: 'unauthorized' }, 401);
+  c.set('auth', a);
+  await next();
+});
+app.route('/v1/volumes', volumesRoute);
+
+async function orgWithKey(): Promise<{ org: string; keyId: string; s3: InstanceType<typeof AwsClient> }> {
+  const org = await makeOrg(pg);
+  orgs.push(org);
+  const keyId = `key_s3test${randomBytes(8).toString('hex')}`;
+  const prefix = `pt_live_${randomBytes(6).toString('hex')}`;
+  const token = `${prefix}_${randomBytes(16).toString('hex')}`;
+  await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name)
+           VALUES (${keyId}, ${org}, ${prefix}, ${createHash('sha256').update(token).digest('hex')}, ${pg.json(['*'])}, 's3 test')`;
+  const cred = (await volumeS3Credential(keyId))!;
+  expect(cred.access_key_id).toBe(prefix);
+  return { org, keyId, s3: new AwsClient({ accessKeyId: cred.access_key_id, secretAccessKey: cred.secret_access_key, service: 's3', region: 'auto' }) };
+}
+
+const S3 = 'http://s3.platinum.test';
+async function call(c: InstanceType<typeof AwsClient>, method: string, path: string, init: { body?: string | Uint8Array; headers?: Record<string, string> } = {}) {
+  return app.fetch(withLength(await c.sign(`${S3}${path}`, { method, body: init.body, headers: init.headers }), init.body));
+}
+/** What the wire carries and an in-process Request leaves out: the body's length. */
+function withLength(req: Request, body: string | Uint8Array | undefined): Request {
+  if (body === undefined) return req;
+  const h = new Headers(req.headers);
+  h.set('content-length', String(typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength));
+  return new Request(req.url, { method: req.method, headers: h, body });
+}
+const code = async (r: Response) => /<Code>([^<]*)<\/Code>/.exec(await r.text())?.[1];
+
+beforeAll(async () => {
+  if (!DB_READY || !hasGo) return;
+  await loadConfig();
+  hostId = await makeHost(pg);
+  await pg`UPDATE hosts SET metadata = jsonb_build_object('sharedfsV', 1), last_heartbeat = now() + interval '1 hour' WHERE id = ${hostId}`;
+  metad = await startTestMetad();
+}, 120_000);   // metad is built from source: a cold Go toolchain takes a while
+afterAll(async () => {
+  metad?.stop();
+  if (DB_READY) {
+    for (const o of orgs) {
+      await pg`DELETE FROM api_keys WHERE org_id = ${o}`;
+      await pg`DELETE FROM volume_billing_intervals WHERE org_id = ${o}`;
+      await pg`DELETE FROM volumes WHERE org_id = ${o}`;
+      await pg`DELETE FROM volume_org_usage WHERE org_id = ${o}`;
+      await cleanupOrg(pg, o);
+    }
+    if (hostId) await pg`DELETE FROM hosts WHERE id = ${hostId}`;
+  }
+  await pg.end();
+}, 60_000);
+
+dbTest('an API key\'s S3 credential drives its org\'s shared volume: write, read, list, copy, delete', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3e2e-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const put = await call(s3, 'PUT', `/${b}/docs/a.txt`, { body: 'hello world' });
+  expect(put.status, await put.clone().text()).toBe(200);
+  const etag = put.headers.get('etag')!;
+  for (const k of ['docs/a-2/x', 'docs/a/b', 'docs/z']) expect((await call(s3, 'PUT', `/${b}/${k}`, { body: k })).status).toBe(200);
+
+  const head = await call(s3, 'HEAD', `/${b}/docs/a.txt`);
+  expect([head.status, head.headers.get('etag'), head.headers.get('content-length')]).toEqual([200, etag, '11']);
+  const part = await call(s3, 'GET', `/${b}/docs/a.txt`, { headers: { range: 'bytes=-5' } });
+  expect([part.status, await part.text(), part.headers.get('content-range')]).toEqual([206, 'world', 'bytes 6-10/11']);
+  expect(await code(await call(s3, 'GET', `/${b}/docs/missing`))).toBe('NoSuchKey');
+
+  // S3's byte order: a-2/ and a.txt sort before a/ though the folder "a" comes first by name.
+  const keys = async (q: string) => [...(await (await call(s3, 'GET', `/${b}?list-type=2&${q}`)).text()).matchAll(/<(?:Key|Prefix)>([^<]*)<\/(?:Key|Prefix)>/g)].map((m) => m[1]);
+  expect(await keys('prefix=docs/')).toEqual(['docs/', 'docs/a-2/x', 'docs/a.txt', 'docs/a/b', 'docs/z']);
+  expect(await keys('prefix=docs/&delimiter=/')).toEqual(['docs/', 'docs/a.txt', 'docs/z', 'docs/a-2/', 'docs/a/']);
+
+  const copy = await call(s3, 'PUT', `/${b}/copy.txt`, { headers: { 'x-amz-copy-source': `/${b}/docs/a.txt` } });
+  expect(copy.status, await copy.clone().text()).toBe(200);
+  expect(await (await call(s3, 'GET', `/${b}/copy.txt`)).text()).toBe('hello world');
+
+  expect(await code(await call(s3, 'DELETE', `/${b}`))).toBe('BucketNotEmpty');
+  const del = `<Delete>${['docs/a.txt', 'docs/a-2/x', 'docs/a/b', 'docs/z', 'copy.txt', 'never-was'].map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>`;
+  const dr = await call(s3, 'POST', `/${b}?delete`, { body: del });
+  const dx = await dr.text();
+  expect(dx.match(/<Deleted>/g)?.length, dx).toBe(6);
+  expect(await keys('')).toEqual(['']);
+  // Folders are left, and are not objects: the bucket is empty to S3.
+  expect((await call(s3, 'DELETE', `/${b}`)).status).toBe(204);
+  expect(await code(await call(s3, 'GET', `/${b}?list-type=2`))).toBe('NoSuchBucket');
+}, 60_000);
+
+dbTest('a credential reaches only its own org, dies with its key, and binds the body it signed', async () => {
+  if (!hasGo) return;
+  const a = await orgWithKey();
+  const other = await orgWithKey();
+  const b = `s3iso-${process.pid}`;
+  expect((await call(a.s3, 'PUT', `/${b}`)).status).toBe(200);
+  expect((await call(a.s3, 'PUT', `/${b}/secret.txt`, { body: 'org a only' })).status).toBe(200);
+
+  // Another org's credential: the bucket does not exist for it, and its list is its own.
+  expect(await code(await call(other.s3, 'GET', `/${b}/secret.txt`))).toBe('NoSuchBucket');
+  expect(await code(await call(other.s3, 'PUT', `/${b}/x`, { body: 'x' }))).toBe('NoSuchBucket');
+  expect(await (await call(other.s3, 'GET', '/')).text()).not.toContain(b);
+
+  // A wrong secret, and a body other than the one signed.
+  const forged = new AwsClient({ accessKeyId: (await volumeS3Credential(a.keyId))!.access_key_id, secretAccessKey: 'f'.repeat(64), service: 's3', region: 'auto' });
+  expect(await code(await call(forged, 'GET', `/${b}/secret.txt`))).toBe('SignatureDoesNotMatch');
+  const sha = createHash('sha256').update('what was signed').digest('hex');
+  const signed = await a.s3.sign(`${S3}/${b}/secret.txt`, { method: 'PUT', body: 'what was signed', headers: { 'x-amz-content-sha256': sha } });
+  const swapped = withLength(new Request(signed.url, { method: 'PUT', headers: signed.headers }), 'something else!');
+  expect(await code(await app.fetch(swapped))).toBe('XAmzContentSHA256Mismatch');
+  expect(await (await call(a.s3, 'GET', `/${b}/secret.txt`)).text()).toBe('org a only');
+
+  // A presigned URL, under the API path as well as the S3 host.
+  const url = (await a.s3.sign(`http://api.platinum.test/v1/s3/${b}/secret.txt?X-Amz-Expires=60`, { method: 'GET', aws: { signQuery: true } })).url;
+  expect(await (await app.fetch(new Request(url))).text()).toBe('org a only');
+
+  // Revoked: the credential stops with the key (the revoke route evicts the
+  // cached row; this process holds it, so the test does what the route does).
+  await pg`UPDATE api_keys SET revoked_at = now() WHERE id = ${a.keyId}`;
+  const { __clearAuthCacheForTests } = await import('../authCache');
+  __clearAuthCacheForTests();
+  expect(await code(await call(a.s3, 'GET', `/${b}/secret.txt`))).toBe('SignatureDoesNotMatch');
+  expect(await volumeS3Credential(a.keyId)).toBeNull();
+}, 60_000);

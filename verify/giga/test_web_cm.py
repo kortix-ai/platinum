@@ -275,6 +275,19 @@ class WebCmQrLink(unittest.TestCase):
             c.web_cm_qr_link(ctx)
         self.assertEqual(seen, [ctx.note])
 
+    def test_the_privacy_link_may_carry_attributes(self):
+        # #3594 (5c7f48fda): every footer link gained class="hit-area-y-3 hit-area-x-2"; the page is still right.
+        page = GOOD.replace('<a href="/privacy">Privacy</a>', '<a href="/privacy" class="hit-area-y-3 hit-area-x-2">Privacy</a>')
+        self.run_check(page=(200, {}, page))
+        self.assertEqual(c.contact_problems(CONTACT.replace('<a href="/privacy">Privacy</a>',
+                                                            '<a class="hit-area-y-3" href="/privacy">Privacy</a>')), [])
+
+    def test_a_page_without_the_privacy_link_still_fails(self):
+        with self.assertRaises(Fail) as e:
+            self.run_check(page=(200, {}, GOOD.replace('<a href="/privacy">Privacy</a>', '<a href="/terms">Terms</a>')))
+        self.assertIn("privacy", str(e.exception))
+        self.assertTrue(any("privacy" in p for p in c.contact_problems(CONTACT.replace('href="/privacy"', 'href="/legal"'))))
+
     def test_card_id_and_offer_match_the_web_app(self):
         src = LIB.read_text()
         m = re.search(rf'{c.CARD_ID}: \{{ label: "([^"]+)", (?:headline: "[^"]+", )?offer: "([^"]+)"', src)

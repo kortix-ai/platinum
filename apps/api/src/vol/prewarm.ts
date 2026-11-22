@@ -30,13 +30,13 @@ import type { CommitRef } from './format';
 
 type Tx = any;
 
-export const VOL_PREWARM_OP = 'volume.prewarm';
-export const VOL_PREWARM_V = 1;
+const VOL_PREWARM_OP = 'volume.prewarm';
+const VOL_PREWARM_V = 1;
 const DEDUPE_WINDOW_S = 600;
 const MAX_PENDING_PER_HOST = 4;
 
 /** format: the volume's storage format (vol/chunks.ts); a format 2 volume's blocks are read as recipes first. */
-export type PrewarmTarget = { hostId: string; orgId: string; volumeId: string; commit: CommitRef; format?: number };
+type PrewarmTarget = { hostId: string; orgId: string; volumeId: string; commit: CommitRef; format?: number };
 
 /** Whether the host runs volume.prewarm (heartbeat volPrewarmV). */
 export async function hostTakesPrewarm(hostId: string, ex: Tx = db): Promise<boolean> {

@@ -1,6 +1,6 @@
 [project]
 name = "platinum-sdk"
-version = "0.7.1"
+version = "0.8.0"
 description = "Platinum Python SDK — client for hardware-isolated sandbox microVMs."
 readme = "README.md"
 license = { text = "MIT" }
@@ -23,6 +23,18 @@ classifiers = [
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+# platinum.openai_agents — the OpenAI Agents SDK sandbox provider. Optional:
+# `import platinum` never imports it. openai-agents itself needs Python 3.10+.
+openai-agents = ["openai-agents>=0.25,<0.26"]  # the provider subclasses the SDK's sandbox base classes, which change between 0.x minors
+# platinum.deepagents — the LangChain Deep Agents sandbox backend. Optional:
+# `import platinum` never imports it. deepagents itself needs Python 3.11+.
+deepagents = ["deepagents>=0.7.40,<0.8"]  # the backend subclasses BaseSandbox, which changes between 0.x minors
+# platinum.pydantic_ai — the Pydantic AI workspace backend and capability. Optional:
+# `import platinum` never imports it. pydantic-ai itself needs Python 3.11+.
+pydantic-ai = ["pydantic-ai-slim>=2.71,<3"]  # tested against 2.71; the workspace protocol is stable within 2.x and pydantic-ai ships a minor every few days
+# platinum.adk — Google Agent Development Kit (ADK) plugin, tools and environment. Optional:
+# `import platinum` never imports it. google-adk itself needs Python 3.11+.
+adk = ["google-adk>=2.14,<3"]  # PlatinumEnvironment implements BaseEnvironment, experimental until 2.14; ADK breaks only on majors
 
 [project.urls]
 Homepage = "https://platinum.dev"

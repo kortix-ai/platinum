@@ -29,6 +29,7 @@ import { SAMPLE_CEILING } from '../src/billingSamplerCounters';
 import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
 import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 import { inferenceVendorCheck } from '../src/inferenceVendorHealth';
+import { sharedfsHealthCheck } from '../src/sharedfsHealth';
 
 export type Severity = 'critical' | 'warning';
 
@@ -269,6 +270,8 @@ export interface Metrics {
   cpSamplerStaleSec: number;
   /** ready-host population, for the all-silent-at-once discrimination above */
   readyHosts: number;
+  /** Ready AND heartbeating, yet this CP cannot reach their :18048 (hosts.proxy_reachable = false). */
+  unreachableReadyHosts: number;
   queueBacklog: number;
   /** Backlog on hosts that have picked up NOTHING recently — a wedge, not a throttle. */
   queueStalled: number;
@@ -831,6 +834,12 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // "the control plane cannot see ANY of them", which are different incidents
     // with different responders — see the host_silent branch in evaluate().
     ['readyHosts', sql`SELECT count(*)::int AS n FROM hosts WHERE state = 'ready'`],
+    // Ready and heartbeating, but the CP's :18048 probe cannot reach them
+    // (hostHealth writes proxy_reachable). Heartbeating is required so a host
+    // that is simply down pages as host_silent, not here. See no_placeable_host.
+    ['unreachableReadyHosts', sql`SELECT count(*)::int AS n FROM hosts
+        WHERE state = 'ready' AND proxy_reachable = false
+          AND last_heartbeat >= now() - make_interval(mins => ${cfg.hostSilentMin})`],
     // THE CP-FROZE FINGERPRINT. On 2026-08-08 the control plane wedged at
     // 19:02:34 and nothing paged for THIRTEEN MINUTES — a customer found it.
     // Every host-side check stayed green because the HOSTS were fine; the thing
@@ -954,7 +963,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // "add a host NOW" about a fleet that is placing fine.
     //
     // Only the GENERAL pool: it is where ordinary creates can land. A host in a
-    // dedicated pool (Vulcan's 'fast') takes only creates that name that pool,
+    // dedicated pool (the CI runners' 'fast') takes only creates that name that pool,
     // so its headroom cannot absorb a general create; counting it would let a
     // packed dedicated host (more so with overcommit.ram_alloc_ratio_by_pool)
     // hide a general fleet that is refusing creates, and no page would fire.
@@ -1111,10 +1120,16 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           -- "did not resolve to an alias" is deliberately NOT here: that means
           -- OUR host is missing unqualified-search-registries (#499) and must
           -- keep paging. The line is who can fix it.
-          AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|Requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'`],
+          AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|Requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'
+          -- …and so is a Containerfile the host refused before podman ran
+          -- (host-agent containerfile_guard.go; buildRetry.ts
+          -- containerfile_refused). Matched on the "[build failed] <error>"
+          -- line the control plane appends last (buildLogsForCompletion), so a
+          -- tenant's step printing the phrase cannot silence a real failure.
+          AND COALESCE(build_logs, '') !~ '\\[build failed\\] Containerfile refused( at line [0-9]+)?: [^\\n]*$'`],
     // A create that named a dedicated pool AND declined a fallback
     // (pool_fallback "none") is the caller's own choice, not a refusal of a
-    // customer: Kortix CI (VULCAN) probes its one-host `fast` pool that way and
+    // customer: Kortix CI probes its one-host `fast` pool that way and
     // retries on general. On 2026-10-30 those probes were 100 of 129 "refused
     // requests" while the fast host was drained, and the page read as an outage.
     ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events
@@ -1992,7 +2007,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0 };
+  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '', capDetail = '';
@@ -2421,6 +2436,16 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   else if (m.silentHosts > 0)
     alerts.push({ key: 'host_silent', severity: 'critical', count: m.silentHosts,
       message: `${m.silentHosts} ready host(s) silent >${cfg.hostSilentMin}m (no heartbeat — host down or not polling)` });
+  // THE OTHER DIRECTION (prod us-east 2026-11-19, 07:01-10:11). After a provider
+  // power cycle the CP's private NIC came up with no address. The host kept
+  // heartbeating (host -> CP was fine), so host_silent and readyHosts stayed
+  // green, but the CP could not reach it on :18048 and placed nothing for 3 h.
+  // The only page was user_denied ("capacity / limits / denials"), which pointed
+  // nowhere near the cause. Every ready host heartbeating AND unreachable from
+  // here is a statement about this CP's network, and the page must say so.
+  if (m.readyHosts > 0 && m.unreachableReadyHosts >= m.readyHosts)
+    alerts.push({ key: 'no_placeable_host', severity: 'critical', count: m.unreachableReadyHosts,
+      message: `no placeable host: all ${m.readyHosts} ready host(s) are heartbeating but this control plane cannot reach them on :18048, so every create, start, exec and file call fails. The hosts are fine; this CP's path to them is not. Check the CP's private interface still has its address (ip -br addr; a VPS power cycle can rename the NIC), its route to the hosts, and the hosts' :18048 allow-list` });
   // The CP stopped writing its own heartbeat. 180s = three missed 60s samples,
   // so one slow tick or a blue-green swap never trips it, but a genuine freeze
   // pages in ~3 minutes instead of the THIRTEEN it took a customer to notice on
@@ -3002,6 +3027,8 @@ export interface RunDeps {
   rootDisk?: () => RootDisk | null;
   /** The inference vendor checks (main() passes inferenceVendorCheck); unset = not checked. */
   inference?: (sql: postgres.Sql, cfg: { windowMin: number; unservedMin: number }) => Promise<Alert[]>;
+  /** The shared-volume checks (main() passes sharedfsHealthCheck); unset = not checked. */
+  sharedfs?: (sql: postgres.Sql) => Promise<Alert[]>;
 }
 
 /** Stamp cordonAlertedAt on every ready+cordoned host that has not been
@@ -3277,6 +3304,16 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       console.error('[alert-cron] inference vendor check failed:', (e as Error)?.message ?? e);
     }
   }
+  // Shared volumes (src/sharedfsHealth.ts): the hosts' heartbeats and, where
+  // PT_ALERT_SHAREDFS_METAD_STATS names them, each metad's /stats. Its baseline
+  // lives in region_state, so only on a tick where the database answered.
+  if (deps.sharedfs && !alerts.some((a) => a.key === 'db_unreachable')) {
+    try {
+      alerts.push(...await deps.sharedfs(sql));
+    } catch (e) {
+      console.error('[alert-cron] sharedfs check failed:', (e as Error)?.message ?? e);
+    }
+  }
   if (alerts.length === 0) return alerts;
 
   // The re-notify gate. db_unreachable bypasses it deliberately: if the DB is
@@ -3416,7 +3453,7 @@ async function main() {
   // main already ignores. The event looked like a live queue fault, and nothing
   // in it pointed at the stale box.
   initObservability({ release: alertCronRelease(process.env.PT_SOURCE_VERSION) });
-  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck }); }
+  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s) }); }
   // A throw from sql.end() must not discard a successful run's result.
   finally { try { await sql.end({ timeout: 5 }); } catch {} }
 }

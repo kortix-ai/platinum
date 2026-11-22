@@ -1,0 +1,129 @@
+// /v1/runners: GitHub Actions runners on sandboxes. Thin handlers: validate,
+// call runners/service.ts, audit. The label catalog answers on any
+// deployment; everything else needs the runner GitHub App
+// (runners.github_app_*) and answers 503 until it is configured.
+
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { audit } from '../audit';
+import type { AuthCtx } from '../auth';
+import { runnerAppConfigured } from '../runners/github';
+import { cached, listRuns, parseFilters, runDetail, runsFacets, runsSummary } from '../runners/history';
+import { isRange, overview, performance, usage } from '../runners/insights';
+import {
+  RunnerError, completeInstall, labelCatalog, listInstallations, listRepos, listSpawnFailures, listVms, setRepoEnabled,
+  startInstall, syncRepos,
+} from '../runners/service';
+
+const CallbackBody = z.object({
+  installation_id: z.coerce.number().int().positive().optional(),
+  code: z.string().min(1).max(512).optional(),
+  state: z.string().min(1).max(2048),
+  setup_action: z.string().max(32).optional(),
+});
+const EnableBody = z.object({ enabled: z.boolean() }).strict();
+
+const bad = (c: any, e: z.ZodError) =>
+  c.json({ error: e.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+
+// RunnerError is the module's answer; anything else is a real fault for apiOnError.
+async function answer(c: any, fn: () => unknown) {
+  try { return c.json(await fn(), 200); }
+  catch (e) {
+    if (e instanceof RunnerError) return c.json({ error: e.message, code: e.code }, e.status);
+    throw e;
+  }
+}
+
+const on = (type: string, id: string | number | null, ok: boolean, metadata?: Record<string, unknown>) =>
+  ({ resourceType: type, resourceId: id === null ? null : String(id), status: ok ? 'ok' as const : 'error' as const, metadata });
+
+// The dashboard polls these; one org's many open tabs share one answer for this long.
+const TOTALS_TTL_MS = 30_000;
+
+export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .get('/labels', async (c) => c.json(await labelCatalog(c.get('auth'))))
+
+  .use('*', async (c, next) => {
+    if (!runnerAppConfigured()) {
+      return c.json({
+        error: 'runners are not configured on this deployment: set runners.github_app_id and runners.github_app_private_key',
+        code: 'runners_unconfigured',
+      }, 503);
+    }
+    await next();
+  })
+
+  .get('/installations', async (c) => c.json(await listInstallations(c.get('auth'))))
+
+  .post('/installations/start', async (c) => {
+    const res = await answer(c, () => startInstall(c.get('auth')));
+    await audit(c, 'runner.installation.start', on('runner_installation', null, res.status < 400));
+    return res;
+  })
+
+  // GitHub's setup redirect (installation_id, code, state, setup_action),
+  // relayed by the browser of the user who started the install.
+  .post('/installations/callback', async (c) => {
+    const parsed = CallbackBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      await audit(c, 'runner.installation.link', on('runner_installation', null, false));
+      return bad(c, parsed.error);
+    }
+    const id = parsed.data.installation_id ?? null;
+    const res = await answer(c, () => completeInstall(c.get('auth'), parsed.data));
+    await audit(c, 'runner.installation.link', on('runner_installation', id, res.status < 400));
+    return res;
+  })
+
+  .get('/repos', async (c) => c.json(await listRepos(c.get('auth'))))
+
+  .post('/repos/sync', async (c) => {
+    const res = await answer(c, () => syncRepos(c.get('auth')));
+    await audit(c, 'runner.repos.sync', on('runner_repo', null, res.status < 400));
+    return res;
+  })
+
+  // The controller's work: live runner VMs plus the most recent finished, and the last day's spawn failures.
+  .get('/vms', async (c) => c.json(await listVms(c.get('auth'))))
+  .get('/spawn-failures', async (c) => c.json(await listSpawnFailures(c.get('auth'))))
+
+  // Run history: the list, the chart's summary, the filter facets, one run with its jobs.
+  .get('/runs', async (c) => c.json(await listRuns(c.get('auth'), parseFilters(new URL(c.req.url).searchParams))))
+  .get('/runs/summary', async (c) => c.json(await runsSummary(c.get('auth'), parseFilters(new URL(c.req.url).searchParams))))
+  .get('/runs/facets', async (c) => c.json(await runsFacets(c.get('auth'), parseFilters(new URL(c.req.url).searchParams))))
+  .get('/runs/:id', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isSafeInteger(id) || id <= 0) return c.json({ error: 'the run id is a positive integer', code: 'bad_request' }, 400);
+    const d = await runDetail(c.get('auth'), id);
+    return d ? c.json(d) : c.json({ error: 'run not found', code: 'not_found' }, 404);
+  })
+
+  .get('/performance', async (c) => {
+    const range = c.req.query('range') ?? '7d';
+    if (!isRange(range)) return c.json({ error: 'range is one of 1d, 7d, 30d', code: 'bad_request' }, 400);
+    return c.json(await performance(c.get('auth').orgId, range));
+  })
+
+  .get('/usage', async (c) => {
+    const range = c.req.query('range') ?? '7d';
+    if (!isRange(range)) return c.json({ error: 'range is one of 1d, 7d, 30d', code: 'bad_request' }, 400);
+    const org = c.get('auth').orgId;
+    return c.json(await cached(`usage:${org}:${range}`, TOTALS_TTL_MS, () => usage(org, range)));
+  })
+  .get('/overview', async (c) => {
+    const org = c.get('auth').orgId;
+    return c.json(await cached(`overview:${org}`, TOTALS_TTL_MS, () => overview(org)));
+  })
+
+  .patch('/repos/:owner/:repo', async (c) => {
+    const fullName = `${c.req.param('owner')}/${c.req.param('repo')}`;
+    const parsed = EnableBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      await audit(c, 'runner.repo.update', on('runner_repo', fullName, false));
+      return bad(c, parsed.error);
+    }
+    const res = await answer(c, () => setRepoEnabled(c.get('auth'), fullName, parsed.data.enabled));
+    await audit(c, 'runner.repo.update', on('runner_repo', fullName, res.status < 400, { enabled: parsed.data.enabled }));
+    return res;
+  });

@@ -192,3 +192,18 @@ dbTest('an admin sees the job holding a volume\'s writes and can run the FIFO no
   expect([after!.state, after!.failures, after!.command_id]).toEqual(['running', 7, k.commandId]);
   expect(await mergeQueueReport('vol_nope')).toBeNull();
 });
+
+dbTest('a mount on an image smaller than the head (its volume grew) is merged onto it, never fast-forwarded over it', async () => {
+  const v = await volume();
+  // The head is on a bigger image than the mount's device (service.ts growOnDemand).
+  await pg`UPDATE volume_commits SET size_bytes = ${2 * 1073741824} WHERE id = ${v.b}`;
+  const { id, r } = await mountCommit(v.id, v.mount, v.b);
+  expect(r.outcome).toBe('queued');
+  const [vol] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`;
+  expect(vol!.head_commit_id).toBe(v.b);
+  const [side] = await pg`SELECT on_head, base_id FROM volume_commits WHERE id = ${id}`;
+  expect([side!.on_head, side!.base_id]).toEqual([false, v.b]);
+  // The same size as the head fast-forwards as before.
+  const w = await volume();
+  expect((await mountCommit(w.id, w.mount, w.b)).r.outcome).toBe('fast');
+});

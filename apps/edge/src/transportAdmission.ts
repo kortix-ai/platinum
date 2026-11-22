@@ -15,8 +15,9 @@
  * (whoever is driving its traffic) to its own share, and every other sandbox
  * on the host keeps being served.
  *
- * WebSocket upgrades take wsProxy.ts, not this path, and are not counted: a
- * few open terminals must never refuse preview HTTP.
+ * WebSocket upgrades and TCP tunnels take wsProxy.ts, not this path, and are
+ * not counted here: a few open terminals must never refuse preview HTTP. They
+ * have a pool of their own (acquireEdgeUpgrade, below).
  *
  * Defaults: 1024 per process, 256 per sandbox (PT_EDGE_TRANSPORT_MAX_ACTIVE,
  * PT_EDGE_MAX_ACTIVE_PER_SANDBOX), clamped to [1, 65536] and per-sandbox ≤
@@ -87,6 +88,7 @@ export function rateLimitedRefusalLog(
   log: (line: string) => void = console.warn,
   intervalMs = 10_000,
   now: () => number = Date.now,
+  what = 'transport',
 ): (refusal: EdgeTransportRefusal) => void {
   let last = -Infinity;
   let suppressed = 0;
@@ -96,7 +98,7 @@ export function rateLimitedRefusalLog(
     last = t;
     const also = suppressed ? ` (+${suppressed} since the last line)` : '';
     suppressed = 0;
-    log(`[edge] transport refused at the ${scope} cap${also}: refused=${d.refused} refused_sandbox_cap=${d.refusedSandboxCap} ` +
+    log(`[edge] ${what} refused at the ${scope} cap${also}: refused=${d.refused} refused_sandbox_cap=${d.refusedSandboxCap} ` +
       `active=${d.active}/${d.maxActive} busiest_sandbox=${d.busiestSandbox}/${d.maxPerSandbox}`);
   };
 }
@@ -155,3 +157,35 @@ const processAdmission = createEdgeTransportAdmission(edgeTransportLimitsFromEnv
 export const acquireEdgeTransport = (sandboxKey: string) => processAdmission.acquire(sandboxKey);
 export const edgeTransportDiagnostics = processAdmission.diagnostics;
 export const _resetEdgeTransportForTests = processAdmission.resetForTests;
+
+// ── WebSocket and TCP-tunnel connections ──────────────────────────────────────
+//
+// An upgraded connection is a pair of sockets that lives as long as either end
+// wants, so until 2026-11-17 one sandbox could hold any number of them: what
+// each one may HOLD is budgeted (wsBudget.ts), but every connection still costs
+// two file descriptors and its buffers, and nothing bounded how many. Counted
+// in a pool of its own, so terminals never refuse preview HTTP and preview HTTP
+// never refuses a terminal. Over a cap the upgrade is a 503 with retry-after
+// before the guest is dialled.
+//
+// Defaults: 16384 per process, 1024 per sandbox (PT_EDGE_WS_MAX_ACTIVE,
+// PT_EDGE_WS_MAX_PER_SANDBOX), same clamping as above. 1024 is a thousand
+// concurrent viewers of one sandbox's live app on this host.
+export const EDGE_UPGRADE_DEFAULT_MAX_ACTIVE = 16_384;
+export const EDGE_UPGRADE_DEFAULT_MAX_PER_SANDBOX = 1024;
+
+export function edgeUpgradeLimitsFromEnv(env: Record<string, string | undefined>): EdgeTransportLimits {
+  const maxActive = parseCap(env.PT_EDGE_WS_MAX_ACTIVE, EDGE_UPGRADE_DEFAULT_MAX_ACTIVE);
+  const maxPerSandbox = Math.min(maxActive, parseCap(env.PT_EDGE_WS_MAX_PER_SANDBOX, EDGE_UPGRADE_DEFAULT_MAX_PER_SANDBOX));
+  return { maxActive, maxPerSandbox };
+}
+
+const upgradeAdmission = createEdgeTransportAdmission(
+  edgeUpgradeLimitsFromEnv(process.env),
+  rateLimitedRefusalLog(console.warn, 10_000, Date.now, 'WebSocket/TCP upgrade'),
+);
+
+/** A release function for one upgraded connection, or a thrown EdgeTransportExhausted. */
+export const acquireEdgeUpgrade = (sandboxKey: string) => upgradeAdmission.acquire(sandboxKey);
+export const edgeUpgradeDiagnostics = upgradeAdmission.diagnostics;
+export const _resetEdgeUpgradeForTests = upgradeAdmission.resetForTests;

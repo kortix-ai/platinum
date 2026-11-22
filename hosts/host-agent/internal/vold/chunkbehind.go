@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 )
 
@@ -261,7 +262,7 @@ func (d *Daemon) behindBounds() (mount, host int64) {
 // diskFree is the data disk's free space less a twentieth of it (cached a
 // second).
 func (d *Daemon) diskFree() (int64, bool) {
-	now := time.Now().UnixNano()
+	now := monoclock.Now()
 	if at := d.diskAt.Load(); at != 0 && now-at < int64(time.Second) {
 		return d.diskFreeB.Load(), true
 	}
@@ -281,7 +282,9 @@ func (d *Daemon) diskFree() (int64, bool) {
 
 // statDataDisk reads a disk's size and the space left on it. A var: the
 // package's tests give every daemon a disk of their own (TestMain).
-var statDataDisk = func(dir string) (total, avail int64, err error) {
+var statDataDisk = statfsDisk
+
+func statfsDisk(dir string) (total, avail int64, err error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(dir, &st); err != nil {
 		return 0, 0, err
@@ -408,14 +411,14 @@ func changedBlocks(base, next *ImageMap, dirty []int64) []behindBlock {
 	seen := map[Sha]bool{}
 	var out []behindBlock
 	for _, blk := range dirty {
-		sha := next.Blocks[blk]
-		if sha.IsZero() || sha == base.Blocks[blk] || seen[sha] {
+		sha := next.At(blk)
+		if sha.IsZero() || sha == base.At(blk) || seen[sha] {
 			continue
 		}
 		seen[sha] = true
 		b := behindBlock{Blk: blk, Sha: sha.String()}
-		if !base.Blocks[blk].IsZero() {
-			b.Base = base.Blocks[blk].String()
+		if !base.At(blk).IsZero() {
+			b.Base = base.At(blk).String()
 		}
 		out = append(out, b)
 	}
@@ -592,7 +595,11 @@ func (d *Daemon) trackBehind(j *behindJob, shas []string) {
 	if s.manual {
 		return
 	}
-	go d.runBehind(r)
+	d.behindRuns.Add(1)
+	go func() {
+		defer d.behindRuns.Done()
+		d.runBehind(r)
+	}()
 }
 
 // BehindBacklog is the host's unsaved bytes and acknowledged commits not

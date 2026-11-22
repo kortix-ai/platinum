@@ -6,7 +6,7 @@
 // `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
 // was migrated to bauth_* in migrations/bauth_cutover.sql.
 
-import { pgTable, text, integer, bigint, bigserial, numeric, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, check, customType, doublePrecision, type AnyPgColumn } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, bigserial, numeric, jsonb, timestamp, date, primaryKey, index, uniqueIndex, unique, boolean, check, customType, doublePrecision, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
 
@@ -1605,6 +1605,10 @@ export const volumes = pgTable('volumes', {
   // How mounts stay in step: 'drive' syncs both ways on its own and keeps
   // both versions of a file two writers changed; 'git' is explicit commit and
   // pull with per-file last-writer-wins. Rows from before the column are git.
+  // Mount mechanism, fixed at create (0191): 'block' = the ext4 volume
+  // (vold, every volume before shared volumes); 'sharedfs' = the shared
+  // file system (hosts/sharedfs), served to guests over the node-share path.
+  fsType: text('fs_type').notNull().default('block'),
   syncMode: text('sync_mode').notNull().default('git'),
   // What an acknowledged fsync survives (docs/internal/shared-volumes.md,
   // milestone A). 'async': a host loss loses at most the RPO (M0's bound);
@@ -1637,6 +1641,7 @@ export const volumes = pgTable('volumes', {
   // blocks writes; declared here so the drizzle snapshot stays in sync.
   volOrgLiveIdIdx: index('volumes_vold_org_live_id_idx').on(t.orgId, t.id).where(sql`${t.driver} = 'vold' and ${t.deletedAt} is null`),
   typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared', 'vol')`),
+  fsTypeCk: check('volumes_fs_type_ck', sql`${t.fsType} in ('block', 'sharedfs')`),
   driverCk: check('volumes_driver_ck', sql`${t.driver} is null or (${t.type} = 'local' and ${t.driver} = 'local') or (${t.type} = 'shared' and ${t.driver} in ('object_fuse', 'juicefs')) or (${t.type} = 'vol' and ${t.driver} = 'vold')`),
   inodeQuotaCk: check('volumes_inode_quota_ck', sql`${t.inodeQuota} is null or ${t.inodeQuota} > 0`),
   usageInodesCk: check('volumes_usage_inodes_ck', sql`${t.usageInodes} >= 0 and ${t.generation} > 0`),
@@ -1697,6 +1702,86 @@ export const volumeRetentionMarks = pgTable('volume_retention_marks', {
   visitedAt: timestamp('visited_at', { withTimezone: true }).notNull(),
   nextAt: timestamp('next_at', { withTimezone: true }).notNull(),
 });
+
+// A customer's bucket connected to a volume (vol/source): its objects are
+// copied in as files (import) and changed files copied back (export).
+// keys_enc is the access key pair, sealed with the org-secrets keyring under
+// its own purpose and bound to this row and its endpoint host (vol/source/keys.ts);
+// it is cleared on disconnect and never read by any API.
+export const volumeSources = pgTable('volume_sources', {
+  id: text('id').primaryKey(), // vsrc_<ulid>
+  orgId: text('org_id').notNull(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  provider: text('provider').notNull(), // aws|r2|gcs|tigris|custom
+  endpoint: text('endpoint').notNull(),
+  region: text('region').notNull(),
+  bucket: text('bucket').notNull(),
+  prefix: text('prefix').notNull().default(''),
+  keysEnc: jsonb('keys_enc'),
+  // The commit both sides last agreed at: changes after it (the commit diff)
+  // count as changed in the volume.
+  watermarkCommitId: text('watermark_commit_id'),
+  // An import batch whose commit may have landed before its records were
+  // saved: {commitId, rows}. The next run finishes it (vol/source/mover.ts).
+  pendingBatch: jsonb('pending_batch'),
+  lastImportAt: timestamp('last_import_at', { withTimezone: true }),
+  lastExportAt: timestamp('last_export_at', { withTimezone: true }),
+  createdBy: text('created_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  disconnectedAt: timestamp('disconnected_at', { withTimezone: true }),
+}, (t) => ({
+  // One connected bucket per volume.
+  volumeLive: uniqueIndex('volume_sources_volume_live_uniq').on(t.volumeId).where(sql`${t.disconnectedAt} IS NULL`),
+  org: index('volume_sources_org_idx').on(t.orgId),
+}));
+
+// What each object and its file looked like when the two sides last agreed:
+// the sync rules compare both sides against it (vol/source/decide.ts).
+export const volumeSourceObjects = pgTable('volume_source_objects', {
+  sourceId: text('source_id').notNull().references(() => volumeSources.id, { onDelete: 'cascade' }),
+  key: text('key').notNull(),
+  etag: text('etag'),
+  size: bigint('size', { mode: 'number' }),
+  lastModified: timestamp('last_modified', { withTimezone: true }),
+  // The file as it stood after the sync (null = treat as changed in the volume).
+  fileSize: bigint('file_size', { mode: 'number' }),
+  fileMtime: bigint('file_mtime', { mode: 'number' }),
+  syncedCommitId: text('synced_commit_id'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ name: 'volume_source_objects_pkey', columns: [t.sourceId, t.key] }),
+}));
+
+// One sync run. Postgres is the queue: a run is claimed with a lease and
+// resumed by whichever control plane finds the lease lapsed (vol/source/runs.ts).
+export const volumeSourceRuns = pgTable('volume_source_runs', {
+  id: text('id').primaryKey(), // vsr_<ulid>
+  sourceId: text('source_id').notNull().references(() => volumeSources.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull(),
+  volumeId: text('volume_id').notNull(),
+  direction: text('direction').notNull(), // import|export
+  state: text('state').notNull().default('queued'), // queued|running|done|failed
+  leaseOwner: text('lease_owner'),
+  leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+  attempts: integer('attempts').notNull().default(0),
+  copied: integer('copied').notNull().default(0),
+  copiedBytes: bigint('copied_bytes', { mode: 'number' }).notNull().default(0),
+  unchanged: integer('unchanged').notNull().default(0),
+  skipped: integer('skipped').notNull().default(0),
+  conflicts: integer('conflicts').notNull().default(0),
+  failed: integer('failed').notNull().default(0),
+  // The first problem paths ({path, reason}), bounded by the runner.
+  problems: jsonb('problems').notNull().default([]),
+  error: jsonb('error'),
+  createdBy: text('created_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  startedAt: timestamp('started_at', { withTimezone: true }),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+}, (t) => ({
+  // One run at a time per volume.
+  volumeActive: uniqueIndex('volume_source_runs_volume_active_uniq').on(t.volumeId).where(sql`${t.state} IN ('queued', 'running')`),
+  source: index('volume_source_runs_source_idx').on(t.sourceId, t.createdAt),
+}));
 
 export const volumeCommits = pgTable('volume_commits', {
   id: text('id').primaryKey(),
@@ -1769,6 +1854,23 @@ export const volumeCommitUploads = pgTable('volume_commit_uploads', {
   volCreatedIdx: index('volume_commit_uploads_volume_created_idx').on(t.volumeId, t.createdAt, t.uploadedBytes),
 }));
 
+// What a format 2 commit stored recipes for: the record the incremental sweep
+// (vol/sweepIncremental.ts) needs, because a recipe stored again over other
+// packs changes no map segment. One row per commit (or other writer), written
+// by the writer once its recipes are stored; blocks is their shas, 32 bytes
+// each, or NULL when the writer cannot list them (the volume is then walked
+// whole). A commit with no row is treated the same. Rows are read once their
+// commit is RECORD_SETTLE_MS old and can go after a trash window more.
+export const volumeRecipeWrites = pgTable('volume_recipe_writes', {
+  commitId: text('commit_id').primaryKey(),
+  volumeId: text('volume_id').notNull(),
+  orgId: text('org_id').notNull(),
+  blocks: bytea('blocks'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  createdIdx: index('volume_recipe_writes_created_idx').on(t.createdAt),
+}));
+
 // Commit metadata the host sent inline with the commit (image.json, index.bin,
 // map segments, index and ino pages), held until the same bytes are in S3.
 // Readers fall back to it on an S3 miss (GET /internal/hosts/:id/vol/meta);
@@ -1809,8 +1911,9 @@ export const volumePendingBlocks = pgTable('volume_pending_blocks', {
 }));
 
 // The format 2 chunk catalog (vol/chunks.ts): per org, the frame of a pack
-// that holds each chunk, so a writer dedups a commit's chunks with one claim
-// instead of a HEAD each. Only a hint: a recipe names its own packs, and GC
+// that holds a sample of the chunks (hooks, and one anchor per pack; the
+// pack's footer names the rest), so a writer dedups a commit's chunks with
+// one claim instead of a HEAD each. Only a hint: a recipe names its own packs, and GC
 // follows recipes, never this table. 'pending': upload `owner` (a commit id)
 // claimed the chunk and is storing it; 'stored': where it is. A row whose
 // pack the sweep deleted is dropped with it, or by the next writer to find
@@ -4619,6 +4722,126 @@ export const cardLinkScans = pgTable('card_link_scans', {
   linkTimeIdx: index('card_link_scans_link_time_idx').on(t.linkId, t.scannedAt.desc()),
 }));
 
+// ── Referral program (referrals.ts, api/referrals.ts, docs/referrals.md) ────
+// GLOBAL tables (db/ownership.ts), beside the money they are paid from, and
+// written through dbGlobal only. User and org ids are plain text, not foreign
+// keys: an earning is an accounting record and must outlive a deleted account,
+// and the org teardown in tests clears these rows itself (test/factories.ts).
+
+// One code per user, made the first time the user opens the Referrals screen.
+// Stored lowercase; links match case-insensitively by lowercasing first.
+export const referralCodes = pgTable('referral_codes', {
+  userId:    text('user_id').primaryKey(),
+  code:      text('code').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  codeKey: uniqueIndex('referral_codes_code_key').on(t.code),
+  codeCk:  check('referral_codes_code_ck', sql`${t.code} ~ '^[a-z0-9]{6,16}$'`),
+}));
+
+// Who brought whom. One row per NEW user at most, written once at signup and
+// never updated: attribution is immutable. The signup IP and User-Agent are
+// kept only as keyed hashes, for fraud review; the raw values are not stored.
+export const referrals = pgTable('referrals', {
+  id:             text('id').primaryKey(),               // ref_<ulid>
+  referrerUserId: text('referrer_user_id').notNull(),
+  referredUserId: text('referred_user_id').notNull(),
+  referredOrgId:  text('referred_org_id').notNull(),     // the new personal workspace
+  code:           text('code').notNull(),
+  source:         text('source').notNull(),              // cookie | body
+  signupIpHash:   text('signup_ip_hash'),
+  userAgentHash:  text('user_agent_hash'),
+  createdAt:      timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  referredUserKey: uniqueIndex('referrals_referred_user_key').on(t.referredUserId),
+  referredOrgKey:  uniqueIndex('referrals_referred_org_key').on(t.referredOrgId),
+  referrerIdx:     index('referrals_referrer_created_idx').on(t.referrerUserId, t.createdAt.desc()),
+  notSelfCk:       check('referrals_not_self_ck', sql`${t.referrerUserId} <> ${t.referredUserId}`),
+  sourceCk:        check('referrals_source_ck', sql`${t.source} in ('cookie', 'body')`),
+}));
+
+// Landings on a referral link, counted per code per UTC day. No IP, no
+// User-Agent, no cookie: the count is the whole record.
+export const referralHits = pgTable('referral_hits', {
+  code:  text('code').notNull(),
+  day:   date('day').notNull(),
+  count: integer('count').notNull().default(0),
+}, (t) => ({
+  pk: primaryKey({ name: 'referral_hits_pkey', columns: [t.code, t.day] }),
+}));
+
+// A payout request. PayPal and bank requests wait in 'requested' for an
+// operator; a credits payout is granted at once and is born 'paid'. At most one
+// request per user is open (the partial unique index), which is what stops two
+// concurrent requests from spending the same balance twice.
+export const referralPayouts = pgTable('referral_payouts', {
+  id:             text('id').primaryKey(),               // rp_<ulid>
+  userId:         text('user_id').notNull(),
+  amountMicros:   bigint('amount_micros', { mode: 'number' }).notNull(),
+  method:         text('method').notNull(),              // paypal | bank | credits
+  payoutEmail:    text('payout_email'),                  // paypal | bank: where to reach the user
+  targetOrgId:    text('target_org_id'),                 // credits: the org credited
+  state:          text('state').notNull(),               // requested | paid | rejected
+  clientKey:      text('client_key'),                    // the client's retry key, if it sent one
+  reference:      text('reference'),                     // paid: the operator's reference note
+  rejectReason:   text('reject_reason'),
+  creditLedgerId: text('credit_ledger_id'),              // credits: the credit_ledger row
+  decidedBy:      text('decided_by'),
+  requestedAt:    timestamp('requested_at', { withTimezone: true }).defaultNow().notNull(),
+  decidedAt:      timestamp('decided_at', { withTimezone: true }),
+}, (t) => ({
+  oneOpenIdx:   uniqueIndex('referral_payouts_one_open_idx').on(t.userId).where(sql`${t.state} = 'requested'`),
+  clientKeyIdx: uniqueIndex('referral_payouts_client_key_idx').on(t.userId, t.clientKey).where(sql`${t.clientKey} IS NOT NULL`),
+  userIdx:      index('referral_payouts_user_idx').on(t.userId, t.requestedAt.desc()),
+  stateIdx:     index('referral_payouts_state_idx').on(t.state, t.requestedAt.desc()),
+  amountCk:     check('referral_payouts_amount_ck', sql`${t.amountMicros} > 0`),
+  methodCk:     check('referral_payouts_method_ck', sql`${t.method} in ('paypal', 'bank', 'credits')`),
+  stateCk:      check('referral_payouts_state_ck', sql`${t.state} in ('requested', 'paid', 'rejected')`),
+  targetCk:     check('referral_payouts_target_ck', sql`(${t.method} = 'credits') = (${t.targetOrgId} IS NOT NULL) AND (${t.method} = 'credits' OR ${t.payoutEmail} IS NOT NULL)`),
+}));
+
+// What a referrer earned, one row per cash row of the referred org's ledger
+// (the unique source_ledger_id): a commission for a payment, a signed reversal
+// for a refund or chargeback that names one, a zero 'void' row for cash that
+// earned nothing (after the window, past the cap, unmatched). Integer micros.
+//
+//   pending -> available        after referrals.hold_days, counted from hold_from
+//   available -> in_payout      a PayPal / bank request took it
+//   in_payout -> paid | available   the operator paid or rejected that request
+//   available -> paid           a credits payout took it
+//   rejected_self               paid by the referrer's own card or customer: never counted
+export const referralEarnings = pgTable('referral_earnings', {
+  id:              text('id').primaryKey(),              // re_<ulid>
+  referralId:      text('referral_id').notNull().references(() => referrals.id),
+  referrerUserId:  text('referrer_user_id').notNull(),
+  referredOrgId:   text('referred_org_id').notNull(),
+  sourceLedgerId:  text('source_ledger_id').notNull(),   // the credit_ledger row this answers for
+  paymentLedgerId: text('payment_ledger_id'),            // the payment a reversal reverses (self for a commission)
+  kind:            text('kind').notNull(),               // commission | reversal
+  cashCents:       integer('cash_cents').notNull(),      // the source row's cash_delta_cents
+  rateBp:          integer('rate_bp').notNull(),         // commission rate in basis points at accrual
+  amountMicros:    bigint('amount_micros', { mode: 'number' }).notNull(),
+  state:           text('state').notNull(),
+  note:            text('note'),
+  sourceAt:        timestamp('source_at', { withTimezone: true }).notNull(),
+  holdFrom:        timestamp('hold_from', { withTimezone: true }).notNull(),
+  payoutId:        text('payout_id').references(() => referralPayouts.id),
+  createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  availableAt:     timestamp('available_at', { withTimezone: true }),
+  paidAt:          timestamp('paid_at', { withTimezone: true }),
+}, (t) => ({
+  sourceKey:          uniqueIndex('referral_earnings_source_ledger_key').on(t.sourceLedgerId),
+  referrerStateIdx:   index('referral_earnings_referrer_state_idx').on(t.referrerUserId, t.state),
+  referralIdx:        index('referral_earnings_referral_idx').on(t.referralId),
+  paymentIdx:         index('referral_earnings_payment_idx').on(t.paymentLedgerId),
+  payoutIdx:          index('referral_earnings_payout_idx').on(t.payoutId).where(sql`${t.payoutId} IS NOT NULL`),
+  pendingIdx:         index('referral_earnings_pending_idx').on(t.holdFrom).where(sql`${t.state} = 'pending'`),
+  kindCk:             check('referral_earnings_kind_ck', sql`${t.kind} in ('commission', 'reversal')`),
+  stateCk:            check('referral_earnings_state_ck', sql`${t.state} in ('pending', 'available', 'in_payout', 'paid', 'rejected_self', 'void')`),
+  voidZeroCk:         check('referral_earnings_void_zero_ck', sql`${t.state} <> 'void' OR ${t.amountMicros} = 0`),
+  payoutStateCk:      check('referral_earnings_payout_state_ck', sql`(${t.state} in ('in_payout', 'paid')) = (${t.payoutId} IS NOT NULL)`),
+}));
+
 // ── Automatic tier grants (tierUpgrade.ts) ────────────────────────────────
 // Append-only audit of every automatic tier decision: what the engine moved an
 // org from/to (or, in observe mode, WOULD have moved), the rank of the new tier,
@@ -4734,7 +4957,14 @@ export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecr
 
 // Platinum Browsers (flags.browsers_enabled). Same self-contained shape; the
 // re-export is what makes drizzle-kit and the migrator see the table.
-export { browsers } from '../browsers/schema';
+export { browsers, browserProfiles } from '../browsers/schema';
+
+// Runners (GitHub Actions jobs on sandboxes). Same self-contained shape; the
+// re-export is what makes drizzle-kit and the migrator see the tables.
+export {
+  runnerInstallations, runnerRepos, runnerRuns, runnerJobs, runnerVms,
+  runnerWebhookDeliveries, runnerSpawnFailures,
+} from '../runners/schema';
 
 // Append-only record of every sandbox tombstone, written by the
 // trg_record_sandbox_deletion TRIGGER (migration 0038) rather than by any code
@@ -5083,6 +5313,17 @@ export const billingSettlementClaims = pgTable('billing_settlement_claims', {
 // billing sampler's rotation cursor). app_config is a global table and a
 // read-only copy outside the home region, so per-region state cannot live
 // there.
+// The ext4 features a volume writer's image carries that the host does not
+// handle (vol/ext4Features.ts): one row per writer (a mount or a node replica)
+// whose image carries any, kept current by its host's reports; none, no row.
+export const volumeExt4Features = pgTable('volume_ext4_features', {
+  volumeId:  text('volume_id').notNull(),
+  mountId:   text('mount_id').notNull(),
+  hostId:    text('host_id').notNull(),
+  features:  text('features').array().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({ pk: primaryKey({ columns: [t.volumeId, t.mountId] }) }));
+
 export const regionState = pgTable('region_state', {
   key:       text('key').primaryKey(),
   value:     jsonb('value').notNull(),

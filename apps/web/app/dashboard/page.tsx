@@ -27,9 +27,12 @@ import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
+import { RunnersTab, RunnersNav } from './RunnersTab';     // gated on me.features.runnersEnabled (a runner GitHub App on this deployment)
 import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
 import { activePromoCredit } from '@/lib/promo-credit';
 import { fullName } from '@/lib/person-name';
+import { storedRefCode } from '@/lib/referral';
+import { ReferralsTab } from './ReferralsTab';
 import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volumes   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import LaunchPane from './_launch/launch-pane';
@@ -974,6 +977,32 @@ const _icoSvg = (paths) => h('svg', {
   width: 16, height: 16, 'aria-hidden': 'true',
 }, ...paths);
 const Ico = {
+  // ── runners (Lucide: layout-dashboard, flag, list, activity, cpu, book-marked, database, scroll-text, arrow-right-left, timer) ──
+  overview: () => _icoSvg([
+    h('rect', { width: 7, height: 9, x: 3, y: 3, rx: 1 }), h('rect', { width: 7, height: 5, x: 14, y: 3, rx: 1 }),
+    h('rect', { width: 7, height: 9, x: 14, y: 12, rx: 1 }), h('rect', { width: 7, height: 5, x: 3, y: 16, rx: 1 }),
+  ]),
+  flag: () => _icoSvg([h('path', { d: 'M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z' }), h('path', { d: 'M4 22v-7' })]),
+  rows: () => _icoSvg([h('path', { d: 'M3 12h.01M3 18h.01M3 6h.01M8 12h13M8 18h13M8 6h13' })]),
+  activity: () => _icoSvg([h('path', { d: 'M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2' })]),
+  cpu: () => _icoSvg([
+    h('rect', { width: 16, height: 16, x: 4, y: 4, rx: 2 }), h('rect', { width: 6, height: 6, x: 9, y: 9, rx: 1 }),
+    h('path', { d: 'M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2' }),
+  ]),
+  repo: () => _icoSvg([h('path', { d: 'M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20' }), h('path', { d: 'M8 11V2h5v9l-2.5-1.5z' })]),
+  database: () => _icoSvg([h('ellipse', { cx: 12, cy: 5, rx: 9, ry: 3 }), h('path', { d: 'M3 5v14a9 3 0 0 0 18 0V5' }), h('path', { d: 'M3 12a9 3 0 0 0 18 0' })]),
+  logs: () => _icoSvg([h('path', { d: 'M15 12h-5M15 8h-5M19 17V5a2 2 0 0 0-2-2H4' }), h('path', { d: 'M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3' })]),
+  migrate: () => _icoSvg([h('path', { d: 'm16 3 4 4-4 4M20 7H4M8 21l-4-4 4-4M4 17h16' })]),
+  receipt: () => _icoSvg([
+    h('path', { d: 'M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z' }),
+    h('path', { d: 'M16 8h-6a2 2 0 1 0 0 4h4a2 2 0 1 1 0 4H8M12 17.5v-11' }),
+  ]),
+  timer: () => _icoSvg([h('path', { d: 'M10 2h4M12 14l3-3' }), h('circle', { cx: 12, cy: 14, r: 8 })]),
+  back: () => _icoSvg([h('path', { d: 'm12 19-7-7 7-7M19 12H5' })]),
+  check: () => _icoSvg([h('path', { d: 'M20 6 9 17l-5-5' })]),
+  // The GitHub mark itself (a brand logo, filled, not a Lucide stroke).
+  github: (size = 16) => h('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'currentColor', 'aria-hidden': 'true' },
+    h('path', { d: 'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z' })),
   // worker — a bolt: something that runs on demand, not a thing you store
   worker: () => _icoSvg([
     h('rect', { width: 18, height: 18, x: 3, y: 3, rx: 3 }),
@@ -1053,6 +1082,13 @@ const Ico = {
     h('path',     { d: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4' }),
     h('polyline', { points: '16 17 21 12 16 7' }),
     h('line',     { x1: 21, x2: 9, y1: 12, y2: 12 }),
+  ]),
+  // gift (Lucide "Gift") — Referrals, in the account footer
+  gift: () => _icoSvg([
+    h('rect', { x: 3, y: 8, width: 18, height: 4, rx: 1 }),
+    h('path', { d: 'M12 8v13' }),
+    h('path', { d: 'M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7' }),
+    h('path', { d: 'M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5' }),
   ]),
   // book-open (Lucide "BookOpen") — Docs link
   book: () => _icoSvg([
@@ -1732,8 +1768,13 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       // missing one is a 400), so a blank one falls back to the email's local part.
       // The API mails the verification link with the sign-up; callbackURL is
       // where that link returns, the same place the Billing strip's resend uses.
+      // `ref`: the referral code the link left in localStorage (lib/referral.ts),
+      // the fallback for a browser that dropped the pt_ref cookie. The API reads
+      // the cookie first and ignores a code that is not one.
+      let ref = null;
+      try { ref = storedRefCode(window.localStorage); } catch {}
       const body = mode === 'signup'
-        ? { email, password, name: fullName(firstName, lastName) || email.split('@')[0], callbackURL: verifyReturnUrl() }
+        ? { email, password, name: fullName(firstName, lastName) || email.split('@')[0], callbackURL: verifyReturnUrl(), ...(ref ? { ref } : {}) }
         : { email, password };
       const r = await fetch(API + '/api/auth/' + path, {
         method: 'POST',
@@ -2055,7 +2096,7 @@ function ForgotPassword({ email: initialEmail, onBack }) {
 }
 
 // ── sidebar ────────────────────────────────────────────────────────
-function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, onSetTheme, mobileOpen, onMobileClose }) {
+function Sidebar({ tab, onTab, onLogout, api, me, onSwitchOrg, onCreateOrg, theme, onSetTheme, mobileOpen, onMobileClose }) {
   // Nav is grouped so the (now longer) list doesn't read as one crowded column.
   // Each group is [HEADER, [[hashKey, label], …]]. Compute / Developers / Team /
   // Billing / Account mirror how the sections relate conceptually.
@@ -2081,6 +2122,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
       // on the control plane, the same check every /v1/volumes route answers behind).
       ...(volumesOn(me) ? [['volumes', 'Volumes', 'disk']] : []),
       ...(me?.features?.browsersEnabled ? [['browsers', 'Browsers', 'globe']] : []),
+      ...(me?.features?.runnersEnabled ? [['runners', 'Runners', 'resume']] : []),
     ]],
     // EXPERIMENTAL apps — its OWN section directly below Compute so it reads as a
     // distinct thing from sandboxes. (At the arch level an app IS just a persistent
@@ -2119,6 +2161,10 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
       ['account', 'Account', 'user'],
     ]],
   ];
+  // Coming back out of Runners slides the main list in from the left.
+  const prevTab = React.useRef(tab);
+  const leftRunners = prevTab.current === 'runners' && tab !== 'runners';
+  useEffect(() => { prevTab.current = tab; }, [tab]);
   const orgs = me?.orgs ?? [];
   const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
   const [orgMenuOpen, setOrgMenuOpen] = useState(false);
@@ -2265,7 +2311,11 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
         ),
       ),
     ),
-    h('nav', { className: 'flex-1 min-h-0 overflow-y-auto py-2' },
+    // Runners drills in: the rail swaps to Runners' own sections behind a back
+    // arrow, and the back arrow returns to this list.
+    tab === 'runners' && me?.features?.runnersEnabled
+      ? h('nav', { className: 'flex-1 min-h-0 overflow-y-auto py-2' }, h(RunnersNav, { api, Ico, onBack: () => onTab('sandboxes') }))
+      : h('nav', { className: 'flex-1 min-h-0 overflow-y-auto py-2' + (leftRunners ? ' rn-nav-return' : '') },
       // Flat item list — no section headers. groups still carries the
       // feature-flag conditionals (apps); we just render every item.
       groups.flatMap(([, items]) => items).map(([k, label, icon]) =>
@@ -2308,7 +2358,21 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // Account footer — sign out + the light/dark toggle. This is logout's single
     // home now (removed from the org dropdown); Account settings live in the
     // Account nav item above.
-    h('div', { className: 'p-3 border-t border-zinc-900 flex items-center justify-between gap-2 flex-shrink-0' },
+    h('div', { className: 'p-3 border-t border-zinc-900 flex-shrink-0' },
+      // Referrals — the user's own page (ReferralsTab.tsx), deliberately here in
+      // the account footer and not in the main nav: it is about the person, not
+      // the organization the nav is scoped to.
+      h('button', {
+        onClick: () => onTab('referrals'),
+        'aria-current': tab === 'referrals' ? 'page' : undefined,
+        className: 'w-full mb-2 flex items-center gap-2 text-[13px] transition-colors ' +
+          (tab === 'referrals' ? 'text-brand-400' : 'text-zinc-400 hover:text-zinc-100'),
+      },
+        h('span', { className: 'shrink-0', 'aria-hidden': 'true' }, Ico.gift?.()),
+        'Referrals',
+        h('span', { className: 'ml-auto text-[10px] uppercase tracking-wider text-zinc-600' }, 'earn'),
+      ),
+    h('div', { className: 'flex items-center justify-between gap-2' },
       h('button', {
         onClick: onLogout,
         className: 'flex items-center gap-2 text-[13px] text-zinc-400 hover:text-red-400 transition-colors',
@@ -2317,6 +2381,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
         'Sign out',
       ),
       h(ThemeToggle, { theme, onSet: onSetTheme }),
+    ),
     ),
     ),
   );
@@ -8508,7 +8573,7 @@ function ApiKeys({ api, me, authedAt }) {
             { key: 'revoked', label: 'Revoked' + (revoked.length ? ' · ' + revoked.length : '') },
           ],
         }),
-        h('a', { href: '/docs/auth', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'API key docs ↗'),
+        h('a', { href: '/docs/api-keys', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'API key docs ↗'),
       ),
       keys === null
         // Still fetching — quiet placeholder, never the empty-state animation
@@ -9523,6 +9588,7 @@ const TAB_META = {
   sandboxes:    ['Sandboxes',    'View and manage all sandboxes in this organization.'],
   templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
   browsers:     ['Browsers',     'Headless Chromium you drive over CDP, with a profile that persists.'],
+  runners:      ['Runners',      'GitHub Actions jobs on Platinum runner VMs, one per job.'],
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   volumes:      ['Volumes',      'Files that persist across sandboxes. Mount them anywhere, browse them without one.'],
   inference:    ['Inference',    'Open models over an OpenAI-compatible API, zero data retention.'],
@@ -9535,6 +9601,7 @@ const TAB_META = {
   billing:      ['Billing',      'Credits, usage, and costs for this organization.'],
   limits:       ['Limits',       'Keep spending under control with caps and alerts.'],
   account:      ['Account',      'Your profile and sign-in settings.'],
+  referrals:    ['Referrals',    'Your referral link, what it earned, and payouts.'],
 };
 // Tabs whose toolbar row shows the description inline.
 
@@ -9865,6 +9932,11 @@ function App() {
     if (typeof window === 'undefined') return 'sandboxes';
     const h = location.hash.replace('#', '');
     // Reserved hashes for the unauthed flow shouldn't pick a dashboard tab.
+    // GitHub's runner App install lands back here with installation_id (or
+    // setup_action) and state in the query and no hash: open Runners, which
+    // relays them to the control plane.
+    const q = new URLSearchParams(location.search);
+    if (q.get('state') && (q.get('installation_id') || q.get('setup_action'))) return 'runners';
     return ['login', 'signup', 'forgot'].includes(h) ? 'sandboxes' : (h || 'sandboxes');
   });
   const [authedAt, setAuthedAt] = useState(0);
@@ -10126,6 +10198,16 @@ function App() {
   let body;
   if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, authedAt });
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
+  else if (tab === 'runners')   {
+    // Bounce a #runners link only on the server's own "off": a /me that came
+    // back without features (a hiccup, a restart) must not throw the link away.
+    if (!me) body = null;
+    else if (typeof me.features?.runnersEnabled !== 'boolean') body = null;
+    else if (!me.features?.runnersEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Runners are not set up on this deployment.');
+    } else body = h(RunnersTab, { api, me, ui: { Drawer, Segmented, SearchInput, EmptyState, EaArt, eaVoxelSvg, SkelRows, CopyButton, Badge, Ico, toast } });
+  }
   else if (tab === 'browsers')  {
     // Flag-gated like apps: decide only once `me` has loaded, then bounce a
     // deep-link #browsers to sandboxes when Browsers are off.
@@ -10221,11 +10303,13 @@ function App() {
   else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, platformAdmin: me?.role === 'admin', onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, platformAdmin: me?.role === 'admin', onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, view: 'members' });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
+  // The user's own referral page — reached from the account footer, not the nav.
+  else if (tab === 'referrals') body = h(ReferralsTab, { key: me?.user?.id || 'referrals', api, me, toast, ui: { Card: BillingCard, Stat: BillingStat, Badge, CopyButton, EmptyState, EaArt, InlineError } });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
   return h(React.Fragment, null, h(ChartThemeCtx.Provider, { value: resolvedTheme },
     h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'flex h-screen overflow-hidden' },
-    h(Sidebar, { tab, onTab: (k) => { setTab(k); setNavOpen(false); }, onLogout: logout, me, onSwitchOrg: switchOrg, onCreateOrg: createOrg, theme, onSetTheme: setTheme, mobileOpen: navOpen, onMobileClose: () => setNavOpen(false) }),
+    h(Sidebar, { tab, onTab: (k) => { setTab(k); setNavOpen(false); }, onLogout: logout, api, me, onSwitchOrg: switchOrg, onCreateOrg: createOrg, theme, onSetTheme: setTheme, mobileOpen: navOpen, onMobileClose: () => setNavOpen(false) }),
     h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
       h('div', {
         className: 'px-4 md:px-8 lg:px-10 h-14 flex items-center gap-3 border-b border-zinc-900 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm',

@@ -15,7 +15,7 @@
 // all, emptiest first, rather than stall the drain.
 export const DRAIN_TARGET_DISK_MAX_PCT = 85;
 
-export type DrainTargetHost = { id: string; metadata?: unknown };
+type DrainTargetHost = { id: string; metadata?: unknown };
 
 export function hostDiskPct(h: DrainTargetHost): number | null {
   const du = (h.metadata as any)?.diskUsage;
@@ -25,7 +25,7 @@ export function hostDiskPct(h: DrainTargetHost): number | null {
   return (1 - avail / total) * 100;
 }
 
-export function hostCpuPct(h: DrainTargetHost): number {
+function hostCpuPct(h: DrainTargetHost): number {
   return Number((h.metadata as any)?.cpu_used_pct ?? 0);
 }
 

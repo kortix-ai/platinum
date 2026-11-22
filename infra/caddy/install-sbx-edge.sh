@@ -168,10 +168,15 @@ mkdir -p "$CONF"
 		# re-signs it (sandboxProxy.ts), but drop it at the front door too.
 		header_up -X-Pt-Route
 		header_up -X-Pt-Route-Sig
+		# response_header_timeout outlasts the CP's own wait for the host edge
+		# (PROXY_RESPONSE_HEAD_TIMEOUT_S, 150 s, sandboxProxy.ts), which outlasts
+		# the edge's 100 s for the app to start answering. At 90 s this cut apps
+		# the edge would have carried. Sandbox names are DNS-only, so no CDN
+		# origin limit sits in front of this block (api.platinum.dev's does).
 		transport http {
 			versions                1.1
 			dial_timeout            5s
-			response_header_timeout 90s
+			response_header_timeout 160s
 			keepalive               2m
 			keepalive_idle_conns    32
 		}

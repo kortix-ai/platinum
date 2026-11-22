@@ -100,8 +100,8 @@ func newBehindRig(t *testing.T, size int64) *behindRig {
 	m.d.cfg.Store, m.d.cfg.Chunks, m.d.cfg.Index = chunkStore{ms}, ch, idx
 	m.st.Policy.Format = FormatChunked
 	m.st.Policy.L2, m.st.Policy.FastAck = true, true
-	go m.d.flushedLoop()
-	go m.d.fastAckLoop()
+	goLoop(t, m.d, m.d.flushedLoop)
+	goLoop(t, m.d, m.d.fastAckLoop)
 	return &behindRig{m: m, cp: cp, ms: ms, l2: l2, ch: ch, idx: idx}
 }
 
@@ -153,7 +153,7 @@ func behindTextBytes(rng *rand.Rand, n int) []byte {
 }
 
 func behindEvictBase(m *Mount) {
-	for _, s := range m.ls.Load().base.Blocks {
+	for _, s := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 		if !s.IsZero() {
 			m.d.l1.Evict("org", s.String())
 		}
@@ -351,7 +351,7 @@ func TestBehindFreshDaemonRecoversFromDisk(t *testing.T) {
 			t.Fatalf("block %s has no recipe after the recovery", sha)
 		}
 	}
-	for _, s := range m.ls.Load().base.Blocks {
+	for _, s := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 		if !s.IsZero() {
 			l1.Evict("org", s.String())
 		}
@@ -468,11 +468,11 @@ func TestBehindMountGateBoundsUnsavedBytes(t *testing.T) {
 	if _, err := m.commitEpoch(ctx, e2); err != nil {
 		t.Fatal(err)
 	}
-	if p := r.cp.reqs[1].PendingBlocks; len(p) != 1 || p[0] != m.ls.Load().base.Blocks[8].String() || m.behind.bytes.Load() != 4*BlockSize {
+	if p := r.cp.reqs[1].PendingBlocks; len(p) != 1 || p[0] != m.ls.Load().base.At(8).String() || m.behind.bytes.Load() != 4*BlockSize {
 		t.Fatalf("second commit: pending %v, mount %d", p, m.behind.bytes.Load())
 	}
 	for blk := int64(9); blk < 11; blk++ {
-		if !r.hasRecipe(m.ls.Load().base.Blocks[blk].String()) {
+		if !r.hasRecipe(m.ls.Load().base.At(blk).String()) {
 			t.Fatalf("block %d has no recipe at the ack of a commit over the bound", blk)
 		}
 	}
@@ -483,7 +483,7 @@ func TestBehindMountGateBoundsUnsavedBytes(t *testing.T) {
 	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.cp.reqs[2].PendingBlocks) != 0 || !r.hasRecipe(m.ls.Load().base.Blocks[12].String()) {
+	if len(r.cp.reqs[2].PendingBlocks) != 0 || !r.hasRecipe(m.ls.Load().base.At(12).String()) {
 		t.Fatalf("a commit at the bound went behind with %d pending", len(r.cp.reqs[2].PendingBlocks))
 	}
 	r.ch.letGo()
@@ -524,7 +524,7 @@ func TestBehindL2RefusalKeepsTheCommitSynchronous(t *testing.T) {
 		t.Fatalf("acknowledged %d blocks the L2 refused", len(r.cp.reqs[0].PendingBlocks))
 	}
 	for blk := int64(1); blk < 3; blk++ {
-		if !r.hasRecipe(r.m.ls.Load().base.Blocks[blk].String()) {
+		if !r.hasRecipe(r.m.ls.Load().base.At(blk).String()) {
 			t.Fatalf("block %d has no recipe", blk)
 		}
 	}
@@ -795,6 +795,10 @@ func TestBehindIndexPagesUploadBesideThePins(t *testing.T) {
 	if n := len(r.cp.reqs[0].PendingBlocks); n != 2 {
 		t.Fatalf("%d blocks behind the ack, want both: the pins waited for the pages' turn", n)
 	}
+	// The two blocks still upload behind the ack. Let them finish, or they
+	// write into the rig's maps dir while the test's TempDir is removed
+	// ("unlinkat .../maps: directory not empty", Dev deploy-hosts 11-18).
+	r.waitIdle(t)
 }
 
 // A mount opened before the operator turned fast ack on follows the flag from

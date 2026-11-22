@@ -7,7 +7,7 @@ import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
 import { proxyAdmissionStats } from './proxyAdmission';
 import { releaseSocketHold, sandboxHoldStats, SANDBOX_HOLD_KINDS, upgradeUnderHold } from './sandboxHolds';
-import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
+import { bindServerRequest, responseStreamDiagnostics, setServerRequestTimeout, suspendServerIdleTimeout } from './responseStream';
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import type { Server } from 'bun';
@@ -23,7 +23,7 @@ import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from
 import { installRegionBlock } from './installRegion';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
-import { pathToResource, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
+import { pathToResource, regionListAllowed, REGION_PLACED_RESOURCES, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
@@ -54,6 +54,8 @@ import {
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
+import { volumeS3Front } from './api/volumeS3';
+import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
 import { terminalPreflight } from './terminalPreflight';
@@ -65,6 +67,10 @@ import { templatesRoute } from './api/templates';
 import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { cardLinksAdminRoute, cardLinksPublicRoute } from './api/cardLinksAdmin';
+import { referralsRoute, referralsPublicRoute } from './api/referrals';
+import { referralsAdminRoute } from './api/referralsAdmin';
+import { accrueAfterCash, startReferralSweep } from './referrals';
+import { setAfterCashMoved } from './referralHook';
 import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
@@ -78,6 +84,7 @@ import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
+import { runnersRoute } from './api/runners';
 import { startAppDeployReaper } from './apps/rollout';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -89,7 +96,7 @@ import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHos
 import { webhooksRoute } from './api/webhooks';
 import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
-import { startSeqPump } from './vol/seqPump';
+import { startVolumeSourceRunLoop } from './vol/source/service';
 import { startDenseRecipeGate } from './vol/denseRecipes';
 import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
 import { billingRoute } from './api/billing';
@@ -102,18 +109,19 @@ import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry'
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
 import { startUsageExport, startBacklogSampler, drainUsageExport, usageExportDiagnostics } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
+import { runnersWebhookHandler } from './api/runnersWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { usageWindow, compactReadFrom, usageMicros } from './usageSource';
 import { isOverLimit, spendGateDiagnostics, spendSweepStats, SPEND_SWEEP_BUDGET_MS } from './spendLimits';
 import { spendReducingWrite } from './spendGatePolicy';
-import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
+import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
-import { getStatus, renderStatusHtml, startStatusSampler, statusWarm, warmStatusCaches } from './status';
+import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
@@ -146,13 +154,16 @@ import { apiOnError } from './apiOnError';
 import { handleMcpHttp } from './mcpHttp';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import {
-  matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
-  resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
+  matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
+  resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream, drainSandboxProxy,
+  prepareSandboxProxyUpstream, abandonSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
+import { PREVIEW_WS_SERVE_LIMITS } from '../../edge/src/guestWebSocket';
 import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
 import { cachedProbe } from './probeCache';
+import { buildInfo, healthHandler } from './health';
 import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
@@ -386,6 +397,12 @@ app.use('*', async (c: any, next: any) => {
   if (inFlight > inFlightPeak) inFlightPeak = inFlight;
   try { await next(); } finally { inFlight--; }
 });
+
+// The volume S3 API (api/volumeS3.ts): each volume a bucket, on a host named
+// s3.<domain> or under /v1/s3 on this one. Ahead of every route, because on
+// its own host every path is a bucket; it answers in S3's XML, so ahead of
+// ensureErrorCode's JSON envelope too. SigV4 is its authentication.
+app.use('*', volumeS3Front((req) => app.fetch(req)));
 
 // Error-contract guarantee. Registered before auth/routes so it wraps every
 // handler: any 4xx/5xx JSON {error} response that escaped without a `code`
@@ -1363,11 +1380,7 @@ const healthProbe = cachedProbe(HEALTH_TTL_MS, async (): Promise<{ ok: boolean; 
 // held to a per-IP rate (429). See src/tlsAsk.ts.
 app.get('/internal/tls-ask', tlsAsk);
 
-app.get('/health', async (c) => {
-  const probe = await healthProbe();
-  if (!probe.ok) return c.json({ status: 'error', error: probe.err }, 500);
-  return c.json({ status: 'ok', ts: new Date().toISOString() });
-});
+app.get('/health', healthHandler(healthProbe, buildInfo(SOURCE_VERSION)));
 
 // /health proves the DB answers a SELECT. It does NOT prove the DB accepts
 // WRITES, and those are not the same failure: a node in recovery (or one with
@@ -1650,7 +1663,9 @@ const authMiddleware = async (c: any, next: any) => {
     return c.json({ error: 'the admin plane answers your session only from the admin panel', code: 'cross_site_forbidden' }, 403);
   }
   const authHeader = c.req.header('authorization');
-  const auth = await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
+  // A request this control plane sent itself (internalRequest.ts) carries
+  // its identity on the Request; every other request presents a credential.
+  const auth = internalAuth(c.req.raw) ?? await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
   if (!auth) {
     c.header('WWW-Authenticate', `Bearer resource_metadata="${discoveryApiUrl()}/.well-known/oauth-protected-resource"`);
     // A refused HOST BOOTSTRAP token says why. The install flow hands out a
@@ -1798,6 +1813,10 @@ app.all('/mcp', (c: any) => handleMcpHttp(c.req.raw));
 // past it; raw-body routes never call c.req.json() and are untouched.
 app.use('/v1/*', jsonBodyCap());
 app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
+// Runner GitHub App webhook — PUBLIC like Stripe's: GitHub signs the raw body
+// (X-Hub-Signature-256), verified in the handler. 503 until
+// runners.github_app_webhook_secret is set.
+app.post('/v1/runners/webhook/github', runnersWebhookHandler);
 
 // EXPERIMENTAL apps git push-to-deploy — PUBLIC, registered BEFORE the /v1/*
 // authMiddleware (same pattern as Stripe). GitHub authenticates via the
@@ -1819,6 +1838,12 @@ app.route('/v1/contact', contactRoute);
 // and records each open. Per-IP token buckets in the route; the scan record
 // has its own per-card-per-minute cap in the DB write (api/cardLinksAdmin.ts).
 app.route('/v1/public/card-links', cardLinksPublicRoute);
+
+// Referral link landings (POST /v1/referrals/hit) — PUBLIC, registered BEFORE the
+// /v1/* authMiddleware like the contact form: the visitor is signed out. Per-IP
+// token bucket in the route; the record is a count per code per day, nothing
+// about the visitor (api/referrals.ts).
+app.route('/v1/referrals', referralsPublicRoute);
 
 // PTXP agent links — the check is PUBLIC (the web gate holds only the link,
 // verified by its HMAC and the org's PTXP flag), so it sits before the /v1/*
@@ -1852,7 +1877,9 @@ app.use('/v1/*', auditSafetyNet);
 // capped org can stop paying without deleting its work. Admins exempt.
 // isOverLimit() is fail-OPEN (unknown org → not blocked), so a cold cache or an
 // org with no limit set is never trapped.
-const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
+// /v1/referrals/ too: a payout request spends nothing, and a credits payout is
+// how a capped org's owner can bring it back under its limit.
+const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/', '/v1/referrals/'];
 const VOL_UPLOAD_BLOCK_RE = /^\/v1\/volumes\/[^/]+\/files\/upload\/[^/]+\/blocks\/[0-9a-f]{64}$/;
 // The only writes a soft-deleted org may still make: create a replacement org,
 // and switch out of the dead one. Without these the member is stuck inside a
@@ -1899,8 +1926,11 @@ app.use('/v1/*', async (c: any, next: any) => {
   //
   // Inference requests are exempt too: each is a priced, metered model call
   // behind the spend gate, and one agent fleet sends far more than 20/s.
+  // A request the volume S3 API sends for one S3 call (internalRequest.ts)
+  // is exempt too: the S3 call was charged once, as it arrived (api/volumeS3.ts).
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
     && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))
+    && !internalAuth(c.req.raw)
     && !c.req.path.startsWith('/v1/inference/')) {
     const d = orgWriteDecision(auth.orgId, method, c.req.path);
     // An expose that finds it changed nothing may hand this token back
@@ -2046,6 +2076,16 @@ app.use('/v1/*', async (c: any, next: any) => {
   // Only an OAuth '*' reaches here on an excluded resource (carved out of the
   // fast-path above); the exclusion list makes scopeAllows deny it.
   const starExcept = auth.oauth ? OAUTH_EXCLUDED_SCOPE_RESOURCES : undefined;
+  // The region list is for any key that can place something in a region
+  // (scopes.ts regionListAllowed), not for '*' alone.
+  if ((method === 'GET' || method === 'HEAD') && path === '/v1/regions') {
+    if (regionListAllowed(auth.scopes, starExcept)) return next();
+    return c.json({
+      error: `listing regions needs read on one of ${REGION_PLACED_RESOURCES.join(', ')} — this API key's scopes are [${auth.scopes.join(', ')}]`,
+      code: 'insufficient_scope',
+      required: 'sandboxes:read',
+    }, 403);
+  }
   if (resource && scopeAllows(auth.scopes, resource, action, starExcept)) {
     // Object-level confinement for `sandbox:<id>` keys. scopeAllows above only
     // answered "may this key touch the sandboxes route group"; this answers "may
@@ -2161,6 +2201,9 @@ app.route('/v1/apps', appsRoute);
 app.use('/v1/browsers', browsersGate);
 app.use('/v1/browsers/*', browsersGate);
 app.route('/v1/browsers', browsersRoute);
+// Runners: GitHub Actions jobs on sandboxes. No flag: the namespace answers 503
+// (all but the label catalog) until the runner GitHub App is configured.
+app.route('/v1/runners', runnersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
 app.use('/v1/inference', inferenceGate);
@@ -2168,6 +2211,7 @@ app.use('/v1/inference/*', inferenceGate);
 app.route('/v1/inference', inferenceRoute);
 app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
+app.route('/v1/referrals', referralsRoute); // the Referrals screen and payout requests (session only)
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/admin', cacheNodesAdminRoute); // super-admin only — cache fleet enrollment/lifecycle
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
@@ -3117,6 +3161,7 @@ app.route('/internal/admin', providersRoute);
 app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
 app.route('/internal/admin/card-links', cardLinksAdminRoute);
+app.route('/internal/admin/referral-payouts', referralsAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
 app.route(PTXP_ADMIN_PATH, ptxpAdminRoute);
 app.route(PTXP_LINK_PATH, ptxpAgentLinkRoute);
@@ -3130,10 +3175,13 @@ app.route('/internal/admin', paymentsAdminRoute);
 // on platinum.dev — Vercel, served from apps/web (Next.js). The control plane
 // serves the API + raw artifacts (openapi.json, /docs/*.md, og image) only.
 
-// Root → API manifest. (UI is on platinum.dev / Vercel, not the API host.)
+// Root → API manifest. (UI is on platinum.dev / Vercel, not the API host.) Developers and agents that curl the
+// API host read this first: until 2026-11-16 it claimed a "14 ms warm-start" no page publishes (the 14 ms figures
+// in this codebase are the database round trip; the site says 400 ms) and sent `docs` to the private GitHub repo,
+// a 404 for everyone outside the org. src/apiRootManifest.test.ts.
 app.get('/', (c) => c.json({
   name: 'Platinum',
-  description: 'Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.',
+  description: 'Hardware-isolated sandboxes for AI agents — one microVM per sandbox.',
   version: '0.1',
   // This is the per-process manifest used by the CP deployment and host-roll
   // gates. It is deliberately non-secret and avoids treating a branch name or
@@ -3144,7 +3192,7 @@ app.get('/', (c) => c.json({
     automation: '/automation.md',
     metrics: '/metrics', sandboxes: '/v1/sandboxes', dashboard: 'https://platinum.dev/dashboard',
   },
-  docs: 'https://github.com/kortix-ai/platinum',
+  docs: 'https://platinum.dev/docs',
 }));
 
 // OpenAPI 3.1 spec — AUTO-GENERATED (100%, no hand-authoring) from the live Hono
@@ -3381,6 +3429,12 @@ globalLeader.runAsLeader(() => {
 });
 // auth_invalidations is global and append-only; the home-region leader prunes it.
 startAuthInvalidationRetention(() => globalLeader.isLeader());
+// The referral program: every cash ledger write (purchase, top-up, refund,
+// chargeback) accrues its referrer's earning right after it commits
+// (referralHook.ts), and the home-region leader's sweep releases held earnings
+// and accrues anything a write missed. referral_* tables are global.
+setAfterCashMoved(accrueAfterCash);
+startReferralSweep(() => globalLeader.isLeader());
 // The post-cutover sentinel. Leader-only, same 60s cadence as the sampler, and
 // it issues NO queries at all until billing.compact_read_from is set.
 //
@@ -3423,10 +3477,10 @@ startCapacityPlanner(() => regionLeader.isLeader());
 startAdminRollups(() => regionLeader.isLeader());
 // Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
 startAdminWarmers();
-// The node replicas' sequencer stream (vol/seqPump.ts): one long poll per
-// streaming host and the ordered pushes, on the region leader. It holds no
-// connection while no volume streams (flags.vol_seq_stream).
-startSeqPump(() => regionLeader.isLeader());
+// Connected buckets' sync runs (vol/source/service.ts): each starts in the
+// process that queued it; the region leader picks up runs left queued and
+// those whose process died mid-way (their lease lapsed).
+startVolumeSourceRunLoop(() => regionLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
@@ -3434,6 +3488,9 @@ regionLeader.runAsLeader(() => {
   // transaction (db/zombieBackends.ts, the 2026-10-31 hosts-lock incident).
   void import('./db/zombieBackends').then(({ startZombieBackendReaper }) => startZombieBackendReaper(dbControl));
   startHostReachabilityProbe();
+  // Watch the other regions' CPs from outside: a region's own alerting runs on
+  // its CP and cannot report that CP's absence (peerRegionWatch.ts, us-east 2026-11-19).
+  void import('./peerRegionWatch').then(({ startPeerRegionWatch }) => startPeerRegionWatch());
   // Metering is regional: the sampler reads this region's sandboxes and
   // hosts, the status sampler this region's components, CAS GC this region's
   // bucket, the usage exporter this region's outbox. Each region runs its own;
@@ -3512,12 +3569,11 @@ const server = Bun.serve(scopeServe({
   // Default is 10 s — that was killing the panel's audit / billing requests while
   // they waited on a Postgres connection during reconciler churn. 60 s gives the
   // pool room to recover under a hot panel.
-  // Second consumer, added later: this value is also the sandbox preview
-  // proxy's effective upstream deadline. Bun aborts req.signal at
-  // idleTimeout + 1s and sandboxProxy.ts tears the upstream socket down on
-  // that abort. Once a proxied body is open the timer is suspended and
-  // sandboxProxy.ts bounds the body itself (ProxyIdleControl), using this
-  // value for a silent upstream. Retuning this number moves that bound too.
+  // The sandbox preview proxy does not use this value: it holds the timer at
+  // PROXY_RESPONSE_HEAD_TIMEOUT_S while it waits for a response head, then
+  // bounds an open body itself (ProxyIdleControl, PROXY_UPSTREAM_IDLE_MS).
+  // Before 2026-11-16 this was its effective deadline, and a preview whose app
+  // took longer than the host edge's 35 s to answer came back as a 502.
   // Third: fileUploadSpool.ts keeps its receive idle limit below this so a
   // stalled upload gets its 408 before Bun closes the socket, and file
   // downloads suspend it per request (responseStream.ts).
@@ -3662,14 +3718,19 @@ const server = Bun.serve(scopeServe({
           // rewritten Host (and the stamped x-pt-peer-ip).
           const r = await resolveSandboxWebSocketUpgrade(mappedReq);
           if (r.kind === 'response') return r.response;
+          // The edge leg first, so the 101 names the guest's subprotocol and an
+          // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
+          const up = await prepareSandboxProxyUpstream(r.data, req.signal);
+          if (!up.ok) { r.data.release?.(); return up.response; }
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the preview/terminal upgrades use. Runtime accepts arbitrary object.
-          const ok = srv.upgrade(req, { data: r.data as any });
+          const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
+          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req));
+        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req), (seconds) => setServerRequestTimeout(srv, req, seconds));
       }
     }
 
@@ -3694,14 +3755,19 @@ const server = Bun.serve(scopeServe({
           // can still use reqWithPeer to see the stamped x-pt-peer-ip.
           const r = await resolveSandboxWebSocketUpgrade(reqWithPeer);
           if (r.kind === 'response') return r.response;
+          // The edge leg first, so the 101 names the guest's subprotocol and an
+          // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
+          const up = await prepareSandboxProxyUpstream(r.data, req.signal);
+          if (!up.ok) { r.data.release?.(); return up.response; }
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the terminal upgrade below uses. Runtime accepts arbitrary object.
-          const ok = srv.upgrade(req, { data: r.data as any });
+          const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
+          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req));
+        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req), (seconds) => setServerRequestTimeout(srv, req, seconds));
       }
     }
 
@@ -3811,6 +3877,10 @@ const server = Bun.serve(scopeServe({
     return app.fetch(reqWithPeer, srv);
   }),
   websocket: {
+    // One config for every socket this server upgrades: the preview relay's
+    // client message size (Bun's 16 MiB) and send buffer, made explicit
+    // (guestWebSocket.ts says why).
+    ...PREVIEW_WS_SERVE_LIMITS,
     async open(ws) {
       liveWS.add(ws);
       // Sandbox-proxy WS tunnel (preview URLs): delegate the whole flow to
@@ -4006,6 +4076,12 @@ const server = Bun.serve(scopeServe({
         } catch {}
       }
     },
+    // The browser drained what Bun.serve was holding for it: a preview tunnel
+    // resumes reading its edge leg, which it paused when the browser fell
+    // behind (sandboxProxy.ts). Terminals keep their own flow control.
+    drain(ws) {
+      if ((ws.data as any)?.kind === 'sandbox-proxy') drainSandboxProxy(ws as any);
+    },
     close(ws, code, reason) {
       liveWS.delete(ws);
       // The terminal's long-held slot (upgradeUnderHold). Idempotent, and a
@@ -4193,6 +4269,8 @@ async function gracefulShutdown(signal: string) {
   try { workerStorageServer?.stop(); } catch {}
   // Same for raw TCP exposures: the new colour already holds every port.
   try { stopTcpIngress(); } catch {}
+  // A status sample taken from here on would read this process's own teardown as an outage (status.ts).
+  stopStatusSampler();
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
   // The block sweep stops at its next progress check, alongside the drain:

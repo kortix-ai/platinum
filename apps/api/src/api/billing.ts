@@ -27,7 +27,7 @@ import { billingEnforcedFor, orgIsPostpaid } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
 import { getAccount, getLedger, isAutoTopupHold, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
-import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
+import { getOrgUsageFromRollup, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
 import { usageReadDb } from '../usageReadDb';
 import { getVolumeUsage } from '../volumeMeteringUsage';
 import { getUsageLimits, setUsageLimits, refreshOrgOverLimit, otherRegionsUsageMicros } from '../spendLimits';
@@ -1538,7 +1538,8 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The roll-up reads this region's database. Money settled in another region
     // is only in the global period rows, so it is added as its own line rather
     // than dropped (see otherRegionsUsageMicros for what it can and cannot cover).
-    const usage = await getOrgUsage(orgId, since, usageReadDb());
+    // Whole settled hours from the hourly rollup, edges raw (getOrgUsageFromRollup).
+    const usage = await getOrgUsageFromRollup(orgId, since, usageReadDb());
     const other = await otherRegionsUsageMicros(orgId, Date.parse(usage.since));
     if (other > 0) {
       usage.by_event['other_regions/-'] = { units: 0, micros: other, rows: 0 };

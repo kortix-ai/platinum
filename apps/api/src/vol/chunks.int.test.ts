@@ -165,7 +165,8 @@ dbTest('pending rows an earlier control plane claimed are still answered and res
   expect(chunkFilter.state(orgId)).toBe('ready');
   expect((await claimChunks(orgId, 'vc_lp2', [{ sha: fresh, raw: 500 }], []))[0]!.state).toBe('pending');
   // Whoever reports first resolves the pending row in the same statement.
-  expect(await reported(orgId, 'vc_lp', [ref(stale, sha('lp-pack'), 500), ref(own, sha('lp-pack'), 500)])).toBe(2);
+  // Each in a pack of its own: the catalog keeps a pack's anchor (catalogKeep).
+  expect(await reported(orgId, 'vc_lp', [ref(stale, sha('lp-pack-a'), 500), ref(own, sha('lp-pack-b'), 500)])).toBe(2);
   const rows = await pg`SELECT sha, state, owner FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${stale}, ${own}) ORDER BY owner`;
   expect(rows.map((r: any) => [r.state, r.owner])).toEqual([['stored', 'vc_lp'], ['stored', 'vc_lp']]);
   expect((await claimChunks(orgId, 'vc_lp3', [{ sha: own, raw: 500 }], []))[0]!.state).toBe('stored');
@@ -174,7 +175,7 @@ dbTest('pending rows an earlier control plane claimed are still answered and res
 // Prod 2026-11-08/09: 79% of the reported chunks were not recorded. A report
 // held its INSERT's time, an upload's report time ran out within its first
 // packs, and the rest were answered with nothing recorded.
-dbTest('a report past the time the catalog can give it is recorded all the same, in full, behind a host that is answered at once', async () => {
+dbTest('a report past the time the catalog can give it is recorded all the same (every row it keeps), behind a host that is answered at once', async () => {
   const chunks = await import('./chunks') as any;
   const { chunksStored, chunkFilter, resetCatalogBudgets, setCatalogUploadBudget } = chunks;
   resetCatalogBudgets();
@@ -203,8 +204,9 @@ dbTest('a report past the time the catalog can give it is recorded all the same,
     await Bun.sleep(chunks.chunkReportsDrained ? 0 : 1_500);
     const shas = all.map((r) => r.sha);
     const n = (await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${org} AND sha = ANY(${shas})`)[0]!.n;
-    console.log(`[slow catalog] ${n} of ${all.length} recorded; reports took ${Date.now() - t0} ms in all, the slowest answered in ${slowest} ms`);
-    expect(n).toBe(all.length);
+    const kept = chunks.catalogKeep(all).length;
+    console.log(`[slow catalog] ${n} of the ${kept} kept of ${all.length} recorded; reports took ${Date.now() - t0} ms in all, the slowest answered in ${slowest} ms`);
+    expect(n).toBe(kept);
     expect(slowest).toBeLessThan(500); // the host is not kept waiting for the database
   } finally {
     restore();
@@ -364,7 +366,7 @@ dbTest('a claim that runs past its time answers nothing and costs its own time, 
 }, 30_000);
 
 dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-sized batches, stored, then found stored by a retry', async () => {
-  const { claimChunks, chunksStored, chunkReportsDrained, chunkFilter, resetCatalogBudgets, setCatalogUploadBudget } = await import('./chunks');
+  const { claimChunks, chunksStored, chunkReportsDrained, chunkFilter, resetCatalogBudgets, setCatalogUploadBudget, catalogKeep } = await import('./chunks');
   resetCatalogBudgets();
   // The first batches are looked up while the org's filter loads, the rest are not.
   chunkFilter.reset();
@@ -391,13 +393,18 @@ dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-siz
   resetCatalogBudgets();
   // A pack holds ~530 chunks: report them pack by pack, as the uploads do.
   const PACK = 530;
-  let recorded = 0;
+  let recorded = 0, kept = 0;
   const t1 = Date.now();
   for (let i = 0; i < N; i += PACK) {
     const p = sha(`backlog-pack-${i}`);
-    recorded += await chunksStored(org, up, all.slice(i, i + PACK).map((c, j) => ({ sha: c.sha, pack: p, off: j * 64, stored: 64, frameRaw: c.raw, at: 0, raw: c.raw })));
+    const refs = all.slice(i, i + PACK).map((c, j) => ({ sha: c.sha, pack: p, off: j * 64, stored: 64, frameRaw: c.raw, at: 0, raw: c.raw }));
+    kept += catalogKeep(refs).length;
+    recorded += await chunksStored(org, up, refs);
   }
-  expect(recorded).toBe(N);
+  // The catalog keeps a sample (hooks, one anchor a pack); a writer learns the
+  // rest of a pack from its footer (volimg/catalogsample.go).
+  expect(recorded).toBe(kept);
+  expect(kept).toBeLessThan(N / 64 * 1.3 + N / PACK + 1);
   expect(await chunkReportsDrained(120_000)).toBe(true);
   const reportMs = Date.now() - t1;
   // The retry (same upload id) and a later commit both find every chunk stored.
@@ -407,9 +414,9 @@ dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-siz
     for (let i = 0; i < N; i += BATCH) {
       stored += (await claimChunks(org, who, all.slice(i, i + BATCH), [], slow)).filter((g) => g.state === 'stored').length;
     }
-    expect(stored).toBe(N);
+    expect(stored).toBe(kept);
   }
-  console.log(`[backlog] ${N} chunks claimed in ${claimMs} ms (${Math.ceil(N / BATCH)} claims), reported in ${reportMs} ms (${Math.ceil(N / PACK)} reports)`);
+  console.log(`[backlog] ${N} chunks (${kept} rows) claimed in ${claimMs} ms (${Math.ceil(N / BATCH)} claims), reported in ${reportMs} ms (${Math.ceil(N / PACK)} reports)`);
   restore();
   resetCatalogBudgets();
 }, 300_000);
@@ -508,8 +515,9 @@ dbTest('a filter scan reads every chunk of the orgs it asks for, and none of the
   const a = await bulkOrg(), b = await bulkOrg(), c = await bulkOrg();
   const sa = Array.from({ length: 30 }, (_, i) => sha(`scan-a-${i}`));
   const sb = Array.from({ length: 7 }, (_, i) => sha(`scan-b-${i}`));
-  await reported(a, 'vc_sa', sa.map((x) => ref(x, sha('scan-pack-a'))));
-  await reported(b, 'vc_sb', sb.map((x) => ref(x, sha('scan-pack-b'))));
+  // Each in a pack of its own: the catalog keeps a pack's anchor (catalogKeep).
+  await reported(a, 'vc_sa', sa.map((x, i) => ref(x, sha(`scan-pack-a-${i}`))));
+  await reported(b, 'vc_sb', sb.map((x, i) => ref(x, sha(`scan-pack-b-${i}`))));
   await reported(c, 'vc_sc', [ref(sha('scan-c'), sha('scan-pack-c'))]);
   const pages = await chunkFilterSource.pages();
   const got = await chunkFilterSource.scan([a, b], 0, pages + 1);

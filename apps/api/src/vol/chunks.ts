@@ -26,6 +26,16 @@
 // store the chunk: the second report counts it as already stored. That costs
 // one extra copy until GC, never data.
 //
+// The catalog holds a sample of the chunks (catalogKeep): each hook (a sha
+// below 04: 1 chunk in 64) and the first chunk of each pack (its anchor). A
+// pack lists its own chunks in its footer, and a writer that is answered a
+// hook or anchor stored reads that footer and so learns every chunk of the
+// pack (hosts/host-agent/internal/volimg/catalogsample.go). One
+// row per chunk cost ~15 GB of database per TB of unique data and outgrew the
+// filter at ~2.4 TB; a sample costs ~1/64 of that, plus a row per 8 MiB pack.
+// A duplicate with no hook or anchor near it is stored again: dedup, never
+// data.
+//
 // The catalog is only a hint. A recipe names its own packs and GC follows
 // recipes, never this table, so a stale row can cost a writer an extra
 // upload but can never keep or lose data: a writer that finds a named pack
@@ -72,13 +82,13 @@ const MAX_CHUNK_RAW = 4 << 20;
 const MAX_FRAME_RAW = (256 << 10) + MAX_CHUNK_RAW;
 const MAX_STORED = 16 << 20;
 /** volimg.catalogClaimMax: chunks per claim or report. */
-export const CHUNK_BATCH_MAX = 4096;
+const CHUNK_BATCH_MAX = 4096;
 /** A pending claim not reported stored for this long is taken over by the next writer that needs the chunk. */
 export const PENDING_TAKEOVER_MS = 2 * 60_000;
 /** Pending claims older than this are dropped by the GC pass. */
 export const PENDING_REAP_MS = 24 * 3_600_000;
 /** One catalog call's database time (statement_timeout) and, plus a second, its wall-clock bound. */
-export const CATALOG_CALL_MS = 3_000;
+const CATALOG_CALL_MS = 3_000;
 /**
  * How long a claim waits for a catalog connection (vol/catalogDb.ts) before it
  * answers without the database. A claim is on the commit's path: with every
@@ -90,7 +100,7 @@ export const CATALOG_CALL_MS = 3_000;
 export const CATALOG_WAIT_MS = 300;
 /** Catalog time one upload may spend per CATALOG_BUDGET_WINDOW_MS on this process; past it the catalog answers without the database. */
 export const CATALOG_UPLOAD_BUDGET_MS = 20_000;
-export const CATALOG_BUDGET_WINDOW_MS = 3_600_000;
+const CATALOG_BUDGET_WINDOW_MS = 3_600_000;
 /**
  * How long a catalog transaction may wait for its own client. A call is one
  * pipelined batch, so its connection is never idle inside it for longer than a
@@ -100,7 +110,7 @@ export const CATALOG_BUDGET_WINDOW_MS = 3_600_000;
  * The server ending it gives the connection back; the call has been answered
  * long before, and a rolled-back catalog call costs dedup, never data.
  */
-export const CATALOG_IDLE_TX_MS = 30_000;
+const CATALOG_IDLE_TX_MS = 30_000;
 let uploadBudgetMs = CATALOG_UPLOAD_BUDGET_MS;
 let idleTxMs = CATALOG_IDLE_TX_MS;
 
@@ -230,7 +240,7 @@ export async function withinBudget<T>(upload: string, fallback: T, run: (tx: any
  * caller's `orgId`, which the statements also hold to: a volume of another org
  * is not served.
  */
-export type ChunkServes = { hostId: string; volumeId: string };
+type ChunkServes = { hostId: string; volumeId: string };
 /** Why a host may not ask: the volume is gone, it neither mounts nor gateways it, it is format 1, or its org is not the one the caller expected. */
 export class ChunkRefused extends Error {
   constructor(readonly why: 'missing' | 'denied' | 'format' | 'stale') { super(`chunk catalog refused: ${why}`); }
@@ -266,11 +276,10 @@ export async function hostConverting(hostId: string, volumeId: string): Promise<
  */
 export const CLOSED_MOUNT_CATALOG_GRACE_MIN = 30;
 
-/** The host mounts the volume (or closed its mount within the grace), holds a node replica of it or is its gateway. */
+/** The host mounts the volume (or closed its mount within the grace) or is its gateway. */
 const holdsSql = (s: ChunkServes) => dsql`(v.gateway_host_id = ${s.hostId}
   OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${s.volumeId} AND m.host_id = ${s.hostId}
-    AND (m.unmounted_at IS NULL OR (v.deleted_at IS NULL AND m.unmounted_at > now() - interval '1 minute' * ${CLOSED_MOUNT_CATALOG_GRACE_MIN}::int)))
-  OR EXISTS (SELECT 1 FROM volume_node_replicas r WHERE r.volume_id = ${s.volumeId} AND r.host_id = ${s.hostId} AND r.closed_at IS NULL))`;
+    AND (m.unmounted_at IS NULL OR (v.deleted_at IS NULL AND m.unmounted_at > now() - interval '1 minute' * ${CLOSED_MOUNT_CATALOG_GRACE_MIN}::int))))`;
 
 const servedSql = (orgId: string, s: ChunkServes) => dsql`EXISTS (
   SELECT 1 FROM volumes v WHERE v.id = ${s.volumeId} AND v.org_id = ${orgId}
@@ -304,7 +313,7 @@ export const ChunkClaimBody = z.object({
   gone: z.array(z.string().regex(HEX)).max(1024).default([]),
 });
 
-export const ChunkRefBody = z.object({
+const ChunkRefBody = z.object({
   sha: z.string().regex(HEX),
   pack: z.string().regex(HEX),
   off: z.number().int().min(0),
@@ -321,8 +330,8 @@ export const ChunkStoredBody = z.object({
   refs: z.array(ChunkRefBody).max(CHUNK_BATCH_MAX),
 });
 
-export type ChunkRef = z.infer<typeof ChunkRefBody>;
-export type ChunkAnswer = { sha: string; state: 'stored' | 'mine' | 'pending'; ref?: ChunkRef };
+type ChunkRef = z.infer<typeof ChunkRefBody>;
+type ChunkAnswer = { sha: string; state: 'stored' | 'mine' | 'pending'; ref?: ChunkRef };
 
 type Row = typeof volumeChunks.$inferSelect;
 
@@ -517,7 +526,7 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
 /** Chunks claimed mine on this process and not yet recorded: `${org}/${sha}` -> who and when. */
 const claimed = new Map<string, { upload: string; at: number }>();
 /** Claims remembered at most (~150 bytes each); past it the oldest go, and their chunks may be stored twice. */
-export const CLAIMED_MAX = 200_000;
+const CLAIMED_MAX = 200_000;
 
 /**
  * Whether another live upload on this process was answered mine for this
@@ -544,11 +553,11 @@ export function resetClaimed(): void {
 }
 
 /** Refs per INSERT of a report: each new chunk's PK check reads a cold index page, so one statement of a 512-ref report could pass CATALOG_CALL_MS. */
-export const STORED_STATEMENT_MAX = 128;
+const STORED_STATEMENT_MAX = 128;
 /** Connections the report writers may hold of the catalog's CATALOG_DB_MAX (6): the rest are the claims'. */
-export const REPORT_WRITERS = 2;
+const REPORT_WRITERS = 2;
 /** Chunks waiting to be recorded in this process at most: past it a report's chunks are stored unrecorded, as ever. */
-export const REPORT_QUEUE_MAX = 200_000;
+const REPORT_QUEUE_MAX = 200_000;
 /** Failed writes of a batch before its chunks are dropped. */
 const REPORT_TRIES = 3;
 const REPORT_FAIL_PAUSE_MS = 200;
@@ -600,6 +609,25 @@ export function chunkReportsDrained(timeoutMs?: number): Promise<boolean> {
   return reports.drained(timeoutMs);
 }
 
+/** A hook: a chunk the catalog records whatever pack holds it (volimg.IsCatalogHook: first byte below 4). */
+export const isCatalogHook = (sha: string): boolean => sha.charCodeAt(0) === 48 /* 0 */ && sha.charCodeAt(1) < 52 /* 4 */;
+
+/**
+ * The refs of a report the catalog records (volimg.CatalogKeep): every hook,
+ * and the first ref of each pack (its anchor: a pack's refs come in the order
+ * its chunks were written, and a writer deduplicating a run of them asks
+ * about the chunk where the next pack starts). A host that reports every ref
+ * (one older than the sample) is held to the same rows.
+ */
+export function catalogKeep(refs: ChunkRef[]): ChunkRef[] {
+  const seen = new Set<string>();
+  return refs.filter((r) => {
+    const anchor = !seen.has(r.pack);
+    seen.add(r.pack);
+    return anchor || isCatalogHook(r.sha);
+  });
+}
+
 /**
  * Take note of where an upload stored chunks: they are recorded behind this
  * call, and the first report of a chunk wins. A chunk the filter holds that no
@@ -614,7 +642,7 @@ export async function chunksStored(orgId: string, upload: string, refs: ChunkRef
   }
   if (!refs.length) return 0;
   const byS = new Map<string, ChunkRef>();
-  for (const r of refs) byS.set(r.sha, r);
+  for (const r of catalogKeep(refs)) byS.set(r.sha, r);
   const list = [...byS.values()];
   const hits = chunkFilter.probable(orgId, list.map((r) => r.sha));
   const fresh = list.filter((r) => !hits?.has(r.sha) || claimed.has(`${orgId}/${r.sha}`));

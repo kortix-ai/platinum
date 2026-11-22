@@ -30,6 +30,7 @@ import { Copy, LogoGrid, RangeDemo, SegDemo, TabsDemo, Toc } from './islands';
 import SceneViewer, { Scale, type ViewerChoice } from './scene-viewer';
 import { VOXELS, voxelFile } from './voxels';
 import { LINES, SCENES, lineAt, sceneProgress } from '../_landing/journey/bands';
+import { hasPosts } from '@/lib/blog-source';
 
 export const metadata: Metadata = {
   title: 'Brand and design system',   // layout.tsx template: "Brand and design system — Platinum"
@@ -117,8 +118,9 @@ export default async function DesignSystemPage() {
         <div>
           <BrandMenu />
           <nav className="pt-ds-nav" aria-label="Site">
-            <a href="/docs">Docs</a>
-            <a href="/contact">Contact</a>
+            <a href="/docs" className="hit-area-y-3 hit-area-x-2">Docs</a>
+            {hasPosts ? <a href="/blog" className="hit-area-y-3 hit-area-x-2">Blog</a> : null}
+            <a href="/contact" className="hit-area-y-3 hit-area-x-2">Contact</a>
             <ThemeToggle />
           </nav>
         </div>
@@ -573,8 +575,8 @@ export default async function DesignSystemPage() {
         </main>
       </div>
       <footer className="pt-ds-foot">
-        <a href="/">platinum.dev</a>
-        <span>by Kortix</span>
+        <a href="/" className="hit-area-y-3 hit-area-x-2">platinum.dev</a>
+        <span>by <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" className="hit-area-y-3 hit-area-x-2">Kortix</a></span>
       </footer>
     </div>
   );

@@ -1,0 +1,409 @@
+"""Shared volumes (type "sharedfs") across hosts: sandboxes on different hosts mounting one
+volume see each other's writes live, agree on a tree written concurrently, agree on the winner
+of a same-file race, keep the files across a stop and start, never count against the private
+mount cap, and how fast it all is.
+
+Every check here SKIPS, with the reason, where no host serves shared volumes (a create answers
+503 sharedfs_unavailable: the CI lane's hosts have no PT_SHAREDFS_METAD) or fewer than two do.
+History (commit, tag, restore, fork) and the refusals (a mount pull and the upload protocol
+answer 422 sharedfs_unsupported) are volume.deep.shared_volume_default_live_files_and_mounts.
+
+Cross-host placement: create has no host pin for a tenant, so a sandbox that lands on a host
+that already has its share is deleted and made again (PLACE_TRIES per host). meta.host_templates
+({host_id: template}) makes it deterministic on a rig with a template kept on one host each.
+The checks run over every host that serves shared volumes, up to meta.shared_hosts_max (4):
+on a fleet of 3+ hosts they cover 3+ hosts with no change.
+"""
+from __future__ import annotations
+
+import concurrent.futures as cf
+import time
+import uuid
+
+from checks_deep_volumes import _VOL, Vols, mount_of, wait_mounted
+from checks_load_cp import _host_of, admin_req
+from core import Fail, Skip, check, clock
+
+MNT = "/mnt/s"
+PLACE_TRIES = 4
+FILES_PER_SANDBOX = 250
+RACE_ROUNDS = 30
+SEQ_MIB = 256
+
+
+# ----------------------------------------------------------------------------- helpers
+
+def _sfs_hosts(ctx):
+    """Ready hosts that serve shared volumes (heartbeat sharedfsV >= 1), by id. Needs the admin
+    token: without it the placement of a sandbox cannot be read, and the check skips."""
+    hs = admin_req(ctx, "GET", "/internal/admin/hosts.json")
+    if not isinstance(hs, list):
+        raise Skip(f"needs the admin token of {ctx.t.name} to read where sandboxes land ({str(hs)[:120]})")
+    out = []
+    for h in hs:
+        md = h.get("metadata") or {}
+        try:
+            v = int(md.get("sharedfsV") or 0)
+        except (TypeError, ValueError):
+            v = 0
+        if h.get("state") == "ready" and v >= 1:
+            out.append(h["id"])
+    return sorted(out)
+
+
+def _need_hosts(ctx, n=2):
+    hs = _sfs_hosts(ctx)
+    if len(hs) < n:
+        raise Skip(f"needs {n} hosts serving shared volumes; {ctx.t.name} has {len(hs)} ({', '.join(hs) or 'none'})")
+    return hs[: max(n, int(ctx.t.meta.get("shared_hosts_max") or 4))]
+
+
+def _volume(ctx, vols, tag):
+    """A new shared volume, or Skip where no host serves them."""
+    name = f"giga-sfs-{tag}-{uuid.uuid4().hex[:8]}"
+    t0 = clock()
+    code, b, _ = ctx.req("POST", "/v1/volumes", {"name": name, "type": "sharedfs"}, retry_503=False)
+    if code == 503 and "sharedfs_unavailable" in str(b):
+        raise Skip(f"no host on {ctx.t.name} serves shared volumes: {str(b)[:160]}")
+    if code == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code != 201 or not isinstance(b, dict) or b.get("type") != "sharedfs":
+        raise Fail(f"create shared volume {name} -> {code}: {str(b)[:160]}")
+    ctx.time("shared_volume_create", (clock() - t0) * 1000)
+    vols.names.append(b.get("id") or name)
+    return b.get("id") or name
+
+
+def _place(ctx, hosts, per_host, **create):
+    """{host: [sid, ...]} with per_host sandboxes on each host."""
+    want = {h: per_host for h in hosts}
+    got = {h: [] for h in hosts}
+    pins = ctx.t.meta.get("host_templates") or {}
+    landed = []
+    for h in hosts:
+        tries = 0
+        while want[h] > 0:
+            if tries >= PLACE_TRIES * per_host:
+                raise Fail(f"could not place {per_host} sandbox(es) on {h} in {tries} tries; they landed on {landed[-8:]}")
+            tries += 1
+            sid, _ = ctx.create(template=pins.get(h), **create)
+            on = _host_of(ctx, sid)
+            landed.append(on)
+            if on in want and want[on] > 0:
+                got[on].append(sid)
+                want[on] -= 1
+            else:
+                ctx.delete(sid)
+    return got
+
+
+def _attach(ctx, sid, vol, path=MNT):
+    t0 = clock()
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/_", {"volume": vol, "mount_path": path}, timeout=90)
+    if code not in (201, 202) or not (b or {}).get("id"):
+        raise Fail(f"attach {vol} at {path} on {sid} -> {code}: {str(b)[:160]}")
+    wait_mounted(ctx, sid, b["id"], timeout=120)
+    ctx.time("shared_attach_to_mounted", (clock() - t0) * 1000)
+    return b["id"]
+
+
+def _py(body):
+    return "python3 - <<'PYEOF'\n" + body + "\nPYEOF"
+
+
+def _num(ctx, sid, body, timeout_ms=300000):
+    out, _, _ = ctx.exec(sid, _py(body), timeout_ms=timeout_ms)
+    try:
+        return float(out.strip().split()[0])
+    except (ValueError, IndexError):
+        raise Fail(f"{sid}: expected a number, got {out[:160]!r}")
+
+
+def _pmap(fn, xs):
+    with cf.ThreadPoolExecutor(max(1, len(xs))) as p:
+        return list(p.map(fn, xs))
+
+
+def _spread(ctx, vols, tag, per_host=1, min_hosts=2):
+    """A shared volume mounted at MNT in per_host sandboxes on each serving host: (vol, [(sid, host)])."""
+    hosts = _need_hosts(ctx, min_hosts)
+    v = _volume(ctx, vols, tag)
+    got = _place(ctx, hosts, per_host)
+    sbs = [(s, h) for h in hosts for s in got[h]]
+    _pmap(lambda sh: _attach(ctx, sh[0], v), sbs)
+    ctx.metric("shared_hosts", len(hosts))
+    return v, sbs
+
+
+def _run(ctx, fn):
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            return fn(vols)
+        finally:
+            vols.cleanup()
+
+
+POLL = """import os,sys,time
+p, want, limit = sys.argv[1], sys.argv[2], float(sys.argv[3])
+t = time.time()
+while time.time() - t < limit:
+    try:
+        if open(p).read().strip() == want:
+            print(round((time.time() - t) * 1000, 1)); sys.exit(0)
+    except OSError:
+        pass
+    time.sleep(0.005)
+print(-1)"""
+
+
+# ----------------------------------------------------------------------------- checks
+
+@check("volume.shared.cross_host_visibility", "volume", cost="heavy", serial=True, needs=("fleet",))
+def cross_host_visibility(ctx):
+    """One shared volume, one sandbox on each host that serves shared volumes (2 or more, up to
+    meta.shared_hosts_max). Each sandbox in turn writes a file; every sandbox on another host must
+    read exactly those bytes within 10 s, with no commit or pull. Metrics: shared_visible_wait_ms
+    (the reader's own wait, from its first open, worst over every pair) and shared_visible_ms (the
+    checker's clock, from the writer's exec returning to the reader seeing it: an upper bound that
+    includes one exec round trip)."""
+    def body(vols):
+        v, sbs = _spread(ctx, vols, "vis")
+        _pmap(lambda sh: ctx.exec(sh[0], f"cat > /tmp/poll.py <<'PYEOF'\n{POLL}\nPYEOF"), sbs)
+        bad, waits, walls = [], [], []
+        for w, hw in sbs:
+            tag = f"from-{w[-6:]}-{time.time_ns()}"
+            ctx.exec(w, f"echo {tag} > {MNT}/vis-{w[-6:]}.txt")
+            t_ack = clock()
+
+            def read(rh):
+                r, hr = rh
+                out, _, _ = ctx.exec(r, f"python3 /tmp/poll.py {MNT}/vis-{w[-6:]}.txt {tag} 10", timeout_ms=30000)
+                return r, hr, float(out.strip() or -1), (clock() - t_ack) * 1000
+            for r, hr, wait, wall in _pmap(read, [(s, h) for s, h in sbs if h != hw]):
+                if wait < 0:
+                    bad.append(f"a write on {hw} never reached the sandbox on {hr} in 10 s")
+                else:
+                    waits.append(wait)
+                    walls.append(wall)
+                    ctx.time("shared_visible_ms", wall)
+        if bad:
+            raise Fail("; ".join(bad))
+        ctx.metric("shared_visible_wait_ms", max(waits))
+        ctx.metric("shared_visible_ms", round(max(walls), 1))
+        ctx.metric("shared_visible_pairs", len(waits))
+    _run(ctx, body)
+
+
+TREE = (f"cd {MNT}/cw && ls | wc -l && find . -type f | sort | xargs sha256sum | sha256sum | cut -c1-16")
+
+
+@check("volume.shared.concurrent_files_tree_hash", "volume", cost="heavy", serial=True, needs=("fleet",))
+def concurrent_files_tree_hash(ctx):
+    """Four sandboxes spread over the hosts (two per host on a 2-host fleet) each write 250 files
+    of distinct sizes into one folder of a shared volume at the same time. Afterwards every
+    sandbox lists exactly 1000 files and computes the same hash over all of them (names and
+    bytes). Metric: shared_concurrent_1000_files_ms."""
+    def body(vols):
+        hosts = _need_hosts(ctx, 2)
+        per = max(1, -(-4 // len(hosts)))
+        v = _volume(ctx, vols, "tree")
+        got = _place(ctx, hosts, per)
+        sbs = [(s, h) for h in hosts for s in got[h]][:max(4, len(hosts))]
+        _pmap(lambda sh: _attach(ctx, sh[0], v), sbs)
+        n = FILES_PER_SANDBOX * len(sbs)
+        ctx.exec(sbs[0][0], f"mkdir -p {MNT}/cw")
+        t0 = clock()
+        _pmap(lambda sh: ctx.exec(sh[0], f"cd {MNT}/cw && for i in $(seq 1 {FILES_PER_SANDBOX}); do "
+                                         f"head -c $((4096+i*13)) /dev/urandom > {sh[0][-6:]}-$i; done", timeout_ms=300000), sbs)
+        ctx.metric(f"shared_concurrent_{n}_files_ms", round((clock() - t0) * 1000))
+
+        def agree():
+            seen = {s: tuple(ctx.exec(s, TREE, timeout_ms=120000)[0].split()) for s, _ in sbs}
+            vals = set(seen.values())
+            return seen if len(vals) == 1 and next(iter(vals))[0] == str(n) else None
+        end, seen = time.time() + 30, None
+        while time.time() < end and not seen:
+            seen = agree()
+            if not seen:
+                time.sleep(2)
+        if not seen:
+            last = {f"{s[-6:]}@{h}": ctx.exec(s, TREE, timeout_ms=120000)[0].split() for s, h in sbs}
+            raise Fail(f"after 30 s the sandboxes do not agree on {n} files and one tree hash: {last}")
+        ctx.note(f"{len(sbs)} sandboxes on {len(hosts)} hosts agree: {n} files, tree hash {next(iter(seen.values()))[1]}")
+    _run(ctx, body)
+
+
+RACE = """import sys
+tag = sys.argv[1].encode()
+for _ in range(int(sys.argv[2])):
+    with open('{m}/race.bin', 'wb') as f:
+        f.write(tag * 5000)
+""".replace("{m}", MNT)
+RACE_READ = """d = open('{m}/race.bin', 'rb').read()
+print(len(d), len({d[i:i+6] for i in range(0, len(d), 6)}), d[:6].decode())""".replace("{m}", MNT)
+
+
+@check("volume.shared.same_file_race", "volume", cost="heavy", serial=True, needs=("fleet",))
+def same_file_race(ctx):
+    """Four sandboxes spread over the hosts each rewrite the same 30000-byte file 30 times at
+    once, every version one writer's 6-byte tag repeated. Once they stop, every sandbox reads
+    the same file: 30000 bytes, one tag throughout (one writer won whole; no mix of two versions,
+    no short or zero-filled file)."""
+    def body(vols):
+        hosts = _need_hosts(ctx, 2)
+        per = max(1, -(-4 // len(hosts)))
+        v = _volume(ctx, vols, "race")
+        got = _place(ctx, hosts, per)
+        sbs = [(s, h) for h in hosts for s in got[h]][:max(4, len(hosts))]
+        _pmap(lambda sh: _attach(ctx, sh[0], v), sbs)
+        for s, _ in sbs:
+            ctx.exec(s, f"cat > /tmp/race.py <<'PYEOF'\n{RACE}\nPYEOF")
+        t0 = clock()
+        _pmap(lambda sh: ctx.exec(sh[0], f"python3 /tmp/race.py {sh[0][-6:]} {RACE_ROUNDS}", timeout_ms=300000), sbs)
+        ctx.time("shared_race_writes", (clock() - t0) * 1000)
+        end, res = time.time() + 30, None
+        while time.time() < end:
+            res = {f"{s[-6:]}@{h}": ctx.exec(s, _py(RACE_READ))[0].split() for s, h in sbs}
+            vals = {tuple(x) for x in res.values()}
+            if len(vals) == 1:
+                ln, distinct, winner = next(iter(vals))
+                if ln == "30000" and distinct == "1":
+                    ctx.note(f"{len(sbs)} writers on {len(hosts)} hosts: {winner} won whole")
+                    return
+                raise Fail(f"every sandbox reads the same file, but it is torn: {ln} bytes, {distinct} distinct tags")
+            time.sleep(2)
+        raise Fail(f"after 30 s the sandboxes read different files: {res}")
+    _run(ctx, body)
+
+
+@check("volume.shared.persists_stop_start", "volume", cost="heavy", serial=True, needs=("fleet",))
+def persists_stop_start(ctx):
+    """A sandbox on each host writes a file (and syncs), is stopped and started again; after the
+    start it reads its own file and the other hosts' files from the shared volume, and a sandbox
+    that stayed running sees every one of them. Metrics: shared_stop_ms, shared_start_to_read_ms."""
+    def body(vols):
+        v, sbs = _spread(ctx, vols, "persist")
+        keep, _ = ctx.create()
+        _attach(ctx, keep, v)
+        names = []
+        for s, h in sbs:
+            ctx.exec(s, f"echo persist-{s[-6:]} > {MNT}/persist-{s[-6:]}.txt && sync")
+            names.append(f"persist-{s[-6:]}")
+        for s, h in sbs:
+            t0 = clock()
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{s}/stop", {}, timeout=180)
+            if code not in (200, 202):
+                raise Fail(f"stop {s} -> {code}: {str(b)[:160]}")
+            ctx.wait_state(s, {"stopped"}, timeout=300)
+            ctx.time("shared_stop_ms", (clock() - t0) * 1000)
+            t0 = clock()
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{s}/start", {}, timeout=180)
+            if code not in (200, 202):
+                raise Fail(f"start {s} -> {code}: {str(b)[:160]}")
+            ctx.wait_state(s, {"running"}, timeout=300)
+            end, out = time.time() + 120, ""
+            while time.time() < end:
+                out, rc, _ = ctx.exec(s, f"cat {MNT}/persist-*.txt 2>/dev/null | sort", check_rc=False)
+                if all(n in out for n in names):
+                    break
+                time.sleep(1)
+            else:
+                raise Fail(f"{s} (was on {h}) after a stop and start reads {out.strip()!r} from the shared volume, not {names}")
+            ctx.time("shared_start_to_read_ms", (clock() - t0) * 1000)
+        out, _, _ = ctx.exec(keep, f"cat {MNT}/persist-*.txt | sort")
+        if not all(n in out for n in names):
+            raise Fail(f"the sandbox that kept running reads {out.strip()!r}, not {names}")
+        ctx.metric("shared_stop_ms", max(ctx.timings.get("shared_stop_ms") or [0]))
+        ctx.metric("shared_start_to_read_ms", max(ctx.timings.get("shared_start_to_read_ms") or [0]))
+    _run(ctx, body)
+
+
+@check("volume.shared.private_cap_ignores_shared", "volume", cost="heavy", serial=True, needs=("fleet",))
+def private_cap_ignores_shared(ctx):
+    """The private mount cap (limits max_mounts_per_sandbox: block volumes, which run as disks)
+    does not count shared mounts: a sandbox created with the cap's number of block volumes AND
+    two shared volumes runs with all of them mounted; one more block volume is refused 403
+    quota_exceeded (limit "mounts"); one more shared volume still mounts."""
+    def body(vols):
+        _need_hosts(ctx, 1)
+        code, lim, _ = ctx.req("GET", "/v1/volumes/limits")
+        cap = int((lim or {}).get("max_mounts_per_sandbox") or 0) if code == 200 else 0
+        if cap <= 0:
+            raise Fail(f"GET /v1/volumes/limits -> {code}: no max_mounts_per_sandbox ({str(lim)[:160]})")
+        shared = [_volume(ctx, vols, f"cap{i}") for i in range(3)]
+        blocks = [vols.make(f"sfs-cap-blk{i}", type="block")[1].get("id") for i in range(cap + 1)]
+        spec = {f"/b{i}": {"volume": b} for i, b in enumerate(blocks[:cap])}
+        spec.update({f"/s{i}": {"volume": s} for i, s in enumerate(shared[:2])})
+        sid, _ = ctx.create(volumes=spec)
+        bad = []
+        for path in spec:
+            m = mount_of(ctx, sid, path)
+            if not m:
+                bad.append(f"no mount row at {path}")
+                continue
+            try:
+                wait_mounted(ctx, sid, m["id"], timeout=180)
+            except Fail as e:
+                bad.append(str(e))
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/_", {"volume": blocks[cap], "mount_path": "/bx"}, retry_503=False)
+        if code != 403 or (b or {}).get("code") != "quota_exceeded":
+            bad.append(f"block mount {cap + 1} -> {code} {str(b)[:160]}, want 403 quota_exceeded")
+        try:
+            _attach(ctx, sid, shared[2], "/sx")
+        except Fail as e:
+            bad.append(f"a third shared mount beside {cap} block ones: {e}")
+        if bad:
+            raise Fail("; ".join(bad))
+        ctx.metric("private_mount_cap", cap)
+    _run(ctx, body)
+
+
+WRITE = """import os,time
+bs=[os.urandom(1<<20) for i in range({n})]
+t=time.time();f=open('{m}/big.bin','wb')
+for b in bs: f.write(b)
+f.flush();os.fsync(f.fileno());f.close()
+print(round({n}/(time.time()-t),1))"""
+READ = """import time
+t=time.time();f=open('{m}/big.bin','rb');n=0
+while True:
+  b=f.read(1<<20)
+  if not b: break
+  n+=len(b)
+assert n=={n}<<20, n
+print(round(n/1048576/(time.time()-t),1))"""
+CREATE = """import os,time,threading
+def W(k):
+  d='{m}/c{w}/d%d'%k
+  os.makedirs(d,exist_ok=True)
+  for i in range({per}):
+    f=open('%s/f%d'%(d,i),'w');f.write('x'*100);f.close()
+ts=[threading.Thread(target=W,args=(k,)) for k in range({w})];t=time.time()
+[x.start() for x in ts];[x.join() for x in ts]
+print(round({w}*{per}/(time.time()-t)))"""
+DROP = "sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; "
+
+
+@check("volume.shared.throughput", "volume", kind="perf", cost="heavy", serial=True, needs=("fleet",))
+def throughput(ctx):
+    """Speed of a shared volume, writer on one host, reader on another (2 vCPU each): sequential
+    write of 256 MiB with an fsync, read back cold on the same host and cold on the other, and
+    small-file creates (100 bytes each) from 1 and 16 writers. Metrics: shared_seq_write_mibps,
+    shared_seq_read_same_host_mibps, shared_seq_read_other_host_mibps, shared_create_1w_per_s,
+    shared_create_16w_per_s."""
+    def body(vols):
+        hosts = _need_hosts(ctx, 2)[:2]
+        v = _volume(ctx, vols, "tput")
+        got = _place(ctx, hosts, 1, shape=(2, 2048, 10))
+        w, r = got[hosts[0]][0], got[hosts[1]][0]
+        _pmap(lambda s: _attach(ctx, s, v), [w, r])
+        f = lambda s, **k: s.format(m=MNT, n=SEQ_MIB, **k)
+        ctx.metric("shared_seq_write_mibps", _num(ctx, w, f(WRITE)))
+        out, _, _ = ctx.exec(w, DROP + _py(f(READ)), timeout_ms=300000)
+        ctx.metric("shared_seq_read_same_host_mibps", float(out.strip().split()[-1]))
+        out, _, _ = ctx.exec(r, DROP + _py(f(READ)), timeout_ms=300000)
+        ctx.metric("shared_seq_read_other_host_mibps", float(out.strip().split()[-1]))
+        ctx.metric("shared_create_1w_per_s", _num(ctx, w, f(CREATE, w=1, per=1000)))
+        ctx.metric("shared_create_16w_per_s", _num(ctx, w, f(CREATE, w=16, per=125)))
+    _run(ctx, body)

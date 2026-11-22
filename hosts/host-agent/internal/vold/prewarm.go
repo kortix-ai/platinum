@@ -295,7 +295,9 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		fetchedBytes, reserved       atomic.Int64
 		stop                         atomic.Bool
 	)
-	seen := make(map[Sha]bool, len(m.Blocks))
+	// Sized by what the image holds: by its block count it was ~39 MiB a TiB
+	// of volume size up front, 390 GiB at 10,000 TiB, on every fresh mount.
+	seen := make(map[Sha]bool, int(min(m.NonZero(), 1<<20)))
 	// pick turns image blocks into the distinct non-zero blocks not yet
 	// taken by an earlier phase (with the first block each is at: a format
 	// 3 image reads it through that block's pack).
@@ -306,10 +308,10 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	pick := func(blks []int64) []pickedBlock {
 		var out []pickedBlock
 		for _, blk := range blks {
-			if blk < 0 || blk >= int64(len(m.Blocks)) {
+			if blk < 0 || blk >= m.NBlocks() {
 				continue
 			}
-			if s := m.Blocks[blk]; !s.IsZero() && !seen[s] {
+			if s := m.At(blk); !s.IsZero() && !seen[s] {
 				seen[s] = true
 				out = append(out, pickedBlock{s, blk})
 			}
@@ -481,10 +483,11 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	} else if plan.dirs == nil && metaOK {
 		res.DirMs = res.MetaMs
 	}
-	all := make([]int64, len(m.Blocks))
-	for i := range all {
-		all[i] = int64(i)
-	}
+	var all []int64 // the blocks that are not holes: pick skips holes
+	m.Each(func(blk int64, _ Sha) bool {
+		all = append(all, blk)
+		return true
+	})
 	rest := pick(all)
 	run(rest)
 	res.Blocks = len(seen)
@@ -517,16 +520,17 @@ func (d *Daemon) prewarmDrop(ctx context.Context, req PrewarmReq) (PrewarmResult
 	}
 	res := PrewarmResult{ImageSha: req.Commit.ImageSha}
 	seen := map[Sha]bool{}
-	for _, s := range m.Blocks {
-		if s.IsZero() || seen[s] {
-			continue
+	m.Each(func(_ int64, s Sha) bool {
+		if seen[s] {
+			return true
 		}
 		seen[s] = true
 		res.Blocks++
 		if d.l1.Evict(req.OrgID, s.String()) {
 			res.Dropped++
 		}
-	}
+		return true
+	})
 	res.ElapsedMs = time.Since(start).Milliseconds()
 	return res, nil
 }
@@ -537,12 +541,12 @@ func (d *Daemon) readImage(ctx context.Context, req PrewarmReq, m *ImageMap, off
 	lctx := d.lane(ctx, "pw/"+req.VolumeID)
 	for len(p) > 0 {
 		blk := off / BlockSize
-		if blk >= int64(len(m.Blocks)) {
+		if blk >= m.NBlocks() {
 			return fmt.Errorf("read past the image")
 		}
 		in := off % BlockSize
 		n := min(int64(len(p)), BlockSize-in)
-		if s := m.Blocks[blk]; s.IsZero() {
+		if s := m.At(blk); s.IsZero() {
 			clear(p[:n])
 		} else if _, err := d.readBlock(d.format(lctx, req.Format), req.OrgID, s, p[:n], in, req.L2); err != nil {
 			return err

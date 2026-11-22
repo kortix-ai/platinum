@@ -228,6 +228,15 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	if bs == 0 {
 		return vold.IndexResult{}, errors.New("pt-volfs reported no block size")
 	}
+	if base == nil && !r.DriveLog {
+		sfs, err := fs.StatFS()
+		if err != nil {
+			return vold.IndexResult{}, err
+		}
+		if sfs.Files() >= volStreamFullFiles {
+			return x.buildStreamed(ctx, r, fs, sfs)
+		}
+	}
 	var ops []volimg.EntryOp
 	var stats volimg.DeltaStats
 	var blocks []uint64
@@ -314,6 +323,76 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	return res, nil
 }
 
+// volStreamFullFiles: a full index of a filesystem of at least this many
+// files is built as it is walked (buildStreamed). Below it, the whole walk is
+// held (1.4 KB a path) and the pages come back for the commit to send inline.
+// A var for the tests.
+var volStreamFullFiles int64 = 100_000
+
+// buildStreamed is build's full index (no base) of a large filesystem, built
+// as the image is walked (volimg.StreamFullIndex into a SortedIndexWriter):
+// it never holds the paths, only the inode rows, compactly. A full walk held
+// every path, 13.6 GB at 10M files and past any host's walk budget long
+// before 100M. The index is BuildIndex's over an empty base, byte for byte,
+// for the same entries: transient paths are dropped, and adoption records
+// apply, as build does it. Its pages are stored as they are cut (content
+// addressed: nothing names them before the commit's index.bin), so
+// IndexResult.Pages is empty even with NoUpload.
+func (x volIndexer) buildStreamed(ctx context.Context, r vold.IndexReq, fs *volimg.Volfs, sfs volimg.StatFS) (vold.IndexResult, error) {
+	t0 := time.Now()
+	adopt := newVolAdopter(r.Adopt, nil)
+	var files []vold.FileExtents
+	n := 0
+	w := volimg.NewSortedIndexWriter(ctx, x.st, r.Org)
+	err := volimg.StreamFullIndex(ctx, fs, volimg.VidOf(r.CommitID), func(e *volimg.Entry) error {
+		n++ // as build counts them: every path walked
+		if volimg.IsTransient(e.Path) {
+			return nil
+		}
+		adopt.op(volimg.EntryOp{Entry: e})
+		// Every link of a file: the planner takes each inode once.
+		if r.Files && e.Type == volimg.TypeFile && len(e.Extents) > 0 {
+			fe := vold.FileExtents{Ino: e.Ino, Extents: make([]vold.FileExtent, len(e.Extents))}
+			for i, x := range e.Extents {
+				fe.Extents[i] = vold.FileExtent{FileOff: int64(x.FileOff), ImageOff: int64(x.ImageOff), Len: int64(x.Len)}
+			}
+			files = append(files, fe)
+		}
+		return w.Add(e)
+	})
+	var idx *volimg.Index
+	if err == nil {
+		idx, err = w.Finish(x.st)
+	}
+	volLogIndexStages(r, nil, time.Since(t0), 0, volimg.DeltaStats{ChangedPaths: n}, err)
+	if err != nil {
+		return vold.IndexResult{}, fmt.Errorf("full index: %w", err)
+	}
+	adopted := adopt.settled
+	removed, settled, err := volRemovedCopies(r.Adopt, adopted, func(p string) (bool, error) {
+		_, err := fs.Stat(p)
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+	if err != nil {
+		return vold.IndexResult{}, fmt.Errorf("removed copies: %w", err)
+	}
+	adopted = append(adopted, settled...)
+	_, lfErr := fs.Stat(volimg.LostFound)
+	res := vold.IndexResult{Adopted: adopted, Removed: removed, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
+		ChangedPaths: n, Files: files}
+	if r.NoUpload {
+		return res, nil
+	}
+	if _, err := volimg.UploadAll(ctx, x.st, r.Org, []volimg.Upload{{File: volimg.CommitDir(r.Org, r.VolumeID, r.CommitID) + "/index.bin", Raw: idx.Raw}}, 1); err != nil {
+		return vold.IndexResult{}, fmt.Errorf("write index: %w", err)
+	}
+	res.RootStored = true
+	return res, nil
+}
+
 // volKeptBytes is about what an index result holds past its build: the
 // pages it hands back unstored, the changed files' extents a format 2 commit
 // chunks from, and the drive log's changes.
@@ -375,41 +454,56 @@ func volDropTransient(ops []volimg.EntryOp) []volimg.EntryOp {
 // decided, adopted or not. An entry own reports true for is the mount's own
 // whatever its record says (see volOwnSinceBase); own may be nil.
 func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry, own func(*volimg.Entry) bool) []string {
-	if len(adopt) == 0 {
-		return nil
+	a := newVolAdopter(adopt, own)
+	for _, op := range ops {
+		a.op(op)
 	}
+	return a.settled
+}
+
+// volAdopter is volAdoptOps one op at a time (a streamed full index).
+type volAdopter struct {
+	byPath  map[string][]vold.AdoptEntry
+	own     func(*volimg.Entry) bool
+	settled []string
+}
+
+func newVolAdopter(adopt []vold.AdoptEntry, own func(*volimg.Entry) bool) *volAdopter {
 	// A path can have two records: the copy in place and one a later sync
 	// staged over it (vold's adoptNext). Whichever the guest holds adopts.
-	byPath := make(map[string][]vold.AdoptEntry, len(adopt))
-	for _, a := range adopt {
-		byPath[a.Path] = append(byPath[a.Path], a)
+	a := &volAdopter{byPath: make(map[string][]vold.AdoptEntry, len(adopt)), own: own}
+	for _, x := range adopt {
+		a.byPath[x.Path] = append(a.byPath[x.Path], x)
 	}
-	var settled []string
-	for _, op := range ops {
-		path := op.Path
-		if op.Entry != nil {
-			path = op.Entry.Path
-		}
-		as, ok := byPath[path]
-		if !ok {
+	return a
+}
+
+func (a *volAdopter) op(op volimg.EntryOp) {
+	if len(a.byPath) == 0 {
+		return
+	}
+	path := op.Path
+	if op.Entry != nil {
+		path = op.Entry.Path
+	}
+	as, ok := a.byPath[path]
+	if !ok {
+		return
+	}
+	a.settled = append(a.settled, path)
+	e := op.Entry
+	if op.Del || e == nil || a.own != nil && a.own(e) {
+		return
+	}
+	for _, x := range as {
+		if !volAdoptMatches(e, x) {
 			continue
 		}
-		settled = append(settled, path)
-		e := op.Entry
-		if op.Del || e == nil || own != nil && own(e) {
-			continue
-		}
-		for _, a := range as {
-			if !volAdoptMatches(e, a) {
-				continue
-			}
-			if vid, err := volimg.ParseULID(a.Vid); err == nil {
-				e.Vid = vid
-				break
-			}
+		if vid, err := volimg.ParseULID(x.Vid); err == nil {
+			e.Vid = vid
+			break
 		}
 	}
-	return settled
 }
 
 // volOwnSinceBase reports an entry the commit's base already holds that a

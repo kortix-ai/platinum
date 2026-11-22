@@ -1,0 +1,148 @@
+package nodefs
+
+import (
+	"context"
+	"path"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"golang.org/x/sys/unix"
+)
+
+// SQLite in WAL mode keeps the index of its -wal file in shared memory: it
+// mmaps the -shm file next to the database, reads and writes the index in
+// that mapping with no system call at all, and coordinates with fcntl locks
+// on the -shm file. A mapping is shared only within one page cache: one
+// guest kernel. Two guests (on one host or two) each map their own copy,
+// while the locks between them are real, so each runs the WAL protocol on an
+// index the other never sees: both append frames at the same offsets and
+// both checkpoint, and committed rows are lost and the database corrupted.
+// No file system can make two kernels' mappings coherent; the fix is to let
+// one guest at a time use the -shm file (the gate).
+//
+// The gate is a write lock at gateByte of the -shm file, taken on a host fd
+// of the gate's own before the first lock a guest asks for on the file,
+// and released when the last of the guest's handles that took one closes
+// (SQLite holds a read lock on the -shm file from a connection's first read
+// to its close). While one guest holds it, another guest's lock requests on
+// the file answer EAGAIN (a blocking one waits): SQLite reports SQLITE_BUSY
+// and its busy handler retries. So connections in one guest share the
+// database as before; connections in different guests take turns, each turn
+// starting with the first-connection recovery that rebuilds the index from
+// the -wal file. That turn is safe because the gate is a lock too: its
+// release on the volume publishes what the last guest wrote to the -wal
+// file and the database (sharedfs: the scope of a lock is its directory),
+// its grant revalidates them on the host, and the guest's own cached pages
+// of the three files are dropped here before the grant is answered.
+//
+// The gate is SQLite's convention (the "-shm" name), not a property of the
+// file system: any other program that shares memory through a mapped file
+// across guests is incoherent in the same way, and is not helped.
+const gateByte = 1 << 62
+
+type shmGate struct {
+	mu    sync.Mutex
+	held  bool
+	fd    int                // the host fd holding the gate lock, while held
+	users map[*file]struct{} // this guest's handles that took a lock on the file
+}
+
+// isShm: the node is an SQLite shared-memory file.
+func (n *node) isShm() bool {
+	return !n.IsRoot() && strings.HasSuffix(path.Base(n.rel()), "-shm")
+}
+
+// gateEnter makes f one of the gate's users, taking the gate for this
+// guest first if it does not hold it. wait: retry until the gate is free
+// (or ctx ends) instead of answering EAGAIN.
+func (f *file) gateEnter(ctx context.Context, wait bool) syscall.Errno {
+	for {
+		errno := f.gateTry()
+		if errno != syscall.EAGAIN || !wait {
+			return errno
+		}
+		select {
+		case <-ctx.Done():
+			return syscall.EINTR
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func (f *file) gateTry() syscall.Errno {
+	n := f.n
+	g := &n.gate
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.held {
+		fd := -1
+		errno := n.withFd(func(pfd int, st *syscall.Stat_t) syscall.Errno {
+			if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+				return syscall.ESTALE
+			}
+			h, err := unix.Open(procFd(pfd), unix.O_RDWR|unix.O_CLOEXEC, 0)
+			if err != nil {
+				return fs.ToErrno(err)
+			}
+			fd = h
+			return 0
+		})
+		if errno != 0 {
+			return errno
+		}
+		lk := unix.Flock_t{Type: unix.F_WRLCK, Start: gateByte, Len: 1}
+		if err := unix.FcntlFlock(uintptr(fd), unix.F_OFD_SETLK, &lk); err != nil {
+			unix.Close(fd)
+			if err == unix.EAGAIN || err == unix.EACCES {
+				return syscall.EAGAIN // another guest's turn
+			}
+			return fs.ToErrno(err)
+		}
+		g.fd, g.held = fd, true
+		n.gateGranted()
+	}
+	if g.users == nil {
+		g.users = map[*file]struct{}{}
+	}
+	g.users[f] = struct{}{}
+	return 0
+}
+
+// gateLeave: f no longer counts (it closed, or its host fd and so its locks
+// went with a dormant session); the last user's leave releases the gate.
+func (f *file) gateLeave() {
+	g := &f.n.gate
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, ok := g.users[f]; !ok {
+		return
+	}
+	delete(g.users, f)
+	if len(g.users) > 0 || !g.held {
+		return
+	}
+	lk := unix.Flock_t{Type: unix.F_UNLCK, Start: gateByte, Len: 1}
+	unix.FcntlFlock(uintptr(g.fd), unix.F_OFD_SETLK, &lk) // the close below releases it anyway
+	unix.Close(g.fd)
+	g.fd, g.held = -1, false
+}
+
+// gateGranted drops this guest's cached pages of the -shm file and of the
+// database and -wal file next to it: another guest may have changed all
+// three since this one last held the gate.
+func (n *node) gateGranted() {
+	n.NotifyContent(0, 0)
+	_, parent := n.Parent()
+	if parent == nil {
+		return
+	}
+	db := strings.TrimSuffix(path.Base(n.rel()), "-shm")
+	for _, name := range []string{db, db + "-wal"} {
+		if ch := parent.GetChild(name); ch != nil {
+			ch.NotifyContent(0, 0)
+		}
+	}
+}

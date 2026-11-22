@@ -89,6 +89,8 @@ export type SweepRoot = {
   imageKey: string; indexKey: string; commitId?: string; imageSha?: string; indexSha?: string;
   /** The commit's index has not landed (ptxp-v2 P1): no index.bin is not a missing root. */
   indexPending?: boolean;
+  /** When the commit was made (the incremental sweep reads its record of recipe writes after it settles). */
+  createdAtMs?: number;
 };
 /** A parsed commit root: its image's map segments and its index pages. */
 export type ParsedRoot = { segments: Array<string | null | undefined>; pages: string[] };
@@ -180,9 +182,9 @@ export type SweepProgress = {
   /** A sample of the objects the measured heads reach, for the census's at-head split (HeadObjs). */
   headObjs?: { level: number; keys: string[] };
 };
-export type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number; unreadable?: number; copyDeferred?: number };
+type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number; unreadable?: number; copyDeferred?: number };
 
-export type SweepOpts = {
+type SweepOpts = {
   now: number;
   trashMs: number;
   dryRun?: boolean;
@@ -265,7 +267,7 @@ export type HeadDedup = {
  * (packs, recipes, blocks only; the rest is history, maps and index pages are
  * not split), estimated from a sha sample (HeadObjs); a count of objects is exact.
  */
-export type KindCensus = { objects: number; billed: number; held: number; unreferenced: number; atHead?: number };
+type KindCensus = { objects: number; billed: number; held: number; unreferenced: number; atHead?: number };
 export type Census = {
   kinds: Partial<Record<ObjKind, KindCensus>>;
   /** Sum of the volumes' bill: equals the sum of `billed` over kinds. */
@@ -322,8 +324,8 @@ export type SweepOutcome = SweepCounters & {
 };
 export type DryRunCandidates = { objects: number; bytes: number; kinds: Partial<Record<ObjKind, { objects: number; bytes: number }>> };
 
-export const DEFAULT_SHARDS = 256;
-export const DEFAULT_SHARDS_PER_PASS = 16;
+const DEFAULT_SHARDS = 256;
+const DEFAULT_SHARDS_PER_PASS = 16;
 /**
  * A run's saved progress is resumed until its clock is this old, and a run
  * older than this starts over: its finished shards' bill and its clock are
@@ -359,7 +361,7 @@ export async function eachLimit<T>(items: T[], limit: number, fn: (x: T) => Prom
   if (failed !== null) throw failed;
 }
 
-export function shardPrefixes(n: number): string[] {
+function shardPrefixes(n: number): string[] {
   const width = n === 1 ? 0 : n === 16 ? 1 : n === 256 ? 2 : -1;
   if (width < 0) throw new Error(`sweep shards must be 1, 16 or 256, not ${n}`);
   if (!width) return [''];
@@ -538,7 +540,10 @@ class ShaRun {
   private n = 0;
   private runs: Array<{ path: string; bytes: number }> = [];
   private lock: Promise<void> = Promise.resolve();
-  constructor(private base: string, private ws: Workspace) {}
+  // `floor`: the spill's disk floor. The sort's runs are files in the spill dir (`<spill>/v<n>-r<k>`); until
+  // 2026-11-21 only Spill.write counted against the floor, so a big org's runs took pt-cp's root disk from
+  // ~6 GB free to 0.75 GB (spill dir 12 GB) while the 4 GiB floor saw a fraction of it.
+  constructor(private base: string, private ws: Workspace, private floor?: SpillFloor) {}
 
   /** Adds count shas from src at `at`; calls are serialized. */
   add(src: Buffer, at: number, count: number): Promise<void> {
@@ -562,6 +567,7 @@ class ShaRun {
   }
   private async writeRun(): Promise<void> {
     const order = sortedUnique(this.ws, this.n);
+    this.floor?.note(order.length * SHA);
     const path = `${this.base}-r${this.runs.length}`;
     const fh = await open(path, 'w');
     try {
@@ -680,10 +686,13 @@ class ReachWriter {
   private hash = createHash('sha256');
   private o = 0;
   private n = 0;
-  private constructor(private fh: FileHandle, private stage: Buffer) {}
-  static async open(path: string, roots: string[], stage: Buffer, version: number): Promise<ReachWriter> {
-    const w = new ReachWriter(await open(path, 'w'), stage);
+  // `floor`: the spill's disk floor. A reach record is written into the spill dir (`<spill>/h<n>-new`),
+  // so its bytes count against the same floor as the spill's own (see ShaRun).
+  private constructor(private fh: FileHandle, private stage: Buffer, private floor?: SpillFloor) {}
+  static async open(path: string, roots: string[], stage: Buffer, version: number, floor?: SpillFloor): Promise<ReachWriter> {
     const head = Buffer.alloc(12 + roots.length * 16);
+    floor?.note(head.length);
+    const w = new ReachWriter(await open(path, 'w'), stage, floor);
     head.writeUInt32LE(REACH_MAGIC, 0);
     head.writeUInt16LE(version, 4);
     head.writeUInt32LE(roots.length, 8);
@@ -700,6 +709,7 @@ class ReachWriter {
   }
   private async flush(): Promise<void> {
     const d = this.stage.subarray(0, this.o);
+    this.floor?.note(d.length);
     this.hash.update(d);
     await this.fh.write(d);
     this.o = 0;
@@ -768,7 +778,7 @@ const CHUNK = REC * 32_768;
  * live one's owner, and nothing live is ever reclaimed for it. 20-byte records
  * in place of 36: the pass spill and the live set's keys are 44% smaller.
  */
-export const LIVE_KEY = 16;
+const LIVE_KEY = 16;
 const LIVE_HEX = LIVE_KEY * 2;
 
 const SPILL_PREFIX = 'pt-vol-sweep-';
@@ -784,7 +794,7 @@ let spillSeq = 0;
  * (Spill.open). Prod 2026-11-06: an org's sweep stopped at the floor on /tmp,
  * 2.5 GiB free, for 35 h; it took no other disk into account.
  */
-export function spillCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
+function spillCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
   const state = (env.STATE_DIRECTORY ?? '').split(':').map((d) => d.trim()).filter(Boolean);
   return [...new Set([...(state.length ? state : ['/var/lib/platinum']), tmpdir()])];
 }
@@ -844,10 +854,10 @@ export async function reapDeadSpills(base: string, self: number = process.pid, b
 // a floor above the upload spool's own (1 GiB), the way any aborted sweep stops:
 // nothing deleted in this pass, and the spill removed by the sweep's finally.
 const envSpillFloor = Number(process.env.PT_VOL_SWEEP_SPILL_MIN_FREE_BYTES);
-export const SPILL_MIN_FREE_BYTES = Number.isSafeInteger(envSpillFloor) && envSpillFloor > 0 ? envSpillFloor : 4 * 2 ** 30;
+const SPILL_MIN_FREE_BYTES = Number.isSafeInteger(envSpillFloor) && envSpillFloor > 0 ? envSpillFloor : 4 * 2 ** 30;
 const SPILL_FLOOR_CHECK_BYTES = 64 * 2 ** 20;
 
-export type SpillDiskOpts = {
+type SpillDiskOpts = {
   minFreeBytes?: number;
   /** Bytes spilled between two reads of the free space. */
   checkBytes?: number;
@@ -1523,7 +1533,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       const rid = [rootId(r)];
       await volumesPool.take(VOLUME_BYTES);
       const ws = spare.pop() ?? workspace();
-      const into = new ShaRun(base, ws);
+      const into = new ShaRun(base, ws, spill.floor);
       try {
         let rec: Awaited<ReturnType<typeof checkReach>> = null;
         if (io.loadHead) {
@@ -1552,7 +1562,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
               await into.add(blocks, 0, blocks.length / SHA);
             } finally { ioPool.give(MAP_READ_BYTES); }
           });
-          const save = !opts.dryRun && io.saveHead ? await ReachWriter.open(`${base}-new`, rid, ws.stageB, REACH_VERSION_HEAD) : null;
+          const save = !opts.dryRun && io.saveHead ? await ReachWriter.open(`${base}-new`, rid, ws.stageB, REACH_VERSION_HEAD, spill.floor) : null;
           try {
             await into.drain((b, at) => {
               const a = save?.push(b, at);
@@ -1588,7 +1598,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       // The volume's working memory, held until its reach is in the spill.
       await volumesPool.take(VOLUME_BYTES);
       const ws = spare.pop() ?? workspace();
-      const into = new ShaRun(base, ws);
+      const into = new ShaRun(base, ws, spill.floor);
       try {
         if (v.deleted) {
           await walkRoots(v, roots, into);
@@ -1603,7 +1613,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         // settled roots can still reuse their bounded reach record.
         const pending = roots.filter((r) => r.indexPending);
         if (pending.length) {
-          const fresh = new ShaRun(`${base}-pending`, ws);
+          const fresh = new ShaRun(`${base}-pending`, ws, spill.floor);
           try {
             await walkRoots(v, pending, fresh);
             reached += await fresh.drain(reachSink(v, owner));
@@ -1644,7 +1654,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         // Gained roots only: walk the new ones and merge in the record. Lost
         // any (or no usable record): walk them all.
         await walkRoots(v, usable ? roots.filter((_, i) => !rec!.roots.has(rids[i]!)) : roots, into);
-        const save = !opts.dryRun && io.saveReach ? await ReachWriter.open(`${base}-new`, [...cur], ws.stageB, version) : null;
+        const save = !opts.dryRun && io.saveReach ? await ReachWriter.open(`${base}-new`, [...cur], ws.stageB, version, spill.floor) : null;
         const spillSink = reachSink(v, owner);
         const sink: Sink = save
           ? (b, at) => {

@@ -81,6 +81,7 @@ afterAll(async () => {
     await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
     await pg`DELETE FROM volumes WHERE id = ${v}`;
   }
+  await pg`DELETE FROM host_events WHERE host_id IN (${hostId}, ${deadHostId})`;
   await pg`DELETE FROM host_commands WHERE host_id IN (${hostId}, ${deadHostId})`;
   await pg`DELETE FROM hosts WHERE id IN (${hostId}, ${deadHostId})`;
   await cleanupOrg(pg, orgId);
@@ -388,6 +389,59 @@ dbTest('p50 < 50 ms and p95 < 200 ms on a volume with 10,000 commits, mounts far
   expect(behind).toEqual([0, 1000, 1000]);
 }, 120_000);
 
+dbTest('a fenced generation\'s report of what it dropped is kept once, only from its host, and named by the health of its volume', async () => {
+  await beat();
+  const { hostReportMount } = await import('./hostApi');
+  const { fencedDrops } = await import('./fencedDrops');
+  const v = await volume();
+  gw.set(v.id, { lock: { held: false } });
+  // The sandbox was started on another host (generation 3); this host held 2.
+  const tpl = await makeTemplate(pg);
+  const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId: deadHostId });
+  await pg`UPDATE sandboxes SET prev_host_id = ${hostId} WHERE id = ${sbx}`;
+  const mountId = await addMount(v.id, { mountedCommitId: v.head, sandboxId: sbx });
+  await pg`UPDATE volume_mounts SET generation = 3, host_id = ${deadHostId} WHERE id = ${mountId}`;
+  const before = await digest(v.id);
+  const report = (gen: number, host = hostId) => hostReportMount(host, mountId, {
+    state: 'lost', code: 'mount_fenced', generation: gen, dirtyBytes: 6 * 4096, droppedBlocks: 3, lastCommitId: v.head, error: 'generation 2 was fenced',
+  });
+  const n0 = fencedDrops.reports;
+  // A generation newer than the row's was never fenced.
+  expect((await report(4)).status).toBe(403);
+  // Taken, and a resent report changes nothing.
+  expect((await report(2)).status).toBe(200);
+  expect((await report(2)).status).toBe(200);
+  expect(fencedDrops.reports - n0).toBe(1);
+  const rows = await pg`SELECT host_id, context FROM host_events WHERE kind = 'vol_mount_fenced' AND context->>'mountId' = ${mountId}` as any[];
+  expect(rows.length).toBe(1);
+  expect(rows[0].host_id).toBe(hostId);
+  expect(rows[0].context).toMatchObject({ volumeId: v.id, generation: 2, currentGeneration: 3, droppedBytes: 24_576, droppedBlocks: 3, sinceCommitId: v.head });
+  // The mount's row is the new generation's: untouched.
+  expect(await digest(v.id)).toBe(before);
+  const { status, body } = await health(v.id);
+  expect(status).toBe(200);
+  expect(body.status).toBe('ok');
+  expect(body.reasons).toEqual([expect.objectContaining({
+    code: 'mount_fenced_writes_dropped', severity: 'notice',
+    message: `the writer of mount ${mountId} (on ${sbx}) was fenced at generation 2; 24576 bytes in 3 blocks unsaved since commit ${v.head} were dropped`,
+    ref: expect.objectContaining({ mount_id: mountId, sandbox_id: sbx, host_id: hostId, generation: 2, dropped_bytes: 24_576, dropped_blocks: 3, since_commit_id: v.head }),
+  })]);
+  await pg`DELETE FROM volume_mounts WHERE id = ${mountId}`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${sbx}`;
+  await pg`DELETE FROM sandboxes WHERE id = ${sbx}`;
+  await pg`DELETE FROM templates WHERE id = ${tpl}`;
+});
+
+dbTest('a fenced report from a host that never held the mount is refused and recorded nowhere', async () => {
+  const { hostReportMount } = await import('./hostApi');
+  const v = await volume();
+  const mountId = await addMount(v.id, { mountedCommitId: v.head });
+  await pg`UPDATE volume_mounts SET generation = 3, host_id = ${hostId} WHERE id = ${mountId}`;
+  const r = await hostReportMount(deadHostId, mountId, { state: 'lost', code: 'mount_fenced', generation: 2, dirtyBytes: 4096, droppedBlocks: 1 });
+  expect(r.status).toBe(403);
+  expect((await pg`SELECT count(*)::int AS n FROM host_events WHERE kind = 'vol_mount_fenced' AND context->>'mountId' = ${mountId}` as any[])[0].n).toBe(0);
+});
+
 dbTest("a lost host's unsaved writes are recorded when its mounts are marked lost, and named by the volume's health after the takeover", async () => {
   await beat();
   const { markHostMountsLost } = await import('./mounts');
@@ -458,5 +512,62 @@ dbTest('a host that comes back still serving the mount lost nothing: the record 
     await pg`DELETE FROM sandboxes WHERE id = ${sbx}`;
     await pg`DELETE FROM templates WHERE id = ${tpl}`;
     await pg`DELETE FROM hosts WHERE id = ${back}`;
+  }
+});
+
+dbTest('writers reporting ext4 features the host does not handle: health names the union, a repeat writes nothing, another host is refused, one writer off clears only its own', async () => {
+  await beat();
+  const { recordExt4Features } = await import('./ext4Features');
+  const v = await volume();
+  gw.set(v.id, { lock: { held: false } });
+  const a = await addMount(v.id, { mountedCommitId: v.head });
+  const b = await addMount(v.id, { mountedCommitId: v.head });
+  const rows = async () => (await pg`SELECT mount_id, features, updated_at FROM volume_ext4_features WHERE volume_id = ${v.id} ORDER BY mount_id`) as any[];
+  const reasons = async () => (await health(v.id)).body.reasons.map((r: any) => [r.code, r.ref?.mounts, r.ref?.features]);
+  try {
+    expect(await recordExt4Features(hostId, a, { features: ['bogus'] })).toBe('bad');
+    expect(await recordExt4Features(deadHostId, a, { features: ['encrypt'] })).toBe('denied');
+    // Every writer's first report of none keeps nothing.
+    expect(await recordExt4Features(hostId, a, { features: [] })).toBe('ok');
+    expect(await recordExt4Features(hostId, b, { features: [] })).toBe('ok');
+    expect(await rows()).toEqual([]);
+
+    expect(await recordExt4Features(hostId, a, { features: ['casefold', 'encrypt'] })).toBe('ok');
+    const [first] = await rows();
+    expect(await recordExt4Features(hostId, a, { features: ['encrypt', 'casefold'] })).toBe('ok'); // the same set: not written
+    expect((await rows()).map((r) => [r.mount_id, r.features, r.updated_at.getTime()])).toEqual([[a, ['encrypt', 'casefold'], first.updated_at.getTime()]]);
+    const h = (await health(v.id)).body;
+    expect(h.status).toBe('degraded');
+    expect(await reasons()).toEqual([['ext4_files_api_refused', a, 'encrypt,casefold']]);
+
+    // A second writer's own set joins it; its none later clears only its own.
+    expect(await recordExt4Features(hostId, b, { features: ['fast_commit'] })).toBe('ok');
+    expect((await reasons()).sort()).toEqual([['ext4_fast_commit_on', b, 'fast_commit'], ['ext4_files_api_refused', a, 'encrypt,casefold']]);
+    expect(await recordExt4Features(hostId, b, { features: [] })).toBe('ok');
+    expect(await reasons()).toEqual([['ext4_files_api_refused', a, 'encrypt,casefold']]);
+
+    // A live writer's row stands however old; an ended one's goes after a week.
+    await pg`UPDATE volume_ext4_features SET updated_at = now() - interval '30 days' WHERE volume_id = ${v.id}`;
+    expect((await reasons())[0]?.[2]).toBe('encrypt,casefold');
+    await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE id = ${a}`;
+    expect(await reasons()).toEqual([]);
+  } finally {
+    await pg`DELETE FROM volume_ext4_features WHERE volume_id = ${v.id}`;
+  }
+});
+
+dbTest('ext4 reports and health work on a control plane that runs before its migration', async () => {
+  await beat();
+  const { readExt4Features, recordExt4Features } = await import('./ext4Features');
+  const v = await volume();
+  gw.set(v.id, { lock: { held: false } });
+  const m = await addMount(v.id, { mountedCommitId: v.head });
+  await pg`ALTER TABLE volume_ext4_features RENAME TO volume_ext4_features_hidden`;
+  try {
+    expect(await recordExt4Features(hostId, m, { features: ['encrypt'] })).toBe('not_stored');
+    expect(await readExt4Features(v.id, 60)).toEqual([]);
+    expect((await health(v.id)).body.status).toBe('ok');
+  } finally {
+    await pg`ALTER TABLE volume_ext4_features_hidden RENAME TO volume_ext4_features`;
   }
 });

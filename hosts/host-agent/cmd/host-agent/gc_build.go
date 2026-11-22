@@ -317,7 +317,9 @@ func releaseAllBuildSlots() {
 }
 
 // podmanImagePrune prunes the rootful store and, with rootless builds on,
-// pt-builder's store, each either dangling-only or of every unused image.
+// pt-builder's store, each either dangling-only or of every unused image, and
+// the per-org build caches (reapBuildCaches: idle ones, or every one of a store
+// whose layer cache goes too). Builds use both, so both wait for every slot.
 func podmanImagePrune(rootfulAll, rootlessAll bool) {
 	if !tryAcquireAllBuildSlots() {
 		// A dangling-image prune would delete an in-flight build's newest
@@ -327,6 +329,7 @@ func podmanImagePrune(rootfulAll, rootlessAll bool) {
 		return
 	}
 	defer releaseAllBuildSlots()
+	reapBuildCaches(time.Now(), rootfulAll, rootlessAll)
 	if rootfulAll {
 		reapStaleRootfulBuildContainers()
 	}
@@ -375,13 +378,6 @@ func runPodmanPrune(args []string, aggressive bool, store string) {
 // an early smoke alarm, not a hard stop (the pre-build capacity guard in
 // template-from-docker.sh is the hard stop that fails a specific build cleanly).
 const buildDiskLowWaterPct = 10
-
-// dataDiskFreePct returns free space on the data disk as a percentage, or -1
-// when it cannot be determined (in which case callers must NOT act as if the
-// disk were full — an unreadable statfs is not evidence of pressure).
-func dataDiskFreePct() int64 {
-	return freePctOf(dataRoot)
-}
 
 // layerCacheFreePct measures the filesystem that actually holds podman's image
 // store, which is NOT necessarily the data root.

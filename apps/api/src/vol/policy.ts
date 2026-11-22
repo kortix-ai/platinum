@@ -56,6 +56,10 @@ export const DRIVE_LOG_FLUSH_GAP_MS = { min: 0, max: 0 } as const;
  */
 export const GC_TRASH_HOURS = 48;
 
+/** Tags per volume, block and shared alike. Each tag pins its commit (and its blocks) forever. */
+export const MAX_TAGS = 100;
+export const maxTags = (): number => Math.max(1, retiredNumber(K.VOL_MAX_TAGS, MAX_TAGS) || MAX_TAGS);
+
 export type VolRpoPolicy = {
   /** The bound (policy.rpoTargetS). */
   targetS: number;

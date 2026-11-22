@@ -1023,6 +1023,10 @@ class RegisteredCaseAdmissionTests(unittest.TestCase):
             if method == "DELETE":
                 shutil.rmtree(directory)
                 return 200, {"name": probe.name, "deleted_objects": 1}, {}
+            if method == "POST" and parsed.path.endswith("/storage-credentials"):
+                # The delete revoked the credential minted before it; cleanup mints one to read what is left.
+                return 201, {"endpoint": self.api + "/v1/worker-storage", "region": "platinum",
+                             "access_key_id": "fixture-after-delete", "secret_access_key": "fixture-only"}, {}
             if parsed.path.startswith("/v1/worker-storage"):
                 self.assertFalse(directory.exists())
                 return 200, b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>", {}
@@ -1037,6 +1041,7 @@ class RegisteredCaseAdmissionTests(unittest.TestCase):
             self.assertTrue(ctx.metrics["worker_cleanup_verified"])
             self.assertNotIn("worker_lifecycle_verified", ctx.metrics)
             self.assertEqual(sum(method == "DELETE" for method, _ in requests), 1)
+            self.assertEqual(probe.credential["access_key_id"], "fixture-after-delete")
             before = len(requests)
             with self.assertRaises(core.StateProbeIncomplete):
                 probe.request("POST", probe.path)

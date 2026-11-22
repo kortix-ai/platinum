@@ -1020,7 +1020,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 				disks: disks, mountFailed: true}
 		}
 	}
-	// Node shares: no device; the guest mounts its replica over nodefs.
+	// Node shares: no device; the guest mounts its shared volume over nodefs.
 	shareErrs := make([]error, len(shares))
 	for i, a := range shares {
 		shareErrs[i] = volShareGuestMount(ctx, sandboxID, a)
@@ -1350,10 +1350,8 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.logapply": volCmdLogApply,
 	"volume.flush_l2": volCmdFlushL2,
 
-	"volume.replica.open":  volCmdReplicaOpen,
-	"volume.replica.close": volCmdReplicaClose,
-	"volume.share.attach":  volCmdShareAttach,
-	"volume.share.detach":  volCmdShareDetach,
+	"volume.share.attach": volCmdShareAttach,
+	"volume.share.detach": volCmdShareDetach,
 
 	"volume.prewarm": volCmdPrewarm,
 	// A mount's bounded RPO changed live (no reopen): vold SetRpoTarget.
@@ -1363,6 +1361,9 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.format": volCmdFormat,
 	// ptxp-v2 P1: build the file index of a commit accepted without one.
 	"volume.index": volCmdIndex,
+	// An operator drops an unflushed or lost mount generation's unsaved
+	// writes on this host (vol/discardMount.ts): vold Discard.
+	"volume.discard": volCmdDiscard,
 }
 
 // volFlushL2Max bounds one volume.flush_l2 command.
@@ -1442,7 +1443,7 @@ func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg st
 // mounted (vol/hostApi.ts, a refused detach) and the caller retries.
 const errGuestUnavailable = "guest_unavailable"
 
-var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true, "volume.replica.close": true}
+var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true}
 
 func volChAPISock(sandboxID string) (string, error) {
 	vmsMu.Lock()
@@ -1633,10 +1634,13 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 	}()
 	// One device swap at a time per sandbox: a pull that raced this detach
 	// swapped the disk out from under it and failed on the device the detach
-	// had just removed.
-	lk, _ := volPullLocks.LoadOrStore(p.SandboxID, &sync.Mutex{})
-	lk.(*sync.Mutex).Lock()
-	defer lk.(*sync.Mutex).Unlock()
+	// had just removed. A drive sync of this mount holding the lock is cut
+	// (volLockForDetach).
+	unlock, err := volLockForDetach(ctx, p.SandboxID, p.MountID, volDetachSyncGrace)
+	if err != nil {
+		return nil, &vold.CodedError{Code: errDetachDaemonUnavailable.Code, Msg: "waiting for the sandbox's device lock: " + err.Error() + "; the detach changed nothing", Retryable: true}
+	}
+	defer unlock()
 	c := volClientWait(ctx, p.SandboxID, volWaitMount)
 	if c == nil {
 		return nil, errDetachDaemonUnavailable
@@ -1967,6 +1971,35 @@ func volCmdRpo(ctx context.Context, payload json.RawMessage) (any, error) {
 	return map[string]any{"mountId": p.MountID, "rpoTargetS": eff}, nil
 }
 
+// volCmdDiscard drops one mount generation's local state with every write
+// no commit saved (vold Daemon.Discard). The control plane sends it only
+// for a row an operator discarded, unflushed or lost, and ends the row from
+// this command's result. A generation already gone answers found=false.
+func volCmdDiscard(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID  string `json:"sandboxId"`
+		MountID    string `json:"mountId"`
+		Generation int    `json:"generation"`
+		Reason     string `json:"reason"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("mount_id", p.MountID) != nil || p.Generation <= 0 {
+		return nil, fmt.Errorf("volume.discard: invalid payload")
+	}
+	c := volClientWait(ctx, p.SandboxID, volWaitMount)
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	res, err := c.Discard(ctx, p.MountID, p.Generation, p.Reason)
+	if err != nil {
+		return nil, err
+	}
+	volLogSettleForget(p.MountID)
+	volSyncedForget(p.MountID)
+	log.Printf("[host-agent] volume.discard %s g%d: found=%v loaded=%v dropped %d bytes in %d blocks since %s (device failing: %v)",
+		p.MountID, p.Generation, res.Found, res.Loaded, res.DroppedBytes, res.DroppedBlocks, res.LastCommitID, res.DeviceFailing)
+	return res, nil
+}
+
 // volCmdFormat moves a live mount to the format its volume was flipped to
 // (vol/convert.ts). The generation pins the mount the flip saw: a later one
 // was opened from the flipped row, format 2 already.
@@ -2029,17 +2062,42 @@ func volPullSyncedClean(ctx context.Context, c *vold.Client, g volGuest, sandbox
 // noop on a base other than the request's head: the head once the mount's
 // own commits are on it, else the mount's base, which holds everything the
 // guest shows. Never the request's head alone: it may predate them.
+//
+// A base other than the request's head is either behind it (another
+// writer, a files-API write or a restore moved the head: every pull of a
+// clean git-mode mount that has something to bring in) or ahead of it (a
+// save of the mount's own landed after the control plane read that head,
+// rig 2026-11-08). A settled head other than the request's is taken as it
+// is. The same head as the request's is taken when the mount committed
+// nothing of its own since it opened (its base is then older than that head,
+// #3441), or when the control plane says the base is on it
+// (HeadResp.FromLanded, by its head sequence): then the base is behind and
+// that head was current. Otherwise the base may hold a save of the mount's
+// that is on no head, and the pull opens there.
+//
+// The settled read alone does not prove it: the noop commit's merge wait
+// ends without the mount's side commit on the head when the control plane
+// gave the merge up or does not know the job (vold settleJobs drops both
+// and answers noop), and a settled read counts only queued and running
+// merges. Prod 2026-11-16: with every same-head answer read as stale, a
+// git-mode pull after a files-API write reopened the mount at its own old
+// base, answered noop and left it stale.
 func volPullHeadAfterNoop(ctx context.Context, mountID string, mi vold.MountInfo, base, reqHead *vold.CommitRef) *vold.CommitRef {
 	if mi.SubPath == "" {
 		// Only the mount's own commits move its base off the commit its
 		// generation opened at. Without one, the base is older than the
-		// request's head (another mount committed), not newer.
+		// request's head (another mount committed), not newer (#3441).
 		own := base.CommitID != mi.Mounted.CommitID
-		hr, err := (volCP{}).AwaitSettledHead(ctx, mountID, base.CommitID, 10*time.Second)
-		// The same stale head again is no answer when the base holds the
-		// mount's own commits: the base is newer than it.
-		if err == nil && !hr.Unsettled && hr.Head.ImageSha != "" && (!own || hr.Head.CommitID != reqHead.CommitID) {
-			return &hr.Head
+		hr, err := (volCP{}).AwaitSettledHeadLanded(ctx, mountID, base.CommitID, 10*time.Second)
+		if err == nil && !hr.Unsettled && hr.Head.ImageSha != "" {
+			if hr.Head.CommitID != reqHead.CommitID || !own {
+				return &hr.Head
+			}
+			if hr.FromLanded != nil && *hr.FromLanded {
+				return &hr.Head // the base is on the head: the request's head was current
+			}
+			log.Printf("[host-agent] pull %s: the settled head is the request's %s and the base %s holds the mount's own commits, not known to be on it (fromLanded=%v); opening at the mount's base", mountID, reqHead.CommitID, base.CommitID, fmtLanded(hr.FromLanded))
+			return base
 		}
 		log.Printf("[host-agent] pull %s: no settled head after a noop on %s (%v, unsettled=%v); opening at the mount's base", mountID, base.CommitID, err, hr.Unsettled)
 		return base
@@ -2050,6 +2108,14 @@ func volPullHeadAfterNoop(ctx context.Context, mountID string, mi vold.MountInfo
 		return &hr.Head
 	}
 	return reqHead
+}
+
+// fmtLanded prints HeadResp.FromLanded: true, false, or unknown.
+func fmtLanded(b *bool) string {
+	if b == nil {
+		return "unknown"
+	}
+	return fmt.Sprint(*b)
 }
 
 // volPullLocks serializes pulls per sandbox: a device swap must not race another.
@@ -2180,11 +2246,12 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 		switch {
 		case res.Outcome == "noop" && ref != nil && ref.CommitID != h.CommitID:
 			// Nothing was committed now, but the mount's base is not the head
-			// the request carried: a save of its own landed after the control
-			// plane read that head (rig 2026-11-08: the request carried the
-			// head before the mount's fsync save, and the next generation
-			// opened there showed the guest without its own saved file).
-			// Open at the head once the mount's commits are on it.
+			// the request carried: the mount is behind it (the usual git-mode
+			// pull), or a save of its own landed after the control plane read
+			// that head (rig 2026-11-08: the request carried the head before
+			// the mount's fsync save, and the next generation opened there
+			// showed the guest without its own saved file). Open at the head
+			// once the mount's commits are on it.
 			h = volPullHeadAfterNoop(ctx, mountID, mi, ref, h)
 			steps.mark("head2")
 		case res.Outcome == "noop":
@@ -3335,11 +3402,7 @@ func volAfterRestore(sandboxID, snapDir string, together bool) {
 	// relay that gave up meanwhile is mounted again. Either way each is
 	// reported mounted (the start left its row pending).
 	if len(volSharesOf(sandboxID)) > 0 {
-		if volShareMovedInImage(sandboxID, snapDir) {
-			volShareBackground(func() { volShareRemountMoved(sandboxID) })
-		} else {
-			volShareBackground(func() { volShareRemountAndReport(sandboxID) })
-		}
+		volShareBackground(func() { volShareRemountAndReport(sandboxID) })
 	}
 	b, err := os.ReadFile(filepath.Join(snapDir, volMetaFile))
 	if err != nil {
@@ -3372,11 +3435,39 @@ func volAfterRestore(sandboxID, snapDir string, together bool) {
 	// final commit leaves the head past it, so each mount now pulls to head.
 	// Off the resume path; a mount with open files stays where it is. Only
 	// once the control plane knows the mounts: after the reports above, and
-	// after the completion that carries the rest (vol_carry.go).
-	pull := func() { volPullAfterRestore(sandboxID, metas) }
+	// after the completion that carries the rest (vol_carry.go). An exclusive
+	// mount is not pulled (volResumePullTargets).
+	targets := volResumePullTargets(sandboxID, metas)
+	pull := func() { volPullAfterRestore(sandboxID, targets) }
 	if !volCarryAfter(sandboxID, pull) {
 		go pull()
 	}
+}
+
+// volResumePullTargets are the mounts a memory resume pulls to head
+// afterwards: all but an exclusive mount, which is the volume's one writer
+// and is never pulled (volPullToHead). The control plane resumes one only at
+// the head its stop saved, so there is nothing to pull; a pull would unmount
+// it in the guest and open a generation the control plane did not choose.
+// vol-meta.json does not say which mounts are exclusive; the start's own
+// mount set does, and it is read now, while the start still holds it.
+func volResumePullTargets(sandboxID string, metas []volMeta) []volMeta {
+	volBootMu.Lock()
+	start := volPendingStart[sandboxID]
+	volBootMu.Unlock()
+	exclusive := map[string]bool{}
+	for _, s := range start {
+		if s.Exclusive {
+			exclusive[s.MountID] = true
+		}
+	}
+	var out []volMeta
+	for _, m := range metas {
+		if !m.Mount.Exclusive && !exclusive[m.Mount.MountID] {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // volResumeReport is the mounted report of a mount a memory image serves.

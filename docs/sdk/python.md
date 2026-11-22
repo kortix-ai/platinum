@@ -129,8 +129,8 @@ p = sbx.process.start(["npm", "run", "dev"], cwd="/app")
 for ev in p.stream():
     if ev.type in ("stdout", "stderr"):
         print(ev.data, end="")
-    if ev.type == "exit":
-        break
+    if ev.type == "stdout" and "ready" in ev.data.lower():
+        break                                    # the server is up
 
 p.signal("SIGTERM")
 ```
@@ -262,11 +262,14 @@ pw = p.chromium.connect_over_cdp(browser["cdp_url"])
 
 | `client.browsers` | |
 |---|---|
-| `create(name=, idle_timeout_minutes=, region=, idempotency_key=)` | Create a browser; returns it with `cdp_url` and `cdp_url_expires_at` |
+| `create(name=, idle_timeout_minutes=, region=, idempotency_key=, profile_id=)` | Create a browser, signed in from a saved profile when `profile_id` is given; returns it with `cdp_url` and `cdp_url_expires_at` |
 | `list(limit=, offset=)` / `get(browser_id)` | One page `{rows, total, has_more}` / one browser; neither returns a CDP URL |
 | `pause(browser_id)` / `resume(browser_id)` | Pause (closes every CDP connection) / resume with a fresh `cdp_url` |
 | `cdp_url(browser_id, ttl_seconds=, rotate=)` | Mint `{cdp_url, expires_at}`; `rotate` invalidates every earlier URL |
 | `delete(browser_id)` | Delete the browser and its profile permanently |
+| `save_profile(browser_id, profile_id)` | Overwrite a saved profile with this running browser's cookies and localStorage |
+| `profiles.create(name)` / `profiles.list(limit=, offset=)` / `profiles.get(profile_id)` / `profiles.delete(profile_id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values |
+| `profiles.upload(profile_id, state)` / `profiles.download(profile_id)` | Replace or read the state as Playwright `storageState` JSON |
 
 ## Templates
 
@@ -363,7 +366,7 @@ Every SDK exception subclasses `PlatinumError`. It carries `.status`, `.body`, a
 
 Volume calls raise subclasses keyed on `.code`: `VolumeNotFoundError` (a `NotFoundError`), `VolumeExistsError`, `VolumeBusyError` (with `.holders` and `.mounts`), `ReadOnlyMountError` (all `ConflictError`), `QuotaExceededError` (a `ForbiddenError`, with `.limit` and `.max`), and `CommitFailedError` (a `ServerError`, always safe to retry). See [volume errors](../volumes.md#errors).
 
-The SDK does not retry. Handle `RateLimitError` yourself.
+The SDK retries a `429` or `503` (and a `502` or `504` on a GET or DELETE) up to 3 times with backoff, honoring `Retry-After`; `Platinum(retries=0)` turns that off. A `RateLimitError` means those retries ran out.
 
 ```python
 import time
@@ -387,3 +390,15 @@ client.workers.deploy("pi-agent", wrangler=platinum.parse_jsonc(Path("wrangler.j
 client.workers.list()                      # {"workers": [{name, script_name, version, cells}]}
 client.workers.activate("pi-agent", version)
 ```
+
+## Use with agent frameworks
+
+Optional extras run other frameworks' agent tools in Platinum sandboxes:
+
+| Framework | Install | Guide |
+|---|---|---|
+| OpenAI Agents SDK | `pip install 'platinum-sdk[openai-agents]'` | [OpenAI Agents SDK](openai-agents.md) |
+| LangChain Deep Agents | `pip install 'platinum-sdk[deepagents]'` | [LangChain Deep Agents](deepagents.md) |
+| Pydantic AI | `pip install 'platinum-sdk[pydantic-ai]' pydantic-ai-harness` | [Pydantic AI](pydantic-ai.md) |
+| Google ADK | `pip install 'platinum-sdk[adk]'` | [Google ADK](adk.md) |
+

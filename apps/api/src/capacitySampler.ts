@@ -22,8 +22,8 @@ import {
   type CapacityPlan, type PlanHost, type PlanOrg, type PlanSample,
 } from './capacityPlan';
 
-export const SAMPLE_EVERY_MS = 5 * 60_000;
-export const SAMPLE_RETENTION_DAYS = 35;
+const SAMPLE_EVERY_MS = 5 * 60_000;
+const SAMPLE_RETENTION_DAYS = 35;
 export const PLAN_STATE_KEY = 'capacity.plan';
 const BACKFILL_STATE_KEY = 'capacity.backfilled_at';
 const BACKFILL_STEP = '15 minutes';

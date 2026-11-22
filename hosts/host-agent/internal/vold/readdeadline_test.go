@@ -46,7 +46,7 @@ func stalledBaseMount(t *testing.T) (*Mount, *gatedStore, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.ls.Load().base.Blocks[1] = sha
+	m.ls.Load().base.Set(1, sha)
 	gs := &gatedStore{memStore: ms, open: make(chan struct{})}
 	m.d.cfg.Store = gs
 	return m, gs, raw
@@ -102,7 +102,7 @@ func TestGuestReadOfAStalledBlockFailsWithinItsDeadline(t *testing.T) {
 	opened = true
 	close(gs.open)
 	deadline := time.Now().Add(5 * time.Second)
-	for !m.d.l1.Has("org", m.ls.Load().base.Blocks[1].String()) {
+	for !m.d.l1.Has("org", m.ls.Load().base.At(1).String()) {
 		if time.Now().After(deadline) {
 			t.Fatal("the detached fetch never stored the block")
 		}
@@ -231,7 +231,7 @@ func TestClientCallsWithoutADeadlineAreBounded(t *testing.T) {
 		"open": true, "mounts?sandbox=x": true, "mounts/vm_a?gen=1": true, "mounts/vm_a/freeze": true,
 		"mounts/vm_a/wedge": true, "version": true, "stats": true,
 		"mounts/vm_a/commit": false, "mounts/vm_a/close": false, "mounts/vm_a/flush": false,
-		"prewarm": false, "replicas/open": false, "replicas/close": false, "l2/flush": false, "block?org=o": false,
+		"prewarm": false, "l2/flush": false, "block?org=o": false,
 	} {
 		if got := callBound(p) > 0; got != want {
 			t.Errorf("callBound(%q) bounded=%v, want %v", p, got, want)

@@ -130,7 +130,7 @@ run of your program. Reads are byte-exact (`ev.data` / `logs().stdout` are `Uint
 agent predates this feature answers 409 — `isManagedProcessesUnsupported(err)` tells you
 to rebuild the template or fall back to `exec()`.
 
-Runnable process example: [`examples/04-managed-process.ts`](./examples/04-managed-process.ts).
+Guide: [Managed processes](https://platinum.dev/docs/processes).
 
 Not wrapped yet: interactive terminal (WebSocket), cross-host `migrate` (admin-only),
 API-key management, audit-log queries, billing.
@@ -144,15 +144,14 @@ API-key management, audit-log queries, billing.
 - **`exec`/`runCode` are buffered**, not streaming: output arrives after the command
   exits. Default timeout 30 s — pass `timeoutMs` for longer runs. `runCode` source is
   capped at 1 MiB.
-- **Template names and minimums are per-deployment.** `pt-base` (busybox — no git, pip,
-  node or `httpd` inside; `nc`/`wget` available) exists on default installs; hosted
+- **Template names and minimums are per-deployment.** `pt-base` (Debian with Python 3.12, pip, bash
+  and apt-get; no git, node, curl, wget or nc until you `apt-get install` them) exists on default installs; hosted
   deployments may only offer other templates with higher cpu/ram minimums. Call
   `templates.list()` first; a below-minimum create fails with a clear 400.
 - **Background processes are reaped when their `exec` call returns.** Use
   `sbx.process.start()` for anything that must outlive the call — it keeps the output
   and the exit code, which daemonizing does not. The `exec` workaround still works
-  (`setsid sh -c '<server loop>' >/dev/null 2>&1 < /dev/null &`, see
-  [`examples/03-expose-service.ts`](./examples/03-expose-service.ts)) and is the only
+  (`setsid sh -c '<server loop>' >/dev/null 2>&1 < /dev/null &`) and is the only
   option against a guest whose agent predates managed processes.
 - **Managed processes do not survive a stop/start.** Handles are unique per agent boot,
   so a handle from before a stop, a cold boot or a snapshot restore reads as
@@ -170,12 +169,9 @@ opt-in: `PT_E2E=1 PT_API_URL=… PT_TOKEN=… bun test test/sdk.test.ts`.
 
 ## Examples
 
-Runnable scripts in [`examples/`](./examples): create→exec→delete, expose + fetch a
-live service.
-
-```sh
-PT_API_URL=… PT_TOKEN=… bun examples/01-create-exec-delete.ts
-```
+Every operation has runnable code in the guides: [Quickstart](https://platinum.dev/docs/quickstart)
+(create → exec → delete), [Expose a port](https://platinum.dev/docs/networking#expose-a-port-after-create),
+[Managed processes](https://platinum.dev/docs/processes).
 
 ## License
 

@@ -1,0 +1,158 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-grow-on-demand",
+  "pr": 3259,
+  "commit": "09758d1906514949c9702d7dff0dfc393caaabad",
+  "claim": "Paid tiers get unlimited volumes that start at 100 GiB and grow a size class at the next writable mount once half full, up to 1024 GiB: 10 GiB with 6 GiB written opened at 50 GiB.",
+  "metrics": [
+    {
+      "name": "size of a new volume under a 1024 GiB ceiling",
+      "unit": "GiB",
+      "after": 100,
+      "n": 5,
+      "where": "bench",
+      "source": "POST /v1/volumes then GET /v1/volumes/:v size_limit_bytes on the rig CP running 09758d19 (PR comment 6808592158)"
+    },
+    {
+      "name": "volume size after a writable mount of a 10 GiB volume holding 6 GiB",
+      "unit": "GiB",
+      "before": 10,
+      "after": 50,
+      "n": 1,
+      "where": "bench",
+      "source": "rig: write 6 GiB, commit, delete the box, POST /v1/sandboxes with the volume mounted, GET /v1/volumes/:v size_limit_bytes; md5 of 6/6 files equal after (PR comment 6808592158)"
+    },
+    {
+      "name": "sandbox create with a grow of 10 to 50 GiB, of which the grow",
+      "unit": "ms",
+      "after": 1800,
+      "n": 1,
+      "where": "bench",
+      "source": "rig: POST /v1/sandboxes wall time 1.80 s; [vol] grew log line and pm_grow phase 1151 ms (PR comment 6808592158)"
+    },
+    {
+      "name": "grow phase of a 10 to 50 GiB grow",
+      "unit": "ms",
+      "after": 1151,
+      "n": 1,
+      "where": "bench",
+      "source": "rig: create phase clock pm_grow (mounts.ts prepareOne) (PR comment 6808592158)"
+    },
+    {
+      "name": "grow phase of a 50 to 100 GiB grow with 26 GiB written (md5 8/8)",
+      "unit": "ms",
+      "after": 385,
+      "n": 1,
+      "where": "bench",
+      "source": "rig: create phase clock pm_grow; sandbox create 1.03 s (PR comment 6808592158)"
+    },
+    {
+      "name": "grow phase of a 10 to 50 GiB grow on inodes alone (340,341 empty files, 52% of 655,360; 3,276,800 inodes after)",
+      "unit": "ms",
+      "after": 146,
+      "n": 1,
+      "where": "bench",
+      "source": "rig: create phase clock pm_grow; sandbox create 0.81 s; df -i in the guest (PR comment 6808592158)"
+    },
+    {
+      "name": "sandbox create with a volume mount and no grow",
+      "unit": "s",
+      "after": 0.58,
+      "n": 3,
+      "where": "bench",
+      "source": "rig: POST /v1/sandboxes wall time on a non-growing 100 GiB volume, runs 0.58/0.52/0.57 s, first run reported (PR comment 6808592158)"
+    },
+    {
+      "name": "1 GiB dd + fsync on a non-growing 100 GiB volume",
+      "unit": "s",
+      "after": 4.55,
+      "n": 3,
+      "where": "bench",
+      "source": "rig: dd if=/dev/urandom bs=1M count=1024 conv=fsync in the guest, runs 4.55/4.52/4.49 s, first run reported (PR comment 6808592158)"
+    },
+    {
+      "name": "stored budget of a t2 org (unchanged: 25 x 100 GiB x 4)",
+      "unit": "GiB",
+      "before": 10000,
+      "after": 10000,
+      "n": 1,
+      "where_before": "local",
+      "where_after": "bench",
+      "source": "before: resolveVolLimits derivation count x class x vol.stored_bytes_factor; after: GET /v1/volumes/limits max_stored_bytes on the rig (PR comment 6808592158)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/staleMountMerge.int.test.ts: a mount on an image smaller than the head (its volume grew) is merged onto it, never fast-forwarded over it",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/staleMountMerge.int.test.ts (throwaway Postgres, db:migrate + migrations/*.sql as CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the commits.ts guard reverted: expect(r.outcome).toBe('queued') Expected: \"queued\" Received: \"fast\" (5 pass, 1 fail)"
+    },
+    {
+      "id": "apps/api/src/vol/grow.test.ts: growTarget (class at fullness, inode trigger, never past the ceiling, never smaller)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/grow.test.ts (13/13)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with grow.ts reverted: SyntaxError: Export named 'BYTES_PER_INODE' not found in module grow.ts (0 pass, 1 fail, 1 error)"
+    },
+    {
+      "id": "apps/api/src/vol/forkGrow.int.test.ts: a volume past half full grows one class at a writable mount, only while nobody else writes it",
+      "kind": "integration",
+      "command": "cd apps/api && PT_INT_S3_ENDPOINT=http://127.0.0.1:19099 (a throwaway in-memory S3) bun test src/vol/forkGrow.int.test.ts (3/3)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/vol/volLimits.int.test.ts: paid tiers unlimited count, 1024 GiB ceiling, 100 GiB start, stored budget as derived before; override guard",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/volLimits.int.test.ts (3/3)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_vol_grow.py::volume.grows_at_mount_when_half_full",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.grows_at_mount_when_half_full --parallel 1 (target rig: template volgap-base, shape 2 vCPU / 2048 MB, org key via key_env, org override volMaxGiB 1024)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "09758d1906514949c9702d7dff0dfc393caaabad",
+      "result": "pass",
+      "detail": "rig CP plus two hosts, real S3: grows at 52-60% full (10 to 50, 50 to 100), none at 26% or at a 10 GiB ceiling, ENOSPC at the ceiling; with a live writer no grow and both commits merged; a mount left on the 10 GiB image after a grow to 50 committed as side commits, merged, head stayed 50 GiB",
+      "source": "https://github.com/kortix-ai/platinum/pull/3259#issuecomment-6808592158"
+    },
+    {
+      "kind": "giga",
+      "commit": "a85c892e3b8daf241b9fc2c1357cf8ece1c4a9be",
+      "result": "pass",
+      "detail": "volume.grows_at_mount_when_half_full passed (1 pass, 0 fail, 8.2 s, run 20261112T003514-7fc30d; create_with_grow_to_mounted 766 ms, mount_commit 859 ms) on the test rig running volgap/integration at 9b1a3ceceb20, which contains this PR's head a85c892e3 (with a6920679a, stats.grown_from_bytes).",
+      "source": "on the rig control plane: GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.grows_at_mount_when_half_full --parallel 1"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval and the pre-prod gate run on this head",
+      "why": "not deployed: the owner merges and deploys"
+    },
+    {
+      "what": "dynamic test verify/giga/checks_vol_grow.py::volume.grows_at_mount_when_half_full on the lane",
+      "why": "Ran on the test rig instead (the tests[] and eval[] entries above). The lane run is submitted by the bench system, which this session cannot reach; it skips on an org whose ceiling is its starting size (free tier)."
+    },
+    {
+      "what": "grow while a mount runs",
+      "why": "not built: a ublk device keeps its size while it runs, and a device made at the ceiling costs the per-mount bitmap and memory this change avoids"
+    }
+  ],
+  "rollback": "git revert of the PR's commits (no migration, no config key). Volumes already grown keep their bigger image and max_bytes; they work unchanged on the old code, which mounts any image at its own size.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3259",
+    "https://github.com/kortix-ai/platinum/pull/3259#issuecomment-6808592158"
+  ]
+}

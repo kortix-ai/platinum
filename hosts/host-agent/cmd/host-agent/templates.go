@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
@@ -375,7 +376,7 @@ func kernelModuleProfileFromSteps(steps []map[string]any) (string, error) {
 	return profile, nil
 }
 
-func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromSpec(templateID, cacheScope, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
@@ -401,7 +402,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if err != nil {
 		return dockerfile, err
 	}
-	return finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModuleProfile, sizeMb, maxSizeMb, rootfsPath)
+	return finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint, kernelModuleProfile, sizeMb, maxSizeMb, rootfsPath)
 }
 
 // specToDockerfile renders a build spec into a Containerfile, writing any
@@ -414,9 +415,34 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 func specToDockerfile(baseImage string, steps []map[string]any, entrypoint, ctxDir string) (string, error) {
 	work := ctxDir
 	var df strings.Builder
+	if err := specLineField(-1, "base image", baseImage); err != nil {
+		return "", err
+	}
 	df.WriteString("FROM " + baseImage + "\n")
 	for i, st := range steps {
 		op, _ := st["op"].(string)
+		// Each value below is written into a Containerfile line as it is. A line
+		// break in one would add instructions the step list never had (the API
+		// refuses them first: templateSpecSteps.ts).
+		var field, value string
+		switch op {
+		case "env":
+			field, value = "env key", str(st["key"])
+		case "workdir":
+			field, value = "workdir path", str(st["path"])
+		case "user":
+			field, value = "user", str(st["user"])
+		case "copy":
+			field, value = "copy dst", str(st["dst"])
+			if err := specLineField(i, "copy mode", str(st["mode"])); err != nil {
+				return df.String(), err
+			}
+		case "pip", "npm", "apt":
+			field, value = op+" package", strings.Join(asStringSlice(st["packages"]), " ")
+		}
+		if err := specLineField(i, field, value); err != nil {
+			return df.String(), err
+		}
 		switch op {
 		case "env":
 			df.WriteString(fmt.Sprintf("ENV %s=%q\n", str(st["key"]), str(st["value"])))
@@ -451,6 +477,13 @@ func specToDockerfile(baseImage string, steps []map[string]any, entrypoint, ctxD
 				}
 				df.WriteString("RUN <<'" + tag + "'\n" + cmd + "\n" + tag + "\n")
 			} else {
+				// Written after "RUN ", a leading "--" is a RUN flag
+				// (--mount=..., --network=...), which a step has no business
+				// passing. The heredoc form above is a script body; no flags.
+				if strings.HasPrefix(strings.TrimLeftFunc(cmd, unicode.IsSpace), "--") {
+					return df.String(), fmt.Errorf("%s: step %d run: a single-line cmd starting with \"--\" "+
+						"would be read as RUN flags; start it with the command", containerfileRefusedPrefix, i)
+				}
 				df.WriteString("RUN " + cmd + "\n")
 			}
 		case "pip":
@@ -514,9 +547,24 @@ func specToDockerfile(baseImage string, steps []map[string]any, entrypoint, ctxD
 	return dockerfile, nil
 }
 
+// specLineField refuses a spec value that specToDockerfile would write into a
+// Containerfile line with a line break in it. step < 0 is the spec itself. The
+// prefix is the Containerfile guard's (containerfile_guard.go): the input is
+// the tenant's, and it fails the same way on every host.
+func specLineField(step int, field, value string) error {
+	if !strings.ContainsAny(value, "\r\n") {
+		return nil
+	}
+	where := field
+	if step >= 0 {
+		where = fmt.Sprintf("step %d %s", step, field)
+	}
+	return fmt.Errorf("%s: %s: a line break would add lines to the Containerfile", containerfileRefusedPrefix, where)
+}
+
 // finishSpecBuild runs podman against the rendered context and hands the image
 // to template-from-docker.sh.
-func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModuleProfile string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint, kernelModuleProfile string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
 	// --network=host: a build only needs outbound internet (apt/pip/npm), never an
@@ -528,7 +576,8 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 	// writes must not starve a co-resident guest boot's disk I/O.
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	// Rootful, or pt-builder's rootless podman (build_rootless.go).
-	bprefix, bdone, perr := podmanBuildArgv(work)
+	// The Containerfile guard runs here, on the file specToDockerfile wrote.
+	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, filepath.Join(work, "Dockerfile"))
 	if perr != nil {
 		return dockerfile, perr
 	}
@@ -596,7 +645,7 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 // This is the build-from-Dockerfile path: the caller (e.g. Kortix) ships a
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
-func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	// Prune the just-built aec-build/* image (+ any other unused images) once the
 	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
 	// This is the kortix-default base build path. Deferred BEFORE the slot
@@ -673,11 +722,12 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	// lowPrioBuildCommand → the build's disk I/O never starves a guest boot.
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	// Rootful, or pt-builder's rootless podman (build_rootless.go).
-	bprefix, bdone, perr := podmanBuildArgv(work)
+	// The Containerfile guard runs here, on dfPath after heredoc expansion.
+	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, dfPath)
 	if perr != nil {
 		return perr.Error(), perr
 	}
-	bargs := maybeSudo(append(bprefix, "-t", localTag, "-f", dfPath, ctxDir))
+	bargs := maybeSudo(append(bprefix, "-t", localTag, ctxDir))
 	bcmd := lowPrioBuildCommand(bargs...)
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
 	bdone()
@@ -756,7 +806,7 @@ func gitTokenConfigEnv(repo, token string) ([]string, bool) {
 // nixpacks (framework auto-detect → generated Dockerfile). Everything from the
 // podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
-func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, subdir, dockerfile, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
 	defer prunePodmanImages()
 	acquireBuildSlot(templateID)
@@ -900,11 +950,12 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	log.Printf("[host-agent] git-build: podman build -t %s -f %s (ctx %s)", localTag, dfPath, buildCtx)
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	// Rootful, or pt-builder's rootless podman (build_rootless.go).
-	bprefix, bdone, perr := podmanBuildArgv(work)
+	// The Containerfile guard runs here, on dfPath after heredoc expansion.
+	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, dfPath)
 	if perr != nil {
 		return logs, perr
 	}
-	bargs := maybeSudo(append(bprefix, "-t", localTag, "-f", dfPath, buildCtx))
+	bargs := maybeSudo(append(bprefix, "-t", localTag, buildCtx))
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand(bargs...))
 	bdone()
 	logs += "\n---- podman build ----\n" + redactSecrets(string(bout))

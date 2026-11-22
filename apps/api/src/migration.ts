@@ -25,14 +25,8 @@ import { finalizeInterval, isComputeState, noteDeferredSettlement } from './bill
 import { GENERAL_POOL } from './hostPools';
 import { cpuFeaturesCompatReason } from './cpuFeatures';
 
-export type MigrateOpts = {
+type MigrateOpts = {
   targetHostId: string; keepStopped?: boolean;
-  /**
-   * Called once the box is stopped on the source (at once for a box that was
-   * stopped already), while its snapshot uploads. Not awaited: a node-share
-   * move (vol/nodeShareMove.ts) starts its replica barrier here.
-   */
-  afterStop?: () => void;
   /**
    * Awaited after the host pointer flips to the target and before the start
    * there (only when the box was running and keepStopped is not set). A throw
@@ -54,7 +48,7 @@ export type MigrateOpts = {
 // during a rolling host-agent upgrade, but they must use the source-host
 // transfer path: treating their mutable fixed S3 keys as a complete snapshot
 // reintroduces the rootfs/RAM/sidecar mixing race the descriptor closes.
-export type ImmutableResumeRefs = {
+type ImmutableResumeRefs = {
   snapRefsRootfsKey?: string | null;
   snapRefsRootfsSize?: number | null;
   snapRefsMemKey?: string | null;
@@ -414,7 +408,7 @@ export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string 
  * migration is the side that must yield: it stops at its next write, never
  * starts the box anywhere, and leaves the tombstone exactly as DELETE wrote it.
  */
-export class MigrationAbortedByDelete extends Error {
+class MigrationAbortedByDelete extends Error {
   constructor(sandboxId: string) {
     super(`sandbox ${sandboxId} was deleted during migration; migration abandoned`);
     this.name = 'MigrationAbortedByDelete';
@@ -621,7 +615,6 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // the dir; restored to 'stopped' (or 'starting') below.
     await writeLive({ state: 'migrating' });
   }
-  try { opts.afterStop?.(); } catch (e: any) { console.warn(`[migrate] ${sandboxId}: afterStop: ${e?.message ?? e}`); }
 
   // Step 2: get the sandbox's bytes onto the target host.
   //

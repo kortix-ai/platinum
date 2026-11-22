@@ -33,13 +33,8 @@ func TestMain(m *testing.M) {
 	if volLockChild() {
 		return
 	}
-	// A node replica's jailed exec re-runs this binary (vol_replica_local.go):
-	// the test binary must be the jail too.
-	if len(os.Args) > 1 && os.Args[1] == volJailSubcommand {
-		runVolJailChild()
-		return
-	}
-	// So does every e2fsprogs run over a guest's filesystem (guestfs_jail.go).
+	// Every e2fsprogs run over a guest's filesystem re-runs this binary
+	// (guestfs_jail.go): the test binary must be the jail too.
 	if len(os.Args) > 1 && os.Args[1] == guestFSJailSubcommand {
 		runGuestFSJailChild()
 		return
@@ -47,5 +42,13 @@ func TestMain(m *testing.M) {
 	// /proc/self is a file-backed directory: no component of this can be
 	// created, as root or otherwise.
 	cellS3HostSecretPath = "/proc/self/cell-s3-host-secret-must-be-redirected-in-tests"
+	// The build caches (build_cache.go): a rootful build's TMPDIR under the
+	// data root, pt-builder's home, and the shared dirs the prune deletes. A
+	// test that builds a rootful argv or prunes redirects them (withBuildCacheDirs);
+	// one that forgets gets an error (a rootful argv) or nothing to remove (a
+	// prune), never real host dirs made or deleted.
+	rootfulBuildCacheBase = func() string { return "/proc/self/build-cache-must-be-redirected-in-tests" }
+	rootlessHome = "/proc/self/pt-builder-home-must-be-redirected-in-tests"
+	legacyRootfulBuildCaches = func() []string { return []string{"/proc/self/legacy-build-cache-must-be-redirected-in-tests"} }
 	os.Exit(m.Run())
 }

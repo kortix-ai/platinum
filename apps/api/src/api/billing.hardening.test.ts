@@ -138,6 +138,8 @@ mock.module('../credits', () => ({
 
 mock.module('../billing', () => ({
   getOrgUsage: async (o: string, since?: number) => { state.usageCalls.push(['usage', since]); return { by_event: {}, total_micros: 0, total_usd: 0 }; },
+  // The route reads usage through the rollup-backed reader now (billing.ts); it is the same usage read.
+  getOrgUsageFromRollup: async (o: string, since?: number) => { state.usageCalls.push(['usage', since]); return { by_event: {}, total_micros: 0, total_usd: 0 }; },
   getOrgUsageBySandbox: async (o: string, since?: number, limit?: number) => { state.usageCalls.push(['by_sandbox', since, limit]); return { by_sandbox: [] }; },
   getOrgUsageSeries: async (o: string, since?: number) => { state.usageCalls.push(['series', since]); return { series: [] }; },
   getUserSpendMicros: async () => 0,

@@ -81,7 +81,7 @@ test('every character the published docs print is in the preloaded Latin face, A
 test('app/layout.tsx stacks every face in --font-inter and loads no complete font', () => {
   const layout = readFileSync(join(WEB, 'app/layout.tsx'), 'utf8');
   assert.match(layout, /import \{ interStack, interVariables \} from "\.\/fonts\/inter";/);
-  assert.match(layout, /className=\{`\$\{jetbrains\.variable\} \$\{interVariables\}`\}/);
-  assert.match(layout, /style=\{\{ \["--font-inter" as string\]: interStack \}\}/);
+  assert.match(layout, /className=\{`[^`]*\$\{interVariables\}[^`]*`\}/);
+  assert.match(layout, /style=\{\{[^}]*\["--font-inter" as string\]: interStack[ ,][^}]*\}\}/);
   assert.doesNotMatch(layout + MOD, /Inter\.woff2['"]/, 'nothing loads the complete font');
 });

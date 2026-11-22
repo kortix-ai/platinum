@@ -36,7 +36,7 @@ const { Hono } = await import('hono');
 const { dbTest, intPg, DB_READY } = await import('../test/integration');
 const { cleanupOrg, makeHost, makeOrg, makeTemplate } = await import('../test/factories');
 const { newCommitId, newVolumeId } = await import('./paths');
-const { GUEST_VOL_CAP, GUEST_NODEFS_CAP } = await import('./mounts');
+const { GUEST_VOL_CAP } = await import('./mounts');
 const { K, setConfig, cfgNumber } = await import('../config');
 const { sandboxesRoute } = await import('../api/sandboxes');
 const { sandboxVolumesRoute } = await import('../api/volumes');
@@ -55,8 +55,6 @@ const gateway = Bun.serve({
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'e'.repeat(64);
-const FLAGS = [K.VOL_NODE_SHARE] as const;
-let flagsBefore: Array<{ key: string; value: unknown }> = [];
 let ORG = '', HOST = '', TPL = '';
 const OVER_BUDGET = 'volgw: subimage Company/media/voice.wav: volimg: scratch image over budget';
 
@@ -130,10 +128,6 @@ const running = (sandboxId: string) => pg`UPDATE sandboxes SET state = 'running'
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  // Node share off: a share "node" request runs private (flag_off), as on a
-  // host without node share; the decision path is the same.
-  await setConfig(K.VOL_NODE_SHARE, false, 'optionalMounts.int');
   ORG = await makeOrg(pg);
   HOST = await makeHost(pg, { state: 'ready', region: 'fr-par' });
   await pg`UPDATE hosts SET cpu_total = 40, ram_total_mb = 32768, disk_total_gb = 500, vol_v = 3, vol_config_fingerprint = ${FP},
@@ -158,8 +152,6 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${TPL}`.catch(() => {});
   await pg`DELETE FROM hosts WHERE id = ${HOST}`.catch(() => {});
   await cleanupOrg(pg, ORG).catch(() => {});
-  await pg`DELETE FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}`;
-  for (const r of flagsBefore) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${r.key}, ${pg.json(r.value as any)}, 'optionalMounts.int')`;
   await pg.end();
 });
 
@@ -436,7 +428,7 @@ dbTest('a required hot attach of the same folder still answers 503 as before', a
 // ── a stuck volume cannot hold a create ───────────────────────────────────
 
 /** Another transaction holds the volume's rootvol advisory lock, as a stuck create or delete would. */
-async function holdingLock<T>(volId: string, f: () => Promise<T>, kind: 'rootvol' | 'row' | 'commit' | 'replica' = 'rootvol'): Promise<T> {
+async function holdingLock<T>(volId: string, f: () => Promise<T>, kind: 'rootvol' | 'row' | 'commit' = 'rootvol'): Promise<T> {
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
   let locked!: () => void;
@@ -444,7 +436,7 @@ async function holdingLock<T>(volId: string, f: () => Promise<T>, kind: 'rootvol
   const holder = pg.begin(async (t) => {
     if (kind === 'row') await t`SELECT 1 FROM volumes WHERE id = ${volId} FOR UPDATE`;
     else if (kind === 'commit') await t`SELECT 1 FROM volumes WHERE id = ${volId} FOR NO KEY UPDATE`;
-    else await t`SELECT pg_advisory_xact_lock(hashtext(${`${kind === 'replica' ? 'vol-replica' : 'rootvol'}:${volId}`}))`;
+    else await t`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${volId}`}))`;
     locked();
     await gate;
   });
@@ -548,29 +540,6 @@ dbTest('a volume row held FOR UPDATE: the optional mount cannot be held, so the 
   expect(res.headers.get('retry-after')).toBe('2');
   expect(await sandboxCount()).toBe(before);
   expect(Number((await pg`SELECT count(*)::int AS n FROM volume_mounts WHERE volume_id IN (${stuck.volId}, ${data.volId})`)[0]!.n)).toBe(0);
-});
-
-dbTest('a node-share replica lock held: an optional node mount is held at once, the create is 201', async () => {
-  const stuck = await volume();
-  const data = await volume();
-  await setConfig(K.VOL_NODE_SHARE, true, 'optionalMounts.int');
-  await pg`UPDATE hosts SET vol_v = 8 WHERE id = ${HOST}`;
-  await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP, GUEST_NODEFS_CAP])} WHERE id = ${TPL}`;
-  try {
-    const t0 = performance.now();
-    const res = await holdingLock(stuck.volId, () => quiet(() => create({
-      '/drives/stuck': { volume: stuck.name, share: 'node', required: false },
-      '/data': { volume: data.name },
-    })), 'replica');
-    expect(res.status, await res.clone().text()).toBe(201);
-    expect(performance.now() - t0).toBeLessThan(5_000);
-    const body = await res.json() as any;
-    expect(body.volume_mounts.find((m: any) => m.mount_path === '/drives/stuck')).toMatchObject({ required: false, code: 'volume_locked' });
-  } finally {
-    await setConfig(K.VOL_NODE_SHARE, false, 'optionalMounts.int');
-    await pg`UPDATE hosts SET vol_v = 3 WHERE id = ${HOST}`;
-    await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP])} WHERE id = ${TPL}`;
-  }
 });
 
 dbTest('a commit in flight on a required or healthy volume does not make the probe drop or fail anything', async () => {

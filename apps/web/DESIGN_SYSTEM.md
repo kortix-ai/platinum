@@ -12,7 +12,7 @@ Read `AGENTS.md` (this folder) for routes and the landing's history; this file i
 
 | Surface | Routes | Root | Tokens | Primitives |
 |---|---|---|---|---|
-| **Site** (the brand) | `/`, `/design-system`, `/contact`, `/privacy`, `/terms`, `/cm/<id>`, 404 | `<div className="landing-root">` | `--pt-*` in `app/_landing/landing.css` | `.pt-*` classes in `landing.css` (+ `app/cm/[id]/cm.css`, `app/contact/contact.css`) |
+| **Site** (the brand) | `/`, `/design-system`, `/contact`, `/privacy`, `/terms`, `/cm/<id>`, `/blog`, 404 | `<div className="landing-root">` | `--pt-*` in `app/_landing/landing.css` | `.pt-*` classes in `landing.css` (+ `app/cm/[id]/cm.css`, `app/contact/contact.css`) |
 | **Product** | `/dashboard`, `/_admin`, `/tabs`, `/cli-auth` | none (global) | Tailwind `zinc-*`/`brand-*` remapped in `app/globals.css`; light = `.pt-light` | `.btn-*`, `.input`, `.frame`, `.badge`, `.seg-on` in `globals.css`; `components/*` |
 | **Docs** | `/docs/**` | Fumadocs layout | `--color-fd-*` + `--pt-accent` in `app/docs/(guides)/docs.css` | Fumadocs UI |
 
@@ -67,8 +67,12 @@ Fumadocs `--color-fd-*` (HSL) for "showroom" (light) and "night shift" (dark), p
 
 ## 3. Type
 
-Loaded in `app/layout.tsx`: JetBrains Mono via `next/font/google` (`--font-jetbrains`, weights 300–600) and
-Inter via `next/font/local` (`--font-inter`, 400–600): one face per script from `app/fonts/inter.ts` (generated from `app/fonts/inter/Inter.woff2` by `scripts/build-inter-subsets.py`); a Latin page downloads only the Latin file.
+Loaded in `app/layout.tsx`, all through `next/font/local` (no font is fetched from Google at build): JetBrains Mono
+from `app/fonts/jetbrains-mono.ts` (`--font-jetbrains`, weights 300–600, one face per script stacked in the
+variable) and Inter from `app/fonts/inter.ts` (`--font-inter`, 400–600, one face per script generated from
+`app/fonts/inter/Inter.woff2` by `scripts/build-inter-subsets.py`; a Latin page downloads only the Latin file). The
+docs shell adds IBM Plex Sans from `app/fonts/ibm-plex-sans.ts` (`--font-plex`, 400–600).
+`test/self-hosted-fonts.test.ts` refuses a `next/font/google` import.
 
 | Role (site) | How | Spec |
 |---|---|---|
@@ -112,7 +116,31 @@ drawn by the real class and shows the class name to copy.
 <details className="pt-faq pt-frame-b"><summary className="pt-faq-q">…</summary></details>
 ```
 
-Shared React components: `components/pt-logo.tsx` (the only wordmark, never re-type it),
+### Hit areas (accessibility)
+
+Every click or touch target is at least 24 × 24 px (WCAG 2.5.8), and 44 px where there is room. A small control
+keeps its look and gets a bigger target from the `hit-area` utility in `app/globals.css`: an invisible `::before`
+that reaches past the box, so nothing moves.
+
+```tsx
+<button className="pt-theme-toggle hit-area-3">…</button>          {/* +12px on every side */}
+<a href="/privacy" className="hit-area-y-3 hit-area-x-2">Privacy</a> {/* +12px above/below, +8px left/right */}
+<a className="hit-area-[10px]">…</a>                                  {/* an exact length */}
+```
+
+- Sides: `hit-area-*` (all), `-x-*`, `-y-*`, `-t-*`, `-r-*`, `-b-*`, `-l-*`; they combine. `hit-area-debug`
+  draws the area while you tune it.
+- Keep neighbours apart: two areas that overlap send the click to the later element. In a row with a 22 px gap,
+  the two sides together stay under 22 px.
+- The utility owns the element's `::before` (and sets `position: relative`). Do not put it on an element that
+  already draws a `::before`; wrap the content or move that decoration to `::after`.
+- An `<input>` has no `::before`. `.pt-range` grows its own box to 64 px and takes the extra back with a negative
+  `margin-block`, so the slider is easy to grab and the layout is unchanged. Do the same for any other input.
+- Already applied: the theme toggle, the header logo (`components/brand-menu.tsx`), the header nav links and footer
+  links on `/design-system`, `/contact` and `/cm/<id>`, and every `.pt-range` slider.
+
+Shared React components: `components/brand.tsx` (the brand in one file: `BRAND_COLORS`, `BRAND_FONTS`, `PtMark`,
+`PtWordmark`, `PtLockup`), `components/pt-logo.tsx` (the only wordmark, never re-type it),
 `components/brand-menu.tsx` (header logo + right-click brand menu; use it in every site header),
 `app/_landing/theme-toggle.tsx`, `app/_landing/install-code.tsx`, `app/_landing/feature-art.tsx` (isometric voxel
 art: true cubes, Z = 14.8). Product: `components/platinum-select.tsx`, `date-picker.tsx`, `toast-host.tsx`,
@@ -197,6 +225,7 @@ app/
   page.tsx              landing (server) + app/_landing/* (its CSS, components, 3D journey)
   design-system/        brand + design system page, islands.tsx, design-system.css
   contact/  cm/[id]/    site pages on landing.css
+  blog/                 the blog (posts are blog/<slug>.md at the app root), blog.css, shell.tsx
   dashboard/  admin/    product SPAs (@ts-nocheck ports)
   docs/(guides)/        Fumadocs, docs.css
 components/             shared React (pt-logo, brand-menu, selects, modals, tabs/)

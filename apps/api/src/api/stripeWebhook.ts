@@ -48,6 +48,7 @@ import { captureCardFromCheckoutSession, captureCardFromSetupSession } from '../
 import { isTopupPaymentIntent, reconcileTopupFailed, reconcileTopupSucceeded } from '../autoTopup';
 import { upsertInvoice } from '../billingInvoices';
 import { maybeEvaluateOrg } from '../tierUpgrade';
+import { afterCashMoved } from '../referralHook';
 import { captureMessage } from '../observability';
 import {
   handleDisputeClosed, handleDisputeCreated, handleDisputeFundsReinstated,
@@ -108,21 +109,21 @@ type BodyRead =
   | { ok: false; tooLarge: false; reason: string };
 
 /**
- * Read the request body as EXACT bytes, aborting past MAX_WEBHOOK_BYTES.
+ * Read the request body as EXACT bytes, aborting past `max` (MAX_WEBHOOK_BYTES).
  *
  * The bytes must be exact because that is what the signature covers — one
  * re-encode round trip through a lossy decode would fail verification on any
  * non-ASCII payload. So we accumulate Uint8Array chunks and hand Stripe a Buffer
  * over them, never a decoded-then-re-encoded string.
  */
-export async function readBoundedBody(c: Context): Promise<BodyRead> {
+export async function readBoundedBody(c: Context, max = MAX_WEBHOOK_BYTES): Promise<BodyRead> {
   // Fast path: an honest oversize Content-Length lets us refuse without reading a
   // byte. NOT a substitute for the streaming cap — a chunked or lying request has
   // no usable header, which is exactly why the cap below is unconditional.
   const cl = c.req.header('content-length');
   if (cl) {
     const n = Number(cl);
-    if (Number.isFinite(n) && n > MAX_WEBHOOK_BYTES) return { ok: false, tooLarge: true };
+    if (Number.isFinite(n) && n > max) return { ok: false, tooLarge: true };
   }
 
   const stream = c.req.raw.body;
@@ -132,7 +133,7 @@ export async function readBoundedBody(c: Context): Promise<BodyRead> {
     // length is re-checked after the fact regardless.
     try {
       const ab = await c.req.raw.arrayBuffer();
-      if (ab.byteLength > MAX_WEBHOOK_BYTES) return { ok: false, tooLarge: true };
+      if (ab.byteLength > max) return { ok: false, tooLarge: true };
       return { ok: true, payload: Buffer.from(new Uint8Array(ab)) };
     } catch (e: any) {
       return { ok: false, tooLarge: false, reason: String(e?.message ?? e) };
@@ -148,7 +149,7 @@ export async function readBoundedBody(c: Context): Promise<BodyRead> {
       if (done) break;
       if (!value) continue;
       total += value.byteLength;
-      if (total > MAX_WEBHOOK_BYTES) {
+      if (total > max) {
         // Stop pulling immediately — do not buffer the rest to find out how big it is.
         await reader.cancel().catch(() => {});
         return { ok: false, tooLarge: true };
@@ -370,6 +371,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
     }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id }));
     await markOrderState(order.id, 'granted');
     void maybeEvaluateOrg(order.orgId);
+    afterCashMoved(order.orgId);          // the referrer's commission on this payment (referrals.ts)
     console.log(
       `[stripe] ${event.type} org=${order.orgId} order=${order.id} +${order.quotedCreditMicros}µ$ ` +
       `(charged ${order.quotedChargeCents}¢) applied=${res.applied} balance=${res.balanceMicros}µ$`,
@@ -455,6 +457,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
     },
   }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id });
   void maybeEvaluateOrg(orgId);
+  afterCashMoved(orgId);
   console.warn(
     `[stripe] LEGACY PATH ${event.type} org=${orgId} +${creditMicros}µ$ applied=${res.applied} ` +
     `balance=${res.balanceMicros}µ$ — no billing_orders row for session ${s.id}`,

@@ -117,7 +117,7 @@ func TestColdReadHintsTheBase(t *testing.T) {
 	if _, err := m.commitEpoch(ctx, e); err != nil {
 		t.Fatal(err)
 	}
-	m.d.l1.Evict("org", m.ls.Load().base.Blocks[1].String())
+	m.d.l1.Evict("org", m.ls.Load().base.At(1).String())
 	before := rec.hintCount()
 	buf := make([]byte, 4096)
 	if err := m.readAt(ctx, buf, BlockSize); err != nil {
@@ -161,10 +161,10 @@ func TestCommitBundlesItsChangedGroups(t *testing.T) {
 		t.Fatalf("changed blocks = %v, want [2 3]", got)
 	}
 	next := m.ls.Load().base
-	if len(rec.imgs[0]) != len(next.Blocks) {
-		t.Fatalf("image of %d blocks, want %d", len(rec.imgs[0]), len(next.Blocks))
+	if len(rec.imgs[0]) != int(next.NBlocks()) {
+		t.Fatalf("image of %d blocks, want %d", len(rec.imgs[0]), int(next.NBlocks()))
 	}
-	for i, s := range next.Blocks {
+	for i, s := range next.Range(0, next.NBlocks()) {
 		if rec.imgs[0][i] != [32]byte(s) {
 			t.Fatalf("block %d of the bundled image is not the committed map's", i)
 		}

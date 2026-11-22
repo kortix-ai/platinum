@@ -30,6 +30,21 @@ WEB = {
     "api-staging.platinum.dev": "https://staging.platinum.dev",
     "api-dev.platinum.dev": "https://dev.platinum.dev",
 }
+# The footer's Privacy link, with whatever attributes the site gives it. #3594 (5c7f48fda, 2026-11-21) added
+# class="hit-area-y-3 hit-area-x-2" to every footer link; the literal 'href="/privacy">Privacy</a>' then failed
+# web.cm_qr_link and web.contact_booking on every head on the lane (#3666, #3667, #3669, 13:37-13:50 UTC).
+PRIVACY_LINK = re.compile(r'<a\s[^>]*\bhref="/privacy"[^>]*>Privacy</a>')
+
+
+def _has(marker, body: str) -> bool:
+    """A marker is a literal the page must contain, or a compiled pattern it must match."""
+    return bool(marker.search(body)) if isinstance(marker, re.Pattern) else marker in body
+
+
+def _shown(marker) -> str:
+    return marker.pattern if isinstance(marker, re.Pattern) else marker
+
+
 # One printed id and what its page must show (apps/web/lib/cm-links.ts; test_web_cm.py keeps them in step).
 CARD_ID = "gs9yr6"
 MUST = (
@@ -38,7 +53,7 @@ MUST = (
     'href="/dashboard?ref=cm_gs9yr6">Open the dashboard',        # self-serve stays one click away (ref: a sign-up from a card)
     'href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum',   # the reply is a plain link
     ">Email us <",                                               # email is always one of the choices
-    'href="/privacy">Privacy</a>',                               # the privacy link (owner: a link, no notice sentence)
+    PRIVACY_LINK,                                                # the privacy link (owner: a link, no notice sentence)
     'content="noindex, nofollow"',
 )
 NEVER = ('http-equiv="refresh"',)   # the page must not navigate anywhere on its own
@@ -218,7 +233,8 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
                     (top / d).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(s, top / d)
                 elif s.exists():
                     shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
-            failed = _install_and_build(web, _node_env(top))
+            # The copy has no .git: the docs' last-modified dates (apps/web/scripts/docs-lastmod.mjs) come from the checkout's.
+            failed = _install_and_build(web, {**_node_env(top), "PT_LASTMOD_GIT_DIR": str(repo)})
             if not failed:
                 break
             step, out = failed
@@ -283,7 +299,7 @@ def _assert_page(ctx, origin: str):
     ctx.metric("cm_page_ms", round(ms, 1))
     if code != 200:
         raise Fail(f"GET {origin}/cm/{CARD_ID} -> {code}, wanted 200 (the QR on a printed card)")
-    missing = [m for m in MUST if m not in body]
+    missing = [_shown(m) for m in MUST if not _has(m, body)]
     if missing:
         raise Fail(f"/cm/{CARD_ID} is missing {missing}")
     found = [n for n in NEVER if n in body]
@@ -316,7 +332,7 @@ CONTACT_MUST = (
     "Book a 20-min call",
     'href="mailto:hello@platinum.dev?subject=Platinum"',
     'aria-label="Email"',            # the inquiry form is still there (contact-form.tsx)
-    'href="/privacy">Privacy</a>',
+    PRIVACY_LINK,
     "<title>Contact",                # layout.tsx appends the site suffix ("Contact — Platinum")
 )
 _BOOKING_HREF = re.compile(r'href="(https://[^"]+)"')
@@ -324,7 +340,7 @@ _BOOKING_HREF = re.compile(r'href="(https://[^"]+)"')
 
 def contact_problems(body: str) -> list[str]:
     """What /contact is missing; [] = right. The booking link must be https and tagged as the site."""
-    probs = [f"missing {m!r}" for m in CONTACT_MUST if m not in body]
+    probs = [f"missing {_shown(m)!r}" for m in CONTACT_MUST if not _has(m, body)]
     tagged = [h for h in _BOOKING_HREF.findall(body) if "utm_source=site" in h and "utm_content=contact" in h]
     if not tagged:
         probs.append("no booking link tagged utm_source=site&utm_content=contact")

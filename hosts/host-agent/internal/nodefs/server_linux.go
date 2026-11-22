@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -99,6 +100,19 @@ type Config struct {
 	// HandshakeTimeout bounds the wait for HELLO and for INIT. Zero means
 	// 10 seconds.
 	HandshakeTimeout time.Duration
+	// MaxHandlesPerPeer bounds the files and directory streams one peer's
+	// sessions hold open at once; past it OPEN, CREATE and OPENDIR answer
+	// EMFILE. Each holds a host fd in this process, whose fd limit every
+	// guest on the host shares: without a bound one guest opening files
+	// until it runs out of its own limit takes the host's. Zero means 16384.
+	MaxHandlesPerPeer int
+	// MaxSessionsPerPeer bounds the sessions one peer holds (attached,
+	// waiting or dormant). A dormant session keeps its root fd and its
+	// socket pair for DormantTTL, so a guest that connects and drops in a
+	// loop would otherwise pile them up. A new session past the bound
+	// ends the peer's oldest detached one, or is refused if all are
+	// attached. Zero means 64.
+	MaxSessionsPerPeer int
 }
 
 // Hub serves guest channels and groups the sessions that serve the same
@@ -110,8 +124,30 @@ type Hub struct {
 	mu       sync.Mutex
 	groups   map[string]*group
 	sessions map[uint64]*Session
+	// alias: a root path -> the share root it names; served: a share root
+	// -> the path it is served from, when another (Reroot, reroot_linux.go).
+	alias  map[string]string
+	served map[string]string
+	// moving: a share root -> the gate of the Reroot moving its sessions'
+	// files (a session that starts meanwhile waits behind it too)
+	moving map[string]*rerootGate
+	// rerootMu orders Reroots.
+	rerootMu sync.Mutex
 
 	obs observed // observe_linux.go
+
+	// handles: peer -> *atomic.Int64, the files and directory streams its
+	// sessions hold (Config.MaxHandlesPerPeer)
+	handles sync.Map
+}
+
+// peerHandles is the open-handle count of peer's sessions.
+func (h *Hub) peerHandles(peer string) *atomic.Int64 {
+	if v, ok := h.handles.Load(peer); ok {
+		return v.(*atomic.Int64)
+	}
+	v, _ := h.handles.LoadOrStore(peer, new(atomic.Int64))
+	return v.(*atomic.Int64)
 }
 
 // NewHub returns an empty Hub.
@@ -131,7 +167,14 @@ func NewHub(cfg Config) *Hub {
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 10 * time.Second
 	}
-	return &Hub{cfg: cfg, groups: make(map[string]*group), sessions: make(map[uint64]*Session)}
+	if cfg.MaxHandlesPerPeer <= 0 {
+		cfg.MaxHandlesPerPeer = 16384
+	}
+	if cfg.MaxSessionsPerPeer <= 0 {
+		cfg.MaxSessionsPerPeer = 64
+	}
+	return &Hub{cfg: cfg, groups: make(map[string]*group), sessions: make(map[uint64]*Session),
+		alias: make(map[string]string), served: make(map[string]string), moving: make(map[string]*rerootGate)}
 }
 
 // group is the live sessions of one Root.
@@ -154,10 +197,21 @@ type Session struct {
 	token    nodefswire.Token
 	peer     string
 	attachID string
+	born     time.Time
+	// handles counts the open files and directory streams of every
+	// session of peer (Hub.peerHandles), this one's included.
+	handles *atomic.Int64
 
-	rootFd  int    // O_PATH directory fd of Root/Subdir
-	rootDev uint64 // st_dev of the root: lookups never cross a mount
-	root    *node
+	// rootp is the O_PATH directory fd of Root/Subdir and its st_dev
+	// (lookups never cross a mount), swapped by a Reroot; rootMu orders a
+	// swap with the session's end (rootClosed).
+	rootp      atomic.Pointer[rootRef]
+	rootMu     sync.Mutex
+	rootClosed bool
+	// moving is set while a Reroot moves this session's files onto its new
+	// root: ops that resolve from the root wait for it (rerootGate).
+	moving atomic.Pointer[rerootGate]
+	root   *node
 
 	server *fuse.Server
 	ch     channel
@@ -167,10 +221,26 @@ type Session struct {
 	dirs    map[*dirStream]struct{} // nil once torn down
 
 	events  chan event
+	evSeq   atomic.Uint64 // the last number enqueue gave an event
 	dropped atomic.Uint64
 
 	byPath  sync.Map // cancel channel of a GETATTR sent without a handle
 	dirOpen sync.Map // cancel channel of an OPENDIR -> *uint32 open flags
+	// staleArms: guest thread id -> staleArm, the last ESTALE it got for a
+	// replaced file (secondStale)
+	staleArms sync.Map
+	// stalePaths: path -> time of the last ESTALE for a replaced file there
+	// (secondStale)
+	stalePaths sync.Map
+	// staleLog*: noteStale's rate limit
+	staleLogSec     atomic.Int64
+	staleLogN       atomic.Int64
+	staleLogDropped atomic.Int64
+
+	// fileAttr is how long the guest may cache a file's attributes, in
+	// nanoseconds (attr_linux.go): fileAttrTimeout if its relay delivers
+	// attribute invalidations in order, else 0. Set at every HELLO.
+	fileAttr atomic.Int64
 
 	torn     sync.Once
 	done     chan struct{}
@@ -238,6 +308,9 @@ func (h *Hub) ServeConn(ctx context.Context, conn net.Conn, peer string) (*Sessi
 	if hello.Session != 0 {
 		h.mu.Lock()
 		s := h.sessions[hello.Session]
+		// A grant may name its root by the path it was served from before
+		// a Reroot or by the one it is served from now: the same share.
+		att.Options.Root = h.canonLocked(att.Options.Root)
 		h.mu.Unlock()
 		// One answer for every mismatch: a guest learns nothing about
 		// sessions that are not its own.
@@ -253,6 +326,7 @@ func (h *Hub) ServeConn(ctx context.Context, conn net.Conn, peer string) (*Sessi
 			reject(conn, nodefswire.RejectUnauthorized, "attachment changed")
 			return nil, ErrUnauthorized
 		}
+		s.setFeatures(hello.Features)
 		if err := s.attach(conn, hello.Recv, true); err != nil {
 			return nil, err
 		}
@@ -264,6 +338,7 @@ func (h *Hub) ServeConn(ctx context.Context, conn net.Conn, peer string) (*Sessi
 		reject(conn, nodefswire.RejectUnauthorized, err.Error())
 		return nil, err
 	}
+	s.setFeatures(hello.Features)
 	if err := s.attach(conn, 0, false); err != nil {
 		s.end(nodefswire.RejectClosed, "")
 		return nil, err
@@ -319,26 +394,20 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := h.makeRoomFor(peer); err != nil {
+		return nil, err
+	}
 
-	base, err := unix.Open(opts.Root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	// A root moved by a Reroot is served from where it went; the session
+	// keeps the root its grant names as its share's identity.
+	h.mu.Lock()
+	key := h.canonLocked(opts.Root)
+	servedAt := h.servedLocked(key)
+	h.mu.Unlock()
+	opts.Root = key
+	rootFd, rootDev, err := openRoot(servedAt, sub)
 	if err != nil {
-		return nil, fmt.Errorf("nodefs: open root: %w", err)
-	}
-	rootFd := base
-	if sub != "" {
-		rootFd, err = unix.Openat2(base, sub, &unix.OpenHow{
-			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW,
-			Resolve: resolveFlags,
-		})
-		unix.Close(base)
-		if err != nil {
-			return nil, fmt.Errorf("nodefs: open subdir %q: %w", sub, err)
-		}
-	}
-	var st unix.Stat_t
-	if err := unix.Fstat(rootFd, &st); err != nil {
-		unix.Close(rootFd)
-		return nil, fmt.Errorf("nodefs: stat root: %w", err)
+		return nil, err
 	}
 	// go-fuse speaks to a SOCK_SEQPACKET pair, one FUSE message per socket
 	// message, exactly as on P0's seqpacket channel; the session's
@@ -353,13 +422,13 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 
 	s := &Session{
 		hub:      h,
-		groupKey: filepath.Clean(opts.Root),
+		groupKey: key,
 		opts:     opts,
 		subdir:   sub,
 		peer:     peer,
 		attachID: att.ID,
-		rootFd:   rootFd,
-		rootDev:  st.Dev,
+		born:     time.Now(),
+		handles:  h.peerHandles(peer),
 		files:    make(map[*file]struct{}),
 		dirs:     make(map[*dirStream]struct{}),
 		events:   make(chan event, 4096),
@@ -367,6 +436,7 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		served:   make(chan struct{}),
 		teardown: make(chan struct{}),
 	}
+	s.rootp.Store(newRootRef(rootFd, rootDev))
 	s.root = &node{s: s}
 	s.ch.init(s, pair[0], pair[1])
 	rand.Read(s.token[:])
@@ -378,7 +448,18 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		s.id = binary.LittleEndian.Uint64(b[:])
 	}
 	h.sessions[s.id] = s
+	now := h.servedLocked(key)
+	if g := h.moving[key]; g != nil {
+		s.moving.Store(g)
+	}
 	h.mu.Unlock()
+	if now != servedAt {
+		// Rerooted while this session opened its root: no op has run on it
+		// yet, so it simply takes the new one.
+		if fd, dev, err := openRoot(now, sub); err == nil {
+			s.rootp.Swap(newRootRef(fd, dev)).put()
+		}
+	}
 	return s, nil
 }
 
@@ -415,7 +496,7 @@ func (s *Session) start() {
 		s.opts.Logger.Printf("nodefs: session %x: init: %v", s.id, r.err)
 		s.end(nodefswire.RejectClosed, "init failed")
 		close(s.served)
-		unix.Close(s.rootFd)
+		s.closeRoot()
 		close(s.done)
 		return
 	}
@@ -429,7 +510,7 @@ func (s *Session) start() {
 	// Only now is no handler running, so the root fd can no longer be in
 	// use by a resolve: closing it earlier could hand its number to another
 	// open and point a resolve somewhere else.
-	unix.Close(s.rootFd)
+	s.closeRoot()
 	close(s.done)
 }
 
@@ -524,12 +605,25 @@ func (s *Session) mountOptions() *fuse.MountOptions {
 		// for close-to-open: every open drops the page cache, a read past
 		// the cached size refreshes it, and a short READ shrinks it. Pages
 		// of a file another guest keeps open are dropped by our explicit
-		// FUSE_NOTIFY_INVAL_INODE instead.
-		ExplicitDataCacheControl: true,
+		// FUSE_NOTIFY_INVAL_INODE too.
+		//
+		// Nor EXPLICIT_INVAL_DATA: without it the guest kernel drops a
+		// file's pages itself when an attribute reply changes its size.
+		// That is what keeps a reader with the file open from reading
+		// zeros: a short READ ends inside a page, which the kernel fills
+		// with zeros past the end and caches; when another writer (a
+		// peer guest, or another host's client of a shared volume, which
+		// no notification of ours covers) grows the file, the guest's
+		// next GETATTR, up to fileAttrTimeout later, brings the new
+		// size, and with that page still cached its zeros would be read
+		// as the bytes written there. Our FUSE_NOTIFY_INVAL_INODE is
+		// asynchronous and comes later or never; the kernel's own drop
+		// happens in the syscall that learns the size, before it reads.
+		//
 		// Passthrough registers backing fds with an ioctl on /dev/fuse,
 		// which a socket does not have. Writeback caching would let a
 		// guest pick O_APPEND offsets from its own cached size.
-		DisabledCapabilities: fuse.CAP_PASSTHROUGH | fuse.CAP_WRITEBACK_CACHE,
+		DisabledCapabilities: fuse.CAP_PASSTHROUGH | fuse.CAP_WRITEBACK_CACHE | fuse.CAP_AUTO_INVAL_DATA | fuse.CAP_EXPLICIT_INVAL_DATA,
 		Logger:               s.opts.Logger,
 		Debug:                s.opts.Debug,
 	}
@@ -564,6 +658,7 @@ func (s *Session) tearDown() {
 		s.filesMu.Lock()
 		files, dirs := s.files, s.dirs
 		s.files, s.dirs = nil, nil
+		s.handles.Add(-int64(len(files) + len(dirs)))
 		s.filesMu.Unlock()
 		for f := range files {
 			f.close()
@@ -630,7 +725,9 @@ func (h *Hub) ClosePeer(peer string, wait time.Duration) int {
 // file system mounted there can be unmounted. A dormant session holds its
 // root open until it expires; a root about to go away must not wait for that.
 func (h *Hub) CloseRoot(root string, wait time.Duration) int {
-	key := filepath.Clean(root)
+	h.mu.Lock()
+	key := h.canonLocked(root)
+	h.mu.Unlock()
 	return h.closeWhere(func(s *Session) bool { return s.groupKey == key }, wait)
 }
 
@@ -670,39 +767,100 @@ func (h *Hub) Sessions() int {
 	return len(h.sessions)
 }
 
-func (s *Session) addFile(f *file) bool {
+// ErrTooManySessions refuses a new session of a peer that holds
+// Config.MaxSessionsPerPeer sessions, every one of them attached.
+var ErrTooManySessions = errors.New("nodefs: the peer holds too many sessions")
+
+// makeRoomFor keeps peer under Config.MaxSessionsPerPeer before it opens a
+// new session: past it, the peer's oldest detached session (dormant or
+// waiting for its guest) ends. One still in its handshake is not taken.
+func (h *Hub) makeRoomFor(peer string) error {
+	for {
+		h.mu.Lock()
+		n := 0
+		var victim *Session
+		for _, s := range h.sessions {
+			if s.peer != peer {
+				continue
+			}
+			n++
+			if s.Attached() || time.Since(s.born) < h.cfg.HandshakeTimeout {
+				continue
+			}
+			if victim == nil || s.born.Before(victim.born) {
+				victim = s
+			}
+		}
+		h.mu.Unlock()
+		if n < h.cfg.MaxSessionsPerPeer {
+			return nil
+		}
+		if victim == nil {
+			return ErrTooManySessions
+		}
+		victim.end(nodefswire.RejectClosed, "the guest holds too many sessions") // leaves h.sessions (tearDown)
+	}
+}
+
+// addFile puts f in the session's table: 0, EIO (the session was torn down
+// while the open was in flight) or EMFILE (the peer holds
+// Config.MaxHandlesPerPeer handles).
+func (s *Session) addFile(f *file) syscall.Errno {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
 	if s.files == nil {
-		return false // torn down while the open was in flight
+		return syscall.EIO
+	}
+	if !s.takeHandle() {
+		return syscall.EMFILE
 	}
 	s.files[f] = struct{}{}
+	return 0
+}
+
+// takeHandle counts one more open handle of the peer, unless it holds as
+// many as it may.
+func (s *Session) takeHandle() bool {
+	if s.handles.Add(1) > int64(s.hub.cfg.MaxHandlesPerPeer) {
+		s.handles.Add(-1)
+		return false
+	}
 	return true
+}
+
+// handlesFull: the peer may open no more handles now.
+func (s *Session) handlesFull() bool {
+	return s.handles.Load() >= int64(s.hub.cfg.MaxHandlesPerPeer)
 }
 
 func (s *Session) removeFile(f *file) {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
-	if s.files != nil {
+	if _, ok := s.files[f]; ok {
 		delete(s.files, f)
+		s.handles.Add(-1)
 	}
 }
 
-func (s *Session) addDir(d *dirStream) bool {
+func (s *Session) addDir(d *dirStream) syscall.Errno {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
 	if s.dirs == nil {
-		return false
+		return syscall.EIO
+	}
+	if !s.takeHandle() {
+		return syscall.EMFILE
 	}
 	s.dirs[d] = struct{}{}
-	return true
+	return 0
 }
 
 func (s *Session) removeDir(d *dirStream) {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
-	if s.dirs != nil {
+	if _, ok := s.dirs[d]; ok {
 		delete(s.dirs, d)
+		s.handles.Add(-1)
 	}
 }
 

@@ -76,6 +76,7 @@ on:
       - 'infra/scripts/cleanup-legacy-volume-units.sh'
       - 'infra/test/cleanup-legacy-volume-units.test.sh'
       - 'infra/test/deploy-hosts-cas-env.test.sh'
+      - 'infra/test/deploy-hosts-sharedfs.test.sh'
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/apply-host-live-resize-env.sh'
       - 'infra/test/deploy-hosts-live-resize-env.test.sh'
@@ -89,6 +90,12 @@ on:
       - 'infra/test/ensure-host-netfilter.test.sh'
       - 'infra/scripts/ensure-direct-tcp-firewall.sh'
       - 'infra/test/ensure-direct-tcp-firewall.test.sh'
+      - 'infra/scripts/verify-host-input-firewall.sh'
+      - 'infra/scripts/verify-nic-pinned.sh'
+      - 'infra/test/verify-nic-pinned.test.sh'
+      - 'infra/scripts/verify-boot-units.sh'
+      - 'infra/test/verify-boot-units.test.sh'
+      - 'infra/test/verify-host-input-firewall.test.sh'
       - 'infra/test/deploy-hosts-secret-carrier.test.sh'
       - 'infra/scripts/promote-host-secret-carrier.sh'
       - 'infra/test/promote-host-secret-carrier.test.sh'
@@ -529,6 +536,9 @@ jobs:
           # A Production host without the fleet's host.env profile is refused before it is
           # touched (deploy-hosts.sh fleet profile gate; node-7, 2026-11-04). Dev and staging warn.
           PT_FLEET_PROFILE_GATE: ${{ (github.event_name == 'workflow_dispatch' && inputs.environment == 'Production') && 'enforce' || 'warn' }}
+          # Post-roll soak per host (deploy-hosts.sh): a kernel soft lockup or a dead agent within 300 s of
+          # the gate stops the roll at that host (node-4 locked up 3 min after its gate on 2026-11-18).
+          PT_ROLL_SOAK_S: ${{ (github.event_name == 'workflow_dispatch' && inputs.environment == 'Production') && '300' || '0' }}
           PT_CAS_CODEC: ${{ vars.PT_CAS_CODEC }}
           # Live resize headroom for new cold boots: off | root | all, and its
           # ceilings (infra/scripts/apply-host-live-resize-env.sh). Per lane.

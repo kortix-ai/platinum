@@ -30,7 +30,7 @@
 // What holds a volume back is a writer, not a mount row (writers()). A row
 // parked by a stop or archive, or lost with its host, has no device and no
 // format of its own: the next start builds the mount's policy from vol_format
-// as it is then (mounts.ts bootMounts, optionalMounts.ts, nodeReplicas.ts),
+// as it is then (mounts.ts bootMounts, optionalMounts.ts),
 // and a generation a stop kept takes it too when the start reattaches it
 // (vold reopenLocked for a closed one, Mount.SetFormat for an open one).
 // So a volume whose rows are all parked or lost converts and flips while its
@@ -82,11 +82,11 @@ import { LIVE_MOUNT_STATES } from './volumeMountState';
 export const VOL_CONVERT_OP = 'volume.gateway.convert';
 export const VOL_CONVERT_V = 1;
 /** volConvertV of a host that converts against a base commit (ConvertReq.Base). */
-export const VOL_CONVERT_BASE_V = 3;
+const VOL_CONVERT_BASE_V = 3;
 /** Rounds of convert-then-flip a volume written meanwhile gets. */
 export const MAX_ROUNDS = 3;
 
-export type ConvertOpts = {
+type ConvertOpts = {
   hostId?: string | null;
   /** Only verify the recipes that exist; flips nothing. */
   verifyOnly?: boolean;
@@ -109,8 +109,8 @@ export type ConvertOpts = {
   maxDeltaBlocks?: number;
 };
 
-export type ConvertRefusal = { error: string; code: string; status: 404 | 409 | 503 };
-export type ConvertStarted =
+type ConvertRefusal = { error: string; code: string; status: 404 | 409 | 503 };
+type ConvertStarted =
   | { ok: true; state: 'converted'; volFormat: number }
   | { ok: true; state: 'flipped'; volFormat: number; commitId: string }
   | { ok: true; state: 'queued' | 'running'; commandId: string; hostId: string; commitId: string }
@@ -128,9 +128,8 @@ const refuse = (status: ConvertRefusal['status'], code: string, error: string): 
 const writer = (m: string) => `(${m}.unmounted_at IS NULL AND NOT ${m}.read_only AND (${m}.state IN (${LIVE_MOUNT_STATES.map((x) => `'${x}'`).join(', ')})
   OR (${m}.state = 'lost' AND EXISTS (SELECT 1 FROM sandboxes ws WHERE ws.id = ${m}.sandbox_id AND ws.state = 'running' AND ws.deleted_at IS NULL))))`;
 
-/** SQL counting what holds the flip of volume `vol` (a column) back: writers and open node replicas. */
-export const writersSql = (vol: string) => sql.raw(`((SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')})
-    + (SELECT count(*) FROM volume_node_replicas wr WHERE wr.volume_id = ${vol} AND wr.closed_at IS NULL))`);
+/** SQL counting what holds the flip of volume `vol` (a column) back: writers. */
+export const writersSql = (vol: string) => sql.raw(`(SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')})`);
 
 export const VOL_FORMAT_OP = 'volume.format';
 /** volConvertV of a host that also runs volume.format. */
@@ -145,9 +144,8 @@ const liveWriter = (m: string) => `(${writer(m)} AND ${m}.state = 'mounted' AND 
   AND EXISTS (SELECT 1 FROM hosts h WHERE h.id = ${m}.host_id AND COALESCE((h.metadata->>'volConvertV')::int, 0) >= ${VOL_FORMAT_V}))`;
 const liveWriterSql = (m: string) => sql.raw(liveWriter(m));
 
-/** SQL counting what holds the flip of volume `vol` back when live writers are moved: other writers and node replicas. */
-const blockingSql = (vol: string) => sql.raw(`((SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')} AND NOT ${liveWriter('wm')})
-    + (SELECT count(*) FROM volume_node_replicas wr WHERE wr.volume_id = ${vol} AND wr.closed_at IS NULL))`);
+/** SQL counting what holds the flip of volume `vol` back when live writers are moved: the other writers. */
+export const blockingSql = (vol: string) => sql.raw(`(SELECT count(*) FROM volume_mounts wm WHERE wm.volume_id = ${vol} AND ${writer('wm')} AND NOT ${liveWriter('wm')})`);
 
 /** What holds one volume: writers the flip waits for (blocking: writersSql less the live ones), and live writers it moves. */
 async function writers(volumeId: string): Promise<{ blocking: number; live: number }> {
@@ -210,7 +208,7 @@ export async function liveWriterMoves(volumeId: string): Promise<{ live: number;
  * cordoned, on the volume's object store, reading and writing chunked blocks
  * and advertising volConvertV. The volume's own gateway host first.
  */
-export async function pickConvertHost(vol: Pick<VolumeRecord, 'storageConfigFingerprint' | 'gatewayHostId'>, only: string | null = null, minConvertV = VOL_CONVERT_V): Promise<string | null> {
+async function pickConvertHost(vol: Pick<VolumeRecord, 'storageConfigFingerprint' | 'gatewayHostId'>, only: string | null = null, minConvertV = VOL_CONVERT_V): Promise<string | null> {
   const dcs = myDatacenters();
   const rows = await db.execute(sql`
     SELECT h.id FROM hosts h
@@ -490,7 +488,7 @@ export const ROOT_PRECONVERT_KEY = 'rootPreconvert';
  * while the start goes on), and under the reconciler's START_CLAIM_GRACE_MS
  * (90 s), which the hold's end re-stamps.
  */
-export const HOLD_MS = 45_000;
+const HOLD_MS = 45_000;
 const SETTLE_MS = 15_000;
 const JOIN_PASS_MS = 10_000;
 /** Batches of a held start's delta at once: its blocks are scattered, one or two per 1 GiB window. */
@@ -504,9 +502,9 @@ const HELD_REQUEST_MS = 55_000;
 /** What is left of a held request's time for its own wait after the hold. */
 export const heldWaitMs = (since: number, now = Date.now()): number => Math.max(0, HELD_REQUEST_MS - (now - since));
 /** The largest delta a held start converts, in 1 MiB blocks: about 25 s at 60 MiB/s. A root disk 15 min behind is a few hundred. */
-export const HOLD_MAX_DELTA_BLOCKS = 1536;
+const HOLD_MAX_DELTA_BLOCKS = 1536;
 /** A verified pass this old no longer stands for the volume: the sweep keeps its packs for PRECONVERT_KEEP_DAYS. */
-export const PRECONVERT_BASE_MAX_DAYS = 7;
+const PRECONVERT_BASE_MAX_DAYS = 7;
 export const PRECONVERT_KEEP_DAYS = 14;
 
 /** A host_commands row (alias `h`) whose conversion finished, verified the commit it was given, and was not aborted. */
@@ -545,7 +543,7 @@ export async function preconvertRoot(vol: VolumeRecord, opts: Pick<ConvertOpts, 
   return startConversion(vol, { hostId: opts.hostId, batchBlocks: opts.batchBlocks, parallel: opts.parallel, allowRoot: true, noFlip: true, ...(base ? { base } : {}) });
 }
 
-export type HoldOutcome = 'flipped' | 'format1' | 'not_root' | 'not_settled' | 'pass_running' | 'no_base' | 'no_host' | 'refused' | 'too_large' | 'failed' | 'timeout' | 'error';
+type HoldOutcome = 'flipped' | 'format1' | 'not_root' | 'not_settled' | 'pass_running' | 'no_base' | 'no_host' | 'refused' | 'too_large' | 'failed' | 'timeout' | 'error';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const openConvert = async (volumeId: string) => (await db.execute(sql`

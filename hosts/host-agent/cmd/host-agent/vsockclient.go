@@ -116,29 +116,6 @@ const (
 	guestProbeReplyMax = 64 << 10
 )
 
-// guestFreeTempSpace asks the in-VM agent to run its safe-cleanup sweep.
-// Invoked by the reconciler-side self-heal trigger when in-VM disk usage
-// crosses critical. 30 s ceiling — the cleanup is mostly Remove() calls but
-// large bun-pty piles can take a few seconds.
-func guestFreeTempSpace(sandboxID string) (int64, error) {
-	conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Close()
-	if err := writeJSON(conn, guestReq{Op: "free_temp_space"}); err != nil {
-		return 0, err
-	}
-	var r guestResp
-	if err := readJSON(conn, &r, 30*time.Second); err != nil {
-		return 0, err
-	}
-	if !r.OK {
-		return 0, fmt.Errorf("free_temp_space: %s", r.Error)
-	}
-	return r.FreedBytes, nil
-}
-
 // dialGuestVsock dials the in-VM agent via Cloud Hypervisor's vsock unix
 // socket using the CONNECT <port>\n handshake. Replaces the prior TCP path
 // that left invm-agent reachable from anything on the L2 bridge.
