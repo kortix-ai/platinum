@@ -194,3 +194,53 @@ def runners_dashboard_reads(ctx):
     ctx.metric("runners_configured", True)
     ctx.metric("runner_jobs_24h", sum(o["jobs"].values()))
     ctx.metric("runner_minutes_7d", t["minutes"])
+
+
+# Why a job's log may not be there, each with its status: any other answer is a fault.
+LOG_REASONS = {"log_unavailable": 404, "log_expired": 410, "repo_not_linked": 409, "log_not_ready": 409}
+
+
+@check("runners.job_logs", "meta", kind="correctness", cost="light")
+def runners_job_logs(ctx):
+    """GET /v1/runners/jobs/:id/logs, as the Logs page and the run drawer read it: a malformed id is a
+    400, a job the org does not hold is a 404 not_found, and the org's newest finished job answers its
+    log (text, bytes, truncated) or one of the named reasons GitHub has none. ?format=text is the
+    same log."""
+    code, b, _ = ctx.req("GET", "/v1/runners/jobs/abc/logs", retry_503=False)
+    if code == 503 and isinstance(b, dict) and b.get("code") == "runners_unconfigured":
+        ctx.metric("runners_configured", False)
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 400 or not isinstance(b, dict) or b.get("code") != "bad_request":
+        raise Fail(f"GET /v1/runners/jobs/abc/logs -> {code}: want 400 bad_request, got {str(b)[:200]}")
+    code, b, _ = ctx.req("GET", "/v1/runners/jobs/9007199254740990/logs", retry_503=False)
+    if code != 404 or not isinstance(b, dict) or b.get("code") != "not_found":
+        raise Fail(f"a job the org does not hold -> {code}: want 404 not_found, got {str(b)[:200]}")
+    ctx.metric("runners_configured", True)
+    code, j, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=7d&limit=50", retry_503=False)
+    if code != 200 or not isinstance(j, dict) or not isinstance(j.get("rows"), list):
+        raise Fail(f"GET /v1/runners/runs?view=jobs -> {code}: {str(j)[:200]}")
+    done = [r for r in j["rows"] if r.get("kind") == "job" and r.get("status") == "completed"]
+    if not done:
+        ctx.metric("runner_job_log_read", False)
+        ctx.note("no finished runner job in the last 7 days: asserted the id and not-found contract only")
+        return
+    job = done[0]
+    code, b, _ = ctx.req("GET", f"/v1/runners/jobs/{job['id']}/logs", retry_503=False)
+    if code != 200:
+        reason = b.get("code") if isinstance(b, dict) else None
+        if LOG_REASONS.get(reason) != code:
+            raise Fail(f"job {job['id']}'s log -> {code} {str(b)[:200]}: want 200 or one of {LOG_REASONS}")
+        ctx.metric("runner_job_log_read", False)
+        ctx.note(f"job {job['id']} has no log on GitHub: {reason}")
+        return
+    if not isinstance(b, dict) or b.get("job_id") != job["id"] or not isinstance(b.get("text"), str):
+        raise Fail(f"job {job['id']}'s log: want job_id and text, got {str(b)[:200]}")
+    if not isinstance(b.get("truncated"), bool) or not isinstance(b.get("bytes"), int) or b["bytes"] < len(b["text"].encode()) - 4:
+        raise Fail(f"job {job['id']}'s log: bytes {b.get('bytes')}, truncated {b.get('truncated')}, for {len(b['text'])} characters")
+    tc, tb, _ = ctx.req("GET", f"/v1/runners/jobs/{job['id']}/logs?format=text", retry_503=False, raw=True)
+    text = tb.decode("utf-8", "replace") if isinstance(tb, (bytes, bytearray)) else tb
+    if tc != 200 or text != b["text"]:
+        raise Fail(f"job {job['id']}'s log as text -> {tc}: not the log the JSON answer carries")
+    ctx.metric("runner_job_log_read", True)
+    ctx.metric("runner_job_log_bytes", b["bytes"])

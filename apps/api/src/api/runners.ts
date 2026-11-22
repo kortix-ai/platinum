@@ -10,6 +10,7 @@ import type { AuthCtx } from '../auth';
 import { runnerAppConfigured } from '../runners/github';
 import { cached, listRuns, parseFilters, runDetail, runsFacets, runsSummary } from '../runners/history';
 import { isRange, overview, performance, usage } from '../runners/insights';
+import { jobLog } from '../runners/logs';
 import {
   RunnerError, completeInstall, labelCatalog, listInstallations, listRepos, listSpawnFailures, listVms, setRepoEnabled,
   startInstall, syncRepos,
@@ -97,6 +98,24 @@ export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!Number.isSafeInteger(id) || id <= 0) return c.json({ error: 'the run id is a positive integer', code: 'bad_request' }, 400);
     const d = await runDetail(c.get('auth'), id);
     return d ? c.json(d) : c.json({ error: 'run not found', code: 'not_found' }, 404);
+  })
+
+  // One job's log, read from GitHub on demand (runners/logs.ts). ?format=text answers the bare log.
+  .get('/jobs/:id/logs', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isSafeInteger(id) || id <= 0) return c.json({ error: 'the job id is a positive integer', code: 'bad_request' }, 400);
+    if (c.req.query('format') !== 'text') return answer(c, () => jobLog(c.get('auth'), id));
+    try {
+      const log = await jobLog(c.get('auth'), id);
+      return c.body(log.text, 200, {
+        'content-type': 'text/plain; charset=utf-8',
+        'content-disposition': `inline; filename="job-${log.job_id}.log"`,
+        ...(log.truncated ? { 'x-log-truncated': 'true' } : {}),
+      });
+    } catch (e) {
+      if (e instanceof RunnerError) return c.json({ error: e.message, code: e.code }, e.status as any);
+      throw e;
+    }
   })
 
   .get('/performance', async (c) => {

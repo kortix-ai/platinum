@@ -6,11 +6,11 @@
 // ── Runners: GitHub Actions jobs on Platinum runner VMs ─────────────────────
 // Reads /v1/runners: run history (list, summary, facets, one run), the
 // controller's runner VMs and spawn failures, the label catalog with 7-day
-// use, the org's repositories, and performance. Shown when the deployment has
-// a runner GitHub App (me.features.runnersEnabled).
+// use, the org's repositories, performance, and a finished job's log. Shown
+// when the deployment has a runner GitHub App (me.features.runnersEnabled).
 //
-// Only pages with a backend are here. Logs, usage and billing, tests,
-// rightsizing, cache and sticky disks come with their own endpoints.
+// Only pages with a backend are here. Tests, rightsizing, cache and sticky
+// disks come with their own endpoints.
 //
 // GitHub's install redirect lands back on the dashboard with installation_id,
 // code, state and setup_action in the query string; the tab relays them to
@@ -156,10 +156,10 @@ const unconfigured = (e) => e?.status === 503 && e?.body?.code === 'runners_unco
 
 const NAV = [
   [null, [['start', 'Get started', 'flag'], ['overview', 'Overview', 'overview']]],
-  ['Activity', [['runs', 'Runs', 'rows'], ['live', 'Live', 'activity'], ['performance', 'Performance', 'gauge']]],
+  ['Activity', [['runs', 'Runs', 'rows'], ['logs', 'Logs', 'logs'], ['live', 'Live', 'activity'], ['performance', 'Performance', 'gauge']]],
   ['Setup', [['repositories', 'Repositories', 'repo'], ['machines', 'Machines', 'cpu'], ['migrate', 'Migrate', 'migrate']]],
   ['Billing', [['usage', 'Usage', 'receipt']]],
-  ['Coming next', [['logs', 'Logs', 'logs', 'soon'], ['cache', 'Cache', 'database', 'soon']]],
+  ['Coming next', [['cache', 'Cache', 'database', 'soon']]],
 ];
 const SECTION_KEYS = NAV.flatMap(([, items]) => items.map(([k]) => k));
 
@@ -287,7 +287,7 @@ const TITLES = {
   runs: ['Runs'], live: ['Live', 'One fresh VM per job, deleted when the job ends.'], performance: ['Performance'],
   repositories: ['Repositories'], machines: ['Machines', 'Every machine a job can ask for in runs-on.'],
   migrate: ['Migrate', 'Change one line per job. Paste a workflow to convert it.'], usage: ['Usage', 'Job time on Platinum over the last 7 days, and what the same minutes cost on GitHub-hosted runners.'],
-  logs: ['Logs'], cache: ['Cache'],
+  logs: ['Logs', 'Each finished job\'s log, read from GitHub when you open it.'], cache: ['Cache'],
 };
 
 export function RunnersTab({ api, me, ui }) {
@@ -301,7 +301,7 @@ export function RunnersTab({ api, me, ui }) {
   if (!page) return h('div', null, h('style', null, CSS), h(Table, { heads: [['']] }, ui.SkelRows([{ w: 200 }, { w: 80 }], 4)));
   const [title, sub] = TITLES[page] || [page];
   return h('div', { key: page, className: 'rn-fade' },
-    h('style', null, CSS + START_CSS + MORE_CSS),
+    h('style', null, CSS + START_CSS + MORE_CSS + LOG_CSS),
     page !== 'start' && h('div', { className: 'rn-head' }, h('h1', null, title), sub && h('p', null, sub)),
     page === 'start' && h(StartPage, props),
     page === 'overview' && h(OverviewPage, props),
@@ -312,7 +312,8 @@ export function RunnersTab({ api, me, ui }) {
     page === 'performance' && h(PerformancePage, props),
     page === 'migrate' && h(MigratePage, props),
     page === 'usage' && h(UsagePage, props),
-    ['logs', 'cache'].includes(page) && h(SoonPage, { ui, page }),
+    page === 'logs' && h(LogsPage, props),
+    page === 'cache' && h(SoonPage, { ui, page }),
   );
 }
 
@@ -326,7 +327,6 @@ const rackArt = (ui, maxH = 118) => {
 
 function SoonPage({ ui, page }) {
   const what = {
-    logs: ['Job logs are next', 'Every step of every job, streamed live while it runs.', ui.EaArt?.layers?.()],
     cache: ['A cache next to your runners is next', 'actions/cache and Docker layers restored over the local network, so a warm job skips the download.', rackArt(ui)],
   }[page];
   return h('div', { className: 'frame py-14' }, h(ui.EmptyState, { art: what[2], title: what[0], hint: what[1] }));
@@ -595,7 +595,10 @@ function RunDrawer({ api, ui, runId, onClose }) {
   const r = d.data?.run;
   const title = r ? r.workflow : d.data?.workflow || 'Run';
   const longest = Math.max(1, ...(d.data?.jobs || []).map((j) => j.timeline.reduce((a, s) => a + s.ms, 0)));
-  return h(ui.Drawer, { title, subtitle: r?.title || d.data?.repo, onClose, width: '640px' },
+  // The log shown under the jobs: the one picked, else the first failed job's.
+  const [picked, setPicked] = useState(null);
+  const logJob = (d.data?.jobs || []).find((j) => j.id === picked) || (picked == null ? (d.data?.jobs || []).find((j) => j.state === 'fail') : null);
+  return h(ui.Drawer, { title, subtitle: r?.title || d.data?.repo, onClose, width: '760px' },
     d.err ? h(Failed, { err: d.err }) : !d.data ? h('div', { className: 'rn-hint' }, 'loading…') : h('div', { className: 'rn-page' },
       h('dl', { className: 'rn-kv' },
         h('dt', null, 'Repository'), h('dd', null, d.data.repo),
@@ -610,12 +613,18 @@ function RunDrawer({ api, ui, runId, onClose }) {
       ),
       h('div', { className: 'rn-h2' }, 'Jobs on Platinum'),
       h(Table, { heads: [[''], ['Job'], ['Machine', 'rn-hide-sm'], ['Queue', 'text-right'], ['Duration', 'text-right']] },
-        d.data.jobs.map((j) => h('tr', { key: j.id },
+        d.data.jobs.map((j) => h('tr', {
+          key: j.id, className: 'cursor-pointer' + (logJob?.id === j.id ? ' bg-zinc-900' : ''), title: 'Show this job\'s log',
+          onClick: () => setPicked(logJob?.id === j.id ? -1 : j.id),
+        },
           td('', Glyph(j.state)),
           td('rn-grow', h('span', { className: 'text-zinc-200', title: j.waiting || undefined }, j.name)),
           td('rn-hide-sm rn-dim', j.machine || j.label),
           td('rn-n rn-dim', dur(j.queue_ms)), td('rn-n', dur(j.duration_ms))))),
       d.data.jobs.some((j) => j.waiting) && h('div', { className: 'rn-hint' }, d.data.jobs.find((j) => j.waiting).waiting),
+      logJob && h(React.Fragment, null,
+        h('div', { className: 'rn-h2' }, `Log · ${logJob.name}`),
+        h(JobLog, { key: logJob.id, api, ui, job: logJob })),
       d.data.jobs.some((j) => j.timeline.length) && h(React.Fragment, null,
         h('div', { className: 'rn-row' }, h('div', { className: 'rn-h2' }, 'Timeline'),
           h('div', { className: 'rn-legend rn-push' }, ...Object.entries(SEG).map(([k, [n, c]]) => h('span', { key: k }, h('i', { className: c }), n)))),
@@ -627,6 +636,144 @@ function RunDrawer({ api, ui, runId, onClose }) {
             h('span', { className: 'rn-n text-[12px] text-zinc-500' }, dur(j.timeline.reduce((a, s) => a + s.ms, 0))))),
         )),
     ));
+}
+
+// ── job logs ───────────────────────────────────────────────────────────────
+//
+// GET /v1/runners/jobs/:id/logs reads a finished job's log from GitHub. The log
+// has no step markers: a step starts at `##[group]Run <what>`, `Post job
+// cleanup.` or `Cleaning up orphan processes` ("Complete job"), and everything
+// before the first is "Set up job". Other ##[group]/##[endgroup] pairs fold
+// inside a step; ##[error], ##[warning] and ##[notice] lines are coloured.
+
+const LOG_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?/;
+// CSI sequences (colours, cursor moves) and OSC sequences (titles, links).
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const LOG_KIND = [['##[error]', 'error'], ['##[warning]', 'warning'], ['##[notice]', 'notice'], ['##[debug]', 'debug'], ['##[group]', 'group'], ['[command]', 'command']];
+
+/** A job log as steps of numbered lines: timestamps and colour codes off, each line with its kind. */
+export function parseJobLog(text) {
+  const steps = [];
+  const body = String(text || '').replace(/^﻿/, '').split(/\r?\n/);
+  if (body.length && body[body.length - 1] === '') body.pop();
+  body.forEach((raw, i) => {
+    let t = raw.replace(LOG_TS, '').replace(ANSI, '');
+    const run = /^##\[group\](Run .*)$/.exec(t);
+    const starts = run ? run[1].slice(0, 200) : t === 'Post job cleanup.' ? 'Post job cleanup' : t.startsWith('Cleaning up orphan processes') ? 'Complete job' : null;
+    let cur = steps[steps.length - 1];
+    if (!cur || (starts && cur.lines.length)) { cur = { name: starts || 'Set up job', failed: false, lines: [] }; steps.push(cur); }
+    if (t.startsWith('##[endgroup]')) return;
+    let kind = '';
+    for (const [p, k] of LOG_KIND) if (t.startsWith(p)) { kind = k; t = t.slice(p.length); break; }
+    if (kind === 'error') cur.failed = true;
+    cur.lines.push({ n: i + 1, text: t, kind });
+  });
+  return steps;
+}
+
+const LOG_CSS = `
+.rn-log { border: 1px solid var(--color-zinc-800); font: 400 12px/1.55 var(--font-mono); min-width: 0; }
+.rn-log-step > summary { display: flex; gap: 8px; align-items: center; padding: 6px 10px; cursor: pointer; color: var(--color-zinc-300); border-top: 1px solid var(--color-zinc-900); list-style: none; }
+.rn-log-step:first-child > summary { border-top: 0; }
+.rn-log-step > summary::-webkit-details-marker { display: none; }
+.rn-log-step > summary::before { content: '›'; width: 10px; color: var(--color-zinc-500); transition: transform .12s; }
+.rn-log-step[open] > summary::before { transform: rotate(90deg); }
+.rn-log-step.failed > summary { color: var(--color-red-300); }
+.rn-log-lines { max-height: 520px; overflow: auto; padding: 4px 0 8px; }
+.rn-log-l { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 10px; padding: 0 10px; color: var(--color-zinc-300); }
+.rn-log-l .n { text-align: right; color: var(--color-zinc-600); user-select: none; }
+.rn-log-l .t { white-space: pre-wrap; overflow-wrap: anywhere; }
+.rn-log-l.error { color: var(--color-red-300); background: color-mix(in srgb, var(--color-red-500) 8%, transparent); }
+.rn-log-l.warning { color: var(--color-amber-300); }
+.rn-log-l.notice, .rn-log-l.command { color: var(--color-sky-300); }
+.rn-log-l.debug { color: var(--color-zinc-500); }
+.rn-log-l.group { color: var(--color-zinc-100); font-weight: 500; }
+`;
+
+// Rendered lines per open step; a longer step shows its tail (where a failure prints) behind a button.
+const STEP_LINES = 3000;
+
+/** One job's log, folded by step: failed steps open, a find box, download and GitHub links. */
+function JobLog({ api, ui, job }) {
+  const done = job.state !== 'running' && job.state !== 'queued';
+  const d = useGet(api, done ? `/v1/runners/jobs/${job.id}/logs` : null);
+  const steps = useMemo(() => (d.data ? parseJobLog(d.data.text) : []), [d.data]);
+  const [open, setOpen] = useState(null);
+  const [q, setQ] = useState('');
+  const [full, setFull] = useState({});
+  if (!done) return h('div', { className: 'rn-hint' }, 'GitHub publishes the log when the job finishes.');
+  if (d.err) return h('div', { className: 'frame text-[13px] px-3 py-2 text-zinc-400' }, d.err.body?.error || d.err.message);
+  if (!d.data) return h('div', { className: 'rn-hint' }, 'Reading the log from GitHub…');
+  const opened = open ?? new Set(steps.flatMap((s, i) => (s.failed ? [i] : [])));
+  const toggle = (i, on) => setOpen(() => { const n = new Set(opened); on ? n.add(i) : n.delete(i); return n; });
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([d.data.text], { type: 'text/plain' }));
+    const a = Object.assign(document.createElement('a'), { href: url, download: `job-${job.id}.log` });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const line = (l) => h('div', { key: l.n, className: `rn-log-l ${l.kind}` }, h('span', { className: 'n' }, l.n), h('span', { className: 't' }, l.text));
+  const needle = q.trim().toLowerCase();
+  const hits = needle ? steps.flatMap((s) => s.lines.filter((l) => l.text.toLowerCase().includes(needle))) : null;
+  return h('div', { className: 'flex flex-col gap-2' },
+    h('div', { className: 'rn-row' },
+      h(ui.SearchInput, { value: q, onChange: setQ, placeholder: 'Find in the log', className: 'flex-1 min-w-[160px]' }),
+      h('button', { type: 'button', className: 'btn-secondary', onClick: download }, 'Download'),
+      (d.data.html_url || job.html_url) && h('a', { href: d.data.html_url || job.html_url, target: '_blank', rel: 'noopener noreferrer', className: 'link text-[12.5px]' }, 'Open on GitHub'),
+    ),
+    d.data.truncated && h('div', { className: 'rn-hint' }, `Showing the first ${(d.data.bytes / 1048576).toFixed(0)} MB of the log. Download it from GitHub for the rest.`),
+    h('div', { className: 'rn-log' },
+      hits ? h('div', { className: 'rn-log-lines' },
+        hits.length ? hits.slice(0, 500).map(line) : h('div', { className: 'rn-log-l' }, h('span'), h('span', { className: 't rn-dim' }, 'No line matches.')),
+        hits.length > 500 && h('div', { className: 'rn-log-l' }, h('span'), h('span', { className: 't rn-dim' }, `${num(hits.length - 500)} more matches`)))
+      : steps.length === 0 ? h('div', { className: 'rn-log-l' }, h('span'), h('span', { className: 't rn-dim' }, 'The log is empty.'))
+      : steps.map((s, i) => {
+          const isOpen = opened.has(i);
+          const cut = !full[i] && s.lines.length > STEP_LINES;
+          return h('details', { key: i, open: isOpen, className: 'rn-log-step' + (s.failed ? ' failed' : ''), onToggle: (e) => e.currentTarget.open !== isOpen && toggle(i, e.currentTarget.open) },
+            h('summary', null, h('span', { className: 'rn-grow' }, s.name), h('span', { className: 'rn-dim tabular-nums' }, num(s.lines.length))),
+            isOpen && h('div', { className: 'rn-log-lines' },
+              cut && h('button', { type: 'button', className: 'link text-[12px] px-[76px] py-1', onClick: () => setFull((f) => ({ ...f, [i]: true })) },
+                `Show the ${num(s.lines.length - STEP_LINES)} earlier lines`),
+              (cut ? s.lines.slice(-STEP_LINES) : s.lines).map(line)));
+        }),
+    ));
+}
+
+const LOG_FILTERS = [{ key: 'fail', label: 'Failed' }, { key: '', label: 'All' }];
+
+/** Recent finished jobs; one opens with its log. */
+function LogsPage({ api, ui }) {
+  const [status, setStatus] = useState('fail');
+  const [range, setRange] = useState('1d');
+  const [open, setOpen] = useState(null);
+  const p = new URLSearchParams({ view: 'jobs', range, limit: '50' });
+  if (status) p.set('status', status);
+  const list = useGet(api, `/v1/runners/runs?${p}`);
+  if (unconfigured(list.err)) return h(NotSetUp, { ui });
+  const rows = (list.data?.rows || []).filter((r) => r.kind === 'job');
+  return h('div', { className: 'rn-page' },
+    h('div', { className: 'rn-row' },
+      h(ui.Segmented, { ariaLabel: 'Jobs', value: status, onChange: setStatus, options: LOG_FILTERS }),
+      h('span', { className: 'rn-hint rn-hide-sm' }, 'Read from GitHub when opened, for as long as GitHub keeps them.'),
+      h('div', { className: 'rn-push' }, h(ui.Segmented, { ariaLabel: 'Range', value: range, onChange: setRange, options: RANGES.map((r) => ({ key: r, label: r })) })),
+    ),
+    list.err ? h(Failed, { err: list.err })
+      : !list.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 14 }, { w: 260 }, { w: 60 }, { w: 50, num: true }], 6))
+      : rows.length === 0 ? h('div', { className: 'frame py-10' }, h(ui.EmptyState, {
+          art: ui.EaArt?.layers?.(),
+          title: status === 'fail' ? 'No failed jobs' : 'No jobs',
+          hint: status === 'fail' ? 'Nothing failed in this time range. Show all jobs, or widen it.' : 'Nothing ran in this time range: widen it.',
+        }))
+      : h(Table, { heads: [[''], ['Job'], ['Repository'], ['Branch', 'rn-hide-sm'], ['Finished', 'text-right rn-hide-sm'], ['Duration', 'text-right']] },
+          rows.map((r) => h('tr', { key: r.id, className: 'cursor-pointer', onClick: () => setOpen(r) },
+            td('', Glyph(r.state)),
+            td('rn-grow', r.workflow && h('span', { className: 'rn-dim' }, r.workflow + ' › '), h('span', { className: 'text-zinc-200' }, r.name)),
+            td('', Tag(short(r.repo))), td('rn-hide-sm', r.branch ? Tag(r.branch) : '—'),
+            td('rn-n rn-dim rn-hide-sm', ago(r.completed_at || r.created_at)), td('rn-n', dur(r.duration_ms))))),
+    open && h(ui.Drawer, { title: open.name, subtitle: `${open.repo}${open.workflow ? ` · ${open.workflow}` : ''}`, onClose: () => setOpen(null), width: '880px' },
+      h(JobLog, { api, ui, job: open })),
+  );
 }
 
 // ── charts (drawn at the container's width, so text never scales) ──────────
