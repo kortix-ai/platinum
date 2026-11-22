@@ -5536,6 +5536,7 @@ export interface operations {
                 path: string;
                 overwrite?: boolean;
                 mode?: string;
+                mtime_ms?: number;
             };
             header?: {
                 /** @description Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written. */

@@ -8659,6 +8659,16 @@
             }
           },
           {
+            "name": "mtime_ms",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Shared volumes: the file's modification time, unix milliseconds (default now)."
+            }
+          },
+          {
             "name": "If-Match",
             "in": "header",
             "required": false,
