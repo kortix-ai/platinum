@@ -588,12 +588,17 @@ export const volumesRoute = new Hono<Env>()
     // A shared volume's counters from the metadata service, as they are now;
     // the row's (recorded every minute, vol/sharedfsMeter.ts) when it cannot answer.
     let logical = Number(vol.logicalBytes), files = Number(vol.fileCount), storedNow = stored;
+    // A shared volume's head stamp: it moves with every write, so a caller
+    // compares it to see whether anything changed (null: never written, or
+    // the service did not answer).
+    let headStamp: string | null = null;
     if (isSharedfs(vol)) {
       const m = await sfsMeter(vol.id).catch(() => null);
-      if (m) { logical = Number(m.bytes); files = Number(m.files); storedNow = m.stored_exact ? Number(m.stored) : Math.max(stored, Number(m.bytes)); }
+      if (m) { logical = Number(m.bytes); files = Number(m.files); storedNow = m.stored_exact ? Number(m.stored) : Math.max(stored, Number(m.bytes)); headStamp = m.head ?? null; }
     }
     return c.json({
       ...serializeVolume(vol, counts.get(vol.id) ?? 0),
+      ...(isSharedfs(vol) ? { head_stamp: headStamp } : {}),
       ...dur,
       // The connected bucket, without its keys; null when none is.
       source,

@@ -186,6 +186,15 @@ t('a converted drive lists its block history after its shared commits, pages acr
   // a shared commit's look-up names the drive's head as the oldest one's parent
   expect((await (await a.request(`/v1/volumes/${vol.id}/commits/${ids[1]}`)).json() as any).parent_id).toBe(blk[2]);
 
+  // GET /v1/volumes/:v names the head stamp, which moves with each write
+  const g1 = await (await a.request(`/v1/volumes/${vol.id}`)).json() as any;
+  expect(g1.head_stamp).toMatch(/^[0-9a-f]{20}$/);
+  expect(g1.head_stamp).toBe(ids[0]);
+  await put(a, vol.id, '/moved.txt', 'x');
+  const g2 = await (await a.request(`/v1/volumes/${vol.id}`)).json() as any;
+  expect(g2.head_stamp > g1.head_stamp).toBe(true);
+  expect((await a.request(`/v1/volumes/${vol.id}/files?path=/moved.txt`, { method: 'DELETE' })).status).toBe(200);
+
   // the shared commits read as before
   expect(await (await a.request(`/v1/volumes/${vol.id}/files/content?path=/a.txt&at=${ids[1]}`)).text()).toBe('one');
   expect(await (await a.request(`/v1/volumes/${vol.id}/files/content?path=/a.txt&at=${ids[0]}`)).text()).toBe('two');
