@@ -260,3 +260,68 @@ def runners_job_logs(ctx):
         raise Fail(f"job {job['id']}'s log as text -> {tc}: not the log the JSON answer carries")
     ctx.metric("runner_job_log_read", True)
     ctx.metric("runner_job_log_bytes", b["bytes"])
+
+
+@check("admin.runners_view", "admin", kind="correctness", cost="light")
+def admin_runners_view(ctx):
+    """The operator view of Runners (/internal/admin/runners/*): refused to an org key; with an
+    admin token, live.json, orgs.json and abuse.json answer with their shapes, a bad range is a
+    400, and the actions refuse what they cannot do (an unknown VM 404, a bad job id 400, a bad
+    review 400, an unknown flag 404) without changing anything. Read-only everywhere, prod included."""
+    import gutil as g
+    from checks_card_links import _req
+    from core import Skip
+
+    for path in ("/internal/admin/runners/live.json", "/internal/admin/runners/orgs.json",
+                 "/internal/admin/runners/abuse.json"):
+        status, _, _ = _req(ctx, "GET", path, token=ctx.t.key)
+        if status not in (401, 403):
+            raise Fail(f"an org key on GET {path} -> {status}, wanted 401/403")
+    try:
+        admin = g.admin_token(ctx)
+    except Skip:
+        raise Skip("no admin token for this target: only the org-key refusals ran")
+
+    status, live, ms = _req(ctx, "GET", "/internal/admin/runners/live.json", token=admin)
+    if status != 200 or not isinstance(live, dict):
+        raise Fail(f"GET live.json -> {status}: {str(live)[:200]}")
+    for k in ("health", "vms", "queue", "failures", "failure_reasons"):
+        if k not in live:
+            raise Fail(f"live.json lacks {k}: {sorted(live)}")
+    h = live["health"]
+    if not 0 <= h.get("spawn_failure_rate", -1) <= 1 or not isinstance(h.get("webhooks"), dict):
+        raise Fail(f"live.json health {h!r}")
+    for v in live["vms"]["live"]:
+        if v.get("state") not in VM_STATES - {"done", "failed"}:
+            raise Fail(f"a live VM in state {v.get('state')!r}")
+    if sum(c["n"] for c in live["vms"]["by_state"]) != len(live["vms"]["live"]):
+        raise Fail("live.json by_state does not add up to the live VMs")
+    ctx.metric("admin_runners_live_ms", round(ms, 1))
+    ctx.metric("runner_vms_live", len(live["vms"]["live"]))
+    ctx.metric("runner_jobs_queued", len(live["queue"]))
+
+    status, _, _ = _req(ctx, "GET", "/internal/admin/runners/orgs.json?range=2y", token=admin)
+    if status != 400:
+        raise Fail(f"orgs.json?range=2y -> {status}, wanted 400")
+    status, orgs, _ = _req(ctx, "GET", "/internal/admin/runners/orgs.json?range=7d", token=admin)
+    if status != 200 or not isinstance(orgs, dict) or orgs.get("range") != "7d" or not isinstance(orgs.get("orgs"), list):
+        raise Fail(f"GET orgs.json -> {status}: {str(orgs)[:200]}")
+    for o in orgs["orgs"]:
+        # Every runner label has 2 vCPU or more.
+        if o["repos_enabled"] > o["repos"] or o["job_minutes"] < 0 or o["vcpu_minutes"] + 0.05 < o["job_minutes"] * 2:
+            raise Fail(f"orgs.json row does not add up: {o}")
+
+    status, ab, _ = _req(ctx, "GET", "/internal/admin/runners/abuse.json", token=admin)
+    if status != 200 or not isinstance(ab, dict) or not isinstance(ab.get("flags"), list) or not isinstance(ab.get("fork_refusals"), list):
+        raise Fail(f"GET abuse.json -> {status}: {str(ab)[:200]}")
+    ctx.metric("runner_abuse_flags_open", sum(1 for f in ab["flags"] if f.get("reviewed_at") is None))
+
+    for method, path, body, want in (
+        ("POST", "/internal/admin/runners/vms/sbx_giga_no_such_vm/stop", {"reason": "giga"}, 404),
+        ("POST", "/internal/admin/runners/jobs/org_giga/not-a-number/resync", None, 400),
+        ("POST", "/internal/admin/runners/abuse/raf_giga_none/review", {"resolution": "maybe"}, 400),
+        ("POST", "/internal/admin/runners/abuse/raf_giga_none/review", {"resolution": "dismissed"}, 404),
+    ):
+        status, b, _ = _req(ctx, method, path, body, token=admin)
+        if status != want:
+            raise Fail(f"{method} {path} -> {status}, wanted {want}: {str(b)[:200]}")

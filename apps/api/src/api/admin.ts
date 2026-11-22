@@ -61,6 +61,7 @@ import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 import { adminUserAgentsRoute } from './adminUserAgents';
 import { adminGrowthRoute } from './adminGrowth';
+import { adminRunnersRoute } from './adminRunners';
 import { sandboxEventRows } from '../sandboxTimeline';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
@@ -460,6 +461,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .route('/', adminUserAgentsRoute)
   .route('/', adminGrowthRoute)
+  .route('/', adminRunnersRoute)
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 

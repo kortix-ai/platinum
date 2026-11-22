@@ -256,3 +256,29 @@ export const runnerStickyLeases = pgTable('runner_sticky_leases', {
   open: index('runner_sticky_leases_open_idx').on(t.state).where(sql`state IN ('forking', 'leased', 'discarding')`),
   runner: index('runner_sticky_leases_runner_name_idx').on(t.runnerName),
 }));
+
+/**
+ * A runner VM whose usage looked like abuse to the guard (runners/abuse.ts):
+ * one row per VM per kind. Flagged for an operator, never acted on by itself;
+ * the operator reviews it in /_admin (and may stop the VM or suspend the org).
+ */
+export const runnerAbuseFlags = pgTable('runner_abuse_flags', {
+  id: text('id').primaryKey(),                                 // raf_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  sandboxId: text('sandbox_id').notNull(),
+  repo: text('repo').notNull(),
+  label: text('label').notNull(),
+  jobId: big('job_id'),
+  // 'cpu': every vCPU pinned and flat with nothing else moving, the shape of a miner.
+  kind: text('kind').notNull(),
+  detail: text('detail').notNull(),
+  flaggedAt: ts('flagged_at').defaultNow().notNull(),
+  reviewedAt: ts('reviewed_at'),
+  reviewedBy: text('reviewed_by'),
+  // 'confirmed' | 'dismissed', set with reviewed_at.
+  resolution: text('resolution'),
+}, (t) => ({
+  once: uniqueIndex('runner_abuse_flags_sandbox_kind_idx').on(t.sandboxId, t.kind),
+  flagged: index('runner_abuse_flags_flagged_idx').on(t.flaggedAt.desc()),
+  org: index('runner_abuse_flags_org_idx').on(t.orgId, t.flaggedAt.desc()),
+}));

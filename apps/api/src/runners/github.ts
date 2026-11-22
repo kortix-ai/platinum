@@ -4,6 +4,7 @@
 
 import { cfgString, K } from '../config';
 import { GitHubError, appJwt, callGitHub, exchangeOAuthCode, userHasInstallation } from '../github/client';
+import type { GhJob } from './jobs';
 
 const UA = 'Platinum-Runners';
 const PAGE = 100;
@@ -78,6 +79,22 @@ async function paged(path: string, token: string): Promise<GhRepo[]> {
 /** Every repository the installation grants, as the installation sees them. */
 export async function installationRepos(installationId: number): Promise<GhRepo[]> {
   return paged('/installation/repositories', await installationToken(installationId));
+}
+
+/** One workflow job as GitHub reports it now (GET /repos/{repo}/actions/jobs/{id}), read as the installation. Throws GitHubError. */
+export async function installationJob(installationId: number, repo: string, jobId: number): Promise<GhJob> {
+  return gh(`/repos/${repo}/actions/jobs/${jobId}`, await installationToken(installationId));
+}
+
+/** The fields of a workflow run the fork check reads. */
+export type GhRunOrigin = {
+  id: number; event?: string | null;
+  repository?: { id?: number | null; full_name?: string | null } | null;
+  head_repository?: { id?: number | null; full_name?: string | null; fork?: boolean | null } | null;
+};
+/** One workflow run as GitHub reports it now (GET /repos/{repo}/actions/runs/{id}), read as the installation. Throws GitHubError. */
+export async function installationRun(installationId: number, repo: string, runId: number): Promise<GhRunOrigin> {
+  return gh(`/repos/${repo}/actions/runs/${runId}`, await installationToken(installationId));
 }
 
 /** The installer's user token for an OAuth code (used once, never stored), or null. */
