@@ -14,7 +14,10 @@
 //
 // Admission (admitted): a job or run already recorded is followed to
 // its end, under the repository its row names, whatever that repository's
-// switch now says; switching a repository off admits no new ones.
+// switch now says; switching a repository off admits no new ones. With
+// runners.enabled off, every repository counts as switched off: jobs already
+// recorded still close in history (their VMs finish them), no new job is
+// recorded, and nothing is woken.
 //
 // Deduplicated on X-GitHub-Delivery. The receipt is written in the same
 // transaction as the delivery's changes, so a redelivery of one that was
@@ -22,6 +25,7 @@
 // again when redelivered. A delivery that changes nothing leaves no receipt.
 
 import { and, eq, isNull, or, sql } from 'drizzle-orm';
+import { runnersOn } from '../config';
 import { db } from '../db/client';
 import type { DbTx } from '../db/global';
 import type { GhRepo } from './github';
@@ -62,7 +66,7 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
     case 'workflow_job': {
       const j = p.workflow_job as GhJob;
       const repo = await admitted(runnerJobs, inst, j.id, p.repository);
-      if (!repo) return ignored('repository not enabled');
+      if (!repo) return ignored(runnersOn() ? 'repository not enabled' : 'runners are switched off');
       const change = await once(d, inst, { action, jobId: j.id }, async (tx) => {
         await rememberRepoIds(tx, repo, p.repository);
         return recordJob(tx, repo, j, 'webhook');
@@ -76,7 +80,7 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
       const run = p.workflow_run as GhRun | undefined;
       if (typeof run?.id !== 'number') return ignored('malformed workflow_run');
       const repo = await admitted(runnerRuns, inst, run.id, p.repository);
-      if (!repo) return ignored('repository not enabled');
+      if (!repo) return ignored(runnersOn() ? 'repository not enabled' : 'runners are switched off');
       const r = await once(d, inst, { action }, (tx) => recordRun(tx, repo, run));
       return r === DUPLICATE ? { ok: true, duplicate: true } : done();
     }
@@ -140,9 +144,9 @@ function lifecycle(event: string, action: string | null, p: any): ((tx: DbTx, i:
   }
 }
 
-/** The repository a job's or run's delivery is recorded under: the one its row names, else an enabled one admitting it as new. */
+/** The repository a job's or run's delivery is recorded under: the one its row names, else (runners switched on) an enabled one admitting it as new. */
 const admitted = async (t: typeof runnerJobs | typeof runnerRuns, inst: LinkedInstallation, id: number, r: any): Promise<RepoRef | null> =>
-  await recorded(t, inst, id) ?? await enabledRepo(inst, r);
+  await recorded(t, inst, id) ?? (runnersOn() ? await enabledRepo(inst, r) : null);
 
 /** The repository the org's row for this job or run names, when there is one. */
 async function recorded(t: typeof runnerJobs | typeof runnerRuns, inst: LinkedInstallation, id: number): Promise<RepoRef | null> {

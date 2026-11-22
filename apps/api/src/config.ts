@@ -1179,6 +1179,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   // (installation_id, code, state) is relayed by the signed-in browser to
   // POST /v1/runners/installations/callback, and "Request user authorization
   // (OAuth) during installation" must be on so that redirect carries a code.
+  // The one switch for the whole Runners product. OFF = invisible and inert:
+  // /v1/runners answers 404, the dashboard hides Runners, the webhook admits
+  // no new job (it still follows jobs already recorded to their end), and
+  // nothing wakes for one. ON with no App configured still answers 503.
+  'runners.enabled': { type: 'boolean', default: true, category: 'runners', description: 'Platinum Runners on this deployment. OFF = /v1/runners answers 404 for everyone, the dashboard hides Runners, the runner webhook is acknowledged but admits no new job (jobs already recorded are still followed to their end so their history closes), and no runner VM is started for one. Read on every request, so flipping it takes effect without a restart.' },
   'runners.github_app_id':            { type: 'string', default: process.env.RUNNERS_GITHUB_APP_ID ?? '',          category: 'runners', description: 'Runners GitHub App id: iss claim for the App JWT that mints installation tokens.' },
   'runners.github_app_slug':          { type: 'string', default: process.env.RUNNERS_GITHUB_APP_SLUG ?? '',        category: 'runners', description: 'Runners GitHub App slug: the install URL github.com/apps/<slug>/installations/new.' },
   'runners.github_app_private_key':   { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_PRIVATE_KEY ?? '', category: 'runners', description: 'Runners GitHub App private key (PEM). Signs the RS256 App JWT.' },
@@ -1404,6 +1409,7 @@ export const K = {
   GITHUB_APP_CLIENT_ID:     'github.app_client_id',
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
+  RUNNERS_ENABLED:                   'runners.enabled',
   RUNNERS_GITHUB_APP_ID:             'runners.github_app_id',
   RUNNERS_GITHUB_APP_SLUG:           'runners.github_app_slug',
   RUNNERS_GITHUB_APP_PRIVATE_KEY:    'runners.github_app_private_key',
@@ -2189,6 +2195,9 @@ export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
     return map?.[orgId]?.browsers !== false;
   } catch { return true; }
 }
+
+/** Platinum Runners is switched on for this deployment (runners.enabled). Off: /v1/runners 404s and nothing new runs. */
+export const runnersOn = (): boolean => cfgBool(K.RUNNERS_ENABLED);
 
 /**
  * /v1/inference gate: the org's explicit `inference` override, else
