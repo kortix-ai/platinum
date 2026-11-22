@@ -25,3 +25,11 @@ test('the name follows the spec: same spec, same name; each image its own', () =
   expect(new Set(names).size).toBe(names.length);
   expect(runnerTemplateName('2404')).toBe(recipe('2404').name);
 });
+
+test('the bench check builds the 24.04 image from this recipe, not a stale copy', async () => {
+  // verify/giga/checks_runners.py (runners.image_boots) cannot import TypeScript, so it builds
+  // from a JSON copy of the spec when its target has no runner image. Regenerate with
+  //   bun apps/api/scripts/runner-images.ts --dry-run 2404 > verify/giga/runner_image_2404.json
+  const copy = await Bun.file(new URL('../../../../../verify/giga/runner_image_2404.json', import.meta.url)).json();
+  expect(copy).toEqual(JSON.parse(JSON.stringify(recipe('2404').spec)));
+});

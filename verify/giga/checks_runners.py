@@ -6,9 +6,11 @@ App; without it they must say so (503 `runners_unconfigured`) rather than fail. 
 deployment has the runner image built, a sandbox from it carries the runner and its entrypoint.
 """
 import json
+import os
 import re
 import urllib.parse
 
+import gutil as g
 from core import Fail, Skip, check
 
 VCPUS = (2, 4, 8, 16, 32)
@@ -217,23 +219,58 @@ def runners_dashboard_reads(ctx):
 
 RUNNER_TEMPLATE = re.compile(r"^platinum-runner-2404-(\d+\.\d+\.\d+)-[0-9.]+-[0-9a-f]{8}$")
 
+RUNNER_SPEC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runner_image_2404.json")
+BUILD_WAIT_S = 2400
+
+
+def _templates(ctx, query=""):
+    code, b, _ = ctx.req("GET", "/v1/templates" + query)
+    if code != 200:
+        raise Fail(f"GET /v1/templates{query} -> {code}: {str(b)[:200]}")
+    rows = b if isinstance(b, list) else (b or {}).get("templates") or (b or {}).get("data") or []
+    return [t for t in rows if isinstance(t, dict)]
+
+
+def _runner_template(ctx):
+    """The newest ready 24.04 runner template this target has, built here from the recipe if none."""
+    built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))),
+                   key=lambda t: str(t.get("createdAt") or t.get("created_at") or ""))
+    if built:
+        return built[-1]["name"]
+    with open(RUNNER_SPEC) as f:
+        spec = json.load(f)
+    spec.pop("global", None)   # an org template: a tenant key cannot make a global one
+    name = spec["name"]
+    if not RUNNER_TEMPLATE.match(name):
+        raise Fail(f"{RUNNER_SPEC} names {name!r}, which the runner template pattern does not match")
+    live = [t for t in _templates(ctx, "?name=" + urllib.parse.quote(name)) if t.get("state") in ("ready", "building")]
+    if live:
+        tid = live[0]["id"]
+    else:
+        code, b, _ = ctx.req("POST", "/v1/templates/from-spec", spec, timeout=120)
+        tid = b.get("id") if isinstance(b, dict) else None
+        if code not in (200, 201, 202) or not tid:
+            raise Fail(f"from-spec {name} -> {code}: {str(b)[:300]}")
+    def end():
+        code, b, _ = ctx.req("GET", f"/v1/templates/{tid}", timeout=30)
+        st = (b or {}).get("state") if code == 200 and isinstance(b, dict) else None
+        if st == "failed":
+            raise Fail(f"runner image build {tid} failed: {str((b or {}).get('buildLogs') or '')[-600:]}")
+        return st == "ready"
+    g.until(end, BUILD_WAIT_S, 15, f"runner image build {tid}")
+    ctx.metric("runner_image_built_here", True)
+    return name
+
 
 @check("runners.image_boots", "template", cost="heavy", needs=("fleet",))
 def runners_image_boots(ctx):
-    """The Ubuntu 24.04 runner image (apps/api/src/runners/images/recipe.ts), where the deployment has
-    it built: a sandbox from it boots with the Actions runner at the version its name and image.json
-    give, the toolchain jobs call without a setup-* action, and /opt/ci/run-job.sh, which refuses to
-    start without a JIT config on stdin. Never registers with GitHub."""
-    code, b, _ = ctx.req("GET", "/v1/templates")
-    rows = b if isinstance(b, list) else (b or {}).get("templates") or (b or {}).get("data") or []
-    if code != 200:
-        raise Fail(f"GET /v1/templates -> {code}: {str(b)[:200]}")
-    built = sorted((t for t in rows if isinstance(t, dict) and t.get("state") == "ready"
-                    and RUNNER_TEMPLATE.match(str(t.get("name")))),
-                   key=lambda t: str(t.get("createdAt") or t.get("created_at") or ""))
-    if not built:
-        raise Skip("no Ubuntu 24.04 runner template is built on this target (apps/api/scripts/runner-images.ts)")
-    name = built[-1]["name"]
+    """The Ubuntu 24.04 runner image (apps/api/src/runners/images/recipe.ts): a sandbox from it boots
+    with the Actions runner at the version its name and image.json give, the toolchain jobs call
+    without a setup-* action, and /opt/ci/run-job.sh, which refuses to start without a JIT config on
+    stdin. Never registers with GitHub. Where the deployment has not built the image, the check
+    builds it in its own org from the recipe's spec (runner_image_2404.json, pinned to recipe.ts by
+    recipe.test.ts) and keeps it: the name carries the recipe's hash, so later runs adopt it."""
+    name = _runner_template(ctx)
     version = RUNNER_TEMPLATE.match(name).group(1)
     sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
     out, _, _ = ctx.exec(sid, "cat /opt/ci/image.json")
