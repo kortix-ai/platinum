@@ -804,9 +804,16 @@ async function createOnce(label: string, t: Tenant, idem = false, named = false,
 //   HOST, and the host's report.
 //
 // create_mounts_opt  the same two mounts as Kortix sends them: each asks for
-//   share "node" and is optional (required: false). Node share is off, as on
-//   prod, so both run private with share_fallback_reason flag_off. Like
-//   Kortix's, the request carries an Idempotency-Key (a fresh one: no replay).
+//   share "node" and is optional (required: false). Both run private: a block
+//   volume never runs node share (#3585, share_fallback_reason block_private),
+//   and with node share off the reason is flag_off. Like Kortix's, the request
+//   carries an Idempotency-Key (a fresh one: no replay).
+/** The two reasons an optional node-share mount runs private on this fixture:
+ *  node share switched off (flag_off), or a block volume, which since #3585
+ *  never runs node share (block_private). Either is the request having done its
+ *  work; anything else is not. */
+const PRIVATE_FALLBACK = new Set(['flag_off', 'block_private']);
+
 async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<Result> {
   await resetHost();
   const [a, b] = [await mountedVolume(t), await mountedVolume(t)];
@@ -825,7 +832,7 @@ async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<
   const mounts = cmds[0]?.payload?.volMounts;
   if (cmds.length !== 1 || cmds[0].op !== 'sandbox.create' || !Array.isArray(mounts) || mounts.length !== 2) problems.push(`commands ${JSON.stringify(cmds.map((c: any) => ({ op: c.op, volMounts: c.payload?.volMounts?.length })))}`);
   if (rows.length !== 2 || rows.some((m: any) => m.host_id !== HOST)) problems.push(`mount rows ${JSON.stringify(rows)}`);
-  if (opt && rows.some((m: any) => m.required !== false || m.share_requested !== 'node' || m.share_effective !== 'private' || m.share_fallback_reason !== 'flag_off')) {
+  if (opt && rows.some((m: any) => m.required !== false || m.share_requested !== 'node' || m.share_effective !== 'private' || !PRIVATE_FALLBACK.has(m.share_fallback_reason))) {
     problems.push(`optional node-share rows ${JSON.stringify(rows)}`);
   }
   if (!ran || row?.state !== 'running') problems.push(`after the host's report: ${row?.state}`);
@@ -869,7 +876,7 @@ async function createSubpathMountsOnce(label: string, t: Tenant, named = false, 
   if (named && id) {
     await checkNamedCreate(t, id, name!, key, r.body, problems);
     if (!legacyRequired && rows.some((m: any) => m.required !== false || m.share_requested !== 'node'
-      || m.share_effective !== 'private' || m.share_fallback_reason !== 'flag_off')) {
+      || m.share_effective !== 'private' || !PRIVATE_FALLBACK.has(m.share_fallback_reason))) {
       problems.push(`named optional node-share rows ${JSON.stringify(rows)}`);
     }
   }
