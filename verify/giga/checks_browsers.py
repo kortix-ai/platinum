@@ -760,32 +760,36 @@ _PIDS = {
 _HAS_WATCH = "grep -c 'restarting the browser server' /sbin/pt-app 2>/dev/null; true"
 
 
-def _steel_ready(ctx):
+def _steel_states(ctx):
+    """{name: state} of every browser template."""
     _, rows, _ = ctx.req("GET", "/v1/templates")
     rows = rows.get("rows", []) if isinstance(rows, dict) else rows if isinstance(rows, list) else []
-    return {t.get("name") for t in rows if isinstance(t, dict) and t.get("state") == "ready"
-            and str(t.get("name", "")).startswith("steel-browser-")}
+    return {t.get("name"): t.get("state") for t in rows
+            if isinstance(t, dict) and str(t.get("name", "")).startswith("steel-browser-")}
 
 
 def _create_watched(ctx):
-    """A running browser on a template whose supervisor has the CDP watch. Right after a deploy that
-    changed the recipe, creates are served from the previous template while the current one builds:
-    such a browser is deleted, and the check waits for the new template and creates again."""
-    ready = _steel_ready(ctx)
+    """A running browser on the current template, with no template build running beside it.
+
+    Right after a deploy that changed the recipe, the first create starts the current template's
+    build and is served from the previous template; the build also loads the host for minutes. A
+    browser made while a browser template builds is deleted, and the check waits for the build to
+    end and creates again. The browser's supervisor must carry the CDP watch."""
     bid, sid, url = _create_running(ctx)
-    if ctx.exec(sid, _HAS_WATCH)[0].strip() not in ("", "0"):
-        return bid, sid, url
-    ctx.note(f"the first browser came from a template without the CDP watch (ready: {sorted(ready)}); waiting for the new one")
-    ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
-    end = time.monotonic() + TEMPLATE_READY_S
-    while not (_steel_ready(ctx) - ready):
-        if time.monotonic() > end:
-            raise Fail(f"no new browser template became ready within {TEMPLATE_READY_S} s")
-        time.sleep(10)
-    bid, sid, url = _create_running(ctx)
+    states = _steel_states(ctx)
+    if "building" in states.values():
+        ctx.note(f"a browser template was building ({sorted(n for n, st in states.items() if st == 'building')}); "
+                 "waiting for it before testing")
+        ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        end = time.monotonic() + TEMPLATE_READY_S
+        while "building" in _steel_states(ctx).values():
+            if time.monotonic() > end:
+                raise Fail(f"a browser template was still building after {TEMPLATE_READY_S} s")
+            time.sleep(10)
+        bid, sid, url = _create_running(ctx)
     if ctx.exec(sid, _HAS_WATCH)[0].strip() in ("", "0"):
         ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
-        raise Fail("the browser's supervisor has no CDP watch, on the newest template too")
+        raise Fail(f"the browser's supervisor has no CDP watch (browser templates: {_steel_states(ctx)})")
     return bid, sid, url
 
 
