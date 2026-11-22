@@ -582,17 +582,51 @@ async function recover(): Promise<void> {
   if (n.length) console.log(`[runners] leader start: ${n.length} interrupted spawn(s) to reap`);
 }
 
-async function pass(orgs: string[]): Promise<void> {
-  if (!orgs.length) return;
+/** The first error of a pass, as recorded for the heartbeat; null when every org's pass went through. */
+async function pass(orgs: string[]): Promise<string | null> {
+  if (!orgs.length) return null;
   const templatesReady = await readyRunnerTemplates();
   const now = Date.now();
+  let failed: string | null = null;
   for (const orgId of orgs) {
-    if (!leading()) return;
+    if (!leading()) return failed;
     try { await passOrg(orgId, templatesReady, now); }
-    catch (e: any) { console.warn(`[runners] pass for ${orgId} failed: ${e?.message ?? e}`); }
+    catch (e: any) {
+      console.warn(`[runners] pass for ${orgId} failed: ${e?.message ?? e}`);
+      failed ??= `pass for ${orgId}: ${e?.message ?? e}`;
+    }
   }
   woken.clear();
   for (const [k, c] of cooldown) if (c.until < now - 10 * 60_000) cooldown.delete(k);
+  return failed;
+}
+
+// ── heartbeat ──────────────────────────────────────────────────────────────
+// region_state[HEARTBEAT_KEY], so whoever watches the controller reads it
+// from Postgres rather than from a process: passed_at is when the leader last
+// finished a pass (one every PASS_MS while it leads, even with no org to
+// visit), error_at and error when a pass, or one org's part of it, last
+// failed. Each write merges into the row, so a pass that went through keeps
+// the last error beside it. Never fatal: the pass's work is done either way.
+
+export const HEARTBEAT_KEY = 'runners.controller';
+/** The longest error text kept. */
+const ERROR_MAX = 500;
+
+/**
+ * Record a pass: `passed` when it finished (passed_at), and its first error
+ * if it had one (error_at, error).
+ */
+async function heartbeat(passed: boolean, error: string | null): Promise<void> {
+  const at = new Date().toISOString();
+  const v: Record<string, string> = passed ? { passed_at: at } : {};
+  if (error) Object.assign(v, { error_at: at, error: error.slice(0, ERROR_MAX) });
+  await db.execute(sql`
+    INSERT INTO region_state (key, value, updated_by, updated_at)
+    VALUES (${HEARTBEAT_KEY}, ${JSON.stringify(v)}::jsonb, 'runner-controller', now())
+    ON CONFLICT (key) DO UPDATE SET value = region_state.value || EXCLUDED.value,
+      updated_by = EXCLUDED.updated_by, updated_at = now()`)
+    .catch((e: any) => console.warn(`[runners] heartbeat not recorded: ${e?.message ?? e}`));
 }
 
 let started = false;
@@ -611,9 +645,11 @@ async function drive(): Promise<void> {
       fullDue = false;
       const orgs = full ? await orgsToVisit() : [...wokenOrgs];
       wokenOrgs.clear();
-      await pass(orgs);
+      const failed = await pass(orgs);
+      if (leading()) await heartbeat(true, failed);
     } catch (e: any) {
       console.warn(`[runners] controller pass failed: ${e?.message ?? e}`);
+      if (leading()) await heartbeat(false, `controller pass: ${e?.message ?? e}`);
     }
   } while (again && leading());
 }

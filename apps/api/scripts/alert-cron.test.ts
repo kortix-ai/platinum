@@ -510,6 +510,8 @@ const CHECK_KEYS = [
   'edgeRoutesFromDb', 'edgeRoutesDead', 'edgePreviewFailing',
   // Runners: GitHub Actions jobs on Platinum VMs (2026-11-22).
   'runnerQueueStuck', 'runnerQueueDetail', 'runnerSpawnFailed', 'runnerVmsLeaked', 'runnerWebhookSilentSec',
+  // The runner controller's last finished pass (runners/controller.ts heartbeat).
+  'runnerControllerAgeSec',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -1624,6 +1626,16 @@ describe('capacity plan alerts', () => {
 
   test('nothing to buy, nothing critical, fresh plan → no capacity alert', () => {
     expect(run(m({})).filter((x) => x.key.startsWith('capacity_'))).toEqual([]);
+  });
+});
+
+describe('runner controller alert', () => {
+  const run = (age: number) => evaluate({ ...zero, runnerControllerAgeSec: age } as Metrics, cfg, 0, '', '', '', '', '', '', '', '')
+    .find((x) => x.key === 'runner_controller_stale');
+  test('a last pass over 10 minutes old → the controller stopped; no mark yet, or a fresh one → nothing', () => {
+    expect(run(0)).toBeUndefined();
+    expect(run(590)).toBeUndefined();
+    expect(run(900)).toMatchObject({ severity: 'warning', count: 15 });
   });
 });
 

@@ -92,7 +92,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
 }
 const names = () => [...registered.values()].map((r) => r.name);
 
-const { passNow, spawnsSettled, resetRunnerController } = await import('./controller');
+const { HEARTBEAT_KEY, passNow, spawnsSettled, resetRunnerController } = await import('./controller');
 const { K, cfgJson, cfgString, loadConfig, setConfig } = await import('../config');
 const { resetRunnerTokens } = await import('./github');
 const { handleDelivery } = await import('./webhooks');
@@ -421,4 +421,40 @@ dbTest("an org's maxRunners limit replaces the default cap", async () => {
   // Back on the default (20): the two still waiting get theirs.
   await pass();
   expect((await vms()).length).toBe(5);
+}, 30_000);
+
+dbTest('every finished pass records passed_at in region_state, and a failed one its error, bounded', async () => {
+  const beat = async () => (await pg`SELECT value FROM region_state WHERE key = ${HEARTBEAT_KEY}`)[0]?.value ?? null;
+  await pg`DELETE FROM region_state WHERE key = ${HEARTBEAT_KEY}`;
+  const t0 = Date.now();
+  await pass();
+  const first = await beat();
+  expect(Date.parse(first.passed_at)).toBeGreaterThanOrEqual(t0 - 1000);
+  expect(first.error).toBeUndefined();
+
+  // One org's part fails (its refusal cannot be written): the pass still
+  // finishes, and records why, cut to 500 characters.
+  const why = 'refusals unwritable '.repeat(40);
+  await pg.unsafe(`CREATE OR REPLACE FUNCTION pt_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '${why}'; END $$`);
+  await pg.unsafe(`CREATE TRIGGER pt_test_refuse BEFORE INSERT ON runner_spawn_failures FOR EACH ROW EXECUTE FUNCTION pt_test_refuse()`);
+  try {
+    await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, name, label, status, created_at, seen_at, seen_via)
+             VALUES (${org}, ${++jobId}, 500, 'acme/api', 'test', 'platinum-2vcpu-ubuntu-2204', 'queued', now(), now(), 'webhook')`;
+    await pass();
+  } finally {
+    await pg.unsafe(`DROP TRIGGER IF EXISTS pt_test_refuse ON runner_spawn_failures`);
+    await pg.unsafe(`DROP FUNCTION IF EXISTS pt_test_refuse()`);
+  }
+  const failed = await beat();
+  expect(Date.parse(failed.passed_at)).toBeGreaterThanOrEqual(Date.parse(first.passed_at));
+  expect(failed.error).toStartWith(`pass for ${org}: `);
+  expect(failed.error).toContain('refusals unwritable');
+  expect(failed.error.length).toBe(500);
+  expect(failed.error_at).toBe(failed.passed_at);
+
+  // A clean pass after it moves passed_at and keeps the last error beside it.
+  await pass();
+  const after = await beat();
+  expect(Date.parse(after.passed_at)).toBeGreaterThan(Date.parse(failed.error_at));
+  expect(after.error_at).toBe(failed.error_at);
 }, 30_000);
