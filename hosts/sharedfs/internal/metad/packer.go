@@ -39,7 +39,11 @@ const (
 	maxReusePacks = 8
 	batchChunks   = 1024        // at most this many chunks a batch (and at most batchBytes)
 	batchFill     = time.Second // wait up to this long for a batch to fill (not with -durability s3)
-	recipePutPar  = 16
+	// batchFillAck: with -durability s3 an ack waits for its batch, so a
+	// batch fills for at most this long: the most batching adds to a
+	// durable write's ack (beside the PUTs it then waits for)
+	batchFillAck = 5 * time.Millisecond
+	recipePutPar = 16
 )
 
 var cdc = volfmt.NewChunker(volfmt.FileCDC)
@@ -86,7 +90,10 @@ func (s *ChunkStore) batcher(quit <-chan struct{}) {
 		bytes := s.storedSize(first)
 		wait := batchFill
 		if s.durability == "s3" {
-			wait = time.Millisecond
+			// a client's ack waits on this batch: fill it only as long as
+			// a pack's worth keeps arriving (a writer streams 64 PUTs at
+			// once), at most batchFillAck
+			wait = batchFillAck
 		}
 		fill := time.NewTimer(wait)
 	collect:

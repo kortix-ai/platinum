@@ -48,13 +48,11 @@ const (
 	kLoose   = "chunks"
 )
 
-// packTarget: raw bytes of new pieces per pack, about one chunk. The store
-// answers a GET of an object up to ~1.5 MiB in ~20 ms and any ranged GET of
-// a 4 MiB or bigger one in ~35-40 ms (readahead.go), so a pack this size is
-// read whole as fast as the loose chunk was, and a fresh write costs about
-// one PUT per MiB, as the loose layout did (recipes are rows, not objects).
-// Edits and small files share packs: one PUT per upload batch.
-const packTarget = 1 << 20
+// packTarget: raw bytes of new pieces per pack: the block writers' pack
+// size (volfmt.PackTarget, as volimg's), so a 1 GiB write is about 128
+// pack PUTs and a recipe PUT per chunk, and small files written together
+// share a pack.
+const packTarget = volfmt.PackTarget
 
 // batchBytes: stored bytes of queued chunks one upload batch takes (its
 // metadata transactions are per batch, its packs per packTarget).

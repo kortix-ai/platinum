@@ -9,24 +9,21 @@ import (
 	"github.com/kortix-ai/platinum/hosts/volfmt"
 )
 
-// Reads of format 2 frames. Packs are small (packTarget, about a chunk):
-// the store answers a GET of an object up to ~1.5 MiB as fast as a GET of a
-// loose chunk did (~20 ms), and a ranged GET into a larger one about twice
-// as slowly (measured on the rig's store: ~35-40 ms for any range of a 4 MiB
-// or larger object). So a read fetches the whole pack its frames are in,
-// one GET however many of its frames are needed, and keeps every frame the
-// pack holds (its footer, at the end of the body, lists them): the rest of
-// a chunk, and the small files written beside it, are then read with no GET.
-// A read that needs only a few pieces of a pack (pieces an edited chunk
-// reuses from an older one) takes them by ranges, as fast on an object this
-// small; a pack bigger than wholePackMax (none written now) always is.
+// Reads of format 2 frames. A read that needs a good part of a pack (at
+// least wholeMin of it) fetches the whole pack, one GET however many of its
+// frames are needed, and keeps every frame the pack holds (its footer, at
+// the end of the body, lists them): the rest of a file, and the small files
+// written beside it, are then read with no GET. A read that needs only a
+// few pieces of a pack (pieces an edited chunk reuses from an older one)
+// takes them by ranges; so does any read of a pack bigger than
+// wholePackMax.
 //
 // One fetch per pack (or range) is in flight however many readers want its
 // frames.
 
 const (
 	frameCacheMax = 256 << 20
-	wholePackMax  = 4 << 20   // a pack whose frames end within this may be read whole
+	wholePackMax  = 12 << 20  // a pack whose frames end within this may be read whole (a full pack: volfmt.PackTarget and its last frame)
 	wholeMin      = 128 << 10 // ... when the read needs at least this much of it
 )
 
