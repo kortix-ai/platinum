@@ -203,13 +203,15 @@ dbTest('runner VMs and spawn failures: each org reads its own', async () => {
 
 dbTest('usage adds up finished job minutes and their price here and on GitHub-hosted runners, for this org only', async () => {
   // Org A's finished jobs ran 9 + 3 + 8 + 0 minutes (the last one was cancelled at pickup); org B's never count.
+  // 20 minutes of a 4-vCPU VM at what billing charges for it: $0.00504 a minute
+  // of compute and memory, plus $0.000054 of disk when disk is metered; $0.10 either way.
   const { status, body } = await get('/v1/runners/usage?range=7d');
   expect(status).toBe(200);
-  expect(body.total).toEqual({ jobs: 4, minutes: 20, cost_usd: 0.06, hosted_usd: 0.24, saved_usd: 0.18 });
+  expect(body.total).toEqual({ jobs: 4, minutes: 20, cost_usd: 0.1, hosted_usd: 0.24, saved_usd: 0.14 });
   expect(body.buckets.length).toBe(7);
   expect(body.buckets.reduce((s: number, b: any) => s + b.minutes, 0)).toBe(20);
   expect(body.by_repo.map((r: any) => [r.repo, r.minutes])).toEqual([['acme/api', 12], ['acme/web', 8]]);
-  expect(body.by_label).toEqual([{ label: LABEL, jobs: 4, minutes: 20, cost_usd: 0.06, hosted_usd: 0.24, saved_usd: 0.18 }]);
+  expect(body.by_label).toEqual([{ label: LABEL, jobs: 4, minutes: 20, cost_usd: 0.1, hosted_usd: 0.24, saved_usd: 0.14 }]);
   expect((await get('/v1/runners/usage?range=2d')).status).toBe(400);
 });
 
@@ -221,5 +223,5 @@ dbTest('the overview counts the last 24 hours by state, per hour, with the queue
   expect(body.hourly.reduce((s: number, x: any) => s + x.ok + x.fail + x.other, 0)).toBe(5);
   expect(body.queue_p50_ms).toBeCloseTo(60_000, -2);
   expect(body.boot_p50_ms).toBeNull();   // the seeded VM has no create_requested_at
-  expect(body.saved_7d).toEqual({ cost_usd: 0.06, hosted_usd: 0.24, saved_usd: 0.18 });
+  expect(body.saved_7d).toEqual({ cost_usd: 0.1, hosted_usd: 0.24, saved_usd: 0.14 });
 });

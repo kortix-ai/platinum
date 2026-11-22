@@ -774,7 +774,7 @@ function LabelsPage({ api, ui }) {
             td('', h('span', { className: l.available ? 'text-zinc-200' : '' }, `${l.vcpu} vCPU`)),
             td('rn-n rn-hide-sm', `${l.memory_gb} GB`), td('rn-n rn-hide-md', `${l.disk_gb} GB`),
             td('', h('span', { className: 'inline-flex items-center gap-2' }, h('code', { className: 'text-[12px]' }, l.label), ui.CopyButton && h(ui.CopyButton, { value: l.label }))),
-            td('rn-n', '$' + l.price_per_minute_usd.toFixed(4)),
+            td('rn-n', h('span', { title: cat.data.billing_note || undefined }, '$' + l.price_per_minute_usd.toFixed(4))),
             td('rn-n rn-hide-md', h('span', { title: 'GitHub-hosted: $' + l.hosted_price_per_minute_usd.toFixed(3) + ' a minute' }, `${Math.round((1 - l.price_per_minute_usd / l.hosted_price_per_minute_usd) * 100)}% less`)),
             td('rn-n rn-hide-sm', l.jobs_7d ? num(l.jobs_7d) : '—'), td('rn-n rn-hide-sm', dur(l.queue_p50_ms))))),
     reasons.length > 0 && h('div', { className: 'rn-hint' }, 'Dimmed labels wait in the queue: ', reasons.join('; '), '.'),
