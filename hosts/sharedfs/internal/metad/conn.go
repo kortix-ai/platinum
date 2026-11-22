@@ -246,7 +246,11 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 		return nil, err
 	}
 	c.v = v
-	if err := v.setOrg(c.hello.Org); err != nil { // volorg.go
+	org, err := c.helloOrg()
+	if err != nil {
+		return nil, err
+	}
+	if err := v.setOrg(org); err != nil { // volorg.go
 		return nil, err
 	}
 	if ha.AtSnap != "" {
@@ -283,7 +287,7 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 	if err != nil {
 		return nil, err
 	}
-	org, _ := v.org()
+	org, _ = v.org()
 	return &wire2.HelloOK{Head: stampHex(h), Root: *root, BatchMark: true, Org: org}, nil
 }
 

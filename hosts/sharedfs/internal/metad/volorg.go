@@ -102,3 +102,20 @@ func (v *Volume) chunks() (*ChunkStore, error) {
 	}
 	return v.srv.orgs.For(o)
 }
+
+// helloOrg is the org a hello names: its credential's (the control plane
+// signs the volume's org into it), else, from a control plane that does not
+// sign one or with no credential checked, the client's own. A client naming
+// another org than its credential is refused.
+func (c *conn) helloOrg() (string, error) {
+	c.acc.mu.Lock()
+	has, cl := c.acc.has, c.acc.cl
+	c.acc.mu.Unlock()
+	if has && cl.Org != "" {
+		if c.hello.Org != "" && c.hello.Org != cl.Org {
+			return "", fmt.Errorf("%w: the hello names %s, its credential %s", errOrgMismatch, c.hello.Org, cl.Org)
+		}
+		return cl.Org, nil
+	}
+	return c.hello.Org, nil
+}

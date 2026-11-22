@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
@@ -347,5 +348,50 @@ func TestAdoptBlockPieces(t *testing.T) {
 	js, _ = json.Marshal(req)
 	if r, _ := http.Post("http://"+e.http+"/vol/v/adopt", "application/json", bytes.NewReader(js)); r == nil || r.StatusCode != 400 {
 		t.Fatalf("bad span: %v", r)
+	}
+}
+
+// A credential naming the volume's org (the control plane signs it in)
+// sets the org whatever the client says, and a client naming another org
+// than its credential is refused.
+func TestVolumeOrgFromCredential(t *testing.T) {
+	f, url := newFakeS3(t)
+	_ = f
+	e := newEnv(t, func(c *Config) {
+		c.S3Endpoint, c.S3Region, c.S3Bucket, c.S3Prefix = url, "fr-par", "bkt", "t/"
+		c.S3Access, c.S3Secret = "AK", "SK"
+		c.VolRoot = testVolRoot
+		c.AccessSecret = testSecret
+	})
+	cred := func(org string) string {
+		now := time.Now()
+		return testKeys.Sign(access.Claims{Host: "h1", Vol: "v", Mode: access.RW, Iat: now.Unix(), Exp: now.Add(time.Minute).Unix(), Nonce: "0011223344556677", Org: org})
+	}
+	hello := func(org, cr string) (wire2.HelloOK, string) {
+		nc, err := net.Dial("tcp", e.ops)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer nc.Close()
+		wire.WriteFrame(nc, wire2.FHello, wire2.Hello{Volume: "v", Org: org, ClientID: "h1/v", Epoch: "e", Create: true, Cred: cr})
+		typ, js, _, err := wire.ReadFrame(bufio.NewReader(nc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ok wire2.HelloOK
+		if typ != wire2.FHelloOK {
+			return ok, string(js)
+		}
+		json.Unmarshal(js, &ok)
+		return ok, ""
+	}
+	if _, er := hello("org_x", cred("org_c")); !strings.Contains(er, "another org") {
+		t.Fatalf("a hello naming another org than its credential: %q", er)
+	}
+	if ok, er := hello("", cred("org_c")); er != "" || ok.Org != "org_c" {
+		t.Fatalf("credential org: %q %q", ok.Org, er)
+	}
+	if _, er := hello("org_x", ""); !strings.Contains(er, "another org") {
+		t.Fatalf("an uncredentialed hello moved the org: %q", er)
 	}
 }
