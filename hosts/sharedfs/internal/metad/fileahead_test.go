@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
-	"github.com/kortix-ai/platinum/hosts/volfmt"
 )
 
 // A reader that fetches a file's chunks in order, from a cold metad, finds
@@ -84,8 +83,8 @@ func TestF2RewritesFragmentedChunk(t *testing.T) {
 	if cs.rewrites.Load() == 0 {
 		t.Fatal("no fragmented chunk stored whole again")
 	}
-	m, _ := cs.recipesGet([]volfmt.SHA{mustSHA(shaHex(b))})
-	rec, err := decodeRecipe(m[mustSHA(shaHex(b))])
+	m, _ := cs.recipeGet(mustSHA(shaHex(b)))
+	rec, err := decodeRecipe(m)
 	if err != nil || len(rec.Packs()) > maxReusePacks+1 {
 		t.Fatalf("last version's recipe names %d packs (%v)", len(rec.Packs()), err)
 	}

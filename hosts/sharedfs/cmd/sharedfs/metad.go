@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -24,43 +23,8 @@ func init() {
 	register("metad-wipe", runMetadWipe)
 	register("metad-kvbytes", runMetadKV)
 	register("metad-gc", runMetadGC)
-	register("metad-sweep", runMetadSweep)
 	register("metad-reach", runMetadReach)
 	register("metad-stamp", runMetadStamp)
-}
-
-// runMetadSweep runs the S3 sweep once (metad runs it every -sweep-every on
-// its own; this is the by-hand run, e.g. -dry to see what it would do).
-func runMetadSweep(args []string) error {
-	fs := flag.NewFlagSet("metad-sweep", flag.ExitOnError)
-	kvName := fs.String("kv", "pg", "store: pg | fdb")
-	cluster := fs.String("cluster", os.Getenv("SFS_PG_DSN"), "pg DSN (default $SFS_PG_DSN) or FDB cluster file")
-	prefix := fs.String("prefix", "sfs", "key prefix")
-	ep := fs.String("s3-endpoint", "", "S3 endpoint URL; creds from env S3_ACCESS_KEY/S3_SECRET_KEY")
-	region := fs.String("s3-region", "us-east-1", "S3 region")
-	bucket := fs.String("s3-bucket", "", "S3 bucket")
-	s3prefix := fs.String("s3-prefix", "", "key prefix inside the bucket")
-	trash := fs.Duration("trash", 48*time.Hour, "trash window: objects and claims younger than this are kept, trash older than it is deleted")
-	confirm := fs.Duration("confirm", time.Hour, "a candidate is deleted only by a run at least this long after the run that first found it unreachable")
-	dry := fs.Bool("dry", false, "decide and count only")
-	reachSQL := fs.String("reach-sql", "", "also keep the chunks this query returns on the -cluster Postgres (one column: hex text or 32-byte bytea), e.g. retained snapshots'")
-	fs.Parse(args)
-	if *reachSQL != "" {
-		metad.RegisterReach("sql", metad.SQLReach(*cluster, *reachSQL))
-	}
-	kv, err := metad.OpenKV(*kvName, *cluster)
-	if err != nil {
-		return err
-	}
-	defer kv.Close()
-	c, err := metad.NewS3(*ep, *region, *bucket, *s3prefix, os.Getenv("S3_ACCESS_KEY"), os.Getenv("S3_SECRET_KEY"))
-	if err != nil {
-		return err
-	}
-	st, err := metad.Sweep(kv, *prefix, c, metad.SweepConfig{Trash: *trash, Confirm: *confirm, DryRun: *dry})
-	b, _ := json.Marshal(st)
-	fmt.Printf("sweep %s dry=%v: %s\n", *prefix, *dry, b)
-	return err
 }
 
 // runMetadReach prints the chunks (sha256 hex of raw bytes) the volumes'
@@ -227,9 +191,7 @@ func runMetad(args []string) error {
 	fs.StringVar(&cfg.S3Prefix, "s3-prefix", "", "key prefix inside the bucket")
 	fs.StringVar(&cfg.Durability, "durability", "", "chunk PUT ack after: node | peer | s3")
 	fs.IntVar(&cfg.InlineKeep, "inline-keep", 0, "files up to this size stay inline; larger ones up to 8 KiB become deduped chunks (0 = 64, -1 = old: all <= 8 KiB inline)")
-	fs.DurationVar(&cfg.SweepEvery, "sweep-every", 24*time.Hour, "run the S3 sweep this often (one metad of a prefix at a time; 0 = never)")
-	fs.DurationVar(&cfg.SweepTrash, "sweep-trash", 48*time.Hour, "the sweep's trash window")
-	reachSQL := fs.String("sweep-reach-sql", "", "the sweep also keeps the chunks this query returns on the metadata Postgres (one column: hex text or 32-byte bytea), e.g. retained snapshots'")
+	fs.StringVar(&cfg.VolRoot, "vol-root", "", "the block volumes' store root in the bucket (the control plane's PT_S3_PREFIX + \"/vol\"): a volume's chunks go to its org's store there, deduplicated and collected with the block volumes' (\"\" = under -s3-prefix)")
 	fs.DurationVar(&cfg.GCKeep, "gc-keep", 24*time.Hour, "scheduled history GC: keep this much history (0 = no scheduled GC); snapshots and forks keep what they read")
 	fs.DurationVar(&cfg.GCEvery, "gc-every", time.Hour, "scheduled history GC: one pass per this, across every metad of the store")
 	cacheMax := fs.String("cache-max", "0", "local chunk cache size (e.g. 200G; 0 = unbounded)")
@@ -237,12 +199,6 @@ func runMetad(args []string) error {
 	filesCache := fs.String("files-cache", "", "data cache of the file API's writers (default: <chunks>/../files-cache)")
 	fs.Parse(args)
 	cfg.S3Access, cfg.S3Secret = os.Getenv("S3_ACCESS_KEY"), os.Getenv("S3_SECRET_KEY")
-	if *reachSQL != "" {
-		if cfg.KV != "pg" {
-			return fmt.Errorf("-sweep-reach-sql needs -kv pg")
-		}
-		metad.RegisterReach("sql", metad.SQLReach(cfg.KVArg, *reachSQL))
-	}
 	// the secret shared with the control plane keys the host credentials
 	// (metad/access.go); "cred" in -allow makes them required
 	cfg.AccessSecret = os.Getenv("SFS_FILES_TOKEN")

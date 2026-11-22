@@ -64,10 +64,11 @@ type Config struct {
 	// <= InlineMax inline, the pre-dedupe behaviour).
 	InlineKeep int
 
-	// SweepEvery: how often this metad tries to run the S3 sweep (sweep.go;
-	// one metad of a prefix runs it at a time; 0 = never). SweepTrash is
-	// its trash window (0 = 48 h).
-	SweepEvery, SweepTrash time.Duration
+	// VolRoot: the block volumes' store root in the bucket ("<prefix>/vol",
+	// the control plane's PT_S3_PREFIX + "/vol"). Set, a volume's chunks are
+	// stored in its org's store under it (orgstore.go); "" keeps every
+	// volume's chunks under S3Prefix.
+	VolRoot string
 	// AccessSecret: the secret shared with the control plane (comma list:
 	// first signs, any verifies), from which the credential key is derived
 	// (package access). "" = no credential is checked. Set from
@@ -112,8 +113,8 @@ type Server struct {
 
 	lbc lbCache // list blocks by name (chunklist.go)
 
-	lastSweep atomic.Pointer[sweepResult] // the scheduled S3 sweep's last run (sweep.go)
-	drops     dropRuns                    // drops this metad is running (drop.go)
+	orgs  *orgStores // a chunk store per org, s.chunks the base one (orgstore.go)
+	drops dropRuns   // drops this metad is running (drop.go)
 
 	keys        *access.Keyring // nil: no credential checked (access.go)
 	requireCred bool            // -allow has "cred": a hello must carry one
@@ -147,12 +148,14 @@ func New(cfg Config, kv KV) (*Server, error) {
 			// S3 down at start is not fatal: uploads retry until it is back
 			log.Printf("metad chunks: s3 bucket check failed (uploads will retry): %v", err)
 		}
-		if err := cs.EnableS3(c, cfg.Durability, cfg.CacheMax, kv, cfg.Prefix, s.quit); err != nil {
+		if err := cs.EnableS3(c, cfg.Durability, cfg.CacheMax, s.quit); err != nil {
 			return nil, err
 		}
 	} else if cfg.Durability == "s3" {
 		return nil, errors.New("-durability s3 needs -s3-endpoint")
 	}
+	s.orgs = newOrgStores(cs, cfg.VolRoot)
+	s.orgs.openExisting()
 	return s, nil
 }
 
@@ -202,6 +205,11 @@ func (s *Server) volumeOpt(name string, create, noHist bool) (*Volume, *wire2.In
 	root, err := v.ensureOpt(create, noHist)
 	if err != nil {
 		return nil, nil, fmt.Errorf("volume %s: %w", name, err)
+	}
+	// its org, read here, outside any transaction: every chunk path of the
+	// volume asks for it (volorg.go)
+	if _, err := v.org(); err != nil {
+		return nil, nil, fmt.Errorf("volume %s: org: %w", name, err)
 	}
 	return v, root, nil
 }
@@ -295,7 +303,6 @@ func Run(cfg Config) error {
 	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q access=%q",
 		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow, accessMode)
 	s.Serve(opsLn, httpLn)
-	go s.sweepLoop(cfg.SweepEvery, cfg.SweepTrash)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	got := <-sig
@@ -417,10 +424,10 @@ func (s *Server) Stats() map[string]any {
 		vols[n] = vs
 	}
 	s.mu.Unlock()
-	cs := s.chunks
+	cs := s.orgs
 	out := map[string]any{
 		"ops": ops, "volumes": vols, "overwrites": s.stats.overwrites.Load(), "merged_chunks": s.stats.mergedChunks.Load(), "merged_in_txn": s.stats.mergedInTxn.Load(), "lb_written": s.stats.lbWritten.Load(), "lb_bytes": s.stats.lbBytes.Load(), "resyncs": s.stats.resyncs.Load(),
-		"conns": s.stats.conns.Load(), "mux_conns": s.stats.muxConns.Load(), "durability": cs.Durability(),
+		"conns": s.stats.conns.Load(), "mux_conns": s.stats.muxConns.Load(), "durability": s.chunks.Durability(),
 		"recalls": s.stats.recalls.Load(), "recall_wait_us_total": s.stats.recallWaitUs.Load(), "recall_timeouts": s.stats.recallTimeouts.Load(), "recalls_shared": s.stats.recallShared.Load(), "recalls_gone": s.stats.recallGone.Load(), "recall_wait": s.stats.recallLat.pcts(), "reads": readStatsOut(), "batch_ops": s.stats.batchOps.Load(), "kv_retries": s.stats.kvRetries.Load(), "trash_reclaimed": s.stats.trashReclaimed.Load(), "trash_scans": s.stats.trashScans.Load(), "trash_claims": s.stats.trashClaims.Load(),
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(),
 		"hot_groups": hotGroups.Load(), "hot_ops": hotOps.Load(), "hot_shed": hotShed.Load(), "hot_fallback": hotFallback.Load(), "hot_fastfail": hotFastFail.Load(), "hot_parked": hotParked.Load(),
@@ -441,12 +448,27 @@ func writeJSON(w http.ResponseWriter, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+// orgStore is the chunk store a chunk request names (?o=<org>; none: the
+// base store), or answers 400.
+func (s *Server) orgStore(w http.ResponseWriter, r *http.Request) (*ChunkStore, bool) {
+	cs, err := s.orgs.For(r.URL.Query().Get("o"))
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return nil, false
+	}
+	return cs, true
+}
+
 func (s *Server) httpHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /chunk/{sha}", func(w http.ResponseWriter, r *http.Request) {
 		sha := r.PathValue("sha")
 		if !validSha(sha) {
 			http.Error(w, "bad sha", 400)
+			return
+		}
+		cs, ok := s.orgStore(w, r)
+		if !ok {
 			return
 		}
 		b, err := readChunkBody(r)
@@ -460,11 +482,11 @@ func (s *Server) httpHandler() http.Handler {
 			return
 		}
 		if r.Header.Get("X-Sfs-Replica") != "" {
-			err = s.chunks.putLocalF(sha, b, false, false, fc)
+			err = cs.putLocalF(sha, b, false, false, fc)
 			w.Header().Set("X-Sfs-Durability", "node")
 		} else {
-			err = s.chunks.putReplicatedF(sha, b, false, fc)
-			w.Header().Set("X-Sfs-Durability", s.chunks.Durability())
+			err = cs.putReplicatedF(sha, b, false, fc)
+			w.Header().Set("X-Sfs-Durability", cs.Durability())
 		}
 		if errors.Is(err, ErrDiskLow) {
 			http.Error(w, err.Error(), http.StatusInsufficientStorage)
@@ -478,13 +500,17 @@ func (s *Server) httpHandler() http.Handler {
 	})
 	mux.HandleFunc("GET /chunk/{sha}", func(w http.ResponseWriter, r *http.Request) {
 		sha := r.PathValue("sha")
+		cs, ok := s.orgStore(w, r)
+		if !ok {
+			return
+		}
 		var b []byte
 		var err error
 		local := r.URL.Query().Get("local") != ""
 		if !local {
-			s.chunks.noteFetch(sha) // read-ahead along the file (fileahead.go)
+			cs.noteFetch(sha) // read-ahead along the file (fileahead.go)
 		}
-		b, err = s.getChunkAny(sha, local)
+		b, err = s.getChunkAny(cs, sha, local)
 		if errors.Is(err, ErrNotFound) {
 			http.Error(w, "not found", 404)
 			return
@@ -499,7 +525,11 @@ func (s *Server) httpHandler() http.Handler {
 		w.Write(b)
 	})
 	mux.HandleFunc("HEAD /chunk/{sha}", func(w http.ResponseWriter, r *http.Request) {
-		if !s.chunks.Has(r.PathValue("sha")) {
+		cs, ok := s.orgStore(w, r)
+		if !ok {
+			return
+		}
+		if !cs.Has(r.PathValue("sha")) {
 			w.WriteHeader(404)
 			return
 		}
@@ -511,25 +541,26 @@ func (s *Server) httpHandler() http.Handler {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		missing, err := s.chunks.Missing(shas)
+		cs, ok := s.orgStore(w, r)
+		if !ok {
+			return
+		}
+		missing, err := cs.Missing(shas)
 		if err != nil {
 			http.Error(w, err.Error(), 503)
 			return
 		}
 		writeJSON(w, missing)
 	})
-	mux.HandleFunc("GET /sweep", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, s.lastSweep.Load())
-	})
 	mux.HandleFunc("GET /chunks/s3status", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, s.chunks.S3Status(1000))
+		writeJSON(w, s.orgs.S3Status(1000))
 	})
 	mux.HandleFunc("POST /cache/drop", func(w http.ResponseWriter, r *http.Request) {
 		if ip, _, _ := net.SplitHostPort(r.RemoteAddr); ip != "127.0.0.1" && ip != "::1" {
 			http.Error(w, "loopback only", 403)
 			return
 		}
-		writeJSON(w, map[string]int{"evicted": s.chunks.DropCache(r.URL.Query().Get("recipes") != "")})
+		writeJSON(w, map[string]int{"evicted": s.orgs.DropCache(r.URL.Query().Get("recipes") != "")})
 	})
 	// profiling, loopback only
 	loop := func(h http.HandlerFunc) http.HandlerFunc {

@@ -848,7 +848,7 @@ func TestChunkCacheCompressed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, code, _ := cc.fetch(sha); code != 502 {
+	if _, code, _ := cc.fetch(sha, ""); code != 502 {
 		t.Fatalf("corrupted upstream chunk: code %d, want 502", code)
 	}
 	if cc.has(sha) {

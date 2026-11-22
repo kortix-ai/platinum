@@ -28,6 +28,7 @@ type Config struct {
 	Metad      string // host:7600
 	HTTP       string // host:7601
 	Vol        string
+	Org        string // the volume's org: whose store holds its chunks ("" none)
 	Cache      string
 	ID         string
 	Mountpoint string
@@ -396,7 +397,7 @@ func New(cfg Config) (*Client, error) {
 	c := &Client{
 		cfg:       cfg,
 		epoch:     newEpoch(),
-		st:        newStore(cfg.HTTP, cfg.Vol, cfg.ID),
+		st:        newStore(cfg.HTTP, cfg.Vol, cfg.Org, cfg.ID),
 		log:       log.New(os.Stderr, "sfs2 ", log.LstdFlags|log.Lmicroseconds),
 		dataDir:   filepath.Join(cfg.Cache, "data"),
 		inodes:    map[uint64]*wire2.Inode{},

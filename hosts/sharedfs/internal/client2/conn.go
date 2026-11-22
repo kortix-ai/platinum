@@ -85,7 +85,7 @@ func (k *conn) dial() error {
 	bw := bufio.NewWriterSize(nc, 1<<20)
 	br := bufio.NewReaderSize(nc, 1<<20)
 	from := k.stamp.Load().(string)
-	h := wire2.Hello{Volume: cfg.Vol, ClientID: cfg.ID, Epoch: k.c.epoch, Create: true, Subscribe: true, FromStamp: from}
+	h := wire2.Hello{Volume: cfg.Vol, Org: cfg.Org, ClientID: cfg.ID, Epoch: k.c.epoch, Create: true, Subscribe: true, FromStamp: from}
 	h.Interest, h.InterestDirs = k.c.interestSnapshot()
 	h.Cred = k.c.cred()
 	if err := wire.WriteFrame(bw, wire2.FHello, h); err == nil {
@@ -124,6 +124,9 @@ func (k *conn) dial() error {
 	}
 	if from == "" {
 		k.stamp.Store(ok.Head)
+	}
+	if k.c.cfg.Org == "" && ok.Org != "" {
+		k.c.st.setOrg(ok.Org) // the volume's recorded org (metad volorg.go)
 	}
 
 	k.wmu.Lock()

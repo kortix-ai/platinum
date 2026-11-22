@@ -18,7 +18,7 @@ func s3Store(t *testing.T, dir, url, durability string, cacheMax int64) (*ChunkS
 	c, _ := NewS3(url, "fr-par", "bkt", "t/", "AK", "SK")
 	c.EnsureBucket() // may fail while the fake is down; uploads retry
 	quit := make(chan struct{})
-	if err := cs.EnableS3(c, durability, cacheMax, storeKV(url), "t", quit); err != nil {
+	if err := cs.EnableS3(c, durability, cacheMax, quit); err != nil {
 		t.Fatal(err)
 	}
 	return cs, quit

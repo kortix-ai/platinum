@@ -192,57 +192,22 @@ func (f *fakeS3) listLocked(w http.ResponseWriter, bucketPath string, q url.Valu
 // The metadata store of the tests' chunk stores, one per fake bucket (so a
 // store restarted over the same bucket keeps its recipe rows), and the key
 // prefix its rows are under.
-var (
-	testKVMu sync.Mutex
-	testKVs  = map[string]KV{}
-	testKVPf = map[string]string{}
-)
-
-func storeKV(url string) KV {
-	testKVMu.Lock()
-	defer testKVMu.Unlock()
-	if testKVs[url] == nil {
-		testKVs[url], testKVPf[url] = NewMemKV(), "t"
-	}
-	return testKVs[url]
-}
-
-// useKV makes kv (rows under prefix) the store of the fake at url.
-func useKV(url string, kv KV, prefix string) {
-	testKVMu.Lock()
-	defer testKVMu.Unlock()
-	testKVs[url], testKVPf[url] = kv, prefix
-}
-
-// count: chunks stored (recipe rows, plus loose objects of the old layout).
+// count: chunks stored (recipes, plus loose objects of the old layout).
 func (f *fakeS3) count() int {
 	return f.countKind("recipes") + f.countKind("chunks")
 }
 
 // countKind: objects under the store prefix's kind/ (e.g. "packs",
-// "trash/packs"); "recipes" and "trash/recipes" count the recipe rows.
-func (f *fakeS3) countKind(kind string) int {
-	if kind == "recipes" || kind == "trash/recipes" {
-		ks := "-f2r"
-		if kind == "trash/recipes" {
-			ks = "-f2t"
-		}
-		testKVMu.Lock()
-		kv, pf := testKVs[f.url], testKVPf[f.url]
-		testKVMu.Unlock()
-		if kv == nil {
-			return 0
-		}
-		b := pack(pf + ks)
-		r, _ := kv.Read(func(tx Tx) (any, error) { return mustRange(tx.GetRange(b, prefixEnd(b), 0)), nil })
-		rows, _ := r.([]KVPair)
-		return len(rows)
-	}
+// "trash/packs").
+func (f *fakeS3) countKind(kind string) int { return f.countUnder("t/" + kind + "/") }
+
+// countUnder: objects whose key starts with pre (bucket relative).
+func (f *fakeS3) countUnder(pre string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n := 0
 	for k := range f.objs {
-		if strings.HasPrefix(k, "/bkt/t/"+kind+"/") {
+		if strings.HasPrefix(k, "/bkt/"+pre) {
 			n++
 		}
 	}

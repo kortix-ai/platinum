@@ -469,6 +469,36 @@ func (s *Server) usageHTTP(mux *http.ServeMux) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]int64{"max": max})
 	}))
+	// the volume's org: whose block-volume store holds its chunks (volorg.go)
+	mux.HandleFunc("PUT /vol/{vol}/org", loop(func(w http.ResponseWriter, r *http.Request) {
+		vol, org := r.PathValue("vol"), r.URL.Query().Get("org")
+		if !validVolName(vol) || !validOrg(org) {
+			http.Error(w, "bad volume name or org", 400)
+			return
+		}
+		if err := s.SetVolOrg(vol, org); err != nil {
+			code := 503
+			if errors.Is(err, errOrgMismatch) {
+				code = 409
+			}
+			http.Error(w, err.Error(), code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"org": org})
+	}))
+	// every chunk a volume can still read (retain.go Reach), one sha256 hex
+	// per line: what the block sweep keeps of the volume's org store
+	// (apps/api/src/vol/sweep.ts). An error ends the body without the last
+	// line "end", so a reader never takes a cut reach for the whole.
+	mux.HandleFunc("GET /vol/{vol}/reach", loop(func(w http.ResponseWriter, r *http.Request) {
+		vol := r.PathValue("vol")
+		if !validVolName(vol) {
+			http.Error(w, "bad volume name", 400)
+			return
+		}
+		s.serveReach(w, vol)
+	}))
 }
 
 func fromThisHost(r *http.Request) bool {

@@ -52,17 +52,22 @@ type ChunkStore struct {
 	durability string // node | peer | s3
 	cacheMax   int64
 
-	// format 2 tier (fmt2.go): the metadata store for claims, the catalog
-	// and recipe rows, and the local caches of recipes and frames
-	kv       KV
-	kvPrefix string
-	claims   claimCache
-	frames   frameCache
-	ra       readAhead   // one GET per frame in flight, read-ahead along packs (readahead.go)
-	fa       fileAheader // read-ahead along a file's chunk list (fileahead.go)
-	legacy   shaSet
-	waiters  map[string][]chan error // -durability s3: PUTs waiting on their upload
-	clock    func() time.Time        // nil: time.Now (fmt2kv.go now)
+	// format 2 tier (fmt2.go, recipes.go): the caches of recipes and
+	// frames, the piece catalog, and the objects claimed recently
+	recipes recipeCache
+	catalog pieceCatalog
+	known   knownSet
+	frames  frameCache
+	ra      readAhead               // one GET per frame in flight, read-ahead along packs (readahead.go)
+	fa      fileAheader             // read-ahead along a file's chunk list (fileahead.go)
+	waiters map[string][]chan error // -durability s3: PUTs waiting on their upload
+
+	// org stores (orgstore.go): the org this store holds ("" = the base
+	// store), the base store an org store falls back to for chunks stored
+	// before orgs, and the group sharing the cache budget
+	org    string
+	legacy *ChunkStore
+	group  *orgStores
 
 	mu      sync.Mutex
 	ents    map[string]*centry
@@ -80,8 +85,8 @@ type ChunkStore struct {
 	s3Puts, s3PutBytes, s3Retries, s3Gets, s3GetBytes, evicts, s3Errs atomic.Int64
 	pending, stuck                                                    atomic.Int64
 	packPuts, recipePuts, recipeGets, packGets, looseGets             atomic.Int64
-	dedupeChunks, newPieceBytes, catalogErrs, restored, unconfirmed   atomic.Int64
-	rewrites                                                          atomic.Int64
+	dedupeChunks, newPieceBytes, claims, refreshes, restored          atomic.Int64
+	rewrites, unconfirmed, legacyReads                                atomic.Int64
 
 	// dirErr: chunk dirs whose fsync failed (mu). A failed fsync may drop
 	// the dir's unsynced entries and a later fsync returning 0 does not mean
@@ -153,10 +158,11 @@ func NewChunkStore(dir string, fsync bool, peer string) (*ChunkStore, error) {
 
 // EnableS3 turns on the S3 tier: scans the store, re-queues unconfirmed
 // chunks, starts uploaders and the evictor.
-//
-// kv (nil in tests without a metadata store) holds the claims, the catalog
-// and the recipe rows, under kvPrefix.
-func (s *ChunkStore) EnableS3(c *S3, durability string, cacheMax int64, kv KV, kvPrefix string, quit <-chan struct{}) error {
+func (s *ChunkStore) EnableS3(c *S3, durability string, cacheMax int64, quit <-chan struct{}) error {
+	return s.enableS3(c, durability, cacheMax, quit, 1<<20)
+}
+
+func (s *ChunkStore) enableS3(c *S3, durability string, cacheMax int64, quit <-chan struct{}, queue int) error {
 	if durability == "" {
 		durability = "node"
 		if s.peer != "" {
@@ -167,14 +173,13 @@ func (s *ChunkStore) EnableS3(c *S3, durability string, cacheMax int64, kv KV, k
 		return errors.New("-durability peer needs -peer")
 	}
 	s.s3, s.durability, s.cacheMax, s.quit = c, durability, cacheMax, quit
-	s.kv, s.kvPrefix = kv, kvPrefix
-	s.upq = make(chan string, 1<<20)
+	s.upq = make(chan string, queue)
 	n, unconf, err := s.scan()
 	if err != nil {
 		return err
 	}
-	log.Printf("metad chunks: s3 tier (format 2) on bucket=%s endpoint=%s durability=%s cache_max=%d; local %d chunks, %d pending upload",
-		c.Bucket, c.Endpoint, durability, cacheMax, n, unconf)
+	log.Printf("metad chunks: s3 tier (format 2) on bucket=%s endpoint=%s root=%q durability=%s cache_max=%d; local %d chunks, %d pending upload",
+		c.Bucket, c.Endpoint, c.Prefix, durability, cacheMax, n, unconf)
 	go s.batcher(quit)
 	go s.housekeeper(quit)
 	return nil
@@ -206,7 +211,7 @@ func (s *ChunkStore) scan() (int, int, error) {
 		if conf {
 			s.ents[name].conf = fi.ModTime().UnixNano()
 		}
-		s.used += fi.Size()
+		s.addUsed(fi.Size())
 		s.mu.Unlock()
 		n++
 		if !conf {
@@ -323,7 +328,9 @@ func (s *ChunkStore) housekeeper(quit <-chan struct{}) {
 			return
 		}
 		if s.cacheMax > 0 {
-			s.evict(s.cacheMax * 9 / 10)
+			if t := s.evictTarget(s.cacheMax * 9 / 10); t >= -1 {
+				s.evict(t)
+			}
 		}
 		s.relieveDisk()
 		if n%60 == 59 {
@@ -370,7 +377,7 @@ func (s *ChunkStore) evict(target int64) int {
 		used -= c.e.size
 		delete(s.ents, c.sha)
 	}
-	s.used = used
+	s.addUsed(used - s.used)
 	s.mu.Unlock()
 	for _, v := range victims {
 		os.Remove(s.path(v.sha))
@@ -386,7 +393,8 @@ func (s *ChunkStore) DropCache(recipes bool) int {
 		return 0
 	}
 	s.frames.clear()
-	if recipes { // and the pack footers and read positions: a fresh metad
+	if recipes { // and the recipes, pack footers and read positions: a fresh metad
+		s.recipes.clear()
 		s.fa.mu.Lock()
 		s.fa.pos = nil
 		s.fa.mu.Unlock()
@@ -498,7 +506,7 @@ func (s *ChunkStore) putLocalF(sha string, data []byte, confirmed, inReserve boo
 		return err
 	}
 	if _, err := os.Stat(p); err == nil {
-		if !confirmed && s.kv != nil {
+		if !confirmed && s.s3 != nil {
 			// a writer stores what this store already holds (as S3-confirmed,
 			// perhaps long ago): claim it as /chunks/missing would
 			if _, err := s.Missing([]string{sha}); err != nil {
@@ -562,7 +570,7 @@ func (s *ChunkStore) putLocalF(sha string, data []byte, confirmed, inReserve boo
 	if s.ents[sha] == nil {
 		now := time.Now().UnixNano()
 		s.ents[sha] = &centry{size: int64(len(data)), atime: now, confirmed: confirmed, put: now}
-		s.used += int64(len(data))
+		s.addUsed(int64(len(data)))
 	}
 	s.mu.Unlock()
 	s.puts.Add(1)
@@ -665,9 +673,9 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"cache_max": s.cacheMax, "s3_pending": s.pending.Load(), "s3_stuck": s.stuck.Load(), "s3_puts": s.s3Puts.Load(), "s3_put_bytes": s.s3PutBytes.Load(),
 		"s3_retries": s.s3Retries.Load(), "s3_hedges": s3Hedges.Load(), "s3_errors": s.s3Errs.Load(), "s3_gets": s.s3Gets.Load(),
 		"s3_get_bytes": s.s3GetBytes.Load(), "evictions": s.evicts.Load(),
-		"f2_pack_puts": s.packPuts.Load(), "f2_recipe_rows": s.recipePuts.Load(), "f2_rewrites": s.rewrites.Load(),
+		"f2_pack_puts": s.packPuts.Load(), "f2_recipe_puts": s.recipePuts.Load(), "f2_rewrites": s.rewrites.Load(),
 		"f2_recipe_reads": s.recipeGets.Load(), "f2_pack_gets": s.packGets.Load(), "f2_loose_gets": s.looseGets.Load(),
-		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_catalog_errors": s.catalogErrs.Load(),
+		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_claims": s.claims.Load(), "f2_refreshes": s.refreshes.Load(), "f2_legacy_reads": s.legacyReads.Load(),
 		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(),
 		"f2_whole_pack_gets": s.ra.wholeGets.Load(), "f2_extra_frames": s.ra.extraFrames.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load(),
 		"f2_range_gets": s.ra.rangeGets.Load(), "f2_read_packs": s.ra.readPacks.Load()}

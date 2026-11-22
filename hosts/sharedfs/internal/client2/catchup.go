@@ -89,7 +89,7 @@ func (c *Client) catchUp(from, head string, capBytes int64) (int, error) {
 	defer nc.Close()
 	nc.SetDeadline(time.Now().Add(catchupTimeout))
 	bw := bufio.NewWriter(nc)
-	h := wire2.Hello{Volume: c.cfg.Vol, ClientID: c.cfg.ID + "/catchup", Epoch: newEpoch(), Subscribe: true,
+	h := wire2.Hello{Volume: c.cfg.Vol, Org: c.cfg.Org, ClientID: c.cfg.ID + "/catchup", Epoch: newEpoch(), Subscribe: true,
 		FromStamp: from, All: true, Catchup: true, Cred: c.cred()}
 	if err := wire.WriteFrame(bw, wire2.FHello, h); err != nil {
 		return 0, err

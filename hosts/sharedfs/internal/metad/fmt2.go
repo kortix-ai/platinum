@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -14,16 +15,15 @@ import (
 )
 
 // The S3 tier stores chunks in volume format 2, the block volumes' format
-// (hosts/volfmt, the same bytes hosts/host-agent/internal/volimg writes):
+// (hosts/volfmt, the same bytes hosts/host-agent/internal/volimg writes),
+// in the block volumes' store of the volume's org (orgstore.go):
 //
-//   recipe                    one per chunk, a row of the metadata store
-//                             (fmt2kv.go) keyed by the chunk's name (the
+//   recipes/<sha[:2]>/<sha>   one per chunk, keyed by the chunk's name (the
 //                             sha256 of its bytes, as before); its spans
 //                             cover bytes [0, n) of an n-byte chunk, so a
 //                             full 1 MiB chunk's recipe is exactly the block
-//                             volumes' recipe of that block
-//   packs/<sha[:2]>/<sha>     FastCDC pieces (8/32/256 KiB) in zstd frames,
-//                             about 1 MiB each (packTarget), read whole
+//                             volumes' recipe of that block (recipes.go)
+//   packs/<sha[:2]>/<sha>     FastCDC pieces (8/32/256 KiB) in zstd frames
 //
 // A chunk is cut into pieces, the pieces the catalog already stores are
 // reused (their packs claimed), and the rest are packed. An edit of a few
@@ -38,9 +38,9 @@ import (
 // stored at all: every reader knows its bytes.
 //
 // Chunks stored before this as loose objects (chunks/<sha[:2]>/<sha>, the
-// old layout) still read: a read takes the recipe row, else the loose
-// object. The sweep moves live loose chunks into format 2 (rehome) and
-// deletes a loose object once its chunk has a recipe old enough.
+// old layout, in the base store) still read: an org store that has no
+// recipe for a chunk reads the base store's copy and stores it in format 2
+// (orgstore.go).
 
 const (
 	kRecipes = "recipes"
@@ -209,29 +209,42 @@ func (s *ChunkStore) packRange(pk string, off, n int64) ([]byte, error) {
 	return b, err
 }
 
-// fetchS3 reads a chunk's stored form: its recipe row (moved back from the
-// sweep's trash if it is there) and the ranged GETs of its frames; else its
-// loose object of the old layout (put back from trash if need be).
+// fetchS3 reads a chunk's stored form: its recipe and the ranged GETs of
+// its frames (a recipe found naming a pack that is gone is read again from
+// the store once: another writer replaced it); else, in the base store, its
+// loose object of the old layout (put back from trash if need be); else, in
+// an org store, the base store's copy, which is then stored in format 2
+// under the org (queued like a PUT).
 func (s *ChunkStore) fetchS3(sha string) ([]byte, error) {
 	if sha == zeroChunk {
 		return rawStored(make([]byte, 1<<20)), nil
 	}
 	h := mustSHA(sha)
-	var rec []byte
-	if !s.legacy.has(sha) {
-		m, err := s.recipesGet([]volfmt.SHA{h})
+	for try := 0; try < 2; try++ {
+		rec, err := s.recipeGet(h)
 		if err != nil {
 			return nil, err
 		}
-		if rec = m[h]; rec == nil {
-			if rec, err = s.recipeRestore(h); err != nil {
-				return nil, err
-			}
+		if rec == nil {
+			break
 		}
+		b, err := s.assemble(sha, rec)
+		if err == nil || try > 0 || !errors.Is(err, ErrNotFound) {
+			return b, err
+		}
+		s.recipes.del(h) // stale: re-read it
 	}
-	if rec != nil {
-		s.recipeGets.Add(1)
-		return s.assemble(sha, rec)
+	if s.legacy != nil {
+		b, err := s.legacy.fetchS3(sha)
+		if err != nil {
+			return nil, err
+		}
+		s.legacyReads.Add(1)
+		// into the org's store: kept locally unconfirmed, so it is uploaded
+		if err := s.putLocal(sha, b); err != nil {
+			log.Printf("metad chunks: %.12s from the base store not kept under org %s: %v", sha, s.org, err)
+		}
+		return b, nil
 	}
 	var b []byte
 	var err error
@@ -242,10 +255,6 @@ func (s *ChunkStore) fetchS3(sha string) ([]byte, error) {
 		time.Sleep(backoff(i))
 	}
 	if errors.Is(err, ErrNotFound) {
-		if s.legacy.has(sha) { // moved into format 2 since (rehome)
-			s.legacy.del(sha)
-			return s.fetchS3(sha)
-		}
 		if s.s3.copyObject(s.s3.trashKey(kLoose, sha), s.s3.objKey(kLoose, sha)) == nil {
 			s.restored.Add(1)
 			b, err = s.s3.getObject(s.s3.objKey(kLoose, sha), 64<<20)
@@ -257,7 +266,6 @@ func (s *ChunkStore) fetchS3(sha string) ([]byte, error) {
 	if !verifies(sha, b) {
 		return nil, errors.New("s3 returned bad chunk")
 	}
-	s.legacy.put(sha)
 	s.s3Gets.Add(1)
 	s.looseGets.Add(1)
 	s.s3GetBytes.Add(int64(len(b)))
@@ -314,35 +322,6 @@ func (s *ChunkStore) assembleRaw(sha string, blob []byte) ([]byte, *volfmt.Recip
 		return nil, nil, fmt.Errorf("chunk %.12s: %w", sha, errBadRecipe)
 	}
 	return raw, rec, nil
-}
-
-// shaSet is a bounded set of chunk names (dropped whole when full): chunks
-// known to be stored the old way, whose reads skip the recipe GET.
-type shaSet struct {
-	mu sync.Mutex
-	m  map[string]struct{}
-}
-
-func (l *shaSet) has(sha string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	_, ok := l.m[sha]
-	return ok
-}
-
-func (l *shaSet) put(sha string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.m == nil || len(l.m) > 1<<20 {
-		l.m = map[string]struct{}{}
-	}
-	l.m[sha] = struct{}{}
-}
-
-func (l *shaSet) del(sha string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.m, sha)
 }
 
 func mustSHA(sha string) volfmt.SHA {

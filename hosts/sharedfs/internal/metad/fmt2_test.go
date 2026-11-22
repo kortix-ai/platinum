@@ -88,7 +88,7 @@ func TestF2SmallChunksShareAPack(t *testing.T) {
 	}
 }
 
-// A chunk whose recipe row and pack the sweep moved to trash still reads
+// A chunk whose recipe and pack the sweep moved to trash still reads
 // (and both are put back), as a block volume's read restores from trash.
 func TestF2ReadRestoresFromTrash(t *testing.T) {
 	f, url := newFakeS3(t)
@@ -108,15 +108,8 @@ func TestF2ReadRestoresFromTrash(t *testing.T) {
 		}
 	}
 	f.mu.Unlock()
-	h := mustSHA(sha)
-	cs.kv.Update(func(tx Tx) (any, error) {
-		v := must(tx.Get(cs.f2rKey(h)))
-		tx.Clear(cs.f2rKey(h))
-		tx.Set(cs.f2tKey(h), v)
-		return nil, nil
-	})
 	if f.countKind("recipes") != 0 || f.countKind("trash/recipes") != 1 {
-		t.Fatal("recipe row not in trash")
+		t.Fatal("recipe not in trash")
 	}
 	cs.DropCache(true)
 	got, err := cs.GetRaw(sha)

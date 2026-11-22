@@ -19,15 +19,13 @@ import (
 // each batch:
 //
 //  1. read and verify each chunk's local copy;
-//  2. claim the chunks (fmt2kv.go): a chunk the sweep is deleting right now
-//     is put back in the queue, so its upload lands after the delete;
-//  3. a chunk whose recipe is already stored is done (a whole-chunk dedupe
-//     hit, as the loose layout's create-only PUT was);
-//  4. cut the rest with FastCDC, look the pieces up in the catalog, claim the
-//     packs of the hits (a pack the sweep is deleting is not reused: its
+//  2. a chunk whose recipe this process stored or claimed within knownTTL
+//     is done (a whole-chunk dedupe hit);
+//  3. cut the rest with FastCDC, look the pieces up in the catalog, claim the
+//     packs of the hits (recipes.go: a pack that is gone is not reused, its
 //     pieces are stored again) and pack the remaining pieces;
-//  5. PUT the packs, record the pieces and each recipe's packs, PUT the
-//     recipes (create-only), and mark the chunks confirmed.
+//  4. PUT the packs, then the recipes (which name only those packs and the
+//     claimed ones), and mark the chunks confirmed.
 //
 // A chunk leaves the queue only once its recipe is stored; any failure puts
 // the batch's unfinished chunks back after a backoff (uploadFailed).
@@ -185,21 +183,9 @@ func (s *ChunkStore) storeChunks(cs []*upChunk) error {
 	if len(open) == 0 {
 		return nil
 	}
-	hs := make([]volfmt.SHA, len(open))
-	for i, c := range open {
-		hs[i] = c.h
-	}
-	prev, have, err := s.claimChunks(hs)
-	if err != nil {
-		return fmt.Errorf("claim: %w", err)
-	}
 	var todo []*upChunk
-	for i, c := range open {
-		if prev[i] == gsTomb {
-			c.err = errBusy
-			continue
-		}
-		if have[i] && prev[i] != gsDeleted {
+	for _, c := range open {
+		if s.known.has(okRecipe, c.h) {
 			c.done = true // a whole-chunk dedupe hit: no cut, no PUT
 			s.dedupeChunks.Add(1)
 			continue
@@ -229,11 +215,7 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 			off += n
 		}
 	}
-	have, err := s.catalogGet(all)
-	if err != nil {
-		have = map[volfmt.SHA]volfmt.ChunkRef{} // the catalog is a hint
-		s.catalogErrs.Add(1)
-	}
+	have := s.catalog.lookup(all)
 	if len(have) > 0 {
 		var pks []volfmt.SHA
 		seen := map[volfmt.SHA]bool{}
@@ -243,15 +225,9 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 				pks = append(pks, r.Pack)
 			}
 		}
-		prev, err := s.claim(gkPack, pks)
+		bad, err := s.claimPacks(pks)
 		if err != nil {
 			return fmt.Errorf("claim packs: %w", err)
-		}
-		bad := map[volfmt.SHA]bool{}
-		for i, p := range pks {
-			if prev[i] == gsTomb || prev[i] == gsDeleted {
-				bad[p] = true
-			}
 		}
 		for h, r := range have {
 			if bad[r.Pack] {
@@ -337,7 +313,7 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 			for _, seg := range body {
 				n += len(seg)
 			}
-			err := s.putRetry(s.s3.objKey(kPacks, psha.String()), body, psha.String())
+			err := s.putRetry(s.s3.objKey(kPacks, psha.String()), body, psha.String(), true)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -347,6 +323,7 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 				return
 			}
 			s.packPuts.Add(1)
+			s.known.put(okPack, psha)
 			s.s3PutBytes.Add(int64(n))
 			for _, r := range prs {
 				refs[r.Sha] = r
@@ -359,26 +336,61 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 		return putErr
 	}
 	s.newPieceBytes.Add(int64(newBytes))
-	// recipes and the new pieces' catalog rows: one transaction, no PUT
-	recs := map[volfmt.SHA][]byte{}
+	s.catalog.add(newRefs)
+	// the recipes, once every pack they name is stored or claimed
+	sem := make(chan struct{}, recipePutPar)
 	for _, c := range todo {
 		rec, err := buildRecipe(c, refs)
 		if err != nil {
 			c.err = err
 			continue
 		}
-		recs[c.h] = volfmt.EncodeRecipe(rec)
-	}
-	if err := s.recipesPut(recs, newRefs); err != nil {
-		return fmt.Errorf("recipe rows: %w", err)
-	}
-	for _, c := range todo {
-		if _, ok := recs[c.h]; ok {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(c *upChunk, raw []byte) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := s.recipePut(c.h, raw); err != nil {
+				c.err = fmt.Errorf("recipe put: %w", err)
+				return
+			}
 			c.done = true
-			s.recipePuts.Add(1)
-		}
+		}(c, volfmt.EncodeRecipe(rec))
 	}
+	wg.Wait()
 	return nil
+}
+
+// claimPacks claims packs (recipes.go claimPack), several at once; the
+// packs found gone are returned.
+func (s *ChunkStore) claimPacks(pks []volfmt.SHA) (map[volfmt.SHA]bool, error) {
+	bad := map[volfmt.SHA]bool{}
+	var mu sync.Mutex
+	var first error
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, recipePutPar)
+	for _, pk := range pks {
+		if s.known.has(okPack, pk) {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(pk volfmt.SHA) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			ok, err := s.claimPack(pk)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil && first == nil {
+				first = err
+			}
+			if !ok {
+				bad[pk] = true
+			}
+		}(pk)
+	}
+	wg.Wait()
+	return bad, first
 }
 
 func buildRecipe(c *upChunk, refs map[volfmt.SHA]volfmt.ChunkRef) (*volfmt.Recipe, error) {
@@ -428,15 +440,16 @@ func allZero(b []byte) bool {
 	return true
 }
 
-// putRetry is a create-only PUT (412: already there), retried. With
-// -durability s3 a client's ack waits on it, so it hedges sooner.
-func (s *ChunkStore) putRetry(key string, body net.Buffers, bodySha string) error {
+// putRetry is a PUT (create-only: 412, already there, is success),
+// retried. With -durability s3 a client's ack waits on it, so it hedges
+// sooner.
+func (s *ChunkStore) putRetry(key string, body net.Buffers, bodySha string, createOnly bool) error {
 	hedge := &s3Hedge
 	if s.durability == "s3" {
 		hedge = &s3HedgeAck
 	}
 	for i := 0; ; i++ {
-		_, err := s.s3.putObjectH(key, body, bodySha, true, hedge)
+		_, err := s.s3.putObjectH(key, body, bodySha, createOnly, hedge)
 		if err == nil {
 			return nil
 		}
@@ -477,7 +490,7 @@ func (s *ChunkStore) uploadFailed(sha string, err error) {
 	}
 	st.attempts++
 	st.lastErr = err.Error()
-	becameStuck := !st.stuck && !errors.Is(err, errBusy) && (st.attempts >= stuckAfter || !retryable(err))
+	becameStuck := !st.stuck && (st.attempts >= stuckAfter || !retryable(err))
 	if becameStuck {
 		st.stuck = true
 	}
@@ -517,7 +530,7 @@ func (s *ChunkStore) waitStored(sha string, deadline time.Time) error {
 			if err == nil {
 				return nil
 			}
-			if !retryable(err) && !errors.Is(err, errBusy) || time.Now().After(deadline) {
+			if !retryable(err) || time.Now().After(deadline) {
 				return err
 			}
 		case <-t.C:

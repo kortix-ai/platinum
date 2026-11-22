@@ -167,6 +167,32 @@ func (s *S3) copyObject(src, dst string) error {
 	return err
 }
 
+// touch moves key's LastModified to now: a copy onto itself that replaces
+// its metadata (the block writers' claim, volimg store.go refresh).
+// ErrNotFound if it is gone.
+func (s *S3) touch(key string) error {
+	_, err := hedged(&s3Hedge, func(ctx context.Context) ([]byte, error) {
+		resp, err := s.doCtx(ctx, http.MethodPut, key, nil, "", map[string]string{
+			"x-amz-copy-source":        "/" + s.Bucket + "/" + uriEncode(key, false),
+			"x-amz-metadata-directive": "REPLACE",
+			"content-type":             "application/octet-stream",
+		})
+		if err != nil {
+			return nil, err
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		if resp.StatusCode == 404 || strings.Contains(string(b), "NoSuchKey") {
+			return nil, ErrNotFound
+		}
+		if resp.StatusCode != 200 || strings.Contains(string(b), "<Error>") {
+			return nil, &S3Error{Status: resp.StatusCode, Body: string(b)}
+		}
+		return nil, nil
+	})
+	return err
+}
+
 // deleteObject removes key (a missing key is success).
 func (s *S3) deleteObject(key string) error {
 	_, err := hedged(&s3Hedge, func(ctx context.Context) ([]byte, error) {

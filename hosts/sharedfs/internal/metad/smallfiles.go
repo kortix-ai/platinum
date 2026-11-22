@@ -88,8 +88,8 @@ func (s *Server) getBlob(sha string) ([]byte, error) {
 // by chunk, one at a time. The blob row is one point read, so it goes
 // before the remote tiers; a large chunk missing locally pays that read on
 // its way to S3, a small part of the S3 GET it then makes.
-func (s *Server) getChunkAny(sha string, localOnly bool) ([]byte, error) {
-	b, err := s.chunks.Get(sha)
+func (s *Server) getChunkAny(cs *ChunkStore, sha string, localOnly bool) ([]byte, error) {
+	b, err := cs.Get(sha)
 	if !errors.Is(err, ErrNotFound) {
 		return b, err
 	}
@@ -97,7 +97,7 @@ func (s *Server) getChunkAny(sha string, localOnly bool) ([]byte, error) {
 	if err == nil || localOnly {
 		return b, err
 	}
-	b, err2 := s.chunks.getAny(sha)
+	b, err2 := cs.getAny(sha)
 	if errors.Is(err2, ErrNotFound) && err != nil && !errors.Is(err, ErrNotFound) {
 		return nil, err // the blob read failed: not known to be missing
 	}
@@ -107,7 +107,11 @@ func (s *Server) getChunkAny(sha string, localOnly bool) ([]byte, error) {
 // chunkRaw (inside a txn): verified raw bytes from the chunk store or, for
 // small-file chunks, the blob row read in this txn.
 func (c *txc) chunkRaw(sha string) ([]byte, error) {
-	b, err := c.v.srv.chunks.getAny(sha)
+	cs, err := c.v.chunks()
+	if err != nil {
+		return nil, err
+	}
+	b, err := cs.getAny(sha)
 	if errors.Is(err, ErrNotFound) {
 		raw, _ := hex.DecodeString(sha)
 		if b = must(c.tx.Get(c.v.srv.blobKey(raw))); b == nil {
@@ -119,9 +123,9 @@ func (c *txc) chunkRaw(sha string) ([]byte, error) {
 	return dedupe.Verify(sha, b)
 }
 
-// getChunkRaw: verified raw bytes from any tier (outside a txn).
-func (s *Server) getChunkRaw(sha string) ([]byte, error) {
-	b, err := s.getChunkAny(sha, false)
+// getChunkRaw: verified raw bytes from any tier of cs (outside a txn).
+func (s *Server) getChunkRaw(cs *ChunkStore, sha string) ([]byte, error) {
+	b, err := s.getChunkAny(cs, sha, false)
 	if err != nil {
 		return nil, err
 	}

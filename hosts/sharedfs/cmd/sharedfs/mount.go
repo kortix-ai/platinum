@@ -41,6 +41,7 @@ func runMount(args []string) error {
 	fs.StringVar(&c.Metad, "metad", "127.0.0.1:7600", "metad ops addr")
 	fs.StringVar(&c.HTTP, "http", "", "metad chunk HTTP addr (default: metad host:7601)")
 	fs.StringVar(&c.Vol, "vol", "", "volume name")
+	fs.StringVar(&c.Org, "org", "", "the volume's org: its chunks go to that org's store (\"\" = the base store)")
 	fs.StringVar(&c.Cache, "cache", "", "cache dir (default /var/sfs/c2/<vol>-<mountname>)")
 	fs.StringVar(&c.ID, "id", "", "client id (default <host>/<mountname>)")
 	fs.DurationVar(&c.EntryTimeout, "entry-timeout", time.Second, "kernel entry cache timeout")
