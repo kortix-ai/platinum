@@ -2,11 +2,14 @@
 
 The label catalog is the part every org can read whether or not the deployment has a runner
 GitHub App: each `runs-on` label with its machine and its price. The repository routes need the
-App; without it they must say so (503 `runners_unconfigured`) rather than fail.
+App; without it they must say so (503 `runners_unconfigured`) rather than fail. Where the
+deployment has the runner image built, a sandbox from it carries the runner and its entrypoint.
 """
+import json
+import re
 import urllib.parse
 
-from core import Fail, check
+from core import Fail, Skip, check
 
 VCPUS = (2, 4, 8, 16, 32)
 PER_VCPU_MINUTE_USD = 0.0008
@@ -194,3 +197,44 @@ def runners_dashboard_reads(ctx):
     ctx.metric("runners_configured", True)
     ctx.metric("runner_jobs_24h", sum(o["jobs"].values()))
     ctx.metric("runner_minutes_7d", t["minutes"])
+
+
+RUNNER_TEMPLATE = re.compile(r"^platinum-runner-2404-(\d+\.\d+\.\d+)-[0-9.]+-[0-9a-f]{8}$")
+
+
+@check("runners.image_boots", "template", cost="heavy", needs=("fleet",))
+def runners_image_boots(ctx):
+    """The Ubuntu 24.04 runner image (apps/api/src/runners/images/recipe.ts), where the deployment has
+    it built: a sandbox from it boots with the Actions runner at the version its name and image.json
+    give, the toolchain jobs call without a setup-* action, and /opt/ci/run-job.sh, which refuses to
+    start without a JIT config on stdin. Never registers with GitHub."""
+    code, b, _ = ctx.req("GET", "/v1/templates")
+    rows = b if isinstance(b, list) else (b or {}).get("templates") or (b or {}).get("data") or []
+    if code != 200:
+        raise Fail(f"GET /v1/templates -> {code}: {str(b)[:200]}")
+    built = sorted((t for t in rows if isinstance(t, dict) and t.get("state") == "ready"
+                    and RUNNER_TEMPLATE.match(str(t.get("name")))),
+                   key=lambda t: str(t.get("createdAt") or t.get("created_at") or ""))
+    if not built:
+        raise Skip("no Ubuntu 24.04 runner template is built on this target (apps/api/scripts/runner-images.ts)")
+    name = built[-1]["name"]
+    version = RUNNER_TEMPLATE.match(name).group(1)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, _, _ = ctx.exec(sid, "cat /opt/ci/image.json")
+    try:
+        img = json.loads(out)
+    except ValueError:
+        raise Fail(f"/opt/ci/image.json is not JSON: {out[:200]!r}")
+    if img.get("runner") != version or img.get("release") != "24.04" or img.get("arch") != "x64":
+        raise Fail(f"{name}: image.json says {str(img)[:200]}")
+    out, _, _ = ctx.exec(sid, "sudo -u runner /home/runner/actions-runner/config.sh --version")
+    if out.strip() != version:
+        raise Fail(f"{name}: the runner reports {out.strip()[:80]!r}, want {version}")
+    ctx.exec(sid, "test -x /opt/ci/run-job.sh && grep -q '^ImageOS=ubuntu24$' /opt/ci/runner-base.env "
+                  "&& docker --version && docker buildx version && docker compose version && git lfs version "
+                  "&& node --version && go version && java -version && python3 --version && gh --version "
+                  "&& test -e /opt/hostedtoolcache/node/" + str(img.get("node")) + "/x64.complete", timeout_ms=60000)
+    out, rc, _ = ctx.exec(sid, "/opt/ci/run-job.sh </dev/null 2>&1", check_rc=False)
+    if rc != 2 or "no JIT config" not in out:
+        raise Fail(f"run-job.sh without a JIT config exited {rc}: {out[:200]!r}, want 2 and a refusal")
+    ctx.metric("runner_version", version)

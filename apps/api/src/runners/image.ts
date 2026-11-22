@@ -6,12 +6,13 @@
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { db } from '../db/client';
 import { templates } from '../db/schema';
+import { runnerTemplateName } from './images/recipe';
+import { IMAGES } from './labels';
 
-/** The global template each x64 OS image runs from (runner 2.337.0, Node 22.23.3). An image not here, or not built, cannot run. */
-export const RUNNER_TEMPLATES: Readonly<Record<string, string>> = {
-  '2404': 'platinum-runner-2404-2.337.0-22.23.3',
-  '2204': 'platinum-runner-2204-2.337.0-22.23.3',
-};
+/** The global template each x64 OS image runs from (images/recipe.ts names it; apps/api/scripts/runner-images.ts builds it). An image not here, or not built, cannot run. */
+export const RUNNER_TEMPLATES: Readonly<Record<string, string>> = Object.fromEntries(
+  Object.entries(IMAGES).filter(([, i]) => i.arch === 'x64').map(([image]) => [image, runnerTemplateName(image)]),
+);
 
 /** The ready global template id per image key. */
 export async function readyRunnerTemplates(): Promise<Map<string, string>> {
