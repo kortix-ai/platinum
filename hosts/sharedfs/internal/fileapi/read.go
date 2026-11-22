@@ -268,37 +268,6 @@ func entryOf(path string, in *wire2.Inode) Entry {
 
 func joinPath(parts []string) string { return "/" + strings.Join(parts, "/") }
 
-// walk lists everything under dir (depth first, parents before children),
-// refusing past max entries.
-func (s *sess) walk(dir *wire2.Inode, prefix string, max int, out *[]Entry) error {
-	cur := ""
-	for {
-		ds, ins, next, err := s.readdir(dir.Ino, cur, 1000)
-		if err != nil {
-			return err
-		}
-		for i, d := range ds {
-			if hidden(d.Name) || ins[i] == nil {
-				continue
-			}
-			p := prefix + "/" + d.Name
-			*out = append(*out, entryOf(p, ins[i]))
-			if len(*out) > max {
-				return aerr(413, "too_many_entries", fmt.Sprintf("more than %d entries under the path", max))
-			}
-			if ins[i].Type == "d" {
-				if err := s.walk(ins[i], p, max, out); err != nil {
-					return err
-				}
-			}
-		}
-		if next == "" {
-			return nil
-		}
-		cur = next
-	}
-}
-
 // chunkList: the chunk names of a file version (as of the session's point).
 func (s *sess) chunkList(in *wire2.Inode) ([]string, error) {
 	var shas []string

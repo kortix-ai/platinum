@@ -10,7 +10,7 @@
 // every live mount, as a write from another mount.
 //
 //	GET    /v1/volumes/{vol}/head                       {"stamp": "…" | null}
-//	GET    /v1/volumes/{vol}/list?path&at&recursive&max&limit&cursor
+//	GET    /v1/volumes/{vol}/list?path&at&recursive&max&limit&cursor   (recursive paging: walk.go)
 //	GET    /v1/volumes/{vol}/stat?path&at
 //	GET    /v1/volumes/{vol}/read?path&at&off&len      the bytes
 //	PUT    /v1/volumes/{vol}/file?path&if&mtime_ms&mode&mkdirs   body = bytes
@@ -434,11 +434,24 @@ func (a *API) hList(w http.ResponseWriter, r *http.Request) {
 	prefix := strings.TrimSuffix(joinPath(parts), "/")
 	out := []Entry{}
 	if qBool(r, "recursive") {
-		if err := s.walk(dir, prefix, int(qInt(r, "max", 50_000, 1, 1_000_000)), &out); err != nil {
+		// limit: one page of a resumable walk (walk.go); without it, the
+		// whole tree or 413 past max (the control plane's own walks).
+		wk := &walker{s: s}
+		var after []string
+		if r.URL.Query().Has("limit") {
+			wk.limit = int(qInt(r, "limit", 1000, 1, 10_000))
+			if after, err = parseWalkCursor(r.URL.Query().Get("cursor")); err != nil {
+				fail(w, err)
+				return
+			}
+		} else {
+			wk.limit, wk.refuse = int(qInt(r, "max", 50_000, 1, 1_000_000)), true
+		}
+		if err := wk.walk(dir.Ino, prefix, after); err != nil {
 			fail(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"stamp": s.head, "entries": out, "next_cursor": nil})
+		writeJSON(w, 200, map[string]any{"stamp": s.head, "entries": wk.out, "next_cursor": wk.next()})
 		return
 	}
 	limit := int(qInt(r, "limit", 1000, 1, 10_000))
