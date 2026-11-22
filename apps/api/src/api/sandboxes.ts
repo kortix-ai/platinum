@@ -3229,10 +3229,23 @@ const GUEST_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  *  usually is (`no such file or directory`) instead of a bad-gateway. */
 function procError(
   c: any,
-  r: { ok?: boolean; error?: string },
+  r: { ok?: boolean; error?: string; written?: number },
   fallback: { status: 400 | 502; code: string } = { status: 502, code: 'guest_error' },
 ): Response {
   const msg = (r.error ?? 'the guest agent rejected the request').trim();
+  // stdin to a process that has exited: its end of the pipe is closed, so the
+  // guest's write fails with EPIPE (`write |1: broken pipe`). Before this
+  // mapping it fell through to the 502 below, and Cloudflare replaces an
+  // origin 502 with a plain-text "error code: 502", so the caller lost both
+  // the reason and the code (Dev, 2026-11-19). A stdin write the process is
+  // not reading times out in the guest: also the process's state, not a
+  // broken gateway. `written` says how much got in before either.
+  const written = typeof r.written === 'number' ? { written: r.written } : {};
+  if (msg.includes('broken pipe')) {
+    return err(c, 409, 'process_not_running',
+      `the process has exited, so nothing reads its stdin any more (${msg})`, written);
+  }
+  if (msg.includes('stdin write timed out')) return err(c, 409, 'stdin_not_read', msg, written);
   if (isUnknownOpError(r)) {
     return err(c, 409, 'managed_procs_unsupported',
       "this sandbox's in-VM agent predates managed processes, so /processes is not available on it — "
