@@ -15,7 +15,12 @@ import (
 // The control plane admits sandboxes' read/write mounts against its own
 // fleet-wide cap (apps/api/src/vol/sharedfs.ts); this guard is the
 // per-process backstop. Mux (hostd) sessions are not counted.
-var MaxWritersPerVolume = 10_000
+//
+// 4,000 is the most direct sessions one volume was measured to serve with
+// writes still flowing (sfsload mounts, Postgres store): idle sessions'
+// quota renewals fill the volume's commit queue, so attaches start timing
+// out near 8,000 and writes stall before that.
+var MaxWritersPerVolume = 4_000
 
 type writerAdmit struct {
 	mu   sync.Mutex
