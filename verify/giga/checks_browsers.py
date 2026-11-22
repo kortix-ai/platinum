@@ -520,14 +520,7 @@ def browsers_survive(ctx):
 
 
 def _survive(ctx):
-    ctx.reserve()
-    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}"},
-                            timeout=240, retry_503=False)
-    if code != 201 or not isinstance(made, dict) or made.get("status") != "running":
-        raise Fail(f"create -> {code}: {str(made)[:200]}")
-    bid, sid = made["id"], made.get("sandbox_id")
-    if sid:
-        ctx.adopt(sid)
+    bid, sid, _ = _create_watched(ctx)
     try:
         before, _, _ = ctx.exec(sid, _CHROMIUM_PID)
         if len(before.split()) != 1:
@@ -876,20 +869,12 @@ def browsers_memory_pressure(ctx):
 
 
 def _memory_pressure(ctx):
-    ctx.reserve()
-    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}"},
-                            timeout=240, retry_503=False)
-    if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
-        raise Skip("the browser template is not built on this target")
-    if code != 201 or not isinstance(made, dict) or not str(made.get("id", "")).startswith("brw_"):
-        raise Fail(f"create -> {code}: {str(made.get('code') if isinstance(made, dict) else made)[:120]}")
-    bid, sid, url = made["id"], made.get("sandbox_id"), made.get("cdp_url") or ""
-    if sid:
-        ctx.adopt(sid)  # the safety net if this check dies before its own delete
+    # On the current image: its processes are what the marks below look for.
+    bid, sid, url = _create_watched(ctx)
     cdp = None
     try:
-        if made.get("status") != "running" or not url.startswith(("wss://", "ws://")):
-            raise Fail(f"create returned status={made.get('status')!r} cdp_url={url[:24]!r}")
+        if not url.startswith(("wss://", "ws://")):
+            raise Fail(f"create returned cdp_url={url[:24]!r}")
         # The tabs are driven from here, never from a process in the guest, which the guard
         # could pick under the very pressure the check makes.
         if not _resolves(url):
@@ -992,25 +977,32 @@ def _create_watched(ctx):
     """A running browser on the current image, with no template build running beside it.
 
     Right after a deploy that changed the recipe, the first create starts the current template's
-    build and is served from the previous template; the build also loads the host for minutes. A
-    browser made while a browser template builds is deleted, and the check waits for the build to
-    end and creates again. The browser must run the current image (its supervisor has the watch)."""
+    build (in the background, a moment after it answers) and is served from the previous template;
+    the build also loads the host for minutes. Such a browser is deleted, and the check waits for
+    the build to end (or, when its row is not there yet, for a browser template to become ready
+    that was not before) and creates again. The browser must run the current image."""
+    ready_before = {n for n, st in _template_states(ctx).items() if st == "ready"}
     bid, sid, url = _create_running(ctx)
-    states = _template_states(ctx)
-    if "building" in states.values():
-        ctx.note(f"a browser template was building ({sorted(n for n, st in states.items() if st == 'building')}); "
-                 "waiting for it before testing")
+    for _ in range(2):
+        states = _template_states(ctx)
+        current = ctx.exec(sid, _CURRENT_IMAGE)[0].strip() not in ("", "0")
+        if current and "building" not in states.values():
+            return bid, sid, url
+        ctx.note(f"the browser came from {'the current' if current else 'the previous'} image while browser "
+                 f"templates were {states}; waiting for the current one before testing")
         ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
         end = time.monotonic() + TEMPLATE_READY_S
-        while "building" in _template_states(ctx).values():
+        while True:
+            states = _template_states(ctx)
+            fresh = {n for n, st in states.items() if st == "ready"} - ready_before
+            if "building" not in states.values() and (current or fresh):
+                break
             if time.monotonic() > end:
-                raise Fail(f"a browser template was still building after {TEMPLATE_READY_S} s")
+                raise Fail(f"no current browser template was ready within {TEMPLATE_READY_S} s (browser templates: {states})")
             time.sleep(10)
         bid, sid, url = _create_running(ctx)
-    if ctx.exec(sid, _CURRENT_IMAGE)[0].strip() in ("", "0"):
-        ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
-        raise Fail(f"the browser runs the previous image (browser templates: {_template_states(ctx)})")
-    return bid, sid, url
+    ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+    raise Fail(f"the browser runs the previous image, on the newest template too (browser templates: {_template_states(ctx)})")
 
 
 def _create_running(ctx):

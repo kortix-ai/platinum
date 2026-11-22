@@ -52,5 +52,23 @@ class Refusal(unittest.TestCase):
         self.assertIsNone(c.refusal(OSError("[SSL: CERTIFICATE_VERIFY_FAILED]")))
 
 
+class CurrentImage(unittest.TestCase):
+    def test_a_browser_from_the_previous_image_waits_for_the_new_template_even_before_its_build_row(self):
+        from unittest.mock import Mock, patch
+        # The first create is served by the previous template and its build row does not exist yet;
+        # the new template shows up ready later; the second create runs the current image.
+        states = iter([{"steel-browser-a": "ready"}, {"steel-browser-a": "ready"},
+                       {"steel-browser-a": "ready", "browser-b": "building"},
+                       {"steel-browser-a": "ready", "browser-b": "ready"}, {"steel-browser-a": "ready", "browser-b": "ready"}])
+        creates = iter([("brw_1", "sbx_1", "wss://x"), ("brw_2", "sbx_2", "wss://y")])
+        ctx = Mock()
+        ctx.exec.side_effect = lambda sid, cmd, **kw: ("0" if sid == "sbx_1" else "1", 0, "")
+        with patch.object(c, "_template_states", side_effect=lambda _ctx: next(states)), \
+             patch.object(c, "_create_running", side_effect=lambda _ctx: next(creates)), \
+             patch.object(c.time, "sleep"):
+            self.assertEqual(c._create_watched(ctx), ("brw_2", "sbx_2", "wss://y"))
+        ctx.req.assert_any_call("DELETE", "/v1/browsers/brw_1", timeout=120)
+
+
 if __name__ == "__main__":
     unittest.main()
