@@ -37,12 +37,13 @@ const APP_LOG = '/var/log/pt-app.log';
  * - A server or Chromium that is alive but no longer answers (stopped, wedged, held by
  *   the guard) never exits, so a watch beside each server asks what a client asks
  *   (cdpProbeJs: Browser.getVersion over a fresh WebSocket on port 3000) every
- *   WATCH_EVERY_S. Once it has answered, WATCH_MISSES misses in a row (about 30 s
- *   without an answer) kill the server, and the loop restarts both as on an exit.
- *   Chromium answers Browser.getVersion on its browser target while a page is busy (a
- *   45 s full-page capture answered every probe within 3.2 s), so only a browser that
- *   stopped answering is restarted. Until the first answer it never acts: a booting
- *   server is the readiness wait's to judge.
+ *   WATCH_EVERY_S, and every second until a new server first answers, so a browser
+ *   that wedges right after a start is caught too. Once it has answered (or
+ *   WATCH_BOOT_S after the start, for a server that never comes up), WATCH_MISSES
+ *   misses in a row (about 30 s without an answer) kill the server, and the loop
+ *   restarts both as on an exit. Chromium answers Browser.getVersion on its browser
+ *   target while a page is busy (a 45 s full-page capture answered every probe within
+ *   3.2 s), so only a browser that stopped answering is restarted.
  * - Steel logs every page event at info and has no level knob in production. The log
  *   is reopened for append and copied aside, then truncated, past LOG_CAP_BYTES: at
  *   most two such files instead of one that grows until the disk is full.
@@ -58,6 +59,8 @@ export const CDP_PROBE_POLL_MS = 100;
 const WATCH_EVERY_S = 5;
 const WATCH_ANSWER_MS = 5_000;
 const WATCH_MISSES = 6;
+/** As long as a create waits for Chromium (CDP_READY_TIMEOUT_MS). */
+const WATCH_BOOT_S = 90;
 export const STEEL_SUPERVISOR = `cd /app || exit 1
 exec >>${APP_LOG} 2>&1
 (while sleep 10; do
@@ -69,10 +72,11 @@ while :; do
   done
   /app/api/entrypoint.sh --no-nginx &
   s=$!
-  (up= n=0
+  (up= n=0 t=$(date +%s)
   while kill -0 $s 2>/dev/null; do
-    sleep ${WATCH_EVERY_S} &
-    if node -e "${cdpProbeJs(0, WATCH_ANSWER_MS)}" >/dev/null 2>&1; then up=1 n=0; elif [ -n "$up" ]; then n=$((n + 1)); fi
+    on=$up; [ $(($(date +%s) - t)) -ge ${WATCH_BOOT_S} ] && on=1
+    if [ -n "$on" ]; then sleep ${WATCH_EVERY_S} & else sleep 1 & fi
+    if node -e "${cdpProbeJs(0, WATCH_ANSWER_MS)}" >/dev/null 2>&1; then up=1 n=0; elif [ -n "$on" ]; then n=$((n + 1)); fi
     if [ $n -ge ${WATCH_MISSES} ]; then
       echo "[pt-browser] CDP on port ${STEEL_PORT} has not answered for ${WATCH_MISSES} checks in a row; restarting the browser server"
       kill -9 $s; exit
