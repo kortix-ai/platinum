@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 
 from core import Fail, Skip, check, clock
 
@@ -129,8 +130,18 @@ def browsers_lifecycle(ctx):
         ctx.metric("browsers_enabled", False)
         ctx.note("browsers are switched off on this target: asserted the off contract only")
         return
-    with browsers_on(ctx):
+    with browsers_on(ctx), failure_metric(ctx):
         _lifecycle(ctx)
+
+
+@contextlib.contextmanager
+def failure_metric(ctx):
+    """A failure's message also as the metric `failed`: a lane report carries a check's metrics, not its detail."""
+    try:
+        yield
+    except Fail as e:
+        ctx.metric("failed", str(e)[:300])
+        raise
 
 
 def _lifecycle(ctx):
@@ -142,9 +153,10 @@ def _lifecycle(ctx):
     ctx.reserve()
     key = f"giga-{ctx.run_id}-{os.urandom(4).hex()}"
     body = {"name": f"giga-{os.urandom(4).hex()}"}
-    t0 = clock()
+    t0, sent = clock(), time.time()
     code, made, _ = ctx.req("POST", "/v1/browsers", body, timeout=240, retry_503=False,
                             headers={"Idempotency-Key": key})
+    answered = time.time()
     if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
         raise Skip("the browser template is not built on this target")
     if code != 201 or not isinstance(made, dict) or not str(made.get("id", "")).startswith("brw_"):
@@ -156,6 +168,7 @@ def _lifecycle(ctx):
     try:
         if made.get("status") != "running" or not url.startswith(("wss://", "ws://")):
             raise Fail(f"create returned status={made.get('status')!r} cdp_url={url[:24]!r}")
+        _record_create_phases(ctx, sid, sent, answered)
 
         code, again, _ = ctx.req("POST", "/v1/browsers", body, timeout=240, headers={"Idempotency-Key": key})
         if code != 200 or not isinstance(again, dict) or again.get("id") != bid:
@@ -215,6 +228,55 @@ def _lifecycle(ctx):
         code, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
         if code == 200 and isinstance(s, dict) and s.get("state") not in ("deleted", "deleting", "destroyed", "destroying"):
             raise Fail(f"the browser's sandbox outlived it: state={s.get('state')!r}")
+
+
+def _iso_s(v):
+    """An ISO-8601 timestamp (any number of fraction digits, Z or an offset) as epoch seconds."""
+    m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?$", str(v or ""))
+    if not m:
+        return None
+    zone = m.group(3) if m.group(3) and m.group(3) != "Z" else "+00:00"
+    return datetime.fromisoformat(m.group(1) + zone).timestamp() + float("0." + (m.group(2) or "0"))
+
+
+def create_phases(sent, answered, row_created, guest_now, guest_uptime):
+    """Where a browser create's time went, in ms: the caller's clock (sent, answered), the control
+    plane's (the sandbox row's created_at) and the guest's (its clock less its uptime is when its
+    kernel started). A guest that started before its own sandbox row was restored from a memory snapshot,
+    not booted; only a boot has a boot phase and a startup phase."""
+    boot = guest_now - guest_uptime
+    warm = boot < row_created - 1.0
+    out = {"warm": warm, "to_sandbox_row": (row_created - sent) * 1000,
+           "sandbox_row_to_answer": (answered - row_created) * 1000}
+    if not warm:
+        out["sandbox_row_to_guest_boot"] = (boot - row_created) * 1000
+        out["guest_boot_to_answer"] = (answered - boot) * 1000
+    return out
+
+
+def _read_create_phases(ctx, sid, sent, answered):
+    """create_phases of a browser just created, or None (noted) when the guest clock or row is unreadable.
+    The clocks are only as close as NTP keeps them."""
+    out, _, _ = ctx.exec(sid, "date +%s.%N; cut -d' ' -f1 /proc/uptime", check_rc=False)
+    _, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+    created = _iso_s(isinstance(s, dict) and (s.get("createdAt") or s.get("created_at")))
+    try:
+        guest_now, uptime = (float(x) for x in out.split()[:2])
+    except (ValueError, AttributeError):
+        guest_now = uptime = None
+    if created is None or guest_now is None:
+        ctx.note(f"create phases not read (created_at={created!r}, guest clock {str(out)[:40]!r})")
+        return None
+    return create_phases(sent, answered, created, guest_now, uptime)
+
+
+def _record_create_phases(ctx, sid, sent, answered):
+    ph = _read_create_phases(ctx, sid, sent, answered)
+    if ph is None:
+        return
+    ctx.metric("browser_create_warm", ph.pop("warm"))
+    for k, v in ph.items():
+        ctx.time(f"browser_create_{k}", v)
 
 
 # How fast a page loads and a screenshot comes back, through the browser server's CDP port the

@@ -17,7 +17,9 @@
 // switch now says; switching a repository off admits no new ones. With
 // runners.enabled off, every repository counts as switched off: jobs already
 // recorded still close in history (their VMs finish them), no new job is
-// recorded, and nothing is woken.
+// recorded, and nothing is woken. A new job of a public repository from a
+// fork's pull request is refused (recorded as a refusal, not as a job:
+// runners/abuse.ts).
 //
 // Deduplicated on X-GitHub-Delivery. The receipt is written in the same
 // transaction as the delivery's changes, so a redelivery of one that was
@@ -36,6 +38,7 @@ import {
   unsuspendInstallation, type LinkedInstallation,
 } from './service';
 import { wakeRunners } from './wake';
+import { forkRefusal, recordRefusal } from './abuse';
 
 export type Delivery = { id: string | null; event: string; payload: any };
 export type Outcome =
@@ -65,8 +68,16 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
   switch (d.event) {
     case 'workflow_job': {
       const j = p.workflow_job as GhJob;
-      const repo = await admitted(runnerJobs, inst, j.id, p.repository);
+      const known = await recorded(runnerJobs, inst, j.id);
+      const repo = known ?? (runnersOn() ? await enabledRepo(inst, p.repository) : null);
       if (!repo) return ignored(runnersOn() ? 'repository not enabled' : 'runners are switched off');
+      // A job seen for the first time passes the abuse checks (runners/abuse.ts) before it is recorded.
+      const refusal = known ? null : await forkRefusal(repo.orgId, inst.installationId, repo.fullName, p.repository, j.run_id);
+      if (refusal) {
+        const label = runnerLabelOf(j.labels)!;
+        const r = await once(d, inst, { action, jobId: j.id }, (tx) => recordRefusal(tx, repo.orgId, repo.fullName, label, j.id, refusal));
+        return r === DUPLICATE ? { ok: true, duplicate: true } : ignored('refused: fork pull request');
+      }
       const change = await once(d, inst, { action, jobId: j.id }, async (tx) => {
         await rememberRepoIds(tx, repo, p.repository);
         return recordJob(tx, repo, j, 'webhook');

@@ -10,7 +10,9 @@
 
 import { sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
-import { HOSTED_PRICE_PER_MIN, PRICE_PER_MIN, parseLabel } from './labels';
+import { HOSTED_PRICE_PER_MIN, parseLabel, pricePerMinute } from './labels';
+import { quotedPrices } from '../billingFinalize';
+import type { SamplePrices } from '../billingMeter';
 
 const H = 3_600_000, D = 24 * H;
 
@@ -138,10 +140,14 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 const JOB_MS = msOf(sql`completed_at - started_at`);
 const FINISHED = sql`status = 'completed' AND started_at IS NOT NULL AND completed_at IS NOT NULL`;
 
-/** Minutes and dollars, here and on the GitHub-hosted runner of the same size, for one label's minutes. */
-function priced(label: string, minutes: number) {
+/**
+ * Dollars for one label's minutes: here at what the org is billed per minute
+ * of a VM that size (labels.ts pricePerMinute, the catalog's price), and on
+ * the GitHub-hosted runner of the same size.
+ */
+function priced(label: string, minutes: number, prices: SamplePrices) {
   const l = parseLabel(label);
-  return l ? { cost_usd: minutes * PRICE_PER_MIN[l.vcpu], hosted_usd: minutes * HOSTED_PRICE_PER_MIN[l.vcpu] } : { cost_usd: 0, hosted_usd: 0 };
+  return l ? { cost_usd: minutes * pricePerMinute(l.vcpu, prices), hosted_usd: minutes * HOSTED_PRICE_PER_MIN[l.vcpu] } : { cost_usd: 0, hosted_usd: 0 };
 }
 
 type Spend = { jobs: number; minutes: number; cost_usd: number; hosted_usd: number };
@@ -154,10 +160,13 @@ const out = (a: Spend) => ({ jobs: a.jobs, minutes: round2(a.minutes), cost_usd:
 /**
  * GET /v1/runners/usage: finished job minutes over the last `range`, and what
  * they cost here and on GitHub-hosted runners of the same size, in total and
- * by bucket (hour for 1d, else day), repository and label. An estimate at the
- * catalog's list prices, not a bill.
+ * by bucket (hour for 1d, else day), repository and label. Job minutes at the
+ * per-minute price the org is billed for the VM, so the comparison with
+ * GitHub's per-job-minute price is like for like. It is not the bill: the VM
+ * is also billed while it boots and waits for its job, and the Billing page's
+ * per-sandbox costs (runner VMs marked) are what was charged.
  */
-export async function usage(orgId: string, range: Range, now = Date.now()) {
+export async function usage(orgId: string, range: Range, now = Date.now(), prices: SamplePrices = quotedPrices()) {
   const { ms, bucket } = PERFORMANCE_RANGES[range];
   const start = now - ms, n = Math.round(ms / bucket);
   const got = await rows<{ b: number; repo: string; label: string; jobs: number; ms: number }>(sql`
@@ -167,7 +176,7 @@ export async function usage(orgId: string, range: Range, now = Date.now()) {
     GROUP BY 1, 2, 3`);
   const total = zero(), byB = Array.from({ length: n }, zero), byRepo = new Map<string, Spend>(), byLabel = new Map<string, Spend>();
   for (const r of got) {
-    const minutes = Number(r.ms) / 60_000, p = priced(r.label, minutes);
+    const minutes = Number(r.ms) / 60_000, p = priced(r.label, minutes, prices);
     add(total, r.jobs, minutes, p);
     if (r.b >= 0 && r.b < n) add(byB[r.b]!, r.jobs, minutes, p);
     if (!byRepo.has(r.repo)) byRepo.set(r.repo, zero());
@@ -190,7 +199,7 @@ export async function usage(orgId: string, range: Range, now = Date.now()) {
  * queue and boot medians, jobs per hour, and the 7-day saving against
  * GitHub-hosted runners.
  */
-export async function overview(orgId: string, now = Date.now()) {
+export async function overview(orgId: string, now = Date.now(), prices: SamplePrices = quotedPrices()) {
   const start = now - D;
   const [states, hours, boot, week] = await Promise.all([
     rows<{ ok: number; fail: number; cancelled: number; running: number; queued: number; q50: number | null }>(sql`
@@ -210,7 +219,7 @@ export async function overview(orgId: string, now = Date.now()) {
     rows<{ p50: number | null }>(sql`
       SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY ${msOf(sql`ready_at - create_requested_at`)}) AS p50
       FROM runner_vms WHERE org_id = ${orgId} AND created_at >= ${at(start)} AND ready_at IS NOT NULL AND create_requested_at IS NOT NULL`),
-    usage(orgId, '7d', now),
+    usage(orgId, '7d', now, prices),
   ]);
   const s = states[0];
   const byH = new Map(hours.map((x) => [x.h, x]));

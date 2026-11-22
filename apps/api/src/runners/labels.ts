@@ -1,8 +1,13 @@
 // Runners: everything a workflow can put in `runs-on:`, the machine each label
-// gets, and what a minute of it costs. Pure: no config, no DB.
+// gets, and what a minute of it costs. Pure: no config, no DB; prices are
+// passed in.
 //
 // A label is <prefix>-<N>vcpu-ubuntu-<release>[-arm], e.g.
 // platinum-4vcpu-ubuntu-2404 or platinum-8vcpu-ubuntu-2204-arm.
+
+import {
+  meterCpuMicros, meterCpuSecs, meterRamGibSecs, meterRamMicros, meterStorageGibSecs, meterStorageMicros, type SamplePrices,
+} from '../billingMeter';
 
 export const LABEL_PREFIX = 'platinum';
 // Legacy label prefix: workflows written before the canonical one keep working.
@@ -21,9 +26,6 @@ export const IMAGES: Record<string, { os: string; arch: Arch }> = {
   '2204-arm': { os: 'Ubuntu 22.04', arch: 'arm64' },
 };
 
-// USD per vCPU-minute, billed per second of a job.
-export const VCPU_MINUTE_USD = 0.0008;
-export const PRICE_PER_MIN = Object.fromEntries(VCPUS.map((v) => [v, round6(v * VCPU_MINUTE_USD)])) as Record<Vcpu, number>;
 // GitHub-hosted Linux x64 list prices per minute (checked 2026-10-26): the
 // 2-vCPU standard runner, then the 4- to 32-core larger runners. Shown beside
 // ours as the reference.
@@ -45,6 +47,40 @@ export const sizeFor = (vcpu: Vcpu): Size => ({
   // +5% for the blocks ext4 reserves for root (jobs run as `runner`).
   diskGb: Math.ceil((IMAGE_DISK_GB + freeDiskGb(vcpu) + RUNNER_RESERVE_GB) * 1.05),
 });
+
+/**
+ * What one minute of a runner VM of this size is billed, in µ$. A runner VM
+ * is an ordinary sandbox of the org, so this is the sandbox meter's own
+ * arithmetic (billingMeter.ts) over 60 seconds of this shape at `prices`
+ * (billingFinalize.ts quotedPrices, the pricing.* config): compute and memory
+ * while it runs, disk from create to delete.
+ */
+export function minuteMicros(size: Size, prices: SamplePrices): { cpu: number; memory: number; disk: number; total: number } {
+  const shape = { cpu: size.vcpu, ramMb: size.ramMb, diskGb: size.diskGb };
+  const cpu = meterCpuMicros(meterCpuSecs(60, shape), prices);
+  const memory = meterRamMicros(meterRamGibSecs(60, shape), prices);
+  const disk = meterStorageMicros(meterStorageGibSecs(60, shape), prices);
+  return { cpu, memory, disk, total: cpu + memory + disk };
+}
+
+/** µ$ to USD, to the nano-dollar: drops float noise (and nothing a bill could show). */
+export const usdOf = (micros: number) => Math.round(micros * 1000) / 1e9;
+
+/** USD a minute of a runner VM of `vcpu` is billed at `prices`. */
+export const pricePerMinute = (vcpu: Vcpu, prices: SamplePrices) => usdOf(minuteMicros(sizeFor(vcpu), prices).total);
+
+/**
+ * How the catalog price becomes a bill, for the catalog response: what one
+ * per-minute number cannot say. `diskBilled` is whether disk is metered at all
+ * (prices.storage > 0).
+ */
+export function billingNote(diskBilled: boolean): string {
+  return 'Billed as an ordinary sandbox of this size: per second the runner VM exists, with no minimum and no rounding up. ' +
+    'Compute and memory are billed while it runs, so boot and the wait for its job count as well as the job itself. ' +
+    (diskBilled ? 'Disk is billed at the VM\'s full size (the free disk shown plus the runner image) until the VM is deleted. ' : '') +
+    'Network egress is billed separately at the egress rate. ' +
+    'The GitHub-hosted price is the published list price per job minute, for comparison.';
+}
 
 export type Label = { label: string; vcpu: Vcpu; image: string; os: string; arch: Arch; size: Size };
 
@@ -89,15 +125,17 @@ export function whyUnavailable(l: Label, limits: SpecLimits, templateReady = tru
 export const unavailable = (l: Label, limits: SpecLimits, templateReady = true): string | null =>
   whyUnavailable(l, limits, templateReady)?.long ?? null;
 
-/** The catalog row GET /v1/runners/labels answers with. */
-export function catalogEntry(l: Label, limits: SpecLimits, templateReady = true) {
+/** The catalog row GET /v1/runners/labels answers with, priced at `prices` (the live pricing.* config). */
+export function catalogEntry(l: Label, limits: SpecLimits, prices: SamplePrices, templateReady = true) {
   const reason = unavailable(l, limits, templateReady);
+  const m = minuteMicros(l.size, prices);
   return {
     label: l.label, vcpu: l.vcpu, memory_gb: l.size.ramMb / 1024, disk_gb: freeDiskGb(l.vcpu),
     os: l.os, arch: l.arch,
-    price_per_minute_usd: PRICE_PER_MIN[l.vcpu], hosted_price_per_minute_usd: HOSTED_PRICE_PER_MIN[l.vcpu],
+    price_per_minute_usd: usdOf(m.total),
+    price_breakdown_per_minute_usd: { cpu: usdOf(m.cpu), memory: usdOf(m.memory), disk: usdOf(m.disk) },
+    billed_disk_gb: l.size.diskGb,
+    hosted_price_per_minute_usd: HOSTED_PRICE_PER_MIN[l.vcpu],
     available: reason === null, unavailable_reason: reason,
   };
 }
-
-function round6(n: number): number { return Math.round(n * 1e6) / 1e6; }

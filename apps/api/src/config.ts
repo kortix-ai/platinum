@@ -187,6 +187,8 @@ const TIER_NUMERIC_FIELDS = new Set([
   'maxTemplateSizeMb',
   // Volumes v1 tier bundle (volLimits below).
   'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
+  // Runners: the longest one job of the org may run, in minutes (runnerJobLimitMs).
+  'runnerMaxJobMinutes',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -202,7 +204,9 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // see the org still refused with no feedback.
 // cell turns the `cell` runtime on or off for one org (cellRuntimeEnabled).
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers']);
+// runnerForkPrs lets one org's public repositories run jobs from fork pull
+// requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -240,6 +244,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'residentialProxy',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
   'browsers',
+  // Runners: one org's job time limit, and fork pull requests on its public repositories.
+  'runnerMaxJobMinutes', 'runnerForkPrs',
 ]);
 
 /**
@@ -1188,6 +1194,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'runners.github_app_private_key':   { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_PRIVATE_KEY ?? '', category: 'runners', description: 'Runners GitHub App private key (PEM). Signs the RS256 App JWT.' },
   'runners.github_app_client_id':     { type: 'string', default: process.env.RUNNERS_GITHUB_APP_CLIENT_ID ?? '',     category: 'runners', description: 'Runners GitHub App OAuth client id: exchanges the install redirect\'s code for the installer\'s user token.' },
   'runners.github_app_client_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_CLIENT_SECRET ?? '', category: 'runners', description: 'Runners GitHub App OAuth client secret. Also keys the HMAC on the install flow\'s state.' },
+  'runners.max_job_minutes':        { type: 'number', default: 360, min: 5, max: 360, category: 'runners', description: 'Runners: the longest one job may run, in minutes, past which its runner VM is stopped (runners/abuse.ts). One org (or its tier) is set lower with limits.org_overrides[org].runnerMaxJobMinutes or limits.tiers[tier].runnerMaxJobMinutes; never above this. 360 is GitHub\'s own job limit.' },
   'runners.github_app_webhook_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_WEBHOOK_SECRET ?? '', category: 'runners', description: 'Runners GitHub App webhook secret: verifies X-Hub-Signature-256 on its webhook deliveries.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
@@ -1415,6 +1422,7 @@ export const K = {
   RUNNERS_GITHUB_APP_CLIENT_ID:      'runners.github_app_client_id',
   RUNNERS_GITHUB_APP_CLIENT_SECRET:  'runners.github_app_client_secret',
   RUNNERS_GITHUB_APP_WEBHOOK_SECRET: 'runners.github_app_webhook_secret',
+  RUNNERS_MAX_JOB_MINUTES:           'runners.max_job_minutes',
   APPS_ENABLED:     'flags.apps_enabled',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   INFERENCE_ENABLED: 'flags.inference_enabled',
@@ -1657,6 +1665,18 @@ export async function refreshAutoTierOrg(orgId: string): Promise<void> {
  * A validator that itself throws is reported as invalid rather than propagating:
  * this runs on the config LOAD path too, and loadConfig must never die.
  */
+/**
+ * A stored row's value as its key's type. A number, boolean or json key may
+ * hold its value as a jsonb STRING ("true", "25", "{...}"): rows written as
+ * text-then-cast, which used to load only because the column parsed every
+ * string a second time. Those keep loading. A string key's value is taken as
+ * stored, so "123456" stays the string it was saved as.
+ */
+export function storedValue(def: CfgDef, v: unknown): unknown {
+  if (def.type === 'string' || typeof v !== 'string') return v;
+  try { return JSON.parse(v); } catch { return v; }
+}
+
 export function configValidationError(def: CfgDef, v: unknown): string | null {
   if (def.type === 'number') {
     if (typeof v !== 'number' || !Number.isFinite(v)) return `expected a finite number, got ${j(v)}`;
@@ -1731,7 +1751,7 @@ async function loadConfigOnce(): Promise<void> {
     for (const r of rows) {
       const def = REGISTRY[r.key];
       if (!def) continue; // unknown/retired key — ignore
-      const v = r.value as unknown;
+      const v = storedValue(def, r.value);
       const why = configValidationError(def, v);
       if (!why) { next.set(r.key, v as any); rejectedKeys.delete(r.key); continue; }
       // ── A REJECTED ROW MUST NOT SILENTLY BECOME THE SHIPPED DEFAULT ───────
@@ -2198,6 +2218,35 @@ export function appsEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { apps?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.apps !== false;
   } catch { return true; }
+}
+
+/**
+ * Runners: the longest one job of this org may run, in milliseconds. The
+ * org's own runnerMaxJobMinutes, else its tier's, else runners.max_job_minutes;
+ * never above runners.max_job_minutes. Never throws.
+ */
+export function runnerJobLimitMs(orgId: string): number {
+  const global = cfgNumber(K.RUNNERS_MAX_JOB_MINUTES);
+  let minutes = global;
+  try {
+    const o = resolveOrgEntry(orgId) as { tier?: string; runnerMaxJobMinutes?: number } | undefined;
+    const pick = [o?.runnerMaxJobMinutes, tierBundle(o?.tier).runnerMaxJobMinutes].map(Number).find((n) => Number.isFinite(n) && n > 0);
+    if (pick !== undefined) minutes = Math.min(pick, global);
+  } catch { /* the global limit */ }
+  return minutes * 60_000;
+}
+
+/**
+ * Runners: whether jobs from fork pull requests may run on this org's runners
+ * when the repository is public. Off unless the org's override says
+ * runnerForkPrs: true: anyone can open a pull request on a public
+ * repository, and its workflow would run their code on the org's machines.
+ */
+export function runnerForkPrsAllowed(orgId: string): boolean {
+  try {
+    const map = cfgJson<Record<string, { runnerForkPrs?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.runnerForkPrs === true;
+  } catch { return false; }
 }
 
 // /v1/browsers gate, the same shape as appsEnabled: the global flag first, then
