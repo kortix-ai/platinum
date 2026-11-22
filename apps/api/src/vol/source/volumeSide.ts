@@ -15,7 +15,11 @@ import { eq } from 'drizzle-orm';
 import type { Author } from '../service';
 import { SourceError } from './providers';
 
-export type VolEntry = { path: string; type: string; size: number; mtime: number };
+export type VolEntry = {
+  path: string; type: string; size: number; mtime: number;
+  /** Permission bits and link target, where the side lists them (a block volume's index does). */
+  mode?: number; target?: string;
+};
 
 export type WriteItem = {
   path: string; size: number; mtime: number; blocks: string[];
@@ -71,7 +75,12 @@ export function gatewayVolumeSide(volumeId: string, orgId: string, author: Autho
       let cursor: string | undefined;
       for (;;) {
         const page = await listFiles(vol, c, { path: '', recursive: true, limit: 10_000, cursor });
-        for (const e of page.entries as any[]) out.push({ path: String(e.path).replace(/^\//, ''), type: e.type, size: Number(e.size), mtime: Number(e.mtime) });
+        for (const e of page.entries as any[]) {
+          out.push({
+            path: String(e.path).replace(/^\//, ''), type: e.type, size: Number(e.size), mtime: Number(e.mtime),
+            ...(e.mode !== undefined ? { mode: Number(e.mode) } : {}), ...(typeof e.symlink_target === 'string' ? { target: e.symlink_target } : {}),
+          });
+        }
         if (out.length > max) throw new SourceError(413, 'source_too_large', `the volume holds more than ${max} files and folders; a sync handles at most that many`);
         if (!page.next_cursor) return out;
         cursor = page.next_cursor;
