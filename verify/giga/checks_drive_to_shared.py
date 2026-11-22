@@ -49,6 +49,8 @@ def drive_to_shared_live(ctx):
     guest's /drives is the shared mount with no restart, every write the writer saw succeed is in
     the file, and the tree (types, modes, links, md5 of every file) is what it was. A mount whose
     directory cannot be sealed, or that a process holds, answers "busy" and stays block: a skip.
+    The drive's history survives the move: its commits are still listed (after the new ones) and
+    a read at its old head commit answers the bytes it did.
     Metrics: drive_to_shared_pause_ms (the writers' pause), drive_to_shared_ms (the whole run)."""
     if admin_req(ctx, "GET", "/internal/admin/hosts.json") is None:
         raise Skip(f"needs the admin token of {ctx.t.name}: the converter is an admin route")
@@ -64,6 +66,13 @@ def drive_to_shared_live(ctx):
             wait_mounted(ctx, sid, b["id"], timeout=120)
             ctx.exec(sid, SEED, timeout_ms=120000)
             before, _, _ = ctx.exec(sid, TREE)
+            # the drive's history as it stands, and one file's bytes at its head commit
+            time.sleep(8)
+            code, h0, _ = ctx.req("GET", f"/v1/volumes/{vid}/commits?limit=100")
+            old = [c["id"] for c in (h0 or {}).get("commits") or []]
+            if code != 200 or not old:
+                raise Fail(f"the drive lists no commits before the move: {code} {str(h0)[:160]}")
+            code, was, _ = ctx.req("GET", f"/v1/volumes/{vid}/files/content?path=/d/a.txt&at={old[0]}", raw=True)
             ctx.exec(sid, WRITER)
             time.sleep(3)
             t0 = clock()
@@ -94,6 +103,17 @@ def drive_to_shared_live(ctx):
             if after != before:
                 diff = sorted(set(before.splitlines()) ^ set(after.splitlines()))
                 raise Fail(f"the tree changed across the switch: {diff[:6]}")
+            # history: the old commits are still listed, after the new ones, and still read
+            code, h1, _ = ctx.req("GET", f"/v1/volumes/{vid}/commits?limit=100")
+            ids = [c["id"] for c in (h1 or {}).get("commits") or []]
+            if [i for i in ids if i in old] != old:
+                raise Fail(f"after the move the history lost or reordered the drive's commits: before {old[:5]}, after {ids[:8]}")
+            code, now_, _ = ctx.req("GET", f"/v1/volumes/{vid}/files/content?path=/d/a.txt&at={old[0]}", raw=True)
+            if code != 200 or now_ != was:
+                raise Fail(f"a read at the drive's old commit {old[0]} answers {code}, not the bytes it had")
+            code, c0, _ = ctx.req("GET", f"/v1/volumes/{vid}/commits/{old[-1]}")
+            if code != 200 or (c0 or {}).get("id") != old[-1]:
+                raise Fail(f"the drive's first commit {old[-1]} does not resolve after the move: {code}")
             m = mount_of(ctx, sid, MNT)
             if not m or m.get("state") != "mounted":
                 raise Fail(f"the sandbox's mount at {MNT} reads {m}")

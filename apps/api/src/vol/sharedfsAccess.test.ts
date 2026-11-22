@@ -14,6 +14,14 @@ test('a credential signs to the same text metad verifies', () => {
   expect(signSharedfsClaims({ h: 'host_1', v: 'vol_1', m: 'rw', iat: 1800000000, exp: 1800000600, n: '00112233aabbccdd' })).toBe(GOLDEN);
 });
 
+// A credential naming the volume's org, as metad signs it (access_test.go TestGoldenOrg).
+const GOLDEN_ORG = 'sfa1.eyJoIjoiaG9zdF8xIiwidiI6InZvbF8xIiwibSI6InJ3IiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA2MDAsIm4iOiIwMDExMjIzM2FhYmJjY2RkIiwiayI6IjMwNDY3NmU5IiwibyI6Im9yZ18xIn0.MXx3O1ycJkG9970hdgyrti-Zq3k26LeMKeBswA-w6hk';
+
+test('a credential with the volume\'s org signs to the same text metad verifies', () => {
+  __setSharedfsAccessSecretForTests('test-shared-secret-0123456789');
+  expect(signSharedfsClaims({ h: 'host_1', v: 'vol_1', m: 'rw', iat: 1800000000, exp: 1800000600, n: '00112233aabbccdd', o: 'org_1' })).toBe(GOLDEN_ORG);
+});
+
 // A fork credential (vol_1 read, vol_2 written), as metad signs it.
 const GOLDEN_FORK = 'sfa2.eyJoIjoiY29udHJvbC1wbGFuZSIsInYiOiJ2b2xfMiIsInMiOiJ2b2xfMSIsIm0iOiJydyIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMTIwLCJuIjoiMDAxMTIyMzNhYWJiY2NkZCIsImsiOiIzMDQ2NzZlOSJ9.K6n3PlbIFNd1PVzewAKBMH1VVUUfrSz9-obUO2mGCxQ';
 

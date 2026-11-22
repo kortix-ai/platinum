@@ -1,5 +1,6 @@
 ---
 title: "E2B alternatives for persistent agent sandboxes"
+sidebarTitle: "E2B alternatives"
 description: "Compare E2B alternatives for AI agent code execution: Platinum for persistent microVMs and shared volumes, or Modal for sandboxes alongside Modal workloads."
 ---
 

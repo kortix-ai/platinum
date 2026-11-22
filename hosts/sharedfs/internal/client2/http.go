@@ -11,6 +11,7 @@ import (
 	"io"
 	mrand "math/rand"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ type store struct {
 	base string
 	alt  []string // other metads' chunk HTTP (comma list in -http): read fallback
 	vol  string
+	oq   atomic.Pointer[string] // "?o=<org>": the org whose store holds the volume's chunks ("" none)
 	hc   *http.Client
 
 	bytesFetched  atomic.Int64
@@ -49,7 +51,7 @@ type store struct {
 // connection starts on (wire.StartIndex of its id), so clients spread over
 // the metads instead of all writing chunks to the first; the others follow
 // in list order as fallbacks.
-func newStore(addr, vol, id string) *store {
+func newStore(addr, vol, org, id string) *store {
 	var bases []string
 	for _, a := range wire.Addrs(addr) {
 		if !strings.HasPrefix(a, "http") {
@@ -64,7 +66,26 @@ func newStore(addr, vol, id string) *store {
 		bases = append(append([]string{}, bases[i:]...), bases[:i]...)
 	}
 	tr := &http.Transport{MaxIdleConnsPerHost: 64, MaxConnsPerHost: 64, IdleConnTimeout: 90 * time.Second}
-	return &store{base: bases[0], alt: bases[1:], vol: vol, hc: &http.Client{Transport: tr, Timeout: 120 * time.Second}}
+	st := &store{base: bases[0], alt: bases[1:], vol: vol, hc: &http.Client{Transport: tr, Timeout: 120 * time.Second}}
+	st.setOrg(org)
+	return st
+}
+
+// setOrg names the org whose store the chunk requests go to.
+func (s *store) setOrg(org string) {
+	q := ""
+	if org != "" {
+		q = "?o=" + url.QueryEscape(org)
+	}
+	s.oq.Store(&q)
+}
+
+// orgQ is the chunk requests' org query ("" or "?o=<org>").
+func (s *store) orgQ() string {
+	if q := s.oq.Load(); q != nil {
+		return *q
+	}
+	return ""
 }
 
 func shaHex(b []byte) string {
@@ -95,7 +116,7 @@ func (s *store) getFrom(ctx context.Context, base, url string) ([]byte, int, err
 func (s *store) getChunk(ctx context.Context, sha string) ([]byte, error) {
 	var raw []byte
 	err := s.retry(ctx, s.attempt, func(ctx context.Context, base string) error {
-		b, code, err := s.getFrom(ctx, base, "/chunk/"+sha)
+		b, code, err := s.getFrom(ctx, base, "/chunk/"+sha+s.orgQ())
 		if err != nil {
 			return unavailable(err)
 		}
@@ -122,7 +143,7 @@ func (s *store) missing(ctx context.Context, shas []string) ([]string, error) {
 	js, _ := json.Marshal(shas)
 	var out []string
 	err := s.retry(ctx, s.attempt, func(ctx context.Context, base string) error {
-		req, err := http.NewRequestWithContext(ctx, "POST", base+"/chunks/missing", bytes.NewReader(js))
+		req, err := http.NewRequestWithContext(ctx, "POST", base+"/chunks/missing"+s.orgQ(), bytes.NewReader(js))
 		if err != nil {
 			return err
 		}
@@ -154,7 +175,7 @@ var errNoSpace = errors.New("chunk store out of space")
 func (s *store) putChunk(ctx context.Context, sha string, raw []byte) error {
 	data := dedupe.Encode(raw)
 	return s.retry(ctx, 0, func(ctx context.Context, base string) error {
-		req, err := http.NewRequestWithContext(ctx, "PUT", base+"/chunk/"+sha, bytes.NewReader(data))
+		req, err := http.NewRequestWithContext(ctx, "PUT", base+"/chunk/"+sha+s.orgQ(), bytes.NewReader(data))
 		if err != nil {
 			return err
 		}

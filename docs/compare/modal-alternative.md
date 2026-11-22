@@ -1,5 +1,6 @@
 ---
 title: "Modal sandbox alternative: Platinum vs Modal"
+sidebarTitle: "Modal alternative"
 description: "Compare Platinum as a Modal sandbox alternative for agent code: isolation, memory resume, disk forks, session limits, GPUs, pricing, and migration."
 ---
 

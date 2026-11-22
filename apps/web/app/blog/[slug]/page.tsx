@@ -31,11 +31,17 @@ const components = {
   img: (props: ComponentProps<'img'>) => <img loading="lazy" decoding="async" {...props} alt={props.alt ?? ''} />,
 };
 
+/** Posts this long or longer get the side "On this page" list. */
+const TOC_MIN_MINUTES = 6;
+
 export default async function BlogPostPage(props: { params: Promise<{ slug: string }> }) {
   const post = getPost((await props.params).slug);
   if (!post) notFound();
   const [{ body: Body, toc }, raw] = await Promise.all([post.entry.load(), post.entry.getText('raw')]);
-  const sections = toc.filter((t) => t.depth === 2 || t.depth === 3);
+  const minutes = readingMinutes(raw);
+  // A post that reads in a few minutes needs no "On this page": its long headings wrapped to three lines each
+  // in the side column and cluttered every post (all ran 2-3 minutes on 2026-11-22).
+  const sections = minutes >= TOC_MIN_MINUTES ? toc.filter((t) => t.depth === 2 || t.depth === 3) : [];
   return (
     <BlogShell>
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLdScript(blogPostJsonLd(post, SITE_ORIGIN)) }} />
@@ -53,7 +59,7 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
             <span><time dateTime={post.date}>{formatDate(post.date)}</time></span>
             {shownUpdate(post) ? <span><time dateTime={post.updated}>Updated {formatDate(post.updated!)}</time></span> : null}
             <span>{post.author}</span>
-            <span>{readingMinutes(raw)} min read</span>
+            <span>{minutes} min read</span>
           </p>
           <p className="pt-blog-desc">{post.description}</p>
           {post.tags.length ? (

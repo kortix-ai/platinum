@@ -56,7 +56,7 @@ import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
 import { envInt, rateCheck } from '../rateLimit';
-import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
+import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, parseModeValue, parseMtimeValue, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
 import { throwIfElsewhere } from '../vol/directory';
 import { volumeHealth } from '../vol/health';
 import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, limitRefusal, subPathMaxBytes, volumeLimitsOf, volumeSizeCap } from '../vol/limits';
@@ -67,7 +67,8 @@ import { storedBytesEstimate, orgStoredBytes, assertNameFree, createSharedfsVolu
 import { admitSharedfsWriter, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
-import { sfsCommitNow, sfsCommitOf, sfsDeleteTag, sfsFork, sfsHistoryPage, sfsListTags, sfsPutTag, sfsResolve, sfsRestore } from '../vol/sharedfsHistory';
+import { noteSharedfsWrite } from '../vol/sharedfsCheckpoint';
+import { blockRef, sfsCommitNow, sfsCommitOf, sfsDeleteTag, sfsFork, sfsHistoryPage, sfsListTags, sfsPutTag, sfsResolve, sfsRestore } from '../vol/sharedfsHistory';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
 import { SourceError } from '../vol/source/providers';
@@ -587,12 +588,17 @@ export const volumesRoute = new Hono<Env>()
     // A shared volume's counters from the metadata service, as they are now;
     // the row's (recorded every minute, vol/sharedfsMeter.ts) when it cannot answer.
     let logical = Number(vol.logicalBytes), files = Number(vol.fileCount), storedNow = stored;
+    // A shared volume's head stamp: it moves with every write, so a caller
+    // compares it to see whether anything changed (null: never written, or
+    // the service did not answer).
+    let headStamp: string | null = null;
     if (isSharedfs(vol)) {
       const m = await sfsMeter(vol.id).catch(() => null);
-      if (m) { logical = Number(m.bytes); files = Number(m.files); storedNow = m.stored_exact ? Number(m.stored) : Math.max(stored, Number(m.bytes)); }
+      if (m) { logical = Number(m.bytes); files = Number(m.files); storedNow = m.stored_exact ? Number(m.stored) : Math.max(stored, Number(m.bytes)); headStamp = m.head ?? null; }
     }
     return c.json({
       ...serializeVolume(vol, counts.get(vol.id) ?? 0),
+      ...(isSharedfs(vol) ? { head_stamp: headStamp } : {}),
       ...dur,
       // The connected bucket, without its keys; null when none is.
       source,
@@ -991,16 +997,19 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     // A shared volume's files live in the shared file system, read through
     // its file API as of one stamp (vol/sharedfsFiles.ts); a cursor carries
-    // the stamp its first page read.
-    if (isSharedfs(vol)) {
-      const pin = unpinSfsCursor(c.req.query('cursor'));
+    // the stamp its first page read. A drive moved onto a shared volume
+    // reads a commit from before the move on the block side (blockRef), as
+    // does a page of such a listing (its cursor is a block one).
+    const cur = c.req.query('cursor');
+    if (isSharedfs(vol) && !blockRef(vol, c.req.query('at')) && !(vol.headCommitId && cur && !cur.startsWith('s.'))) {
+      const pin = unpinSfsCursor(cur);
       const atQ = c.req.query('at');
       const at = pin?.stamp ?? await sfsAt(vol, atQ);
       const path = normalizeVolPath(c.req.query('path') ?? '/');
       const limit = clampInt(c.req.query('limit'), 1000, 1, 10_000);
       const recursive = boolQ(c.req.query('recursive'));
       const after = afterName(c.req.query('after'), recursive);
-      const r = await sfsFiles.list(vol.id, { path: `/${path}`, at, recursive, ...(recursive ? { max: limit } : { limit, cursor: pin?.cursor ?? after }) });
+      const r = await sfsFiles.list(vol.id, { path: `/${path}`, at, recursive, limit, cursor: pin?.cursor ?? after });
       if (r.stamp) c.header('X-Pt-Stamp', r.stamp);
       return c.json({ entries: r.entries.map(sfsEntryOut), next_cursor: pinSfsCursor(r.stamp, r.next_cursor), commit_id: null, stamp: r.stamp });
     }
@@ -1087,7 +1096,7 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/:v/files/stat', wrap(async (c) => {
     const vol = await loadVolume(c);
-    if (isSharedfs(vol)) {
+    if (isSharedfs(vol) && !blockRef(vol, c.req.query('at'))) {
       const path = normalizeVolPath(c.req.query('path'));
       const atQ = c.req.query('at');
       const r = await sfsFiles.stat(vol.id, `/${path}`, await sfsAt(vol, atQ));
@@ -1103,7 +1112,7 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/:v/files/content', wrap(async (c) => {
     const vol = await loadVolume(c);
-    if (isSharedfs(vol)) {
+    if (isSharedfs(vol) && !blockRef(vol, c.req.query('at'))) {
       const path = normalizeVolPath(c.req.query('path'));
       const atQ = c.req.query('at');
       const range = sfsRange(usableRange(c.req.header('range')));
@@ -1273,7 +1282,14 @@ export const volumesRoute = new Hono<Env>()
     if (!path) return err(c, 400, 'bad_request', 'path must name a folder below the root');
     assertNotLostFound(path);
     if (isSharedfs(vol)) {
-      const r = await sfsFiles.mkdir(vol.id, `/${path}`);
+      // The new folder's mode and modification time (unix ms), when given:
+      // a drive copied between volumes keeps them.
+      const attrs = {
+        ...(b.mode !== undefined ? { mode: parseModeValue(b.mode, 'mode') } : {}),
+        ...(b.mtime_ms !== undefined ? { mtimeMs: parseMtimeValue(b.mtime_ms, 'mtime_ms') } : {}),
+      };
+      const r = await sfsFiles.mkdir(vol.id, `/${path}`, attrs);
+      noteSharedfsWrite(vol.id);
       await audit(c, 'volume.file.mkdir', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
       return c.json({ outcome: 'created', commit_id: null, stamp: r.stamp, path: `/${path}` }, 201);
     }
@@ -1297,6 +1313,7 @@ export const volumesRoute = new Hono<Env>()
     if (isSharedfs(vol)) {
       const dst = finalDst(t);
       const r = await sfsFiles.move(vol.id, `/${t.src}`, `/${dst}`, boolField(b.overwrite, 'overwrite'));
+      noteSharedfsWrite(vol.id);
       await audit(c, 'volume.file.move', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, stamp: r.stamp } });
       return c.json({ outcome: 'moved', commit_id: null, stamp: r.stamp, path: r.entry.path });
     }
@@ -1313,6 +1330,7 @@ export const volumesRoute = new Hono<Env>()
     if (!path) return err(c, 400, 'bad_request', 'the volume root cannot be removed');
     if (isSharedfs(vol)) {
       const r = await sfsFiles.remove(vol.id, `/${path}`, boolQ(c.req.query('recursive')));
+      noteSharedfsWrite(vol.id);
       await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
       return c.json({ outcome: 'removed', commit_id: null, stamp: r.stamp, path: `/${path}` });
     }
@@ -1334,6 +1352,10 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
   const len = declared === undefined ? undefined : Number(declared);
   if (len !== undefined && (!Number.isSafeInteger(len) || len < 0)) return err(c, 400, 'bad_request', 'Content-Length must be a byte count');
   const mode = parseModeParam(c.req.query('mode'));
+  // The file's modification time (unix ms), kept as given: a drive copied
+  // between volumes keeps its files' mtimes. Absent = now.
+  const mtimeQ = c.req.query('mtime_ms');
+  const mtimeMs = mtimeQ === undefined ? undefined : parseMtimeValue(/^\d+$/.test(mtimeQ) ? Number(mtimeQ) : mtimeQ, 'mtime_ms');
   const overwrite = boolQ(c.req.query('overwrite'), true);
   const ifMatch = c.req.header('if-match')?.trim().replace(/^W\//, '').replace(/^"|"$/g, '');
   const cond = ifMatch && ifMatch !== '*' ? ifMatch : overwrite ? undefined : 'absent';
@@ -1348,7 +1370,7 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
   await assertSharedfsRoom(vol, size);
   const r = await withTransfer(vol.orgId, vol.id, size, async () => {
     try {
-      return await sfsFiles.put(vol.id, `/${path}`, body, { if: cond, mode, mkdirs: true, size });
+      return await sfsFiles.put(vol.id, `/${path}`, body, { if: cond, mode, mtimeMs, mkdirs: true, size });
     } catch (e) {
       if (e instanceof VolConflict && e.code === 'precondition_failed' && cond === 'absent') {
         throw new VolConflict(409, 'path_exists', `/${path} already exists; pass overwrite=true to replace it`, { path: `/${path}`, paths: [`/${path}`] });
@@ -1356,6 +1378,7 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
       throw e;
     }
   }, () => size);
+  noteSharedfsWrite(vol.id);
   await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp, outcome: 'written' } });
   c.header('ETag', `"${r.entry.fp}"`);
   return c.json({ outcome: 'written', commit_id: null, stamp: r.stamp, path: `/${path}`, size: Number(r.entry.size), version: r.entry.fp }, 201);

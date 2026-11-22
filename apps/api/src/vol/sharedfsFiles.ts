@@ -62,7 +62,7 @@ export function sharedfsFilesConfigured(): boolean { return conf() !== null; }
 const PASS = new Set([
   'path_not_found', 'not_a_directory', 'is_a_directory', 'is_a_symlink', 'path_exists', 'not_empty', 'precondition_failed',
   'bad_request', 'range_not_satisfiable', 'too_many_entries', 'read_point_gone', 'sharedfs_writers_full',
-  'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused',
+  'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused', 'log_trimmed',
 ]);
 
 export async function call(method: string, vol: string, op: string, q: Record<string, string | number | boolean | undefined>, init: { body?: ReadableStream<Uint8Array> | Uint8Array; headers?: Record<string, string>; timeoutMs?: number } = {}): Promise<Response> {
@@ -135,6 +135,8 @@ export const sfsFiles: SfsFiles = {
  */
 export type SfsMeter = {
   files: number; bytes: number; stored: number; stored_exact: boolean; stored_at?: number; max?: number; exists: boolean;
+  /** The volume's head stamp (absent for a volume never written). */
+  head?: string;
 };
 
 async function usageFetch(path: string, init: RequestInit, timeoutMs: number): Promise<any> {
@@ -157,10 +159,11 @@ export async function sfsMeter(vol: string, timeoutMs = 3_000): Promise<SfsMeter
 
 /**
  * Set each named volume's byte quota (max_bytes; omitted = left as it is, 0 =
- * none) and read every volume's counters, in one call. A volume the service
+ * none) and org (whose store of the block volumes holds its chunks; a
+ * volume's org never changes) and read every volume's counters, in one call. A volume the service
  * could not answer for is in `errors`.
  */
-export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
+export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number; org?: string }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
   const r = await usageFetch('/v1/usage', { method: 'POST', body: JSON.stringify({ volumes: items }) }, 60_000);
   return { volumes: r?.volumes ?? {}, errors: r?.errors ?? {} };
 }

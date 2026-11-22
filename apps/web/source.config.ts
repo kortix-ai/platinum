@@ -10,6 +10,7 @@ import remarkMdLinks from './lib/remark-md-links';
 import remarkExpandableTables from './lib/remark-expandable-tables';
 import remarkBlog from './lib/remark-blog';
 import { blogFrontmatterSchema } from './lib/blog-schema';
+import { z } from 'zod';
 
 // content/docs is an rsync'd copy of the repo-level docs/ (see the sync:docs
 // script, run by dev/build). Turbopack's workspace root is pinned to this app
@@ -20,8 +21,9 @@ export const docs = defineDocs({
   dir: 'content/docs',
   docs: {
     // The repo guides carry no frontmatter — make every field optional and let
-    // titles fall back to each file's first heading / filename.
-    schema: frontmatterSchema.partial(),
+    // titles fall back to each file's first heading / filename. `sidebarTitle` is
+    // the sidebar's label when the page title is long (lib/source.ts).
+    schema: frontmatterSchema.partial().extend({ sidebarTitle: z.string().optional() }),
   },
 });
 

@@ -29,9 +29,9 @@ import (
 // its record is dropped when that re-run starts. Any other such record is
 // reported and kept.
 //
-// Staged chunk rows are ordinary chunk rows of the parent until then; the
-// chunk store never deletes content by reference count (S3-confirmed chunks
-// are only evicted from the local cache), so content stays readable.
+// Staged chunk rows are ordinary chunk rows of the parent until then, so
+// the S3 sweep's reach (sweep.go) holds their chunks like any other's, and a
+// chunk it does delete waits out the trash window first.
 
 type landHdr struct {
 	Gens    [2]uint64 `json:"gens"`

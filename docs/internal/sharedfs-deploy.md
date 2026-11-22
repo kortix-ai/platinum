@@ -44,6 +44,17 @@ S3_ACCESS_KEY=... S3_SECRET_KEY=...   # only with -s3-endpoint
 METAD_ARGS=-allow cred,<private CIDRs> -files 0.0.0.0:7602 -chunks /var/platinum/sharedfs/chunks
 ```
 
+The unit (`infra/systemd/platinum-sharedfs-metad.service`) also sets, before the env file (which
+can override them):
+
+- `SFS_PG_CONNS=6`, `SFS_PG_HICONNS=2`: metad's Postgres connections. Prod metad shares the control
+  plane's Postgres: `max_connections` 100, 97 usable; the CP's pool log reads "24+8ctl+...+1retention
+  of 97 usable (18 held by others, max_connections=100)", live backends 54-69, CP max 52. One metad
+  at 8 connections keeps the worst steady case at 78 of 97.
+- `SFS_PG_POLL=20ms`: the store watch poll (cross-metad recall latency). The AMS-to-prod-Postgres TCP
+  RTT median is 16.6 ms, so a 5 ms poll buys nothing over one round trip; /drives peaks near 11.7k
+  commits/h.
+
 Ports: 7600 ops (clients), 7601 chunk HTTP (clients), 7602 file API (the control plane's
 `PT_SHAREDFS_FILES_URL`). All private network only; `-allow` filters all three.
 
@@ -139,7 +150,9 @@ What you must configure, or it is not safe:
    `-files` on every metad and point `PT_SHAREDFS_FILES_URL` at one of them, or at an address that
    moves. If it is down, the dashboard and API file calls answer 503 while mounts keep working.
    The CP does not fail over yet.
-4. **Postgres connections:** 16 + 4 per metad (`SFS_PG_CONNS`, `SFS_PG_HICONNS`, `kv_pg.go:211-215`).
+4. **Postgres connections:** the code defaults are 16 + 4 per metad (`SFS_PG_CONNS`, `SFS_PG_HICONNS`,
+   `kv_pg.go:211-215`), but the unit sets 6 + 2 for a store shared with the control plane. Run ONE
+   metad until the CP's pool and metad's are sized together, and alert at 85 of 97 backends.
 5. **History GC is scheduled in metad** (`-gc-keep`, `-gc-every`; see History GC below). Every
    metad runs the loop and one of them claims each pass.
 
