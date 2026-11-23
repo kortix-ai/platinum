@@ -30,7 +30,7 @@ import { sendEmail } from '../email/client';
 import { auditRaw } from '../audit';
 import { GitHubError } from '../github/client';
 import { invalidateOrgSuspension } from '../orgSuspension';
-import { installationGh, type GhFn } from './github';
+import { installationGh, repoPath, type GhFn } from './github';
 import { egressHits, poolAddresses, type Egress } from './blocklist';
 import { runnerAbuseFlags, runnerVms } from './schema';
 import { ulid } from 'ulid';
@@ -138,15 +138,23 @@ export const setAbuseGitHub = (fn: ((installationId: number) => GhFn) | null) =>
  * cancelled, if any.
  */
 export async function stopRunnerJob(sandboxId: string, why: string): Promise<{ stopped: boolean; runId: number | null }> {
-  const [vm] = await sql<Array<{ org_id: string; repo: string; job_id: string | null; run_id: string | null; installation_id: string | null }>>`
-    SELECT v.org_id, v.repo, v.job_id, j.run_id, r.installation_id FROM runner_vms v
+  // The run is the job's, so its repository is the job's (an organization's
+  // runner takes any of its repositories' jobs): the org's row for it by
+  // GitHub's id, else (no id on record) by the name the job carries.
+  const [vm] = await sql<Array<{ org_id: string; repo: string; repo_id: string | null; job_id: string | null; run_id: string | null; installation_id: string | null }>>`
+    SELECT v.org_id, COALESCE(j.repo, v.repo) AS repo, COALESCE(j.repo_id, r.repo_id) AS repo_id, v.job_id, j.run_id, r.installation_id
+    FROM runner_vms v
     LEFT JOIN runner_jobs j ON j.org_id = v.org_id AND j.id = v.job_id
-    LEFT JOIN runner_repos r ON r.org_id = v.org_id AND r.full_name = v.repo
+    LEFT JOIN LATERAL (
+      SELECT r.repo_id, r.installation_id FROM runner_repos r
+      WHERE r.org_id = v.org_id AND (r.repo_id = COALESCE(j.repo_id, v.repo_id)
+        OR (r.full_name = COALESCE(j.repo, v.repo) AND (r.repo_id IS NULL OR COALESCE(j.repo_id, v.repo_id) IS NULL)))
+      ORDER BY r.repo_id = COALESCE(j.repo_id, v.repo_id) IS TRUE DESC LIMIT 1) r ON TRUE
     WHERE v.sandbox_id = ${sandboxId}`;
   if (!vm) return { stopped: false, runId: null };
   const runId = vm.run_id == null ? null : Number(vm.run_id);
   if (runId !== null && vm.installation_id) {
-    try { await ghFor(Number(vm.installation_id))('POST', `/repos/${vm.repo}/actions/runs/${runId}/cancel`); }
+    try { await ghFor(Number(vm.installation_id))('POST', `${repoPath(vm.repo, vm.repo_id)}/actions/runs/${runId}/cancel`); }
     catch (e) {
       if (!(e instanceof GitHubError && e.status === 409)) console.warn(`[runners] abuse: cancelling run ${runId} of ${vm.repo} failed: ${String(e).slice(0, 200)}`);
     }
@@ -175,7 +183,7 @@ export async function suspendForAbuse(orgId: string, reason: string, now = Date.
 
 // ── the response ───────────────────────────────────────────────────────────
 
-export type AbuseVm = { sandbox_id: string; org_id: string; repo: string; label: string; job_id: string | number | null };
+export type AbuseVm = { sandbox_id: string; org_id: string; repo: string; repo_id?: string | number | null; label: string; job_id: string | number | null };
 
 /**
  * A detection on one VM, already recorded as a flag (abuse.ts). Conclusive
@@ -201,7 +209,7 @@ export async function respond(vm: AbuseVm, kind: 'cpu' | 'egress', why: string):
 /** One flag per (VM, kind); true when this call made it. */
 export async function flagOnce(vm: AbuseVm, kind: string, detail: string): Promise<boolean> {
   const rows = await db.insert(runnerAbuseFlags).values({
-    id: `raf_${ulid()}`, orgId: vm.org_id, sandboxId: vm.sandbox_id, repo: vm.repo, label: vm.label,
+    id: `raf_${ulid()}`, orgId: vm.org_id, sandboxId: vm.sandbox_id, repo: vm.repo, repoId: vm.repo_id == null ? null : Number(vm.repo_id), label: vm.label,
     jobId: vm.job_id == null ? null : Number(vm.job_id), kind, detail: detail.slice(0, 1000),
   }).onConflictDoNothing().returning({ id: runnerAbuseFlags.id });
   return rows.length > 0;
@@ -216,7 +224,9 @@ export async function onEgressSample(sandboxId: string, egress: readonly Egress[
   if (!egress.length) return 'none';
   const hits = egressHits(egress, poolAddresses());
   if (!hits.length) return 'none';
-  const [vm] = await sql<AbuseVm[]>`SELECT sandbox_id, org_id, repo, label, job_id FROM runner_vms WHERE sandbox_id = ${sandboxId}`;
+  const [vm] = await sql<AbuseVm[]>`
+    SELECT v.sandbox_id, v.org_id, v.repo, COALESCE(v.repo_id, CASE WHEN j.repo = v.repo THEN j.repo_id END) AS repo_id, v.label, v.job_id
+    FROM runner_vms v LEFT JOIN runner_jobs j ON j.org_id = v.org_id AND j.id = v.job_id WHERE v.sandbox_id = ${sandboxId}`;
   if (!vm) return 'none';
   const conclusive = hits.filter(h => h.match !== 'port');
   if (conclusive.length) {

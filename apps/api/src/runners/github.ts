@@ -105,14 +105,22 @@ async function paged(path: string, token: string): Promise<GhRepo[]> {
   return out;
 }
 
+/**
+ * Where a repository's REST endpoints are: by GitHub's repository id when it
+ * is known (/repositories/{id}/..., which a rename or transfer never moves),
+ * else by name.
+ */
+export const repoPath = (name: string, id?: number | string | null): string =>
+  id != null && id !== '' ? `/repositories/${id}` : `/repos/${name}`;
+
 /** Every repository the installation grants, as the installation sees them. */
 export async function installationRepos(installationId: number): Promise<GhRepo[]> {
   return paged('/installation/repositories', await installationToken(installationId));
 }
 
 /** One workflow job as GitHub reports it now (GET /repos/{repo}/actions/jobs/{id}), read as the installation. Throws GitHubError. */
-export async function installationJob(installationId: number, repo: string, jobId: number): Promise<GhJob> {
-  return asInst(installationId, `/repos/${repo}/actions/jobs/${jobId}`);
+export async function installationJob(installationId: number, repo: string, jobId: number, repoId?: number | null): Promise<GhJob> {
+  return asInst(installationId, `${repoPath(repo, repoId)}/actions/jobs/${jobId}`);
 }
 
 /** Pages of a run's jobs read at most: 5,000 jobs, past GitHub's own 256-job matrix limit. */
@@ -277,9 +285,9 @@ export async function administeredRepoIds(userToken: string, installationId: num
  * cancels) the body. Throws GitHubError: 404 when GitHub has no log (not
  * assembled yet, or the job never ran), 410 past the repository's retention.
  */
-export async function jobLogResponse(installationId: number, repo: string, jobId: number, signal?: AbortSignal): Promise<Response> {
+export async function jobLogResponse(installationId: number, repo: string, jobId: number, signal?: AbortSignal, repoId?: number | null): Promise<Response> {
   const token = await installationToken(installationId);
-  const res = await fetch(`https://api.github.com/repos/${repo}/actions/jobs/${jobId}/logs`, {
+  const res = await fetch(`https://api.github.com${repoPath(repo, repoId)}/actions/jobs/${jobId}/logs`, {
     redirect: 'manual', signal,
     headers: {
       authorization: `Bearer ${token}`, accept: 'application/vnd.github+json',

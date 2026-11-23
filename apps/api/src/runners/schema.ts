@@ -66,6 +66,10 @@ export const runnerRepos = pgTable('runner_repos', {
     columns: [t.installationId], foreignColumns: [runnerInstallations.installationId], name: 'runner_repos_installation_id_fk',
   }).onDelete('set null'),
   installation: index('runner_repos_installation_idx').on(t.installationId),
+  // One row per GitHub repository per org. Partial: rows from before ids were
+  // recorded have none. Migration 0204 builds it only when no rows break it;
+  // otherwise the leader builds it once they are merged (repoIdFill.ts).
+  byId: uniqueIndex('runner_repos_org_repo_id_key').on(t.orgId, t.repoId).where(sql`repo_id IS NOT NULL`),
 }));
 
 /**
@@ -76,6 +80,9 @@ export const runnerRuns = pgTable('runner_runs', {
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   id: big('id').notNull(),                                     // GitHub run id
   repo: text('repo').notNull(),
+  // GitHub's repository id when known: the identity (a name can change, or be
+  // taken by another repository). repo is the name it was recorded under.
+  repoId: big('repo_id'),
   workflow: text('workflow').notNull(),
   runNumber: integer('run_number'),
   runAttempt: integer('run_attempt').notNull().default(1),
@@ -105,6 +112,9 @@ export const runnerJobs = pgTable('runner_jobs', {
   id: big('id').notNull(),                                     // GitHub job id
   runId: big('run_id').notNull(),
   repo: text('repo').notNull(),
+  // GitHub's repository id when known: the identity (a name can change, or be
+  // taken by another repository). repo is the name it was recorded under.
+  repoId: big('repo_id'),
   workflow: text('workflow'),
   name: text('name').notNull(),
   label: text('label').notNull(),
@@ -138,6 +148,9 @@ export const runnerVms = pgTable('runner_vms', {
   sandboxId: text('sandbox_id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   repo: text('repo').notNull(),
+  // GitHub's repository id when known: the identity (a name can change, or be
+  // taken by another repository). repo is the name it was recorded under.
+  repoId: big('repo_id'),
   label: text('label').notNull(),
   runnerName: text('runner_name').notNull(),
   state: text('state').notNull(),
@@ -189,6 +202,9 @@ export const runnerSpawnFailures = pgTable('runner_spawn_failures', {
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   failedAt: ts('failed_at').defaultNow().notNull(),
   repo: text('repo').notNull(),
+  // GitHub's repository id when known: the identity (a name can change, or be
+  // taken by another repository). repo is the name it was recorded under.
+  repoId: big('repo_id'),
   label: text('label').notNull(),
   sandboxId: text('sandbox_id'),
   attempts: integer('attempts').notNull(),
@@ -210,6 +226,10 @@ export const runnerStickyDisks = pgTable('runner_sticky_disks', {
   id: text('id').primaryKey(),                                 // rsd_<ulid>
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   repo: text('repo').notNull(),
+  // The repository the disk is for: a disk is only ever mounted by the
+  // repository with this id, so a new repository at an old one's name never
+  // gets the old one's data. Null: a disk from before ids, matched by name.
+  repoId: big('repo_id'),
   key: text('key').notNull(),
   // Null until a first job's copy is promoted.
   volumeId: text('volume_id'),
@@ -220,6 +240,7 @@ export const runnerStickyDisks = pgTable('runner_sticky_disks', {
   createdAt: ts('created_at').defaultNow().notNull(),
 }, (t) => ({
   orgRepoKey: uniqueIndex('runner_sticky_disks_org_repo_key_idx').on(t.orgId, t.repo, t.key),
+  orgRepoIdKey: uniqueIndex('runner_sticky_disks_org_repo_id_key_idx').on(t.orgId, t.repoId, t.key).where(sql`repo_id IS NOT NULL`),
 }));
 
 /**
@@ -239,6 +260,9 @@ export const runnerStickyLeases = pgTable('runner_sticky_leases', {
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   diskId: text('disk_id').references(() => runnerStickyDisks.id, { onDelete: 'set null' }),
   repo: text('repo').notNull(),
+  // GitHub's repository id when known: the identity (a name can change, or be
+  // taken by another repository). repo is the name it was recorded under.
+  repoId: big('repo_id'),
   key: text('key').notNull(),
   volumeId: text('volume_id'),
   baseGeneration: integer('base_generation').notNull(),
@@ -267,6 +291,9 @@ export const runnerAbuseFlags = pgTable('runner_abuse_flags', {
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   sandboxId: text('sandbox_id').notNull(),
   repo: text('repo').notNull(),
+  // GitHub's repository id when known: the identity (a name can change, or be
+  // taken by another repository). repo is the name it was recorded under.
+  repoId: big('repo_id'),
   label: text('label').notNull(),
   jobId: big('job_id'),
   // 'cpu': every vCPU pinned and flat with nothing else moving, the shape of a miner.

@@ -86,12 +86,12 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
       const refusal = !fresh ? null : await forkRefusal(repo.orgId, inst.installationId, repo.fullName, p.repository, j.run_id);
       if (refusal) {
         const label = runnerLabelOf(j.labels)!;
-        const r = await once(d, inst, { action, jobId: j.id }, (tx) => recordRefusal(tx, repo.orgId, repo.fullName, label, j.id, refusal));
+        const r = await once(d, inst, { action, jobId: j.id }, (tx) => recordRefusal(tx, repo.orgId, repo.fullName, label, j.id, refusal, withPayloadId(repo, p.repository).repoId ?? null));
         return r === DUPLICATE ? { ok: true, duplicate: true } : ignored('refused: fork pull request');
       }
       const change = await once(d, inst, { action, jobId: j.id }, async (tx) => {
         await rememberRepoIds(tx, repo, p.repository);
-        return recordJob(tx, repo, j, 'webhook');
+        return recordJob(tx, withPayloadId(repo, p.repository), j, 'webhook');
       });
       if (change === DUPLICATE) return { ok: true, duplicate: true };
       if (!change) return ignored('not a runner job');
@@ -107,7 +107,7 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
       if (typeof run?.id !== 'number') return ignored('malformed workflow_run');
       const repo = await admitted(runnerRuns, inst, run.id, p.repository);
       if (!repo) return ignored(runnersOn() ? 'repository not enabled' : 'runners are switched off');
-      const r = await once(d, inst, { action }, (tx) => recordRun(tx, repo, run));
+      const r = await once(d, inst, { action }, (tx) => recordRun(tx, withPayloadId(repo, p.repository), run));
       return r === DUPLICATE ? { ok: true, duplicate: true } : done();
     }
     case 'installation':
@@ -183,9 +183,17 @@ const admitted = async (t: typeof runnerJobs | typeof runnerRuns, inst: LinkedIn
 
 /** The repository the org's row for this job or run names, when there is one. */
 async function recorded(t: typeof runnerJobs | typeof runnerRuns, inst: LinkedInstallation, id: number): Promise<RepoRef | null> {
-  const [row] = await db.select({ repo: t.repo }).from(t).where(and(eq(t.orgId, inst.orgId), eq(t.id, id))).limit(1);
-  return row ? { orgId: inst.orgId, fullName: row.repo } : null;
+  const [row] = await db.select({ repo: t.repo, repoId: t.repoId }).from(t).where(and(eq(t.orgId, inst.orgId), eq(t.id, id))).limit(1);
+  return row ? { orgId: inst.orgId, fullName: row.repo, repoId: row.repoId } : null;
 }
+
+/**
+ * The repository with GitHub's id from the delivery when its row has none:
+ * every way a RepoRef is found here (the job's or run's own row, the enabled
+ * row by id, or by name only when that row has no id) is this repository.
+ */
+const withPayloadId = (repo: RepoRef, r: any): RepoRef =>
+  repo.repoId != null || typeof r?.id !== 'number' ? repo : { ...repo, repoId: r.id };
 
 /**
  * The org's enabled repository a new job or run belongs to, under this
@@ -196,12 +204,12 @@ async function enabledRepo(inst: LinkedInstallation, r: any): Promise<RepoRef | 
   if (inst.suspendedAt || typeof r?.full_name !== 'string') return null;
   const id = typeof r.id === 'number' ? r.id : null;
   const byName = eq(runnerRepos.fullName, r.full_name);
-  const [row] = await db.select({ fullName: runnerRepos.fullName }).from(runnerRepos).where(and(
+  const [row] = await db.select({ fullName: runnerRepos.fullName, repoId: runnerRepos.repoId }).from(runnerRepos).where(and(
     eq(runnerRepos.orgId, inst.orgId), eq(runnerRepos.installationId, inst.installationId), eq(runnerRepos.enabled, true),
     // By name only for a row without an id: a row whose id is another repository's is not this one.
     id === null ? byName : or(eq(runnerRepos.repoId, id), and(byName, isNull(runnerRepos.repoId))),
   )).orderBy(id === null ? sql`1` : sql`${runnerRepos.repoId} = ${id} IS TRUE DESC`).limit(1);
-  return row ? { orgId: inst.orgId, fullName: row.fullName } : null;
+  return row ? { orgId: inst.orgId, fullName: row.fullName, repoId: row.repoId ?? id } : null;
 }
 
 /**
@@ -213,17 +221,22 @@ async function ranOnOurRunner(inst: LinkedInstallation, r: any, j: GhJob): Promi
   if (inst.suspendedAt || typeof r?.full_name !== 'string' || typeof j.runner_name !== 'string' || !j.runner_name) return null;
   const [vm] = await db.select({ name: runnerVms.runnerName }).from(runnerVms)
     .where(and(eq(runnerVms.orgId, inst.orgId), eq(runnerVms.runnerName, j.runner_name))).limit(1);
-  return vm ? { orgId: inst.orgId, fullName: r.full_name } : null;
+  return vm ? { orgId: inst.orgId, fullName: r.full_name, repoId: typeof r.id === 'number' ? r.id : null } : null;
 }
 
-/** GitHub's ids for a repository first seen before they were known. */
+/**
+ * GitHub's ids for a repository first seen before they were known. Only a row
+ * without an id learns one, and only when no other row of the org has it (one
+ * row per repository: the next sync's rename merges the two).
+ */
 async function rememberRepoIds(tx: DbTx, repo: RepoRef, r: any): Promise<void> {
   if (typeof r?.id !== 'number') return;
   await tx.update(runnerRepos).set({
     repoId: r.id,
     ...(typeof r.owner?.id === 'number' ? { ownerId: r.owner.id } : {}),
     ...(typeof r.default_branch === 'string' ? { defaultBranch: r.default_branch } : {}),
-  }).where(and(eq(runnerRepos.orgId, repo.orgId), eq(runnerRepos.fullName, repo.fullName), isNull(runnerRepos.repoId)));
+  }).where(and(eq(runnerRepos.orgId, repo.orgId), eq(runnerRepos.fullName, repo.fullName), isNull(runnerRepos.repoId),
+    sql`NOT EXISTS (SELECT 1 FROM ${runnerRepos} o WHERE o.org_id = ${repo.orgId} AND o.repo_id = ${r.id})`));
 }
 
 const DUPLICATE = Symbol('duplicate');

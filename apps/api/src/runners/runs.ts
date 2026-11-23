@@ -11,7 +11,7 @@
 
 import { and, eq } from 'drizzle-orm';
 import { db, sql } from '../db/client';
-import { installationGh, type GhFn } from './github';
+import { installationGh, repoPath, type GhFn } from './github';
 import { recordRun, type GhRun, type RepoRef } from './jobs';
 import { runnerRuns } from './schema';
 
@@ -47,9 +47,13 @@ export async function ensureRun(read: (runId: number) => Promise<GhRun>, repo: R
  * (a read bumps updated_at). Returns how many were recorded.
  */
 export async function refreshStaleRuns(now = Date.now(), max = 20, ghFor: (installationId: number) => GhFn = installationGh): Promise<number> {
-  const stale = await sql<Array<{ org_id: string; id: string; repo: string; installation_id: string | null }>>`
-    SELECT r.org_id, r.id, r.repo, rr.installation_id FROM runner_runs r
-    LEFT JOIN runner_repos rr ON rr.org_id = r.org_id AND rr.full_name = r.repo
+  // The run's repository row by GitHub's id (by name only where one side has none).
+  const stale = await sql<Array<{ org_id: string; id: string; repo: string; repo_id: string | null; installation_id: string | null }>>`
+    SELECT r.org_id, r.id, r.repo, COALESCE(r.repo_id, rr.repo_id) AS repo_id, rr.installation_id FROM runner_runs r
+    LEFT JOIN LATERAL (
+      SELECT rr.repo_id, rr.installation_id FROM runner_repos rr
+      WHERE rr.org_id = r.org_id AND (rr.repo_id = r.repo_id OR (rr.full_name = r.repo AND (rr.repo_id IS NULL OR r.repo_id IS NULL)))
+      ORDER BY rr.repo_id = r.repo_id IS TRUE DESC LIMIT 1) rr ON TRUE
     WHERE r.status <> 'completed'
       AND r.created_at > ${new Date(now - 24 * 3_600_000).toISOString()}::timestamptz AND r.updated_at < ${new Date(now - 60_000).toISOString()}::timestamptz
       AND EXISTS (SELECT 1 FROM runner_jobs j WHERE j.org_id = r.org_id AND j.run_id = r.id)
@@ -61,8 +65,9 @@ export async function refreshStaleRuns(now = Date.now(), max = 20, ghFor: (insta
     const touch = () => sql`UPDATE runner_runs SET updated_at = ${new Date(now).toISOString()}::timestamptz WHERE org_id = ${s.org_id} AND id = ${s.id}`;
     if (!s.installation_id) { await touch(); continue; }
     try {
-      const run = await ghFor(Number(s.installation_id))<GhRun>('GET', `/repos/${s.repo}/actions/runs/${s.id}`);
-      if (await db.transaction((tx) => recordRun(tx, { orgId: s.org_id, fullName: s.repo }, run, new Date(now)))) n++;
+      const repoId = s.repo_id == null ? null : Number(s.repo_id);
+      const run = await ghFor(Number(s.installation_id))<GhRun>('GET', `${repoPath(s.repo, repoId)}/actions/runs/${s.id}`);
+      if (await db.transaction((tx) => recordRun(tx, { orgId: s.org_id, fullName: s.repo, repoId }, run, new Date(now)))) n++;
       else await touch();
     } catch {
       await touch();

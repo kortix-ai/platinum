@@ -29,7 +29,7 @@ import { db } from '../db/client';
 import { runnersOn } from '../config';
 import { GitHubError } from '../github/client';
 import { installationJob, installationRun, rateExhausted, rateLow, runJobs } from './github';
-import { recordJob, runnerLabelOf, wakesController, type GhJob } from './jobs';
+import { recordJob, runnerLabelOf, sameRepo, wakesController, type GhJob } from './jobs';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerRuns } from './schema';
 import { wakeRunners } from './wake';
 
@@ -59,7 +59,7 @@ const lastPolled = new Map<string, number>();
 export type PollSummary = { runs: number; recorded: number; closed: number; skipped: number; errors: number };
 
 type Row = {
-  orgId: string; id: number; runId: number; repo: string; name: string; label: string; status: string;
+  orgId: string; id: number; runId: number; repo: string; repoId: number | null; name: string; label: string; status: string;
   createdAt: Date; installationId: number | null; enabled: boolean | null; suspendedAt: Date | null;
 };
 
@@ -70,11 +70,11 @@ export function resetSafetyPoll(): void { runStatus.clear(); lastPolled.clear();
 export async function safetyPoll(now = Date.now(), leading: () => boolean = () => true): Promise<PollSummary> {
   const sum: PollSummary = { runs: 0, recorded: 0, closed: 0, skipped: 0, errors: 0 };
   const rows: Row[] = await db.select({
-    orgId: runnerJobs.orgId, id: runnerJobs.id, runId: runnerJobs.runId, repo: runnerJobs.repo, name: runnerJobs.name,
+    orgId: runnerJobs.orgId, id: runnerJobs.id, runId: runnerJobs.runId, repo: runnerJobs.repo, repoId: runnerJobs.repoId, name: runnerJobs.name,
     label: runnerJobs.label, status: runnerJobs.status, createdAt: runnerJobs.createdAt,
     installationId: runnerRepos.installationId, enabled: runnerRepos.enabled, suspendedAt: runnerInstallations.suspendedAt,
   }).from(runnerJobs)
-    .leftJoin(runnerRepos, and(eq(runnerRepos.orgId, runnerJobs.orgId), eq(runnerRepos.fullName, runnerJobs.repo)))
+    .leftJoin(runnerRepos, and(eq(runnerRepos.orgId, runnerJobs.orgId), sameRepo(runnerJobs)))
     .leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
     .where(and(inArray(runnerJobs.status, ['queued', 'in_progress']), lt(runnerJobs.updatedAt, new Date(now - POLL_AFTER_MS))))
     .orderBy(asc(runnerJobs.updatedAt)).limit(ROWS_PER_POLL);
@@ -115,7 +115,7 @@ const runKey = (orgId: string, repo: string, runId: number) => `${orgId}|${repo}
 
 /** One run: its jobs as GitHub reports them now, recorded; ghosts closed. */
 async function pollRun(inst: number, held: Row[], now: number, sum: PollSummary): Promise<void> {
-  const { orgId, repo, runId } = held[0]!;
+  const { orgId, repo, repoId, runId } = held[0]!;
   const mayAdmit = held[0]!.enabled === true && runnersOn();
   const ours = new Map(held.map((r) => [r.id, r]));
   const listed = new Set<number>();
@@ -126,9 +126,9 @@ async function pollRun(inst: number, held: Row[], now: number, sum: PollSummary)
     if (j.status === 'queued') {
       const ghost = now - created > GH_QUEUE_LIMIT_MS ? 'queue limit'
         : now - created >= GHOST_CHECK_AFTER_MS && await runCompleted(inst, orgId, repo, runId, now) ? 'run completed' : null;
-      if (ghost) { await close(row ?? { orgId, repo } as Row, j, ghost, sum); return; }
+      if (ghost) { await close(row ?? { orgId, repo, repoId } as Row, j, ghost, sum); return; }
     }
-    if (await record(orgId, repo, j)) sum.recorded++;
+    if (await record(orgId, repo, j, repoId)) sum.recorded++;
   };
   for (const j of await runJobs(inst, repo, runId)) {
     listed.add(j.id);
@@ -166,17 +166,17 @@ const ghRowOf = (r: Row): GhJob => ({
 });
 
 /** Close a job GitHub will never run: completed, cancelled. True when it is (it was ours to close). */
-async function close(r: Pick<Row, 'orgId' | 'repo'>, j: GhJob, why: string, sum: PollSummary): Promise<boolean> {
+async function close(r: Pick<Row, 'orgId' | 'repo' | 'repoId'>, j: GhJob, why: string, sum: PollSummary): Promise<boolean> {
   const done: GhJob = { ...j, status: 'completed', conclusion: 'cancelled', completed_at: j.completed_at ?? new Date().toISOString() };
-  if (!await record(r.orgId, r.repo, done)) return false;
+  if (!await record(r.orgId, r.repo, done, r.repoId)) return false;
   sum.closed++;
   console.log(`[runners] ghost job ${j.id} of ${r.repo} (run ${j.run_id}) closed: ${why}`);
   return true;
 }
 
 /** Record one job as the poll saw it, and wake the controller as the webhook would. True when it moved. */
-async function record(orgId: string, repo: string, j: GhJob): Promise<boolean> {
-  const change = await db.transaction((tx) => recordJob(tx, { orgId, fullName: repo }, j, 'poll'));
+async function record(orgId: string, repo: string, j: GhJob, repoId: number | null): Promise<boolean> {
+  const change = await db.transaction((tx) => recordJob(tx, { orgId, fullName: repo, repoId }, j, 'poll'));
   if (!change || !wakesController(change)) return false;
   wakeRunners({ orgId, repo, label: change.label, jobId: change.id, status: change.status });
   return true;

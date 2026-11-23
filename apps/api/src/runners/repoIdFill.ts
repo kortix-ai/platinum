@@ -75,6 +75,11 @@ export async function fillRepoRowIds(opts: { signal?: AbortSignal; now?: number;
     // GitHub names are case-insensitive: one name is one repository at a time.
     const same = a.full_name.toLowerCase() === r.full_name.toLowerCase();
     const id = a.id, current = a.full_name;
+    // One row per repository: a row of the org that has the id already is
+    // this repository under another name, merged by the next sync's rename.
+    const [twin] = await sql<Array<{ full_name: string }>>`
+      SELECT full_name FROM runner_repos WHERE org_id = ${r.org_id} AND repo_id = ${id} LIMIT 1`;
+    if (twin) { fail(`another row of the org (${twin.full_name}) has its id ${id}`); continue; }
     const set = await db.transaction(async (tx) => {
       const won = await tx.update(runnerRepos).set({
         repoId: id,
@@ -98,4 +103,29 @@ export async function fillRepoRowIds(opts: { signal?: AbortSignal; now?: number;
   // Rows of history by these names may now take the id.
   if (out.filled) backfillAgain();
   return out;
+}
+
+/** The one-row-per-repository index on runner_repos (schema.ts runner_repos_org_repo_id_key). */
+export const REPO_ID_INDEX = 'runner_repos_org_repo_id_key';
+
+/**
+ * Build REPO_ID_INDEX when migration 0204 could not (rows sharing an id then)
+ * and the rows now allow it: concurrently, so runner_repos keeps taking
+ * writes. One a failed build left invalid is dropped and built again.
+ * Returns what it found or did.
+ */
+export async function ensureRepoIdIndex(): Promise<'present' | 'built' | 'duplicates'> {
+  const [idx] = await sql<Array<{ valid: boolean }>>`
+    SELECT i.indisvalid AS valid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    WHERE c.relname = ${REPO_ID_INDEX} AND c.relnamespace = 'public'::regnamespace`;
+  if (idx?.valid) return 'present';
+  const dup = await sql`
+    SELECT 1 FROM runner_repos WHERE repo_id IS NOT NULL GROUP BY org_id, repo_id HAVING count(*) > 1 LIMIT 1`;
+  if (dup.length) {
+    warnOnce('index-duplicates', `${REPO_ID_INDEX} not built: runner_repos has rows sharing a repository id (the next sync's rename merges them)`);
+    return 'duplicates';
+  }
+  if (idx) await sql.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS "${REPO_ID_INDEX}"`);
+  await sql.unsafe(`CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "${REPO_ID_INDEX}" ON runner_repos (org_id, repo_id) WHERE repo_id IS NOT NULL`);
+  return 'built';
 }

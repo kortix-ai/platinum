@@ -99,17 +99,17 @@ export async function forkRefusal(
 }
 
 /** Record a refused job once, as a spawn failure with no attempt. */
-export async function recordRefusal(tx: DbTx, orgId: string, repo: string, label: string, jobId: number, reason: string): Promise<void> {
+export async function recordRefusal(tx: DbTx, orgId: string, repo: string, label: string, jobId: number, reason: string, repoId: number | null = null): Promise<void> {
   await tx.execute(sql`
-    INSERT INTO ${runnerSpawnFailures} (id, org_id, repo, label, attempts, reason, job_id)
-    SELECT ${`rsf_${ulid()}`}, ${orgId}, ${repo}, ${label}, 0, ${reason.slice(0, 500)}, ${jobId}
+    INSERT INTO ${runnerSpawnFailures} (id, org_id, repo, repo_id, label, attempts, reason, job_id)
+    SELECT ${`rsf_${ulid()}`}, ${orgId}, ${repo}, ${repoId}::bigint, ${label}, 0, ${reason.slice(0, 500)}, ${jobId}
     WHERE NOT EXISTS (SELECT 1 FROM ${runnerSpawnFailures} f WHERE f.org_id = ${orgId} AND f.job_id = ${jobId})`);
 }
 
 // ── the guard: job time and mining ─────────────────────────────────────────
 
 type Busy = {
-  sandbox_id: string; org_id: string; repo: string; label: string; job_id: string | null; started: string | null;
+  sandbox_id: string; org_id: string; repo: string; repo_id: string | null; label: string; job_id: string | null; started: string | null;
   cpu_pct: string | null; res_at: string | null; mem_bytes: string | null; disk_total: string | null; disk_avail: string | null;
   vcpus: number | null;
 };
@@ -127,8 +127,8 @@ const numOrNull = (v: unknown) => (v == null || v === '' ? null : Number.isFinit
 
 async function flag(vm: Busy, kind: 'cpu' | 'job_time', detail: string): Promise<boolean> {
   const rows = await db.insert(runnerAbuseFlags).values({
-    id: `raf_${ulid()}`, orgId: vm.org_id, sandboxId: vm.sandbox_id, repo: vm.repo, label: vm.label,
-    jobId: vm.job_id == null ? null : Number(vm.job_id), kind, detail: detail.slice(0, 1000),
+    id: `raf_${ulid()}`, orgId: vm.org_id, sandboxId: vm.sandbox_id, repo: vm.repo, repoId: vm.repo_id == null ? null : Number(vm.repo_id),
+    label: vm.label, jobId: vm.job_id == null ? null : Number(vm.job_id), kind, detail: detail.slice(0, 1000),
   }).onConflictDoNothing().returning({ id: runnerAbuseFlags.id });
   return rows.length > 0;
 }
@@ -140,7 +140,7 @@ async function flag(vm: Busy, kind: 'cpu' | 'job_time', detail: string): Promise
 export async function guardPass(now = Date.now()): Promise<{ stopped: string[]; flagged: string[] }> {
   const res = (k: string): SQL => sql.raw(`s.metadata->'res'->>'${k}'`);
   const busy = (await db.execute(sql`
-    SELECT v.sandbox_id, v.org_id, v.repo, v.label, v.job_id::text AS job_id,
+    SELECT v.sandbox_id, v.org_id, v.repo, COALESCE(v.repo_id, CASE WHEN j.repo = v.repo THEN j.repo_id END)::text AS repo_id, v.label, v.job_id::text AS job_id,
            COALESCE(j.started_at, v.busy_at) AS started,
            ${res('cpuPct')} AS cpu_pct, ${res('at')} AS res_at, ${res('memCurrentBytes')} AS mem_bytes,
            s.metadata->'vmDisk'->>'totalBytes' AS disk_total, s.metadata->'vmDisk'->>'availBytes' AS disk_avail, s.cpu AS vcpus

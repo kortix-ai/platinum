@@ -89,6 +89,7 @@ import {
   cooldownMs, endState, isPendingId, pendingId, planSpawns, runnerExit, sourcesOf, surplusOf, verdict, type Demand, type VmState,
 } from './vm';
 import { onRunnerWake } from './wake';
+import { sameRepo } from './jobs';
 import { bindLease, dropLease, leaseFor, settleSticky, type Lease } from './sticky';
 import { stickyVolumes } from './stickyVolumes';
 import { held, holdUntil } from './debugShell';
@@ -116,7 +117,9 @@ type Vm = typeof runnerVms.$inferSelect;
  * A repository of the org: the installation that grants it, the scope its
  * runners register in, and its sticky disk and debug hold settings.
  */
-type Repo = { fullName: string; installationId: number | null; enabled: boolean; scope: RunnerScope; stickyDisk: boolean; debugHoldMinutes: number };
+type Repo = {
+  fullName: string; repoId: number | null; installationId: number | null; enabled: boolean; scope: RunnerScope; stickyDisk: boolean; debugHoldMinutes: number;
+};
 
 // ── in-process state ───────────────────────────────────────────────────────
 // None of it is truth; all of it is bounded. A fresh process (or a new
@@ -134,8 +137,31 @@ const keyOf = (orgId: string, repo: string, label: string) => `${orgId}|${repo}|
 /** The runners one (scope, label) of an org shares: an organization's repositories all share one. */
 const poolOf = (scope: RunnerScope, label: string) => `${scopeKey(scope)}|${label}`;
 /** Where a VM's runner is registered: its repository's installation and scope (a repository gone from the org: personal scope, no installation). */
-const placeOf = (vm: Vm, repos: Map<string, Repo>) =>
-  repos.get(vm.repo) ?? { fullName: vm.repo, installationId: null, enabled: false, scope: runnerScope(vm.repo, 'User'), stickyDisk: false, debugHoldMinutes: 0 };
+const placeOf = (vm: Vm, repos: Map<string, Repo>): Repo =>
+  repoOfRow(repos, vm.repo, vm.repoId)
+  ?? { fullName: vm.repo, repoId: vm.repoId, installationId: null, enabled: false, scope: runnerScope(vm.repo, 'User'), stickyDisk: false, debugHoldMinutes: 0 };
+
+const byIdIndex = new WeakMap<Map<string, Repo>, Map<number, Repo>>();
+/**
+ * The org's repository a row (a VM, a job) recorded as (`name`, `id`) is: by
+ * GitHub's id when the row has one, so a VM or job of a repository renamed
+ * since keeps its repository, and one of a repository that had the name
+ * before is not the new holder's. By name only where either side has no id.
+ */
+function repoOfRow(repos: Map<string, Repo>, name: string, id: number | null | undefined): Repo | undefined {
+  let byId = byIdIndex.get(repos);
+  if (!byId) {
+    byId = new Map();
+    for (const r of repos.values()) if (r.repoId !== null) byId.set(r.repoId, r);
+    byIdIndex.set(repos, byId);
+  }
+  if (id != null) {
+    const hit = byId.get(Number(id));
+    if (hit) return hit;
+  }
+  const r = repos.get(name);
+  return r && (id == null || r.repoId === null) ? r : undefined;
+}
 
 let isLeader: () => boolean = () => false;
 const leading = () => isLeader();
@@ -314,7 +340,7 @@ async function startSpawn(orgId: string, repo: Repo, l: Label, templateId: strin
   const runnerName = `${LABEL_PREFIX}-${randomBytes(8).toString('hex')}`;
   const why = woken.has(keyOf(orgId, repo.fullName, l.label)) ? 'webhook' : 'pass';
   const [vm] = await db.insert(runnerVms).values({
-    sandboxId: pendingId(runnerName), orgId, repo: repo.fullName, label: l.label, runnerName, state: 'creating',
+    sandboxId: pendingId(runnerName), orgId, repo: repo.fullName, repoId: repo.repoId, label: l.label, runnerName, state: 'creating',
     decidedAt, createRequestedAt: new Date(), spawnWhy: why,
   }).returning();
   const p = spawn(vm!, l, templateId, repo).finally(() => spawning.delete(runnerName));
@@ -330,7 +356,7 @@ async function spawn(row: Vm, l: Label, templateId: string, repo: Repo): Promise
   try {
     stillLeader();
     // The repository's sticky disk, as this VM's own fork (null: none, or none now).
-    lease = await leaseFor(vm.orgId, vm.repo, vm.runnerName, stickyVolumes);
+    lease = await leaseFor(vm.orgId, { fullName: vm.repo, repoId: vm.repoId ?? repo.repoId }, vm.runnerName, stickyVolumes);
     const create = (vols: Lease['volumes'] | null) =>
       sbx(vm.orgId, 'POST', '/', sandboxSpec(templateId, l, vm.runnerName, vm.repo, runnerPool(vm.orgId), vols), CREATE_TIMEOUT_MS);
     let res = await create(lease?.volumes ?? null);
@@ -432,7 +458,7 @@ async function failSpawn(vm: Vm, sandboxId: string | null, attempts: number, rea
   console.warn(`[runners] spawn of ${vm.runnerName} (${vm.repo} ${vm.label}) failed: ${reason}`);
   // The record is for people; the cleanup below runs whether or not it could be written.
   await db.insert(runnerSpawnFailures).values({
-    id: `rsf_${ulid()}`, orgId: vm.orgId, repo: vm.repo, label: vm.label, sandboxId, attempts, reason,
+    id: `rsf_${ulid()}`, orgId: vm.orgId, repo: vm.repo, repoId: vm.repoId, label: vm.label, sandboxId, attempts, reason,
   }).catch((e) => console.warn(`[runners] recording the spawn failure of ${vm.runnerName}: ${e?.message ?? e}`));
   await move(vm.sandboxId, 'reaping', { reason: `spawn failed: ${reason}`.slice(0, 500) });
   const [row] = await db.select().from(runnerVms).where(eq(runnerVms.runnerName, vm.runnerName)).limit(1);
@@ -446,14 +472,14 @@ async function failSpawn(vm: Vm, sandboxId: string | null, attempts: number, rea
 
 async function orgRepos(orgId: string): Promise<Map<string, Repo>> {
   const rows = await db.select({
-    fullName: runnerRepos.fullName, installationId: runnerRepos.installationId, enabled: runnerRepos.enabled,
+    fullName: runnerRepos.fullName, repoId: runnerRepos.repoId, installationId: runnerRepos.installationId, enabled: runnerRepos.enabled,
     ownerType: runnerRepos.ownerType, suspendedAt: runnerInstallations.suspendedAt, login: runnerInstallations.accountLogin,
     stickyDisk: runnerRepos.stickyDisk, debugHoldMinutes: runnerRepos.debugHoldMinutes,
   })
     .from(runnerRepos).leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
     .where(eq(runnerRepos.orgId, orgId));
   return new Map(rows.map((r) => [r.fullName, {
-    fullName: r.fullName, installationId: r.installationId, enabled: r.enabled && r.installationId !== null && !r.suspendedAt,
+    fullName: r.fullName, repoId: r.repoId, installationId: r.installationId, enabled: r.enabled && r.installationId !== null && !r.suspendedAt,
     // A repository with a sticky disk registers its runners at itself even in
     // an organization: an organization's runner takes any of its repositories'
     // jobs, and another repository's job must not run with this one's disk.
@@ -490,27 +516,34 @@ async function busyAtGitHub(vm: Vm, place: Repo): Promise<boolean | null> {
   catch { return null; }
 }
 
-/** Queued jobs per (repo, label) of the org's enabled repositories, young enough to still be waiting. */
+/**
+ * Queued jobs per (repo, label) of the org's enabled repositories, young
+ * enough to still be waiting. A job counts for its repository's row by
+ * GitHub's id (jobs.ts sameRepo), under that row's name.
+ */
 async function queuedDemand(orgId: string, enabled: string[], now: number) {
   if (!enabled.length) return [];
-  return db.select({ repo: runnerJobs.repo, label: runnerJobs.label, n: count(), oldest: min(runnerJobs.createdAt) })
-    .from(runnerJobs).where(and(
-      eq(runnerJobs.orgId, orgId), eq(runnerJobs.status, 'queued'), inArray(runnerJobs.repo, enabled),
+  return db.select({ repo: runnerRepos.fullName, label: runnerJobs.label, n: count(), oldest: min(runnerJobs.createdAt) })
+    .from(runnerJobs).innerJoin(runnerRepos, and(eq(runnerRepos.orgId, runnerJobs.orgId), sameRepo(runnerJobs))).where(and(
+      eq(runnerJobs.orgId, orgId), eq(runnerJobs.status, 'queued'), inArray(runnerRepos.fullName, enabled),
       gt(runnerJobs.createdAt, new Date(now - QUEUE_MAX_MS)),
-    )).groupBy(runnerJobs.repo, runnerJobs.label);
+    )).groupBy(runnerRepos.fullName, runnerJobs.label);
 }
 
 /** Record, once per job, why the org's queued jobs of these labels get no machine. */
 async function recordRefusals(orgId: string, enabled: string[], refused: Map<string, string>, now: number): Promise<void> {
   if (!refused.size || !enabled.length) return;
-  const jobs = await db.select({ id: runnerJobs.id, repo: runnerJobs.repo, label: runnerJobs.label }).from(runnerJobs).where(and(
-    eq(runnerJobs.orgId, orgId), eq(runnerJobs.status, 'queued'), inArray(runnerJobs.repo, enabled),
+  const jobs = await db.select({
+    id: runnerJobs.id, repo: runnerRepos.fullName, repoId: sql<number | null>`COALESCE(${runnerJobs.repoId}, ${runnerRepos.repoId})`.mapWith(Number),
+    label: runnerJobs.label,
+  }).from(runnerJobs).innerJoin(runnerRepos, and(eq(runnerRepos.orgId, runnerJobs.orgId), sameRepo(runnerJobs))).where(and(
+    eq(runnerJobs.orgId, orgId), eq(runnerJobs.status, 'queued'), inArray(runnerRepos.fullName, enabled),
     inArray(runnerJobs.label, [...refused.keys()]), gt(runnerJobs.createdAt, new Date(now - QUEUE_MAX_MS)),
     sql`NOT EXISTS (SELECT 1 FROM ${runnerSpawnFailures} f WHERE f.org_id = ${runnerJobs.orgId} AND f.job_id = ${runnerJobs.id})`,
   )).limit(BATCH);
   if (!jobs.length) return;
   await db.insert(runnerSpawnFailures).values(jobs.map((j) => ({
-    id: `rsf_${ulid()}`, orgId, repo: j.repo, label: j.label, attempts: 0, reason: refused.get(j.label)!, jobId: j.id,
+    id: `rsf_${ulid()}`, orgId, repo: j.repo, repoId: j.repoId, label: j.label, attempts: 0, reason: refused.get(j.label)!, jobId: j.id,
   })));
 }
 
@@ -545,7 +578,7 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   await bindJobs(orgId);
   const rows = await db.select({
     vm: runnerVms, sandbox: sandboxes.state, sandboxDeleted: sandboxes.deletedAt,
-    job: runnerJobs.status, jobRepo: runnerJobs.repo, conclusion: runnerJobs.conclusion, completedAt: runnerJobs.completedAt,
+    job: runnerJobs.status, jobRepo: runnerJobs.repo, jobRepoId: runnerJobs.repoId, conclusion: runnerJobs.conclusion, completedAt: runnerJobs.completedAt,
   })
     .from(runnerVms)
     .leftJoin(sandboxes, eq(sandboxes.id, runnerVms.sandboxId))
@@ -586,7 +619,7 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   // not taken again.
   for (const r of rows) {
     if (r.vm.state !== 'busy' || r.job !== 'completed' || r.vm.holdUntil !== null) continue;
-    const minutes = repos.get(r.jobRepo ?? r.vm.repo)?.debugHoldMinutes ?? 0;
+    const minutes = (r.jobRepo !== null ? repoOfRow(repos, r.jobRepo, r.jobRepoId) : repoOfRow(repos, r.vm.repo, r.vm.repoId))?.debugHoldMinutes ?? 0;
     const until = holdUntil({ conclusion: r.conclusion, completedAt: r.completedAt }, minutes);
     if (!until) continue;
     const [w] = await db.update(runnerVms).set({ holdUntil: until, heldAt: new Date() })
@@ -639,7 +672,7 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
     for (const vm of vms) {           // newest first
       if (extra <= 0) break;
       if (vm.state !== 'idle') continue;
-      doomed.set(vm.sandboxId, { vm, reason: repos.get(vm.repo)?.enabled ? 'job cancelled before pickup' : 'repository disabled' });
+      doomed.set(vm.sandboxId, { vm, reason: repoOfRow(repos, vm.repo, vm.repoId)?.enabled ? 'job cancelled before pickup' : 'repository disabled' });
       unbound.set(k, unbound.get(k)!.filter((x) => x !== vm));
       extra--;
     }

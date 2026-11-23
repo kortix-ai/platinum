@@ -1,6 +1,7 @@
 // Fills repo_id on history rows written while their repository's id was not
-// known (a runner_repos row from before ids were recorded, or one an import
-// brought in without one).
+// known: rows from before runners recorded ids (migration 0204), a
+// runner_repos row from before ids were recorded, or one an import brought
+// in without one.
 //
 // Rows record a repository by name; GitHub's repository id is the identity (a
 // rename keeps it). This works through each table in small batches by primary
@@ -26,7 +27,21 @@ type Frag = any;
  * (alias x) and the runner_repos row it would take its id from (alias r), for
  * a table with a unique index on repo_id that a fill must not break.
  */
-export type BackfillTarget = { table: string; key: string; repo?: string; at: string; where?: (q: any) => Frag };
+export type BackfillTarget = { table: string; key: string; repo?: string; at: string; ts?: boolean; where?: (q: any) => Frag };
+
+/**
+ * Runner history (schema.ts): jobs, runs, runner VMs, spawn failures, sticky
+ * disk copies and abuse flags. Migration 0204 filled the live ones; these are
+ * the finished ones. `at` is a timestamptz here.
+ */
+export const HISTORY_TARGETS: readonly BackfillTarget[] = [
+  { table: 'runner_jobs', key: 'id', at: 'updated_at', ts: true },
+  { table: 'runner_runs', key: 'id', at: 'updated_at', ts: true },
+  { table: 'runner_vms', key: 'sandbox_id', at: 'created_at', ts: true },
+  { table: 'runner_spawn_failures', key: 'id', at: 'failed_at', ts: true },
+  { table: 'runner_sticky_leases', key: 'id', at: 'created_at', ts: true },
+  { table: 'runner_abuse_flags', key: 'id', at: 'flagged_at', ts: true },
+];
 
 /**
  * Test history (runners/tests). A test is filled only when no other test of
@@ -42,6 +57,9 @@ export const TEST_TARGETS: readonly BackfillTarget[] = [
       WHERE o.org_id = x.org_id AND o.test_key = x.test_key AND o.id <> x.id
         AND (o.repo_id = r.repo_id OR (o.repo_id IS NULL AND r2.repo_id = r.repo_id)))` },
 ];
+
+/** Every table the leader fills (maintenance.ts). */
+export const ALL_TARGETS: readonly BackfillTarget[] = [...HISTORY_TARGETS, ...TEST_TARGETS];
 
 export const BATCH = 500;
 export const PAUSE_MS = 200;
@@ -71,7 +89,7 @@ export async function backfillBatch(t: BackfillTarget, after: string | number | 
     UPDATE ${table} x SET repo_id = r.repo_id FROM runner_repos r
     WHERE x.${key} IN ${q(keys)} AND x.repo_id IS NULL
       AND r.org_id = x.org_id AND r.full_name = x.${repo} AND r.repo_id IS NOT NULL
-      AND (extract(epoch FROM r.added_at) * 1000) <= x.${at}
+      AND ${t.ts ? q`r.added_at <= x.${at}` : q`(extract(epoch FROM r.added_at) * 1000) <= x.${at}`}
       ${t.where ? q`AND ${t.where(q)}` : q``}`;
   return { last: keys[keys.length - 1]!, filled: r.count, seen: keys.length };
   });
@@ -82,7 +100,7 @@ export async function backfillBatch(t: BackfillTarget, after: string | number | 
  * has passed (the next run carries on from where this one stopped). Returns
  * how many rows got an id.
  */
-export async function backfillRepoIds(targets: readonly BackfillTarget[] = TEST_TARGETS, opts: { signal?: AbortSignal; budgetMs?: number } = {}): Promise<number> {
+export async function backfillRepoIds(targets: readonly BackfillTarget[] = ALL_TARGETS, opts: { signal?: AbortSignal; budgetMs?: number } = {}): Promise<number> {
   const until = Date.now() + (opts.budgetMs ?? 60_000);
   const todo = targets.filter(t => !done.has(t.table));
   if (!todo.length) return 0;
