@@ -13,6 +13,7 @@ import { db } from '../db/client';
 import { HOSTED_PRICE_PER_MIN, parseLabel, pricePerMinute } from './labels';
 import { quotedPrices } from '../billingFinalize';
 import type { SamplePrices } from '../billingMeter';
+import { PICKED_UP } from './history';
 
 const H = 3_600_000, D = 24 * H;
 
@@ -61,7 +62,7 @@ export async function performance(orgId: string, range: Range, now = Date.now())
       SELECT created_at >= ${at(start)} AS cur,
              percentile_disc(0.5) WITHIN GROUP (ORDER BY ${queue}) AS p50,
              percentile_disc(0.9) WITHIN GROUP (ORDER BY ${queue}) AS p90
-      FROM runner_jobs WHERE org_id = ${orgId} AND created_at >= ${at(prev)} AND created_at < ${at(now)} AND started_at IS NOT NULL GROUP BY 1`),
+      FROM runner_jobs WHERE org_id = ${orgId} AND created_at >= ${at(prev)} AND created_at < ${at(now)} AND ${PICKED_UP} GROUP BY 1`),
     rows<{ b: number; ok: number; failed: number; cancelled: number; p50: number | null; p90: number | null }>(sql`
       WITH ${runsCte(orgId, start)}
       SELECT ${bucketOf(sql`t0`)} AS b,
@@ -75,7 +76,7 @@ export async function performance(orgId: string, range: Range, now = Date.now())
       SELECT ${bucketOf(sql`created_at`)} AS b,
              percentile_disc(0.5) WITHIN GROUP (ORDER BY ${queue}) AS p50,
              percentile_disc(0.9) WITHIN GROUP (ORDER BY ${queue}) AS p90
-      FROM runner_jobs WHERE org_id = ${orgId} AND created_at >= ${at(start)} AND created_at < ${at(now)} AND started_at IS NOT NULL GROUP BY 1`),
+      FROM runner_jobs WHERE org_id = ${orgId} AND created_at >= ${at(start)} AND created_at < ${at(now)} AND ${PICKED_UP} GROUP BY 1`),
     rows<{ repo: string; workflow: string; runs: number; failed: number; p50: number | null; p95: number | null; prev_p50: number | null }>(sql`
       WITH ${runsCte(orgId, prev)}
       SELECT repo, workflow,
@@ -117,7 +118,7 @@ export async function performance(orgId: string, range: Range, now = Date.now())
 export async function labelUsage(orgId: string, now = Date.now()): Promise<Map<string, { jobs: number; queueP50Ms: number | null }>> {
   const got = await rows<{ label: string; jobs: number; p50: number | null }>(sql`
     SELECT label, count(*)::int AS jobs,
-           percentile_disc(0.5) WITHIN GROUP (ORDER BY ${msOf(sql`started_at - created_at`)}) FILTER (WHERE started_at IS NOT NULL) AS p50
+           percentile_disc(0.5) WITHIN GROUP (ORDER BY ${msOf(sql`started_at - created_at`)}) FILTER (WHERE ${PICKED_UP}) AS p50
     FROM runner_jobs WHERE org_id = ${orgId} AND created_at >= ${at(now - 7 * D)} GROUP BY label`);
   return new Map(got.map((u) => [u.label, { jobs: u.jobs, queueP50Ms: num(u.p50) }]));
 }
@@ -160,37 +161,62 @@ const out = (a: Spend) => ({ jobs: a.jobs, minutes: round2(a.minutes), cost_usd:
 /**
  * GET /v1/runners/usage: finished job minutes over the last `range`, and what
  * they cost here and on GitHub-hosted runners of the same size, in total and
- * by bucket (hour for 1d, else day), repository and label. Job minutes at the
- * per-minute price the org is billed for the VM, so the comparison with
- * GitHub's per-job-minute price is like for like. It is not the bill: the VM
- * is also billed while it boots and waits for its job, and the Billing page's
- * per-sandbox costs (runner VMs marked) are what was charged.
+ * by bucket (hour for 1d, else day), repository, label and workflow. Job
+ * minutes at the per-minute price the org is billed for the VM, so the
+ * comparison with GitHub's per-job-minute price is like for like. It is not
+ * the bill: the VM is also billed while it boots and waits for its job, and
+ * the Billing page's per-sandbox costs (runner VMs marked) are what was charged.
  */
 export async function usage(orgId: string, range: Range, now = Date.now(), prices: SamplePrices = quotedPrices()) {
   const { ms, bucket } = PERFORMANCE_RANGES[range];
-  const start = now - ms, n = Math.round(ms / bucket);
-  const got = await rows<{ b: number; repo: string; label: string; jobs: number; ms: number }>(sql`
-    SELECT floor(${msOf(sql`created_at - ${at(start)}`)} / ${bucket}::float8)::int AS b, repo, label,
+  return { range, ...await usageWindow(orgId, now - ms, now, bucket, prices) };
+}
+
+/** A calendar month as YYYY-MM (UTC), not after the current one. */
+export const isPeriod = (p: unknown, now = Date.now()): p is string =>
+  typeof p === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(p) && Date.parse(`${p}-01T00:00:00Z`) <= now;
+
+/**
+ * GET /v1/runners/usage?period=YYYY-MM: the same totals for one calendar month
+ * (UTC), a bucket per day of it, up to now for the current month.
+ */
+export async function usageMonth(orgId: string, period: string, now = Date.now(), prices: SamplePrices = quotedPrices()) {
+  const start = Date.parse(`${period}-01T00:00:00Z`);
+  const next = new Date(start); next.setUTCMonth(next.getUTCMonth() + 1);
+  const end = Math.min(next.getTime(), now);
+  const days = Math.round((next.getTime() - start) / D);
+  const out = await usageWindow(orgId, start, end, D, prices, days);
+  return { period, current: next.getTime() > now, ...out };
+}
+
+async function usageWindow(orgId: string, start: number, end: number, bucket: number, prices: SamplePrices, buckets?: number) {
+  const n = buckets ?? Math.round((end - start) / bucket);
+  const got = await rows<{ b: number; repo: string; label: string; workflow: string | null; jobs: number; ms: number }>(sql`
+    SELECT floor(${msOf(sql`created_at - ${at(start)}`)} / ${bucket}::float8)::int AS b, repo, label, workflow,
            count(*)::int AS jobs, COALESCE(sum(${JOB_MS}), 0)::float8 AS ms
-    FROM runner_jobs WHERE org_id = ${orgId} AND created_at >= ${at(start)} AND created_at < ${at(now)} AND ${FINISHED}
-    GROUP BY 1, 2, 3`);
-  const total = zero(), byB = Array.from({ length: n }, zero), byRepo = new Map<string, Spend>(), byLabel = new Map<string, Spend>();
+    FROM runner_jobs WHERE org_id = ${orgId} AND created_at >= ${at(start)} AND created_at < ${at(end)} AND ${FINISHED}
+    GROUP BY 1, 2, 3, 4`);
+  const total = zero(), byB = Array.from({ length: n }, zero);
+  const byRepo = new Map<string, Spend>(), byLabel = new Map<string, Spend>(), byWorkflow = new Map<string, Spend>();
+  const into = (m: Map<string, Spend>, k: string, jobs: number, minutes: number, p: { cost_usd: number; hosted_usd: number }) => {
+    if (!m.has(k)) m.set(k, zero());
+    add(m.get(k)!, jobs, minutes, p);
+  };
   for (const r of got) {
     const minutes = Number(r.ms) / 60_000, p = priced(r.label, minutes, prices);
     add(total, r.jobs, minutes, p);
     if (r.b >= 0 && r.b < n) add(byB[r.b]!, r.jobs, minutes, p);
-    if (!byRepo.has(r.repo)) byRepo.set(r.repo, zero());
-    add(byRepo.get(r.repo)!, r.jobs, minutes, p);
-    if (!byLabel.has(r.label)) byLabel.set(r.label, zero());
-    add(byLabel.get(r.label)!, r.jobs, minutes, p);
+    into(byRepo, r.repo, r.jobs, minutes, p);
+    into(byLabel, r.label, r.jobs, minutes, p);
+    into(byWorkflow, r.workflow || '(unnamed)', r.jobs, minutes, p);
   }
-  const ranked = (m: Map<string, Spend>, key: 'repo' | 'label') =>
+  const ranked = (m: Map<string, Spend>, key: 'repo' | 'label' | 'workflow') =>
     [...m.entries()].map(([k, v]) => ({ [key]: k, ...out(v) })).sort((a, b) => b.cost_usd - a.cost_usd);
   return {
-    range, start: new Date(start).toISOString(), end: new Date(now).toISOString(), bucket_ms: bucket,
+    start: new Date(start).toISOString(), end: new Date(end).toISOString(), bucket_ms: bucket,
     total: out(total),
     buckets: byB.map((v, i) => ({ t: new Date(start + i * bucket).toISOString(), ...out(v) })),
-    by_repo: ranked(byRepo, 'repo'), by_label: ranked(byLabel, 'label'),
+    by_repo: ranked(byRepo, 'repo'), by_label: ranked(byLabel, 'label'), by_workflow: ranked(byWorkflow, 'workflow'),
   };
 }
 
@@ -208,7 +234,7 @@ export async function overview(orgId: string, now = Date.now(), prices: SamplePr
              count(*) FILTER (WHERE status = 'completed' AND conclusion IN ('cancelled', 'skipped', 'neutral', 'stale'))::int AS cancelled,
              count(*) FILTER (WHERE status = 'in_progress')::int AS running,
              count(*) FILTER (WHERE status NOT IN ('in_progress', 'completed'))::int AS queued,
-             percentile_disc(0.5) WITHIN GROUP (ORDER BY ${msOf(sql`started_at - created_at`)}) FILTER (WHERE started_at IS NOT NULL) AS q50
+             percentile_disc(0.5) WITHIN GROUP (ORDER BY ${msOf(sql`started_at - created_at`)}) FILTER (WHERE ${PICKED_UP}) AS q50
       FROM runner_jobs WHERE org_id = ${orgId} AND created_at >= ${at(start)}`),
     rows<{ h: number; ok: number; fail: number; other: number }>(sql`
       SELECT floor(${msOf(sql`created_at - ${at(start)}`)} / ${H}::float8)::int AS h,

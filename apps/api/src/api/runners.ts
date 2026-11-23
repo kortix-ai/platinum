@@ -11,7 +11,8 @@ import type { AuthCtx } from '../auth';
 import { runnersOn } from '../config';
 import { runnerAppConfigured } from '../runners/github';
 import { cached, listRuns, parseFilters, runDetail, runsFacets, runsSummary } from '../runners/history';
-import { isRange, overview, performance, usage } from '../runners/insights';
+import { isPeriod, isRange, overview, performance, usage, usageMonth } from '../runners/insights';
+import { jobResources, rightsize } from '../runners/rightsize';
 import { jobLog } from '../runners/logs';
 import {
   RunnerError, canManageRunners, completeInstall, labelCatalog, listInstallations, listRepos, listSpawnFailures, listVms, updateRepo,
@@ -128,6 +129,19 @@ export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // Rightsize: each job's measured CPU and memory across its runs and the machine it should ask for; one job's series.
+  .get('/rightsize', async (c) => {
+    const days = Number(c.req.query('days') ?? 14);
+    const org = c.get('auth').orgId;
+    return c.json(await cached(`rightsize:${org}:${days}`, TOTALS_TTL_MS, () => rightsize(c.get('auth'), days)));
+  })
+  .get('/jobs/:id/resources', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isSafeInteger(id) || id <= 0) return c.json({ error: 'the job id is a positive integer', code: 'bad_request' }, 400);
+    const r = await jobResources(c.get('auth'), id);
+    return r ? c.json(r) : c.json({ error: 'job not found', code: 'not_found' }, 404);
+  })
+
   .get('/performance', async (c) => {
     const range = c.req.query('range') ?? '7d';
     if (!isRange(range)) return c.json({ error: 'range is one of 1d, 7d, 30d', code: 'bad_request' }, 400);
@@ -135,6 +149,12 @@ export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .get('/usage', async (c) => {
+    const period = c.req.query('period');
+    if (period !== undefined) {
+      if (!isPeriod(period)) return c.json({ error: 'period is a month as YYYY-MM, not in the future', code: 'bad_request' }, 400);
+      const org = c.get('auth').orgId;
+      return c.json(await cached(`usage:${org}:${period}`, TOTALS_TTL_MS, () => usageMonth(org, period)));
+    }
     const range = c.req.query('range') ?? '7d';
     if (!isRange(range)) return c.json({ error: 'range is one of 1d, 7d, 30d', code: 'bad_request' }, 400);
     const org = c.get('auth').orgId;

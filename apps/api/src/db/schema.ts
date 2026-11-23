@@ -4978,6 +4978,7 @@ export { browsers, browserProfiles } from '../browsers/schema';
 export {
   runnerInstallations, runnerRepos, runnerRuns, runnerJobs, runnerVms,
   runnerWebhookDeliveries, runnerSpawnFailures, runnerAbuseFlags, runnerStickyDisks, runnerStickyLeases,
+  runnerMetricPoints,
 } from '../runners/schema';
 
 // Append-only record of every sandbox tombstone, written by the
