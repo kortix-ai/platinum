@@ -121,14 +121,57 @@ const WATCH_MISSES = 6;
 /** Until the first answer the watch asks every second and counts no miss, unless this long has
  *  passed since the start: as long as a create waits for Chromium (CDP_READY_TIMEOUT_MS). */
 const WATCH_BOOT_S = 90;
-/** Memory "full" pressure (avg10, %) at or over which a miss is not counted: a browser stalled for
- *  memory is the memory guard's (pt-guard), which takes its heaviest tab and leaves the session. */
+/** Memory "full" pressure (avg10, %) at or over which the watch neither asks nor counts: a browser
+ *  stalled for memory is the memory guard's (pt-guard), which takes its heaviest tab. */
 const WATCH_HOLD_MEM_FULL = 10;
 const LOG_CAP_BYTES = 16 * 1024 * 1024;
 /** A simple command, never a shell function, so `$!` of a backgrounded Chromium is Chromium's own pid. */
 const AS_BROWSER = `HOME=${HOME_DIR} setpriv --reuid=kernel --regid=kernel --init-groups --`;
 /** The proxy, by its command line and the browser user only: no other process can be named. */
 const KILL_PROXY = `pkill -9 -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js'`;
+
+/**
+ * The watch beside one Chromium (argv: its pid; or `logs`, the app log's cap), run as root by bash: a long-lived process the
+ * memory guard never picks (it spares shells), which waits on a FIFO with `read -t` and reads the
+ * pressure with builtins, so it starts no process between asks. While memory "full" pressure is at
+ * WATCH_HOLD_MEM_FULL or over it starts none at all. The guard throttles the process that grew most
+ * in a second; under a full stall the renderers are blocked and do not grow, while a probe just
+ * started still pages itself in: the guard picked the probe ("slowed websocat"), saw it exit on its
+ * timeout, and from then on wanted a pick growing 64 MiB/s, which a stalled tab never is, so no
+ * tab was taken for minutes (release gate, 2026-11-23).
+ */
+const WATCH_SH = `exec 3<>${RUN_DIR}/tick
+pressure() { p=0; local k a; while read -r k a _; do [ "$k" = full ] && { p=\${a#avg10=}; p=\${p%.*}; }; done </proc/pressure/memory; } 2>/dev/null
+if [ "$1" = logs ]; then
+  # The app log, copied aside and truncated past LOG_CAP_BYTES; not looked at under pressure.
+  while :; do
+    read -r -t 10 -u 3 _
+    pressure; [ "\${p:-0}" -ge ${WATCH_HOLD_MEM_FULL} ] && continue
+    [ "$(wc -c <${APP_LOG})" -gt ${LOG_CAP_BYTES} ] && cp ${APP_LOG} ${APP_LOG}.1 && : >${APP_LOG}
+  done
+fi
+c=$1 up= n=0 soft=1 start=$SECONDS
+while kill -0 "$c" 2>/dev/null; do
+  t0=$SECONDS
+  on=$up; [ $((SECONDS - start)) -ge ${WATCH_BOOT_S} ] && on=1
+  pressure
+  if [ "\${p:-0}" -ge ${WATCH_HOLD_MEM_FULL} ]; then :
+  elif echo '{"id":1,"method":"Browser.getVersion"}' | timeout ${WATCH_ANSWER_S} websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then up=1 n=0 soft=1
+  elif [ -n "$on" ]; then n=$((n + 1))
+  fi
+  if [ "$n" -ge ${WATCH_MISSES} ]; then
+    if [ -n "$soft" ] && curl -sf -m ${WATCH_ANSWER_S} http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1; then
+      echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row and Chromium does; restarting the CDP proxy"
+      ${KILL_PROXY}; soft= n=0
+    else
+      echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row; restarting the browser"
+      ${KILL_PROXY}; kill -9 "$c" 2>/dev/null; exit
+    fi
+  fi
+  if [ -n "$on" ]; then left=$((${WATCH_EVERY_S} - (SECONDS - t0))); else left=$((1 - (SECONDS - t0))); fi
+  [ "$left" -gt 0 ] && read -r -t "$left" -u 3 _
+done
+`;
 
 /** The image bakes a TLS proxy CA into the system trust store and both users' NSS databases
  *  (CA:TRUE, no name constraints), and ships its private key: anyone holding the image could sign
@@ -162,13 +205,14 @@ fi`;
  * the proxy is restarted and the tabs stay; if the misses go on after that, or Chromium does not
  * answer either, both are killed and restart as on an exit. Chromium answers Browser.getVersion
  * on its browser target while a page is busy (a 45 s full-page capture answered every probe within
- * 3.2 s), so only a browser that stopped answering is restarted. A miss while memory "full"
- * pressure is at WATCH_HOLD_MEM_FULL or over is not counted: the memory guard acts on that (it
- * kills the heaviest tab), and a restart would close every client's connection and every tab.
- * The loops are `sh`, which the guard never picks.
+ * 3.2 s), so only a browser that stopped answering is restarted. While memory "full" pressure is
+ * at WATCH_HOLD_MEM_FULL or over the watch does not ask (WATCH_SH): the memory guard acts on that
+ * (it kills the heaviest tab), and a restart would close every client's connection and every tab.
+ * The loops are shells, which the guard never picks.
  *
  * Root writes only into paths the browser user cannot have redirected: the run directory is made
- * afresh, a symlink put where the profile goes is removed, and ownership is set with `chown -h`.
+ * afresh and stays root's (the proxy only reads from it), a symlink put where the profile goes is
+ * removed, and ownership is set with `chown -h`.
  *
  * Chromium's log goes to the app log, which is copied aside and truncated past LOG_CAP_BYTES.
  */
@@ -178,10 +222,10 @@ ${DROP_IMAGE_CA}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
 mkdir -p ${PROFILE_DIR} $R || exit 1
 echo ${Buffer.from(CDP_PROXY_JS).toString('base64')} | base64 -d >$R/cdp-proxy.js
-chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} $R || exit 1
-(while sleep 10; do
-  [ "$(wc -c <${APP_LOG})" -gt ${LOG_CAP_BYTES} ] && cp ${APP_LOG} ${APP_LOG}.1 && : >${APP_LOG}
-done) &
+echo ${Buffer.from(WATCH_SH).toString('base64')} | base64 -d >$R/watch.sh
+mkfifo $R/tick
+chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
+bash $R/watch.sh logs &
 (while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
@@ -194,25 +238,7 @@ while :; do
   rm -f ${PROFILE_DIR}/Singleton*
   ${AS_BROWSER} /usr/bin/chromium ${CHROMIUM_FLAGS.join(' ')} &
   c=$!
-  (up= n=0 soft=1 t=$(date +%s)
-  while kill -0 $c 2>/dev/null; do
-    on=$up; [ $(($(date +%s) - t)) -ge ${WATCH_BOOT_S} ] && on=1
-    if [ -n "$on" ]; then sleep ${WATCH_EVERY_S} & else sleep 1 & fi
-    if echo '{"id":1,"method":"Browser.getVersion"}' | timeout ${WATCH_ANSWER_S} websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then up=1 n=0 soft=1
-    elif [ -n "$on" ]; then p=$(awk '/^full/{split($2,a,"="); print int(a[2])}' /proc/pressure/memory 2>/dev/null)
-      [ "\${p:-0}" -lt ${WATCH_HOLD_MEM_FULL} ] && n=$((n + 1))
-    fi
-    if [ $n -ge ${WATCH_MISSES} ]; then
-      if [ -n "$soft" ] && curl -sf -m ${WATCH_ANSWER_S} http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1; then
-        echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row and Chromium does; restarting the CDP proxy"
-        ${KILL_PROXY}; soft= n=0
-      else
-        echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row; restarting the browser"
-        ${KILL_PROXY}; kill -9 $c 2>/dev/null; exit
-      fi
-    fi
-    wait $!
-  done) &
+  bash $R/watch.sh $c &
   w=$!
   wait $c
   echo "[pt-browser] Chromium exited ($?); starting it again"

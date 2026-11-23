@@ -37,30 +37,64 @@ test('the guest starts Chromium as the unprivileged user and nothing of the imag
   expect(BROWSER_SUPERVISOR).not.toMatch(/\/wrapper|supervisord|kernel-images-api|Xvfb|chromedriver|pulseaudio/);
 });
 
-test('the supervisor watches CDP on the port clients use and kills a browser that stops answering', () => {
-  expect(BROWSER_SUPERVISOR).toContain(`websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/`);
-  expect(BROWSER_SUPERVISOR).toContain(`echo '{"id":1,"method":"Browser.getVersion"}' | timeout 5 websocat`);
-  // Every second and armed only by a first answer (or 90 s after the start), then every 5 s.
-  expect(BROWSER_SUPERVISOR).toContain('on=$up; [ $(($(date +%s) - t)) -ge 90 ] && on=1');
-  expect(BROWSER_SUPERVISOR).toContain('if [ -n "$on" ]; then sleep 5 & else sleep 1 & fi');
-  expect(BROWSER_SUPERVISOR).toMatch(/then up=1 n=0 soft=1\n    elif \[ -n "\$on" \]; then p=/);
-  expect(BROWSER_SUPERVISOR).toContain('if [ $n -ge 6 ]; then');
-  // A miss under memory pressure is the guard's, not counted.
-  expect(BROWSER_SUPERVISOR).toContain(`[ "\${p:-0}" -lt 10 ] && n=$((n + 1))`);
-  // Chromium still answering on its own port: only the proxy goes, once; else both.
-  expect(BROWSER_SUPERVISOR).toContain("curl -sf -m 5 http://127.0.0.1:9222/json/version >/dev/null 2>&1; then");
-  expect(BROWSER_SUPERVISOR).toContain("pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'; soft= n=0");
-  expect(BROWSER_SUPERVISOR).toContain("pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'; kill -9 $c 2>/dev/null; exit");
+/** The watch script as the supervisor writes it into the guest. */
+const watchSh = () => {
+  const m = BROWSER_SUPERVISOR.match(/echo ([A-Za-z0-9+/=]+) \| base64 -d >\$R\/watch\.sh/);
+  if (!m) throw new Error('no watch in the supervisor');
+  return Buffer.from(m[1], 'base64').toString();
+};
+
+test('the supervisor runs the watch with bash beside each Chromium, and the log cap too', () => {
+  expect(BROWSER_SUPERVISOR).toContain('bash $R/watch.sh $c &');
+  expect(BROWSER_SUPERVISOR).toContain('bash $R/watch.sh logs &');
+  expect(BROWSER_SUPERVISOR).toContain('mkfifo $R/tick');
+  // The run directory stays root's: root executes the watch from it.
+  expect(BROWSER_SUPERVISOR).toMatch(/chown -h kernel:kernel \/var\/lib\/platinum-browser \/var\/lib\/platinum-browser\/profile \|\| exit 1/);
+  const w = watchSh();
+  expect(Bun.spawnSync(['bash', '-n', '-c', w]).exitCode).toBe(0);
+  expect(w).toContain(`websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/`);
+  expect(w).toContain(`echo '{"id":1,"method":"Browser.getVersion"}' | timeout 5 websocat`);
+  // Once Chromium's own port still answers, only the proxy goes, once; else both.
+  expect(w).toContain("pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'; soft= n=0");
+  expect(w).toContain(`pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'; kill -9 "$c" 2>/dev/null; exit`);
+  // No sleep, date or awk: between asks the watch starts no process.
+  expect(w).not.toMatch(/\b(sleep|date|awk)\b/);
 });
 
-test('the watch counts a miss only while memory full pressure is under 10 %', () => {
-  const m = BROWSER_SUPERVISOR.match(/p=\$\(awk '([^']+)' \/proc\/pressure\/memory/);
-  expect(m).not.toBeNull();
-  const psi = (full: string) => `some avg10=60.00 avg60=1.00 avg300=0.00 total=1\nfull avg10=${full} avg60=0.50 avg300=0.00 total=1\n`;
-  for (const [full, want] of [['47.82', '47'], ['9.99', '9'], ['0.00', '0']]) {
-    expect(Bun.spawnSync(['awk', m![1]], { stdin: Buffer.from(psi(full)) }).stdout.toString().trim()).toBe(want);
-  }
-});
+// The watch, run for real with its probe and pressure file replaced: under memory pressure it
+// starts no probe and acts on nothing; without it, it asks every second until an answer and acts
+// on a browser that never answers once armed.
+async function runWatch(psiFull: string, probeAnswers: boolean, seconds: number, boot = 90) {
+  const d = mkdtempSync(join(tmpdir(), 'browser-watch-'));
+  writeFileSync(join(d, 'psi'), `some avg10=60.00 avg60=1.00 avg300=0.00 total=1\nfull avg10=${psiFull} avg60=0.50 avg300=0.00 total=1\n`);
+  Bun.spawnSync(['mkfifo', join(d, 'tick')]);
+  // The probe counts its runs and answers (or not) as Chromium would.
+  writeFileSync(join(d, 'websocat'), `#!/bin/sh\necho x >> ${d}/asked\n${probeAnswers ? `echo '{"id":1,"result":{"product":"Chrome/155"}}'` : 'exit 1'}\n`, { mode: 0o755 });
+  for (const t of ['curl', 'pkill']) writeFileSync(join(d, t), `#!/bin/sh\necho ${t} >> ${d}/acted\nexit 1\n`, { mode: 0o755 });
+  const script = watchSh().replaceAll('/proc/pressure/memory', join(d, 'psi')).replaceAll('/run/pt-browser/tick', join(d, 'tick'))
+    .replace(/-ge 90 \]/, `-ge ${boot} ]`);
+  writeFileSync(join(d, 'watch.sh'), script);
+  const victim = Bun.spawn(['sleep', '60']);
+  const w = Bun.spawn(['bash', join(d, 'watch.sh'), String(victim.pid)], { env: { ...process.env, PATH: `${d}:${process.env.PATH}` }, stdout: 'pipe' });
+  await Bun.sleep(seconds * 1000);
+  w.kill(); victim.kill();
+  const count = (f: string) => { try { return readFileSync(join(d, f), 'utf8').trim().split('\n').filter(Boolean).length; } catch { return 0; } };
+  return { asked: count('asked'), acted: count('acted') };
+}
+
+test('under memory pressure the watch starts no probe and acts on nothing', async () => {
+  const r = await runWatch('55.23', false, 4, 0);
+  expect(r.asked).toBe(0);
+  expect(r.acted).toBe(0);
+}, 10_000);
+
+test('without pressure the watch asks every second until the first answer', async () => {
+  const r = await runWatch('0.00', true, 3.5);
+  expect(r.asked).toBeGreaterThanOrEqual(1);
+  expect(r.acted).toBe(0);
+  const silent = await runWatch('0.00', false, 3.5);
+  expect(silent.asked).toBeGreaterThanOrEqual(3);
+}, 10_000);
 
 test('root never writes through a path the browser user could have redirected', () => {
   expect(BROWSER_SUPERVISOR).toContain('rm -rf $R; [ -L /var/lib/platinum-browser/profile ] && rm -f /var/lib/platinum-browser/profile');
