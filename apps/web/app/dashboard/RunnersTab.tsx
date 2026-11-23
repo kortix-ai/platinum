@@ -1331,6 +1331,7 @@ function ShellDrawer({ api, ui, sandboxId, onClose }) {
 function LivePage({ api, ui }) {
   const [tick, setTick] = useState(0);
   const [shell, setShell] = useState(null);
+  const [details, setDetails] = useState(false);
   useEffect(() => { const t = setInterval(() => setTick((x) => x + 1), 10_000); return () => clearInterval(t); }, []);
   const vms = useGet(api, '/v1/runners/vms', [tick]);
   const fails = useGet(api, '/v1/runners/spawn-failures', [tick]);
@@ -1340,12 +1341,16 @@ function LivePage({ api, ui }) {
   const live = all.filter((v) => LIVE.has(v.state)), past = all.filter((v) => !LIVE.has(v.state));
   const now = Date.now();
   const busy = live.filter((v) => v.state === 'busy').length;
-  const byState = (st) => live.filter((v) => v.state === st).length;
+  const recent = (fails.data?.failures || []).filter((f) => now - Date.parse(f.failed_at) < 86_400_000);
   return h('div', { className: 'rn-page' },
-    vms.data && live.length > 0 && h(Card, { title: 'Slots', meta: `${live.length} live VM${live.length === 1 ? '' : 's'}` },
-      h('div', { className: 'rn-slots' }, live.map((v) => h('i', { key: v.runner_name, className: 'rn-sq st-' + v.state, title: `${v.runner_name} · ${G[v.state]?.[1] || v.state} · ${labelShort(v.label)}` }))),
-      h('div', { className: 'rn-legend' }, [['busy', 'running a job'], ['booting', 'booting'], ['idle', 'idle'], ['reaping', 'stopping']].map(([st, t]) =>
-        h('span', { key: st }, h('i', { className: 'rn-sq st-' + st }), t, h('b', null, byState(st)))))),
+    recent.length > 0 && h('div', { className: 'frame px-4 py-3 border-red-500/40' },
+      h('div', { className: 'rn-row' },
+        h('span', { className: 'text-red-300 text-[13px]' }, `${recent.length} job${recent.length === 1 ? '' : 's'} couldn't start a machine in the last 24 hours.`),
+        h('button', { type: 'button', className: 'rn-hint underline', 'aria-expanded': details, onClick: () => setDetails((d) => !d) }, details ? 'Hide' : 'Details')),
+      details && h(Table, { heads: [['When'], ['Repository', 'rn-hide-sm'], ['Label'], ['Why']] },
+        recent.slice(0, 20).map((f) => h('tr', { key: f.id },
+          td('rn-dim', ago(f.failed_at)), td('rn-hide-sm', Tag(short(f.repo))), td('', Tag(labelShort(f.label))),
+          td('rn-grow rn-dim', h('span', { title: f.reason }, f.reason)))))),
     h('div', { className: 'rn-row' }, h('div', { className: 'rn-h2' }, 'Running now'),
       vms.data && h('span', { className: 'rn-hint' }, `${busy} running a job · ${live.length - busy} starting or idle`)),
     !vms.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 14 }, { w: 90 }, { w: 80 }, { w: 200 }, { w: 50, num: true }], 3))
@@ -1358,12 +1363,6 @@ function LivePage({ api, ui }) {
             td('rn-n rn-dim rn-hide-sm', v.job_id ?? '—'), td('rn-n', dur(now - Date.parse(v.created_at))),
             td('rn-n', canShell(v.state, v.sandbox_id) && ShellBtn(ui, () => setShell(v.sandbox_id)))))),
     shell && h(ShellDrawer, { api, ui, sandboxId: shell, onClose: () => setShell(null) }),
-    fails.data?.failures?.length > 0 && h(React.Fragment, null,
-      h('div', { className: 'rn-row' }, h('div', { className: 'rn-h2' }, 'Could not start'), h('span', { className: 'rn-hint' }, 'last 24 hours')),
-      h(Table, { heads: [[''], ['Label'], ['Repository', 'rn-hide-sm'], ['Why'], ['When', 'text-right']] },
-        fails.data.failures.slice(0, 20).map((f) => h('tr', { key: f.id },
-          td('', Glyph('fail')), td('', Tag(labelShort(f.label))), td('rn-hide-sm', Tag(short(f.repo))),
-          td('rn-grow rn-dim', h('span', { title: f.reason }, f.reason)), td('rn-n rn-dim', ago(f.failed_at)))))),
     past.length > 0 && h(React.Fragment, null,
       h('div', { className: 'rn-h2' }, 'Recently finished'),
       h(Table, { heads: [[''], ['Label'], ['Repository', 'rn-hide-sm'], ['Why it ended'], ['Lasted', 'text-right'], ['Ended', 'text-right rn-hide-sm']] },
@@ -1612,8 +1611,6 @@ const MORE_CSS = `
 .rn-diff .sk { background: color-mix(in srgb, #fbbf24 10%, transparent); color: var(--color-zinc-300); box-shadow: inset 2px 0 0 #fbbf24; }
 .rn-note { display: flex; gap: 10px; align-items: flex-start; font-size: 12.5px; color: var(--color-zinc-400); }
 .rn-note .ic { color: var(--color-zinc-500); display: inline-flex; margin-top: 1px; }
-.rn-slots { display: flex; flex-wrap: wrap; gap: 4px; }
-.rn-slots .rn-sq { width: 14px; height: 14px; }
 `;
 
 const STATE_NAME = { ok: 'succeeded', fail: 'failed', running: 'running', queued: 'queued', cancelled: 'cancelled' };
