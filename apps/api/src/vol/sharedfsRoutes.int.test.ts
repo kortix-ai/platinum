@@ -136,7 +136,7 @@ t('a shared volume: create with a bucket, browse, write, and export back', async
   // the dashboard's Files tab: list, open a folder, read a file
   const root = await (await a.request(`/v1/volumes/${vol.id}/files?path=/`)).json() as any;
   expect(root.entries.map((e: any) => `${e.type}:${e.path}`).sort()).toEqual(['dir:/src', 'file:/readme.md']);
-  expect(root.commit_id).toBeNull();
+  expect(root.commit_id).toBe(root.stamp); // a shared volume's commit id is its stamp
   const src = await (await a.request(`/v1/volumes/${vol.id}/files?path=/src`)).json() as any;
   expect(src.entries.map((e: any) => e.path)).toEqual(['/src/main.go']);
   const body = await a.request(`/v1/volumes/${vol.id}/files/content?path=/src/main.go`);

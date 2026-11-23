@@ -99,6 +99,12 @@ const snapName = (kind: string) => `${kind}-${Date.now()}-${randomBytes(4).toStr
 /** A commit of a shared volume: one stamp, with every snapshot naming it. */
 type Group = { stamp: string; snaps: SfsSnap[] };
 
+/** When a commit was made: its earliest snapshot's time (null: none recorded one). */
+function groupTime(g: Group): string | null {
+  const ns = g.snaps.map((s) => s.ns ?? 0).filter((n) => n > 0);
+  return ns.length ? nsIso(Math.min(...ns)) : null;
+}
+
 function groups(snaps: SfsSnap[]): Group[] {
   const by = new Map<string, Group>();
   for (const s of snaps) {
@@ -177,8 +183,57 @@ export function withChanges(name: string, c: Changes): string {
 }
 const CHANGES_RE = /~c(\d+)~d(\d+)(~t)?$/;
 
+/**
+ * What a shared volume held at a commit: its entries (files, folders and
+ * links, as the metadata service's counter counts them) and the bytes of its
+ * files. The metadata service records both on the snapshots it makes (metad
+ * retain.go snapshotOpt); a commit none of whose snapshots carries them (made
+ * by a metadata service before that, or at a point it could not count) is
+ * measured here once from a listing as of its stamp, and kept: a commit never
+ * changes. One past SFS_SIZE_MAX_ENTRIES entries stays unmeasured (0).
+ */
+export type SfsSize = { files: number; bytes: number };
+export const SFS_SIZE_MAX_ENTRIES = 20_000;
+const SIZE_CACHE_MAX = 20_000;
+const sizeCache = new Map<string, Promise<SfsSize | null>>();
+const hasSize = (g: Group) => g.snaps.some((s) => s.files || s.bytes);
+
+export function sfsSizeAt(vol: string, stamp: string, files: SfsFiles = sfsFiles): Promise<SfsSize | null> {
+  const key = `${vol}:${stamp}`;
+  const hit = sizeCache.get(key);
+  if (hit) return hit;
+  const v = (async (): Promise<SfsSize | null> => {
+    try {
+      const ls = await files.list(vol, { path: '/', at: stamp, recursive: true, max: SFS_SIZE_MAX_ENTRIES });
+      let bytes = 0;
+      for (const e of ls.entries) if (e.type === 'file') bytes += Number(e.size ?? 0);
+      return { files: ls.entries.length, bytes };
+    } catch (e) {
+      if (e instanceof VolConflict && (e.code === 'too_many_entries' || e.code === 'read_point_gone' || e.code === 'path_not_found')) return null;
+      throw e;
+    }
+  })();
+  sizeCache.set(key, v);
+  v.catch(() => { if (sizeCache.get(key) === v) sizeCache.delete(key); });
+  if (sizeCache.size > SIZE_CACHE_MAX) sizeCache.delete(sizeCache.keys().next().value!);
+  return v;
+}
+
+/** The sizes of the commits of `gs` that carry none, measured a few at a time; one that fails is left out. */
+async function measureMissing(vol: string, gs: Group[], files: SfsFiles = sfsFiles): Promise<Map<string, SfsSize>> {
+  const todo = gs.filter((g) => !hasSize(g));
+  const out = new Map<string, SfsSize>();
+  for (let i = 0; i < todo.length; i += 4) {
+    await Promise.all(todo.slice(i, i + 4).map(async (g) => {
+      const z = await sfsSizeAt(vol, g.stamp, files).catch(() => null);
+      if (z) out.set(g.stamp, z);
+    }));
+  }
+  return out;
+}
+
 /** The block commit shape (vol/service.ts serializeCommit) of a shared-volume commit. */
-export function serializeSfsCommit(vol: { id: string }, g: Group, parent: string | null, extra: { changed?: number; deleted?: number } = {}) {
+export function serializeSfsCommit(vol: { id: string }, g: Group, parent: string | null, extra: { changed?: number; deleted?: number; size?: SfsSize } = {}) {
   const commits = g.snaps.filter((s) => !isTag(s));
   const main = commits.find((s) => s.kind && s.kind !== 'auto') ?? commits[0] ?? g.snaps[0]!;
   // a checkpoint of mounted writers' work is an 'api' snapshot named sync-… (sharedfsCheckpoint.ts)
@@ -189,8 +244,8 @@ export function serializeSfsCommit(vol: { id: string }, g: Group, parent: string
     id: g.stamp, volume_id: vol.id, seq: null, on_head: true, kind,
     parent_id: parent, base_id: null, merged_from: [],
     author: { kind: AUTHOR[kind] ?? 'api_key', id: null, mount_id: null },
-    created_at: nsIso(Math.min(...g.snaps.map((s) => s.ns || Number.MAX_SAFE_INTEGER)) || undefined),
-    logical_bytes: Number(withStats?.bytes ?? 0), file_count: Number(withStats?.files ?? 0),
+    created_at: groupTime(g),
+    logical_bytes: Number(withStats?.bytes ?? extra.size?.bytes ?? 0), file_count: Number(withStats?.files ?? extra.size?.files ?? 0),
     overwritten_count: 0, tags: g.snaps.filter(isTag).map(tagName).sort(),
     stats: {
       changed_paths: extra.changed ?? Number(counted?.[1] ?? 0), deleted_paths: extra.deleted ?? Number(counted?.[2] ?? 0),
@@ -223,7 +278,8 @@ export async function sfsHistoryPage(vol: VolumeRecord, opts: { limit: number; b
   const page = from < 0 ? [] : all.slice(from, from + opts.limit);
   // the oldest shared commit's parent is the drive's last block commit
   const parentOf = (g: Group) => all[all.indexOf(g) + 1]?.stamp ?? vol.headCommitId ?? null;
-  const commits: unknown[] = page.map((g) => serializeSfsCommit(vol, g, parentOf(g)));
+  const sizes = await measureMissing(vol.id, page);
+  const commits: unknown[] = page.map((g) => serializeSfsCommit(vol, g, parentOf(g), { size: sizes.get(g.stamp) }));
   const sharedMore = from >= 0 && all.length > from + opts.limit;
   if (sharedMore || !vol.headCommitId) return { commits, next_cursor: sharedMore ? page[page.length - 1]!.stamp : null };
   if (commits.length === opts.limit) return { commits, next_cursor: page[page.length - 1]!.stamp };
@@ -243,7 +299,20 @@ export async function sfsCommitOf(vol: VolumeRecord, ref: string) {
   const all = groups(r.snaps);
   const i = all.findIndex((g) => g.stamp === r.stamp);
   if (i < 0) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(ref)}`, { ref });
-  return serializeSfsCommit(vol, all[i]!, all[i + 1]?.stamp ?? vol.headCommitId ?? null);
+  const sizes = await measureMissing(vol.id, [all[i]!]);
+  return serializeSfsCommit(vol, all[i]!, all[i + 1]?.stamp ?? vol.headCommitId ?? null, { size: sizes.get(all[i]!.stamp) });
+}
+
+/**
+ * A shared volume's newest commit, in the block volume's head fields:
+ * head_commit_id (its stamp, what `at=` and restore take) and
+ * last_commit_at. null when it has none (a drive moved onto a shared volume
+ * then keeps its block head).
+ */
+export async function sfsHeadCommit(vol: { id: string }, h: SfsHistory = impl): Promise<{ id: string; at: string | null } | null> {
+  const newest = groups((await h.snapshots(vol.id)).snapshots)[0];
+  if (!newest) return null;
+  return { id: newest.stamp, at: groupTime(newest) };
 }
 
 /** POST /v1/volumes/:v/commit: a commit of the volume as it is now. */

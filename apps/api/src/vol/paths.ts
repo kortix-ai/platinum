@@ -83,6 +83,14 @@ export function normalizeVolPath(raw: unknown): string {
   return out.join('/');
 }
 
+/**
+ * A path the files API was given: as normalizeVolPath, except that a relative
+ * path (`stems/x`) names the same place below the volume root as `/stems/x`.
+ */
+export function normalizeFilesPath(raw: unknown): string {
+  return normalizeVolPath(typeof raw === 'string' && raw !== '' && !raw.startsWith('/') ? `/${raw}` : raw);
+}
+
 /** The API spelling of an index path: `""` → `/`, `a/b` → `/a/b`. */
 export const apiPath = (rel: string) => `/${rel}`;
 

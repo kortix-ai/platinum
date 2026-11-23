@@ -139,6 +139,50 @@ t('a shared volume has history: commit, tags, files at a version, restore, fork'
   expect((await sfsHistory.snapshots(vol.id)).snapshots.length).toBe(before + 1);
 }, 120_000);
 
+// The block volume's fields a client reads, on a shared volume: each commit's
+// size, the volume's head commit, a write's commit id, and a relative path.
+t('a shared volume answers sizes, head commit and commit ids as a block volume does', async () => {
+  const a = await app();
+  const vol = await (await a.request('/v1/volumes', json({ name: 'shared-parity', type: 'sharedfs' }))).json() as any;
+  // relative path = below the root
+  const w1 = await (await put(a, vol.id, 'stems/a.wav', new Uint8Array(1_500_000).fill(3))).json() as any;
+  expect(w1).toMatchObject({ path: "/stems/a.wav" });
+  expect(w1.commit_id).toMatch(/^[0-9a-f]{20}$/);
+  expect(w1.commit_id).toBe(w1.stamp);
+  expect((await a.request(`/v1/volumes/${vol.id}/files/stat?path=stems/a.wav`)).status).toBe(200);
+
+  // a checkpoint names the head it read (sharedfsCheckpoint.ts): it carries the size too
+  const cp = await sfsHistory.snapshot(vol.id, { name: 'sync-1~c1~d0', kind: 'api', at: w1.stamp });
+  expect([cp.files, cp.bytes]).toEqual([2, 1_500_000]);
+  const c1 = await (await a.request(`/v1/volumes/${vol.id}/commit`, json({}))).json() as any;
+  const w2 = await (await put(a, vol.id, '/stems/a.wav', new Uint8Array(2_000_000).fill(4))).json() as any;
+  await put(a, vol.id, '/stems/b.txt', 'b');
+  // a point with later changes and no commit of its own: measured from a listing
+  await a.request(`/v1/volumes/${vol.id}/tags/w2`, json({ commit: w2.commit_id }, 'PUT'));
+  const c2 = await (await a.request(`/v1/volumes/${vol.id}/commit`, json({}))).json() as any;
+
+  const h = await (await a.request(`/v1/volumes/${vol.id}/commits`)).json() as any;
+  const by = Object.fromEntries(h.commits.map((x: any) => [x.id, x]));
+  expect(by[c2.commit_id]).toMatchObject({ logical_bytes: 2_000_001, file_count: 3 });
+  expect(by[w2.commit_id]).toMatchObject({ logical_bytes: 2_000_000, file_count: 2, tags: ['w2'] });
+  expect(by[c1.commit_id]).toMatchObject({ logical_bytes: 1_500_000, file_count: 2 });
+  expect(by[w1.stamp]).toMatchObject({ kind: 'sync', logical_bytes: 1_500_000, file_count: 2 });
+  expect((await (await a.request(`/v1/volumes/${vol.id}/commits/w2`)).json() as any).logical_bytes).toBe(2_000_000);
+
+  // the head commit, in the block fields; head_stamp stays
+  const v = await (await a.request(`/v1/volumes/${vol.id}`)).json() as any;
+  expect(v.head_commit_id).toBe(c2.commit_id);
+  expect(typeof v.last_commit_at).toBe('string');
+  expect(v.head_stamp).toMatch(/^[0-9a-f]{20}$/);
+
+  // a write's commit id reads that version and restores to it
+  expect((await (await a.request(`/v1/volumes/${vol.id}/files/content?path=stems/a.wav&at=${w1.commit_id}`)).arrayBuffer()).byteLength).toBe(1_500_000);
+  const r = await a.request(`/v1/volumes/${vol.id}/restore`, json({ to: w1.commit_id, path: 'stems/a.wav' }));
+  expect(r.status).toBe(200);
+  expect((await r.json() as any).logical_bytes).toBe(1_500_001);
+  expect((await (await a.request(`/v1/volumes/${vol.id}/files/content?path=/stems/a.wav`)).arrayBuffer()).byteLength).toBe(1_500_000);
+}, 120_000);
+
 // Where metad and its file API require a credential ("cred" in -allow), a
 // fork goes through on the control plane's fork credential (source read,
 // new volume written).
@@ -153,6 +197,10 @@ t('a fork of a shared volume where metad requires credentials', async () => {
     const vol = await (await a.request('/v1/volumes', json({ name: 'shared-cred-src', type: 'sharedfs' }))).json() as any;
     expect((await put(a, vol.id, '/a.txt', 'one')).status).toBe(201);
     const c1 = await (await a.request(`/v1/volumes/${vol.id}/commit`, json({}))).json() as any;
+    // the volume's counters come with its read credential
+    const v = await (await a.request(`/v1/volumes/${vol.id}`)).json() as any;
+    expect(v.head_stamp).toMatch(/^[0-9a-f]{20}$/);
+    expect(v.usage.logical_bytes).toBe(3);
     await put(a, vol.id, '/a.txt', 'two');
     for (const [name, at] of [['shared-cred-fork', undefined], ['shared-cred-fork-at', c1.commit_id]] as const) {
       const fr = await a.request(`/v1/volumes/${vol.id}/fork`, json({ name, ...(at ? { at } : {}) }));
