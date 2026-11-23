@@ -3,7 +3,7 @@
   "feature": "sharedfs-restart-safety",
   "pr": 3706,
   "commit": "0918c1fa80fc828a7a50fc01d32e750ab0371d09",
-  "claim": "metad no longer panics listing a fork dir (0 panics, was 1); a SIGKILLed host client serves again 62 ms after reconcile, guest reattached (before: dead until manual umount). A writable shared mount of a folder that does not exist yet now starts it empty (was: guest_mount_failed, sandbox booted without the drive).",
+  "claim": "metad: 0 fork-dir list panics (was 1); a killed host client serves again in 62 ms; a writable mount of a missing folder starts empty (was guest_mount_failed).",
   "metrics": [
     {
       "name": "metad panics listing a fork dir whose parent layer gained 2,500 names after the fork",
