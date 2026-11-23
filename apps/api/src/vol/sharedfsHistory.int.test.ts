@@ -148,7 +148,7 @@ t('a shared volume answers sizes, head commit and commit ids as a block volume d
   expect(w1).toMatchObject({ path: "/stems/a.wav" });
   expect(w1.commit_id).toMatch(/^[0-9a-f]{20}$/);
   expect(w1.commit_id).toBe(w1.stamp);
-  expect((await a.request(`/v1/volumes/${vol.id}/files/stat?path=stems/a.wav`)).status).toBe(200);
+  expect((await a.request(`/v1/volumes/${vol.id}/files/stat?path=/stems/a.wav`)).status).toBe(200);
 
   // a checkpoint names the head it read (sharedfsCheckpoint.ts): it carries the size too
   const cp = await sfsHistory.snapshot(vol.id, { name: 'sync-1~c1~d0', kind: 'api', at: w1.stamp });
@@ -175,8 +175,8 @@ t('a shared volume answers sizes, head commit and commit ids as a block volume d
   expect(v.head_stamp).toMatch(/^[0-9a-f]{20}$/);
 
   // a write's commit id reads that version and restores to it
-  expect((await (await a.request(`/v1/volumes/${vol.id}/files/content?path=stems/a.wav&at=${w1.commit_id}`)).arrayBuffer()).byteLength).toBe(1_500_000);
-  const r = await a.request(`/v1/volumes/${vol.id}/restore`, json({ to: w1.commit_id, path: 'stems/a.wav' }));
+  expect((await (await a.request(`/v1/volumes/${vol.id}/files/content?path=/stems/a.wav&at=${w1.commit_id}`)).arrayBuffer()).byteLength).toBe(1_500_000);
+  const r = await a.request(`/v1/volumes/${vol.id}/restore`, json({ to: w1.commit_id, path: '/stems/a.wav' }));
   expect(r.status).toBe(200);
   expect((await r.json() as any).logical_bytes).toBe(1_500_001);
   expect((await (await a.request(`/v1/volumes/${vol.id}/files/content?path=/stems/a.wav`)).arrayBuffer()).byteLength).toBe(1_500_000);
