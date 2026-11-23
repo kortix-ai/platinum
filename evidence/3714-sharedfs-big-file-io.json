@@ -52,22 +52,15 @@
     },
     {
       "id": "verify/giga/checks_sharedfs.py::volume.shared.put_past_request_cap_reads_back",
-      "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --check volume.shared.put_past_request_cap_reads_back (needs a host serving shared volumes)",
-      "result": "pass",
-      "fails_without_change": false
-    },
-    {
-      "id": "verify/giga/checks_sharedfs.py::volume.shared.format2_files_round_trip",
-      "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --check volume.shared.format2_files_round_trip",
+      "kind": "e2e",
+      "command": "python3 verify/giga/giga.py run --check volume.shared.put_past_request_cap_reads_back (registered for a fleet with a host serving shared volumes; the bench lane has none and skips it); the same PUT and read back ran in the local e2e (eval[0])",
       "result": "pass",
       "fails_without_change": false
     },
     {
       "id": "verify/giga/checks_deep_volumes.py::volume.deep.single_write_cap_413",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --check volume.deep.single_write_cap_413 (block volumes keep the 64 MiB single-PUT cap)",
+      "command": "python3 verify/giga/giga.py run --check volume.deep.single_write_cap_413 (block volumes keep the 64 MiB single-PUT cap; bench lane run of 01d98fa4f: pass, put_64mib 1413.5 ms)",
       "result": "pass",
       "fails_without_change": false
     }
@@ -89,6 +82,10 @@
     {
       "what": "a truncated body through Cloudflare",
       "why": "Bun 1.4.2 drops Content-Length on every streamed response form tested; Caddy turns a cut body into curl exit 18, the Cloudflare hop cannot be run locally"
+    },
+    {
+      "what": "volume.shared.put_past_request_cap_reads_back on the bench lane",
+      "why": "the lane has no host serving shared volumes, so every volume.shared check skips there"
     }
   ],
   "rollback": "git revert of the PR; no schema or config change. PT_MAX_STREAMED_BODY_BYTES set to 134217728 restores the old Bun cap without a revert"
