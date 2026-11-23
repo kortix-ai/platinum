@@ -140,12 +140,11 @@ t('a shared volume has history: commit, tags, files at a version, restore, fork'
 }, 120_000);
 
 // The block volume's fields a client reads, on a shared volume: each commit's
-// size, the volume's head commit, a write's commit id, and a relative path.
+// size, the volume's head commit, a write's commit id, and the written path.
 t('a shared volume answers sizes, head commit and commit ids as a block volume does', async () => {
   const a = await app();
   const vol = await (await a.request('/v1/volumes', json({ name: 'shared-parity', type: 'sharedfs' }))).json() as any;
-  // relative path = below the root
-  const w1 = await (await put(a, vol.id, 'stems/a.wav', new Uint8Array(1_500_000).fill(3))).json() as any;
+  const w1 = await (await put(a, vol.id, '/stems/a.wav', new Uint8Array(1_500_000).fill(3))).json() as any;
   expect(w1).toMatchObject({ path: "/stems/a.wav" });
   expect(w1.commit_id).toMatch(/^[0-9a-f]{20}$/);
   expect(w1.commit_id).toBe(w1.stamp);

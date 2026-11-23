@@ -1,7 +1,7 @@
 {
  "schema": "platinum.feature-evidence/v1",
  "feature": "sharedfs-restart-safety",
- "pr": 3705,
+ "pr": 3706,
  "commit": "0918c1fa80fc828a7a50fc01d32e750ab0371d09",
  "claim": "metad no longer panics listing a fork dir (0 panics, was 1); a SIGKILLed host client serves again 62 ms after reconcile, guest reattached (before: dead until manual umount).",
  "metrics": [
