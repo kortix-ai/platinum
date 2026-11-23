@@ -59,6 +59,7 @@ var (
 	sharedfsHandoverFailed = map[string]sharedfsFailure{} // volume -> last failure
 	sharedfsRetireLogged   = map[string]bool{}            // volume/pid -> logged "still draining"
 	sharedfsRetiring       sync.WaitGroup                 // sharedfsWatchRetire goroutines running
+	sharedfsReattaching    sync.WaitGroup                 // sharedfsReattach goroutines running
 )
 
 type sharedfsFailure struct {

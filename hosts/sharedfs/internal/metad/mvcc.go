@@ -275,13 +275,15 @@ type dent struct {
 }
 
 // layerDir lists up to m names after cursor in one layer (tombstones kept).
-func (c *txc) layerDir(l layer, dir uint64, cursor string, m int) ([]dent, bool) {
+// more = the scan stopped early; front is then the last name it covered
+// (every name in (cursor, front] is settled; front may not be in the list).
+func (c *txc) layerDir(l layer, dir uint64, cursor string, m int) (ents []dent, front string, more bool) {
 	return c.layerDirSeen(l, dir, cursor, m, nil)
 }
 
 // layerDirSeen: layerDir; a history scan also records in seen every name
 // that has history rows (scanned so far).
-func (c *txc) layerDirSeen(l layer, dir uint64, cursor string, m int, seen map[string]bool) ([]dent, bool) {
+func (c *txc) layerDirSeen(l layer, dir uint64, cursor string, m int, seen map[string]bool) ([]dent, string, bool) {
 	if l.at == nil {
 		dp := l.k.dirPrefix(dir)
 		b, e := prefixRange(dp)
@@ -290,13 +292,15 @@ func (c *txc) layerDirSeen(l layer, dir uint64, cursor string, m int, seen map[s
 		}
 		kvs := mustRange(c.tx.GetRange(b, e, m))
 		out := make([]dent, 0, len(kvs))
+		front := ""
 		for _, kv := range kvs {
 			name, _, err := decodeStr(kv.Key[len(dp):])
 			if err == nil {
 				out = append(out, dent{name, kv.Value})
+				front = name
 			}
 		}
-		return out, len(kvs) == m
+		return out, front, len(kvs) == m
 	}
 	hp := l.k.vhist(kD, dir)
 	b, e := prefixRange(hp)
@@ -323,7 +327,7 @@ func (c *txc) layerDirSeen(l layer, dir uint64, cursor string, m int, seen map[s
 			}
 			if !have || name != curName {
 				if flush() {
-					return out, true
+					return out, out[len(out)-1].name, true
 				}
 				curName, curVal, have = name, nil, true
 				if seen != nil {
@@ -340,15 +344,31 @@ func (c *txc) layerDirSeen(l layer, dir uint64, cursor string, m int, seen map[s
 		b = cat(kvs[len(kvs)-1].Key, []byte{0x00})
 	}
 	flush()
-	return out, false
+	return out, "", false
 }
 
 // dirList: names after cursor, merged across layers (upper layer wins,
-// tombstones hide). next = cursor to continue ("" = done).
+// tombstones hide). next = cursor to continue ("" = done). A page is never
+// empty while names remain: pages that a layer's frontier or tombstones
+// left empty are skipped here (a client stops at an empty page).
 func (c *txc) dirList(dir uint64, cursor string, n int) ([]wire2.Dirent, string, error) {
+	for {
+		out, next, err := c.dirPage(dir, cursor, n)
+		if err != nil || len(out) > 0 || next == "" {
+			return out, next, err
+		}
+		if next <= cursor {
+			return nil, "", fail(wire2.EIO, "readdir made no progress")
+		}
+		cursor = next
+	}
+}
+
+// dirPage: one dirList page; it may be empty with next != "".
+func (c *txc) dirPage(dir uint64, cursor string, n int) ([]wire2.Dirent, string, error) {
 	ls := c.layers()
 	if len(ls) == 1 && ls[0].at == nil {
-		ents, more := c.layerDir(ls[0], dir, cursor, n+1)
+		ents, _, more := c.layerDir(ls[0], dir, cursor, n+1)
 		out := make([]wire2.Dirent, 0, len(ents))
 		next := ""
 		for i, d := range ents {
@@ -368,16 +388,21 @@ func (c *txc) dirList(dir uint64, cursor string, n int) ([]wire2.Dirent, string,
 	merged := map[string][]byte{}
 	safe, truncated := "", false
 	for _, l := range ls {
-		ents, more := c.layerDirHB(l, dir, cursor, n+1)
+		ents, front, more := c.layerDirHB(l, dir, cursor, n+1)
 		for _, d := range ents {
 			if _, ok := merged[d.name]; !ok {
 				merged[d.name] = d.val
 			}
 		}
 		if more {
-			last := ents[len(ents)-1].name
-			if !truncated || last < safe {
-				safe = last
+			// the layer's scan frontier, not its last returned name: a
+			// layer can stop early having returned nothing (every name it
+			// scanned is hidden at its read point)
+			if front <= cursor {
+				return nil, "", fail(wire2.EIO, "readdir: layer listing made no progress")
+			}
+			if !truncated || front < safe {
+				safe = front
 			}
 			truncated = true
 		}

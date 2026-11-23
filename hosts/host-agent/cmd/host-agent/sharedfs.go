@@ -37,6 +37,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -240,20 +241,91 @@ func sharedfsReady(ctx context.Context, volumeID string) error {
 }
 
 // sharedfsStart starts the volume's client in its current slot unless it
-// is mounted or its process is alive (still mounting).
+// is mounted or its process is alive (still mounting). A mount whose
+// client died (killed, crashed) stays in mountinfo and answers ENOTCONN:
+// it is detached and the client restarts in the same slot (same id and
+// cache, so it replays the dead process's journal), then the hub's
+// sessions on that root are moved onto the new mount so guests see the
+// volume again without restarting.
 func sharedfsStart(volumeID string) error {
 	sharedfsMu.Lock()
 	defer sharedfsMu.Unlock()
 	slot := sharedfsCurrent(volumeID)
-	if sharedfsMounted(sharedfsSlotRoot(volumeID, slot)) || sharedfsSlotAlive(volumeID, slot) > 0 {
+	root := sharedfsSlotRoot(volumeID, slot)
+	if sharedfsSlotAlive(volumeID, slot) > 0 {
 		sharedfsNoteServing(volumeID)
 		return nil
+	}
+	dead := false
+	if sharedfsMounted(root) {
+		if !sharedfsDeadMount(root) {
+			sharedfsNoteServing(volumeID)
+			return nil
+		}
+		log.Printf("[host-agent] sharedfs: the client of %s in slot %s is gone and its mount %s is dead (ENOTCONN): detaching it and restarting the client", volumeID, slot, root)
+		if out, err := exec.Command("umount", "-l", root).CombinedOutput(); err != nil {
+			return fmt.Errorf("detach the dead mount %s: %v %s", root, err, strings.TrimSpace(string(out)))
+		}
+		dead = true
 	}
 	if err := sharedfsStartSlot(volumeID, slot); err != nil {
 		return err
 	}
 	sharedfsNoteStart(volumeID)
+	if dead {
+		sharedfsReattaching.Add(1)
+		go func() {
+			defer sharedfsReattaching.Done()
+			sharedfsReattach(volumeID, slot)
+		}()
+	}
 	return nil
+}
+
+// sharedfsDeadMount: path is a FUSE mount whose client is gone (a stat
+// answers ENOTCONN). A stat that hangs (a live but wedged client) or
+// succeeds is not dead.
+func sharedfsDeadMount(path string) bool {
+	done := make(chan error, 1)
+	go func() {
+		var st syscall.Stat_t
+		done <- syscall.Stat(path, &st)
+	}()
+	select {
+	case err := <-done:
+		return errors.Is(err, syscall.ENOTCONN)
+	case <-time.After(2 * time.Second):
+		return false
+	}
+}
+
+// sharedfsReattach moves the hub's sessions of a slot whose client died
+// onto the slot's new mount (same path): their root fds still point at the
+// dead mount, so every guest op would keep failing with ENOTCONN.
+func sharedfsReattach(volumeID, slot string) {
+	if err := sharedfsWaitServing(volumeID, slot); err != nil {
+		log.Printf("[host-agent] sharedfs: restarted client of %s in slot %s: %v (guests reattach at the next restart)", volumeID, slot, err)
+		return
+	}
+	sharedfsMu.Lock()
+	defer sharedfsMu.Unlock()
+	if sharedfsCurrent(volumeID) != slot {
+		return // a handover moved the sessions meanwhile
+	}
+	c := volClient()
+	if c == nil {
+		return
+	}
+	root := sharedfsSlotRoot(volumeID, slot)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	stats, err := c.ShareReroot(ctx, vold.ShareRerootReq{From: root, To: root, WaitMs: 10_000})
+	cancel()
+	if err != nil {
+		log.Printf("[host-agent] sharedfs: reattach the guests of %s to the restarted client: %v", volumeID, err)
+		return
+	}
+	log.Printf("[host-agent] sharedfs: reattached the guests of %s to the restarted client in slot %s: %d sessions, %d open files (%d kept on the dead mount), %d directories",
+		volumeID, slot, stats.Sessions, stats.Moved, stats.Kept, stats.Dirs)
 }
 
 // sharedfsStartSlot starts a client in the slot (sharedfsMu held).

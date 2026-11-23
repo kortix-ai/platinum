@@ -1090,7 +1090,9 @@ func (c *Client) readdirPlus(ino uint64) ([]wire2.Dirent, []*wire2.Inode, syscal
 				plus = append(plus, nil)
 			}
 		}
-		if r.Cursor == "" || len(r.Dirents) == 0 {
+		// an empty page with a cursor that moved on is not the end (an
+		// older metad can send one); a cursor that did not move is
+		if r.Cursor == "" || r.Cursor <= cursor {
 			break
 		}
 		cursor = r.Cursor
