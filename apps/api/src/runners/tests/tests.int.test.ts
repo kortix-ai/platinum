@@ -312,7 +312,7 @@ dbTest('summary, detail with linked jobs, quarantine by owners and admins only, 
 
   // Settings: anyone reads, owners and admins change, with bounds.
   const st = await get('/v1/runners/tests/settings', 'member');
-  expect(st.body).toMatchObject({ collect: true, flaky_threshold: 2, retention_days: 90 });
+  expect(st.body).toMatchObject({ collect: true, flaky_threshold: 2, retention_days: 90, has_results: true });
   expect((await send('PATCH', '/v1/runners/tests/settings', 'member', { flaky_threshold: 3 })).status).toBe(403);
   expect((await send('PATCH', '/v1/runners/tests/settings', 'admin', { flaky_threshold: -1 })).status).toBe(400);
   expect((await send('PATCH', '/v1/runners/tests/settings', 'admin', {})).status).toBe(400);

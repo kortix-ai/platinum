@@ -68,6 +68,9 @@ export function spawnRoom(orgId: string, now = Date.now()): number {
   return room;
 }
 
+/** Forget the spawn rate windows, as a new leader's process starts (the controller's reset). */
+export const resetSpawnRate = () => granted.clear();
+
 /** Count `n` VMs the controller started for this org. */
 export function grantSpawns(orgId: string, n: number, now = Date.now()): void {
   for (const key of [`org:${orgId}`, 'global']) {

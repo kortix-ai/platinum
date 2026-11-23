@@ -93,7 +93,7 @@ import { bindLease, dropLease, leaseFor, settleSticky, type Lease } from './stic
 import { stickyVolumes } from './stickyVolumes';
 import { held, holdUntil } from './debugShell';
 import { SAFETY_POLL_MS, resetSafetyPoll, safetyPoll } from './poll';
-import { grantSpawns, spawnRoom } from './abuseResponse';
+import { grantSpawns, resetSpawnRate, spawnRoom } from './abuseResponse';
 import { agentEnvFor } from './tests/service';
 import { isOrgSuspended } from '../orgSuspension';
 
@@ -887,6 +887,6 @@ export async function spawnsSettled(): Promise<void> {
 /** Forget all in-process state, as a fresh process would. */
 export function resetRunnerController(): void {
   spawning.clear(); reapingHere.clear(); cooldown.clear(); woken.clear(); wokenOrgs.clear(); wakeSeen.clear();
-  resetSafetyPoll();
+  resetSafetyPoll(); resetSpawnRate();
   ledLastPass = false; fullDue = true;
 }

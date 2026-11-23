@@ -121,6 +121,9 @@ async function configure(on: boolean) {
   // A 2-vCPU runner needs 8 GB and 30 GB: past the free tier's per-machine caps.
   const limits = on ? [8, 32768, 100] : [2, 2048, 10];
   for (const [i, k] of LIMIT_KEYS.entries()) await setConfig(k, limits[i], 'controller.int.test');
+  // The test org is on the free tier, which the spawn rate limit restricts (abuseResponse.ts):
+  // lifted here, so each test sees the org cap alone; one test below sets it.
+  await setConfig(K.RUNNERS_SPAWNS_PER_MIN_RESTRICTED, on ? 1000 : 10, 'controller.int.test');
   await loadConfig();
   resetRunnerTokens();
 }
@@ -180,7 +183,7 @@ afterAll(async () => {
   if (!DB_READY) return;
   await spawnsSettled();
   await configure(false);
-  for (const t of ['runner_sticky_leases', 'runner_sticky_disks', 'runner_spawn_failures', 'runner_vms', 'runner_jobs', 'runner_repos', 'runner_installations']) {
+  for (const t of ['runner_test_tokens', 'runner_test_settings', 'runner_sticky_leases', 'runner_sticky_disks', 'runner_spawn_failures', 'runner_vms', 'runner_jobs', 'runner_repos', 'runner_installations']) {
     await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [org]);
   }
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
@@ -597,4 +600,86 @@ dbTest('runners.enabled off starts no runner VM for a queued job; switched back 
   }
   await pass();
   expect(createBodies().length).toBe(1);
+}, 30_000);
+
+// ── admission, test upload tokens and the pool deny list ──────────────────
+
+dbTest('the spawn rate limit of a restricted org caps the VMs a pass starts; the rest wait, unrecorded', async () => {
+  await setConfig(K.RUNNERS_SPAWNS_PER_MIN_RESTRICTED, 3, 'controller.int.test');
+  await loadConfig();
+  try {
+    await queue(5);
+    await pass();
+    expect((await vms()).length).toBe(3);
+    // The window is a minute: another pass starts nothing more, and records no failure.
+    await pass();
+    expect((await vms()).length).toBe(3);
+    expect((await pg`SELECT count(*)::int AS n FROM runner_spawn_failures WHERE org_id = ${org}`)[0].n).toBe(0);
+  } finally {
+    await setConfig(K.RUNNERS_SPAWNS_PER_MIN_RESTRICTED, 1000, 'controller.int.test');
+    await loadConfig();
+  }
+}, 30_000);
+
+dbTest('a suspended org starts no runner VM', async () => {
+  const { _resetOrgSuspensionCache } = await import('../orgSuspension');
+  await pg`INSERT INTO org_suspensions (org_id, reason, expires_at) VALUES (${org}, 'abuse: test', now() + interval '1 day')`;
+  _resetOrgSuspensionCache();
+  try {
+    await queue();
+    await pass();
+    expect(await vms()).toHaveLength(0);
+  } finally {
+    await pg`DELETE FROM org_suspensions WHERE org_id = ${org}`;
+    _resetOrgSuspensionCache();
+  }
+  await pass();
+  expect(await vms()).toHaveLength(1);
+}, 30_000);
+
+dbTest('a VM gets a test upload token after its JIT config when the org collects; none when it does not', async () => {
+  const { setTestSettings } = await import('./tests/settings');
+  const { verifyUploadToken } = await import('./tests/token');
+  await setConfig(K.RUNNERS_TESTS_UPLOAD_URL, 'https://api.example.test', 'controller.int.test');
+  await loadConfig();
+  try {
+    await queue();
+    await pass();
+    const [vm] = await vms();
+    const lines = String(stdin.get(vm.sandbox_id)).split('\n');
+    expect(lines[0]).toBe(`jit-for-${vm.runner_name}`);
+    expect(lines[1]).toBe('PT_TESTS_URL=https://api.example.test');
+    const token = lines[2]!.replace(/^PT_TESTS_TOKEN=/, '');
+    expect(token).toStartWith('ptt_');
+    // The token names this VM's org, repository, sandbox and runner.
+    expect(await verifyUploadToken(token)).toEqual({ orgId: org, repo: 'acme/api', sandboxId: vm.sandbox_id, runnerName: vm.runner_name });
+
+    await setTestSettings(org, { collect: false });
+    await queue();
+    await pass();
+    const second = (await vms()).find((r: any) => r.sandbox_id !== vm.sandbox_id)!;
+    expect(stdin.get(second.sandbox_id)).toBe(`jit-for-${second.runner_name}\n`);
+  } finally {
+    await setTestSettings(org, { collect: true });
+    await setConfig(K.RUNNERS_TESTS_UPLOAD_URL, '', 'controller.int.test');
+    await loadConfig();
+  }
+}, 30_000);
+
+dbTest('a runner VM is created with the mining pools\' resolved addresses denied, and with no policy before any resolved', async () => {
+  const { resolvePools, resetBlocklist, setResolver } = await import('./blocklist');
+  await queue();
+  await pass();
+  expect(createBodies()[0]).not.toHaveProperty('network');
+  setResolver(async () => ['203.0.113.7']);
+  try {
+    await resolvePools();
+    calls.length = 0;
+    await queue();
+    await pass();
+    expect(createBodies()[0].network).toEqual({ deny_out: ['203.0.113.7/32'] });
+  } finally {
+    resetBlocklist();
+    setResolver(async () => []);
+  }
 }, 30_000);
