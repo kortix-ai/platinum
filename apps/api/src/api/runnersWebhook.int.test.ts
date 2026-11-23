@@ -300,10 +300,13 @@ dbTest('a completed job expires its runner\'s test upload token and links its ea
   await deliver('workflow_job', job(43, 'in_progress', { runner: 'runner-w' }));
   expect(await expiry()).toBe(now + 86_400_000);
   await deliver('workflow_job', job(43, 'completed', { runner: 'runner-w' }));
-  // Done after the delivery's answer: wait for it.
-  for (let i = 0; i < 50 && await expiry() > now + 3_600_000; i++) await Bun.sleep(20);
+  // Done after the delivery's answer, in two statements (ingest.ts expires the token, then links
+  // the uploads): wait for BOTH. Waiting on the expiry alone read job_id before the second landed
+  // (PR #3723's api-int, 2026-11-23: expected 43, received 0).
+  const linked = async () => Number((await pg`SELECT job_id FROM runner_test_uploads WHERE org_id = ${org}`)[0].job_id);
+  for (let i = 0; i < 150 && (await expiry() > now + 3_600_000 || await linked() !== 43); i++) await Bun.sleep(20);
   expect(await expiry()).toBeLessThan(now + 3_600_000);
-  expect(Number((await pg`SELECT job_id FROM runner_test_uploads WHERE org_id = ${org}`)[0].job_id)).toBe(43);
+  expect(await linked()).toBe(43);
   await pg`DELETE FROM runner_test_uploads WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_test_tokens WHERE org_id = ${org}`;
 });
