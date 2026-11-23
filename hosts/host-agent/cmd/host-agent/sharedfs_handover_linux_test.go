@@ -18,14 +18,11 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
-// The supervisor's handover with real clients of a real metad: a replaced
-// binary that does not start leaves the old client serving; a good one
-// takes the volume over, the old client exits by itself, and a second
-// replacement hands it back to the first slot. Sessions moving with guests
-// attached are tested in internal/nodefs (TestRerootOntoANewSharedfsClient).
-//
-//	SHAREDFS_TEST_BIN=/path/to/sharedfs go test ./cmd/host-agent -run SharedfsHandover
-func TestSharedfsHandoverReplacesTheClient(t *testing.T) {
+// sharedfsTestRig sets this agent up against a real metad (in memory) and
+// an in-process volume daemon, for the client of vol; it returns the
+// client binary (SHAREDFS_TEST_BIN). It skips without the binary or root.
+func sharedfsTestRig(t *testing.T, vol string) []byte {
+	t.Helper()
 	src := os.Getenv("SHAREDFS_TEST_BIN")
 	if src == "" {
 		t.Skip("SHAREDFS_TEST_BIN is not set")
@@ -103,12 +100,12 @@ func TestSharedfsHandoverReplacesTheClient(t *testing.T) {
 	hostID = "host_handover_test"
 	prevWait := sharedfsHandoverMountWait
 	sharedfsHandoverMountWait = 20 * time.Second
-	const vol = "vol_handover"
 	t.Cleanup(func() {
 		sharedfsStop(vol)
 		// the retire watchers read the globals restored below; the stop
 		// ended their clients, so they return within a poll
 		sharedfsRetiring.Wait()
+		sharedfsReattaching.Wait()
 		srv.Close()
 		volClientMu.Lock()
 		volClientV = prevC
@@ -127,6 +124,19 @@ func TestSharedfsHandoverReplacesTheClient(t *testing.T) {
 			}
 		}
 	})
+	return orig
+}
+
+// The supervisor's handover with real clients of a real metad: a replaced
+// binary that does not start leaves the old client serving; a good one
+// takes the volume over, the old client exits by itself, and a second
+// replacement hands it back to the first slot. Sessions moving with guests
+// attached are tested in internal/nodefs (TestRerootOntoANewSharedfsClient).
+//
+//	SHAREDFS_TEST_BIN=/path/to/sharedfs go test ./cmd/host-agent -run SharedfsHandover
+func TestSharedfsHandoverReplacesTheClient(t *testing.T) {
+	const vol = "vol_handover"
+	orig := sharedfsTestRig(t, vol)
 
 	// install puts a binary at PT_SHAREDFS_BIN the way a deploy does: a new
 	// file renamed over the old one. tag makes its bytes differ.

@@ -158,23 +158,23 @@ func (c *txc) finishUncollapse() {
 
 // layerDirHB: one layer's listing; for a collapsible history layer, the
 // history listing plus live names that have no history rows.
-func (c *txc) layerDirHB(l layer, dir uint64, cursor string, m int) ([]dent, bool) {
+func (c *txc) layerDirHB(l layer, dir uint64, cursor string, m int) ([]dent, string, bool) {
 	if l.at == nil || !l.hb {
 		return c.layerDir(l, dir, cursor, m)
 	}
 	seen := map[string]bool{}
-	h, hmore := c.layerDirSeen(l, dir, cursor, m, seen)
-	lv, lmore := c.layerDir(layer{k: l.k}, dir, cursor, m)
+	h, hfront, hmore := c.layerDirSeen(l, dir, cursor, m, seen)
+	lv, lfront, lmore := c.layerDir(layer{k: l.k}, dir, cursor, m)
+	// safe: the smaller scan frontier. A live name the history scan has
+	// seen is dropped below, so the list can be empty while trunc holds:
+	// the caller continues from safe, never from the list's tail.
 	var safe string
 	trunc := false
-	if hmore && len(h) > 0 {
-		safe, trunc = h[len(h)-1].name, true
+	if hmore {
+		safe, trunc = hfront, true
 	}
-	if lmore && len(lv) > 0 {
-		if s := lv[len(lv)-1].name; !trunc || s < safe {
-			safe = s
-		}
-		trunc = true
+	if lmore && (!trunc || lfront < safe) {
+		safe, trunc = lfront, true
 	}
 	out := h
 	for _, d := range lv {
@@ -187,7 +187,7 @@ func (c *txc) layerDirHB(l layer, dir uint64, cursor string, m int) ([]dent, boo
 		n := sort.Search(len(out), func(i int) bool { return out[i].name > safe })
 		out = out[:n]
 	}
-	return out, trunc
+	return out, safe, trunc
 }
 
 // collapseCand: a history row GC may delete if the live row still equals it.

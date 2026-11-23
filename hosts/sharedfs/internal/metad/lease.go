@@ -9,6 +9,7 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -462,8 +463,20 @@ func (v *Volume) coolDur() time.Duration {
 
 func ebusy(f string, a ...any) error { return fail(wire2.EBUSY, f, a...) }
 
-// DoL executes any request, including the lease ops.
-func (v *Volume) DoL(cid, ep string, at []byte, r *wire2.ReqL) *wire2.RespL {
+// DoL executes any request, including the lease ops. A panic fails only
+// this request (EIO, logged with its stack): one bad request on one volume
+// must not take the daemon, and with it every volume, down.
+func (v *Volume) DoL(cid, ep string, at []byte, r *wire2.ReqL) (out *wire2.RespL) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("metad PANIC vol=%s cid=%s op=%s ino=%d: %v\n%s", v.name, cid, r.Op, r.Ino, p, debug.Stack())
+			out = &wire2.RespL{Resp: wire2.Resp{ID: r.ID, Errno: wire2.EIO, Detail: fmt.Sprintf("metad internal error: %v", p)}}
+		}
+	}()
+	return v.doL(cid, ep, at, r)
+}
+
+func (v *Volume) doL(cid, ep string, at []byte, r *wire2.ReqL) *wire2.RespL {
 	if r.ReclaimEp != "" && (r.Op == wire2.OBatch || r.Op == wire2.OUnlease) {
 		// a restarted client replays the journal of its previous process
 		// (same client id): it acts as that epoch for this batch / release
