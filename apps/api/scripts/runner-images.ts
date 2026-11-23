@@ -4,6 +4,11 @@
 //   PT_API_URL=https://... PT_ADMIN_TOKEN=... bun scripts/runner-images.ts [image ...]
 //   bun scripts/runner-images.ts --dry-run 2404     print the spec, build nothing
 //   bun scripts/runner-images.ts --names            print each image's template name
+//   bun scripts/runner-images.ts --stamp 2026.11.23 2404   a rebuild stamp (a fresh apt layer)
+//
+// PT_RUNNER_FLAVOR=upstream|falcondev and PT_RUNNER_VERSION / _URL / _SHA256
+// (images/options.ts) override the runner; the control plane looks templates
+// up without them, so an override builds a template only its printed name finds.
 //
 // With no image, every x64 image (the ones image.ts RUNNER_TEMPLATES runs). Idempotent:
 // a template already ready (or building) under the recipe's name is adopted,
@@ -15,16 +20,17 @@ import { IMAGES } from '../src/runners/labels';
 
 const { values, positionals } = parseArgs({
   args: process.argv.slice(2), allowPositionals: true,
-  options: { 'dry-run': { type: 'boolean' }, names: { type: 'boolean' }, 'wait-min': { type: 'string', default: '60' } },
+  options: { 'dry-run': { type: 'boolean' }, names: { type: 'boolean' }, stamp: { type: 'string' }, 'wait-min': { type: 'string', default: '60' } },
 });
+const recipeOf = (image: string) => recipe(image, { env: process.env, stamp: values.stamp });
 const images = positionals.length ? positionals : Object.keys(IMAGES).filter((i) => IMAGES[i]!.arch === 'x64');
 
 if (values.names) {
-  for (const i of images) console.log(`${i}\t${recipe(i).name}`);
+  for (const i of images) console.log(`${i}\t${recipeOf(i).name}`);
   process.exit(0);
 }
 if (values['dry-run']) {
-  for (const i of images) console.log(JSON.stringify(recipe(i).spec, null, 2));
+  for (const i of images) console.log(JSON.stringify(recipeOf(i).spec, null, 2));
   process.exit(0);
 }
 
@@ -49,7 +55,7 @@ async function call(method: string, path: string, body?: unknown): Promise<{ sta
 }
 
 async function build(image: string): Promise<boolean> {
-  const r = recipe(image);
+  const r = recipeOf(image);
   if (r.arch !== 'x64') {
     console.error(`${image}: arm64, and no Platinum host builds or runs arm64; skipped`);
     return false;

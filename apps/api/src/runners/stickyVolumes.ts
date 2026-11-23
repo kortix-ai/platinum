@@ -1,7 +1,7 @@
 // Runners: the volume calls behind sticky disks (runners/sticky.ts), on the
 // volume layer itself: the same create, fork and delete the /v1/volumes
-// routes run, as the org. A new disk gets the type a new volume gets
-// (vol/sharedfs.ts createFsType), and a fork follows its source's type, so a
+// routes run, as the org. A new disk is a block volume (Docker's overlay
+// snapshots need one under them), and a fork follows its source's type, so a
 // sticky disk is an ordinary volume and never a storage format of its own.
 //
 // Every call resolves the volume by (org, id): a volume of another org is
@@ -11,7 +11,7 @@ import { db } from '../db/client';
 import { volumeMounts } from '../db/schema';
 import { and, eq, inArray, isNull, or } from 'drizzle-orm';
 import { createSharedfsVolume, createVolume, deleteVolume, forkVolume, resolveRef, resolveVolume, BUSY_MOUNT_STATES, type Author } from '../vol/service';
-import { createFsType, fsTypeOf, sharedfsServed } from '../vol/sharedfs';
+import { fsTypeOf } from '../vol/sharedfs';
 import { sfsFork } from '../vol/sharedfsHistory';
 import type { StickyVolumes } from './sticky';
 
@@ -20,10 +20,12 @@ const author: Author = { kind: 'system', id: 'runners' };
 export class StickyVolumeError extends Error {}
 
 export const stickyVolumes: StickyVolumes = {
+  // A block volume (ext4), always: the image puts Docker's data root on the
+  // disk (images/run-job.sticky.sh), and overlayfs refuses a FUSE upper
+  // directory, so on a shared volume every container of the job failed to
+  // start (rig, 2026-11-23). Forks follow their source's type.
   async create(orgId, name) {
-    const fsType = await createFsType({}, () => sharedfsServed(db));
-    if (typeof fsType !== 'string') throw new StickyVolumeError('no volume type is available for a new volume');
-    return createVolume(orgId, { name, fsType, author });
+    return createVolume(orgId, { name, fsType: 'block', author });
   },
 
   async fork(orgId, sourceId, name) {

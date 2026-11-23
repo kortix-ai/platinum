@@ -2,22 +2,13 @@
 // the build checks it against. A version bump is a change here; the template
 // name (recipe.ts) follows on its own.
 //
-// Integrity: the Actions runner, Node and the tool-cache Pythons are checked
-// against the sha256 pinned below (taken from the release's asset digests).
+// Integrity: Node and the tool-cache Pythons are checked against the sha256
+// pinned below (taken from the release's asset digests); the Actions runner
+// against options.ts's.
 // Every other download is checked at build time against its vendor's
 // checksum file or signature (recipe.ts).
 
 export type Arch = 'x64' | 'arm64';
-
-/** The GitHub Actions runner (actions/runner releases), per architecture. */
-export const RUNNER = {
-  version: '2.338.0',
-  url: (arch: Arch) => `https://github.com/actions/runner/releases/download/v${RUNNER.version}/actions-runner-linux-${arch}-${RUNNER.version}.tar.gz`,
-  sha256: {
-    x64: 'af4b794c1bc41d73d40535e3fe092a39f9679cd8d965954c2aca25a05ca41d32',
-    arm64: '628b4a7258487b80c1d3c221095a7ded349f5ae0175fd3dfab708d07428f041b',
-  } as Record<Arch, string>,
-};
 
 /** The image's own tools: on PATH without a setup-* action. */
 export const TOOLS = {
