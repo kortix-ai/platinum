@@ -155,7 +155,8 @@ for migration in "${files[@]}"; do
     continue
   fi
   name=$(basename "$migration")
-  sha=$(sha256sum "$migration" | cut -d' ' -f1)
+  # shasum -a 256 where sha256sum is missing (macOS): same digest, same format.
+  sha=$( { sha256sum "$migration" 2>/dev/null || shasum -a 256 "$migration"; } | cut -d' ' -f1)
   if [ "${PT_MIGRATE_REAPPLY:-}" != "1" ] && printf '%s\n' "$applied" | grep -Fxq -- "$name $sha"; then
     echo "  skip $name (applied, unchanged: no table lock)"
     continue
