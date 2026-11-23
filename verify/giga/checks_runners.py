@@ -570,3 +570,37 @@ def runners_controller_refusals(ctx):
     if silent:
         raise Fail(f"{len(silent)} queued job(s) on a label this org cannot run have no recorded refusal: {silent[:5]}")
     ctx.metric("runner_jobs_waiting_on_unavailable_labels", len(waiting))
+
+
+# The controller's safety poll closes a job GitHub will never run: one still queued past GitHub's
+# 24 h queue limit (GitHub cancels it), or whose run already completed. It polls every 60 s, so a
+# job queued for longer than the limit plus a few polls is one it missed.
+GHOST_LIMIT_S = 24 * 3600 + 5 * 60
+
+
+@check("runners.no_ghost_queued_jobs", "meta", kind="correctness", cost="light")
+def runners_no_ghost_queued_jobs(ctx):
+    """No runner job is still queued past GitHub's 24-hour queue limit: the controller's safety
+    poll closes such a ghost as cancelled, so it never counts as demand for a runner VM.
+    Without the runner App: 503 runners_unconfigured; switched off: 404."""
+    import datetime
+    code, b, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=7d&status=queued&limit=200", retry_503=False)
+    if _switched_off(code, b):
+        ctx.metric("runners_switched_on", False)
+        ctx.note(f"{SWITCH} is off on this target: every runner route is a 404")
+        return
+    if code == 503:
+        if not isinstance(b, dict) or b.get("code") != "runners_unconfigured":
+            raise Fail(f"GET /v1/runners/runs -> 503 without runners_unconfigured: {str(b)[:200]}")
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 200 or not isinstance(b, dict) or not isinstance(b.get("rows"), list):
+        raise Fail(f"GET /v1/runners/runs -> {code}: {str(b)[:200]}")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    age = lambda iso: (now - datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))).total_seconds()
+    queued = [r for r in b["rows"] if r.get("kind") == "job" and r.get("status") == "queued"]
+    ghosts = [r["id"] for r in queued if age(r["created_at"]) > GHOST_LIMIT_S]
+    ctx.metric("runner_jobs_queued", len(queued))
+    ctx.metric("runner_jobs_queued_past_24h", len(ghosts))
+    if ghosts:
+        raise Fail(f"{len(ghosts)} runner job(s) still queued past GitHub's 24 h limit (the safety poll closes them): {ghosts[:5]}")

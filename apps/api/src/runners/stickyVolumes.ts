@@ -13,11 +13,18 @@ import { and, eq, inArray, isNull, or } from 'drizzle-orm';
 import { createSharedfsVolume, createVolume, deleteVolume, forkVolume, resolveRef, resolveVolume, BUSY_MOUNT_STATES, type Author } from '../vol/service';
 import { createFsType, fsTypeOf, sharedfsServed } from '../vol/sharedfs';
 import { sfsFork } from '../vol/sharedfsHistory';
+import { sfsFiles } from '../vol/sharedfsFiles';
+import { refForRead, statFile } from '../vol/files';
 import type { StickyVolumes } from './sticky';
 
 const author: Author = { kind: 'system', id: 'runners' };
 
 export class StickyVolumeError extends Error {}
+
+/** A files-API answer that the path is not there. */
+const missing = (e: any) => e?.code === 'path_not_found' || e?.code === 'not_found';
+/** A file mtime as unix ms, whatever unit the gateway counts in (s, ms, µs or ns). */
+export const mtimeMs = (t: number): number => (t < 1e11 ? t * 1000 : t < 1e14 ? t : t < 1e17 ? t / 1e3 : t / 1e6);
 
 export const stickyVolumes: StickyVolumes = {
   async create(orgId, name) {
@@ -52,5 +59,17 @@ export const stickyVolumes: StickyVolumes = {
       or(inArray(volumeMounts.state, [...BUSY_MOUNT_STATES]), and(eq(volumeMounts.state, 'lost'), isNull(volumeMounts.unmountedAt))),
     )).limit(1);
     return !!m;
+  },
+
+  async fileMtime(orgId, id, path) {
+    const vol = await resolveVolume(orgId, id);
+    if (!vol) return null;
+    try {
+      if (fsTypeOf(vol) === 'sharedfs') return Number((await sfsFiles.stat(vol.id, `/${path}`)).entry.mtime);
+      return mtimeMs(Number((await statFile(vol, await refForRead(vol, 'head'), path)).mtime));
+    } catch (e) {
+      if (missing(e)) return null;
+      throw e;
+    }
   },
 };

@@ -61,6 +61,8 @@ mock.module('./stickyVolumes', () => ({
     async fork(_org: string, src: string, name: string) { volOps.push(`fork ${src} ${name}`); return { id: `fv_${++nextVol}` }; },
     async remove(_org: string, id: string) { volOps.push(`remove ${id}`); return 'gone' as const; },
     async mounted() { return false; },
+    // run-job.sh wrote the clean-stop marker as the VM ended.
+    async fileMtime() { return Date.now(); },
   },
 }));
 
@@ -501,6 +503,12 @@ dbTest('a repository with a sticky disk: its VM mounts its own fork, registers a
   await setJob(job!, 'in_progress', vm.runner_name);
   await pass();
   await finish(job!, vm.runner_name, 'success');
+  // Finished, but run-job.sh is still saving the disk: the VM stays.
+  await pass();
+  expect((await vms())[0]).toMatchObject({ state: 'busy' });
+  expect((await leases())[0].state).toBe('leased');
+  // run-job.sh exits: the VM goes at once.
+  exited.add(vm.sandbox_id);
   await pass();
   expect((await vms())[0]).toMatchObject({ state: 'done', reason: 'job finished' });
   // The pass's sweep found the VM gone and the fork unmounted: it is the disk's next version.
@@ -552,6 +560,8 @@ dbTest('a failed job on a repository with a debug hold keeps its VM until the ho
   await pass();
   await finish(job!, a.runner_name, 'failure');
   await finish(ok!, b.runner_name, 'success');
+  exited.add(a.sandbox_id);
+  exited.add(b.sandbox_id);
   await pass();
   const byName = async () => Object.fromEntries((await vms()).map((r: any) => [r.runner_name, r]));
   let rows = await byName();

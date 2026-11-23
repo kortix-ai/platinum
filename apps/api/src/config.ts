@@ -1200,6 +1200,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'runners.github_app_client_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_CLIENT_SECRET ?? '', category: 'runners', description: 'Runners GitHub App OAuth client secret. Also keys the HMAC on the install flow\'s state.' },
   'runners.max_job_minutes':        { type: 'number', default: 360, min: 5, max: 360, category: 'runners', description: 'Runners: the longest one job may run, in minutes, past which its runner VM is stopped (runners/abuse.ts). One org (or its tier) is set lower with limits.org_overrides[org].runnerMaxJobMinutes or limits.tiers[tier].runnerMaxJobMinutes; never above this. 360 is GitHub\'s own job limit.' },
   'runners.github_app_webhook_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_WEBHOOK_SECRET ?? '', category: 'runners', description: 'Runners GitHub App webhook secret: verifies X-Hub-Signature-256 on its webhook deliveries.' },
+  'runners.runner_group': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && v.length <= 200 ? null : 'must be a runner group name of at most 200 characters, or empty'), category: 'runners', description: 'The runner group an organization\'s runner VMs register in, by name (runners/github.ts runnerGroupId). Empty (the default): GitHub\'s Default group (id 1). The name is resolved to an id per installation through GitHub\'s runner-groups list and cached for 10 minutes; a name the organization has no group of falls back to Default, with one warning per installation. A personal account\'s repository runners take no group. Set it when an organization keeps Default closed to some repositories (public ones, say) and makes a group for these runners.' },
   'runners.host_pool': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && (v === '' || /^[a-z0-9][a-z0-9-]{0,31}$/.test(v)) ? null : 'must be empty or a pool name: 1-32 of [a-z0-9-], starting with a letter or digit'), category: 'runners', description: 'The dedicated host pool runner VMs ask for first (hostPools.ts), falling back to the general fleet when it has no room: the controller creates each runner sandbox with pool=<this>, pool_fallback=any. An org without a grant for the pool (limits.org_overrides[org].pools) gets the general fleet. Empty (the default) or "general": the general fleet only.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
@@ -1429,6 +1430,7 @@ export const K = {
   RUNNERS_GITHUB_APP_WEBHOOK_SECRET: 'runners.github_app_webhook_secret',
   RUNNERS_MAX_JOB_MINUTES:           'runners.max_job_minutes',
   RUNNERS_HOST_POOL:                 'runners.host_pool',
+  RUNNERS_RUNNER_GROUP:              'runners.runner_group',
   APPS_ENABLED:     'flags.apps_enabled',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   INFERENCE_ENABLED: 'flags.inference_enabled',

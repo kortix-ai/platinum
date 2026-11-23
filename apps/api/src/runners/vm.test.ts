@@ -3,7 +3,7 @@
 // verdict a debug hold changes.
 
 import { test, expect } from 'bun:test';
-import { MAX_VM_MS, planSpawns, surplusOf, verdict, type Demand } from './vm';
+import { COMPLETION_GRACE_MS, MAX_VM_MS, planSpawns, surplusOf, verdict, type Demand } from './vm';
 
 test('a held VM outlives its finished job, not the age backstop', () => {
   const v = { state: 'busy' as const, createdAt: 0, readyAt: 1, busyAt: 2, sandbox: 'running', jobStatus: 'completed', spawning: false };
@@ -12,6 +12,14 @@ test('a held VM outlives its finished job, not the age backstop', () => {
   expect(verdict({ ...v, held: true, busyAt: MAX_VM_MS - 10 }, MAX_VM_MS + 1)).toBe('outlived VM age limit');
   // A held VM whose sandbox died still goes.
   expect(verdict({ ...v, held: true, sandbox: 'stopped' }, 10)).toBe('sandbox stopped');
+});
+
+test('a finished job\'s VM waits for run-job.sh up to the completion grace', () => {
+  const v = { state: 'busy' as const, createdAt: 0, readyAt: 1, busyAt: 2, sandbox: 'running', jobStatus: 'completed', spawning: false, jobCompletedAt: 1_000 };
+  expect(verdict(v, 1_000 + COMPLETION_GRACE_MS)).toBeNull();
+  expect(verdict(v, 1_001 + COMPLETION_GRACE_MS)).toBe('job finished');
+  // A job still running is not finished, however long the grace.
+  expect(verdict({ ...v, jobStatus: 'in_progress' }, 1_001 + COMPLETION_GRACE_MS)).toBeNull();
 });
 
 const d = (pool: string, queued: number, unbound: number, oldestQueuedAt: number, label = 'platinum-2vcpu-ubuntu-2404'): Demand =>
