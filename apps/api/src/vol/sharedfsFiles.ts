@@ -144,12 +144,12 @@ export type SfsMeter = {
   head?: string;
 };
 
-async function usageFetch(path: string, init: RequestInit, timeoutMs: number): Promise<any> {
+async function usageFetch(path: string, init: RequestInit, timeoutMs: number, extra: Record<string, string> = {}): Promise<any> {
   const c = conf();
   if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the shared volume service');
   let res: Response;
   try {
-    res = await fetch(`${c.url}${path}`, { ...init, headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
+    res = await fetch(`${c.url}${path}`, { ...init, headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json', ...extra }, signal: AbortSignal.timeout(timeoutMs) });
   } catch {
     throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
   }
@@ -159,7 +159,9 @@ async function usageFetch(path: string, init: RequestInit, timeoutMs: number): P
 
 /** One shared volume's counters (two key reads at the metadata service). */
 export async function sfsMeter(vol: string, timeoutMs = 3_000): Promise<SfsMeter> {
-  return usageFetch(`/v1/volumes/${encodeURIComponent(vol)}/usage`, { method: 'GET' }, timeoutMs);
+  // the volume's read credential: a file API that requires one ("cred" in -allow) refuses the bearer alone
+  const cred = mintSharedfsCred(SHAREDFS_CP_HOST, vol, 'ro', SHAREDFS_CALL_CRED_TTL_S);
+  return usageFetch(`/v1/volumes/${encodeURIComponent(vol)}/usage`, { method: 'GET' }, timeoutMs, cred ? { 'x-sfs-access': cred.token } : {});
 }
 
 /**
