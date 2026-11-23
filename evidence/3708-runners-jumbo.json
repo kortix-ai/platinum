@@ -384,6 +384,102 @@
       "command": "cd apps/api && bun test src/runners/images/run-job.sticky.test.ts",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/runners/repoIdentity.int.test.ts: a renamed repository keeps its disk and its opt-in; the disk, its copies and flags take the new name and the id",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/repoIdentity.int.test.ts: 8/8",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's sticky.ts, service.ts, insights.ts, jobs.ts and webhooks.ts (schema, backfill and fill from this change so the file loads): 2 pass, 6 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/repoIdentity.int.test.ts: a new repository at a deleted one's name gets its own row and an empty disk; the old row, disk and history are parked",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/repoIdentity.int.test.ts: 8/8",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's sticky.ts, service.ts, insights.ts, jobs.ts and webhooks.ts (schema, backfill and fill from this change so the file loads): 2 pass, 6 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/repoIdentity.int.test.ts: a disk from before ids is claimed only if made after the repository's row; a repository without an id never mounts one recorded for an id",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/repoIdentity.int.test.ts: 8/8",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's sticky.ts, service.ts, insights.ts, jobs.ts and webhooks.ts (schema, backfill and fill from this change so the file loads): 2 pass, 6 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/repoIdentity.int.test.ts: a repository renamed while this side was not told: its row at the name another repository now has is parked, then renamed by id",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/repoIdentity.int.test.ts: 8/8",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's sticky.ts, service.ts, insights.ts, jobs.ts and webhooks.ts (schema, backfill and fill from this change so the file loads): 2 pass, 6 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/repoIdentity.int.test.ts: usage by repository is one line per repository under its current name; a repository that had the name before is its own line",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/repoIdentity.int.test.ts: 8/8",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's sticky.ts, service.ts, insights.ts, jobs.ts and webhooks.ts (schema, backfill and fill from this change so the file loads): 2 pass, 6 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: a job recorded under a name its repository no longer has is served by the repository's row, by id: one VM, under the current name",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/controller.int.test.ts: 24/24",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 20 pass, 4 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: an idle VM recorded under an old name keeps its repository by id: not reaped as \"repository disabled\"",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/controller.int.test.ts: 24/24",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 20 pass, 4 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: a job of another repository that had the name (another id) is not the new holder's demand",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/controller.int.test.ts: 24/24",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 20 pass, 4 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/api/runnersLogs.int.test.ts: a job recorded under a name its repository no longer has is read by GitHub's repository id, with its repository's installation",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/api/runnersLogs.int.test.ts: 6/6",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 5 pass, 1 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/abuseResponse.int.test.ts: a renamed repository's run is cancelled through its row by GitHub's id, and a flag records the id",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/abuseResponse.int.test.ts: 11/11",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 10 pass, 1 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/cacheBinding.int.test.ts: the job's repository by GitHub's id: a job recorded under an old name keeps its cache; one of another repository that had the name gets no binding",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/cacheBinding.int.test.ts: 11/11",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 10 pass, 1 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/api/runnersWebhook.int.test.ts: jobs and runs record GitHub's repository id, from the row or the delivery; a row without one learns it unless another row has it",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/api/runnersWebhook.int.test.ts: 14/14",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 13 pass, 1 fail, this test among the failures"
     }
   ],
   "eval": [
@@ -421,6 +517,20 @@
       "result": "pass",
       "detail": "no migration; bunx tsc --noEmit -p . exit 0; every runner test file passes in its own process on a freshly migrated scratch database (201 drizzle migrations plus migrations/*.sql)",
       "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55731/pt_rch bun src/db/migrate.ts && bunx tsc --noEmit -p . && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "2dba68c86b4c74fee86147212a4962dec4376609",
+      "result": "pass",
+      "detail": "repository ids: api tsc 0; per file on scratch Postgres migrated through 0204: repoIdentity.int 8/8, repoIds.int 7/7, controller.int 24/24, controllerHardening.int 22/22, sticky.int 11/11, cacheBinding.int 11/11, abuseResponse.int 11/11, runnersWebhook.int 14/14, runnersLogs.int 6/6, runners.int 6/6, runnersHistory.int 10/10, adminRunners.int 5/5, schemaDrift 5/5",
+      "source": "cd apps/api && bunx tsc --noEmit -p . && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/repoIdentity.int.test.ts (and each file above, one process each)"
+    },
+    {
+      "kind": "ci",
+      "commit": "eda0d056e50483e9591e2495f88fd8dfcd316c6d",
+      "result": "pass",
+      "detail": "migration 0204 fills on seeded rows: a live job, a sticky disk and an abuse flag took the id; a finished job was left for the leader; a job and a disk older than their name's row kept NULL. Its runner_repos unique index was skipped with a NOTICE while two rows shared an id, and built once they did not",
+      "source": "psql -f of the 0204 UPDATE statements and DO block on a seeded copy of the scratch database (pt_repoid_mig, dropped after)"
     }
   ],
   "not_measured": [
@@ -467,6 +577,14 @@
     {
       "what": "egress samples fed to onEgressSample",
       "why": "no host or guest component reports per-VM connections to the control plane yet; pool addresses are denied at create through deny_out instead"
+    },
+    {
+      "what": "a real GitHub rename, transfer or deleted-and-recreated repository on a live installation",
+      "why": "GitHub is faked in every test; the /repositories/{id} endpoints were not called against GitHub from this change"
+    },
+    {
+      "what": "0204 and the leader backfill on a production-sized runner_jobs",
+      "why": "run on scratch data only; the migration fills live rows only and leaves finished history to 500-row batches"
     }
   ],
   "rollback": "git revert of the squash. Migrations 0202 and 0203 only add tables the reverted code never reads, so they stay. Runners keep booting the current template until the new one is built.",
