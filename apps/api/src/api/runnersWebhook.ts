@@ -5,16 +5,20 @@
 // changes is runners/webhooks.ts.
 //
 // Answers:
-//   200  applied, a duplicate, or nothing to do (with why)
+//   200  applied, a duplicate, or nothing to do (with why). With
+//        runners.enabled off, also every delivery that arrives with no
+//        webhook secret set: GitHub sees no error, and nothing runs.
+//        (Off with a secret: verified as usual; webhooks.ts admits no new job.)
 //   400  a signed body that is not JSON
 //   401  no or a wrong signature
 //   413  a body past MAX_BYTES (refused before the signature is checked)
-//   503  runners_unconfigured: no webhook secret on this deployment
+//   503  runners_unconfigured: switched on, but no webhook secret on this deployment
 //   500  the database failed. Nothing was applied and no receipt kept, so
 //        redelivering it from the App's settings runs it again. GitHub does
 //        not redeliver on its own, so a 5xx is never a retry storm.
 
 import type { Context } from 'hono';
+import { runnersOn } from '../config';
 import { webhookSignatureValid } from '../github/client';
 import { runnerWebhookSecret } from '../runners/github';
 import { handleDelivery } from '../runners/webhooks';
@@ -27,6 +31,7 @@ export const MAX_BYTES = 4 * 1024 * 1024;
 export async function runnersWebhookHandler(c: Context): Promise<Response> {
   const secret = runnerWebhookSecret();
   if (!secret) {
+    if (!runnersOn()) return c.json({ ok: true, ignored: 'runners are switched off' }, 200);
     return c.json({ error: 'runners are not configured on this deployment: set runners.github_app_webhook_secret', code: 'runners_unconfigured' }, 503);
   }
   const read = await readBoundedBody(c, MAX_BYTES);

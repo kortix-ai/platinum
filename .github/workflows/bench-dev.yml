@@ -15,8 +15,7 @@ name: Bench (Development)
 # (runs/<suite>/<day>/<run>.json, index/<suite>.jsonl) and the trend report
 # at report/index.html. PT_BENCH_TOKEN is a Development API key with admin
 # rights (some harnesses call /internal/admin/*); see the README for the
-# operator step that provisions it. node-share-chaos needs ssh to the hosts
-# and never runs here.
+# operator step that provisions it.
 
 on:
   schedule:
@@ -24,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       suites:
-        description: 'Comma list of suites, or ci (every suite but node-share-chaos)'
+        description: 'Comma list of suites, or ci (every CI-safe suite)'
         type: string
         required: false
         default: 'ci'

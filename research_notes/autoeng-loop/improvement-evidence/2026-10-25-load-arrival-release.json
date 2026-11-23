@@ -456,7 +456,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021953683",
             "id": 121021953683,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web-unit",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh2kw",
@@ -483,7 +483,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021953895",
             "id": 121021953895,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh3Zw",
@@ -510,7 +510,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021954004",
             "id": 121021954004,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-int",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh31A",
@@ -537,7 +537,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021970159",
             "id": 121021970159,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "test-guards",
             "node_id": "CR_kwDOSlusHs8AAAAcLXi27w",
@@ -564,7 +564,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021975052",
             "id": 121021975052,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "cli",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjKDA",
@@ -591,7 +591,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021975122",
             "id": 121021975122,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "infra-sh",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjKUg",
@@ -618,7 +618,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021977807",
             "id": 121021977807,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "go",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjUzw",
@@ -645,7 +645,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021978428",
             "id": 121021978428,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjXPA",
@@ -672,7 +672,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021982721",
             "id": 121021982721,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "mcp",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjoAQ",
@@ -699,7 +699,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021982884",
             "id": 121021982884,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-unit",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjopA",
@@ -726,7 +726,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021984801",
             "id": 121021984801,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "native-runtime",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjwIQ",
@@ -755,7 +755,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021953870",
             "id": 121021953870,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "nft-syntax",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh3Tg",
@@ -782,7 +782,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021954076",
             "id": 121021954076,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh4HA",
@@ -809,7 +809,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021970795",
             "id": 121021970795,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "api-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXi5aw",
@@ -836,7 +836,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021971027",
             "id": 121021971027,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "go-quality",
             "node_id": "CR_kwDOSlusHs8AAAAcLXi6Uw",
@@ -863,7 +863,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021973898",
             "id": 121021973898,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk-py-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjFig",
@@ -890,7 +890,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021980952",
             "id": 121021980952,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjhGA",
@@ -917,7 +917,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021982304",
             "id": 121021982304,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjmYA",
@@ -944,7 +944,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021983235",
             "id": 121021983235,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "route-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjqAw",
@@ -973,7 +973,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194395/job/121021953528",
             "id": 121021953528,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "gitleaks",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh1-A",
@@ -2134,7 +2134,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021953683",
             "id": 121021953683,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web-unit",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh2kw",
@@ -2161,7 +2161,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021953895",
             "id": 121021953895,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh3Zw",
@@ -2188,7 +2188,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021954004",
             "id": 121021954004,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-int",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh31A",
@@ -2215,7 +2215,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021970159",
             "id": 121021970159,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "test-guards",
             "node_id": "CR_kwDOSlusHs8AAAAcLXi27w",
@@ -2242,7 +2242,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021975052",
             "id": 121021975052,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "cli",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjKDA",
@@ -2269,7 +2269,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021975122",
             "id": 121021975122,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "infra-sh",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjKUg",
@@ -2296,7 +2296,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021977807",
             "id": 121021977807,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "go",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjUzw",
@@ -2323,7 +2323,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021978428",
             "id": 121021978428,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjXPA",
@@ -2350,7 +2350,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021982721",
             "id": 121021982721,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "mcp",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjoAQ",
@@ -2377,7 +2377,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021982884",
             "id": 121021982884,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-unit",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjopA",
@@ -2404,7 +2404,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021984801",
             "id": 121021984801,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "native-runtime",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjwIQ",
@@ -2433,7 +2433,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021953870",
             "id": 121021953870,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "nft-syntax",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh3Tg",
@@ -2460,7 +2460,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021954076",
             "id": 121021954076,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh4HA",
@@ -2487,7 +2487,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021970795",
             "id": 121021970795,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "api-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXi5aw",
@@ -2514,7 +2514,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021971027",
             "id": 121021971027,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "go-quality",
             "node_id": "CR_kwDOSlusHs8AAAAcLXi6Uw",
@@ -2541,7 +2541,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021973898",
             "id": 121021973898,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk-py-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjFig",
@@ -2568,7 +2568,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021980952",
             "id": 121021980952,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjhGA",
@@ -2595,7 +2595,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021982304",
             "id": 121021982304,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjmYA",
@@ -2622,7 +2622,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021983235",
             "id": 121021983235,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "route-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjqAw",
@@ -2651,7 +2651,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194395/job/121021953528",
             "id": 121021953528,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "gitleaks",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh1-A",
@@ -2680,7 +2680,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022191312",
             "id": 121022191312,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "nft-syntax",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwW0A",
@@ -2707,7 +2707,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022191484",
             "id": 121022191484,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwXfA",
@@ -2734,7 +2734,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022191720",
             "id": 121022191720,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwYaA",
@@ -2761,7 +2761,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022211704",
             "id": 121022211704,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXxmeA",
@@ -2788,7 +2788,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022212030",
             "id": 121022212030,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "go-quality",
             "node_id": "CR_kwDOSlusHs8AAAAcLXxnvg",
@@ -2815,7 +2815,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022215814",
             "id": 121022215814,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk-py-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXx2hg",
@@ -2842,7 +2842,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022217483",
             "id": 121022217483,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "route-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLXx9Cw",
@@ -2869,7 +2869,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022219417",
             "id": 121022219417,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "api-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXyEmQ",
@@ -2898,7 +2898,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022191446",
             "id": 121022191446,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "mcp",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwXVg",
@@ -2925,7 +2925,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022191619",
             "id": 121022191619,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-unit",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwYAw",
@@ -2952,7 +2952,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022191900",
             "id": 121022191900,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwZHA",
@@ -2979,7 +2979,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022192168",
             "id": 121022192168,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "test-guards",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwaKA",
@@ -3006,7 +3006,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022208427",
             "id": 121022208427,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web-unit",
             "node_id": "CR_kwDOSlusHs8AAAAcLXxZqw",
@@ -3033,7 +3033,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022209863",
             "id": 121022209863,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "native-runtime",
             "node_id": "CR_kwDOSlusHs8AAAAcLXxfRw",
@@ -3060,7 +3060,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022210892",
             "id": 121022210892,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-int",
             "node_id": "CR_kwDOSlusHs8AAAAcLXxjTA",
@@ -3087,7 +3087,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022214302",
             "id": 121022214302,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "cli",
             "node_id": "CR_kwDOSlusHs8AAAAcLXxwng",
@@ -3114,7 +3114,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022219130",
             "id": 121022219130,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge",
             "node_id": "CR_kwDOSlusHs8AAAAcLXyDeg",
@@ -3141,7 +3141,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022220651",
             "id": 121022220651,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "go",
             "node_id": "CR_kwDOSlusHs8AAAAcLXyJaw",
@@ -3168,7 +3168,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022221238",
             "id": 121022221238,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "infra-sh",
             "node_id": "CR_kwDOSlusHs8AAAAcLXyLtg",
@@ -3197,7 +3197,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276708/job/121022215226",
             "id": 121022215226,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "gitleaks",
             "node_id": "CR_kwDOSlusHs8AAAAcLXx0Og",
@@ -10089,7 +10089,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021953683",
             "id": 121021953683,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web-unit",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh2kw",
@@ -10116,7 +10116,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021953895",
             "id": 121021953895,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh3Zw",
@@ -10143,7 +10143,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021954004",
             "id": 121021954004,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-int",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh31A",
@@ -10170,7 +10170,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021970159",
             "id": 121021970159,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "test-guards",
             "node_id": "CR_kwDOSlusHs8AAAAcLXi27w",
@@ -10197,7 +10197,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021975052",
             "id": 121021975052,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "cli",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjKDA",
@@ -10224,7 +10224,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021975122",
             "id": 121021975122,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "infra-sh",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjKUg",
@@ -10251,7 +10251,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021977807",
             "id": 121021977807,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "go",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjUzw",
@@ -10278,7 +10278,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021978428",
             "id": 121021978428,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjXPA",
@@ -10305,7 +10305,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021982721",
             "id": 121021982721,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "mcp",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjoAQ",
@@ -10332,7 +10332,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021982884",
             "id": 121021982884,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-unit",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjopA",
@@ -10359,7 +10359,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194375/job/121021984801",
             "id": 121021984801,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "native-runtime",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjwIQ",
@@ -10388,7 +10388,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021953870",
             "id": 121021953870,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "nft-syntax",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh3Tg",
@@ -10415,7 +10415,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021954076",
             "id": 121021954076,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh4HA",
@@ -10442,7 +10442,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021970795",
             "id": 121021970795,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "api-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXi5aw",
@@ -10469,7 +10469,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021971027",
             "id": 121021971027,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "go-quality",
             "node_id": "CR_kwDOSlusHs8AAAAcLXi6Uw",
@@ -10496,7 +10496,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021973898",
             "id": 121021973898,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk-py-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjFig",
@@ -10523,7 +10523,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021980952",
             "id": 121021980952,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjhGA",
@@ -10550,7 +10550,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021982304",
             "id": 121021982304,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjmYA",
@@ -10577,7 +10577,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194385/job/121021983235",
             "id": 121021983235,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "route-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLXjqAw",
@@ -10606,7 +10606,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144194395/job/121021953528",
             "id": 121021953528,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "gitleaks",
             "node_id": "CR_kwDOSlusHs8AAAAcLXh1-A",
@@ -10635,7 +10635,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022191312",
             "id": 121022191312,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "nft-syntax",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwW0A",
@@ -10662,7 +10662,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022191484",
             "id": 121022191484,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwXfA",
@@ -10689,7 +10689,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022191720",
             "id": 121022191720,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwYaA",
@@ -10716,7 +10716,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022211704",
             "id": 121022211704,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXxmeA",
@@ -10743,7 +10743,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022212030",
             "id": 121022212030,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "go-quality",
             "node_id": "CR_kwDOSlusHs8AAAAcLXxnvg",
@@ -10770,7 +10770,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022215814",
             "id": 121022215814,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk-py-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXx2hg",
@@ -10797,7 +10797,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022217483",
             "id": 121022217483,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "route-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLXx9Cw",
@@ -10824,7 +10824,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276666/job/121022219417",
             "id": 121022219417,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "api-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLXyEmQ",
@@ -10853,7 +10853,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022191446",
             "id": 121022191446,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "mcp",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwXVg",
@@ -10880,7 +10880,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022191619",
             "id": 121022191619,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-unit",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwYAw",
@@ -10907,7 +10907,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022191900",
             "id": 121022191900,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwZHA",
@@ -10934,7 +10934,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022192168",
             "id": 121022192168,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "test-guards",
             "node_id": "CR_kwDOSlusHs8AAAAcLXwaKA",
@@ -10961,7 +10961,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022208427",
             "id": 121022208427,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web-unit",
             "node_id": "CR_kwDOSlusHs8AAAAcLXxZqw",
@@ -10988,7 +10988,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022209863",
             "id": 121022209863,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "native-runtime",
             "node_id": "CR_kwDOSlusHs8AAAAcLXxfRw",
@@ -11015,7 +11015,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022210892",
             "id": 121022210892,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-int",
             "node_id": "CR_kwDOSlusHs8AAAAcLXxjTA",
@@ -11042,7 +11042,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022214302",
             "id": 121022214302,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "cli",
             "node_id": "CR_kwDOSlusHs8AAAAcLXxwng",
@@ -11069,7 +11069,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022219130",
             "id": 121022219130,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge",
             "node_id": "CR_kwDOSlusHs8AAAAcLXyDeg",
@@ -11096,7 +11096,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022220651",
             "id": 121022220651,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "go",
             "node_id": "CR_kwDOSlusHs8AAAAcLXyJaw",
@@ -11123,7 +11123,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276686/job/121022221238",
             "id": 121022221238,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "infra-sh",
             "node_id": "CR_kwDOSlusHs8AAAAcLXyLtg",
@@ -11152,7 +11152,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144276708/job/121022215226",
             "id": 121022215226,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "gitleaks",
             "node_id": "CR_kwDOSlusHs8AAAAcLXx0Og",
@@ -11181,7 +11181,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321765/job/121022323948",
             "id": 121022323948,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk-py-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4c7A",
@@ -11189,9 +11189,9 @@
             "run_id": 40144321765,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321765",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119266,
-            "runner_name": "vulcan-sbx_01M5R54KMCRYKGSJ20H0ZK2QN7",
+            "runner_name": "ci-sbx_01M5R54KMCRYKGSJ20H0ZK2QN7",
             "started_at": "2026-10-24T23:50:11Z",
             "status": "completed",
             "steps": [
@@ -11281,7 +11281,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321765/job/121022324030",
             "id": 121022324030,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "api-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4dPg",
@@ -11289,9 +11289,9 @@
             "run_id": 40144321765,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321765",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119265,
-            "runner_name": "vulcan-sbx_01M5R54KC244JEYD0GCVZANAK6",
+            "runner_name": "ci-sbx_01M5R54KC244JEYD0GCVZANAK6",
             "started_at": "2026-10-24T23:50:11Z",
             "status": "completed",
             "steps": [
@@ -11381,7 +11381,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321765/job/121022324065",
             "id": 121022324065,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "route-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4dYQ",
@@ -11389,9 +11389,9 @@
             "run_id": 40144321765,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321765",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119271,
-            "runner_name": "vulcan-sbx_01M5R54MGJA5WB87R1YJRAHGEM",
+            "runner_name": "ci-sbx_01M5R54MGJA5WB87R1YJRAHGEM",
             "started_at": "2026-10-24T23:50:14Z",
             "status": "completed",
             "steps": [
@@ -11513,7 +11513,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321765/job/121022324080",
             "id": 121022324080,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4dcA",
@@ -11521,9 +11521,9 @@
             "run_id": 40144321765,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321765",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119285,
-            "runner_name": "vulcan-sbx_01M5R54PZQG5TH5QMYCNV8CJQR",
+            "runner_name": "ci-sbx_01M5R54PZQG5TH5QMYCNV8CJQR",
             "started_at": "2026-10-24T23:50:15Z",
             "status": "completed",
             "steps": [
@@ -11613,7 +11613,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321765/job/121022324086",
             "id": 121022324086,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "go-quality (hosts/host-agent)",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4ddg",
@@ -11621,9 +11621,9 @@
             "run_id": 40144321765,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321765",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119272,
-            "runner_name": "vulcan-sbx_01M5R54MN83AVB1H4KNBGZQZ5K",
+            "runner_name": "ci-sbx_01M5R54MN83AVB1H4KNBGZQZ5K",
             "started_at": "2026-10-24T23:50:14Z",
             "status": "completed",
             "steps": [
@@ -11713,7 +11713,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321765/job/121022324142",
             "id": 121022324142,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4drg",
@@ -11721,9 +11721,9 @@
             "run_id": 40144321765,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321765",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119274,
-            "runner_name": "vulcan-sbx_01M5R54N0D476D2V33XC5C56QG",
+            "runner_name": "ci-sbx_01M5R54N0D476D2V33XC5C56QG",
             "started_at": "2026-10-24T23:50:14Z",
             "status": "completed",
             "steps": [
@@ -11861,7 +11861,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321765/job/121022324145",
             "id": 121022324145,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "go-quality (hosts/invm-agent)",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4dsQ",
@@ -11869,9 +11869,9 @@
             "run_id": 40144321765,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321765",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119283,
-            "runner_name": "vulcan-sbx_01M5R54PRBTS3W81522DAHTPYR",
+            "runner_name": "ci-sbx_01M5R54PRBTS3W81522DAHTPYR",
             "started_at": "2026-10-24T23:50:15Z",
             "status": "completed",
             "steps": [
@@ -11961,7 +11961,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321765/job/121022324147",
             "id": 121022324147,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "nft-syntax",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4dsw",
@@ -11969,9 +11969,9 @@
             "run_id": 40144321765,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321765",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119281,
-            "runner_name": "vulcan-sbx_01M5R54PV5G1371FYQDQMYNQCZ",
+            "runner_name": "ci-sbx_01M5R54PV5G1371FYQDQMYNQCZ",
             "started_at": "2026-10-24T23:50:15Z",
             "status": "completed",
             "steps": [
@@ -12085,7 +12085,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321765/job/121022324159",
             "id": 121022324159,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4dvw",
@@ -12093,9 +12093,9 @@
             "run_id": 40144321765,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321765",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119278,
-            "runner_name": "vulcan-sbx_01M5R54NC539FCCS35WC0A7AGD",
+            "runner_name": "ci-sbx_01M5R54NC539FCCS35WC0A7AGD",
             "started_at": "2026-10-24T23:50:14Z",
             "status": "completed",
             "steps": [
@@ -12185,7 +12185,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321765/job/121022324246",
             "id": 121022324246,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "go-quality (hosts/pt-ka)",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4eFg",
@@ -12193,9 +12193,9 @@
             "run_id": 40144321765,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321765",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119298,
-            "runner_name": "vulcan-sbx_01M5R54WJF94YFMHVP2W9E7ETY",
+            "runner_name": "ci-sbx_01M5R54WJF94YFMHVP2W9E7ETY",
             "started_at": "2026-10-24T23:50:22Z",
             "status": "completed",
             "steps": [
@@ -12287,7 +12287,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321789/job/121022323903",
             "id": 121022323903,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "gitleaks",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4cvw",
@@ -12295,9 +12295,9 @@
             "run_id": 40144321789,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321789",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119264,
-            "runner_name": "vulcan-sbx_01M5R54K3KEQ0H2BVVA5J59AC4",
+            "runner_name": "ci-sbx_01M5R54K3KEQ0H2BVVA5J59AC4",
             "started_at": "2026-10-24T23:50:11Z",
             "status": "completed",
             "steps": [
@@ -12421,7 +12421,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324102",
             "id": 121022324102,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "mcp",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4dhg",
@@ -12429,9 +12429,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119273,
-            "runner_name": "vulcan-sbx_01M5R54MVDQT70KMQ573GHN76E",
+            "runner_name": "ci-sbx_01M5R54MVDQT70KMQ573GHN76E",
             "started_at": "2026-10-24T23:50:14Z",
             "status": "completed",
             "steps": [
@@ -12537,7 +12537,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324191",
             "id": 121022324191,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "test-guards",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4d3w",
@@ -12545,9 +12545,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119280,
-            "runner_name": "vulcan-sbx_01M5R54PJQWPCH16DKQK5QZNK6",
+            "runner_name": "ci-sbx_01M5R54PJQWPCH16DKQK5QZNK6",
             "started_at": "2026-10-24T23:50:16Z",
             "status": "completed",
             "steps": [
@@ -12677,7 +12677,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324219",
             "id": 121022324219,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-unit",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4d-w",
@@ -12685,9 +12685,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119267,
-            "runner_name": "vulcan-sbx_01M5R54M34P9JTF3P9DHF0DXB7",
+            "runner_name": "ci-sbx_01M5R54M34P9JTF3P9DHF0DXB7",
             "started_at": "2026-10-24T23:50:13Z",
             "status": "completed",
             "steps": [
@@ -12785,7 +12785,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324245",
             "id": 121022324245,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "infra-sh",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4eFQ",
@@ -12793,9 +12793,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119287,
-            "runner_name": "vulcan-sbx_01M5R54RS9EHETZZJD9V8KJ2S6",
+            "runner_name": "ci-sbx_01M5R54RS9EHETZZJD9V8KJ2S6",
             "started_at": "2026-10-24T23:50:17Z",
             "status": "completed",
             "steps": [
@@ -12893,7 +12893,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324250",
             "id": 121022324250,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-int",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4eGg",
@@ -12901,9 +12901,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119275,
-            "runner_name": "vulcan-sbx_01M5R54N707APMA5JQREZ10126",
+            "runner_name": "ci-sbx_01M5R54N707APMA5JQREZ10126",
             "started_at": "2026-10-24T23:50:14Z",
             "status": "completed",
             "steps": [
@@ -13041,7 +13041,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324251",
             "id": 121022324251,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "native-runtime",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4eGw",
@@ -13049,9 +13049,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119284,
-            "runner_name": "vulcan-sbx_01M5R54Q8XMT33VHBD2PB99MT2",
+            "runner_name": "ci-sbx_01M5R54Q8XMT33VHBD2PB99MT2",
             "started_at": "2026-10-24T23:50:16Z",
             "status": "completed",
             "steps": [
@@ -13149,7 +13149,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324291",
             "id": 121022324291,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "go (hosts/pt-ka)",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4eQw",
@@ -13157,9 +13157,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119277,
-            "runner_name": "vulcan-sbx_01M5R54NHBZ7A8K84KYY09NGVD",
+            "runner_name": "ci-sbx_01M5R54NHBZ7A8K84KYY09NGVD",
             "started_at": "2026-10-24T23:50:14Z",
             "status": "completed",
             "steps": [
@@ -13273,7 +13273,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324306",
             "id": 121022324306,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4eUg",
@@ -13281,9 +13281,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119286,
-            "runner_name": "vulcan-sbx_01M5R54RPJB9HMAXYDFS7R260Q",
+            "runner_name": "ci-sbx_01M5R54RPJB9HMAXYDFS7R260Q",
             "started_at": "2026-10-24T23:50:17Z",
             "status": "completed",
             "steps": [
@@ -13381,7 +13381,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324308",
             "id": 121022324308,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4eVA",
@@ -13389,9 +13389,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119296,
-            "runner_name": "vulcan-sbx_01M5R54W1KSJYBX26AD0R8BPEP",
+            "runner_name": "ci-sbx_01M5R54W1KSJYBX26AD0R8BPEP",
             "started_at": "2026-10-24T23:50:21Z",
             "status": "completed",
             "steps": [
@@ -13513,7 +13513,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324319",
             "id": 121022324319,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "go (hosts/invm-agent)",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4eXw",
@@ -13521,9 +13521,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119282,
-            "runner_name": "vulcan-sbx_01M5R54PNED0FNG3MG69P69F5B",
+            "runner_name": "ci-sbx_01M5R54PNED0FNG3MG69P69F5B",
             "started_at": "2026-10-24T23:50:15Z",
             "status": "completed",
             "steps": [
@@ -13637,7 +13637,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324326",
             "id": 121022324326,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web-unit",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4eZg",
@@ -13645,9 +13645,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119288,
-            "runner_name": "vulcan-sbx_01M5R54TP1SHXA2N0VXSRQ0HAD",
+            "runner_name": "ci-sbx_01M5R54TP1SHXA2N0VXSRQ0HAD",
             "started_at": "2026-10-24T23:50:18Z",
             "status": "completed",
             "steps": [
@@ -13745,7 +13745,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324347",
             "id": 121022324347,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "cli",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4eew",
@@ -13753,9 +13753,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119294,
-            "runner_name": "vulcan-sbx_01M5R54VXMY3F2B17WRDJVPB49",
+            "runner_name": "ci-sbx_01M5R54VXMY3F2B17WRDJVPB49",
             "started_at": "2026-10-24T23:50:22Z",
             "status": "completed",
             "steps": [
@@ -13869,7 +13869,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144321855/job/121022324352",
             "id": 121022324352,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "go (hosts/host-agent)",
             "node_id": "CR_kwDOSlusHs8AAAAcLX4egA",
@@ -13877,9 +13877,9 @@
             "run_id": 40144321855,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144321855",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119276,
-            "runner_name": "vulcan-sbx_01M5R54NHZ4FH1PHZTJRYCGSEQ",
+            "runner_name": "ci-sbx_01M5R54NHZ4FH1PHZTJRYCGSEQ",
             "started_at": "2026-10-24T23:50:14Z",
             "status": "completed",
             "steps": [
@@ -16088,7 +16088,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144763738/job/121023633566",
             "id": 121023633566,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "gitleaks",
             "node_id": "CR_kwDOSlusHs8AAAAcLZIYng",
@@ -16096,9 +16096,9 @@
             "run_id": 40144763738,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144763738",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119302,
-            "runner_name": "vulcan-sbx_01M5R5H9E6M17C4KQAQTQPVFCM",
+            "runner_name": "ci-sbx_01M5R5H9E6M17C4KQAQTQPVFCM",
             "started_at": "2026-10-24T23:57:08Z",
             "status": "completed",
             "steps": [
@@ -16222,7 +16222,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144763799/job/121023634058",
             "id": 121023634058,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "edge-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLZIaig",
@@ -16230,9 +16230,9 @@
             "run_id": 40144763799,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144763799",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119303,
-            "runner_name": "vulcan-sbx_01M5R5H9HXXZ8ECFZ7MGMJ9XMY",
+            "runner_name": "ci-sbx_01M5R5H9HXXZ8ECFZ7MGMJ9XMY",
             "started_at": "2026-10-24T23:57:07Z",
             "status": "completed",
             "steps": [
@@ -16322,7 +16322,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144763799/job/121023634161",
             "id": 121023634161,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "nft-syntax",
             "node_id": "CR_kwDOSlusHs8AAAAcLZIa8Q",
@@ -16330,9 +16330,9 @@
             "run_id": 40144763799,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144763799",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119304,
-            "runner_name": "vulcan-sbx_01M5R5H9RN0H5B0CHA8E6SYTRV",
+            "runner_name": "ci-sbx_01M5R5H9RN0H5B0CHA8E6SYTRV",
             "started_at": "2026-10-24T23:57:08Z",
             "status": "completed",
             "steps": [
@@ -16446,7 +16446,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144763799/job/121023634183",
             "id": 121023634183,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "go-quality (hosts/host-agent)",
             "node_id": "CR_kwDOSlusHs8AAAAcLZIbBw",
@@ -16454,9 +16454,9 @@
             "run_id": 40144763799,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144763799",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119306,
-            "runner_name": "vulcan-sbx_01M5R5H9VPBJ8FTYNVBJPZCBHV",
+            "runner_name": "ci-sbx_01M5R5H9VPBJ8FTYNVBJPZCBHV",
             "started_at": "2026-10-24T23:57:09Z",
             "status": "completed",
             "steps": [
@@ -16546,7 +16546,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144763799/job/121023634203",
             "id": 121023634203,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "go-quality (hosts/pt-ka)",
             "node_id": "CR_kwDOSlusHs8AAAAcLZIbGw",
@@ -16554,9 +16554,9 @@
             "run_id": 40144763799,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144763799",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119305,
-            "runner_name": "vulcan-sbx_01M5R5H9N92JV28WKTE4SZXSFF",
+            "runner_name": "ci-sbx_01M5R5H9N92JV28WKTE4SZXSFF",
             "started_at": "2026-10-24T23:57:09Z",
             "status": "completed",
             "steps": [
@@ -16646,7 +16646,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144763799/job/121023634286",
             "id": 121023634286,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "go-quality (hosts/invm-agent)",
             "node_id": "CR_kwDOSlusHs8AAAAcLZIbbg",
@@ -16654,9 +16654,9 @@
             "run_id": 40144763799,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144763799",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119309,
-            "runner_name": "vulcan-sbx_01M5R5HA43PG5VM93DNTGJ9A4B",
+            "runner_name": "ci-sbx_01M5R5HA43PG5VM93DNTGJ9A4B",
             "started_at": "2026-10-24T23:57:09Z",
             "status": "completed",
             "steps": [
@@ -16746,7 +16746,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144763799/job/121023634349",
             "id": 121023634349,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "sdk-py-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLZIbrQ",
@@ -16754,9 +16754,9 @@
             "run_id": 40144763799,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144763799",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119307,
-            "runner_name": "vulcan-sbx_01M5R5H9YE1JD3TR8YHXHEE5EQ",
+            "runner_name": "ci-sbx_01M5R5H9YE1JD3TR8YHXHEE5EQ",
             "started_at": "2026-10-24T23:57:09Z",
             "status": "completed",
             "steps": [
@@ -16846,7 +16846,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144763799/job/121023634351",
             "id": 121023634351,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "route-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLZIbrw",
@@ -16854,9 +16854,9 @@
             "run_id": 40144763799,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144763799",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119311,
-            "runner_name": "vulcan-sbx_01M5R5HA768PFH3BYYMQ6STFJ6",
+            "runner_name": "ci-sbx_01M5R5HA768PFH3BYYMQ6STFJ6",
             "started_at": "2026-10-24T23:57:09Z",
             "status": "completed",
             "steps": [
@@ -16978,7 +16978,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144763799/job/121023634410",
             "id": 121023634410,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "web",
             "node_id": "CR_kwDOSlusHs8AAAAcLZIb6g",
@@ -16986,9 +16986,9 @@
             "run_id": 40144763799,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144763799",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119308,
-            "runner_name": "vulcan-sbx_01M5R5HA1GR8G3H9BTZD7A7MPN",
+            "runner_name": "ci-sbx_01M5R5HA1GR8G3H9BTZD7A7MPN",
             "started_at": "2026-10-24T23:57:09Z",
             "status": "completed",
             "steps": [
@@ -17078,7 +17078,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144763799/job/121023634432",
             "id": 121023634432,
             "labels": [
-              "vulcan-2vcpu-ubuntu-2404"
+              "platinum-2vcpu-ubuntu-2404"
             ],
             "name": "api-typecheck",
             "node_id": "CR_kwDOSlusHs8AAAAcLZIcAA",
@@ -17086,9 +17086,9 @@
             "run_id": 40144763799,
             "run_url": "https://api.github.com/repos/kortix-ai/platinum/actions/runs/40144763799",
             "runner_group_id": 12,
-            "runner_group_name": "vulcan",
+            "runner_group_name": "ci",
             "runner_id": 119310,
-            "runner_name": "vulcan-sbx_01M5R5HABTVAJGDSZKZ13Q0JRV",
+            "runner_name": "ci-sbx_01M5R5HABTVAJGDSZKZ13Q0JRV",
             "started_at": "2026-10-24T23:57:09Z",
             "status": "completed",
             "steps": [
@@ -17178,7 +17178,7 @@
             "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40144763799/job/121023634775",
             "id": 121023634775,
             "labels": [
-              "vulcan-4vcpu-ubuntu-2404"
+              "platinum-4vcpu-ubuntu-2404"
             ],
             "name": "api-coverage",
             "node_id": "CR_kwDOSlusHs8AAAAcLZIdVw",

@@ -1,15 +1,14 @@
 package main
 
-// Node share (docs/internal/volume-node-share-plan.md, P1d): sandboxes on
-// this host mount a volume's node replica (vold/replica.go, mounted by this
-// host's kernel under volReplicaMntRoot) over nodefs instead of a block
-// device of their own. Nothing is added to the VM: the guest's invm-agent
+// Node share: sandboxes on this host mount a shared volume (fs_type
+// sharedfs) from this host's shared-volume client mount (sharedfs.go) over
+// nodefs, with no block device of their own. Nothing is added to the VM: the guest's invm-agent
 // dials vsock CID 2 port 18050, which Cloud Hypervisor forwards to this
 // sandbox's unix socket <jail>/vsock.sock_18050, and relays its FUSE mount
 // over that stream to the volume daemon's nodefs Hub (vold/shares.go). The
 // listener a connection arrives on is the guest's identity: the daemon gives
 // that socket exactly the grants this agent pushed for its sandbox (id,
-// replica root, subdir, read-only), never another's.
+// volume root, subdir, read-only), never another's.
 //
 // The hub, the sockets and the grants live in the daemon, which outlives
 // this agent's restarts: a guest's relay, its session and a process writing
@@ -33,9 +32,9 @@ package main
 // is the authority: a boot's volMounts replace a sandbox's set, and
 // volume.share.attach / volume.share.detach change one attachment.
 //
-//	volume.share.attach {sandboxId, attachmentId, replicaId, volumeId,
+//	volume.share.attach {sandboxId, attachmentId, kind: "sharedfs", volumeId,
 //	                     mountPath, subPath, readOnly} -> {attachmentId}
-//	volume.share.detach {sandboxId, attachmentId, mountPath, convert?} -> {}
+//	volume.share.detach {sandboxId, attachmentId, mountPath} -> {}
 //	guest vol_share_mount   {attachment_id, mount_path, read_only}
 //	guest vol_share_unmount {attachment_id, mount_path}
 
@@ -55,7 +54,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
@@ -66,7 +64,6 @@ const volSharePort = 18050
 // volShareAtt is one node attachment of a sandbox on this host.
 type volShareAtt struct {
 	AttachmentID string `json:"attachmentId"`
-	ReplicaID    string `json:"replicaId"`
 	VolumeID     string `json:"volumeId"`
 	MountPath    string `json:"mountPath"`
 	SubPath      string `json:"subPath,omitempty"`
@@ -74,12 +71,20 @@ type volShareAtt struct {
 	// Optional: a boot whose guest cannot mount it goes on without it
 	// (vold.VolMount.Optional).
 	Optional bool `json:"optional,omitempty"`
+	// Kind: "sharedfs", a shared volume served from this host's
+	// shared-volume client mount (sharedfs.go). The only kind served: a
+	// block volume's node replica is not.
+	Kind string `json:"kind,omitempty"`
 }
 
 func (a volShareAtt) valid() error {
 	switch {
-	case validateIdentifier("attachment_id", a.AttachmentID) != nil, a.ReplicaID == "", a.VolumeID == "":
-		return errors.New("attachmentId, replicaId and volumeId are required")
+	case a.Kind == "":
+		return errors.New("a block volume's node replica is not served on this host; only sharedfs attachments are")
+	case a.Kind != sharedfsKind:
+		return fmt.Errorf("unknown attachment kind %q", a.Kind)
+	case validateIdentifier("attachment_id", a.AttachmentID) != nil, a.VolumeID == "":
+		return errors.New("attachmentId and volumeId are required")
 	case strings.ContainsAny(a.VolumeID, "/\\\x00") || a.VolumeID == "." || a.VolumeID == "..":
 		return errors.New("bad volumeId")
 	case !volGuestDataMount(a.MountPath):
@@ -130,8 +135,9 @@ func volShareSocket(sandboxID string) string {
 	return filepath.Join(jailDirFor(sandboxID), fmt.Sprintf("vsock.sock_%d", volSharePort))
 }
 
-// volShareRoot is the host directory an attachment's replica is mounted at.
-func volShareRoot(volumeID string) string { return filepath.Join(volReplicaMntRoot(), volumeID, "mnt") }
+// volShareAttRoot is the host directory an attachment is served from: its
+// shared volume's client mount.
+func volShareAttRoot(a volShareAtt) string { return sharedfsRoot(a.VolumeID) }
 
 // volShareGrants is what the daemon may serve, from the registry: each
 // sandbox's socket gets exactly that sandbox's attachments.
@@ -155,7 +161,7 @@ func volShareGrantsOfLocked(sandboxID string) []vold.ShareGrant {
 	atts := volShares[sandboxID]
 	gs := make([]vold.ShareGrant, 0, len(atts))
 	for _, a := range atts {
-		gs = append(gs, vold.ShareGrant{ID: a.AttachmentID, Root: volShareRoot(a.VolumeID), Subdir: a.SubPath, ReadOnly: a.ReadOnly})
+		gs = append(gs, vold.ShareGrant{ID: a.AttachmentID, Root: volShareAttRoot(a), Subdir: a.SubPath, ReadOnly: a.ReadOnly})
 	}
 	sort.Slice(gs, func(i, j int) bool { return gs[i].ID < gs[j].ID })
 	return gs
@@ -297,6 +303,7 @@ var (
 // share one write. It returns once the file holds the change, as before
 // any push of it.
 func volShareSave(seq uint64) {
+	sharedfsKick() // a shared volume's client starts or stops with its attachments
 	volShareSaveMu.Lock()
 	defer volShareSaveMu.Unlock()
 	if volShareSaved >= seq {
@@ -525,44 +532,17 @@ var (
 	volShareGuestFn = func(ctx context.Context, sandboxID string, r volGuestReq, timeout time.Duration) (volGuestResp, error) {
 		return volGuestCall(ctx, sandboxID, r, timeout)
 	}
-	volShareReplicaReadyFn = volShareReplicaReady
+	// volShareSharedfsReadyFn waits for a shared volume's client mount.
+	volShareSharedfsReadyFn = sharedfsReady
 )
 
-// volShareReplicaReady waits until the replica is mounted on this host
-// (volume.replica.open may run after the attach that needs it).
-func volShareReplicaReady(ctx context.Context, replicaID string) error {
-	c := volClient()
-	if c == nil {
-		return errVolUnavailable
-	}
-	delay := 100 * time.Millisecond
-	for {
-		rs, err := c.Replicas(ctx)
-		if err == nil {
-			for _, r := range rs {
-				if r.ReplicaID == replicaID && r.Mounted {
-					return nil
-				}
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return &vold.CodedError{Code: "replica_not_open", Msg: fmt.Sprintf("the node replica %s is not mounted on this host", replicaID), Retryable: true}
-		case <-time.After(delay):
-		}
-		if delay *= 2; delay > time.Second {
-			delay = time.Second
-		}
-	}
-}
-
-// volShareReplicaWait bounds the wait for a replica's host mount.
-var volShareReplicaWait = 90 * time.Second
+// volShareReadyWait bounds the wait for a shared volume's client mount.
+var volShareReadyWait = 90 * time.Second
 
 // volShareGuestMount mounts one attachment in the guest (idempotent there).
 func volShareGuestMount(ctx context.Context, sandboxID string, a volShareAtt) error {
-	rctx, cancel := context.WithTimeout(ctx, volShareReplicaWait)
-	err := volShareReplicaReadyFn(rctx, a.ReplicaID)
+	rctx, cancel := context.WithTimeout(ctx, volShareReadyWait)
+	err := volShareSharedfsReadyFn(rctx, a.VolumeID)
 	cancel()
 	if err != nil {
 		return err
@@ -620,22 +600,6 @@ var volShareRemountSettle = 3 * time.Second
 // each one mounted.
 func volShareRemountAndReport(sandboxID string) {
 	volShareRemountAfter(sandboxID, volShareRemountSettle)
-}
-
-// volShareMovedRemounts is when a moved image's shares are mounted again
-// after its restore. Its relay is refused at its first redial, which comes
-// within a few hundred ms of the restore, so the first try usually replaces
-// it; the later ones catch a relay still redialing at the earlier one (the
-// guest keeps a live relay, and would be left with an aborted mount).
-var volShareMovedRemounts = []time.Duration{250 * time.Millisecond, 750 * time.Millisecond, 2 * time.Second}
-
-// volShareRemountMoved re-issues every guest mount of a sandbox whose image's
-// shares moved here, at volShareMovedRemounts. Each call is idempotent: a
-// relay still serving is kept.
-func volShareRemountMoved(sandboxID string) {
-	for _, d := range volShareMovedRemounts {
-		volShareRemountAfter(sandboxID, d)
-	}
 }
 
 func volShareRemountAfter(sandboxID string, settle time.Duration) {
@@ -705,17 +669,6 @@ func volCmdShareDetach(ctx context.Context, payload json.RawMessage) (any, error
 	return map[string]any{}, nil
 }
 
-// volShareReleaseRoot ends every session still served from a replica's
-// mount before the replica closes: the control plane closes a replica only
-// once none of its attachments is live, and a dormant session would keep
-// the file system busy for a day. (The daemon's replica close does the same
-// itself; this covers a daemon that answers the close before it unmounts.)
-func volShareReleaseRoot(volumeID string) {
-	if volumeID != "" {
-		volShareEnd(vold.ShareCloseReq{Root: volShareRoot(volumeID)})
-	}
-}
-
 // ── memory images ─────────────────────────────────────────────────────────
 
 const volShareSnapFile = "vol-shares.json"
@@ -736,16 +689,10 @@ func volShareSnapshot(sandboxID, snapDir string) {
 }
 
 // volShareDetachedFromImage names an attachment the memory image has
-// mounted that this boot's set does not serve (detached, or drained to
-// private): restored, the guest would keep a share mounted that nothing
-// serves, at a path a private mount now needs. Such an image cold-boots. ""
-// when every one is still served here.
-//
-// An attachment that moved to another replica of the same volume (a
-// cross-host move, P7: the control plane rehomed it onto this host's
-// replica) is still served: same volume, path, subdir and mode. Its relay's
-// session stayed on the old host, so it is refused here and mounted again
-// (volShareMovedInImage, volAfterRestore).
+// mounted that this boot's set does not serve the same way (detached, or a
+// block volume's node replica, which is not served any more): restored, the
+// guest would keep a share mounted that nothing serves. Such an image
+// cold-boots. "" when every one is still served here.
 func volShareDetachedFromImage(sandboxID, snapDir string) string {
 	img := volShareImage(snapDir)
 	have := map[string]volShareAtt{}
@@ -754,18 +701,11 @@ func volShareDetachedFromImage(sandboxID, snapDir string) string {
 	}
 	for _, a := range img {
 		h, ok := have[a.AttachmentID]
-		if !ok || !volShareSameServe(h, a) {
+		if !ok || h != a {
 			return a.AttachmentID
 		}
 	}
 	return ""
-}
-
-// volShareSameServe: the two serve the same files at the same path the same
-// way, from any replica of the volume.
-func volShareSameServe(a, b volShareAtt) bool {
-	a.ReplicaID, b.ReplicaID = "", ""
-	return a == b
 }
 
 // volShareImage is the attachments a memory image has mounted (nil when it
@@ -782,22 +722,6 @@ func volShareImage(snapDir string) []volShareAtt {
 	return img
 }
 
-// volShareMovedInImage: an attachment of the memory image is served here
-// from another replica than the one it was mounted from. Its session is not
-// in this hub, so the relay is refused as soon as it redials.
-func volShareMovedInImage(sandboxID, snapDir string) bool {
-	have := map[string]volShareAtt{}
-	for _, a := range volSharesOf(sandboxID) {
-		have[a.AttachmentID] = a
-	}
-	for _, a := range volShareImage(snapDir) {
-		if h, ok := have[a.AttachmentID]; ok && h.ReplicaID != a.ReplicaID && volShareSameServe(h, a) {
-			return true
-		}
-	}
-	return false
-}
-
 // volShareStartup brings the shares of running VMs back after an agent
 // restart: the registry, then the daemon's grants and sockets
 // (volShareResync). The daemon kept serving through the restart, so each
@@ -807,6 +731,7 @@ func volShareMovedInImage(sandboxID, snapDir string) bool {
 func volShareStartup() {
 	volShareLoad()
 	volShareLoaded.Store(true)
+	sharedfsKick()
 	volShareResync()
 }
 
@@ -836,61 +761,4 @@ func volShareResync() {
 		volShareEnsureListener(sid)
 		volShareBackground(func() { volShareRemountAndReport(sid) })
 	}
-}
-
-// volShareInvalidate tells the guests served from a replica's root that the
-// host changed these volume-relative paths there itself (a sync or a
-// change-log apply into the replica, vol_replica_local.go, or a stream
-// apply, vol_seq.go). A no-op on a host that serves no share. Until the
-// registry is read it is sent anyway: the daemon may still serve the guests
-// an earlier agent left.
-func volShareInvalidate(root string, rels []string) {
-	if len(rels) == 0 {
-		return
-	}
-	volSharesMu.Lock()
-	none := len(volShares) == 0 && volShareLoaded.Load()
-	volSharesMu.Unlock()
-	c := volClient()
-	if none || c == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := c.ShareChanged(ctx, root, rels); err != nil {
-		log.Printf("[host-agent] node shares: host change notice for %s: %v", root, err)
-	}
-}
-
-// volShareObserveOnce: one loop hears the daemon's hub for this process.
-var volShareObserveOnce sync.Once
-
-// volShareObserve hands o what guests change through the daemon's hub, for
-// as long as this process runs: it follows the daemon the supervisor holds,
-// and listens again whenever the stream ends (a new daemon, or one that
-// restarted). What guests change while no stream is open is not heard; the
-// replica's next commit carries it.
-func volShareObserve(o nodefs.Observer) {
-	volShareObserveOnce.Do(func() {
-		go func() {
-			defer guard("volShareObserve")
-			var logged time.Time
-			for {
-				c := volClient()
-				if c == nil {
-					time.Sleep(250 * time.Millisecond)
-					continue
-				}
-				start := time.Now()
-				err := c.ShareObserve(context.Background(), nil, func(ev vold.ShareEvent) { o.Changed(ev.Root, ev.Path) })
-				if time.Since(logged) > time.Minute {
-					log.Printf("[host-agent] node shares: change stream from the volume daemon ended: %v", err)
-					logged = time.Now()
-				}
-				if time.Since(start) < time.Second {
-					time.Sleep(time.Second)
-				}
-			}
-		}()
-	})
 }

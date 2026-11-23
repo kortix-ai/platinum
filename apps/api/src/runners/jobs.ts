@@ -10,7 +10,7 @@ import { and, eq, sql, type SQL } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import type { DbTx } from '../db/global';
 import { parseLabel } from './labels';
-import { runnerJobs, runnerRuns, runnerVms } from './schema';
+import { runnerJobs, runnerRepos, runnerRuns, runnerVms } from './schema';
 
 /** A workflow_job as GitHub sends it (webhook payload or the jobs API). */
 export type GhJob = {
@@ -31,8 +31,23 @@ export type GhRun = {
   head_commit?: { message?: string | null } | null;
 };
 
-/** An enabled repository of an org, by the name its rows carry. */
-export type RepoRef = { orgId: string; fullName: string };
+/**
+ * A repository of an org: GitHub's repository id when known (the identity),
+ * and the name its rows carry (for display, and the match for rows without an id).
+ */
+export type RepoRef = { orgId: string; fullName: string; repoId?: number | null };
+
+/**
+ * The join from a row that records a repository (`t`: its org, name and
+ * repo_id) to the org's runner_repos row for it: by GitHub's id when both
+ * have one; by name only when one side has no id, and then not when another
+ * row of the org has the row's id. At most one runner_repos row matches
+ * (runner_repos_org_repo_id_key, and the name is the key).
+ */
+export const sameRepo = (t: { orgId: AnyPgColumn; repo: AnyPgColumn; repoId: AnyPgColumn }): SQL => sql`(
+  ${runnerRepos.repoId} = ${t.repoId}
+  OR (${runnerRepos.fullName} = ${t.repo} AND (${runnerRepos.repoId} IS NULL OR ${t.repoId} IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM ${runnerRepos} AS o WHERE o.org_id = ${t.orgId} AND o.repo_id = ${t.repoId})))`;
 
 const RANK: Record<string, number> = { queued: 1, in_progress: 2, completed: 3 };
 /** Where a status sits in GitHub's lifecycle; anything before queued is 0. */
@@ -74,7 +89,7 @@ export async function recordJob(tx: DbTx, repo: RepoRef, j: GhJob, via: 'webhook
   const forward = sql`${rankSql(sql`excluded.status`)} >= ${rankSql(runnerJobs.status)}`;
   const firstSighting = sql`${runnerJobs.seenAt} IS NULL AND ${rankSql(runnerJobs.status)} <= 1`;
   const [row] = await tx.insert(runnerJobs).values({
-    orgId: repo.orgId, id: j.id, runId: j.run_id, repo: repo.fullName, workflow: j.workflow_name ?? null, name: j.name,
+    orgId: repo.orgId, id: j.id, runId: j.run_id, repo: repo.fullName, repoId: repo.repoId ?? null, workflow: j.workflow_name ?? null, name: j.name,
     label, status: j.status, conclusion: j.conclusion ?? null, htmlUrl: j.html_url ?? null,
     headBranch: j.head_branch ?? null, headSha: j.head_sha ?? null, createdAt: at(j.created_at) ?? now,
     startedAt: at(j.started_at), completedAt: at(j.completed_at), runnerName: j.runner_name ?? null,
@@ -89,6 +104,8 @@ export async function recordJob(tx: DbTx, repo: RepoRef, j: GhJob, via: 'webhook
       runnerName: sql`COALESCE(excluded.runner_name, ${runnerJobs.runnerName})`,
       sandboxId: sql`COALESCE(excluded.sandbox_id, ${runnerJobs.sandboxId})`,
       workflow: sql`COALESCE(excluded.workflow, ${runnerJobs.workflow})`,
+      // A row's repository never changes: an id is only ever filled in.
+      repoId: sql`COALESCE(${runnerJobs.repoId}, excluded.repo_id)`,
       updatedAt: sql`excluded.updated_at`,
       // A stale `queued` after pickup is not a sighting.
       seenVia: sql`CASE WHEN ${firstSighting} THEN excluded.seen_via ELSE ${runnerJobs.seenVia} END`,
@@ -98,8 +115,16 @@ export async function recordJob(tx: DbTx, repo: RepoRef, j: GhJob, via: 'webhook
   return { id: j.id, label: row!.label, prev: p?.status ?? null, status: row!.status };
 }
 
-/** The change put a job in the queue: the controller has a runner to start. */
+/** The change put a job in the queue. */
 export const newlyQueued = (c: JobChange): boolean => c.status === 'queued' && statusRank(c.prev) < 1;
+
+/**
+ * The change is one the controller acts on: the job entered the queue (a
+ * runner to start), or started or finished (a runner to bind, or to remove;
+ * a job finished before pickup leaves a runner spare).
+ */
+export const wakesController = (c: JobChange): boolean =>
+  statusRank(c.status) >= 1 && statusRank(c.status) > statusRank(c.prev);
 
 /**
  * Record a run (its latest attempt). False for a payload without the basics
@@ -117,7 +142,7 @@ export async function recordRun(tx: DbTx, repo: RepoRef, run: GhRun, now = new D
   const pr = run.pull_requests?.find((p) => typeof p?.number === 'number')?.number ?? null;
   const done = run.status === 'completed';
   const rows = await tx.insert(runnerRuns).values({
-    orgId: repo.orgId, id: run.id, repo: repo.fullName, workflow, runNumber: run.run_number ?? null,
+    orgId: repo.orgId, id: run.id, repo: repo.fullName, repoId: repo.repoId ?? null, workflow, runNumber: run.run_number ?? null,
     runAttempt: run.run_attempt ?? 1, event: run.event ?? null, title, actor: actor?.login ?? null,
     actorAvatar: actor?.avatar_url ?? null, headBranch: run.head_branch ?? null, headSha: run.head_sha ?? null,
     prNumber: pr, status: run.status, conclusion: done ? run.conclusion ?? null : null, htmlUrl: run.html_url ?? null,
@@ -125,7 +150,7 @@ export async function recordRun(tx: DbTx, repo: RepoRef, run: GhRun, now = new D
   }).onConflictDoUpdate({
     target: [runnerRuns.orgId, runnerRuns.id],
     set: {
-      repo: sql`excluded.repo`, workflow: sql`excluded.workflow`,
+      repo: sql`excluded.repo`, repoId: sql`COALESCE(${runnerRuns.repoId}, excluded.repo_id)`, workflow: sql`excluded.workflow`,
       runNumber: sql`COALESCE(excluded.run_number, ${runnerRuns.runNumber})`, runAttempt: sql`excluded.run_attempt`,
       event: sql`COALESCE(excluded.event, ${runnerRuns.event})`, title: sql`COALESCE(excluded.title, ${runnerRuns.title})`,
       actor: sql`COALESCE(excluded.actor, ${runnerRuns.actor})`, actorAvatar: sql`COALESCE(excluded.actor_avatar, ${runnerRuns.actorAvatar})`,

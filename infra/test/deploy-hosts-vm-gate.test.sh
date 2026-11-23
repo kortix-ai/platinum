@@ -12,8 +12,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
-mkdir -p "$fixture/repo/infra" "$fixture/repo/dist" "$fixture/bin"
+mkdir -p "$fixture/repo/infra" "$fixture/repo/dist" "$fixture/bin" "$fixture/repo/hosts/host-agent/cmd/host-agent"
 cp "$ROOT/infra/deploy-hosts.sh" "$fixture/repo/infra/deploy-hosts.sh"
+# With PT_PROMOTE_SECRET_CARRIER=1 deploy-hosts reads the expected secretsV
+# from the agent source it rolls.
+cp "$ROOT/hosts/host-agent/cmd/host-agent/secretlease.go" "$fixture/repo/hosts/host-agent/cmd/host-agent/secretlease.go"
 touch "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent"
 chmod +x "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent"
 printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "ELF 64-bit LSB executable, x86-64"' > "$fixture/bin/file"

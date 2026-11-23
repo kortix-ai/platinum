@@ -98,7 +98,7 @@ import { ulid } from 'ulid';
 import { and, asc, desc, eq, isNull, inArray, lt, sql as sqlExpr } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from '../db/global';
-import { sandboxes } from '../db/schema';
+import { hosts, sandboxes } from '../db/schema';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import {
   orgSecrets, orgSecretVersions, sandboxSecretBindings, SECRET_NAME_RE,
@@ -106,8 +106,12 @@ import {
 import {
   MAX_SECRET_BYTES, canonicalAllow, canonicalHeaders, keyringConfigured,
   openSecret, sealSecret,
-  type SecretCtx, type SecretEnvelopeV2, type SecretOnEcho,
+  type SecretCtx, type SecretEnvelopeV2, type SecretMode, type SecretOnEcho,
 } from '../orgSecrets/crypto';
+import {
+  PLACEHOLDER_MODE_DEFAULT_HEADERS, placeholderEnvConflictMessage, placeholderEnvNameRefusal, placeholderValueRefusal,
+  syncPlaceholderEnv,
+} from '../orgSecrets/placeholderEnv';
 import { mint } from '../orgSecrets/placeholder';
 import {
   MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS, PolicyCapError, policyCapCode,
@@ -117,7 +121,9 @@ import {
   boundSecretHosts, unrestrictedNetworkPolicy,
   type NetworkPolicy,
 } from './network';
-import { LEASEABLE_SANDBOX_STATES } from '../orgSecrets/lease';
+import {
+  LEASEABLE_SANDBOX_STATES, SECRETS_PLACEHOLDER_WIRE_VERSION, SECRETS_UNSUPPORTED_HOST, hostCarriesSecretsAt,
+} from '../orgSecrets/lease';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { waitForCommand } from './_helpers';
 import { audit } from '../audit';
@@ -304,6 +310,27 @@ export function parseHeaderNames(raw: unknown): string[] {
   return canonicalHeaders(out);
 }
 
+/** `mode`: 'header' (the default) or 'placeholder'. See crypto.ts SecretMode. */
+export function parseSecretMode(raw: unknown): SecretMode {
+  if (raw === undefined || raw === null || raw === 'header') return 'header';
+  if (raw === 'placeholder') return 'placeholder';
+  throw new SecretInputError("mode must be 'header' or 'placeholder'", 'invalid_mode');
+}
+
+/** The env name a placeholder-mode binding is delivered under, validated. */
+export function parsePlaceholderEnvName(raw: string): string {
+  const why = placeholderEnvNameRefusal(raw);
+  if (why) throw new SecretInputError(`a placeholder-mode secret is delivered as an environment variable: ${why}`, 'invalid_env_name');
+  return raw;
+}
+
+/** A placeholder-mode value is the bare credential; refuse one carrying a scheme. */
+function assertValueFitsMode(value: string, mode: SecretMode): void {
+  if (mode !== 'placeholder') return;
+  const why = placeholderValueRefusal(value);
+  if (why) throw new SecretInputError(why, 'value_has_scheme');
+}
+
 export function parseOnEcho(raw: unknown): SecretOnEcho {
   if (raw === 'block' || raw === 'redact') return raw;
   throw new SecretInputError("on_echo must be 'block' or 'redact'");
@@ -371,7 +398,8 @@ export function parseEnvName(raw: unknown): string {
  * under a key they will then fail to find.
  */
 export function readAlias(body: Record<string, unknown>): unknown {
-  const given = [body.alias, body.env_name, body.envName].filter((v) => v !== undefined);
+  // `env` is the placeholder-mode spelling: there the alias IS the variable.
+  const given = [body.alias, body.env_name, body.envName, body.env].filter((v) => v !== undefined);
   if (given.length > 1 && given.some((v) => v !== given[0])) {
     throw new SecretInputError(
       'alias and env_name are the same field and were given different values — send one of them',
@@ -475,6 +503,7 @@ export function publicSecret(s: SecretRow): Record<string, unknown> {
     allow: s.allow ?? [],
     headers: s.headers ?? [],
     on_echo: s.onEcho,
+    mode: s.mode ?? 'header',
     created_at: iso(s.createdAt),
     created_by: s.createdBy ?? null,
     last_used_at: iso(s.lastUsedAt),
@@ -512,7 +541,7 @@ export function publicBinding(b: BindingRow): Record<string, unknown> {
 /** The AAD context for a (secret row, gen) pair. One definition, so the seal
  *  side and the open side can never disagree about what is bound. */
 function ctxFor(
-  s: { orgId: string; id: string; allow: string[] | null; headers: string[] | null; onEcho: SecretOnEcho },
+  s: { orgId: string; id: string; allow: string[] | null; headers: string[] | null; onEcho: SecretOnEcho; mode?: SecretMode | null },
   gen: number,
 ): SecretCtx {
   return {
@@ -523,6 +552,9 @@ function ctxFor(
     allow: s.allow ?? [],
     headers: s.headers ?? [],
     onEcho: s.onEcho,
+    // Bound into the AAD (crypto.ts field 11). Every seal and open goes through
+    // here, so the two sides cannot disagree about it.
+    ...(s.mode === 'placeholder' ? { mode: 'placeholder' as const } : {}),
   };
 }
 
@@ -575,6 +607,26 @@ function headerCollision(
     if (freeHeaderFor(derived, host, headers, claim) === null) {
       return { host, headers: claim ? [claim] : headers };
     }
+  }
+  return null;
+}
+
+/**
+ * The placeholder-mode counterpart of headerCollision: a placeholder-mode
+ * binding claims no header, but it cannot share a header with a TRANSFORM on
+ * the same host — the proxy Sets that header over the guest's, so the
+ * placeholder the guest wrote would never be seen. Two placeholder-mode
+ * bindings sharing a header is fine: the guest picks which one to send.
+ */
+function placeholderHeaderCollision(
+  derived: readonly { host: string; headers: Record<string, string> }[],
+  allow: readonly string[], headers: readonly string[],
+): { host: string; headers: readonly string[] } | null {
+  for (const rawHost of allow) {
+    const host = rawHost.toLowerCase();
+    const set = derived.find((r) => r.host === host)?.headers ?? {};
+    const taken = headers.filter((h) => set[h] !== undefined);
+    if (taken.length) return { host, headers: taken };
   }
   return null;
 }
@@ -1086,6 +1138,8 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         )).limit(1);
       const [sec] = await (GLOBAL_DB_IS_SEPARATE ? secretQuery : secretQuery.for('update'));
       if (!sec) return { kind: 'no_secret' as const };
+      // In placeholder mode the alias IS the env var name, so it has to be one.
+      if (sec.mode === 'placeholder') parsePlaceholderEnvName(envName);
 
       // Lock the sandbox row too: it serializes concurrent binds for the same
       // sandbox, which is what makes the cap check and the (sandbox, env)
@@ -1113,17 +1167,36 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (live.some((b: { envName: string }) => b.envName === envName)) return { kind: 'env_taken' as const };
       if (live.length >= MAX_BINDINGS_PER_SANDBOX) return { kind: 'cap' as const, count: live.length };
 
+      const placeholderMode = sec.mode === 'placeholder';
+      // A placeholder-mode binding needs a host that resolves guest-written
+      // placeholders. A v2 host would reject the substitute-only rule and with
+      // it the sandbox's whole policy, so refuse up front with the code every
+      // other "this host cannot carry it" answer uses.
+      if (placeholderMode && sbx.hostId) {
+        const [h] = await tx.select({ secretPolicyV: hosts.secretPolicyV }).from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+        if (!hostCarriesSecretsAt(h, SECRETS_PLACEHOLDER_WIRE_VERSION)) return { kind: 'host_too_old' as const };
+      }
+
       // Would this credential land where another one already is? Checked from the
       // rows the datapath is derived from, under the same row lock as the insert,
       // so two concurrent binds cannot both see the pair free.
       const secHeaders = (sec.headers ?? []) as string[];
-      const clash = headerCollision(await derivedRulesFor(tx, sandboxId), secAllow, secHeaders);
+      const derivedNow = await derivedRulesFor(tx, sandboxId);
+      const clash = placeholderMode
+        ? placeholderHeaderCollision(derivedNow, secAllow, secHeaders)
+        : headerCollision(derivedNow, secAllow, secHeaders);
       if (clash) return { kind: 'header_taken' as const, ...clash };
 
       const [created] = await tx.insert(sandboxSecretBindings).values({
         id: `sb_${ulid()}`, sandboxId, orgId: auth.orgId, secretId: sec.id, envName,
         placeholder: mint(),
       }).returning();
+      if (placeholderMode) {
+        // The env var the guest reads, in the same transaction as the row that
+        // makes it resolvable. See orgSecrets/placeholderEnv.ts.
+        const { conflict } = await syncPlaceholderEnv(tx, sandboxId);
+        if (conflict) throw new SecretInputError(placeholderEnvConflictMessage(conflict), 'env_name_conflict', 409);
+      }
       await bumpSecretsEpoch(tx, [sandboxId]);
 
       // The transform rule is NOT written to the sandbox row. It is derived from
@@ -1156,6 +1229,13 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (out.kind === 'no_sandbox') return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
     if (out.kind === 'env_taken') {
       return c.json({ error: `this sandbox already has a live binding named ${envName}`, code: 'env_name_conflict' }, 409);
+    }
+    if (out.kind === 'host_too_old') {
+      return c.json({
+        error: "this sandbox's host does not support placeholder-mode secrets yet; restart the sandbox to move it to one that does",
+        code: SECRETS_UNSUPPORTED_HOST,
+        required_secrets_v: SECRETS_PLACEHOLDER_WIRE_VERSION,
+      }, 409);
     }
     if (out.kind === 'trust_env') {
       return c.json({
@@ -1278,6 +1358,9 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const revokedAt = new Date();
       await tx.update(sandboxSecretBindings).set({ revokedAt })
         .where(eq(sandboxSecretBindings.id, id));
+      // The env var leaves with the binding (a no-op for a header-mode binding,
+      // which never wrote one). See orgSecrets/placeholderEnv.ts.
+      await syncPlaceholderEnv(tx, b.sandboxId);
       // Same transaction as the revoke: an epoch that lags the revoke is a
       // window in which the host keeps serving the credential.
       await bumpSecretsEpoch(tx, [b.sandboxId]);
@@ -1326,9 +1409,17 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = await jsonBody(c);
     const name = parseSecretName(body.name);
     const description = parseDescription(body.description);
+    const mode = parseSecretMode(body.mode);
     const value = parseSecretValue(body.value);
+    assertValueFitsMode(value, mode);
     const allow = parseAllow(body.allow);
-    const headers = parseHeaderNames(body.headers);
+    // Placeholder mode names headers the GUEST may put the placeholder in, and
+    // has a default: Authorization and x-api-key cover the clients that read a
+    // key from the env. Header mode has none — the proxy has to be told where
+    // to write.
+    const headers = mode === 'placeholder' && body.headers === undefined
+      ? parseHeaderNames([...PLACEHOLDER_MODE_DEFAULT_HEADERS])
+      : parseHeaderNames(body.headers);
     const onEcho = body.on_echo === undefined && body.onEcho === undefined
       ? ('block' as SecretOnEcho)
       : parseOnEcho(body.on_echo ?? body.onEcho);
@@ -1337,7 +1428,7 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const gen = 1;
     // Sealed OUTSIDE the transaction on purpose: it needs no row, and a failed
     // seal (bad keyring) should not have opened one.
-    const envelope = sealSecret(value, ctxFor({ orgId: auth.orgId, id, allow, headers, onEcho }, gen));
+    const envelope = sealSecret(value, ctxFor({ orgId: auth.orgId, id, allow, headers, onEcho, mode }, gen));
 
     const row: SecretRow = await dbGlobal.transaction(async (tx) => {
       // The count and the insert under one per-org lock: two concurrent
@@ -1356,7 +1447,7 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       const [created] = await tx.insert(orgSecrets).values({
         id, orgId: auth.orgId, name, description,
-        currentGen: gen, allow, headers, onEcho,
+        currentGen: gen, allow, headers, onEcho, mode,
         createdBy: auth.userId ?? null,
       }).returning();
       await tx.insert(orgSecretVersions).values({
@@ -1367,7 +1458,7 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     await audit(c, 'secret.create', {
       resourceType: 'secret', resourceId: id, sync: true,
-      metadata: { name, gen, allow, headers, on_echo: onEcho },
+      metadata: { name, gen, allow, headers, on_echo: onEcho, mode },
     });
     return c.json(publicSecret(row), 201);
   }))
@@ -1454,6 +1545,10 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const wantAllow = 'allow' in body ? parseAllow(body.allow) : undefined;
     const wantHeaders = 'headers' in body ? parseHeaderNames(body.headers) : undefined;
     const wantOnEcho = ('on_echo' in body || 'onEcho' in body) ? parseOnEcho(body.on_echo ?? body.onEcho) : undefined;
+    // mode is immutable: it decides what the stored value MEANS (a full header
+    // value, or the bare credential), so changing it is a new secret, not an
+    // edit. Accepted only when it restates the current mode (checked below).
+    const wantMode = 'mode' in body ? parseSecretMode(body.mode) : undefined;
     if (wantName === undefined && wantDescription === undefined && wantAllow === undefined
         && wantHeaders === undefined && wantOnEcho === undefined) {
       throw new SecretInputError('nothing to update — send name, description, allow, headers or on_echo');
@@ -1464,6 +1559,13 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .where(and(eq(orgSecrets.id, id), eq(orgSecrets.orgId, auth.orgId), isNull(orgSecrets.deletedAt)))
         .limit(1).for('update');
       if (!sec) return { kind: 'not_found' as const };
+      if (wantMode !== undefined && wantMode !== (sec.mode ?? 'header')) {
+        throw new SecretInputError(
+          `mode cannot be changed (this secret is ${sec.mode ?? 'header'} mode): create a new secret in the other mode, `
+          + 'bind it, then delete this one',
+          'mode_immutable',
+        );
+      }
 
       const nextAllow = wantAllow ?? canonicalAllow(sec.allow ?? []);
       const nextHeaders = wantHeaders ?? canonicalHeaders(sec.headers ?? []);
@@ -1500,7 +1602,7 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const newGen = oldGen + 1;
       const rewrapped = sealSecret(
         plaintext,
-        ctxFor({ orgId: sec.orgId, id: sec.id, allow: nextAllow, headers: nextHeaders, onEcho: nextOnEcho }, newGen),
+        ctxFor({ orgId: sec.orgId, id: sec.id, allow: nextAllow, headers: nextHeaders, onEcho: nextOnEcho, mode: sec.mode }, newGen),
       );
 
       await tx.insert(orgSecretVersions).values({
@@ -1575,6 +1677,7 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .limit(1).for('update');
       if (!sec) return { kind: 'not_found' as const };
 
+      assertValueFitsMode(value, sec.mode ?? 'header');
       const oldGen = sec.currentGen;
       const newGen = oldGen + 1;
       const envelope = sealSecret(value, ctxFor(sec, newGen));
@@ -1648,6 +1751,10 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
       await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() })
         .where(and(eq(sandboxSecretBindings.secretId, sec.id), isNull(sandboxSecretBindings.revokedAt)));
+      // Each bound sandbox's env var goes with its binding, as on unbind.
+      if (sec.mode === 'placeholder') {
+        for (const sandboxId of affected) await syncPlaceholderEnv(tx, sandboxId);
+      }
       if (!GLOBAL_DB_IS_SEPARATE) {
         await tx.update(orgSecretVersions).set({ valueEnc: ERASED_ENVELOPE })
           .where(eq(orgSecretVersions.secretId, sec.id));

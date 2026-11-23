@@ -84,36 +84,102 @@ func TestGuestWritebackScriptOnlyLowers(t *testing.T) {
 	}
 }
 
-// The guard on a fake root, one pass: the control path (the agent) goes to
-// pt-control, the work to pt-work, PID 1 stays; under sustained full I/O
-// pressure pt-work's writes are capped on every virtio disk, never
-// pt-control's, and it says so with the top writer.
+// diskSim is what a fake guest's disks do each second.
+type diskSim struct {
+	busyMs       int              // io_ticks per second, uncapped
+	cappedBusyMs int              // and while pt-work's writes are capped (0: the same)
+	workWbps     int64            // pt-work's writes to vda (io.stat wbytes) per second
+	writers      map[string]int64 // pid -> write_bytes per second
+}
+
+// fakeDiskGuest makes the guard's one-second nap (the tmpfs sleep it prefers)
+// advance a fake guest by a second: the uptime, vda and vdb's io_ticks, pt-work's
+// io.stat and each writer's write_bytes. Its first state (second 0) is
+// written here.
+func fakeDiskGuest(t *testing.T, root string, sim diskSim) {
+	t.Helper()
+	if sim.cappedBusyMs == 0 {
+		sim.cappedBusyMs = sim.busyMs
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "#!/bin/sh\nR=%q\nn=$(cat \"$R/clock\" 2>/dev/null || echo 0)\ntk=$(cat \"$R/ticks\" 2>/dev/null || echo 0)\nstep() {\n", root)
+	b.WriteString("echo \"$((100 + $1)).00 1.0\" > \"$R/proc/uptime\"\n")
+	for _, d := range []string{"vda", "vdb"} {
+		fmt.Fprintf(&b, "echo \"   1 0 8 0 50 0 400 0 0 $tk 0\" > \"$R/sys/block/%s/stat\"\n", d)
+	}
+	fmt.Fprintf(&b, "echo \"253:0 rbytes=0 wbytes=$(($1 * %d)) rios=0 wios=1 dbytes=0 dios=0\" > \"$R/sys/fs/cgroup/pt-work/io.stat\"\n", sim.workWbps)
+	for pid, rate := range sim.writers {
+		fmt.Fprintf(&b, "printf 'rchar: 1\\nwrite_bytes: %%s\\n' $((5000000000 + $1 * %d)) > \"$R/proc/%s/io\"\n", rate, pid)
+	}
+	fmt.Fprintf(&b, "}\nif [ \"$1\" = init ]; then step 0; exit 0; fi\n"+
+		"if grep -qs 'wbps=[0-9]' \"$R/sys/fs/cgroup/pt-work/io.max\"; then tk=$((tk + %d)); else tk=$((tk + %d)); fi\n"+
+		"echo $tk > \"$R/ticks\"\nn=$((n + 1)); echo $n > \"$R/clock\"; step $n\n", sim.cappedBusyMs, sim.busyMs)
+	writeFile(t, root, "run/pt/sleep", b.String())
+	if err := os.Chmod(filepath.Join(root, "run/pt/sleep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(filepath.Join(root, "run/pt/sleep"), "init").CombinedOutput(); err != nil {
+		t.Fatalf("fake guest init: %v %s", err, out)
+	}
+}
+
+// diskRoot is a fake guest whose io "full" pressure is 95%: init, the agent,
+// and the work's processes (pid -> comm), all in the root group, with two
+// virtio disks and a shared volume (fuse.nodefs, mount id 42) at /mnt/shared.
+func diskRoot(t *testing.T, procs map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	cg := "sys/fs/cgroup/"
+	work := ""
+	writeFile(t, root, "proc/1/comm", "pt-init\n")
+	writeFile(t, root, "proc/50/comm", "invm-agent\n")
+	for pid, comm := range procs {
+		work += pid + "\n"
+		writeFile(t, root, "proc/"+pid+"/comm", comm+"\n")
+		writeFile(t, root, "proc/"+pid+"/io", "rchar: 1\nwrite_bytes: 5000000000\n")
+	}
+	writeFile(t, root, cg+"cgroup.subtree_control", "")
+	writeFile(t, root, cg+"cgroup.procs", "1\n50\n")
+	writeFile(t, root, "proc/pressure/io", "some avg10=99.00 avg60=50.00 avg300=10.00 total=1\nfull avg10=95.00 avg60=40.00 avg300=9.00 total=1\n")
+	writeFile(t, root, "proc/self/mountinfo", "30 1 253:0 / / rw,relatime shared:1 - ext4 /dev/vda rw\n"+
+		"42 30 0:50 / /mnt/shared rw,nosuid,nodev,relatime shared:5 - fuse.nodefs nodefs rw,user_id=0,group_id=0\n")
+	writeFile(t, root, "sys/block/vda/dev", "253:0\n")
+	writeFile(t, root, "sys/block/vdb/dev", "253:16\n")
+	writeFile(t, root, cg+"pt-control/cgroup.procs", "")
+	// The fake cgroup.procs keeps only the last pid written to it: the work
+	// starts in pt-work.
+	writeFile(t, root, cg+"pt-work/cgroup.procs", work)
+	return root
+}
+
+// usesSharedVolume gives pid a file of the shared volume, open (fd 3) or
+// mapped.
+func usesSharedVolume(t *testing.T, root, pid string, mapped bool) {
+	t.Helper()
+	if mapped {
+		writeFile(t, root, "proc/"+pid+"/maps", "7f0000000000-7f0040000000 r--s 00000000 00:32 12                         /mnt/shared/data/weights.bin\n"+
+			"7f1000000000-7f1000021000 r-xp 00000000 fd:00 99                         /usr/lib/libc.so.6\n")
+	} else {
+		writeFile(t, root, "proc/"+pid+"/fdinfo/3", "pos:\t0\nflags:\t0100002\nmnt_id:\t42\nino:\t12\n")
+	}
+}
+
+// The guard on a fake root: the control path (the agent) goes to pt-control,
+// the work to pt-work, PID 1 stays; under sustained full I/O pressure with the
+// guest's own disk busy and a process writing to it, pt-work's writes are
+// capped on every virtio disk, never pt-control's, and it says so with the
+// top writer.
 func TestPtGuardIsolatesAndThrottles(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
-	root := t.TempDir()
+	root := diskRoot(t, map[string]string{"77": "node"})
 	cg := "sys/fs/cgroup/"
-	writeFile(t, root, cg+"cgroup.subtree_control", "")
+	// The work starts in the root group with the agent.
 	writeFile(t, root, cg+"cgroup.procs", "1\n50\n77\n")
-	writeFile(t, root, "proc/1/comm", "pt-init\n")
-	writeFile(t, root, "proc/50/comm", "invm-agent\n")
-	writeFile(t, root, "proc/77/comm", "node\n")
-	writeFile(t, root, "proc/77/io", "rchar: 1\nwrite_bytes: 1000\n")
-	writeFile(t, root, "proc/uptime", "123.45 1.0\n")
-	writeFile(t, root, "proc/pressure/io", "some avg10=95.00 avg60=50.00 avg300=10.00 total=1\nfull avg10=91.50 avg60=40.00 avg300=9.00 total=1\n")
-	writeFile(t, root, "sys/block/vda/dev", "253:0\n")
-	writeFile(t, root, "sys/block/vdb/dev", "253:16\n")
-	writeFile(t, root, "run/pt/.keep", "")
-	for _, g := range []string{"pt-control", "pt-work"} {
-		writeFile(t, root, cg+g+"/cgroup.procs", "")
-	}
-	cmd := exec.Command("sh", filepath.Join("pt-guard.sh"))
-	cmd.Env = append(os.Environ(), "PT_GUARD_ROOT="+root, "PT_GUARD_ONCE=1", "PT_GUARD_ON_SECS=1", "PT_GUARD_DISK_BPS=200000000")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("guard: %v\n%s", err, out)
-	}
+	writeFile(t, root, cg+"pt-work/cgroup.procs", "")
+	fakeDiskGuest(t, root, diskSim{busyMs: 950, workWbps: 50_000_000, writers: map[string]int64{"77": 50_000_000}})
+	runGuard(t, root, "PT_GUARD_TICKS=2", "PT_GUARD_ON_SECS=1", "PT_GUARD_DISK_BPS=200000000")
 	if got := readFile(t, root, cg+"cgroup.subtree_control"); !strings.Contains(got, "+io") || !strings.Contains(got, "+memory") {
 		t.Errorf("subtree_control %q: io and memory not enabled", got)
 	}
@@ -134,8 +200,121 @@ func TestPtGuardIsolatesAndThrottles(t *testing.T) {
 		t.Errorf("pt-work io.max %q, want the last disk capped at 80 percent of the rate", got)
 	}
 	ev := readFile(t, root, "run/pt/events")
-	if !strings.Contains(ev, "slowed writes of the box's work to 160 MB/s") || !strings.Contains(ev, "Top writer: node (pid 77)") {
+	if !strings.Contains(ev, "disk busy 95%") || !strings.Contains(ev, "slowed writes of the box's work to 160 MB/s") ||
+		!strings.Contains(ev, "Top writer: node (pid 77) at 50 MB/s") {
 		t.Errorf("events %q", ev)
+	}
+}
+
+// A stall that is not the guest's disk does nothing: io "full" pressure at 95%
+// for as long as it would take to cap and to stop, while the guest's disks are
+// idle (a shared volume stalled across hosts), or the disk is busy but nobody
+// in the work writes to it now, or the only writer uses the shared volume.
+// Nothing is capped, nobody is named or stopped (2026-11-20: a reader of a
+// file mapped from the shared volume, 0 MB/s, was stopped as "the top
+// writer" because it had written most since it started).
+func TestPtGuardIgnoresAStallThatIsNotItsDisk(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name   string
+		busyMs int
+		rate   int64
+		open   bool // the process has a shared-volume file open
+		mapped bool // or mapped
+	}{
+		{"a reader of the stalled shared volume, disk idle", 20, 0, false, true},
+		{"a writer to the shared volume, disk idle", 20, 80_000_000, true, false},
+		{"the disk busy, nobody writing now", 1000, 0, false, false},
+		{"the disk busy, the only writer writes to the shared volume", 1000, 80_000_000, true, false},
+		{"the disk busy, the only writer maps the shared volume", 1000, 80_000_000, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := diskRoot(t, map[string]string{"77": "python3"})
+			cg := "sys/fs/cgroup/"
+			if c.open || c.mapped {
+				usesSharedVolume(t, root, "77", c.mapped)
+			}
+			fakeDiskGuest(t, root, diskSim{busyMs: c.busyMs, writers: map[string]int64{"77": c.rate}})
+			runGuard(t, root, "PT_GUARD_TICKS=4", "PT_GUARD_ON_SECS=1", "PT_GUARD_CEIL_SECS=1", "PT_GUARD_KILL_SECS=1")
+			if got := readFile(t, root, cg+"pt-work/io.max"); got != "" {
+				t.Errorf("pt-work io.max %q, want untouched", got)
+			}
+			if got := readFile(t, root, "run/pt/killed"); got != "" {
+				t.Errorf("killed %q, want nobody", got)
+			}
+			if ev := readFile(t, root, "run/pt/events"); ev != "" {
+				t.Errorf("events %q, want none", ev)
+			}
+		})
+	}
+}
+
+// A real disk hog is still handled: the guest's disk busy, io full past the
+// kill line, and a process filling the disk: its writes are capped and it
+// alone is stopped (SIGTERM), never the reader of the shared volume next to
+// it nor an older writer that has stopped writing.
+func TestPtGuardStopsADiskHog(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := diskRoot(t, map[string]string{"77": "dd", "88": "python3", "99": "cargo"})
+	cg := "sys/fs/cgroup/"
+	usesSharedVolume(t, root, "88", true)
+	// cargo has written more than dd ever will, but writes nothing now.
+	writeFile(t, root, "proc/99/io", "write_bytes: 900000000000\n")
+	fakeDiskGuest(t, root, diskSim{busyMs: 990, workWbps: 120_000_000, writers: map[string]int64{"77": 120_000_000, "88": 0}})
+	runGuard(t, root, "PT_GUARD_TICKS=2", "PT_GUARD_ON_SECS=1", "PT_GUARD_KILL_SECS=1", "PT_GUARD_DISK_BPS=200000000")
+	if got := readFile(t, root, cg+"pt-work/io.max"); got != "253:16 wbps=160000000" {
+		t.Errorf("pt-work io.max %q, want capped", got)
+	}
+	if got := readFile(t, root, "run/pt/killed"); got != "TERM 77" {
+		t.Errorf("killed %q, want only dd (77)", got)
+	}
+	ev := readFile(t, root, "run/pt/events")
+	for _, want := range []string{"Top writer: dd (pid 77) at 120 MB/s", "stopping its top writer dd (pid 77, 120 MB/s)"} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("events lack %q:\n%s", want, ev)
+		}
+	}
+	if strings.Contains(ev, "python3") || strings.Contains(ev, "cargo") {
+		t.Errorf("the reader or the idle writer was named:\n%s", ev)
+	}
+}
+
+// Under its cap the disk is idle part of the time (the cap holds the writes
+// back before they reach it): the hog still counts as the stall while the
+// work's writes to the disk run into the cap, and is stopped. When they do
+// not (the work no longer writes to the disk), the stall is not the disk's:
+// nobody is stopped and the cap is lifted.
+func TestPtGuardStopsADiskHogUnderItsCap(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name     string
+		workWbps int64
+		ticks    string
+		killed   string
+		said     string
+	}{
+		{"writes run into the cap", 160_000_000, "4", "TERM 77", "stopping its top writer dd (pid 77, 160 MB/s)"},
+		{"no writes reach the disk", 0, "5", "", "the disk caught up"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := diskRoot(t, map[string]string{"77": "dd"})
+			fakeDiskGuest(t, root, diskSim{busyMs: 990, cappedBusyMs: 300, workWbps: c.workWbps,
+				writers: map[string]int64{"77": 160_000_000}})
+			runGuard(t, root, "PT_GUARD_TICKS="+c.ticks, "PT_GUARD_ON_SECS=1", "PT_GUARD_KILL_SECS=3", "PT_GUARD_OFF_SECS=2",
+				"PT_GUARD_DISK_BPS=200000000")
+			if got := readFile(t, root, "run/pt/killed"); got != c.killed {
+				t.Errorf("killed %q, want %q", got, c.killed)
+			}
+			if ev := readFile(t, root, "run/pt/events"); !strings.Contains(ev, c.said) {
+				t.Errorf("events lack %q:\n%s", c.said, ev)
+			}
+		})
 	}
 }
 
@@ -201,26 +380,11 @@ func TestPtGuardThrottleStepsOffUnderTheCeiling(t *testing.T) {
 		{"80", "253:16 wbps=max", "writes run at full speed again (not slowed again for 300s)"},
 	} {
 		t.Run(c.throttlePct, func(t *testing.T) {
-			root := t.TempDir()
+			root := diskRoot(t, map[string]string{"77": "node"})
 			cg := "sys/fs/cgroup/"
-			writeFile(t, root, cg+"cgroup.subtree_control", "")
-			writeFile(t, root, cg+"cgroup.procs", "1\n77\n")
-			writeFile(t, root, "proc/1/comm", "pt-init\n")
-			writeFile(t, root, "proc/77/comm", "node\n")
-			writeFile(t, root, "proc/77/io", "write_bytes: 1000\n")
-			writeFile(t, root, "proc/uptime", "123.45 1.0\n")
-			writeFile(t, root, "proc/pressure/io", "some avg10=95.00 avg60=0 avg300=0 total=1\nfull avg10=91.50 avg60=0 avg300=0 total=1\n")
-			writeFile(t, root, "sys/block/vdb/dev", "253:16\n")
-			writeFile(t, root, "run/pt/.keep", "")
-			for _, g := range []string{"pt-control", "pt-work"} {
-				writeFile(t, root, cg+g+"/cgroup.procs", "")
-			}
-			cmd := exec.Command("sh", "pt-guard.sh")
-			cmd.Env = append(os.Environ(), "PT_GUARD_ROOT="+root, "PT_GUARD_ONCE=1", "PT_GUARD_ON_SECS=1", "PT_GUARD_CEIL_SECS=1",
+			fakeDiskGuest(t, root, diskSim{busyMs: 1000, workWbps: 50_000_000, writers: map[string]int64{"77": 50_000_000}})
+			runGuard(t, root, "PT_GUARD_TICKS=2", "PT_GUARD_ON_SECS=1", "PT_GUARD_CEIL_SECS=1",
 				"PT_GUARD_THROTTLE_PCT="+c.throttlePct, "PT_GUARD_DISK_BPS=200000000")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("guard: %v\n%s", err, out)
-			}
 			if got := readFile(t, root, cg+"pt-work/io.max"); got != c.wantIoMax {
 				t.Errorf("pt-work io.max %q, want %q", got, c.wantIoMax)
 			}

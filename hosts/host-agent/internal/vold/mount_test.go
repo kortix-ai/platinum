@@ -95,7 +95,7 @@ func commitOldest(t *testing.T, m *Mount) {
 		if err != nil {
 			t.Fatalf("commit block %d: %v", blk, err)
 		}
-		next.Blocks[blk] = sha
+		next.Set(blk, sha)
 	}
 	m.mergeDown(e, next)
 }

@@ -11,9 +11,22 @@
 #              pt-control or the root group moves to pt-work: exec children of
 #              the agent start in its group. pt-control gets cpu.weight 1000
 #              (pt-work 100) and memory.min, so its pages and CPU survive.
-#   throttle   when the guest's io "full" pressure (PSI: every task stalled on
-#              I/O) stays at or over FULL_ON % (60) for ON_SECS (20), pt-work's writes
-#              are capped with io.max at THROTTLE_PCT (80) of the disk's rate.
+#   stall      the guest is stalled on its disk when io "full" pressure
+#              (PSI: every task stalled on I/O) is high AND one of its own
+#              virtio disks had I/O in flight for at least BUSY_ON % (50) of
+#              the last interval (io_ticks, /sys/block/vd*/stat). PSI alone
+#              also counts tasks waiting on FUSE and network file systems: a
+#              shared volume slowed by another host's writes held io full at
+#              90-98% with the guest's own disk idle, and the guard slowed the
+#              box and then stopped a process that only read the volume
+#              (2026-11-20). While capped, the work writing to the disks at
+#              3/4 of the cap or more counts as busy (the cap itself idles
+#              the disk). Every "stalled" below is this stall.
+#   throttle   when the stall stays at or over FULL_ON % (60) for ON_SECS (20)
+#              and some work process is writing (at least WRITER_MIN_BPS,
+#              1 MB/s, now; never one with a file of a FUSE or network mount
+#              open or mapped), pt-work's writes are capped with io.max at
+#              THROTTLE_PCT (80) of the disk's rate. Nobody writing: nothing.
 #              pt-control is never throttled. The cap lifts once pressure has
 #              stayed under FULL_OFF % for OFF_SECS.
 #   tell       each throttle, lift and kill is one line in /run/pt/events,
@@ -27,9 +40,11 @@
 #              io full past the ceiling for longer than it takes to step the
 #              cap off (about 2 minutes). vold's own backpressure has its
 #              floor (vold backpressure.go bpUsable).
-#   last line  only when pressure stays at or over KILL_PCT % for KILL_SECS
+#   last line  only when the stall stays at or over KILL_PCT % for KILL_SECS
 #              while throttled, the top writer is sent SIGTERM (SIGKILL 10 s
-#              later), with a line saying so. KILL_SECS=0 turns it off.
+#              later), with a line saying so: a process writing now (same
+#              rule as above), never the one that wrote most some time ago.
+#              None writing: nobody is stopped. KILL_SECS=0 turns it off.
 #
 # Memory (main2 2026-11-05 16:45-16:52: something took ~30 GB of anonymous
 # memory for minutes; with no swap the kernel could only evict page cache,
@@ -79,6 +94,8 @@
 # PT_GUARD_FULL_ON PT_GUARD_ON_SECS PT_GUARD_FULL_OFF PT_GUARD_OFF_SECS
 # PT_GUARD_THROTTLE_PCT PT_GUARD_DISK_BPS PT_GUARD_KILL_PCT PT_GUARD_KILL_SECS
 # PT_GUARD_PSI_CEIL PT_GUARD_CEIL_SECS PT_GUARD_HOLD_SECS
+# PT_GUARD_BUSY_ON (% of an interval a virtio disk had I/O in flight)
+# PT_GUARD_WRITER_MIN_BPS (the least write rate that makes a process a writer)
 # PT_GUARD_CONTROL_MIN (memory.min floor of pt-control, bytes)
 # PT_GUARD_CONTROL_MAX (its ceiling; default the smaller of 1 GiB and 1/16 of RAM).
 # PT_GUARD_CACHE_FLOOR (bytes kept out of pt-work's memory.high; default 1/10 of RAM, 1-8 GiB)
@@ -107,6 +124,8 @@ KILL_SECS=${PT_GUARD_KILL_SECS:-180}
 PSI_CEIL=${PT_GUARD_PSI_CEIL:-50}
 CEIL_SECS=${PT_GUARD_CEIL_SECS:-30}
 HOLD_SECS=${PT_GUARD_HOLD_SECS:-300}
+BUSY_ON=${PT_GUARD_BUSY_ON:-50}
+WRITER_MIN_BPS=${PT_GUARD_WRITER_MIN_BPS:-1000000}
 CONTROL_MIN=${PT_GUARD_CONTROL_MIN:-268435456}
 CONTROL_MAX=${PT_GUARD_CONTROL_MAX:-}
 CACHE_FLOOR=${PT_GUARD_CACHE_FLOOR:-}
@@ -121,6 +140,17 @@ ONCE=${PT_GUARD_ONCE:-}
 TICKS=${PT_GUARD_TICKS:-}
 
 now() { read -r up _ < "$R/proc/uptime"; echo "${up%.*}"; }
+
+# now_cs: the uptime in hundredths of a second.
+now_cs() {
+	read -r up _ < "$R/proc/uptime"
+	case "$up" in
+	*.*) s=${up%.*} f=${up#*.}00 ;;
+	*) s=$up f=00 ;;
+	esac
+	f=${f%"${f#??}"}
+	echo $((s * 100 + 1$f - 100))
+}
 
 # nap: one second, from the tmpfs copy of sleep the installer made (the disk's
 # own may be the thing that is stalled).
@@ -430,6 +460,96 @@ io_full() {
 	echo "${v:-0}"
 }
 
+# disk_sample: "<busy %> <bytes/s>" since the last call: the share of the
+# time the busiest virtio disk had I/O in flight (io_ticks, the 10th field of
+# /sys/block/vdX/stat, in ms), and what pt-work wrote to the virtio disks per
+# second (its io.stat wbytes; a FUSE or network mount is no block device and
+# never appears there). The last sample is kept in $G/disk.last (the tmpfs),
+# so a replaced guard carries on. "0 0" on the first call and when no time
+# passed.
+disk_sample() {
+	t=$(now_cs) best=0 rate=0 new=
+	if [ -r "$G/disk.last" ]; then
+		while read -r n0 io0 t0; do
+			case "$n0" in vd*|work) eval "pio_$n0=\$io0 pt_$n0=\$t0" ;; esac
+		done < "$G/disk.last"
+	fi
+	mms=
+	for d in "$R"/sys/block/vd*; do
+		[ -r "$d/stat" ] || continue
+		io=
+		read -r _ _ _ _ _ _ _ _ _ io _ < "$d/stat" 2>/dev/null
+		[ -n "$io" ] || continue
+		mm=
+		[ -r "$d/dev" ] && read -r mm < "$d/dev"
+		mms="$mms $mm "
+		n=${d##*/}
+		new="$new$n $io $t
+"
+		eval "a=\${pio_$n:-} b=\${pt_$n:-}"
+		[ -n "$a" ] && [ -n "$b" ] || continue
+		el=$(((t - b) * 10))
+		[ "$el" -gt 0 ] || continue
+		pc=$(((io - a) * 100 / el))
+		[ "$pc" -gt 100 ] && pc=100
+		[ "$pc" -gt "$best" ] && best=$pc
+	done
+	wb=0
+	if [ -r "$CG/pt-work/io.stat" ]; then
+		while read -r mm kv; do
+			case "$mms" in *" $mm "*) ;; *) continue ;; esac
+			for x in $kv; do
+				case "$x" in wbytes=*) wb=$((wb + ${x#wbytes=})) ;; esac
+			done
+		done < "$CG/pt-work/io.stat"
+	fi
+	new="${new}work $wb $t
+"
+	if [ -n "${pio_work:-}" ] && [ -n "${pt_work:-}" ] && [ "$t" -gt "$pt_work" ] && [ "$wb" -ge "$pio_work" ]; then
+		rate=$(((wb - pio_work) * 100 / (t - pt_work)))
+	fi
+	printf '%s' "$new" > "$G/disk.last" 2>/dev/null
+	echo "$best $rate"
+}
+
+# remote_mounts: RM_IDS (" id id ") and RM_PATHS (mount points) of every FUSE
+# and network file system mounted now (a shared volume is fuse.nodefs).
+remote_mounts() {
+	RM_IDS=" " RM_PATHS=
+	[ -r "$R/proc/self/mountinfo" ] || return 0
+	while read -r id _ _ _ mp rest; do
+		ty=${rest#* - }
+		ty=${ty%% *}
+		case "$ty" in
+		fuse|fuse.*|fuseblk|nfs|nfs4|cifs|smb3|9p|virtiofs|ceph|glusterfs|lustre|afs|ncpfs)
+			RM_IDS="$RM_IDS$id " RM_PATHS="$RM_PATHS $mp" ;;
+		esac
+	done < "$R/proc/self/mountinfo"
+}
+
+# uses_remote <pid>: it has a file of a FUSE or network mount open (fdinfo's
+# mnt_id) or mapped (maps). Its I/O may be the mount's, never the disk's: it is
+# never named, slowed for or stopped by the disk guard.
+uses_remote() {
+	[ -n "$RM_PATHS" ] || return 1
+	for f in "$R/proc/$1/fdinfo/"*; do
+		[ -r "$f" ] || continue
+		while read -r k v _; do
+			[ "$k" = mnt_id: ] || continue
+			case "$RM_IDS" in *" $v "*) return 0 ;; esac
+			break
+		done < "$f" 2>/dev/null
+	done
+	[ -r "$R/proc/$1/maps" ] || return 1
+	while read -r _ _ _ _ _ path; do
+		case "$path" in /*) ;; *) continue ;; esac
+		for mp in $RM_PATHS; do
+			case "$path" in "$mp"|"$mp"/*) return 0 ;; esac
+		done
+	done < "$R/proc/$1/maps" 2>/dev/null
+	return 1
+}
+
 # devices: the MAJ:MIN of every virtio disk.
 devices() {
 	for d in "$R"/sys/block/vd*; do
@@ -441,26 +561,33 @@ cap() {
 	for mm in $(devices); do echo "$mm wbps=$1" > "$CG/pt-work/io.max" 2>/dev/null; done
 }
 
-# top_writer: "<pid> <comm> <bytes/s>" of pt-work's busiest writer, over 1 s.
+# top_writer: "<pid> <comm> <bytes/s>" of pt-work's busiest writer over 1 s,
+# "0 ? 0" when none writes at WRITER_MIN_BPS or more. Only a process writing
+# now counts: one stalled in the kernel or done long ago is not the cause (a
+# reader of a stalled shared volume, 0 MB/s, was stopped as the one that had
+# written most, 2026-11-20). One that has a FUSE or network mount's file open
+# or mapped never counts (uses_remote).
 top_writer() {
-	best=0 bp= bc= tot=0 tp=
+	remote_mounts
 	while read -r p; do
 		w=0
 		while read -r k v; do [ "$k" = write_bytes: ] && w=$v; done < "$R/proc/$p/io" 2>/dev/null
 		eval "w0_$p=$w"
 	done < "$CG/pt-work/cgroup.procs"
 	nap
+	best=0 bp= bc=
 	while read -r p; do
+		[ "$p" = 1 ] && continue
 		w=0
 		while read -r k v; do [ "$k" = write_bytes: ] && w=$v; done < "$R/proc/$p/io" 2>/dev/null
-		eval "a=\${w0_$p:-$w}"
+		eval "a=\${w0_$p:-$w}; unset w0_$p"
 		d=$((w - a))
-		[ "$d" -gt "$best" ] && { best=$d bp=$p; read -r bc 2>/dev/null < "$R/proc/$p/comm"; }
-		# A writer stalled in the kernel shows no progress in a second: the
-		# one that has written most is named instead.
-		[ "$w" -gt "${tot:-0}" ] && { tot=$w tp=$p; }
+		[ "$d" -ge "$WRITER_MIN_BPS" ] && [ "$d" -gt "$best" ] || continue
+		uses_remote "$p" && continue
+		c=
+		read -r c 2>/dev/null < "$R/proc/$p/comm"
+		best=$d bp=$p bc=${c:-?}
 	done < "$CG/pt-work/cgroup.procs"
-	if [ -z "$bp" ] && [ -n "$tp" ]; then bp=$tp; read -r bc 2>/dev/null < "$R/proc/$tp/comm"; fi
 	echo "${bp:-0} ${bc:-?} $best"
 }
 
@@ -470,6 +597,7 @@ setup || { echo "pt-guard: no cgroup v2 here; nothing to do" >&2; exit 0; }
 echo $$ > "$G/guard.pid"
 # A guard replaced while it held a hog (a new version) leaves none behind.
 hog_release
+disk_sample > /dev/null
 on=0 off=0 hot=0 capped= tick=0 ceil=0 hold=0 cur=0
 mon=0 moff=0 mt=0 mstate= hog= lasthog= again= shed=
 TH=$((DISK_BPS * THROTTLE_PCT / 100))
@@ -574,23 +702,39 @@ while :; do
 		fi
 	fi
 	f=$(io_full)
+	set -- $(disk_sample)
+	b=${1:-0} wr=${2:-0}
+	# The stall counts only while the guest's own disks are busy, or, once
+	# capped, while the work's writes to them run into the cap (the disks are
+	# then idle part of the time because of the cap itself: 30% busy under a
+	# 160 MB/s cap on the rig, 2026-11-20). PSI also counts the wait on FUSE
+	# and network mounts (a shared volume), which no cap on the disks relieves.
+	s=$f
+	if [ "$b" -lt "$BUSY_ON" ]; then
+		[ -n "$capped" ] && [ $((wr * 4)) -ge $((cur * 3)) ] || s=0
+	fi
 	# Under memory pressure the disk is busy reading evicted pages back: not
 	# the writers' doing, so the writes are not slowed for it.
-	if [ "$f" -ge "$FULL_ON" ] && [ "$m" -lt "$MEM_ON" ]; then on=$((on + 1)) off=0; else on=0 off=$((off + 1)); fi
+	if [ "$s" -ge "$FULL_ON" ] && [ "$m" -lt "$MEM_ON" ]; then on=$((on + 1)) off=0; else on=0 off=$((off + 1)); fi
 	[ "$hold" -gt 0 ] && hold=$((hold - 1))
 	if [ -z "$capped" ] && [ "$on" -ge "$ON_SECS" ] && [ "$hold" = 0 ]; then
 		set -- $(top_writer)
-		cap "$TH"
-		capped=1 hot=0 ceil=0 cur=$TH
-		say "the disk is saturated (I/O stalled ${f}% for ${on}s); slowed writes of the box's work to $(mb "$TH") so its shell and agent stay responsive. Top writer: $2 (pid $1) at $(mb "$3")."
+		if [ "${1:-0}" -gt 1 ]; then
+			cap "$TH"
+			capped=1 hot=0 ceil=0 cur=$TH
+			say "the disk is saturated (I/O stalled ${f}% for ${on}s, disk busy ${b}%); slowed writes of the box's work to $(mb "$TH") so its shell and agent stay responsive. Top writer: $2 (pid $1) at $(mb "$3")."
+		else
+			# Nobody in the work is writing to the disk: not theirs to fix.
+			on=0
+		fi
 	elif [ -n "$capped" ] && [ "$off" -ge "$OFF_SECS" ]; then
 		cap max
 		capped=
-		say "the disk caught up (I/O stalled under ${FULL_OFF}% for ${OFF_SECS}s); writes run at full speed again."
+		say "the disk caught up (not stalled on it for ${OFF_SECS}s); writes run at full speed again."
 	fi
 	# The ceiling: a cap that leaves the guest stalled is part of the stall.
 	if [ -n "$capped" ]; then
-		if [ "$f" -ge "$PSI_CEIL" ]; then ceil=$((ceil + 1)); else ceil=0; fi
+		if [ "$s" -ge "$PSI_CEIL" ]; then ceil=$((ceil + 1)); else ceil=0; fi
 		if [ "$ceil" -ge "$CEIL_SECS" ]; then
 			cur=$((cur + cur / 4))
 			if [ "$cur" -ge "$DISK_BPS" ]; then
@@ -605,13 +749,13 @@ while :; do
 		fi
 	fi
 	if [ -n "$capped" ] && [ "$KILL_SECS" -gt 0 ]; then
-		if [ "$f" -ge "$KILL_PCT" ] && [ "$m" -lt "$MEM_ON" ]; then hot=$((hot + 1)); else hot=0; fi
+		if [ "$s" -ge "$KILL_PCT" ] && [ "$m" -lt "$MEM_ON" ]; then hot=$((hot + 1)); else hot=0; fi
 		if [ "$hot" -ge "$KILL_SECS" ]; then
 			set -- $(top_writer)
 			if [ "${1:-0}" -gt 1 ]; then
-				say "the box stayed stalled on its disk (${f}%) for ${hot}s even slowed down; stopping its top writer $2 (pid $1, $(mb "$3")) so the box stays usable."
-				kill -TERM "$1" 2>/dev/null
-				( for _ in 1 2 3 4 5 6 7 8 9 10; do nap; done; kill -KILL "$1" 2>/dev/null ) &
+				say "the box stayed stalled on its disk (${f}%, disk busy ${b}%) for ${hot}s even slowed down; stopping its top writer $2 (pid $1, $(mb "$3")) so the box stays usable."
+				killp TERM "$1"
+				[ -z "$R" ] && ( for _ in 1 2 3 4 5 6 7 8 9 10; do nap; done; kill -KILL "$1" 2>/dev/null ) &
 			fi
 			hot=0
 		fi

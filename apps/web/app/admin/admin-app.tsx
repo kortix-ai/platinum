@@ -26,7 +26,7 @@ import {
   ChevronRight, Cpu, MemoryStick, HardDrive,
   Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
   ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
-  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText, UserPlus,
+  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText, UserPlus, Workflow,
 } from 'lucide-react';
 import './cache-statistics.css';
 import { DateTimePicker } from '@/components/date-picker';
@@ -48,7 +48,9 @@ import { PANEL_BACKOFF_MS, tripsPanelBackoff } from './admin-backoff';
 import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
 import UserAgentsView from './admin-user-agents';
 import CardLinksView from './admin-card-links';
+import ReferralPayoutsView from './admin-referral-payouts';
 import GrowthView from './admin-growth';
+import RunnersAdminView from './admin-runners';
 
 // Heavy tools are fetched only when their view or dialog is opened.
 const LazyTerminalModal = React.lazy(() => import('./admin-terminal'));
@@ -853,7 +855,7 @@ const HostL2Toggle = ({ host, token, onAction }) => {
 
 // Host pool (apps/api/src/hostPools.ts). PATCH /v1/admin/hosts/:id/pool.
 // 'general' is the shared fleet; any other name is a DEDICATED pool that only
-// creates naming it (e.g. Vulcan's `pool: 'fast'`) are placed into. Moving a
+// creates naming it (e.g. the CI runners' `pool: 'fast'`) are placed into. Moving a
 // host never evicts the sandboxes already on it — it changes where NEW work goes.
 const HostPoolButton = ({ host, token, onAction }) => {
   const [busy, setBusy] = useState(false);
@@ -3709,7 +3711,7 @@ const CapacityPlanView = ({ token }) => {
   </div>`;
 };
 
-// Retries of one refused create arrive as a burst of identical rows (VULCAN's CI
+// Retries of one refused create arrive as a burst of identical rows (the CI runners' CI
 // runners: 15 in a minute). One row per (org, shape, pool, reasons), newest first,
 // with the count, the time span and the source IPs.
 const groupRejections = (rows) => {
@@ -3742,7 +3744,7 @@ const CapacityView = ({ token }) => {
   const rejectionSummary = data.rejection_summary;
   // A refusal whose caller pinned a dedicated pool with pool_fallback 'none'
   // is that pool being full, not the fleet: the caller declined the general
-  // hosts. VULCAN's CI runners do it on purpose (fast 4 vCPU first, then 2 vCPU
+  // hosts. the CI runners do it on purpose (fast 4 vCPU first, then 2 vCPU
   // on general ~0.3 s later), so counting them here raised the amber banner
   // hundreds of times a day over hosts that were 70% free.
   const optedOut = rejectionSummary?.last_5_min_opted_out || 0;
@@ -4226,7 +4228,7 @@ const CAP_FIELDS = [
 const VOL_LIMIT_ROWS = [
   { f: 'volMaxCount', label: 'volumes', unlimited: true, hint: '0 = unlimited' },
   { f: 'volMaxStoredGiB', label: 'stored GiB', unlimited: true, hint: 'all volumes, history included · 0 = unlimited' },
-  { f: 'volMaxGiB', label: 'GiB per volume', hint: 'rounds up to 10, 50 or 100' },
+  { f: 'volMaxGiB', label: 'GiB per volume', hint: 'the size volumes grow to: 10, 50, 100, 250, 500 or 1024; above the tier on free, set stored GiB too' },
   { f: 'volMaxMountsPerSandbox', label: 'mounts per sandbox', hint: 'at most 8' },
   { f: 'volCommitsPerMinute', label: 'commits per minute' },
 ];
@@ -7423,6 +7425,7 @@ const NAV = [
     { id: 'billing',     label: 'billing' },
     { id: 'credits',     label: 'credits · enforcement' },
     { id: 'payments',    label: 'payments · refunds' },
+    { id: 'referral-payouts', label: 'referral payouts' },
     { id: 'promotions',  label: 'promotions' },
     { id: 'card-links',  label: 'card links' },
     { id: 'ptxp',        label: 'internal beta · ptxp' },
@@ -7442,6 +7445,13 @@ const NAV = [
   { id: 'growth',        label: 'growth',        icon: UserPlus, subs: [
     { id: 'signups',   label: 'signups' },
     { id: 'campaigns', label: 'campaigns' },
+  ] },
+  // The CI runners across every org: live VMs, the queue, spawn failures,
+  // webhook health and usage per org (admin-runners.tsx).
+  { id: 'runners',       label: 'runners',       icon: Workflow, subs: [
+    { id: 'live', label: 'live' },
+    { id: 'orgs', label: 'orgs · usage' },
+    { id: 'abuse', label: 'abuse' },
   ] },
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
@@ -7583,6 +7593,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'payments') return html`<${Card} title="payments · every inbound charge, refundable in place"><${PaymentsView} token=${token} /><//>`;
         if (activeSub === 'promotions') return html`<${Card} title="promotions · campaign codes"><${PromotionsView} token=${token} /><//>`;
         if (activeSub === 'card-links') return html`<${Card} title="card links · QR cards and who opened them"><${CardLinksView} token=${token} apiFetch=${apiFetch} uiConfirm=${uiConfirm} /><//>`;
+        if (activeSub === 'referral-payouts') return html`<${Card} title="referral payouts · PayPal and bank requests, credits granted"><${ReferralPayoutsView} token=${token} apiFetch=${apiFetch} uiConfirm=${uiConfirm} /><//>`;
         if (activeSub === 'ptxp') return html`<${Card} title="internal beta · PTXP"><${PtxpBetaView} token=${token} /><//>`;
         if (activeSub === 'tier-grants') return html`<${Card} title="orgs · automatic tier upgrade grants"><${TiersView} token=${token} /><//>`;
         return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
@@ -7594,6 +7605,10 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'growth':
         if (activeSub === 'campaigns') return html`<${Card} title="campaigns · promo codes + mailed cards"><${GrowthView} key="campaigns" token=${token} view="campaigns" apiJSON=${apiJSON} /><//>`;
         return html`<${Card} title="signups · new users, came back, paid or promo"><${GrowthView} key="signups" token=${token} view="signups" apiJSON=${apiJSON} /><//>`;
+      case 'runners':
+        if (activeSub === 'abuse') return html`<${Card} title="runners · abuse flags and refused fork pull requests"><${RunnersAdminView} key="abuse" token=${token} view="abuse" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
+        if (activeSub === 'orgs') return html`<${Card} title="runners · usage per org"><${RunnersAdminView} key="orgs" token=${token} view="orgs" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
+        return html`<${Card} title="runners · live VMs, queue, spawn failures, webhook health"><${RunnersAdminView} key="live" token=${token} view="live" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
       case 'metrics':   return html`<${Card} title="metrics · op latency, avg + p99"><${MetricsView} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
       case 'inference': return html`<${Card} title="inference · every request, by upstream, model and org"><${InferenceAdminView} token=${token} /><//>`;

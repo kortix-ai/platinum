@@ -1,0 +1,46 @@
+package wire
+
+import (
+	"hash/fnv"
+	"net"
+	"strings"
+	"time"
+)
+
+// Addrs splits a comma list of metad addresses ("a:7600,b:7600").
+func Addrs(s string) []string {
+	var out []string
+	for _, a := range strings.Split(s, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// StartIndex spreads clients over the address list by a stable hash of their id.
+func StartIndex(id string, n int) int {
+	if n <= 1 {
+		return 0
+	}
+	h := fnv.New32a()
+	h.Write([]byte(id))
+	return int(h.Sum32() % uint32(n))
+}
+
+// DialTuned dials addr and makes a dead peer (machine gone, no RST) visible
+// within a few seconds: keepalive probes when idle, TCP_USER_TIMEOUT when
+// data is unacknowledged (Linux; no-op elsewhere).
+func DialTuned(addr string, timeout time.Duration) (net.Conn, error) {
+	nc, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := nc.(*net.TCPConn); ok {
+		tc.SetNoDelay(true)
+		tc.SetKeepAlive(true)
+		tc.SetKeepAlivePeriod(2 * time.Second)
+		setUserTimeout(tc, 6*time.Second)
+	}
+	return nc, nil
+}

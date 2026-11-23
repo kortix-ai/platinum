@@ -1020,7 +1020,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 				disks: disks, mountFailed: true}
 		}
 	}
-	// Node shares: no device; the guest mounts its replica over nodefs.
+	// Node shares: no device; the guest mounts its shared volume over nodefs.
 	shareErrs := make([]error, len(shares))
 	for i, a := range shares {
 		shareErrs[i] = volShareGuestMount(ctx, sandboxID, a)
@@ -1350,10 +1350,8 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.logapply": volCmdLogApply,
 	"volume.flush_l2": volCmdFlushL2,
 
-	"volume.replica.open":  volCmdReplicaOpen,
-	"volume.replica.close": volCmdReplicaClose,
-	"volume.share.attach":  volCmdShareAttach,
-	"volume.share.detach":  volCmdShareDetach,
+	"volume.share.attach": volCmdShareAttach,
+	"volume.share.detach": volCmdShareDetach,
 
 	"volume.prewarm": volCmdPrewarm,
 	// A mount's bounded RPO changed live (no reopen): vold SetRpoTarget.
@@ -1363,6 +1361,9 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.format": volCmdFormat,
 	// ptxp-v2 P1: build the file index of a commit accepted without one.
 	"volume.index": volCmdIndex,
+	// An operator drops an unflushed or lost mount generation's unsaved
+	// writes on this host (vol/discardMount.ts): vold Discard.
+	"volume.discard": volCmdDiscard,
 }
 
 // volFlushL2Max bounds one volume.flush_l2 command.
@@ -1442,7 +1443,7 @@ func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg st
 // mounted (vol/hostApi.ts, a refused detach) and the caller retries.
 const errGuestUnavailable = "guest_unavailable"
 
-var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true, "volume.replica.close": true}
+var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true}
 
 func volChAPISock(sandboxID string) (string, error) {
 	vmsMu.Lock()
@@ -1968,6 +1969,35 @@ func volCmdRpo(ctx context.Context, payload json.RawMessage) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"mountId": p.MountID, "rpoTargetS": eff}, nil
+}
+
+// volCmdDiscard drops one mount generation's local state with every write
+// no commit saved (vold Daemon.Discard). The control plane sends it only
+// for a row an operator discarded, unflushed or lost, and ends the row from
+// this command's result. A generation already gone answers found=false.
+func volCmdDiscard(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID  string `json:"sandboxId"`
+		MountID    string `json:"mountId"`
+		Generation int    `json:"generation"`
+		Reason     string `json:"reason"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("mount_id", p.MountID) != nil || p.Generation <= 0 {
+		return nil, fmt.Errorf("volume.discard: invalid payload")
+	}
+	c := volClientWait(ctx, p.SandboxID, volWaitMount)
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	res, err := c.Discard(ctx, p.MountID, p.Generation, p.Reason)
+	if err != nil {
+		return nil, err
+	}
+	volLogSettleForget(p.MountID)
+	volSyncedForget(p.MountID)
+	log.Printf("[host-agent] volume.discard %s g%d: found=%v loaded=%v dropped %d bytes in %d blocks since %s (device failing: %v)",
+		p.MountID, p.Generation, res.Found, res.Loaded, res.DroppedBytes, res.DroppedBlocks, res.LastCommitID, res.DeviceFailing)
+	return res, nil
 }
 
 // volCmdFormat moves a live mount to the format its volume was flipped to
@@ -3372,11 +3402,7 @@ func volAfterRestore(sandboxID, snapDir string, together bool) {
 	// relay that gave up meanwhile is mounted again. Either way each is
 	// reported mounted (the start left its row pending).
 	if len(volSharesOf(sandboxID)) > 0 {
-		if volShareMovedInImage(sandboxID, snapDir) {
-			volShareBackground(func() { volShareRemountMoved(sandboxID) })
-		} else {
-			volShareBackground(func() { volShareRemountAndReport(sandboxID) })
-		}
+		volShareBackground(func() { volShareRemountAndReport(sandboxID) })
 	}
 	b, err := os.ReadFile(filepath.Join(snapDir, volMetaFile))
 	if err != nil {

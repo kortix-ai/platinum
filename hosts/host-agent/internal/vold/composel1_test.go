@@ -92,7 +92,7 @@ func commitModel(t *testing.T, m *Mount, size int64, seed int64) ([]byte, map[in
 
 // inL1 counts the committed blocks in L1, whole and not.
 func inL1(m *Mount, whole map[int64]bool) (w, other int) {
-	for blk, s := range m.ls.Load().base.Blocks {
+	for blk, s := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 		if s.IsZero() || !m.d.l1.Has("org", s.String()) {
 			continue
 		}
@@ -143,7 +143,7 @@ func TestChunkedComposeL1Budget(t *testing.T) {
 	// The kept blocks read from L1, the others from the store.
 	st.gets.Store(0)
 	buf := make([]byte, BlockSize)
-	for blk, s := range m.ls.Load().base.Blocks {
+	for blk, s := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 		if !s.IsZero() && m.d.l1.Has("org", s.String()) {
 			if err := m.readAt(context.Background(), buf, int64(blk)*BlockSize); err != nil {
 				t.Fatal(err)
@@ -162,7 +162,7 @@ func TestChunkedComposeL1Budget(t *testing.T) {
 	if n := clones.Load(); n < 1 || n > int64(m.d.cfg.Parallelism) {
 		t.Fatalf("%d clones tried, want 1 to %d", n, m.d.cfg.Parallelism)
 	}
-	for _, s := range m.ls.Load().base.Blocks {
+	for _, s := range m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks()) {
 		if !s.IsZero() {
 			m.d.l1.Evict("org", s.String())
 		}
@@ -378,7 +378,7 @@ func TestChunkedComposeL1CloneCapKeepsNewest(t *testing.T) {
 		if n := c.n.Load(); n != 4 {
 			t.Fatalf("workers %d: %d blocks cloned, want the cap of 4", workers, n)
 		}
-		blocks := m.ls.Load().base.Blocks
+		blocks := m.ls.Load().base.Range(0, m.ls.Load().base.NBlocks())
 		for blk := int64(0); blk < 10; blk++ {
 			if in := m.d.l1.Has("org", blocks[blk].String()); in != (blk >= 6) {
 				t.Fatalf("workers %d: block %d in L1: %v, want only the last 4 written", workers, blk, in)

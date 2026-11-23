@@ -22,6 +22,8 @@ Networking is default-deny through an egress gateway, and agents never hold API 
 
 Two Kubernetes projects share the vocabulary. [Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) is a SIG Apps project: a `Sandbox` resource for one stateful pod with a stable identity and storage, plus templates, warm pools and claims. Microsoft's [AKS extension](https://learn.microsoft.com/azure/aks/agent-sandbox-cluster-extension) is built on it. Agent Substrate is a separate runtime with its own controllers, router and snapshots.
 
+NVIDIA's OpenShell, which joined the CNCF the same month, is a third kind: a policy runtime around a container or a libkrun microVM on hardware you run ([OpenShell alternatives](/blog/nvidia-openshell-alternatives)).
+
 ## What you run, and what you call
 
 | | Agent Substrate | Platinum |

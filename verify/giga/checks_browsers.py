@@ -1,13 +1,13 @@
 """Browsers: a headless Chromium in its own sandbox, driven over an authenticated CDP URL.
 
 One check walks what a user's agent does: create (retry-safe), speak CDP through the tokened
-URL, be refused without the token, pause, fail to wake it without the token, resume, rotate the
-URL, delete. Where browsers are switched off and the target gives no operator credential, it
+URL, be refused without the token, time a heavy page's load and a screenshot from inside the
+guest, pause, fail to wake it without the token, resume, rotate the URL, delete. Where browsers are switched off and the target gives no operator credential, it
 asserts the off contract instead: the routes answer 404 exactly like a route that does not exist.
 
-A second creates a browser, kills the browser server inside it and waits for it to come back
+A second creates a browser, kills its Chromium inside it and waits for it to come back
 by itself with CDP answering. A third opens memory-heavy tabs until the guest runs short of
-memory and asserts that one tab's renderer is what dies, while the browser process, the server
+memory and asserts that one tab's renderer is what dies, while the browser process, the CDP proxy
 and the CDP connection stay. Browsers are off by default: where the target gives an operator
 credential, browsers_on() switches them on for these checks.
 """
@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 
 from core import Fail, Skip, check, clock
 
@@ -106,16 +107,51 @@ def _cdp_version(cdp_url, timeout=45):
         sock.close()
 
 
-def _health(cdp_url, token=True):
-    base = cdp_url.replace("wss://", "https://", 1).replace("ws://", "http://", 1)
-    host, _, query = base.partition("/?")
-    return _http(f"{host}/v1/health" + (f"?{query}" if token else ""))
+def refusal(err):
+    """How a failed CDP upgrade ended, from what _cdp_version raised: 'refused' (a 4xx answer),
+    'closed' (closed or reset before any answer), 'reached' (upgraded, then lost) or None (a
+    timeout, a TLS error, a 5xx: says nothing about whether the URL is let in)."""
+    if isinstance(err, (ConnectionResetError, BrokenPipeError)):
+        return "closed"
+    msg = str(err)
+    m = re.match(r"CDP upgrade refused: HTTP/1\.[01] (\d{3})", msg)
+    if m:
+        return "refused" if 400 <= int(m.group(1)) < 500 else None
+    if msg.strip() == "CDP upgrade refused:":
+        return "closed"
+    if isinstance(err, Fail) and "closed before Browser.getVersion answered" in msg:
+        return "reached"
+    return None
+
+
+def _refused(cdp_url):
+    """True only when the upgrade at this URL is answered with a 4xx or closed before any answer;
+    False when it reaches the browser. Anything else (a timeout, a TLS error, a 5xx) is a Fail:
+    it proves nothing about the token."""
+    try:
+        _cdp_version(cdp_url, timeout=20)
+        return False
+    except (Fail, OSError) as e:
+        how = refusal(e)
+        if how is None:
+            raise Fail(f"no clear answer at {cdp_url[:24]}...: {type(e).__name__}: {str(e)[:120]}")
+        return how != "reached"
+
+
+def _without_token(cdp_url):
+    return cdp_url.split("?", 1)[0]
 
 
 def _want(code, b, status, what):
     if code != 200 and code != 201 or not isinstance(b, dict) or b.get("status") != status:
         raise Fail(f"{what} -> {code}: {str(b)[:200]}")
     return b
+
+
+# Ceilings a regression must not cross, about twice what the lane measured for the previous image
+# (create 5.5 s, first CDP answer through the URL 0.13 s, 2026-11-21) and well above the current one.
+BROWSER_CREATE_MAX_MS = 12000
+CDP_FIRST_ANSWER_MAX_MS = 3000
 
 
 @check("browsers.lifecycle", "browsers", kind="correctness", cost="heavy", serial=True)
@@ -129,8 +165,29 @@ def browsers_lifecycle(ctx):
         ctx.metric("browsers_enabled", False)
         ctx.note("browsers are switched off on this target: asserted the off contract only")
         return
-    with browsers_on(ctx):
+    with browsers_on(ctx), failure_metric(ctx):
         _lifecycle(ctx)
+
+
+@contextlib.contextmanager
+def failure_metric(ctx):
+    """A failure's message also as the metric `failed`: a lane report carries a check's metrics, not its detail."""
+    try:
+        yield
+    except Fail as e:
+        ctx.metric("failed", str(e)[:300])
+        raise
+
+
+def _record_browser_log(ctx, sid):
+    """The guest supervisor's last lines as the metric `browser_log`, for a failure (best effort)."""
+    with contextlib.suppress(Exception):
+        out = ctx.exec(sid, _BROWSER_LOG, check_rc=False, timeout_ms=15000)[0]
+        ctx.metric("browser_log", out.strip().splitlines()[-6:])
+
+
+# The guest supervisor's own lines (restarts and why), from both halves of the capped app log.
+_BROWSER_LOG = "cat /var/log/pt-app.log.1 /var/log/pt-app.log 2>/dev/null | grep '\\[pt-browser\\]' | tail -6; true"
 
 
 def _lifecycle(ctx):
@@ -142,20 +199,25 @@ def _lifecycle(ctx):
     ctx.reserve()
     key = f"giga-{ctx.run_id}-{os.urandom(4).hex()}"
     body = {"name": f"giga-{os.urandom(4).hex()}"}
-    t0 = clock()
+    t0, sent = clock(), time.time()
     code, made, _ = ctx.req("POST", "/v1/browsers", body, timeout=240, retry_503=False,
                             headers={"Idempotency-Key": key})
+    answered = time.time()
     if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
         raise Skip("the browser template is not built on this target")
     if code != 201 or not isinstance(made, dict) or not str(made.get("id", "")).startswith("brw_"):
         raise Fail(f"create -> {code}: {str(made)[:200]}")
-    ctx.time("browser_create", (clock() - t0) * 1000)
+    created_ms = (clock() - t0) * 1000
+    ctx.time("browser_create", created_ms)
     bid, sid, url = made["id"], made.get("sandbox_id"), made.get("cdp_url") or ""
     if sid:
         ctx.adopt(sid)  # the safety net if this check dies before its own delete
     try:
         if made.get("status") != "running" or not url.startswith(("wss://", "ws://")):
             raise Fail(f"create returned status={made.get('status')!r} cdp_url={url[:24]!r}")
+        _record_create_phases(ctx, sid, sent, answered)
+        if created_ms > BROWSER_CREATE_MAX_MS:
+            raise Fail(f"create took {created_ms:.0f} ms, over {BROWSER_CREATE_MAX_MS}")
 
         code, again, _ = ctx.req("POST", "/v1/browsers", body, timeout=240, headers={"Idempotency-Key": key})
         if code != 200 or not isinstance(again, dict) or again.get("id") != bid:
@@ -165,21 +227,25 @@ def _lifecycle(ctx):
         if edge:
             t0 = clock()
             product = _cdp_version(url)
-            ctx.time("cdp_first_answer", (clock() - t0) * 1000)
+            first_ms = (clock() - t0) * 1000
+            ctx.time("cdp_first_answer", first_ms)
+            if first_ms > CDP_FIRST_ANSWER_MAX_MS:
+                raise Fail(f"the first CDP answer through the URL took {first_ms:.0f} ms, over {CDP_FIRST_ANSWER_MAX_MS}")
             if "Chrome" not in product:
                 raise Fail(f"Browser.getVersion product = {product[:80]!r}")
-            for label, c in (("no token", _health(url, token=False)),
-                             ("wrong token", _http(url.replace("wss://", "https://", 1).split("?")[0] + "v1/health?t=abc.def"))):
-                if c == 200:
-                    raise Fail(f"{label}: the browser answered 200")
+            for label, u in (("no token", _without_token(url)), ("wrong token", _without_token(url) + "?t=abc.def")):
+                if not _refused(u):
+                    raise Fail(f"{label}: a CDP client got through")
         else:
             ctx.note("preview host does not resolve from this runner: CDP and token checks not made")
         ctx.metric("cdp_checked", edge)
+        _page_speed(ctx, sid)
 
         code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
         _want(code, b, "paused", "pause")
         if edge:
-            _health(url, token=False)
+            with contextlib.suppress(Fail):
+                _refused(_without_token(url))
             code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
             _want(code, b, "paused", "an unauthenticated request woke the browser: get")
 
@@ -196,7 +262,7 @@ def _lifecycle(ctx):
         if code != 200 or not fresh or fresh == url:
             raise Fail(f"rotate -> {code}: {str(b)[:80]}")
         if edge:
-            if _health(url) == 200:
+            if not _refused(url):
                 raise Fail("a URL issued before the rotate still reaches the browser")
             if "Chrome" not in _cdp_version(fresh):
                 raise Fail("the rotated URL does not reach the browser")
@@ -214,6 +280,134 @@ def _lifecycle(ctx):
         code, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
         if code == 200 and isinstance(s, dict) and s.get("state") not in ("deleted", "deleting", "destroyed", "destroying"):
             raise Fail(f"the browser's sandbox outlived it: state={s.get('state')!r}")
+
+
+def _iso_s(v):
+    """An ISO-8601 timestamp (any number of fraction digits, Z or an offset) as epoch seconds."""
+    m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?$", str(v or ""))
+    if not m:
+        return None
+    zone = m.group(3) if m.group(3) and m.group(3) != "Z" else "+00:00"
+    return datetime.fromisoformat(m.group(1) + zone).timestamp() + float("0." + (m.group(2) or "0"))
+
+
+def create_phases(sent, answered, row_created, guest_now, guest_uptime):
+    """Where a browser create's time went, in ms: the caller's clock (sent, answered), the control
+    plane's (the sandbox row's created_at) and the guest's (its clock less its uptime is when its
+    kernel started). A guest that started before its own sandbox row was restored from a memory snapshot,
+    not booted; only a boot has a boot phase and a startup phase."""
+    boot = guest_now - guest_uptime
+    warm = boot < row_created - 1.0
+    out = {"warm": warm, "to_sandbox_row": (row_created - sent) * 1000,
+           "sandbox_row_to_answer": (answered - row_created) * 1000}
+    if not warm:
+        out["sandbox_row_to_guest_boot"] = (boot - row_created) * 1000
+        out["guest_boot_to_answer"] = (answered - boot) * 1000
+    return out
+
+
+def _read_create_phases(ctx, sid, sent, answered):
+    """create_phases of a browser just created, or None (noted) when the guest clock or row is unreadable.
+    The clocks are only as close as NTP keeps them."""
+    out, _, _ = ctx.exec(sid, "date +%s.%N; cut -d' ' -f1 /proc/uptime", check_rc=False)
+    _, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+    created = _iso_s(isinstance(s, dict) and (s.get("createdAt") or s.get("created_at")))
+    try:
+        guest_now, uptime = (float(x) for x in out.split()[:2])
+    except (ValueError, AttributeError):
+        guest_now = uptime = None
+    if created is None or guest_now is None:
+        ctx.note(f"create phases not read (created_at={created!r}, guest clock {str(out)[:40]!r})")
+        return None
+    return create_phases(sent, answered, created, guest_now, uptime)
+
+
+def _record_create_phases(ctx, sid, sent, answered):
+    ph = _read_create_phases(ctx, sid, sent, answered)
+    if ph is None:
+        return
+    ctx.metric("browser_create_warm", ph.pop("warm"))
+    for k, v in ph.items():
+        ctx.time(f"browser_create_{k}", v)
+
+
+# How fast a page loads and a screenshot comes back, through the browser's CDP port the
+# way a user's client goes, timed inside the guest so neither the network nor the runner counts.
+# The page is served from the same node process on 127.0.0.1: about 4k DOM nodes, 60 images,
+# 10 scripts and 5 stylesheets, never cached. Three loads in one 1280x720 tab; prints the medians.
+_PAGE_SPEED_JS = r"""
+const http = require('http');
+const R = (n) => Array.from({ length: n }, (_, i) => i);
+const page = '<!doctype html><title>heavy</title>' + R(5).map((i) => `<link rel=stylesheet href=/c${i}.css>`).join('')
+  + R(60).map((i) => `<img width=120 height=80 src=/i${i}.svg>`).join('')
+  + R(800).map((i) => `<p class=c${i % 5}>Paragraph ${i} <a href=#p${i}>link</a> <b>b</b> <i>i</i> lorem ipsum dolor sit amet.</p>`).join('')
+  + '<table>' + R(100).map((r) => '<tr>' + R(10).map((c) => `<td>${r}.${c}</td>`).join('') + '</tr>').join('') + '</table>'
+  + R(10).map((i) => `<script src=/j${i}.js></script>`).join('');
+const body = (k, i) => k === 'c' ? R(200).map((j) => `.c${i} .x${j}{color:#${(j * 4099 + i) % 0xffffff}} p.c${i}:nth-child(${j}n){margin:${j % 7}px}`).join('\n')
+  : k === 'i' ? `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="#${(i * 7919) % 0xfff}"/></svg>`
+  : `(()=>{let s=0;for(let k=0;k<200000;k++)s+=k%${i + 3};document.body.append('j'+s)})()`;
+const type = { c: 'text/css', i: 'image/svg+xml', j: 'text/javascript' };
+const srv = http.createServer((q, r) => {
+  const m = q.url.match(/^\/([cij])(\d+)\./);
+  r.writeHead(m || q.url === '/p' ? 200 : 404, { 'content-type': m ? type[m[1]] : 'text/html', 'cache-control': 'no-store' });
+  r.end(m ? body(m[1], +m[2]) : page);
+}).listen(0, '127.0.0.1', main);
+function main() {
+  const ws = new WebSocket('ws://127.0.0.1:3000/');
+  let id = 0; const wait = new Map(); const on = new Map();
+  ws.onmessage = (e) => { const m = JSON.parse(e.data);
+    if (wait.has(m.id)) { wait.get(m.id)(m); wait.delete(m.id); } else if (on.has(m.method)) on.get(m.method)(m); };
+  const call = (method, params = {}, sessionId) => new Promise((ok, no) => { const i = ++id;
+    wait.set(i, (m) => m.error ? no(new Error(method + ': ' + m.error.message)) : ok(m.result));
+    ws.send(JSON.stringify({ id: i, method, params, sessionId })); });
+  const med = (a) => [...a].sort((x, y) => x - y)[a.length >> 1];
+  ws.onerror = () => { console.log(JSON.stringify({ error: 'no CDP connection on port 3000' })); process.exit(1); };
+  ws.onopen = async () => { try {
+    const { targetId } = await call('Target.createTarget', { url: 'about:blank' });
+    const { sessionId: s } = await call('Target.attachToTarget', { targetId, flatten: true });
+    await call('Page.enable', {}, s);
+    await call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false }, s);
+    const load = [], shot = [];
+    for (let k = 0; k < 3; k++) {
+      let t = performance.now();
+      const loaded = new Promise((ok) => on.set('Page.loadEventFired', ok));
+      await call('Page.navigate', { url: `http://127.0.0.1:${srv.address().port}/p` }, s);
+      await loaded; load.push(performance.now() - t);
+      t = performance.now();
+      const { data } = await call('Page.captureScreenshot', { format: 'png' }, s);
+      shot.push(performance.now() - t);
+      if (!data || data.length < 1000) throw new Error('screenshot came back empty');
+    }
+    await call('Target.closeTarget', { targetId });
+    console.log(JSON.stringify({ load_ms: med(load), screenshot_ms: med(shot), loads: load.map(Math.round), shots: shot.map(Math.round) }));
+    process.exit(0);
+  } catch (e) { console.log(JSON.stringify({ error: String(e.message).slice(0, 200) })); process.exit(1); } };
+  setTimeout(() => { console.log(JSON.stringify({ error: 'no answer within 45 s' })); process.exit(1); }, 45000);
+}
+"""
+
+
+def _page_speed_cmd():
+    b64 = base64.b64encode(_PAGE_SPEED_JS.encode()).decode()
+    return f"node -e \"eval(Buffer.from('{b64}','base64').toString())\""
+
+
+def _page_speed(ctx, sid):
+    """page_load_heavy_ms and screenshot_ms, measured in the guest (see _PAGE_SPEED_JS)."""
+    if not sid:
+        ctx.note("no sandbox id on the browser: page speed not measured")
+        return
+    out, rc, _ = ctx.exec(sid, _page_speed_cmd(), timeout_ms=60000, check_rc=False)
+    try:
+        r = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        r = {"error": f"exit {rc}, stdout {out[:120]!r}"}
+    if "error" in r:
+        raise Fail(f"page speed in the guest: {r['error']}")
+    ctx.time("page_load_heavy_ms", r["load_ms"])
+    ctx.time("screenshot_ms", r["screenshot_ms"])
+    ctx.metric("page_load_heavy_runs_ms", r["loads"])
+    ctx.metric("screenshot_runs_ms", r["shots"])
 
 
 FLAG = "flags.browsers_enabled"
@@ -237,13 +431,36 @@ def _set_flag(ctx, key, value):
     return b.get("old")
 
 
+# The current browser template's name prefix, then the previous image's (apps/api/src/browsers/image.ts).
+TEMPLATE_PREFIXES = ("browser-", "steel-browser-")
+
+
+def _current_template(ctx):
+    """The current browser template's name, from the operator path that also starts its build when it
+    is missing; None without the operator credential."""
+    key = _operator_key(ctx)
+    if not key:
+        return None
+    code, b, _ = ctx.req("POST", "/v1/browsers/template", {}, retry_503=False, headers={"Authorization": f"Bearer {key}"})
+    name = isinstance(b, dict) and b.get("name")
+    if code >= 400 or not name:
+        ctx.note(f"POST /v1/browsers/template -> {code}: the current template is not named, any ready one is used")
+        return None
+    return name
+
+
 def _wait_template(ctx, deadline):
-    """Until a browser template is ready: a create answers 503 browser_template_unavailable before."""
+    """Until the current browser template is ready, where the operator credential names it: right
+    after a deploy that changed the recipe the previous one serves creates while the current one
+    builds, and a check must test the current one. Else until any browser template is ready (a
+    create answers 503 browser_template_unavailable before)."""
+    want = _current_template(ctx)
     seen = None
     while True:
         _, rows, _ = ctx.req("GET", "/v1/templates")
         rows = rows.get("rows", []) if isinstance(rows, dict) else rows if isinstance(rows, list) else []
-        mine = [t for t in rows if isinstance(t, dict) and str(t.get("name", "")).startswith("steel-browser-")]
+        mine = [t for t in rows if isinstance(t, dict) and str(t.get("name", "")).startswith(TEMPLATE_PREFIXES)
+                and (want is None or t.get("name") == want)]
         if any(t.get("state") == "ready" for t in mine):
             return
         seen = sorted({str(t.get("state")) for t in mine})
@@ -286,46 +503,52 @@ def browsers_on(ctx):
             _set_flag(ctx, key, False)
 
 
-# The Steel server's own process, found by its command line. The bracket keeps the
-# pattern from matching the shell that carries it.
-_KILL_SERVER = ("for d in /proc/[0-9]*; do tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q '[n]ode ./api/build/index.js' "
-                "&& { echo ${d#/proc/}; kill -9 ${d#/proc/}; }; done; true")
-_SERVER_PID = ("for d in /proc/[0-9]*; do tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q '[n]ode ./api/build/index.js' "
-               "&& echo ${d#/proc/}; done; true")
+# Chromium's browser process (not a renderer or helper) and the CDP proxy on :3000, found by their
+# command lines (apps/api/src/browsers/image.ts). The brackets keep each pattern from matching the
+# exec's own shell. An empty command line is skipped: a zombie (an exited child its parent has not
+# reaped yet) keeps its comm but loses its cmdline, so a dead Chromium helper read as a second browser
+# process. Release gate e6d93b410 (2026-11-23 11:39): browsers.survive "want one Chromium browser
+# process in the guest, found ['330', '417']".
+def _chromium_pid_cmd(proc="/proc"):
+    return (f"for d in {proc}/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = chromium ] || continue; "
+            "c=$(tr '\\0' ' ' <$d/cmdline 2>/dev/null); [ -n \"$c\" ] || continue; "
+            f"printf '%s' \"$c\" | grep -q -- '--[t]ype=' || echo ${{d#{proc}/}}; done; true")
+
+
+def _proxy_pid_cmd(proc="/proc"):
+    return (f"for d in {proc}/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = node ] || continue; "
+            f"tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q '[c]dp-proxy.js' && echo ${{d#{proc}/}}; done; true")
+
+
+_CHROMIUM_PID = _chromium_pid_cmd()
+_PROXY_PID = _proxy_pid_cmd()
 
 
 @check("browsers.survive", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_survive(ctx):
-    """A browser comes back by itself after its browser server is killed."""
-    with browsers_on(ctx):
+    """A browser comes back by itself after its Chromium is killed."""
+    with browsers_on(ctx), failure_metric(ctx):
         _survive(ctx)
 
 
 def _survive(ctx):
-    ctx.reserve()
-    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}"},
-                            timeout=240, retry_503=False)
-    if code != 201 or not isinstance(made, dict) or made.get("status") != "running":
-        raise Fail(f"create -> {code}: {str(made)[:200]}")
-    bid, sid = made["id"], made.get("sandbox_id")
-    if sid:
-        ctx.adopt(sid)
+    bid, sid, _ = _create_watched(ctx)
     try:
-        before, _, _ = ctx.exec(sid, _SERVER_PID)
-        if not before.strip():
-            raise Fail("no Steel server process in the guest")
-        ctx.exec(sid, _KILL_SERVER)
+        before, _, _ = ctx.exec(sid, _CHROMIUM_PID)
+        if len(before.split()) != 1:
+            raise Fail(f"want one Chromium browser process in the guest, found {before.split()}")
+        ctx.exec(sid, f"kill -9 {before.split()[0]}")
         t0 = clock()
         seen = set()
         while True:
             code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
             status = b.get("status") if isinstance(b, dict) else code
             seen.add(status)
-            after, _, _ = ctx.exec(sid, _SERVER_PID, check_rc=False)
+            after, _, _ = ctx.exec(sid, _CHROMIUM_PID, check_rc=False)
             if status == "running" and after.strip() and after.split() != before.split():
                 break
             if clock() - t0 > 90:
-                raise Fail(f"the browser did not come back within 90 s after its server was killed (seen {sorted(map(str, seen))})")
+                raise Fail(f"the browser did not come back within 90 s after Chromium was killed (seen {sorted(map(str, seen))})")
             time.sleep(1)
         ctx.time("browser_server_back", (clock() - t0) * 1000)
         ctx.metric("unresponsive_seen", "unresponsive" in seen)
@@ -336,6 +559,9 @@ def _survive(ctx):
             raise Fail(f"cdp-url after the restart -> {code}: {str(c)[:160]}")
         if _resolves(url) and "Chrome" not in _cdp_version(url):
             raise Fail("CDP does not answer through the URL after the restart")
+    except Fail:
+        _record_browser_log(ctx, sid)
+        raise
     finally:
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:
@@ -442,15 +668,17 @@ MEM_GAP_S = 3          # one tab every 3 s
 MEM_KILL_WAIT_S = 240  # the tabs are all open after ~45 s; the guard acts after 10 s of stall
 MEM_WATCH_S = 30       # once the tabs are closed after the first kill, no second kill may follow (avg10 decays in ~11 s)
 
-# Each Chromium browser process, renderer and the Steel server with its oom_score_adj. The
+# Each Chromium browser process, renderer and the CDP proxy (the server) with its oom_score_adj. A
+# process whose command line reads empty is exiting (a killed tab not yet reaped) and is left out:
+# it is no second browser process. The
 # exec's own shell carries this text in its command line but starts with "sh", so it never
 # matches the server's pattern.
 _MEM_PROCS = (
     "for d in /proc/[0-9]*; do p=${d#/proc/}; c=$(cat $d/comm 2>/dev/null) || continue; "
     "a=$(cat $d/oom_score_adj 2>/dev/null); l=$(tr '\\0' ' ' <$d/cmdline 2>/dev/null); "
     "case \"$c\" in chromium|chrome) case \"$l\" in *--type=renderer*) echo \"renderer $p $a\";; "
-    "*--type=*) ;; *) echo \"browser $p $a\";; esac;; esac; "
-    "case \"$l\" in node\\ ./api/build/index.js*) echo \"server $p $a\";; esac; done; true")
+    "*--type=*|'') ;; *) echo \"browser $p $a\";; esac;; esac; "
+    "case \"$l\" in node\\ *cdp-proxy.js*) echo \"server $p $a\";; esac; done; true")
 # The guard's lines since the start, the kernel's OOM kills, the memory pressure.
 _MEM_LOOK = ("tail -n +$(( {n} + 1 )) /run/pt/events 2>/dev/null; echo ---; "
              "dmesg 2>/dev/null | grep -E 'Killed process [0-9]+' | tail -5; echo ---; "
@@ -490,7 +718,8 @@ class _Cdp:
             if not chunk:
                 break
             buf += chunk
-        head, _, self.buf = buf.partition(b"\r\n\r\n")
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        self.buf = bytearray(rest)  # grows in place: a 30 MB answer is not copied per chunk
         status = head.split(b"\r\n", 1)[0].decode("latin-1")
         if " 101 " not in status + " ":
             raise Fail(f"CDP upgrade refused: {status[:80]}")
@@ -520,14 +749,19 @@ class _Cdp:
                                                          else bytes([0x81, 0xFF]) + struct.pack(">Q", n))
         self.sock.sendall(head + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(payload)))
 
-    def call(self, method, params=None, timeout=20):
-        """The call's result, or None when it got no answer in time (or the socket closed)."""
+    def call(self, method, params=None, timeout=20, session=None, error=False):
+        """The call's result, or None when it got no answer in time (or the socket closed).
+        `session` sends it to an attached target; `error` returns an error answer as
+        {"error": ...} instead of None."""
         if self.closed:
             return None
         self.id += 1
         mine = self.id
+        msg = {"id": mine, "method": method, "params": params or {}}
+        if session:
+            msg["sessionId"] = session
         try:
-            self._send(json.dumps({"id": mine, "method": method, "params": params or {}}).encode())
+            self._send(json.dumps(msg).encode())
         except OSError:
             self.closed = True
             return None
@@ -543,7 +777,7 @@ class _Cdp:
                     continue
                 msg = json.loads(body)
                 if msg.get("id") == mine:
-                    return msg.get("result")
+                    return {"error": msg["error"]} if error and "error" in msg else msg.get("result")
                 if msg.get("method"):
                     self.events.append(msg)
                 continue
@@ -552,7 +786,7 @@ class _Cdp:
                 return None
             self.sock.settimeout(left)
             try:
-                chunk = self.sock.recv(65536)
+                chunk = self.sock.recv(1 << 20)
             except (socket.timeout, TimeoutError):
                 return None
             except OSError:
@@ -644,25 +878,17 @@ def _mem_verdict(before, after, renderers, acts, kills, log, kernel_before=()):
 def browsers_memory_pressure(ctx):
     """Memory-heavy tabs past what the guest holds: one tab's renderer dies, the browser
     process, the server and the CDP connection stay, and the browser answers again."""
-    with browsers_on(ctx):
+    with browsers_on(ctx), failure_metric(ctx):
         _memory_pressure(ctx)
 
 
 def _memory_pressure(ctx):
-    ctx.reserve()
-    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}"},
-                            timeout=240, retry_503=False)
-    if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
-        raise Skip("the browser template is not built on this target")
-    if code != 201 or not isinstance(made, dict) or not str(made.get("id", "")).startswith("brw_"):
-        raise Fail(f"create -> {code}: {str(made.get('code') if isinstance(made, dict) else made)[:120]}")
-    bid, sid, url = made["id"], made.get("sandbox_id"), made.get("cdp_url") or ""
-    if sid:
-        ctx.adopt(sid)  # the safety net if this check dies before its own delete
+    # On the current image: its processes are what the marks below look for.
+    bid, sid, url = _create_watched(ctx)
     cdp = None
     try:
-        if made.get("status") != "running" or not url.startswith(("wss://", "ws://")):
-            raise Fail(f"create returned status={made.get('status')!r} cdp_url={url[:24]!r}")
+        if not url.startswith(("wss://", "ws://")):
+            raise Fail(f"create returned cdp_url={url[:24]!r}")
         # The tabs are driven from here, never from a process in the guest, which the guard
         # could pick under the very pressure the check makes.
         if not _resolves(url):
@@ -729,6 +955,273 @@ def _memory_pressure(ctx):
         code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
         if code != 200 or not isinstance(b, dict) or b.get("status") != "running":
             raise Fail(f"after the tab died the browser reads {code} {str(b)[:160]}, want running")
+    except Fail:
+        _record_browser_log(ctx, sid)
+        raise
+    finally:
+        if cdp:
+            cdp.close()
+        code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+    if code != 200:
+        raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+# ── a browser that stops answering comes back ───────────────────────────────
+
+STUCK_BACK_S = 150   # the guest's watch restarts after ~30 s without an answer; Chromium starts in ~1 s
+
+# The pid of the relay (the CDP proxy on :3000) or of Chromium's browser process.
+_PIDS = {"relay": _PROXY_PID, "chromium": _CHROMIUM_PID}
+
+
+# The current image's supervisor, as the template wrote it into the guest's entrypoint
+# (apps/api/src/browsers/image.ts): its CDP proxy is the mark.
+_CURRENT_IMAGE = "grep -c cdp-proxy.js /sbin/pt-app 2>/dev/null; true"
+
+
+def _template_states(ctx):
+    """{name: state} of every browser template, of this image and the previous one."""
+    _, rows, _ = ctx.req("GET", "/v1/templates")
+    rows = rows.get("rows", []) if isinstance(rows, dict) else rows if isinstance(rows, list) else []
+    return {t.get("name"): t.get("state") for t in rows
+            if isinstance(t, dict) and str(t.get("name", "")).startswith(TEMPLATE_PREFIXES)}
+
+
+def _create_watched(ctx):
+    """A running browser on the current image, with no template build running beside it.
+
+    Right after a deploy that changed the recipe, the first create starts the current template's
+    build (in the background, a moment after it answers) and is served from the previous template;
+    the build also loads the host for minutes. Such a browser is deleted, and the check waits for
+    the build to end (or, when its row is not there yet, for a browser template to become ready
+    that was not before) and creates again. The browser must run the current image."""
+    ready_before = {n for n, st in _template_states(ctx).items() if st == "ready"}
+    bid, sid, url = _create_running(ctx)
+    for _ in range(2):
+        states = _template_states(ctx)
+        current = ctx.exec(sid, _CURRENT_IMAGE)[0].strip() not in ("", "0")
+        if current and "building" not in states.values():
+            return bid, sid, url
+        ctx.note(f"the browser came from {'the current' if current else 'the previous'} image while browser "
+                 f"templates were {states}; waiting for the current one before testing")
+        ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        end = time.monotonic() + TEMPLATE_READY_S
+        while True:
+            states = _template_states(ctx)
+            fresh = {n for n, st in states.items() if st == "ready"} - ready_before
+            if "building" not in states.values() and (current or fresh):
+                break
+            if time.monotonic() > end:
+                raise Fail(f"no current browser template was ready within {TEMPLATE_READY_S} s (browser templates: {states})")
+            time.sleep(10)
+        bid, sid, url = _create_running(ctx)
+    ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+    raise Fail(f"the browser runs the previous image, on the newest template too (browser templates: {_template_states(ctx)})")
+
+
+def _create_running(ctx):
+    """A new browser, its sandbox adopted at once (so it is deleted whatever happens): (id, sandbox id, cdp url)."""
+    ctx.reserve()
+    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}"},
+                            timeout=240, retry_503=False)
+    if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
+        raise Skip("the browser template is not built on this target")
+    sid = made.get("sandbox_id") if isinstance(made, dict) else None
+    if sid:
+        ctx.adopt(sid)
+    if code != 201 or not isinstance(made, dict) or made.get("status") != "running" or not sid:
+        raise Fail(f"create -> {code}: {str(made.get('code') if isinstance(made, dict) else made)[:120]}")
+    return made["id"], sid, made.get("cdp_url") or ""
+
+
+def _one_pid(ctx, sid, which, wait_s=30):
+    """The one process of that kind; a server that just restarted gets wait_s to settle on one."""
+    end = clock() + wait_s
+    while True:
+        pids = ctx.exec(sid, _PIDS[which], check_rc=False)[0].split()
+        if len(pids) == 1:
+            return pids[0]
+        if clock() > end:
+            raise Fail(f"want one {which} process in the guest, found {pids}")
+        time.sleep(2)
+
+
+# What the guest shows about the watch, for a failure: its restart lines, the server and browser
+# process states (T = stopped), and how many supervisor shells run.
+_STUCK_LOOK = ("echo watch=$(cat /var/log/pt-app.log.1 /var/log/pt-app.log 2>/dev/null | grep -c 'restarting the browser'); "
+               "echo exits=$(cat /var/log/pt-app.log.1 /var/log/pt-app.log 2>/dev/null | grep -c -E 'Chromium exited|CDP proxy exited'); "
+               "for d in /proc/[0-9]*; do l=$(tr '\\0' ' ' <$d/cmdline 2>/dev/null); c=$(cat $d/comm 2>/dev/null); "
+               "case \"$c:$l\" in node:*cdp-proxy.js*) echo relay=${d#/proc/}:$(awk '{print $3}' $d/stat);; "
+               "chromium:*--type=*) ;; chromium:*) echo chromium=${d#/proc/}:$(awk '{print $3}' $d/stat);; "
+               "sh:*restarting*) echo sh=${d#/proc/};; esac; done; true")
+
+
+def _stuck_look(ctx, sid):
+    """A compact "watch=N exits=N relay=pid:S chromium=pid:S sh=K" (no spaces in values)."""
+    out = ctx.exec(sid, _STUCK_LOOK, check_rc=False, timeout_ms=20000)[0].split()
+    sh = sum(1 for w in out if w.startswith("sh="))
+    return ",".join([w for w in out if not w.startswith("sh=")] + [f"sh={sh}"])
+
+
+def _wait_back(ctx, bid, sid, which, old_pid, bound_s):
+    """Until the browser reads `running` again on a new server: (seconds, statuses seen)."""
+    t0, seen = clock(), []
+    while True:
+        code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
+        status = b.get("status") if isinstance(b, dict) else code
+        if not seen or seen[-1] != status:
+            seen.append(status)
+        if isinstance(b, dict) and b.get("id") not in (None, bid):
+            raise Fail(f"GET /v1/browsers/{bid} answered for {b.get('id')}")
+        if status == "running":
+            now = ctx.exec(sid, _PIDS[which], check_rc=False)[0].split()
+            if now and old_pid not in now:
+                return clock() - t0, seen
+        if clock() - t0 > bound_s:
+            raise Fail(f"the browser did not come back within {bound_s} s after its {which} stopped "
+                       f"answering (statuses {seen}; guest {_stuck_look(ctx, sid)})")
+        time.sleep(2)
+
+
+@check("browsers.recovers_when_stuck", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_recovers_when_stuck(ctx):
+    """A browser whose relay, then whose Chromium, is alive but stopped (SIGSTOP) is restarted
+    inside the guest with nobody calling the API: it reads `running` again with the same id
+    and answers CDP through its URL."""
+    with browsers_on(ctx):
+        _recovers_when_stuck(ctx)
+
+
+def _recovers_when_stuck(ctx):
+    step = "create"
+    bid, sid, _ = _create_watched(ctx)
+    try:
+        for which in ("relay", "chromium"):
+            step = f"{which}_find"
+            pid = _one_pid(ctx, sid, which)
+            ctx.exec(sid, f"kill -STOP {pid}")
+            step = f"{which}_back"
+            took, seen = _wait_back(ctx, bid, sid, which, pid, STUCK_BACK_S)
+            step = f"{which}_cdp"
+            ctx.time(f"back_after_{which}_stopped", took * 1000)
+            ctx.metric(f"unresponsive_seen_{which}", "unresponsive" in seen)
+            code, c, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"ttl_seconds": 300})
+            url = isinstance(c, dict) and c.get("cdp_url") or ""
+            if code != 200 or not url:
+                raise Fail(f"cdp-url after the {which} restart -> {code}: {str(c)[:160]}")
+            if _resolves(url) and "Chrome" not in _cdp_version(url):
+                raise Fail(f"CDP does not answer through the URL after the {which} restart")
+        step = None
+    except Fail as e:
+        # The lane publishes metrics, not the failure text: the step and what the guest showed.
+        ctx.metric("failed", step)
+        ctx.metric("failed_detail", re.sub(r"\s+", "_", str(e))[:240])
+        if step and step != "create":
+            with contextlib.suppress(Fail, OSError):
+                ctx.metric("failed_guest", _stuck_look(ctx, sid))
+        raise
+    finally:
+        code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+    if code != 200:
+        raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+# ── a very large full-page capture answers or fails, never hangs ────────────
+
+# The capture a prod benchmark made (2026-11-21): a page 31203 px tall, full page at
+# deviceScaleFactor 2, so 2560 x 62406 device pixels (about 640 MB as a bitmap, in a 2 GB box).
+SHOT_W, SHOT_H, SHOT_DPR = 1280, 31203, 2
+SHOT_ROW_PX = 300
+SHOT_ANSWER_S = 90   # a hang held the call 65 s and more; an answer, an error or a close must come first
+SHOT_BACK_S = 150    # then a fresh CDP client gets through (after a restart if it took one)
+
+
+def _tall_page(height=SHOT_H, row=SHOT_ROW_PX):
+    """HTML exactly `height` px tall: coloured rows of text, every row different."""
+    n = height // row
+    rows = "".join(f"<div style='height:{row}px;background:hsl({i * 37 % 360},70%,{40 + i * 13 % 40}%)'>row {i} "
+                   + " ".join(f"w{i * 7 + j}" for j in range(60)) + "</div>" for i in range(n))
+    return (f"<style>body{{margin:0}}div{{font:28px sans-serif;overflow:hidden}}</style>{rows}"
+            f"<div style='height:{height - n * row}px'></div>")
+
+
+def _shot_outcome(r, closed):
+    """'png' (an image came back), 'error' (Chromium refused), 'closed' (the socket closed) or 'hang'."""
+    if isinstance(r, dict) and r.get("data"):
+        return "png"
+    if isinstance(r, dict) and "error" in r:
+        return "error"
+    return "closed" if closed else "hang"
+
+
+@check("browsers.large_screenshot", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_large_screenshot(ctx):
+    """A full-page capture of a 31203 px page at deviceScaleFactor 2 answers (an image or an
+    error) or its socket closes within SHOT_ANSWER_S, never hangs; after it a fresh CDP client
+    gets through and the browser reads `running` with the same id."""
+    with browsers_on(ctx):
+        _large_screenshot(ctx)
+
+
+def _large_screenshot(ctx):
+    bid, sid, url = _create_watched(ctx)
+    cdp = None
+    try:
+        if not url.startswith(("wss://", "ws://")):
+            raise Fail(f"create returned cdp_url={url[:24]!r}")
+        if not _resolves(url):
+            raise Skip("the browser's preview host does not resolve from this runner")
+        n = int(ctx.exec(sid, "wc -l < /run/pt/events 2>/dev/null || echo 0")[0].strip() or "0")
+        server = _one_pid(ctx, sid, "relay")
+        cdp = _Cdp(url)
+        tid = (cdp.call("Target.createTarget", {"url": "about:blank"}) or {}).get("targetId")
+        ses = tid and (cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}) or {}).get("sessionId")
+        if not ses:
+            raise Fail("could not open and attach a tab")
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": SHOT_W, "height": 720, "deviceScaleFactor": SHOT_DPR,
+                                                        "mobile": False}, session=ses)
+        frame = ((cdp.call("Page.getFrameTree", session=ses) or {}).get("frameTree") or {}).get("frame", {}).get("id")
+        cdp.call("Page.setDocumentContent", {"frameId": frame, "html": _tall_page()}, session=ses, timeout=60)
+        h = (cdp.call("Runtime.evaluate", {"expression": "document.documentElement.scrollHeight", "returnByValue": True},
+                      session=ses) or {}).get("result", {}).get("value")
+        if h != SHOT_H:
+            raise Fail(f"the page is {h} px tall, want {SHOT_H}")
+        t0 = clock()
+        r = cdp.call("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True,
+                                                "clip": {"x": 0, "y": 0, "width": SHOT_W, "height": SHOT_H, "scale": 1}},
+                     session=ses, timeout=SHOT_ANSWER_S, error=True)
+        took = clock() - t0
+        outcome = _shot_outcome(r, cdp.closed)
+        ctx.time("large_screenshot_answer", took * 1000)
+        ctx.metric("large_screenshot_outcome", outcome)
+        if outcome == "png":
+            ctx.metric("large_screenshot_base64_mb", round(len(r["data"]) / 2**20, 1))
+        elif outcome == "error":
+            ctx.note(f"the capture was refused: {str(r['error'])[:160]}")
+        cdp.close()
+        cdp = None
+        # What the guard did meanwhile, if anything: names which process the box gave up.
+        events = ctx.exec(sid, f"tail -n +$(( {n} + 1 )) /run/pt/events 2>/dev/null; true", check_rc=False)[0]
+        for line in events.splitlines()[-4:]:
+            ctx.note(f"guard: {line[:240]}")
+        if outcome == "hang":
+            raise Fail(f"Page.captureScreenshot got no answer within {SHOT_ANSWER_S} s and the socket stayed open")
+        t1 = clock()
+        while True:
+            code, c, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"ttl_seconds": 300}, retry_503=False)
+            fresh = isinstance(c, dict) and c.get("cdp_url") or ""
+            if code == 200 and fresh:
+                with contextlib.suppress(Fail, OSError):
+                    if "Chrome" in _cdp_version(fresh, timeout=10):
+                        break
+            if clock() - t1 > SHOT_BACK_S:
+                raise Fail(f"after the capture ({outcome} in {took:.0f} s) no CDP client got through within {SHOT_BACK_S} s")
+            time.sleep(2)
+        ctx.time("large_screenshot_usable_after", (clock() - t1) * 1000)
+        ctx.metric("large_screenshot_restarted", server not in ctx.exec(sid, _PIDS["relay"], check_rc=False)[0].split())
+        code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
+        if code != 200 or not isinstance(b, dict) or b.get("status") != "running" or b.get("id") != bid:
+            raise Fail(f"after the capture the browser reads {code} {str(b)[:160]}, want running")
     finally:
         if cdp:
             cdp.close()

@@ -1,8 +1,8 @@
 package main
 
 // volume.prewarm (docs/internal/volume-node-share-plan.md, P4): pull a
-// volume commit's blocks into this host's block cache before a mount or a
-// node replica reads them (vold/prewarm.go).
+// volume commit's blocks into this host's block cache before a mount
+// reads them (vold/prewarm.go).
 //
 //	volume.prewarm {orgId, volumeId, commit, l2, maxBytes?, drop?}
 //	            -> vold.PrewarmResult

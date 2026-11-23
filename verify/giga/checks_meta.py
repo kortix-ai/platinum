@@ -262,6 +262,34 @@ def health_liveness(ctx):
         raise Fail(f"GET /health ts is {skew:.0f}s off this client's clock: a stale or cached liveness answer")
 
 
+@check("meta.health_names_build", "meta", kind="correctness", cost="light")
+def health_names_build(ctx):
+    """GET /health (no key) names the build the answering process runs: `version` is the same
+    stamp GET / reports as sourceVersion, and `commit` is the sha inside a git:<sha> stamp (null
+    for a boot:<ts> one). status, ts and the 200 the deploy gates read stay as they were. Behind a
+    load balancer the two reads can land on nodes mid-roll, so a mismatch is re-read three times."""
+    seen = []
+    for _ in range(3):
+        code, _, body = _http(ctx, "GET", "/health", key=False, timeout=30)
+        b = _json(body)
+        if code != 200 or not isinstance(b, dict) or b.get("status") != "ok" or not b.get("ts"):
+            raise Fail(f"GET /health -> HTTP {code}: {_text(body, 200)} (wanted 200 with status=ok and ts)")
+        _no_secret(body, "GET /health")
+        version, commit = b.get("version"), b.get("commit")
+        if not isinstance(version, str) or not version:
+            raise Fail(f"GET /health names no build: version={version!r} (wanted the git:<sha> stamp GET / reports)")
+        m = re.fullmatch(r"git:([0-9a-f]{7,40})(?:-dirty)?", version)
+        if commit != (m.group(1) if m else None):
+            raise Fail(f"GET /health commit {commit!r} does not match its version {version!r}")
+        sv = _source_version(ctx)
+        seen.append((version, sv))
+        if version == sv:
+            ctx.metric("health_version", version)
+            return
+        time.sleep(2)
+    raise Fail(f"GET /health version and GET / sourceVersion disagree on every read: {seen}")
+
+
 @check("meta.health_deep_db_writable", "meta")
 def health_deep(ctx):
     """GET /health/deep (no key): 200 status=ok exactly when the DB accepts WRITES (not a standby

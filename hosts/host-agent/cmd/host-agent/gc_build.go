@@ -317,7 +317,9 @@ func releaseAllBuildSlots() {
 }
 
 // podmanImagePrune prunes the rootful store and, with rootless builds on,
-// pt-builder's store, each either dangling-only or of every unused image.
+// pt-builder's store, each either dangling-only or of every unused image, and
+// the per-org build caches (reapBuildCaches: idle ones, or every one of a store
+// whose layer cache goes too). Builds use both, so both wait for every slot.
 func podmanImagePrune(rootfulAll, rootlessAll bool) {
 	if !tryAcquireAllBuildSlots() {
 		// A dangling-image prune would delete an in-flight build's newest
@@ -327,6 +329,7 @@ func podmanImagePrune(rootfulAll, rootlessAll bool) {
 		return
 	}
 	defer releaseAllBuildSlots()
+	reapBuildCaches(time.Now(), rootfulAll, rootlessAll)
 	if rootfulAll {
 		reapStaleRootfulBuildContainers()
 	}

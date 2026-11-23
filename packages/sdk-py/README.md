@@ -174,6 +174,140 @@ for ev in sbx.files.watch("/workspace", max_seconds=60):
 Not wrapped yet: interactive terminal (WebSocket), cross-host `migrate` (admin-only),
 API-key management, audit-log queries, billing.
 
+## OpenAI Agents SDK
+
+`platinum.openai_agents` is a sandbox provider for the OpenAI Agents SDK
+(`openai-agents` 0.25.x, Python 3.10+). `SandboxAgent`s then run their shell,
+file and patch tools in a Platinum microVM:
+
+```bash
+pip install 'platinum-sdk[openai-agents]'
+```
+
+```python
+from agents import RunConfig, Runner
+from agents.sandbox import SandboxAgent, SandboxRunConfig
+from platinum.openai_agents import PlatinumSandboxClient, PlatinumSandboxClientOptions
+
+client = PlatinumSandboxClient()   # PT_TOKEN / PT_API_URL
+agent = SandboxAgent(name="dev", instructions="Work in the sandbox.")
+result = await Runner.run(agent, "Write hello.py and run it.", run_config=RunConfig(
+    sandbox=SandboxRunConfig(client=client, options=PlatinumSandboxClientOptions(cpu=2, ram_mb=2048)),
+))
+```
+
+Supported: exec (timeouts above 80 s, and no timeout, run as managed processes),
+file read/write, tar `persist_workspace`/`hydrate_workspace`, PTY sessions
+(`exec_command` + `write_stdin`), exposed ports (preview URLs), and `resume`
+of a stopped sandbox (`pause_on_exit=True` stops instead of deleting, keeping
+memory and processes). Not supported: cloud bucket mounts, and native snapshot
+persistence. `import platinum` does not import `openai-agents`.
+
+## LangChain Deep Agents
+
+`platinum.deepagents` is a sandbox backend for LangChain Deep Agents
+(`deepagents` 0.7.x, Python 3.11+). The agent's `execute`, `ls`, `read_file`,
+`write_file`, `edit_file`, `glob` and `grep` tools then run in a Platinum microVM:
+
+```bash
+pip install 'platinum-sdk[deepagents]'
+```
+
+```python
+from deepagents import create_deep_agent
+from platinum.deepagents import PlatinumSandbox
+
+with PlatinumSandbox.create(cpu=2, ram_mb=2048) as backend:   # PT_TOKEN / PT_API_URL; deleted on exit
+    agent = create_deep_agent(model=model, backend=backend)
+    agent.invoke({"messages": [{"role": "user", "content": "Write hello.py and run it."}]})
+```
+
+`PlatinumSandbox(sandbox=sbx)` wraps a `Sandbox` you already have, and
+`PlatinumSandbox.connect(sandbox_id)` attaches to one by id; neither deletes it
+(`backend.delete_sandbox()` does). Commands run with `bash -c` in the template's
+working directory (`workdir=` sets another). Without a timeout a command may run
+`timeout` seconds (default 30 minutes); a timeout up to 80 s is one exec request,
+a longer one or `timeout=0` runs as a managed process. A timed-out command
+returns exit code 124 with the output it printed. Output is stdout then stderr,
+cut at `max_output_bytes` (default 1 MiB). Deep Agents' own file operations
+always take the one-request path and are not cut. `upload_files`/`download_files`
+use the filesystem API and move large files in parts. A stopped sandbox is
+started again on the next call. `import platinum` does not import `deepagents`.
+
+## Pydantic AI
+
+`platinum.pydantic_ai` is a workspace for Pydantic AI (`pydantic-ai` 2.71 or later 2.x,
+Python 3.11+): `PlatinumSandbox` is a capability that supplies a Platinum
+sandbox as the run's workspace, and `PlatinumSandboxBackend` implements the
+`WorkspaceBackend` protocol (`SupportsCommands`, `SupportsFilesystem`,
+`SupportsRealpath`). Tools that use `ctx.workspace`, such as the Pydantic AI
+Harness's `Coder`, `Shell` and `FileSystem`, then run in a Platinum microVM:
+
+```bash
+pip install 'platinum-sdk[pydantic-ai]' pydantic-ai-harness
+```
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness.coder import Coder
+from platinum.pydantic_ai import PlatinumSandbox
+
+sandbox = PlatinumSandbox(cpu=2, ram_mb=2048)   # PT_TOKEN / PT_API_URL
+agent = Agent("anthropic:claude-sonnet-5-5", capabilities=[sandbox, Coder()])
+result = await agent.run("Write hello.py and run it.")
+await sandbox.destroy(result.workspace.ref)     # Pydantic AI never deletes a workspace
+```
+
+The sandbox (`pydantic-ai-<random>`, `pt-base` unless `template=`) is created
+on the run's first workspace operation. A later run with the message history,
+or `workspace=result.workspace.ref`, attaches to it, starting it if it was
+stopped; a deleted one raises `WorkspaceUnavailableError`. Commands start in
+`working_dir` (`/workspace`, created on first use) with stdin at EOF; a
+timeout up to 80 s is one exec request, a longer one or none a managed
+process, and a cancelled command is stopped. A timeout raises
+`WorkspaceTimeoutError` with the output so far. File operations use the
+filesystem API and raise the builtin file errors; large files move in parts.
+`env=` is set on the sandbox; for API keys use `create_options={"secrets":
+[...]}`, which the sandbox spends without holding them. The SDK is asyncio
+only, so the backend refuses Trio. `import platinum` does not import
+`pydantic_ai`.
+
+## Google ADK
+
+`platinum.adk` gives a Google Agent Development Kit agent (`google-adk` 2.14 or
+later 2.x, Python 3.11+) tools that run in a Platinum microVM. `PlatinumPlugin`
+is an ADK plugin, shaped like the Daytona plugin: `get_tools()` returns
+`execute_command_in_platinum`, `execute_code_in_platinum` (Python),
+`write_file_to_platinum`, `read_file_from_platinum`, `list_files_in_platinum`
+and `delete_platinum_sandbox`, all on one sandbox:
+
+```bash
+pip install 'platinum-sdk[adk]'
+```
+
+```python
+from google.adk.agents import Agent
+from google.adk.apps import App
+from platinum.adk import PlatinumPlugin
+
+plugin = PlatinumPlugin(cpu=2, ram_mb=2048)     # PT_TOKEN / PT_API_URL
+root_agent = Agent(model="gemini-flash-latest", name="sandbox_agent",
+                   instruction="Run code in the Platinum sandbox.", tools=plugin.get_tools())
+app = App(name="sandbox_app", root_agent=root_agent, plugins=[plugin])  # closing the runner deletes the sandbox
+```
+
+The sandbox (`adk-<random>`, `pt-base` unless `template=`) is created on the
+first tool call, or attached with `sandbox_id=` (started if it is stopped, and
+left running on close). Without `plugins=[plugin]`, `await plugin.close()`
+deletes it. Commands run under bash in `working_dir` (`/workspace`, created on
+first use); a timeout up to 80 s is one exec request, a longer one (the tools'
+default is 300 s) or none a managed process. A timeout reports `timed_out`, exit
+code 124 and the output so far. Tool failures go back to the model as
+`{"status": "error", ...}`. `PlatinumEnvironment` implements ADK's
+`BaseEnvironment`, so `EnvironmentToolset(environment=PlatinumEnvironment())`
+runs ADK's own `Execute`, `ReadFile`, `EditFile` and `WriteFile` in a sandbox.
+`import platinum` does not import `google.adk`.
+
 ## Limits worth knowing
 
 - **One `files.write` body is at most 128 MiB less 4 KiB** (134,213,632 bytes). A larger
@@ -182,8 +316,8 @@ API-key management, audit-log queries, billing.
   directly inside the sandbox (`exec` with `wget`).
 - **`exec`/`run_code` are buffered**, not streaming — output arrives after the command
   exits (default timeout 30 s via `timeout_ms`). `run_code` source is capped at 1 MiB.
-- **Template names and minimums are per-deployment.** `pt-base` (busybox — no
-  git/pip/node/`httpd` inside; `nc`/`wget` available) exists on default installs; hosted
+- **Template names and minimums are per-deployment.** `pt-base` (Debian with Python 3.12, pip, bash
+  and apt-get; no git, node, curl, wget or nc until you `apt-get install` them) exists on default installs; hosted
   deployments may only offer other templates with higher cpu/ram minimums. Call
   `templates.list()` first; a below-minimum create fails with a clear 400.
 - **Background processes are reaped when their `exec` call returns.** Use
@@ -201,6 +335,11 @@ byte-exact stdout/stderr and exit-code oracles, with bounded connections and
 teardown. This proves SDK transport parity, not guest execution or live-fleet
 behavior. The live e2e is opt-in:
 `PT_E2E=1 PT_API_URL=… PT_TOKEN=… pytest test_e2e.py`.
+`tests/test_openai_agents.py` runs only when `openai-agents` is installed
+(`pip install -e '.[test,openai-agents]'`) and is skipped otherwise;
+`tests/test_deepagents.py` likewise needs the `deepagents` extra,
+`tests/test_pydantic_ai.py` the `pydantic-ai` extra, and `tests/test_adk.py`
+the `adk` extra.
 
 ## Examples
 

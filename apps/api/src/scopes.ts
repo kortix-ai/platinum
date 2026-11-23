@@ -250,6 +250,9 @@ export function requiredScope(method: string, path: string): { resource: Resourc
       && (method === 'POST' || method === 'DELETE')) {
     return { resource, action: 'use' };
   }
+  // An S3 credential acts as the key that asks for it, with that key's scopes:
+  // a read key may ask for its own (read-only) one.
+  if (resource === 'volumes' && method === 'POST' && path === '/v1/volumes/s3-credentials') return { resource, action: 'read' };
   const action: ScopeAction = method === 'GET' || method === 'HEAD' ? 'read' : 'write';
   return { resource, action };
 }

@@ -108,8 +108,8 @@ Behavior agents get for free:
 - 429/402 errors explicitly say **do not retry** and point at
   `sandbox_list` + `sandbox_delete` to free capacity.
 - Background processes are reaped when a command returns — daemonize with `setsid`.
-- The default `pt-base` template is busybox-based; pick a python/node template via
-  `template_list` for `run_code`.
+- The default `pt-base` template is Debian with Python 3.12, pip and bash (no git, node, curl or wget until `apt-get install`);
+  `run_code` runs python, bash and sh there. Install node with `apt-get` or pick a template via `template_list`.
 
 ## Env-configured use (npx / raw bun)
 

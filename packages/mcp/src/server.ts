@@ -518,8 +518,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'Every result names the sandbox it ran on. Background processes are killed when the command '
       + 'returns — daemonize with setsid if something must keep running. On timeout you get PARTIAL '
       + 'output back. stdout and stderr share one ~50 KB output budget, with the cut clearly marked. '
-      + 'The default pt-base template is busybox-based (sh, nc, wget — no python/git); '
-      + 'use template_list + sandbox_create for richer images.',
+      + 'The default pt-base template is Debian with Python 3.12, pip and bash (no git, node, curl or wget: '
+      + 'apt-get installs them), or use template_list + sandbox_create for richer images.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_command result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       command: z.string().min(1).max(262_144).describe('Shell command line, run via sh -c (max 256 KiB — for a bigger script, write it with fs_write and run `sh /path`).'),
@@ -551,8 +551,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       'Run a code snippet in a Platinum sandbox (python | node | bash | sh). Same sandbox handling '
       + 'as run_command: sandbox_id optional (reuse-or-create the ephemeral default, auto-resume when '
       + 'stopped), capped + signposted output, partial output on timeout. The interpreter must exist '
-      + 'in the guest image — the default pt-base template is busybox-based (sh only); pick a '
-      + 'python/node template via template_list + sandbox_create for those languages.',
+      + 'in the guest image — the default pt-base template has python, bash and sh (no node); '
+      + 'install node with apt-get or pick a template via template_list + sandbox_create.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_code result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       code: z.string().min(1).max(1_048_576).describe('Source code, up to 1 MiB.'),
@@ -1919,17 +1919,21 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canVolumeRegister('manage')) server.registerTool('volume_create', {
     title: 'Create volume',
-    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. ' + VOLUME_SYNC_NOTE,
+    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. A volume is sharedfs unless type is block: '
+      + 'a sharedfs volume is one live file system every mount reads and writes at once, with no commits; a block volume gives each mount '
+      + 'its own copy, shared by commits, with history, tags and fork. sync_mode applies to block volumes only. ' + VOLUME_SYNC_NOTE,
     inputSchema: {
       name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
-      sync_mode: z.enum(['drive', 'git']).optional().describe('drive (default): mounts sync on their own. git: mounts change only on commit and pull.'),
+      type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs (default): one live file system, no commits. block: a copy per mount, shared by commits.'),
+      sync_mode: z.enum(['drive', 'git']).optional().describe('Block volumes only. drive (default): mounts sync on their own. git: mounts change only on commit and pull. Ignored where one sync mode is on for the organization (the volume is drive).'),
     },
-    outputSchema: { id: z.string(), name: z.string(), sync_mode: z.string() },
+    outputSchema: { id: z.string(), name: z.string(), type: z.string(), sync_mode: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, sync_mode }) => {
+  }, async ({ name, type, sync_mode }) => {
     try {
-      const v = await client.volumes.create(name, sync_mode ? { syncMode: sync_mode } : undefined);
-      return { content: [text(`created volume ${v.name} (${v.id}, ${v.syncMode} mode)`)], structuredContent: { id: v.id, name: v.name, sync_mode: v.syncMode } };
+      const v = await client.volumes.create(name, { ...(type ? { type } : {}), ...(sync_mode ? { syncMode: sync_mode } : {}) });
+      const how = v.type === 'block' ? `block, ${v.syncMode} mode` : v.type;
+      return { content: [text(`created volume ${v.name} (${v.id}, ${how})`)], structuredContent: { id: v.id, name: v.name, type: v.type, sync_mode: v.syncMode } };
     } catch (e) { return errResult(e); }
   });
 

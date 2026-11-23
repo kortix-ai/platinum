@@ -1,0 +1,147 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-controller",
+  "pr": 3436,
+  "commit": "367d7708e2946b3e6d0a91dbc1a87cbfa8c341a6",
+  "claim": "A queued runner job now gets one runner VM from the controller, or, when its label cannot run here, one recorded refusal with the reason (0 before, 1 per job after).",
+  "metrics": [
+    {
+      "name": "spawn refusals recorded within 20 s for one job queued on a label whose runner template is not built",
+      "unit": "refusals",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "python3 deliver.py $CP_URL $WEBHOOK_SECRET $DELIVERY_ID $JOB_ID queued (signed workflow_job for an enabled repository of org_evidence_wh), wait 20 s, then psql -c \"select job_id, reason from runner_spawn_failures where org_id = 'org_evidence_wh'\" against localhost:3254 built from 7335b81b8b78 (0 rows, 0 runner_vms) and localhost:3253 built from this commit (one row per queued job, 9201 and 9202: 'no Ubuntu 24.04 runner template is built on this deployment: the job stays queued')"
+    },
+    {
+      "name": "runner VMs started per queued job in the integration test (the sandbox API and GitHub faked)",
+      "unit": "VMs per job",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit4 bun test src/runners/controller.int.test.ts: 'a queued job gets exactly one VM, which its job binds and its completion removes', 8/8 in 3 consecutive runs on a fresh database"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: a runner taken by a job of a repository the org does not serve is bound to it, and the waiting job gets another",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit4 bun test src/runners/controller.int.test.ts (Postgres 16, bun 1.3.14, GitHub and the sandbox API faked): 8/8",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the ranOnOurRunner admission removed from webhooks.ts, the switched-off repository's job that ran on the org's VM was ignored and the VM never bound to it (7 pass, 1 fail)"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.controller_refusals",
+      "kind": "giga",
+      "command": "the check function driven against a local control plane with a session cookie (python3 -I run_check2.py verify/giga http://localhost:3253 runners_controller_refusals $SESSION_COOKIE), 65 s after a signed queued job on a label whose runner template is not built",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane built from 7335b81b8b78 (no controller), same database and job: 1 queued job(s) on a label this org cannot run have no recorded refusal: [9303]"
+    },
+    {
+      "id": "apps/api/src/runners/vm.test.ts, runnersWebhook.int.test.ts, runnersHistory.int.test.ts, runners.int.test.ts, ownership.test.ts, labels.test.ts, config.secretRedaction.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test on each file, one file per process: 3/3, 10/10, 5/5, 5/5, 5/5, 4/4, 6/6",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: a runner VM asks for runners.host_pool first, with the general fleet behind it, only when the org is granted the pool; an org's maxRunners limit replaces the default cap",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_ctl_fc699eec bun test src/runners/controller.int.test.ts (Postgres 16.11, bun 1.3.14, GitHub and the sandbox API faked): 10/10 in 3 consecutive runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with controller.ts passing no pool to sandboxSpec and ORG_MAX_RUNNERS as the cap: 8 pass, 2 fail (the create carried no pool for the granted org; maxRunners 3 still started 5 VMs)"
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: every finished pass records passed_at in region_state, and a failed one its error, bounded",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_ctl_hb7e21 bun test src/runners/controller.int.test.ts (Postgres 16.11, bun 1.3.14): 11/11 in 3 consecutive runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the two heartbeat writes in drive() disabled: 10 pass, 1 fail (no region_state row for runners.controller)"
+    },
+    {
+      "id": "apps/api/scripts/alert-cron.test.ts: runner controller alert",
+      "kind": "unit",
+      "command": "cd apps/api && bun test scripts/alert-cron.test.ts: 175/175; src/alert-cron-queries.int.test.ts 50/50 and src/alert-cron.regional.int.test.ts 5/5 on the same database",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: sticky disk lease, refused-disk retry, fork dropped on a failed spawn, debug hold",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_ctl_sd41c9 bun test src/runners/controller.int.test.ts (Postgres 16.11, bun 1.3.14; GitHub, the sandbox API and the volume layer faked): 15/15 in 3 consecutive runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with controller.ts as before this commit (no lease, no settle, no hold): 11 pass, 4 fail, the four new tests"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "b9885a0ea934e8f354e3d5d015b12e4f8be04af2",
+      "result": "pass",
+      "detail": "no migration in this PR (0192 is #3446's); typecheck exit 0; migration index lint clean over 271 files at the time; the test files above pass",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit4 bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "b9885a0ea934e8f354e3d5d015b12e4f8be04af2",
+      "result": "pass",
+      "detail": "rebased onto main 3cc6169e8 with the stack below (migrations now 0191 and 0192, none in this PR): migrate applied 184 entries on a fresh database, typecheck exit 0, migration lint clean over 272 files, every runner test file passes incl. controller.int 8/8 and vm.test 3/3",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_mig3 bun run db:migrate && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "b9885a0ea934e8f354e3d5d015b12e4f8be04af2",
+      "result": "pass",
+      "detail": "rebased onto the re-measured read side (#3446, migrations 0193 and 0194): fresh database migrated through 0194, assert-journal-applied clean, re-migrate no-op, db:gen no changes, migration lint clean (276); typecheck exit 0; controller.int 8/8, vm 3/3, runnersWebhook.int 10/10, runnersHistory.int 5/5, runners.int 5/5, each file in its own process",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3436 bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "b9885a0ea934e8f354e3d5d015b12e4f8be04af2",
+      "result": "pass",
+      "detail": "rebased onto main after #3433, #3434 and #3446 merged (migrations 0194 and 0195): fresh database migrated 187 entries, assert-journal-applied clean, re-migrate no-op, db:gen no changes, migration lint clean (278); typecheck exit 0; controller.int 8/8, vm 3/3, runnersWebhook.int 10/10, runnersHistory.int 5/5",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3436b bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "b38175493df17610ed1d89435a90e3a626f614ce",
+      "result": "pass",
+      "detail": "rebased onto main b4947b3e5 (no migration here). Runner creates carry pool=fast, pool_fallback=any only for a granted org (unset: 0/1, set without grant: 0/1 and 0 spawn failures, granted: 1/1). maxRunners 3 caps 5 queued jobs at 3 VMs; default 20 starts the other 2. typecheck exit 0; controller.int 10/10 x3, vm 3/3, runners.int 5/5, runnersHistory.int 7/7, runnersWebhook.int 10/10, config tests 36/36",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_ctl_fc699eec bun src/db/migrate.ts && psql -f each migrations/*.sql && bunx tsc --noEmit -p . && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "66180d8b1c3133059ff428feeae08fac126331b7",
+      "result": "pass",
+      "detail": "heartbeat: region_state runners.controller gets passed_at on each finished pass and error_at/error (500 chars max) when one org's part fails; a later clean pass keeps the error. The probe query read 900 s for a passed_at set 15 min back, and runner_controller_stale fires past 600 s. No migration. typecheck exit 0; controller.int 11/11 x3, runner and config tests unchanged",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_ctl_hb7e21 bunx tsc --noEmit -p . && bun test per file, and the runnerControllerAgeSec query run by psql against a row set 15 minutes back"
+    },
+    {
+      "kind": "ci",
+      "commit": "367d7708e2946b3e6d0a91dbc1a87cbfa8c341a6",
+      "result": "pass",
+      "detail": "rebased onto main 2c763682c (#3687; no migration here). Sticky repo: create mounts the fork at /mnt/sticky, runner registered at the repo in an org, a successful job promotes it (generation 1). Refused disk: 2 creates, the VM idle, 0 spawn failures. Debug hold 10: failed job's VM kept to completed_at+10m, released then reaped. Runner, sticky, alert-cron and config tests all pass",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_ctl_sd41c9 bun src/db/migrate.ts && psql -f each migrations/*.sql && bunx tsc --noEmit -p . && bun test per file"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real job run end to end on a live host with a real runner GitHub App",
+      "why": "no runner template under the expected names exists and no runner App is configured; the live-rig test is planned as its own step and was not run"
+    },
+    {
+      "what": "delivery of the just-in-time config into the guest and GitHub's organisation runner listing",
+      "why": "both need a booted runner image and a real App; covered only with the sandbox API and GitHub faked"
+    }
+  ],
+  "rollback": "git revert of the PR; it adds no migration. The controller loop stops with the revert; live runner sandboxes carry auto_delete_days 1 as a backstop",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3436"
+  ]
+}

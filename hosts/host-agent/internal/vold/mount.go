@@ -223,10 +223,13 @@ type Mount struct {
 	// commits nothing more.
 	gone atomic.Bool
 	// baseMu orders base.bin writes; baseGen names the newest one wanted.
-	baseMu   sync.Mutex
-	baseGen  atomic.Int64
-	baseWG   sync.WaitGroup
-	freezeMu sync.Mutex // one guest freeze sequence at a time
+	baseMu  sync.Mutex
+	baseGen atomic.Int64
+	// baseOnDisk is the map base.bin holds, when this process wrote it
+	// (under baseMu): the next write rewrites only the leaves it changed.
+	baseOnDisk *ImageMap
+	baseWG     sync.WaitGroup
+	freezeMu   sync.Mutex // one guest freeze sequence at a time
 	// thawUnconfirmed: a thaw that ended a freeze timed out, and may still
 	// be queued in the guest (see freezeGuest). Guarded by freezeMu.
 	thawUnconfirmed bool
@@ -388,6 +391,11 @@ type Mount struct {
 	// to index (treeTooLarge). Commits back off to every 15 minutes; a close
 	// keeps the changes and the retries go on (stranded).
 	tooLarge atomic.Bool
+	// diskFull: the last commit could not open the next epoch because the
+	// host disk can not hold its files with the reserve left over
+	// (ErrHostDiskFull). Reported degraded (HostDiskFullCode); commits back
+	// off to every diskFullBackoffMax, each refused before it allocates.
+	diskFull atomic.Bool
 	// otherImage: a try refused to write over a commit recorded with
 	// another image; alerted once per mount, not on every retry.
 	otherImage atomic.Bool
@@ -1190,6 +1198,11 @@ func (m *Mount) punch(u0, u1 int64) error {
 	}
 	unlock := m.lockBlocks(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
 	defer unlock()
+	// What reads as zeros below is asked of the base map: its segments
+	// must be loaded (one that cannot be fetched fails the discard).
+	if err := ls.base.Ready(m.d.ctx, u0/unitsPerBlock, (u1-1)/unitsPerBlock+1); err != nil {
+		return err
+	}
 	// Units that already read as zeros are left alone: zeroing them changes
 	// nothing, and marking them would make the next commit compose, hash
 	// and record each of their blocks as the hole it already was. A guest's
@@ -1480,18 +1493,24 @@ func (r *readahead) unschedule(blk, from int64) {
 
 func (m *Mount) noteBaseRead(blk int64) {
 	ls := m.ls.Load()
-	nb := int64(len(ls.base.Blocks))
+	nb := ls.base.NBlocks()
 	from, to, _ := m.ra.note(blk, nb)
+	if from <= to && !ls.base.loadedRange(from, to+1) {
+		// Read-ahead into map segments not loaded yet waits for them
+		// (the base fills in the background): it never fetches one.
+		m.ra.unschedule(blk, from)
+		return
+	}
 	if from <= to {
 		if bb := m.d.batcher(m.policy().Format, false); bb != nil {
-			if done := m.d.prefetchBatch(bb, m.org(), ls.base.Blocks[from:to+1]); done < int(to-from+1) {
+			if done := m.d.prefetchBatch(bb, m.org(), ls.base.Range(from, to+1)); done < int(to-from+1) {
 				m.ra.unschedule(blk, from+int64(done))
 			}
 			return
 		}
 	}
 	for b := from; b <= to; b++ {
-		sha := ls.base.Blocks[b]
+		sha := ls.base.At(b)
 		if sha.IsZero() {
 			continue
 		}

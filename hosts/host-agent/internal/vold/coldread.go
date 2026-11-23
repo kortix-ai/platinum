@@ -51,6 +51,7 @@ const (
 // everything it references alive for minutes.
 type coldWindow struct {
 	over atomic.Bool
+	win  time.Duration // coldReadWindow when the window opened
 
 	mu        sync.Mutex
 	reads     uint64
@@ -79,7 +80,8 @@ func (m *Mount) coldStart() time.Time {
 
 // open starts the window's clock.
 func (c *coldWindow) open(key string, root bool) {
-	time.AfterFunc(coldReadWindow, func() {
+	c.win = coldReadWindow
+	time.AfterFunc(c.win, func() {
 		c.over.Store(true)
 		time.AfterFunc(coldReadSettle, func() {
 			log.Printf("[vold] %s cold_read root=%t %s", key, root, c.line())
@@ -133,7 +135,7 @@ func (c *coldWindow) line() string {
 	}
 	ms := func(us int64) float64 { return float64(us) / 1000 }
 	return fmt.Sprintf("window_s=%d reads=%d wait_ms=%d p50_ms=%.1f p95_ms=%.1f max_ms=%.1f l2=%d s3=%d hist=%s",
-		int(coldReadWindow.Seconds()), c.reads, c.sum.Milliseconds(), ms(c.quantile(0.50)), ms(c.quantile(0.95)),
+		int(c.win.Seconds()), c.reads, c.sum.Milliseconds(), ms(c.quantile(0.50)), ms(c.quantile(0.95)),
 		ms(c.peak.Microseconds()), c.l2, c.s3, hist.String())
 }
 

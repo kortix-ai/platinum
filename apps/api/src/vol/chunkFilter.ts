@@ -51,6 +51,10 @@
 // with every release: before snapshots each start read it twice (2026-11-03,
 // ~510k pages, 64-109 s a pass), while statements beside it timed out.
 //
+// The table holds a sample of an org's chunks (vol/chunks.ts catalogKeep:
+// ~1 row per 64 chunks, plus one per pack), so ~80 M entries are ~150 TB of
+// unique data at 32 KiB a chunk; one row per chunk outgrew them at ~2.4 TB.
+//
 // Memory is bounded in bytes, not entries, and a large org is never dropped
 // for its size. The filters were exact sets of 40-bit prefixes, 4 bytes an
 // entry under a 16 M entry bound, and an org past it alone had no filter:

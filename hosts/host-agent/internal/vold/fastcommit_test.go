@@ -256,7 +256,7 @@ func TestInlineCommitMetadataRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load the unflushed image through the control plane: %v", err)
 	}
-	if img.Blocks[3] != m.ls.Load().base.Blocks[3] || img.Blocks[3].IsZero() {
+	if img.At(3) != m.ls.Load().base.At(3) || img.At(3).IsZero() {
 		t.Fatal("the image rebuilt from the control plane is not the committed one")
 	}
 
@@ -394,14 +394,14 @@ func TestStaleBaseIsRebuilt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fmt.Sprint(got.Blocks) != fmt.Sprint(want.Blocks) {
+	if fmt.Sprint(got.Range(0, got.NBlocks())) != fmt.Sprint(want.Range(0, want.NBlocks())) {
 		t.Fatal("the rebuilt base is not the committed image")
 	}
 	if tag, _ := os.ReadFile(filepath.Join(m.dir, "base.tag")); string(tag) != st.BaseRef.ImageSha {
 		t.Fatalf("base.tag after the rebuild: %q", tag)
 	}
 	// A current tag reads base.bin as is.
-	if got, err := m.d.loadBase(m.dir, st); err != nil || fmt.Sprint(got.Blocks) != fmt.Sprint(want.Blocks) {
+	if got, err := m.d.loadBase(m.dir, st); err != nil || fmt.Sprint(got.Range(0, got.NBlocks())) != fmt.Sprint(want.Range(0, want.NBlocks())) {
 		t.Fatalf("reload: %v", err)
 	}
 }
@@ -563,7 +563,7 @@ func TestWriteBehindFuzz(t *testing.T) {
 			}
 			// Rebuilt from the object store alone, as another host would.
 			base := m.ls.Load().base
-			for blk, sha := range base.Blocks {
+			for blk, sha := range base.Range(0, base.NBlocks()) {
 				want := model[int64(blk)*BlockSize : int64(blk+1)*BlockSize]
 				if sha.IsZero() {
 					if !isZero(want) {
@@ -614,7 +614,7 @@ func commitOldestWB(t *testing.T, m *Mount) int {
 	n := 0
 	for _, blk := range e.bm.dirtyBlocks() {
 		if sha, ok := m.wbReuse(context.Background(), e, base, blk, buf); ok {
-			next.Blocks[blk] = sha
+			next.Set(blk, sha)
 			n++
 			continue
 		}
@@ -622,7 +622,7 @@ func commitOldestWB(t *testing.T, m *Mount) int {
 		if err != nil {
 			t.Fatalf("commit block %d: %v", blk, err)
 		}
-		next.Blocks[blk] = sha
+		next.Set(blk, sha)
 	}
 	m.mergeDown(e, next)
 	m.wbForget(e.id)

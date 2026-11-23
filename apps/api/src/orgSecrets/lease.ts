@@ -26,7 +26,7 @@
 // walks every denial path and asserts they are indistinguishable.
 
 import { canonicalAllow, canonicalHeaders } from './crypto';
-import type { SecretOnEcho } from './crypto';
+import type { SecretMode, SecretOnEcho } from './crypto';
 
 /** The ONLY reason string a denied item ever carries. See header. */
 export const LEASE_DENY_REASON = 'not-entitled';
@@ -104,6 +104,22 @@ type HostCapabilityRow = { secretPolicyV: number | null };
 // selecting a v1 host would accept the sandbox and then refuse to arm it.
 export const SECRETS_WIRE_VERSION = 2;
 
+/**
+ * The delivery version a host must advertise to carry a PLACEHOLDER-mode
+ * binding (org_secrets.mode = 'placeholder').
+ *
+ * v3 hosts understand a policy rule's `substitute` header names and the lease's
+ * per-binding `mode`, and resolve a placeholder the guest wrote
+ * (egresssecrets.go, substituteGuestRequest). A v2 binary drops a
+ * substitute-only rule and then rejects the policy's proxy flag — the whole
+ * policy, so every later start of the sandbox fails — which is why this is a
+ * floor of its own rather than a bump of SECRETS_WIRE_VERSION: header-mode
+ * sandboxes keep placing on every v2+ host while the fleet rolls, and only the
+ * new mode waits for it. Mirrors `secretsWireVersion` in secretlease.go, which
+ * TestWireVersionMatchesTheControlPlane pins.
+ */
+export const SECRETS_PLACEHOLDER_WIRE_VERSION = 3;
+
 /** The one code every "this host cannot carry a credential" refusal answers. */
 export const SECRETS_UNSUPPORTED_HOST = 'secrets_unsupported_host';
 
@@ -153,6 +169,20 @@ export function hostSupportsSecrets(host: HostCapabilityRow | null | undefined):
   return hostSecretsWireV(host) >= SECRETS_WIRE_VERSION;
 }
 
+/** The delivery version a sandbox's bindings need from its host: 0 with none,
+ *  the placeholder floor if any binding is placeholder mode, else the header
+ *  floor. One function so every placement path (create, start, resume, move,
+ *  bind) asks the same question. */
+export function requiredSecretsWireV(modes: readonly (SecretMode | null | undefined)[]): number {
+  if (modes.length === 0) return 0;
+  return modes.some((m) => m === 'placeholder') ? SECRETS_PLACEHOLDER_WIRE_VERSION : SECRETS_WIRE_VERSION;
+}
+
+/** May a sandbox whose bindings need `required` live on this host? */
+export function hostCarriesSecretsAt(host: HostCapabilityRow | null | undefined, required: number): boolean {
+  return required <= 0 || hostSecretsWireV(host) >= required;
+}
+
 export type SandboxRow = {
   id: string;
   hostId: string | null;
@@ -179,6 +209,8 @@ export type SecretRow = {
   allow: string[];
   headers: string[];
   onEcho: SecretOnEcho;
+  /** Absent reads as 'header' (a row fetched by a caller that predates it). */
+  mode?: SecretMode;
   deletedAt: Date | null;
 };
 
@@ -195,6 +227,8 @@ type LeasePayload = {
     allow: string[];
     headers: string[];
     onEcho: SecretOnEcho;
+    /** Sent only for placeholder mode; a host reads its absence as 'header'. */
+    mode?: SecretMode;
     value: string;
   }>;
 };
@@ -454,6 +488,9 @@ export function planLease(input: PlanInput): PlannedItem[] {
         allow: canonicalAllow(s.allow),
         headers: canonicalHeaders(s.headers),
         onEcho: s.onEcho,
+        // Omitted for header mode so a header-mode payload stays byte-identical
+        // to what every host has always parsed.
+        ...(s.mode === 'placeholder' ? { mode: 'placeholder' as const } : {}),
         value,
       });
     }

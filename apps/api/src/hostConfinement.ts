@@ -103,6 +103,9 @@ const ALLOWED: Route[] = [
   // direct tcp exposures of the sandboxes placed on it and reports their
   // activity. Pinned to the caller's own id by hostSelfGuard.
   'POST /internal/hosts/:hostId/tcp-bindings',
+  // The host's runner cache (apps/runner-cache): which runner VM is at a guest
+  // address on this host. Pinned to the caller's own id by hostSelfGuard.
+  'POST /internal/hosts/:hostId/runner-cache/binding',
   // CAS garbage collection: the fleet-wide live chunk-manifest set.
   'POST /internal/gc/chunk-manifests',
   // Volumes v1 (vold and the volume gateway). Each handler additionally pins
@@ -136,6 +139,9 @@ const ALLOWED: Route[] = [
   // chunks in, and where it stored them.
   'POST /internal/hosts/:hostId/vol/chunks/claim',
   'POST /internal/hosts/:hostId/vol/chunks/stored',
+  // Shared volumes (vol/sharedfsAccess.ts): the per-volume credentials this
+  // host's clients present to metad. Pinned to the caller by hostSelfGuard.
+  'POST /internal/hosts/:hostId/vol/sharedfs/credentials',
 ].map((spec) => {
   const [method, path] = spec.split(' ');
   return { method, segments: path.split('/').filter(Boolean) };

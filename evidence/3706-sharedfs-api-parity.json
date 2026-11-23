@@ -1,0 +1,95 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sharedfs-api-parity",
+ "pr": 3706,
+ "commit": "1e2c827050d100bcf9825536e41258e1f00a6903",
+ "claim": "Shared-volume commits list real sizes (a sync commit: 0 B before, 14,200,028 B after); GET volume names its head commit; a write's commit_id reads and restores.",
+ "metrics": [
+  {
+   "name": "logical_bytes of a sync (checkpoint) commit in GET /v1/volumes/:v/commits",
+   "unit": "bytes",
+   "before": 0,
+   "after": 14200028,
+   "n": 2,
+   "where": "dev",
+   "window": "2026-11-23T01:20:00Z/2026-11-23T01:23:00Z",
+   "source": "rig3585 CP :3592 + allen-metal metad; checkpoint-style snapshot at the head (sync-agenta1before-1 on the main build recorded no files/bytes; sync-agenta1after-1 on this build recorded files 8 bytes 14200028); the list now shows both at 14200028 / 8"
+  },
+  {
+   "name": "GET /v1/volumes/:id head_commit_id set on a shared volume with commits",
+   "unit": "volumes",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "dev",
+   "source": "rig3585 volume parity-agent-a1: head_commit_id null before; 000000003ba6702c0000 (the newest commit, last_commit_at 2026-11-23T01:22:38.675Z) after"
+  },
+  {
+   "name": "single-path restore of a 14 MB file through the CP",
+   "unit": "s",
+   "before": 0.73,
+   "after": 0.69,
+   "n": 4,
+   "where": "dev",
+   "source": "rig3585 POST /v1/volumes/parity-agent-a1/restore {to, path} timed by curl from the Mac over the ssh tunnel; file API alone on allen-metal: 0.007-0.013 s"
+  },
+  {
+   "name": "old-version read of a 14 MB file at the file API, chunks evicted to S3",
+   "unit": "s",
+   "before": 0.142,
+   "after": 0.23,
+   "n": 2,
+   "where": "dev",
+   "source": "curl on allen-metal to 127.0.0.1:7602/read?at=STAMP; warm 0.018-0.028 s, current version 0.017-0.035 s; the 11-20 s seen tonight is the client link (14 MB over the Mac link 16-28 s for old and current alike)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/sharedfs/internal/metad/snapcounters_test.go::TestSnapshotAtCarriesCounters",
+   "kind": "unit",
+   "command": "cd hosts/sharedfs && go test -race ./internal/metad/ -run TestSnapshotAtCarriesCounters",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the checkpoint snapshot named at the head records files 0 bytes 0"
+  },
+  {
+   "id": "apps/api/src/vol/sharedfsHistory.int.test.ts::a shared volume answers sizes, head commit and commit ids as a block volume does",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://.../pt_scratch bun test src/vol/sharedfsHistory.int.test.ts (real metad built from hosts/sharedfs)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "PUT with path=stems/a.wav answers 400 path must be absolute; commit_id null; head_commit_id null"
+  },
+  {
+   "id": "apps/api/src/vol/sharedfsParity.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && PT_SKIP_INT_TESTS=1 bun test src/vol/sharedfsParity.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "normalizeFilesPath, sfsSizeAt and sfsHeadCommit do not exist"
+  },
+  {
+   "id": "verify/giga/checks_deep_volumes.py::volume.deep.persists_stop_start_delete_subdir",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --check volume.deep.persists_stop_start_delete_subdir (volume writes through stop and start on the lane)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "1e2c827050d100bcf9825536e41258e1f00a6903",
+   "result": "pass",
+   "detail": "rig3585 through the real API: commits list 8 of 8 non-zero sizes, head_commit_id set, PUT commit_id read back with at= (sha match) and restored (sha match) in 0.95 s",
+   "source": "scratchpad verify.sh against CP :3592 run from this branch, metad on allen-metal on this build, 2026-11-23T01:22Z"
+  }
+ ],
+ "rollback": "Revert the two commits; the metad change only adds counters to new snapshots' meta, and the CP falls back to a listing for commits without them.",
+ "not_measured": [
+  {
+   "what": "prod scenario re-run",
+   "why": "not deployed; measured on the rig only (no prod access by rule)"
+  }
+ ]
+}

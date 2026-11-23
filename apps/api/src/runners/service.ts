@@ -16,18 +16,23 @@ import type { DbTx } from '../db/global';
 import { orgSpecLimits } from '../config';
 import type { AuthCtx } from '../auth';
 import { GitHubError } from '../github/client';
-import { runnerInstallations, runnerJobs, runnerRepos, runnerRuns, runnerSpawnFailures, runnerVms } from './schema';
-import { CANONICAL_LABELS, catalogEntry, parseLabel } from './labels';
+import {
+  runnerAbuseFlags, runnerInstallations, runnerJobs, runnerRepos, runnerRuns, runnerSpawnFailures, runnerStickyLeases, runnerVms,
+} from './schema';
+import { CANONICAL_LABELS, billingNote, catalogEntry, parseLabel } from './labels';
+import { quotedPrices } from '../billingFinalize';
 import { readyRunnerTemplates } from './image';
 import { labelUsage, repoActivity } from './insights';
 import { LIVE_STATES, isPendingId } from './vm';
+import { renameTestHistory } from './tests/history';
 import {
   administeredRepoIds, forgetRunnerToken, getInstallation, installationRepos, runnerAppOAuth, runnerAppSlug,
   userCanAccessInstallation, userTokenForCode, type GhInstallation, type GhRepo,
 } from './github';
 
 export class RunnerError extends Error {
-  constructor(public status: number, public code: string, message: string) { super(message); }
+  /** `extra`: more fields for the error body (a migration refusal's settings_url). */
+  constructor(public status: number, public code: string, message: string, public extra?: Record<string, unknown>) { super(message); }
 }
 
 export const STATE_TTL_MS = 30 * 60_000;
@@ -43,12 +48,14 @@ export function canManageRunners(auth: AuthCtx): boolean {
 /** Every label with its machine, price and availability, and the org's jobs on it over 7 days. */
 export async function labelCatalog(auth: AuthCtx) {
   const limits = orgSpecLimits(auth.orgId);
+  const prices = quotedPrices();
   const [ready, used] = await Promise.all([readyRunnerTemplates(), labelUsage(auth.orgId)]);
   return {
     labels: CANONICAL_LABELS.map((name) => {
       const l = parseLabel(name)!, u = used.get(name);
-      return { ...catalogEntry(l, limits, ready.has(l.image)), jobs_7d: u?.jobs ?? 0, queue_p50_ms: u?.queueP50Ms ?? null };
+      return { ...catalogEntry(l, limits, prices, ready.has(l.image)), jobs_7d: u?.jobs ?? 0, queue_p50_ms: u?.queueP50Ms ?? null };
     }),
+    billing_note: billingNote(prices.storage > 0),
   };
 }
 
@@ -65,6 +72,7 @@ function vmView(v: typeof runnerVms.$inferSelect) {
     state: v.state, job_id: v.jobId, reason: v.reason, spawn_why: v.spawnWhy,
     decided_at: iso(v.decidedAt), created_at: v.createdAt.toISOString(), create_requested_at: iso(v.createRequestedAt),
     running_at: iso(v.runningAt), ready_at: iso(v.readyAt), busy_at: iso(v.busyAt), finished_at: iso(v.finishedAt),
+    held_at: iso(v.heldAt), hold_until: iso(v.holdUntil),
   };
 }
 
@@ -277,8 +285,10 @@ const CHUNK = 500;
  * spawn failures, a suspension's saved list), so a rename keeps the row's
  * switch and history. A row already under the new name belongs to no
  * repository GitHub still calls that (a name names one repository at a
- * time): it is absorbed, its history merging into the renamed one. Rows go
- * through a placeholder name first so repositories can swap names.
+ * time). When it has another repository's id it is parked (parkRepo) with its
+ * history, which never merges into the renamed one; without an id it is
+ * absorbed, its history merging. Rows go through a placeholder name first so
+ * repositories can swap names. History moved takes the repository's id.
  */
 export async function carryRenames(ex: Ex, orgId: string, repos: Pick<GhRepo, 'id' | 'full_name'>[]): Promise<void> {
   const to = new Map<number, string>();
@@ -287,35 +297,88 @@ export async function carryRenames(ex: Ex, orgId: string, repos: Pick<GhRepo, 'i
   const rows = await ex.select({ fullName: runnerRepos.fullName, repoId: runnerRepos.repoId, installationId: runnerRepos.installationId })
     .from(runnerRepos).where(and(eq(runnerRepos.orgId, orgId), inArray(runnerRepos.repoId, [...to.keys()]))).for('update');
   const moving: { id: number; from: string; to: string }[] = [];
-  const stale: { from: string; to: string }[] = [];
+  const stale: { from: string; to: string; id: number }[] = [];
   for (const [id, name] of to) {
     const mine = rows.filter((r) => r.repoId === id);
     if (!mine.length) continue;
     // The row to keep: one already under the name, else a granted one.
     const keep = mine.find((r) => r.fullName === name) ?? mine.find((r) => r.installationId !== null) ?? mine[0]!;
     if (keep.fullName !== name) moving.push({ id, from: keep.fullName, to: name });
-    for (const r of mine) if (r !== keep) stale.push({ from: r.fullName, to: name });
+    for (const r of mine) if (r !== keep) stale.push({ from: r.fullName, to: name, id });
   }
   if (!moving.length && !stale.length) return;
   const placeholder = (id: number) => `#${id}`;            // no GitHub name has a '#'
-  for (const m of moving) await renameRepoEverywhere(ex, orgId, m.from, placeholder(m.id));
-  for (const s of stale) await absorbRepo(ex, orgId, s.from, s.to);
+  for (const m of moving) await renameRepoEverywhere(ex, orgId, m.from, placeholder(m.id), { id: m.id });
+  for (const s of stale) await absorbRepo(ex, orgId, s.from, s.to, s.id);
   for (const m of moving) {
-    await absorbRepo(ex, orgId, m.to, null);
+    if (!await parkIfAnother(ex, orgId, m.to, m.id)) await absorbRepo(ex, orgId, m.to, null);
     await renameRepoEverywhere(ex, orgId, placeholder(m.id), m.to);
   }
 }
 
-/** Every row naming repository `from` (and the row itself) now names `to`. */
-async function renameRepoEverywhere(ex: Ex, orgId: string, from: string, to: string): Promise<void> {
-  await ex.update(runnerRepos).set({ fullName: to }).where(and(eq(runnerRepos.orgId, orgId), eq(runnerRepos.fullName, from)));
-  await renameHistory(ex, orgId, from, to);
+/**
+ * The row at `name` belongs to another repository than `id` (it carries
+ * another id): it is parked, so `name` is free for `id`, and nothing of it
+ * becomes `id`'s. True when it was.
+ */
+async function parkIfAnother(ex: Ex, orgId: string, name: string, id: number): Promise<boolean> {
+  const [at] = await ex.select({ repoId: runnerRepos.repoId }).from(runnerRepos)
+    .where(and(eq(runnerRepos.orgId, orgId), eq(runnerRepos.fullName, name))).limit(1);
+  if (!at || at.repoId === null || at.repoId === id) return false;
+  await parkRepo(ex, orgId, name, at.repoId, id);
+  return true;
 }
 
-async function renameHistory(ex: Ex, orgId: string, from: string, to: string): Promise<void> {
-  for (const t of [runnerJobs, runnerRuns, runnerVms, runnerSpawnFailures]) {
-    await ex.update(t).set({ repo: to }).where(and(eq(t.orgId, orgId), eq(t.repo, from)));
+/** The name a repository's row is parked under when another repository takes its name: no GitHub name has a '~'. */
+export const parkedName = (name: string, repoId: number) => `${name}~${repoId}`;
+
+/**
+ * Park repository `repoId`'s row at `name`, with its history, as
+ * `name~<repoId>`: GitHub now gives `name` to another repository (`keep`,
+ * whose own rows under the name stay). The parked row keeps its switch and
+ * installation; GitHub's next report of `repoId` under any name renames it
+ * there by id (carryRenames).
+ */
+async function parkRepo(ex: Ex, orgId: string, name: string, repoId: number, keep: number): Promise<void> {
+  const to = parkedName(name, repoId);
+  const [taken] = await ex.select({ n: runnerRepos.fullName }).from(runnerRepos)
+    .where(and(eq(runnerRepos.orgId, orgId), eq(runnerRepos.fullName, to))).limit(1);
+  if (taken) await ex.delete(runnerRepos).where(and(eq(runnerRepos.orgId, orgId), eq(runnerRepos.fullName, name)));
+  else await ex.update(runnerRepos).set({ fullName: to }).where(and(eq(runnerRepos.orgId, orgId), eq(runnerRepos.fullName, name)));
+  await renameHistory(ex, orgId, name, to, { id: repoId, keep });
+  console.warn(`[runners] ${orgId}: ${name} is repository ${keep} on GitHub now; repository ${repoId}'s row there is parked as ${to}`);
+}
+
+type Move = { id?: number | null; keep?: number };
+
+/** Every row naming repository `from` (and the row itself) now names `to`. */
+async function renameRepoEverywhere(ex: Ex, orgId: string, from: string, to: string, m: Move = {}): Promise<void> {
+  await ex.update(runnerRepos).set({ fullName: to }).where(and(eq(runnerRepos.orgId, orgId), eq(runnerRepos.fullName, from)));
+  await renameHistory(ex, orgId, from, to, m);
+}
+
+/**
+ * Rows naming `from` now name `to`. `id`: the repository they are, filled in
+ * where a row has none. `keep`: rows already recorded for that repository
+ * are another repository's and stay.
+ */
+async function renameHistory(ex: Ex, orgId: string, from: string, to: string, m: Move = {}): Promise<void> {
+  const fill = m.id != null ? sql`COALESCE(repo_id, ${m.id})` : sql`repo_id`;
+  for (const t of [runnerJobs, runnerRuns, runnerVms, runnerSpawnFailures, runnerStickyLeases, runnerAbuseFlags]) {
+    await ex.update(t).set({ repo: to, repoId: fill }).where(and(eq(t.orgId, orgId), eq(t.repo, from),
+      m.keep != null ? sql`${t.repoId} IS DISTINCT FROM ${m.keep}` : undefined));
   }
+  // A disk is unique by (org, name, key) and by (org, id, key): one that would
+  // collide stays where it is (the repository's disk is found by id).
+  await ex.execute(sql`
+    UPDATE runner_sticky_disks d SET repo = ${to},
+      repo_id = CASE WHEN d.repo_id IS NULL AND ${m.id ?? null}::bigint IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM runner_sticky_disks o WHERE o.org_id = d.org_id AND o.repo_id = ${m.id ?? null}::bigint AND o.key = d.key)
+        THEN ${m.id ?? null}::bigint ELSE d.repo_id END
+    WHERE d.org_id = ${orgId} AND d.repo = ${from}
+      ${m.keep != null ? sql`AND d.repo_id IS DISTINCT FROM ${m.keep}` : sql``}
+      AND NOT EXISTS (SELECT 1 FROM runner_sticky_disks o WHERE o.org_id = d.org_id AND o.repo = ${to} AND o.key = d.key)`);
+  await renameTestHistory(ex, orgId, from, to);
   await ex.update(runnerInstallations)
     .set({ suspendedRepos: sql`array_replace(${runnerInstallations.suspendedRepos}, ${from}, ${to})` })
     .where(and(eq(runnerInstallations.orgId, orgId), sql`${from} = ANY(${runnerInstallations.suspendedRepos})`));
@@ -326,14 +389,14 @@ async function renameHistory(ex: Ex, orgId: string, from: string, to: string): P
  * under `name`, for the repository about to take that name). A suspension
  * forgets it, so unsuspending never switches on the repository taking its name.
  */
-async function absorbRepo(ex: Ex, orgId: string, name: string, into: string | null): Promise<void> {
+async function absorbRepo(ex: Ex, orgId: string, name: string, into: string | null, id?: number): Promise<void> {
   const gone = await ex.delete(runnerRepos).where(and(eq(runnerRepos.orgId, orgId), eq(runnerRepos.fullName, name)))
     .returning({ fullName: runnerRepos.fullName });
   if (!gone.length) return;
   await ex.update(runnerInstallations)
     .set({ suspendedRepos: sql`array_remove(${runnerInstallations.suspendedRepos}, ${name})` })
     .where(and(eq(runnerInstallations.orgId, orgId), sql`${name} = ANY(${runnerInstallations.suspendedRepos})`));
-  if (into) await renameHistory(ex, orgId, name, into);
+  if (into) await renameHistory(ex, orgId, name, into, { id });
 }
 
 /**
@@ -354,6 +417,19 @@ async function applyGrant(orgId: string, g: Grant, granted: GhRepo[]): Promise<n
 /** The installation grants these repositories (applyGrant's rule for each); `enabled` is what a new one starts as. */
 async function grantRepos(ex: Ex, orgId: string, g: Grant, repos: GhRepo[], enabled = true): Promise<void> {
   await carryRenames(ex, orgId, repos);
+  // A row at a granted name that carries another repository's id is that
+  // repository's (deleted, or renamed while this side was not told): parked,
+  // never overwritten with the new id, so its history, disk and switch stay its own.
+  const ids = new Map(repos.filter((r) => typeof r.id === 'number').map((r) => [r.full_name, r.id]));
+  for (let i = 0; i < repos.length; i += CHUNK) {
+    const names = repos.slice(i, i + CHUNK).map((r) => r.full_name);
+    const taken = await ex.select({ fullName: runnerRepos.fullName, repoId: runnerRepos.repoId }).from(runnerRepos)
+      .where(and(eq(runnerRepos.orgId, orgId), inArray(runnerRepos.fullName, names), isNotNull(runnerRepos.repoId)));
+    for (const t of taken) {
+      const id = ids.get(t.fullName);
+      if (id !== undefined && t.repoId !== id) await parkRepo(ex, orgId, t.fullName, t.repoId!, id);
+    }
+  }
   const now = new Date();
   for (let i = 0; i < repos.length; i += CHUNK) {
     await ex.insert(runnerRepos).values(repos.slice(i, i + CHUNK).map((r) => ({
@@ -367,7 +443,8 @@ async function grantRepos(ex: Ex, orgId: string, g: Grant, repos: GhRepo[], enab
         installationId: sql`excluded.installation_id`,
         private: sql`excluded.private`,
         ownerType: sql`excluded.owner_type`,
-        repoId: sql`COALESCE(excluded.repo_id, ${runnerRepos.repoId})`,
+        // A row's id is never replaced by name (parkIfAnother moved any other repository's row away).
+        repoId: sql`COALESCE(${runnerRepos.repoId}, excluded.repo_id)`,
         ownerId: sql`COALESCE(excluded.owner_id, ${runnerRepos.ownerId})`,
         defaultBranch: sql`COALESCE(excluded.default_branch, ${runnerRepos.defaultBranch})`,
       },
@@ -396,6 +473,7 @@ function repoView(r: typeof runnerRepos.$inferSelect) {
   return {
     full_name: r.fullName, repo_id: r.repoId, private: r.private, default_branch: r.defaultBranch,
     installation_id: r.installationId, enabled: r.enabled, added_at: r.addedAt.toISOString(),
+    sticky_disk: r.stickyDisk, debug_hold_minutes: r.debugHoldMinutes,
   };
 }
 
@@ -436,8 +514,37 @@ export async function syncRepos(auth: AuthCtx) {
   return { ...(await listRepos(auth)), errors };
 }
 
-export async function setRepoEnabled(auth: AuthCtx, fullName: string, enabled: boolean) {
+/**
+ * Every org's linked, unsuspended installations re-read from GitHub and
+ * applied, as syncRepos does for one org: the backstop for deliveries that
+ * never came (a repository granted, removed or renamed while the webhook was
+ * down). One installation GitHub will not answer for is reported and left as
+ * it was. Region leader, every RECONCILE_MS (maintenance.ts).
+ */
+export async function reconcileInstallations(): Promise<{ installations: number; errors: { installation_id: number; error: string }[] }> {
+  const insts = await db.select().from(runnerInstallations).where(isNull(runnerInstallations.suspendedAt));
+  const errors: { installation_id: number; error: string }[] = [];
+  let n = 0;
+  for (const i of insts) {
+    let granted: GhRepo[];
+    try { granted = await installationRepos(i.installationId); }
+    catch (e) {
+      if (!(e instanceof GitHubError)) throw e;
+      errors.push({ installation_id: i.installationId, error: e.message });
+      continue;
+    }
+    await applyGrant(i.orgId, { installationId: i.installationId, accountType: i.accountType, accountId: i.accountId }, granted);
+    n++;
+  }
+  return { installations: n, errors };
+}
+
+/** A repository's runner settings; any left out stay as they are. */
+export type RepoSettings = { enabled?: boolean; stickyDisk?: boolean; debugHoldMinutes?: number };
+
+export async function updateRepo(auth: AuthCtx, fullName: string, set: RepoSettings) {
   if (!canManageRunners(auth)) throw forbidden();
+  const enabled = set.enabled === true;
   const [r] = await db.select({ repo: runnerRepos, suspendedAt: runnerInstallations.suspendedAt }).from(runnerRepos)
     .leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
     .where(and(eq(runnerRepos.orgId, auth.orgId), sql`lower(${runnerRepos.fullName}) = lower(${fullName})`)).limit(1);
@@ -446,7 +553,11 @@ export async function setRepoEnabled(auth: AuthCtx, fullName: string, enabled: b
     throw new RunnerError(409, 'repo_not_granted', `${r.repo.fullName} is not in a linked installation of the runner GitHub App: grant it on GitHub, then sync`);
   }
   if (enabled && r.suspendedAt) throw new RunnerError(409, 'installation_suspended', 'the installation granting this repository is suspended on GitHub');
-  const [row] = await db.update(runnerRepos).set({ enabled })
+  const [row] = await db.update(runnerRepos).set({
+    ...(set.enabled !== undefined ? { enabled: set.enabled } : {}),
+    ...(set.stickyDisk !== undefined ? { stickyDisk: set.stickyDisk } : {}),
+    ...(set.debugHoldMinutes !== undefined ? { debugHoldMinutes: set.debugHoldMinutes } : {}),
+  })
     .where(and(eq(runnerRepos.orgId, auth.orgId), eq(runnerRepos.fullName, r.repo.fullName))).returning();
   return repoView(row!);
 }
@@ -564,6 +675,30 @@ export async function repoRenamed(tx: DbTx, i: LinkedInstallation, repo: GhRepo,
   }
   await grantRepos(tx, i.orgId, grantOf(i), [repo], !i.suspendedAt);
   return row.fullName;
+}
+
+/**
+ * The installation's account renamed on GitHub (installation_target.renamed):
+ * the installation takes the new login, and the repositories it grants under
+ * the old owner take the new one, with everything that names them
+ * (carryRenames). The controller registers an organization's runners under
+ * the login, so it follows at once. Returns the repositories renamed.
+ */
+export async function accountRenamed(tx: DbTx, i: LinkedInstallation, login: string, from: string | null): Promise<number> {
+  const old = (from || i.accountLogin).toLowerCase();
+  await tx.update(runnerInstallations).set({ accountLogin: login }).where(eq(runnerInstallations.installationId, i.installationId));
+  if (old === login.toLowerCase()) return 0;
+  const rows = await tx.select({ fullName: runnerRepos.fullName, repoId: runnerRepos.repoId }).from(runnerRepos)
+    .where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.installationId, i.installationId),
+      sql`lower(split_part(${runnerRepos.fullName}, '/', 1)) = ${old}`)).for('update');
+  const renamed = (name: string) => `${login}/${name.slice(name.indexOf('/') + 1)}`;
+  await carryRenames(tx, i.orgId, rows.filter((r) => r.repoId !== null).map((r) => ({ id: r.repoId!, full_name: renamed(r.fullName) })));
+  for (const r of rows.filter((x) => x.repoId === null)) {
+    const [taken] = await tx.select({ n: runnerRepos.fullName }).from(runnerRepos)
+      .where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.fullName, renamed(r.fullName)))).limit(1);
+    if (!taken) await renameRepoEverywhere(tx, i.orgId, r.fullName, renamed(r.fullName));
+  }
+  return rows.length;
 }
 
 /** Deleted on GitHub: the installation no longer grants it. */

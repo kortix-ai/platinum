@@ -191,21 +191,6 @@ func TestSyncTimeoutFailsDriveSyncWithoutAFreeze(t *testing.T) {
 	}
 }
 
-// A replica's freeze is the host's FIFREEZE: hostFreezer bounds it and thaws
-// a late one itself, and a FITHAW behind a stuck FIFREEZE never returns. No
-// thaw follows a failed replica freeze.
-func TestReplicaFailedFreezeIsNotThawed(t *testing.T) {
-	m := newTestMount(t, 4*BlockSize)
-	m.st.SandboxID = ReplicaOwnerPrefix + "node"
-	g := &lateGuest{fakeGuest: fakeGuest{caps: []string{GuestCap}}, lateFreezes: 1}
-	if err := m.freezeGuest(context.Background(), g, CommitFreezeHold); err == nil {
-		t.Fatal("want the freeze's error")
-	}
-	if g.thaws != 0 {
-		t.Fatalf("thaws=%d, want none for a replica", g.thaws)
-	}
-}
-
 // A thaw after a timed-out freeze that does not answer either may still be
 // queued in the guest, where it would end the next freeze mid-switch. The
 // next freeze is only sent once a thaw has answered; until then none is.

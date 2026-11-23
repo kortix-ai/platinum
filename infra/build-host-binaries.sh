@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the host binaries (host-agent, cache-agent, invm-agent, pt-ka, pt-volfs) for linux/amd64 via
+# Build the host binaries (host-agent, cache-agent, invm-agent, pt-ka, pt-sharedfs, pt-volfs) for linux/amd64 via
 # docker, statically linked (CGO disabled), with the host-agent stamped with the
 # git version so `hosts.agent_version` reports a real sha (not "dev") and CP↔host
 # drift is visible. Output → dist/.
@@ -57,6 +57,9 @@ docker run --rm \
     cd /src/hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=${VERSION}" -o /out/cache-agent ./cmd/cache-agent
     cd /src/hosts/invm-agent && go build -buildvcs=false -ldflags="-s -w" -o /out/invm-agent ./cmd/invm-agent
     cd /src/hosts/pt-ka && go build -buildvcs=false -ldflags="-s -w" -o /out/pt-ka .
+    # pt-sharedfs: the shared-volume client (host-agent supervises one per volume,
+    # PT_SHAREDFS_BIN) and the metadata service (pt-sharedfs metad).
+    cd /src/hosts/sharedfs && go build -buildvcs=false -ldflags="-s -w -X main.version=${VERSION}" -o /out/pt-sharedfs ./cmd/sharedfs
   '
 
 # pt-volfs: the volume helper (userspace ext4 through libext2fs), C, linked
@@ -72,10 +75,10 @@ docker run --rm --platform linux/amd64 \
     cp /src/main.c /src/Makefile /tmp/ && cd /tmp && make -s OUT=/out/pt-volfs
   '
 
-for binary in host-agent cache-agent invm-agent pt-ka pt-volfs; do
+for binary in host-agent cache-agent invm-agent pt-ka pt-sharedfs pt-volfs; do
   test -s "$BUILD_OUT/$binary"
   mv "$BUILD_OUT/$binary" "dist/$binary"
 done
 
 sz() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1"; }
-echo "✓ host-agent ($(sz dist/host-agent) bytes), cache-agent ($(sz dist/cache-agent) bytes), invm-agent ($(sz dist/invm-agent) bytes), pt-ka ($(sz dist/pt-ka) bytes), pt-volfs ($(sz dist/pt-volfs) bytes)"
+echo "✓ host-agent ($(sz dist/host-agent) bytes), cache-agent ($(sz dist/cache-agent) bytes), invm-agent ($(sz dist/invm-agent) bytes), pt-ka ($(sz dist/pt-ka) bytes), pt-sharedfs ($(sz dist/pt-sharedfs) bytes), pt-volfs ($(sz dist/pt-volfs) bytes)"

@@ -20,6 +20,28 @@ package main
 // substitution and no query substitution, so there is no way for it to
 // relocate the credential to somewhere it can read back.
 //
+// ── The second model: placeholder mode ──────────────────────────────────────
+// A binding whose Mode is "placeholder" is the one exception to "the guest holds
+// nothing": the guest holds the PLACEHOLDER (the CP writes it into the
+// sandbox's env, e.g. OPENAI_API_KEY=pt_secret_9K3…), never the credential. An
+// unmodified client then builds its own request around it,
+//
+//	Authorization: Bearer pt_secret_9K3…       (OpenAI SDK, gh, curl -H)
+//	x-api-key: pt_secret_9K3…                  (Anthropic SDK)
+//	Authorization: Basic base64(x:pt_secret_…) (git clone https://x:$TOKEN@…)
+//
+// and substituteGuestRequest swaps the placeholder in place. What the guest now
+// chooses — and the transform model did not let it — is WHETHER a request
+// carries the credential and what bytes surround it inside the header. What it
+// still does not choose is WHERE: only the binding's own exact hosts, only the
+// header names the secret was created with (the rule's `substitute` list, the
+// lease's Headers), only on :443 with SNI pinned to Host, one occurrence per
+// binding per request. Body and query substitution do not exist, so the
+// credential cannot be relocated into a field the origin stores and serves
+// back. A placeholder this pass does not resolve is forwarded verbatim: it is a
+// capability only for its own sandbox's egress, so it is worth nothing to the
+// origin that receives it.
+//
 // ── The residual, stated plainly ────────────────────────────────────────────
 // The guest can still USE the credential in-band against any host on the
 // binding's allow-list. An allow-listed host the attacker controls — or one
@@ -43,6 +65,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -144,8 +167,46 @@ func policyCarriesPlaceholder(p *egresspolicy.Policy) bool {
 		return false
 	}
 	for _, r := range p.Rules {
+		// A substitution grant is a credential destination by construction:
+		// the CP emits one only for a placeholder-mode binding's exact hosts.
+		// It has to count here, because this flag is also what keeps the lease
+		// loop asking the CP for this sandbox (secretlease.go) — a
+		// placeholder-only sandbox that read false would never be armed at all.
+		if len(r.Substitute) > 0 {
+			return true
+		}
 		for _, v := range r.Headers {
 			if containsPlaceholderShape(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hostCarriesCredential is the STATIC "a credential may go out to this host on
+// this sandbox" bit for one destination: a transform rule that writes a
+// placeholder, or a substitution grant that lets the guest's own placeholder be
+// resolved. Both are properties of the applied policy, fixed before the guest
+// has a network, which is what the pre-arm reasoning on
+// proxyEntry.carriesPlaceholder rests on.
+func hostCarriesCredential(headers map[string]string, substitute []string) bool {
+	return len(substitute) > 0 || transformCarriesPlaceholder(headers)
+}
+
+// guestCarriesPlaceholder reports whether a request carries a placeholder-
+// SHAPED token in any header the policy lets the guest substitute into on this
+// host. Pure function of the request and the policy: it consults no lease and
+// no table, so a refusal keyed on it (the health gate) is not an existence
+// oracle for a live placeholder. The guest already knows the tokens in its own
+// env; what it must not learn is anything about another sandbox's.
+func guestCarriesPlaceholder(h http.Header, substitute []string) bool {
+	for _, name := range substitute {
+		for _, v := range h[textproto.CanonicalMIMEHeaderKey(name)] {
+			if containsPlaceholderShape(v) {
+				return true
+			}
+			if decoded, ok := basicCredentials(name, v); ok && containsPlaceholderShape(decoded) {
 				return true
 			}
 		}
@@ -255,6 +316,57 @@ type armedBinding struct {
 	allow       []string        // exact, normalized (no wildcards)
 	headers     map[string]bool // canonical MIME keys
 	blockOnEcho bool
+	// guestPlaced is placeholder mode: this binding resolves ONLY a placeholder
+	// the guest wrote (substituteGuestRequest), never one a transform rule
+	// wrote (substituteRequest), and the reverse for a header-mode binding.
+	// Keeping the two passes disjoint is what stops a policy edit from turning
+	// one mode into the other.
+	guestPlaced bool
+	// basicOK: this placeholder-mode binding may be resolved inside an
+	// `Authorization: Basic` value. Decided once, here, from the value's length
+	// (see maxBasicGuest): the re-encoded header must fit the scrubber's
+	// constant carry so its exact bytes can be redacted from an echo, and a
+	// static per-binding answer is not a per-request length oracle.
+	basicOK bool
+}
+
+// scrubExtra is an encoded form of a credential that THIS proxy wrote onto a
+// request — the base64 of a substituted Basic user-pass. The response scrubber
+// matches the raw value, which a verbatim echo of the Basic header does not
+// contain; adding the exact bytes written closes that gap. Bounded by
+// maxSecretValueLen like every scrub value, which maxBasicGuest guarantees.
+type scrubExtra struct {
+	b     []byte
+	block bool
+}
+
+// maxBasicScrubPerConn bounds how many encoded Basic credentials one connection
+// carries into its later exchanges. Each also scrubs its own exchange whatever
+// the count; the bound only stops a guest growing the per-request scan by
+// rotating Basic users on one keep-alive connection.
+const maxBasicScrubPerConn = 16
+
+// withExtra returns a copy of the set that also scrubs `extra`. The copy shares
+// the substitution table (read-only) and owns its value list.
+func (a *armedSet) withExtra(extra []scrubExtra) *armedSet {
+	if a == nil || len(extra) == 0 {
+		return a
+	}
+	c := *a
+	c.values = append([][]byte(nil), a.values...)
+	for _, e := range extra {
+		if len(c.values) >= 64 || len(e.b) == 0 || len(e.b) > maxSecretValueLen {
+			continue
+		}
+		if e.block {
+			c.blockMask |= 1 << uint(len(c.values))
+		}
+		c.values = append(c.values, e.b)
+		if len(e.b) > c.maxLen {
+			c.maxLen = len(e.b)
+		}
+	}
+	return &c
 }
 
 func (b *armedBinding) matches(normalizedHost string) bool {
@@ -328,6 +440,8 @@ func armedFor(sandboxID string) *armedSet {
 			value:       value,
 			blockOnEcho: v.OnEcho == "block",
 			headers:     make(map[string]bool, len(v.Headers)),
+			guestPlaced: v.Mode == secretModePlaceholder,
+			basicOK:     base64.StdEncoding.EncodedLen(maxBasicGuest-placeholderLen+len(value)) <= maxSecretValueLen,
 		}
 		for _, h := range v.Headers {
 			ab.headers[textproto.CanonicalMIMEHeaderKey(h)] = true
@@ -435,6 +549,12 @@ func secretsPolicySupportsArming(views []SecretBindingView, ent *proxyEntry) err
 		if len(headers) == 0 {
 			return errors.New("binding names no headers")
 		}
+		if v.Mode == secretModePlaceholder {
+			if err := placeholderBindingSupported(v, headers, pol); err != nil {
+				return err
+			}
+			continue
+		}
 		for _, raw := range v.Allow {
 			if strings.HasPrefix(strings.TrimSpace(raw), "*.") {
 				return fmt.Errorf("allow %q: wildcards are not accepted", raw)
@@ -482,6 +602,57 @@ func secretsPolicySupportsArming(views []SecretBindingView, ent *proxyEntry) err
 			if occurrences > occurrencesPerBinding {
 				return fmt.Errorf("allow %q: the transform rule carries this binding's placeholder %d times, but only %d occurrence(s) per request can be resolved",
 					host, occurrences, occurrencesPerBinding)
+			}
+		}
+	}
+	return nil
+}
+
+// placeholderBindingSupported is the arming condition for a placeholder-mode
+// binding, the counterpart of the transform checks above. For every host on the
+// binding's own allow-list the policy must:
+//
+//   - reach it;
+//   - grant substitution there, in an EXACT rule, for every header the binding
+//     names — that grant is what makes handleTLS terminate the host before the
+//     lease exists, so a binding armed without it would be spliced, its
+//     placeholder delivered bare and its responses unscrubbed;
+//   - not Set any of those headers in the same rule. ApplyTransform overwrites
+//     the guest's header, so a placeholder the guest put there could never be
+//     resolved, and the CP refuses that collision at bind time — reaching here
+//     with one is a bug to surface, not a state to smooth over;
+//   - not carry this binding's placeholder in any transform value. A
+//     placeholder-mode binding is resolved only where the guest wrote it, and a
+//     policy that also writes it would be asking for the other mode.
+func placeholderBindingSupported(v SecretBindingView, headers map[string]bool, pol *egresspolicy.Policy) error {
+	for _, r := range pol.Rules {
+		for _, val := range r.Headers {
+			if strings.Contains(val, v.Placeholder) {
+				return fmt.Errorf("rule %q writes a placeholder-mode binding's placeholder into a transform header", r.Host)
+			}
+		}
+	}
+	for _, raw := range v.Allow {
+		if strings.HasPrefix(strings.TrimSpace(raw), "*.") {
+			return fmt.Errorf("allow %q: wildcards are not accepted", raw)
+		}
+		host := egresspolicy.NormalizeHost(raw)
+		if !pol.HostReachable(host) {
+			return fmt.Errorf("allow %q is blocked by the sandbox's network policy", host)
+		}
+		granted := map[string]bool{}
+		for _, n := range pol.ExactSubstituteFor(host) {
+			granted[textproto.CanonicalMIMEHeaderKey(n)] = true
+		}
+		set := pol.ExactRuleFor(host)
+		for h := range headers {
+			if !granted[h] {
+				return fmt.Errorf("allow %q has no substitution grant for header %q, so TLS would not be terminated for it", host, strings.ToLower(h))
+			}
+			for name := range set {
+				if textproto.CanonicalMIMEHeaderKey(name) == h {
+					return fmt.Errorf("allow %q: a transform rule sets header %q, which would overwrite the guest's placeholder", host, strings.ToLower(h))
+				}
 			}
 		}
 	}
@@ -569,6 +740,8 @@ func (a *armedSet) substituteRequest(req *http.Request, applied map[string]strin
 			switch {
 			case b == nil:
 				return nil, false // not armed for THIS sandbox
+			case b.guestPlaced:
+				return nil, false // placeholder mode: resolved only where the guest wrote it
 			case !b.headers[name]:
 				return nil, false // not a header this binding may occupy
 			case !b.matches(h):
@@ -586,6 +759,181 @@ func (a *armedSet) substituteRequest(req *http.Request, applied map[string]strin
 		unresolved += skipped
 	}
 	return substituted, unresolved
+}
+
+// substituteGuestRequest is placeholder mode's request pass: it resolves
+// placeholders the GUEST wrote into req's headers and returns how many it
+// substituted. It never refuses anything — see "unresolved" below.
+//
+// The guards are substituteRequest's, for the same reasons: :443 only, a pinned
+// SNI equal to Host, and the binding's OWN allow-list rather than the sandbox's
+// domains. Then three of its own:
+//
+//   - only header names in `substitute`, the policy's grant for THIS host, AND
+//     named by the binding itself. The grant is the union over the sandbox's
+//     placeholder-mode bindings; the per-binding check stops binding A's
+//     placeholder riding in a header only binding B was created with.
+//   - never a header the transform rule `applied` just Set. That value is the
+//     control plane's, not the guest's, and it has had its own pass already. The
+//     CP and the arming check both refuse the collision, so this is the
+//     datapath's own statement of the same rule.
+//   - the per-request cap is per binding, as there. The two passes resolve
+//     disjoint sets of bindings (guestPlaced), so each keeps its own count and
+//     occurrencesPerBinding still bounds every binding once per request.
+//
+// ── unresolved, in this mode ────────────────────────────────────────────────
+// A placeholder this pass declines — another sandbox's, a random 36 bytes, one
+// of this sandbox's in a header or toward a host its binding does not allow, a
+// second occurrence — is forwarded VERBATIM and not counted. Under the
+// transform model a declined token is a CP bug and the request is refused; here
+// the guest chose the bytes, and a refusal would make the proxy's answer depend
+// on the table. Verbatim, the answer to every token that does not resolve is the
+// same, so it says nothing about which ones would. The token is useless to the
+// origin that receives it: it is a capability only on this sandbox's egress.
+//
+// `extra` carries the exact encoded Basic credentials it wrote, for the response
+// scrubber (scrubExtra).
+func (a *armedSet) substituteGuestRequest(req *http.Request, substitute []string, applied map[string]string,
+	host string, port int, pinnedHost string) (substituted int, extra []scrubExtra) {
+	if a == nil || port != 443 || pinnedHost == "" || len(substitute) == 0 {
+		return 0, nil
+	}
+	h := egresspolicy.NormalizeHost(host)
+	if h == "" || h != egresspolicy.NormalizeHost(pinnedHost) {
+		return 0, nil
+	}
+	set := make(map[string]bool, len(applied))
+	for raw := range applied {
+		set[textproto.CanonicalMIMEHeaderKey(raw)] = true
+	}
+	// Sorted, as in substituteRequest: when one placeholder appears in two
+	// granted headers, the header that wins the per-request cap is the same on
+	// every request rather than whatever Go's map order picked.
+	names := append([]string(nil), substitute...)
+	sort.Strings(names)
+	used := make(map[string]int, len(a.byPlaceholder))
+	for _, raw := range names {
+		name := textproto.CanonicalMIMEHeaderKey(raw)
+		if set[name] {
+			continue
+		}
+		eligible := func(ph string) *armedBinding {
+			b := a.byPlaceholder[ph]
+			switch {
+			case b == nil:
+				return nil // not armed for THIS sandbox
+			case !b.guestPlaced:
+				return nil // header mode: only a transform may place it
+			case !b.headers[name]:
+				return nil // not a header this binding may occupy
+			case !b.matches(h):
+				return nil // not on this binding's own allow-list
+			case used[ph] >= occurrencesPerBinding:
+				return nil // the per-request cap
+			}
+			return b
+		}
+		resolve := func(ph string) ([]byte, bool) {
+			b := eligible(ph)
+			if b == nil {
+				return nil, false
+			}
+			used[ph]++
+			return b.value, true
+		}
+		vals := req.Header[name]
+		for i, v := range vals {
+			if len(v) < placeholderLen {
+				// Too short to hold a placeholder, and too short to be the
+				// Basic form of one (whose encoding is longer still).
+				continue
+			}
+			if nv, n, _ := substitutePass(v, resolve); n > 0 {
+				vals[i] = nv
+				substituted += n
+				continue
+			}
+			// Inside a Basic value: ONE substitution per header, and only for a
+			// binding whose re-encoded result is guaranteed to fit the scrubber
+			// (basicOK). Both conditions are static, so neither is an oracle.
+			var hit *armedBinding
+			basicResolve := func(ph string) ([]byte, bool) {
+				b := eligible(ph)
+				if b == nil || !b.basicOK || hit != nil {
+					return nil, false
+				}
+				hit = b
+				used[ph]++
+				return b.value, true
+			}
+			if nv, token, n := substituteBasic(name, v, basicResolve); n > 0 {
+				vals[i] = nv
+				substituted += n
+				extra = append(extra, scrubExtra{b: []byte(token), block: hit.blockOnEcho})
+			}
+		}
+	}
+	return substituted, extra
+}
+
+// basicCredentials decodes the user-pass of an `Authorization: Basic …` value.
+// It is the one encoded form placeholder mode reads through, because it is the
+// one a credential takes on its way out of the most common clients without the
+// caller writing any code: git and curl turn https://user:$TOKEN@host/ into it,
+// and so does every HTTP library given a user and a password.
+//
+// Exactly RFC 7617's form — the scheme, case-insensitively, one or more spaces,
+// standard base64 with padding — and nothing more forgiving. A lenient decoder
+// would read bytes the origin's strict one does not, and the two disagreeing
+// about where a credential sits is exactly the shape of bug this file avoids.
+func basicCredentials(name, v string) (string, bool) {
+	if name != "Authorization" && textproto.CanonicalMIMEHeaderKey(name) != "Authorization" {
+		return "", false
+	}
+	const scheme = "basic "
+	if len(v) <= len(scheme) || !strings.EqualFold(v[:len(scheme)], scheme) {
+		return "", false
+	}
+	enc := strings.TrimLeft(v[len(scheme):], " ")
+	if enc == "" || len(enc) > base64.StdEncoding.EncodedLen(maxBasicGuest) {
+		return "", false
+	}
+	dec, err := base64.StdEncoding.Strict().DecodeString(enc)
+	if err != nil || !strings.Contains(string(dec), ":") {
+		return "", false
+	}
+	return string(dec), true
+}
+
+// maxBasicGuest bounds the user-pass, AS THE GUEST SENT IT, that
+// basicCredentials will decode: a 255-byte user, the separator, and one
+// placeholder. Real Basic users (git's `x-access-token`, `oauth2`, a login
+// name) are a few bytes; anything longer goes out verbatim.
+//
+// It is what makes the re-encoded result bounded by a property of the BINDING
+// alone: one substitution turns at most maxBasicGuest bytes into
+// maxBasicGuest - placeholderLen + len(value), so a binding whose value keeps
+// that within maxSecretValueLen once encoded (basicOK, ~2.8 KiB of value) can
+// always have its written bytes scrubbed. A larger value is simply not resolved
+// inside Basic — decided at arm time, never per request.
+const maxBasicGuest = 255 + 1 + placeholderLen
+
+// substituteBasic runs the substitution pass over the decoded user-pass of a
+// Basic Authorization value and re-encodes the result, returning the new header
+// value and the encoded credential token on its own (for the scrubber). The
+// value is rewritten only when something resolved; otherwise the guest's bytes
+// go out untouched, exactly as they arrived, including whatever spacing it used.
+func substituteBasic(name, v string, resolve func(string) ([]byte, bool)) (string, string, int) {
+	dec, ok := basicCredentials(name, v)
+	if !ok || len(dec) < placeholderLen || len(dec) > maxBasicGuest {
+		return v, "", 0
+	}
+	out, n, _ := substitutePass(dec, resolve)
+	if n == 0 {
+		return v, "", 0
+	}
+	token := base64.StdEncoding.EncodeToString([]byte(out))
+	return v[:len("Basic")] + " " + token, token, n
 }
 
 // substitutePass walks `in` exactly once, left to right, writing to a separate

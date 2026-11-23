@@ -153,6 +153,7 @@ import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
+import { sharedfsServed } from '../vol/sharedfs';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
@@ -162,8 +163,7 @@ import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, s
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
 import { requiredPrivateMount, terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
-import { platformOffShareColumns } from '../vol/nodeShare';
-import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, sandboxMountsFromEvent, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { settleBootImages, hostMeetsVol, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, sandboxMountsFromEvent, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -178,7 +178,8 @@ import {
 import { sandboxAgentRoute } from './sandboxAgent';
 import { SecretInputError } from './secrets';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
-import { hostSupportsSecrets, SECRETS_WIRE_VERSION } from '../orgSecrets/lease';
+import { hostCarriesSecretsAt, requiredSecretsWireV } from '../orgSecrets/lease';
+import { livePlaceholderBindings, placeholderEnvConflictMessage, withoutPlaceholderEnv } from '../orgSecrets/placeholderEnv';
 import { sandboxSecretBindings } from '../orgSecrets/schema';
 import {
   boundSecretHosts, deriveRules, secretTrustEnvConflicts,
@@ -1873,12 +1874,6 @@ async function startWhenRelocated(
     return;
   }
   console.warn(`[start] ${id}: re-placed on ${o.targetHostId} after a slow S3 stop-snap fetch — starting`);
-  // Node attachments follow onto the target's replica (P7, vol/nodeShareMove.ts).
-  const nsm = await import('../vol/nodeShareMove');
-  if ((await nsm.nodeAttachmentsOf(id)).length) {
-    const rh = await nsm.rehomeNodeAttachments(id, o.targetHostId).catch((e: any) => ({ error: String(e?.message ?? e) }));
-    console.log(`[start] ${id}: node attachments rehomed onto ${o.targetHostId}: ${JSON.stringify(rh)}`);
-  }
   const res = await asCaller(auth).request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
   if (res.status >= 400 && res.status !== 409) {
     console.warn(`[start-after-relocation] ${id}: /start answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
@@ -3235,10 +3230,23 @@ const GUEST_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  *  usually is (`no such file or directory`) instead of a bad-gateway. */
 function procError(
   c: any,
-  r: { ok?: boolean; error?: string },
+  r: { ok?: boolean; error?: string; written?: number },
   fallback: { status: 400 | 502; code: string } = { status: 502, code: 'guest_error' },
 ): Response {
   const msg = (r.error ?? 'the guest agent rejected the request').trim();
+  // stdin to a process that has exited: its end of the pipe is closed, so the
+  // guest's write fails with EPIPE (`write |1: broken pipe`). Before this
+  // mapping it fell through to the 502 below, and Cloudflare replaces an
+  // origin 502 with a plain-text "error code: 502", so the caller lost both
+  // the reason and the code (Dev, 2026-11-19). A stdin write the process is
+  // not reading times out in the guest: also the process's state, not a
+  // broken gateway. `written` says how much got in before either.
+  const written = typeof r.written === 'number' ? { written: r.written } : {};
+  if (msg.includes('broken pipe')) {
+    return err(c, 409, 'process_not_running',
+      `the process has exited, so nothing reads its stdin any more (${msg})`, written);
+  }
+  if (msg.includes('stdin write timed out')) return err(c, 409, 'stdin_not_read', msg, written);
   if (isUnknownOpError(r)) {
     return err(c, 409, 'managed_procs_unsupported',
       "this sandbox's in-VM agent predates managed processes, so /processes is not available on it — "
@@ -3448,7 +3456,7 @@ function assertAttachSetPlaceable(
     id: `sb_${String(i).padStart(26, '0')}`, secretId: r.secret.id,
     placeholder: placeholders[i], headerName: r.header,
   }));
-  const secrets = resolved.map((r) => ({ id: r.secret.id, allow: r.secret.allow, headers: r.secret.headers }));
+  const secrets = resolved.map((r) => ({ id: r.secret.id, allow: r.secret.allow, headers: r.secret.headers, mode: r.secret.mode }));
   const derived = { rules: deriveRules(bindings, secrets), bindings, secrets };
   withDerivedRules(policy, derived.rules, boundSecretHosts(derived));   // throws PolicyCapError
   const unplaced = unplacedBindings(derived);
@@ -3923,13 +3931,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const required = `volumes:${graded.some((m) => !m.readOnly) ? 'write' : 'read'}`;
         return c.json({ error: `mounting volumes needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
       }
-      // Only the mounts that will be disks count: share "node" ones do not.
-      // A node request that falls back to private is counted by insertMountRows.
-      const maxPrivate = volLimits(auth.orgId).volMaxMountsPerSandbox;
-      if (mountSpecs.filter((m) => m.share !== 'node').length > maxPrivate) {
-        const e = privateMountRefusal(maxPrivate);
-        return err(c, e.status, e.code, e.message, e.extra);
-      }
+      // The private cap is counted by insertMountRows, once each mount's share
+      // is decided: a shared volume is never a disk, whatever its spec says.
     }
 
     // Network policy: normalized here so an invalid one is a 400 with a human
@@ -4149,6 +4152,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // collision passes validation and then fails on the host.
         attachPlaceholders = attachSet.map(() => mintPlaceholder());
         assertAttachSetPlaceable(netPolicy, attachSet, attachPlaceholders);
+        // Placeholder-mode secrets reach the guest as env vars holding their
+        // placeholders, written into the same envVars every boot and exec path
+        // reads (orgSecrets/placeholderEnv.ts). Merged HERE, before the env is
+        // validated and copied into `body`, so the row, the create command's
+        // boot env and the restore path's /etc/pt-env all carry them. A key the
+        // caller also set is refused rather than silently overwritten.
+        const placeholderEnv: Record<string, string> = {};
+        attachSet.forEach((r, i) => { if (r.secret.mode === 'placeholder') placeholderEnv[r.alias] = attachPlaceholders[i]; });
+        for (const k of Object.keys(placeholderEnv)) {
+          if (Object.hasOwn(raw.envVars, k)) throw new SecretInputError(placeholderEnvConflictMessage(k), 'env_name_conflict', 409);
+        }
+        if (Object.keys(placeholderEnv).length) raw.envVars = { ...raw.envVars, ...placeholderEnv };
       } catch (e: any) {
         if (e instanceof SecretInputError) {
           return c.json({ error: e.message, code: e.code, ...(e.detail ?? {}) }, e.status);
@@ -4816,7 +4831,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     let heldMounts: HeldMount[] = [];
     // The mounts of the attempt that committed (writeCreateMounts may hold optional ones).
     let cm = null as CreateMounts | null;
-    let mountNeeds: { minVolV: number; volFingerprint: string | null; minVolChunkV?: number; preferHostIds?: string[] | null; preferYieldsAtRamLine?: boolean } = { minVolV: 0, volFingerprint: null };
+    let mountNeeds: { minVolV: number; volFingerprint: string | null; minVolChunkV?: number; minSharedfsV?: number; preferHostIds?: string[] | null; preferYieldsAtRamLine?: boolean } = { minVolV: 0, volFingerprint: null };
     // volumeAffinityHosts started beside the mounts' preparation (below).
     let earlyAffinity: { ids: string[]; hosts: ReturnType<typeof volumeAffinityHosts> } | null = null;
     if (mountSpecs.length) {
@@ -5038,7 +5053,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         && poolPref.templateId === tpl.id
         && poolPref.cpu === body.cpu && poolPref.ramMb === body.ram_mb && poolPref.diskGb === body.disk_gb
         ? poolPref.snapshotName : null;
-    const minSecretPolicyV = attachSet.length ? SECRETS_WIRE_VERSION : 0;
+    // A placeholder-mode secret needs a host that resolves guest-written
+    // placeholders (v3); any other the header-mode floor (v2).
+    const minSecretPolicyV = requiredSecretsWireV(attachSet.map((r) => (r.secret.mode === 'placeholder' ? 'placeholder' : 'header')));
     // The unpinned placement request. ONE builder for the early reservation
     // below and the in-transaction schedule(), so the two can never ask for
     // different hosts.
@@ -5077,15 +5094,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A create that does not commit gives the reservation back (below and in
     // the finally); one a crash strands is reclaimed by the reconciler, which
     // recomputes every host's allocation from its live sandboxes each cycle.
-    const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);
-    // Plain required mounts and platform-off optional node requests run
-    // private without consulting the placed host. Ordinary fallback retains
-    // its child scope, timeout probes, writer locks and boot reads.
-    // Actual node placement, explicit refusal, ownership transfers and initial
-    // holds retain concrete-host external gates. No command precedes success.
+    const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !tpl.hostId;
+    // Plain required block mounts and optional share "node" requests on block
+    // volumes (they run private) skip consulting the placed host. The
+    // unchanged pass still owns its child scope, timeout probes, writer locks
+    // and boot reads. Ownership transfers and initial holds retain
+    // concrete-host external gates. No command precedes success.
     const terminalPrivateMounts = preparedMounts.length > 0 && heldMounts.length === 0
-      && preparedMounts.every((p) => (requiredPrivateMount(p) || (p.share === 'node' && p.optional && p.shareFallback !== 'refuse'
-        && platformOffShareColumns(auth.orgId, p.share) !== null))
+      && preparedMounts.every((p) => !p.sharedfs && (requiredPrivateMount(p) || (p.share === 'node' && p.optional))
         && !p.exclusive && p.mountPath !== '/' && p.vol.deleteWithSandbox === false);
     // Server-owned terminal gates: no external admission/reservation to release.
     // Only the existing capability-free first-attempt identity path, one pool.
@@ -5443,16 +5459,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let pinnedHostId: string | null = worker !== null ? await workerFleetHost(tx, auth.orgId, worker) : null;
       const workerHost = pinnedHostId !== null;
 
-      // Template host pin: legacy user-built templates store the rootfs on
-      // ONE host (no cross-host replication). If the template has a host_id
-      // set, we MUST schedule there or the boot will fail-start with
-      // "rootfs missing".
-      //
-      // Chunked templates (manifestS3Key != null) intentionally clear
-      // hostId at build-complete time — the rootfs is reachable from S3 by
-      // any host in the same region, so the scheduler is free to place
-      // anywhere. Skip the pin assignment for them.
-      if (tpl.hostId && !tpl.manifestS3Key) {
+      // Template host pin: a template with host_id set is placed on that
+      // host or nowhere. A legacy user-built template stores its rootfs on
+      // ONE host (no cross-host replication) and fails to start elsewhere
+      // with "rootfs missing". A chunked template (manifestS3Key set) has
+      // host_id cleared at build-complete (api/hosts.ts), so it is free; one
+      // that still carries host_id was pinned on purpose (a host-local copy)
+      // and is honoured the same way.
+      if (tpl.hostId) {
         if (pinnedHostId && pinnedHostId !== tpl.hostId) {
           outcome = { kind: 'no_capacity', pinnedHostId };
           return;
@@ -5530,7 +5544,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // that names an internal credential. The lease path already refuses
       // (423), but refusing there means booting a box that can never work;
       // refusing here means never placing it wrong in the first place.
-      if (attachSet.length && !hostSupportsSecrets(hostRow)) {
+      if (attachSet.length && !hostCarriesSecretsAt(hostRow, minSecretPolicyV)) {
         // An early reservation is not part of this transaction: returned after it.
         if (early === undefined) await releaseCapacity(
           placement.hostId, body.cpu, body.ram_mb, placeDiskGb, body.gpus, tx,
@@ -5797,6 +5811,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (attachSet.length) {
         const locked = lockedCreateSecrets ?? await resolveAttachSet(tx, auth.orgId, attachSpecs, { forUpdate: true });
         assertAttachSetPlaceable(netPolicy, locked, attachPlaceholders);
+        // The placeholder env went into the row from the UNLOCKED resolve. A
+        // placeholder-mode alias defaults to the secret's name, so a rename
+        // committed in between would leave the env key and the binding's
+        // envName disagreeing; refuse rather than store that.
+        if (locked.some((r, i) => r.secret.mode !== attachSet[i]?.secret.mode
+          || (r.secret.mode === 'placeholder' && r.alias !== attachSet[i]?.alias))) {
+          throw new SecretInputError('a requested secret changed while this sandbox was being created; retry the create', 'secret_changed', 409);
+        }
         attachSet = locked;
         const policyBindings = [];
         for (let i = 0; i < locked.length; i++) {
@@ -6407,6 +6429,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     if (outcome.kind === 'no_capacity') {
+      // A required shared-volume mount places only on a host that serves
+      // shared volumes (scheduler volGate). With none live the answer is the
+      // one a shared-volume create gets (api/volumes.ts), not "capacity".
+      if (mountNeeds.minSharedfsV && !(await sharedfsServed(db))) {
+        return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or mount it with "required": false',
+          { retryable: true, retry_after: 30 });
+      }
       // Record which ready hosts were skipped and why. "no capacity" is the
       // same answer whether the fleet is full or a healthy host is cordoned,
       // and the second case sends an operator looking for a resource problem
@@ -7010,6 +7039,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1).for('update');
       if (!current || current.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       const stored = current.envVars ?? {};
+      // A key a live placeholder-mode secret binding owns holds that binding's
+      // placeholder (orgSecrets/placeholderEnv.ts). Overwriting it would detach
+      // the variable from the credential without detaching the binding, and
+      // removing it would leave a binding nothing in the guest can use. The
+      // binding is the handle for both: detach it, or bind under another alias.
+      const owned = await livePlaceholderBindings(tx, id);
+      const touchedOwned = owned.map((o) => o.envName).filter((k) => Object.hasOwn(body.env, k)).sort();
+      if (touchedOwned.length) {
+        return c.json({
+          error: `${touchedOwned.join(', ')} ${touchedOwned.length === 1 ? 'is' : 'are'} delivered by an attached placeholder-mode secret; `
+            + 'detach the secret (DELETE /v1/sandboxes/:id/secrets/:alias) to change or remove it',
+          code: 'env_owned_by_secret',
+          keys: touchedOwned,
+        }, 409);
+      }
       const unknownRemovals = envPatchUnknownRemovals(stored, body.env);
       if (unknownRemovals.length) {
         return c.json({
@@ -8823,55 +8867,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
   })
 
-  // ── node share move (docs/internal/volume-node-share-plan.md, P7) ──
-  // POST /:id/move {to?: 'replica' | <host id>}: pause, resume on another host,
-  // and bring the node attachments back on that host's replica of their volume
-  // (vol/nodeShareMove.ts). 'replica' (the default) picks the host with a live
-  // replica of the sandbox's volumes; naming a host is an operator action, as
-  // for /migrate. Holds the response until the move ends, at most ~55 s
-  // (?wait=0 not at all), then answers 202 with state 'moving' while it goes on;
-  // the outcome is in metadata.nodeShareMove.
-  .post('/:id/move', async (c) => {
-    const auth = c.get('auth');
-    const id = c.req.param('id');
-    const body = (await c.req.json().catch(() => ({}))) as { to?: unknown } | null;
-    const toRaw = body?.to == null ? 'replica' : String(body.to);
-    const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    const admin = auth?.role === 'admin';
-    if (toRaw !== 'replica' && !admin) return c.json({ error: 'forbidden — naming a target host is an operator (admin) action; use to: "replica"', code: 'forbidden' }, 403);
-    const nsm = await import('../vol/nodeShareMove');
-    if (!admin && !(await import('../config')).volNodeShareEnabled(sbx.orgId)) {
-      return c.json({ error: 'moves are available with node share', code: 'not_enabled' }, 409);
-    }
-    const to: import('../vol/nodeShareMove').MoveTargetSpec = toRaw === 'replica' ? 'replica' : { hostId: toRaw };
-    // A refusal for room on the target is retryable: say when.
-    const refused = (e: InstanceType<typeof nsm.MoveRefused>) => {
-      if (e.status === 503) c.header('Retry-After', '10');
-      return c.json({ error: e.message, code: e.code, ...(e.status === 503 ? { retryable: true } : {}) }, e.status);
-    };
-    try {
-      await nsm.planMove(sbx, to); // refuse up front, before anything changes
-    } catch (e: any) {
-      if (e instanceof nsm.MoveRefused) return refused(e);
-      throw e;
-    }
-    await audit(auth, 'sandbox.move', id, c);
-    const run = nsm.moveSandbox(id, to, { by: admin ? 'admin' : 'api' });
-    const settled = run.then((r) => ({ r }), (e: any) => ({ e }));
-    run.catch((e: any) => console.warn(`[move] ${id}: ${e?.message ?? e}`));
-    const waitMs = c.req.query('wait') === '0' ? 0 : 55_000;
-    const out = await Promise.race([settled, Bun.sleep(waitMs).then(() => null)]);
-    if (!out) return c.json({ id, state: 'moving' }, 202);
-    if ('e' in out) {
-      const e = out.e;
-      if (e instanceof nsm.MoveRefused) return refused(e);
-      return c.json({ error: `move failed: ${e?.message ?? e}`, code: 'move_failed' }, 409);
-    }
-    const r = out.r;
-    return c.json({ id, state: r.state, ms: r.ms, phases: r.phases,
-      ...(admin ? { from_host_id: r.from_host_id, host_id: r.to_host_id, rehome: r.rehome } : {}) });
-  })
+  // POST /:id/move moved a sandbox onto a host's shared copy of its block
+  // volumes. Block mounts are always private now, so there is nothing to move
+  // onto; a caller that still sends it gets a 410 that says so, not a route miss.
+  .post('/:id/move', (c) => err(c, 410, 'gone',
+    'POST /v1/sandboxes/:id/move is retired: block volume mounts are always private, so there is no shared copy to move onto.'))
 
   // ── stop / start lifecycle (identity preserved) ──
   .post('/:id/stop', async (c) => {
@@ -9550,13 +9550,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // relocate through the S3 stop-snap only when it refuses and relocation is
       // provably lossless (startCapacityRelocation.ts).
       let capacityRefused = false;
-      // P7: node attachments do not pin (vol/nodeShareMove.ts). A private mount
-      // pins only while it may hold data its source host alone has: one parked
-      // clean after the stop's final commit remounts at head anywhere
-      // (privateMountsPinningSource).
-      const nsm = volNeeds.minVolV ? await import('../vol/nodeShareMove') : null;
-      // One statement: the node rows, the private rows and the source host's
-      // unflushed list (vol/nodeShareMove.ts startMountPins).
+      // A private mount pins only while it may hold data its source host
+      // alone has: one parked clean after the stop's final commit remounts at
+      // head anywhere (privateMountsPinningSource). A shared volume's mount
+      // never pins: any host with the client serves it.
+      const nsm = volNeeds.minVolV ? await import('../vol/startPins') : null;
+      // One statement: the node-marked rows, the private rows and the source host's
+      // unflushed list (vol/startPins.ts startMountPins).
       // Pins decide whether a REFUSED source can relocate, not whether this
       // healthy resident can book its own host. Even a pinned box books here
       // later. Join the booking with the read on this narrow local path.
@@ -9625,7 +9625,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // and the ordinary booking would be stranded when we move to the target.
       if (!wedged && !awayFromFleet && !cpuIncompatibleHere && capacityRelocationEligible({
         enabled: startRelocateOnCapacity(), origAlive: !!origAlive, ipConflict, refsFresh, immutableRefs,
-        volumeMounts: privateMounts, nodeAttachments, nodeMayFollow: !!nsm?.nodeAttachmentsMayFollow(sbx.orgId),
+        volumeMounts: privateMounts, nodeAttachments,
         gpus: sbx.gpus ?? 0,
       })) {
         // Only read-only preparation overlaps this booking. A mount discovered
@@ -9714,16 +9714,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // keeps a heartbeat race from handing it back while this request is
             // in flight. A conflicting live host is otherwise a top candidate.
             excludeHostIds: [sbx.hostId!],
-            // A capacity relocation of a box with node attachments (P7) lands
-            // only on a host that resumes a memory image whose share moved,
-            // and prefers the hosts with a replica of its volumes.
-            ...(capacityRefused && nodeAttachments ? await (async () => {
-              const { VOL_V_SHARE_MOVE } = await import('../vol/meta');
-              const rows = await nsm!.nodeAttachmentsOf(id);
-              const reps = await nsm!.replicaHostsOf([...new Set(rows.map((m) => m.volumeId))]);
-              const prefer = [...new Set(reps.filter((r) => r.state === 'open' && r.hostId !== sbx.hostId).map((r) => r.hostId))];
-              return { minVolV: Math.max(volNeeds.minVolV, VOL_V_SHARE_MOVE), ...(prefer.length ? { preferHostIds: prefer } : {}) };
-            })() : {}),
             // This /start path has no rsync fallback: fetch_snap reads CAS refs
             // from S3. Filter capability before schedule() books capacity.
             requireS3Configured: true,
@@ -9814,11 +9804,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           if (!moved.length) throw new Error('sandbox relocation claim changed before host handoff');
           reservedTarget = null; // the sandbox now owns schedule()'s booking
           invalidateSbx(id);
-          // Node attachments follow onto the target's replica (P7).
-          if (nodeAttachments) {
-            const rh = await nsm!.rehomeNodeAttachments(id, sched.hostId).catch((e: any) => ({ error: String(e?.message ?? e) }));
-            console.log(`[start] ${id}: node attachments rehomed onto ${sched.hostId}: ${JSON.stringify(rh)}`);
-          }
           console.warn(`[start] ${id}: re-placed on ${sched.hostId} from its S3 stop-snap `
             + `(${capacityRefused ? 'source host full' : wedged ? 'VMM wedged on source' : cpuIncompatibleHere ? 'source host lacks a CPU feature the image needs' : origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
         } catch (e: any) {
@@ -10940,7 +10925,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           forkedFromId: id,
           ...(forkParent ? { parentId: forkParent } : {}),
           language: sbx.language ?? null,
-          envVars: (sbx as any).envVars ?? {},
+          // Bindings are per sandbox and a fork gets none, so a placeholder-mode
+          // secret's variable would be a dead token here (orgSecrets/placeholderEnv.ts).
+          envVars: withoutPlaceholderEnv((sbx as any).envVars),
           lastActivityAt: new Date(),
           ...copiedLifecycle(sbx),
           metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },

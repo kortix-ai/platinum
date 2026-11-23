@@ -1,0 +1,15 @@
+-- hosts.proxy_via: which address this CP's probe last reached the host's :18048 on
+-- when the PRIVATE path failed. 'public' while this CP reaches the host only on its
+-- public address; NULL otherwise (the private path works, or there is no private
+-- network). Written ONLY by the hostHealth probe on the region leader; read by every
+-- CP process's RPC lookup (invmAgent cacheProxyRow), so a non-leader follows the
+-- leader's verdict. A column, not hosts.metadata, for the same reason as
+-- proxy_reachable: the heartbeat rewrites metadata and would race the probe.
+--
+-- prod us-east 2026-11-19: after a provider power cycle the CP's private NIC came up
+-- with no address; hosts kept heartbeating but nothing could be placed for 3 h.
+--
+-- A hand migration, not drizzle: the column is used only through raw SQL, and a
+-- drizzle number taken while the PR waited in the lane collided with main three
+-- times (0192, 0193, 0196). Nullable, no default: a metadata-only ALTER, no rewrite.
+ALTER TABLE hosts ADD COLUMN IF NOT EXISTS proxy_via text;

@@ -89,7 +89,7 @@ export function appBaseUrl(): string {
   return (configuredPublicAppOrigin() || process.env.APP_BASE_URL || HOSTED_APP_ORIGIN).replace(/\/+$/, '');
 }
 
-type SendArgs = {
+export type SendArgs = {
   to: string;
   subject: string;
   html: string;
@@ -97,7 +97,7 @@ type SendArgs = {
   category?: string;
 };
 
-type SendResult = { sent: boolean; skipped?: boolean; status?: number; error?: string; provider?: string };
+export type SendResult = { sent: boolean; skipped?: boolean; status?: number; error?: string; provider?: string };
 
 // Send one email. Never throws — returns { sent:false, ... } on any failure so
 // callers can degrade gracefully instead of failing the surrounding request.

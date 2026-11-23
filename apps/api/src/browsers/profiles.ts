@@ -29,7 +29,7 @@ import { deletePath, execInvm, writeFile } from '../invmAgent';
 import type { AuthCtx } from '../auth';
 import { browserProfiles } from './schema';
 import { BrowserError, getBrowser } from './service';
-import { STEEL_ENV } from './steel';
+import { PROFILE_DIR } from './image';
 import { captureCmd, loadCmd } from './profileGuest';
 
 /** Largest state a profile holds, as stored JSON. Under the /v1 JSON cap and the exec output cap. */
@@ -198,7 +198,7 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
   }
   let answer: ReturnType<typeof guestAnswer>;
   try {
-    answer = guestAnswer(await execInvm(b.sandbox_id, captureCmd(STEEL_ENV.CHROME_USER_DATA_DIR), GUEST_STEP_TIMEOUT_MS));
+    answer = guestAnswer(await execInvm(b.sandbox_id, captureCmd(PROFILE_DIR), GUEST_STEP_TIMEOUT_MS));
   } catch (e) {
     // An unreachable guest or a reply over the RPC frame cap: the profile is left as it was.
     answer = { ok: false, error: (e as Error).message };

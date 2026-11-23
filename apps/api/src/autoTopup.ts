@@ -65,6 +65,7 @@ import { getPaymentMethodById, markPaymentMethodGone } from './paymentMethods';
 import { billingAudit } from './billingOrders';
 import { attachInvoiceToAttempt, invoicePaymentIntentId, upsertInvoice } from './billingInvoices';
 import { maybeEvaluateOrg } from './tierUpgrade';
+import { afterCashMoved } from './referralHook';
 import { deliverTopupPaused, type TopupPauseCause } from './billingNotify';
 
 import { moveAttempt, attemptStateList, type AttemptState } from './topupAttemptState';
@@ -895,6 +896,7 @@ async function settleSucceeded(
     `applied=${res.applied} balance=${res.balanceMicros}µ$ pi=${piId}`,
   );
   void maybeEvaluateOrg(orgId);
+  afterCashMoved(orgId);   // the referrer's commission on this top-up (referrals.ts)
 }
 
 async function settleRequiresAction(orgId: string, attemptId: string, piId: string | null, status: string): Promise<void> {

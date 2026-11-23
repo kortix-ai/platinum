@@ -493,7 +493,11 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 				// A ranged read goes through Core, which sends the Range as
 				// given (the Object reader manages offsets of its own).
 				opts := minio.GetObjectOptions{}
-				if err := opts.SetRange(off, off+n-1); err != nil {
+				lo, hi := off, off+n-1
+				if off < 0 {
+					lo, hi = 0, -n // the last n bytes (all of a shorter object)
+				}
+				if err := opts.SetRange(lo, hi); err != nil {
 					return nil, err
 				}
 				body, _, _, err := minio.Core{Client: s.mc}.GetObject(rctx, s.bucket, key, opts)

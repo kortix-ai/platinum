@@ -93,12 +93,12 @@ func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap
 	blocks := map[int64]Sha{}
 	bases := map[int64]Sha{}
 	for _, blk := range dirty {
-		sha := next.Blocks[blk]
-		if sha.IsZero() || sha == base.Blocks[blk] {
+		sha := next.At(blk)
+		if sha.IsZero() || sha == base.At(blk) {
 			continue
 		}
 		blocks[blk] = sha
-		bases[blk] = base.Blocks[blk]
+		bases[blk] = base.At(blk)
 	}
 	if len(blocks) == 0 {
 		return ChunkedResult{}, nil

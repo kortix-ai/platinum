@@ -64,6 +64,12 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // printed promo codes: made in the admin surface, and every scan record is
   // written through dbGlobal (api/cardLinksAdmin.ts), so one list holds them all
   'card_links', 'card_link_scans',
+  // The referral program (referrals.ts): codes, attributions, landing counts,
+  // earnings and payout requests. Global beside the users and orgs they name and
+  // the credit_ledger rows they are paid from; every write goes through dbGlobal,
+  // and a credits payout writes its payout row and its ledger row in one
+  // dbGlobal transaction.
+  'referral_codes', 'referrals', 'referral_hits', 'referral_earnings', 'referral_payouts',
   // month-to-date usage per org/user is what invoices read: one copy, written by
   // the settlement path through dbGlobal
   'billing_usage_period_org', 'billing_usage_period_user',
@@ -99,7 +105,15 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // The org's GitHub link and repositories sit with them, so one transaction
   // covers a webhook delivery; runners run in the region that holds the link.
   'runner_installations', 'runner_repos', 'runner_runs', 'runner_jobs', 'runner_vms',
-  'runner_webhook_deliveries', 'runner_spawn_failures',
+  'runner_webhook_deliveries', 'runner_spawn_failures', 'runner_abuse_flags',
+  // a runner VM's CPU and memory samples, read from its sandbox row
+  'runner_metric_points',
+  // a sticky disk and its leases name volumes, which are regional: with the VMs that mount them
+  'runner_sticky_disks', 'runner_sticky_leases',
+  // test analytics: written by the runner VMs' uploads, read beside their jobs
+  'runner_test_tokens', 'runner_test_uploads', 'runner_test_cases', 'runner_test_results', 'runner_test_settings',
+  // the Runners service's incidents: with the runner tables they describe
+  'runner_incidents', 'runner_incident_updates',
   // which templates are resident in THIS region's bucket — written by this
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',
@@ -122,7 +136,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // sub_path images. All keyed to volumes, which is regional.
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
   'volume_drive_log', 'volume_retention_marks',
-  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads', 'volume_ext4_features',
+  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads', 'volume_ext4_features', 'volume_recipe_writes',
+  // A volume's connected bucket, its per-object sync records and its sync runs.
+  'volume_sources', 'volume_source_objects', 'volume_source_runs',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
   'volume_chunks',
   // metering, produced where the sandboxes run; settled into the global ledger

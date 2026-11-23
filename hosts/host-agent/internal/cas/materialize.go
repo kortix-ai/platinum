@@ -975,6 +975,15 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		}
 	}()
 
+	// Independent read-only local records can be parsed beside the target GET.
+	// No seed bytes are trusted until its fingerprint is checked at cloning.
+	var seedRecords func() []loadedSeedRecord
+	if labels.Class == chunkclass.SnapRootfs && m.seedTemplateRoot != "" {
+		var join func()
+		seedRecords, join = startSeedRecordLoad(ctx, m.seedTemplateRoot)
+		defer join()
+	}
+
 	// 1. Fetch + validate manifest. Transport failures retry with a fresh
 	//    deadline; a manifest that ARRIVES and is wrong does not — that stays
 	//    fail-closed below.
@@ -1053,7 +1062,9 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 
 	var seed *Manifest
 	if labels.Class == chunkclass.SnapRootfs {
-		seed, err = seedTemplate(ctx, m.seedTemplateRoot, out, manifest)
+		if seedRecords != nil {
+			seed, err = seedTemplateFromRecords(ctx, out, manifest, seedRecords())
+		}
 		if err != nil {
 			return err
 		}

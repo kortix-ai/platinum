@@ -2,14 +2,17 @@ package nodefs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 )
 
@@ -122,9 +125,7 @@ func TestAFileOverwrittenInPlaceWhileOpen(t *testing.T) {
 // A reader that opens, fstats and reads a file (what every Python open()
 // does) while the host renames a new version over it every 20 ms (2.5 times
 // the rate of a guest rewriting a file every 50 ms on another host) never
-// sees ESTALE, and always reads a whole version. Not covered: two replaces
-// inside one open's lookup-and-open retry, which the guest kernel makes
-// once (about 1 open in 3,000 when the host replaces every 2 ms).
+// sees ESTALE, and always reads a whole version.
 func TestAReaderOfAFileTheHostKeepsReplacingNeverSeesESTALE(t *testing.T) {
 	root, _, b := pair(t, Options{})
 	replaceOnHost(t, root, "f", []byte("version 0000"))
@@ -177,5 +178,127 @@ func TestAReaderOfAFileTheHostKeepsReplacingNeverSeesESTALE(t *testing.T) {
 	wg.Wait()
 	if stale+staleOpen != 0 || other != 0 {
 		t.Fatalf("of 3000 open+fstat+read: %d ESTALE from open, %d from fstat, %d other failures", staleOpen, stale, other)
+	}
+}
+
+// Saves by write-temp-and-rename that never pause (editors, git, package
+// managers; here two peers and the host at once), while a third guest
+// opens, fstats and reads the name: no open answers ESTALE, even with
+// several replaces inside one open's lookup-and-open, and every read is a
+// whole version.
+func TestOpensDuringBackToBackRenameSavesNeverSeeESTALE(t *testing.T) {
+	backToBackSaves(t)
+}
+
+// The same when the host file system cannot open the file the name was
+// resolved to because the name moved on again (client2 answers ESTALE for
+// an inode whose last name went): the open resolves again, still inside the
+// guest's retry, and must not answer the guest ESTALE for it.
+func TestOpensDuringSavesWhenTheHostOpenLosesTheRace(t *testing.T) {
+	var n atomic.Int64
+	hostOpen = func(p string, mode int, perm uint32) (int, error) {
+		if n.Add(1)%2 == 0 {
+			return -1, unix.ESTALE
+		}
+		return unix.Open(p, mode, perm)
+	}
+	defer func() { hostOpen = unix.Open }()
+	backToBackSaves(t)
+}
+
+// The same when the host can never open the inode the name was resolved to
+// (every save on another host lands before the open): the open goes by name
+// in one step and gets the current file.
+func TestOpensWhenTheResolvedFileCanNeverBeOpenedOnTheHost(t *testing.T) {
+	hostOpen = func(p string, mode int, perm uint32) (int, error) { return -1, unix.ESTALE }
+	defer func() { hostOpen = unix.Open }()
+	backToBackSaves(t)
+}
+
+func backToBackSaves(t *testing.T) {
+	root, a, b := pair(t, Options{})
+	c := mountGuest(t, b.sess.hub, Options{Root: root})
+	replaceOnHost(t, root, "f", []byte("version 0000"))
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var saves [3]int
+	save := func(k int, dir string, changed bool) {
+		defer wg.Done()
+		for i := 1; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			tmp := filepath.Join(dir, fmt.Sprintf(".f.tmp%d", k))
+			if writeFile(tmp, []byte(fmt.Sprintf("version %04d", i%10000)), 0o644) != nil || os.Rename(tmp, filepath.Join(dir, "f")) != nil {
+				t.Error("save failed")
+				return
+			}
+			if changed { // the host's applier: a version per ms at most
+				b.sess.hub.Changed(root, []string{"f"})
+				time.Sleep(time.Millisecond)
+			}
+			saves[k]++
+		}
+	}
+	wg.Add(3)
+	go save(0, root, true)
+	go save(1, a.mnt, false)
+	go save(2, c.mnt, false)
+	var staleOpen, staleStat, other int
+	const opens = 3000
+	for range opens {
+		fd, err := openFd(b.path("f"), unix.O_RDONLY, 0)
+		if err != nil {
+			if errors.Is(err, unix.ESTALE) {
+				staleOpen++
+			} else {
+				other++
+			}
+			continue
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			if errors.Is(err, unix.ESTALE) {
+				staleStat++
+			} else {
+				other++
+			}
+		}
+		got, err := readAllFd(fd, b.path("f"))
+		unix.Close(fd)
+		if err != nil || len(got) != len("version 0000") || !bytes.HasPrefix(got, []byte("version ")) {
+			other++
+		}
+	}
+	close(stop)
+	wg.Wait()
+	t.Logf("%d opens during %v saves", opens, saves)
+	if staleOpen+staleStat != 0 || other != 0 {
+		t.Fatalf("of %d open+fstat+read: %d ESTALE from open, %d from fstat, %d other failures", opens, staleOpen, staleStat, other)
+	}
+}
+
+// The retry window is the path's as well as the thread's: a request of
+// another guest thread for a path that was just answered ESTALE is served,
+// so an open whose syscall already spent its one retry on an ESTALE that
+// could not be tied to its thread does not get a second one; the window
+// closes when an open of the path succeeds.
+func TestTheStaleWindowCoversThePathForAnyThread(t *testing.T) {
+	s := &Session{}
+	ctx := func(pid uint32) context.Context { return &fuse.Context{Caller: fuse.Caller{Pid: pid}} }
+	if retry, _, _ := s.secondStale(ctx(7), "d/f"); retry {
+		t.Fatal("the first mismatch was served")
+	}
+	if retry, _, _ := s.secondStale(ctx(8), "d/f"); !retry {
+		t.Fatal("another thread's mismatch of the same path inside the window was answered ESTALE")
+	}
+	if retry, _, _ := s.secondStale(ctx(8), "d/g"); retry {
+		t.Fatal("another path was served")
+	}
+	s.staleDone(ctx(7), "d/f")
+	if retry, _, _ := s.secondStale(ctx(9), "d/f"); retry {
+		t.Fatal("served after the path's open succeeded")
 	}
 }

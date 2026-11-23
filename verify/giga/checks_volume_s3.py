@@ -1,0 +1,128 @@
+"""The volume S3 API (/v1/s3) as an S3 client sees it: credentials from the API key, a volume as a
+bucket, objects written, read (whole and ranged), listed in S3 byte order, copied, uploaded in
+parts, and deleted, and a wrong secret refused. Signed here with SigV4 from the standard library,
+so the check needs no S3 SDK on the runner."""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import hmac
+import os
+import re
+import urllib.parse
+
+import gutil as g
+from checks_deep_template import rq
+from checks_deep_volumes import _VOL, MIB, Vols
+from core import Fail, Skip, check
+
+_ENC = lambda s: urllib.parse.quote(s, safe="-_.~")
+
+
+def _signer(ctx, akid, secret):
+    """call(method, "/bucket/key?query", body, headers) -> (status, body, headers), SigV4 over /v1/s3."""
+    base = urllib.parse.urlparse(ctx.t.api)
+
+    def call(method, path, body=b"", headers=None):
+        p, _, qs = path.partition("?")
+        canon_path = "/v1/s3" + "/".join(_ENC(seg) for seg in p.split("/"))
+        pairs = sorted((_ENC(k), _ENC(v)) for k, v in urllib.parse.parse_qsl(qs, keep_blank_values=True))
+        cq = "&".join(f"{k}={v}" for k, v in pairs)
+        now = dt.datetime.now(dt.timezone.utc)
+        amz, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+        h = {"host": base.netloc, "x-amz-date": amz, "x-amz-content-sha256": hashlib.sha256(body).hexdigest(),
+             **{k.lower(): v for k, v in (headers or {}).items()}}
+        signed = ";".join(sorted(h))
+        canon = "\n".join([method, canon_path, cq, "".join(f"{k}:{h[k].strip()}\n" for k in sorted(h)), signed, h["x-amz-content-sha256"]])
+        scope = f"{day}/auto/s3/aws4_request"
+        sts = f"AWS4-HMAC-SHA256\n{amz}\n{scope}\n{hashlib.sha256(canon.encode()).hexdigest()}"
+        k = ("AWS4" + secret).encode()
+        for part in (day, "auto", "s3", "aws4_request"):
+            k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+        sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+        out = {kk: vv for kk, vv in h.items() if kk != "host"}
+        out["Authorization"] = f"AWS4-HMAC-SHA256 Credential={akid}/{scope}, SignedHeaders={signed}, Signature={sig}"
+        url = f"{ctx.t.api}{canon_path}" + (f"?{cq}" if cq else "")
+        return rq(ctx, method, url, data=body if method in ("PUT", "POST") else None, headers=out, timeout=120, absolute=True)
+
+    return call
+
+
+def _code(body):
+    m = re.search(rb"<Code>([^<]*)</Code>", body or b"")
+    return m.group(1).decode() if m else None
+
+
+@check("volume.s3.object_roundtrip", "volume", kind="correctness", needs=("fleet",))
+def s3_roundtrip(ctx):
+    """POST /v1/volumes/s3-credentials, then through /v1/s3: put, head (ETag, length), get whole and
+    ranged, list in byte order with and without a delimiter, copy, a two-part multipart upload read
+    back exactly, delete (batch), and a wrong secret refused with SignatureDoesNotMatch."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    bad = []
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3", type=None)
+            data = os.urandom(300_000)
+            code, _, h = s3("PUT", f"/{v}/docs/a.bin", data)
+            if code != 200 or not h.get("etag"):
+                raise Fail(f"PutObject -> {code}")
+            etag = h["etag"]
+            for k in ("docs/a-2/x", "docs/a/b", "docs/z"):
+                if s3("PUT", f"/{v}/{k}", k.encode())[0] != 200:
+                    bad.append(f"PutObject {k} failed")
+            code, _, h = s3("HEAD", f"/{v}/docs/a.bin")
+            if code != 200 or h.get("etag") != etag or h.get("content-length") != str(len(data)):
+                bad.append(f"HeadObject -> {code} etag={h.get('etag')} length={h.get('content-length')}")
+            code, body, _ = s3("GET", f"/{v}/docs/a.bin")
+            if code != 200 or body != data:
+                bad.append(f"GetObject -> {code}, {len(body)} bytes, equal={body == data}")
+            code, body, h = s3("GET", f"/{v}/docs/a.bin", headers={"Range": "bytes=100-199"})
+            if code != 206 or body != data[100:200]:
+                bad.append(f"ranged GetObject -> {code} {len(body)} bytes {h.get('content-range')}")
+            code, body, _ = s3("GET", f"/{v}?list-type=2&prefix=docs/")
+            keys = re.findall(rb"<Key>([^<]*)</Key>", body)
+            if keys != [b"docs/a-2/x", b"docs/a.bin", b"docs/a/b", b"docs/z"]:
+                bad.append(f"ListObjectsV2 order -> {code} {keys}")
+            code, body, _ = s3("GET", f"/{v}?list-type=2&prefix=docs/&delimiter=/")
+            if re.findall(rb"<CommonPrefixes><Prefix>([^<]*)</Prefix>", body) != [b"docs/a-2/", b"docs/a/"]:
+                bad.append(f"ListObjectsV2 delimiter -> {code} {body[:200]!r}")
+            if s3("PUT", f"/{v}/copy.bin", headers={"x-amz-copy-source": f"/{v}/docs/a.bin"})[0] != 200 or s3("GET", f"/{v}/copy.bin")[1] != data:
+                bad.append("CopyObject did not copy the bytes")
+            part1, part2 = os.urandom(MIB * 5), os.urandom(12345)
+            code, body, _ = s3("POST", f"/{v}/big.bin?uploads")
+            m = re.search(rb"<UploadId>([^<]+)</UploadId>", body)
+            if code != 200 or not m:
+                raise Fail(f"CreateMultipartUpload -> {code} {body[:160]!r}")
+            uid = m.group(1).decode()
+            etags = [s3("PUT", f"/{v}/big.bin?partNumber={n}&uploadId={uid}", p)[2].get("etag") for n, p in ((1, part1), (2, part2))]
+            done = "".join(f"<Part><PartNumber>{n}</PartNumber><ETag>{e}</ETag></Part>" for n, e in zip((1, 2), etags))
+            code, body, _ = s3("POST", f"/{v}/big.bin?uploadId={uid}", f"<CompleteMultipartUpload>{done}</CompleteMultipartUpload>".encode())
+            if code != 200 or _code(body):
+                bad.append(f"CompleteMultipartUpload -> {code} {body[:200]!r}")
+            elif s3("GET", f"/{v}/big.bin")[1] != part1 + part2:
+                bad.append("the multipart object does not read back as its parts")
+            wrong = _signer(ctx, cred["access_key_id"], "0" * 64)
+            code, body, _ = wrong("GET", f"/{v}/docs/a.bin")
+            if code != 403 or _code(body) != "SignatureDoesNotMatch":
+                bad.append(f"a wrong secret -> {code} {_code(body)}")
+            keys = ["docs/a.bin", "docs/a-2/x", "docs/a/b", "docs/z", "copy.bin", "big.bin"]
+            xml = "<Delete>" + "".join(f"<Object><Key>{k}</Key></Object>" for k in keys) + "</Delete>"
+            code, body, _ = s3("POST", f"/{v}?delete", xml.encode())
+            if code != 200 or body.count(b"<Deleted>") != len(keys):
+                bad.append(f"DeleteObjects -> {code} {body[:200]!r}")
+            code, body, _ = s3("GET", f"/{v}?list-type=2")
+            if b"<Key>" in body:
+                bad.append("keys left after DeleteObjects")
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))

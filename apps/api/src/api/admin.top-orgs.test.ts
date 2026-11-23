@@ -36,6 +36,8 @@ mock.module('../audit', () => ({
   audit: async () => undefined,
 }));
 mock.module('drizzle-orm', () => ({
+  notInArray: () => ({}),
+  isNotNull: () => ({}),
   sql: Object.assign((strings: TemplateStringsArray, ...values: any[]) => {
     let out = strings[0] ?? '';
     for (let i = 0; i < values.length; i++) out += String(values[i]) + (strings[i + 1] ?? '');

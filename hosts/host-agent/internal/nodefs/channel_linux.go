@@ -3,6 +3,7 @@ package nodefs
 import (
 	"bufio"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -536,13 +537,66 @@ func errReply(unique uint64, errno syscall.Errno) []byte {
 	return b
 }
 
-// toFuse hands one request to go-fuse.
+// replyProblem says why the guest kernel would refuse reply msg before
+// matching it to its request (fuse_dev_do_write: a length that is not the
+// message's, an errno outside (-512, 0]), which would leave that request
+// waiting forever; "" if it would take it. A host error number of 512 or
+// more (ENOTSUPP, 524, leaks from some host file systems) passed through
+// is how a correct server makes one.
+func replyProblem(msg []byte) string {
+	if int(binary.LittleEndian.Uint32(msg[0:])) != len(msg) {
+		return "length"
+	}
+	if e := int32(binary.LittleEndian.Uint32(msg[4:])); e > 0 || e <= -512 {
+		return fmt.Sprintf("errno %d", -e)
+	}
+	return ""
+}
+
+// testMangleReply, when set (tests), changes each reply go-fuse makes
+// before it is checked; testMangleWire changes each reply after the check,
+// as it goes out to the guest. Atomic: the sessions of earlier tests
+// still pump replies while a test sets them.
+var testMangleReply, testMangleWire atomic.Pointer[func(msg []byte)]
+
+// pumpWrite writes one message on the pump end of the pair (a test
+// replaces it).
+var pumpWrite = unix.Write
+
+// toFuse hands one request to go-fuse. The request is already acknowledged
+// (the relay has let go of it), so it must not be lost here: a write the
+// kernel refuses for want of buffer memory (a host under memory pressure)
+// is retried, and any other failure ends the session, so the guest's
+// request fails with ENOTCONN instead of waiting forever for a reply no one
+// will send.
 func (c *channel) toFuse(p []byte) {
+	backoff := time.Millisecond
 	for {
-		_, err := unix.Write(c.pumpFd, p)
-		if err != unix.EINTR {
-			return // an error means the session is ending
+		_, err := pumpWrite(c.pumpFd, p)
+		switch err {
+		case nil:
+			return
+		case unix.EINTR:
+			continue
+		case unix.ENOBUFS, unix.ENOMEM, unix.EAGAIN:
+			select {
+			case <-c.s.teardown:
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 100*time.Millisecond {
+				backoff *= 2
+			}
+			continue
 		}
+		select {
+		case <-c.s.teardown:
+			// ending already: the pair is shut down
+		default:
+			c.s.opts.Logger.Printf("nodefs: session %x: request lost handing it to go-fuse: %v; ending the session", c.s.id, err)
+			c.s.end(nodefswire.RejectClosed, "request lost")
+		}
+		return
 	}
 }
 
@@ -609,6 +663,14 @@ func (c *channel) pump() {
 			bufPool.Put(bp)
 			continue
 		}
+		if m := testMangleReply.Load(); m != nil {
+			(*m)(msg)
+		}
+		if why := replyProblem(msg); why != "" {
+			c.s.opts.Logger.Printf("nodefs: session %x: reply to request %d the guest kernel would refuse (%s): answered EIO", c.s.id, unique, why)
+			bufPool.Put(bp)
+			msg = errReply(unique, syscall.EIO)
+		}
 		c.qmu.Lock()
 		if c.inflight[unique] {
 			delete(c.inflight, unique)
@@ -651,6 +713,9 @@ func (c *channel) write(typ uint8, seq uint64, msg []byte) {
 		return
 	}
 	ack := c.recvSeqA.Load()
+	if m := testMangleWire.Load(); m != nil && seq != 0 {
+		(*m)(msg)
+	}
 	if err := writeFrame(conn, typ, seq, ack, msg); err != nil {
 		conn.Close() // the reader sees it and detaches
 		c.detach(gen)

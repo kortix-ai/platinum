@@ -34,7 +34,7 @@ beforeAll(async () => {
   orgId = await makeOrg(pg);
   saved = await pg`SELECT key, value, updated_by FROM app_config WHERE key IN ('limits.org_overrides', 'flags.vol_fork_grow')` as any;
   const { patchOrgOverride } = await import('../config');
-  await patchOrgOverride(orgId, { set: { volMaxGiB: 100, volMaxCount: 50 } }, 'forkGrow.int.test');
+  await patchOrgOverride(orgId, { set: { volMaxGiB: 100, volMaxCount: 50, volMaxStoredGiB: 0 } }, 'forkGrow.int.test');
 });
 
 afterAll(async () => {
@@ -145,6 +145,20 @@ s3Test('a root-volume fork, a source at the limit and the flag off all keep the 
   const atLimit = await source(100 * GIB);
   await same(atLimit, await forkVolume(atLimit.vol, atLimit.at, `full-${Date.now()}`, author));
 
+  // A size class past 100 GiB (an org override) does not grow a fork past 100:
+  // the source's ext4 would have to stretch online to the larger class.
+  const { patchOrgOverride } = await import('../config');
+  await patchOrgOverride(orgId, { set: { volMaxGiB: 1024 } }, 'forkGrow.int.test');
+  try {
+    const small = await source();
+    const f = await forkVolume(small.vol, small.at, `cap-${Date.now()}`, author);
+    vols.push(f.id);
+    expect(Number(f.maxBytes)).toBe(100 * GIB);
+    await same(atLimit, await forkVolume(atLimit.vol, atLimit.at, `full2-${Date.now()}`, author));
+  } finally {
+    await patchOrgOverride(orgId, { set: { volMaxGiB: 100 } }, 'forkGrow.int.test');
+  }
+
   await setConfig(K.VOL_FORK_GROW, false, 'forkGrow.int.test');
   try {
     const off = await source();
@@ -152,4 +166,49 @@ s3Test('a root-volume fork, a source at the limit and the flag off all keep the 
   } finally {
     await setConfig(K.VOL_FORK_GROW, true, 'forkGrow.int.test');
   }
+});
+
+s3Test('a volume past half full grows one class at a writable mount, only while nobody else writes it', async () => {
+  const { growOnDemand, resolveVolume } = await import('./service');
+  const { newMountId } = await import('./paths');
+  const src = await source();
+  await pg`UPDATE volumes SET logical_bytes = ${6 * GIB}, file_count = 10, durable_seq = commit_seq WHERE id = ${src.vol.id}`;
+  const load = async () => (await resolveVolume(orgId, src.vol.id))!;
+
+  // A live writer on the current image: the head stays.
+  const mount = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${mount}, ${src.vol.id}, ${orgId}, ${'sbx_' + mount.slice(3)}, '/data', 1, ${src.at.id}, ${src.at.id}, 'mounted')`;
+  try {
+    expect(await growOnDemand(await load())).toBeNull();
+    expect((await load()).headCommitId).toBe(src.at.id);
+    // A read-only one does not hold it.
+    await pg`UPDATE volume_mounts SET read_only = true WHERE id = ${mount}`;
+    const grown = (await growOnDemand(await load()))!;
+    expect(Number(grown.maxBytes)).toBe(50 * GIB);
+    expect(Number(grown.sizeGb)).toBe(50);
+    const [head] = await pg`SELECT * FROM volume_commits WHERE id = ${grown.headCommitId}`;
+    expect([head!.kind, head!.base_id, Number(head!.size_bytes), head!.index_sha]).toEqual(['restore', src.at.id, 50 * GIB, src.at.indexSha]);
+    expect(Number(head!.logical_bytes)).toBe(5);
+    expect(Number(head!.stats.grown_from_bytes)).toBe(10 * GIB);
+    // The commits API says why the commit is there.
+    const { commitById } = await import('./commits');
+    const { serializeCommit } = await import('./service');
+    expect((serializeCommit((await commitById(head!.id))!) as any).stats.grown_from_bytes).toBe(10 * GIB);
+    const s3 = volS3()!;
+    const dir = commitDir(s3.cfg, orgId, src.vol.id, head!.id);
+    const d = parseImageJson((await getObject(s3, `${dir}image.json`))!);
+    expect(d.sizeBytes).toBe(50 * GIB);
+    expect(d.segments.slice(0, 2)).toEqual(src.segments.slice(0, 2));
+    expect(await getObject(s3, `${dir}index.bin`)).toEqual(src.index);
+    // 6 GiB of 50 is under half: it stays.
+    expect(await growOnDemand(grown)).toBeNull();
+  } finally {
+    await pg`DELETE FROM volume_mounts WHERE id = ${mount}`;
+  }
+
+  // At the org's ceiling (100 GiB here) a full volume stays as it is.
+  const full = await source(100 * GIB);
+  await pg`UPDATE volumes SET logical_bytes = ${90 * GIB}, durable_seq = commit_seq WHERE id = ${full.vol.id}`;
+  expect(await growOnDemand((await resolveVolume(orgId, full.vol.id))!)).toBeNull();
 });

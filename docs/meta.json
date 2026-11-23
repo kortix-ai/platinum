@@ -23,6 +23,7 @@
     "---Platform---",
     "webhooks",
     "billing",
+    "referrals",
     "audit",
     "secrets",
     "api-keys",
@@ -40,7 +41,7 @@
     "---Self-hosting---",
     "self-hosting",
     "---Compare---",
-    "compare",
+    "...compare",
     "---API Reference---",
     "api"
   ]

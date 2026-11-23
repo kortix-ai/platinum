@@ -116,7 +116,31 @@ drawn by the real class and shows the class name to copy.
 <details className="pt-faq pt-frame-b"><summary className="pt-faq-q">…</summary></details>
 ```
 
-Shared React components: `components/pt-logo.tsx` (the only wordmark, never re-type it),
+### Hit areas (accessibility)
+
+Every click or touch target is at least 24 × 24 px (WCAG 2.5.8), and 44 px where there is room. A small control
+keeps its look and gets a bigger target from the `hit-area` utility in `app/globals.css`: an invisible `::before`
+that reaches past the box, so nothing moves.
+
+```tsx
+<button className="pt-theme-toggle hit-area-3">…</button>          {/* +12px on every side */}
+<a href="/privacy" className="hit-area-y-3 hit-area-x-2">Privacy</a> {/* +12px above/below, +8px left/right */}
+<a className="hit-area-[10px]">…</a>                                  {/* an exact length */}
+```
+
+- Sides: `hit-area-*` (all), `-x-*`, `-y-*`, `-t-*`, `-r-*`, `-b-*`, `-l-*`; they combine. `hit-area-debug`
+  draws the area while you tune it.
+- Keep neighbours apart: two areas that overlap send the click to the later element. In a row with a 22 px gap,
+  the two sides together stay under 22 px.
+- The utility owns the element's `::before` (and sets `position: relative`). Do not put it on an element that
+  already draws a `::before`; wrap the content or move that decoration to `::after`.
+- An `<input>` has no `::before`. `.pt-range` grows its own box to 64 px and takes the extra back with a negative
+  `margin-block`, so the slider is easy to grab and the layout is unchanged. Do the same for any other input.
+- Already applied: the theme toggle, the header logo (`components/brand-menu.tsx`), the header nav links and footer
+  links on `/design-system`, `/contact` and `/cm/<id>`, and every `.pt-range` slider.
+
+Shared React components: `components/brand.tsx` (the brand in one file: `BRAND_COLORS`, `BRAND_FONTS`, `PtMark`,
+`PtWordmark`, `PtLockup`), `components/pt-logo.tsx` (the only wordmark, never re-type it),
 `components/brand-menu.tsx` (header logo + right-click brand menu; use it in every site header),
 `app/_landing/theme-toggle.tsx`, `app/_landing/install-code.tsx`, `app/_landing/feature-art.tsx` (isometric voxel
 art: true cubes, Z = 14.8). Product: `components/platinum-select.tsx`, `date-picker.tsx`, `toast-host.tsx`,

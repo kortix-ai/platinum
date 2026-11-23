@@ -314,9 +314,17 @@ sbx.sh("curl -sS https://api.example.com/v1/search?q=platinum")   # the proxy ad
 
 Store the finished header value, scheme prefix and all: the proxy writes it verbatim. A client library that refuses to construct without a key takes any placeholder (`OpenAI(api_key="unused")`) — the proxy overwrites the header the guest set.
 
+To leave client code untouched, use placeholder mode instead. The sandbox's env holds a `pt_secret_…` placeholder, and the proxy swaps it for the value where the client put it. Store the bare key. See [Use placeholder mode](../secrets.md#use-placeholder-mode).
+
+```python
+client.secrets.create("openai", os.environ["OPENAI_API_KEY"], allow=["api.openai.com"], mode="placeholder")
+sbx = client.sandboxes.create(template="pt-base", secrets=[{"secret": "openai", "env": "OPENAI_API_KEY"}])
+sbx.sh('curl -sS https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY"')
+```
+
 | `client.secrets` | |
 |---|---|
-| `create(name, value, *, allow, headers, description?, on_echo?)` | Store a credential; returns metadata |
+| `create(name, value, *, allow, headers?, description?, on_echo?, mode?)` | Store a credential; returns metadata. `mode`: `"header"` (default, `headers` required) or `"placeholder"` |
 | `list(limit?, cursor?)` | `{items, total, cursor}` |
 | `get(id)` | Metadata plus this secret's live bindings |
 | `update(id, description?, allow?, headers?, on_echo?)` | Edit metadata or the routing decision |
@@ -390,3 +398,15 @@ client.workers.deploy("pi-agent", wrangler=platinum.parse_jsonc(Path("wrangler.j
 client.workers.list()                      # {"workers": [{name, script_name, version, cells}]}
 client.workers.activate("pi-agent", version)
 ```
+
+## Use with agent frameworks
+
+Optional extras run other frameworks' agent tools in Platinum sandboxes:
+
+| Framework | Install | Guide |
+|---|---|---|
+| OpenAI Agents SDK | `pip install 'platinum-sdk[openai-agents]'` | [OpenAI Agents SDK](openai-agents.md) |
+| LangChain Deep Agents | `pip install 'platinum-sdk[deepagents]'` | [LangChain Deep Agents](deepagents.md) |
+| Pydantic AI | `pip install 'platinum-sdk[pydantic-ai]' pydantic-ai-harness` | [Pydantic AI](pydantic-ai.md) |
+| Google ADK | `pip install 'platinum-sdk[adk]'` | [Google ADK](adk.md) |
+

@@ -708,32 +708,71 @@ ${renderVolumes(data.volumes)}
 // 60s sampler → status_samples (one row per component). Self-purges to 95 days.
 let started = false;
 let tick = 0;
+let stopping = false;
+
+/**
+ * Stop sampling: called first thing in the control plane's shutdown (server.ts).
+ * A process shutting down probes an API it has stopped serving and a pool it is
+ * closing, and read that as an outage: prod 2026-11-20 00:58:40, the outgoing
+ * colour of a blue-green swap, after its drain and its lease release, sent
+ * "[capability-lost] status.api: public status sample api major_outage:
+ * unavailable" to Better Stack. Its insert then failed, so the public page never
+ * showed it; the page went out anyway, and would on every deploy.
+ */
+export function stopStatusSampler(): void { stopping = true; }
+export function __resetStatusSamplerForTests(): void { stopping = false; }
+
+type SampleDeps = {
+  compute: (diag: StatusDiag) => Promise<Component[]>;
+  store: (comps: Component[]) => Promise<void>;
+  alert: (key: string, line: string, component: string, status: Level) => void;
+  warn: (line: string) => void;
+};
+const sampleDeps: SampleDeps = {
+  compute: (diag) => computeComponents(diag, { recheckMs: COMPUTE_RECHECK_MS }),
+  store: async (comps) => {
+    const at = new Date().toISOString();
+    const values = comps.map((c) => sql`(${c.key}, ${c.status}, ${at}::timestamptz)`);
+    await db.execute(sql`INSERT INTO status_samples (component, status, ts) VALUES ${sql.join(values, sql`, `)} ON CONFLICT DO NOTHING`);
+  },
+  alert: (key, line, component, status) =>
+    capabilityLost(`status.${key}`, `public status sample ${line}`, { component, status }, status === 'degraded' ? 'warning' : 'error'),
+  warn: (line) => console.warn(line),
+};
+
+/**
+ * One sample. A non-green sample turns the public day yellow or worse; it must
+ * reach Better Stack at once, with what caused it (the public detail cannot say
+ * which host or how slow). Degraded is a warning, an outage pages. It is sent
+ * only once the sample is stored, i.e. only what the public page shows, and a
+ * sample taken while the process is stopping is neither stored nor sent.
+ */
+export async function sampleOnce(deps: SampleDeps = sampleDeps): Promise<'stored' | 'stopping'> {
+  if (stopping) return 'stopping';
+  const diag: StatusDiag = {};
+  const comps = await deps.compute(diag);
+  if (stopping) return 'stopping';
+  noteSampledComponents(comps);
+  await deps.store(comps);
+  for (const f of sampleFindings(comps, diag)) deps.alert(f.key, f.line, f.key, f.status);
+  if (diag.apiMs !== undefined && diag.apiMs > API_SLOW_MS && diag.apiRecheckMs !== undefined && diag.apiRecheckMs <= API_SLOW_MS) {
+    deps.warn(`[status] api probe stalled once: SELECT 1 ${diag.apiMs} ms, re-check ${diag.apiRecheckMs} ms (sample stays operational)`);
+  }
+  const cf = diag.computeFirst;
+  if (cf && comps.find((c) => c.key === 'compute')?.status === 'operational') {
+    deps.warn(`[status] compute stale once: ${cf.known - cf.ready} of ${cf.known} host(s) not ready, ready on the re-check ${COMPUTE_RECHECK_MS / 1000}s later (sample stays operational)`);
+  }
+  return 'stored';
+}
+
 export function startStatusSampler(): void {
   if (started) return;
   started = true;
   console.log('[status] sampler starting (60s)');
   (async () => {
-    while (true) {
+    while (!stopping) {
       try {
-        const diag: StatusDiag = {};
-        const comps = await computeComponents(diag, { recheckMs: COMPUTE_RECHECK_MS });
-        noteSampledComponents(comps);
-        // A non-green sample turns the public day yellow or worse; it must reach Better Stack at once,
-        // with what caused it (the public detail cannot say which host or how slow). Degraded is a
-        // warning, an outage pages.
-        for (const f of sampleFindings(comps, diag)) {
-          capabilityLost(`status.${f.key}`, `public status sample ${f.line}`, { component: f.key, status: f.status }, f.status === 'degraded' ? 'warning' : 'error');
-        }
-        if (diag.apiMs !== undefined && diag.apiMs > API_SLOW_MS && diag.apiRecheckMs !== undefined && diag.apiRecheckMs <= API_SLOW_MS) {
-          console.warn(`[status] api probe stalled once: SELECT 1 ${diag.apiMs} ms, re-check ${diag.apiRecheckMs} ms (sample stays operational)`);
-        }
-        const cf = diag.computeFirst;
-        if (cf && comps.find((c) => c.key === 'compute')?.status === 'operational') {
-          console.warn(`[status] compute stale once: ${cf.known - cf.ready} of ${cf.known} host(s) not ready, ready on the re-check ${COMPUTE_RECHECK_MS / 1000}s later (sample stays operational)`);
-        }
-        const at = new Date().toISOString();
-        const values = comps.map((c) => sql`(${c.key}, ${c.status}, ${at}::timestamptz)`);
-        await db.execute(sql`INSERT INTO status_samples (component, status, ts) VALUES ${sql.join(values, sql`, `)} ON CONFLICT DO NOTHING`);
+        if (await sampleOnce() === 'stopping') break;
         if (++tick % 60 === 0) await db.execute(sql`DELETE FROM status_samples WHERE ts < now() - interval '95 days'`);
       } catch (e: any) { console.warn(`[status] sample err: ${e?.message ?? e}`); }
       await Bun.sleep(60_000);

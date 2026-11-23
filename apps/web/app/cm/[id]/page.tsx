@@ -118,8 +118,8 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
         </div>
       </main>
       <footer className="pt-cm-foot">
-        <a href="/privacy">Privacy</a>
-        <span>by Kortix</span>
+        <a href="/privacy" className="hit-area-y-3 hit-area-x-2">Privacy</a>
+        <span>by <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" className="hit-area-y-3 hit-area-x-2">Kortix</a></span>
       </footer>
       <CmClient id={id} />
     </div>

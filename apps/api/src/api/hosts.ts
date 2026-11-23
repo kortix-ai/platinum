@@ -78,6 +78,7 @@ import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, ho
 import { markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
+import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
 
 // Every sandboxes column but env_vars (~17 KB a row on prod, TOASTed). The
 // command-completion path locks and reads one sandbox row per lifecycle
@@ -612,6 +613,20 @@ const HeartbeatBody = z.object({
   // (recipes and packs), 2 once it also writes them. Sent on every beat with
   // volV; an agent that stops sending it stops getting format 2 volumes.
   volChunkV: z.number().int().min(0).max(1_000_000).optional(),
+  // Shared volumes: the host runs the shared-volume client (vol/sharedfs.ts).
+  sharedfsV: z.number().int().min(0).max(1_000_000).optional(),
+  // Shared-volume client health (host-agent sharedfs_health.go), read by
+  // alert-cron (sharedfsHealth.ts): restarts in the last hour, volumes not
+  // mounted for over a minute, acknowledged ops lost in the last 24 h,
+  // metad reachable from this host.
+  sharedfsHealth: z.object({
+    restarts: z.number().int().min(0).max(1_000_000),
+    unmounted: z.number().int().min(0).max(1_000_000),
+    serving: z.number().int().min(0).max(1_000_000).optional(),
+    lost: z.number().int().min(0).max(1_000_000_000),
+    metadUp: z.boolean(),
+    at: z.number().int().min(0),
+  }).optional(),
   // volume.gateway.convert (vol/convert.ts): 1 once the host runs the format 1
   // to 2 converter. Heartbeat-owned like volPrewarmV.
   volConvertV: z.number().int().min(0).max(1_000_000).optional(),
@@ -2025,7 +2040,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2043,6 +2058,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Heartbeat-owned and able to go down: a rolled-back agent omits it.
       if (body.volPrewarmV !== undefined) md.volPrewarmV = body.volPrewarmV;
       else if (body.volV !== undefined) delete md.volPrewarmV;
+      // A host that stops running the shared-volume client stops being sent shared mounts.
+      if (body.sharedfsV !== undefined) md.sharedfsV = body.sharedfsV;
+      else if (body.volV !== undefined) delete md.sharedfsV;
+      if (body.sharedfsHealth !== undefined) md.sharedfsHealth = body.sharedfsHealth;
+      else if (body.volV !== undefined) delete md.sharedfsHealth;
       // The same for format 2: a host rolled back to a binary that cannot
       // read chunked blocks must stop being placed format 2 volumes at once.
       if (body.volChunkV !== undefined) md.volChunkV = body.volChunkV;
@@ -3262,6 +3282,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostBlocksFlushed(id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // Shared volumes: a credential per volume this host serves an attachment
+  // of, for its clients to present to metad (vol/sharedfsAccess.ts).
+  .post('/:id/vol/sharedfs/credentials', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { hostSharedfsCredentials } = await import('../vol/sharedfsAccess');
+    const r = await hostSharedfsCredentials(db, id, await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
   })
   // Format 2: the chunk catalog a commit dedups its new chunks against
@@ -5952,6 +5981,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const secretRows = secretIds.length ? await db.select({
       id: orgSecrets.id, orgId: orgSecrets.orgId, currentGen: orgSecrets.currentGen,
       allow: orgSecrets.allow, headers: orgSecrets.headers, onEcho: orgSecrets.onEcho,
+      mode: orgSecrets.mode,
       deletedAt: orgSecrets.deletedAt, valueEnc: orgSecretVersions.valueEnc,
     }).from(orgSecrets)
       .innerJoin(orgSecretVersions, and(
@@ -5983,7 +6013,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     for (const s of secretRows) {
       secretMap.set(s.id, {
         id: s.id, orgId: s.orgId, currentGen: s.currentGen,
-        allow: s.allow ?? [], headers: s.headers ?? [], onEcho: s.onEcho, deletedAt: s.deletedAt,
+        allow: s.allow ?? [], headers: s.headers ?? [], onEcho: s.onEcho, mode: s.mode, deletedAt: s.deletedAt,
       });
       envelopes.set(s.id, s.valueEnc);
     }
@@ -6007,6 +6037,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           return openSecret(env, {
             purpose: 'org_secret.value', orgId: secret.orgId, secretId: secret.id,
             gen: secret.currentGen, allow: secret.allow, headers: secret.headers, onEcho: secret.onEcho,
+            mode: secret.mode,
           });
         } catch (e: any) {
           // NEVER log the value or the placeholder. The message from
@@ -6229,6 +6260,32 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       for (let i = 0; i < Math.min(n, 10_000); i++) bumpRequests(r.sbx_id, r.org_id, r.user_id ?? null, r.internal_org === true);
     }
     return c.json({ bindings: bindingsFromRows(rows) });
+  })
+  // RUNNER CACHE BINDING (apps/runner-cache): the host's runner cache asks,
+  // with the host's own key, which runner VM is at a guest address on this
+  // host. Only ever about a sandbox placed on the caller's host: the host id
+  // comes from the key (`self`) or is pinned to it, and is in the SQL.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/runner-cache/binding', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host' && auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (auth.role !== 'host' || !auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else if (auth.role === 'host') { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // A cache asks once per VM per few seconds; a burst of new VMs is the most.
+    if (!rateAllow(`runner-cache-binding:${hostId}`, envFloat('PT_RUNNER_CACHE_BINDING_RATE_PER_S', 50), envInt('PT_RUNNER_CACHE_BINDING_BURST', 200))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const body = await c.req.json().catch(() => ({})) as { ip?: unknown };
+    const ip = guestIp(body?.ip);
+    if (!ip) return c.json({ error: 'ip must be an IPv4 address' }, 400);
+    const binding = await cacheBindingFor(hostId, ip);
+    return binding ? c.json({ binding }) : c.json({ error: 'not a runner vm' }, 404);
   })
   .post('/:id/egress-policies', async (c) => {
     const auth = c.get('auth');

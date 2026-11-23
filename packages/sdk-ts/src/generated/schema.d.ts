@@ -196,6 +196,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/source": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVSource"];
+        put?: never;
+        post: operations["postV1VolumesVSource"];
+        delete: operations["deleteV1VolumesVSource"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/tags/{tag}": {
         parameters: {
             query?: never;
@@ -804,6 +820,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/source/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVSourceRuns"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/tags": {
         parameters: {
             query?: never;
@@ -812,6 +844,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1VolumesVTags"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{v}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVUsage"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1220,6 +1268,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/sources/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesSourcesTest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/commit": {
         parameters: {
             query?: never;
@@ -1326,6 +1390,38 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1VolumesVRestore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{v}/source/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVSourceSync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{v}/source/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVSourceTest"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2040,6 +2136,11 @@ export interface components {
             name: string;
             /** @enum {string} */
             kind: "volume";
+            /**
+             * @description How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.
+             * @enum {string}
+             */
+            type?: "sharedfs" | "block";
             /** @description Deleted 10 minutes after its last heartbeat or live mount. */
             temporary: boolean;
             head_commit_id: string | null;
@@ -2059,12 +2160,82 @@ export interface components {
             updated_at?: string;
             last_commit_at?: string | null;
             live_mounts?: number;
+            /** @description GET /v1/volumes only: up to three of the sandboxes that have the volume mounted now, oldest mount first. */
+            mounted_by?: {
+                id: string;
+                name: string | null;
+            }[];
+            /** @description The connected bucket, when one is. */
+            source?: components["schemas"]["VolumeSource"] | null;
             /** @description The volume's setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs "commit". Each mount's durability says what it gets. */
             durability?: string;
             /** @description GET and PATCH /v1/volumes/{v} only: what the volume's live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then. */
             durability_effective?: string | null;
             /** @description GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount's reason; not_mounted); null otherwise. */
             durability_fallback_reason?: string | null;
+        };
+        /** @description One sync run of a connected bucket: what it copied, kept and refused. */
+        VolumeSourceRun: {
+            /** @description vsr_<ulid> */
+            id: string;
+            /** @enum {string} */
+            direction: "import" | "export";
+            /** @enum {string} */
+            state: "queued" | "running" | "done" | "failed";
+            created_at: string;
+            started_at?: string | null;
+            finished_at?: string | null;
+            copied: number;
+            copied_bytes?: number;
+            unchanged?: number;
+            /** @description Keys that cannot be files, and paths only on one side (deletes are never copied). */
+            skipped?: number;
+            /** @description Changed in both the bucket and the volume since the last sync; neither side was written. */
+            conflicts: number;
+            failed?: number;
+            problems?: {
+                path: string;
+                reason: string;
+            }[];
+            error?: {
+                code?: string;
+                message?: string;
+            } | null;
+        };
+        /** @description A bucket connected to a volume. Its access keys are never returned. */
+        VolumeSource: {
+            /** @description vsrc_<ulid> */
+            id: string;
+            /** @enum {string} */
+            provider: "aws" | "r2" | "gcs" | "tigris" | "custom";
+            endpoint: string;
+            region: string;
+            bucket: string;
+            /** @description Keys under it are the volume files; empty for the whole bucket. */
+            prefix: string;
+            /** @enum {string} */
+            state: "importing" | "exporting" | "ready" | "error";
+            error?: {
+                code?: string;
+                message?: string;
+            } | null;
+            last_import_at?: string | null;
+            last_export_at?: string | null;
+            created_at: string;
+            last_run?: components["schemas"]["VolumeSourceRun"] | null;
+        };
+        /** @description A bucket to connect. Amazon S3, Google Cloud Storage and Tigris fill the endpoint; Cloudflare R2 takes the account endpoint; custom takes any https S3 endpoint. */
+        VolumeSourceInput: {
+            /** @enum {string} */
+            provider: "aws" | "r2" | "gcs" | "tigris" | "custom";
+            bucket: string;
+            prefix?: string;
+            /** @description Default us-east-1 for aws, auto otherwise. */
+            region?: string;
+            /** @description https origin; r2 and custom only. */
+            endpoint?: string;
+            access_key_id: string;
+            secret_access_key: string;
         };
         /** @description A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it. */
         LegacyVolume: {
@@ -2195,11 +2366,11 @@ export interface components {
              */
             share?: "node" | "private";
             /**
-             * @description The share mode the mount actually runs.
+             * @description What the mount runs: "node" for a sharedfs volume (shared), "private" for a block volume (its own disk).
              * @enum {string}
              */
             share_effective?: "node" | "private";
-            /** @description Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise. */
+            /** @description Why a "node" request runs private: "block_private" (a block volume mount is always private). Mounts made earlier may show an older reason. null otherwise. */
             share_fallback_reason?: string | null;
             /** @description The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts. */
             stale?: boolean;
@@ -2256,7 +2427,7 @@ export interface components {
             /** @description Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume. */
             ref?: string;
             /**
-             * @description Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.
+             * @description Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref). Map form only.
              * @default false
              */
             exclusive: boolean;
@@ -2271,13 +2442,13 @@ export interface components {
              */
             required: boolean;
             /**
-             * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
+             * @description Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.
              * @default private
              * @enum {string}
              */
             share: "node" | "private";
             /**
-             * @description What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.
+             * @description Accepted for compatibility and ignored.
              * @enum {string}
              */
             share_fallback?: "refuse" | "private";
@@ -2411,6 +2582,10 @@ export interface components {
         Health: {
             status: string;
             ts: string;
+            /** @description The build this process runs, as `git:<sha>`. */
+            version?: string;
+            /** @description The git commit of that build; null when not a git build. */
+            commit?: string | null;
         };
         SandboxCloneResult: {
             id: string;
@@ -2441,6 +2616,11 @@ export interface components {
             headers: string[];
             /** @enum {string} */
             on_echo: "block" | "redact";
+            /**
+             * @description header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.
+             * @enum {string}
+             */
+            mode?: "header" | "placeholder";
             created_at: string;
             created_by?: string | null;
             last_used_at?: string | null;
@@ -2461,8 +2641,10 @@ export interface components {
         SecretAttach: string | {
             /** @description Secret id (sec_…) or name. `secret_id` and `name` are accepted spellings of this field. */
             secret: string;
-            /** @description Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling. */
+            /** @description Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling. For a placeholder-mode secret this IS the env var the guest reads (default: the secret name in upper snake case). */
             alias?: string;
+            /** @description Placeholder mode: the env var holding the placeholder, e.g. OPENAI_API_KEY. The same field as `alias`. */
+            env?: string;
             /** @description Which of the secret’s own headers[] the value is written into. A header outside that list is refused: the ciphertext does not authorize it. */
             header?: string;
         };
@@ -2476,8 +2658,14 @@ export interface components {
             env_name: string;
             /** @description EXACT hostnames this credential may be spent against. */
             hosts: string[];
-            /** @description Header the derive actually placed it in — the outcome, not the request. */
+            /** @description Header mode: the header the derive actually placed it in — the outcome, not the request. Placeholder mode: null. */
             header?: string | null;
+            /** @enum {string} */
+            mode?: "header" | "placeholder";
+            /** @description Placeholder mode only: the env var holding the placeholder. Never the placeholder itself. */
+            env?: string;
+            /** @description Placeholder mode only: the headers the placeholder may be swapped in. */
+            headers?: string[];
             /** @enum {string|null} */
             on_echo?: "block" | "redact" | null;
             gen?: number | null;
@@ -2997,13 +3185,13 @@ export interface operations {
                     /** @description The mount path, when {mount} is not one. */
                     mount_path?: string;
                     /**
-                     * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
+                     * @description Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.
                      * @default private
                      * @enum {string}
                      */
                     share?: "node" | "private";
                     /**
-                     * @description What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.
+                     * @description Accepted for compatibility and ignored.
                      * @enum {string}
                      */
                     share_fallback?: "refuse" | "private";
@@ -3279,7 +3467,7 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
                      * @enum {string}
                      */
                     sync_mode?: "drive" | "git";
@@ -3377,7 +3565,7 @@ export interface operations {
                 "application/json": {
                     name?: string;
                     /**
-                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
                      * @enum {string}
                      */
                     sync_mode?: "drive" | "git";
@@ -3540,6 +3728,154 @@ export interface operations {
             };
         };
     };
+    getV1VolumesVSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSource"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    postV1VolumesVSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["VolumeSourceInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSource"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    deleteV1VolumesVSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        disconnected: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     putV1VolumesVTagsTag: {
         parameters: {
             query?: never;
@@ -3670,6 +4006,15 @@ export interface operations {
             };
             /** @description OK */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description OK */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4780,12 +5125,19 @@ export interface operations {
                     value: string;
                     /** @description Exact hostnames. No wildcards. */
                     allow: string[];
-                    headers: string[];
+                    /** @description Required in header mode. Placeholder mode defaults to ["authorization", "x-api-key"]. */
+                    headers?: string[];
                     /**
                      * @default block
                      * @enum {string}
                      */
                     on_echo?: "block" | "redact";
+                    /**
+                     * @description See Secret.mode. In placeholder mode store the bare credential: the client writes the scheme, and a value starting with Bearer/Basic/token/Bot is refused (value_has_scheme).
+                     * @default header
+                     * @enum {string}
+                     */
+                    mode?: "header" | "placeholder";
                 };
             };
         };
@@ -4885,10 +5237,18 @@ export interface operations {
                     name?: string;
                     temporary?: boolean;
                     /**
-                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
                      * @enum {string}
                      */
                     sync_mode?: "drive" | "git";
+                    /**
+                     * @description The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit "sharedfs" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead.
+                     * @enum {string}
+                     */
+                    type?: "sharedfs" | "block";
+                    /** @description Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region. */
+                    region?: string;
+                    source?: components["schemas"]["VolumeSourceInput"];
                 };
             };
         };
@@ -4951,11 +5311,11 @@ export interface operations {
                         commits_per_minute?: number;
                         /** @description Organization budget for stored volume bytes, history and pending uploads included. null = unlimited. */
                         max_stored_bytes?: number | null;
-                        /** @description Private mounts per sandbox (each is a disk in the VM). Mounts with share "node" do not count. */
+                        /** @description Private (block volume) mounts per sandbox, each a disk in the VM, share "node" included. Shared (sharedfs) volume mounts do not count. */
                         max_mounts_per_sandbox?: number;
-                        /** @description Mounts per sandbox of any share. */
+                        /** @description Mounts per sandbox of any engine. */
                         max_total_mounts_per_sandbox?: number;
-                        /** @description True when a share "node" mount can run node-shared for this organization (node share on and not draining). False: such a mount runs private and counts toward max_mounts_per_sandbox. */
+                        /** @description Always false, kept for compatibility: a share "node" mount of a block volume runs private and counts toward max_mounts_per_sandbox. */
                         node_share?: boolean;
                         /** @description The older name of sub_path_max_bytes; the same number. */
                         subdir_max_bytes?: number;
@@ -5176,6 +5536,7 @@ export interface operations {
                 path: string;
                 overwrite?: boolean;
                 mode?: string;
+                mtime_ms?: number;
             };
             header?: {
                 /** @description Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written. */
@@ -5576,6 +5937,37 @@ export interface operations {
             };
         };
     };
+    getV1VolumesVSourceRuns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        runs: components["schemas"]["VolumeSourceRun"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1VolumesVTags: {
         parameters: {
             query?: never;
@@ -5595,6 +5987,41 @@ export interface operations {
                 content: {
                     "application/json": {
                         tags: components["schemas"]["VolumeTag"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesVUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        used_bytes: number | null;
+                        file_count: number | null;
+                        /** @description Block: the last commit. Shared: the newest change time of any file or folder. */
+                        last_change_at: string | null;
+                        too_large: boolean;
                     };
                 };
             };
@@ -6765,6 +7192,70 @@ export interface operations {
             };
         };
     };
+    postV1VolumesSourcesTest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    source: components["schemas"]["VolumeSourceInput"];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        objects_found?: number;
+                        more?: boolean;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     postV1VolumesVCommit: {
         parameters: {
             query?: never;
@@ -7050,6 +7541,114 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1VolumesVSourceSync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @default import
+                     * @enum {string}
+                     */
+                    direction?: "import" | "export";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSourceRun"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    postV1VolumesVSourceTest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        objects_found?: number;
+                        more?: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

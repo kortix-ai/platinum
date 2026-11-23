@@ -10,31 +10,43 @@ A volume is stored durably, apart from any one sandbox, so any sandbox in your o
 
 ## Create or open a volume
 
-`open` returns the volume with that name and creates it when it does not exist. `create` fails with `volume_exists` when the name is taken.
+A volume has one of two types, fixed when it is created:
+
+- **`sharedfs`** (the default): one live file system. Every mount reads and writes it at once and sees the others' changes within moments, with no commits. History, tags, restore, fork and exclusive mounts do not apply.
+- **`block`**: each mount works on its own copy, shared through commits. Everything under [Commit and pull](#commit-and-pull) and [Browse history, tag, restore, and fork](#browse-history-tag-restore-and-fork) applies to block volumes. Ask for one with `type: "block"`.
+
+`create` makes a `sharedfs` volume unless you pass a type, and fails with `volume_exists` when the name is taken. `open` returns the volume with that name and creates a `block` volume when it does not exist.
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
 
 const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
-const vol = await client.volumes.open("data");        // get or create
-const fresh = await client.volumes.create("models");  // must be new
+const shared = await client.volumes.create("models");                     // sharedfs
+const disk = await client.volumes.create("builds", { type: "block" });    // block
+const vol = await client.volumes.open("data");                            // get, or create a block volume
 ```
 ```python
 import os
 from platinum import Platinum
 
 client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
-vol = client.volumes.open("data")        # get or create
-fresh = client.volumes.create("models")  # must be new
+shared = client.volumes.create("models")                  # sharedfs
+disk = client.volumes.create("builds", type="block")      # block
+vol = client.volumes.open("data")                         # get, or create a block volume
 ```
 ```bash
 pt vol create models
+pt vol create builds --type block
 ```
 ```curl
-curl -X PUT "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN"
 curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name": "models"}'
+curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "builds", "type": "block"}'
+curl -X PUT "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN"
 ```
+
+When no host can serve shared volumes, a create that names no type makes a `block` volume, and one that asks for `type: "sharedfs"` answers `503 sharedfs_unavailable`; a volume that asks for `sharedfs` is never made `block` in its place. A create that sets `sync_mode` without a type makes a `block` volume, since `sync_mode` applies only to block volumes.
 
 ### Use a temporary volume
 
@@ -454,11 +466,50 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
 ```
 
 - **`restore`** adds a new commit whose contents match the one you name. The replaced version stays in history. Running mounts of a `drive` volume see it within seconds, and mounts of a `git` volume after their next pull.
-- **`fork`** creates a new, independent volume from any commit. It is instant, whatever the volume's size. A fork of a volume made under a smaller per-volume limit gets your organization's current limit; its filesystem takes the extra space the next time it is mounted writable.
+- **`fork`** creates a new, independent volume from any commit. It is instant, whatever the volume's size. A fork keeps its source's size (at least the size a new volume gets) and grows on demand like any volume; its filesystem takes any extra space the next time it is mounted writable.
 - A **`fork` at `head`** of a sandbox's root disk (or work volume) right after the sandbox stopped waits up to 15 seconds for the stop's last save to land, so the copy has every write. While those writes are still being saved it answers `409 root_volume_flushing` (or `root_volume_busy` while the stop is still closing the disk) with `retry_after`; a fork at a named commit or tag never waits.
 - **`tag`** points a name at a commit (head by default) and moves an existing tag. `untag` removes one. A tagged commit is kept until you remove the tag.
 
 History keeps the newest 50 commits and the last 7 days of commits, thinned to one per 10 minutes once they are older than an hour. Tag any version you want to keep longer.
+
+## Connect your own bucket
+
+A connected bucket fills a volume from your objects and takes your changes back. Its objects under a prefix become the volume's files (import). Files you change in the volume are copied back to the bucket (export). Supported providers are Amazon S3, Cloudflare R2, Google Cloud Storage (HMAC keys), Tigris, and any https S3 endpoint. Access keys are the only credential.
+
+```ts
+const vol = await client.volumes.create("datasets", {
+  source: { provider: "aws", bucket: "my-bucket", prefix: "train/", region: "eu-west-1", accessKeyId, secretAccessKey },
+});
+await vol.syncSource("export");                       // or "import"
+const s = await vol.source();                         // state, last_run, conflicts
+await vol.disconnectSource();
+```
+```python
+# The Python SDK does not connect buckets yet. Use the TypeScript SDK, the CLI or the REST API.
+```
+```bash
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+pt vol create datasets --bucket my-bucket --prefix train/ --region eu-west-1
+pt vol source sync datasets --export
+pt vol source show datasets
+pt vol source disconnect datasets
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "datasets", "source": {"provider": "aws", "bucket": "my-bucket", "prefix": "train/", "region": "eu-west-1",
+       "access_key_id": "'"$AWS_ACCESS_KEY_ID"'", "secret_access_key": "'"$AWS_SECRET_ACCESS_KEY"'"}}'
+curl -X POST "$PT_API_URL/v1/volumes/datasets/source/sync" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"direction": "export"}'
+curl "$PT_API_URL/v1/volumes/datasets/source" -H "Authorization: Bearer $PT_TOKEN"
+curl -X DELETE "$PT_API_URL/v1/volumes/datasets/source" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+- **Keys** are tested before they are stored. They are stored encrypted and never returned. To rotate them, disconnect and connect again. Give them the least access: `s3:ListBucket` and `s3:GetObject` on the prefix to import, plus `s3:PutObject` to export.
+- **A sync is a copy, not a mirror.** Each run copies what changed since the last run. A file changed on both sides is a conflict: neither side is written, and the run lists the path. Deletes are never copied in either direction.
+- **One run at a time** per volume (`409 source_busy`). A run copies at most 10,000 objects and 10 GiB; a larger one is refused before any byte moves (`413 source_too_large`). Use a narrower prefix.
+- **Keys that cannot be files** are skipped and listed: keys ending in `/`, and keys with empty, `.` or `..` segments, control characters, or more than the volume's path limits.
+- **Endpoints** must be https and resolve to public addresses. A private, loopback or link-local address is refused (`source_endpoint_not_allowed`). Redirects are not followed.
+- **Errors** name the cause: `source_access_denied`, `source_bucket_not_found`, `source_unreachable`, `source_endpoint_not_allowed`, `source_too_large`, `source_busy`.
 
 ## Find out why a volume is stuck
 
@@ -523,11 +574,14 @@ They are not a live shared folder:
 
 | Limit | `free` | `t1` | `t2` and up |
 |---|---|---|---|
-| Volumes per organization | 3 | 10 | 25 |
-| Size of one volume | 10 GiB | 50 GiB | 100 GiB |
+| Volumes per organization | 3 | unlimited | unlimited |
+| Size of one volume | 10 GiB | grows to 1 TiB | grows to 1 TiB |
+| Stored data per organization, all volumes, history included | 120 GiB | 2,000 GiB | 10,000 GiB |
 | Commits per minute, per mount | 30 | 120 | 600 |
-| Private volume mounts per sandbox (each is a disk in the VM; share `node` mounts do not count) | 8 | 8 | 8 |
+| Private volume mounts per sandbox (each is a disk in the VM; shared volumes and share `node` mounts do not count) | 8 | 8 | 8 |
 | Volume mounts per sandbox, any share | 64 | 64 | 64 |
+
+On `t1` and up you never pick a volume's size. A new volume starts at 100 GiB and grows automatically up to your plan's ceiling, 1 TiB (`max_bytes_per_volume` in `client.volumes.limits()`), through 250 GiB and 500 GiB. It grows when a sandbox mounts it writable and its filesystem is at least half full (in bytes or in files); the sandbox then sees the bigger disk at once. A running mount keeps the size it opened with: one session can fill what was free when it mounted, and the next writable mount gets the next size. A volume grows only while no other sandbox has it mounted writable, so a volume that is always in use grows at the first writable mount after its writers have stopped. Growing stores no extra data, and a volume never shrinks. A volume's current size is `size_limit_bytes` in `client.volumes.get()`.
 
 | Other limits | Value |
 |---|---|
@@ -547,6 +601,8 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 |---|---|---|---|
 | `volume_not_found` | 404 | No volume has that name or id in this organization. | Check the name, or use `open` to create it. |
 | `volume_exists` | 409 | The name is taken (names ignore case). | Pick another name, or use `open`. |
+| `sharedfs_unsupported` | 422 | A commit, pull, tag, restore, fork, copy or upload on a `sharedfs` volume: it has no commits, and every write is live. | Write files with the files API or in a mount; use a `block` volume for history and fork. |
+| `sharedfs_unavailable` | 503 | No host serves shared volumes right now, so a `sharedfs` volume was not created. | Retry, or create it with `type: "block"`. |
 | `volume_busy` | 409 | A pull or detach found processes using the mount (`holders`), a delete found live mounts (`mounts`), or a clone or fork found mounted volumes. | Close the files and `cd /` for a pull or detach. Detach every mount before deleting, cloning, or forking. |
 | `quota_exceeded` | 403 | A limit was hit. `limit` names it: `volumes`, `bytes`, `stored_bytes`, `tags`, `mounts` (private mounts), or `total_mounts`. | Delete volumes, files, or tags, or raise your tier. |
 | `read_only_mount` | 409 | You asked a read-only mount to commit. | Mount it read/write, or write through `vol.files`. |

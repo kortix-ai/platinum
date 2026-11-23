@@ -22,13 +22,6 @@
 // for it (markSubCurrent), so 40 children each writing their own folder do
 // not send each other 39 syncs that each commit, wait for a merge and derive
 // a sub_path image, all for bytes that did not change.
-//
-// Node replicas (P2). An open node replica is one participant for every node
-// attachment on its host: with volNodeShareXnode on for its org and its host
-// at VOL_V_REPLICA_SYNC it gets a volume.sync {replicaId, mountId, epoch}
-// whenever head moves past what it shows, and its host applies head's changes
-// into the replica's host filesystem. The sync's mount report moves the
-// replica's mounted_commit_id (vol/hostApi.ts replicaReportMount).
 
 import { sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -37,8 +30,6 @@ import { subPathsOverlap } from './paths';
 import { monotonicFactory } from 'ulid';
 import { policyFor } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
-import { volNodeShareXnode } from '../config';
-import { VOL_V_REPLICA_SYNC } from './meta';
 
 /** Hosts from this vol_v on run volume.sync. */
 export const DRIVE_SYNC_MIN_VOL_V = 3;
@@ -52,7 +43,7 @@ export const DRIVE_SYNC_MIN_VOL_V = 3;
  * Its merge's landing sends it one (completeMerge, scheduleSideCommitsSync),
  * which does not hold back; the minute reconcile backs that up.
  */
-async function enqueueStale(where: ReturnType<typeof sql>, replicaWhere: SQL | null = null, holdInFlight = false): Promise<number> {
+async function enqueueStale(where: ReturnType<typeof sql>, holdInFlight = false): Promise<number> {
   const inFlight = holdInFlight
     ? sql`AND NOT EXISTS (
          SELECT 1 FROM volume_merge_jobs j JOIN volume_commits s ON s.id = j.side_commit_id
@@ -68,10 +59,12 @@ async function enqueueStale(where: ReturnType<typeof sql>, replicaWhere: SQL | n
       JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
      WHERE ${where}
        AND m.unmounted_at IS NULL AND m.state = 'mounted'
-       -- A node attachment has no device of its own to catch up: it shows its replica.
+       -- A shared-volume attachment has no device of its own to catch up.
        AND m.share_effective IS DISTINCT FROM 'node'
        -- An exclusive mount is the head's one writer: it is never synced into.
        AND NOT m.exclusive
+       -- A mount pinned to a ref shows that commit, never the head.
+       AND m.pinned_commit_id IS NULL
        AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
        AND h.vol_v >= ${DRIVE_SYNC_MIN_VOL_V}
        AND COALESCE(m.sub_current_commit_id, m.mounted_commit_id) IS DISTINCT FROM v.head_commit_id
@@ -83,12 +76,8 @@ async function enqueueStale(where: ReturnType<typeof sql>, replicaWhere: SQL | n
        ${inFlight}
      LIMIT 500
   `) as any[];
-  const replicas = replicaWhere ? await staleReplicas(replicaWhere) : [];
-  await queueSyncs([
-    ...rows.map((r) => ({ hostId: r.host_id as string, sandboxId: r.sandbox_id as string, payload: { sandboxId: r.sandbox_id, mountId: r.id } })),
-    ...replicas.map((r) => ({ hostId: r.host_id, sandboxId: null, payload: { replicaId: r.id, mountId: r.id, epoch: Number(r.epoch) } })),
-  ]);
-  return rows.length + replicas.length;
+  await queueSyncs(rows.map((r) => ({ hostId: r.host_id as string, sandboxId: r.sandbox_id as string, payload: { sandboxId: r.sandbox_id, mountId: r.id } })));
+  return rows.length;
 }
 
 const syncIds = monotonicFactory();
@@ -110,32 +99,6 @@ export async function queueSyncs(cmds: Array<{ hostId: string; sandboxId: string
     SELECT r.id, r.host_id, r.sandbox_id, 'volume.sync', r.payload, 'pending', ${policy.visibilityTimeoutS}::int, ${policy.maxAttempts}::int
       FROM jsonb_to_recordset(${JSON.stringify(recs)}::jsonb) AS r(id text, host_id text, sandbox_id text, payload jsonb)`);
   for (const h of new Set(cmds.map((c) => c.hostId))) wakeHost(h);
-}
-
-/**
- * The open node replicas behind their drive volume's head that are sync
- * participants (P2: host at VOL_V_REPLICA_SYNC, org with volNodeShareXnode),
- * none with a sync already waiting. A replica whose own commit is head is at
- * head, as a mount is.
- */
-async function staleReplicas(where: SQL): Promise<Array<{ id: string; host_id: string; epoch: number }>> {
-  const rows = await db.execute(sql`
-    SELECT r.id, r.host_id, r.epoch, r.org_id FROM volume_node_replicas r
-      JOIN volumes v ON v.id = r.volume_id
-      JOIN hosts h ON h.id = r.host_id
-     WHERE ${where}
-       AND r.closed_at IS NULL AND r.state = 'open'
-       AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
-       AND h.vol_v >= ${VOL_V_REPLICA_SYNC}
-       AND r.mounted_commit_id IS DISTINCT FROM v.head_commit_id
-       AND r.last_commit_id IS DISTINCT FROM v.head_commit_id
-       AND NOT EXISTS (
-         SELECT 1 FROM host_commands c
-          WHERE c.host_id = r.host_id AND c.op = 'volume.sync' AND c.status = 'pending'
-            AND c.payload->>'mountId' = r.id)
-     LIMIT 200
-  `) as any[];
-  return rows.filter((r) => volNodeShareXnode(r.org_id));
 }
 
 /**
@@ -238,7 +201,7 @@ export function clearSubCurrent(mounted: string): SQL {
 /** After a head move. Never throws: the minute reconcile covers a failure. */
 export async function scheduleDriveSync(volumeId: string): Promise<number> {
   try {
-    return await enqueueStale(sql`m.volume_id = ${volumeId}`, sql`r.volume_id = ${volumeId}`, true);
+    return await enqueueStale(sql`m.volume_id = ${volumeId}`, true);
   } catch (e: any) {
     console.warn(`[vol] drive sync for ${volumeId}: ${e?.message ?? e}`);
     return 0;
@@ -248,7 +211,7 @@ export async function scheduleDriveSync(volumeId: string): Promise<number> {
 /** One mount, after a sync that stopped part way. Never throws. */
 export async function scheduleMountSync(mountId: string): Promise<number> {
   try {
-    return await enqueueStale(sql`m.id = ${mountId}`, sql`r.id = ${mountId}`);
+    return await enqueueStale(sql`m.id = ${mountId}`);
   } catch (e: any) {
     console.warn(`[vol] drive sync for mount ${mountId}: ${e?.message ?? e}`);
     return 0;
@@ -299,5 +262,5 @@ export async function scheduleSandboxSync(sandboxId: string): Promise<number> {
 
 /** Every drive mount that is behind its head. */
 export function reconcileDriveSync(): Promise<number> {
-  return enqueueStale(sql`true`, sql`true`, true);
+  return enqueueStale(sql`true`, true);
 }

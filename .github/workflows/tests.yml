@@ -22,7 +22,7 @@ name: Tests
 #   go   — host-agent / invm-agent / pt-ka static build (CGO_ENABLED=0, as
 #          shipped) + tests with -race. Host-only integration tests self-skip
 #          without their env gates (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, …).
-#   go-volfs-trixie — the vol suites (volimg, volgw, volseq, vold) inside
+#   go-volfs-trixie — the vol suites (volimg, volgw, vold) inside
 #          debian:trixie amd64, against the pt-volfs and mke2fs hosts ship
 #          (libext2fs 1.47.2, built as infra/build-host-binaries.sh builds it).
 #   infra-sh — infra/test/*.test.sh: the deploy scripts, host installers and the
@@ -114,6 +114,13 @@ jobs:
       go_digest: ${{ steps.plan.outputs.go_digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Warns on the lines a PR adds; never fails, so it cannot block anyone.
+      - name: retired product names (warning only)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          git fetch -q --depth=1 origin "$GITHUB_BASE_REF" || exit 0
+          bash infra/ci/retired-names.sh "origin/$GITHUB_BASE_REF"
       - name: plan the lanes
         id: plan
         env:
@@ -410,6 +417,34 @@ jobs:
           path: ${{ runner.temp }}/edge-tests.log
           retention-days: 14
 
+  # apps/runner-cache: the host-side actions/cache service for runner VMs. Its
+  # conformance suite drives the real @actions/cache package under Node.
+  runner-cache:
+    needs: changes
+    if: needs.changes.outputs.edge == 'true'
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.4.2 }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 22 }
+      - name: apps/runner-cache tests
+        working-directory: apps/runner-cache
+        run: |
+          set -o pipefail
+          bun install --frozen-lockfile
+          bunx tsc --noEmit
+          bun run test 2>&1 | tee "$RUNNER_TEMP/runner-cache-tests.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: runner-cache-test-logs
+          path: ${{ runner.temp }}/runner-cache-tests.log
+          retention-days: 14
+
   native-runtime:
     needs: changes
     if: needs.changes.outputs.edge == 'true'
@@ -456,7 +491,8 @@ jobs:
           # Keep installs and pytest on the selected interpreter, outside the
           # runner's externally managed system Python.
           python -m venv "$RUNNER_TEMP/sdk-py-tests"
-          "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pip install -e '.[test]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
+          # The openai-agents, deepagents, pydantic-ai and adk extras too, so the provider tests run here instead of skipping.
+          "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pip install -e '.[test,openai-agents,deepagents,pydantic-ai,adk]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
           "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pytest 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
       - name: upload test log
         if: failure()
@@ -644,7 +680,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [hosts/host-agent, hosts/invm-agent, hosts/pt-ka, clients/ptfs]
+        module: [hosts/host-agent, hosts/invm-agent, hosts/pt-ka, clients/ptfs, hosts/sharedfs, hosts/volfmt]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -850,7 +886,7 @@ jobs:
               # skip, and pt-volfs refuses to serve as root.
               PT_VOLFS_TEST_HELPER=/tmp/pt-volfs setpriv --reuid=65534 --regid=65534 --clear-groups \
                 go test -count=1 -timeout 18m \
-                ./internal/volimg/ ./internal/volgw/ ./internal/volseq/ ./internal/vold/
+                ./internal/volimg/ ./internal/volgw/ ./internal/vold/
             ' 2>&1 | tee "$RUNNER_TEMP/go-volfs.log"
       - name: upload test log
         if: failure()
@@ -873,7 +909,7 @@ jobs:
   # always(): runs whatever the lanes did, so a red or skipped lane still ends
   # in one red-or-green `gate`; skipped only when nothing was admitted.
   gate:
-    needs: [changes, test-guards, feature-evidence, api-unit, api-int, edge, native-runtime, sdk, mcp, cli, mastra, web-unit, infra-sh, go, go-volimg, go-volfs-trixie]
+    needs: [changes, test-guards, feature-evidence, api-unit, api-int, edge, runner-cache, native-runtime, sdk, mcp, cli, mastra, web-unit, infra-sh, go, go-volimg, go-volfs-trixie]
     # Every PR event decides, drafts included: `gate` is the check the main ruleset requires, and a
     # check that is skipped reads as green to GitHub. An unadmitted PR, a feat/perf PR without the
     # `feature` label, a feature head without its lane run, a label event over a red suite and a

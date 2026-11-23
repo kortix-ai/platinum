@@ -19,9 +19,7 @@ package main
 // template_pregrow.go) parse images this host built with mkfs.ext4 -d, not a
 // guest; they share the same helpers and so the same jail. Out of this jail's
 // class: internal/volgw MkRootfs (a host-built template copy), the volume
-// helper pt-volfs (already nobody + seccomp + no env, volimg/volfs.go), and the
-// KERNEL mount of a volume replica (vold/replica.go), which no userland jail
-// can contain.
+// helper pt-volfs (already nobody + seccomp + no env, volimg/volfs.go).
 //
 // Until this file, that e2fsprogs ran with everything the agent holds: root
 // with every capability, the host's filesystem and network, every host
@@ -29,8 +27,7 @@ package main
 // (guestfs_confine_linux_test.go measures each). A parser bug reached by a
 // crafted image was a host compromise.
 //
-// THE JAIL is the vol replica jail's construction (vol_replica_local.go) with
-// nothing writable but the image:
+// THE JAIL has nothing writable but the image:
 //
 //   - its own mount, PID, network, IPC and UTS namespaces;
 //   - a read-only tmpfs root holding read-only binds of /usr (and /bin, /lib,
@@ -631,6 +628,45 @@ func guestFSJailEnter(s guestFSJailSpec) error {
 	}
 	if _, err := os.Stat(s.Bin); err != nil {
 		return fmt.Errorf("%s is not reachable in the jail: %w", s.Bin, err)
+	}
+	return nil
+}
+
+// volJailDir is the empty host directory a jail mounts its root over, inside
+// its own mount namespace (the host never sees anything mounted there).
+func volJailDir() string { return filepath.Join(dataRoot, "vol-jail") }
+
+// volJailSystemDirs are bound (or, where the host has a symlink, linked) into
+// a jail read-only: what the jailed tools need.
+var volJailSystemDirs = []string{"usr", "bin", "sbin", "lib", "lib32", "lib64", "libx32"}
+
+// jailDropPrivs runs last before the exec, once the jail is built:
+// no_new_privs (no setuid or file-capability gain across exec), then every
+// capability outside keepCaps leaves the bounding set and the effective,
+// permitted and inheritable sets. Per-thread state: the caller execs from the
+// same OS thread.
+func jailDropPrivs(keepCaps []uintptr) error {
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return fmt.Errorf("no_new_privs: %w", err)
+	}
+	keep := map[uintptr]bool{}
+	var mask [2]uint32
+	for _, c := range keepCaps {
+		keep[c] = true
+		mask[c/32] |= 1 << (c % 32)
+	}
+	for c := uintptr(0); c <= 63; c++ {
+		if keep[c] {
+			continue
+		}
+		if err := unix.Prctl(unix.PR_CAPBSET_DROP, c, 0, 0, 0); err != nil && err != unix.EINVAL {
+			return fmt.Errorf("drop capability %d: %w", c, err)
+		}
+	}
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	data := [2]unix.CapUserData{{Effective: mask[0], Permitted: mask[0], Inheritable: mask[0]}, {Effective: mask[1], Permitted: mask[1], Inheritable: mask[1]}}
+	if err := unix.Capset(&hdr, &data[0]); err != nil {
+		return fmt.Errorf("capset: %w", err)
 	}
 	return nil
 }

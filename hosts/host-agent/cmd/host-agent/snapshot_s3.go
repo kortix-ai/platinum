@@ -539,6 +539,14 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	// heavy as the only nested order and keeping local fast paths off the gate.
 	heavyOpsGate.acquire(background)
 	heavyHeld := true
+	// Only a paused authoritative start lends its full-warm reader across
+	// publication. Failure must join before rollback or candidate cleanup.
+	var handedWarm *fetchedFullWarm
+	defer func() {
+		if retErr != nil {
+			handedWarm.join()
+		}
+	}()
 	defer func() {
 		if heavyHeld {
 			heavyOpsGate.release(background)
@@ -557,7 +565,12 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	if err != nil {
 		return fmt.Errorf("create restore candidate: %w", err)
 	}
-	defer removeRestoreCandidateUnlessJournaled(jailDir, candidateDir)
+	defer func() {
+		if retErr != nil {
+			handedWarm.join()
+		}
+		removeRestoreCandidateUnlessJournaled(jailDir, candidateDir)
+	}()
 	snapDir := filepath.Join(candidateDir, "stop-snap")
 	if err := os.MkdirAll(snapDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir snap: %w", err)
@@ -687,7 +700,12 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 					// materialize it shares the disk with (twin ABBA, 2026-11-02).
 					warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
 				} else {
-					warmOneSnapshot(snapDir)
+					w, _ := ctx.Value(fetchedFullWarmKey{}).(*fetchedFullWarm)
+					if !background && lifecycleHeld && allowReplacement && resumeRestorePaused() && w.begin(snapDir) {
+						handedWarm = w
+					} else {
+						warmOneSnapshot(snapDir)
+					}
 				}
 				prefaultMS = time.Since(prefaultAt).Milliseconds()
 			}
@@ -728,7 +746,16 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		timing.markFailurePhase("staged_validation")
 		return fmt.Errorf("staged snapshot validation: %w", stagedErr)
 	}
-	heavyOpsGate.release(background)
+	if handedWarm != nil {
+		// Preserve the I/O permit until BOTH validation and the original full
+		// read finish, even though publication/paused startup may now proceed.
+		go func() {
+			handedWarm.join()
+			heavyOpsGate.release(background)
+		}()
+	} else {
+		heavyOpsGate.release(background)
+	}
 	heavyHeld = false
 
 	if !lifecycleHeld {
@@ -749,6 +776,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		return errors.New("local stop snapshot changed while this generation downloaded; refusing stale publication")
 	}
 	if err := publishStagedSnapshot(jailDir, candidateDir, refs); err != nil {
+		handedWarm.join()
 		rollbackErr := recoverSnapshotRestoreTransaction(sandboxID, jailDir)
 		if rollbackErr != nil {
 			return fmt.Errorf("publish restored snapshot: %v (rollback failed: %w)", err, rollbackErr)

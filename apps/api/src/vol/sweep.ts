@@ -84,11 +84,19 @@ export type SweepVolume = {
   head?: { commitId: string; logicalBytes: number; fork: boolean };
   /** A live volume's file bytes (any format): the census's logical total. */
   logicalBytes?: number;
+  /**
+   * A shared volume (fs_type 'sharedfs'): it has no commits; what it reaches
+   * is the chunks its metadata service names (io.sharedReach), each a block
+   * sha whose recipe names its packs, as a chunked volume's blocks.
+   */
+  sharedfs?: boolean;
 };
 export type SweepRoot = {
   imageKey: string; indexKey: string; commitId?: string; imageSha?: string; indexSha?: string;
   /** The commit's index has not landed (ptxp-v2 P1): no index.bin is not a missing root. */
   indexPending?: boolean;
+  /** When the commit was made (the incremental sweep reads its record of recipe writes after it settles). */
+  createdAtMs?: number;
 };
 /** A parsed commit root: its image's map segments and its index pages. */
 export type ParsedRoot = { segments: Array<string | null | undefined>; pages: string[] };
@@ -116,6 +124,12 @@ export interface SweepIO {
   readRecipe?(sha: string): Promise<Uint8Array | { packs: Uint8Array; chunks?: () => Uint8Array } | null>;
   /** Whether the org has (or had) format 2 volumes: only then are recipes and packs listed. */
   chunked?(): Promise<boolean>;
+  /**
+   * A shared volume's reach: every chunk it can still read (its head, its
+   * snapshots, its history), as raw 32-byte shas, a batch at a time. Throws
+   * when the reach cannot be read whole (the org's sweep aborts).
+   */
+  sharedReach?(v: SweepVolume): AsyncIterable<Buffer>;
   /** Packs the sweep deleted for good (the chunk catalog drops their rows). */
   forgetPacks?(shas: string[]): Promise<void>;
   /** Held inline metadata and pending blocks: live whatever the walk saw. Small. */
@@ -538,7 +552,10 @@ class ShaRun {
   private n = 0;
   private runs: Array<{ path: string; bytes: number }> = [];
   private lock: Promise<void> = Promise.resolve();
-  constructor(private base: string, private ws: Workspace) {}
+  // `floor`: the spill's disk floor. The sort's runs are files in the spill dir (`<spill>/v<n>-r<k>`); until
+  // 2026-11-21 only Spill.write counted against the floor, so a big org's runs took pt-cp's root disk from
+  // ~6 GB free to 0.75 GB (spill dir 12 GB) while the 4 GiB floor saw a fraction of it.
+  constructor(private base: string, private ws: Workspace, private floor?: SpillFloor) {}
 
   /** Adds count shas from src at `at`; calls are serialized. */
   add(src: Buffer, at: number, count: number): Promise<void> {
@@ -562,6 +579,7 @@ class ShaRun {
   }
   private async writeRun(): Promise<void> {
     const order = sortedUnique(this.ws, this.n);
+    this.floor?.note(order.length * SHA);
     const path = `${this.base}-r${this.runs.length}`;
     const fh = await open(path, 'w');
     try {
@@ -680,10 +698,13 @@ class ReachWriter {
   private hash = createHash('sha256');
   private o = 0;
   private n = 0;
-  private constructor(private fh: FileHandle, private stage: Buffer) {}
-  static async open(path: string, roots: string[], stage: Buffer, version: number): Promise<ReachWriter> {
-    const w = new ReachWriter(await open(path, 'w'), stage);
+  // `floor`: the spill's disk floor. A reach record is written into the spill dir (`<spill>/h<n>-new`),
+  // so its bytes count against the same floor as the spill's own (see ShaRun).
+  private constructor(private fh: FileHandle, private stage: Buffer, private floor?: SpillFloor) {}
+  static async open(path: string, roots: string[], stage: Buffer, version: number, floor?: SpillFloor): Promise<ReachWriter> {
     const head = Buffer.alloc(12 + roots.length * 16);
+    floor?.note(head.length);
+    const w = new ReachWriter(await open(path, 'w'), stage, floor);
     head.writeUInt32LE(REACH_MAGIC, 0);
     head.writeUInt16LE(version, 4);
     head.writeUInt32LE(roots.length, 8);
@@ -700,6 +721,7 @@ class ReachWriter {
   }
   private async flush(): Promise<void> {
     const d = this.stage.subarray(0, this.o);
+    this.floor?.note(d.length);
     this.hash.update(d);
     await this.fh.write(d);
     this.o = 0;
@@ -1523,7 +1545,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       const rid = [rootId(r)];
       await volumesPool.take(VOLUME_BYTES);
       const ws = spare.pop() ?? workspace();
-      const into = new ShaRun(base, ws);
+      const into = new ShaRun(base, ws, spill.floor);
       try {
         let rec: Awaited<ReturnType<typeof checkReach>> = null;
         if (io.loadHead) {
@@ -1552,7 +1574,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
               await into.add(blocks, 0, blocks.length / SHA);
             } finally { ioPool.give(MAP_READ_BYTES); }
           });
-          const save = !opts.dryRun && io.saveHead ? await ReachWriter.open(`${base}-new`, rid, ws.stageB, REACH_VERSION_HEAD) : null;
+          const save = !opts.dryRun && io.saveHead ? await ReachWriter.open(`${base}-new`, rid, ws.stageB, REACH_VERSION_HEAD, spill.floor) : null;
           try {
             await into.drain((b, at) => {
               const a = save?.push(b, at);
@@ -1576,6 +1598,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     };
     const reach = async (v: SweepVolume, owner: number) => {
       alive();
+      if (v.sharedfs) return reachShared(v, owner);
       let roots = await io.roots(v);
       rootsSeen += roots.length;
       if (!v.deleted) logicalLive += v.logicalBytes ?? 0;
@@ -1588,7 +1611,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       // The volume's working memory, held until its reach is in the spill.
       await volumesPool.take(VOLUME_BYTES);
       const ws = spare.pop() ?? workspace();
-      const into = new ShaRun(base, ws);
+      const into = new ShaRun(base, ws, spill.floor);
       try {
         if (v.deleted) {
           await walkRoots(v, roots, into);
@@ -1603,7 +1626,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         // settled roots can still reuse their bounded reach record.
         const pending = roots.filter((r) => r.indexPending);
         if (pending.length) {
-          const fresh = new ShaRun(`${base}-pending`, ws);
+          const fresh = new ShaRun(`${base}-pending`, ws, spill.floor);
           try {
             await walkRoots(v, pending, fresh);
             reached += await fresh.drain(reachSink(v, owner));
@@ -1644,7 +1667,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         // Gained roots only: walk the new ones and merge in the record. Lost
         // any (or no usable record): walk them all.
         await walkRoots(v, usable ? roots.filter((_, i) => !rec!.roots.has(rids[i]!)) : roots, into);
-        const save = !opts.dryRun && io.saveReach ? await ReachWriter.open(`${base}-new`, [...cur], ws.stageB, version) : null;
+        const save = !opts.dryRun && io.saveReach ? await ReachWriter.open(`${base}-new`, [...cur], ws.stageB, version, spill.floor) : null;
         const spillSink = reachSink(v, owner);
         const sink: Sink = save
           ? (b, at) => {
@@ -1667,6 +1690,27 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         volumesPool.give(VOLUME_BYTES);
         await rm(`${base}-old`, { force: true }).catch(() => {});
         await rm(`${base}-new`, { force: true }).catch(() => {});
+      }
+    };
+    /** A shared volume: its reach, read whole from its metadata service every call (no record). */
+    const reachShared = async (v: SweepVolume, owner: number) => {
+      if (!io.sharedReach) throw new SweepAbort(`shared volume ${v.id}: no reach source`);
+      if (!v.deleted) logicalLive += v.logicalBytes ?? 0;
+      const base = join(spill.dir, `v${seq++}`);
+      await volumesPool.take(VOLUME_BYTES);
+      const ws = spare.pop() ?? workspace();
+      const into = new ShaRun(base, ws, spill.floor);
+      try {
+        for await (const b of io.sharedReach(v)) {
+          alive();
+          if (b.length % SHA) throw new SweepAbort(`shared volume ${v.id}: torn reach`);
+          await into.add(b, 0, b.length / SHA);
+        }
+        reached += await into.drain(reachSink(v, owner));
+      } finally {
+        await into.dispose();
+        spare.push(ws);
+        volumesPool.give(VOLUME_BYTES);
       }
     };
     for await (const page of io.volumes()) {

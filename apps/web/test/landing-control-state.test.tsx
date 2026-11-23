@@ -45,3 +45,19 @@ test('the sticky section bar marks the current section, and only it', () => {
   const tabs = buttons(html);
   assert.deepEqual(tabs.map((b) => b.attrs.includes('aria-current="location"')), [true, false]);
 });
+
+test('a page tab (Docs, Blog) is a link crawlers follow; a section tab stays a button', () => {
+  const html = renderToStaticMarkup(
+    <ScrollSpyTabs
+      tabs={[
+        { id: 'readme', label: 'README' },
+        { id: 'docs', label: 'Docs', href: '/docs' },
+        { id: 'blog', label: 'Blog', href: '/blog', wide: true },
+      ]}
+      scrollRoot={createRef()}
+    />,
+  );
+  assert.match(html, /<a href="\/docs" class="pt-tab pt-frame-r"[^>]*>Docs<\/a>/);
+  assert.match(html, /<a href="\/blog" class="pt-tab pt-frame-r pt-tab-wide"[^>]*>Blog<\/a>/);
+  assert.equal(buttons(html).length, 1, 'only the section tab is a button');
+});

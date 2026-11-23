@@ -11,7 +11,7 @@
 // Re-exported from db/schema.ts so drizzle-kit and the migrator see it.
 
 import {
-  pgTable, text, bigint, boolean, integer, timestamp, index, primaryKey, foreignKey,
+  pgTable, text, bigint, boolean, integer, real, timestamp, index, uniqueIndex, primaryKey, foreignKey,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
@@ -55,6 +55,10 @@ export const runnerRepos = pgTable('runner_repos', {
   installationId: big('installation_id'),
   enabled: boolean('enabled').notNull().default(false),
   addedAt: ts('added_at').defaultNow().notNull(),
+  // Its runner VMs mount the repository's sticky disk (runners/sticky.ts).
+  stickyDisk: boolean('sticky_disk').notNull().default(false),
+  // Minutes a runner VM is kept after a failed job, for a debug shell; 0 is off (runners/debugShell.ts).
+  debugHoldMinutes: integer('debug_hold_minutes').notNull().default(0),
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.fullName], name: 'runner_repos_pkey' }),
   // Named: the generated name runs past Postgres's 63 characters.
@@ -62,6 +66,10 @@ export const runnerRepos = pgTable('runner_repos', {
     columns: [t.installationId], foreignColumns: [runnerInstallations.installationId], name: 'runner_repos_installation_id_fk',
   }).onDelete('set null'),
   installation: index('runner_repos_installation_idx').on(t.installationId),
+  // One row per GitHub repository per org. Partial: rows from before ids were
+  // recorded have none. The hand migration 2026-11-23-runner-repo-id-indexes.sql builds it only when no rows break it;
+  // otherwise the leader builds it once they are merged (repoIdFill.ts).
+  byId: uniqueIndex('runner_repos_org_repo_id_key').on(t.orgId, t.repoId).where(sql`repo_id IS NOT NULL`),
 }));
 
 /**
@@ -72,6 +80,9 @@ export const runnerRuns = pgTable('runner_runs', {
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   id: big('id').notNull(),                                     // GitHub run id
   repo: text('repo').notNull(),
+  // GitHub's repository id when known: the identity (a name can change, or be
+  // taken by another repository). repo is the name it was recorded under.
+  repoId: big('repo_id'),
   workflow: text('workflow').notNull(),
   runNumber: integer('run_number'),
   runAttempt: integer('run_attempt').notNull().default(1),
@@ -101,6 +112,9 @@ export const runnerJobs = pgTable('runner_jobs', {
   id: big('id').notNull(),                                     // GitHub job id
   runId: big('run_id').notNull(),
   repo: text('repo').notNull(),
+  // GitHub's repository id when known: the identity (a name can change, or be
+  // taken by another repository). repo is the name it was recorded under.
+  repoId: big('repo_id'),
   workflow: text('workflow'),
   name: text('name').notNull(),
   label: text('label').notNull(),
@@ -134,6 +148,9 @@ export const runnerVms = pgTable('runner_vms', {
   sandboxId: text('sandbox_id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   repo: text('repo').notNull(),
+  // GitHub's repository id when known: the identity (a name can change, or be
+  // taken by another repository). repo is the name it was recorded under.
+  repoId: big('repo_id'),
   label: text('label').notNull(),
   runnerName: text('runner_name').notNull(),
   state: text('state').notNull(),
@@ -148,6 +165,8 @@ export const runnerVms = pgTable('runner_vms', {
   readyAt: ts('ready_at'),
   busyAt: ts('busy_at'),
   heldAt: ts('held_at'),
+  // A debug hold keeps the VM until then; a release sets it to now (runners/debugShell.ts).
+  holdUntil: ts('hold_until'),
   finishedAt: ts('finished_at'),
   reason: text('reason'),
   // What asked for it ('webhook', 'poll', 'warm', ...).
@@ -183,6 +202,9 @@ export const runnerSpawnFailures = pgTable('runner_spawn_failures', {
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   failedAt: ts('failed_at').defaultNow().notNull(),
   repo: text('repo').notNull(),
+  // GitHub's repository id when known: the identity (a name can change, or be
+  // taken by another repository). repo is the name it was recorded under.
+  repoId: big('repo_id'),
   label: text('label').notNull(),
   sandboxId: text('sandbox_id'),
   attempts: integer('attempts').notNull(),
@@ -192,4 +214,119 @@ export const runnerSpawnFailures = pgTable('runner_spawn_failures', {
   jobId: big('job_id'),
 }, (t) => ({
   orgFailed: index('runner_spawn_failures_org_failed_idx').on(t.orgId, t.failedAt.desc()),
+}));
+
+/**
+ * A sticky disk: a volume per (org, repository, key) that persists between
+ * jobs (runners/sticky.ts). volume_id is the current version. No job ever
+ * mounts it: each job mounts its own fork (a lease), and the fork of a job
+ * that succeeded becomes the next version, the last finished job winning.
+ */
+export const runnerStickyDisks = pgTable('runner_sticky_disks', {
+  id: text('id').primaryKey(),                                 // rsd_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  repo: text('repo').notNull(),
+  // The repository the disk is for: a disk is only ever mounted by the
+  // repository with this id, so a new repository at an old one's name never
+  // gets the old one's data. Null: a disk from before ids, matched by name.
+  repoId: big('repo_id'),
+  key: text('key').notNull(),
+  // Null until a first job's copy is promoted.
+  volumeId: text('volume_id'),
+  generation: integer('generation').notNull().default(0),
+  // When the job whose copy is the current version finished: orders last-writer-wins.
+  committedAt: ts('committed_at'),
+  lastUsedAt: ts('last_used_at').defaultNow().notNull(),
+  createdAt: ts('created_at').defaultNow().notNull(),
+}, (t) => ({
+  orgRepoKey: uniqueIndex('runner_sticky_disks_org_repo_key_idx').on(t.orgId, t.repo, t.key),
+  orgRepoIdKey: uniqueIndex('runner_sticky_disks_org_repo_id_key_idx').on(t.orgId, t.repoId, t.key).where(sql`repo_id IS NOT NULL`),
+}));
+
+/**
+ * One job's copy of a sticky disk: a fork made at spawn and mounted into one
+ * runner VM. Every volume a sticky disk ever owns is one lease's, so the
+ * lease is also how a replaced or discarded copy is deleted (state discarding,
+ * retried until the volume layer confirms).
+ *
+ *   forking     the row exists; the fork is being made
+ *   leased      the fork exists and is (or is about to be) mounted in its VM
+ *   current     promoted: it is the disk's volume_id
+ *   discarding  to delete (a failed job, a replaced version, a deleted disk)
+ *   discarded   deleted
+ */
+export const runnerStickyLeases = pgTable('runner_sticky_leases', {
+  id: text('id').primaryKey(),                                 // rsl_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  diskId: text('disk_id').references(() => runnerStickyDisks.id, { onDelete: 'set null' }),
+  repo: text('repo').notNull(),
+  // GitHub's repository id when known: the identity (a name can change, or be
+  // taken by another repository). repo is the name it was recorded under.
+  repoId: big('repo_id'),
+  key: text('key').notNull(),
+  volumeId: text('volume_id'),
+  baseGeneration: integer('base_generation').notNull(),
+  runnerName: text('runner_name').notNull(),
+  sandboxId: text('sandbox_id'),
+  jobId: big('job_id'),
+  conclusion: text('conclusion'),
+  state: text('state').notNull(),
+  reason: text('reason'),
+  attempts: integer('attempts').notNull().default(0),
+  createdAt: ts('created_at').defaultNow().notNull(),
+  updatedAt: ts('updated_at').defaultNow().notNull(),
+}, (t) => ({
+  orgCreated: index('runner_sticky_leases_org_created_idx').on(t.orgId, t.createdAt.desc()),
+  open: index('runner_sticky_leases_open_idx').on(t.state).where(sql`state IN ('forking', 'leased', 'discarding')`),
+  runner: index('runner_sticky_leases_runner_name_idx').on(t.runnerName),
+}));
+
+/**
+ * A runner VM whose usage looked like abuse to the guard (runners/abuse.ts):
+ * one row per VM per kind. Flagged for an operator, never acted on by itself;
+ * the operator reviews it in /_admin (and may stop the VM or suspend the org).
+ */
+export const runnerAbuseFlags = pgTable('runner_abuse_flags', {
+  id: text('id').primaryKey(),                                 // raf_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  sandboxId: text('sandbox_id').notNull(),
+  repo: text('repo').notNull(),
+  // GitHub's repository id when known: the identity (a name can change, or be
+  // taken by another repository). repo is the name it was recorded under.
+  repoId: big('repo_id'),
+  label: text('label').notNull(),
+  jobId: big('job_id'),
+  // 'cpu': every vCPU pinned and flat with nothing else moving, the shape of a miner.
+  kind: text('kind').notNull(),
+  detail: text('detail').notNull(),
+  flaggedAt: ts('flagged_at').defaultNow().notNull(),
+  reviewedAt: ts('reviewed_at'),
+  reviewedBy: text('reviewed_by'),
+  // 'confirmed' | 'dismissed', set with reviewed_at.
+  resolution: text('resolution'),
+}, (t) => ({
+  once: uniqueIndex('runner_abuse_flags_sandbox_kind_idx').on(t.sandboxId, t.kind),
+  flagged: index('runner_abuse_flags_flagged_idx').on(t.flaggedAt.desc()),
+  org: index('runner_abuse_flags_org_idx').on(t.orgId, t.flaggedAt.desc()),
+}));
+
+/**
+ * One heartbeat sample of a busy runner VM (runners/rightsize.ts): what its job
+ * used, for the per-job resource view and Rightsize. The guard records it
+ * (runners/abuse.ts); kept for rightsize.ts RETENTION_DAYS.
+ */
+export const runnerMetricPoints = pgTable('runner_metric_points', {
+  sandboxId: text('sandbox_id').notNull(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  t: ts('t').notNull(),
+  // vCPUs busy, 0..vcpus.
+  cpu: real('cpu').notNull(),
+  // The VM's vCPUs when sampled.
+  vcpus: integer('vcpus').notNull(),
+  memBytes: big('mem_bytes'),
+  diskUsedBytes: big('disk_used_bytes'),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.sandboxId, t.t] }),
+  orgT: index('runner_metric_points_org_t_idx').on(t.orgId, t.t),
+  t: index('runner_metric_points_t_idx').on(t.t),
 }));

@@ -31,6 +31,7 @@ const COLS: Column[] = [
   { key: 'headers', get: (r) => (r.headers || []).join(',') || '-' },
   { key: 'gen', get: (r) => r.current_gen ?? '-' },
   { key: 'on_echo', header: 'on echo', get: (r) => r.on_echo || 'block' },
+  { key: 'mode', get: (r) => r.mode || 'header' },
   { key: 'created', get: (r) => (r.created_at ? String(r.created_at).slice(0, 10) : '-') },
 ];
 
@@ -134,31 +135,43 @@ const create = defineCommand({
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Secret name (lowercase, starts with a letter)' },
     allow: { type: 'string', required: true, description: 'Comma-separated EXACT hostnames the value may be sent to (no wildcards)' },
-    header: { type: 'string', required: true, description: 'Comma-separated request headers to write the value into' },
+    header: { type: 'string', description: 'Comma-separated request headers. Header mode: where the proxy writes the value (required). Placeholder mode: where a client may put the placeholder (default authorization,x-api-key)' },
     description: { type: 'string', description: 'What this credential is for' },
     'on-echo': { type: 'string', description: 'block (default) | redact — if a response echoes the value' },
+    mode: { type: 'string', description: 'header (default): the proxy writes the value into --header | placeholder: the sandbox env holds pt_secret_… and the proxy swaps it where the client put it' },
   },
   run: handler(async (ctx, args) => {
     rejectValueFlag(args);
     const allow = assertExactHosts(csv(args.allow));
+    const mode = args.mode === undefined ? 'header' : String(args.mode);
+    if (mode !== 'header' && mode !== 'placeholder') {
+      throw new CliError(`--mode must be header or placeholder (got "${mode}")`);
+    }
     const headers = csv(args.header);
-    if (!headers.length) {
+    if (!headers.length && mode === 'header') {
       throw new CliError('--header must name at least one request header',
         'e.g. --header authorization — a secret with nowhere to land can never be spent');
     }
     const value = await readSecretValue(ctx, 'create');
     const r = await call(() => sdk(ctx).secrets.create({
-      name: String(args.name), value, allow, headers,
+      name: String(args.name), value, allow,
+      headers: headers.length ? headers : undefined,
       description: args.description ? String(args.description) : undefined,
       on_echo: args['on-echo'] ? (String(args['on-echo']) as 'block' | 'redact') : undefined,
+      ...(mode === 'placeholder' ? { mode: 'placeholder' as const } : {}),
     }));
     if (ctx.output !== 'table') return render(r, ctx.output);
     render(r, 'table');
     // Attach-at-create first: it is one call instead of two, and the egress the
     // credential needs is applied before the VM's first boot rather than after
     // it is already up.
+    const envHint = r.mode === 'placeholder' ? `=${r.name.toUpperCase().replace(/-/g, '_')}` : '';
     note(ctx, paint.dim('  stored — the value is never returned by any command. Spend it: ')
-      + paint.cyan(`pt sandbox create --secret ${r.name}`));
+      + paint.cyan(`pt sandbox create --secret ${r.name}${envHint}`));
+    if (r.mode === 'placeholder') {
+      note(ctx, paint.dim('  the sandbox reads a placeholder from that variable; the proxy swaps in the value on ')
+        + paint.cyan((r.allow || []).join(',')));
+    }
     note(ctx, paint.dim('  or attach it to a box that already exists: ')
       + paint.cyan(`pt secret bind ${r.name} --sandbox <id> --alias ${r.name}`));
   }),

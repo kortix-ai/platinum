@@ -19,8 +19,8 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, posix } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { NotFoundError, Sandbox, VolumeBusyError, VolumeMountSpec, type Volume, type CommitResult, type VolumeFileEntry } from '@platinum-dev/sdk';
-import { GLOBAL_ARGS, handler, note, sdk, spinner, viaSdk, resourceIdSegment } from '../util';
+import { NotFoundError, Sandbox, VolumeBusyError, VolumeMountSpec, type Volume, type CommitResult, type VolumeFileEntry, type VolumeSourceInput } from '@platinum-dev/sdk';
+import { GLOBAL_ARGS, handler, note, promptHidden, sdk, spinner, viaSdk, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
 
@@ -68,9 +68,9 @@ export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: str
   let path = '';
   let readOnly = false;
   let subdir = '';
-  // `:share=node|private` and `:fallback=refuse|private` (preview,
-  // deliberately not in the usage strings while node share is dark). Only
-  // sent when given.
+  // `:share=node|private` and `:fallback=refuse|private`: accepted and
+  // passed on for compatibility (the API ignores both: a block volume mount
+  // is always private). Only sent when given.
   let share: 'node' | 'private' | undefined;
   let fallback: 'refuse' | 'private' | undefined;
   let optional = false;
@@ -225,18 +225,148 @@ const vol = (ctx: Ctx, name: string, create = false): Promise<Volume> =>
 
 // ── lifecycle ───────────────────────────────────────────────────────────────
 
+// ── a connected bucket ──────────────────────────────────────────────────────
+
+const PROVIDERS = ['aws', 'r2', 'gcs', 'tigris', 'custom'] as const;
+const SOURCE_ARGS = {
+  bucket: { type: 'string', description: 'Start from this bucket: its objects are imported as files' },
+  provider: { type: 'string', description: 'aws (default), r2, gcs, tigris or custom' },
+  prefix: { type: 'string', description: 'Only keys under this prefix (default: the whole bucket)' },
+  region: { type: 'string', description: 'Bucket region (aws; default us-east-1)' },
+  endpoint: { type: 'string', description: 'https endpoint (r2: https://<account>.r2.cloudflarestorage.com; custom)' },
+  'access-key-id': { type: 'string', description: 'Access key id (default: $AWS_ACCESS_KEY_ID)' },
+  'secret-stdin': { type: 'boolean', description: 'Read the secret access key from stdin (default: $AWS_SECRET_ACCESS_KEY, else a hidden prompt)' },
+} as const;
+
+/**
+ * The source flags as an SDK source. The secret never comes from a flag (it
+ * would sit in shell history and the process list): stdin, the environment,
+ * or a hidden prompt.
+ */
+async function sourceFromArgs(args: Record<string, unknown>): Promise<VolumeSourceInput> {
+  const provider = String(args.provider ?? 'aws');
+  if (!(PROVIDERS as readonly string[]).includes(provider)) throw new CliError(`--provider must be one of ${PROVIDERS.join(', ')}`);
+  const accessKeyId = String(args['access-key-id'] ?? process.env.AWS_ACCESS_KEY_ID ?? '');
+  if (!accessKeyId) throw new CliError('an access key id is required', 'pass --access-key-id or set AWS_ACCESS_KEY_ID');
+  let secretAccessKey = '';
+  if (args['secret-stdin']) secretAccessKey = (await new Response(Readable.toWeb(process.stdin) as ReadableStream).text()).trim();
+  else if (process.env.AWS_SECRET_ACCESS_KEY) secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY;
+  else if (process.stdin.isTTY) secretAccessKey = await promptHidden('Secret access key: ');
+  if (!secretAccessKey) throw new CliError('a secret access key is required', 'pipe it with --secret-stdin or set AWS_SECRET_ACCESS_KEY');
+  return {
+    provider: provider as VolumeSourceInput['provider'], bucket: String(args.bucket ?? ''),
+    ...(args.prefix !== undefined ? { prefix: String(args.prefix) } : {}),
+    ...(args.region !== undefined ? { region: String(args.region) } : {}),
+    ...(args.endpoint !== undefined ? { endpoint: String(args.endpoint) } : {}),
+    accessKeyId, secretAccessKey,
+  };
+}
+
+const SOURCE_COLS: Column[] = [
+  { key: 'bucket', get: (r) => `${r.bucket}${r.prefix ? `/${r.prefix}` : ''}` },
+  { key: 'provider' },
+  { key: 'state' },
+  { key: 'last import', get: (r) => when(r.last_import_at) },
+  { key: 'last export', get: (r) => when(r.last_export_at) },
+  { key: 'last run', get: (r) => (r.last_run ? `${r.last_run.direction} ${r.last_run.state}: ${r.last_run.copied} copied, ${r.last_run.conflicts} conflicts` : '-') },
+];
+const RUN_COLS: Column[] = [
+  { key: 'id' }, { key: 'direction' }, { key: 'state' }, { key: 'copied' }, { key: 'unchanged' }, { key: 'skipped' }, { key: 'conflicts' },
+  { key: 'started', get: (r) => when(r.started_at) }, { key: 'error', get: (r) => r.error?.message ?? '-' },
+];
+
+const sourceShow = defineCommand({
+  meta: { name: 'show', description: "Show a volume's connected bucket and its last sync." },
+  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true, description: 'Volume name or id' } },
+  run: handler(async (ctx, args) => {
+    const s = await call(async () => (await vol(ctx, volumeArg(args.name))).source());
+    if (!s) throw new CliError(`no bucket is connected to ${args.name}`, `pt vol source connect ${args.name} --bucket NAME`);
+    render(s, ctx.output, ctx.output === 'table' ? SOURCE_COLS : undefined);
+    if (ctx.output === 'table' && s.last_run?.problems.length) {
+      process.stdout.write('\n' + s.last_run.problems.map((p) => `${p.path}  ${paint.dim(p.reason)}`).join('\n') + '\n');
+    }
+  }, { resourceIds: false }),
+});
+
+const sourceConnect = defineCommand({
+  meta: { name: 'connect', description: 'Connect a bucket to a volume (tested first) and import its objects.' },
+  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true, description: 'Volume name or id' }, ...SOURCE_ARGS },
+  run: handler(async (ctx, args) => {
+    const v = await vol(ctx, volumeArg(args.name));
+    const s = await call(async () => v.connectSource(await sourceFromArgs(args)));
+    note(ctx, paint.green('✓') + ` connected ${s.bucket}; importing (pt vol source show ${v.name})`);
+    emit(ctx, s);
+  }, { resourceIds: false }),
+});
+
+const sourceTest = defineCommand({
+  meta: { name: 'test', description: "Test a bucket's keys: with --bucket before connecting, else the connected one." },
+  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: false, description: 'Volume name or id (connected bucket)' }, ...SOURCE_ARGS },
+  run: handler(async (ctx, args) => {
+    const r = await call(async () => (args.bucket
+      ? sdk(ctx).volumes.testSource(await sourceFromArgs(args))
+      : (await vol(ctx, volumeArg(args.name))).testSource()));
+    note(ctx, paint.green('✓') + ` the keys can list the bucket (${r.objects_found}${r.more ? '+' : ''} objects seen)`);
+    emit(ctx, r);
+  }, { resourceIds: false }),
+});
+
+const sourceSync = defineCommand({
+  meta: { name: 'sync', description: 'Copy changes now: bucket to volume (default) or, with --export, volume to bucket.' },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'Volume name or id' },
+    export: { type: 'boolean', description: 'Copy changed files from the volume to the bucket' },
+  },
+  run: handler(async (ctx, args) => {
+    const r = await call(async () => (await vol(ctx, volumeArg(args.name))).syncSource(args.export ? 'export' : 'import'));
+    note(ctx, paint.green('✓') + ` ${r.direction} started (${r.id})`);
+    emit(ctx, r);
+  }, { resourceIds: false }),
+});
+
+const sourceRuns = defineCommand({
+  meta: { name: 'runs', description: 'Recent sync runs of the connected bucket.' },
+  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true, description: 'Volume name or id' } },
+  run: handler(async (ctx, args) => {
+    render(await call(async () => (await vol(ctx, volumeArg(args.name))).sourceRuns()), ctx.output, RUN_COLS);
+  }, { resourceIds: false }),
+});
+
+const sourceDisconnect = defineCommand({
+  meta: { name: 'disconnect', description: 'Disconnect the bucket: syncing stops, the keys are forgotten, the files stay.' },
+  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true, description: 'Volume name or id' } },
+  run: handler(async (ctx, args) => {
+    await call(async () => (await vol(ctx, volumeArg(args.name))).disconnectSource());
+    note(ctx, paint.green('✓') + ` disconnected the bucket from ${args.name}`);
+    emit(ctx, { volume: args.name, disconnected: true });
+  }, { resourceIds: false }),
+});
+
+const source = defineCommand({
+  meta: { name: 'source', description: "A volume's connected bucket: show, connect, test, sync, runs, disconnect." },
+  subCommands: { show: sourceShow, connect: sourceConnect, test: sourceTest, sync: sourceSync, runs: sourceRuns, disconnect: sourceDisconnect },
+});
+
 const create = defineCommand({
-  meta: { name: 'create', description: 'Create a volume.' },
+  meta: { name: 'create', description: 'Create a volume (shared unless --type block), optionally starting from a bucket (--bucket).' },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name' },
-    mode: { type: 'string', description: 'drive (default: syncs on its own) or git (commit and pull)' },
+    type: { type: 'string', description: 'sharedfs (default: one live file system every mount shares) or block (a private copy per mount, shared by commits)' },
+    mode: { type: 'string', description: 'block volumes only: drive (default: syncs on its own) or git (commit and pull); ignored where one sync mode is on for the organization' },
+    ...SOURCE_ARGS,
   },
   run: handler(async (ctx, args) => {
+    const type = args.type as string | undefined;
+    if (type !== undefined && type !== 'sharedfs' && type !== 'block') throw new CliError('--type must be sharedfs or block');
     const mode = args.mode as string | undefined;
     if (mode !== undefined && mode !== 'drive' && mode !== 'git') throw new CliError('--mode must be drive or git');
-    const v = await call(() => sdk(ctx).volumes.create(volumeArg(args.name), mode ? { syncMode: mode } : undefined));
-    note(ctx, paint.green('✓') + ` created ${v.name} (${v.id})`);
+    const src = args.bucket ? await sourceFromArgs(args) : undefined;
+    const v = await call(() => sdk(ctx).volumes.create(volumeArg(args.name), {
+      ...(type ? { type } : {}), ...(mode ? { syncMode: mode } : {}), ...(src ? { source: src } : {}),
+    }));
+    note(ctx, paint.green('✓') + ` created ${v.type} volume ${v.name} (${v.id})${src ? `; importing ${src.bucket}` : ''}`);
     render(v.data, ctx.output);
   }, { resourceIds: false }),
 });
@@ -316,7 +446,7 @@ const rename = defineCommand({
 });
 
 const mode = defineCommand({
-  meta: { name: 'mode', description: "Show or switch a volume's sync mode: `pt vol mode NAME [drive|git]`." },
+  meta: { name: 'mode', description: "Show or switch a volume's sync mode: `pt vol mode NAME [drive|git]`. Switching changes nothing where one sync mode is on for the organization." },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name or id' },
@@ -902,7 +1032,7 @@ const detach = defineCommand({
 export const volumeCommand = defineCommand({
   meta: { name: 'vol', description: 'Volumes: named, versioned filesystems you mount into sandboxes or reach directly.' },
   subCommands: {
-    create, list, info, mounts, delete: del, rename, mode, limits,
+    create, list, info, mounts, delete: del, rename, mode, limits, source,
     ls, cat, stat, du, cp, mv, rm,
     attach, detach, publish, wait,
     log, diff, tag, restore, fork,

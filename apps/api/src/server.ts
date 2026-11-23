@@ -54,6 +54,8 @@ import {
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
+import { volumeS3Front } from './api/volumeS3';
+import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
 import { terminalPreflight } from './terminalPreflight';
@@ -65,6 +67,10 @@ import { templatesRoute } from './api/templates';
 import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { cardLinksAdminRoute, cardLinksPublicRoute } from './api/cardLinksAdmin';
+import { referralsRoute, referralsPublicRoute } from './api/referrals';
+import { referralsAdminRoute } from './api/referralsAdmin';
+import { accrueAfterCash, startReferralSweep } from './referrals';
+import { setAfterCashMoved } from './referralHook';
 import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
@@ -79,7 +85,9 @@ import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { runnersRoute } from './api/runners';
+import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
+import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
 import { daytonaConfig } from './compat/daytona/config';
@@ -90,7 +98,7 @@ import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHos
 import { webhooksRoute } from './api/webhooks';
 import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
-import { startSeqPump } from './vol/seqPump';
+import { startVolumeSourceRunLoop } from './vol/source/service';
 import { startDenseRecipeGate } from './vol/denseRecipes';
 import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
 import { billingRoute } from './api/billing';
@@ -104,6 +112,10 @@ import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestM
 import { startUsageExport, startBacklogSampler, drainUsageExport, usageExportDiagnostics } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { runnersWebhookHandler } from './api/runnersWebhook';
+import { testsUploadHandler } from './runners/tests/upload';
+import { readiness as runnersReadiness } from './runners/ops/status';
+import { renderRunnerMetrics } from './runners/ops/metrics';
+import { startRunnerMaintenance } from './runners/maintenance';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
@@ -114,15 +126,16 @@ import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
-import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
-import { getStatus, renderStatusHtml, startStatusSampler, statusWarm, warmStatusCaches } from './status';
+import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
+import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
+import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -157,6 +170,7 @@ import { PREVIEW_WS_SERVE_LIMITS } from '../../edge/src/guestWebSocket';
 import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
 import { cachedProbe } from './probeCache';
+import { buildInfo, healthHandler } from './health';
 import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
@@ -390,6 +404,12 @@ app.use('*', async (c: any, next: any) => {
   if (inFlight > inFlightPeak) inFlightPeak = inFlight;
   try { await next(); } finally { inFlight--; }
 });
+
+// The volume S3 API (api/volumeS3.ts): each volume a bucket, on a host named
+// s3.<domain> or under /v1/s3 on this one. Ahead of every route, because on
+// its own host every path is a bucket; it answers in S3's XML, so ahead of
+// ensureErrorCode's JSON envelope too. SigV4 is its authentication.
+app.use('*', volumeS3Front((req) => app.fetch(req)));
 
 // Error-contract guarantee. Registered before auth/routes so it wraps every
 // handler: any 4xx/5xx JSON {error} response that escaped without a `code`
@@ -1367,11 +1387,7 @@ const healthProbe = cachedProbe(HEALTH_TTL_MS, async (): Promise<{ ok: boolean; 
 // held to a per-IP rate (429). See src/tlsAsk.ts.
 app.get('/internal/tls-ask', tlsAsk);
 
-app.get('/health', async (c) => {
-  const probe = await healthProbe();
-  if (!probe.ok) return c.json({ status: 'error', error: probe.err }, 500);
-  return c.json({ status: 'ok', ts: new Date().toISOString() });
-});
+app.get('/health', healthHandler(healthProbe, buildInfo(SOURCE_VERSION)));
 
 // /health proves the DB answers a SELECT. It does NOT prove the DB accepts
 // WRITES, and those are not the same failure: a node in recovery (or one with
@@ -1654,7 +1670,9 @@ const authMiddleware = async (c: any, next: any) => {
     return c.json({ error: 'the admin plane answers your session only from the admin panel', code: 'cross_site_forbidden' }, 403);
   }
   const authHeader = c.req.header('authorization');
-  const auth = await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
+  // A request this control plane sent itself (internalRequest.ts) carries
+  // its identity on the Request; every other request presents a credential.
+  const auth = internalAuth(c.req.raw) ?? await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
   if (!auth) {
     c.header('WWW-Authenticate', `Bearer resource_metadata="${discoveryApiUrl()}/.well-known/oauth-protected-resource"`);
     // A refused HOST BOOTSTRAP token says why. The install flow hands out a
@@ -1806,6 +1824,16 @@ app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
 // (X-Hub-Signature-256), verified in the handler. 503 until
 // runners.github_app_webhook_secret is set.
 app.post('/v1/runners/webhook/github', runnersWebhookHandler);
+// Test reports from runner VMs — PUBLIC like the webhook: the VM's own upload
+// token (runners/tests/token.ts) is the credential, checked in the handler.
+app.post('/v1/runners/tests/upload', testsUploadHandler);
+// Runners readiness for load balancers and monitors — PUBLIC, states only
+// (runners/ops/status.ts). 503 when this instance cannot serve Runners.
+app.get('/v1/runners/readyz', async (c) => {
+  if (!runnersOn()) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  const r = await runnersReadiness();
+  return c.json(r, r.ok ? 200 : 503, { 'cache-control': 'no-store' });
+});
 
 // EXPERIMENTAL apps git push-to-deploy — PUBLIC, registered BEFORE the /v1/*
 // authMiddleware (same pattern as Stripe). GitHub authenticates via the
@@ -1827,6 +1855,12 @@ app.route('/v1/contact', contactRoute);
 // and records each open. Per-IP token buckets in the route; the scan record
 // has its own per-card-per-minute cap in the DB write (api/cardLinksAdmin.ts).
 app.route('/v1/public/card-links', cardLinksPublicRoute);
+
+// Referral link landings (POST /v1/referrals/hit) — PUBLIC, registered BEFORE the
+// /v1/* authMiddleware like the contact form: the visitor is signed out. Per-IP
+// token bucket in the route; the record is a count per code per day, nothing
+// about the visitor (api/referrals.ts).
+app.route('/v1/referrals', referralsPublicRoute);
 
 // PTXP agent links — the check is PUBLIC (the web gate holds only the link,
 // verified by its HMAC and the org's PTXP flag), so it sits before the /v1/*
@@ -1860,7 +1894,9 @@ app.use('/v1/*', auditSafetyNet);
 // capped org can stop paying without deleting its work. Admins exempt.
 // isOverLimit() is fail-OPEN (unknown org → not blocked), so a cold cache or an
 // org with no limit set is never trapped.
-const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
+// /v1/referrals/ too: a payout request spends nothing, and a credits payout is
+// how a capped org's owner can bring it back under its limit.
+const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/', '/v1/referrals/'];
 const VOL_UPLOAD_BLOCK_RE = /^\/v1\/volumes\/[^/]+\/files\/upload\/[^/]+\/blocks\/[0-9a-f]{64}$/;
 // The only writes a soft-deleted org may still make: create a replacement org,
 // and switch out of the dead one. Without these the member is stuck inside a
@@ -1907,8 +1943,11 @@ app.use('/v1/*', async (c: any, next: any) => {
   //
   // Inference requests are exempt too: each is a priced, metered model call
   // behind the spend gate, and one agent fleet sends far more than 20/s.
+  // A request the volume S3 API sends for one S3 call (internalRequest.ts)
+  // is exempt too: the S3 call was charged once, as it arrived (api/volumeS3.ts).
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
     && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))
+    && !internalAuth(c.req.raw)
     && !c.req.path.startsWith('/v1/inference/')) {
     const d = orgWriteDecision(auth.orgId, method, c.req.path);
     // An expose that finds it changed nothing may hand this token back
@@ -2179,8 +2218,9 @@ app.route('/v1/apps', appsRoute);
 app.use('/v1/browsers', browsersGate);
 app.use('/v1/browsers/*', browsersGate);
 app.route('/v1/browsers', browsersRoute);
-// Runners: GitHub Actions jobs on sandboxes. No flag: the namespace answers 503
-// (all but the label catalog) until the runner GitHub App is configured.
+// Runners: GitHub Actions jobs on sandboxes. runners.enabled off: every route
+// 404s. On: all but the label catalog answer 503 until the runner GitHub App
+// is configured.
 app.route('/v1/runners', runnersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
@@ -2189,6 +2229,7 @@ app.use('/v1/inference/*', inferenceGate);
 app.route('/v1/inference', inferenceRoute);
 app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
+app.route('/v1/referrals', referralsRoute); // the Referrals screen and payout requests (session only)
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/admin', cacheNodesAdminRoute); // super-admin only — cache fleet enrollment/lifecycle
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
@@ -3045,7 +3086,9 @@ app.get('/metrics', async (c) => {
     ...hbLines,
     ``,
   ];
-  return c.text(lines.join('\n'), 200, { 'content-type': 'text/plain; version=0.0.4' });
+  // Runners (runners/ops/metrics.ts): its own registry; a failed read leaves the rest of the scrape whole.
+  const runnerText = await renderRunnerMetrics().catch((e) => `# runners metrics unavailable: ${String(e?.message ?? e).replace(/\n/g, ' ').slice(0, 200)}\n`);
+  return c.text(lines.join('\n') + runnerText, 200, { 'content-type': 'text/plain; version=0.0.4' });
 });
 // CAS chunk-GC support: the global set of manifests whose chunks are still
 // LIVE — active templates (ready/building, not the __deleted rebuild leftovers)
@@ -3138,6 +3181,7 @@ app.route('/internal/admin', providersRoute);
 app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
 app.route('/internal/admin/card-links', cardLinksAdminRoute);
+app.route('/internal/admin/referral-payouts', referralsAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
 app.route(PTXP_ADMIN_PATH, ptxpAdminRoute);
 app.route(PTXP_LINK_PATH, ptxpAgentLinkRoute);
@@ -3191,6 +3235,7 @@ const hiddenApiPrefixes = (): string[] => [
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
   ...(cfgBool(K.BROWSERS_ENABLED) ? [] : ['/v1/browsers']),
+  ...(cfgBool(K.RUNNERS_ENABLED) ? [] : ['/v1/runners']),
   // Workers: per org at runtime (cellRuntimeEnabled), so the spec hides the
   // namespace unless the runtime is on for everyone.
   ...(cfgBool(K.CELL_RUNTIME) ? [] : ['/v1/workers']),
@@ -3405,6 +3450,12 @@ globalLeader.runAsLeader(() => {
 });
 // auth_invalidations is global and append-only; the home-region leader prunes it.
 startAuthInvalidationRetention(() => globalLeader.isLeader());
+// The referral program: every cash ledger write (purchase, top-up, refund,
+// chargeback) accrues its referrer's earning right after it commits
+// (referralHook.ts), and the home-region leader's sweep releases held earnings
+// and accrues anything a write missed. referral_* tables are global.
+setAfterCashMoved(accrueAfterCash);
+startReferralSweep(() => globalLeader.isLeader());
 // The post-cutover sentinel. Leader-only, same 60s cadence as the sampler, and
 // it issues NO queries at all until billing.compact_read_from is set.
 //
@@ -3439,6 +3490,18 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // so nothing else ever moves them) and settle the apps they left 'deploying'.
 // Region leader: app_deployments is regional. Remove with the apps feature.
 startAppDeployReaper(() => regionLeader.isLeader());
+// Runners' abuse guard (runners/abuse.ts): stops runner VMs past their org's
+// job time limit and flags mining-like ones. Region leader: the runner tables
+// are regional.
+startRunnerGuard(() => regionLeader.isLeader());
+// Runners (runners/controller.ts): a runner VM per queued GitHub Actions job,
+// removed once its job is done. Region leader: the runner tables are regional.
+// Its own leadership check per pass and per spawn step; a webhook landing on a
+// follower costs at most one pass of delay (the job row is the truth).
+startRunnerController(() => regionLeader.isLeader());
+// Runners' background work (runners/maintenance.ts): runs whose completion
+// never came, repository ids, installation reconcile, test retention. Region leader.
+startRunnerMaintenance(() => regionLeader.isLeader());
 // The capacity plan: this region's allocation per org every 5 minutes, and the
 // hosts it must own against the limits its orgs hold (capacitySampler.ts).
 startCapacityPlanner(() => regionLeader.isLeader());
@@ -3447,10 +3510,10 @@ startCapacityPlanner(() => regionLeader.isLeader());
 startAdminRollups(() => regionLeader.isLeader());
 // Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
 startAdminWarmers();
-// The node replicas' sequencer stream (vol/seqPump.ts): one long poll per
-// streaming host and the ordered pushes, on the region leader. It holds no
-// connection while no volume streams (flags.vol_seq_stream).
-startSeqPump(() => regionLeader.isLeader());
+// Connected buckets' sync runs (vol/source/service.ts): each starts in the
+// process that queued it; the region leader picks up runs left queued and
+// those whose process died mid-way (their lease lapsed).
+startVolumeSourceRunLoop(() => regionLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
@@ -3548,11 +3611,12 @@ const server = Bun.serve(scopeServe({
   // stalled upload gets its 408 before Bun closes the socket, and file
   // downloads suspend it per request (responseStream.ts).
   idleTimeout: SERVER_IDLE_TIMEOUT_S,
-  // Hard cap on request body size. Bun's built-in default is 128 MiB; we set it
-  // explicitly so it is documented and tunable (PT_MAX_REQUEST_BODY_BYTES). This
-  // is the transport backstop — streamed routes reject oversize earlier on the
-  // Content-Length header to return a clean 413 (see limits.ts / shareDispatch).
-  maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
+  // Hard cap on request body size: the largest body a streamed volume file PUT
+  // takes (PT_MAX_STREAMED_BODY_BYTES). Every other request is held to
+  // MAX_REQUEST_BODY_BYTES (PT_MAX_REQUEST_BODY_BYTES, 128 MiB) at ingress
+  // below (requestBodyCap.ts), with a 413 that names the limit where Bun's own
+  // refusal had no body.
+  maxRequestBodySize: STREAMED_BODY_MAX_BYTES,
   fetch: automationIngress<Server<any>>(userAgentCollector.observe, async (req, srv) => {
     let url: URL;
     try {
@@ -3590,7 +3654,11 @@ const server = Bun.serve(scopeServe({
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
     headers.delete(PLANTED_SESSION_HEADER);
     if (planted) headers.set(PLANTED_SESSION_HEADER, planted.names.join(','));
-    let reqWithPeer = new Request(req, { headers });
+    // The request-body cap for every route but a volume file PUT (Bun's own cap is the larger one).
+    const overCap = declaredBodyRefusal(req, url.pathname);
+    if (overCap) return overCap;
+    const capped = cappedChunkedBody(req, url.pathname);
+    let reqWithPeer = capped ? new Request(req, { headers, body: capped, duplex: 'half' } as RequestInit) : new Request(req, { headers });
     // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
     bindServerRequest(reqWithPeer, req);
 
@@ -4239,6 +4307,8 @@ async function gracefulShutdown(signal: string) {
   try { workerStorageServer?.stop(); } catch {}
   // Same for raw TCP exposures: the new colour already holds every port.
   try { stopTcpIngress(); } catch {}
+  // A status sample taken from here on would read this process's own teardown as an outage (status.ts).
+  stopStatusSampler();
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
   // The block sweep stops at its next progress check, alongside the drain:

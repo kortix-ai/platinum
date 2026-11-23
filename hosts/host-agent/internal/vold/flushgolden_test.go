@@ -129,13 +129,18 @@ func goldenDigest(t *testing.T, m *Mount, l2 *memL2) string {
 	h.Write(img)
 	ls := m.ls.Load()
 	op, bp := epochPaths(m.dir, ls.active.id)
-	for _, p := range []string{op, bp} {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fmt.Fprintf(h, "%s %x\n", filepath.Base(p), sha256.Sum256(b))
+	b, err := os.ReadFile(op)
+	if err != nil {
+		t.Fatal(err)
 	}
+	fmt.Fprintf(h, "%s %x\n", filepath.Base(op), sha256.Sum256(b))
+	// The bitmap by what it says (each unit's state), not by its file's
+	// layout.
+	states := make([]byte, size/UnitSize)
+	for u := range states {
+		states[u] = byte(ls.active.bm.state(int64(u)))
+	}
+	fmt.Fprintf(h, "%s %x\n", filepath.Base(bp), sha256.Sum256(states))
 	ents, _ := os.ReadDir(m.dir)
 	var names []string
 	for _, e := range ents {
@@ -158,8 +163,11 @@ func goldenDigest(t *testing.T, m *Mount, l2 *memL2) string {
 // durability levels existed: the commit policy must stay byte for byte what
 // it was. Re-pinned when zeroing units that already read as zero stopped
 // marking them (the ops' data changed, not the policy); with that skip turned
-// off the old digest, 53067b1b, comes back.
-const goldenCommitDigest = "025b01a487f7e10ac3fe448a30b22607c0abcfd698402462867668cb30f0ea3d"
+// off the old digest, 53067b1b, comes back. Re-pinned again when the bitmap
+// came to be hashed by its unit states instead of its file bytes (its file
+// layout changed, not what it says): 0e9b8c3d is the digest of the dense
+// layout's states too.
+const goldenCommitDigest = "0e9b8c3d29035810ae4703592ceb4b3e1de634821ea2d431bd62b9e2f868951a"
 
 func TestFlushCommitPolicyGolden(t *testing.T) {
 	m := newTestMount(t, 8*BlockSize)

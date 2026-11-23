@@ -282,7 +282,9 @@ func (d *Daemon) diskFree() (int64, bool) {
 
 // statDataDisk reads a disk's size and the space left on it. A var: the
 // package's tests give every daemon a disk of their own (TestMain).
-var statDataDisk = func(dir string) (total, avail int64, err error) {
+var statDataDisk = statfsDisk
+
+func statfsDisk(dir string) (total, avail int64, err error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(dir, &st); err != nil {
 		return 0, 0, err
@@ -409,14 +411,14 @@ func changedBlocks(base, next *ImageMap, dirty []int64) []behindBlock {
 	seen := map[Sha]bool{}
 	var out []behindBlock
 	for _, blk := range dirty {
-		sha := next.Blocks[blk]
-		if sha.IsZero() || sha == base.Blocks[blk] || seen[sha] {
+		sha := next.At(blk)
+		if sha.IsZero() || sha == base.At(blk) || seen[sha] {
 			continue
 		}
 		seen[sha] = true
 		b := behindBlock{Blk: blk, Sha: sha.String()}
-		if !base.Blocks[blk].IsZero() {
-			b.Base = base.Blocks[blk].String()
+		if !base.At(blk).IsZero() {
+			b.Base = base.At(blk).String()
 		}
 		out = append(out, b)
 	}

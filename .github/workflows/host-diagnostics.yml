@@ -13,10 +13,10 @@ on:
         description: Optional space-separated public IPs; blank uses the selected environment HOSTS variable
         required: false
       since:
-        description: 'Optional start of the previous-boot window, e.g. "2026-09-24 15:25" (UTC)'
+        description: 'Optional start of the previous-boot window, e.g. "2026-09-24 15:25" (UTC); also bounds the control planes'' non-operational status samples (else the last 24 h)'
         required: false
       until:
-        description: 'Optional end of the previous-boot window, e.g. "2026-09-24 16:00" (UTC)'
+        description: 'Optional end of the previous-boot window, e.g. "2026-09-24 16:00" (UTC); also bounds the control planes'' non-operational status samples'
         required: false
       sandbox:
         description: 'Optional sandbox id: prints its host-agent journal (since/until window, else the last 24 h) and its CH log. Put its host in hosts: each host scans ~15-40 s'
@@ -429,12 +429,20 @@ jobs:
       - name: Inspect persisted host capability state
         env:
           CONTROL_PLANE_HOSTS: ${{ vars.CP_HOSTS }}
+          SINCE_INPUT: ${{ inputs.since }}
+          UNTIL_INPUT: ${{ inputs.until }}
         run: |
+          # The window reaches the remote shell inside single quotes, so it must
+          # be a plain value (the same check as the host step).
+          for w in "$SINCE_INPUT" "$UNTIL_INPUT"; do
+            [ -z "$w" ] || [[ "$w" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(\ [0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$ ]] || {
+              echo "::error::since/until must look like 2026-09-24 15:25"; exit 1; }
+          done
           failed=""
           for pair in $CONTROL_PLANE_HOSTS; do
             alias="${pair%%=*}"
             echo "::group::control plane $alias"
-            ssh -o ConnectTimeout=10 "$alias" 'bash -s' <<'REMOTE' || failed="$failed $alias"
+            ssh -o ConnectTimeout=10 "$alias" "bash -s -- '$SINCE_INPUT' '$UNTIL_INPUT'" <<'REMOTE' || failed="$failed $alias"
           set -euo pipefail
           # The DATABASE_URL the CP service runs with: node.env and the active
           # colour's env override /etc/platinum.env (on the US CP that file still
@@ -462,6 +470,22 @@ jobs:
                     metadata->>'cordonReason' as cordon_reason
                from hosts
               order by last_heartbeat desc;"
+          # Every non-operational public status sample (one row per component per
+          # minute) in the since/until window (UTC), else the last 24 h: the
+          # minute a day bar on /status turned yellow or red, read without
+          # anyone's laptop. The rows are kept for 95 days.
+          psql "$database_url" -X -q -v ON_ERROR_STOP=1 -P pager=off -v since="${1:-}" -v until="${2:-}" <<'SQL'
+          set default_transaction_read_only = on;
+          set time zone 'UTC';
+          \echo non-operational status samples (UTC)
+          select ts, component, status
+            from status_samples
+           where status <> 'operational'
+             and ts >= coalesce(nullif(:'since', '')::timestamptz, now() - interval '24 hours')
+             and ts <  coalesce(nullif(:'until', '')::timestamptz, now())
+           order by ts
+           limit 500;
+          SQL
           REMOTE
             echo "::endgroup::"
           done
