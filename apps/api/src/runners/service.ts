@@ -22,13 +22,15 @@ import { quotedPrices } from '../billingFinalize';
 import { readyRunnerTemplates } from './image';
 import { labelUsage, repoActivity } from './insights';
 import { LIVE_STATES, isPendingId } from './vm';
+import { renameTestHistory } from './tests/history';
 import {
   administeredRepoIds, forgetRunnerToken, getInstallation, installationRepos, runnerAppOAuth, runnerAppSlug,
   userCanAccessInstallation, userTokenForCode, type GhInstallation, type GhRepo,
 } from './github';
 
 export class RunnerError extends Error {
-  constructor(public status: number, public code: string, message: string) { super(message); }
+  /** `extra`: more fields for the error body (a migration refusal's settings_url). */
+  constructor(public status: number, public code: string, message: string, public extra?: Record<string, unknown>) { super(message); }
 }
 
 export const STATE_TTL_MS = 30 * 60_000;
@@ -320,6 +322,7 @@ async function renameHistory(ex: Ex, orgId: string, from: string, to: string): P
   for (const t of [runnerJobs, runnerRuns, runnerVms, runnerSpawnFailures]) {
     await ex.update(t).set({ repo: to }).where(and(eq(t.orgId, orgId), eq(t.repo, from)));
   }
+  await renameTestHistory(ex, orgId, from, to);
   await ex.update(runnerInstallations)
     .set({ suspendedRepos: sql`array_replace(${runnerInstallations.suspendedRepos}, ${from}, ${to})` })
     .where(and(eq(runnerInstallations.orgId, orgId), sql`${from} = ANY(${runnerInstallations.suspendedRepos})`));
@@ -439,6 +442,31 @@ export async function syncRepos(auth: AuthCtx) {
     await applyGrant(auth.orgId, { installationId: i.installationId, accountType: i.accountType, accountId: i.accountId }, granted);
   }
   return { ...(await listRepos(auth)), errors };
+}
+
+/**
+ * Every org's linked, unsuspended installations re-read from GitHub and
+ * applied, as syncRepos does for one org: the backstop for deliveries that
+ * never came (a repository granted, removed or renamed while the webhook was
+ * down). One installation GitHub will not answer for is reported and left as
+ * it was. Region leader, every RECONCILE_MS (maintenance.ts).
+ */
+export async function reconcileInstallations(): Promise<{ installations: number; errors: { installation_id: number; error: string }[] }> {
+  const insts = await db.select().from(runnerInstallations).where(isNull(runnerInstallations.suspendedAt));
+  const errors: { installation_id: number; error: string }[] = [];
+  let n = 0;
+  for (const i of insts) {
+    let granted: GhRepo[];
+    try { granted = await installationRepos(i.installationId); }
+    catch (e) {
+      if (!(e instanceof GitHubError)) throw e;
+      errors.push({ installation_id: i.installationId, error: e.message });
+      continue;
+    }
+    await applyGrant(i.orgId, { installationId: i.installationId, accountType: i.accountType, accountId: i.accountId }, granted);
+    n++;
+  }
+  return { installations: n, errors };
 }
 
 /** A repository's runner settings; any left out stay as they are. */

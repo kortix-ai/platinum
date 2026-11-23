@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="3" failures="1" errors="0" time="0.418">
+    <testsuite name="src/utils/date.test.ts" timestamp="2026-10-14T09:20:11.120Z" hostname="vm" tests="3" failures="1" errors="0" skipped="0" time="0.0123">
+        <testcase classname="src/utils/date.test.ts" name="formatDate &gt; formats ISO dates" time="0.0021">
+        </testcase>
+        <testcase classname="src/utils/date.test.ts" name="formatDate &gt; handles time zones" time="0.0081">
+            <failure message="expected &apos;2026-10-14&apos; to be &apos;2026-10-15&apos; // Object.is equality" type="AssertionError">
+AssertionError: expected &apos;2026-10-14&apos; to be &apos;2026-10-15&apos; // Object.is equality
+ ❯ src/utils/date.test.ts:14:32
+            </failure>
+        </testcase>
+        <testcase classname="src/utils/date.test.ts" name="parseDate &gt; rejects garbage" time="0.0021">
+            <system-out>
+parsing &quot;garbage&quot;
+            </system-out>
+        </testcase>
+    </testsuite>
+</testsuites>

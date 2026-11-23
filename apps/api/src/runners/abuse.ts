@@ -17,8 +17,14 @@
 //   mining     every busy VM's CPU, memory and disk, as the host's heartbeat
 //              wrote them on its sandbox row, sampled into a short history;
 //              sustained flat all-core CPU with nothing else moving
-//              (runners/detector.ts) is flagged for an operator. A flag is a
-//              heuristic: nothing is stopped by it.
+//              (runners/detector.ts) is flagged for an operator. On a
+//              restricted org (free tier) the job's run is also cancelled,
+//              the VM stopped and the org suspended; elsewhere a flag is a
+//              heuristic and nothing is stopped by it (abuseResponse.ts).
+//   suspended  a suspended org's live runner VMs are stopped.
+//   egress     connections to a mining pool (blocklist.ts), as a producer
+//              reports them (abuseResponse.ts onEgressSample), stop the job
+//              and suspend the org on any tier.
 //
 // The guard runs on the region leader every GUARD_MS. Its sample history is
 // in memory: a new leader starts it empty and needs one detection window
@@ -32,6 +38,7 @@ import { runnerForkPrsAllowed, runnerJobLimitMs } from '../config';
 import { installationRun, type GhRunOrigin } from './github';
 import { evaluateCpu, prune, type Point } from './detector';
 import { runnerAbuseFlags, runnerRepos, runnerSpawnFailures, runnerVms } from './schema';
+import { respond, stopSuspendedOrgs } from './abuseResponse';
 
 export const GUARD_MS = 30_000;
 const MIB = 1024 * 1024;
@@ -56,6 +63,8 @@ function cachedRun(installationId: number, repo: string, runId: number): Promise
   if (runCache.size > RUN_CACHE_MAX) runCache.delete(runCache.keys().next().value!);
   return run;
 }
+/** One run as GitHub reports it, through the fork check's cache: a run's jobs and its backfill (runs.ts) share one read. */
+export const runViaCache = (installationId: number, repo: string, runId: number) => cachedRun(installationId, repo, runId);
 /** Tests: forget the cached runs. */
 export const resetForkCache = () => runCache.clear();
 
@@ -164,9 +173,13 @@ export async function guardPass(now = Date.now()): Promise<{ stopped: string[]; 
     if (v.mining && await flag(vm, 'cpu', v.why)) {
       flagged.push(vm.sandbox_id);
       console.warn(`[runners] abuse flag: ${vm.sandbox_id} (${vm.org_id} ${vm.repo}) looks like mining: ${v.why}`);
+      // A restricted org's VM is stopped and the org suspended; any other is left for an operator (abuseResponse.ts).
+      if (await respond(vm, 'cpu', v.why) === 'stopped') { stopped.push(vm.sandbox_id); history.delete(vm.sandbox_id); }
     }
   }
   for (const id of history.keys()) if (!seen.has(id)) history.delete(id);
+  // A suspended org runs nothing: its VMs (a miner's other matrix jobs too) are stopped.
+  for (const id of await stopSuspendedOrgs()) if (!stopped.includes(id)) stopped.push(id);
   return { stopped, flagged };
 }
 
