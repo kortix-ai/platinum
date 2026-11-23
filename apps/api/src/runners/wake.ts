@@ -22,12 +22,12 @@ export function onRunnerWake(fn: (w: RunnerWake) => void): () => void {
 }
 
 /**
- * Called after the transaction that moved the job commits. Never throws. While
- * runners.enabled is off a queued job wakes no one; a job starting or finishing
- * still does, so its VM is bound or freed without waiting for a tick.
+ * Called after the transaction that moved the job commits. Never throws. Wakes
+ * no one while runners.enabled is off: the controller's own tick still binds
+ * and frees the VMs already running.
  */
 export function wakeRunners(w: RunnerWake): void {
-  if (w.status === 'queued' && !runnersOn()) return;
+  if (!runnersOn()) return;
   for (const fn of [...listeners]) {
     try { fn(w); } catch { /* a listener's failure is its own; the row is the truth */ }
   }
