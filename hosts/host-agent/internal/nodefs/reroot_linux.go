@@ -42,8 +42,10 @@ package nodefs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -157,6 +159,36 @@ func openRoot(root, sub string) (int, uint64, error) {
 		return -1, 0, fmt.Errorf("nodefs: stat root: %w", err)
 	}
 	return fd, st.Dev, nil
+}
+
+// mkdirBeneath creates each missing directory of sub under root, one
+// component at a time with the session walk's resolve flags, so a symlink
+// or mount planted in the share can never send the create outside root.
+func mkdirBeneath(root, sub string) error {
+	fd, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("nodefs: open root: %w", err)
+	}
+	for _, c := range strings.Split(sub, "/") {
+		if c == "" || c == "." {
+			continue
+		}
+		if err := unix.Mkdirat(fd, c, 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
+			unix.Close(fd)
+			return fmt.Errorf("nodefs: create subdir %q: %w", sub, err)
+		}
+		next, err := unix.Openat2(fd, c, &unix.OpenHow{
+			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+			Resolve: resolveFlags,
+		})
+		unix.Close(fd)
+		if err != nil {
+			return fmt.Errorf("nodefs: open subdir %q: %w", sub, err)
+		}
+		fd = next
+	}
+	unix.Close(fd)
+	return nil
 }
 
 // canonLocked is the share root p names (h.mu held).

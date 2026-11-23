@@ -406,6 +406,14 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 	h.mu.Unlock()
 	opts.Root = key
 	rootFd, rootDev, err := openRoot(servedAt, sub)
+	if err != nil && errors.Is(err, unix.ENOENT) && sub != "" && !opts.ReadOnly {
+		// A writable mount of a folder that does not exist yet starts it
+		// empty, as a block volume's sub_path mount does.
+		if merr := mkdirBeneath(servedAt, sub); merr != nil {
+			return nil, merr
+		}
+		rootFd, rootDev, err = openRoot(servedAt, sub)
+	}
 	if err != nil {
 		return nil, err
 	}

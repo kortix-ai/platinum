@@ -285,8 +285,9 @@ func TestSubdirOptionMustStayBelowTheRoot(t *testing.T) {
 	outside := t.TempDir()
 	os.Symlink(outside, filepath.Join(root, "link"))
 	hub := newTestHub()
-	for _, sub := range []string{"..", "../x", "/etc", "link", "missing"} {
-		peer, id := grantRaw(t, Options{Root: root, Subdir: sub})
+	for _, sub := range []string{"..", "../x", "/etc", "link", "link/x", "missing"} {
+		// A writable mount creates a missing folder; a read-only one cannot.
+		peer, id := grantRaw(t, Options{Root: root, Subdir: sub, ReadOnly: sub == "missing"})
 		srv, cli, err := streamPair()
 		if err != nil {
 			t.Fatal(err)
@@ -297,5 +298,26 @@ func TestSubdirOptionMustStayBelowTheRoot(t *testing.T) {
 		if err == nil {
 			t.Errorf("Subdir %q was accepted", sub)
 		}
+	}
+	if ents, _ := os.ReadDir(outside); len(ents) != 0 {
+		t.Fatalf("a refused subdir created %d entries outside the root", len(ents))
+	}
+	if _, err := os.Stat(filepath.Join(root, "missing")); err == nil {
+		t.Fatal("a read-only mount created its folder")
+	}
+}
+
+// A writable mount of a folder that does not exist yet starts it empty
+// (as a block volume's sub_path mount does) instead of failing the boot.
+func TestWritableMountCreatesAMissingSubdir(t *testing.T) {
+	needFuse(t)
+	root := t.TempDir()
+	hub := newTestHub()
+	g := mountGuest(t, hub, Options{Root: root, Subdir: "Users/new-person"})
+	if err := writeFile(g.path("hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "Users/new-person/hello.txt")); err != nil || string(b) != "hi" {
+		t.Fatalf("root has %q, %v", b, err)
 	}
 }
