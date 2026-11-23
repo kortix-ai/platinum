@@ -1886,10 +1886,11 @@ def _shared_volume(ctx, v, tpl, vols):
     if code == 201:
         ctx.req("DELETE", f"/v1/volumes/{b.get('id')}?missing_ok=true")
     err_ok(bad, "a sharedfs create with a sync_mode", code, b, {400}, {"bad_request"})
-    # Files API: live writes, no commits.
+    # Files API: live writes; the answer names the point it landed at as both
+    # its stamp and its commit_id (the id a read at= and a restore accept).
     data = os.urandom(MIB) + b"tail"
     code, w, h = put(ctx, v, "/data/bin.dat", data)
-    if code != 201 or not isinstance(w, dict) or w.get("commit_id") is not None or not w.get("stamp"):
+    if code != 201 or not isinstance(w, dict) or not w.get("stamp") or w.get("commit_id") != w.get("stamp"):
         raise Fail(f"PUT /data/bin.dat -> {code}: {str(w)[:160]}")
     code, body, gh = get(ctx, v, "/data/bin.dat")
     if code != 200 or body != data:
