@@ -198,3 +198,59 @@ test('the proxy joins any path to Chromium\'s browser target and refuses a page 
   // Plain HTTP gets nothing.
   expect(await upgrade('/json/version', {})).toStartWith('HTTP/1.1 404');
 });
+
+/** The wait a captured guest holds in, as the supervisor runs it, on paths under a temp dir. */
+function holdWait(d: string): string[] {
+  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes("bash -c 'exec 4<>"))!;
+  const cmd = /bash -c '([^']*)'/.exec(line)![1];
+  return ['bash', '-c', cmd.replaceAll('/run/pt-browser/go', join(d, 'go')).replaceAll('/etc/pt-env', join(d, 'pt-env'))];
+}
+const exited = (p: ReturnType<typeof Bun.spawn>, ms: number) =>
+  Promise.race([p.exited.then(() => true), Bun.sleep(ms).then(() => false)]);
+
+test('the template is captured held before Chromium, with the builder env, never with a running Chromium', () => {
+  expect(BROWSER_TEMPLATE_BUILD.capture).toBe('stateful');
+  expect(BROWSER_TEMPLATE_BUILD.capture_env).toEqual({ PT_BROWSER_CAPTURE: '1' });
+  expect(BROWSER_TEMPLATE_BUILD.captureCondition.cmd).toBe('test -f /run/pt-browser/warm');
+  const hold = BROWSER_SUPERVISOR.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
+  const ready = BROWSER_SUPERVISOR.indexOf(': >/run/pt-browser/warm');
+  const killAll = BROWSER_SUPERVISOR.indexOf('kill -9', hold);
+  const loop = BROWSER_SUPERVISOR.indexOf('while :; do\n  for d in /proc');
+  // The builder's Chromium is killed before the capture condition can pass, and the
+  // customer-facing Chromium loop starts only after the hold.
+  expect(hold).toBeGreaterThan(0);
+  expect(killAll).toBeGreaterThan(hold);
+  expect(ready).toBeGreaterThan(killAll);
+  expect(loop).toBeGreaterThan(ready);
+  // The warm-up never touches the customer's profile.
+  const warm = BROWSER_SUPERVISOR.slice(hold, ready);
+  expect(warm).toContain('--user-data-dir=/run/pt-browser/warm-profile');
+  expect(warm).not.toContain('--user-data-dir=/var/lib/platinum-browser/profile');
+});
+
+// The guest's bash is 5.x; the wait's fractional `read -t` needs bash 4 or later (macOS ships 3.2).
+const bashMajor = Number(/version (\d+)/.exec(Bun.spawnSync(['bash', '--version']).stdout.toString())?.[1] ?? 0);
+
+test.skipIf(bashMajor < 4)('a held guest waits through the builder env and starts on the create env or a probe', async () => {
+  const d = mkdtempSync(join(tmpdir(), 'browser-hold-'));
+  writeFileSync(join(d, 'pt-env'), 'PT_BROWSER_CAPTURE=1\n');
+  expect(Bun.spawnSync(['mkfifo', join(d, 'go')]).exitCode).toBe(0);
+  const a = Bun.spawn(holdWait(d), { stdout: 'ignore', stderr: 'ignore' });
+  const b = Bun.spawn(holdWait(d), { stdout: 'ignore', stderr: 'ignore' });
+  try {
+    // Started by a CDP probe when no env arrives (one waiter takes the probe's line).
+    expect(await exited(a, 300)).toBe(false);
+    expect(await exited(b, 1)).toBe(false);
+    const probe = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(d, 'go'));
+    expect(Bun.spawnSync(['sh', '-c', probe]).exitCode).toBe(0);
+    const [first] = await Promise.race([a.exited.then(() => [a]), b.exited.then(() => [b])]);
+    const other = first === a ? b : a;
+    expect(await exited(other, 300)).toBe(false);
+    // Started by the create's env, which the host writes after it reseeds the guest.
+    writeFileSync(join(d, 'pt-env'), 'PT_BROWSER_START=1\n');
+    expect(await exited(other, 2000)).toBe(true);
+  } finally { a.kill(9); b.kill(9); }
+  // A probe of a browser that is not held (no FIFO) neither blocks nor fails.
+  const none = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(d, 'absent'));
+  expect(Bun.spawnSync(['sh', '-c', `${none}; true`]).exitCode).toBe(0);
+});
