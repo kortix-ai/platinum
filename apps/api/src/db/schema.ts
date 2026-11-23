@@ -4978,7 +4978,10 @@ export { browsers, browserProfiles } from '../browsers/schema';
 export {
   runnerInstallations, runnerRepos, runnerRuns, runnerJobs, runnerVms,
   runnerWebhookDeliveries, runnerSpawnFailures, runnerAbuseFlags, runnerStickyDisks, runnerStickyLeases,
+  runnerMetricPoints,
 } from '../runners/schema';
+export { runnerTestTokens, runnerTestUploads, runnerTestCases, runnerTestResults, runnerTestSettings } from '../runners/tests/schema';
+export { runnerIncidents, runnerIncidentUpdates } from '../runners/ops/schema';
 
 // Append-only record of every sandbox tombstone, written by the
 // trg_record_sandbox_deletion TRIGGER (migration 0038) rather than by any code

@@ -195,9 +195,12 @@ func TestDentryEvents(t *testing.T) {
 		t.Fatal(e)
 	}
 	waitFor(t, func() bool { _, e := b.lookup(1, "n2"); return e == 0 })
-	if _, e := b.lookup(1, "n1"); e == 0 {
-		t.Fatal("stale n1")
-	}
+	// The rename EVENT must drop n1 from b's dentry cache. b can find n2 before that event lands: a name
+	// missing from b's cached listing goes to metad, which already has the rename, while n1 still sits in
+	// the listing until the stream catches up (lookupSrc1: the stream can be behind). So wait for the event
+	// rather than assert in the same instant: if events stopped arriving, n1 would stay and this times out.
+	// 2026-11-23: an immediate check failed "stale n1" twice on Dev host roll 45125353156.
+	waitFor(t, func() bool { _, e := b.lookup(1, "n1"); return e != 0 })
 	a.call(wire2.Req{Op: wire2.OUnlink, Parent: 1, Name: "n2"})
 	waitFor(t, func() bool { _, e := b.lookup(1, "n2"); return e != 0 })
 }

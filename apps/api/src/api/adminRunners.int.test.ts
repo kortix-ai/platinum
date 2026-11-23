@@ -11,7 +11,7 @@ import { cleanupOrg, makeOrg } from '../test/factories';
 import { K, loadConfig, setConfig } from '../config';
 import { _resetAnalyticsCache } from '../analyticsCache';
 import { resetRunnerTokens } from '../runners/github';
-import { onRunnerJobQueued, type QueuedJob } from '../runners/wake';
+import { onRunnerWake, type RunnerWake } from '../runners/wake';
 import { adminRunnersRoute } from './adminRunners';
 import { pricePerMinute } from '../runners/labels';
 import { quotedPrices } from '../billingFinalize';
@@ -188,8 +188,8 @@ dbTest('stop: a live VM moves to reaping with the operator\'s reason, once; unkn
 
 dbTest('resync: a job GitHub finished is settled; one still queued wakes the controller', async () => {
   await configure(true);
-  const woken: QueuedJob[] = [];
-  const off = onRunnerJobQueued((j) => woken.push(j));
+  const woken: RunnerWake[] = [];
+  const off = onRunnerWake((j) => woken.push(j));
   try {
     const base = { run_id: 503, name: 'lint', labels: [LABEL], conclusion: null, created_at: ago(7 * MIN).toISOString() };
     ghJobs.set(1003, { id: 1003, ...base, status: 'queued' });

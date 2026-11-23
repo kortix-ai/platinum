@@ -3762,6 +3762,14 @@
               "redact"
             ]
           },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "header",
+              "placeholder"
+            ],
+            "description": "header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create."
+          },
           "created_at": {
             "type": "string"
           },
@@ -3849,7 +3857,11 @@
               },
               "alias": {
                 "type": "string",
-                "description": "Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling."
+                "description": "Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling. For a placeholder-mode secret this IS the env var the guest reads (default: the secret name in upper snake case)."
+              },
+              "env": {
+                "type": "string",
+                "description": "Placeholder mode: the env var holding the placeholder, e.g. OPENAI_API_KEY. The same field as `alias`."
               },
               "header": {
                 "type": "string",
@@ -3897,7 +3909,25 @@
               "string",
               "null"
             ],
-            "description": "Header the derive actually placed it in — the outcome, not the request."
+            "description": "Header mode: the header the derive actually placed it in — the outcome, not the request. Placeholder mode: null."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "header",
+              "placeholder"
+            ]
+          },
+          "env": {
+            "type": "string",
+            "description": "Placeholder mode only: the env var holding the placeholder. Never the placeholder itself."
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Placeholder mode only: the headers the placeholder may be swapped in."
           },
           "on_echo": {
             "type": [
@@ -7887,7 +7917,8 @@
                       "type": "string"
                     },
                     "minItems": 1,
-                    "maxItems": 16
+                    "maxItems": 16,
+                    "description": "Required in header mode. Placeholder mode defaults to [\"authorization\", \"x-api-key\"]."
                   },
                   "on_echo": {
                     "type": "string",
@@ -7896,13 +7927,21 @@
                       "redact"
                     ],
                     "default": "block"
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "header",
+                      "placeholder"
+                    ],
+                    "default": "header",
+                    "description": "See Secret.mode. In placeholder mode store the bare credential: the client writes the scheme, and a value starting with Bearer/Basic/token/Bot is refused (value_has_scheme)."
                   }
                 },
                 "required": [
                   "name",
                   "value",
-                  "allow",
-                  "headers"
+                  "allow"
                 ]
               }
             }
@@ -8617,6 +8656,16 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "mtime_ms",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Shared volumes: the file's modification time, unix milliseconds (default now)."
             }
           },
           {

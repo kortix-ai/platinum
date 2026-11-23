@@ -32,9 +32,13 @@ control plane's side), `infra/systemd/platinum-runner-cache.service`,
 - The VM gets no secret and runs no extra daemon. Its results URL is the
   cache; Cache calls are answered here, every other results call (artifacts,
   step summaries) is passed to GitHub's results service unchanged, so one URL
-  serves both. The runner reads the URL from `CUSTOM_ACTIONS_RESULTS_URL`
-  (a runner build that honours it); upstream `actions/runner` takes the URL
-  from the job message, so with it the cache simply goes unused.
+  serves both. The runner reads the URL from `CUSTOM_ACTIONS_RESULTS_URL`:
+  the runner image installs a runner build that honours it
+  (`apps/api/src/runners/images/options.ts`), and `run-job.sh` writes it into
+  the runner's `.env` as `http://<default gateway>:7470/` only once `/healthz`
+  answers there, so a dead cache never takes artifacts and logs down with it.
+  Upstream `actions/runner` takes the URL from the job message; with it
+  (`PT_RUNNER_FLAVOR=upstream`) the cache simply goes unused.
 
 ## Who is calling: the VM binding
 
@@ -127,9 +131,6 @@ is enabled.
 
 ## Follow-ups
 
-- Runner image: a runner build that honours `CUSTOM_ACTIONS_RESULTS_URL`, and
-  `run-job.sh` setting it to `http://10.42.0.1:7470/` only after `/healthz`
-  answers (a dead cache must not take artifacts down with it).
 - Controller: nothing new to pass (the binding is the sandbox's placement);
   release a reaped VM's upload leases at once instead of at lease expiry.
 - Shared tier: committed entries copied to the region's bucket so a key saved

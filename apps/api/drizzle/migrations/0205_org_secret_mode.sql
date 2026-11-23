@@ -1,0 +1,1 @@
+ALTER TABLE "org_secrets" ADD COLUMN "mode" text DEFAULT 'header' NOT NULL;

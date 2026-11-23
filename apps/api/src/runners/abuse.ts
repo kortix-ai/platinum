@@ -17,8 +17,14 @@
 //   mining     every busy VM's CPU, memory and disk, as the host's heartbeat
 //              wrote them on its sandbox row, sampled into a short history;
 //              sustained flat all-core CPU with nothing else moving
-//              (runners/detector.ts) is flagged for an operator. A flag is a
-//              heuristic: nothing is stopped by it.
+//              (runners/detector.ts) is flagged for an operator. On a
+//              restricted org (free tier) the job's run is also cancelled,
+//              the VM stopped and the org suspended; elsewhere a flag is a
+//              heuristic and nothing is stopped by it (abuseResponse.ts).
+//   suspended  a suspended org's live runner VMs are stopped.
+//   egress     connections to a mining pool (blocklist.ts), as a producer
+//              reports them (abuseResponse.ts onEgressSample), stop the job
+//              and suspend the org on any tier.
 //
 // The guard runs on the region leader every GUARD_MS. Its sample history is
 // in memory: a new leader starts it empty and needs one detection window
@@ -31,7 +37,9 @@ import type { DbTx } from '../db/global';
 import { runnerForkPrsAllowed, runnerJobLimitMs } from '../config';
 import { installationRun, type GhRunOrigin } from './github';
 import { evaluateCpu, prune, type Point } from './detector';
+import { prune as pruneSamples, record as recordSample } from './rightsize';
 import { runnerAbuseFlags, runnerRepos, runnerSpawnFailures, runnerVms } from './schema';
+import { respond, stopSuspendedOrgs } from './abuseResponse';
 
 export const GUARD_MS = 30_000;
 const MIB = 1024 * 1024;
@@ -56,6 +64,8 @@ function cachedRun(installationId: number, repo: string, runId: number): Promise
   if (runCache.size > RUN_CACHE_MAX) runCache.delete(runCache.keys().next().value!);
   return run;
 }
+/** One run as GitHub reports it, through the fork check's cache: a run's jobs and its backfill (runs.ts) share one read. */
+export const runViaCache = (installationId: number, repo: string, runId: number) => cachedRun(installationId, repo, runId);
 /** Tests: forget the cached runs. */
 export const resetForkCache = () => runCache.clear();
 
@@ -89,19 +99,24 @@ export async function forkRefusal(
 }
 
 /** Record a refused job once, as a spawn failure with no attempt. */
-export async function recordRefusal(tx: DbTx, orgId: string, repo: string, label: string, jobId: number, reason: string): Promise<void> {
+export async function recordRefusal(tx: DbTx, orgId: string, repo: string, label: string, jobId: number, reason: string, repoId: number | null = null): Promise<void> {
   await tx.execute(sql`
-    INSERT INTO ${runnerSpawnFailures} (id, org_id, repo, label, attempts, reason, job_id)
-    SELECT ${`rsf_${ulid()}`}, ${orgId}, ${repo}, ${label}, 0, ${reason.slice(0, 500)}, ${jobId}
+    INSERT INTO ${runnerSpawnFailures} (id, org_id, repo, repo_id, label, attempts, reason, job_id)
+    SELECT ${`rsf_${ulid()}`}, ${orgId}, ${repo}, ${repoId}::bigint, ${label}, 0, ${reason.slice(0, 500)}, ${jobId}
     WHERE NOT EXISTS (SELECT 1 FROM ${runnerSpawnFailures} f WHERE f.org_id = ${orgId} AND f.job_id = ${jobId})`);
 }
 
 // ── the guard: job time and mining ─────────────────────────────────────────
 
 type Busy = {
-  sandbox_id: string; org_id: string; repo: string; label: string; job_id: string | null; started: string | null;
+  sandbox_id: string; org_id: string; repo: string; repo_id: string | null; label: string; job_id: string | null; started: string | null;
   cpu_pct: string | null; res_at: string | null; mem_bytes: string | null; disk_total: string | null; disk_avail: string | null;
+  vcpus: number | null;
 };
+
+/** Old metric samples go at most this often (rightsize.ts RETENTION_DAYS). */
+const PRUNE_MS = 3_600_000;
+let prunedAt = 0;
 
 /** Each busy VM's recent samples, by sandbox id. */
 const history = new Map<string, Point[]>();
@@ -112,8 +127,8 @@ const numOrNull = (v: unknown) => (v == null || v === '' ? null : Number.isFinit
 
 async function flag(vm: Busy, kind: 'cpu' | 'job_time', detail: string): Promise<boolean> {
   const rows = await db.insert(runnerAbuseFlags).values({
-    id: `raf_${ulid()}`, orgId: vm.org_id, sandboxId: vm.sandbox_id, repo: vm.repo, label: vm.label,
-    jobId: vm.job_id == null ? null : Number(vm.job_id), kind, detail: detail.slice(0, 1000),
+    id: `raf_${ulid()}`, orgId: vm.org_id, sandboxId: vm.sandbox_id, repo: vm.repo, repoId: vm.repo_id == null ? null : Number(vm.repo_id),
+    label: vm.label, jobId: vm.job_id == null ? null : Number(vm.job_id), kind, detail: detail.slice(0, 1000),
   }).onConflictDoNothing().returning({ id: runnerAbuseFlags.id });
   return rows.length > 0;
 }
@@ -125,10 +140,10 @@ async function flag(vm: Busy, kind: 'cpu' | 'job_time', detail: string): Promise
 export async function guardPass(now = Date.now()): Promise<{ stopped: string[]; flagged: string[] }> {
   const res = (k: string): SQL => sql.raw(`s.metadata->'res'->>'${k}'`);
   const busy = (await db.execute(sql`
-    SELECT v.sandbox_id, v.org_id, v.repo, v.label, v.job_id::text AS job_id,
+    SELECT v.sandbox_id, v.org_id, v.repo, COALESCE(v.repo_id, CASE WHEN j.repo = v.repo THEN j.repo_id END)::text AS repo_id, v.label, v.job_id::text AS job_id,
            COALESCE(j.started_at, v.busy_at) AS started,
            ${res('cpuPct')} AS cpu_pct, ${res('at')} AS res_at, ${res('memCurrentBytes')} AS mem_bytes,
-           s.metadata->'vmDisk'->>'totalBytes' AS disk_total, s.metadata->'vmDisk'->>'availBytes' AS disk_avail
+           s.metadata->'vmDisk'->>'totalBytes' AS disk_total, s.metadata->'vmDisk'->>'availBytes' AS disk_avail, s.cpu AS vcpus
     FROM ${runnerVms} v
     LEFT JOIN runner_jobs j ON j.org_id = v.org_id AND j.id = v.job_id
     LEFT JOIN sandboxes s ON s.id = v.sandbox_id
@@ -158,15 +173,28 @@ export async function guardPass(now = Date.now()): Promise<{ stopped: string[]; 
     if (pts.length && pts[pts.length - 1]!.t >= t) continue;   // the same heartbeat as last time
     const mem = numOrNull(vm.mem_bytes), total = numOrNull(vm.disk_total), avail = numOrNull(vm.disk_avail);
     pts.push({ t, cpu, memMb: mem === null ? null : mem / MIB, diskMb: total === null || avail === null ? null : (total - avail) / MIB });
+    // The same sample is the job's resource series (Rightsize); a failed write never stops the guard.
+    await recordSample({
+      sandboxId: vm.sandbox_id, orgId: vm.org_id, t, cpuPct: cpu, vcpus: Number(vm.vcpus) || 0,
+      memBytes: mem, diskUsedBytes: total === null || avail === null ? null : total - avail,
+    }).catch((e: any) => console.warn(`[runners] metric sample of ${vm.sandbox_id} not kept: ${e?.message ?? e}`));
     const kept = prune(pts);
     history.set(vm.sandbox_id, kept);
     const v = evaluateCpu(kept);
     if (v.mining && await flag(vm, 'cpu', v.why)) {
       flagged.push(vm.sandbox_id);
       console.warn(`[runners] abuse flag: ${vm.sandbox_id} (${vm.org_id} ${vm.repo}) looks like mining: ${v.why}`);
+      // A restricted org's VM is stopped and the org suspended; any other is left for an operator (abuseResponse.ts).
+      if (await respond(vm, 'cpu', v.why) === 'stopped') { stopped.push(vm.sandbox_id); history.delete(vm.sandbox_id); }
     }
   }
   for (const id of history.keys()) if (!seen.has(id)) history.delete(id);
+  if (now - prunedAt >= PRUNE_MS) {
+    prunedAt = now;
+    await pruneSamples(now).catch((e: any) => console.warn(`[runners] metric prune failed: ${e?.message ?? e}`));
+  }
+  // A suspended org runs nothing: its VMs (a miner's other matrix jobs too) are stopped.
+  for (const id of await stopSuspendedOrgs()) if (!stopped.includes(id)) stopped.push(id);
   return { stopped, flagged };
 }
 

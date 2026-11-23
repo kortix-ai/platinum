@@ -26,20 +26,43 @@
 //
 // Integrity: apt packages by apt's signed archive; git, Azure and Google
 // Cloud by their apt repositories' committed signing keys (keys/, fingerprint
-// checked); the AWS CLI by its PGP signature; the runner, Node and the
-// tool-cache Pythons by the hashes in versions.ts; everything else against
-// the vendor's checksum file for that exact version.
+// checked); the AWS CLI by its PGP signature; the runner by the hashes in
+// options.ts, Node and the tool-cache Pythons by those in versions.ts;
+// everything else against the vendor's checksum file for that exact version
+// (the build prints each hash it verified, so it can be pinned too).
+//
+// Around the runner (the image's own files, one bundle: bundle.ts):
+// run-job.sh and what it sources (run-job.sticky.sh: Docker's data root on
+// the sticky disk; run-job.archive.sh: Ubuntu archive steering), the
+// docker-buildx shim (BuildKit state on the sticky disk for
+// setup-buildx-action's builders), TCP settings as on GitHub's runner
+// (TCP_SYSCTL, loopback-rcvbuf.py), and wait-warm-images for a warm
+// template's Docker images. The runner build honours a custom results URL
+// (options.ts), which run-job.sh points at the host's actions/cache service.
+//
+// Build-time overrides (scripts/runner-images.ts passes its environment; the
+// control plane names templates without any, so an override is a template of
+// its own name): PT_RUNNER_FLAVOR=upstream|falcondev, PT_RUNNER_VERSION /
+// _URL / _SHA256, and a rebuild stamp (--stamp: a fresh apt layer).
 
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { IMAGES } from '../labels';
-import { archNames, NODE_SHA256, PYTHON_CACHE, RUNNER, TOOLCHAIN, TOOLS, type Arch } from './versions';
+import { bundle, BUNDLE_DST, unpackCmd, type BundleFile } from './bundle';
+import { runnerChoice, sha8 } from './options';
+import { archNames, NODE_SHA256, PYTHON_CACHE, TOOLCHAIN, TOOLS, type Arch } from './versions';
 
 /** The script that runs one job: reads the JIT config on stdin (run-job.sh). */
 export const RUN_JOB = '/opt/ci/run-job.sh';
 /** What the image says about itself, for the smoke check and for debugging a job. */
 export const IMAGE_JSON = '/opt/ci/image.json';
+/** The docker-buildx CLI plugin the runner finds first (docker-buildx-shim.sh). */
+export const BUILDX_SHIM = '/home/runner/.docker/cli-plugins/docker-buildx';
+/** For a step that needs a warm template's Docker images at once (wait-warm-images.sh). */
+export const WAIT_WARM_IMAGES = '/opt/ci/bin/wait-warm-images';
+/** Test analytics in the VM (runners/tests/vm/): the uploader, and the runner's post-job hook that runs it. */
+export const TESTS_UPLOAD = '/opt/platinum/tests/upload.sh';
+export const TESTS_JOB_COMPLETED = '/opt/platinum/tests/job-completed.sh';
 
 const PER_RELEASE: Record<string, { version: string; codename: string; imageOS: string; pkgs: string[] }> = {
   // The t64 transition in 24.04; 22.04's docker.io has no buildx or compose
@@ -72,6 +95,27 @@ const GIT_PPA_URL = 'https://ppa.launchpadcontent.net/git-core/ppa/ubuntu';
 const GIT_MIN: [number, number] = [2, 45];
 /** pip into the system Python on 24.04 despite PEP 668, as on GitHub's image. */
 const PIP_CONF = '[global]\nbreak-system-packages = true\n';
+/**
+ * /etc/sysctl.d/60-ci-net.conf: socket buffers and congestion control as on
+ * GitHub's ubuntu-24.04 runner. Its kernel (6.17) autotunes receives up to
+ * 32 MB, sends up to 4 MB; the guest's 6.8 stops receives at 6 MB, so
+ * tcp_rmem is raised and tcp_wmem stays the default. The core maxima are the
+ * Azure cloud image's (1 MB receive) and the kernel's (send): a 32 MB send
+ * cap let a server on loopback queue 26 MB for a reader that stopped, against
+ * 5 MB on GitHub. Cubic globally, as on GitHub; run-job.sh (ci_route_bbr)
+ * puts BBR on the default route only. run-job.sh applies the file.
+ */
+export const TCP_SYSCTL = [
+  'net.ipv4.tcp_rmem = 4096 131072 33554432',
+  'net.ipv4.tcp_wmem = 4096 16384 4194304',
+  'net.core.rmem_max = 1048576',
+  'net.core.rmem_default = 1048576',
+  'net.core.wmem_max = 212992',
+  'net.core.wmem_default = 212992',
+  'net.ipv4.tcp_congestion_control = cubic',
+].join('\n') + '\n';
+/** /etc/modules-load.d/ci-bbr.conf: tcp_bbr is a module on Ubuntu's kernel, for the default route's congctl. */
+export const TCP_MODULES = 'tcp_bbr\n';
 
 /** Template sizes: the smallest runner (labels.ts sizeFor(2) grows the disk per label). */
 const SIZES = { default_cpu: 2, default_ram_mb: 8192, default_disk_gb: 16, size_mb: 14336 };
@@ -87,19 +131,32 @@ export type RunnerSpec = {
   name: string; version: string; global: true; base_image: string; steps: Step[];
 } & typeof SIZES;
 
-export type Recipe = { image: string; arch: Arch; release: string; name: string; spec: RunnerSpec };
+export type Recipe = {
+  image: string; arch: Arch; release: string; name: string; spec: RunnerSpec;
+  /** The files the image bundle unpacks (bundle.ts), in order. */
+  files: BundleFile[];
+};
 
-const sha8 = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 8);
+export type RecipeOptions = {
+  /** Build-time overrides (PT_RUNNER_*); none: the pinned default the control plane names. */
+  env?: Record<string, string | undefined>;
+  /** A rebuild stamp (e.g. 2026.11.23): part of the recipe, so an unchanged one still gets a fresh apt layer. */
+  stamp?: string;
+};
+
 const file = (f: string) => readFileSync(join(import.meta.dir, f));
 
 /** The recipe for one image key of labels.ts IMAGES. */
-export function recipe(image: string): Recipe {
+export function recipe(image: string, o: RecipeOptions = {}): Recipe {
   const img = IMAGES[image];
   const release = image.replace(/-arm$/, '');
   const rel = PER_RELEASE[release];
   if (!img || !rel) throw new Error(`unknown runner image ${image}; one of ${Object.keys(IMAGES).join(', ')}`);
+  const { stamp } = o;
+  if (stamp !== undefined && !/^[0-9A-Za-z.-]{1,32}$/.test(stamp)) throw new Error(`bad stamp ${stamp}`);
   const arch = img.arch;
   const a = archNames(arch);
+  const RUNNER = runnerChoice(o.env ?? {}, arch);
   const T = TOOLCHAIN;
   const { node: NODE, bun: BUN, go: GO, gh: GH, supabase: SUPABASE, playwright: PLAYWRIGHT } = TOOLS;
   const steps: Step[] = [];
@@ -111,9 +168,11 @@ export function recipe(image: string): Recipe {
   const fetchChecked = (url: string, sums: string, f: string) => [
     `cd /tmp && curl -fsSL --retry 3 -o ${f} ${url}`,
     `curl -fsSL --retry 3 ${sums} | grep -E '[[:space:]]\\*?${f.replaceAll('.', '\\.')}$' | sha256sum -c -`,
+    `echo "verified $(sha256sum ${f})"`,
   ].join(' && ');
 
   steps.push({ op: 'env', key: 'DEBIAN_FRONTEND', value: 'noninteractive' });
+  if (stamp) steps.push({ op: 'env', key: 'CI_IMAGE_STAMP', value: stamp });
   steps.push({ op: 'apt', packages: [
     'ca-certificates', 'curl', 'wget', 'gnupg', 'jq', 'unzip', 'zip', 'zstd', 'xz-utils',
     'sudo', 'rsync', 'make', 'build-essential', 'pkg-config', 'openssh-client', 'iproute2',
@@ -330,6 +389,8 @@ export function recipe(image: string): Recipe {
     'CARGO_HOME=/home/runner/.cargo', 'RUSTUP_HOME=/home/runner/.rustup',
     'XDG_CONFIG_HOME=/home/runner/.config', 'DEBIAN_FRONTEND=noninteractive', 'ACCEPT_EULA=Y',
     `PATH=${RUNNER_PATH}`,
+    // After every job: upload the test reports it wrote (a no-op without the controller's upload token).
+    `ACTIONS_RUNNER_HOOK_JOB_COMPLETED=${TESTS_JOB_COMPLETED}`,
   ];
   run(
     'useradd -m -s /bin/bash runner',
@@ -337,8 +398,8 @@ export function recipe(image: string): Recipe {
     'docker buildx version && docker compose version',
     "echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner && chmod 0440 /etc/sudoers.d/runner",
     'mkdir -p /home/runner/actions-runner && cd /home/runner/actions-runner',
-    `curl -fsSL --retry 3 -o ${runner} '${RUNNER.url(arch)}'`,
-    `echo '${RUNNER.sha256[arch]}  ${runner}' | sha256sum -c -`,
+    `curl -fsSL --retry 3 -o ${runner} '${RUNNER.url}'`,
+    `echo '${RUNNER.sha256}  ${runner}' | sha256sum -c -`,
     `tar xzf ${runner} && rm ${runner}`,
     'chown -R runner:runner /home/runner',
     'mkdir -p /opt/ci',
@@ -367,10 +428,18 @@ export function recipe(image: string): Recipe {
   // Playwright gives a download 30 s to answer, and a build host whose
   // resolver is slow from the build slice (5 s per lookup on a rig host, two
   // lookups per redirect) runs it out on every try; curl and apt get through.
+  // Each browser's install location goes to /opt/ci/playwright-browsers.txt
+  // for the smoke check, and each must have Playwright's INSTALLATION_COMPLETE.
+  const pw = (v: string) => `${asRunnerHome} npm_config_cache=/tmp/pw-npm PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000 npx -y playwright@${v}`;
   run(
-    'cd /tmp',
-    ...pwBrowsers.map((v) => `${asRunnerHome} npm_config_cache=/tmp/pw-npm PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=300000 npx -y playwright@${v} install chromium`),
+    'cd /tmp && rm -f /opt/ci/playwright-browsers.txt',
+    ...pwBrowsers.flatMap((v) => [
+      `${pw(v)} install chromium`,
+      `${pw(v)} install --dry-run chromium | sed -n 's/^ *Install location: *//p' >> /opt/ci/playwright-browsers.txt`,
+    ]),
     'rm -rf /tmp/pw-npm',
+    'sort -u -o /opt/ci/playwright-browsers.txt /opt/ci/playwright-browsers.txt && cat /opt/ci/playwright-browsers.txt',
+    'grep -q . /opt/ci/playwright-browsers.txt && while read -r d; do test -f "$d/INSTALLATION_COMPLETE" || { echo "no browser at $d"; exit 1; }; done < /opt/ci/playwright-browsers.txt',
     'du -sh /home/runner/.cache/ms-playwright',
   );
   run(
@@ -387,27 +456,62 @@ export function recipe(image: string): Recipe {
     'install -d -o runner -g runner /home/runner/.bun /home/runner/.bun/bin',
     'ln -sfn /usr/local/bin/bun /home/runner/.bun/bin/bun && ln -sfn bun /home/runner/.bun/bin/bunx',
     'chown -h runner:runner /home/runner/.bun/bin/bun /home/runner/.bun/bin/bunx',
+    `${asRunnerHome} /home/runner/.bun/bin/bun --revision`,
   );
 
-  // The entrypoint the controller starts, and what the image is.
-  copy(file('run-job.sh'), RUN_JOB, '0755');
-  if (rel.version !== '22.04') copy(PIP_CONF, '/etc/pip.conf');
-  copy(JSON.stringify({
-    image, arch, release: rel.version, runner: RUNNER.version, ...TOOLS,
-    toolchain: { ...T, python: PYTHON_CACHE.map((p) => p.version), rust: 'stable' },
-  }) + '\n', IMAGE_JSON);
+  // The image's own files, unpacked together near the end (bundle.ts): one
+  // copy step instead of one per file keeps the template spec small, and
+  // nothing before the unpack reads them.
+  const files: BundleFile[] = [
+    // The entrypoint the controller starts, and what it sources.
+    { path: RUN_JOB, mode: '0755', body: file('run-job.sh') },
+    { path: '/opt/ci/run-job.sticky.sh', mode: '0644', body: file('run-job.sticky.sh') },
+    { path: '/opt/ci/run-job.archive.sh', mode: '0644', body: file('run-job.archive.sh') },
+    // TCP buffers and congestion control as on GitHub's runner; run-job.sh applies them.
+    { path: '/etc/sysctl.d/60-ci-net.conf', mode: '0644', body: TCP_SYSCTL },
+    { path: '/etc/modules-load.d/ci-bbr.conf', mode: '0644', body: TCP_MODULES },
+    { path: '/opt/ci/loopback-rcvbuf.py', mode: '0755', body: file('loopback-rcvbuf.py') },
+    { path: WAIT_WARM_IMAGES, mode: '0755', body: file('wait-warm-images.sh') },
+    // Test analytics: the uploader and the post-job hook (ACTIONS_RUNNER_HOOK_JOB_COMPLETED) that runs it.
+    { path: TESTS_UPLOAD, mode: '0755', body: file('../tests/vm/upload.sh') },
+    { path: TESTS_JOB_COMPLETED, mode: '0755', body: file('../tests/vm/job-completed.sh') },
+    // The runner's docker-buildx, ahead of the real one: passes everything
+    // through, and on a VM with a sticky disk gives setup-buildx-action's
+    // builder the disk's BuildKit state.
+    { path: BUILDX_SHIM, mode: '0755', body: file('docker-buildx-shim.sh') },
+    // What is in the image, for the smoke check and for anyone debugging a job.
+    { path: IMAGE_JSON, mode: '0644', body: JSON.stringify({
+      image, arch, release: rel.version, stamp: stamp ?? null, runner: RUNNER.version, runnerFlavor: RUNNER.flavor, ...TOOLS,
+      toolchain: { ...T, python: PYTHON_CACHE.map((p) => p.version), rust: 'stable' },
+    }) + '\n' },
+    ...(rel.version !== '22.04' ? [{ path: '/etc/pip.conf', mode: '0644', body: PIP_CONF }] : []),
+  ];
+  const b = bundle(files);
+  // ~/.docker must stay the runner's: a root-owned buildx dir fails every
+  // `docker build` and setup-buildx-action with "permission denied". The shim
+  // is the runner's too: setup-buildx-action's `version:` installs over it.
+  run('install -d -o runner -g runner /home/runner/.docker /home/runner/.docker/buildx /home/runner/.docker/cli-plugins');
+  copy(b.gz, BUNDLE_DST);
+  run(`${unpackCmd()} && chown runner:runner ${BUILDX_SHIM}`, `${RUN_JOB} </dev/null; test $? -eq 2`);
   // dockerd for `services:` and docker steps.
   steps.push({ op: 'kernel_modules', profile: 'container' });
 
-  // Platinum reuses a template by name, so the name hashes the whole spec.
-  // ImageVersion (GitHub's spelling) is that hash; it is the last step, so
-  // it is not part of what it hashes.
+  // Platinum reuses a template by name, so the name hashes the whole spec,
+  // the bundle by its uncompressed tar (bundle.ts: a different zlib cannot
+  // rename the template). ImageVersion (GitHub's spelling) is the stamp, or
+  // that hash; it is the last step, so it is not part of what it hashes.
   const base = { base_image: `ubuntu:${rel.version}`, steps, ...SIZES };
-  const hash = sha8(JSON.stringify(base));
-  run(`echo 'ImageVersion=${hash}' >> /opt/ci/runner-base.env`);
-  const name = `platinum-runner-${image}-${RUNNER.version}-${NODE}-${hash}`;
-  return { image, arch, release: rel.version, name, spec: { name, version: hash, global: true, ...base } };
+  const hashed = steps.map((st) => (st.op === 'copy' && st.dst === BUNDLE_DST ? { ...st, content_b64: b.identity } : st));
+  const hash = sha8(JSON.stringify({ ...base, steps: hashed }));
+  run(`echo 'ImageVersion=${stamp ?? hash}' >> /opt/ci/runner-base.env`);
+  const flavor = RUNNER.flavor === 'upstream' ? '' : `${RUNNER.flavor}-`;
+  const name = `platinum-runner-${image}-${flavor}${RUNNER.version}-${NODE}-${hash}`;
+  if (name.length > TEMPLATE_NAME_MAX) throw new Error(`template name ${name} is over ${TEMPLATE_NAME_MAX} chars`);
+  return { image, arch, release: rel.version, name, files, spec: { name, version: hash, global: true, ...base } };
 }
+
+/** Platinum refuses template names over 64 characters. */
+export const TEMPLATE_NAME_MAX = 64;
 
 /** The global template name per OS image key: what image.ts looks up and the build makes. */
 export const runnerTemplateName = (image: string): string => recipe(image).name;

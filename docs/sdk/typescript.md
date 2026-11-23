@@ -310,9 +310,17 @@ await sbx.sh("curl -sS https://api.example.com/v1/search?q=platinum");   // the 
 
 Store the finished header value, scheme prefix and all: the proxy writes it verbatim. A client library that refuses to construct without a key takes any placeholder (`new OpenAI({ apiKey: "unused" })`) — the proxy overwrites the header the guest set.
 
+To leave client code untouched, use placeholder mode instead. The sandbox's env holds a `pt_secret_…` placeholder, and the proxy swaps it for the value where the client put it. Store the bare key. See [Use placeholder mode](../secrets.md#use-placeholder-mode).
+
+```ts
+await client.secrets.create({ name: "openai", value: process.env.OPENAI_API_KEY!, allow: ["api.openai.com"], mode: "placeholder" });
+const sbx = await client.sandboxes.create({ template: "pt-base", secrets: [{ secret: "openai", env: "OPENAI_API_KEY" }] });
+await sbx.sh('curl -sS https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY"');
+```
+
 | `client.secrets` | |
 |---|---|
-| `create({ name, value, allow, headers, description?, on_echo? })` | Store a credential; returns metadata |
+| `create({ name, value, allow, headers?, description?, on_echo?, mode? })` | Store a credential; returns metadata. `mode`: `"header"` (default, `headers` required) or `"placeholder"` |
 | `list({ limit?, cursor? })` | `{ items, total, cursor }` |
 | `get(id)` | Metadata plus this secret's live bindings |
 | `update(id, { description?, allow?, headers?, on_echo? })` | Edit metadata or the routing decision |
@@ -323,7 +331,7 @@ Store the finished header value, scheme prefix and all: the proxy writes it verb
 
 | On a sandbox | |
 |---|---|
-| `sandboxes.create({ …, secrets: [...] })` | Attach at create (≤16). Entries are `"name"` or `{ secret, alias?, header? }` |
+| `sandboxes.create({ …, secrets: [...] })` | Attach at create (≤16). Entries are `"name"` or `{ secret, alias?, env?, header? }`. `env` names a placeholder-mode secret's variable |
 | `sbx.secrets.list()` | What this box carries, and whether it is `armed` / `arming` / `unavailable` |
 | `sbx.secrets.set([...])` | Make the attached set be exactly this — re-sending an unchanged set is a no-op |
 | `sbx.secrets.detach(alias)` | Drop one, by the key you gave it |

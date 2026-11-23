@@ -5981,6 +5981,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const secretRows = secretIds.length ? await db.select({
       id: orgSecrets.id, orgId: orgSecrets.orgId, currentGen: orgSecrets.currentGen,
       allow: orgSecrets.allow, headers: orgSecrets.headers, onEcho: orgSecrets.onEcho,
+      mode: orgSecrets.mode,
       deletedAt: orgSecrets.deletedAt, valueEnc: orgSecretVersions.valueEnc,
     }).from(orgSecrets)
       .innerJoin(orgSecretVersions, and(
@@ -6012,7 +6013,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     for (const s of secretRows) {
       secretMap.set(s.id, {
         id: s.id, orgId: s.orgId, currentGen: s.currentGen,
-        allow: s.allow ?? [], headers: s.headers ?? [], onEcho: s.onEcho, deletedAt: s.deletedAt,
+        allow: s.allow ?? [], headers: s.headers ?? [], onEcho: s.onEcho, mode: s.mode, deletedAt: s.deletedAt,
       });
       envelopes.set(s.id, s.valueEnc);
     }
@@ -6036,6 +6037,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           return openSecret(env, {
             purpose: 'org_secret.value', orgId: secret.orgId, secretId: secret.id,
             gen: secret.currentGen, allow: secret.allow, headers: secret.headers, onEcho: secret.onEcho,
+            mode: secret.mode,
           });
         } catch (e: any) {
           // NEVER log the value or the placeholder. The message from

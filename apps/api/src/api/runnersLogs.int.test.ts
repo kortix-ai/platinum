@@ -21,6 +21,8 @@ const BLOB = 'https://results-receiver.actions.githubusercontent.com';
 const logs = new Map<string, { status: number; text?: string }>();
 const seen: Array<{ url: string; auth: string | null }> = [];
 const logKey = (inst: number, repo: string, job: number) => `${inst} ${repo} ${job}`;
+// GitHub's repository ids and the names GitHub gives them.
+const NAME_OF_ID: Record<number, string> = { 11: 'acme/api', 12: 'acme/old', 21: 'beta/svc' };
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const realFetch = globalThis.fetch;
@@ -37,10 +39,11 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
   if ((m = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(url.pathname))) {
     return json({ token: `ghs_${m[1]}`, expires_at: new Date(Date.now() + 3600_000).toISOString() }, 201);
   }
-  if ((m = /^\/repos\/([^/]+\/[^/]+)\/actions\/jobs\/(\d+)\/logs$/.exec(url.pathname))) {
-    // The redirect is only for the installation that holds the repository.
+  if ((m = /^\/(?:repos\/([^/]+\/[^/]+)|repositories\/(\d+))\/actions\/jobs\/(\d+)\/logs$/.exec(url.pathname))) {
+    // The redirect is only for the installation that holds the repository,
+    // named by GitHub's id (/repositories/{id}) or by its name.
     const inst = Number(auth?.replace(/^Bearer ghs_/, ''));
-    const k = logKey(inst, m[1]!, Number(m[2]));
+    const k = logKey(inst, m[1] ?? NAME_OF_ID[Number(m[2])] ?? `#${m[2]}`, Number(m[3]));
     const hit = logs.get(k);
     if (!hit) return json({ message: 'Not Found' }, 404);
     if (hit.status !== 200) return json({ message: hit.status === 410 ? 'Gone' : 'Not Found' }, hit.status);
@@ -212,6 +215,22 @@ dbTest('a log past the cap is its head, cut at a line, and marked truncated', as
   expect(r.body.text.endsWith('\n')).toBe(true);
   expect((await get('/v1/runners/jobs/506/logs?format=text')).headers.get('x-log-truncated')).toBe('true');
 }, 30_000);
+
+dbTest('a job recorded under a name its repository no longer has is read by GitHub\'s repository id, with its repository\'s installation', async () => {
+  clearJobLogCache();
+  seen.length = 0;
+  await job(orgA, 507, 'acme/api-before-rename', 'completed', 'success');
+  await pg`UPDATE runner_jobs SET repo_id = 11 WHERE org_id = ${orgA} AND id = 507`;
+  logs.set(logKey(INST_A, 'acme/api', 507), { status: 200, text: 'renamed\n' });
+  const r = await get('/v1/runners/jobs/507/logs');
+  expect(r.status).toBe(200);
+  expect(r.body.text).toBe('renamed\n');
+  expect(seen[0]!.url).toBe('https://api.github.com/repositories/11/actions/jobs/507/logs');
+  // A job of another repository that had a name (another id) never takes this one's credential.
+  await job(orgA, 508, 'acme/api', 'completed', 'success');
+  await pg`UPDATE runner_jobs SET repo_id = 99 WHERE org_id = ${orgA} AND id = 508`;
+  expect((await get('/v1/runners/jobs/508/logs')).status).toBe(409);
+});
 
 dbTest('unconfigured: the logs route is a 503 like the rest', async () => {
   await configure(false);

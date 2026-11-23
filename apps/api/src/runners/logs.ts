@@ -74,7 +74,7 @@ async function readCapped(res: Response, max: number): Promise<{ text: string; b
 }
 
 type Row = {
-  id: string; run_id: string; repo: string; name: string; status: string; conclusion: string | null;
+  id: string; run_id: string; repo: string; repo_id: string | null; name: string; status: string; conclusion: string | null;
   html_url: string | null; completed_at: string | null; installation_id: string | null;
 };
 
@@ -93,8 +93,13 @@ export async function jobLog(auth: AuthCtx, jobId: number): Promise<JobLog> {
 async function fetchLog(orgId: string, jobId: number): Promise<JobLog> {
   // The job's repository row carries the installation; both keyed by org, so another org's job is not found.
   const [j] = (await db.execute(sql`
-    SELECT j.id, j.run_id, j.repo, j.name, j.status, j.conclusion, j.html_url, j.completed_at, r.installation_id
-    FROM runner_jobs j LEFT JOIN runner_repos r ON r.org_id = j.org_id AND r.full_name = j.repo
+    SELECT j.id, j.run_id, j.repo, COALESCE(j.repo_id, r.repo_id) AS repo_id, j.name, j.status, j.conclusion, j.html_url,
+           j.completed_at, r.installation_id
+    FROM runner_jobs j LEFT JOIN LATERAL (
+      -- The job's repository by GitHub's id; by name only where either side has none.
+      SELECT r.repo_id, r.installation_id FROM runner_repos r
+      WHERE r.org_id = j.org_id AND (r.repo_id = j.repo_id OR (r.full_name = j.repo AND (r.repo_id IS NULL OR j.repo_id IS NULL)))
+      ORDER BY r.repo_id = j.repo_id IS TRUE DESC LIMIT 1) r ON TRUE
     WHERE j.org_id = ${orgId} AND j.id = ${jobId}`)) as unknown as Row[];
   if (!j) throw new RunnerError(404, 'not_found', 'job not found');
   if (j.status !== 'completed') {
@@ -106,7 +111,8 @@ async function fetchLog(orgId: string, jobId: number): Promise<JobLog> {
   let body: Awaited<ReturnType<typeof readCapped>>;
   try {
     // One deadline for the redirect, the download and reading it.
-    const res = await jobLogResponse(Number(j.installation_id), j.repo, jobId, AbortSignal.timeout(FETCH_TIMEOUT_MS));
+    // By the repository's id: a repository renamed on GitHub keeps answering there.
+    const res = await jobLogResponse(Number(j.installation_id), j.repo, jobId, AbortSignal.timeout(FETCH_TIMEOUT_MS), j.repo_id == null ? null : Number(j.repo_id));
     body = await readCapped(res, MAX_LOG_BYTES);
   } catch (e) {
     if (e instanceof GitHubError) {

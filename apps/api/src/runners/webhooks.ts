@@ -2,24 +2,28 @@
 // shell (signature, body, status codes) is api/runnersWebhook.ts.
 //
 //   workflow_job               a job that asked for a runner label: recorded
-//                              (runners/jobs.ts); newly queued, the controller
-//                              is woken
+//                              (runners/jobs.ts); queued, started or finished,
+//                              the controller is woken
 //   workflow_run               a run: recorded
 //   installation               created / deleted / suspend / unsuspend
 //   installation_repositories  repositories added / removed
 //   repository                 renamed / transferred / deleted
+//   installation_target        renamed: the account's new login (an
+//                              organization's runners register under it)
 //
 // Only installations an org has linked count: news of any other changes
 // nothing (linking reads the installation from GitHub itself).
 //
 // Admission (admitted): a job or run already recorded is followed to
 // its end, under the repository its row names, whatever that repository's
-// switch now says; switching a repository off admits no new ones. With
-// runners.enabled off, every repository counts as switched off: jobs already
-// recorded still close in history (their VMs finish them), no new job is
-// recorded, and nothing is woken. A new job of a public repository from a
-// fork's pull request is refused (recorded as a refusal, not as a job:
-// runners/abuse.ts).
+// switch now says; switching a repository off admits no new ones. A new one
+// is admitted when its repository is enabled, or, for a job, when it ran on
+// one of the org's runner VMs (an organization's runner takes any of its
+// repositories' jobs). With runners.enabled off, every repository counts as
+// switched off: jobs already recorded still close in history (their VMs
+// finish them), no new job is recorded, and nothing is woken. A new job of a
+// public repository from a fork's pull request is refused (recorded as a
+// refusal, not as a job: runners/abuse.ts).
 //
 // Deduplicated on X-GitHub-Delivery. The receipt is written in the same
 // transaction as the delivery's changes, so a redelivery of one that was
@@ -31,14 +35,17 @@ import { runnersOn } from '../config';
 import { db } from '../db/client';
 import type { DbTx } from '../db/global';
 import type { GhRepo } from './github';
-import { newlyQueued, recordJob, recordRun, runnerLabelOf, type GhJob, type GhRun, type RepoRef } from './jobs';
-import { runnerJobs, runnerRepos, runnerRuns, runnerWebhookDeliveries } from './schema';
+import { recordJob, wakesController, recordRun, runnerLabelOf, type GhJob, type GhRun, type RepoRef } from './jobs';
+import { runnerJobs, runnerRepos, runnerRuns, runnerVms, runnerWebhookDeliveries } from './schema';
 import {
-  linkedInstallation, repoDeleted, repoRenamed, reposGranted, reposUngranted, suspendInstallation, unlinkInstallation,
+  accountRenamed, linkedInstallation, repoDeleted, repoRenamed, reposGranted, reposUngranted, suspendInstallation, unlinkInstallation,
   unsuspendInstallation, type LinkedInstallation,
 } from './service';
 import { wakeRunners } from './wake';
-import { forkRefusal, recordRefusal } from './abuse';
+import { forkRefusal, recordRefusal, runViaCache } from './abuse';
+import { ensureRun } from './runs';
+import { observeJobDelivery } from './ops/metrics';
+import { jobCompleted } from './tests/service';
 
 export type Delivery = { id: string | null; event: string; payload: any };
 export type Outcome =
@@ -47,7 +54,7 @@ export type Outcome =
   | { ok: true; event: string; action: string | null; job?: number; status?: string };
 
 const ignored = (why: string): Outcome => ({ ok: true, ignored: why });
-const EVENTS = new Set(['workflow_job', 'workflow_run', 'installation', 'installation_repositories', 'repository']);
+const EVENTS = new Set(['workflow_job', 'workflow_run', 'installation', 'installation_repositories', 'repository', 'installation_target']);
 
 /** Apply one verified delivery. Throws only on a database failure, with nothing applied. */
 export async function handleDelivery(d: Delivery): Promise<Outcome> {
@@ -69,22 +76,30 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
     case 'workflow_job': {
       const j = p.workflow_job as GhJob;
       const known = await recorded(runnerJobs, inst, j.id);
-      const repo = known ?? (runnersOn() ? await enabledRepo(inst, p.repository) : null);
-      if (!repo) return ignored(runnersOn() ? 'repository not enabled' : 'runners are switched off');
-      // A job seen for the first time passes the abuse checks (runners/abuse.ts) before it is recorded.
-      const refusal = known ? null : await forkRefusal(repo.orgId, inst.installationId, repo.fullName, p.repository, j.run_id);
+      const on = runnersOn();
+      const fresh = known || !on ? null : await enabledRepo(inst, p.repository);
+      const repo = known ?? fresh ?? (on ? await ranOnOurRunner(inst, p.repository, j) : null);
+      if (!repo) return ignored(on ? 'repository not enabled' : 'runners are switched off');
+      // A job first seen through its enabled repository passes the abuse checks
+      // (runners/abuse.ts) before it is recorded. One admitted because it ran on
+      // our runner already ran: refusing it would only leave that VM unbound.
+      const refusal = !fresh ? null : await forkRefusal(repo.orgId, inst.installationId, repo.fullName, p.repository, j.run_id);
       if (refusal) {
         const label = runnerLabelOf(j.labels)!;
-        const r = await once(d, inst, { action, jobId: j.id }, (tx) => recordRefusal(tx, repo.orgId, repo.fullName, label, j.id, refusal));
+        const r = await once(d, inst, { action, jobId: j.id }, (tx) => recordRefusal(tx, repo.orgId, repo.fullName, label, j.id, refusal, withPayloadId(repo, p.repository).repoId ?? null));
         return r === DUPLICATE ? { ok: true, duplicate: true } : ignored('refused: fork pull request');
       }
       const change = await once(d, inst, { action, jobId: j.id }, async (tx) => {
         await rememberRepoIds(tx, repo, p.repository);
-        return recordJob(tx, repo, j, 'webhook');
+        return recordJob(tx, withPayloadId(repo, p.repository), j, 'webhook');
       });
       if (change === DUPLICATE) return { ok: true, duplicate: true };
       if (!change) return ignored('not a runner job');
-      if (newlyQueued(change)) wakeRunners({ orgId: repo.orgId, repo: repo.fullName, label: change.label, jobId: change.id });
+      if (wakesController(change)) wakeRunners({ orgId: repo.orgId, repo: repo.fullName, label: change.label, jobId: change.id, status: change.status });
+      observeJobDelivery(action, j, change);
+      // A run whose workflow_run delivery has not come (or never will): read it from GitHub once, in the background.
+      void ensureRun((id) => runViaCache(inst.installationId, repo.fullName, id) as Promise<GhRun>, repo, j.run_id).catch(() => {});
+      if (change.status === 'completed' && change.prev !== 'completed' && j.runner_name) void jobCompleted(repo.orgId, j.runner_name, j.id);
       return done({ job: change.id, status: change.status });
     }
     case 'workflow_run': {
@@ -92,11 +107,12 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
       if (typeof run?.id !== 'number') return ignored('malformed workflow_run');
       const repo = await admitted(runnerRuns, inst, run.id, p.repository);
       if (!repo) return ignored(runnersOn() ? 'repository not enabled' : 'runners are switched off');
-      const r = await once(d, inst, { action }, (tx) => recordRun(tx, repo, run));
+      const r = await once(d, inst, { action }, (tx) => recordRun(tx, withPayloadId(repo, p.repository), run));
       return r === DUPLICATE ? { ok: true, duplicate: true } : done();
     }
     case 'installation':
     case 'installation_repositories':
+    case 'installation_target':
     case 'repository': {
       const apply = lifecycle(d.event, action, p);
       if (!apply) return ignored(`${d.event}.${action ?? ''}`);
@@ -136,6 +152,12 @@ function lifecycle(event: string, action: string | null, p: any): ((tx: DbTx, i:
       await reposUngranted(tx, i, validRepos(p.repositories_removed));
     };
   }
+  if (event === 'installation_target') {
+    const login = p.account?.login;
+    const from = p.changes?.login?.from;
+    if (action !== 'renamed' || typeof login !== 'string' || !login) return null;
+    return (tx, i) => accountRenamed(tx, i, login, typeof from === 'string' ? from : null);
+  }
   const [repo] = validRepos([p.repository]);
   if (!repo) return null;
   switch (action) {
@@ -161,9 +183,17 @@ const admitted = async (t: typeof runnerJobs | typeof runnerRuns, inst: LinkedIn
 
 /** The repository the org's row for this job or run names, when there is one. */
 async function recorded(t: typeof runnerJobs | typeof runnerRuns, inst: LinkedInstallation, id: number): Promise<RepoRef | null> {
-  const [row] = await db.select({ repo: t.repo }).from(t).where(and(eq(t.orgId, inst.orgId), eq(t.id, id))).limit(1);
-  return row ? { orgId: inst.orgId, fullName: row.repo } : null;
+  const [row] = await db.select({ repo: t.repo, repoId: t.repoId }).from(t).where(and(eq(t.orgId, inst.orgId), eq(t.id, id))).limit(1);
+  return row ? { orgId: inst.orgId, fullName: row.repo, repoId: row.repoId } : null;
 }
+
+/**
+ * The repository with GitHub's id from the delivery when its row has none:
+ * every way a RepoRef is found here (the job's or run's own row, the enabled
+ * row by id, or by name only when that row has no id) is this repository.
+ */
+const withPayloadId = (repo: RepoRef, r: any): RepoRef =>
+  repo.repoId != null || typeof r?.id !== 'number' ? repo : { ...repo, repoId: r.id };
 
 /**
  * The org's enabled repository a new job or run belongs to, under this
@@ -174,21 +204,39 @@ async function enabledRepo(inst: LinkedInstallation, r: any): Promise<RepoRef | 
   if (inst.suspendedAt || typeof r?.full_name !== 'string') return null;
   const id = typeof r.id === 'number' ? r.id : null;
   const byName = eq(runnerRepos.fullName, r.full_name);
-  const [row] = await db.select({ fullName: runnerRepos.fullName }).from(runnerRepos).where(and(
+  const [row] = await db.select({ fullName: runnerRepos.fullName, repoId: runnerRepos.repoId }).from(runnerRepos).where(and(
     eq(runnerRepos.orgId, inst.orgId), eq(runnerRepos.installationId, inst.installationId), eq(runnerRepos.enabled, true),
-    id === null ? byName : or(eq(runnerRepos.repoId, id), byName),
+    // By name only for a row without an id: a row whose id is another repository's is not this one.
+    id === null ? byName : or(eq(runnerRepos.repoId, id), and(byName, isNull(runnerRepos.repoId))),
   )).orderBy(id === null ? sql`1` : sql`${runnerRepos.repoId} = ${id} IS TRUE DESC`).limit(1);
-  return row ? { orgId: inst.orgId, fullName: row.fullName } : null;
+  return row ? { orgId: inst.orgId, fullName: row.fullName, repoId: row.repoId ?? id } : null;
 }
 
-/** GitHub's ids for a repository first seen before they were known. */
+/**
+ * A job of a repository the org does not serve (switched off, or never
+ * granted) that one of the org's runner VMs took: recorded under its own
+ * repository name, so that VM is bound to it and freed when it ends.
+ */
+async function ranOnOurRunner(inst: LinkedInstallation, r: any, j: GhJob): Promise<RepoRef | null> {
+  if (inst.suspendedAt || typeof r?.full_name !== 'string' || typeof j.runner_name !== 'string' || !j.runner_name) return null;
+  const [vm] = await db.select({ name: runnerVms.runnerName }).from(runnerVms)
+    .where(and(eq(runnerVms.orgId, inst.orgId), eq(runnerVms.runnerName, j.runner_name))).limit(1);
+  return vm ? { orgId: inst.orgId, fullName: r.full_name, repoId: typeof r.id === 'number' ? r.id : null } : null;
+}
+
+/**
+ * GitHub's ids for a repository first seen before they were known. Only a row
+ * without an id learns one, and only when no other row of the org has it (one
+ * row per repository: the next sync's rename merges the two).
+ */
 async function rememberRepoIds(tx: DbTx, repo: RepoRef, r: any): Promise<void> {
   if (typeof r?.id !== 'number') return;
   await tx.update(runnerRepos).set({
     repoId: r.id,
     ...(typeof r.owner?.id === 'number' ? { ownerId: r.owner.id } : {}),
     ...(typeof r.default_branch === 'string' ? { defaultBranch: r.default_branch } : {}),
-  }).where(and(eq(runnerRepos.orgId, repo.orgId), eq(runnerRepos.fullName, repo.fullName), isNull(runnerRepos.repoId)));
+  }).where(and(eq(runnerRepos.orgId, repo.orgId), eq(runnerRepos.fullName, repo.fullName), isNull(runnerRepos.repoId),
+    sql`NOT EXISTS (SELECT 1 FROM ${runnerRepos} o WHERE o.org_id = ${repo.orgId} AND o.repo_id = ${r.id})`));
 }
 
 const DUPLICATE = Symbol('duplicate');

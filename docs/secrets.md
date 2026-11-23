@@ -1,10 +1,13 @@
 ---
 icon: LockKeyhole
 title: Secrets
-description: "Let a sandbox spend an organization credential it never holds. The egress proxy writes it into request headers for exact hosts."
+description: "Let a sandbox spend an organization credential it never holds. The egress proxy writes it into request headers for exact hosts, or swaps it for a placeholder the sandbox reads from its env."
 ---
 
-A secret is an organization credential that a sandbox can spend but never holds. You store the value once. The egress proxy writes it into the request headers you name, for the exact hosts you allow.
+A secret is an organization credential that a sandbox can spend but never holds. You store the value once. The egress proxy puts it on outbound requests, for the exact hosts you allow, in one of two modes:
+
+- **Header mode** (the default). The proxy writes the value into the request header you name. The sandbox holds nothing.
+- **Placeholder mode**. The sandbox's env holds a placeholder, such as `OPENAI_API_KEY=pt_secret_…`. Unmodified clients read it and send it, and the proxy swaps it for the value on the way out. See [Use placeholder mode](#use-placeholder-mode).
 
 ## Know what a secret can carry
 
@@ -23,13 +26,86 @@ The proxy sets a header on a request it did not build. It cannot sign that reque
 
 The control plane stores the value encrypted. No endpoint returns it, at any scope, including a platform admin's.
 
-The sandbox receives nothing: no environment variable, no file, no placeholder. On each outbound HTTPS request to an allowed host, the egress proxy writes the value into the allowed header.
+In header mode the sandbox receives nothing: no environment variable, no file, no placeholder. On each outbound HTTPS request to an allowed host, the egress proxy writes the value into the allowed header.
 
 Store the finished header value, scheme prefix included, such as `Bearer sk-…`. The proxy writes it verbatim. It also overwrites any value the sandbox set in that header. A client library that refuses to start without a key accepts any placeholder, such as `new OpenAI({ apiKey: "unused" })`.
 
 The platform sets `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `SSL_CERT_FILE`, and `CURL_CA_BUNDLE` in the sandbox. Common TLS clients then trust the proxy. A sandbox that sets any of these itself cannot carry a secret.
 
 > **Warning:** a binding grants the authority to make requests, not access to the value. An allowed host that echoes the value back discloses it. Read [Choose the allowed hosts](#choose-the-allowed-hosts) before you write the allowlist.
+
+## Use placeholder mode
+
+Placeholder mode exists for code you do not want to change. Most SDKs and CLIs read their key from an environment variable and put it in a header themselves. In placeholder mode that variable holds a placeholder, and the egress proxy replaces the placeholder with the value on requests to the allowed hosts.
+
+```ts
+const secret = await client.secrets.create({
+  name: "openai",
+  value: process.env.OPENAI_API_KEY!,        // the bare key, without "Bearer "
+  allow: ["api.openai.com"],
+  mode: "placeholder",
+});
+const sbx = await client.sandboxes.create({
+  template: "pt-base",
+  secrets: [{ secret: "openai", env: "OPENAI_API_KEY" }],
+});
+// Any client that reads the variable works unchanged; curl is the shortest.
+await sbx.sh('curl -sS https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY"');
+```
+
+```python
+client.secrets.create("openai", os.environ["OPENAI_API_KEY"],
+                      allow=["api.openai.com"], mode="placeholder")
+sbx = client.sandboxes.create(template="pt-base",
+                              secrets=[{"secret": "openai", "env": "OPENAI_API_KEY"}])
+```
+
+```bash
+printf '%s' "$OPENAI_API_KEY" | pt secret create openai --allow api.openai.com --mode placeholder
+pt sandbox create -t pt-base --secret openai=OPENAI_API_KEY
+```
+
+Inside the sandbox, `echo $OPENAI_API_KEY` prints `pt_secret_` and 26 characters. The value never enters the sandbox.
+
+### Know where the placeholder is replaced
+
+The proxy replaces the placeholder only when all of these hold:
+
+| Condition | Detail |
+|---|---|
+| The host is on the secret's `allow` list | Exact hostnames, the same rule as header mode. |
+| The request is HTTPS on port 443 | The TLS server name must equal the `Host` header. A plain HTTP request to an allowed host is refused with `426`. |
+| The placeholder is in one of the secret's `headers` | Placeholder mode defaults to `authorization` and `x-api-key`. List others at create, for example `headers: ["x-goog-api-key"]`. |
+| It is the first copy of that placeholder in the request | A second copy is sent as written. |
+
+Inside a header, the placeholder can sit anywhere: `Bearer pt_secret_…`, `token pt_secret_…`, or a bare `pt_secret_…`. The proxy also decodes `Authorization: Basic`, replaces the placeholder in the user or password, and re-encodes it. So `git clone https://x-access-token:$GITHUB_TOKEN@github.com/org/repo.git` works. In a Basic value the user can be at most 255 bytes, the proxy replaces one placeholder, and the stored value can be at most about 2800 bytes. The proxy also scrubs the encoded form it wrote, so `on_echo` applies when an allowed host echoes the Basic header back.
+
+The proxy never replaces a placeholder in a URL, a query string, or a request body. Any placeholder it does not replace goes out unchanged. It is useless outside this sandbox: the proxy resolves it only for requests from the sandbox it was issued to.
+
+Store the bare credential. The client writes the scheme, so a value that starts with `Bearer `, `Basic `, `token ` or `Bot ` is refused with `400 value_has_scheme`.
+
+### Know what the sandbox sees
+
+- **The variable name.** The binding's `alias` is the variable name, and `env` is the same field under that name. It defaults to the secret's name in upper snake case: `openai-key` becomes `OPENAI_KEY`. Names that the platform or the shell depends on, such as `PATH`, `HOME`, `PT_*`, `LD_*` and the TLS trust variables, are refused with `400 invalid_env_name`.
+- **When the variable appears.** Attached at create, every process sees the variable, boot services included. Attached to a running sandbox, new commands, processes and terminals see it, and processes already running do not. That is the same rule as [`PATCH /v1/sandboxes/:id/env`](sandboxes.md).
+- **Who owns the variable.** If the sandbox already sets a variable of that name, the attach is refused with `409 env_name_conflict`. While the binding is attached, `PATCH /v1/sandboxes/:id/env` refuses to change or remove the variable (`409 env_owned_by_secret`). Detaching the secret removes it.
+- **Rotation.** Rotating the value keeps the placeholder. Nothing in the sandbox changes.
+- **Forks and clones.** A fork does not inherit secret bindings, so its copy of the env drops the placeholder. A process the fork restored from its parent's memory still holds the parent's placeholder, which resolves nothing in the fork. Attach the secret to the fork, then restart that process.
+
+The placeholder is in the sandbox's env, so it can end up in snapshots, logs and anything the sandbox writes. That is expected: it is not a credential anywhere else.
+
+### Choose a mode
+
+| | Header mode | Placeholder mode |
+|---|---|---|
+| Client code | The client must send some placeholder key, such as `apiKey: "unused"` | Unchanged: it reads the variable |
+| Stored value | The full header value, such as `Bearer sk-…` | The bare credential, such as `sk-…` |
+| Which requests carry it | Every request to an allowed host | Only requests whose headers contain the placeholder |
+| `headers` | Required. The proxy picks the first free one | Optional. The client picks |
+| Placeholder in the guest | Never | In the env |
+| Host agent | `secretsV` 2 or later | `secretsV` 3 or later |
+
+Every other rule applies to both modes: `allow`, `on_echo`, HTTPS only, the limits, scopes and roles. The mode is fixed at create. To switch modes, create a new secret, attach it, then delete the old one. A `mode` change on `PATCH` is refused with `400 mode_immutable`.
 
 ## Create a secret
 
@@ -82,9 +158,10 @@ The response is `201` with the secret's metadata, never its value. The fields ar
 | `name` | required, matches `^[a-z][a-z0-9_-]{0,63}$`, unique in the org (`409 name_conflict`) |
 | `value` | required, at most 4096 bytes, printable ASCII, space, and tab only |
 | `allow` | required, 1–32 exact hostnames, no wildcards |
-| `headers` | required, 1–16 request header names, stored lowercase |
+| `headers` | 1–16 request header names, stored lowercase. Required in header mode. Placeholder mode defaults to `authorization` and `x-api-key`. |
 | `description` | optional, at most 500 characters |
 | `on_echo` | optional, `block` (the default) or `redact`. See [Choose the allowed hosts](#choose-the-allowed-hosts). |
+| `mode` | optional, `header` (the default) or `placeholder`. Fixed at create. See [Use placeholder mode](#use-placeholder-mode). |
 
 Org owners and admins manage secrets. A service key can manage them too, with an operator's approval: see [service integrations](api-keys.md#service-integrations). Other members can read metadata only.
 
@@ -333,12 +410,17 @@ A missing role answers `403 owner_admin_only`. A missing `secrets:use` answers `
 | `400` | `wildcard_allow_forbidden` | An `allow` entry starts with `*`. |
 | `400` | `forbidden_header` | A header name controls framing or the proxy hop. |
 | `400` | `value_too_large`, `value_not_header_safe` | The value breaks the value rules. |
+| `400` | `value_has_scheme` | A placeholder-mode value starts with `Bearer `, `Basic `, `token ` or `Bot `. Store the bare credential. |
+| `400` | `invalid_mode`, `mode_immutable` | `mode` is not `header` or `placeholder`, or a `PATCH` tries to change it. |
+| `400` | `invalid_env_name` | A placeholder-mode alias is not a valid, unreserved environment variable name. |
+| `400` | `header_not_applicable` | An attach entry names a `header` for a placeholder-mode secret. The client picks the header. |
 | `409` | `name_conflict` | The org already has a secret with that name. |
-| `409` | `env_name_conflict` | The sandbox already has a binding with that alias. |
+| `409` | `env_name_conflict` | The sandbox already has a binding with that alias, or, in placeholder mode, already sets that environment variable. |
+| `409` | `env_owned_by_secret` | `PATCH /v1/sandboxes/:id/env` touched a variable a placeholder-mode binding owns. Detach the secret first. |
 | `409` | `binding_limit` | The sandbox already holds 16 bindings. |
 | `409` | `header_already_bound` | Another binding already uses every allowed header on one of the hosts. |
 | `409` | `secret_tls_env_conflict` | The sandbox sets one of the four TLS trust variables. |
-| `409`, `503` | `secrets_unsupported_host` | No host agent can carry the secret: `409` when the sandbox's own host is too old, `503` when no host can take the sandbox. |
+| `409`, `503` | `secrets_unsupported_host` | No host agent can carry the secret: `409` when the sandbox's own host is too old, `503` when no host can take the sandbox. Placeholder mode needs `secretsV` 3. |
 | `503` | `policy_apply_failed` | The host refused the egress policy the binding needs. Nothing was attached. |
 | `503` | `secrets_unavailable` | The control plane has no secrets keyring configured. |
 

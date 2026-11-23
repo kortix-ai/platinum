@@ -64,7 +64,7 @@ export async function cacheBindingFor(hostId: string, ip: string): Promise<Cache
   // controller saw, else by the runner's name (unique per VM). An org's runner
   // takes any of its repositories' jobs, so the job's repository, not the one
   // the VM was spawned for, is the one it caches for once the job is known.
-  const [job] = await db.select({ id: runnerJobs.id, runId: runnerJobs.runId, repo: runnerJobs.repo, headBranch: runnerJobs.headBranch, headSha: runnerJobs.headSha })
+  const [job] = await db.select({ id: runnerJobs.id, runId: runnerJobs.runId, repo: runnerJobs.repo, repoId: runnerJobs.repoId, headBranch: runnerJobs.headBranch, headSha: runnerJobs.headSha })
     .from(runnerJobs).where(and(
       eq(runnerJobs.orgId, vm.orgId),
       vm.jobId === null ? eq(runnerJobs.runnerName, vm.runnerName)
@@ -72,9 +72,13 @@ export async function cacheBindingFor(hostId: string, ip: string): Promise<Cache
     ))
     .orderBy(vm.jobId === null ? desc(runnerJobs.createdAt) : sql`${runnerJobs.id} = ${vm.jobId} DESC`, desc(runnerJobs.createdAt))
     .limit(1);
-  const repoName = job?.repo ?? vm.repo;
+  // The repository by GitHub's id the job (or VM) recorded: a name another
+  // repository has taken since must not hand this VM that repository's cache.
+  const repoName = job ? job.repo : vm.repo;
+  const recordedId = job ? job.repoId : vm.repoId;
   const [repo] = await db.select({ repoId: runnerRepos.repoId, ownerId: runnerRepos.ownerId, defaultBranch: runnerRepos.defaultBranch })
-    .from(runnerRepos).where(and(eq(runnerRepos.orgId, vm.orgId), eq(runnerRepos.fullName, repoName))).limit(1);
+    .from(runnerRepos).where(and(eq(runnerRepos.orgId, vm.orgId),
+      recordedId !== null ? eq(runnerRepos.repoId, recordedId) : eq(runnerRepos.fullName, repoName))).limit(1);
   if (!repo || repo.repoId === null || repo.ownerId === null) return null;
   const [run] = job
     ? await db.select({ event: runnerRuns.event, headSha: runnerRuns.headSha, prNumber: runnerRuns.prNumber })

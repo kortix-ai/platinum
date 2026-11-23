@@ -472,15 +472,21 @@ class _AsyncSecrets:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
 
-    async def create(self, name: str, value: str, *, allow: List[str], headers: List[str],
+    async def create(self, name: str, value: str, *, allow: List[str],
+                     headers: Optional[List[str]] = None,
                      description: Optional[str] = None,
-                     on_echo: Optional[str] = None) -> dict[str, Any]:
+                     on_echo: Optional[str] = None,
+                     mode: Optional[str] = None) -> dict[str, Any]:
         body: Dict[str, Any] = {"name": name, "value": value,
-                                "allow": _check_allow(allow), "headers": headers}
+                                "allow": _check_allow(allow)}
+        if headers is not None:
+            body["headers"] = headers
         if description is not None:
             body["description"] = description
         if on_echo is not None:
             body["on_echo"] = on_echo
+        if mode is not None:
+            body["mode"] = mode
         return _to_secret(await self._c.request("POST", "/v1/secrets", json=body))
     async def list(self, *, limit: Optional[int] = None,
                    cursor: Optional[str] = None) -> dict[str, Any]:

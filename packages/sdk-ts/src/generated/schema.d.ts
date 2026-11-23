@@ -2616,6 +2616,11 @@ export interface components {
             headers: string[];
             /** @enum {string} */
             on_echo: "block" | "redact";
+            /**
+             * @description header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.
+             * @enum {string}
+             */
+            mode?: "header" | "placeholder";
             created_at: string;
             created_by?: string | null;
             last_used_at?: string | null;
@@ -2636,8 +2641,10 @@ export interface components {
         SecretAttach: string | {
             /** @description Secret id (sec_…) or name. `secret_id` and `name` are accepted spellings of this field. */
             secret: string;
-            /** @description Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling. */
+            /** @description Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling. For a placeholder-mode secret this IS the env var the guest reads (default: the secret name in upper snake case). */
             alias?: string;
+            /** @description Placeholder mode: the env var holding the placeholder, e.g. OPENAI_API_KEY. The same field as `alias`. */
+            env?: string;
             /** @description Which of the secret’s own headers[] the value is written into. A header outside that list is refused: the ciphertext does not authorize it. */
             header?: string;
         };
@@ -2651,8 +2658,14 @@ export interface components {
             env_name: string;
             /** @description EXACT hostnames this credential may be spent against. */
             hosts: string[];
-            /** @description Header the derive actually placed it in — the outcome, not the request. */
+            /** @description Header mode: the header the derive actually placed it in — the outcome, not the request. Placeholder mode: null. */
             header?: string | null;
+            /** @enum {string} */
+            mode?: "header" | "placeholder";
+            /** @description Placeholder mode only: the env var holding the placeholder. Never the placeholder itself. */
+            env?: string;
+            /** @description Placeholder mode only: the headers the placeholder may be swapped in. */
+            headers?: string[];
             /** @enum {string|null} */
             on_echo?: "block" | "redact" | null;
             gen?: number | null;
@@ -5112,12 +5125,19 @@ export interface operations {
                     value: string;
                     /** @description Exact hostnames. No wildcards. */
                     allow: string[];
-                    headers: string[];
+                    /** @description Required in header mode. Placeholder mode defaults to ["authorization", "x-api-key"]. */
+                    headers?: string[];
                     /**
                      * @default block
                      * @enum {string}
                      */
                     on_echo?: "block" | "redact";
+                    /**
+                     * @description See Secret.mode. In placeholder mode store the bare credential: the client writes the scheme, and a value starting with Bearer/Basic/token/Bot is refused (value_has_scheme).
+                     * @default header
+                     * @enum {string}
+                     */
+                    mode?: "header" | "placeholder";
                 };
             };
         };
@@ -5516,6 +5536,7 @@ export interface operations {
                 path: string;
                 overwrite?: boolean;
                 mode?: string;
+                mtime_ms?: number;
             };
             header?: {
                 /** @description Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written. */

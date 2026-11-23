@@ -975,6 +975,10 @@ def _serialize_secret_attach(entry: Any) -> Any:
     out: Dict[str, Any] = {"secret": secret}
     if "alias" in e:
         out["alias"] = e["alias"]
+    # Placeholder mode: the env var the guest reads the placeholder from. The
+    # same field as ``alias`` on the server, spelled for what it is.
+    if "env" in e:
+        out["env"] = e["env"]
     if "header" in e:
         out["header"] = e["header"]
     return out
@@ -1007,6 +1011,7 @@ def _to_secret(raw: Any) -> dict[str, Any]:
         "allow": _str_list(r.get("allow")),
         "headers": _str_list(r.get("headers")),
         "on_echo": "redact" if r.get("on_echo") == "redact" else "block",
+        "mode": "placeholder" if r.get("mode") == "placeholder" else "header",
         "created_at": _str_or_none(r.get("created_at")),
         "created_by": _str_or_none(r.get("created_by")),
         "last_used_at": _str_or_none(r.get("last_used_at")),
@@ -1046,7 +1051,7 @@ def _to_attached_secret(raw: Any) -> dict[str, Any]:
     alias = _str(r.get("alias")) or _str(r.get("env_name"))
     state = r.get("state") if r.get("state") in ("armed", "arming") else "unavailable"
     on_echo = r.get("on_echo")
-    return {
+    out = {
         "binding_id": _str(r.get("binding_id")),
         "secret_id": _str(r.get("secret_id")),
         "secret_name": _str_or_none(r.get("secret_name")),
@@ -1054,10 +1059,19 @@ def _to_attached_secret(raw: Any) -> dict[str, Any]:
         "env_name": alias,
         "hosts": _str_list(r.get("hosts")),
         "header": _str_or_none(r.get("header")),
+        "mode": "placeholder" if r.get("mode") == "placeholder" else "header",
         "on_echo": on_echo if on_echo in ("redact", "block") else None,
         "gen": r.get("gen") if isinstance(r.get("gen"), int) else None,
         "state": state,
     }
+    # Placeholder mode only: the env var holding the placeholder, and the
+    # headers it may be swapped in. Never the placeholder itself.
+    env = r.get("env")
+    if isinstance(env, str) and env:
+        out["env"] = env
+    if isinstance(r.get("headers"), list):
+        out["headers"] = _str_list(r.get("headers"))
+    return out
 
 
 def _to_sandbox_secrets(raw: Any) -> dict[str, Any]:
@@ -1139,22 +1153,31 @@ class _Secrets:
     def __init__(self, client: "Platinum"):
         self._c = client
 
-    def create(self, name: str, value: str, *, allow: List[str], headers: List[str],
+    def create(self, name: str, value: str, *, allow: List[str],
+               headers: Optional[List[str]] = None,
                description: Optional[str] = None,
-               on_echo: Optional[str] = None) -> dict[str, Any]:
+               on_echo: Optional[str] = None,
+               mode: Optional[str] = None) -> dict[str, Any]:
         """POST /v1/secrets — store a credential. Returns metadata, never the value.
 
-        ``allow`` is EXACT hostnames (no wildcards) and ``headers`` is the
-        request headers the proxy may write the value into. Both are required
-        and non-empty: a secret with no destination, or nowhere to land, can
-        never be spent.
+        ``allow`` is EXACT hostnames (no wildcards). ``mode`` is ``"header"``
+        (the default: the proxy writes the value into one of ``headers``, which
+        is required) or ``"placeholder"`` (the sandbox env holds ``pt_secret_…``
+        under the binding's name and the proxy swaps it inside the header the
+        client put it in; ``headers`` defaults to ``["authorization",
+        "x-api-key"]``). In placeholder mode store the bare credential — the
+        client writes the scheme.
         """
         body: Dict[str, Any] = {"name": name, "value": value,
-                                "allow": _check_allow(allow), "headers": headers}
+                                "allow": _check_allow(allow)}
+        if headers is not None:
+            body["headers"] = headers
         if description is not None:
             body["description"] = description
         if on_echo is not None:
             body["on_echo"] = on_echo
+        if mode is not None:
+            body["mode"] = mode
         return _to_secret(self._c.request("POST", "/v1/secrets", json=body))
 
     def list(self, *, limit: Optional[int] = None,

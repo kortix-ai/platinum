@@ -63,11 +63,17 @@ const COLS: Column[] = [
 // citty gives a string for one --secret and an array for several. Commas split
 // too, because a secret name and a `sec_…` id can never contain one (both are
 // [a-z0-9_-] / Crockford base32), so there is no ambiguity to trade away.
-const secretRefs = (v: unknown): string[] =>
+// `name=ENV` names the variable a placeholder-mode secret is delivered as
+// (`--secret openai=OPENAI_API_KEY`); `=` can appear in neither a name nor an id.
+export const secretRefs = (v: unknown): Array<string | { secret: string; env: string }> =>
   (v === undefined ? [] : (Array.isArray(v) ? v : [v]))
     .flatMap((s) => String(s).split(','))
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .map((s) => {
+      const i = s.indexOf('=');
+      return i > 0 ? { secret: s.slice(0, i), env: s.slice(i + 1) } : s;
+    });
 
 // Any *fail*/*error* state (failed, failed-start, error, boot-error…), a lost
 // host, or a delete is terminal — bail immediately instead of polling until the
@@ -241,7 +247,7 @@ const create = defineCommand({
     pool: { type: 'string', description: "Host pool to place on (e.g. fast); default: the general fleet" },
     'pool-fallback': { type: 'string', description: "With --pool: 'any' (default) falls back to the general fleet when the pool is full, 'none' fails instead" },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
-    secret: { type: 'string', description: 'Org secret to attach (name or sec_… id). Repeatable; comma-separated also works' },
+    secret: { type: 'string', description: 'Org secret to attach (name or sec_… id; name=ENV_VAR for a placeholder-mode secret). Repeatable; comma-separated also works' },
     volume: { type: 'string', alias: 'v', description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
@@ -1042,7 +1048,10 @@ const network = defineCommand({
 const SECRET_COLS: Column[] = [
   { key: 'alias' },
   { key: 'secret_name', header: 'secret' },
-  { key: 'header', get: (r) => r.header || '-' },
+  { key: 'mode', get: (r) => r.mode || 'header' },
+  // Header mode: the header the proxy writes. Placeholder mode: the env var the
+  // guest reads the placeholder from.
+  { key: 'header', header: 'header/env', get: (r) => (r.mode === 'placeholder' ? '$' + (r.env || r.alias) : r.header || '-') },
   { key: 'hosts', get: (r) => (r.hosts || []).join(',') || '-' },
   { key: 'gen', get: (r) => r.gen ?? '-' },
   { key: 'state', get: (r) => (r.state === 'armed' ? paint.green(r.state) : r.state === 'arming' ? paint.yellow(r.state) : paint.red(String(r.state ?? '-'))) },

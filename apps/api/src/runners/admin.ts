@@ -258,17 +258,18 @@ export async function stopRunnerVm(key: string, reason: string) {
  * this settles the first and wakes the controller for the second.
  */
 export async function resyncRunnerJob(orgId: string, jobId: number) {
-  const [job] = await db.select({ repo: runnerJobs.repo, status: runnerJobs.status, label: runnerJobs.label })
+  const [job] = await db.select({ repo: runnerJobs.repo, repoId: runnerJobs.repoId, status: runnerJobs.status, label: runnerJobs.label })
     .from(runnerJobs).where(and(eq(runnerJobs.orgId, orgId), eq(runnerJobs.id, jobId))).limit(1);
   if (!job) throw new AdminRunnerError(404, 'not_found', 'no runner job with that id in that org');
-  const [repo] = await db.select({ installationId: runnerRepos.installationId }).from(runnerRepos)
-    .where(and(eq(runnerRepos.orgId, orgId), eq(runnerRepos.fullName, job.repo))).limit(1);
+  // The job's repository by GitHub's id when the job has one, else by name.
+  const [repo] = await db.select({ installationId: runnerRepos.installationId, repoId: runnerRepos.repoId }).from(runnerRepos)
+    .where(and(eq(runnerRepos.orgId, orgId), job.repoId !== null ? eq(runnerRepos.repoId, job.repoId) : eq(runnerRepos.fullName, job.repo))).limit(1);
   if (!repo?.installationId) throw new AdminRunnerError(409, 'no_installation', `${job.repo} is not granted by any linked installation`);
   let gh: GhJob;
-  try { gh = await installationJob(repo.installationId, job.repo, jobId); }
+  try { gh = await installationJob(repo.installationId, job.repo, jobId, job.repoId ?? repo.repoId); }
   catch (e: any) { throw new AdminRunnerError(502, 'github_error', `GitHub: ${e?.message ?? e}`); }
   // The job as recorded keeps its label: GitHub's labels are the same list it was recorded from.
-  const change = await db.transaction((tx) => recordJob(tx, { orgId, fullName: job.repo }, gh, 'poll'));
+  const change = await db.transaction((tx) => recordJob(tx, { orgId, fullName: job.repo, repoId: job.repoId ?? repo.repoId }, gh, 'poll'));
   if (!change) throw new AdminRunnerError(409, 'not_a_runner_job', 'GitHub no longer lists a runner label for this job');
   const woke = change.status === 'queued';
   // Built apart from the call: the controller's wake also takes the status.

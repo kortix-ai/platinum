@@ -90,7 +90,7 @@ afterAll(async () => {
   await setConfig(K.RUNNERS_GITHUB_APP_ID, '', 'runnersAbuse.int.test');
   await setConfig(K.RUNNERS_GITHUB_APP_PRIVATE_KEY, '', 'runnersAbuse.int.test');
   await loadConfig();
-  for (const t of ['runner_abuse_flags', 'runner_jobs', 'runner_vms', 'runner_spawn_failures', 'runner_webhook_deliveries', 'runner_repos', 'runner_installations']) {
+  for (const t of ['runner_metric_points', 'runner_abuse_flags', 'runner_jobs', 'runner_vms', 'runner_spawn_failures', 'runner_webhook_deliveries', 'runner_repos', 'runner_installations']) {
     await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [org]);
   }
   for (const id of sandboxes) await pg`DELETE FROM sandboxes WHERE id = ${id}`;
@@ -124,11 +124,12 @@ dbTest('what is let through: a same-repository pull request, a push, a private r
     await jobDelivery(PUB, job, runId);
     expect((await jobRow(job))?.status).toBe('queued');
   }
-  // Private: no GitHub read at all.
+  // Private: no fork check. The only read is the run's own backfill (runs.ts
+  // ensureRun, in the background), which shares the fork check's cache.
   const before = runReads;
   await jobDelivery(PRIV, 5013, 9005);
   expect((await jobRow(5013))?.status).toBe('queued');
-  expect(runReads).toBe(before);
+  expect(runReads - before).toBeLessThanOrEqual(1);
 
   await overrides({ runnerForkPrs: true });
   try {
@@ -193,18 +194,32 @@ dbTest('mining: flat pinned CPU with nothing else moving is flagged once; a buil
       vmDisk: { totalBytes: 40 * 1024 ** 3, availBytes: (40 - usedGb) * 1024 ** 3 },
     })} WHERE id = ${id}`;
   let flagged: string[] = [];
-  for (let i = 0; i <= 44; i++) {
-    await beat(miner, i, 99.5, 12);
-    // A build: every core busy, then a single-threaded link, the disk growing.
-    await beat(build, i, i % 6 === 5 ? 30 : 99, 12 + i * 0.05);
-    flagged = flagged.concat((await guardPass()).flagged);
-  }
+  // A paying org: the CPU pattern is only flagged there (a restricted org's
+  // job is stopped too: runners/abuseResponse.int.test.ts).
+  await overrides({ tier: 't2' });
+  try {
+    for (let i = 0; i <= 44; i++) {
+      await beat(miner, i, 99.5, 12);
+      // A build: every core busy, then a single-threaded link, the disk growing.
+      await beat(build, i, i % 6 === 5 ? 30 : 99, 12 + i * 0.05);
+      flagged = flagged.concat((await guardPass()).flagged);
+    }
+  } finally { await overrides(null); }
   expect(flagged).toEqual([miner]);
   const [f] = await pg`SELECT kind, detail, label FROM runner_abuse_flags WHERE sandbox_id = ${miner}`;
   expect(f).toMatchObject({ kind: 'cpu', label: LABEL });
   expect(f!.detail).toMatch(/^all vCPUs at 99\.5% \(min 99\.5%\) for (19|20) min, disk \+0 MiB, memory within 0\.0%$/);
   // Flagged, not stopped.
   expect((await vmState(miner))!.state).toBe('busy');
+  // Every heartbeat the guard read is the job's resource series, once each: vCPUs busy of the VM's own.
+  const [vcpus] = await pg`SELECT cpu FROM sandboxes WHERE id = ${build}`;
+  const pts = await pg`SELECT cpu, vcpus, mem_bytes, disk_used_bytes FROM runner_metric_points WHERE sandbox_id = ${build} ORDER BY t`;
+  expect(pts).toHaveLength(45);
+  expect(pts[0]).toMatchObject({ vcpus: vcpus!.cpu, mem_bytes: String(2 * 1024 ** 3), disk_used_bytes: String(12 * 1024 ** 3) });
+  expect(pts[0]!.cpu).toBeCloseTo(0.99 * vcpus!.cpu, 3);
+  expect(pts[5]!.cpu).toBeCloseTo(0.3 * vcpus!.cpu, 3);
+  await guardPass();
+  expect((await pg`SELECT count(*)::int AS n FROM runner_metric_points WHERE sandbox_id = ${build}`)[0]!.n).toBe(45);
 });
 
 function adminApp(role: 'admin' | 'org') {

@@ -37,6 +37,20 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
+# The protected-secret capability (secretsV) the agent being rolled advertises,
+# read from the tree it is built from so the secret-carrier capability gate
+# below cannot drift from the binary. It was a literal 2 until placeholder mode
+# raised it to 3; a literal would have failed every host roll of the new agent
+# with exit 21. Needed only when that gate runs.
+SECRETS_WIRE_V=""
+if [ "${PT_PROMOTE_SECRET_CARRIER:-0}" = "1" ]; then
+  SECRETS_WIRE_V="$(sed -n 's/^const secretsWireVersion = \([0-9][0-9]*\)$/\1/p' hosts/host-agent/cmd/host-agent/secretlease.go 2>/dev/null || true)"
+  if [ -z "$SECRETS_WIRE_V" ]; then
+    echo "cannot read secretsWireVersion from hosts/host-agent/cmd/host-agent/secretlease.go" >&2
+    exit 2
+  fi
+fi
+
 log() { printf "\033[36m▶ %s\033[0m\n" "$*"; }
 ok()  { printf "\033[32m✓ %s\033[0m\n" "$*"; }
 warn(){ printf "\033[33m! %s\033[0m\n" "$*"; }
@@ -914,23 +928,23 @@ for H in "${HOSTS[@]}"; do
       fi
       # Wait through one regular heartbeat after the synchronous startup beat.
       # The nft read-back above proves kernel state. This line proves the host
-      # process combined that state with its hardening result, sent secretsV=2,
+      # process combined that state with its hardening result, sent the tree's secretsV,
       # and received a successful response from the authoritative CP writer.
       sleep 6
       carrier_cap_line=\$(journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
         | grep '\[secrets\] capability heartbeat accepted: secretsV=' | tail -1)
-      if ! printf '%s\n' \"\$carrier_cap_line\" | grep -q 'secretsV=2\$'; then
+      if ! printf '%s\n' \"\$carrier_cap_line\" | grep -q 'secretsV=$SECRETS_WIRE_V\$'; then
         printf '%s\n' \"\$carrier_cap_line\"
         echo \"    capability diagnostics: recent secret and l2iso transitions\"
         journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
           | grep -E '\[secrets\]|l2iso:' | tail -30 || true
-        echo \"    GATE FAIL: control plane did not accept protected-secret capability secretsV=2\"; exit 21
+        echo \"    GATE FAIL: control plane did not accept protected-secret capability secretsV=$SECRETS_WIRE_V\"; exit 21
       fi
-      echo \"    secret capability gate: control plane accepted secretsV=2\"
+      echo \"    secret capability gate: control plane accepted secretsV=$SECRETS_WIRE_V\"
 
       # A startup-only success is insufficient. ensureAntispoof performs its
       # authoritative TAP/set reconciliation every 60 seconds. A host can
-      # advertise secretsV=2 during boot, lose an uncovered TAP on the first
+      # advertise its secretsV during boot, lose an uncovered TAP on the first
       # reconciliation, and reject every protected binding seconds after this
       # rollout reports success. Wait through one complete cycle and fail on
       # any accepted downgrade. The override exists for the shell test harness;
@@ -949,7 +963,7 @@ for H in "${HOSTS[@]}"; do
         printf '%s\n' \"\$carrier_stability_journal\" | grep -E '\[secrets\]|l2iso:' | tail -40 || true
         echo \"    GATE FAIL: protected-secret capability dropped during the first anti-spoof reconciliation\"; exit 22
       fi
-      echo \"    secret capability stability gate: secretsV=2 survived a full anti-spoof reconciliation\"
+      echo \"    secret capability stability gate: secretsV=$SECRETS_WIRE_V survived a full anti-spoof reconciliation\"
       echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed \$carrier_rule_count drop rules; \$carrier_post_ch CH proc(s) intact\"
     fi
     # Swap the staged shared-volume client in, by rename: the agent compares

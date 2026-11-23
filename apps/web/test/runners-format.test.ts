@@ -1,7 +1,33 @@
 // node:test like the other web tests: the web tsconfig has no bun types.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canShell, change, convertWorkflow, dur, labelShort, parseJobLog } from '../app/dashboard/RunnersTab';
+import {
+  binRuns, canShell, change, convertWorkflow, dur, labelShort, lastPeriods, liveLine, niceCount, parseJobLog, tabShown,
+} from '../app/dashboard/RunnersTab';
+
+test('the run chart counts what started in each bucket by state, queued left out, and scales sampled successes back up', () => {
+  const from = Date.UTC(2026, 10, 22, 10), to = from + 3_600_000;
+  const pts = [[from + 60_000, 1, 'ok'], [from + 90_000, 1, 'fail'], [from + 30 * 60_000, 1, 'ok'], [from + 31 * 60_000, 1, 'queued'], [from + 59 * 60_000, 1, 'running']];
+  const { step, bins } = binRuns(pts, from, to, 600);
+  // An hour at 600 px: the smallest step giving at most 60 bars is 1 minute.
+  assert.equal(step, 60_000);
+  const total = bins.reduce((s: number, b: any) => s + b.ok + b.fail + b.cancelled + b.running, 0);
+  assert.equal(total, 4);
+  assert.equal(bins.reduce((s: number, b: any) => s + b.ok, 0), 2);
+  assert.equal(binRuns(pts, from, to, 600, 3).bins.reduce((s: number, b: any) => s + b.ok, 0), 6);
+  assert.deepEqual([niceCount(1), niceCount(5), niceCount(11), niceCount(70)], [2, 6, 20, 80]);
+});
+
+test('the rail footer counts jobs, not machines; hidden tabs stay hidden; months count back from now', () => {
+  assert.deepEqual([liveLine(0, 0), liveLine(1, 0), liveLine(3, 1), liveLine(0, 2)],
+    ['Nothing running', '1 job running', '3 jobs running · 1 queued', '2 jobs queued']);
+  assert.deepEqual(['tests', 'cache', 'sticky', 'live'].map((k) => tabShown(k, { sticky: false })), [false, false, false, true]);
+  assert.equal(tabShown('sticky', { sticky: true }), true);
+  // Tests once collection is on with a result recorded (fetchSetup's setup.tests); the cache only when reported.
+  assert.equal(tabShown('tests', { tests: true }), true);
+  assert.equal(tabShown('cache', { tests: true, sticky: true }), false);
+  assert.deepEqual(lastPeriods(3, Date.UTC(2026, 0, 15)), ['2026-01', '2025-12', '2025-11']);
+});
 
 test('a job log reads as steps of numbered lines, timestamps and colours off, a step with an error marked failed', () => {
   const log = [

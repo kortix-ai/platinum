@@ -11,7 +11,7 @@ import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeSandbox, makeTemplate, cleanupOrg } from '../test/factories';
 import { newVolumeId } from '../vol/paths';
-import { MOUNT_PATH, leaseFor, bindLease, dropLease, settleSticky, deleteDisk, type StickyVolumes } from './sticky';
+import { CLEAN_STOP, MOUNT_PATH, leaseFor, bindLease, dropLease, settleSticky, deleteDisk, type StickyVolumes } from './sticky';
 import { stickyVolumes } from './stickyVolumes';
 import { releaseHold, shellTarget } from './debugShell';
 import { runnersRoute } from '../api/runners';
@@ -34,7 +34,8 @@ let orgA = '', orgB = '', tpl = '';
 const REPO = 'acme/app';
 
 // A volume layer that remembers whose each volume is and refuses another org's, as the real one does.
-type FakeVol = { org: string; from: string | null; mounted: boolean; deleted: boolean };
+// cleanStop: the clean-stop marker's mtime; undefined is a VM that wrote one as it ended (now), null none.
+type FakeVol = { org: string; from: string | null; mounted: boolean; deleted: boolean; cleanStop?: number | null };
 const vols = new Map<string, FakeVol>();
 const calls: string[] = [];
 let n = 0;
@@ -52,6 +53,11 @@ const fake: StickyVolumes = {
     v.deleted = true; return 'gone';
   },
   async mounted(orgId, id) { const v = vols.get(id); return !!v && v.org === orgId && v.mounted; },
+  async fileMtime(orgId, id, path) {
+    const v = vols.get(id);
+    if (!v || v.org !== orgId || path !== CLEAN_STOP) return null;
+    return v.cleanStop === undefined ? Date.now() : v.cleanStop;
+  },
 };
 
 async function repoRow(org: string, repo: string, opts: { sticky?: boolean; enabled?: boolean; private?: boolean } = {}) {
@@ -189,6 +195,23 @@ dbTest('a failed job, another repository\'s job, and a public repository\'s pull
   await settleSticky(orgA, fake);
   expect((await lease(p.leaseId)).reason).toBe('a pull_request job of a public repository');
   expect((await disk(orgA, 'acme/public')).volume_id).toBeNull();
+  expect((await disk(orgA)).volume_id).toBe(cur);
+});
+
+dbTest('a successful job\'s copy without a fresh clean-stop marker is never promoted', async () => {
+  const cur = (await disk(orgA)).volume_id;
+  // No marker: the VM was cut off before run-job.sh finished.
+  const cut = (await leaseFor(orgA, REPO, 'r-cut', fake))!;
+  vols.get(cut.volumeId)!.cleanStop = null;
+  // A marker older than the copy: the one the forked version carried, not this VM's.
+  const old = (await leaseFor(orgA, REPO, 'r-old', fake))!;
+  vols.get(old.volumeId)!.cleanStop = (await lease(old.leaseId)).created_at.getTime() - 1_000;
+  const t = Date.now() + 7_200_000;
+  await vmWithJob(orgA, 'r-cut', REPO, 'success', new Date(t));
+  await vmWithJob(orgA, 'r-old', REPO, 'success', new Date(t));
+  await settleSticky(orgA, fake);
+  expect((await lease(cut.leaseId))).toMatchObject({ state: 'discarded', reason: `the VM did not stop cleanly (no ${MOUNT_PATH}/${CLEAN_STOP})` });
+  expect((await lease(old.leaseId))).toMatchObject({ state: 'discarded', reason: `the VM did not stop cleanly (${MOUNT_PATH}/${CLEAN_STOP} predates the copy)` });
   expect((await disk(orgA)).volume_id).toBe(cur);
 });
 

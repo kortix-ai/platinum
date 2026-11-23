@@ -3,12 +3,12 @@
 
 import { cpuFeaturesGate, type CpuFeatures } from './cpuFeatures';
 import { db } from './db/client';
-import { hostCommands, hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
-import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
+import { hostCommands, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
+import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { cfgNumber, cfgBool, cfgJson, K, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
 import { waitingHostIds } from './commandWake';
 import { resolveRegionToDatacenters } from './regions';
-import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
+import { requiredSecretsWireV } from './orgSecrets/lease';
 import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
 import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 import { GENERAL_POOL, poolTiers, type PoolFallback } from './hostPools';
@@ -55,15 +55,30 @@ export async function requiredSecretPolicyVForSandbox(
   sandboxId: string,
   dbOrTx: DBOrTx = db,
 ): Promise<number> {
-  const [binding] = await dbOrTx.select({ id: sandboxSecretBindings.id })
+  // One row per live binding, with its secret's mode: a placeholder-mode
+  // binding needs a host that resolves guest-written placeholders (v3), any
+  // other the header-mode floor (v2). A binding whose secret row is gone reads
+  // as header mode, which is the lower floor — the lease drops it anyway.
+  // Two plain selects, not a join: the no-binding sandbox — almost all of them
+  // — still pays exactly the one query it always did.
+  const rows: Array<{ secretId: string }> = await dbOrTx.select({ secretId: sandboxSecretBindings.secretId })
     .from(sandboxSecretBindings)
     .where(and(
       eq(sandboxSecretBindings.sandboxId, sandboxId),
       isNull(sandboxSecretBindings.revokedAt),
     ))
-    .limit(1);
-  return binding ? SECRETS_WIRE_VERSION : 0;
+    .limit(MAX_BINDINGS_FOR_FLOOR);
+  if (rows.length === 0) return 0;
+  const modes: Array<{ mode: string | null }> = await dbOrTx.select({ mode: orgSecrets.mode })
+    .from(orgSecrets).where(inArray(orgSecrets.id, [...new Set(rows.map((r) => r.secretId))]));
+  return requiredSecretsWireV([
+    ...rows.map(() => 'header' as const),
+    ...modes.filter((m) => m.mode === 'placeholder').map(() => 'placeholder' as const),
+  ]);
 }
+
+/** A sandbox holds at most 16 bindings (secrets.ts); the bound is defensive. */
+const MAX_BINDINGS_FOR_FLOOR = 64;
 
 /**
  * Out-parameter that carries "the inline capacity recompute was WANTED here but

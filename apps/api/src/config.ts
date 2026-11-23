@@ -185,6 +185,8 @@ const TIER_NUMERIC_FIELDS = new Set([
   // boolean here, and orgTemplateSizeCapMb's Number() coercion turns `true`
   // into a 1 MB cap that rejects every build the org attempts.
   'maxTemplateSizeMb',
+  // Live runner VMs at once (orgMaxRunners).
+  'maxRunners',
   // Volumes v1 tier bundle (volLimits below).
   'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
   // Runners: the longest one job of the org may run, in minutes (runnerJobLimitMs).
@@ -229,6 +231,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
+  // Live runner VMs one org may have at once (orgMaxRunners).
+  'maxRunners',
   'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
@@ -1195,7 +1199,16 @@ export const REGISTRY: Record<string, CfgDef> = {
   'runners.github_app_client_id':     { type: 'string', default: process.env.RUNNERS_GITHUB_APP_CLIENT_ID ?? '',     category: 'runners', description: 'Runners GitHub App OAuth client id: exchanges the install redirect\'s code for the installer\'s user token.' },
   'runners.github_app_client_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_CLIENT_SECRET ?? '', category: 'runners', description: 'Runners GitHub App OAuth client secret. Also keys the HMAC on the install flow\'s state.' },
   'runners.max_job_minutes':        { type: 'number', default: 360, min: 5, max: 360, category: 'runners', description: 'Runners: the longest one job may run, in minutes, past which its runner VM is stopped (runners/abuse.ts). One org (or its tier) is set lower with limits.org_overrides[org].runnerMaxJobMinutes or limits.tiers[tier].runnerMaxJobMinutes; never above this. 360 is GitHub\'s own job limit.' },
+  'runners.tests_upload_url':       { type: 'string', default: '', category: 'runners', description: 'Runners test analytics: the URL runner VMs upload test reports to (POST <url>/v1/runners/tests/upload). Empty = the public API URL. A loopback URL turns collection off (a VM cannot reach it).' },
+  'runners.tests_retention_days':   { type: 'number', default: 90, min: 1, max: 3650, category: 'runners', description: 'Runners test analytics: days of test results and uploads kept; a test not seen for this long is forgotten unless quarantined.' },
+  'runners.tests_max_upload_mb':    { type: 'number', default: 10, min: 1, max: 100, category: 'runners', description: 'Runners test analytics: the largest report one upload may carry, in MB, compressed or not.' },
+  'runners.abuse_notify_emails':    { type: 'string', default: '', category: 'runners', description: 'Runners abuse notices: comma-separated operator addresses emailed when the guard flags or stops a runner VM. Empty = log only.' },
+  'runners.abuse_notify_url':       { type: 'string', secret: true, default: '', category: 'runners', description: 'Runners abuse notices: a Slack-compatible webhook URL posted a `text` line and the notice. Empty = none.' },
+  'runners.spawns_per_min_restricted': { type: 'number', default: 10, min: 0, max: 10000, category: 'runners', description: 'Runners: runner VMs a restricted org (free tier: never deposited) may start per minute (runners/abuse.ts spawnRoom, asked by the controller). 0 = none.' },
+  'runners.spawns_per_min_global':  { type: 'number', default: 600, min: 0, max: 100000, category: 'runners', description: 'Runners: runner VMs this region may start per minute across every org (runners/abuse.ts spawnRoom).' },
   'runners.github_app_webhook_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_WEBHOOK_SECRET ?? '', category: 'runners', description: 'Runners GitHub App webhook secret: verifies X-Hub-Signature-256 on its webhook deliveries.' },
+  'runners.runner_group': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && v.length <= 200 ? null : 'must be a runner group name of at most 200 characters, or empty'), category: 'runners', description: 'The runner group an organization\'s runner VMs register in, by name (runners/github.ts runnerGroupId). Empty (the default): GitHub\'s Default group (id 1). The name is resolved to an id per installation through GitHub\'s runner-groups list and cached for 10 minutes; a name the organization has no group of falls back to Default, with one warning per installation. A personal account\'s repository runners take no group. Set it when an organization keeps Default closed to some repositories (public ones, say) and makes a group for these runners.' },
+  'runners.host_pool': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && (v === '' || /^[a-z0-9][a-z0-9-]{0,31}$/.test(v)) ? null : 'must be empty or a pool name: 1-32 of [a-z0-9-], starting with a letter or digit'), category: 'runners', description: 'The dedicated host pool runner VMs ask for first (hostPools.ts), falling back to the general fleet when it has no room: the controller creates each runner sandbox with pool=<this>, pool_fallback=any. An org without a grant for the pool (limits.org_overrides[org].pools) gets the general fleet. Empty (the default) or "general": the general fleet only.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
@@ -1423,6 +1436,15 @@ export const K = {
   RUNNERS_GITHUB_APP_CLIENT_SECRET:  'runners.github_app_client_secret',
   RUNNERS_GITHUB_APP_WEBHOOK_SECRET: 'runners.github_app_webhook_secret',
   RUNNERS_MAX_JOB_MINUTES:           'runners.max_job_minutes',
+  RUNNERS_HOST_POOL:                 'runners.host_pool',
+  RUNNERS_RUNNER_GROUP:              'runners.runner_group',
+  RUNNERS_TESTS_UPLOAD_URL:          'runners.tests_upload_url',
+  RUNNERS_TESTS_RETENTION_DAYS:      'runners.tests_retention_days',
+  RUNNERS_TESTS_MAX_UPLOAD_MB:       'runners.tests_max_upload_mb',
+  RUNNERS_ABUSE_NOTIFY_EMAILS:       'runners.abuse_notify_emails',
+  RUNNERS_ABUSE_NOTIFY_URL:          'runners.abuse_notify_url',
+  RUNNERS_SPAWNS_PER_MIN_RESTRICTED: 'runners.spawns_per_min_restricted',
+  RUNNERS_SPAWNS_PER_MIN_GLOBAL:     'runners.spawns_per_min_global',
   APPS_ENABLED:     'flags.apps_enabled',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   INFERENCE_ENABLED: 'flags.inference_enabled',
@@ -2776,6 +2798,20 @@ export function orgMaxApps(orgId: string): number {
     const fromTier = Number(tierBundle(o.tier).apps ?? NaN);
     if (Number.isFinite(fromTier) && fromTier >= 0) return fromTier;
     return def;
+  } catch { return def; }
+}
+
+// Live runner VMs (runners/controller.ts) one org may have at once. Explicit
+// override wins, else the tier's, else `def` (runners/vm.ts ORG_MAX_RUNNERS:
+// config.ts sits under everything, so the default is passed in). 0 is a real
+// value: no runners for this org. Never throws.
+export function orgMaxRunners(orgId: string, def: number): number {
+  try {
+    const o = resolveOrgEntry(orgId) as { tier?: string; maxRunners?: unknown } | undefined;
+    const ok = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+    if (ok(o?.maxRunners)) return o.maxRunners;
+    const fromTier = tierBundle(o?.tier).maxRunners;
+    return ok(fromTier) ? fromTier : def;
   } catch { return def; }
 }
 
