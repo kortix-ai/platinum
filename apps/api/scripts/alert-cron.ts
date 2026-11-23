@@ -2322,6 +2322,27 @@ export async function loadLastGood(sql: postgres.Sql): Promise<LastGood> {
   }
 }
 
+/** region_state key of alerting's dead-man's switch: when this region's alert-cron last
+ *  completed a run. The always-running API process (status.ts checkAlertCron) reports to
+ *  Better Stack when it goes stale, whatever stopped the cron: a timeout, a crash, a config
+ *  error, a disabled timer. Prod us-east 2026-11-23: the cron failed about 1 run in 6 for
+ *  days while nothing else noticed. */
+export const RUN_HEARTBEAT_KEY = 'alert.cron_run';
+
+/** Record a completed run. Never throws: a heartbeat that fails to write shows as stale. */
+export async function recordRunHeartbeat(sql: postgres.Sql,
+  info: { ms: number; alerts: number; release: string; host: string }): Promise<boolean> {
+  try {
+    await sql`INSERT INTO region_state (key, value, updated_by)
+      VALUES (${RUN_HEARTBEAT_KEY}, ${sql.json(info as any)}, 'alert-cron')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'`;
+    return true;
+  } catch (e) {
+    console.error('[alert-cron] could not record the run heartbeat:', (e as Error)?.message ?? e);
+    return false;
+  }
+}
+
 export async function saveLastGood(sql: postgres.Sql, state: LastGood): Promise<void> {
   try {
     await sql`INSERT INTO region_state (key, value, updated_by)
@@ -3640,6 +3661,7 @@ async function main() {
   // in it pointed at the stale box.
   initObservability({ release: alertCronRelease(process.env.PT_SOURCE_VERSION) });
   resetPhases();
+  const startedAt = Date.now();
   // A run must end before systemd's TimeoutStartSec (110 s) kills it with nothing said.
   const deadline = setTimeout(() => {
     void reportFatal(`overran its ${Math.round(RUN_DEADLINE_MS / 1000)} s deadline`, undefined)
@@ -3685,7 +3707,12 @@ async function main() {
     await emitConfigFailure(cfg, `DATABASE_URL is malformed: ${e?.message ?? e}`);
     process.exit(2);
   }
-  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s) }); }
+  try {
+    const raised = await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s) });
+    enterPhase('heartbeat');
+    await recordRunHeartbeat(sql, { ms: Date.now() - startedAt, alerts: raised.length,
+      release: alertCronRelease(process.env.PT_SOURCE_VERSION), host: os.hostname() });
+  }
   // A throw from sql.end() must not discard a successful run's result.
   finally {
     enterPhase('disconnect');

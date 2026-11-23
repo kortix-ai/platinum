@@ -722,11 +722,73 @@ let stopping = false;
 export function stopStatusSampler(): void { stopping = true; }
 export function __resetStatusSamplerForTests(): void { stopping = false; }
 
+/** Alerting's dead-man's switch. alert-cron (a separate systemd timer, every 2 min)
+ *  records each completed run in region_state 'alert.cron_run'; this always-running
+ *  process reports when that record goes stale, whatever stopped the cron. Prod us-east
+ *  2026-11-23: platinum-alert-cron failed about 1 run in 6 for days. Each failure sent a
+ *  causeless "entered failed state" into one Better Stack issue, and nothing said that the
+ *  region's alerting itself was going dark. */
+export const ALERT_CRON_STALE_SEC = Number(process.env.PT_ALERT_CRON_STALE_SEC ?? 600);
+/** A database that has never seen a run is only news once this process has been up long enough to expect one. */
+export const ALERT_CRON_FIRST_RUN_GRACE_SEC = 30 * 60;
+export const ALERT_CRON_REPORT_EVERY_MS = 10 * 60_000;
+export type AlertCronVerdict = { stale: false } | { stale: true; line: string };
+/** Pure. `ageSec` is the heartbeat's age, null when there is none. `reporting` = Better Stack is
+ *  configured (a deployed CP); without it a laptop's dev server would cry wolf about a timer it never had. */
+export function alertCronVerdict(ageSec: number | null, uptimeSec: number, reporting: boolean): AlertCronVerdict {
+  if (ageSec !== null) {
+    return ageSec <= ALERT_CRON_STALE_SEC ? { stale: false }
+      : { stale: true, line: `platinum-alert-cron has not completed a run in over ${Math.round(ALERT_CRON_STALE_SEC / 60)} min: this region has no alerting. Read journalctl -u platinum-alert-cron on the control plane` };
+  }
+  if (reporting && uptimeSec > ALERT_CRON_FIRST_RUN_GRACE_SEC) {
+    return { stale: true, line: 'platinum-alert-cron has never recorded a run on this database: this region has no alerting. Check systemctl status platinum-alert-cron.timer on the control plane' };
+  }
+  return { stale: false };
+}
+const processStartedAt = Date.now();
+let alertCronReportedAt = 0;
+let alertCronWasStale = false;
+/** One check, called by every status sample. Never throws. */
+export async function checkAlertCron(
+  read: () => Promise<number | null> = readAlertCronAgeSec,
+  report: (line: string, ctx: Record<string, unknown>) => void = (line, ctx) => capabilityLost('alerting.cron', line, ctx),
+  reporting: () => boolean = observabilityOn,
+  now: () => number = Date.now,
+): Promise<AlertCronVerdict> {
+  let v: AlertCronVerdict = { stale: false };
+  try {
+    const age = await read();
+    v = alertCronVerdict(age, (now() - processStartedAt) / 1000, reporting());
+    if (v.stale) {
+      if (!alertCronWasStale || now() - alertCronReportedAt >= ALERT_CRON_REPORT_EVERY_MS) {
+        report(v.line, { ageSec: age === null ? null : Math.round(age), staleAfterSec: ALERT_CRON_STALE_SEC });
+        alertCronReportedAt = now();
+      }
+    } else if (alertCronWasStale) {
+      console.log('[status] platinum-alert-cron is completing runs again');
+    }
+    alertCronWasStale = v.stale;
+  } catch (e: any) {
+    console.warn(`[status] alert-cron heartbeat read failed: ${e?.message ?? e}`);
+  }
+  return v;
+}
+export function __resetAlertCronWatchForTests(): void { alertCronReportedAt = 0; alertCronWasStale = false; }
+async function readAlertCronAgeSec(): Promise<number | null> {
+  const [r] = (await db.execute(sql`
+    SELECT EXTRACT(EPOCH FROM (now() - updated_at))::float8 AS age FROM region_state WHERE key = 'alert.cron_run'
+  `)) as any[];
+  return r?.age == null ? null : Number(r.age);
+}
+function observabilityOn(): boolean { return !!process.env.PT_SENTRY_DSN; }
+
 type SampleDeps = {
   compute: (diag: StatusDiag) => Promise<Component[]>;
   store: (comps: Component[]) => Promise<void>;
   alert: (key: string, line: string, component: string, status: Level) => void;
   warn: (line: string) => void;
+  /** Alerting's dead-man's switch (checkAlertCron); optional so a test can leave it out. */
+  alertCron?: () => Promise<unknown>;
 };
 const sampleDeps: SampleDeps = {
   compute: (diag) => computeComponents(diag, { recheckMs: COMPUTE_RECHECK_MS }),
@@ -738,6 +800,7 @@ const sampleDeps: SampleDeps = {
   alert: (key, line, component, status) =>
     capabilityLost(`status.${key}`, `public status sample ${line}`, { component, status }, status === 'degraded' ? 'warning' : 'error'),
   warn: (line) => console.warn(line),
+  alertCron: () => checkAlertCron(),
 };
 
 /**
@@ -755,6 +818,8 @@ export async function sampleOnce(deps: SampleDeps = sampleDeps): Promise<'stored
   noteSampledComponents(comps);
   await deps.store(comps);
   for (const f of sampleFindings(comps, diag)) deps.alert(f.key, f.line, f.key, f.status);
+  // After the public sample is stored: a slow heartbeat read must never delay or fail it.
+  if (deps.alertCron) await deps.alertCron().catch(() => {});
   if (diag.apiMs !== undefined && diag.apiMs > API_SLOW_MS && diag.apiRecheckMs !== undefined && diag.apiRecheckMs <= API_SLOW_MS) {
     deps.warn(`[status] api probe stalled once: SELECT 1 ${diag.apiMs} ms, re-check ${diag.apiRecheckMs} ms (sample stays operational)`);
   }
