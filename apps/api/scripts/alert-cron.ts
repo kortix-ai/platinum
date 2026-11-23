@@ -23,7 +23,7 @@
 import os from 'node:os';
 import { statfsSync } from 'node:fs';
 import postgres from 'postgres';
-import { initObservability, captureMessage, observabilityEnabled, flushSentry } from '../src/observability';
+import { initObservability, captureMessage, observabilityEnabled, flushSentry, unfiltered } from '../src/observability';
 import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
 import { SAMPLE_CEILING } from '../src/billingSamplerCounters';
 import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
@@ -752,7 +752,7 @@ export interface GatherResult {
 // check per run, the run never finished inside TimeoutStartSec=60, and EVERY
 // alert in this file was silenced (78 consecutive 'timeout' failures).
 
-/** The share of TimeoutStartSec=60 the checks may use, leaving room to deliver. */
+/** The share of the unit's TimeoutStartSec (110 s) the checks may use, leaving room to deliver. */
 export const CHECK_BUDGET_MS = Number(process.env.PT_ALERT_CHECK_BUDGET_MS ?? 40_000);
 
 /** Settle `q` by `deadlineAt`: past it, cancel the query (postgres.js frees the
@@ -3388,6 +3388,66 @@ export async function saveDeliveryState(sql: postgres.Sql, state: Record<string,
   }
 }
 
+/** The phase the run is in, with each phase's duration so far. The fatal handler and
+ *  the deadline name it, so a failed run says where it died. Prod us-east
+ *  2026-11-23: platinum-alert-cron "entered failed state" on boring-tesla 2,000
+ *  times in Better Stack, and the only record of why was the CP's own journal. */
+export const runPhase: { name: string; startedAt: number; ms: Record<string, number> } =
+  { name: 'start', startedAt: Date.now(), ms: {} };
+/** Back to 'start' with no time recorded: once per process (main), and in tests. */
+export function resetPhases(now: number = Date.now()): void {
+  runPhase.name = 'start'; runPhase.startedAt = now; runPhase.ms = {};
+}
+export function enterPhase(name: string, now: number = Date.now()): void {
+  runPhase.ms[runPhase.name] = (runPhase.ms[runPhase.name] ?? 0) + (now - runPhase.startedAt);
+  runPhase.name = name;
+  runPhase.startedAt = now;
+}
+/** One line for the journal: total and per-phase seconds, slowest first. */
+export function phaseSummary(now: number = Date.now()): string {
+  const ms: Record<string, number> = { ...runPhase.ms };
+  ms[runPhase.name] = (ms[runPhase.name] ?? 0) + (now - runPhase.startedAt);
+  const total = Object.values(ms).reduce((a, b) => a + b, 0);
+  const parts = Object.entries(ms).filter(([, v]) => v >= 50).sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => `${k}=${(v / 1000).toFixed(1)}s`);
+  return `${(total / 1000).toFixed(1)} s (${parts.join(' ') || 'all phases < 0.05 s'})`;
+}
+
+/** The unit's TimeoutStartSec is 110 s. Past this the run reports where it is and exits
+ *  itself, so a hang becomes a named event instead of a bare systemd 'timeout'. */
+export const RUN_DEADLINE_MS = Number(process.env.PT_ALERT_RUN_DEADLINE_MS ?? 100_000);
+
+export interface FatalDeps {
+  enabled: () => boolean;
+  capture: (message: string, level: 'error' | 'warning', context?: Record<string, unknown>) => void;
+  flush: (timeoutMs: number) => Promise<void>;
+  host: () => string;
+}
+const fatalDeps: FatalDeps = { enabled: () => observabilityEnabled(), capture: captureMessage as FatalDeps['capture'],
+  flush: (ms) => flushSentry(ms), host: () => os.hostname() };
+
+/** Report a run that cannot finish: to the journal always, and to Better Stack (the same
+ *  DSN as every other Platinum error) with the cause in the message. Before this the
+ *  only signal was onfailure-alert.sh's "entered failed state", which carries no cause.
+ *  Never throws. */
+export async function reportFatal(what: string, err: unknown, deps: FatalDeps = fatalDeps): Promise<string> {
+  const e = err as { message?: unknown; stack?: unknown } | undefined;
+  const raw = err === undefined ? '' : String(e?.message ?? err);
+  // unfiltered(): Sentry drops a message containing ECONNREFUSED, ETIMEDOUT and the like,
+  // and a crash on a DB connection is exactly the one that must arrive.
+  const first = unfiltered(raw.split('\n')[0].replace(/\s+/g, ' ').trim().slice(0, 160));
+  const message = `platinum-alert-cron ${what} in phase ${runPhase.name}${first ? `: ${first}` : ''}`;
+  console.error(`[alert-cron] FATAL ${message} (${phaseSummary()})`);
+  try {
+    if (deps.enabled()) {
+      deps.capture(message, 'error', { host: deps.host(), phase: runPhase.name, phases: phaseSummary(),
+        error: raw.slice(0, 2000), stack: typeof e?.stack === 'string' ? e.stack.slice(0, 4000) : undefined });
+      await deps.flush(3000);
+    }
+  } catch { /* the report must never be the thing that fails */ }
+  return message;
+}
+
 export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promise<Alert[]> {
   let alerts: Alert[];
   const probe = () => (deps.sleep ? probeDbWithRetry(sql, 3, 2000, deps.sleep) : probeDbWithRetry(sql));
@@ -3400,6 +3460,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   // worse than the bug being fixed. Never reorder these. (settleChecks marks
   // every plain promise handled in that tick and sends a postgres.js query only
   // when a slot frees, so a waiting query cannot reject at all.)
+  enterPhase('probe');
   if (!(await probe())) {
     alerts = [dbUnreachableAlert('select 1 failed on 3 attempts over ~4s')];
   } else {
@@ -3408,8 +3469,10 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     // Read before gather(): it decides which SLOW_CHECKS this run reuses (#3290).
     // gather() builds and settles its checks in its own tick, so this await sits
     // outside the ordering constraint above. Unreadable state reuses nothing.
+    enterPhase('state-read');
     const lastGood = await loadLastGood(sql);
     const reuse = slowChecksToReuse(lastGood, (deps.now ?? (() => new Date()))().getTime());
+    enterPhase('checks');
     const { metrics, failed, total, skipped, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, checkMs, elapsedMs } = await gather(sql, cfg, CHECK_BUDGET_MS, new Set(reuse));
     const slowest = slowestChecks(checkMs);
     // Unconditional, and BEFORE any early return: the anchor has to be written
@@ -3417,6 +3480,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     // rolling on ticks that raise nothing — which is most of them. Placing it
     // behind an alert (the way the cordon/build watermarks sit) would mean the
     // disk trend is only measurable once it is already firing.
+    enterPhase('state-write');
     if (await rollDiskAnchor(sql)) {
       console.log(`[alert-cron] disk anchor re-based (slope is measured over >=${DISK_ANCHOR_MIN_H}h)`);
     }
@@ -3449,6 +3513,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       alerts.push(...checksBlindAlert(failed, total, blindStreak, slowest, filled));
     }
   }
+  enterPhase('node-checks');
   // The node's own disk, whatever the database said.
   alerts.push(...cpRootDiskAlerts(deps.rootDisk?.() ?? null, (deps.host ?? (() => os.hostname()))()));
   // Inference vendors (2026-11-11: four vendors failed in two weeks and none
@@ -3473,6 +3538,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   }
   if (alerts.length === 0) return alerts;
 
+  enterPhase('deliver');
   // The re-notify gate. db_unreachable bypasses it deliberately: if the DB is
   // unreachable the state cannot be read or written anyway, and that alert must
   // never be suppressed by bookkeeping that depends on the thing that is down.
@@ -3552,6 +3618,7 @@ export function alertCronRelease(sourceVersion: string | undefined): string {
 // DB being down, so it gets the same alert, and it must never be masked by a
 // webhook error.
 async function emitConfigFailure(cfg: Config, detail: string): Promise<void> {
+  await reportFatal('cannot start (config)', new Error(detail));
   const payload = formatPayload([dbUnreachableAlert(detail)], os.hostname(), new Date().toISOString(), alertRegion().region);
   if (!cfg.webhookUrl) {
     console.error('[alert-cron] PT_ALERT_WEBHOOK_URL unset — findings (dry-run):');
@@ -3563,6 +3630,22 @@ async function emitConfigFailure(cfg: Config, detail: string): Promise<void> {
 }
 
 async function main() {
+  // FIRST, so even a config failure (exit 2) reaches Better Stack with its cause. In
+  // main(), not at import, so the DSN is read after the env files are loaded.
+  // The release carries the deployed build. It used to be the bare constant
+  // 'alert-cron', so an alert could not say which code raised it. PROD
+  // 2026-09-27: us-cp was not yet in CP_HOSTS, so it was still running a
+  // pre-#1256 checkout, and it paged queue_backlog on an archive throttle that
+  // main already ignores. The event looked like a live queue fault, and nothing
+  // in it pointed at the stale box.
+  initObservability({ release: alertCronRelease(process.env.PT_SOURCE_VERSION) });
+  resetPhases();
+  // A run must end before systemd's TimeoutStartSec (110 s) kills it with nothing said.
+  const deadline = setTimeout(() => {
+    void reportFatal(`overran its ${Math.round(RUN_DEADLINE_MS / 1000)} s deadline`, undefined)
+      .finally(() => process.exit(1));
+  }, RUN_DEADLINE_MS);
+  (deadline as any).unref?.();
   const cfg = readConfig();
   const dbUrl = process.env.DATABASE_URL;
   if (!dbUrl) {
@@ -3602,20 +3685,22 @@ async function main() {
     await emitConfigFailure(cfg, `DATABASE_URL is malformed: ${e?.message ?? e}`);
     process.exit(2);
   }
-  // Init here (not at import) so the DSN is read after the env file is loaded.
-  // The release carries the deployed build. It used to be the bare constant
-  // 'alert-cron', so an alert could not say which code raised it. PROD
-  // 2026-09-27: us-cp was not yet in CP_HOSTS, so it was still running a
-  // pre-#1256 checkout, and it paged queue_backlog on an archive throttle that
-  // main already ignores. The event looked like a live queue fault, and nothing
-  // in it pointed at the stale box.
-  initObservability({ release: alertCronRelease(process.env.PT_SOURCE_VERSION) });
   try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s) }); }
   // A throw from sql.end() must not discard a successful run's result.
-  finally { try { await sql.end({ timeout: 5 }); } catch {} }
+  finally {
+    enterPhase('disconnect');
+    try { await sql.end({ timeout: 5 }); } catch {}
+    clearTimeout(deadline);
+  }
+  // Every run: how long it took and where, so the next creep toward the limit is visible.
+  console.log(`[alert-cron] run took ${phaseSummary()}`);
 }
 
 // Only run when executed directly (not when imported by the test).
 if (import.meta.main) {
-  main().catch((e) => { console.error('[alert-cron] fatal:', e); process.exit(1); });
+  main().catch(async (e) => {
+    console.error('[alert-cron] fatal:', e);
+    await reportFatal('crashed', e);
+    process.exit(1);
+  });
 }

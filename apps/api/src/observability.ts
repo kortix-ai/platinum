@@ -83,6 +83,29 @@ const REDACT_HEADERS = [
  * source-version stamp so a spike of errors ties back to the deploy that caused
  * it — the exact signal we lacked when a code-before-migrate deploy 500'd prod.
  */
+/** Sentry drops any event whose message contains one of these (substring, case-sensitive):
+ *  transport churn between the CP, hosts and guests that heals itself. A report that must
+ *  arrive whatever its cause (alert-cron's own fatal) rewrites them first. */
+export const IGNORED_ERROR_MESSAGES: readonly string[] = [
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'AbortError',
+  'The operation was aborted',
+  'socket hang up',
+];
+
+/** `text` with every IGNORED_ERROR_MESSAGES token made unmatchable but still readable
+ *  ('ECONNREFUSED' -> 'econnrefused', 'socket hang up' -> 'socket-hang-up'). */
+export function unfiltered(text: string): string {
+  let out = text;
+  for (const t of IGNORED_ERROR_MESSAGES) out = out.split(t).join(t.toLowerCase().replace(/ /g, '-'));
+  return out;
+}
+
 export function initObservability(opts: { release: string }): void {
   // Read config at init (not import) time so the process is fully configured
   // and the module has no import-time side effects.
@@ -112,17 +135,7 @@ export function initObservability(opts: { release: string }): void {
 
     // Transport / connectivity churn between the CP, hosts (Tailscale) and
     // guests (vsock proxy). These are expected and self-healing — not bugs.
-    ignoreErrors: [
-      'ECONNREFUSED',
-      'ECONNRESET',
-      'ETIMEDOUT',
-      'EPIPE',
-      'ENETUNREACH',
-      'EHOSTUNREACH',
-      'AbortError',
-      'The operation was aborted',
-      'socket hang up',
-    ],
+    ignoreErrors: [...IGNORED_ERROR_MESSAGES],
 
     beforeSend(event) {
       // Scrub request-borne secrets. Only relevant if request data is ever

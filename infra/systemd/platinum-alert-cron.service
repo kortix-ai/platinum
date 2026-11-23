@@ -27,9 +27,14 @@ EnvironmentFile=-/etc/platinum/node.env
 EnvironmentFile=-/etc/platinum/alert.env
 WorkingDirectory=/opt/platinum/apps/api
 ExecStart=/root/.bun/bin/bun scripts/alert-cron.ts
-# Worst case is ~40s (two 3x2s DB probes plus connect timeouts), well under this.
-# A run that hangs past it is killed and reported through OnFailure= rather than
-# overlapping the next 2-minute tick.
-TimeoutStartSec=60
+# The checks alone may use 40 s (CHECK_BUDGET_MS). Around them sit startup, the DB
+# probes (up to ~4 s, plus 5 s connect timeouts), the node checks, a 5 s Better Stack
+# flush and a 5 s disconnect, so 60 s left almost no room: prod 2026-10-28 lost 78
+# runs as 'timeout'. Prod us-east 2026-11-23: about 2,000 failed runs on boring-tesla
+# in Better Stack, with the cause only in the CP's journal. 110 s still ends before
+# the next 2-minute tick. The script's own deadline (RUN_DEADLINE_MS, 100 s) fires
+# first and reports the phase it was in to Better Stack, and every run logs its
+# phase timings ("run took ...").
+TimeoutStartSec=110
 # Cron-style: a single failed run must not disable the timer.
 SuccessExitStatus=0
