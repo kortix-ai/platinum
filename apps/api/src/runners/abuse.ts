@@ -31,6 +31,7 @@ import type { DbTx } from '../db/global';
 import { runnerForkPrsAllowed, runnerJobLimitMs } from '../config';
 import { installationRun, type GhRunOrigin } from './github';
 import { evaluateCpu, prune, type Point } from './detector';
+import { prune as pruneSamples, record as recordSample } from './rightsize';
 import { runnerAbuseFlags, runnerRepos, runnerSpawnFailures, runnerVms } from './schema';
 
 export const GUARD_MS = 30_000;
@@ -101,7 +102,12 @@ export async function recordRefusal(tx: DbTx, orgId: string, repo: string, label
 type Busy = {
   sandbox_id: string; org_id: string; repo: string; label: string; job_id: string | null; started: string | null;
   cpu_pct: string | null; res_at: string | null; mem_bytes: string | null; disk_total: string | null; disk_avail: string | null;
+  vcpus: number | null;
 };
+
+/** Old metric samples go at most this often (rightsize.ts RETENTION_DAYS). */
+const PRUNE_MS = 3_600_000;
+let prunedAt = 0;
 
 /** Each busy VM's recent samples, by sandbox id. */
 const history = new Map<string, Point[]>();
@@ -128,7 +134,7 @@ export async function guardPass(now = Date.now()): Promise<{ stopped: string[]; 
     SELECT v.sandbox_id, v.org_id, v.repo, v.label, v.job_id::text AS job_id,
            COALESCE(j.started_at, v.busy_at) AS started,
            ${res('cpuPct')} AS cpu_pct, ${res('at')} AS res_at, ${res('memCurrentBytes')} AS mem_bytes,
-           s.metadata->'vmDisk'->>'totalBytes' AS disk_total, s.metadata->'vmDisk'->>'availBytes' AS disk_avail
+           s.metadata->'vmDisk'->>'totalBytes' AS disk_total, s.metadata->'vmDisk'->>'availBytes' AS disk_avail, s.cpu AS vcpus
     FROM ${runnerVms} v
     LEFT JOIN runner_jobs j ON j.org_id = v.org_id AND j.id = v.job_id
     LEFT JOIN sandboxes s ON s.id = v.sandbox_id
@@ -158,6 +164,11 @@ export async function guardPass(now = Date.now()): Promise<{ stopped: string[]; 
     if (pts.length && pts[pts.length - 1]!.t >= t) continue;   // the same heartbeat as last time
     const mem = numOrNull(vm.mem_bytes), total = numOrNull(vm.disk_total), avail = numOrNull(vm.disk_avail);
     pts.push({ t, cpu, memMb: mem === null ? null : mem / MIB, diskMb: total === null || avail === null ? null : (total - avail) / MIB });
+    // The same sample is the job's resource series (Rightsize); a failed write never stops the guard.
+    await recordSample({
+      sandboxId: vm.sandbox_id, orgId: vm.org_id, t, cpuPct: cpu, vcpus: Number(vm.vcpus) || 0,
+      memBytes: mem, diskUsedBytes: total === null || avail === null ? null : total - avail,
+    }).catch((e: any) => console.warn(`[runners] metric sample of ${vm.sandbox_id} not kept: ${e?.message ?? e}`));
     const kept = prune(pts);
     history.set(vm.sandbox_id, kept);
     const v = evaluateCpu(kept);
@@ -167,6 +178,10 @@ export async function guardPass(now = Date.now()): Promise<{ stopped: string[]; 
     }
   }
   for (const id of history.keys()) if (!seen.has(id)) history.delete(id);
+  if (now - prunedAt >= PRUNE_MS) {
+    prunedAt = now;
+    await pruneSamples(now).catch((e: any) => console.warn(`[runners] metric prune failed: ${e?.message ?? e}`));
+  }
   return { stopped, flagged };
 }
 

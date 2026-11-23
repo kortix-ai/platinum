@@ -95,9 +95,18 @@ function stateIs(a: 'j' | 'r', s: RunState): SQL {
   }
 }
 
-/** A job's start; NULL for one cancelled or skipped before any runner took it. */
-const jStart = sql`(CASE WHEN j.status = 'completed' AND COALESCE(j.conclusion, '') IN ${NOT_RAN_SQL}
+/**
+ * A job's start; NULL while it is still queued (GitHub's queued event already
+ * carries a started_at equal to created_at, which would read as a 0s wait) and
+ * for one cancelled or skipped before any runner took it.
+ */
+const jStart = sql`(CASE WHEN j.status NOT IN ('in_progress', 'completed') THEN NULL
+  WHEN j.status = 'completed' AND COALESCE(j.conclusion, '') IN ${NOT_RAN_SQL}
   AND (j.runner_name IS NULL OR COALESCE(j.completed_at, j.started_at) <= j.started_at) THEN NULL ELSE j.started_at END)`;
+/** jStart is not NULL, over runner_jobs without an alias: a queue-time aggregate counts only jobs a runner took. */
+export const PICKED_UP = sql`(status IN ('in_progress', 'completed') AND started_at IS NOT NULL
+  AND NOT (status = 'completed' AND COALESCE(conclusion, '') IN ${NOT_RAN_SQL}
+           AND (runner_name IS NULL OR COALESCE(completed_at, started_at) <= started_at)))`;
 
 /** Duration so far: jobs start to end, runs created to end. */
 const durOf = (a: 'j' | 'r', now: number) => a === 'j'
@@ -199,7 +208,7 @@ const workflowBaselines = (orgId: string, now: number) => cached(`wf:${orgId}`, 
 const labelQueueP90 = (orgId: string, now: number) => cached(`lq:${orgId}`, 60_000, async () => {
   const got = await rows<{ label: string; p90: number }>(sql`
     SELECT label, percentile_disc(0.9) WITHIN GROUP (ORDER BY ${msOf(sql`started_at - created_at`)}) AS p90
-    FROM runner_jobs WHERE org_id = ${orgId} AND created_at > ${at(now - 7 * 86_400_000)} AND started_at IS NOT NULL GROUP BY label`);
+    FROM runner_jobs WHERE org_id = ${orgId} AND created_at > ${at(now - 7 * 86_400_000)} AND ${PICKED_UP} GROUP BY label`);
   return new Map(got.map((r) => [r.label, Number(r.p90)]));
 });
 

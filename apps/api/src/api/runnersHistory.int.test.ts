@@ -79,7 +79,7 @@ afterAll(async () => {
   if (!DB_READY) return;
   await configure(false);
   for (const o of [org, other]) {
-    for (const t of ['runner_vms', 'runner_jobs', 'runner_runs', 'runner_repos', 'runner_spawn_failures']) await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [o]);
+    for (const t of ['runner_metric_points', 'runner_vms', 'runner_jobs', 'runner_runs', 'runner_repos', 'runner_spawn_failures']) await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [o]);
     await cleanupOrg(pg, o);
   }
   await pg.end();
@@ -221,7 +221,76 @@ dbTest('the overview counts the last 24 hours by state, per hour, with the queue
   expect(body.jobs).toEqual({ ok: 2, fail: 1, cancelled: 1, running: 0, queued: 1 });
   expect(body.hourly.length).toBe(24);
   expect(body.hourly.reduce((s: number, x: any) => s + x.ok + x.fail + x.other, 0)).toBe(5);
-  expect(body.queue_p50_ms).toBeCloseTo(60_000, -2);
+  // Over the three jobs a runner took (1, 2 and 2 minutes); the one cancelled before pickup never waited for a runner.
+  expect(body.queue_p50_ms).toBeCloseTo(120_000, -2);
   expect(body.boot_p50_ms).toBeNull();   // the seeded VM has no create_requested_at
   expect(body.saved_7d).toEqual({ cost_usd: 0.1, hosted_usd: 0.24, saved_usd: 0.14 });
+});
+
+dbTest('a job still queued has no queue time yet, even with the started_at GitHub sends on queued', async () => {
+  const fresh = await makeOrg(pg);
+  try {
+    // GitHub's queued event carries started_at = created_at.
+    await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, workflow, name, label, status, created_at, started_at)
+             VALUES (${fresh}, 77, 700, 'acme/new', 'CI', 'build', ${LABEL}, 'queued', ${ago(3)}, ${ago(3)})`;
+    clearHistoryCaches();
+    expect((await get('/v1/runners/overview', fresh)).body).toMatchObject({ queue_p50_ms: null, jobs: { queued: 1 } });
+    expect((await get('/v1/runners/runs/summary?range=1h&view=jobs', fresh)).body.queue_p50_ms).toBeNull();
+    expect((await get('/v1/runners/performance?range=1d', fresh)).body.current).toMatchObject({ queue_p50_ms: null, queue_p90_ms: null });
+    expect((await get('/v1/runners/labels', fresh)).body.labels.find((x: any) => x.label === LABEL)).toMatchObject({ jobs_7d: 1, queue_p50_ms: null });
+    // The list shows it waiting, about three minutes so far, with no start and no duration.
+    const [row] = (await get('/v1/runners/runs?range=1h&view=jobs', fresh)).body.rows;
+    expect(row).toMatchObject({ id: 77, state: 'queued', started_at: null, duration_ms: null });
+    expect(row.queue_ms).toBeGreaterThan(170_000);
+  } finally {
+    await pg`DELETE FROM runner_jobs WHERE org_id = ${fresh}`;
+    await cleanupOrg(pg, fresh);
+  }
+});
+
+dbTest('usage for a calendar month: a bucket per day, by workflow too, and no future month', async () => {
+  const p = new Date(NOW).toISOString().slice(0, 7);
+  const { status, body } = await get(`/v1/runners/usage?period=${p}`);
+  expect(status).toBe(200);
+  const days = new Date(Date.UTC(Number(p.slice(0, 4)), Number(p.slice(5, 7)), 0)).getUTCDate();
+  expect(body).toMatchObject({ period: p, current: true });
+  expect(body.buckets.length).toBe(days);
+  // The seeded jobs ran in the last hour: this month has them, unless the hour crossed a month boundary.
+  if (new Date(NOW - 3_600_000).toISOString().slice(0, 7) === p) expect(body.total).toMatchObject({ jobs: 4, minutes: 20 });
+  expect(body.by_workflow.reduce((s: number, w: any) => s + w.jobs, 0)).toBe(body.total.jobs);
+  expect((await get('/v1/runners/usage?period=2999-01')).status).toBe(400);
+  expect((await get('/v1/runners/usage?period=last')).status).toBe(400);
+});
+
+dbTest('rightsize judges a job on its VM\'s samples and suggests a smaller machine; one job\'s series reads back', async () => {
+  // Job 3 ran on sbx_hist_3 (4 vCPU, 16 GB): at most 0.4 vCPU busy and 1.5 GB, over six samples.
+  const t0 = NOW - 27 * 60_000;
+  for (let i = 0; i < 6; i++) {
+    await pg`INSERT INTO runner_metric_points (sandbox_id, org_id, t, cpu, vcpus, mem_bytes, disk_used_bytes)
+             VALUES ('sbx_hist_3', ${org}, ${new Date(t0 + i * 30_000)}, ${0.1 + i * 0.06}, 4, ${Math.round((1 + i * 0.1) * 1024 ** 3)}, ${5e9})`;
+  }
+  // Another org's samples on its own VM never show.
+  await pg`INSERT INTO runner_metric_points (sandbox_id, org_id, t, cpu, vcpus, mem_bytes) VALUES ('sbx_hist_b3', ${other}, ${new Date(t0)}, 3.9, 4, ${15 * 1024 ** 3})`;
+  try {
+    const r = await get('/v1/runners/rightsize');
+    expect(r.status).toBe(200);
+    expect(r.body.groups.length).toBe(1);
+    const g = r.body.groups[0];
+    expect(g).toMatchObject({ repo: 'acme/web', name: 'build', label: LABEL, runs: 1, latest_job_id: 3 });
+    expect(g.peak_cpu).toBeCloseTo(0.4, 2);
+    expect(g.hint).toMatchObject({ kind: 'downsize', suggest: 'platinum-2vcpu-ubuntu-2404', vcpu: 4 });
+    expect(g.monthly_usd).toBeLessThan(0);
+    const one = await get('/v1/runners/jobs/3/resources');
+    expect(one.status).toBe(200);
+    expect(one.body.points.length).toBe(6);
+    expect(one.body.vm).toMatchObject({ vcpu: 4, guest_vcpu: 4, sample_ms: 30_000 });
+    expect(one.body.hint.kind).toBe('downsize');
+    // Org B's job 3 is its own: its sample, a CPU-bound 3.9 of 4 vCPU, but one sample is too few to judge.
+    const theirs = await get('/v1/runners/jobs/3/resources', other);
+    expect(theirs.body.points.length).toBe(1);
+    expect(theirs.body.hint.kind).toBe('unknown');
+    expect((await get('/v1/runners/jobs/999/resources')).status).toBe(404);
+  } finally {
+    await pg`DELETE FROM runner_metric_points WHERE org_id IN (${org}, ${other})`;
+  }
 });

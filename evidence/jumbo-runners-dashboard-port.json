@@ -1,0 +1,122 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-dashboard-port",
+  "pr": 0,
+  "commit": "ab3f717ae38acf23009cbb30b96dd5c955459297",
+  "claim": "Runners gets the CI runners' rail and pages (13 pages behind 8 rail items), Rightsize from 30 s host samples, monthly usage, and a queue p50 that stays empty until a runner picks a job up.",
+  "metrics": [
+    {
+      "name": "Runners pages reachable from the rail for an org with jobs",
+      "unit": "pages",
+      "before": 11,
+      "after": 13,
+      "n": 1,
+      "where": "local",
+      "source": "headless Chrome (playwright-core 1.56.1, channel chrome) on localhost:3472/dashboard#runners (next dev) against a control plane on localhost:3471 and scratch Postgres pt_rnport_scratch seeded with 450 runs, 1,350 jobs over 7 days, 6 live VMs, 4,026 VM samples, a sticky disk and 2 spawn failures; before (main ab0602347): Overview, Runs, Logs, Live, Performance, Repositories, Sticky disks, Machines, Migrate, Usage, Cache (coming soon); after: Run history, Logs, Performance, Usage, Rightsize, Resources, Live, Labels, Sticky disks, Migrate, Repositories, Billing, Get started"
+    },
+    {
+      "name": "a 0s queue p50 shown for an org whose only job is still queued (GitHub's started_at = created_at)",
+      "unit": "yes (0/1)",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/api/runnersHistory.int.test.ts 'a job still queued has no queue time yet': with main's queue filter the overview answered queue_p50_ms 0; with the change it answers null, which the dashboard draws as an em dash (headless walk: Run history 'queue p50 —', Performance 'QUEUE P50 —')"
+    },
+    {
+      "name": "latency of GET /v1/runners/rightsize over 1,350 jobs and 4,026 samples, uncached",
+      "unit": "ms",
+      "after": 54,
+      "n": 1,
+      "where": "local",
+      "source": "curl -w %{time_total} with the seeded user's session cookie localhost:3471/v1/runners/rightsize on Postgres 16: 0.0539 s, 12,215 B, 27 groups; /v1/runners/usage?period=2026-11 answered in 11 ms"
+    },
+    {
+      "name": "Rightsize groups with a smaller machine suggested on the seeded org (test jobs on 4 vCPU peaking at 1.2 vCPU)",
+      "unit": "groups",
+      "after": 9,
+      "n": 27,
+      "where": "local",
+      "source": "GET /v1/runners/rightsize on the seeded org: 9 of 27 groups downsize to platinum-2vcpu-ubuntu-2404 at about -$0.95 a month each; the 8-vCPU builds peaking at 7.9 stay (no larger machine within the org limit)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/runnersHistory.int.test.ts: a job still queued has no queue time yet, even with the started_at GitHub sends on queued",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_rnport_scratch bun test ./src/api/runnersHistory.int.test.ts: 10/10",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's history.ts and queue filter: 8 pass, 2 fail; the overview answered queue_p50_ms 0 for a queued-only org (want null), and the overview median over all jobs read 60000 instead of 120000 (a cancelled-before-pickup job counted as a 1 min wait)"
+    },
+    {
+      "id": "apps/api/src/api/runnersHistory.int.test.ts: rightsize judges a job on its VM's samples and suggests a smaller machine; one job's series reads back",
+      "kind": "integration",
+      "command": "same run: 10/10",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/runnersHistory.int.test.ts: usage for a calendar month: a bucket per day, by workflow too, and no future month",
+      "kind": "integration",
+      "command": "same run: 10/10",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/runnersAbuse.int.test.ts: the guard's heartbeat samples become the job's resource series, once each",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_rnport_scratch bun test ./src/api/runnersAbuse.int.test.ts: 6/6",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/runners-format.test.ts: chart buckets, the rail footer, hidden tabs and months",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/runners-format.test.ts: 6/6",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.dashboard_reads",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=<local targets.json> python3 -I verify/giga/giga.py run --target local --check runners.dashboard_reads (control plane on localhost:3471, the seeded org's API key)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "dashboard Runners rail and every page, walked in headless Chrome",
+      "kind": "visual",
+      "command": "node check.mjs (playwright-core, Chrome headless, 1440x1000), dark and light: every rail item and tab rendered with data, the run drawer and its Resources button, the footer \"4 jobs running · 3 queued\"; a day-one org showed Get started 0/4, then Run history after its first job",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "ab3f717ae38acf23009cbb30b96dd5c955459297",
+      "result": "pass",
+      "detail": "api tsc 0; web typecheck 0, eslint 0 errors, web tests 523/523; runner test files one by one: runnersHistory.int 10/10, runnersAbuse.int 6/6, runners.int 6/6, runnersLogs.int 5/5, runnersWebhook.int 11/11, adminRunners.int 5/5, cacheBinding.int 10/10, sticky.int 10/10, detector 4/4, labels 5/5, stickyRules 4/4, runners-import.int 2/2, alert-cron.runners.int 10/10, ownership 9/9; giga runners.dashboard_reads pass",
+      "source": "cd apps/api && bunx tsc --noEmit -p . && bun test per file; cd apps/web && bun run typecheck && bun run lint && bun test test; giga.py run --target local --check runners.dashboard_reads"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "src/runners/billing.int.test.ts on the scratch database",
+      "why": "it fails 0/3 there on main's source too (the uptime sampler bills nothing in that database), so it says nothing about this change; CI runs it on its own database"
+    },
+    {
+      "what": "Rightsize against real runner VMs",
+      "why": "the samples were seeded; the guard's recording was exercised by runnersAbuse.int with heartbeat rows, not by a live host"
+    },
+    {
+      "what": "Tests and Cache tabs",
+      "why": "they stay hidden: the test-report backend lands in its own PR and the control plane has no runner-cache stats yet"
+    }
+  ],
+  "rollback": "git revert of the PR; migration 0202 only adds runner_metric_points, which the reverted code never reads, so it can stay",
+  "links": [
+    "apps/web/app/dashboard/RunnersTab.tsx"
+  ]
+}

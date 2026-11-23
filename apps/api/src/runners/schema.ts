@@ -11,7 +11,7 @@
 // Re-exported from db/schema.ts so drizzle-kit and the migrator see it.
 
 import {
-  pgTable, text, bigint, boolean, integer, timestamp, index, uniqueIndex, primaryKey, foreignKey,
+  pgTable, text, bigint, boolean, integer, real, timestamp, index, uniqueIndex, primaryKey, foreignKey,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
@@ -281,4 +281,25 @@ export const runnerAbuseFlags = pgTable('runner_abuse_flags', {
   once: uniqueIndex('runner_abuse_flags_sandbox_kind_idx').on(t.sandboxId, t.kind),
   flagged: index('runner_abuse_flags_flagged_idx').on(t.flaggedAt.desc()),
   org: index('runner_abuse_flags_org_idx').on(t.orgId, t.flaggedAt.desc()),
+}));
+
+/**
+ * One heartbeat sample of a busy runner VM (runners/rightsize.ts): what its job
+ * used, for the per-job resource view and Rightsize. The guard records it
+ * (runners/abuse.ts); kept for rightsize.ts RETENTION_DAYS.
+ */
+export const runnerMetricPoints = pgTable('runner_metric_points', {
+  sandboxId: text('sandbox_id').notNull(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  t: ts('t').notNull(),
+  // vCPUs busy, 0..vcpus.
+  cpu: real('cpu').notNull(),
+  // The VM's vCPUs when sampled.
+  vcpus: integer('vcpus').notNull(),
+  memBytes: big('mem_bytes'),
+  diskUsedBytes: big('disk_used_bytes'),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.sandboxId, t.t] }),
+  orgT: index('runner_metric_points_org_t_idx').on(t.orgId, t.t),
+  t: index('runner_metric_points_t_idx').on(t.t),
 }));
