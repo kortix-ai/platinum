@@ -39,6 +39,25 @@ describe('run-job.sh: the runner', () => {
     expect(statSync(join(root, 'home/runner/actions-runner/.env')).mode & 0o777).toBe(0o600);
   });
 
+  test('agent settings after the JIT config go to /opt/platinum/agent.env (only the known keys), never to the runner or argv', async () => {
+    const { root } = vm();
+    const r = await runJob(root, '', { jit: 'ENCODED-JIT\nPT_TESTS_URL=https://api.example.test\nPT_TESTS_TOKEN=ptt_secret\nEVIL=1' });
+    expect(r.code).toBe(0);
+    expect(r.jit).toBe('ENCODED-JIT');
+    const env = read(root, 'opt/platinum/agent.env');
+    expect(env).toBe('PT_TESTS_URL=https://api.example.test\nPT_TESTS_TOKEN=ptt_secret\n');
+    expect(statSync(join(root, 'opt/platinum/agent.env')).mode & 0o777).toBe(0o640);
+    expect(r.args).not.toContain('ptt_secret');
+    expect(r.runnerEnv).not.toContain('ptt_secret');
+  });
+
+  test('no agent settings: no agent.env', async () => {
+    const { root } = vm();
+    const r = await runJob(root, '', { jit: 'ENCODED-JIT' });
+    expect(r.code).toBe(0);
+    expect(existsSync(join(root, 'opt/platinum/agent.env'))).toBe(false);
+  });
+
   test('the docker wait hook replaces the image\'s job-started hook and chains to it', async () => {
     const v = vm();
     v.exe('bin/docker', `[ -e "${v.root}/dockerd-up" ]`);

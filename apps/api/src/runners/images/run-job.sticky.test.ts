@@ -12,8 +12,15 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { IMAGES_DIR, makeVmRoot, runJob } from './testVm';
+import { CLEAN_STOP, MOUNT_PATH } from '../sticky';
 
 const cleanups: Array<() => void> = [];
+
+test('the marker the script writes is the one the controller promotes on (sticky.ts MOUNT_PATH/CLEAN_STOP)', () => {
+  const script = readFileSync(join(IMAGES_DIR, 'run-job.sticky.sh'), 'utf8');
+  expect(script).toContain(`CI_STICKY_MOUNT="\${CI_STICKY_MOUNT:-${MOUNT_PATH}}"`);
+  expect(script).toContain(`CI_STICKY_CLEAN="${CLEAN_STOP}"`);
+});
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
 // usedPct: how full df reports the disk; pruneTo: how full after `docker image prune`;

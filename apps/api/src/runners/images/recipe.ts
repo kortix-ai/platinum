@@ -60,6 +60,9 @@ export const IMAGE_JSON = '/opt/ci/image.json';
 export const BUILDX_SHIM = '/home/runner/.docker/cli-plugins/docker-buildx';
 /** For a step that needs a warm template's Docker images at once (wait-warm-images.sh). */
 export const WAIT_WARM_IMAGES = '/opt/ci/bin/wait-warm-images';
+/** Test analytics in the VM (runners/tests/vm/): the uploader, and the runner's post-job hook that runs it. */
+export const TESTS_UPLOAD = '/opt/platinum/tests/upload.sh';
+export const TESTS_JOB_COMPLETED = '/opt/platinum/tests/job-completed.sh';
 
 const PER_RELEASE: Record<string, { version: string; codename: string; imageOS: string; pkgs: string[] }> = {
   // The t64 transition in 24.04; 22.04's docker.io has no buildx or compose
@@ -386,6 +389,8 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
     'CARGO_HOME=/home/runner/.cargo', 'RUSTUP_HOME=/home/runner/.rustup',
     'XDG_CONFIG_HOME=/home/runner/.config', 'DEBIAN_FRONTEND=noninteractive', 'ACCEPT_EULA=Y',
     `PATH=${RUNNER_PATH}`,
+    // After every job: upload the test reports it wrote (a no-op without the controller's upload token).
+    `ACTIONS_RUNNER_HOOK_JOB_COMPLETED=${TESTS_JOB_COMPLETED}`,
   ];
   run(
     'useradd -m -s /bin/bash runner',
@@ -467,6 +472,9 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
     { path: '/etc/modules-load.d/ci-bbr.conf', mode: '0644', body: TCP_MODULES },
     { path: '/opt/ci/loopback-rcvbuf.py', mode: '0755', body: file('loopback-rcvbuf.py') },
     { path: WAIT_WARM_IMAGES, mode: '0755', body: file('wait-warm-images.sh') },
+    // Test analytics: the uploader and the post-job hook (ACTIONS_RUNNER_HOOK_JOB_COMPLETED) that runs it.
+    { path: TESTS_UPLOAD, mode: '0755', body: file('../tests/vm/upload.sh') },
+    { path: TESTS_JOB_COMPLETED, mode: '0755', body: file('../tests/vm/job-completed.sh') },
     // The runner's docker-buildx, ahead of the real one: passes everything
     // through, and on a VM with a sticky disk gives setup-buildx-action's
     // builder the disk's BuildKit state.

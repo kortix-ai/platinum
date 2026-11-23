@@ -13,8 +13,9 @@
 //
 // The rail: Run history, Logs | Analytics (Performance, Usage), Rightsize |
 // Runners (Live, Labels), Cache (Sticky disks) | Migrate a repository,
-// Settings (Repositories, Billing), and how many jobs run now. Tests and the
-// cache tab stay hidden until they have a backend. A live runner VM opens a
+// Settings (Repositories, Billing), and how many jobs run now. Analytics ›
+// Tests shows once the org collects test reports and has any; the Cache tab
+// stays hidden until the deployment reports a cache for the org. A live runner VM opens a
 // debug shell (the sandbox terminal, ui.TerminalPane) from Live and from a
 // run's drawer.
 //
@@ -189,11 +190,13 @@ const MOVED = { overview: 'runs', machines: 'labels', performance: 'performance'
 const groupOf = (k) => Object.keys(TABS).find((g) => TABS[g].some(([t]) => t === k)) || null;
 
 /**
- * Whether a tab has anything behind it for this org. Tests and the cache wait
- * for their backends; Sticky disks shows once a repository turns one on.
+ * Whether a tab has anything behind it for this org. Tests: collection on and
+ * a test recorded (GET /v1/runners/tests/settings). Cache: only once the
+ * deployment says the org has one (setup.cache; nothing reports it yet).
+ * Sticky disks: once a repository turns one on.
  */
 export const tabShown = (k, setup) =>
-  k === 'tests' || k === 'cache' ? false : k === 'sticky' ? !!setup?.sticky : true;
+  k === 'tests' ? !!setup?.tests : k === 'cache' ? !!setup?.cache : k === 'sticky' ? !!setup?.sticky : true;
 const shownTabs = (g, setup) => TABS[g].filter(([k]) => tabShown(k, setup));
 
 const store = { section: null, job: null, setup: null, subs: new Set() };
@@ -232,12 +235,14 @@ function loadSetup(api, { force = false } = {}) {
   return setupInFlight;
 }
 async function fetchSetup(api) {
-  const [insts, repos, runs, ov] = await Promise.all([
+  const [insts, repos, runs, ov, tests] = await Promise.all([
     api.get('/v1/runners/installations', { quiet: true }).catch(() => null),
     api.get('/v1/runners/repos', { quiet: true }).catch(() => null),
     api.get('/v1/runners/runs?limit=1&range=7d', { quiet: true }).catch(() => null),
     // Jobs by state over the last day, added up by the control plane (cached 30 s there).
     api.get('/v1/runners/overview', { quiet: true }).catch(() => null),
+    // Test analytics: collection on, and whether any test was recorded.
+    api.get('/v1/runners/tests/settings', { quiet: true }).catch(() => null),
   ]);
   const accounts = insts?.installations || [];
   const repoList = repos?.repos || [];
@@ -250,6 +255,8 @@ async function fetchSetup(api) {
     running: ov?.jobs?.running || 0,
     queued: ov?.jobs?.queued || 0,
     sticky: repoList.some((r) => r.sticky_disk),
+    tests: !!tests?.collect && !!tests?.has_results,
+    cache: false,
   };
   s.done = [s.connected, s.reposOn > 0 || firstJob, s.copied, firstJob].filter(Boolean).length;
   s.complete = firstJob;
@@ -357,7 +364,7 @@ const TITLES = {
 };
 /** One line under a tab page's head, by tab. */
 const TAB_SUB = {
-  performance: null, usage: null,
+  performance: null, usage: null, tests: 'Results from the JUnit, TAP and go test reports your jobs write, uploaded after each job.',
   live: 'One fresh VM per job, deleted when the job ends.', labels: 'Every machine a job can ask for in runs-on.',
   sticky: 'A disk per repository that its jobs find as the last successful job left it.',
   repositories: null, billing: null,
@@ -396,7 +403,7 @@ export function RunnersTab({ api, me, ui }) {
   const [title, sub] = TITLES[page] || [];
   const Page = {
     start: StartPage, runs: RunHistoryPage, logs: LogsPage, rightsize: RightsizePage, resources: ResourcesPage,
-    performance: PerformancePage, usage: UsagePage, live: LivePage, labels: LabelsPage, sticky: StickyPage,
+    performance: PerformancePage, usage: UsagePage, tests: TestsPage, live: LivePage, labels: LabelsPage, sticky: StickyPage,
     repositories: ReposPage, billing: BillingPage, migrate: MigratePage,
   }[page];
   return h('div', { key: page + (s.job || ''), className: 'rn-fade' },
@@ -1701,6 +1708,56 @@ function UsagePage({ api, ui }) {
           rows.map((r) => h('tr', { key: r[dim] },
             td('rn-grow', dim === 'label' ? h('code', { className: 'text-[12px] text-zinc-200' }, r.label) : dim === 'repo' ? Tag(r.repo) : h('span', { className: 'text-zinc-200' }, r.workflow)),
             td('rn-n', num(r.jobs)), td('rn-n rn-dim rn-hide-sm', num(r.minutes)), td('rn-n', usd(r.cost_usd)), td('rn-n rn-dim', usd(r.hosted_usd))))),
+  );
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+//
+// Analytics › Tests: what the runner VMs' test reports say (GET
+// /v1/runners/tests/summary): the flakiest, most failing and slowest tests,
+// each with its last results, and a quarantine switch for admins.
+
+const TEST_DAYS = [[7, '7 days'], [14, '14 days'], [30, '30 days']];
+const ms = (n) => (n == null ? '—' : n >= 60_000 ? `${(n / 60_000).toFixed(1)} min` : n >= 1000 ? `${(n / 1000).toFixed(1)} s` : `${Math.round(n)} ms`);
+const CELL = { passed: 'var(--color-zinc-600)', failed: '#f87171', skipped: 'var(--color-zinc-800)' };
+/** A test's last results, oldest first: one square each, a flaky pass outlined. */
+const Strip = (history) => h('span', { className: 'rn-strip', 'aria-hidden': 'true' },
+  (history || []).map((c, i) => h('i', { key: i, title: `${c.status}${c.flaky ? ' (flaky)' : ''}`, style: { background: c.flaky ? 'transparent' : CELL[c.status] || CELL.skipped, boxShadow: c.flaky ? 'inset 0 0 0 1px #fbbf24' : undefined } })));
+const TESTS_CSS = `
+.rn-strip { display: inline-flex; gap: 2px; vertical-align: middle; }
+.rn-strip i { width: 5px; height: 12px; display: inline-block; }
+`;
+
+function TestsPage({ api, ui, canManage }) {
+  const [days, setDays] = useState(14);
+  const [tick, setTick] = useState(0);
+  const s = useGet(api, `/v1/runners/tests/summary?days=${days}`, [tick]);
+  if (unconfigured(s.err)) return h(NotSetUp, { ui });
+  if (s.err) return h(Failed, { err: s.err });
+  const head = h('div', { className: 'rn-row' },
+    h(ui.Segmented, { ariaLabel: 'Window', value: days, onChange: setDays, options: TEST_DAYS.map(([k, label]) => ({ key: k, label })) }));
+  if (!s.data) return h('div', { className: 'rn-page' }, head, h(Table, { heads: [['']] }, ui.SkelRows([{ w: 220 }, { w: 80 }, { w: 60, num: true }], 4)));
+  const d = s.data, k = d.kpis || {};
+  const quarantine = (t, on) => api.put(`/v1/runners/tests/cases/${t.id}/quarantine`, JSON.stringify({ quarantined: on }), { headers: { 'content-type': 'application/json' } }).then(() => setTick((x) => x + 1)).catch(() => {});
+  const name = (t) => h('span', { className: 'text-zinc-200', title: `${t.suite} › ${t.name}` }, t.name, h('span', { className: 'rn-dim' }, ` · ${t.suite}`));
+  const qBtn = (t) => canManage && h('button', { type: 'button', className: 'rn-chip', onClick: () => quarantine(t, !t.quarantined_at),
+    title: t.quarantined_at ? 'Count its failures again' : 'Stop counting its failures' }, t.quarantined_at ? 'Release' : 'Quarantine');
+  const list = (title, rows, extra) => h(React.Fragment, null,
+    h('div', { className: 'rn-h2' }, title),
+    rows.length === 0 ? h('div', { className: 'frame py-6' }, h(ui.EmptyState, { title: 'None in this window' }))
+      : h(Table, { heads: [['Test'], ['Repository', 'rn-hide-sm'], ['Last results', 'rn-hide-md'], [extra[0], 'text-right'], ['', 'text-right']] },
+          rows.map((t) => h('tr', { key: t.id },
+            td('rn-grow', name(t)), td('rn-hide-sm', Tag(short(t.repo))), td('rn-hide-md', Strip(t.history)),
+            td('rn-n', extra[1](t)), td('rn-n', qBtn(t))))));
+  return h('div', { className: 'rn-page' },
+    h('style', null, TESTS_CSS), head,
+    h('div', { className: 'rn-kpis' },
+      h(Kpi, { ui, k: 'Results', v: num(k.results || 0), s: `${num(k.tests || 0)} tests` }),
+      h(Kpi, { ui, k: 'Failed', v: num(k.failed || 0), s: k.results ? pct((k.failed || 0) / k.results) : null }),
+      h(Kpi, { ui, k: 'Flaky', v: num(k.flaky || 0), hi: (k.flaky || 0) > 0, s: `${num(k.quarantined || 0)} quarantined` })),
+    list('Flakiest', d.flakiest || [], ['Flake score', (t) => (t.score ?? 0).toFixed(2)]),
+    list('Failing', d.failing || [], ['Failures', (t) => `${num(t.window_fails || 0)} / ${num(t.window_runs || 0)}`]),
+    list('Slowest', d.slowest || [], ['p95', (t) => ms(t.p95_ms)]),
   );
 }
 

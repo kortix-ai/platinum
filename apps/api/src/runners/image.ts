@@ -14,6 +14,10 @@ import { K, cfgString, orgMayUsePool } from '../config';
 import { normalizePool } from '../hostPools';
 import { RUN_JOB, runnerTemplateName } from './images/recipe';
 import { IMAGES, type Label } from './labels';
+import { poolDenyCidrs } from './blocklist';
+
+/** The sandbox layer's cap on one deny_out list (api/network.ts MAX_LIST). */
+export const DENY_OUT_MAX = 64;
 
 /** The global template each x64 OS image runs from (images/recipe.ts names it; apps/api/scripts/runner-images.ts builds it). An image not here, or not built, cannot run. */
 export const RUNNER_TEMPLATES: Readonly<Record<string, string>> = Object.fromEntries(
@@ -47,7 +51,21 @@ export function sandboxSpec(templateId: string, l: Label, runnerName: string, re
     backup_interval_min: 0, auto_resume: false,
     ...(pool ? { pool, pool_fallback: 'any' as const } : {}),
     ...(volumes ? { volumes } : {}),
+    ...runnerNetwork(),
   };
+}
+
+/**
+ * The runner VM's egress policy: the mining pools' resolved addresses
+ * (blocklist.ts poolDenyCidrs) denied, everything else open, as the sandbox
+ * layer's per-sandbox deny_out applies it on the VM's TAP. Nothing resolved
+ * yet: no policy. At most DENY_OUT_MAX addresses (the sandbox layer's cap),
+ * the same ones every time; the guard still matches any pool address a
+ * producer reports (abuseResponse.ts onEgressSample).
+ */
+export function runnerNetwork(): { network?: { deny_out: string[] } } {
+  const deny = poolDenyCidrs().sort().slice(0, DENY_OUT_MAX);
+  return deny.length ? { network: { deny_out: deny } } : {};
 }
 
 /**
@@ -61,9 +79,17 @@ export function runnerPool(orgId: string): string | null {
   return pool && orgMayUsePool(orgId, pool) ? pool : null;
 }
 
-/** The managed process that runs the job, and what its stdin gets: the JIT config, then EOF. */
+/**
+ * The managed process that runs the job, and what its stdin gets: the JIT
+ * config, then the VM's agent settings one KEY=VALUE per line (run-job.sh
+ * writes PT_TESTS_URL and PT_TESTS_TOKEN to /opt/platinum/agent.env), then
+ * EOF. Credentials, so stdin: never argv or the process's env.
+ */
 export const runJobProcess = { cmd: [RUN_JOB] };
-export const jitStdin = (encodedJitConfig: string) => ({ data: encodedJitConfig + '\n', close: true });
+export function jitStdin(encodedJitConfig: string, agentEnv: Record<string, string> | null = null) {
+  const lines = Object.entries(agentEnv ?? {}).filter(([k, v]) => /^[A-Z][A-Z0-9_]*$/.test(k) && !/[\r\n]/.test(v)).map(([k, v]) => `${k}=${v}\n`);
+  return { data: encodedJitConfig + '\n' + lines.join(''), close: true };
+}
 
 /** The ready global template id per image key. */
 export async function readyRunnerTemplates(): Promise<Map<string, string>> {

@@ -93,6 +93,9 @@ import { bindLease, dropLease, leaseFor, settleSticky, type Lease } from './stic
 import { stickyVolumes } from './stickyVolumes';
 import { held, holdUntil } from './debugShell';
 import { SAFETY_POLL_MS, resetSafetyPoll, safetyPoll } from './poll';
+import { grantSpawns, spawnRoom } from './abuseResponse';
+import { agentEnvFor } from './tests/service';
+import { isOrgSuspended } from '../orgSuspension';
 
 /** How often a pass covers every org. */
 export const PASS_MS = 10_000;
@@ -375,11 +378,15 @@ async function spawn(row: Vm, l: Label, templateId: string, repo: Repo): Promise
     step = 'start';
     attempts = 1;
     stillLeader();
+    // Test analytics: an upload token for this VM, sent after the JIT config
+    // (run-job.sh writes it to /opt/platinum/agent.env). None when the org has
+    // collection off or the deployment hands out none; never fails the spawn.
+    const agentEnv = await agentEnvFor({ orgId: vm.orgId, repo: vm.repo, sandboxId: id, runnerName: vm.runnerName });
     // Not retried: a second start is a second runner process.
     const proc = await sbx(vm.orgId, 'POST', `/${id}/processes`, runJobProcess);
     const handle = proc.body?.handle;
     if (proc.status >= 400 || typeof handle !== 'string') throw new Error(`starting ${RUN_JOB} answered ${answerOf(proc)}`);
-    const fed = await sbx(vm.orgId, 'POST', `/${id}/processes/${encodeURIComponent(handle)}/stdin`, jitStdin(jit.encoded_jit_config));
+    const fed = await sbx(vm.orgId, 'POST', `/${id}/processes/${encodeURIComponent(handle)}/stdin`, jitStdin(jit.encoded_jit_config, agentEnv));
     if (fed.status >= 400) throw new Error(`writing the JIT config to ${RUN_JOB} answered ${answerOf(fed)}`);
     // Bound to a job already (one fast enough to beat this write): it stays busy.
     await db.update(runnerVms).set({ readyAt: new Date() }).where(eq(runnerVms.sandboxId, id));
@@ -649,6 +656,8 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
 
   // 5. demand
   if (!leading()) return;
+  // A suspended org starts nothing (the guard stops what it runs: abuse.ts).
+  if (await isOrgSuspended(orgId)) return;
   const limits = orgSpecLimits(orgId);
   const refused = new Map<string, string>();
   const demand: Demand[] = [];
@@ -661,7 +670,11 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
     demand.push({ pool: k, label: p.label, queued: p.n, unbound: unbound.get(k)?.length ?? 0, oldestQueuedAt: p.oldest });
   }
   await recordRefusals(orgId, enabled.map((r) => r.fullName), refused, now);
-  const plan = planSpawns(demand, rows.length - gone, MAX_SPAWNING - spawning.size, orgMaxRunners(orgId, ORG_MAX_RUNNERS));
+  // Room: this process's spawn cap, and the spawn rate limits (abuseResponse.ts:
+  // per minute for a restricted org, and for the region), which count what starts.
+  const room = Math.min(MAX_SPAWNING - spawning.size, spawnRoom(orgId));
+  const plan = planSpawns(demand, rows.length - gone, room, orgMaxRunners(orgId, ORG_MAX_RUNNERS));
+  grantSpawns(orgId, plan.reduce((n, p) => n + p.n, 0));
   const decidedAt = new Date(now);
   for (const p of plan) {
     const l = parseLabel(p.label)!;

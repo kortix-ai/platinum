@@ -25,6 +25,28 @@ JITCONFIG=
 read -r JITCONFIG || true
 [ -n "$JITCONFIG" ] || { echo "run-job: no JIT config on stdin" >&2; exit 2; }
 
+# After the JIT config, the controller may send the VM's agent settings, one
+# KEY=VALUE per line until EOF: today the test analytics upload URL and token
+# (PT_TESTS_URL, PT_TESTS_TOKEN), which the post-job hook's upload.sh reads
+# from /opt/platinum/agent.env. Only those keys are kept; a credential, so
+# never argv, and the file is root's and the runner's group's only.
+AGENT_ENV="$ROOT/opt/platinum/agent.env"
+agent_env=
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    PT_TESTS_URL=*|PT_TESTS_TOKEN=*) agent_env="$agent_env$line"$'\n' ;;
+  esac
+done
+if [ -n "$agent_env" ]; then
+  if mkdir -p "$(dirname "$AGENT_ENV")" && (umask 027 && printf '%s' "$agent_env" > "$AGENT_ENV.new") && mv -f "$AGENT_ENV.new" "$AGENT_ENV"; then
+    if [ -z "$ROOT" ]; then chown root:runner "$AGENT_ENV" 2>/dev/null || true; fi
+    chmod 0640 "$AGENT_ENV" 2>/dev/null || true
+  else
+    echo "run-job: warn: $AGENT_ENV not written; test reports are not uploaded" >&2
+  fi
+fi
+unset agent_env line
+
 cd "$ROOT/home/runner/actions-runner"
 
 # The host's actions/cache service (apps/runner-cache), on the sandbox bridge

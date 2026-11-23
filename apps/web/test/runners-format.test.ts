@@ -23,6 +23,9 @@ test('the rail footer counts jobs, not machines; hidden tabs stay hidden; months
     ['Nothing running', '1 job running', '3 jobs running · 1 queued', '2 jobs queued']);
   assert.deepEqual(['tests', 'cache', 'sticky', 'live'].map((k) => tabShown(k, { sticky: false })), [false, false, false, true]);
   assert.equal(tabShown('sticky', { sticky: true }), true);
+  // Tests once collection is on with a result recorded (fetchSetup's setup.tests); the cache only when reported.
+  assert.equal(tabShown('tests', { tests: true }), true);
+  assert.equal(tabShown('cache', { tests: true, sticky: true }), false);
   assert.deepEqual(lastPeriods(3, Date.UTC(2026, 0, 15)), ['2026-01', '2025-12', '2025-11']);
 });
 
