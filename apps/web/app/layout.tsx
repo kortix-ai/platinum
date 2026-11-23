@@ -32,8 +32,11 @@ export const metadata: Metadata = {
   // search engines they were copies of "/", and a shared link to any page without its own openGraph previewed
   // as the home page. Each page names itself (alternates.canonical); test/seo-metadata.test.ts holds it.
   icons: {
+    // The tab icon is the square mark. It follows the browser's theme: paper on a dark tab bar, ink on a light one
+    // (a fixed white square vanished on light tabs). app/favicon.ico is the same mark on an ink tile for the
+    // browsers and tools that only ask for /favicon.ico.
     icon:
-      "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='5' y='5' width='14' height='14' fill='%23fafafb'/%3E%3C/svg%3E",
+      "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Erect%7Bfill:%230a0a0a%7D@media (prefers-color-scheme:dark)%7Brect%7Bfill:%23fafafb%7D%7D%3C/style%3E%3Crect x='5' y='5' width='14' height='14'/%3E%3C/svg%3E",
     apple:
       "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%230a0a0a'/%3E%3Crect x='5' y='5' width='14' height='14' fill='%23fafafb'/%3E%3C/svg%3E",
   },
