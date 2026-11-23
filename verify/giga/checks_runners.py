@@ -288,7 +288,7 @@ def runners_dashboard_reads(ctx):
     ctx.metric("rightsize_groups", len(rs["groups"]))
 
 
-RUNNER_TEMPLATE = re.compile(r"^platinum-runner-2404-(\d+\.\d+\.\d+)-[0-9.]+-[0-9a-f]{8}$")
+RUNNER_TEMPLATE = re.compile(r"^platinum-runner-2404-(?:[a-z]+-)?(\d+\.\d+\.\d+)-[0-9.]+-[0-9a-f]{8}$")
 
 RUNNER_SPEC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runner_image_2404.json")
 BUILD_WAIT_S = 2400
@@ -362,6 +362,53 @@ def runners_image_boots(ctx):
     if rc != 2 or "no JIT config" not in out:
         raise Fail(f"run-job.sh without a JIT config exited {rc}: {out[:200]!r}, want 2 and a refusal")
     ctx.metric("runner_version", version)
+
+
+# What the image carries around the runner (recipe.ts BUILDX_SHIM, WAIT_WARM_IMAGES, the bundle).
+RUNNER_DLL_PROBE = (
+    "cd /home/runner/actions-runner/bin && python3 -c \""
+    "import sys; b=open('Runner.Worker.dll','rb').read(); l=open('Runner.Listener.dll','rb').read(); "
+    "u=lambda s: s.encode('utf-16-le'); "
+    "sys.exit(0 if u('CUSTOM_ACTIONS_RESULTS_URL') in b and u('ACTIONS_RUNNER_INPUT_') in l else 1)\""
+)
+
+
+@check("runners.image_wiring", "template", cost="heavy", needs=("fleet",))
+def runners_image_wiring(ctx):
+    """What the runner image sets up around the runner (apps/api/src/runners/images): the runner build
+    honours a custom results URL (so run-job.sh can point actions/cache at the host's runner cache) and
+    reads its JIT config from ACTIONS_RUNNER_INPUT_JITCONFIG; the docker-buildx shim is the runner's and
+    passes through to the real buildx; wait-warm-images answers at once with nothing loading; the TCP
+    settings, the loopback receive-buffer program and the sticky-disk and archive scripts are in place,
+    and the loopback program attaches and checks out as root. Never registers with GitHub."""
+    name = _runner_template(ctx)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, _, _ = ctx.exec(sid, "cat /opt/ci/image.json")
+    try:
+        img = json.loads(out)
+    except ValueError:
+        raise Fail(f"/opt/ci/image.json is not JSON: {out[:200]!r}")
+    flavor = img.get("runnerFlavor")
+    if flavor is None:
+        ctx.note(f"{name} predates the image wiring (no runnerFlavor in image.json): nothing to check")
+        ctx.metric("runner_image_wiring", False)
+        return
+    if flavor == "falcondev":
+        _, rc, _ = ctx.exec(sid, RUNNER_DLL_PROBE, check_rc=False)
+        if rc != 0:
+            raise Fail(f"{name}: the runner build lacks CUSTOM_ACTIONS_RESULTS_URL or ACTIONS_RUNNER_INPUT_ handling")
+    ctx.exec(sid, "test -x /home/runner/.docker/cli-plugins/docker-buildx && test \"$(stat -c %U /home/runner/.docker/cli-plugins/docker-buildx)\" = runner "
+                  "&& sudo -u runner -H docker buildx version && test -x /opt/ci/bin/wait-warm-images "
+                  "&& test -f /opt/ci/run-job.sticky.sh && test -f /opt/ci/run-job.archive.sh "
+                  "&& grep -q 'tcp_congestion_control = cubic' /etc/sysctl.d/60-ci-net.conf", timeout_ms=60000)
+    out, _, _ = ctx.exec(sid, "sudo -u runner -H /opt/ci/bin/wait-warm-images 5")
+    if "no warm template images loading" not in out:
+        raise Fail(f"wait-warm-images with nothing loading said {out[:160]!r}")
+    out, rc, _ = ctx.exec(sid, "python3 /opt/ci/loopback-rcvbuf.py 262144 && python3 /opt/ci/loopback-rcvbuf.py --check 262144 2>&1", check_rc=False)
+    if rc != 0:
+        raise Fail(f"loopback-rcvbuf did not attach or check out: {out[-300:]!r}")
+    ctx.metric("runner_image_wiring", True)
+    ctx.metric("runner_flavor", flavor)
 
 
 @check("runners.cache_binding_confined", "meta", kind="correctness", cost="light")
