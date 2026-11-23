@@ -46,7 +46,7 @@ const n = (v: string | number | null) => (v == null ? null : Number(v));
 async function withUpdates(rows: readonly Row[]): Promise<Incident[]> {
   if (!rows.length) return [];
   const ups = await sql<Array<{ id: string; incident_id: string; t: string; status: IncidentStatus; body: string }>>`
-    SELECT id, incident_id, t, status, body FROM runner_incident_updates WHERE incident_id IN ${sql(rows.map(r => r.id))} ORDER BY t DESC, id DESC`;
+    SELECT id, incident_id, t, status, body FROM runner_incident_updates WHERE incident_id = ANY(${rows.map(r => r.id)}::bigint[]) ORDER BY t DESC, id DESC`;
   return rows.map(r => ({
     id: Number(r.id), title: r.title, status: r.status, impact: r.impact, components: r.components,
     startedAt: Number(r.started_at), resolvedAt: n(r.resolved_at), updatedAt: Number(r.updated_at),
@@ -80,7 +80,7 @@ export async function openIncident(input: Record<string, unknown>, author: strin
   const id = await sql.begin(async (tx: any) => {
     const [r] = await tx`
       INSERT INTO runner_incidents (title, status, impact, components, created_by, started_at, updated_at)
-      VALUES (${title}, ${status}, ${impact}, ${tx.json(components)}, ${author}, ${now}, ${now}) RETURNING id`;
+      VALUES (${title}, ${status}, ${impact}, ${JSON.stringify(components)}::jsonb, ${author}, ${now}, ${now}) RETURNING id`;
     await tx`INSERT INTO runner_incident_updates (incident_id, t, status, body, author) VALUES (${r.id}, ${now}, ${status}, ${body}, ${author})`;
     return Number(r.id);
   });
@@ -105,7 +105,7 @@ export async function updateIncident(id: number, input: Record<string, unknown>,
   const components = input.components === undefined ? cur.components : parseComponents(input.components);
   const resolvedAt = status === 'resolved' ? (cur.resolvedAt ?? now) : null;
   await sql.begin(async (tx: any) => {
-    await tx`UPDATE runner_incidents SET title = ${title}, status = ${status}, impact = ${impact}, components = ${tx.json(components)},
+    await tx`UPDATE runner_incidents SET title = ${title}, status = ${status}, impact = ${impact}, components = ${JSON.stringify(components)}::jsonb,
              resolved_at = ${resolvedAt}, updated_at = ${now} WHERE id = ${id}`;
     if (body) await tx`INSERT INTO runner_incident_updates (incident_id, t, status, body, author) VALUES (${id}, ${now}, ${status}, ${body}, ${author})`;
   });

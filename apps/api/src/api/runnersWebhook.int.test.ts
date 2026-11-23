@@ -268,3 +268,38 @@ dbTest('switched off: no new job is admitted or woken, one already recorded stil
   expect((await deliver('workflow_job', job(33, 'queued'))).body).toMatchObject({ ok: true, job: 33, status: 'queued' });
   expect(woken.map((w) => w.jobId)).toEqual([33]);
 });
+
+dbTest('by GitHub id first; a name is a fallback only for a row with no id, never for one holding another repository\'s id', async () => {
+  await configure(SECRET);
+  await seed();
+  // A different repository (id 999) at the name a row with id 11 has: not that row.
+  expect((await deliver('workflow_job', job(40, 'queued', { repo: 'api', repoId: 999 }))).body).toEqual({ ok: true, ignored: 'repository not enabled' });
+  expect(await jobRow(40)).toBeUndefined();
+  // The same id under a new name (a rename not heard of yet): the row by id.
+  expect((await deliver('workflow_job', job(41, 'queued', { repo: 'api-renamed', repoId: 11 }))).body).toMatchObject({ job: 41, status: 'queued' });
+  expect((await jobRow(41)).repo).toBe('acme/api');
+  // A row from before ids were known: found by name, and it learns the id.
+  await pg`UPDATE runner_repos SET repo_id = NULL WHERE org_id = ${org} AND full_name = 'acme/web'`;
+  expect((await deliver('workflow_job', job(42, 'queued', { repo: 'web', repoId: 512 }))).body).toMatchObject({ job: 42 });
+  expect(Number((await pg`SELECT repo_id FROM runner_repos WHERE org_id = ${org} AND full_name = 'acme/web'`)[0].repo_id)).toBe(512);
+});
+
+dbTest('a completed job expires its runner\'s test upload token and links its early uploads', async () => {
+  await configure(SECRET);
+  await seed();
+  const now = Date.now();
+  const expiry = async () => Number((await pg`SELECT expires_at FROM runner_test_tokens WHERE org_id = ${org}`)[0].expires_at);
+  await pg`INSERT INTO runner_test_tokens (token_hash, org_id, repo, sandbox_id, runner_name, created_at, expires_at)
+           VALUES (${`h-${now}`}, ${org}, 'acme/api', 'sbx-w', 'runner-w', ${now}, ${now + 86_400_000})`;
+  await pg`INSERT INTO runner_test_uploads (org_id, repo, runner_name, format, sha256, bytes, created_at)
+           VALUES (${org}, 'acme/api', 'runner-w', 'junit', 'x', 1, ${now})`;
+  await deliver('workflow_job', job(43, 'in_progress', { runner: 'runner-w' }));
+  expect(await expiry()).toBe(now + 86_400_000);
+  await deliver('workflow_job', job(43, 'completed', { runner: 'runner-w' }));
+  // Done after the delivery's answer: wait for it.
+  for (let i = 0; i < 50 && await expiry() > now + 3_600_000; i++) await Bun.sleep(20);
+  expect(await expiry()).toBeLessThan(now + 3_600_000);
+  expect(Number((await pg`SELECT job_id FROM runner_test_uploads WHERE org_id = ${org}`)[0].job_id)).toBe(43);
+  await pg`DELETE FROM runner_test_uploads WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_test_tokens WHERE org_id = ${org}`;
+});
