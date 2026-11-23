@@ -17,7 +17,7 @@ import { _resetOrgSuspensionCache } from '../orgSuspension';
 import type { GhFn } from './github';
 import { egressHits, hostListed, parseBlocklist, poolDenyCidrs, resetBlocklist, resolvePools, setResolver } from './blocklist';
 import {
-  grantSpawns, notify, onEgressSample, respond, restrictedOrg, resetAbuseResponse, setAbuseGitHub, setNotifier, spawnRoom,
+  flagOnce, grantSpawns, notify, onEgressSample, respond, restrictedOrg, resetAbuseResponse, setAbuseGitHub, setNotifier, spawnRoom, stopRunnerJob,
   stopSuspendedOrgs, type Notice,
 } from './abuseResponse';
 
@@ -28,11 +28,13 @@ let free = '', paying = '';
 let prevOverrides: unknown = {};
 const notices: Notice[] = [];
 const cancelled: string[] = [];
+const cancelPaths: string[] = [];
 let jobSeq = 70_000;
 
 const fakeGh = (_inst: number): GhFn => (async (method: string, path: string) => {
-  const m = /^\/repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)\/cancel$/.exec(path);
+  const m = /^\/(?:repos\/[^/]+\/[^/]+|repositories\/\d+)\/actions\/runs\/(\d+)\/cancel$/.exec(path);
   if (method === 'POST' && m) {
+    cancelPaths.push(path);
     if (m[1] === '409') throw new GitHubError(409, 'GitHub 409: Cannot cancel a workflow run that is completed.');
     cancelled.push(m[1]!);
     return {};
@@ -234,4 +236,22 @@ dbTest('the default notifier: an email per operator address through the mailer, 
   ]);
   const hook = sent.find((s) => s.url === 'https://hooks.example.test/abuse')!;
   expect(hook.body).toMatchObject({ text: `[runners abuse] cpu abuse: job stopped, org suspended (org ${free})`, orgId: free, kind: 'cpu' });
+});
+
+dbTest('a renamed repository\'s run is cancelled through its row by GitHub\'s id, and a flag records the id', async () => {
+  await pg`INSERT INTO runner_repos (org_id, full_name, repo_id, installation_id, enabled) VALUES (${free}, 'acme/svc', 4242, ${INST}, true)`;
+  try {
+    const job = ++jobSeq, runId = ++jobSeq, sbx = `sbx_abuse_rid_${job}`;
+    await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, repo_id, name, label, status, created_at, started_at)
+             VALUES (${free}, ${job}, ${runId}, 'acme/svc-old', 4242, 'build', ${LABEL}, 'in_progress', now(), now())`;
+    await pg`INSERT INTO runner_vms (sandbox_id, org_id, repo, repo_id, label, runner_name, state, job_id)
+             VALUES (${sbx}, ${free}, 'acme/svc-old', 4242, ${LABEL}, ${`r-${job}`}, 'busy', ${job})`;
+    cancelPaths.length = 0;
+    expect(await stopRunnerJob(sbx, 'test')).toEqual({ stopped: true, runId });
+    expect(cancelPaths).toEqual([`/repositories/4242/actions/runs/${runId}/cancel`]);
+    expect(await flagOnce({ sandbox_id: sbx, org_id: free, repo: 'acme/svc-old', repo_id: 4242, label: LABEL, job_id: job }, 'cpu', 'x')).toBe(true);
+    expect((await pg`SELECT repo_id FROM runner_abuse_flags WHERE sandbox_id = ${sbx}`)[0].repo_id).toBe('4242');
+  } finally {
+    await pg`DELETE FROM runner_repos WHERE org_id = ${free} AND full_name = 'acme/svc'`;
+  }
 });

@@ -307,3 +307,22 @@ dbTest('a completed job expires its runner\'s test upload token and links its ea
   await pg`DELETE FROM runner_test_uploads WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_test_tokens WHERE org_id = ${org}`;
 });
+
+dbTest('jobs and runs record GitHub\'s repository id, from the row or the delivery; a row without one learns it unless another row has it', async () => {
+  await configure(SECRET);
+  await seed();
+  await deliver('workflow_job', job(31, 'queued'));
+  await deliver('workflow_run', run(531, 'in_progress'));
+  expect((await pg`SELECT repo_id FROM runner_jobs WHERE org_id = ${org} AND id = 31`)[0].repo_id).toBe('11');
+  expect((await pg`SELECT repo_id FROM runner_runs WHERE org_id = ${org} AND id = 531`)[0].repo_id).toBe('11');
+  // A row from before ids: matched by name, it learns the id with the job...
+  await pg`UPDATE runner_repos SET repo_id = NULL WHERE org_id = ${org} AND full_name = 'acme/web'`;
+  await deliver('workflow_job', job(32, 'queued', { repo: 'web', repoId: 12 }));
+  expect((await pg`SELECT repo_id FROM runner_repos WHERE org_id = ${org} AND full_name = 'acme/web'`)[0].repo_id).toBe('12');
+  expect((await pg`SELECT repo_id FROM runner_jobs WHERE org_id = ${org} AND id = 32`)[0].repo_id).toBe('12');
+  // ...but never one another row of the org already has (one row per repository).
+  await pg`UPDATE runner_repos SET repo_id = NULL WHERE org_id = ${org} AND full_name = 'acme/web'`;
+  await pg`UPDATE runner_jobs SET repo = 'acme/web' WHERE org_id = ${org} AND id = 31`;
+  await deliver('workflow_job', job(31, 'in_progress', { repo: 'web', repoId: 11 }));
+  expect((await pg`SELECT repo_id FROM runner_repos WHERE org_id = ${org} AND full_name = 'acme/web'`)[0].repo_id).toBeNull();
+});

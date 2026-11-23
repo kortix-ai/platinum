@@ -683,3 +683,53 @@ dbTest('a runner VM is created with the mining pools\' resolved addresses denied
     setResolver(async () => []);
   }
 }, 30_000);
+
+// ── a repository is its GitHub id ──────────────────────────────────────────
+
+/** A queued job as recorded under `repo` with GitHub's repository id `repoId`. */
+async function queueAs(repo: string, repoId: number | null): Promise<number> {
+  const id = ++jobId;
+  await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, repo_id, name, label, status, created_at, seen_at, seen_via)
+           VALUES (${org}, ${id}, 500, ${repo}, ${repoId}, 'test', ${LABEL}, 'queued', now(), now(), 'webhook')`;
+  return id;
+}
+
+dbTest('a job recorded under a name its repository no longer has is served by the repository\'s row, by id: one VM, under the current name', async () => {
+  await queueAs('acme/api-old', 11);
+  await pass();
+  const vs = await vms();
+  expect(vs.length).toBe(1);
+  expect(vs[0]).toMatchObject({ repo: 'acme/api', repo_id: '11', state: 'idle' });
+  await pass();
+  expect((await vms()).length).toBe(1);                       // covered: no second spawn
+}, 30_000);
+
+dbTest('a job of another repository that had the name (another id) is not the new holder\'s demand', async () => {
+  await queueAs('acme/api', 99);
+  await pass();
+  expect((await vms()).length).toBe(0);
+  // Without an id on either side the name still decides (rows from before ids).
+  await queueAs('acme/web', null);
+  await pass();
+  expect((await vms()).map((v) => [v.repo, v.repo_id])).toEqual([['acme/web', '12']]);
+}, 30_000);
+
+dbTest('an idle VM recorded under an old name keeps its repository by id: not reaped as "repository disabled"', async () => {
+  await queueAs('acme/api', 11);
+  await pass();
+  const [vm] = await vms();
+  expect(vm).toMatchObject({ state: 'idle', repo_id: '11' });
+  await pg`UPDATE runner_vms SET repo = 'acme/api-old' WHERE sandbox_id = ${vm.sandbox_id}`;
+  await pass();
+  const after = await vms();
+  expect(after.length).toBe(1);
+  expect(after[0]).toMatchObject({ sandbox_id: vm.sandbox_id, state: 'idle' });
+}, 30_000);
+
+dbTest('a spawn failure and a label refusal record the repository id', async () => {
+  await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, repo_id, name, label, status, created_at)
+           VALUES (${org}, ${++jobId}, 501, 'acme/web', 12, 'old image', 'platinum-2vcpu-ubuntu-2204', 'queued', now())`;
+  await pass();
+  const f = await pg`SELECT repo, repo_id, job_id FROM runner_spawn_failures WHERE org_id = ${org}`;
+  expect(f.map((r) => [r.repo, r.repo_id])).toEqual([['acme/web', '12']]);
+}, 30_000);

@@ -12,6 +12,7 @@ import { db } from '../db/client';
 import { GitHubError } from '../github/client';
 import type { GhFn } from './github';
 import { BATCH, TEST_TARGETS, backfillRepoIds, resetRepoIdBackfill, setBackfillPause } from './repoIdBackfill';
+import { ensureRepoIdIndex } from './repoIdFill';
 import { fillRepoRowIds, resetRepoIdFill, setFillPause } from './repoIdFill';
 import { ensureRun, refreshStaleRuns, resetRunBackfill } from './runs';
 import { carryRenames } from './service';
@@ -137,13 +138,24 @@ dbTest('history takes the id of its name\'s row, in batches; a row older than th
 });
 
 dbTest('a test seen under its old and new names, both unfilled, is not filled twice into one (repository id, test)', async () => {
-  await pg`INSERT INTO runner_repos (org_id, full_name, repo_id, enabled, added_at) VALUES
-    (${org}, 'acme/a', 900, true, now() - interval '2 days'), (${org}, 'acme/b', 900, false, now() - interval '2 days')`;
-  await upload('acme/a', ['same'], Date.now());
-  await upload('acme/b', ['same'], Date.now());
-  await backfillRepoIds(TEST_TARGETS);
-  const ids = (await pg`SELECT repo_id FROM runner_test_cases WHERE org_id = ${org} ORDER BY id`).map((r) => r.repo_id);
-  expect(ids.filter((x) => x !== null).length).toBeLessThanOrEqual(1);
+  // Two rows of one id: only a database whose one-row-per-id index migration
+  // 0204 had to skip (repoIdFill.ts ensureRepoIdIndex) can hold them.
+  await pg`DROP INDEX runner_repos_org_repo_id_key`;
+  try {
+    await pg`INSERT INTO runner_repos (org_id, full_name, repo_id, enabled, added_at) VALUES
+      (${org}, 'acme/a', 900, true, now() - interval '2 days'), (${org}, 'acme/b', 900, false, now() - interval '2 days')`;
+    expect(await ensureRepoIdIndex()).toBe('duplicates');
+    await upload('acme/a', ['same'], Date.now());
+    await upload('acme/b', ['same'], Date.now());
+    await backfillRepoIds(TEST_TARGETS);
+    const ids = (await pg`SELECT repo_id FROM runner_test_cases WHERE org_id = ${org} ORDER BY id`).map((r) => r.repo_id);
+    expect(ids.filter((x) => x !== null).length).toBeLessThanOrEqual(1);
+  } finally {
+    await pg`DELETE FROM runner_repos WHERE org_id = ${org} AND full_name = 'acme/b'`;
+    // Merged: the leader builds the index now.
+    expect(await ensureRepoIdIndex()).toBe('built');
+    expect(await ensureRepoIdIndex()).toBe('present');
+  }
 });
 
 // ── renames carry test history ─────────────────────────────────────────────

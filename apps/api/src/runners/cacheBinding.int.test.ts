@@ -124,6 +124,17 @@ describe('runner cache binding', () => {
     });
   });
 
+  dbTest('the job\'s repository by GitHub\'s id: a job recorded under an old name keeps its cache; one of another repository that had the name gets no binding', async () => {
+    const vm = await runnerVm({ repo: 'acme/api' });
+    await job(ORG, 5010, 6010, vm.runnerName, 'acme/web-before-rename');
+    await pg!`UPDATE runner_jobs SET repo_id = 12 WHERE org_id = ${ORG} AND id = 5010`;
+    expect((await ask(vm.ip)).body.binding).toMatchObject({ repoId: 12, defaultBranch: 'trunk', jobId: 5010 });
+    const vm2 = await runnerVm({ repo: 'acme/api' });
+    await job(ORG, 5011, 6011, vm2.runnerName, 'acme/api');
+    await pg!`UPDATE runner_jobs SET repo_id = 99 WHERE org_id = ${ORG} AND id = 5011`;
+    expect((await ask(vm2.ip)).status).toBe(404);
+  });
+
   dbTest('tenancy is the VM\'s org: the same repository in another org answers with that org', async () => {
     const vm = await runnerVm({ org: ORG2, jobId: 5004 });
     await job(ORG2, 5004, 6004, vm.runnerName);
