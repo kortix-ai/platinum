@@ -104,13 +104,17 @@ func (v *Volume) snapshotOpt(name, kind string, at []byte, replace bool) (*wire2
 			return nil, fail(wire2.EEXIST, "snapshot %s exists", name)
 		}
 		m := snapMeta{Ns: now, Kind: kind}
-		if at == nil {
-			m.Files, m.Bytes = leInt(must(tx.SnapGet(v.k.stat("files")))), leInt(must(tx.SnapGet(v.k.stat("bytes"))))
+		counters := func() (int64, int64) {
+			return leInt(must(tx.SnapGet(v.k.stat("files")))), leInt(must(tx.SnapGet(v.k.stat("bytes"))))
 		}
-		files, nbytes = m.Files, m.Bytes
-		meta, _ := json.Marshal(m)
-		tx.Set(v.k.snapMeta(name), meta)
+		put := func() {
+			files, nbytes = m.Files, m.Bytes
+			meta, _ := json.Marshal(m)
+			tx.Set(v.k.snapMeta(name), meta)
+		}
 		if at == nil {
+			m.Files, m.Bytes = counters()
+			put()
 			tx.SetVersionstampedValue(v.k.snap(name), make([]byte, stampLen), 0)
 			// FDB: the head moves with it (PostgreSQL drops this write)
 			tx.SetVersionstampedValue(v.k.head(), make([]byte, stampLen), 0)
@@ -124,6 +128,8 @@ func (v *Volume) snapshotOpt(name, kind string, at []byte, replace bool) (*wire2
 		if err := (&txc{v: v, k: v.k, tx: tx, req: &wire2.Req{}, at: at}).checkHistFloor(); err != nil {
 			return nil, err
 		}
+		m.Files, m.Bytes = countersAt(tx, v.k, at, head, counters)
+		put()
 		tx.Set(v.k.snap(name), at)
 		return at, nil
 	})
@@ -136,6 +142,25 @@ func (v *Volume) snapshotOpt(name, kind string, at []byte, replace bool) (*wire2
 		v.stableAt(stamp)
 	}
 	return &wire2.RespL{Resp: wire2.Resp{Stamp: stampHex(stamp)}, Snaps: []wire2.Snap{{Name: name, Stamp: stampHex(stamp), Ns: now, Kind: kind, Files: files, Bytes: nbytes}}}, n
+}
+
+// countersAt: the volume's statfs counters (files, bytes) as of at, for a
+// snapshot named at a point (a checkpoint of the head it just read, a tag or
+// a fork of an earlier commit). The counters are kept for now only, so they
+// are the answer when nothing changed after at (the newest log entry is at
+// or below it; with no log kept, at is the head); otherwise those another
+// snapshot of the same stamp recorded; otherwise none (0, 0).
+func countersAt(tx Tx, k *keys, at, head []byte, now func() (int64, int64)) (int64, int64) {
+	if ch := lastChange(tx, k); (ch != nil && bytes.Compare(ch, at) <= 0) || (ch == nil && bytes.Equal(at, head)) {
+		return now()
+	}
+	st := stampHex(at)
+	for _, s := range readSnaps(tx, k) {
+		if s.Stamp == st && (s.Files != 0 || s.Bytes != 0) {
+			return s.Files, s.Bytes
+		}
+	}
+	return 0, 0
 }
 
 func (v *Volume) unsnapshot(name string) (*wire2.RespL, int) {
