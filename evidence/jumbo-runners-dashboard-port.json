@@ -1,7 +1,7 @@
 {
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-dashboard-port",
-  "pr": 3707,
+  "pr": 0,
   "commit": "ab3f717ae38acf23009cbb30b96dd5c955459297",
   "claim": "Runners gets the CI runners' rail and pages (13 pages behind 8 rail items), Rightsize from 30 s host samples, monthly usage, and a queue p50 that stays empty until a runner picks a job up.",
   "metrics": [
@@ -117,6 +117,6 @@
   ],
   "rollback": "git revert of the PR; migration 0202 only adds runner_metric_points, which the reverted code never reads, so it can stay",
   "links": [
-    "https://github.com/kortix-ai/platinum/pull/3707"
+    "apps/web/app/dashboard/RunnersTab.tsx"
   ]
 }
