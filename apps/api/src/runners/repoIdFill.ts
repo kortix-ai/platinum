@@ -109,7 +109,7 @@ export async function fillRepoRowIds(opts: { signal?: AbortSignal; now?: number;
 export const REPO_ID_INDEX = 'runner_repos_org_repo_id_key';
 
 /**
- * Build REPO_ID_INDEX when migration 0204 could not (rows sharing an id then)
+ * Build REPO_ID_INDEX when apps/api/migrations/2026-11-23-runner-repo-id-indexes.sql could not (rows sharing an id then)
  * and the rows now allow it: concurrently, so runner_repos keeps taking
  * writes. One a failed build left invalid is dropped and built again.
  * Returns what it found or did.

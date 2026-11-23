@@ -139,7 +139,7 @@ dbTest('history takes the id of its name\'s row, in batches; a row older than th
 
 dbTest('a test seen under its old and new names, both unfilled, is not filled twice into one (repository id, test)', async () => {
   // Two rows of one id: only a database whose one-row-per-id index migration
-  // 0204 had to skip (repoIdFill.ts ensureRepoIdIndex) can hold them.
+  // 2026-11-23-runner-repo-id-indexes.sql had to skip (repoIdFill.ts ensureRepoIdIndex) can hold them.
   await pg`DROP INDEX runner_repos_org_repo_id_key`;
   try {
     await pg`INSERT INTO runner_repos (org_id, full_name, repo_id, enabled, added_at) VALUES

@@ -35,17 +35,6 @@ UPDATE "runner_sticky_disks" d SET "repo_id" = c."repo_id" FROM (
   FROM "runner_sticky_disks" x JOIN "runner_repos" r ON r."org_id" = x."org_id" AND r."full_name" = x."repo"
   WHERE x."repo_id" IS NULL AND r."repo_id" IS NOT NULL AND r."added_at" <= x."created_at"
   ORDER BY x."org_id", r."repo_id", x."key", x."last_used_at" DESC
-) c WHERE d."id" = c."id";--> statement-breakpoint
-CREATE UNIQUE INDEX "runner_sticky_disks_org_repo_id_key_idx" ON "runner_sticky_disks" USING btree ("org_id","repo_id","key") WHERE repo_id IS NOT NULL;--> statement-breakpoint
--- One runner_repos row per repository id per org. A rename merges rows by id
--- (service.ts carryRenames), so duplicates should not exist; if some do, the
--- index is skipped here rather than failing the migration, and the region
--- leader builds it once they are merged (repoIdFill.ts ensureRepoIdIndex).
-DO $$
-BEGIN
-  IF EXISTS (SELECT 1 FROM "runner_repos" WHERE "repo_id" IS NOT NULL GROUP BY "org_id", "repo_id" HAVING count(*) > 1) THEN
-    RAISE NOTICE 'runner_repos has rows sharing a repository id; runner_repos_org_repo_id_key is left for the leader to build';
-  ELSE
-    CREATE UNIQUE INDEX IF NOT EXISTS "runner_repos_org_repo_id_key" ON "runner_repos" USING btree ("org_id","repo_id") WHERE repo_id IS NOT NULL;
-  END IF;
-END $$;
+) c WHERE d."id" = c."id";
+-- The two unique indexes on repo_id are built CONCURRENTLY by
+-- apps/api/migrations/2026-11-23-runner-repo-id-indexes.sql, after this.

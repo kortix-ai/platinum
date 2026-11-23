@@ -67,7 +67,7 @@ export const runnerRepos = pgTable('runner_repos', {
   }).onDelete('set null'),
   installation: index('runner_repos_installation_idx').on(t.installationId),
   // One row per GitHub repository per org. Partial: rows from before ids were
-  // recorded have none. Migration 0204 builds it only when no rows break it;
+  // recorded have none. The hand migration 2026-11-23-runner-repo-id-indexes.sql builds it only when no rows break it;
   // otherwise the leader builds it once they are merged (repoIdFill.ts).
   byId: uniqueIndex('runner_repos_org_repo_id_key').on(t.orgId, t.repoId).where(sql`repo_id IS NOT NULL`),
 }));
