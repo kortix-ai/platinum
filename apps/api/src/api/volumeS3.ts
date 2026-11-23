@@ -194,6 +194,11 @@ function objectPath(key: string): { path: string; folder: boolean } {
   return { path: `/${body}`, folder };
 }
 
+/** A bucket is never versioned: the one version a key has is `null`; any other id names nothing. */
+function versionOk(v: string | null): void {
+  if (v !== null && v !== 'null') throw new S3Err(400, 'InvalidArgument', 'Invalid version id specified');
+}
+
 function bucketOk(b: string): void {
   if (!BUCKET_RE.test(b)) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
 }
@@ -235,6 +240,7 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     seen(auth);
     for (const k of url.searchParams.keys()) if (!SUBRESOURCES_SERVED.has(k)) throw new S3Err(501, 'NotImplemented', `?${k} is not served by the volume S3 API`);
     const q = url.searchParams;
+    versionOk(q.get('versionId'));
     const fwd = new Headers();
     for (const h of FORWARDED) { const v = req.headers.get(h); if (v !== null) fwd.set(h, v); }
     const ctx: Ctx = { req, q, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key, rid, fwd };
@@ -870,7 +876,10 @@ async function slowXml(ctx: Ctx, work: Promise<string>): Promise<Response> {
 function copySource(ctx: Ctx): { bucket: string; key: string } {
   let raw = ctx.req.headers.get('x-amz-copy-source') ?? '';
   const qi = raw.indexOf('?');
-  if (qi >= 0) raw = raw.slice(0, qi);
+  if (qi >= 0) {
+    versionOk(new URLSearchParams(raw.slice(qi + 1)).get('versionId'));
+    raw = raw.slice(0, qi);
+  }
   let s: string;
   try { s = decodeURIComponent(raw).replace(/^\//, ''); } catch { throw new S3Err(400, 'InvalidArgument', 'x-amz-copy-source is not a valid /bucket/key'); }
   const i = s.indexOf('/');

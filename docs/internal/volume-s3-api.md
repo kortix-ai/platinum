@@ -77,7 +77,7 @@ exempt, as block uploads are.
 |---|---|---|
 | ListBuckets | `GET /v1/volumes` (paged, to 10k) | non-temporary volumes; name = bucket |
 | HeadBucket, GetBucketLocation | `GET /:v/files?path=/&limit=1` | location answers empty (us-east-1) |
-| GetBucketVersioning | none | never enabled |
+| GetBucketVersioning | none | never enabled: `versionId=null` names the current object; any other `versionId` (on a request or a copy source) is `400 InvalidArgument` |
 | CreateBucket | `POST /v1/volumes {name}` | type is the create default (`createFsType`); TooManyBuckets past `max_volumes` |
 | DeleteBucket | walk, then `DELETE /:v` | BucketNotEmpty while any file or link exists; empty folders go with the volume; staged uploads dropped |
 | HeadObject, GetObject | `GET /:v/files/stat`, then `GET /:v/files/content?at=` | read pinned to the stat's commit (block) or stamp (shared); Range incl. suffix; If-Match / If-None-Match / If-(Un)Modified-Since; `response-*` overrides |

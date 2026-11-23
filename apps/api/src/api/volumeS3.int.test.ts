@@ -110,6 +110,14 @@ dbTest('an API key\'s S3 credential drives its org\'s shared volume: write, read
   expect(copy.status, await copy.clone().text()).toBe(200);
   expect(await (await call(s3, 'GET', `/${b}/copy.txt`)).text()).toBe('hello world');
 
+  // Never versioned: versionId=null is the current object; any other id is refused, not answered with the current bytes.
+  expect(await (await call(s3, 'GET', `/${b}/docs/a.txt?versionId=null`)).text()).toBe('hello world');
+  for (const [m, h] of [['GET', {}], ['DELETE', {}], ['PUT', { 'x-amz-copy-source': `/${b}/docs/a.txt?versionId=old` }]] as const) {
+    const r = await call(s3, m, `/${b}/${m === 'PUT' ? 'copy2.txt' : `docs/a.txt?versionId=old`}`, { headers: h });
+    expect([r.status, await code(r)]).toEqual([400, 'InvalidArgument']);
+  }
+  expect((await call(s3, 'HEAD', `/${b}/docs/a.txt?versionId=old`)).status).toBe(400);
+
   expect(await code(await call(s3, 'DELETE', `/${b}`))).toBe('BucketNotEmpty');
   const del = `<Delete>${['docs/a.txt', 'docs/a-2/x', 'docs/a/b', 'docs/z', 'copy.txt', 'never-was'].map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>`;
   const dr = await call(s3, 'POST', `/${b}?delete`, { body: del });
