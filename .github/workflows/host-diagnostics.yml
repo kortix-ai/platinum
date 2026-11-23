@@ -486,6 +486,23 @@ jobs:
            order by ts
            limit 500;
           SQL
+          # The same window in this control plane's own journal (else the last
+          # 24 h, of which the journal keeps ~6). The sampler logs the cause a
+          # public sample cannot show: "[capability-lost] status.api: … (SELECT 1
+          # <ms>, re-check <ms>)", "[status] api probe stalled once …", the hosts
+          # it counted not ready. 2026-11-23: #3718 dated a yellow minute
+          # (13:39:54 api degraded), and nothing could read why. Fixed tags only;
+          # the db.* tags only as a count per minute and tag, because their
+          # lines carry statements and org ids that do not belong in a CI log.
+          jwin=(--since "${1:-24 hours ago}")
+          [ -z "${2:-}" ] || jwin+=(--until "$2")
+          journal() { sudo env TZ=UTC timeout 120 journalctl -u 'platinum-control-plane@*' "${jwin[@]}" -o short-iso --no-pager 2>/dev/null || true; }
+          echo "control-plane status lines (UTC)"
+          journal | grep -F -e '[status] ' -e '[capability-lost] status.' | tail -n 200 || true
+          echo "control-plane db.* lines per minute and tag (counts only)"
+          journal | grep -oE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}.*\[db\.[a-z_.]+\]' \
+            | sed -E 's/^([0-9-]{10}T[0-9]{2}:[0-9]{2}).*\[(db\.[a-z_.]+)\]$/\1 \2/' \
+            | sort | uniq -c | tail -n 200 || true
           REMOTE
             echo "::endgroup::"
           done
