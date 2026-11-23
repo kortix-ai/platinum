@@ -1868,7 +1868,6 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   // loader. `busy` itself (the engines' throttle, the lock on every control) is
   // unchanged.
   const [via, setVia] = useState('');
-  const credsPath = mode === 'signup' ? 'sign-up/email' : 'sign-in/email';
   const switchMode = (id) => (e) => { e.preventDefault(); setMode(id); setErr(''); window.location.hash = id; };
 
   // One labelled field. The id comes from the label (fieldId), and Field ties
@@ -1938,7 +1937,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
 
           h('form', {
             noValidate: true,
-            onSubmit: (e) => { e.preventDefault(); if (!canCreds || busy) return; setVia('creds'); submitCreds(credsPath); },
+            onSubmit: (e) => { e.preventDefault(); if (!canCreds || busy) return; setVia('creds'); submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'); },
           },
             h('div', { className: 'pt-login-fields' },
               fld('Email', 'email', email, setEmail, {
