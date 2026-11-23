@@ -8,6 +8,8 @@
 //   installation               created / deleted / suspend / unsuspend
 //   installation_repositories  repositories added / removed
 //   repository                 renamed / transferred / deleted
+//   installation_target        renamed: the account's new login (an
+//                              organization's runners register under it)
 //
 // Only installations an org has linked count: news of any other changes
 // nothing (linking reads the installation from GitHub itself).
@@ -36,7 +38,7 @@ import type { GhRepo } from './github';
 import { recordJob, wakesController, recordRun, runnerLabelOf, type GhJob, type GhRun, type RepoRef } from './jobs';
 import { runnerJobs, runnerRepos, runnerRuns, runnerVms, runnerWebhookDeliveries } from './schema';
 import {
-  linkedInstallation, repoDeleted, repoRenamed, reposGranted, reposUngranted, suspendInstallation, unlinkInstallation,
+  accountRenamed, linkedInstallation, repoDeleted, repoRenamed, reposGranted, reposUngranted, suspendInstallation, unlinkInstallation,
   unsuspendInstallation, type LinkedInstallation,
 } from './service';
 import { wakeRunners } from './wake';
@@ -49,7 +51,7 @@ export type Outcome =
   | { ok: true; event: string; action: string | null; job?: number; status?: string };
 
 const ignored = (why: string): Outcome => ({ ok: true, ignored: why });
-const EVENTS = new Set(['workflow_job', 'workflow_run', 'installation', 'installation_repositories', 'repository']);
+const EVENTS = new Set(['workflow_job', 'workflow_run', 'installation', 'installation_repositories', 'repository', 'installation_target']);
 
 /** Apply one verified delivery. Throws only on a database failure, with nothing applied. */
 export async function handleDelivery(d: Delivery): Promise<Outcome> {
@@ -103,6 +105,7 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
     }
     case 'installation':
     case 'installation_repositories':
+    case 'installation_target':
     case 'repository': {
       const apply = lifecycle(d.event, action, p);
       if (!apply) return ignored(`${d.event}.${action ?? ''}`);
@@ -141,6 +144,12 @@ function lifecycle(event: string, action: string | null, p: any): ((tx: DbTx, i:
       await reposGranted(tx, i, validRepos(p.repositories_added), p.repository_selection);
       await reposUngranted(tx, i, validRepos(p.repositories_removed));
     };
+  }
+  if (event === 'installation_target') {
+    const login = p.account?.login;
+    const from = p.changes?.login?.from;
+    if (action !== 'renamed' || typeof login !== 'string' || !login) return null;
+    return (tx, i) => accountRenamed(tx, i, login, typeof from === 'string' ? from : null);
   }
   const [repo] = validRepos([p.repository]);
   if (!repo) return null;

@@ -64,6 +64,12 @@ export const QUEUE_LAG_MS = 90_000;
 export const IDLE_TTL_MS = 10 * 60_000;
 /** GitHub's own job limit, counted from the job's start. */
 export const MAX_JOB_MS = 6 * 60 * 60_000;
+/**
+ * A finished job's VM is kept this long for run-job.sh to exit (it saves the
+ * sticky disk and writes its clean-stop marker after the job): it goes as soon
+ * as run-job.sh exits, and past this whatever run-job.sh is doing.
+ */
+export const COMPLETION_GRACE_MS = 60_000;
 /** No VM lives past this, whatever its state says: a backstop well past the longest job. */
 export const MAX_VM_MS = 2 * MAX_JOB_MS;
 /** GitHub cancels a job that waits this long for a runner: an older queued row is not demand. */
@@ -84,6 +90,8 @@ export type VmView = {
   sandbox: string | null;
   /** The status of the job it is bound to, if any. */
   jobStatus: string | null;
+  /** When that job completed; null or absent: not known (the job goes as finished at once). */
+  jobCompletedAt?: number | null;
   /** A spawn in this process is still working on it: the spawn, not the pass, decides its fate. */
   spawning: boolean;
   /** A debug hold keeps it past its job's end (runners/debugShell.ts held). */
@@ -107,7 +115,10 @@ export function verdict(v: VmView, now: number): string | null {
     if (DEAD_SANDBOX.has(v.sandbox)) return `sandbox ${v.sandbox}`;
   }
   // A held VM stays for its debug shell; the age backstop below still applies.
-  if (v.state === 'busy' && v.jobStatus === 'completed' && !v.held) return 'job finished';
+  // Otherwise a finished job's VM waits for run-job.sh (the controller reaps
+  // it the moment run-job.sh exits) up to COMPLETION_GRACE_MS.
+  if (v.state === 'busy' && v.jobStatus === 'completed' && !v.held
+    && (v.jobCompletedAt == null || now - v.jobCompletedAt > COMPLETION_GRACE_MS)) return 'job finished';
   if (v.state === 'busy' && now - (v.busyAt ?? now) > MAX_JOB_MS) return 'exceeded job time limit';
   if (now - v.createdAt > MAX_VM_MS) return 'outlived VM age limit';
   if (v.state === 'idle' && now - (v.readyAt ?? now) > IDLE_TTL_MS) return 'idle past TTL';

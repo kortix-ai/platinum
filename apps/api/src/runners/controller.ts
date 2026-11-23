@@ -20,9 +20,12 @@
 //               runner names marks that VM busy with its job, whatever
 //               repository the job is of
 //   2. judge    each live VM against the rules of runners/vm.ts (its sandbox
-//               gone, stuck booting, its job finished, past a time limit,
-//               idle past its TTL), and against whether run-job.sh still runs
-//               (an idle VM, or a busy one whose job we have no record of);
+//               gone, stuck booting, its job finished past the completion
+//               grace, past a time limit, idle past its TTL), and against
+//               whether run-job.sh still runs (every idle or busy VM not held
+//               for a debug shell: a finished job's VM goes the moment
+//               run-job.sh exits, and one whose job's completion we never
+//               heard of goes when it does);
 //               an idle VM in a pool with jobs waiting past QUEUE_LAG_MS is
 //               asked about at GitHub, and is busy if GitHub says so; idle
 //               VMs beyond their pool's queued jobs are surplus (a job
@@ -54,6 +57,15 @@
 // row no spawn is working on: past START_GRACE_MS (at once, on a new
 // leader) it is reaped the same way.
 //
+// A create the sandbox layer refuses for want of room (503, or 429) is paced,
+// not failed: the row goes, the job stays queued, and the next pass tries
+// again, with no spawn failure recorded and no cooldown.
+//
+// Alongside the passes, the leader runs the safety poll (runners/poll.ts)
+// every SAFETY_POLL_MS, and every FOLLOWER_WAKE_MS looks for jobs another
+// control-plane process recorded queued (a webhook delivery that landed on a
+// follower), so their spawn waits a second, not a PASS_MS.
+//
 // Sandboxes are made and deleted through the real /v1/sandboxes route,
 // in-process (internalRequest), as the org: quota, credits, placement,
 // metering and audit stay the sandbox layer's. Every sandbox and GitHub call
@@ -68,9 +80,9 @@ import { orgMaxRunners, orgSpecLimits, runnersOn } from '../config';
 import { internalRequest } from '../compat/core/dispatch';
 import type { AuthCtx } from '../auth';
 import { GitHubError } from '../github/client';
-import { runnerInstallations, runnerJobs, runnerRepos, runnerSpawnFailures, runnerVms } from './schema';
+import { runnerInstallations, runnerJobs, runnerRepos, runnerSpawnFailures, runnerVms, runnerWebhookDeliveries } from './schema';
 import { LABEL_PREFIX, parseLabel, unavailable, type Label } from './labels';
-import { deleteRunner, generateJitConfig, runnerByName, runnerScope, scopeKey, type JitConfig, type RunnerScope } from './github';
+import { deleteRunner, generateJitConfig, getInstallation, runnerByName, runnerScope, scopeKey, type JitConfig, type RunnerScope } from './github';
 import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, runnerPool, sandboxSpec } from './image';
 import {
   LIVE_STATES, MAX_SPAWNING, ORG_MAX_RUNNERS, QUEUE_LAG_MS, QUEUE_MAX_MS, RUNNING_TIMEOUT_MS, START_GRACE_MS, UNBOUND_STATES,
@@ -80,6 +92,7 @@ import { onRunnerWake } from './wake';
 import { bindLease, dropLease, leaseFor, settleSticky, type Lease } from './sticky';
 import { stickyVolumes } from './stickyVolumes';
 import { held, holdUntil } from './debugShell';
+import { SAFETY_POLL_MS, resetSafetyPoll, safetyPoll } from './poll';
 
 /** How often a pass covers every org. */
 export const PASS_MS = 10_000;
@@ -204,14 +217,31 @@ async function runnerStopped(vm: Vm): Promise<string | null> {
 const transient = (e: unknown) => e instanceof GitHubError ? e.status === 429 || e.status >= 500 : !(e instanceof Error && e.message.startsWith('GitHub answered'));
 
 async function mintJit(installationId: number, scope: RunnerScope, vm: Vm, onAttempt: (n: number) => void): Promise<JitConfig> {
+  let relooked = false;
   for (let attempt = 1; ; attempt++) {
     onAttempt(attempt);
     try { return await generateJitConfig(installationId, scope, vm.runnerName, vm.label, WORK_FOLDER); }
     catch (e) {
+      // An organization that answers 404 may have been renamed (a rename
+      // whose webhook we missed): once, under the installation's login now.
+      if (!relooked && scope.kind === 'org' && e instanceof GitHubError && e.status === 404) {
+        relooked = true;
+        const login = await currentLogin(installationId).catch(() => null);
+        if (login && login.toLowerCase() !== scope.owner.toLowerCase()) { scope = { kind: 'org', owner: login }; continue; }
+      }
       if (!transient(e) || attempt >= JIT_ATTEMPTS) throw e;
       await Bun.sleep(1000 * 2 ** (attempt - 1));
     }
   }
+}
+
+/** The installation's account login as GitHub has it now, stored for the next pass; null when GitHub does not say. */
+async function currentLogin(installationId: number): Promise<string | null> {
+  const login = (await getInstallation(installationId))?.account?.login;
+  if (typeof login !== 'string' || !login) return null;
+  await db.update(runnerInstallations).set({ accountLogin: login }).where(eq(runnerInstallations.installationId, installationId));
+  console.log(`[runners] installation ${installationId}: registering under ${login}, its account's login now`);
+  return login;
 }
 
 /**
@@ -308,6 +338,7 @@ async function spawn(row: Vm, l: Label, templateId: string, repo: Repo): Promise
       lease = null;
       res = await create(null);
     }
+    if (PACED.has(res.status)) throw new Paced(answerOf(res));
     sandboxId = typeof res.body?.id === 'string' ? res.body.id : null;
     if (res.status >= 400 || !sandboxId) throw new Error(`the sandbox create answered ${answerOf(res)}`);
     if (!await move(vm.sandboxId, 'booting', { sandboxId })) throw new Error('the runner was reaped while its sandbox was being made');
@@ -355,6 +386,11 @@ async function spawn(row: Vm, l: Label, templateId: string, repo: Repo): Promise
     await move(id, 'idle');
     cooldown.delete(`${vm.orgId}|${poolOf(repo.scope, vm.label)}`);
   } catch (e) {
+    if (e instanceof Paced) {
+      await pace(vm, e.message).catch((err) => console.warn(`[runners] pacing ${vm.runnerName}: ${err?.message ?? err}`));
+      if (lease) await dropLease(vm.orgId, lease.leaseId, `the sandbox create was paced: ${e.message}`).catch(() => {});
+      return;
+    }
     const reason = `${step}: ${String((e as Error)?.message ?? e).slice(0, 300)}`;
     await failSpawn(vm, sandboxId, attempts, reason, repo).catch((err) => console.warn(`[runners] spawn cleanup ${vm.runnerName}: ${err?.message ?? err}`));
     // The fork goes now rather than at the lease's stale timeout (the sweep deletes it once unmounted).
@@ -365,6 +401,21 @@ async function spawn(row: Vm, l: Label, templateId: string, repo: Repo): Promise
 /** Sandbox create refusals that a create asking for a volume can get and one without it may not: a volume code, or no capacity. */
 const DISK_REFUSALS = new Set(['template_lacks_volume_support', 'quota_exceeded']);
 const refusedTheDisk = (r: { status: number; body: any }) => r.status === 503 || (r.status >= 400 && DISK_REFUSALS.has(r.body?.code));
+
+/** Create answers that mean "no room right now", not "this cannot run": the spawn is paced. */
+const PACED = new Set([429, 503]);
+class Paced extends Error {}
+
+/**
+ * The sandbox layer had no room: no sandbox exists and no runner is
+ * registered (the create comes before both), so the row goes and the job,
+ * still queued, is the next pass's demand. Nothing is recorded as a failure
+ * and the pool does not cool down.
+ */
+async function pace(vm: Vm, answer: string): Promise<void> {
+  await db.delete(runnerVms).where(and(eq(runnerVms.sandboxId, vm.sandboxId), eq(runnerVms.state, 'creating')));
+  console.log(`[runners] spawn of ${vm.runnerName} (${vm.repo} ${vm.label}) paced, the next pass tries again: ${answer}`);
+}
 
 /** Record the failure, cool the (repo, label) down, and reap whatever the spawn made. */
 async function failSpawn(vm: Vm, sandboxId: string | null, attempts: number, reason: string, repo: Repo): Promise<void> {
@@ -389,7 +440,7 @@ async function failSpawn(vm: Vm, sandboxId: string | null, attempts: number, rea
 async function orgRepos(orgId: string): Promise<Map<string, Repo>> {
   const rows = await db.select({
     fullName: runnerRepos.fullName, installationId: runnerRepos.installationId, enabled: runnerRepos.enabled,
-    ownerType: runnerRepos.ownerType, suspendedAt: runnerInstallations.suspendedAt,
+    ownerType: runnerRepos.ownerType, suspendedAt: runnerInstallations.suspendedAt, login: runnerInstallations.accountLogin,
     stickyDisk: runnerRepos.stickyDisk, debugHoldMinutes: runnerRepos.debugHoldMinutes,
   })
     .from(runnerRepos).leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
@@ -399,7 +450,8 @@ async function orgRepos(orgId: string): Promise<Map<string, Repo>> {
     // A repository with a sticky disk registers its runners at itself even in
     // an organization: an organization's runner takes any of its repositories'
     // jobs, and another repository's job must not run with this one's disk.
-    scope: runnerScope(r.fullName, r.stickyDisk ? 'User' : r.ownerType),
+    // An organization's under its installation's login: renamed on GitHub, it answers only to the new one.
+    scope: runnerScope(r.fullName, r.stickyDisk ? 'User' : r.ownerType, r.login),
     stickyDisk: r.stickyDisk, debugHoldMinutes: r.debugHoldMinutes,
   }]));
 }
@@ -542,7 +594,7 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
     const why = verdict({
       state: vm.state as VmState, createdAt: vm.createdAt.getTime(), readyAt: vm.readyAt?.getTime() ?? null,
       busyAt: vm.busyAt?.getTime() ?? null, sandbox: r.sandbox && !r.sandboxDeleted ? r.sandbox : null,
-      jobStatus: r.job, spawning: spawning.has(vm.runnerName), held: held(vm, now),
+      jobStatus: r.job, jobCompletedAt: r.completedAt?.getTime() ?? null, spawning: spawning.has(vm.runnerName), held: held(vm, now),
     }, now);
     if (why) doomed.set(vm.sandboxId, { vm, reason: why });
   }
@@ -554,12 +606,19 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   await eachLimit(waitingIdle, IO_CONCURRENCY, async (vm) => {
     if (await busyAtGitHub(vm, placeOf(vm, repos))) { await markBusy(vm); tookUnknown.add(vm.sandboxId); }
   });
-  // run-job.sh is what ends a VM no job record will: an idle one's, and a busy one's with a job we do not know.
+  // run-job.sh exiting ends a VM: an idle one's runner gave up; a busy one's
+  // job is over, whether or not we heard it finish (a missed completed
+  // webhook); a finished job's VM is kept only until it exits (it saves the
+  // sticky disk and writes the clean-stop marker after the job). A VM held
+  // for a debug shell is not watched: its job is over and it stays.
+  const jobOf = new Map(rows.map((r) => [r.vm.sandboxId, r.job]));
   const watched = rows.map((r) => r.vm).filter((vm) => !doomed.has(vm.sandboxId)
-    && (vm.state === 'idle' || (vm.state === 'busy' && vm.jobId === null)));
+    && (vm.state === 'idle' || (vm.state === 'busy' && !held(vm, now))));
   await eachLimit(watched, IO_CONCURRENCY, async (vm) => {
     const why = await runnerStopped(vm);
-    if (why) doomed.set(vm.sandboxId, { vm: tookUnknown.has(vm.sandboxId) ? { ...vm, state: 'busy' } : vm, reason: why });
+    if (!why) return;
+    const reason = jobOf.get(vm.sandboxId) === 'completed' ? 'job finished' : why;
+    doomed.set(vm.sandboxId, { vm: tookUnknown.has(vm.sandboxId) ? { ...vm, state: 'busy' } : vm, reason });
   });
 
   const unbound = new Map<string, Vm[]>();
@@ -714,22 +773,78 @@ function kick(): void {
   running = drive().finally(() => { running = null; });
 }
 
+// ── wakes from other processes ─────────────────────────────────────────────
+// A webhook delivery may land on a follower: it records the job and its
+// receipt, and its in-process wake reaches no one here. The leader looks for
+// those every FOLLOWER_WAKE_MS: receipts of the last WAKE_LOOKBACK_MS
+// (runner_webhook_deliveries_received_idx) whose job is still queued, joined
+// on runner_jobs' primary key. A job woken once (here or by an earlier look)
+// is not woken again.
+
+/** How often the leader looks for jobs other processes recorded queued. */
+export const FOLLOWER_WAKE_MS = 1_000;
+/** How far back each look reads receipts: past a slow commit, and a look that ran late. */
+const WAKE_LOOKBACK_MS = 5_000;
+/** Jobs this process has woken for, by org|job id, and when. */
+const wakeSeen = new Map<string, number>();
+
+/** Wake for the jobs another process recorded queued in the last few seconds. Returns how many. */
+export async function followerWakes(now = Date.now()): Promise<number> {
+  if (!leading() || !runnersOn()) return 0;
+  const rows = await db.selectDistinct({ orgId: runnerJobs.orgId, id: runnerJobs.id, repo: runnerJobs.repo, label: runnerJobs.label })
+    .from(runnerWebhookDeliveries)
+    .innerJoin(runnerJobs, and(eq(runnerJobs.orgId, runnerWebhookDeliveries.orgId), eq(runnerJobs.id, runnerWebhookDeliveries.jobId)))
+    .where(and(
+      gt(runnerWebhookDeliveries.receivedAt, sql`now() - make_interval(secs => ${WAKE_LOOKBACK_MS / 1000})`),
+      eq(runnerWebhookDeliveries.kind, 'workflow_job'), eq(runnerJobs.status, 'queued'),
+    ));
+  let n = 0;
+  for (const r of rows) {
+    const k = `${r.orgId}|${r.id}`;
+    if (wakeSeen.has(k)) continue;
+    wakeSeen.set(k, now);
+    woken.add(keyOf(r.orgId, r.repo, r.label));
+    wokenOrgs.add(r.orgId);
+    n++;
+  }
+  for (const [k, at] of wakeSeen) if (now - at > 4 * WAKE_LOOKBACK_MS) wakeSeen.delete(k);
+  if (n) kick();
+  return n;
+}
+
 /**
- * The controller, on the region leader: a pass every PASS_MS, and one as soon
- * as the webhook records a newly queued job.
+ * The controller, on the region leader: a pass every PASS_MS, one as soon as
+ * a webhook (in this process or, within FOLLOWER_WAKE_MS, another) records a
+ * newly queued job, and the safety poll every SAFETY_POLL_MS.
  */
 export function startRunnerController(leader: () => boolean): void {
   if (started) return;
   started = true;
   isLeader = leader;
   onRunnerWake((j) => {
-    // A follower records the job and keeps nothing: the leader's pass finds the row.
+    // A follower records the job and keeps nothing: the leader finds the row (followerWakes, or its pass).
     if (!leading()) return;
+    wakeSeen.set(`${j.orgId}|${j.jobId}`, Date.now());
     if (j.status === 'queued') woken.add(keyOf(j.orgId, j.repo, j.label));
     wokenOrgs.add(j.orgId);
     kick();
   });
   setInterval(() => { fullDue = true; kick(); }, PASS_MS).unref?.();
+  let looking = false;
+  setInterval(() => {
+    if (looking || !leading()) return;
+    looking = true;
+    followerWakes().catch((e: any) => console.warn(`[runners] follower wakes: ${e?.message ?? e}`)).finally(() => { looking = false; });
+  }, FOLLOWER_WAKE_MS).unref?.();
+  let polling = false;
+  setInterval(() => {
+    if (polling || !leading()) return;
+    polling = true;
+    safetyPoll(Date.now(), leading)
+      .then((p) => { if (p.recorded || p.closed || p.errors) console.log(`[runners] safety poll: ${p.runs} runs read, ${p.recorded} jobs moved, ${p.closed} ghosts closed, ${p.skipped} skipped for the rate limit, ${p.errors} errors`); })
+      .catch((e: any) => console.warn(`[runners] safety poll: ${e?.message ?? e}`))
+      .finally(() => { polling = false; });
+  }, SAFETY_POLL_MS).unref?.();
 }
 
 // ── test hooks ─────────────────────────────────────────────────────────────
@@ -743,6 +858,14 @@ export async function passNow(leader: () => boolean = () => true): Promise<void>
   if (running) await running;
 }
 
+/** Resolves once the pass in flight (if any) and any it queued are done. */
+export async function passesSettled(): Promise<void> {
+  while (running) await running;
+}
+
+/** Whether the (org, pool) is cooling down after failed spawns (tests). */
+export const coolingDown = (orgId: string) => [...cooldown.keys()].some((k) => k.startsWith(`${orgId}|`));
+
 /** Resolves once every spawn started so far is done. */
 export async function spawnsSettled(): Promise<void> {
   while (spawning.size) await Promise.allSettled([...spawning.values()]);
@@ -750,6 +873,7 @@ export async function spawnsSettled(): Promise<void> {
 
 /** Forget all in-process state, as a fresh process would. */
 export function resetRunnerController(): void {
-  spawning.clear(); reapingHere.clear(); cooldown.clear(); woken.clear(); wokenOrgs.clear();
+  spawning.clear(); reapingHere.clear(); cooldown.clear(); woken.clear(); wokenOrgs.clear(); wakeSeen.clear();
+  resetSafetyPoll();
   ledLastPass = false; fullDue = true;
 }

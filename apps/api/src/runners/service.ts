@@ -579,6 +579,30 @@ export async function repoRenamed(tx: DbTx, i: LinkedInstallation, repo: GhRepo,
   return row.fullName;
 }
 
+/**
+ * The installation's account renamed on GitHub (installation_target.renamed):
+ * the installation takes the new login, and the repositories it grants under
+ * the old owner take the new one, with everything that names them
+ * (carryRenames). The controller registers an organization's runners under
+ * the login, so it follows at once. Returns the repositories renamed.
+ */
+export async function accountRenamed(tx: DbTx, i: LinkedInstallation, login: string, from: string | null): Promise<number> {
+  const old = (from || i.accountLogin).toLowerCase();
+  await tx.update(runnerInstallations).set({ accountLogin: login }).where(eq(runnerInstallations.installationId, i.installationId));
+  if (old === login.toLowerCase()) return 0;
+  const rows = await tx.select({ fullName: runnerRepos.fullName, repoId: runnerRepos.repoId }).from(runnerRepos)
+    .where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.installationId, i.installationId),
+      sql`lower(split_part(${runnerRepos.fullName}, '/', 1)) = ${old}`)).for('update');
+  const renamed = (name: string) => `${login}/${name.slice(name.indexOf('/') + 1)}`;
+  await carryRenames(tx, i.orgId, rows.filter((r) => r.repoId !== null).map((r) => ({ id: r.repoId!, full_name: renamed(r.fullName) })));
+  for (const r of rows.filter((x) => x.repoId === null)) {
+    const [taken] = await tx.select({ n: runnerRepos.fullName }).from(runnerRepos)
+      .where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.fullName, renamed(r.fullName)))).limit(1);
+    if (!taken) await renameRepoEverywhere(tx, i.orgId, r.fullName, renamed(r.fullName));
+  }
+  return rows.length;
+}
+
 /** Deleted on GitHub: the installation no longer grants it. */
 export async function repoDeleted(tx: DbTx, i: LinkedInstallation, repo: GhRepo): Promise<boolean> {
   const row = await repoRow(tx, i.orgId, repo.id, repo.full_name);

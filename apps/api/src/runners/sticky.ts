@@ -10,7 +10,10 @@
 //
 //   promote  the fork becomes the disk's next version when its job succeeded,
 //            the job is of the disk's own repository, the job may write the
-//            cache (trusted), and no job that finished later was promoted
+//            cache (trusted), the VM shut the disk down cleanly (the image's
+//            run-job.sh writes CLEAN_STOP at the disk's root once the job's
+//            writes are flushed: a fork without a fresh one is a VM cut off
+//            mid-write), and no job that finished later was promoted
 //            already: the last writer wins, by job completion time, whole.
 //            Copies never merge, so a version is always exactly what one
 //            successful job left.
@@ -44,6 +47,12 @@ import { runnerJobs, runnerRepos, runnerRuns, runnerStickyDisks, runnerStickyLea
 
 /** Where a runner VM finds its sticky disk. Volumes refuse mounts under /var. */
 export const MOUNT_PATH = '/mnt/sticky';
+/**
+ * The clean-stop marker, at the disk's root (MOUNT_PATH/.clean-stop in the
+ * VM): run-job.sh writes it last, after the job and after flushing the disk.
+ * Only a fork carrying one written after its lease began is promoted.
+ */
+export const CLEAN_STOP = '.clean-stop';
 /** The one key a repository's runners use: the VM boots before it knows its job, so the disk is chosen by repository. */
 export const DEFAULT_KEY = 'default';
 /** Forks alive at once per org (leases forking or leased): each is a volume against the org's limits. */
@@ -68,6 +77,8 @@ export interface StickyVolumes {
   remove(orgId: string, idOrName: string): Promise<'gone' | 'busy'>;
   /** Whether a mount still holds the org's volume (its VM's last writes not saved yet). */
   mounted(orgId: string, id: string): Promise<boolean>;
+  /** The modification time (unix ms) of the file at `path` (from the volume's root) in the org's volume's latest version; null when there is none. */
+  fileMtime(orgId: string, id: string, path: string): Promise<number | null>;
 }
 
 /** The volume name a lease's fork has, known before the fork exists so one that outlives its caller is still found. */
@@ -156,6 +167,20 @@ export function refusal(lease: { repo: string }, job: JobFacts | null): string |
 export const newerThan = (finishedAt: Date | null, committedAt: Date | null) =>
   committedAt === null || (finishedAt !== null && finishedAt.getTime() >= committedAt.getTime());
 
+/** Why the fork may not be promoted for want of a clean stop, or null when its VM stopped cleanly. Unreadable counts as not clean. */
+async function cleanStopRefusal(orgId: string, lease: { createdAt: Date; volumeId: string | null }, vols: StickyVolumes): Promise<string | null> {
+  if (!lease.volumeId) return 'the copy is gone';
+  try {
+    const at = await vols.fileMtime(orgId, lease.volumeId, CLEAN_STOP);
+    if (at === null) return `the VM did not stop cleanly (no ${MOUNT_PATH}/${CLEAN_STOP})`;
+    // One the version it forked from carried is not this VM's.
+    if (at < lease.createdAt.getTime()) return `the VM did not stop cleanly (${MOUNT_PATH}/${CLEAN_STOP} predates the copy)`;
+    return null;
+  } catch (e: any) {
+    return `the clean-stop marker could not be read: ${String(e?.message ?? e).slice(0, 200)}`;
+  }
+}
+
 /** Make the lease's fork the disk's current version, if it is still newer. The replaced version is discarded. */
 async function promote(orgId: string, leaseId: string, diskId: string, finishedAt: Date | null): Promise<string | null> {
   return db.transaction(async (tx: any) => {
@@ -213,6 +238,7 @@ export async function settleSticky(orgId: string, vols: StickyVolumes, at = Date
     await setLease(lease.id, orgId, { jobId: vm.jobId, conclusion: job?.conclusion ?? null }, ['leased']);
     let why = refusal(lease, job);
     if (!why && !lease.diskId) why = 'the disk was deleted';
+    if (!why) why = await cleanStopRefusal(orgId, lease, vols);
     if (!why) why = await promote(orgId, lease.id, lease.diskId!, job!.completedAt);
     if (why) await setLease(lease.id, orgId, { state: 'discarding', reason: why }, ['leased']);
     else promoted++;
