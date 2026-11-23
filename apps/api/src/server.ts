@@ -126,7 +126,8 @@ import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
-import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
+import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
+import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
 import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startCapacityPlanner } from './capacitySampler';
@@ -3610,11 +3611,12 @@ const server = Bun.serve(scopeServe({
   // stalled upload gets its 408 before Bun closes the socket, and file
   // downloads suspend it per request (responseStream.ts).
   idleTimeout: SERVER_IDLE_TIMEOUT_S,
-  // Hard cap on request body size. Bun's built-in default is 128 MiB; we set it
-  // explicitly so it is documented and tunable (PT_MAX_REQUEST_BODY_BYTES). This
-  // is the transport backstop — streamed routes reject oversize earlier on the
-  // Content-Length header to return a clean 413 (see limits.ts / shareDispatch).
-  maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
+  // Hard cap on request body size: the largest body a streamed volume file PUT
+  // takes (PT_MAX_STREAMED_BODY_BYTES). Every other request is held to
+  // MAX_REQUEST_BODY_BYTES (PT_MAX_REQUEST_BODY_BYTES, 128 MiB) at ingress
+  // below (requestBodyCap.ts), with a 413 that names the limit where Bun's own
+  // refusal had no body.
+  maxRequestBodySize: STREAMED_BODY_MAX_BYTES,
   fetch: automationIngress<Server<any>>(userAgentCollector.observe, async (req, srv) => {
     let url: URL;
     try {
@@ -3652,7 +3654,11 @@ const server = Bun.serve(scopeServe({
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
     headers.delete(PLANTED_SESSION_HEADER);
     if (planted) headers.set(PLANTED_SESSION_HEADER, planted.names.join(','));
-    let reqWithPeer = new Request(req, { headers });
+    // The request-body cap for every route but a volume file PUT (Bun's own cap is the larger one).
+    const overCap = declaredBodyRefusal(req, url.pathname);
+    if (overCap) return overCap;
+    const capped = cappedChunkedBody(req, url.pathname);
+    let reqWithPeer = capped ? new Request(req, { headers, body: capped, duplex: 'half' } as RequestInit) : new Request(req, { headers });
     // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
     bindServerRequest(reqWithPeer, req);
 

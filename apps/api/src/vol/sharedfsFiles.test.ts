@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { __setSharedfsFilesForTests, pinSfsCursor, sfsFiles, sfsRange, sharedfsUsage, unpinSfsCursor, type SfsEntry, type SfsFiles } from './sharedfsFiles';
+import { __setSharedfsFilesForTests, call, pinSfsCursor, sfsFiles, sfsRange, sharedfsUsage, unpinSfsCursor, type SfsEntry, type SfsFiles } from './sharedfsFiles';
 import { VolConflict } from './volConflict';
 
 test('a listing cursor carries the stamp of its first page', () => {
@@ -63,4 +63,56 @@ test('a busy volume answers a fast retryable 503 with retry_after', async () => 
 test('usage of a volume past the walk cap is unknown, not zero', async () => {
   const files = fakeFiles(async () => { throw new VolConflict(413, 'too_many_entries', 'more than 20000 entries'); });
   expect(await sharedfsUsage('vol_usage_big', files)).toEqual({ used_bytes: null, file_count: null, last_change_at: null, too_large: true });
+});
+
+/** A file API that answers a read slowly: `n` 64 KiB chunks, `gapMs` apart. */
+function slowFileApi(n: number, gapMs: number) {
+  const srv = Bun.serve({
+    port: 0, idleTimeout: 0,
+    async fetch(req) {
+      if (req.method === 'PUT') {
+        let size = 0;
+        for await (const c of req.body!) size += c.byteLength;
+        return Response.json({ stamp: null, entry: ent('/f', 'file', size, 0) });
+      }
+      let i = 0;
+      return new Response(new ReadableStream({
+        async pull(c) {
+          if (i++ >= n) { c.close(); return; }
+          await Bun.sleep(gapMs);
+          c.enqueue(new Uint8Array(65536));
+        },
+      }), { headers: { 'content-length': String(n * 65536) } });
+    },
+  });
+  __setSharedfsFilesForTests({ url: `http://127.0.0.1:${srv.port}`, token: 't' });
+  return { stop() { __setSharedfsFilesForTests(null); srv.stop(true); } };
+}
+
+test('a streamed read outlives the call timeout: the timer stops at the headers', async () => {
+  // 12 chunks 100 ms apart: 1.2 s of body against a 400 ms timeout.
+  const api = slowFileApi(12, 100);
+  try {
+    const res = await call('GET', 'vol_slow', 'read', { path: '/f' }, { timeoutMs: 400, streamAnswer: true });
+    expect((await res.arrayBuffer()).byteLength).toBe(12 * 65536);
+  } finally { api.stop(); }
+});
+
+test('a streamed upload is bounded by its stalls, not its length', async () => {
+  const api = slowFileApi(0, 0);
+  try {
+    let i = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(c) {
+        if (i++ >= 12) { c.close(); return; }
+        await Bun.sleep(100);
+        c.enqueue(new Uint8Array(65536));
+      },
+    });
+    const r = await call('PUT', 'vol_slow', 'file', { path: '/f' }, { body, timeoutMs: 400 });
+    expect(((await r.json()) as { entry: SfsEntry }).entry.size).toBe(12 * 65536);
+    // A body that stalls past the timeout is cut.
+    const stall = new ReadableStream<Uint8Array>({ async pull(c) { await Bun.sleep(1_000); c.close(); } });
+    await expect(call('PUT', 'vol_slow', 'file', { path: '/g' }, { body: stall, timeoutMs: 200 })).rejects.toMatchObject({ status: 503 });
+  } finally { api.stop(); }
 });

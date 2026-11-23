@@ -1413,9 +1413,11 @@ async function assertSharedfsRoom(vol: VolumeRecord, size: number): Promise<void
 }
 
 // A shared-volume write streams through (never buffered when its length is
-// declared), so it has no cap of its own: the server's request body limit
-// bounds a request from outside, and the volume's size (assertSharedfsRoom)
-// bounds one the control plane sends itself (a completed S3 multipart upload).
+// declared), so it has no cap of its own: the volume's size
+// (assertSharedfsRoom) bounds it, from outside as from the control plane
+// itself (a completed S3 multipart upload). This route is the one exempt from
+// the 128 MiB request-body cap (requestBodyCap.ts); Bun's own cap is
+// STREAMED_BODY_MAX_BYTES.
 
 /** Routes a shared volume answers 422 on: they work on block commits. */
 const SHAREDFS_BLOCK_ONLY = 'this works on block volumes only; on a shared volume write files with PUT /files/content and create folders with POST /files/folder';

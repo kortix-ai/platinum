@@ -195,7 +195,9 @@ export function readFile(vol: VolumeRecord, at: CommitRecord, path: string, rang
 /**
  * The client's answer to a content read: the gateway's own body stream, with
  * its exact length in X-Pt-Content-Length. Bun frames a streamed response
- * chunked and drops any Content-Length, so the 200 is on the wire before the
+ * chunked and drops any Content-Length (Bun 1.4.2: a fetch body passed
+ * through, a JS stream, a direct stream and an async generator all go out
+ * chunked with the header set), so the 200 is on the wire before the
  * first byte and the only failure signal left is a connection closed before
  * the last chunk. Bun gives exactly that when the fetch body it is passing
  * through fails, and Bun's fetch fails a body that ends short of the

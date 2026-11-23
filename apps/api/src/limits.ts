@@ -20,6 +20,12 @@ function byteEnv(name: string, def: number): number {
 
 export const MAX_REQUEST_BODY_BYTES = byteEnv('PT_MAX_REQUEST_BODY_BYTES', 128 * 1024 * 1024);
 
+// Bun.serve's own cap (server.ts): the largest body a route exempt from
+// MAX_REQUEST_BODY_BYTES takes, a shared volume's file PUT, which streams to
+// the volume and is bounded by the volume's size. Every other route is held to
+// MAX_REQUEST_BODY_BYTES at ingress (requestBodyCap.ts).
+export const STREAMED_BODY_MAX_BYTES = Math.max(MAX_REQUEST_BODY_BYTES, byteEnv('PT_MAX_STREAMED_BODY_BYTES', 1024 ** 4));
+
 // Bun.serve idleTimeout (server.ts). A connection that reads or writes nothing
 // for this long is closed, so every route-level receive idle limit must sit
 // below it or it can never answer (see fileUploadSpool.ts).

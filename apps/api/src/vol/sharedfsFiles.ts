@@ -65,7 +65,44 @@ const PASS = new Set([
   'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused', 'log_trimmed',
 ]);
 
-export async function call(method: string, vol: string, op: string, q: Record<string, string | number | boolean | undefined>, init: { body?: ReadableStream<Uint8Array> | Uint8Array; headers?: Record<string, string>; timeoutMs?: number } = {}): Promise<Response> {
+type CallInit = {
+  body?: ReadableStream<Uint8Array> | Uint8Array; headers?: Record<string, string>;
+  /**
+   * How long the call may go without progress. Until the answer's headers
+   * arrive, a streamed request body's every chunk starts it again: a large
+   * upload from a slow client is bounded by its stalls, not by its length.
+   */
+  timeoutMs?: number;
+  /**
+   * The answer's body is the caller's (a file read streamed to a client): the
+   * timer stops at the headers. A 1.5 GB read at 1 MB/s takes 25 minutes; a
+   * timer over the whole body cut it at 10 (AbortSignal.timeout(600_000)),
+   * and the client saw a short body. A stalled read is ended by the client
+   * socket's idle timeout (server.ts idleTimeout), which cancels this fetch.
+   */
+  streamAnswer?: boolean;
+};
+
+/**
+ * A timer that aborts `ctl` after `ms` without a touch(). stop() ends it.
+ * Not unref'd: it is always stopped or fires within `ms`.
+ */
+export function progressDeadline(ctl: AbortController, ms: number) {
+  let timer = setTimeout(() => ctl.abort(), ms);
+  return {
+    touch() { clearTimeout(timer); timer = setTimeout(() => ctl.abort(), ms); },
+    stop() { clearTimeout(timer); },
+  };
+}
+
+/** `body`, restarting `deadline` at every chunk it hands on. */
+function touching(body: ReadableStream<Uint8Array>, deadline: { touch(): void }): ReadableStream<Uint8Array> {
+  return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, ctl) { deadline.touch(); ctl.enqueue(chunk); },
+  }));
+}
+
+export async function call(method: string, vol: string, op: string, q: Record<string, string | number | boolean | undefined>, init: CallInit = {}): Promise<Response> {
   const c = conf();
   if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the shared volume service; shared volume files cannot be reached from here');
   const qs = new URLSearchParams();
@@ -74,18 +111,24 @@ export async function call(method: string, vol: string, op: string, q: Record<st
   // still goes along for a file API that predates credentials, until every
   // metad runs with "cred" in -allow.
   const cred = mintSharedfsCred(SHAREDFS_CP_HOST, vol, method === 'GET' ? 'ro' : 'rw', SHAREDFS_CALL_CRED_TTL_S);
+  const ctl = new AbortController();
+  const deadline = progressDeadline(ctl, init.timeoutMs ?? 60_000);
+  const body = init.body instanceof ReadableStream ? touching(init.body, deadline) : init.body;
   let res: Response;
   try {
     res = await fetch(`${c.url}/v1/volumes/${encodeURIComponent(vol)}/${op}?${qs}`, {
-      method, body: init.body,
+      method, body,
       headers: { authorization: `Bearer ${c.token}`, ...(cred ? { 'x-sfs-access': cred.token } : {}), ...(init.headers ?? {}) },
-      signal: AbortSignal.timeout(init.timeoutMs ?? 60_000),
+      signal: ctl.signal,
       // a streamed request body
-      ...(init.body instanceof ReadableStream ? { duplex: 'half' } : {}),
+      ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
     } as RequestInit);
   } catch {
+    deadline.stop();
     throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
   }
+  // A JSON answer is read under the same timer, started again at its headers.
+  if (res.ok && init.streamAnswer) deadline.stop(); else deadline.touch();
   if (res.ok) return res;
   let b: any = null;
   try { b = await res.json(); } catch { /* not json */ }
@@ -115,7 +158,7 @@ export const sfsFiles: SfsFiles = {
     return json(call('GET', vol, 'list', { path: q.path || '/', at: q.at, recursive: q.recursive, max: q.max, limit: q.limit, cursor: q.cursor }, { timeoutMs: 300_000 }));
   },
   stat(vol, path, at) { return json(call('GET', vol, 'stat', { path, at })); },
-  read(vol, path, q = {}) { return call('GET', vol, 'read', { path, at: q.at, off: q.off, len: q.len }, { timeoutMs: 600_000 }); },
+  read(vol, path, q = {}) { return call('GET', vol, 'read', { path, at: q.at, off: q.off, len: q.len }, { timeoutMs: 600_000, streamAnswer: true }); },
   put(vol, path, body, o = {}) {
     return json(call('PUT', vol, 'file', { path, if: o.if, mtime_ms: o.mtimeMs && o.mtimeMs > 0 ? Math.floor(o.mtimeMs) : undefined, mode: o.mode !== undefined ? o.mode.toString(8) : undefined, mkdirs: o.mkdirs }, {
       body, timeoutMs: 600_000,
