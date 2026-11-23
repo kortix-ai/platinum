@@ -83,11 +83,8 @@ type CallInit = {
   streamAnswer?: boolean;
 };
 
-/**
- * A timer that aborts `ctl` after `ms` without a touch(). stop() ends it.
- * Not unref'd: it is always stopped or fires within `ms`.
- */
-export function progressDeadline(ctl: AbortController, ms: number) {
+/** A timer that aborts `ctl` after `ms` without a touch(). stop() ends it. */
+function progressDeadline(ctl: AbortController, ms: number) {
   let timer = setTimeout(() => ctl.abort(), ms);
   return {
     touch() { clearTimeout(timer); timer = setTimeout(() => ctl.abort(), ms); },
