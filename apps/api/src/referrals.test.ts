@@ -38,8 +38,12 @@ describe('codes', () => {
 
   test('8 characters of 31 is about 8.5e11 codes: enumeration is not a way to find referred users', () => {
     expect(31 ** CODE_LENGTH).toBeGreaterThan(8e11);
+    // 20,000 draws from 31^8 expect n^2/2N ~ 0.00024 duplicates (the birthday bound), so
+    // demanding zero failed about 1 run in 4,250: PR #3723's api-unit, 2026-11-23, got 19,999.
+    // A sound generator passes 'at most 2' except about once in 10^12 runs; a generator with
+    // even 30 bits of entropy (10^9 codes) expects ~200 duplicates here and still fails.
     const seen = new Set(Array.from({ length: 20_000 }, () => generateReferralCode()));
-    expect(seen.size).toBe(20_000);
+    expect(20_000 - seen.size).toBeLessThanOrEqual(2);
   });
 
   test('normalization: case-insensitive, trimmed, 6-16 of [a-z0-9]; anything else is not a code', () => {
