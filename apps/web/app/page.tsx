@@ -20,11 +20,13 @@ import { highlight } from './_landing/highlight';
 import { SNIPPETS, type Tab } from './_landing/snippets';
 import { SITE_ORIGIN } from '@/lib/site';
 import { hasPosts } from '@/lib/blog-source';
+import { formatStars, kortixStars } from '@/lib/github-stars';
 import type { Metadata } from 'next';
 
 export const metadata: Metadata = { alternates: { canonical: '/' } };
 
 export default async function Home() {
+  const stars = await kortixStars();
   // Shiki runs server-side; the client gets pre-rendered token HTML only.
   const codeHtml = Object.fromEntries(
     await Promise.all(
@@ -60,7 +62,7 @@ export default async function Home() {
                 applicationCategory: 'DeveloperApplication',
                 operatingSystem: 'Cloud',
                 description:
-                  'MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume, snapshot & fork, billed by the second, a third cheaper than other sandbox clouds.',
+                  'MicroVM sandboxes for AI agents: running in 0.6 s, stop/resume, snapshot & fork, billed by the second, a third cheaper than other sandbox clouds.',
                 offers: {
                   '@type': 'Offer',
                   price: '0.0324',
@@ -150,7 +152,7 @@ export default async function Home() {
           </h1>
 
           <p className="text-[15px] leading-relaxed mb-9" style={{ color: 'var(--pt-300)', maxWidth: 660, marginTop: -24 }}>
-            Small, powerful computers for AI agents. They <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>boot in 400 ms</strong>,
+            Small, powerful computers for AI agents. They're <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong>,
             stop and resume <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>at any time</strong>, and bill by the second.
           </p>
 
@@ -175,7 +177,7 @@ export default async function Home() {
         </section>
 
         {/* RUNTIME and ACCESS sections PARKED (user, 2026-07-22): duplicative —
-            the 400ms claim lives in the hero/Boot card, Docker-as-template in
+            the create-time claim lives in the hero/Boot card, Docker-as-template in
             the install snippets. Components (docker-native.tsx, console-
             preview.tsx) stay in the repo; restore from git history of this
             file if revived. */}
@@ -248,8 +250,8 @@ export default async function Home() {
             </p>
             <div className="mt-7 flex flex-wrap gap-2">
               <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" className="px-3.5 py-2 text-[12px] inline-flex items-center gap-2" style={{ border: '1px solid var(--pt-800)', color: 'var(--pt-200)' }}>
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
-                  <path d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6M15 3h6v6M10 14L21 3" />
+                <svg width="14" height="12" viewBox="0 0 30 25" fill="currentColor" aria-hidden>
+                  <path d="M25.56 24.916H29.83C29.83 19.63 26.94 15 22.62 12.46C26.94 9.91 29.83 5.29 29.83 0H25.56C25.56 5 21.89 9.19 17.07 10.17V0H12.8V10.17C7.95 9.2 4.3 5.02 4.3 0H0.04C0.04 5.29 2.93 9.91 7.25 12.46C2.93 15 0.04 19.63 0.04 24.916H4.3C4.3 19.9 7.95 15.71 12.8 14.75V24.92H17.07V14.75C21.91 15.71 25.56 19.9 25.56 24.916Z" />
                 </svg>
                 kortix.com
               </a>
@@ -257,7 +259,7 @@ export default async function Home() {
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
                   <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
                 </svg>
-                20k+ stars
+                Kortix on GitHub · {formatStars(stars)} stars
               </a>
             </div>
           </div>

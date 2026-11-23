@@ -14,9 +14,8 @@ import '../_landing/landing.css';
 import '../cm/[id]/cm.css';
 import '../contact/contact.css';
 import './design-system.css';
-import BrandMenu from '@/components/brand-menu';
+import { SiteShell } from '../_site/site-chrome';
 import PtLogo from '@/components/pt-logo';
-import ThemeToggle from '../_landing/theme-toggle';
 import InstallCode from '../_landing/install-code';
 import { highlight } from '../_landing/highlight';
 import { SNIPPETS, type Tab } from '../_landing/snippets';
@@ -30,7 +29,6 @@ import { Copy, LogoGrid, RangeDemo, SegDemo, TabsDemo, Toc } from './islands';
 import SceneViewer, { Scale, type ViewerChoice } from './scene-viewer';
 import { VOXELS, voxelFile } from './voxels';
 import { LINES, SCENES, lineAt, sceneProgress } from '../_landing/journey/bands';
-import { hasPosts } from '@/lib/blog-source';
 
 export const metadata: Metadata = {
   title: 'Brand and design system',   // layout.tsx template: "Brand and design system — Platinum"
@@ -113,23 +111,9 @@ export default async function DesignSystemPage() {
   const fmt = (n: number | undefined) => (n === undefined ? '' : (Math.floor(n * 10) / 10).toFixed(1));   // floor: never round a 4.46 up to a pass
 
   return (
-    <div className="landing-root pt-ds">
-      <header className="pt-ds-top">
-        <div>
-          <BrandMenu />
-          <nav className="pt-ds-nav" aria-label="Site">
-            <a href="/docs" className="hit-area-y-3 hit-area-x-2">Docs</a>
-            {hasPosts ? <a href="/blog" className="hit-area-y-3 hit-area-x-2">Blog</a> : null}
-            <a href="/contact" className="hit-area-y-3 hit-area-x-2">Contact</a>
-            <ThemeToggle />
-          </nav>
-        </div>
-      </header>
-
-      <div className="pt-ds-wrap">
+    <SiteShell className="pt-ds" mainClassName="pt-ds-wrap">
         <Toc items={SECTIONS} />
-        <main className="pt-ds-main">
-          <div className="pt-band"><span className="pt-label">Design system</span></div>
+        <div className="pt-ds-main">
           <h1 className="pt-hero-h1">Brand and design system.</h1>
           <p className="pt-ds-lead">
             The logo, colors, type and components platinum.dev is built from. Download the files, copy the values, and
@@ -572,12 +556,7 @@ export default async function DesignSystemPage() {
               <li>State numbers as published. Speed claims follow the status page, not a best run.</li>
             </ul>
           </Section>
-        </main>
-      </div>
-      <footer className="pt-ds-foot">
-        <a href="/" className="hit-area-y-3 hit-area-x-2">platinum.dev</a>
-        <span>by <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" className="hit-area-y-3 hit-area-x-2">Kortix</a></span>
-      </footer>
-    </div>
+        </div>
+    </SiteShell>
   );
 }

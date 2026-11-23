@@ -34,7 +34,7 @@ export function publishedPosts<E extends BlogEntryLike>(entries: readonly E[]): 
     }
     const meta: BlogFrontmatter = {
       title: entry.title, description: entry.description, date: entry.date, updated: entry.updated, author: entry.author, tags: entry.tags,
-      image: entry.image, imageAlt: entry.imageAlt, draft: entry.draft === true,
+      image: entry.image, imageAlt: entry.imageAlt, cover: entry.cover, draft: entry.draft === true,
     };
     return { ...meta, slug, url: blogPostPath(slug), entry };
   });

@@ -72,12 +72,11 @@
   font-feature-settings: 'ss01';
 }
 
-/* machined edges — everything square */
-.pt-docs-root #nd-docs-layout *,
-.pt-docs-root #nd-sidebar *,
-.pt-docs-root #nd-nav *,
-.pt-docs-root aside *,
-.pt-docs-root [role='dialog'] * {
+/* machined edges — everything square. Fumadocs mounts its popovers (the Guides / API Reference switcher, the
+ * search dialog, menus) in portals at <body>, outside .pt-docs-root, so those layers are named here too. */
+.pt-docs-root, .pt-docs-root *, .pt-docs-root *::before, .pt-docs-root *::after,
+[data-radix-popper-content-wrapper], [data-radix-popper-content-wrapper] *,
+[role='dialog'], [role='dialog'] *, [role='menu'], [role='listbox'] {
   border-radius: 0 !important;
 }
 

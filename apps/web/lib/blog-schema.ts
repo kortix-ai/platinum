@@ -3,6 +3,7 @@
 // build with the file and the field named, instead of rendering half a page. The authoring guide is
 // apps/web/blog/README.md.
 import { z } from 'zod';
+import { OG_ARTS } from './og-copy';
 
 /** A slug is the file name: lowercase words joined by single hyphens (`fork-a-sandbox.md` → /blog/fork-a-sandbox). */
 export const BLOG_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -42,6 +43,9 @@ export const blogFrontmatterSchema = z
     tags: z.array(z.string().trim().min(1)),
     image: publicImage.optional(),
     imageAlt: z.string().trim().min(1).optional(),
+    // The voxel piece on the generated cover (lib/blog-covers.ts), when the table's choice does not fit. A post with
+    // its own `image` shows that file instead.
+    cover: z.enum(OG_ARTS).optional(),
     draft: z.boolean().default(false),
   })
   .strict()

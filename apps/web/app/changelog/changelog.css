@@ -1,0 +1,57 @@
+/* /changelog on the landing's tokens, inside the site's header and footer (app/_site/site.css). A week is one row:
+   its dates in a sticky rail on the left (mono), its changes on the right, hairlines between weeks and between
+   entries. The kind is a square and a word; no colour codes. */
+.landing-root h1.pt-cl-h1 { margin: 0; }
+.landing-root .pt-cl-lead { margin: 14px 0 48px; max-width: 620px; font-size: 15px; line-height: 1.65; color: var(--pt-300); }
+
+.landing-root .pt-cl-weeks { border-top: var(--pt-hair); }
+.landing-root .pt-cl-week { display: grid; grid-template-columns: minmax(0, 1fr); border-bottom: var(--pt-hair); scroll-margin-top: 76px; }
+.landing-root .pt-cl-when { padding: 28px 0 4px; }
+.landing-root .pt-cl-when h2 { margin: 0; font-size: 14px; line-height: 1.4; font-weight: 500; letter-spacing: 0; }
+.landing-root .pt-cl-when h2 a { color: var(--pt-100); text-decoration: none; }
+.landing-root .pt-cl-when h2 a:hover { text-decoration: underline; text-decoration-color: var(--pt-700); text-underline-offset: 4px; }
+.landing-root .pt-cl-when p { margin: 6px 0 0; font-size: 12px; color: var(--pt-500); }
+@media (min-width: 900px) {
+  .landing-root .pt-cl-week { grid-template-columns: 220px minmax(0, 1fr); column-gap: 48px; }
+  .landing-root .pt-cl-when { position: sticky; top: 60px; align-self: start; padding: 32px 0; }
+}
+
+.landing-root .pt-cl-list { list-style: none; margin: 0; padding: 0; }
+.landing-root .pt-cl-item { padding: 28px 0; max-width: 72ch; }
+.landing-root .pt-cl-item + .pt-cl-item { border-top: 1px solid var(--pt-850); }
+.landing-root .pt-cl-tags {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin: 0 0 12px;
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--pt-500);
+}
+.landing-root .pt-cl-kind { display: inline-flex; align-items: center; gap: 8px; color: var(--pt-200); }
+.landing-root .pt-cl-sq { display: inline-block; width: 7px; height: 7px; background: var(--pt-200); }
+.landing-root .pt-cl-kind[data-kind='Improved'] .pt-cl-sq { background: var(--pt-400); }
+.landing-root .pt-cl-kind[data-kind='Fixed'] .pt-cl-sq { background: transparent; box-sizing: border-box; border: 1px solid var(--pt-400); }
+.landing-root .pt-cl-item h3 {
+  margin: 0 0 8px; font-size: 18px; line-height: 1.35; font-weight: 500; letter-spacing: -0.01em; color: var(--pt-100); text-wrap: balance;
+}
+.landing-root .pt-cl-body { margin: 0; font-size: 15px; line-height: 1.65; color: var(--pt-300); }
+.landing-root .pt-cl-item code {
+  font-size: .86em; padding: .1em .35em; background: var(--pt-900); border: var(--pt-hair); color: var(--pt-200);
+  overflow-wrap: anywhere;
+}
+.landing-root .pt-cl-item h3 code { font-size: .82em; }
+.landing-root .pt-cl-foot {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; margin: 14px 0 0; font-size: 12px; color: var(--pt-500);
+}
+.landing-root .pt-cl-foot a {
+  color: var(--pt-200); text-decoration: underline; text-decoration-color: var(--pt-700); text-underline-offset: 3px;
+  transition: color .14s ease, text-decoration-color .14s ease;
+}
+.landing-root .pt-cl-foot a:hover { color: var(--pt-100); text-decoration-color: var(--pt-300); }
+
+/* the title is the link to the docs: it reads as a heading at rest, underlines on hover */
+.landing-root .pt-cl-title {
+  color: inherit; text-decoration: underline; text-decoration-color: transparent;
+  text-decoration-thickness: 1px; text-underline-offset: 4px;
+  transition: text-decoration-color 120ms cubic-bezier(.2,.7,.2,1);
+}
+@media (hover: hover) and (pointer: fine) {
+  .landing-root .pt-cl-title:hover { text-decoration-color: var(--pt-300); }
+}

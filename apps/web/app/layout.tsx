@@ -3,6 +3,7 @@ import { interStack, interVariables } from "./fonts/inter";
 import { Analytics } from "@vercel/analytics/next";
 import WebMcpTools from "./_agent/webmcp-tools";
 import { SITE_ORIGIN } from "@/lib/site";
+import { OG_MASTER_IMAGE } from "@/lib/og-copy";
 import { jetbrainsStack, jetbrainsVariables } from "./fonts/jetbrains-mono";
 import ReferralCapture from "@/components/referral-capture";
 import "./globals.css";
@@ -21,7 +22,7 @@ export const metadata: Metadata = {
     template: "%s — Platinum",
   },
   description:
-    "MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume anytime, snapshot & fork, billed by the second — a third cheaper than other sandbox clouds.",
+    "MicroVM sandboxes for AI agents: running in 0.6 s, stop/resume anytime, snapshot & fork, billed by the second — a third cheaper than other sandbox clouds.",
   keywords: [
     "AI agent sandbox", "code execution sandbox", "microVM sandbox", "code interpreter API",
     "AI sandbox cloud", "run AI-generated code", "agent infrastructure", "E2B alternative",
@@ -39,15 +40,15 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Platinum: the sandbox cloud for AI agents",
     description:
-      "400 ms cold starts, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
+      "Running in 0.6 s, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     type: "website",
-    images: ["/aec-cover.png"],
+    images: [OG_MASTER_IMAGE],
   },
   twitter: {
     card: "summary_large_image",
     title: "Platinum: the sandbox cloud for AI agents",
-    description: "400 ms cold starts, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
-    images: ["/aec-cover.png"],
+    description: "Running in 0.6 s, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
+    images: [OG_MASTER_IMAGE],
   },
 };
 

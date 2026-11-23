@@ -55,40 +55,43 @@ async function mount(url, reply) {
 test('asking for a link sends the email and where the link should land', async () => {
   const f = await mount('https://platinum.dev/dashboard#login', () => ({ status: 200, json: { status: true } }));
   expect(f.text()).toContain('We send a link to reset your password.');
-  await f.click('send link');
+  await f.click('Send reset link');
   expect(f.calls).toEqual([{ path: '/api/auth/request-password-reset', body: { email: 'jane@example.com', redirectTo: '/dashboard?reset=1' } }]);
   expect(f.text()).toContain('a reset link is on its way');
 });
 
 test('the link brings a token: a new password goes with it, and the token leaves the URL', async () => {
   const f = await mount('https://platinum.dev/dashboard?reset=1&token=tok_123', () => ({ status: 200, json: { status: true } }));
-  expect(f.text()).toContain('Choose a new password.');
+  expect(f.text()).toContain('Choose a new password');
   await f.type('new horse battery');
-  await f.click('reset password');
+  await f.click('Reset password');
   expect(f.calls).toEqual([{ path: '/api/auth/reset-password', body: { token: 'tok_123', newPassword: 'new horse battery' } }]);
-  expect(f.text()).toContain('Password changed.');
+  expect(f.text()).toContain('Password changed');
   expect(f.window.location.search).toBe('');
 });
 
 test('an expired or used link says so and offers a new one', async () => {
   const f = await mount('https://platinum.dev/dashboard?reset=1&error=INVALID_TOKEN', () => null);
   expect(f.text()).toContain('expired or was already used');
-  expect(f.text()).toContain('send link');
+  expect(f.text()).toContain('Send reset link');
 });
 
 test('a token the API refuses falls back to asking for a new link', async () => {
   const f = await mount('https://platinum.dev/dashboard?reset=1&token=tok_old', () => ({ status: 400, json: { code: 'INVALID_TOKEN', message: 'Invalid token' } }));
   await f.type('new horse battery');
-  await f.click('reset password');
+  await f.click('Reset password');
   expect(f.text()).toContain('expired or was already used');
-  expect(f.text()).toContain('send link');
+  expect(f.text()).toContain('Send reset link');
 });
 
 // The reset form is rendered inside Login. Login's own email and password
 // fields used to stay on screen above it: two email boxes, one with no button.
+// Login now renders the reset screen INSTEAD of the sign-in form, never beside it.
 test('the reset screen does not also show the sign-in fields', () => {
   const login = source.slice(source.indexOf('function Login('), source.indexOf('function ForgotPassword('));
-  for (const field of ["fld('Email'", "fld('Password'", "h('div', { className: 'flex items-center gap-1 border-b"]) {
-    expect(login).toContain(`mode !== 'forgot' && ${field}`);
+  const fork = "mode === 'forgot' ? h(ForgotPassword, { email, onBack: () => setMode('login') }) : h(React.Fragment, null,";
+  expect(login).toContain(fork);
+  for (const field of ["fld('Email'", "fld('Password'", "h('form', {"]) {
+    expect(login.indexOf(field)).toBeGreaterThan(login.indexOf(fork));
   }
 });

@@ -12,11 +12,13 @@ Read `AGENTS.md` (this folder) for routes and the landing's history; this file i
 
 | Surface | Routes | Root | Tokens | Primitives |
 |---|---|---|---|---|
-| **Site** (the brand) | `/`, `/design-system`, `/contact`, `/privacy`, `/terms`, `/cm/<id>`, `/blog`, 404 | `<div className="landing-root">` | `--pt-*` in `app/_landing/landing.css` | `.pt-*` classes in `landing.css` (+ `app/cm/[id]/cm.css`, `app/contact/contact.css`) |
+| **Site** (the brand) | `/`, `/design-system`, `/contact`, `/privacy`, `/terms`, `/cm/<id>`, `/blog`, `/changelog`, 404 | `<div className="landing-root">` | `--pt-*` in `app/_landing/landing.css` | `.pt-*` classes in `landing.css` (+ `app/cm/[id]/cm.css`, `app/contact/contact.css`) |
 | **Product** | `/dashboard`, `/_admin`, `/tabs`, `/cli-auth` | none (global) | Tailwind `zinc-*`/`brand-*` remapped in `app/globals.css`; light = `.pt-light` | `.btn-*`, `.input`, `.frame`, `.badge`, `.seg-on` in `globals.css`; `components/*` |
 | **Docs** | `/docs/**` | Fumadocs layout | `--color-fd-*` + `--pt-accent` in `app/docs/(guides)/docs.css` | Fumadocs UI |
 
-A new marketing or brand page is a **Site** page. Never import `landing.css` tokens into the dashboard or
+A new marketing or brand page is a **Site** page. Every Site page except `/` and `/cm/<id>` wears the shared header
+and footer: wrap it in `<SiteShell current="…">` from `app/_site/site-chrome.tsx` (links in `lib/site-nav.ts`, styles in
+`app/_site/site.css`) and import `landing.css` before the page's own CSS so the page's rules win. Never import `landing.css` tokens into the dashboard or
 dashboard utilities into the site: `landing.css` is scoped under `.landing-root` on purpose.
 
 ---
@@ -138,6 +140,8 @@ that reaches past the box, so nothing moves.
   `margin-block`, so the slider is easy to grab and the layout is unchanged. Do the same for any other input.
 - Already applied: the theme toggle, the header logo (`components/brand-menu.tsx`), the header nav links and footer
   links on `/design-system`, `/contact` and `/cm/<id>`, and every `.pt-range` slider.
+
+Site chrome: `app/_site/site-chrome.tsx` (`SiteShell`, `SiteHeader`, `SiteFooter`; the Products disclosure and the phone menu are the `site-nav.tsx` island). Focus on Site pages is the components/ui ring: `box-shadow: var(--pt-focus)` (1 px accent + 4 px accent at 15%), fields `var(--pt-focus-field)` with an accent border.
 
 Shared React components: `components/brand.tsx` (the brand in one file: `BRAND_COLORS`, `BRAND_FONTS`, `PtMark`,
 `PtWordmark`, `PtLockup`), `components/pt-logo.tsx` (the only wordmark, never re-type it),

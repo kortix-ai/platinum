@@ -979,7 +979,9 @@
 .landing-root .pt-econ-link:hover .pt-econ-ext { opacity: 1; }
 
 /* ── FAQ accordion (native details/summary — no JS) ─────────────────────── */
+/* one rule between questions: each item draws its top edge, only the last also draws the bottom */
 .landing-root .pt-faq { border-top: 1px solid var(--pt-800); }
+.landing-root .pt-faq:last-of-type { border-bottom: 1px solid var(--pt-800); }
 .landing-root .pt-faq summary::-webkit-details-marker { display: none; }
 .landing-root .pt-faq-q {
   display: flex;

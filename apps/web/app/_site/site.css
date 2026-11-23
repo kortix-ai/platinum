@@ -1,0 +1,226 @@
+/* The site's shared header, phone menu and footer (site-chrome.tsx, site-nav.tsx), on the landing's tokens
+   (landing.css: --pt-*, --pt-hair, --pt-bar, .pt-label, .pt-btn-*). Square and flat: hairlines are the only
+   borders, no shadow, colour-only hover in 120-160 ms. Mono for the nav, labels and numbers; Inter for sentences.
+   Violet (--pt-accent) marks only focus and the current page. Both themes come from the tokens alone. */
+
+.landing-root.pt-site { min-height: 100svh; display: flex; flex-direction: column; background: var(--pt-950); }
+
+/* Focus, the same ring as components/ui (--ui-focus): a 1 px accent line and a 4 px accent halo at 15%. Fields take
+   the halo on :focus with an accent border (--pt-focus-field); everything else on :focus-visible. Forced colours fall
+   back to the system outline. */
+.landing-root.pt-site {
+  --pt-ring: rgb(167 139 250 / .15);
+  --pt-focus: 0 0 0 1px var(--pt-accent), 0 0 0 4px var(--pt-ring);
+  --pt-focus-field: 0 0 0 3px var(--pt-ring);
+}
+[data-pt-theme='light'] .landing-root.pt-site { --pt-ring: rgb(109 79 214 / .15); }
+/* every link and button on a Site page gets the ring; components with their own focus (ui-*) keep theirs */
+.landing-root.pt-site :is(a, button, summary, [tabindex]):focus-visible { outline: none; box-shadow: var(--pt-focus); }
+@media (forced-colors: active) {
+  .landing-root.pt-site :focus-visible { outline: 2px solid Highlight !important; }
+}
+.landing-root.pt-site > main { flex: 1 0 auto; }
+
+/* one content width for the chrome and the pages that use .pt-site-wrap */
+.landing-root .pt-site-bar, .landing-root .pt-site-foot-in, .landing-root .pt-site-foot-base, .landing-root .pt-site-wrap {
+  width: 100%; max-width: 1168px; margin: 0 auto; padding-left: 24px; padding-right: 24px;
+}
+.landing-root .pt-site-wrap { padding-top: 56px; padding-bottom: 96px; }
+
+.landing-root .pt-site-skip {
+  position: absolute; left: 16px; top: -48px; z-index: 60; padding: 10px 14px;
+  background: var(--pt-100); color: var(--pt-950); font-size: 13px; text-decoration: none;
+}
+.landing-root .pt-site-skip:focus { top: 10px; }
+
+/* ── header ── */
+.landing-root .pt-site-top {
+  position: sticky; top: 0; z-index: 40; height: 60px; background: var(--pt-bar); border-bottom: var(--pt-hair);
+}
+.landing-root .pt-site-bar { height: 100%; display: flex; align-items: center; gap: 28px; }
+.landing-root .pt-site-bar > .pt-brand-link { flex-shrink: 0; }
+.landing-root .pt-site-nav { display: none; align-items: stretch; height: 100%; gap: 2px; flex: 1 1 auto; min-width: 0; }
+.landing-root .pt-site-link, .landing-root .pt-site-signin, .landing-root .pt-site-menu-btn,
+.landing-root .pt-site-sheet-links a, .landing-root .pt-site-prod-name {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+}
+.landing-root .pt-site-link {
+  position: relative; display: inline-flex; align-items: center; gap: 6px; height: 100%; padding: 0 10px;
+  font-size: 12.5px; letter-spacing: 0; color: var(--pt-400); text-decoration: none; white-space: nowrap;
+  background: none; border: 0; cursor: pointer; transition: color .12s ease;
+}
+.landing-root .pt-site-link:hover, .landing-root .pt-site-link[aria-expanded='true'] { color: var(--pt-100); }
+.landing-root .pt-site-link svg { transition: transform .16s cubic-bezier(.2, .7, .2, 1); }
+.landing-root .pt-site-link[aria-expanded='true'] svg { transform: rotate(180deg); }
+/* the current page: primary text and a 2 px violet bar on the header's bottom edge */
+.landing-root .pt-site-link[aria-current='page'], .landing-root .pt-site-link[data-current] { color: var(--pt-100); }
+.landing-root .pt-site-link[aria-current='page']::after, .landing-root .pt-site-link[data-current]::after {
+  content: ''; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; background: var(--pt-accent);
+}
+.landing-root .pt-site-link:focus-visible, .landing-root .pt-site-signin:focus-visible, .landing-root .pt-site-menu-btn:focus-visible,
+.landing-root .pt-site-prod:focus-visible, .landing-root .pt-site-sheet-links a:focus-visible, .landing-root .pt-site-foot a:focus-visible,
+.landing-root .pt-site-skip:focus-visible {
+  outline: none; box-shadow: var(--pt-focus);
+}
+
+.landing-root .pt-site-actions { margin-left: auto; display: flex; align-items: center; gap: 18px; }
+.landing-root .pt-site-signin {
+  display: none; font-size: 12.5px; color: var(--pt-300); text-decoration: none; white-space: nowrap; transition: color .12s ease;
+}
+.landing-root .pt-site-signin:hover { color: var(--pt-100); }
+.landing-root .pt-site-start { display: none; height: 36px; padding: 0 14px; font-size: 12.5px; text-decoration: none; white-space: nowrap; }
+.landing-root .pt-btn-primary:focus-visible, .landing-root .pt-btn-secondary:focus-visible { outline: none; box-shadow: var(--pt-focus); }
+
+/* Products: a panel of five rows under the header */
+.landing-root .pt-site-products { position: relative; height: 100%; }
+.landing-root .pt-site-panel {
+  position: absolute; top: 100%; left: 0; width: 540px; padding: 6px; margin-top: 1px;
+  background: var(--pt-950); border: var(--pt-hair);
+  opacity: 0; visibility: hidden; transform: translateY(-4px);
+  transition: opacity .14s ease, transform .14s ease, visibility 0s linear .14s;
+}
+.landing-root .pt-site-panel[data-open] {
+  opacity: 1; visibility: visible; transform: none;
+  transition: opacity .22s cubic-bezier(.2, .7, .2, 1), transform .22s cubic-bezier(.2, .7, .2, 1), visibility 0s;
+}
+@starting-style {
+  .landing-root .pt-site-panel[data-open] { opacity: 0; transform: translateY(-4px); }
+}
+.landing-root .pt-site-prods { list-style: none; margin: 0; padding: 0; }
+.landing-root .pt-site-prod {
+  display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 16px; align-items: center;
+  padding: 10px 14px 10px 8px; text-decoration: none; transition: background-color .12s ease;
+}
+.landing-root .pt-site-prod.pt-site-prod-plain { grid-template-columns: minmax(0, 1fr); padding: 12px 0; }
+.landing-root .pt-site-prod:hover { background: var(--pt-900); }
+.landing-root .pt-site-prod-art { display: block; width: 72px; height: 50px; }
+.landing-root .pt-site-prod-art svg { display: block; width: 100%; height: 100%; }
+.landing-root .pt-site-prod-t { display: grid; gap: 3px; min-width: 0; }
+.landing-root .pt-site-prod-name { font-size: 13px; font-weight: 500; color: var(--pt-100); }
+.landing-root .pt-site-prod-line { font-size: 13px; line-height: 1.45; color: var(--pt-400); }
+
+/* phones and tablets: one Menu button and a sheet under the header */
+.landing-root .pt-site-menu-btn {
+  display: inline-flex; align-items: center; gap: 10px; height: 40px; padding: 0 12px; margin-right: -12px;
+  font-size: 12.5px; color: var(--pt-200); background: none; border: 0; cursor: pointer;
+}
+.landing-root .pt-site-menu-icon { position: relative; display: block; width: 14px; height: 10px; }
+.landing-root .pt-site-menu-icon span {
+  position: absolute; left: 0; right: 0; height: 1.5px; background: currentColor;
+  transition: transform .16s cubic-bezier(.2, .7, .2, 1), top .16s cubic-bezier(.2, .7, .2, 1);
+}
+.landing-root .pt-site-menu-icon span:first-child { top: 1px; }
+.landing-root .pt-site-menu-icon span:last-child { top: 7.5px; }
+.landing-root .pt-site-menu-icon[data-open] span:first-child { top: 4.25px; transform: rotate(45deg); }
+.landing-root .pt-site-menu-icon[data-open] span:last-child { top: 4.25px; transform: rotate(-45deg); }
+
+.landing-root .pt-site-sheet {
+  position: fixed; top: 60px; left: 0; right: 0; bottom: 0; z-index: 39; overflow-y: auto; overscroll-behavior: contain;
+  padding: 20px 16px 40px; background: var(--pt-950);
+  opacity: 0; visibility: hidden; transition: opacity .14s ease, visibility 0s linear .14s;
+}
+.landing-root .pt-site-sheet[data-open] { opacity: 1; visibility: visible; transition: opacity .22s cubic-bezier(.2, .7, .2, 1), visibility 0s; }
+@starting-style { .landing-root .pt-site-sheet[data-open] { opacity: 0; } }
+.landing-root .pt-site-sheet > nav { max-width: 640px; margin: 0 auto; }
+.landing-root .pt-site-sheet-h { margin: 0 0 6px; }
+.landing-root .pt-site-sheet .pt-site-prod:hover { background: none; }
+.landing-root .pt-site-sheet-links { list-style: none; margin: 16px 0 0; padding: 0; border-top: var(--pt-hair); }
+.landing-root .pt-site-sheet-links a {
+  display: flex; align-items: center; min-height: 52px; border-bottom: var(--pt-hair);
+  font-size: 15px; color: var(--pt-200); text-decoration: none;
+}
+.landing-root .pt-site-sheet-links a[aria-current='page'] { color: var(--pt-100); border-left: 2px solid var(--pt-accent); padding-left: 12px; }
+.landing-root .pt-site-sheet-cta { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 24px; }
+.landing-root .pt-site-sheet-cta a { height: 44px; text-decoration: none; }
+
+@media (min-width: 560px) {
+  .landing-root .pt-site-start { display: inline-flex; }
+}
+@media (min-width: 1024px) {
+  .landing-root .pt-site-nav { display: flex; }
+  .landing-root .pt-site-signin { display: inline-flex; }
+  .landing-root .pt-site-menu-btn, .landing-root .pt-site-sheet { display: none; }
+}
+
+/* ── footer ──
+ * Brand column on the left (lockup at the top, live status at the bottom), then four link columns with a quiet
+ * sentence-case heading and roomy rows; a hairline, then the theme switch and the company line. Sans throughout. */
+.landing-root .pt-site-foot { border-top: var(--pt-hair); }
+.landing-root .pt-site-foot-in {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 40px 24px; padding-top: 64px; padding-bottom: 56px;
+}
+.landing-root .pt-site-foot-brand {
+  grid-column: 1 / -1; display: flex; flex-direction: column; justify-content: space-between; align-items: flex-start; gap: 24px;
+}
+.landing-root .pt-site-foot-h { margin: 0 0 20px; font-size: 14px; line-height: 20px; font-weight: 400; color: var(--pt-500); }
+.landing-root .pt-site-foot-col ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
+.landing-root .pt-site-foot-col a {
+  display: inline-block; font-size: 14.5px; line-height: 22px; font-weight: 500; color: var(--pt-200); text-decoration: none;
+  transition: color 120ms cubic-bezier(.2,.7,.2,1);
+}
+@media (hover: hover) and (pointer: fine) { .landing-root .pt-site-foot-col a:hover { color: var(--pt-50); } }
+
+/* status: a square signal plus the state in words, from /status.json */
+.landing-root .pt-foot-status {
+  display: inline-flex; align-items: center; gap: 10px; height: 32px; padding: 0 12px;
+  border: var(--pt-hair); background: var(--pt-900); font-size: 13px; color: var(--pt-300); text-decoration: none;
+  transition: color 120ms cubic-bezier(.2,.7,.2,1), border-color 120ms cubic-bezier(.2,.7,.2,1);
+}
+.landing-root .pt-foot-status-sq { width: 6px; height: 6px; flex-shrink: 0; background: var(--pt-500); }
+.landing-root .pt-foot-status[data-level='operational'] .pt-foot-status-sq { background: #84d6b0; }
+.landing-root .pt-foot-status[data-level='degraded'] .pt-foot-status-sq,
+.landing-root .pt-foot-status[data-level='partial_outage'] .pt-foot-status-sq { background: #f1bd76; }
+.landing-root .pt-foot-status[data-level='major_outage'] .pt-foot-status-sq { background: #ff9e9e; }
+html[data-pt-theme='light'] .landing-root .pt-foot-status[data-level='operational'] .pt-foot-status-sq { background: #176846; }
+html[data-pt-theme='light'] .landing-root .pt-foot-status[data-level='degraded'] .pt-foot-status-sq,
+html[data-pt-theme='light'] .landing-root .pt-foot-status[data-level='partial_outage'] .pt-foot-status-sq { background: #865200; }
+html[data-pt-theme='light'] .landing-root .pt-foot-status[data-level='major_outage'] .pt-foot-status-sq { background: #992f42; }
+@media (hover: hover) and (pointer: fine) { .landing-root .pt-foot-status:hover { color: var(--pt-100); border-color: var(--pt-machined); } }
+
+.landing-root .pt-site-foot-base {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px;
+  padding-top: 20px; padding-bottom: 28px; font-size: 13px; color: var(--pt-500);
+}
+/* theme: two square icon buttons as a radio group; the chosen one sits on a raised tile */
+.landing-root .pt-foot-theme { display: inline-flex; gap: 4px; }
+.landing-root .pt-foot-theme button {
+  display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; cursor: pointer;
+  border: 1px solid transparent; background: transparent; color: var(--pt-500);
+  transition: color 120ms cubic-bezier(.2,.7,.2,1), background-color 120ms cubic-bezier(.2,.7,.2,1);
+}
+.landing-root .pt-foot-theme svg { width: 16px; height: 16px; stroke-linecap: square; stroke-linejoin: miter; }
+.landing-root .pt-foot-theme button[aria-checked='true'] { color: var(--pt-100); background: var(--pt-900); border-color: var(--pt-800); }
+@media (hover: hover) and (pointer: fine) { .landing-root .pt-foot-theme button:hover { color: var(--pt-100); } }
+
+@media (min-width: 768px) {
+  .landing-root .pt-site-foot-in { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (min-width: 1024px) {
+  .landing-root .pt-site-foot-in { grid-template-columns: minmax(0, 1.5fr) repeat(4, minmax(0, 1fr)); padding-top: 80px; padding-bottom: 72px; }
+  .landing-root .pt-site-foot-brand { grid-column: auto; min-height: 100%; }
+}
+/* the base row's hairline runs the full width; its contents stay in the column */
+.landing-root .pt-site-foot-row { border-top: var(--pt-hair); }
+
+@media (max-width: 639px) {
+  .landing-root .pt-site-bar, .landing-root .pt-site-foot-in, .landing-root .pt-site-foot-base, .landing-root .pt-site-wrap {
+    padding-left: 16px; padding-right: 16px;
+  }
+  .landing-root .pt-site-wrap { padding-top: 40px; padding-bottom: 72px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .landing-root .pt-site-panel, .landing-root .pt-site-panel[data-open], .landing-root .pt-site-sheet, .landing-root .pt-site-sheet[data-open],
+  .landing-root .pt-site-link svg, .landing-root .pt-site-menu-icon span { transition: none; transform: none; }
+  .landing-root .pt-site-menu-icon[data-open] span:first-child { transform: rotate(45deg); }
+  .landing-root .pt-site-menu-icon[data-open] span:last-child { transform: rotate(-45deg); }
+}
+
+/* the company line's "Kortix" link: underlined so it reads as a link inside the sentence */
+.landing-root .pt-site-foot-legal a {
+  color: var(--pt-300); text-decoration: underline; text-decoration-color: var(--pt-700); text-underline-offset: 3px;
+  transition: color 120ms cubic-bezier(.2,.7,.2,1), text-decoration-color 120ms cubic-bezier(.2,.7,.2,1);
+}
+@media (hover: hover) and (pointer: fine) {
+  .landing-root .pt-site-foot-legal a:hover { color: var(--pt-100); text-decoration-color: var(--pt-300); }
+}

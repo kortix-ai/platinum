@@ -36,6 +36,12 @@ import { ReferralsTab } from './ReferralsTab';
 import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volumes   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import LaunchPane from './_launch/launch-pane';
+import { Button as UiButton } from '@/components/ui/button';
+import { GoogleIcon } from '@/components/icons/google';
+import { Field as UiField, Input as UiInput, InputGroup as UiInputGroup } from '@/components/ui/field';
+import { Eye, EyeOff } from 'lucide-react';
+import '@/components/ui/ui.css';
+import './login.css';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
 const h = React.createElement as any;
@@ -1697,6 +1703,25 @@ function safeNext() {
   } catch { return null; }
 }
 
+// The sign-in screen's refusals, in words that say what happened and what to do.
+// Better Auth answers { code, message }; a code we know gets our sentence, any
+// other refusal shows the server's own message. A fetch that never reached the
+// API throws a TypeError ("Failed to fetch"), which says nothing to a person.
+const AUTH_ERRORS = {
+  INVALID_EMAIL_OR_PASSWORD: 'Wrong email or password. Check both and try again.',
+  INVALID_EMAIL: 'That email address isn’t valid. Check it for typos.',
+  USER_ALREADY_EXISTS: 'An account with this email already exists. Sign in instead.',
+  USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL: 'An account with this email already exists. Sign in instead.',
+  PASSWORD_TOO_SHORT: 'The password is too short. Use at least 8 characters.',
+  PASSWORD_TOO_LONG: 'The password is too long. Use at most 128 characters.',
+};
+function authError(j, status) {
+  if (j?.code && AUTH_ERRORS[j.code]) return AUTH_ERRORS[j.code];
+  if (status === 429) return 'Too many attempts. Wait a minute, then try again.';
+  return j?.message || j?.error || ('HTTP ' + status);
+}
+const authCatch = (e) => (e instanceof TypeError ? 'Platinum could not be reached. Check your connection and try again.' : String(e?.message || e));
+
 // One id per sign-in field, from its label: 'Confirm password' -> 'pt-login-confirm-password'. The labels are unique on the screen.
 const fieldId = (label) => 'pt-login-' + label.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 
@@ -1795,12 +1820,12 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       const txt = await r.text(); let j; try { j = JSON.parse(txt); } catch { j = { error: txt }; }
       if (!r.ok) {
         // Better Auth surfaces { message, code }. Fall back to .error for older shapes.
-        setErr(j.message || j.error || ('HTTP ' + r.status));
+        setErr(authError(j, r.status));
         return;
       }
       // Cookie set by server. Subsequent requests use credentials:'include'.
       onAuthed({ launch: sceneOk && !prefersReducedMotion() });
-    } catch (e) { setErr(String(e?.message || e)); }
+    } catch (e) { setErr(authCatch(e)); }
     finally { setBusy(false); }
   };
 
@@ -1825,8 +1850,8 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       });
       const j = await r.json();
       if (j?.url) { markLiftoff(); window.location.href = j.url; return; }
-      setErr(j?.message || j?.error || 'oauth init failed');
-    } catch (e) { setErr(String(e?.message || e)); }
+      setErr(j?.message || j?.error || `Sign-in with ${provider === 'github' ? 'GitHub' : provider === 'google' ? 'Google' : provider} could not start. Try again.`);
+    } catch (e) { setErr(authCatch(e)); }
     finally { setBusy(false); }
   };
 
@@ -1839,43 +1864,46 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
     }).catch(() => {});
   }, []);
 
-  const tab = (id, label) => h('button', {
-    onClick: () => { setMode(id); setErr(''); window.location.hash = id; },
-    className: 'px-3 py-1.5 text-[12px] uppercase tracking-wider transition ' +
-      (mode === id ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-400 hover:text-zinc-300'),
-  }, label);
+  // Which control started the request in flight, so only that one shows the
+  // loader. `busy` itself (the engines' throttle, the lock on every control) is
+  // unchanged.
+  const [via, setVia] = useState('');
+  const credsPath = mode === 'signup' ? 'sign-up/email' : 'sign-in/email';
+  const switchMode = (id) => (e) => { e.preventDefault(); setMode(id); setErr(''); window.location.hash = id; };
 
-  // The label names its input (htmlFor/id): without it the password box, which has no placeholder on sign-in, reached a
-  // screen reader as an unnamed "secure edit text", and the email box was named only by its placeholder.
-  const fld = (label, type, val, setter, opts = {}) => h('div', { className: 'mb-3' },
-    h('label', { htmlFor: fieldId(label), className: 'block text-[12px] uppercase tracking-wider text-zinc-400 mb-1' }, label),
-    h('div', { className: 'relative' },
-      h('input', {
-        id: fieldId(label),
-        // `reveal` flips a password field to plain text via opts.revealed.
-        type: opts.reveal ? (opts.revealed ? 'text' : 'password') : type,
-        value: val, onChange: e => setter(e.target.value),
-        onKeyDown: e => { if (e.key === 'Enter' && opts.onSubmit) opts.onSubmit(); },
-        placeholder: opts.placeholder, autoFocus: !!opts.autoFocus,
-        autoComplete: opts.autoComplete, readOnly: !!opts.readOnly,
-        className: 'w-full frame bg-black px-3 py-2 text-[14px]' + (opts.reveal ? ' pr-10' : '') + (opts.readOnly ? ' text-zinc-400 cursor-not-allowed' : ''),
-      }),
-      opts.reveal && h('button', {
-        type: 'button',
-        onClick: () => opts.onToggleReveal(),
-        tabIndex: -1,
-        className: 'absolute right-0 top-0 h-full px-3 flex items-center text-zinc-500 hover:text-zinc-200 transition',
-        title: opts.revealed ? 'Hide password' : 'Show password',
-        'aria-label': opts.revealed ? 'Hide password' : 'Show password',
-        'aria-pressed': opts.revealed,
-      }, Ico[opts.revealed ? 'eyeOff' : 'eye']()),
-    ),
+  // One labelled field. The id comes from the label (fieldId), and Field ties
+  // the label, help and error to the control (htmlFor, aria-describedby,
+  // aria-invalid).
+  const fld = (label, type, val, setter, opts = {}) => h(UiField, { id: fieldId(label), label, help: opts.help, error: opts.error, optional: opts.optional },
+    opts.reveal
+      ? h(UiInputGroup, {
+          // `reveal` flips a password field to plain text.
+          type: showPw ? 'text' : 'password', name: opts.name,
+          value: val, onChange: e => setter(e.target.value),
+          autoComplete: opts.autoComplete, autoFocus: !!opts.autoFocus,
+          suffix: h('button', {
+            type: 'button',
+            onClick: () => setShowPw(v => !v),
+            className: 'pt-login-reveal',
+            title: showPw ? 'Hide password' : 'Show password',
+            'aria-label': showPw ? 'Hide password' : 'Show password',
+            'aria-pressed': showPw,
+          }, h(showPw ? EyeOff : Eye, { strokeWidth: 1.5, 'aria-hidden': true })),
+        })
+      : h(UiInput, {
+          type, name: opts.name,
+          value: val, onChange: e => setter(e.target.value),
+          placeholder: opts.placeholder, autoFocus: !!opts.autoFocus,
+          autoComplete: opts.autoComplete, readOnly: !!opts.readOnly,
+        }),
   );
 
   // Sign-up asks for the password twice: a typo there is otherwise a locked
   // account, and password reset is not available on every deployment.
   const pwMismatch = mode === 'signup' && confirmPw !== '' && confirmPw !== password;
   const canCreds = email && password && (mode !== 'signup' || (password.length >= 8 && confirmPw === password));
+  const providers = ['github', 'google'].filter((p) => oauthProviders.includes(p));
+  const providerName = { github: 'GitHub', google: 'Google' };
 
   // Split screen: the launch scene (same 42% pane as the landing's journey)
   // on the left, the form on the right. The engines throttle up while a
@@ -1889,119 +1917,97 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       onLaunchEnd: onLaunchDone,
     }),
     h('main', { className: 'pt-login-main', 'aria-hidden': launching ? true : undefined },
-    h('div', { className: 'w-full max-w-md frame bg-zinc-950/60 p-6' },
-      h('div', { className: 'pt-login-mark flex items-center mb-1 text-zinc-100' },
-        h(PtLogo),
-      ),
-      h('div', { className: 'pt-login-lede text-[13px] text-zinc-400 mb-5' },
-        invitePreview
-          ? h('span', null,
-              'You were invited to ',
-              h('span', { className: 'text-zinc-200' }, invitePreview.orgName || 'a workspace'),
-              ' as ',
-              h('span', { className: 'text-zinc-200 font-mono text-[12px]' }, invitePreview.email),
-              mode === 'signup' ? '. Create your account to join.' : '. Sign in with that address to join.')
-          : ({ login: 'Sign in to your account.', signup: 'Create your account.', forgot: 'Reset your password.' }[mode])),
+      // The wordmark lives in the pane; the form side carries it only when the pane is hidden (< 1024px).
+      h('div', { className: 'pt-login-mark pt-login-top' }, h(PtLogo)),
+      h('div', { className: 'pt-login-form' },
+        // The reset screen is its own form: the sign-in fields stay out of it,
+        // or it shows two email boxes and a password with no button.
+        mode === 'forgot' ? h(ForgotPassword, { email, onBack: () => setMode('login') }) : h(React.Fragment, null,
+          invitePreview && h('div', { className: 'pt-login-note' },
+            h('span', { className: 'pt-login-note-label' }, 'Invite'),
+            'You were invited to ',
+            h('strong', null, invitePreview.orgName || 'a workspace'),
+            ' as ',
+            h('span', { className: 'pt-login-addr' }, invitePreview.email),
+            mode === 'signup' ? '. Create your account to join.' : '. Sign in with that address to join.'),
 
-      // The reset screen is its own form below: the sign-in fields stay out of
-      // it, or it shows two email boxes and a password with no button.
-      mode !== 'forgot' && h('div', { className: 'flex items-center gap-1 border-b border-zinc-900 mb-4' },
-        tab('login', 'Sign in'),
-        (signupsOpen || invitePreview) && tab('signup', 'Sign up'),
-      ),
+          h('div', { className: 'pt-login-head' },
+            h('h1', { className: 'pt-login-title' }, mode === 'signup' ? 'Create your account' : 'Sign in to Platinum'),
+            mode === 'signup' && h('p', { className: 'pt-login-sub' }, 'We email you a link to verify the address.'),
+          ),
 
-      mode !== 'forgot' && fld('Email', 'email', email, setEmail, {
-        placeholder: 'you@example.com', autoFocus: !(invitePreview && mode === 'signup'),
-        // Signing up under any other address would be refused by the signup
-        // gate, and the invite can only be accepted by the address it names.
-        readOnly: !!invitePreview && mode === 'signup',
-        autoComplete: mode === 'signup' ? 'email' : 'username',
-        // Enter on the email field tabs into password & submits if password
-        // already filled (browser autofill case). Otherwise just acts like Tab.
-        onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
-      }),
-      mode === 'signup' && h('div', { className: 'grid grid-cols-2 gap-3' },
-        fld('First name', 'text', firstName, setFirstName, { autoComplete: 'given-name' }),
-        fld('Last name', 'text', lastName, setLastName, { autoComplete: 'family-name' }),
-      ),
-      mode !== 'forgot' && fld('Password', 'password', password, setPassword, {
-        placeholder: mode === 'signup' ? '≥ 8 characters' : '',
-        onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
-        autoComplete: mode === 'signup' ? 'new-password' : 'current-password',
-        reveal: true, revealed: showPw, onToggleReveal: () => setShowPw(v => !v),
-      }),
-      mode === 'signup' && fld('Confirm password', 'password', confirmPw, setConfirmPw, {
-        onSubmit: () => canCreds && submitCreds('sign-up/email'),
-        autoComplete: 'new-password',
-        reveal: true, revealed: showPw, onToggleReveal: () => setShowPw(v => !v),
-      }),
-      pwMismatch && h('div', { className: 'text-[12px] text-red-400 -mt-2 mb-3' }, 'Passwords don\'t match.'),
+          h('form', {
+            noValidate: true,
+            onSubmit: (e) => { e.preventDefault(); if (!canCreds || busy) return; setVia('creds'); submitCreds(credsPath); },
+          },
+            h('div', { className: 'pt-login-fields' },
+              fld('Email', 'email', email, setEmail, {
+                name: 'email', placeholder: 'you@example.com', autoFocus: !(invitePreview && mode === 'signup'),
+                // Signing up under any other address would be refused by the signup
+                // gate, and the invite can only be accepted by the address it names.
+                readOnly: !!invitePreview && mode === 'signup',
+                autoComplete: mode === 'signup' ? 'email' : 'username',
+              }),
+              mode === 'signup' && h('div', { className: 'pt-login-row' },
+                fld('First name', 'text', firstName, setFirstName, { name: 'given-name', autoComplete: 'given-name', optional: true }),
+                fld('Last name', 'text', lastName, setLastName, { name: 'family-name', autoComplete: 'family-name', optional: true }),
+              ),
+              h('div', { className: 'pt-login-pw' },
+                fld('Password', 'password', password, setPassword, {
+                  name: 'password', reveal: true,
+                  autoComplete: mode === 'signup' ? 'new-password' : 'current-password',
+                  help: mode === 'signup' ? 'At least 8 characters.' : undefined,
+                }),
+                mode === 'login' && passwordResetEnabled && h('a', {
+                  href: '#forgot',
+                  onClick: (e) => { e.preventDefault(); setMode('forgot'); setErr(''); },
+                  className: 'pt-login-forgot',
+                }, 'Forgot password?'),
+              ),
+              mode === 'signup' && fld('Confirm password', 'password', confirmPw, setConfirmPw, {
+                name: 'confirm-password', reveal: true, autoComplete: 'new-password',
+                error: pwMismatch ? 'This doesn’t match the password above. Type it again.' : undefined,
+              }),
+            ),
 
-      mode === 'login' && passwordResetEnabled && h('div', { className: 'text-right -mt-1 mb-3' },
-        h('a', {
-          href: '#forgot',
-          onClick: (e) => { e.preventDefault(); setMode('forgot'); setErr(''); },
-          className: 'text-[12px] text-zinc-400 hover:text-zinc-300',
-        }, 'Forgot password?'),
-      ),
+            h(InlineError, { msg: err, busy, className: 'pt-login-error' }),
 
-      h(InlineError, { msg: err, busy, className: 'text-[13px] text-red-400 mb-3' }),
+            h(UiButton, {
+              type: 'submit', variant: 'primary', className: 'pt-login-submit',
+              disabled: !canCreds, loading: busy && via === 'creds',
+            }, mode === 'signup' ? 'Create account' : 'Sign in'),
+          ),
 
-      mode !== 'forgot' && h('button', {
-        disabled: !canCreds || busy,
-        onClick: () => submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
-        className: 'btn-platinum mt-1',
-      }, h('span', { className: 'btn-cta-label' },
-          busy ? 'working…' : (mode === 'signup' ? 'create account' : 'sign in'),
-          !busy && h('span', { className: 'btn-cta-arrow', 'aria-hidden': true }, '→'),
-        )),
+          // OAuth providers — rendered only when the backend has the
+          // GOOGLE_CLIENT_ID / GITHUB_CLIENT_ID env vars set. Better Auth's
+          // social plugin handles the full redirect flow; we just kick it off.
+          providers.length > 0 && h(React.Fragment, null,
+            h('div', { className: 'pt-login-or', role: 'separator' }, 'or'),
+            h('div', { className: 'pt-login-providers' },
+              providers.map((p) => h(UiButton, {
+                key: p, variant: 'secondary', className: 'pt-login-provider',
+                disabled: busy && via !== p, loading: busy && via === p,
+                onClick: () => { setVia(p); oauthSignIn(p); },
+              }, p === 'google' && h(GoogleIcon, { size: 16 }), 'Continue with ' + providerName[p])),
+            ),
+          ),
 
-      // OAuth providers — rendered only when the backend has the
-      // GOOGLE_CLIENT_ID / GITHUB_CLIENT_ID env vars set. Better Auth's
-      // social plugin handles the full redirect flow; we just kick it off.
-      mode !== 'forgot' && oauthProviders.length > 0 && h(React.Fragment, null,
-        h('div', { className: 'flex items-center gap-3 my-4 text-[11px] uppercase tracking-wider text-zinc-400' },
-          h('div', { className: 'flex-1 border-t border-zinc-900' }), 'or',
-          h('div', { className: 'flex-1 border-t border-zinc-900' }),
+          mode === 'login' && (signupsOpen || invitePreview) && h('p', { className: 'pt-login-switch' },
+            'New to Platinum? ',
+            h('a', { href: '#signup', onClick: switchMode('signup') }, 'Create an account'),
+          ),
+          mode === 'login' && !signupsOpen && !invitePreview && h('div', { className: 'pt-login-note pt-login-closed' },
+            h('span', { className: 'pt-login-note-label' }, 'Sign-ups are closed'),
+            accessEmail
+              ? h(React.Fragment, null, 'To request access, email ',
+                  h('a', { href: `mailto:${accessEmail}?subject=${encodeURIComponent('Platinum access request')}` }, accessEmail), '.')
+              : 'Sign in with an existing account.'),
+          mode === 'signup' && h('p', { className: 'pt-login-switch' },
+            'Have an account? ',
+            h('a', { href: '#login', onClick: switchMode('login') }, 'Sign in'),
+          ),
         ),
-        h('div', { className: 'flex flex-col gap-2' },
-          oauthProviders.includes('google') && h('button', {
-            disabled: busy, onClick: () => oauthSignIn('google'),
-            className: 'frame frame-hover px-3 py-2 text-[13px] flex items-center justify-center gap-2',
-          }, h('span', { className: 'text-zinc-300' }, 'Continue with Google')),
-          oauthProviders.includes('github') && h('button', {
-            disabled: busy, onClick: () => oauthSignIn('github'),
-            className: 'frame frame-hover px-3 py-2 text-[13px] flex items-center justify-center gap-2',
-          }, h('span', { className: 'text-zinc-300' }, 'Continue with GitHub')),
-        ),
       ),
-
-      mode === 'forgot' && h(ForgotPassword, { email, onBack: () => setMode('login') }),
-
-      mode === 'login' && (signupsOpen || invitePreview) && h('div', { className: 'text-center text-[12px] text-zinc-400 mt-4' },
-        'New here? ',
-        h('a', {
-          href: '#signup',
-          onClick: (e) => { e.preventDefault(); setMode('signup'); window.location.hash = 'signup'; },
-          className: 'text-zinc-300 hover:text-zinc-100',
-        }, 'Create an account'),
-      ),
-      mode === 'login' && !signupsOpen && !invitePreview && h('div', { className: 'mt-5 pt-4 border-t border-zinc-900 text-[12px]' },
-        h('div', { className: 'text-zinc-300' }, 'Signups are closed.'),
-        accessEmail && h('div', { className: 'text-zinc-400 mt-1 leading-relaxed' },
-          'To request access, email ',
-          h('a', { href: `mailto:${accessEmail}?subject=${encodeURIComponent('Platinum access request')}`, className: 'text-zinc-300 hover:text-zinc-100 underline underline-offset-2' }, accessEmail),
-          '.'),
-      ),
-      mode === 'signup' && h('div', { className: 'text-center text-[12px] text-zinc-400 mt-4' },
-        'Have one? ',
-        h('a', {
-          href: '#login',
-          onClick: (e) => { e.preventDefault(); setMode('login'); window.location.hash = 'login'; },
-          className: 'text-zinc-300 hover:text-zinc-100',
-        }, 'Sign in'),
-      ),
-    ),
     ),
   );
 }
@@ -2063,44 +2069,61 @@ function ForgotPassword({ email: initialEmail, onBack }) {
     finally { setBusy(false); }
   };
 
-  return h('div', { className: 'mt-2' },
+  // Plain elements with the components/ui classes, not the components: the
+  // test renders this block cut out of the page, with only h and useState.
+  const head = (title, sub) => h('div', { className: 'pt-login-head' },
+    h('h1', { className: 'pt-login-title' }, title),
+    sub && h('p', { className: 'pt-login-sub' }, sub));
+  const btn = (label, onClick, { variant = 'primary', disabled = false, loading = false } = {}) => h('button', {
+    type: 'button', onClick, disabled,
+    className: 'ui-btn pt-login-submit' + (variant === 'text' ? ' hit-area-y-3' : ' hit-area-y-[2px]'),
+    'data-variant': variant, 'data-size': 'md',
+    'data-loading': loading ? '' : undefined, 'aria-busy': loading || undefined,
+  }, loading && h('span', { className: 'ui-loader', 'data-size': 'sm', 'aria-hidden': true }, h('span'), h('span'), h('span')), label);
+  const back_ = h('p', { className: 'pt-login-switch' }, h('a', { href: '#login', onClick: (e) => { e.preventDefault(); back(); } }, 'Back to sign in'));
+  const error = msg && h('div', { role: 'alert', className: 'pt-login-error' }, msg);
+
+  return h('div', null,
     step === 'request' && h('div', null,
-      h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Enter your email. We send a link to reset your password.'),
-      h('input', {
-        type: 'email', value: email, onChange: e => setEmail(e.target.value),
-        onKeyDown: e => { if (e.key === 'Enter') requestLink(); },
-        placeholder: 'you@example.com', autoFocus: true, 'aria-label': 'Email',
-        className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
-      }),
-      msg && h('div', { className: 'text-[12px] text-amber-400 mb-2' }, msg),
-      h('div', { className: 'flex gap-2' },
-        h('button', { disabled: !email || busy, onClick: requestLink, className: 'flex-1 btn-primary' }, busy ? 'sending…' : 'send link'),
-        h('button', { onClick: back, className: 'btn-ghost' }, 'back'),
+      head('Reset your password', 'Enter your account’s email. We send a link to reset your password.'),
+      h('div', { className: 'ui-field' },
+        h('label', { htmlFor: 'pt-reset-email', className: 'ui-label' }, 'Email'),
+        h('input', {
+          id: 'pt-reset-email',
+          type: 'email', value: email, onChange: e => setEmail(e.target.value),
+          onKeyDown: e => { if (e.key === 'Enter') requestLink(); },
+          placeholder: 'you@example.com', autoFocus: true, autoComplete: 'username',
+          className: 'ui-input',
+        }),
       ),
+      error,
+      btn('Send reset link', requestLink, { disabled: !email || busy, loading: busy }),
+      back_,
     ),
     step === 'sent' && h('div', null,
-      h('div', { className: 'text-[13px] text-zinc-300 mb-3' }, 'If an account exists for that email, a reset link is on its way. The link works for 1 hour.'),
-      h('button', { onClick: back, className: 'w-full btn-primary' }, 'back to sign in'),
+      head('Check your email', h('span', null, 'If an account exists for ', h('span', { className: 'pt-login-addr' }, email), ', a reset link is on its way. The link works for 1 hour.')),
+      btn('Back to sign in', back, { variant: 'secondary' }),
     ),
     step === 'reset' && h('div', null,
-      h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Choose a new password. Every session of this account signs out.'),
-      msg && h('div', { className: 'text-[12px] text-amber-400 mb-2' }, msg),
-      h('label', { htmlFor: 'pt-reset-new-password', className: 'block text-[11px] uppercase tracking-wider text-zinc-400 mb-1' }, 'New password'),
-      h('input', {
-        id: 'pt-reset-new-password',
-        type: 'password', value: newPw, onChange: e => setNewPw(e.target.value),
-        onKeyDown: e => { if (e.key === 'Enter') submitReset(); },
-        placeholder: '≥ 8 characters', autoFocus: true, autoComplete: 'new-password',
-        className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
-      }),
-      h('div', { className: 'flex gap-2' },
-        h('button', { disabled: newPw.length < 8 || busy, onClick: submitReset, className: 'flex-1 btn-primary' }, busy ? 'resetting…' : 'reset password'),
-        h('button', { onClick: back, className: 'btn-ghost' }, 'back'),
+      head('Choose a new password', 'Every session of this account signs out.'),
+      h('div', { className: 'ui-field' },
+        h('label', { htmlFor: 'pt-reset-new-password', className: 'ui-label' }, 'New password'),
+        h('input', {
+          id: 'pt-reset-new-password',
+          type: 'password', value: newPw, onChange: e => setNewPw(e.target.value),
+          onKeyDown: e => { if (e.key === 'Enter') submitReset(); },
+          autoFocus: true, autoComplete: 'new-password', 'aria-describedby': 'pt-reset-new-password-help',
+          className: 'ui-input',
+        }),
+        h('p', { id: 'pt-reset-new-password-help', className: 'ui-help', style: { margin: 0 } }, 'At least 8 characters.'),
       ),
+      error,
+      btn('Reset password', submitReset, { disabled: newPw.length < 8 || busy, loading: busy }),
+      back_,
     ),
     step === 'done' && h('div', null,
-      h('div', { className: 'text-[13px] text-zinc-300 mb-3' }, 'Password changed. Sign in with the new password.'),
-      h('button', { onClick: back, className: 'w-full btn-primary' }, 'back to sign in'),
+      head('Password changed', 'Sign in with the new password.'),
+      btn('Back to sign in', back),
     ),
   );
 }

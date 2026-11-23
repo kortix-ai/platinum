@@ -1,8 +1,13 @@
 // /blog/<slug>: one post, rendered from apps/web/blog/<slug>.md at build. Every published post is a static page;
 // any other slug (and every slug while no post is published) is a 404 (dynamicParams = false).
-import { BlogShell } from '../shell';
+//
+// Reading order: back to the blog, the cover, the title, the byline (date, author, minutes), the lead, then the
+// prose in a 68-character column. Long posts add an "On this page" list beside it. Every h2/h3 carries a # link to
+// itself. The end holds the tags, the call to start, and the newer and older posts.
+import { BlogCover, BlogShell } from '../shell';
 import { CodeBlock } from '../code-block';
 import { getPost, posts } from '@/lib/blog-source';
+import { blogCover } from '@/lib/blog-covers';
 import { blogParams, blogPostJsonLd, blogPostMetadata, formatDate, jsonLdScript, readingMinutes, shownUpdate } from '@/lib/blog';
 import { BLOG_PATH, blogMarkdownPath } from '@/lib/blog-routes';
 import { SITE_ORIGIN } from '@/lib/site';
@@ -22,9 +27,23 @@ export async function generateMetadata(props: { params: Promise<{ slug: string }
   return blogPostMetadata(post, SITE_ORIGIN);
 }
 
+/** A section heading with a "#" link to itself, shown on hover and keyboard focus. */
+function anchored(Tag: 'h2' | 'h3') {
+  return function Heading({ id, children, ...rest }: ComponentProps<'h2'>) {
+    return (
+      <Tag id={id} {...rest}>
+        {children}
+        {id ? <a href={`#${id}`} className="pt-blog-anchor hit-area-2" aria-label="Link to this section">#</a> : null}
+      </Tag>
+    );
+  };
+}
+
 /* eslint-disable @next/next/no-img-element -- site pages use plain <img> (DESIGN_SYSTEM.md section 6) */
 const components = {
   pre: CodeBlock,
+  h2: anchored('h2'),
+  h3: anchored('h3'),
   table: (props: ComponentProps<'table'>) => (
     <div className="pt-blog-table" role="region" aria-label="Table" tabIndex={0}><table {...props} /></div>
   ),
@@ -42,6 +61,10 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
   // A post that reads in a few minutes needs no "On this page": its long headings wrapped to three lines each
   // in the side column and cluttered every post (all ran 2-3 minutes on 2026-11-22).
   const sections = minutes >= TOC_MIN_MINUTES ? toc.filter((t) => t.depth === 2 || t.depth === 3) : [];
+  // posts is newest first: the one before this is newer, the one after it older
+  const at = posts.findIndex((p) => p.slug === post.slug);
+  const newer = at > 0 ? posts[at - 1] : undefined;
+  const older = at < posts.length - 1 ? posts[at + 1] : undefined;
   return (
     <BlogShell>
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLdScript(blogPostJsonLd(post, SITE_ORIGIN)) }} />
@@ -53,7 +76,8 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
           </nav>
         ) : null}
         <article className="pt-blog-article">
-          <div className="pt-band pt-blog-band"><a className="pt-label" href={BLOG_PATH}>Blog</a></div>
+          <a className="pt-blog-up hit-area-y-3" href={BLOG_PATH}><span aria-hidden>←</span> Blog</a>
+          <p className="pt-label pt-blog-topic">{blogCover(post).label}</p>
           <h1 className="pt-blog-h1 pt-metal">{post.title}</h1>
           <p className="pt-blog-meta tabular-nums">
             <span><time dateTime={post.date}>{formatDate(post.date)}</time></span>
@@ -62,28 +86,40 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
             <span>{minutes} min read</span>
           </p>
           <p className="pt-blog-desc">{post.description}</p>
-          {post.tags.length ? (
-            <ul className="pt-blog-tags" aria-label="Tags">
-              {post.tags.map((t) => <li key={t}>{t}</li>)}
-            </ul>
-          ) : null}
-          {post.image ? (
-            <figure className="pt-blog-cover">
-              <img src={post.image} alt={post.imageAlt ?? ''} fetchPriority="high" />
-            </figure>
-          ) : null}
+          <figure className="pt-blog-cover"><BlogCover post={post} priority /></figure>
           <div className="pt-blog-prose">
             <Body components={components} />
           </div>
           <footer className="pt-blog-end">
+            {post.tags.length ? (
+              <ul className="pt-blog-tags" aria-label="Tags">
+                {post.tags.map((t) => <li key={t}>{t}</li>)}
+              </ul>
+            ) : null}
             <p>Platinum is the sandbox cloud for AI agents: microVM sandboxes that boot in under a second and stop and resume on demand.</p>
             <div className="pt-blog-end-ctas">
               <a className="pt-btn-primary" href="/dashboard?ref=blog">Start building</a>
               <a className="pt-btn-secondary" href="/docs">Read the docs</a>
             </div>
+            {newer || older ? (
+              <nav className="pt-blog-pager" aria-label="More posts">
+                {newer ? (
+                  <a href={newer.url} className="pt-blog-pager-newer">
+                    <span className="pt-label"><span aria-hidden>←</span> Newer</span>
+                    <span className="pt-blog-pager-t">{newer.title}</span>
+                  </a>
+                ) : <span aria-hidden />}
+                {older ? (
+                  <a href={older.url} className="pt-blog-pager-older">
+                    <span className="pt-label">Older <span aria-hidden>→</span></span>
+                    <span className="pt-blog-pager-t">{older.title}</span>
+                  </a>
+                ) : <span aria-hidden />}
+              </nav>
+            ) : null}
             <div className="pt-blog-back">
-              <a className="pt-cta-quiet" href={BLOG_PATH}>← All posts</a>
-              <a className="pt-cta-quiet" href={blogMarkdownPath(post.slug)}>View as Markdown</a>
+              <a className="pt-cta-quiet hit-area-y-3" href={BLOG_PATH}>← All posts</a>
+              <a className="pt-cta-quiet hit-area-y-3" href={blogMarkdownPath(post.slug)}>View as Markdown</a>
             </div>
           </footer>
         </article>

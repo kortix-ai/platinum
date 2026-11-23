@@ -5,6 +5,7 @@ import { SITE_ORIGIN } from '@/lib/site';
 import { AUTOMATION_POLICY } from '@/lib/agent-discovery';
 import { posts } from '@/lib/blog-source';
 import { blogLlmsLines } from '@/lib/blog';
+import { changelogLlmsLines } from '@/lib/changelog';
 
 export const revalidate = false;
 
@@ -37,6 +38,8 @@ export function GET() {
   }
   // The blog's posts, under their own heading, once one is published.
   lines.push(...blogLlmsLines(posts, SITE_ORIGIN));
+  // What shipped, by week (app/changelog, lib/changelog.ts).
+  lines.push(...changelogLlmsLines(SITE_ORIGIN));
   lines.push('', 'Full corpus: /llms-full.txt');
   return new Response(lines.join('\n'), {
     headers: { 'content-type': 'text/plain; charset=utf-8' },

@@ -2,21 +2,10 @@
    Square and flat like the rest of the site: one hairline frame per artifact, no nested boxes. One column on
    phones; from 1024 px a sticky table of contents on the left. Only layout and this page's own pieces live here:
    every specimen on the page is drawn by the site's real classes. */
-.landing-root.pt-ds { min-height: 100svh; background: var(--pt-950); }
-.landing-root .pt-ds-top {
-  position: sticky; top: 0; z-index: 20; height: 60px; background: var(--pt-bar); border-bottom: var(--pt-hair);
+/* the header and footer are the site's (app/_site/site.css); this file lays out the page between them */
+.landing-root .pt-ds-wrap {
+  width: 100%; max-width: 1168px; margin: 0 auto; padding-left: 24px; padding-right: 24px; padding-bottom: 96px;
 }
-.landing-root .pt-ds-top > div, .landing-root .pt-ds-wrap, .landing-root .pt-ds-foot {
-  width: 100%; max-width: 1168px; margin: 0 auto; padding-left: 24px; padding-right: 24px;
-}
-.landing-root .pt-ds-top > div { height: 100%; display: flex; align-items: center; justify-content: space-between; }
-.landing-root .pt-ds-nav { display: flex; align-items: center; gap: 22px; }
-.landing-root .pt-ds-nav a {
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
-  font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--pt-400); text-decoration: none;
-}
-.landing-root .pt-ds-nav a:hover { color: var(--pt-100); }
-
 .landing-root .pt-ds-wrap { display: grid; grid-template-columns: minmax(0, 1fr); }
 .landing-root .pt-ds-toc { display: none; }
 @media (min-width: 1024px) {
@@ -253,14 +242,7 @@
 .landing-root .pt-ds-terms div:first-child { font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 9.5px; letter-spacing: .18em; text-transform: uppercase; color: var(--pt-500); }
 .landing-root .pt-ds-terms s { color: var(--pt-500); text-decoration-color: var(--pt-600); }
 
-.landing-root .pt-ds-foot {
-  position: relative; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-top: 24px; padding-bottom: 32px;
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
-  font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--pt-400);
-}
-.landing-root .pt-ds-foot::before { content: ''; position: absolute; top: 0; left: 24px; right: 24px; border-top: var(--pt-hair); }
-.landing-root .pt-ds-foot a { color: var(--pt-400); text-decoration: none; }
-.landing-root .pt-ds-foot a:hover { color: var(--pt-100); }
+
 
 /* ── 3D: voxel art, scene renders, the live viewer ─────────────────────────
  * The voxel cells reuse the landing's .pt-fcard-art (its --vox-* tones in both themes, the absolute svg). The

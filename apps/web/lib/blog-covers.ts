@@ -1,0 +1,34 @@
+// Every post's cover: one existing voxel piece (public/brand/voxel/) drawn by the share-card renderer
+// (lib/og-card.tsx coverImage) at /blog-cover/<slug>/<dark|light>, and the topic the pages print beside it. No photos, no other
+// illustration style. The piece for each post lives in this one table; a post can override it with `cover: <piece>`
+// in its front matter, and a post with its own `image` shows that file instead.
+import type { OgArt } from './og-copy';
+import type { BlogFrontmatter } from './blog-schema';
+
+export type CoverChoice = { art: OgArt; label: string };
+
+/** slug → the piece that fits the post's topic, and that topic as the card's label. */
+export const BLOG_COVERS: Record<string, CoverChoice> = {
+  'agent-substrate': { art: 'scale', label: 'Kubernetes' },
+  'ai-agent-security-sandbox': { art: 'isolate', label: 'Security' },
+  'background-agents-infrastructure': { art: 'evaluations', label: 'Background agents' },
+  'claude-code-remote': { art: 'coding-agents', label: 'Claude Code' },
+  'code-execution-sandbox-ai-agents': { art: 'code-interpreter', label: 'Code execution' },
+  'docker-sandboxes-alternative': { art: 'boot', label: 'Docker' },
+  'firecracker-vs-cloud-hypervisor': { art: 'hallmark', label: 'MicroVMs' },
+  'nvidia-openshell-alternatives': { art: 'research-agents', label: 'Agent runtimes' },
+  'rl-environments-fork': { art: 'fork', label: 'Reinforcement learning' },
+  'stop-keeps-memory': { art: 'pause', label: 'Persistence' },
+  // the test fixtures (test/fixtures/blog), so a preview with PT_BLOG_DIR shows real covers
+  'fork-a-sandbox-per-eval': { art: 'evaluations', label: 'Evals' },
+  'stop-keeps-processes': { art: 'pause', label: 'Persistence' },
+};
+
+const DEFAULT_ART: OgArt = 'hallmark';
+
+/** The cover a post shows: its front matter `cover`, else its row in the table, else the hallmark; labelled by topic. */
+export function blogCover(post: Pick<BlogFrontmatter, 'cover' | 'tags'> & { slug: string }): CoverChoice {
+  const row = BLOG_COVERS[post.slug];
+  const label = row?.label ?? post.tags[0]?.replace(/-/g, ' ') ?? 'Blog';
+  return { art: post.cover ?? row?.art ?? DEFAULT_ART, label };
+}

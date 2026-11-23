@@ -249,9 +249,15 @@ button:not(:disabled), [role="checkbox"], [role="button"]:not([aria-disabled="tr
 ::-webkit-scrollbar-thumb { background: #27272a; border-radius: 0; }
 ::-webkit-scrollbar-thumb:hover { background: #3f3f46; }
 
+/* focus = the accent ring: border turns accent, plus a 3px halo of accent at 15%
+ * (`focus:border-ring focus:ring-3 focus:ring-ring/15 focus:outline-none`). */
 input:focus, select:focus, textarea:focus {
-  outline: 1px solid #e8e8ec;
-  outline-offset: -1px;
+  outline: none;
+  border-color: #a78bfa;
+  box-shadow: 0 0 0 3px rgb(167 139 250 / .15);
+}
+@media (forced-colors: active) {
+  input:focus, select:focus, textarea:focus, .btn-platinum:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 }
 
 .badge {
@@ -350,7 +356,7 @@ details > summary::-webkit-details-marker { display: none; }
     0 0 30px 2px rgba(228, 228, 236, .2);
 }
 .btn-platinum:active:not(:disabled) { transform: translateY(1px); }
-.btn-platinum:focus-visible { outline: 2px solid #e8e8ec; outline-offset: 2px; }
+.btn-platinum:focus-visible { outline: none; box-shadow: 0 0 0 1px #a78bfa, 0 0 0 4px rgb(167 139 250 / .15); }
 .btn-platinum:disabled {
   cursor: not-allowed; color: #52525b;
   background: linear-gradient(180deg, #2a2a30 0%, #1f1f23 100%);
@@ -450,7 +456,7 @@ details > summary::-webkit-details-marker { display: none; }
   padding: 0 .75rem; font-size: 13px; font-family: inherit; width: 100%;
   height: var(--ctl-h); line-height: calc(var(--ctl-h) - 2px); box-sizing: border-box;
 }
-.input:focus { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.input:focus { outline: none; border-color: #a78bfa; box-shadow: 0 0 0 3px rgb(167 139 250 / .15); }
 
 /* Suppress native <input type=number> spinners — the chrome arrows clash with
  * the mono/terminal aesthetic and crowd narrow inputs. Opt in per-field with
@@ -463,7 +469,7 @@ details > summary::-webkit-details-marker { display: none; }
  * tuned to the same red-900/red-700 palette as the inline error banners.
  * `.input.input-error` (two classes) outranks `.input` regardless of order. */
 .input.input-error { border-color: #7f1d1d; }
-.input.input-error:focus { outline-color: #b91c1c; }
+.input.input-error:focus { border-color: #ff9e9e; box-shadow: 0 0 0 3px rgb(255 158 158 / .15); }
 
 /* native select chrome ignores declared height — strip it and paint our own
  * caret so .input on a <select> is the same 36px tall as a <button>. */
@@ -777,7 +783,7 @@ body:has(.pt-light) { background: #ffffff; }
 .pt-light tbody tr:hover { background: rgba(0,0,0,0.03); }
 .pt-light ::-webkit-scrollbar-thumb { background: #d4d4d8; }
 .pt-light ::-webkit-scrollbar-thumb:hover { background: #a1a1aa; }
-.pt-light :is(input, select, textarea):focus { outline-color: #7c3aed; }
+.pt-light :is(input, select, textarea):focus { border-color: #6d4fd6; box-shadow: 0 0 0 3px rgb(109 79 214 / .15); }
 
 /* badge tones — hardcoded hex, darkened for contrast on white */
 .pt-light .b-run  { color: #047857; }
@@ -788,9 +794,9 @@ body:has(.pt-light) { background: #ffffff; }
 
 /* form controls */
 .pt-light .input, html.pt-boot-light .input { background: #ffffff; border-color: #d4d4d8; color: #18181b; }
-.pt-light .input:focus, html.pt-boot-light .input:focus { outline-color: #7c3aed; }
+.pt-light .input:focus, html.pt-boot-light .input:focus { border-color: #6d4fd6; box-shadow: 0 0 0 3px rgb(109 79 214 / .15); }
 .pt-light .input.input-error, html.pt-boot-light .input.input-error { border-color: #dc2626; }
-.pt-light .input.input-error:focus, html.pt-boot-light .input.input-error:focus { outline-color: #dc2626; }
+.pt-light .input.input-error:focus, html.pt-boot-light .input.input-error:focus { border-color: #992f42; box-shadow: 0 0 0 3px rgb(153 47 66 / .15); }
 .pt-light select.input, html.pt-boot-light select.input {
   /* `.pt-light .input { background:#fff }` is the `background` SHORTHAND, which
    * resets background-repeat→repeat and background-position→0 0 at specificity
@@ -833,7 +839,7 @@ body:has(.pt-light) { background: #ffffff; }
   background: linear-gradient(180deg, #f4f4f5 0%, #e4e4e7 100%);
   box-shadow: inset 0 0 0 1px #e4e4e7;
 }
-.pt-light .btn-platinum:focus-visible { outline-color: #18181b; }
+.pt-light .btn-platinum:focus-visible { box-shadow: 0 0 0 1px #6d4fd6, 0 0 0 4px rgb(109 79 214 / .15); }
 
 /* secondary / ghost / danger — neutral light */
 .pt-light .btn-secondary, html.pt-boot-light .btn-secondary { color: #52525b; border-color: #d4d4d8; }

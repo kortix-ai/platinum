@@ -1,0 +1,80 @@
+// The site's navigation in one place: the header (app/_site/site-header.tsx), its phone menu and the footer
+// (app/_site/site-footer.tsx) all read these lists, so a link is added or renamed once. Every page on the Site
+// surface except the landing ("/", which keeps its own tab bar) wears that header and footer.
+//
+// The Blog link is gated on a published post (lib/blog-source.ts `hasPosts`): no published post, no blog link.
+import { OG_PRODUCTS, type OgArt } from './og-copy';
+
+export type NavLink = { id: string; label: string; href: string };
+export type ProductLink = NavLink & { line: string; art: OgArt };
+
+/**
+ * The five products in brand order, with the one-liner and voxel piece their share card uses.
+ * Each links to its docs page; Runners has none yet, so it opens the dashboard's Runners section.
+ */
+const PRODUCT_HREF: Record<(typeof OG_PRODUCTS)[number]['slug'], string> = {
+  sandboxes: '/docs/sandboxes',
+  volumes: '/docs/volumes',
+  runners: '/dashboard#runners',
+  inference: '/docs/inference',
+  browsers: '/docs/browsers',
+};
+export const PRODUCTS: readonly ProductLink[] = OG_PRODUCTS.map((p) => ({
+  id: p.slug, label: p.name, href: PRODUCT_HREF[p.slug], line: p.line, art: p.art,
+}));
+
+export const SIGN_IN: NavLink = { id: 'sign-in', label: 'Sign in', href: '/dashboard#login' };
+export const START: NavLink = { id: 'start', label: 'Start building', href: '/dashboard#signup' };
+
+export const CHANGELOG_PATH = '/changelog';
+/** The live status page, served by the API through the same-origin proxy (lib/api-proxy.ts `/status`). */
+export const STATUS_PATH = '/status';
+
+/** The header links after Products, in order. */
+export function headerLinks(blog: boolean): NavLink[] {
+  return [
+    { id: 'pricing', label: 'Pricing', href: '/#pricing' },
+    { id: 'docs', label: 'Docs', href: '/docs' },
+    ...(blog ? [{ id: 'blog', label: 'Blog', href: '/blog' }] : []),
+    { id: 'changelog', label: 'Changelog', href: CHANGELOG_PATH },
+    { id: 'contact', label: 'Contact', href: '/contact' },
+  ];
+}
+
+export type FooterColumn = { id: string; label: string; links: NavLink[] };
+
+export function footerColumns(blog: boolean): FooterColumn[] {
+  return [
+    { id: 'products', label: 'Products', links: PRODUCTS.map(({ id, label, href }) => ({ id, label, href })) },
+    {
+      id: 'resources',
+      label: 'Resources',
+      links: [
+        { id: 'docs', label: 'Docs', href: '/docs' },
+        ...(blog ? [{ id: 'blog', label: 'Blog', href: '/blog' }] : []),
+        { id: 'changelog', label: 'Changelog', href: CHANGELOG_PATH },
+        { id: 'design-system', label: 'Design system', href: '/design-system' },
+      ],
+    },
+    {
+      id: 'company',
+      label: 'Company',
+      links: [
+        { id: 'contact', label: 'Contact', href: '/contact' },
+        { id: 'status', label: 'Status', href: STATUS_PATH },
+        { id: 'kortix', label: 'Kortix', href: 'https://kortix.com/?utm_source=platinum.dev&utm_medium=referral&utm_campaign=site_footer' },
+      ],
+    },
+    {
+      id: 'legal',
+      label: 'Legal',
+      links: [
+        { id: 'privacy', label: 'Privacy policy', href: '/privacy' },
+        { id: 'terms', label: 'Terms of service', href: '/terms' },
+      ],
+    },
+  ];
+}
+
+/** Which header item a page marks as current: the first path segment, so /blog/<slug> marks Blog. */
+export type SiteSection = 'blog' | 'changelog' | 'contact' | 'docs' | 'products' | 'none';

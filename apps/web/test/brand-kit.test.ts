@@ -179,8 +179,12 @@ test('the page reads no file at runtime except landing.css by a literal path (no
 });
 
 test('every page with the PtLogo header carries the brand menu', () => {
-  for (const file of ['app/page.tsx', 'app/contact/page.tsx', 'app/design-system/page.tsx', 'app/not-found.tsx', 'app/_legal/legal-shell.tsx', 'app/cm/[id]/page.tsx']) {
+  // The landing and /cm draw their own header; every other Site page wears the shared one (app/_site/site-chrome.tsx).
+  for (const file of ['app/page.tsx', 'app/_site/site-chrome.tsx', 'app/cm/[id]/page.tsx']) {
     assert.match(src(file), /<BrandMenu\b/, file);
+  }
+  for (const file of ['app/contact/page.tsx', 'app/design-system/page.tsx', 'app/not-found.tsx', 'app/_legal/legal-shell.tsx', 'app/blog/shell.tsx', 'app/changelog/page.tsx']) {
+    assert.match(src(file), /<SiteShell\b/, `${file} wears the shared site header`);
   }
   const menu = src('components/brand-menu.tsx');
   assert.match(menu, /onContextMenu=\{onContextMenu\}/);

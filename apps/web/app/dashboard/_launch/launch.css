@@ -149,18 +149,6 @@
   .pt-launch { display: none; }
 }
 
-/* desktop: the one-line lede becomes the card's headline (the wordmark
- * moved to the pane), mono + platinum like the landing's section heads */
-@media (min-width: 1024px) {
-  .pt-login-lede {
-    font-size: 19px !important;
-    line-height: 1.35;
-    letter-spacing: -0.01em;
-    color: #e8e8ec !important;
-    margin-bottom: 22px !important;
-  }
-}
-
 /* ── liftoff: sign-in → dashboard ────────────────────────────────────────
  * On a successful sign-in the dashboard mounts underneath while the sign-in
  * screen becomes a fixed overlay: the form fades out, the pane opens to the
