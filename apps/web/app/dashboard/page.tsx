@@ -998,6 +998,16 @@ const Ico = {
     h('path', { d: 'M16 8h-6a2 2 0 1 0 0 4h4a2 2 0 1 1 0 4H8M12 17.5v-11' }),
   ]),
   timer: () => _icoSvg([h('path', { d: 'M10 2h4M12 14l3-3' }), h('circle', { cx: 12, cy: 14, r: 8 })]),
+  // Lucide chart-column, ruler, server: Runners' Analytics, Rightsize and Runners.
+  chart: () => _icoSvg([h('path', { d: 'M3 3v16a2 2 0 0 0 2 2h16M18 17V9M13 17V5M8 17v-3' })]),
+  ruler: () => _icoSvg([
+    h('path', { d: 'M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.41 2.41 0 0 1 0-3.4l2.6-2.6a2.41 2.41 0 0 1 3.4 0Z' }),
+    h('path', { d: 'm14.5 12.5 2-2M11.5 9.5l2-2M8.5 6.5l2-2M17.5 15.5l2-2' }),
+  ]),
+  server: () => _icoSvg([
+    h('rect', { width: 20, height: 8, x: 2, y: 2, rx: 2 }), h('rect', { width: 20, height: 8, x: 2, y: 14, rx: 2 }),
+    h('path', { d: 'M6 6h.01M6 18h.01' }),
+  ]),
   back: () => _icoSvg([h('path', { d: 'm12 19-7-7 7-7M19 12H5' })]),
   check: () => _icoSvg([h('path', { d: 'M20 6 9 17l-5-5' })]),
   // The GitHub mark itself (a brand logo, filled, not a Lucide stroke).

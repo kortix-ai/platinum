@@ -202,7 +202,9 @@ def runners_dashboard_reads(ctx):
     """What the dashboard's Runners pages draw adds up: Get started reads `empty` on the first page of
     runs to know whether a job ever ran; Overview draws /overview and one page of view=jobs; Usage
     draws /usage, whose buckets, repositories and labels each sum to its total, with the saving equal
-    to the hosted price less ours and never negative; the 7-day saving on Overview is Usage's."""
+    to the hosted price less ours and never negative; the 7-day saving on Overview is Usage's. A month of usage
+    (Analytics > Usage, Settings > Billing) adds up by day, workflow, repository and label; Rightsize's groups
+    carry a hint whose suggestion is the same image; queue p50 is null until a runner has taken a job."""
     code, b, _ = ctx.req("GET", "/v1/runners/runs?limit=1&range=7d", retry_503=False)
     if _switched_off(code, b):
         ctx.metric("runners_switched_on", False)
@@ -244,9 +246,46 @@ def runners_dashboard_reads(ctx):
         raise Fail(f"overview jobs {o['jobs']} do not match its hourly buckets")
     if abs(o["saved_7d"]["saved_usd"] - t["saved_usd"]) > 0.011 * 2:
         raise Fail(f"overview's 7-day saving {o['saved_7d']} is not usage's {t}")
+    if o["jobs"]["ok"] + o["jobs"]["fail"] + o["jobs"]["running"] == 0 and o["queue_p50_ms"] is not None:
+        raise Fail(f"overview queue_p50_ms is {o['queue_p50_ms']} with no job picked up in 24h: want null until a runner takes one")
+    # Analytics > Usage and Settings > Billing: one calendar month, a bucket per day, by workflow, repository and label.
+    month = time.strftime("%Y-%m", time.gmtime())
+    code, m, _ = ctx.req("GET", f"/v1/runners/usage?period={month}", retry_503=False)
+    if code != 200 or not isinstance(m, dict) or m.get("period") != month or m.get("current") is not True:
+        raise Fail(f"GET /v1/runners/usage?period={month} -> {code}: {str(m)[:200]}")
+    mt = m["total"]
+    for part in ("buckets", "by_repo", "by_label", "by_workflow"):
+        jobs = sum(r["jobs"] for r in m[part])
+        if jobs != mt["jobs"]:
+            raise Fail(f"usage?period={month} {part} adds up to {jobs} jobs; total says {mt['jobs']}")
+    if not 28 <= len(m["buckets"]) <= 31:
+        raise Fail(f"usage?period={month} has {len(m['buckets'])} day buckets")
+    code, _, _ = ctx.req("GET", "/v1/runners/usage?period=2999-01", retry_503=False)
+    if code != 400:
+        raise Fail(f"a future month answered {code}, want 400")
+    # Rightsize: each group judged by the right-sizing rule, its suggestion a label of the same image.
+    code, rs, _ = ctx.req("GET", "/v1/runners/rightsize", retry_503=False)
+    if code != 200 or not isinstance(rs, dict) or not isinstance(rs.get("groups"), list):
+        raise Fail(f"GET /v1/runners/rightsize -> {code}: {str(rs)[:200]}")
+    for grp in rs["groups"]:
+        hk = grp["hint"]["kind"]
+        if hk not in ("downsize", "upsize", "ok", "unknown"):
+            raise Fail(f"rightsize group {grp['name']} has hint kind {hk!r}")
+        if (grp["hint"]["suggest"] is not None) != (hk in ("downsize", "upsize")):
+            raise Fail(f"rightsize group {grp['name']}: {hk} with suggestion {grp['hint']['suggest']!r}")
+        if grp["hint"]["suggest"] and grp["hint"]["suggest"].split("vcpu-", 1)[1] != grp["label"].split("vcpu-", 1)[1]:
+            raise Fail(f"rightsize suggests {grp['hint']['suggest']} for {grp['label']}: another image")
+        if hk == "downsize" and grp["monthly_usd"] is not None and grp["monthly_usd"] > 0:
+            raise Fail(f"a smaller machine for {grp['name']} costs {grp['monthly_usd']} more a month")
+        if grp.get("latest_job_id"):
+            code, jr, _ = ctx.req("GET", f"/v1/runners/jobs/{grp['latest_job_id']}/resources", retry_503=False)
+            if code != 200 or not isinstance(jr.get("points"), list):
+                raise Fail(f"GET /v1/runners/jobs/{grp['latest_job_id']}/resources -> {code}: {str(jr)[:200]}")
+            break
     ctx.metric("runners_configured", True)
     ctx.metric("runner_jobs_24h", sum(o["jobs"].values()))
     ctx.metric("runner_minutes_7d", t["minutes"])
+    ctx.metric("rightsize_groups", len(rs["groups"]))
 
 
 RUNNER_TEMPLATE = re.compile(r"^platinum-runner-2404-(\d+\.\d+\.\d+)-[0-9.]+-[0-9a-f]{8}$")
