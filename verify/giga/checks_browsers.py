@@ -505,11 +505,23 @@ def browsers_on(ctx):
 
 # Chromium's browser process (not a renderer or helper) and the CDP proxy on :3000, found by their
 # command lines (apps/api/src/browsers/image.ts). The brackets keep each pattern from matching the
-# exec's own shell.
-_CHROMIUM_PID = ("for d in /proc/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = chromium ] || continue; "
-                 "tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q -- '--[t]ype=' || echo ${d#/proc/}; done; true")
-_PROXY_PID = ("for d in /proc/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = node ] || continue; "
-              "tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q '[c]dp-proxy.js' && echo ${d#/proc/}; done; true")
+# exec's own shell. An empty command line is skipped: a zombie (an exited child its parent has not
+# reaped yet) keeps its comm but loses its cmdline, so a dead Chromium helper read as a second browser
+# process. Release gate e6d93b410 (2026-11-23 11:39): browsers.survive "want one Chromium browser
+# process in the guest, found ['330', '417']".
+def _chromium_pid_cmd(proc="/proc"):
+    return (f"for d in {proc}/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = chromium ] || continue; "
+            "c=$(tr '\\0' ' ' <$d/cmdline 2>/dev/null); [ -n \"$c\" ] || continue; "
+            f"printf '%s' \"$c\" | grep -q -- '--[t]ype=' || echo ${{d#{proc}/}}; done; true")
+
+
+def _proxy_pid_cmd(proc="/proc"):
+    return (f"for d in {proc}/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = node ] || continue; "
+            f"tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q '[c]dp-proxy.js' && echo ${{d#{proc}/}}; done; true")
+
+
+_CHROMIUM_PID = _chromium_pid_cmd()
+_PROXY_PID = _proxy_pid_cmd()
 
 
 @check("browsers.survive", "browsers", kind="correctness", cost="heavy", serial=True)
