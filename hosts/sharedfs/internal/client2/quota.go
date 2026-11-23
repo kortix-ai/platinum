@@ -11,9 +11,11 @@ package client2
 //     on a mounted volume holds on every mount within that (QuotaChanged:
 //     at once, for a client in the same process as the setter).
 //   - A grant is sized from this mount's recent growth (two renew periods'
-//     worth, between minGrant and maxGrant) and renewed every grantRenew; an
-//     idle mount renews asking for nothing, which hands its unused budget
-//     back to the other mounts.
+//     worth, between minGrant and maxGrant; metad gives more while the
+//     volume is far from its quota) and renewed when three quarters are
+//     spent, or at a grantRenew tick when it would lapse before the next;
+//     an idle mount renews at the next tick asking for nothing, which hands
+//     its unused budget back to the other mounts.
 //   - Shrinking a file (truncate down, unlink) gives nothing back to this
 //     mount's budget: metad's count drops, and the next grant sees it.
 //   - metad unreachable, or too old to know OQuota: writes are not refused
@@ -155,11 +157,28 @@ func (c *Client) quotaLoop() {
 		if c.q.off.Load() && time.Since(last) < quotaProbe {
 			continue
 		}
+		if !c.q.off.Load() && !c.q.renewDue() {
+			continue
+		}
 		last = time.Now()
 		if err := c.quotaRenew(0); err != nil {
 			c.vlogf("quota renew: %v", err)
 		}
 	}
+}
+
+// renewDue: the periodic renewal is needed at this tick: the grant would
+// lapse before the next one, or this mount went idle holding budget it
+// can hand back. A grant that runs to the next tick waits for it (or for
+// consume's renewal at three quarters spent): every renewal is a commit
+// of the volume's grants on metad.
+func (q *quota) renewDue() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if time.Until(q.exp) <= grantRenew+grantRenew/5 {
+		return true
+	}
+	return q.used == q.lastUsed && q.limit > q.used
 }
 
 // QuotaChanged: the volume's quota was just set: ask metad now.

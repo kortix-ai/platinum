@@ -145,7 +145,7 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 |---|---|
 | `starting` | Being created. |
 | `running` | Ready for connections. |
-| `unresponsive` | Running but not answering. It recovers on its own within seconds. |
+| `unresponsive` | Running but not answering. It restarts on its own within about a minute. |
 | `pausing` | Pause in progress. |
 | `paused` | Paused. Only its disk is billed. |
 | `resuming` | Resume in progress, or waking after a connection. |
@@ -156,7 +156,7 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 
 ### When a browser runs out of memory
 
-A browser that runs out of memory restarts Chromium within a few seconds. Open tabs are lost. The profile on disk is kept. While it restarts, `get` shows `unresponsive`, and `cdp-url` returns `503 browser_not_ready` with a `Retry-After` header. Reconnect when the status is `running` again.
+A browser whose Chromium exits restarts it within a few seconds; one that stops answering is restarted within about a minute. Open tabs are lost. The profile on disk is kept. While it restarts, `get` shows `unresponsive`, and `cdp-url` returns `503 browser_not_ready` with a `Retry-After` header. Reconnect when the status is `running` again.
 
 ## Pause and resume
 

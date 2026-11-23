@@ -24,9 +24,14 @@ package metad
 //   - ("qh", cid) is the client's grant G and its expiry. What the client
 //     may still add to the volume is G - applied (its unused budget plus its
 //     consumed growth not yet applied);
-//   - a grant gives g = min(QWant, Max - Used - Σ others' outstanding -
-//     own consumed-but-unapplied), and records G = max(QUsed, applied) + g.
-//     The client may consume up to QUsed + g.
+//   - a grant gives g of avail = Max - Used - Σ others' outstanding - own
+//     consumed-but-unapplied, and records G = max(QUsed, applied) + g. The
+//     client may consume up to QUsed + g. g is QWant near the quota, and
+//     more far from it (grantSize: a share of the room below 80% of Max, at
+//     most 1 GiB), so a busy writer asks seldom; g never exceeds avail;
+//   - a metad runs a volume's grants one transaction at a time, every grant
+//     waiting meanwhile in the next one (grantLoop): grants read every hold,
+//     so concurrent ones would conflict in the store and retry.
 //
 // So at any time Used + Σ outstanding <= Max, and a client never grows past
 // its grant: the volume's logical bytes never exceed the quota. The slack:
@@ -35,8 +40,9 @@ package metad
 // lands later (a journal replayed after a restart) can take the volume past
 // the quota by at most what it held. The other way, budget granted and not
 // used yet is not available to other clients: a write can see ENOSPC while
-// the volume is below its quota by up to the sum of live grants (each at
-// most client2's maxGrant).
+// the volume is below its quota by up to the sum of live grants (generous
+// ones end below 80% of the quota; past it each is what its client asked,
+// at most client2's maxGrant).
 
 import (
 	"encoding/binary"
@@ -58,6 +64,10 @@ var (
 	quotaRefresh = 5 * time.Second  // how stale a metad's cached quota may be (statAdd)
 	storedEvery  = 10 * time.Minute // at most one stored-bytes scan per volume per this
 	storedMax    = 8 << 20          // distinct chunks a scan tracks; past it stored = logical
+
+	grantBatch        = 512     // grants of one volume answered by one transaction (grantLoop)
+	bigGrantPct int64 = 80      // below this share of the quota, grants are generous (grantSize)
+	grantCap    int64 = 1 << 30 // the most a generous grant gives (client2's maxGrant)
 )
 
 func quotaKey(prefix, vol string) []byte           { return pack(prefix+"-quota", vol) }
@@ -70,6 +80,10 @@ type quotaState struct {
 	max     atomic.Int64
 	at      atomic.Int64 // unix ns of the last read of max
 	loading atomic.Bool
+
+	gmu  sync.Mutex
+	gq   []*grantReq // OQuota asks waiting (grantLoop)
+	grun bool        // a grantLoop is running
 
 	smu      sync.Mutex
 	stored   int64
@@ -171,24 +185,104 @@ func (v *Volume) quotaGrant(cid string, used, want int64) (*wire2.Resp, int, err
 	// answered from a read. Every mount asks every quotaProbe, and as an
 	// update each ask was a commit through the volume's write queue (idle
 	// mounts' probes alone filled it near 8,000 sessions on one volume).
-	if none, err := v.srv.kv.Read(func(tx Tx) (any, error) {
+	//
+	// The quota is read here, not in the grant's transaction: its key is
+	// outside the volume's keys (another partition of a partitioned store,
+	// kv_pg.go partOf), and a transaction across two partitions first
+	// fails on the second and retries with both locked. A grant made
+	// against a quota changed meanwhile is off by that change for at most
+	// its TTL, as every grant already out is.
+	rd, err := v.srv.kv.Read(func(tx Tx) (any, error) {
 		qF, hF := tx.Get(quotaKey(v.srv.cfg.Prefix, v.name)), tx.Get(v.k.qhold(cid))
-		return leInt(must(qF)) <= 0 && must(hF) == nil, nil
-	}); err == nil && none.(bool) {
+		return [2]int64{leInt(must(qF)), int64(len(must(hF)))}, nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	max, held := rd.([2]int64)[0], rd.([2]int64)[1] > 0
+	if max <= 0 && !held {
 		v.q.max.Store(0)
 		v.q.at.Store(time.Now().UnixNano())
 		return &wire2.Resp{Quota: &wire2.Quota{}}, 0, nil
 	}
+	req := &grantReq{cid: cid, used: used, want: want, max: max, done: make(chan struct{})}
+	q := &v.q
+	q.gmu.Lock()
+	q.gq = append(q.gq, req)
+	if !q.grun {
+		q.grun = true
+		go v.grantLoop()
+	}
+	q.gmu.Unlock()
+	<-req.done
+	return req.resp, req.n, req.err
+}
+
+// grantReq is one OQuota waiting in its volume's grant queue.
+type grantReq struct {
+	cid        string
+	used, want int64
+	max        int64 // the volume's quota, as read for this ask
+
+	resp *wire2.Resp
+	n    int
+	err  error
+	done chan struct{}
+}
+
+// grantLoop runs the volume's queued grants, all that wait (up to
+// grantBatch) in one transaction, one transaction at a time, until the
+// queue is empty. Every grant reads every hold of the volume for real (the
+// Σ others' outstanding), so two grants in flight at once conflict in the
+// store and one retries: queued here, a metad's grants of a volume never
+// meet each other in the store, and a burst of them costs one commit.
+// Grants of the volume through another metad still serialize in the store.
+func (v *Volume) grantLoop() {
+	q := &v.q
+	for {
+		q.gmu.Lock()
+		batch := q.gq
+		if len(batch) > grantBatch {
+			batch = batch[:grantBatch:grantBatch]
+			q.gq = append([]*grantReq(nil), q.gq[grantBatch:]...)
+		} else {
+			q.gq = nil
+		}
+		if len(batch) == 0 {
+			q.grun = false
+			q.gmu.Unlock()
+			return
+		}
+		q.gmu.Unlock()
+		v.grantRun(batch)
+		for _, r := range batch {
+			close(r.done)
+		}
+	}
+}
+
+type grantHold struct {
+	g, exp int64
+	key    []byte
+}
+
+// grantRun answers a batch of grants in one transaction, in their order:
+// each sees the holds the ones before it set.
+func (v *Volume) grantRun(batch []*grantReq) {
 	ttl := grantTTL
 	r, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
+		out := make([]*wire2.Resp, len(batch))
 		now := time.Now().UnixNano()
-		max := leInt(must(tx.Get(quotaKey(v.srv.cfg.Prefix, v.name))))
+		max := batch[len(batch)-1].max // the latest read
 		if max <= 0 {
-			if must(tx.SnapGet(v.k.qhold(cid))) != nil {
-				tx.Clear(v.k.qhold(cid))
-				tx.Clear(v.k.qapplied(cid))
+			for i, r := range batch {
+				if must(tx.SnapGet(v.k.qhold(r.cid))) != nil {
+					tx.Clear(v.k.qhold(r.cid))
+					tx.Clear(v.k.qapplied(r.cid))
+				}
+				out[i] = &wire2.Resp{Quota: &wire2.Quota{}}
 			}
-			return &wire2.Resp{Quota: &wire2.Quota{}}, nil
+			return out, nil
 		}
 		// U and the applied counters at one snapshot: a publish that lands
 		// meanwhile moves both by the same bytes (no conflict wanted with
@@ -197,10 +291,24 @@ func (v *Volume) quotaGrant(cid string, used, want int64) (*wire2.Resp, int, err
 		// adds as deltas that only a point read folds (kv_pg.go).
 		uF := tx.SnapGet(v.k.stat("bytes"))
 		hb, he := v.k.qrange("qh")
-		holds := mustRange(tx.GetRange(hb, he, 100000))
-		aF := map[string]Future{cid: tx.SnapGet(v.k.qapplied(cid))}
-		for _, p := range holds {
-			if c, ok := v.k.cidOf(p.Key, "qh"); ok && aF[c] == nil {
+		holdKVs := mustRange(tx.GetRange(hb, he, 100000))
+		asking := map[string]bool{}
+		aF := map[string]Future{}
+		for _, r := range batch {
+			asking[r.cid] = true
+			if aF[r.cid] == nil {
+				aF[r.cid] = tx.SnapGet(v.k.qapplied(r.cid))
+			}
+		}
+		holds := map[string]*grantHold{}
+		for _, p := range holdKVs {
+			c, ok := v.k.cidOf(p.Key, "qh")
+			if !ok {
+				continue
+			}
+			g, exp := decHold(p.Value)
+			holds[c] = &grantHold{g: g, exp: exp, key: p.Key}
+			if aF[c] == nil {
 				aF[c] = tx.SnapGet(v.k.qapplied(c))
 			}
 		}
@@ -209,48 +317,78 @@ func (v *Volume) quotaGrant(cid string, used, want int64) (*wire2.Resp, int, err
 		for c, f := range aF {
 			applied[c] = leInt(must(f))
 		}
-		var others int64
-		mine := false
-		for _, p := range holds {
-			c, ok := v.k.cidOf(p.Key, "qh")
-			if !ok {
-				continue
-			}
-			g, exp := decHold(p.Value)
-			if c == cid {
-				mine = true
-				continue
-			}
-			if exp <= now {
-				if now-exp > int64(holdForget) {
-					tx.Clear(p.Key)
+		// Σ outstanding of the live holds, and how many there are
+		outOf := func(h *grantHold, c string) int64 { return max64(0, h.g-applied[c]) }
+		var total int64
+		live := 0
+		for c, h := range holds {
+			if h.exp <= now {
+				if now-h.exp > int64(holdForget) && !asking[c] {
+					tx.Clear(h.key)
 					tx.Clear(v.k.qapplied(c))
+					delete(holds, c)
 				}
 				continue
 			}
-			others += max64(0, g-applied[c])
+			total += outOf(h, c)
+			live++
 		}
-		a := applied[cid]
-		if !mine {
-			// first grant, or after holdForget: everything this client
-			// consumed before is taken as applied
-			a = used
-			tx.Set(v.k.qapplied(cid), leBytes(used))
+		for i, r := range batch {
+			h := holds[r.cid]
+			others, nOthers := total, live
+			if h != nil && h.exp > now {
+				others -= outOf(h, r.cid)
+				nOthers--
+			}
+			a := applied[r.cid]
+			if h == nil {
+				// first grant, or after holdForget: everything this client
+				// consumed before is taken as applied
+				a = r.used
+				applied[r.cid] = a
+				tx.Set(v.k.qapplied(r.cid), leBytes(a))
+			}
+			avail := max - u - others - max64(0, r.used-a)
+			g := grantSize(max, avail, r.want, nOthers)
+			nh := &grantHold{g: max64(r.used, a) + g, exp: now + int64(ttl), key: v.k.qhold(r.cid)}
+			tx.Set(nh.key, encHold(nh.g, nh.exp))
+			holds[r.cid] = nh
+			total, live = others+outOf(nh, r.cid), nOthers+1
+			out[i] = &wire2.Resp{Quota: &wire2.Quota{Max: max, Used: u, Grant: r.used + g, TTLMs: ttl.Milliseconds()}}
 		}
-		avail := max - u - others - max64(0, used-a)
-		g := min(want, max64(0, avail))
-		tx.Set(v.k.qhold(cid), encHold(max64(used, a)+g, now+int64(ttl)))
-		return &wire2.Resp{Quota: &wire2.Quota{Max: max, Used: u, Grant: used + g, TTLMs: ttl.Milliseconds()}}, nil
+		return out, nil
 	})
-	if err != nil {
-		return nil, n, err
+	for i, req := range batch {
+		req.n, req.err = n, err
+		if err == nil {
+			req.resp = r.([]*wire2.Resp)[i]
+		}
 	}
-	resp := r.(*wire2.Resp)
-	if resp.Quota != nil {
-		v.q.max.Store(resp.Quota.Max)
-		v.q.at.Store(time.Now().UnixNano())
+	if err == nil && len(batch) > 0 {
+		if qq := r.([]*wire2.Resp)[0].Quota; qq != nil {
+			v.q.max.Store(qq.Max)
+			v.q.at.Store(time.Now().UnixNano())
+		}
 	}
-	return resp, n, nil
+}
+
+// grantSize: the bytes a grant gives, of avail (the room no one else holds).
+// Near the quota, what was asked for (want), so the last bytes go to the
+// clients that write them. Far from it (the volume, its live grants and
+// this one below bigGrantPct of the quota) at least a share of the room
+// left below that line, so a writer asks again rarely: the line splits
+// between the nOthers live holders, this client and one more to come, and
+// a share is at most grantCap. An ask for nothing (an idle client handing
+// its budget back) gets nothing.
+func grantSize(max, avail, want int64, nOthers int) int64 {
+	if want <= 0 || avail <= 0 {
+		return 0
+	}
+	g := min(want, avail)
+	if room := max/100*bigGrantPct - (max - avail); room > 0 {
+		g = max64(g, min(room/int64(nOthers+2), grantCap))
+	}
+	return g
 }
 
 func max64(a, b int64) int64 {

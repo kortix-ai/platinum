@@ -554,7 +554,15 @@ async function hostCompletes(sandboxId: string, timeoutMs = 5_000): Promise<bool
       hostAuth = { orgId: 'org_admin', apiKeyId: 'key_cprt_host', role: 'host', hostId: HOST, scopes: ['host:*'] };
       const res = await hostApp.request(`/internal/hosts/${HOST}/commands/complete`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
+        body: JSON.stringify(cmd.op === 'sandbox.stop' ? {
+          // What a current agent reports for a stop that saved memory
+          // (host-agent main.go sandbox.stop + stopCompletionResult): the
+          // stopped state, the stop's own id as the snapshot capture token, and
+          // memorySaved in the result.
+          commandId: cmd.id, status: 'done',
+          result: { ok: true, memorySaved: true },
+          sandboxStateUpdate: { sandboxId, state: 'stopped', snapCaptureToken: cmd.id },
+        } : {
           // What a current agent reports for a start it resumed from memory
           // (host-agent snapshotStartCompletionResult): the restore it did.
           commandId: cmd.id, status: 'done',
@@ -736,6 +744,32 @@ async function deleteOnce(label: string, t: Tenant, id: string): Promise<Result>
   return r;
 }
 
+/** POST /v1/sandboxes/:id/stop, waited the way a user waits for a stopped box
+ *  (prod probe 2026-11-22: stop p50 ~470 ms, the slowest lifecycle call after
+ *  create). The host reports only once the request is parked, as on a real
+ *  stop, so what is counted is the request's own work: claim + enqueue, the
+ *  wait, and reading back the stop record. */
+async function stopOnce(label: string, t: Tenant, id: string): Promise<Result> {
+  await resetHost();
+  const r = await traced(label, () => api.request(`/v1/sandboxes/${id}/stop?wait_for_state=stopped&wait_timeout_ms=10000`, {
+    method: 'POST', headers: headers(t),
+  }), (trace) => slowHostCompletes(trace, id));
+  const [row] = await pg`SELECT state, snap_capture_token FROM sandboxes WHERE id = ${id}` as any[];
+  const cmds = await pg`SELECT id, op, status FROM host_commands WHERE sandbox_id = ${id}` as any[];
+  await flushAudit();
+  const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.stop' AND resource_id = ${id}` as any[];
+  const problems: string[] = [];
+  if (r.status !== 200) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  if (r.body?.state !== 'stopped') problems.push(`answered state ${r.body?.state}`);
+  if (r.body?.memory_saved !== true) problems.push(`answered memory_saved ${r.body?.memory_saved}, not true`);
+  if (row?.state !== 'stopped') problems.push(`row state ${row?.state}`);
+  if (cmds.length !== 1 || cmds[0].op !== 'sandbox.stop' || cmds[0].status !== 'done') problems.push(`commands ${JSON.stringify(cmds.map((c: any) => [c.op, c.status]))}`);
+  else if (row?.snap_capture_token !== cmds[0].id) problems.push('the stop\'s capture token was not recorded');
+  if (aud.n !== 1) problems.push(`sandbox.stop audit rows: ${aud.n}`);
+  fail(label, problems);
+  return r;
+}
+
 // A waited create: the fake host reported it during the request, so the request
 // answered 201 with the box running and its one command is done.
 const WAITED = '?wait_for_state=running&wait_timeout_ms=10000';
@@ -804,9 +838,16 @@ async function createOnce(label: string, t: Tenant, idem = false, named = false,
 //   HOST, and the host's report.
 //
 // create_mounts_opt  the same two mounts as Kortix sends them: each asks for
-//   share "node" and is optional (required: false). Node share is off, as on
-//   prod, so both run private with share_fallback_reason flag_off. Like
-//   Kortix's, the request carries an Idempotency-Key (a fresh one: no replay).
+//   share "node" and is optional (required: false). Both run private: a block
+//   volume never runs node share (#3585, share_fallback_reason block_private),
+//   and with node share off the reason is flag_off. Like Kortix's, the request
+//   carries an Idempotency-Key (a fresh one: no replay).
+/** The two reasons an optional node-share mount runs private on this fixture:
+ *  node share switched off (flag_off), or a block volume, which since #3585
+ *  never runs node share (block_private). Either is the request having done its
+ *  work; anything else is not. */
+const PRIVATE_FALLBACK = new Set(['flag_off', 'block_private']);
+
 async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<Result> {
   await resetHost();
   const [a, b] = [await mountedVolume(t), await mountedVolume(t)];
@@ -825,7 +866,7 @@ async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<
   const mounts = cmds[0]?.payload?.volMounts;
   if (cmds.length !== 1 || cmds[0].op !== 'sandbox.create' || !Array.isArray(mounts) || mounts.length !== 2) problems.push(`commands ${JSON.stringify(cmds.map((c: any) => ({ op: c.op, volMounts: c.payload?.volMounts?.length })))}`);
   if (rows.length !== 2 || rows.some((m: any) => m.host_id !== HOST)) problems.push(`mount rows ${JSON.stringify(rows)}`);
-  if (opt && rows.some((m: any) => m.required !== false || m.share_requested !== 'node' || m.share_effective !== 'private' || m.share_fallback_reason !== 'flag_off')) {
+  if (opt && rows.some((m: any) => m.required !== false || m.share_requested !== 'node' || m.share_effective !== 'private' || !PRIVATE_FALLBACK.has(m.share_fallback_reason))) {
     problems.push(`optional node-share rows ${JSON.stringify(rows)}`);
   }
   if (!ran || row?.state !== 'running') problems.push(`after the host's report: ${row?.state}`);
@@ -869,7 +910,7 @@ async function createSubpathMountsOnce(label: string, t: Tenant, named = false, 
   if (named && id) {
     await checkNamedCreate(t, id, name!, key, r.body, problems);
     if (!legacyRequired && rows.some((m: any) => m.required !== false || m.share_requested !== 'node'
-      || m.share_effective !== 'private' || m.share_fallback_reason !== 'flag_off')) {
+      || m.share_effective !== 'private' || !PRIVATE_FALLBACK.has(m.share_fallback_reason))) {
       problems.push(`named optional node-share rows ${JSON.stringify(rows)}`);
     }
   }
@@ -924,7 +965,7 @@ async function stoppedMountedSandbox(t: Tenant): Promise<string> {
   return id;
 }
 
-const KINDS = ['start', 'get', 'list', 'delete', 'create', 'create_idem', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath',
+const KINDS = ['start', 'stop', 'get', 'list', 'delete', 'create', 'create_idem', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath',
   'create_named', 'create_named_idem', 'create_named_idem_mounts', 'start_mounts',
   'create_wait', 'create_named_wait', 'create_named_idem_mounts_wait', 'create_kortix_shape', 'create_named_secrets'] as const;
 type Kind = typeof KINDS[number];
@@ -938,7 +979,7 @@ const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
     : kind === 'create_named' ? createOnce(label, t, false, true)
     : kind === 'create_named_idem' ? createOnce(label, t, true, true)
     : kind === 'create_named_idem_mounts' ? createSubpathMountsOnce(label, t, true)
-    : kind === 'start' ? startOnce(label, t, sbx) : kind === 'get' ? getOnce(label, t, sbx) : kind === 'list' ? listOnce(label, t, sbx) : kind === 'delete' ? deleteOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t)
+    : kind === 'start' ? startOnce(label, t, sbx) : kind === 'stop' ? stopOnce(label, t, sbx) : kind === 'get' ? getOnce(label, t, sbx) : kind === 'list' ? listOnce(label, t, sbx) : kind === 'delete' ? deleteOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t)
     : kind === 'create_idem' ? createOnce(label, t, true)
     : kind === 'create_mounts_subpath' ? createSubpathMountsOnce(label, t)
     : createMountsOnce(label, t, kind === 'create_mounts_opt');
@@ -946,7 +987,7 @@ const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
 /** One measured request: an org that made the same request GAP ago, on a busy CP. */
 async function iteration(kind: Kind, label: string): Promise<Result> {
   const me = await freshTenant();
-  const fixture = (t: Tenant) => kind === 'start_mounts' ? stoppedMountedSandbox(t) : kind === 'start' ? stoppedSandbox(t) : kind === 'get' || kind === 'list' || kind === 'delete' ? runningSandbox(t) : Promise.resolve('');
+  const fixture = (t: Tenant) => kind === 'start_mounts' ? stoppedMountedSandbox(t) : kind === 'start' ? stoppedSandbox(t) : kind === 'stop' || kind === 'get' || kind === 'list' || kind === 'delete' ? runningSandbox(t) : Promise.resolve('');
   const sbx = await fixture(me);
   // The org's previous call, on another of its sandboxes: whatever that path
   // caches per org or per key is now cached.

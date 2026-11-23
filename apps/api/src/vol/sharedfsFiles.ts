@@ -94,6 +94,11 @@ export async function call(method: string, vol: string, op: string, q: Record<st
   if (code === 'volume_full') {
     throw new VolConflict(403, 'quota_exceeded', 'the volume is full: it holds as many bytes as its size allows. Remove files or use another volume', { limit: 'bytes', scope: 'volume' });
   }
+  // The volume's metadata service is backed up on it: a fast refusal, retryable.
+  if (code === 'volume_busy') {
+    const retryAfter = typeof b?.retry_after === 'number' && b.retry_after > 0 ? b.retry_after : 2;
+    throw new VolConflict(503, 'unavailable', 'the volume is busy; try again shortly', { retryable: true, retry_after: retryAfter });
+  }
   if (PASS.has(code)) {
     const { code: _c, error, ...extra } = b;
     throw new VolConflict(res.status, code, String(error ?? code), extra);
