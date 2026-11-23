@@ -44,8 +44,8 @@ func TestRerootAfterDeadSharedfsClient(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the killed client did not exit")
 	}
-	if _, err := os.Stat(g.path("kept")); err == nil {
-		t.Fatal("the guest still reads through a dead client")
+	if err := writeFile(g.path("during"), []byte("x"), 0o644); err == nil {
+		t.Fatal("the guest still creates files through a dead client")
 	} else {
 		t.Logf("guest op with the client dead: %v", err)
 	}
