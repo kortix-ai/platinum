@@ -439,3 +439,28 @@ def format2_files_round_trip(ctx):
             raise Fail(f"block GET -> {code}, {len(body or b'')} bytes")
     finally:
         vols.cleanup()
+
+
+@check("volume.shared.put_past_request_cap_reads_back", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def put_past_request_cap_reads_back(ctx):
+    """A shared volume takes a 200 MB file as one files-API PUT (past the 128 MiB request-body cap
+    every other route keeps): 201, and a GET reads back the same length and sha256. Before, the
+    server's 128 MiB body cap refused it with a bare 413."""
+    from checks_deep_volumes import get, put
+    import hashlib, os
+    vols = Vols(ctx)
+    try:
+        v = _volume(ctx, vols, "bigput")
+        data = os.urandom(200 * 1000 * 1000)
+        t0 = clock()
+        code, b, _ = put(ctx, v, "/big.bin", data)
+        ctx.time("shared_put_200mb", (clock() - t0) * 1000)
+        if code != 201 or (b or {}).get("size") != len(data):
+            raise Fail(f"shared PUT of {len(data)} bytes -> {code}: {str(b)[:200]}")
+        t0 = clock()
+        code, body, h = get(ctx, v, "/big.bin")
+        ctx.time("shared_get_200mb", (clock() - t0) * 1000)
+        if code != 200 or len(body or b"") != len(data) or hashlib.sha256(body).digest() != hashlib.sha256(data).digest():
+            raise Fail(f"shared GET -> {code}, {len(body or b'')} bytes, not the {len(data)} written")
+    finally:
+        vols.cleanup()
