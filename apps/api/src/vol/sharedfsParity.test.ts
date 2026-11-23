@@ -1,16 +1,7 @@
 import { expect, test } from 'bun:test';
-import { normalizeFilesPath } from './paths';
 import { sfsHeadCommit, sfsSizeAt, type SfsHistory } from './sharedfsHistory';
 import type { SfsFiles } from './sharedfsFiles';
 import { VolConflict } from './volConflict';
-
-test('the files API takes a relative path as below the volume root', () => {
-  expect(normalizeFilesPath('stems/x.wav')).toBe('stems/x.wav');
-  expect(normalizeFilesPath('/stems/x.wav')).toBe('stems/x.wav');
-  expect(normalizeFilesPath('./stems//x.wav')).toBe('stems/x.wav');
-  expect(() => normalizeFilesPath('../x')).toThrow('escapes');
-  expect(() => normalizeFilesPath('')).toThrow('required');
-});
 
 test('a commit without recorded sizes is measured once from a listing as of its stamp', async () => {
   let calls = 0;

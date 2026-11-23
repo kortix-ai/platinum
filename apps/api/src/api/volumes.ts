@@ -27,7 +27,7 @@ import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { orgScope, waitForCommand } from './_helpers';
 import { runtimeRefusal } from '../runtimeGate';
 import { suspendServerIdleTimeout } from '../responseStream';
-import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, apiPath, normalizeSubdir, normalizeFilesPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
+import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, apiPath, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
 import { guardedMountUpdate } from '../vol/volumeMountState';
 import { takeVolumeFileToken } from '../vol/fileRate';
@@ -326,8 +326,8 @@ function hideLostFound(rel: string): void {
  * into a dst that already is a directory.
  */
 function copyTarget(b: Record<string, any>): { src: string; dst: string; into: boolean } {
-  const src = normalizeFilesPath(b.src);
-  const dst = normalizeFilesPath(b.dst);
+  const src = normalizeVolPath(b.src);
+  const dst = normalizeVolPath(b.dst);
   assertNotLostFound(src);
   assertNotLostFound(dst);
   return { src, dst, into: dst === '' || (typeof b.dst === 'string' && b.dst.endsWith('/')) };
@@ -950,7 +950,7 @@ export const volumesRoute = new Hono<Env>()
     const body = await jsonObjectBody(c.req);
     if (typeof body.to !== 'string' || !body.to) return err(c, 400, 'bad_request', 'to is required (a commit id, a tag or head)');
     if (body.path !== undefined && body.path !== null && typeof body.path !== 'string') return err(c, 400, 'bad_request', 'path must be a volume path');
-    const rpath = typeof body.path === 'string' ? normalizeFilesPath(body.path) : '';
+    const rpath = typeof body.path === 'string' ? normalizeVolPath(body.path) : '';
     // A shared volume restores in place (vol/sharedfsHistory.ts): the whole
     // volume or one path, as ordinary writes every mount sees live.
     if (isSharedfs(vol)) {
@@ -1011,7 +1011,7 @@ export const volumesRoute = new Hono<Env>()
       const pin = unpinSfsCursor(cur);
       const atQ = c.req.query('at');
       const at = pin?.stamp ?? await sfsAt(vol, atQ);
-      const path = normalizeFilesPath(c.req.query('path') ?? '/');
+      const path = normalizeVolPath(c.req.query('path') ?? '/');
       const limit = clampInt(c.req.query('limit'), 1000, 1, 10_000);
       const recursive = boolQ(c.req.query('recursive'));
       const after = afterName(c.req.query('after'), recursive);
@@ -1032,12 +1032,12 @@ export const volumesRoute = new Hono<Env>()
     // whose first commit has not landed. Its head is an empty root, not a
     // missing commit; a named commit or tag still 404s below.
     if (!vol.headCommitId && !pin.commitId && (!atQ || atQ.toLowerCase() === 'head')) {
-      const p = normalizeFilesPath(c.req.query('path') ?? '/');
+      const p = normalizeVolPath(c.req.query('path') ?? '/');
       if (p !== '') return err(c, 404, 'path_not_found', 'path not found');
       return c.json({ entries: [], next_cursor: null, commit_id: null });
     }
     const at = await refForRead(vol, pin.commitId ?? atQ);
-    const path = normalizeFilesPath(c.req.query('path') ?? '/');
+    const path = normalizeVolPath(c.req.query('path') ?? '/');
     hideLostFound(path);
     const recursive = boolQ(c.req.query('recursive'));
     const after = afterName(c.req.query('after'), recursive);
@@ -1071,7 +1071,7 @@ export const volumesRoute = new Hono<Env>()
     if (from.subPath || to.subPath) {
       return err(c, 400, 'bad_request', 'a sub_path mount\'s side commit holds only part of the volume and cannot be diffed; diff the volume commits it merged into');
     }
-    const path = normalizeFilesPath(c.req.query('path') ?? '/');
+    const path = normalizeVolPath(c.req.query('path') ?? '/');
     hideLostFound(path);
     const res = await diffCommits(vol, from, to, {
       path, limit: clampInt(c.req.query('limit'), 1000, 1, 10_000), cursor: pin?.cursor,
@@ -1086,7 +1086,7 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_BLOCK_ONLY);
     const at = await refForRead(vol, c.req.query('at'));
-    const path = normalizeFilesPath(c.req.query('path') ?? '/');
+    const path = normalizeVolPath(c.req.query('path') ?? '/');
     hideLostFound(path);
     const u = await measureFolder(vol, at, path);
     const cap = subPathMaxBytes(vol);
@@ -1103,13 +1103,13 @@ export const volumesRoute = new Hono<Env>()
   .get('/:v/files/stat', wrap(async (c) => {
     const vol = await loadVolume(c);
     if (isSharedfs(vol) && !blockRef(vol, c.req.query('at'))) {
-      const path = normalizeFilesPath(c.req.query('path'));
+      const path = normalizeVolPath(c.req.query('path'));
       const atQ = c.req.query('at');
       const r = await sfsFiles.stat(vol.id, `/${path}`, await sfsAt(vol, atQ));
       return c.json({ ...sfsEntryOut(r.entry), symlink_target: r.entry.symlink_target ?? null, version: r.entry.fp, commit_id: r.stamp, stamp: r.stamp });
     }
     const at = await refForRead(vol, c.req.query('at'));
-    const path = normalizeFilesPath(c.req.query('path'));
+    const path = normalizeVolPath(c.req.query('path'));
     hideLostFound(path);
     const res = await statFile(vol, at, path);
     c.header('X-Pt-Commit', at.id);
@@ -1119,7 +1119,7 @@ export const volumesRoute = new Hono<Env>()
   .get('/:v/files/content', wrap(async (c) => {
     const vol = await loadVolume(c);
     if (isSharedfs(vol) && !blockRef(vol, c.req.query('at'))) {
-      const path = normalizeFilesPath(c.req.query('path'));
+      const path = normalizeVolPath(c.req.query('path'));
       const atQ = c.req.query('at');
       const range = sfsRange(usableRange(c.req.header('range')));
       const upstream = await sfsFiles.read(vol.id, `/${path}`, { at: await sfsAt(vol, atQ), ...(range ?? {}) });
@@ -1131,7 +1131,7 @@ export const volumesRoute = new Hono<Env>()
       return contentResponse(new Response(upstream.body, { status: range ? 206 : 200, headers: upstream.headers }), headers);
     }
     const at = await refForRead(vol, c.req.query('at'));
-    const path = normalizeFilesPath(c.req.query('path'));
+    const path = normalizeVolPath(c.req.query('path'));
     hideLostFound(path);
     // A Range header that is not one satisfiable-looking byte range is
     // ignored (the whole file), as HTTP says; only a real range past the end
@@ -1160,7 +1160,7 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
-    const path = normalizeFilesPath(c.req.query('path'));
+    const path = normalizeVolPath(c.req.query('path'));
     if (!path) return err(c, 400, 'bad_request', 'path must name a file, not the root');
     if (isSharedfs(vol)) return sharedfsPut(c, vol, path);
     assertNotLostFound(path);
@@ -1284,7 +1284,7 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const vol = await loadVolume(c);
     const b = await jsonObjectBody(c.req, { allowEmpty: false });
-    const path = normalizeFilesPath(b.path);
+    const path = normalizeVolPath(b.path);
     if (!path) return err(c, 400, 'bad_request', 'path must name a folder below the root');
     assertNotLostFound(path);
     if (isSharedfs(vol)) {
@@ -1332,7 +1332,7 @@ export const volumesRoute = new Hono<Env>()
   .delete('/:v/files', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
-    const path = normalizeFilesPath(c.req.query('path'));
+    const path = normalizeVolPath(c.req.query('path'));
     if (!path) return err(c, 400, 'bad_request', 'the volume root cannot be removed');
     if (isSharedfs(vol)) {
       const r = await sfsFiles.remove(vol.id, `/${path}`, boolQ(c.req.query('recursive')));

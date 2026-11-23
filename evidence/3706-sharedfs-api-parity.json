@@ -1,7 +1,7 @@
 {
  "schema": "platinum.feature-evidence/v1",
  "feature": "sharedfs-api-parity",
- "pr": 0,
+ "pr": 3706,
  "commit": "1e2c827050d100bcf9825536e41258e1f00a6903",
  "claim": "Shared-volume commits list real sizes (a sync commit: 0 B before, 14,200,028 B after); GET volume names its head commit; a write's commit_id reads and restores.",
  "metrics": [
