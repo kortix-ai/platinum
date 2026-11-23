@@ -280,3 +280,35 @@ dbTest('refuses a mapping that names a Platinum org that does not exist, and the
   expect(b.code).toBe(2);
   expect(b.err).toContain('same database');
 }, 60_000);
+
+dbTest('a repository first imported takes its sticky disk and debug-hold settings from the source; an imported one keeps Platinum\'s', async () => {
+  await src.unsafe(`
+    CREATE TABLE org_settings (org_id BIGINT NOT NULL, feature TEXT NOT NULL, key TEXT NOT NULL, value JSONB NOT NULL, updated_at BIGINT NOT NULL,
+      PRIMARY KEY (org_id, feature, key));
+    CREATE TABLE sticky_repos (org_id BIGINT NOT NULL, repo TEXT NOT NULL, repo_id BIGINT, enabled BOOLEAN NOT NULL, updated_at BIGINT NOT NULL);
+    -- alpha: opt-in sticky disks, failed jobs of the listed repository held 25 min.
+    INSERT INTO org_settings VALUES (1, 'ssh', 'holdRepos', '"Alpha/Opted, id:999"', 0), (1, 'ssh', 'holdMinutes', '25', 0);
+    -- beta: every repository gets a disk unless opted out; every failed job held, for the source's default 15 min.
+    INSERT INTO org_settings VALUES (2, 'sticky', 'allRepos', 'true', 0), (2, 'ssh', 'holdOnFailure', 'true', 0), (2, 'ssh', 'holdMinutes', '500', 0);
+    INSERT INTO sticky_repos VALUES (1, 'alpha/opted', 601, true, 0), (2, 'beta/out', 603, false, 0),
+      (1, 'alpha/web', 501, true, 0);
+    INSERT INTO repos VALUES
+      ('alpha/opted', 1, true, 101, 'Organization', true, ${T}, 601, 7001, 'main'),
+      ('alpha/plain', 1, true, 101, 'Organization', true, ${T}, 602, 7001, 'main'),
+      ('beta/out', 2, true, 102, 'User', false, ${T}, 603, 7002, 'main'),
+      ('beta/all', 2, true, 102, 'User', false, ${T}, 604, 7002, 'main');
+  `);
+  const run = await importer('--execute');
+  expect(run.tables.runner_repos!.notes).toMatchObject({ 'sticky disk on in the source': 4, 'failed jobs held for a debug shell in the source': 4 });
+  const rows = await dst`SELECT full_name, sticky_disk, debug_hold_minutes FROM runner_repos ORDER BY full_name`;
+  expect(rows.map((r) => [r.full_name, r.sticky_disk, r.debug_hold_minutes])).toEqual([
+    ['alpha/lib', false, 0],
+    ['alpha/opted', true, 25],
+    ['alpha/plain', false, 0],
+    // Already in Platinum: its settings are Platinum's now, not the source's.
+    ['alpha/web', false, 0],
+    ['beta/all', true, 60],
+    ['beta/out', false, 60],
+    ['beta/svc', false, 0],
+  ]);
+}, 60_000);

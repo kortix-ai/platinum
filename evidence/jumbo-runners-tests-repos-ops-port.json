@@ -1,0 +1,162 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-tests-repos-ops-port",
+  "pr": 9999,
+  "commit": "7c748147dc4a53c6d6034bda998cdb64debb61a9",
+  "claim": "Runners gains test analytics, repository id fill and migration pull requests, a status with incidents, Prometheus series, a queue p90 alert and an abuse response: 18 new routes.",
+  "metrics": [
+    {
+      "name": "Runners HTTP routes (org, operator and public)",
+      "unit": "routes",
+      "before": 27,
+      "after": 45,
+      "n": 1,
+      "where": "local",
+      "source": "grep -cE \"^\\s+\\.(get|post|put|patch|delete)\\('\" over apps/api/src/api/runners.ts and adminRunners.ts at origin/main (21 + 6) and at this commit (31 + 12), plus the two public routes in server.ts (POST /v1/runners/tests/upload, GET /v1/runners/readyz)"
+    },
+    {
+      "name": "alert-cron probes that read runner tables",
+      "unit": "probes",
+      "before": 5,
+      "after": 6,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/scripts/alert-cron.ts gather(): runnerQueueStuck, runnerQueueDetail, runnerSpawnFailed, runnerVmsLeaked, runnerWebhookSilentSec at origin/main; runnerQueueP90Sec added (CHECK_KEYS in alert-cron.test.ts)"
+    },
+    {
+      "name": "test results stored from six uploads of four report formats on the local control plane",
+      "unit": "results",
+      "after": 24,
+      "n": 1,
+      "where": "local",
+      "source": "bash scratchpad rig/tro-e2e.sh against PORT=3471 (scratch Postgres pt_tro_rig, GitHub faked in-process): GET /v1/runners/tests/summary kpis.results after JUnit (pytest, Surefire), gzipped go test -json and TAP uploads; flaky 3, one duplicate upload stored once"
+    },
+    {
+      "name": "test cases without a repository id after repo-id-fill and repo-id-backfill",
+      "unit": "cases",
+      "before": 19,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "same rig: SELECT count(*) FILTER (WHERE repo_id IS NULL) FROM runner_test_cases before and after POST /internal/admin/runners/maintenance/repo-id-fill and /repo-id-backfill (48 history rows filled; acme-rig/legacy renamed to the name GitHub's redirect gave)"
+    },
+    {
+      "name": "giga runner checks passing against the local control plane",
+      "unit": "checks",
+      "after": 16,
+      "n": 1,
+      "where": "local",
+      "source": "GIGA_TARGETS=tro-targets.json (localhost:3471) python3 -I verify/giga/giga.py run --target tro --match runners.,admin.runners_: 16 pass, 0 fail, 0 skip (4 of them new: runners.tests_api, runners.migrate, runners.status_readyz, admin.runners_ops)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_runners.py::runners.tests_api",
+      "kind": "giga",
+      "command": "python3 -I verify/giga/giga.py run --target tro --match runners.tests_api (local control plane on :3471, scratch Postgres)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "/v1/runners/tests/summary does not exist on main: the summary read is a 404"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.migrate",
+      "kind": "giga",
+      "command": "python3 -I verify/giga/giga.py run --target tro --match runners.migrate",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "POST /v1/runners/migrate does not exist on main: 404"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.status_readyz",
+      "kind": "giga",
+      "command": "python3 -I verify/giga/giga.py run --target tro --match runners.status_readyz",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "GET /v1/runners/status and /v1/runners/readyz do not exist on main"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::admin.runners_ops",
+      "kind": "giga",
+      "command": "python3 -I verify/giga/giga.py run --target tro --match admin.runners_ops (admin token from the target's admin_key_file)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "GET /internal/admin/runners/ops.json does not exist on main"
+    },
+    {
+      "id": "apps/api/src/runners/tests/tests.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://127.0.0.1:5432/pt_tro_port (a scratch database) bun test ./src/runners/tests/tests.int.test.ts: 17/17 (tokens, ingest, flaky decay, routes, tenancy, retention, VM hook and uploader)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "runners/tests does not exist on main: the file does not load"
+    },
+    {
+      "id": "apps/api/src/api/runnersWebhook.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 13/13, each file in its own process",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with webhooks.ts enabledRepo's name fallback reverted to match a row holding another repository's id, the new id-first test fails (12 pass, 1 fail): the job is recorded under the wrong repository"
+    },
+    {
+      "id": "apps/api/src/runners/repoIds.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 7/7 (id fill with a redirect, backfill rules, rename merges test history, run backfill, stale runs)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "repoIdFill.ts, repoIdBackfill.ts and runs.ts do not exist on main"
+    },
+    {
+      "id": "apps/api/src/runners/abuseResponse.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 10/10 (restricted org stopped and suspended, paying org flagged, pool egress, suspended org's VMs, spawn rate, notices through the mailer faked at fetch)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main a mining flag on a free-tier org leaves its VM busy and the org unsuspended"
+    },
+    {
+      "id": "apps/api/src/runners/ops/ops.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 7/7 (exposition format, runner series, readiness, incidents degrade status, admin only, maintenance)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "runners/ops does not exist on main"
+    },
+    {
+      "id": "apps/api/scripts/runners-import.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 3/3 (repository settings imported from org_settings and sticky_repos)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main every imported repository has sticky_disk false and debug_hold_minutes 0"
+    },
+    {
+      "id": "apps/api/src/runners/migrate.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/runners/migrate.test.ts: 13/13 (plan, one branch and pull request, reuse, permissions) against an in-memory repository",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "runners/migrateRepo.ts does not exist on main"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7c748147dc4a53c6d6034bda998cdb64debb61a9",
+      "detail": "16 runner giga checks pass against a local control plane of this commit with a seeded org, a linked installation and GitHub answered in-process (no request left the machine)",
+      "source": "GIGA_TARGETS=tro-targets.json (localhost:3471) python3 -I verify/giga/giga.py run --target tro --match runners.,admin.runners_: 16 pass, 0 fail, 0 error, 0 skip",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "uploads from a real runner VM",
+      "why": "upload tokens are minted by the runner controller (PR 3436, not merged); the VM scripts were run against a live server in tests.int.test.ts with tokens minted directly"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "this branch is folded into a combined runners pull request whose gate run covers it"
+    }
+  ],
+  "rollback": "Revert the commits. Migration 0202 only adds tables (runner_test_*, runner_incidents*); they can stay. New config keys default to their old behaviour (no notices, tests on)."
+}

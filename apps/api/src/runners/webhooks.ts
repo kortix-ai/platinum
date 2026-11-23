@@ -42,7 +42,10 @@ import {
   unsuspendInstallation, type LinkedInstallation,
 } from './service';
 import { wakeRunners } from './wake';
-import { forkRefusal, recordRefusal } from './abuse';
+import { forkRefusal, recordRefusal, runViaCache } from './abuse';
+import { ensureRun } from './runs';
+import { observeJobDelivery } from './ops/metrics';
+import { jobCompleted } from './tests/service';
 
 export type Delivery = { id: string | null; event: string; payload: any };
 export type Outcome =
@@ -93,6 +96,10 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
       if (change === DUPLICATE) return { ok: true, duplicate: true };
       if (!change) return ignored('not a runner job');
       if (wakesController(change)) wakeRunners({ orgId: repo.orgId, repo: repo.fullName, label: change.label, jobId: change.id, status: change.status });
+      observeJobDelivery(action, j, change);
+      // A run whose workflow_run delivery has not come (or never will): read it from GitHub once, in the background.
+      void ensureRun((id) => runViaCache(inst.installationId, repo.fullName, id) as Promise<GhRun>, repo, j.run_id).catch(() => {});
+      if (change.status === 'completed' && change.prev !== 'completed' && j.runner_name) void jobCompleted(repo.orgId, j.runner_name, j.id);
       return done({ job: change.id, status: change.status });
     }
     case 'workflow_run': {
@@ -191,7 +198,8 @@ async function enabledRepo(inst: LinkedInstallation, r: any): Promise<RepoRef | 
   const byName = eq(runnerRepos.fullName, r.full_name);
   const [row] = await db.select({ fullName: runnerRepos.fullName }).from(runnerRepos).where(and(
     eq(runnerRepos.orgId, inst.orgId), eq(runnerRepos.installationId, inst.installationId), eq(runnerRepos.enabled, true),
-    id === null ? byName : or(eq(runnerRepos.repoId, id), byName),
+    // By name only for a row without an id: a row whose id is another repository's is not this one.
+    id === null ? byName : or(eq(runnerRepos.repoId, id), and(byName, isNull(runnerRepos.repoId))),
   )).orderBy(id === null ? sql`1` : sql`${runnerRepos.repoId} = ${id} IS TRUE DESC`).limit(1);
   return row ? { orgId: inst.orgId, fullName: row.fullName } : null;
 }

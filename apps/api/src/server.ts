@@ -112,6 +112,10 @@ import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestM
 import { startUsageExport, startBacklogSampler, drainUsageExport, usageExportDiagnostics } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { runnersWebhookHandler } from './api/runnersWebhook';
+import { testsUploadHandler } from './runners/tests/upload';
+import { readiness as runnersReadiness } from './runners/ops/status';
+import { renderRunnerMetrics } from './runners/ops/metrics';
+import { startRunnerMaintenance } from './runners/maintenance';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
@@ -130,7 +134,7 @@ import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -1819,6 +1823,16 @@ app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
 // (X-Hub-Signature-256), verified in the handler. 503 until
 // runners.github_app_webhook_secret is set.
 app.post('/v1/runners/webhook/github', runnersWebhookHandler);
+// Test reports from runner VMs — PUBLIC like the webhook: the VM's own upload
+// token (runners/tests/token.ts) is the credential, checked in the handler.
+app.post('/v1/runners/tests/upload', testsUploadHandler);
+// Runners readiness for load balancers and monitors — PUBLIC, states only
+// (runners/ops/status.ts). 503 when this instance cannot serve Runners.
+app.get('/v1/runners/readyz', async (c) => {
+  if (!runnersOn()) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  const r = await runnersReadiness();
+  return c.json(r, r.ok ? 200 : 503, { 'cache-control': 'no-store' });
+});
 
 // EXPERIMENTAL apps git push-to-deploy — PUBLIC, registered BEFORE the /v1/*
 // authMiddleware (same pattern as Stripe). GitHub authenticates via the
@@ -3071,7 +3085,9 @@ app.get('/metrics', async (c) => {
     ...hbLines,
     ``,
   ];
-  return c.text(lines.join('\n'), 200, { 'content-type': 'text/plain; version=0.0.4' });
+  // Runners (runners/ops/metrics.ts): its own registry; a failed read leaves the rest of the scrape whole.
+  const runnerText = await renderRunnerMetrics().catch((e) => `# runners metrics unavailable: ${String(e?.message ?? e).replace(/\n/g, ' ').slice(0, 200)}\n`);
+  return c.text(lines.join('\n') + runnerText, 200, { 'content-type': 'text/plain; version=0.0.4' });
 });
 // CAS chunk-GC support: the global set of manifests whose chunks are still
 // LIVE — active templates (ready/building, not the __deleted rebuild leftovers)
@@ -3482,6 +3498,9 @@ startRunnerGuard(() => regionLeader.isLeader());
 // Its own leadership check per pass and per spawn step; a webhook landing on a
 // follower costs at most one pass of delay (the job row is the truth).
 startRunnerController(() => regionLeader.isLeader());
+// Runners' background work (runners/maintenance.ts): runs whose completion
+// never came, repository ids, installation reconcile, test retention. Region leader.
+startRunnerMaintenance(() => regionLeader.isLeader());
 // The capacity plan: this region's allocation per org every 5 minutes, and the
 // hosts it must own against the limits its orgs hold (capacitySampler.ts).
 startCapacityPlanner(() => regionLeader.isLeader());

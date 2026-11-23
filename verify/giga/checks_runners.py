@@ -690,3 +690,158 @@ def runners_no_ghost_queued_jobs(ctx):
     ctx.metric("runner_jobs_queued_past_24h", len(ghosts))
     if ghosts:
         raise Fail(f"{len(ghosts)} runner job(s) still queued past GitHub's 24 h limit (the safety poll closes them): {ghosts[:5]}")
+# ── test analytics, migration, status and operations ──────────────────────────
+
+@check("runners.tests_api", "meta", kind="correctness", cost="light")
+def runners_tests_api(ctx):
+    """Test analytics reads (/v1/runners/tests/*) answer with their shapes for any org, with or
+    without uploads; an upload without a runner VM's token is a 401 and stores nothing; the
+    quarantine of a test the org does not have is refused. Read-only on every target."""
+    code, b, _ = ctx.req("GET", "/v1/runners/tests/summary?days=7", retry_503=False)
+    if _switched_off(code, b):
+        ctx.note(f"{SWITCH} is off on this target: /v1/runners/tests is a 404 like every runner route")
+        return
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/runners/tests/summary -> {code}: {str(b)[:200]}")
+    for k in ("days", "threshold", "repos", "kpis", "flakiest", "failing", "slowest", "uploads"):
+        if k not in b:
+            raise Fail(f"tests summary lacks {k}: {sorted(b)}")
+    if b["days"] != 7:
+        raise Fail(f"tests summary days {b['days']!r}, asked for 7")
+    for k in ("results", "failed", "tests", "flaky", "quarantined", "suggested"):
+        if not isinstance(b["kpis"].get(k), (int, float)):
+            raise Fail(f"tests kpis.{k} is not a number: {b['kpis']}")
+    for row in b["flakiest"] + b["failing"] + b["slowest"]:
+        if not isinstance(row.get("id"), int) or not isinstance(row.get("history"), list):
+            raise Fail(f"a test row without a numeric id and a history: {str(row)[:200]}")
+    ctx.metric("runner_tests_known", b["kpis"]["tests"])
+
+    code, q, _ = ctx.req("GET", "/v1/runners/tests/quarantine")
+    if code != 200 or not isinstance(q, dict) or not isinstance(q.get("tests"), list):
+        raise Fail(f"GET /v1/runners/tests/quarantine -> {code}: {str(q)[:200]}")
+    code, s, _ = ctx.req("GET", "/v1/runners/tests/settings")
+    if code != 200 or not isinstance(s, dict) or not isinstance(s.get("collect"), bool) or not isinstance(s.get("flaky_threshold"), (int, float)):
+        raise Fail(f"GET /v1/runners/tests/settings -> {code}: {str(s)[:200]}")
+    ctx.metric("runner_tests_collection_on", s.get("collection_off_reason") is None)
+
+    code, d, _ = ctx.req("GET", "/v1/runners/tests/cases/999999999999")
+    if code != 404:
+        raise Fail(f"GET /v1/runners/tests/cases/<unknown> -> {code}, wanted 404")
+    code, d, _ = ctx.req("PUT", "/v1/runners/tests/cases/999999999999/quarantine", {"quarantined": True})
+    if code not in (403, 404):
+        raise Fail(f"PUT /v1/runners/tests/cases/<unknown>/quarantine -> {code}, wanted 403 or 404: {str(d)[:200]}")
+    # No token, a forged one: refused before anything is read.
+    for name, h in (("no token", {}), ("a forged token", {"Authorization": "Bearer ptt_forged"})):
+        code, u, _ = ctx.req("POST", "/v1/runners/tests/upload?name=junit.xml", data=b"<testsuite/>",
+                             headers={"Content-Type": "application/xml", **h}, retry_503=False)
+        if code != 401:
+            raise Fail(f"POST /v1/runners/tests/upload with {name} -> {code}, wanted 401: {str(u)[:200]}")
+
+
+@check("runners.migrate", "meta", kind="correctness", cost="light")
+def runners_migrate(ctx):
+    """The paste converter rewrites runs-on lines to Platinum labels and says why the rest stay;
+    the repository dry run refuses a repository the org does not have (404), or answers 503
+    runners_unconfigured without the runner GitHub App. Nothing is written on GitHub."""
+    yaml = "jobs:\n  t:\n    runs-on: ubuntu-latest # suite\n  m:\n    runs-on: macos-latest\n"
+    code, b, _ = ctx.req("POST", "/v1/runners/migrate", {"yaml": yaml, "vcpu": 4}, retry_503=False)
+    if _switched_off(code, b):
+        ctx.note(f"{SWITCH} is off on this target")
+        return
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"POST /v1/runners/migrate -> {code}: {str(b)[:200]}")
+    if [(c.get("from"), c.get("to")) for c in b.get("changes", [])] != [("ubuntu-latest", "platinum-4vcpu-ubuntu-2404")]:
+        raise Fail(f"the converter changed {b.get('changes')}")
+    if "runs-on: platinum-4vcpu-ubuntu-2404 # suite" not in b.get("yaml", ""):
+        raise Fail("the converter lost the comment or the line")
+    if [s.get("value") for s in b.get("skipped", [])] != ["macos-latest"] or b.get("invalid") is not None:
+        raise Fail(f"the converter's skips / invalid: {b.get('skipped')} {b.get('invalid')}")
+    code, bad, _ = ctx.req("POST", "/v1/runners/migrate", {"yaml": "jobs: [unclosed"})
+    if code != 200 or "valid YAML" not in str((bad or {}).get("invalid")):
+        raise Fail(f"a broken paste -> {code}: {str(bad)[:200]}")
+
+    code, p, _ = ctx.req("POST", "/v1/runners/migrate/plan", {"repo": f"giga-none/repo-{int(time.time())}", "vcpu": 2}, retry_503=False)
+    if code == 503:
+        if not isinstance(p, dict) or p.get("code") != "runners_unconfigured":
+            raise Fail(f"POST /v1/runners/migrate/plan -> 503 without runners_unconfigured: {str(p)[:200]}")
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 404:
+        raise Fail(f"POST /v1/runners/migrate/plan for a repository the org does not have -> {code}, wanted 404: {str(p)[:200]}")
+    code, p, _ = ctx.req("POST", "/v1/runners/migrate/pr", {"repo": f"giga-none/repo-{int(time.time())}"}, retry_503=False)
+    if code not in (403, 404):
+        raise Fail(f"POST /v1/runners/migrate/pr for a repository the org does not have -> {code}, wanted 403 or 404: {str(p)[:200]}")
+
+
+@check("runners.status_readyz", "meta", kind="correctness", cost="light")
+def runners_status_readyz(ctx):
+    """GET /v1/runners/status answers every component with a state and the incidents; the
+    public GET /v1/runners/readyz answers 200 or 503 with states only, never error text."""
+    code, b, _ = ctx.req("GET", "/v1/runners/status", retry_503=False)
+    if _switched_off(code, b):
+        ctx.note(f"{SWITCH} is off on this target")
+        return
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/runners/status -> {code}: {str(b)[:200]}")
+    keys = [c.get("key") for c in b.get("components", [])]
+    if keys != ["api", "webhooks", "controller", "vms"]:
+        raise Fail(f"runner status components {keys}")
+    states = {"operational", "degraded", "outage"}
+    if b.get("status") not in states or any(c.get("status") not in states for c in b["components"]):
+        raise Fail(f"runner status states {b.get('status')} {[c.get('status') for c in b['components']]}")
+    if not isinstance(b.get("incidents"), list):
+        raise Fail("runner status has no incidents list")
+    ctx.metric("runner_status", b["status"])
+
+    code, r, _ = ctx.req("GET", "/v1/runners/readyz", retry_503=False)
+    if code not in (200, 503) or not isinstance(r, dict) or not isinstance(r.get("checks"), dict):
+        raise Fail(f"GET /v1/runners/readyz -> {code}: {str(r)[:200]}")
+    if (code == 200) != (r.get("ok") is True):
+        raise Fail(f"readyz said ok={r.get('ok')} with {code}")
+    if re.search(r"error|postgres://|password", json.dumps(r), re.I):
+        raise Fail(f"readyz leaks detail: {json.dumps(r)[:200]}")
+    ctx.metric("runner_readyz_ok", r.get("ok"))
+
+
+@check("admin.runners_ops", "admin", kind="correctness", cost="light")
+def admin_runners_ops(ctx):
+    """The operator's Runners operations (/internal/admin/runners/ops.json, incidents,
+    maintenance): refused to an org key; with an admin token ops.json answers readiness and the
+    measured components, the incident list answers, a malformed incident is a 400, an unknown
+    incident a 404 and an unknown task a 400. Opens no incident and runs no task."""
+    import gutil as g
+    from checks_card_links import _req
+    from core import Skip
+
+    for method, path in (("GET", "/internal/admin/runners/ops.json"), ("GET", "/internal/admin/runners/incidents"),
+                         ("POST", "/internal/admin/runners/maintenance/retention")):
+        status, _, _ = _req(ctx, method, path, token=ctx.t.key)
+        if status not in (401, 403):
+            raise Fail(f"an org key on {method} {path} -> {status}, wanted 401/403")
+    try:
+        admin = g.admin_token(ctx)
+    except Skip:
+        raise Skip("no admin token for this target: only the org-key refusals ran")
+    status, ops, ms = _req(ctx, "GET", "/internal/admin/runners/ops.json", token=admin)
+    if status != 200 or not isinstance(ops, dict):
+        raise Fail(f"GET /internal/admin/runners/ops.json -> {status}: {str(ops)[:200]}")
+    if [c.get("key") for c in ops.get("components", [])] != ["api", "webhooks", "controller", "vms"]:
+        raise Fail(f"ops.json components {ops.get('components')}")
+    if not isinstance((ops.get("readiness") or {}).get("checks"), dict):
+        raise Fail(f"ops.json readiness {ops.get('readiness')}")
+    ctx.metric("admin_runners_ops_ms", round(ms, 1))
+    status, inc, _ = _req(ctx, "GET", "/internal/admin/runners/incidents", token=admin)
+    if status != 200 or not isinstance((inc or {}).get("incidents"), list):
+        raise Fail(f"GET /internal/admin/runners/incidents -> {status}: {str(inc)[:200]}")
+    status, _, _ = _req(ctx, "GET", "/internal/admin/runners/incidents/999999999999", token=admin)
+    if status != 404:
+        raise Fail(f"GET an unknown incident -> {status}, wanted 404")
+    status, bad, _ = _req(ctx, "POST", "/internal/admin/runners/incidents", {"body": "no title"}, token=admin)
+    if status != 400:
+        raise Fail(f"POST /internal/admin/runners/incidents without a title -> {status}, wanted 400: {str(bad)[:200]}")
+    status, _, _ = _req(ctx, "PATCH", "/internal/admin/runners/incidents/999999999999", {"body": "x"}, token=admin)
+    if status != 404:
+        raise Fail(f"PATCH an unknown incident -> {status}, wanted 404")
+    status, _, _ = _req(ctx, "POST", "/internal/admin/runners/maintenance/everything", token=admin)
+    if status != 400:
+        raise Fail(f"POST /internal/admin/runners/maintenance/<unknown> -> {status}, wanted 400")

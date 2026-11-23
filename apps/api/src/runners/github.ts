@@ -133,6 +133,13 @@ export async function runJobs(installationId: number, repo: string, runId: numbe
   return out;
 }
 
+/** A GitHub REST call made as an installation (method, path, body). Throws GitHubError. */
+export type GhFn = <T = any>(method: string, path: string, body?: unknown) => Promise<T>;
+
+/** Calls as one installation: its token is minted (and cached) on the first one. */
+export const installationGh = (installationId: number): GhFn =>
+  async (method, path, body) => gh(path, await installationToken(installationId), { method, body });
+
 /** The fields of a workflow run the fork check reads. */
 export type GhRunOrigin = {
   id: number; event?: string | null; status?: string | null;

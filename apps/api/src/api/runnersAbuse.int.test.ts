@@ -124,11 +124,12 @@ dbTest('what is let through: a same-repository pull request, a push, a private r
     await jobDelivery(PUB, job, runId);
     expect((await jobRow(job))?.status).toBe('queued');
   }
-  // Private: no GitHub read at all.
+  // Private: no fork check. The only read is the run's own backfill (runs.ts
+  // ensureRun, in the background), which shares the fork check's cache.
   const before = runReads;
   await jobDelivery(PRIV, 5013, 9005);
   expect((await jobRow(5013))?.status).toBe('queued');
-  expect(runReads).toBe(before);
+  expect(runReads - before).toBeLessThanOrEqual(1);
 
   await overrides({ runnerForkPrs: true });
   try {
@@ -193,12 +194,17 @@ dbTest('mining: flat pinned CPU with nothing else moving is flagged once; a buil
       vmDisk: { totalBytes: 40 * 1024 ** 3, availBytes: (40 - usedGb) * 1024 ** 3 },
     })} WHERE id = ${id}`;
   let flagged: string[] = [];
-  for (let i = 0; i <= 44; i++) {
-    await beat(miner, i, 99.5, 12);
-    // A build: every core busy, then a single-threaded link, the disk growing.
-    await beat(build, i, i % 6 === 5 ? 30 : 99, 12 + i * 0.05);
-    flagged = flagged.concat((await guardPass()).flagged);
-  }
+  // A paying org: the CPU pattern is only flagged there (a restricted org's
+  // job is stopped too: runners/abuseResponse.int.test.ts).
+  await overrides({ tier: 't2' });
+  try {
+    for (let i = 0; i <= 44; i++) {
+      await beat(miner, i, 99.5, 12);
+      // A build: every core busy, then a single-threaded link, the disk growing.
+      await beat(build, i, i % 6 === 5 ? 30 : 99, 12 + i * 0.05);
+      flagged = flagged.concat((await guardPass()).flagged);
+    }
+  } finally { await overrides(null); }
   expect(flagged).toEqual([miner]);
   const [f] = await pg`SELECT kind, detail, label FROM runner_abuse_flags WHERE sandbox_id = ${miner}`;
   expect(f).toMatchObject({ kind: 'cpu', label: LABEL });
