@@ -261,7 +261,8 @@ async function fetchSetup(api) {
   s.done = [s.connected, s.reposOn > 0 || firstJob, s.copied, firstJob].filter(Boolean).length;
   s.complete = firstJob;
   store.setup = s;
-  if (store.section == null) {
+  if (!s.connected) store.section = 'start';   // nothing to show until GitHub is connected
+  else if (store.section == null) {
     const saved = savedSection();
     store.section = !s.complete ? 'start' : !saved || saved === 'start' ? 'runs' : saved;
   } else if (s.complete && store.section === 'start') store.section = 'runs';   // the first job just landed, or another org
@@ -340,11 +341,11 @@ export function RunnersNav({ api, Ico, onBack }) {
       h('span', { className: 'arr', 'aria-hidden': 'true' }, Ico.back()), 'Runners'),
     setup && !setup.complete && h('div', { className: 'rn-nav-b' },
       item('start', 'Get started', 'flag', s.section === 'start', () => goRunners('start'), h('span', { className: 'rn-nav-prog' }, `${setup.done}/4`))),
-    RAIL.map((block, i) => {
+    setup?.connected !== false && RAIL.map((block, i) => {
       const slots = block.map(slot).filter(Boolean);
       return slots.length ? h('div', { key: i, className: 'rn-nav-b' }, slots) : null;
     }),
-    h('div', { className: 'rn-nav-pin' },
+    setup?.connected !== false && h('div', { className: 'rn-nav-pin' },
       h('button', { type: 'button', className: 'rn-nav-mig', onClick: () => goRunners('migrate'), 'aria-current': s.section === 'migrate' ? 'page' : undefined },
         h('span', { 'aria-hidden': 'true', className: 'inline-flex' }, Ico.migrate()), 'Migrate a repository'),
       h('div', { className: 'rn-nav-b' }, item('settings', 'Settings', 'cog', curGroup === 'settings', () => goRunners('repositories'))),
@@ -1533,7 +1534,9 @@ function PerformancePage({ api, ui }) {
         stat('Queue p50', dur(c.queue_p50_ms), change(c.queue_p50_ms, pv.queue_p50_ms)),
         stat('Queue p90', dur(c.queue_p90_ms), change(c.queue_p90_ms, pv.queue_p90_ms)),
         stat('Duration p50', dur(c.duration_p50_ms), change(c.duration_p50_ms, pv.duration_p50_ms))),
-      h('div', { className: 'frame rn-chart' },
+      !d.buckets.some((b) => b.ok || b.cancelled || b.failed)
+        ? h('div', { className: 'frame py-8' }, h(ui.EmptyState, { title: 'No runs in this range', hint: 'The chart fills in once jobs run on Platinum.' }))
+        : h('div', { className: 'frame rn-chart' },
         h('div', { className: 'rn-row' },
           h(ui.Segmented, { ariaLabel: 'Chart', value: mode, onChange: setMode, options: [{ key: 'runs', label: 'Runs' }, { key: 'queue', label: 'Queue' }, { key: 'duration', label: 'Duration' }] }),
           h('div', { className: 'rn-legend' }, ...(mode === 'runs'
