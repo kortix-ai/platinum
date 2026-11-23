@@ -1218,7 +1218,11 @@ func (c *txc) publish() (*wire2.Resp, error) {
 		}
 	}
 	prevWriter := in.Writer
-	if prevWriter == "" { // records written before the writer moved into the inode
+	if prevWriter == "" && in.Ver > 1 {
+		// records written before the writer moved into the inode. Not for
+		// a file nothing published yet (version 1, as created): it has no
+		// writer, and asking cost a store round trip per new file, one
+		// after another through a lease batch of creates.
 		prevWriter = string(c.cget(func(k *keys) []byte { return k.writer(r.Ino) }))
 	}
 	prev := in.Ver

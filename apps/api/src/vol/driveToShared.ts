@@ -336,8 +336,16 @@ async function liveRows(volumeId: string, ex: any = db): Promise<LiveRow[]> {
      ORDER BY m.id`) as LiveRow[];
 }
 
-/** A row with no device anywhere: a stopped sandbox's (parked) or a held optional one. */
-const deviceless = (r: LiveRow) => r.state === 'parked' || r.state === 'failed' || (r.state === 'pending' && r.retry_at != null);
+/** Sandbox states in which a lost mount may still be revived to mounted (a host that stopped answering came back still serving the VM, hostApi.ts hostVolSave). */
+const REVIVABLE_SANDBOX_STATES = new Set(['running', 'starting', 'resuming', 'stopping']);
+/**
+ * A row with no device anywhere: a stopped sandbox's (parked), a held optional
+ * one, or one lost under a sandbox that no longer runs (as convert.ts's writer
+ * rule: such a row has no writer and is never revived).
+ */
+export const deviceless = (r: Pick<LiveRow, 'state' | 'retry_at' | 'sandbox_state'>) =>
+  r.state === 'parked' || r.state === 'failed' || (r.state === 'pending' && r.retry_at != null)
+  || (r.state === 'lost' && !REVIVABLE_SANDBOX_STATES.has(r.sandbox_state ?? ''));
 /** A row the fence can take off a running guest. */
 const switchable = (r: LiveRow) => r.state === 'mounted' && r.sandbox_state === 'running' && !!r.host_id && r.host_id === r.sandbox_host;
 

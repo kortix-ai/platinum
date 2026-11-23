@@ -33,6 +33,7 @@ on:
     paths:
       - 'hosts/**'
       - 'apps/edge/**'
+      - 'apps/runner-cache/**'
       # apps/api/src/api/sandboxes.ts is DELIBERATELY NOT HERE. Nothing in the
       # host build reads it: build-host-binaries.sh, deploy-hosts.sh and
       # host-install.sh reference it zero times. The tests that DO read it are

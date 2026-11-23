@@ -37,6 +37,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -151,6 +152,28 @@ type apiError struct {
 
 func (e *apiError) Error() string { return e.msg }
 
+// busyWait: how long a request waits for a session of its volume (a read
+// session's hello, the writer's open) before it answers volume_busy. The
+// knob of metad's own shedding of shared ops that cannot start
+// (SFS_SHARED_WAIT_MS): a backed-up volume answers fast and retryable, and
+// its requests stop piling up here.
+var busyWait = func() time.Duration {
+	if ms, err := strconv.Atoi(os.Getenv("SFS_SHARED_WAIT_MS")); err == nil && ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return 3 * time.Second
+}()
+
+// errBusy: the volume's session could not be had within busyWait.
+var errBusy = errors.New("the volume is busy")
+
+// busyRetryS: the retry_after (seconds) of a volume_busy answer.
+const busyRetryS = 2
+
+func busyError(msg string) *apiError {
+	return aerr(503, "volume_busy", msg, map[string]any{"retryable": true, "retry_after": busyRetryS})
+}
+
 func aerr(status int, code, msg string, extra ...map[string]any) *apiError {
 	e := &apiError{status: status, code: code, msg: msg}
 	if len(extra) > 0 {
@@ -170,6 +193,8 @@ func fail(w http.ResponseWriter, err error) {
 	var rp *readPointError
 	switch {
 	case errors.As(err, &ae):
+	case errors.Is(err, errBusy):
+		ae = busyError("the volume is busy; retry shortly")
 	case errors.Is(err, errWritersFull):
 		ae = aerr(409, "sharedfs_writers_full", "the volume has as many writers as it takes; retry after one ends")
 	case errors.As(err, &rp):
@@ -182,6 +207,8 @@ func fail(w http.ResponseWriter, err error) {
 			ae = aerr(409, "not_a_directory", "a parent is not a folder")
 		case wire2.ESTALE:
 			ae = aerr(409, "read_point_gone", "that version of the volume was collected")
+		case wire2.EBUSY:
+			ae = busyError("the volume is busy; retry shortly")
 		default:
 			ae = aerr(502, "unavailable", err.Error())
 		}
@@ -192,6 +219,9 @@ func fail(w http.ResponseWriter, err error) {
 	body := map[string]any{"code": ae.code, "error": ae.msg}
 	for k, v := range ae.extra {
 		body[k] = v
+	}
+	if s, ok := ae.extra["retry_after"].(int); ok {
+		w.Header().Set("Retry-After", strconv.Itoa(s))
 	}
 	writeJSON(w, ae.status, body)
 }

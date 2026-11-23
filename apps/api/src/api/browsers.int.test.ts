@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { STEEL_TEMPLATE, STEEL_TEMPLATE_BUILD } from '../browsers/steel';
+import { BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, envFor } from '../browsers/image';
 
 // Profiles are sealed under secrets.ts's key.
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
@@ -123,7 +123,7 @@ beforeAll(async () => {
   orgA = await makeOrg(pg);
   orgB = await makeOrg(pg);
   templateId = await makeTemplate(pg);
-  await pg`UPDATE templates SET name = ${STEEL_TEMPLATE}, org_id = NULL WHERE id = ${templateId}`;
+  await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE}, org_id = NULL WHERE id = ${templateId}`;
 });
 afterAll(async () => {
   if (!DB_READY) return;
@@ -159,6 +159,8 @@ dbTest('another org cannot read, pause, mint for or delete a browser', async () 
   expect(created.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
   // The create exposed the port while running: no second round trip for it.
   expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /']);
+  // The current image takes no sandbox env: everything is in its recipe.
+  expect(calls[0].body.envVars).toBeUndefined();
   const id = created.body.id;
 
   calls.length = 0;
@@ -290,12 +292,28 @@ dbTest('after an upgrade changes the recipe, creates use the previous template a
       expect(r.status).toBe(201);
       await Bun.sleep(200); // the build starts in the background
     }
-    expect(calls.filter((c) => c.method === 'POST' && c.path === '/').map((c) => c.body.template)).toEqual([templateId, templateId]);
+    const creates = calls.filter((c) => c.method === 'POST' && c.path === '/');
+    expect(creates.map((c) => c.body.template)).toEqual([templateId, templateId]);
+    // The previous image reads its profile path and flags from the sandbox env.
+    for (const c of creates) {
+      expect(c.body.envVars).toEqual(envFor('steel-browser-9ba1a6d6-00000000'));
+      expect(c.body.envVars.CHROME_USER_DATA_DIR).toBe('/var/lib/platinum-browser/profile');
+    }
     // Once: the first build's row stops the second create from starting another.
-    expect(builds.map((b) => b.body)).toEqual([STEEL_TEMPLATE_BUILD]);
+    expect(builds.map((b) => b.body)).toEqual([BROWSER_TEMPLATE_BUILD]);
+
+    // A failed build is not retried at once; one older than the retry interval is.
+    await pg`UPDATE templates SET state = 'failed' WHERE id = ${builds[0].id}`;
+    expect((await call(orgA, 'POST', '/v1/browsers', { name: 'upgrade-3' })).status).toBe(201);
+    await Bun.sleep(200);
+    expect(builds.length).toBe(1);
+    await pg`UPDATE templates SET created_at = now() - interval '11 minutes' WHERE id = ${builds[0].id}`;
+    expect((await call(orgA, 'POST', '/v1/browsers', { name: 'upgrade-4' })).status).toBe(201);
+    await Bun.sleep(200);
+    expect(builds.length).toBe(2);
   } finally {
     for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
-    await pg`UPDATE templates SET name = ${STEEL_TEMPLATE} WHERE id = ${templateId}`;
+    await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE} WHERE id = ${templateId}`;
   }
 }, 20_000);
 

@@ -1,6 +1,6 @@
 // planTree: what a pass does to the shared side, from the two listings alone.
 import { describe, expect, test } from 'bun:test';
-import { planTree, type TreeEntry } from './driveToShared';
+import { deviceless, planTree, type TreeEntry } from './driveToShared';
 
 const f = (path: string, size = 1, mtime = 1000, mode = 0o100644): TreeEntry => ({ path, type: 'file', size, mtime, mode });
 const d = (path: string, mtime = 1000, mode = 0o40755): TreeEntry => ({ path, type: 'dir', size: 0, mtime, mode });
@@ -51,5 +51,23 @@ describe('planTree', () => {
     expect(paths(p.files)).toEqual(['ok']);
     expect(paths(p.skipped).sort()).toEqual(['.pt-put-x', 'd/.sfs-trash-1', 'q']);
     expect(p.removes).toEqual([]);
+  });
+});
+
+describe('deviceless', () => {
+  const row = (state: string, sandbox_state: string | null, retry_at: string | null = null) => ({ state, sandbox_state, retry_at }) as any;
+  test('parked, failed and a held optional row hold no device', () => {
+    expect(deviceless(row('parked', 'stopped'))).toBe(true);
+    expect(deviceless(row('failed', 'archived'))).toBe(true);
+    expect(deviceless(row('pending', 'running', '2026-11-22T00:00:00Z'))).toBe(true);
+  });
+  test('a row lost under a sandbox that no longer runs holds none', () => {
+    for (const s of ['archived', 'stopped', 'deleted', 'failed', null]) expect(deviceless(row('lost', s))).toBe(true);
+  });
+  test('a row lost under a sandbox that runs may be revived, so it holds the drive', () => {
+    for (const s of ['running', 'starting', 'resuming', 'stopping']) expect(deviceless(row('lost', s))).toBe(false);
+  });
+  test('a mounted row holds its device', () => {
+    expect(deviceless(row('mounted', 'running'))).toBe(false);
   });
 });

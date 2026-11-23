@@ -1,5 +1,6 @@
 // Runners: the runner GitHub App (runners.github_app_*), and the few calls the
-// installation flow and repository sync make with it. The HTTP, JWT and OAuth
+// installation flow, repository sync and the controller's runner registration
+// make with it. The HTTP, JWT and OAuth
 // plumbing is github/client.ts, shared with the apps feature's own App.
 
 import { cfgString, K } from '../config';
@@ -28,6 +29,34 @@ export function runnerAppOAuth(): { clientId: string; clientSecret: string } | n
 const gh = (path: string, token: string, opts: { method?: string; body?: any } = {}) =>
   callGitHub(path, token, { ...opts, userAgent: UA });
 
+// ── rate limit ─────────────────────────────────────────────────────────────
+// Each installation token has its own hourly budget. Every call made as an
+// installation records what GitHub says is left, so work that can wait (the
+// controller's safety poll) stops short of the calls a job needs now
+// (registering and removing runners).
+
+const rates = new Map<number, { remaining: number; resetAt: number }>();
+const noteRate = (installationId: number) => (h: Headers) => {
+  const remaining = Number(h.get('x-ratelimit-remaining'));
+  const reset = Number(h.get('x-ratelimit-reset'));
+  if (h.get('x-ratelimit-remaining') !== null && Number.isFinite(remaining)) {
+    rates.set(installationId, { remaining, resetAt: Number.isFinite(reset) && reset > 0 ? reset * 1000 : Date.now() + 60_000 });
+  }
+};
+/** Whether the installation has fewer than `reserve` calls left this window, as its last answer said. */
+export function rateLow(installationId: number, reserve: number, now = Date.now()): boolean {
+  const r = rates.get(installationId);
+  return !!r && r.resetAt > now && r.remaining < reserve;
+}
+/** Record a rate-limit refusal (403/429) the headers did not describe: the installation waits a minute. */
+export function rateExhausted(installationId: number, now = Date.now()): void {
+  const r = rates.get(installationId);
+  rates.set(installationId, { remaining: 0, resetAt: Math.max(r?.resetAt ?? 0, now + 60_000) });
+}
+/** As the installation: its token, and its rate limit noted. */
+const asInst = async (installationId: number, path: string, opts: { method?: string; body?: any } = {}) =>
+  callGitHub(path, await installationToken(installationId), { ...opts, userAgent: UA, onResponse: noteRate(installationId) });
+
 function jwt(): string {
   const iss = cfgString(K.RUNNERS_GITHUB_APP_ID);
   const pem = cfgString(K.RUNNERS_GITHUB_APP_PRIVATE_KEY);
@@ -45,7 +74,7 @@ async function installationToken(installationId: number): Promise<string> {
   return r.token;
 }
 /** Forget every cached installation token (tests, and a credential rotation). */
-export const resetRunnerTokens = () => tokenCache.clear();
+export const resetRunnerTokens = () => { tokenCache.clear(); rates.clear(); groupIds.clear(); groupWarned.clear(); };
 /** Forget one installation's token (suspended or uninstalled: GitHub has revoked it). */
 export const forgetRunnerToken = (installationId: number) => { tokenCache.delete(installationId); };
 
@@ -76,25 +105,162 @@ async function paged(path: string, token: string): Promise<GhRepo[]> {
   return out;
 }
 
+/**
+ * Where a repository's REST endpoints are: by GitHub's repository id when it
+ * is known (/repositories/{id}/..., which a rename or transfer never moves),
+ * else by name.
+ */
+export const repoPath = (name: string, id?: number | string | null): string =>
+  id != null && id !== '' ? `/repositories/${id}` : `/repos/${name}`;
+
 /** Every repository the installation grants, as the installation sees them. */
 export async function installationRepos(installationId: number): Promise<GhRepo[]> {
   return paged('/installation/repositories', await installationToken(installationId));
 }
 
 /** One workflow job as GitHub reports it now (GET /repos/{repo}/actions/jobs/{id}), read as the installation. Throws GitHubError. */
-export async function installationJob(installationId: number, repo: string, jobId: number): Promise<GhJob> {
-  return gh(`/repos/${repo}/actions/jobs/${jobId}`, await installationToken(installationId));
+export async function installationJob(installationId: number, repo: string, jobId: number, repoId?: number | null): Promise<GhJob> {
+  return asInst(installationId, `${repoPath(repo, repoId)}/actions/jobs/${jobId}`);
 }
+
+/** Pages of a run's jobs read at most: 5,000 jobs, past GitHub's own 256-job matrix limit. */
+const MAX_JOB_PAGES = 50;
+/**
+ * Every job of a run's latest attempt (GET /repos/{repo}/actions/runs/{id}/jobs,
+ * filter=latest), every page: a matrix of more than 100 jobs spans pages. Read
+ * as the installation. Throws GitHubError.
+ */
+export async function runJobs(installationId: number, repo: string, runId: number): Promise<GhJob[]> {
+  const out: GhJob[] = [];
+  for (let page = 1; page <= MAX_JOB_PAGES; page++) {
+    const r = await asInst(installationId, `/repos/${repo}/actions/runs/${runId}/jobs?filter=latest&per_page=${PAGE}&page=${page}`);
+    const batch: GhJob[] = Array.isArray(r?.jobs) ? r.jobs : [];
+    out.push(...batch);
+    if (batch.length < PAGE) break;
+  }
+  return out;
+}
+
+/** A GitHub REST call made as an installation (method, path, body). Throws GitHubError. */
+export type GhFn = <T = any>(method: string, path: string, body?: unknown) => Promise<T>;
+
+/** Calls as one installation: its token is minted (and cached) on the first one. */
+export const installationGh = (installationId: number): GhFn =>
+  async (method, path, body) => gh(path, await installationToken(installationId), { method, body });
 
 /** The fields of a workflow run the fork check reads. */
 export type GhRunOrigin = {
-  id: number; event?: string | null;
+  id: number; event?: string | null; status?: string | null;
   repository?: { id?: number | null; full_name?: string | null } | null;
   head_repository?: { id?: number | null; full_name?: string | null; fork?: boolean | null } | null;
 };
 /** One workflow run as GitHub reports it now (GET /repos/{repo}/actions/runs/{id}), read as the installation. Throws GitHubError. */
 export async function installationRun(installationId: number, repo: string, runId: number): Promise<GhRunOrigin> {
-  return gh(`/repos/${repo}/actions/runs/${runId}`, await installationToken(installationId));
+  return asInst(installationId, `/repos/${repo}/actions/runs/${runId}`);
+}
+
+// ── runners ────────────────────────────────────────────────────────────────
+//
+// Where a repository's runners register. An organization's repositories
+// register at the organization, which needs only the App's narrow
+// "Self-hosted runners" organization permission; a personal account's
+// register at the repository, which needs Administration: write. An
+// organization's runner can take a queued job of ANY of its repositories with
+// the same label: the controller counts demand per scope (scopeKey), not per
+// repository.
+//
+// The organization is addressed by its installation's current account login,
+// not the owner in a stored repository name: an organization renamed on
+// GitHub answers its endpoints only under the new login, and the repository
+// rows keep the old owner until they are renamed too.
+
+export type RunnerScope = { kind: 'org'; owner: string } | { kind: 'repo'; repo: string };
+
+/**
+ * The scope a repository's runners register in, from its owner's account type
+ * ('Organization' | 'User'). `login` is the installation's account login, the
+ * organization's current name; without it the stored name's owner is used.
+ */
+export function runnerScope(repo: string, ownerType: string, login?: string | null): RunnerScope {
+  return ownerType === 'Organization' ? { kind: 'org', owner: login || repo.split('/')[0]! } : { kind: 'repo', repo };
+}
+/** One key per scope: every repository with the same key shares its runners. */
+export const scopeKey = (s: RunnerScope): string => (s.kind === 'org' ? `org:${s.owner.toLowerCase()}` : `repo:${s.repo}`);
+const runnersPath = (s: RunnerScope) => (s.kind === 'org' ? `/orgs/${s.owner}/actions/runners` : `/repos/${s.repo}/actions/runners`);
+/** GitHub's Default runner group. */
+export const DEFAULT_GROUP = 1;
+
+// An organization's runners join a runner group: runners.runner_group names
+// it, empty is Default (id 1). The name resolves to an id per installation
+// (not per login, so an organization renamed on GitHub keeps its group) and
+// is cached for GROUP_TTL_MS; a name the organization has no group of falls
+// back to Default, with one warning per installation. Repository runners take
+// Default: GitHub's repository runners have no other group.
+const GROUP_TTL_MS = 10 * 60_000;
+const groupIds = new Map<string, { id: number; until: number }>();
+const groupWarned = new Set<string>();
+
+type RunnerGroup = { id: number; name: string };
+/** Every runner group of the scope's organization. */
+async function listGroups(installationId: number, owner: string): Promise<RunnerGroup[]> {
+  const out: RunnerGroup[] = [];
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const r = await asInst(installationId, `/orgs/${owner}/actions/runner-groups?per_page=${PAGE}&page=${page}`);
+    const batch: RunnerGroup[] = Array.isArray(r?.runner_groups) ? r.runner_groups : [];
+    out.push(...batch);
+    if (batch.length < PAGE) break;
+  }
+  return out;
+}
+
+/** The runner group id a runner of this scope registers in (runners.runner_group). Throws GitHubError when the list cannot be read. */
+export async function runnerGroupId(installationId: number, scope: RunnerScope, now = Date.now()): Promise<number> {
+  const name = cfgString(K.RUNNERS_RUNNER_GROUP).trim();
+  if (!name || scope.kind !== 'org') return DEFAULT_GROUP;
+  const key = `${installationId}/${name}`;
+  const hit = groupIds.get(key);
+  if (hit && hit.until > now) return hit.id;
+  let id = (await listGroups(installationId, scope.owner)).find((g) => g.name === name)?.id;
+  if (typeof id !== 'number') {
+    if (!groupWarned.has(key)) {
+      groupWarned.add(key);
+      console.warn(`[runners] runner group ${JSON.stringify(name)} not found in ${scope.owner} (installation ${installationId}): using the Default group`);
+    }
+    id = DEFAULT_GROUP;
+  }
+  groupIds.set(key, { id, until: now + GROUP_TTL_MS });
+  return id;
+}
+
+export type JitConfig = { encoded_jit_config: string; runner: { id: number } };
+
+/**
+ * A just-in-time config for one runner named `name` with the one `label`: it
+ * registers a runner that takes exactly one job, offline until the VM starts it.
+ */
+export async function generateJitConfig(installationId: number, scope: RunnerScope, name: string, label: string, workFolder: string): Promise<JitConfig> {
+  const group = await runnerGroupId(installationId, scope);
+  const r = await asInst(installationId, `${runnersPath(scope)}/generate-jitconfig`, {
+    method: 'POST', body: { name, runner_group_id: group, labels: [label], work_folder: workFolder },
+  });
+  if (typeof r?.encoded_jit_config !== 'string' || typeof r?.runner?.id !== 'number') {
+    throw new Error('GitHub answered generate-jitconfig without a config or runner id');
+  }
+  return r;
+}
+
+export type GhRunner = { id: number; name: string; status?: string; busy?: boolean };
+
+/** The scope's runner named `name`, or null when there is none. */
+export async function runnerByName(installationId: number, scope: RunnerScope, name: string): Promise<GhRunner | null> {
+  const r = await asInst(installationId, `${runnersPath(scope)}?name=${encodeURIComponent(name)}`);
+  const hit = (Array.isArray(r?.runners) ? r.runners : []).find((x: any) => x?.name === name && typeof x.id === 'number');
+  return hit ?? null;
+}
+
+/** Remove a runner registration. GitHubError 404: already gone; 422: it is running a job. */
+export async function deleteRunner(installationId: number, scope: RunnerScope, runnerId: number): Promise<void> {
+  await asInst(installationId, `${runnersPath(scope)}/${runnerId}`, { method: 'DELETE' });
 }
 
 /** The installer's user token for an OAuth code (used once, never stored), or null. */
@@ -119,9 +285,9 @@ export async function administeredRepoIds(userToken: string, installationId: num
  * cancels) the body. Throws GitHubError: 404 when GitHub has no log (not
  * assembled yet, or the job never ran), 410 past the repository's retention.
  */
-export async function jobLogResponse(installationId: number, repo: string, jobId: number, signal?: AbortSignal): Promise<Response> {
+export async function jobLogResponse(installationId: number, repo: string, jobId: number, signal?: AbortSignal, repoId?: number | null): Promise<Response> {
   const token = await installationToken(installationId);
-  const res = await fetch(`https://api.github.com/repos/${repo}/actions/jobs/${jobId}/logs`, {
+  const res = await fetch(`https://api.github.com${repoPath(repo, repoId)}/actions/jobs/${jobId}/logs`, {
     redirect: 'manual', signal,
     headers: {
       authorization: `Bearer ${token}`, accept: 'application/vnd.github+json',

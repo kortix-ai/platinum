@@ -33,7 +33,8 @@
 //   installations (+ installation_links) -> runner_installations, link_method 'legacy',
 //     linked_by NULL (source users are not Platinum users). An installation
 //     Platinum already links to another org is skipped.
-//   repos     -> runner_repos, always disabled: a repository is served by one
+//   repos     -> runner_repos (with its sticky disk and debug-hold settings, from
+//     the source's org_settings and sticky_repos: repoSettingsReader), always disabled: a repository is served by one
 //     system at a time and is switched on in Platinum one by one at cutover.
 //     The summary lists the ones the source has enabled. A re-run never
 //     changes an existing row's enabled state. A parked rename row
@@ -100,8 +101,9 @@ const TARGETS = {
   },
   repos: {
     table: 'runner_repos', key: ['org_id', 'full_name'],
-    cols: ['org_id', 'full_name', 'repo_id', 'owner_id', 'owner_type', 'private', 'default_branch', 'installation_id', 'enabled', 'added_at'],
-    // Not `enabled`: Platinum owns it once the row exists.
+    cols: ['org_id', 'full_name', 'repo_id', 'owner_id', 'owner_type', 'private', 'default_branch', 'installation_id', 'enabled', 'added_at',
+      'sticky_disk', 'debug_hold_minutes'],
+    // Not `enabled` nor the settings: Platinum owns them once the row exists.
     update: ['repo_id', 'owner_id', 'owner_type', 'private', 'default_branch', 'installation_id'],
   },
   runs: {
@@ -202,6 +204,52 @@ export type Options = {
   execute: boolean; since: Date | null; batch: number; log?: (line: string) => void;
 };
 
+/** The source's default hold, and Platinum's ceiling on one (runners/debugShell.ts MAX_HOLD_MINUTES). */
+const SOURCE_HOLD_MINUTES = 15;
+const MAX_HOLD_MINUTES = 60;
+
+/**
+ * A repository's sticky disk and debug-hold settings as the source has them:
+ *   sticky_disk         sticky.enabled is not off, and the repository opted in
+ *                       (sticky_repos, by id or by name) or, with no row for it,
+ *                       sticky.allRepos is on
+ *   debug_hold_minutes  ssh.holdOnFailure is on, or ssh.holdRepos lists it (by
+ *                       name or id:<repository id>): ssh.holdMinutes (default 15),
+ *                       at most 60; else 0
+ */
+export async function repoSettingsReader(src: Sql, cols: Map<string, Set<string>>) {
+  const has = (t: string, cs: string[]) => cs.every((c) => cols.get(t)?.has(c));
+  const orgSet = new Map<string, Map<string, unknown>>();
+  if (has('org_settings', ['org_id', 'feature', 'key', 'value'])) {
+    for (const r of await src<{ org_id: string; k: string; value: unknown }[]>`
+      SELECT org_id::text, feature || '.' || key AS k, value FROM org_settings WHERE feature IN ('sticky', 'ssh')`) {
+      (orgSet.get(r.org_id) ?? orgSet.set(r.org_id, new Map()).get(r.org_id)!).set(r.k, r.value);
+    }
+  }
+  const optIn = new Map<string, boolean>();   // `${org}\n${name}` and `${org}\nid:${repo_id}`
+  if (has('sticky_repos', ['org_id', 'repo', 'enabled'])) {
+    const withId = has('sticky_repos', ['repo_id']);
+    for (const r of await src.unsafe<{ org_id: string; repo: string; repo_id: string | null; enabled: boolean }[]>(
+      `SELECT org_id::text, repo, ${withId ? 'repo_id::text' : 'NULL::text AS repo_id'}, enabled FROM sticky_repos`)) {
+      if (r.repo_id) optIn.set(`${r.org_id}\nid:${r.repo_id}`, r.enabled);
+      optIn.set(`${r.org_id}\n${r.repo}`, r.enabled);
+    }
+  }
+  return (org: string, name: string, repoId: string | null) => {
+    const get = (k: string) => orgSet.get(org)?.get(k);
+    const opted = (repoId ? optIn.get(`${org}\nid:${repoId}`) : undefined) ?? optIn.get(`${org}\n${name}`);
+    const sticky = get('sticky.enabled') !== false && (opted ?? get('sticky.allRepos') === true);
+    const listed = String(get('ssh.holdRepos') ?? '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean)
+      .some((e) => e === name.toLowerCase() || (repoId !== null && e === `id:${repoId}`));
+    const hold = get('ssh.holdOnFailure') === true || listed;
+    const minutes = Number(get('ssh.holdMinutes') ?? SOURCE_HOLD_MINUTES);
+    return {
+      sticky_disk: sticky,
+      debug_hold_minutes: hold ? Math.min(MAX_HOLD_MINUTES, Math.max(1, Number.isFinite(minutes) ? Math.round(minutes) : SOURCE_HOLD_MINUTES)) : 0,
+    };
+  };
+}
+
 export async function runImport(o: Options): Promise<Summary> {
   const log = o.log ?? (() => {});
   const startedAt = new Date();
@@ -277,6 +325,13 @@ export async function runImport(o: Options): Promise<Summary> {
       }
     }
 
+    // Each repository's runner settings, from the source's per-org settings
+    // (org_settings: sticky.enabled / sticky.allRepos, ssh.holdOnFailure /
+    // ssh.holdRepos / ssh.holdMinutes) and its per-repository sticky opt-ins
+    // (sticky_repos). Either table missing reads as the defaults: no sticky
+    // disk, no hold.
+    const settings = await repoSettingsReader(src, cols);
+
     {
       const s = (tables.runner_repos = { ...newStats(), enabledInSource: [] });
       const sel = 'x.full_name, x.org_id, x.private, x.installation_id, x.owner_type, x.enabled, x.added_at, x.repo_id, x.owner_id, x.default_branch';
@@ -298,9 +353,13 @@ export async function runImport(o: Options): Promise<Summary> {
           }
           // Always disabled: a repository is served by one system at a time, and
           // switching it on in Platinum is the cutover step, never the import's.
+          const set = settings(String(r.org_id), String(r.full_name), r.repo_id == null ? null : String(r.repo_id));
+          if (set.sticky_disk) bump(s.notes, 'sticky disk on in the source');
+          if (set.debug_hold_minutes) bump(s.notes, 'failed jobs held for a debug shell in the source');
           out.push({
             org_id: org, full_name: r.full_name, repo_id: r.repo_id, owner_id: r.owner_id, owner_type: r.owner_type,
             private: r.private, default_branch: r.default_branch, installation_id: inst, enabled: false, added_at: ms(r.added_at),
+            ...set,
           });
         }
         await writeBatch(dst, TARGETS.repos, out, s, o.execute);

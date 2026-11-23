@@ -2,16 +2,20 @@
 
 The label catalog is the part every org can read whether or not the deployment has a runner
 GitHub App: each `runs-on` label with its machine and its price. The repository routes need the
-App; without it they must say so (503 `runners_unconfigured`) rather than fail.
+App; without it they must say so (503 `runners_unconfigured`) rather than fail. Where the
+deployment has the runner image built, a sandbox from it carries the runner and its entrypoint.
 
 `runners.enabled` off switches the whole product off: every /v1/runners route answers 404 as if it
 did not exist, /v1/auth/me says runnersEnabled false, and the webhook acknowledges a delivery
 without admitting a job. Each check below asserts that off contract when it finds it.
 """
+import json
 import os
+import re
 import time
 import urllib.parse
 
+import gutil as g
 from core import Fail, Skip, check
 
 SWITCH = "runners.enabled"
@@ -198,7 +202,9 @@ def runners_dashboard_reads(ctx):
     """What the dashboard's Runners pages draw adds up: Get started reads `empty` on the first page of
     runs to know whether a job ever ran; Overview draws /overview and one page of view=jobs; Usage
     draws /usage, whose buckets, repositories and labels each sum to its total, with the saving equal
-    to the hosted price less ours and never negative; the 7-day saving on Overview is Usage's."""
+    to the hosted price less ours and never negative; the 7-day saving on Overview is Usage's. A month of usage
+    (Analytics > Usage, Settings > Billing) adds up by day, workflow, repository and label; Rightsize's groups
+    carry a hint whose suggestion is the same image; queue p50 is null until a runner has taken a job."""
     code, b, _ = ctx.req("GET", "/v1/runners/runs?limit=1&range=7d", retry_503=False)
     if _switched_off(code, b):
         ctx.metric("runners_switched_on", False)
@@ -240,9 +246,189 @@ def runners_dashboard_reads(ctx):
         raise Fail(f"overview jobs {o['jobs']} do not match its hourly buckets")
     if abs(o["saved_7d"]["saved_usd"] - t["saved_usd"]) > 0.011 * 2:
         raise Fail(f"overview's 7-day saving {o['saved_7d']} is not usage's {t}")
+    if o["jobs"]["ok"] + o["jobs"]["fail"] + o["jobs"]["running"] == 0 and o["queue_p50_ms"] is not None:
+        raise Fail(f"overview queue_p50_ms is {o['queue_p50_ms']} with no job picked up in 24h: want null until a runner takes one")
+    # Analytics > Usage and Settings > Billing: one calendar month, a bucket per day, by workflow, repository and label.
+    month = time.strftime("%Y-%m", time.gmtime())
+    code, m, _ = ctx.req("GET", f"/v1/runners/usage?period={month}", retry_503=False)
+    if code != 200 or not isinstance(m, dict) or m.get("period") != month or m.get("current") is not True:
+        raise Fail(f"GET /v1/runners/usage?period={month} -> {code}: {str(m)[:200]}")
+    mt = m["total"]
+    for part in ("buckets", "by_repo", "by_label", "by_workflow"):
+        jobs = sum(r["jobs"] for r in m[part])
+        if jobs != mt["jobs"]:
+            raise Fail(f"usage?period={month} {part} adds up to {jobs} jobs; total says {mt['jobs']}")
+    if not 28 <= len(m["buckets"]) <= 31:
+        raise Fail(f"usage?period={month} has {len(m['buckets'])} day buckets")
+    code, _, _ = ctx.req("GET", "/v1/runners/usage?period=2999-01", retry_503=False)
+    if code != 400:
+        raise Fail(f"a future month answered {code}, want 400")
+    # Rightsize: each group judged by the right-sizing rule, its suggestion a label of the same image.
+    code, rs, _ = ctx.req("GET", "/v1/runners/rightsize", retry_503=False)
+    if code != 200 or not isinstance(rs, dict) or not isinstance(rs.get("groups"), list):
+        raise Fail(f"GET /v1/runners/rightsize -> {code}: {str(rs)[:200]}")
+    for grp in rs["groups"]:
+        hk = grp["hint"]["kind"]
+        if hk not in ("downsize", "upsize", "ok", "unknown"):
+            raise Fail(f"rightsize group {grp['name']} has hint kind {hk!r}")
+        if (grp["hint"]["suggest"] is not None) != (hk in ("downsize", "upsize")):
+            raise Fail(f"rightsize group {grp['name']}: {hk} with suggestion {grp['hint']['suggest']!r}")
+        if grp["hint"]["suggest"] and grp["hint"]["suggest"].split("vcpu-", 1)[1] != grp["label"].split("vcpu-", 1)[1]:
+            raise Fail(f"rightsize suggests {grp['hint']['suggest']} for {grp['label']}: another image")
+        if hk == "downsize" and grp["monthly_usd"] is not None and grp["monthly_usd"] > 0:
+            raise Fail(f"a smaller machine for {grp['name']} costs {grp['monthly_usd']} more a month")
+        if grp.get("latest_job_id"):
+            code, jr, _ = ctx.req("GET", f"/v1/runners/jobs/{grp['latest_job_id']}/resources", retry_503=False)
+            if code != 200 or not isinstance(jr.get("points"), list):
+                raise Fail(f"GET /v1/runners/jobs/{grp['latest_job_id']}/resources -> {code}: {str(jr)[:200]}")
+            break
     ctx.metric("runners_configured", True)
     ctx.metric("runner_jobs_24h", sum(o["jobs"].values()))
     ctx.metric("runner_minutes_7d", t["minutes"])
+    ctx.metric("rightsize_groups", len(rs["groups"]))
+
+
+RUNNER_TEMPLATE = re.compile(r"^platinum-runner-2404-(?:[a-z]+-)?(\d+\.\d+\.\d+)-[0-9.]+-[0-9a-f]{8}$")
+
+RUNNER_SPEC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runner_image_2404.json")
+BUILD_WAIT_S = 2400
+
+
+def _templates(ctx, query=""):
+    code, b, _ = ctx.req("GET", "/v1/templates" + query)
+    if code != 200:
+        raise Fail(f"GET /v1/templates{query} -> {code}: {str(b)[:200]}")
+    rows = b if isinstance(b, list) else (b or {}).get("templates") or (b or {}).get("data") or []
+    return [t for t in rows if isinstance(t, dict)]
+
+
+def _runner_template(ctx):
+    """The newest ready 24.04 runner template this target has, built here from the recipe if none."""
+    built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))),
+                   key=lambda t: str(t.get("createdAt") or t.get("created_at") or ""))
+    if built:
+        return built[-1]["name"]
+    with open(RUNNER_SPEC) as f:
+        spec = json.load(f)
+    spec.pop("global", None)   # an org template: a tenant key cannot make a global one
+    name = spec["name"]
+    if not RUNNER_TEMPLATE.match(name):
+        raise Fail(f"{RUNNER_SPEC} names {name!r}, which the runner template pattern does not match")
+    live = [t for t in _templates(ctx, "?name=" + urllib.parse.quote(name)) if t.get("state") in ("ready", "building")]
+    if live:
+        tid = live[0]["id"]
+    else:
+        code, b, _ = ctx.req("POST", "/v1/templates/from-spec", spec, timeout=120)
+        tid = b.get("id") if isinstance(b, dict) else None
+        if code not in (200, 201, 202) or not tid:
+            raise Fail(f"from-spec {name} -> {code}: {str(b)[:300]}")
+    def end():
+        code, b, _ = ctx.req("GET", f"/v1/templates/{tid}", timeout=30)
+        st = (b or {}).get("state") if code == 200 and isinstance(b, dict) else None
+        if st == "failed":
+            raise Fail(f"runner image build {tid} failed: {str((b or {}).get('buildLogs') or '')[-600:]}")
+        return st == "ready"
+    g.until(end, BUILD_WAIT_S, 15, f"runner image build {tid}")
+    ctx.metric("runner_image_built_here", True)
+    return name
+
+
+@check("runners.image_boots", "template", cost="heavy", needs=("fleet",))
+def runners_image_boots(ctx):
+    """The Ubuntu 24.04 runner image (apps/api/src/runners/images/recipe.ts): a sandbox from it boots
+    with the Actions runner at the version its name and image.json give, the toolchain jobs call
+    without a setup-* action, and /opt/ci/run-job.sh, which refuses to start without a JIT config on
+    stdin. Never registers with GitHub. Where the deployment has not built the image, the check
+    builds it in its own org from the recipe's spec (runner_image_2404.json, pinned to recipe.ts by
+    recipe.test.ts) and keeps it: the name carries the recipe's hash, so later runs adopt it."""
+    name = _runner_template(ctx)
+    version = RUNNER_TEMPLATE.match(name).group(1)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, _, _ = ctx.exec(sid, "cat /opt/ci/image.json")
+    try:
+        img = json.loads(out)
+    except ValueError:
+        raise Fail(f"/opt/ci/image.json is not JSON: {out[:200]!r}")
+    if img.get("runner") != version or img.get("release") != "24.04" or img.get("arch") != "x64":
+        raise Fail(f"{name}: image.json says {str(img)[:200]}")
+    out, _, _ = ctx.exec(sid, "sudo -u runner /home/runner/actions-runner/config.sh --version")
+    if out.strip() != version:
+        raise Fail(f"{name}: the runner reports {out.strip()[:80]!r}, want {version}")
+    ctx.exec(sid, "test -x /opt/ci/run-job.sh && grep -q '^ImageOS=ubuntu24$' /opt/ci/runner-base.env "
+                  "&& docker --version && docker buildx version && docker compose version && git lfs version "
+                  "&& node --version && go version && java -version && python3 --version && gh --version "
+                  "&& test -e /opt/hostedtoolcache/node/" + str(img.get("node")) + "/x64.complete", timeout_ms=60000)
+    out, rc, _ = ctx.exec(sid, "/opt/ci/run-job.sh </dev/null 2>&1", check_rc=False)
+    if rc != 2 or "no JIT config" not in out:
+        raise Fail(f"run-job.sh without a JIT config exited {rc}: {out[:200]!r}, want 2 and a refusal")
+    ctx.metric("runner_version", version)
+
+
+# What the image carries around the runner (recipe.ts BUILDX_SHIM, WAIT_WARM_IMAGES, the bundle).
+RUNNER_DLL_PROBE = (
+    "cd /home/runner/actions-runner/bin && python3 -c \""
+    "import sys; b=open('Runner.Worker.dll','rb').read(); l=open('Runner.Listener.dll','rb').read(); "
+    "u=lambda s: s.encode('utf-16-le'); "
+    "sys.exit(0 if u('CUSTOM_ACTIONS_RESULTS_URL') in b and u('ACTIONS_RUNNER_INPUT_') in l else 1)\""
+)
+
+
+@check("runners.image_wiring", "template", cost="heavy", needs=("fleet",))
+def runners_image_wiring(ctx):
+    """What the runner image sets up around the runner (apps/api/src/runners/images): the runner build
+    honours a custom results URL (so run-job.sh can point actions/cache at the host's runner cache) and
+    reads its JIT config from ACTIONS_RUNNER_INPUT_JITCONFIG; the docker-buildx shim is the runner's and
+    passes through to the real buildx; wait-warm-images answers at once with nothing loading; the TCP
+    settings, the loopback receive-buffer program and the sticky-disk and archive scripts are in place,
+    and the loopback program attaches and checks out as root. Never registers with GitHub."""
+    name = _runner_template(ctx)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, _, _ = ctx.exec(sid, "cat /opt/ci/image.json")
+    try:
+        img = json.loads(out)
+    except ValueError:
+        raise Fail(f"/opt/ci/image.json is not JSON: {out[:200]!r}")
+    flavor = img.get("runnerFlavor")
+    if flavor is None:
+        ctx.note(f"{name} predates the image wiring (no runnerFlavor in image.json): nothing to check")
+        ctx.metric("runner_image_wiring", False)
+        return
+    if flavor == "falcondev":
+        _, rc, _ = ctx.exec(sid, RUNNER_DLL_PROBE, check_rc=False)
+        if rc != 0:
+            raise Fail(f"{name}: the runner build lacks CUSTOM_ACTIONS_RESULTS_URL or ACTIONS_RUNNER_INPUT_ handling")
+    ctx.exec(sid, "test -x /home/runner/.docker/cli-plugins/docker-buildx && test \"$(stat -c %U /home/runner/.docker/cli-plugins/docker-buildx)\" = runner "
+                  "&& sudo -u runner -H docker buildx version && test -x /opt/ci/bin/wait-warm-images "
+                  "&& test -f /opt/ci/run-job.sticky.sh && test -f /opt/ci/run-job.archive.sh "
+                  "&& grep -q 'tcp_congestion_control = cubic' /etc/sysctl.d/60-ci-net.conf", timeout_ms=60000)
+    out, _, _ = ctx.exec(sid, "sudo -u runner -H /opt/ci/bin/wait-warm-images 5")
+    if "no warm template images loading" not in out:
+        raise Fail(f"wait-warm-images with nothing loading said {out[:160]!r}")
+    out, rc, _ = ctx.exec(sid, "python3 /opt/ci/loopback-rcvbuf.py 262144 && python3 /opt/ci/loopback-rcvbuf.py --check 262144 2>&1", check_rc=False)
+    if rc != 0:
+        raise Fail(f"loopback-rcvbuf did not attach or check out: {out[-300:]!r}")
+    ctx.metric("runner_image_wiring", True)
+    ctx.metric("runner_flavor", flavor)
+
+
+@check("runners.cache_binding_confined", "meta", kind="correctness", cost="light")
+def runners_cache_binding_confined(ctx):
+    """The host-side runner cache asks the control plane which runner VM is at a guest
+    address (POST /internal/hosts/<id>/runner-cache/binding) with its host's own key. The
+    route exists, and an org's key gets no answer from it, neither for `self` nor for a
+    named host: no tenant can map addresses to another org's VMs and repositories."""
+    for host in ("self", "host_giga_probe"):
+        path = f"/internal/hosts/{host}/runner-cache/binding"
+        code, b, _ = ctx.req("POST", path, {"ip": "10.42.0.10"}, retry_503=False)
+        if isinstance(b, dict) and "binding" in b:
+            raise Fail(f"POST {path} answered a non-host key with a binding: {str(b)[:200]}")
+        # 401/403 for an org key; an operator's admin key is let in and finds no runner VM
+        # at the probe address of a host that does not exist (400 for `self`, which needs a
+        # host key). Any other 404 is a router's: the route is not deployed here.
+        handled = code in (400, 401, 403) or (code == 404 and isinstance(b, dict) and b.get("error") == "not a runner vm")
+        if not handled:
+            raise Fail(f"POST {path} with the run's key -> {code}: {str(b)[:200]}")
+    ctx.metric("runner_cache_binding_confined", True)
 
 
 def _operator_key(ctx):
@@ -433,3 +619,229 @@ def admin_runners_view(ctx):
         status, b, _ = _req(ctx, method, path, body, token=admin)
         if status != want:
             raise Fail(f"{method} {path} -> {status}, wanted {want}: {str(b)[:200]}")
+
+
+@check("runners.controller_refusals", "meta", kind="correctness", cost="light")
+def runners_controller_refusals(ctx):
+    """The controller never leaves a job waiting silently: a job queued for over a minute on a
+    label the catalog says this org cannot run has a recorded spawn failure saying why.
+    Without the runner App: 503 runners_unconfigured."""
+    import datetime
+    code, cat, _ = ctx.req("GET", "/v1/runners/labels")
+    if code != 200:
+        raise Fail(f"GET /v1/runners/labels -> {code}: {str(cat)[:200]}")
+    # The catalog the refusals are judged by is the billed one: every label carries its priced breakdown and billed disk.
+    if not isinstance(cat.get("billing_note"), str):
+        raise Fail(f"GET /v1/runners/labels without billing_note: {str(cat)[:200]}")
+    for l in cat.get("labels", []):
+        if not isinstance(l.get("price_breakdown_per_minute_usd"), dict) or not isinstance(l.get("billed_disk_gb"), (int, float)):
+            raise Fail(f"catalog label {l.get('label')} lacks price_breakdown_per_minute_usd or billed_disk_gb: {str(l)[:200]}")
+    unavailable = {l["label"] for l in cat.get("labels", []) if l.get("available") is False}
+    code, b, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=1h&status=queued&limit=200", retry_503=False)
+    if code == 503:
+        if not isinstance(b, dict) or b.get("code") != "runners_unconfigured":
+            raise Fail(f"GET /v1/runners/runs -> 503 without runners_unconfigured: {str(b)[:200]}")
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/runners/runs -> {code}: {str(b)[:200]}")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    age = lambda iso: (now - datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))).total_seconds()
+    waiting = [r for r in b.get("rows", []) if r.get("kind") == "job" and r.get("label") in unavailable and age(r["created_at"]) > 60]
+    code, f, _ = ctx.req("GET", "/v1/runners/spawn-failures", retry_503=False)
+    if code != 200:
+        raise Fail(f"GET /v1/runners/spawn-failures -> {code}: {str(f)[:200]}")
+    refused = {x.get("job_id") for x in f.get("failures", [])}
+    silent = [r["id"] for r in waiting if r["id"] not in refused]
+    if silent:
+        raise Fail(f"{len(silent)} queued job(s) on a label this org cannot run have no recorded refusal: {silent[:5]}")
+    ctx.metric("runner_jobs_waiting_on_unavailable_labels", len(waiting))
+
+
+# The controller's safety poll closes a job GitHub will never run: one still queued past GitHub's
+# 24 h queue limit (GitHub cancels it), or whose run already completed. It polls every 60 s, so a
+# job queued for longer than the limit plus a few polls is one it missed.
+GHOST_LIMIT_S = 24 * 3600 + 5 * 60
+
+
+@check("runners.no_ghost_queued_jobs", "meta", kind="correctness", cost="light")
+def runners_no_ghost_queued_jobs(ctx):
+    """No runner job is still queued past GitHub's 24-hour queue limit: the controller's safety
+    poll closes such a ghost as cancelled, so it never counts as demand for a runner VM.
+    Without the runner App: 503 runners_unconfigured; switched off: 404."""
+    import datetime
+    code, b, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=7d&status=queued&limit=200", retry_503=False)
+    if _switched_off(code, b):
+        ctx.metric("runners_switched_on", False)
+        ctx.note(f"{SWITCH} is off on this target: every runner route is a 404")
+        return
+    if code == 503:
+        if not isinstance(b, dict) or b.get("code") != "runners_unconfigured":
+            raise Fail(f"GET /v1/runners/runs -> 503 without runners_unconfigured: {str(b)[:200]}")
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 200 or not isinstance(b, dict) or not isinstance(b.get("rows"), list):
+        raise Fail(f"GET /v1/runners/runs -> {code}: {str(b)[:200]}")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    age = lambda iso: (now - datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))).total_seconds()
+    queued = [r for r in b["rows"] if r.get("kind") == "job" and r.get("status") == "queued"]
+    ghosts = [r["id"] for r in queued if age(r["created_at"]) > GHOST_LIMIT_S]
+    ctx.metric("runner_jobs_queued", len(queued))
+    ctx.metric("runner_jobs_queued_past_24h", len(ghosts))
+    if ghosts:
+        raise Fail(f"{len(ghosts)} runner job(s) still queued past GitHub's 24 h limit (the safety poll closes them): {ghosts[:5]}")
+# ── test analytics, migration, status and operations ──────────────────────────
+
+@check("runners.tests_api", "meta", kind="correctness", cost="light")
+def runners_tests_api(ctx):
+    """Test analytics reads (/v1/runners/tests/*) answer with their shapes for any org, with or
+    without uploads; an upload without a runner VM's token is a 401 and stores nothing; the
+    quarantine of a test the org does not have is refused. Read-only on every target."""
+    code, b, _ = ctx.req("GET", "/v1/runners/tests/summary?days=7", retry_503=False)
+    if _switched_off(code, b):
+        ctx.note(f"{SWITCH} is off on this target: /v1/runners/tests is a 404 like every runner route")
+        return
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/runners/tests/summary -> {code}: {str(b)[:200]}")
+    for k in ("days", "threshold", "repos", "kpis", "flakiest", "failing", "slowest", "uploads"):
+        if k not in b:
+            raise Fail(f"tests summary lacks {k}: {sorted(b)}")
+    if b["days"] != 7:
+        raise Fail(f"tests summary days {b['days']!r}, asked for 7")
+    for k in ("results", "failed", "tests", "flaky", "quarantined", "suggested"):
+        if not isinstance(b["kpis"].get(k), (int, float)):
+            raise Fail(f"tests kpis.{k} is not a number: {b['kpis']}")
+    for row in b["flakiest"] + b["failing"] + b["slowest"]:
+        if not isinstance(row.get("id"), int) or not isinstance(row.get("history"), list):
+            raise Fail(f"a test row without a numeric id and a history: {str(row)[:200]}")
+    ctx.metric("runner_tests_known", b["kpis"]["tests"])
+
+    code, q, _ = ctx.req("GET", "/v1/runners/tests/quarantine")
+    if code != 200 or not isinstance(q, dict) or not isinstance(q.get("tests"), list):
+        raise Fail(f"GET /v1/runners/tests/quarantine -> {code}: {str(q)[:200]}")
+    code, s, _ = ctx.req("GET", "/v1/runners/tests/settings")
+    if code != 200 or not isinstance(s, dict) or not isinstance(s.get("collect"), bool) or not isinstance(s.get("flaky_threshold"), (int, float)):
+        raise Fail(f"GET /v1/runners/tests/settings -> {code}: {str(s)[:200]}")
+    ctx.metric("runner_tests_collection_on", s.get("collection_off_reason") is None)
+
+    code, d, _ = ctx.req("GET", "/v1/runners/tests/cases/999999999999")
+    if code != 404:
+        raise Fail(f"GET /v1/runners/tests/cases/<unknown> -> {code}, wanted 404")
+    code, d, _ = ctx.req("PUT", "/v1/runners/tests/cases/999999999999/quarantine", {"quarantined": True})
+    if code not in (403, 404):
+        raise Fail(f"PUT /v1/runners/tests/cases/<unknown>/quarantine -> {code}, wanted 403 or 404: {str(d)[:200]}")
+    # No token, a forged one: refused before anything is read.
+    for name, h in (("no token", {}), ("a forged token", {"Authorization": "Bearer ptt_forged"})):
+        code, u, _ = ctx.req("POST", "/v1/runners/tests/upload?name=junit.xml", data=b"<testsuite/>",
+                             headers={"Content-Type": "application/xml", **h}, retry_503=False)
+        if code != 401:
+            raise Fail(f"POST /v1/runners/tests/upload with {name} -> {code}, wanted 401: {str(u)[:200]}")
+
+
+@check("runners.migrate", "meta", kind="correctness", cost="light")
+def runners_migrate(ctx):
+    """The paste converter rewrites runs-on lines to Platinum labels and says why the rest stay;
+    the repository dry run refuses a repository the org does not have (404), or answers 503
+    runners_unconfigured without the runner GitHub App. Nothing is written on GitHub."""
+    yaml = "jobs:\n  t:\n    runs-on: ubuntu-latest # suite\n  m:\n    runs-on: macos-latest\n"
+    code, b, _ = ctx.req("POST", "/v1/runners/migrate", {"yaml": yaml, "vcpu": 4}, retry_503=False)
+    if _switched_off(code, b):
+        ctx.note(f"{SWITCH} is off on this target")
+        return
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"POST /v1/runners/migrate -> {code}: {str(b)[:200]}")
+    if [(c.get("from"), c.get("to")) for c in b.get("changes", [])] != [("ubuntu-latest", "platinum-4vcpu-ubuntu-2404")]:
+        raise Fail(f"the converter changed {b.get('changes')}")
+    if "runs-on: platinum-4vcpu-ubuntu-2404 # suite" not in b.get("yaml", ""):
+        raise Fail("the converter lost the comment or the line")
+    if [s.get("value") for s in b.get("skipped", [])] != ["macos-latest"] or b.get("invalid") is not None:
+        raise Fail(f"the converter's skips / invalid: {b.get('skipped')} {b.get('invalid')}")
+    code, bad, _ = ctx.req("POST", "/v1/runners/migrate", {"yaml": "jobs: [unclosed"})
+    if code != 200 or "valid YAML" not in str((bad or {}).get("invalid")):
+        raise Fail(f"a broken paste -> {code}: {str(bad)[:200]}")
+
+    code, p, _ = ctx.req("POST", "/v1/runners/migrate/plan", {"repo": f"giga-none/repo-{int(time.time())}", "vcpu": 2}, retry_503=False)
+    if code == 503:
+        if not isinstance(p, dict) or p.get("code") != "runners_unconfigured":
+            raise Fail(f"POST /v1/runners/migrate/plan -> 503 without runners_unconfigured: {str(p)[:200]}")
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 404:
+        raise Fail(f"POST /v1/runners/migrate/plan for a repository the org does not have -> {code}, wanted 404: {str(p)[:200]}")
+    code, p, _ = ctx.req("POST", "/v1/runners/migrate/pr", {"repo": f"giga-none/repo-{int(time.time())}"}, retry_503=False)
+    if code not in (403, 404):
+        raise Fail(f"POST /v1/runners/migrate/pr for a repository the org does not have -> {code}, wanted 403 or 404: {str(p)[:200]}")
+
+
+@check("runners.status_readyz", "meta", kind="correctness", cost="light")
+def runners_status_readyz(ctx):
+    """GET /v1/runners/status answers every component with a state and the incidents; the
+    public GET /v1/runners/readyz answers 200 or 503 with states only, never error text."""
+    code, b, _ = ctx.req("GET", "/v1/runners/status", retry_503=False)
+    if _switched_off(code, b):
+        ctx.note(f"{SWITCH} is off on this target")
+        return
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/runners/status -> {code}: {str(b)[:200]}")
+    keys = [c.get("key") for c in b.get("components", [])]
+    if keys != ["api", "webhooks", "controller", "vms"]:
+        raise Fail(f"runner status components {keys}")
+    states = {"operational", "degraded", "outage"}
+    if b.get("status") not in states or any(c.get("status") not in states for c in b["components"]):
+        raise Fail(f"runner status states {b.get('status')} {[c.get('status') for c in b['components']]}")
+    if not isinstance(b.get("incidents"), list):
+        raise Fail("runner status has no incidents list")
+    ctx.metric("runner_status", b["status"])
+
+    code, r, _ = ctx.req("GET", "/v1/runners/readyz", retry_503=False)
+    if code not in (200, 503) or not isinstance(r, dict) or not isinstance(r.get("checks"), dict):
+        raise Fail(f"GET /v1/runners/readyz -> {code}: {str(r)[:200]}")
+    if (code == 200) != (r.get("ok") is True):
+        raise Fail(f"readyz said ok={r.get('ok')} with {code}")
+    if re.search(r"error|postgres://|password", json.dumps(r), re.I):
+        raise Fail(f"readyz leaks detail: {json.dumps(r)[:200]}")
+    ctx.metric("runner_readyz_ok", r.get("ok"))
+
+
+@check("admin.runners_ops", "admin", kind="correctness", cost="light")
+def admin_runners_ops(ctx):
+    """The operator's Runners operations (/internal/admin/runners/ops.json, incidents,
+    maintenance): refused to an org key; with an admin token ops.json answers readiness and the
+    measured components, the incident list answers, a malformed incident is a 400, an unknown
+    incident a 404 and an unknown task a 400. Opens no incident and runs no task."""
+    import gutil as g
+    from checks_card_links import _req
+    from core import Skip
+
+    for method, path in (("GET", "/internal/admin/runners/ops.json"), ("GET", "/internal/admin/runners/incidents"),
+                         ("POST", "/internal/admin/runners/maintenance/retention")):
+        status, _, _ = _req(ctx, method, path, token=ctx.t.key)
+        if status not in (401, 403):
+            raise Fail(f"an org key on {method} {path} -> {status}, wanted 401/403")
+    try:
+        admin = g.admin_token(ctx)
+    except Skip:
+        raise Skip("no admin token for this target: only the org-key refusals ran")
+    status, ops, ms = _req(ctx, "GET", "/internal/admin/runners/ops.json", token=admin)
+    if status != 200 or not isinstance(ops, dict):
+        raise Fail(f"GET /internal/admin/runners/ops.json -> {status}: {str(ops)[:200]}")
+    if [c.get("key") for c in ops.get("components", [])] != ["api", "webhooks", "controller", "vms"]:
+        raise Fail(f"ops.json components {ops.get('components')}")
+    if not isinstance((ops.get("readiness") or {}).get("checks"), dict):
+        raise Fail(f"ops.json readiness {ops.get('readiness')}")
+    ctx.metric("admin_runners_ops_ms", round(ms, 1))
+    status, inc, _ = _req(ctx, "GET", "/internal/admin/runners/incidents", token=admin)
+    if status != 200 or not isinstance((inc or {}).get("incidents"), list):
+        raise Fail(f"GET /internal/admin/runners/incidents -> {status}: {str(inc)[:200]}")
+    status, _, _ = _req(ctx, "GET", "/internal/admin/runners/incidents/999999999999", token=admin)
+    if status != 404:
+        raise Fail(f"GET an unknown incident -> {status}, wanted 404")
+    status, bad, _ = _req(ctx, "POST", "/internal/admin/runners/incidents", {"body": "no title"}, token=admin)
+    if status != 400:
+        raise Fail(f"POST /internal/admin/runners/incidents without a title -> {status}, wanted 400: {str(bad)[:200]}")
+    status, _, _ = _req(ctx, "PATCH", "/internal/admin/runners/incidents/999999999999", {"body": "x"}, token=admin)
+    if status != 404:
+        raise Fail(f"PATCH an unknown incident -> {status}, wanted 404")
+    status, _, _ = _req(ctx, "POST", "/internal/admin/runners/maintenance/everything", token=admin)
+    if status != 400:
+        raise Fail(f"POST /internal/admin/runners/maintenance/<unknown> -> {status}, wanted 400")

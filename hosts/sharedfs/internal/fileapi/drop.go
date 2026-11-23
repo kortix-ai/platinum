@@ -53,7 +53,7 @@ func (a *API) dropWriter(vol string) {
 	wr := a.w.vols[vol]
 	delete(a.w.vols, vol)
 	a.w.mu.Unlock()
-	if wr != nil {
+	if wr != nil && wr.c != nil {
 		wr.c.Close()
 	}
 }

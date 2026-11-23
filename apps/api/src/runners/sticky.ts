@@ -10,7 +10,10 @@
 //
 //   promote  the fork becomes the disk's next version when its job succeeded,
 //            the job is of the disk's own repository, the job may write the
-//            cache (trusted), and no job that finished later was promoted
+//            cache (trusted), the VM shut the disk down cleanly (the image's
+//            run-job.sh writes CLEAN_STOP at the disk's root once the job's
+//            writes are flushed: a fork without a fresh one is a VM cut off
+//            mid-write), and no job that finished later was promoted
 //            already: the last writer wins, by job completion time, whole.
 //            Copies never merge, so a version is always exactly what one
 //            successful job left.
@@ -28,6 +31,13 @@
 // ever name a volume of its own org, and a disk of one org is never mounted by
 // another's VM.
 //
+// A disk is its repository's by GitHub's repository id: a rename keeps it
+// (the disk takes the new name), and a new repository at an old one's name
+// never mounts the old one's data, which is parked under another name
+// instead. A disk from before ids is claimed by the repository of its name
+// only when it was made after that repository's row; a repository whose id
+// is not known yet never mounts a disk recorded for an id.
+//
 // Nothing about a sticky disk may fail a job: leaseFor answers null on any
 // failure and the VM boots without a disk; the mount it returns is optional.
 //
@@ -36,14 +46,21 @@
 // exists, dropLease when the create failed for good, and settleSticky once a
 // pass per org.
 
-import { and, desc, eq, inArray, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import type { AuthCtx } from '../auth';
 import { runnerJobs, runnerRepos, runnerRuns, runnerStickyDisks, runnerStickyLeases, runnerVms } from './schema';
+import { sameRepo } from './jobs';
 
 /** Where a runner VM finds its sticky disk. Volumes refuse mounts under /var. */
 export const MOUNT_PATH = '/mnt/sticky';
+/**
+ * The clean-stop marker, at the disk's root (MOUNT_PATH/.clean-stop in the
+ * VM): run-job.sh writes it last, after the job and after flushing the disk.
+ * Only a fork carrying one written after its lease began is promoted.
+ */
+export const CLEAN_STOP = '.clean-stop';
 /** The one key a repository's runners use: the VM boots before it knows its job, so the disk is chosen by repository. */
 export const DEFAULT_KEY = 'default';
 /** Forks alive at once per org (leases forking or leased): each is a volume against the org's limits. */
@@ -68,6 +85,8 @@ export interface StickyVolumes {
   remove(orgId: string, idOrName: string): Promise<'gone' | 'busy'>;
   /** Whether a mount still holds the org's volume (its VM's last writes not saved yet). */
   mounted(orgId: string, id: string): Promise<boolean>;
+  /** The modification time (unix ms) of the file at `path` (from the volume's root) in the org's volume's latest version; null when there is none. */
+  fileMtime(orgId: string, id: string, path: string): Promise<number | null>;
 }
 
 /** The volume name a lease's fork has, known before the fork exists so one that outlives its caller is still found. */
@@ -93,11 +112,17 @@ export type Lease = {
  * null when the repository has no sticky disk or the fork cannot be made now.
  * Never throws.
  */
-export async function leaseFor(orgId: string, repo: string, runnerName: string, vols: StickyVolumes, key = DEFAULT_KEY): Promise<Lease | null> {
+export async function leaseFor(
+  orgId: string, which: string | { fullName: string; repoId: number | null }, runnerName: string, vols: StickyVolumes, key = DEFAULT_KEY,
+): Promise<Lease | null> {
+  const want = typeof which === 'string' ? { fullName: which, repoId: null } : which;
+  const repo = want.fullName;
   let leaseId: string | null = null;
   try {
-    const [r] = await db.select({ fullName: runnerRepos.fullName }).from(runnerRepos).where(and(
-      eq(runnerRepos.orgId, orgId), eq(runnerRepos.fullName, repo), eq(runnerRepos.enabled, true), eq(runnerRepos.stickyDisk, true),
+    // The VM's repository: by GitHub's id when the VM row has one, else by name.
+    const [r] = await db.select({ fullName: runnerRepos.fullName, repoId: runnerRepos.repoId, addedAt: runnerRepos.addedAt }).from(runnerRepos).where(and(
+      eq(runnerRepos.orgId, orgId), want.repoId != null ? eq(runnerRepos.repoId, want.repoId) : eq(runnerRepos.fullName, want.fullName),
+      eq(runnerRepos.enabled, true), eq(runnerRepos.stickyDisk, true),
     )).limit(1);
     if (!r) return null;
     const [{ open }] = await db.select({ open: sql<number>`count(*)::int` }).from(runnerStickyLeases)
@@ -106,15 +131,17 @@ export async function leaseFor(orgId: string, repo: string, runnerName: string, 
       console.warn(`[runners] sticky disk: ${repo} boots without one, the org has ${open} job copies open`);
       return null;
     }
-    const [disk] = await db.insert(runnerStickyDisks).values({ id: `rsd_${ulid()}`, orgId, repo: r.fullName, key })
-      .onConflictDoUpdate({ target: [runnerStickyDisks.orgId, runnerStickyDisks.repo, runnerStickyDisks.key], set: { lastUsedAt: now() } })
-      .returning();
+    const disk = await diskFor(orgId, r, key);
+    if (!disk) {
+      console.warn(`[runners] sticky disk: ${repo} boots without one, its repository id is not known and the disk at its name is recorded for one`);
+      return null;
+    }
     leaseId = `rsl_${ulid()}`;
     await db.insert(runnerStickyLeases).values({
-      id: leaseId, orgId, diskId: disk!.id, repo: r.fullName, key, baseGeneration: disk!.generation, runnerName, state: 'forking',
+      id: leaseId, orgId, diskId: disk.id, repo: r.fullName, repoId: r.repoId, key, baseGeneration: disk.generation, runnerName, state: 'forking',
     });
     const name = leaseVolumeName(leaseId);
-    const vol = disk!.volumeId ? await vols.fork(orgId, disk!.volumeId, name) : await vols.create(orgId, name);
+    const vol = disk.volumeId ? await vols.fork(orgId, disk.volumeId, name) : await vols.create(orgId, name);
     if (!await setLease(leaseId, orgId, { volumeId: vol.id, state: 'leased' }, ['forking'])) {
       // Given up on while the fork was being made (a sweep past LEASE_STALE_MS): it is the sweep's to delete.
       return null;
@@ -127,6 +154,51 @@ export async function leaseFor(orgId: string, repo: string, runnerName: string, 
   }
 }
 
+type Disk = typeof runnerStickyDisks.$inferSelect;
+/** The name a disk that is not its name's repository's is moved to: unique, since the disk id is. */
+const parkedName = (d: Disk) => `${d.repo}~${d.id.toLowerCase().replace(/^rsd_/, '')}`;
+
+/**
+ * The repository's disk of `key`, made when it has none, touched as used. By
+ * GitHub's repository id: the disk follows a rename (taking the name), and a
+ * disk at the name that is another repository's (another id, or one from
+ * before ids made before this repository's row) is parked under another name,
+ * never mounted. A repository with no id yet takes only a disk with no id;
+ * null when its name's disk is recorded for one.
+ */
+async function diskFor(orgId: string, r: { fullName: string; repoId: number | null; addedAt: Date }, key: string): Promise<Disk | null> {
+  return db.transaction(async (tx: any) => {
+    const t = now();
+    if (r.repoId === null) {
+      const [d] = await tx.insert(runnerStickyDisks).values({ id: `rsd_${ulid()}`, orgId, repo: r.fullName, key })
+        .onConflictDoUpdate({
+          target: [runnerStickyDisks.orgId, runnerStickyDisks.repo, runnerStickyDisks.key], set: { lastUsedAt: t },
+          setWhere: isNull(runnerStickyDisks.repoId),
+        }).returning();
+      return d ?? null;
+    }
+    let [mine]: Disk[] = await tx.select().from(runnerStickyDisks).where(and(
+      eq(runnerStickyDisks.orgId, orgId), eq(runnerStickyDisks.repoId, r.repoId), eq(runnerStickyDisks.key, key))).limit(1).for('update');
+    const [atName]: Disk[] = await tx.select().from(runnerStickyDisks).where(and(
+      eq(runnerStickyDisks.orgId, orgId), eq(runnerStickyDisks.repo, r.fullName), eq(runnerStickyDisks.key, key))).limit(1).for('update');
+    if (atName && atName.id !== mine?.id) {
+      if (!mine && atName.repoId === null && atName.createdAt.getTime() >= r.addedAt.getTime()) {
+        // A disk from before ids, made for this repository: it takes the id.
+        [mine] = await tx.update(runnerStickyDisks).set({ repoId: r.repoId }).where(eq(runnerStickyDisks.id, atName.id)).returning();
+      } else {
+        await tx.update(runnerStickyDisks).set({ repo: parkedName(atName) }).where(eq(runnerStickyDisks.id, atName.id));
+        console.warn(`[runners] sticky disk ${atName.id} at ${r.fullName} is not repository ${r.repoId}'s: parked as ${parkedName(atName)}`);
+      }
+    }
+    if (mine) {
+      const [d] = await tx.update(runnerStickyDisks).set({ lastUsedAt: t, repo: r.fullName }).where(eq(runnerStickyDisks.id, mine.id)).returning();
+      return d;
+    }
+    const [d] = await tx.insert(runnerStickyDisks).values({ id: `rsd_${ulid()}`, orgId, repo: r.fullName, repoId: r.repoId, key }).returning();
+    return d;
+  });
+}
+
 /** The sandbox the lease's fork is mounted in. */
 export async function bindLease(orgId: string, leaseId: string, sandboxId: string): Promise<void> {
   await setLease(leaseId, orgId, { sandboxId }, ['leased']);
@@ -137,13 +209,19 @@ export async function dropLease(orgId: string, leaseId: string, reason: string):
   await setLease(leaseId, orgId, { state: 'discarding', reason: reason.slice(0, 300) }, ['forking', 'leased']);
 }
 
-type JobFacts = { repo: string; conclusion: string | null; completedAt: Date | null; event: string | null; repoPrivate: boolean | null };
+type JobFacts = {
+  repo: string; repoId?: number | null; conclusion: string | null; completedAt: Date | null; event: string | null; repoPrivate: boolean | null;
+};
+
+/** Whether the job is of the lease's repository: by GitHub's id when both know it, else by name. Pure. */
+const sameRepository = (lease: { repo: string; repoId?: number | null }, job: JobFacts) =>
+  lease.repoId != null && job.repoId != null ? Number(lease.repoId) === Number(job.repoId) : job.repo.toLowerCase() === lease.repo.toLowerCase();
 
 /** Why a finished job's copy may not become the disk's next version, or null when it may. Pure. */
-export function refusal(lease: { repo: string }, job: JobFacts | null): string | null {
+export function refusal(lease: { repo: string; repoId?: number | null }, job: JobFacts | null): string | null {
   if (!job) return 'no job ran on the VM';
   if (job.conclusion !== 'success') return `the job ended ${job.conclusion ?? 'without a conclusion'}`;
-  if (job.repo.toLowerCase() !== lease.repo.toLowerCase()) return `the VM ran a job of ${job.repo}, not ${lease.repo}`;
+  if (!sameRepository(lease, job)) return `the VM ran a job of ${job.repo}, not ${lease.repo}`;
   // A pull request may run a fork's code: on a public repository it never
   // writes the cache the default branch builds from. A private repository's
   // forks cannot run its workflows by default.
@@ -155,6 +233,20 @@ export function refusal(lease: { repo: string }, job: JobFacts | null): string |
 /** Whether a copy from a job that finished at `finishedAt` may replace a version committed by a job that finished at `committedAt`. Pure. */
 export const newerThan = (finishedAt: Date | null, committedAt: Date | null) =>
   committedAt === null || (finishedAt !== null && finishedAt.getTime() >= committedAt.getTime());
+
+/** Why the fork may not be promoted for want of a clean stop, or null when its VM stopped cleanly. Unreadable counts as not clean. */
+async function cleanStopRefusal(orgId: string, lease: { createdAt: Date; volumeId: string | null }, vols: StickyVolumes): Promise<string | null> {
+  if (!lease.volumeId) return 'the copy is gone';
+  try {
+    const at = await vols.fileMtime(orgId, lease.volumeId, CLEAN_STOP);
+    if (at === null) return `the VM did not stop cleanly (no ${MOUNT_PATH}/${CLEAN_STOP})`;
+    // One the version it forked from carried is not this VM's.
+    if (at < lease.createdAt.getTime()) return `the VM did not stop cleanly (${MOUNT_PATH}/${CLEAN_STOP} predates the copy)`;
+    return null;
+  } catch (e: any) {
+    return `the clean-stop marker could not be read: ${String(e?.message ?? e).slice(0, 200)}`;
+  }
+}
 
 /** Make the lease's fork the disk's current version, if it is still newer. The replaced version is discarded. */
 async function promote(orgId: string, leaseId: string, diskId: string, finishedAt: Date | null): Promise<string | null> {
@@ -202,17 +294,19 @@ export async function settleSticky(orgId: string, vols: StickyVolumes, at = Date
     let job: JobFacts | null = null;
     if (vm.jobId !== null) {
       const [j] = await db.select({
-        repo: runnerJobs.repo, conclusion: runnerJobs.conclusion, completedAt: runnerJobs.completedAt,
+        repo: runnerJobs.repo, repoId: sql<number | null>`COALESCE(${runnerJobs.repoId}, ${runnerRepos.repoId})`.mapWith(Number),
+        conclusion: runnerJobs.conclusion, completedAt: runnerJobs.completedAt,
         event: runnerRuns.event, repoPrivate: runnerRepos.private,
       }).from(runnerJobs)
         .leftJoin(runnerRuns, and(eq(runnerRuns.orgId, runnerJobs.orgId), eq(runnerRuns.id, runnerJobs.runId)))
-        .leftJoin(runnerRepos, and(eq(runnerRepos.orgId, runnerJobs.orgId), eq(runnerRepos.fullName, runnerJobs.repo)))
+        .leftJoin(runnerRepos, and(eq(runnerRepos.orgId, runnerJobs.orgId), sameRepo(runnerJobs)))
         .where(and(eq(runnerJobs.orgId, orgId), eq(runnerJobs.id, vm.jobId))).limit(1);
       job = j ?? null;
     }
     await setLease(lease.id, orgId, { jobId: vm.jobId, conclusion: job?.conclusion ?? null }, ['leased']);
     let why = refusal(lease, job);
     if (!why && !lease.diskId) why = 'the disk was deleted';
+    if (!why) why = await cleanStopRefusal(orgId, lease, vols);
     if (!why) why = await promote(orgId, lease.id, lease.diskId!, job!.completedAt);
     if (why) await setLease(lease.id, orgId, { state: 'discarding', reason: why }, ['leased']);
     else promoted++;

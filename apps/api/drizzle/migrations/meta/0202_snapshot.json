@@ -1,5 +1,5 @@
 {
-  "id": "a61e4adb-5d21-46da-8fb0-5570bf65c108",
+  "id": "f0774d49-d9fc-47b9-9e98-da39f5ea109f",
   "prevId": "3d94c7d9-2670-42ef-8c6a-22d1db41c142",
   "version": "7",
   "dialect": "postgresql",
@@ -12782,13 +12782,6 @@
           "notNull": true,
           "default": "'block'"
         },
-        "mode": {
-          "name": "mode",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'header'"
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -14345,6 +14338,120 @@
           "columns": [
             "org_id",
             "id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.runner_metric_points": {
+      "name": "runner_metric_points",
+      "schema": "",
+      "columns": {
+        "sandbox_id": {
+          "name": "sandbox_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "org_id": {
+          "name": "org_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "t": {
+          "name": "t",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "cpu": {
+          "name": "cpu",
+          "type": "real",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "vcpus": {
+          "name": "vcpus",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "mem_bytes": {
+          "name": "mem_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "disk_used_bytes": {
+          "name": "disk_used_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "runner_metric_points_org_t_idx": {
+          "name": "runner_metric_points_org_t_idx",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "t",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "runner_metric_points_t_idx": {
+          "name": "runner_metric_points_t_idx",
+          "columns": [
+            {
+              "expression": "t",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "runner_metric_points_org_id_bauth_organization_id_fk": {
+          "name": "runner_metric_points_org_id_bauth_organization_id_fk",
+          "tableFrom": "runner_metric_points",
+          "tableTo": "bauth_organization",
+          "columnsFrom": [
+            "org_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "runner_metric_points_sandbox_id_t_pk": {
+          "name": "runner_metric_points_sandbox_id_t_pk",
+          "columns": [
+            "sandbox_id",
+            "t"
           ]
         }
       },

@@ -13,9 +13,10 @@ export class GitHubError extends Error {
 }
 
 // Thin fetch wrapper for api.github.com with a 10s timeout. `token` is a JWT
-// (App auth) or an access token — both go in the Bearer header.
+// (App auth) or an access token — both go in the Bearer header. `onResponse`
+// sees every answer's headers, 2xx or not (a caller tracking its rate limit).
 export async function callGitHub(
-  path: string, token: string, opts: { method?: string; body?: any; userAgent?: string } = {},
+  path: string, token: string, opts: { method?: string; body?: any; userAgent?: string; onResponse?: (h: Headers) => void } = {},
 ): Promise<any> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 10_000);
@@ -31,6 +32,7 @@ export async function callGitHub(
       body: opts.body ? JSON.stringify(opts.body) : undefined,
       signal: ctrl.signal,
     });
+    try { opts.onResponse?.(res.headers); } catch { /* the caller's bookkeeping never fails the call */ }
     const data: any = await res.json().catch(() => ({}));
     if (!res.ok) throw new GitHubError(res.status, `GitHub ${res.status}: ${data?.message ?? 'request failed'}`);
     return data;

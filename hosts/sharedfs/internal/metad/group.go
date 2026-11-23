@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
@@ -205,6 +206,10 @@ func (v *Volume) groupRunner(cb *combiner) {
 
 var errGroupRetry = errors.New("group: a batch failed; rerun without it")
 
+// groupHalvings: lease groups that ran out of time and were run in halves
+// ("group_halvings" in /stats).
+var groupHalvings atomic.Int64
+
 // groupExclude: the attempt found batch g failing; the runner reruns the
 // group without it. The failure travels in the error, not in a map the
 // attempt writes: an attempt the store discards (a retry, or a run whose
@@ -281,6 +286,28 @@ func (v *Volume) runGroup(all []*gbatch) {
 		if errors.As(err, &ge) {
 			excluded[ge.g] = ge.rl
 			continue
+		}
+		if errors.Is(err, errTxnTime) {
+			// the store cannot apply this much in one transaction's time
+			// (nothing of it committed): the batches run in halves, each
+			// half on its own; a lone batch is answered, and its client
+			// sends it in halves ("too large", client2 tooBig)
+			var rest []*gbatch
+			for _, g := range gs {
+				if r := excluded[g]; r != nil {
+					g.res = r
+				} else {
+					rest = append(rest, g)
+				}
+			}
+			if len(rest) > 1 {
+				groupHalvings.Add(1)
+				log.Printf("metad group of %d batches (%d ops) ran out of time: running it in halves", len(rest), nops)
+				v.runGroup(rest[:len(rest)/2])
+				v.runGroup(rest[len(rest)/2:])
+				return
+			}
+			break
 		}
 		var gp *groupPanic
 		if err == nil || errors.As(err, &gp) || kvTries >= 8 {

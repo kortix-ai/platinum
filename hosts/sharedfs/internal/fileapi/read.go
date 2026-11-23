@@ -81,7 +81,9 @@ func (a *API) dialWith(vol, at string, create bool, cred func(cid string) string
 	}
 	cid := "files-ro-" + randHex(4)
 	h := wire2.HelloAt{Hello: wire2.Hello{Volume: vol, ClientID: cid, Epoch: randHex(8), Cred: cred(cid), Create: create && at == ""}, AtStamp: at}
-	nc.SetDeadline(time.Now().Add(30 * time.Second))
+	// the hello within busyWait: a volume metad cannot open a session of
+	// now (backed up on it) answers volume_busy, not a hang
+	nc.SetDeadline(time.Now().Add(busyWait))
 	if err := wire.WriteFrame(nc, wire2.FHello, h); err != nil {
 		nc.Close()
 		return nil, err
@@ -90,6 +92,10 @@ func (a *API) dialWith(vol, at string, create bool, cred func(cid string) string
 	typ, js, _, err := wire.ReadFrame(br)
 	if err != nil {
 		nc.Close()
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return nil, errBusy
+		}
 		return nil, err
 	}
 	if typ != wire2.FHelloOK {

@@ -49,6 +49,17 @@ test('usage counts the bytes of files and the newest change of any entry or the 
   expect(walks).toBe(1);
 });
 
+test('a busy volume answers a fast retryable 503 with retry_after', async () => {
+  const srv = Bun.serve({ port: 0, fetch: () => Response.json({ code: 'volume_busy', error: 'the volume is busy', retryable: true, retry_after: 2 }, { status: 503 }) });
+  __setSharedfsFilesForTests({ url: `http://127.0.0.1:${srv.port}`, token: 't' });
+  try {
+    await expect(sfsFiles.head('vol_busy')).rejects.toMatchObject({ status: 503, code: 'unavailable', extra: { retryable: true, retry_after: 2 } });
+  } finally {
+    __setSharedfsFilesForTests(null);
+    srv.stop(true);
+  }
+});
+
 test('usage of a volume past the walk cap is unknown, not zero', async () => {
   const files = fakeFiles(async () => { throw new VolConflict(413, 'too_many_entries', 'more than 20000 entries'); });
   expect(await sharedfsUsage('vol_usage_big', files)).toEqual({ used_bytes: null, file_count: null, last_change_at: null, too_large: true });

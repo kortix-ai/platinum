@@ -4,12 +4,15 @@
 // does: nothing is closed, bytes are held, new connections are accepted but
 // carry nothing. Heal resumes forwarding (held bytes flow, like
 // retransmissions after the partition heals). Reset closes everything.
+// SetDelay adds one-way latency to every byte (a far server: a store across
+// regions), in order, each direction.
 package netfault
 
 import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,7 +25,12 @@ type Proxy struct {
 	cut   bool
 	conns map[net.Conn]bool
 	Cuts  int
+	delay atomic.Int64 // ns each byte is held, each direction
 }
+
+// SetDelay holds every byte d before forwarding it (each direction, so a
+// round trip gains 2d), for connections made from now on.
+func (p *Proxy) SetDelay(d time.Duration) { p.delay.Store(int64(d)) }
 
 // Listen starts a proxy on addr ("127.0.0.1:0") forwarding to target.
 func Listen(addr, target string) (*Proxy, error) {
@@ -72,6 +80,10 @@ func (p *Proxy) pipe(dst, src net.Conn) {
 		delete(p.conns, src)
 		p.mu.Unlock()
 	}()
+	if d := time.Duration(p.delay.Load()); d > 0 {
+		p.pipeDelayed(dst, src, d)
+		return
+	}
 	buf := make([]byte, 64<<10)
 	for {
 		p.wait()
@@ -86,6 +98,40 @@ func (p *Proxy) pipe(dst, src net.Conn) {
 			if err != io.EOF {
 				return
 			}
+			return
+		}
+	}
+}
+
+// pipeDelayed: pipe with every read held d before it is written, in order.
+func (p *Proxy) pipeDelayed(dst, src net.Conn, d time.Duration) {
+	type seg struct {
+		at time.Time
+		b  []byte
+	}
+	ch, quit := make(chan seg, 4096), make(chan struct{})
+	defer close(quit)
+	go func() {
+		defer close(ch)
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := src.Read(buf)
+			if n > 0 {
+				select {
+				case ch <- seg{time.Now(), append([]byte(nil), buf[:n]...)}:
+				case <-quit:
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	for sg := range ch {
+		time.Sleep(time.Until(sg.at.Add(d)))
+		p.wait()
+		if _, err := dst.Write(sg.b); err != nil {
 			return
 		}
 	}

@@ -1,0 +1,86 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sharedfs-bulk-create-lockup",
+ "pr": 3703,
+ "commit": "f1fc1418438995ae2b3637c495b727b8098936d5",
+ "claim": "One writer creating 10,000 x 100 KB files in a shared volume (Postgres 17 ms away) commits all in 4.8 s; main stalled at ~1,840 and timed out every write on the volume.",
+ "metrics": [
+  {
+   "name": "files of 10,000 x 100 KB committed by one writer (4 idle mounts, Postgres at 17 ms RTT, 6+2 conns)",
+   "unit": "files",
+   "before": 2169,
+   "after": 10000,
+   "n": 1,
+   "where": "local",
+   "window": "2026-11-22T22:06:00Z/2026-11-22T22:33:00Z",
+   "source": "client2 TestBulkCreatePg on allen-metal, scratch Postgres 16 behind a 8.5 ms one-way latency proxy; before = main after 3 min (stalled at 1,840 from t=10s, 0 progress for 2.5 min), after = this PR in 4.8 s, 0 failures"
+  },
+  {
+   "name": "dependent store read rounds of one lease batch of 500 creates + 500 first publishes",
+   "unit": "rounds",
+   "before": 503,
+   "after": 3,
+   "n": 1,
+   "where": "local",
+   "source": "pgTrips.read around one batch against Postgres 16 (SFS_PG), and TestLeaseBatchCreateReadRounds (memKV round model)"
+  },
+  {
+   "name": "lease renew latency during the bulk create",
+   "unit": "ms",
+   "before": 3624,
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "metad live.renew p50 in TestBulkCreatePg; after: no renew over 1 s logged (0 'slow renew' lines) during the 4.8 s run"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/sharedfs/internal/metad/batchrounds_test.go::TestLeaseBatchCreateReadRounds",
+   "kind": "unit",
+   "command": "cd hosts/sharedfs && go test -race ./internal/metad/ -run TestLeaseBatchCreateReadRounds",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "53 read rounds for 50 new files (one per publish), want at most 12"
+  },
+  {
+   "id": "hosts/sharedfs/internal/metad/pgtime_test.go::TestPgSlowFnAlone",
+   "kind": "integration",
+   "command": "cd hosts/sharedfs && SFS_PG_CREATE=1 SFS_PG=postgres://... go test ./internal/metad/ -run 'TestPgSlowFnAlone|TestPgLeaseGroupHalves'",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the slow fn is re-run for 56 s instead of failing in 1 s; the lease batches of TestPgLeaseGroupHalves hang 30 s"
+  },
+  {
+   "id": "hosts/sharedfs/internal/client2/bulkpg_test.go::TestBulkCreatePg",
+   "kind": "e2e",
+   "command": "cd hosts/sharedfs && SFS_PG_CREATE=1 SFS_PG_CONNS=6 SFS_PG_HICONNS=2 SFS_PG_BULK=postgres://... go test ./internal/client2/ -run TestBulkCreatePg",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "creates time out after 1,840 files and the volume takes no writes from any mount"
+  },
+  {
+   "id": "verify/giga/checks_deep_volumes.py::volume.deep.persists_stop_start_delete_subdir",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --check volume.deep.persists_stop_start_delete_subdir (volume writes through stop and start on the lane)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "load",
+   "commit": "f1fc1418438995ae2b3637c495b727b8098936d5",
+   "result": "pass",
+   "detail": "10,000 x 100 KB files in one dir with 4 idle mounts: 10,000 committed in 4.8 s, listed by another mount, 0 failures; main stalled at 2,169",
+   "source": "allen-metal /tmp scratch run, TestBulkCreatePg, run1.log (main) vs run2.log (this PR)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the prod volumes that wedged on 2026-11-22",
+   "why": "measured after deploy by repeating the 10,000-file create on prod"
+  }
+ ],
+ "rollback": "Revert the PR: bulk creates go back to one store round trip per new file and a timed-out group is re-run up to 100 times."
+}

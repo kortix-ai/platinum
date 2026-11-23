@@ -45,9 +45,12 @@ func (a *API) writerCred(vol string) func() string {
 const tmpPrefix = ".pt-put-"
 
 type writer struct {
-	c    *client2.Client
+	c    *client2.Client // nil while opening (a.w.mu)
 	refs int
 	last time.Time
+
+	ready chan struct{} // closed when the open ended: c set, or err
+	err   error
 }
 
 type writers struct {
@@ -59,14 +62,16 @@ type writers struct {
 var errWritersFull = errors.New("writers full")
 
 // acquire returns the volume's client, opening it if needed; release it.
+// The open runs on its own, outside a.w.mu: a volume whose session cannot
+// be had (a metad backed up on it) answers errBusy after busyWait, leaves
+// the open going for the next request, and holds up no other volume.
 func (a *API) acquire(vol string) (*client2.Client, func(), error) {
 	a.w.mu.Lock()
-	defer a.w.mu.Unlock()
 	if a.w.vols == nil {
 		a.w.vols = map[string]*writer{}
 	}
 	w := a.w.vols[vol]
-	if w != nil && w.refs == 0 {
+	if w != nil && w.c != nil && w.refs == 0 {
 		if gone, _ := w.c.Gone(); gone { // the volume was deleted: open again (and be refused)
 			w.c.Close()
 			delete(a.w.vols, vol)
@@ -74,39 +79,79 @@ func (a *API) acquire(vol string) (*client2.Client, func(), error) {
 		}
 	}
 	if w == nil {
-		cache := filepath.Join(a.cfg.Cache, vol)
-		if err := os.MkdirAll(cache, 0o700); err != nil {
-			return nil, nil, err
-		}
-		cfg := client2.Config{
-			Metad: a.cfg.Metad, HTTP: a.cfg.MetadHTTP, Vol: vol, Cache: cache,
-			ID: "files-api/" + vol, Mountpoint: "/files-api",
-			NoLeases: true, CTO: "strict",
-		}
-		if a.cfg.Keys != nil {
-			cfg.Cred, cfg.CredPoll = a.writerCred(vol), credTTL/20
-		}
-		c, err := client2.New(cfg)
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := c.Start(); err != nil {
-			c.Close()
-			if strings.Contains(err.Error(), "writing mounts") {
-				return nil, nil, errWritersFull
-			}
-			return nil, nil, err
-		}
-		w = &writer{c: c}
+		w = &writer{ready: make(chan struct{})}
 		a.w.vols[vol] = w
+		go a.open(vol, w)
 	}
 	w.refs++
-	return w.c, func() {
+	a.w.mu.Unlock()
+	release := func() {
 		a.w.mu.Lock()
 		w.refs--
 		w.last = time.Now()
 		a.w.mu.Unlock()
-	}, nil
+	}
+	t := time.NewTimer(busyWait)
+	defer t.Stop()
+	select {
+	case <-w.ready:
+	case <-t.C:
+		release()
+		return nil, nil, errBusy
+	}
+	if w.err != nil {
+		release()
+		return nil, nil, w.err
+	}
+	return w.c, release, nil
+}
+
+// open starts vol's writer w; a failed open is forgotten (the next request
+// opens again), and one dropped meanwhile is closed.
+func (a *API) open(vol string, w *writer) {
+	c, err := a.startWriter(vol)
+	a.w.mu.Lock()
+	cur := a.w.vols[vol] == w
+	if err == nil && !cur {
+		c.Close()
+		err = errors.New("the volume's writer was dropped while opening")
+	}
+	if err != nil && cur {
+		delete(a.w.vols, vol)
+	}
+	if err == nil {
+		w.c = c
+	}
+	w.err = err
+	a.w.mu.Unlock()
+	close(w.ready)
+}
+
+func (a *API) startWriter(vol string) (*client2.Client, error) {
+	cache := filepath.Join(a.cfg.Cache, vol)
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		return nil, err
+	}
+	cfg := client2.Config{
+		Metad: a.cfg.Metad, HTTP: a.cfg.MetadHTTP, Vol: vol, Cache: cache,
+		ID: "files-api/" + vol, Mountpoint: "/files-api",
+		NoLeases: true, CTO: "strict",
+	}
+	if a.cfg.Keys != nil {
+		cfg.Cred, cfg.CredPoll = a.writerCred(vol), credTTL/20
+	}
+	c, err := client2.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Start(); err != nil {
+		c.Close()
+		if strings.Contains(err.Error(), "writing mounts") {
+			return nil, errWritersFull
+		}
+		return nil, err
+	}
+	return c, nil
 }
 
 // reap closes clients idle for longer than idle.
@@ -114,7 +159,7 @@ func (a *API) reap(idle time.Duration) {
 	a.w.mu.Lock()
 	var done []*client2.Client
 	for v, w := range a.w.vols {
-		if w.refs == 0 && time.Since(w.last) > idle {
+		if w.c != nil && w.refs == 0 && time.Since(w.last) > idle {
 			done = append(done, w.c)
 			delete(a.w.vols, v)
 		}
@@ -129,7 +174,9 @@ func (a *API) closeWriters() {
 	a.w.mu.Lock()
 	defer a.w.mu.Unlock()
 	for v, w := range a.w.vols {
-		w.c.Close()
+		if w.c != nil {
+			w.c.Close()
+		}
 		delete(a.w.vols, v)
 	}
 }
@@ -156,6 +203,8 @@ func errnoError(e syscall.Errno, what string) error {
 		return aerr(507, "volume_full", what+": no space")
 	case isErr(e, wire2.ETIMEDOUT, syscall.ETIMEDOUT):
 		return aerr(503, "unavailable", what+": timed out")
+	case isErr(e, wire2.EBUSY, syscall.EBUSY):
+		return busyError(what + ": the volume is busy")
 	}
 	return aerr(502, "unavailable", fmt.Sprintf("%s: errno %d", what, int(e)))
 }

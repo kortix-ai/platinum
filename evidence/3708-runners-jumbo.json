@@ -1,0 +1,595 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-jumbo",
+  "pr": 3708,
+  "commit": "7aa2be29e1b44425df0f0c19499ae1c3f9dc2dac",
+  "claim": "Runners ships as one product: 13 dashboard pages, Rightsize, the cached runner image, test analytics, ops and a hardened controller that hands each VM a test upload token.",
+  "metrics": [
+    {
+      "name": "Runners pages reachable from the rail for an org with jobs",
+      "unit": "pages",
+      "before": 11,
+      "after": 13,
+      "n": 1,
+      "where": "local",
+      "source": "headless Chrome (playwright-core 1.56.1, channel chrome) on localhost:3472/dashboard#runners (next dev) against a control plane on localhost:3471 and scratch Postgres pt_rnport_scratch seeded with 450 runs, 1,350 jobs over 7 days, 6 live VMs, 4,026 VM samples, a sticky disk and 2 spawn failures; before (main ab0602347): Overview, Runs, Logs, Live, Performance, Repositories, Sticky disks, Machines, Migrate, Usage, Cache (coming soon); after: Run history, Logs, Performance, Usage, Rightsize, Resources, Live, Labels, Sticky disks, Migrate, Repositories, Billing, Get started"
+    },
+    {
+      "name": "a 0s queue p50 shown for an org whose only job is still queued (GitHub's started_at = created_at)",
+      "unit": "yes (0/1)",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/api/runnersHistory.int.test.ts 'a job still queued has no queue time yet': with main's queue filter the overview answered queue_p50_ms 0; with the change it answers null, which the dashboard draws as an em dash (headless walk: Run history 'queue p50 —', Performance 'QUEUE P50 —')"
+    },
+    {
+      "name": "latency of GET /v1/runners/rightsize over 1,350 jobs and 4,026 samples, uncached",
+      "unit": "ms",
+      "after": 54,
+      "n": 1,
+      "where": "local",
+      "source": "curl -w %{time_total} with the seeded user's session cookie localhost:3471/v1/runners/rightsize on Postgres 16: 0.0539 s, 12,215 B, 27 groups; /v1/runners/usage?period=2026-11 answered in 11 ms"
+    },
+    {
+      "name": "Rightsize groups with a smaller machine suggested on the seeded org (test jobs on 4 vCPU peaking at 1.2 vCPU)",
+      "unit": "groups",
+      "after": 9,
+      "n": 27,
+      "where": "local",
+      "source": "GET /v1/runners/rightsize on the seeded org: 9 of 27 groups downsize to platinum-2vcpu-ubuntu-2404 at about -$0.95 a month each; the 8-vCPU builds peaking at 7.9 stay (no larger machine within the org limit)"
+    },
+    {
+      "name": "actions/cache saves landing in the host runner cache from a runner VM",
+      "unit": "saves",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "rig3585 (CP :3592), allen-metal: run-job.sh wrote CUSTOM_ACTIONS_RESULTS_URL=http://10.42.0.1:7470/ after /healthz; the real @actions/cache 6.3.0 saved a 64 MB entry (379 MB/s) and restored it in a fresh workspace with a matching tree hash. Before: no results URL was written and the upstream runner ignores one"
+    },
+    {
+      "name": "BuildKit RUN step rebuilt on the second job with a sticky disk",
+      "unit": "steps",
+      "before": 1,
+      "after": 0,
+      "n": 2,
+      "where": "dev",
+      "source": "rig3585, block volume at /mnt/sticky, two VMs in turn: job 2's setup-buildx-style builder reported the RUN step CACHED and pulled moby/buildkit in 0.8 s against 11.7 s in job 1; .clean-stop written by both"
+    },
+    {
+      "name": "Runners HTTP routes (org, operator and public)",
+      "unit": "routes",
+      "before": 27,
+      "after": 45,
+      "n": 1,
+      "where": "local",
+      "source": "grep -cE \"^\\s+\\.(get|post|put|patch|delete)\\('\" over apps/api/src/api/runners.ts and adminRunners.ts at origin/main (21 + 6) and at this commit (31 + 12), plus the two public routes in server.ts (POST /v1/runners/tests/upload, GET /v1/runners/readyz)"
+    },
+    {
+      "name": "alert-cron probes that read runner tables",
+      "unit": "probes",
+      "before": 5,
+      "after": 6,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/scripts/alert-cron.ts gather(): runnerQueueStuck, runnerQueueDetail, runnerSpawnFailed, runnerVmsLeaked, runnerWebhookSilentSec at origin/main; runnerQueueP90Sec added (CHECK_KEYS in alert-cron.test.ts)"
+    },
+    {
+      "name": "test results stored from six uploads of four report formats on the local control plane",
+      "unit": "results",
+      "after": 24,
+      "n": 1,
+      "where": "local",
+      "source": "bash scratchpad rig/tro-e2e.sh against PORT=3471 (scratch Postgres pt_tro_rig, GitHub faked in-process): GET /v1/runners/tests/summary kpis.results after JUnit (pytest, Surefire), gzipped go test -json and TAP uploads; flaky 3, one duplicate upload stored once"
+    },
+    {
+      "name": "test cases without a repository id after repo-id-fill and repo-id-backfill",
+      "unit": "cases",
+      "before": 19,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "same rig: SELECT count(*) FILTER (WHERE repo_id IS NULL) FROM runner_test_cases before and after POST /internal/admin/runners/maintenance/repo-id-fill and /repo-id-backfill (48 history rows filled; acme-rig/legacy renamed to the name GitHub's redirect gave)"
+    },
+    {
+      "name": "giga runner checks passing against the local control plane",
+      "unit": "checks",
+      "after": 16,
+      "n": 1,
+      "where": "local",
+      "source": "GIGA_TARGETS=tro-targets.json (localhost:3471) python3 -I verify/giga/giga.py run --target tro --match runners.,admin.runners_: 16 pass, 0 fail, 0 skip (4 of them new: runners.tests_api, runners.migrate, runners.status_readyz, admin.runners_ops)"
+    },
+    {
+      "name": "runner jobs still queued past GitHub's 24 h limit 90 s after a control plane starts (one job queued 25 h back)",
+      "unit": "jobs",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "one runner_jobs row (org_evghost, job 88001, queued, created 25 h back) on a scratch Postgres 16 (:55731); a control plane built from 1c92c1879 on :3278, then one built from 9d15d84f7 on :3277, each alone against that database for 90 s; then python3 -I run_check.py verify/giga http://localhost:PORT runners.no_ghost_queued_jobs token.txt (an org API key): before FAIL [88001] still queued, after PASS with the row completed/cancelled and the log line 'ghost job 88001 of acme/ghost (run 88001) closed: queue limit'"
+    },
+    {
+      "name": "hardening integration tests failing with one fix undone at a time (4 fixes reverted in turn)",
+      "unit": "failing tests",
+      "before": 9,
+      "after": 0,
+      "n": 22,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55731/pt_rch bun test src/runners/controllerHardening.int.test.ts with each fix reverted in turn by sed: 2, 3, 1 and 3 failures; restored: 22/22"
+    },
+    {
+      "name": "runner VMs whose run-job.sh stdin carries a test upload token, for an org that collects, after one controller pass",
+      "unit": "VMs",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/runners/controller.int.test.ts 'a VM gets a test upload token after its JIT config when the org collects; none when it does not', run with the merge commit's controller.ts and image.ts (560fd9850, before the wiring) and with the wired ones, scratch Postgres platinum_test_rjumbo"
+    },
+    {
+      "name": "Analytics tabs shown for an org with 9 recorded test results, collection on",
+      "unit": "tabs",
+      "before": 2,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "headless Chrome (playwright-core, channel chrome) on localhost:3472/dashboard#runners against a CP on localhost:3471 and scratch Postgres platinum_cp_rjumbo seeded with 40 runs and 2 JUnit uploads: Performance, Usage, Tests; with collect off: Performance, Usage"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/runnersHistory.int.test.ts: a job still queued has no queue time yet, even with the started_at GitHub sends on queued",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_rnport_scratch bun test ./src/api/runnersHistory.int.test.ts: 10/10",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's history.ts and queue filter: 8 pass, 2 fail; the overview answered queue_p50_ms 0 for a queued-only org (want null), and the overview median over all jobs read 60000 instead of 120000 (a cancelled-before-pickup job counted as a 1 min wait)"
+    },
+    {
+      "id": "apps/api/src/api/runnersHistory.int.test.ts: rightsize judges a job on its VM's samples and suggests a smaller machine; one job's series reads back",
+      "kind": "integration",
+      "command": "same run: 10/10",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/runnersHistory.int.test.ts: usage for a calendar month: a bucket per day, by workflow too, and no future month",
+      "kind": "integration",
+      "command": "same run: 10/10",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/runnersAbuse.int.test.ts: the guard's heartbeat samples become the job's resource series, once each",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_rnport_scratch bun test ./src/api/runnersAbuse.int.test.ts: 6/6",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/runners-format.test.ts: chart buckets, the rail footer, hidden tabs and months",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/runners-format.test.ts: 6/6",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.dashboard_reads",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=<local targets.json> python3 -I verify/giga/giga.py run --target local --check runners.dashboard_reads (control plane on localhost:3471, the seeded org's API key)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "dashboard Runners rail and every page, walked in headless Chrome",
+      "kind": "visual",
+      "command": "node check.mjs (playwright-core, Chrome headless, 1440x1000), dark and light: every rail item and tab rendered with data, the run drawer and its Resources button, the footer \"4 jobs running · 3 queued\"; a day-one org showed Get started 0/4, then Run history after its first job",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.image_wiring",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=rig-targets.json python3 verify/giga/giga.py run --target rig --check runners.image_wiring,runners.image_boots: 2 pass (runner_flavor falcondev, runner_image_wiring true)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the runner template on main has no runnerFlavor in image.json and no buildx shim: the check reports runner_image_wiring false"
+    },
+    {
+      "id": "apps/api/src/runners/images/run-job.test.ts",
+      "kind": "shell",
+      "command": "cd apps/api && bun test ./src/runners/images/run-job.test.ts: 13/13",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main's run-job.sh passes the JIT config in argv and never writes a results URL"
+    },
+    {
+      "id": "apps/api/src/runners/images/run-job.sticky.test.ts",
+      "kind": "shell",
+      "command": "cd apps/api && bun test ./src/runners/images/run-job.sticky.test.ts: 31/31",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run-job.sticky.sh does not exist on main: nothing puts Docker on /mnt/sticky"
+    },
+    {
+      "id": "apps/api/src/runners/images/{run-job.archive,docker-buildx-shim,bundle,recipe}.test.ts",
+      "kind": "unit",
+      "command": "bun test each file on its own: 10/10, 10/10, 6/6, 4/4",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the scripts, the bundle and the runner choice do not exist on main"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.tests_api",
+      "kind": "giga",
+      "command": "python3 -I verify/giga/giga.py run --target tro --match runners.tests_api (local control plane on :3471, scratch Postgres)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "/v1/runners/tests/summary does not exist on main: the summary read is a 404"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.migrate",
+      "kind": "giga",
+      "command": "python3 -I verify/giga/giga.py run --target tro --match runners.migrate",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "POST /v1/runners/migrate does not exist on main: 404"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.status_readyz",
+      "kind": "giga",
+      "command": "python3 -I verify/giga/giga.py run --target tro --match runners.status_readyz",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "GET /v1/runners/status and /v1/runners/readyz do not exist on main"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::admin.runners_ops",
+      "kind": "giga",
+      "command": "python3 -I verify/giga/giga.py run --target tro --match admin.runners_ops (admin token from the target's admin_key_file)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "GET /internal/admin/runners/ops.json does not exist on main"
+    },
+    {
+      "id": "apps/api/src/runners/tests/tests.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://127.0.0.1:5432/pt_tro_port (a scratch database) bun test ./src/runners/tests/tests.int.test.ts: 17/17 (tokens, ingest, flaky decay, routes, tenancy, retention, VM hook and uploader)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "runners/tests does not exist on main: the file does not load"
+    },
+    {
+      "id": "apps/api/src/api/runnersWebhook.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 13/13, each file in its own process",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with webhooks.ts enabledRepo's name fallback reverted to match a row holding another repository's id, the new id-first test fails (12 pass, 1 fail): the job is recorded under the wrong repository"
+    },
+    {
+      "id": "apps/api/src/runners/repoIds.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 7/7 (id fill with a redirect, backfill rules, rename merges test history, run backfill, stale runs)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "repoIdFill.ts, repoIdBackfill.ts and runs.ts do not exist on main"
+    },
+    {
+      "id": "apps/api/src/runners/abuseResponse.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 10/10 (restricted org stopped and suspended, paying org flagged, pool egress, suspended org's VMs, spawn rate, notices through the mailer faked at fetch)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main a mining flag on a free-tier org leaves its VM busy and the org unsuspended"
+    },
+    {
+      "id": "apps/api/src/runners/ops/ops.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 7/7 (exposition format, runner series, readiness, incidents degrade status, admin only, maintenance)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "runners/ops does not exist on main"
+    },
+    {
+      "id": "apps/api/scripts/runners-import.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 3/3 (repository settings imported from org_settings and sticky_repos)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main every imported repository has sticky_disk false and debug_hold_minutes 0"
+    },
+    {
+      "id": "apps/api/src/runners/migrate.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/runners/migrate.test.ts: 13/13 (plan, one branch and pull request, reuse, permissions) against an in-memory repository",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "runners/migrateRepo.ts does not exist on main"
+    },
+    {
+      "id": "apps/api/src/runners/controllerHardening.int.test.ts: ghost queued jobs (run completed; past 24 h without reading the run)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55731/pt_rch bun test src/runners/controllerHardening.int.test.ts (Postgres 16, bun 1.3.14; GitHub, the sandbox API and the volume layer faked): 22/22",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the poll's close made a no-op: 20 pass, 2 fail (the run-completed ghost and the 24 h ghost stay queued)"
+    },
+    {
+      "id": "apps/api/src/runners/controllerHardening.int.test.ts: a busy VM whose completion never arrived is reaped once its runner process exits; completion grace",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55731/pt_rch bun test src/runners/controllerHardening.int.test.ts: 22/22",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the old watch (only busy VMs with no known job): 19 pass, 3 fail (the busy VM with an in-progress job stays busy after run-job.sh exited)"
+    },
+    {
+      "id": "apps/api/src/runners/controllerHardening.int.test.ts: a create refused for want of room is paced, not failed",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55731/pt_rch bun test src/runners/controllerHardening.int.test.ts: 22/22",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with 503/429 not paced: 21 pass, 1 fail (two spawn failure rows and a cooldown)"
+    },
+    {
+      "id": "apps/api/src/runners/controllerHardening.int.test.ts: runner group, installation login, follower wakes",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55731/pt_rch bun test src/runners/controllerHardening.int.test.ts: 22/22",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the stored owner, group id 1 and no follower look: 19 pass, 3 fail"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.no_ghost_queued_jobs",
+      "kind": "giga",
+      "command": "python3 -I run_check.py verify/giga http://localhost:3277 runners.no_ghost_queued_jobs token.txt (an org API key), 90 s after the control plane started; local unit test python3 -m unittest test_runners_ghosts: 4/4",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane built from 1c92c1879, same database and job: 1 runner job(s) still queued past GitHub's 24 h limit: [88001]"
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts, sticky.int.test.ts, vm.test.ts, api/runnersWebhook.int.test.ts and the other runner and config test files",
+      "kind": "integration",
+      "command": "cd apps/api && bun test per file, one file per process: controller.int 16/16, sticky.int 11/11, vm 5/5, runnersWebhook.int 11/11, runners.int 6/6, runnersHistory.int 7/7, runnersAbuse.int 6/6, runnersLogs.int 5/5, adminRunners.int 5/5, cacheBinding.int 10/10, billing.int 3/3, config.validate 31/31",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: a VM gets a test upload token after its JIT config when the org collects; none when it does not",
+      "kind": "integration",
+      "command": "cd apps/api && echo src/runners/controller.int.test.ts | TEST_DATABASE_TEMPLATE_URL=postgres://localhost:5432/platinum_test_rjumbo TEST_SLOT_DATABASE_URL=postgres://localhost:5432/platinum_test_rjumbo_w{slot} bash scripts/test-files.sh /tmp/run 1: 20/20",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with controller.ts and image.ts from 560fd9850: 16 pass, 4 fail; stdin held only the JIT config, the restricted org started 5 VMs past a limit of 3, a suspended org got a VM, and the create body had no network deny list"
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: the spawn rate limit of a restricted org caps the VMs a pass starts; the rest wait, unrecorded",
+      "kind": "integration",
+      "command": "same run: 20/20",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "5 VMs started with runners.spawns_per_min_restricted at 3"
+    },
+    {
+      "id": "apps/api/src/runners/images/run-job.test.ts: agent settings after the JIT config go to /opt/platinum/agent.env (only the known keys), never to the runner or argv",
+      "kind": "shell",
+      "command": "cd apps/api && bun test src/runners/images/run-job.test.ts: 15/15",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/runners/images/run-job.sticky.test.ts: the marker the script writes is the one the controller promotes on",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/runners/images/run-job.sticky.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/runners/repoIdentity.int.test.ts: a renamed repository keeps its disk and its opt-in; the disk, its copies and flags take the new name and the id",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/repoIdentity.int.test.ts: 8/8",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's sticky.ts, service.ts, insights.ts, jobs.ts and webhooks.ts (schema, backfill and fill from this change so the file loads): 2 pass, 6 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/repoIdentity.int.test.ts: a new repository at a deleted one's name gets its own row and an empty disk; the old row, disk and history are parked",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/repoIdentity.int.test.ts: 8/8",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's sticky.ts, service.ts, insights.ts, jobs.ts and webhooks.ts (schema, backfill and fill from this change so the file loads): 2 pass, 6 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/repoIdentity.int.test.ts: a disk from before ids is claimed only if made after the repository's row; a repository without an id never mounts one recorded for an id",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/repoIdentity.int.test.ts: 8/8",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's sticky.ts, service.ts, insights.ts, jobs.ts and webhooks.ts (schema, backfill and fill from this change so the file loads): 2 pass, 6 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/repoIdentity.int.test.ts: a repository renamed while this side was not told: its row at the name another repository now has is parked, then renamed by id",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/repoIdentity.int.test.ts: 8/8",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's sticky.ts, service.ts, insights.ts, jobs.ts and webhooks.ts (schema, backfill and fill from this change so the file loads): 2 pass, 6 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/repoIdentity.int.test.ts: usage by repository is one line per repository under its current name; a repository that had the name before is its own line",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/repoIdentity.int.test.ts: 8/8",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's sticky.ts, service.ts, insights.ts, jobs.ts and webhooks.ts (schema, backfill and fill from this change so the file loads): 2 pass, 6 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: a job recorded under a name its repository no longer has is served by the repository's row, by id: one VM, under the current name",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/controller.int.test.ts: 24/24",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 20 pass, 4 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: an idle VM recorded under an old name keeps its repository by id: not reaped as \"repository disabled\"",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/controller.int.test.ts: 24/24",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 20 pass, 4 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: a job of another repository that had the name (another id) is not the new holder's demand",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/controller.int.test.ts: 24/24",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 20 pass, 4 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/api/runnersLogs.int.test.ts: a job recorded under a name its repository no longer has is read by GitHub's repository id, with its repository's installation",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/api/runnersLogs.int.test.ts: 6/6",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 5 pass, 1 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/abuseResponse.int.test.ts: a renamed repository's run is cancelled through its row by GitHub's id, and a flag records the id",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/abuseResponse.int.test.ts: 11/11",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 10 pass, 1 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/runners/cacheBinding.int.test.ts: the job's repository by GitHub's id: a job recorded under an old name keeps its cache; one of another repository that had the name gets no binding",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/cacheBinding.int.test.ts: 11/11",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 10 pass, 1 fail, this test among the failures"
+    },
+    {
+      "id": "apps/api/src/api/runnersWebhook.int.test.ts: jobs and runs record GitHub's repository id, from the row or the delivery; a row without one learns it unless another row has it",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/api/runnersWebhook.int.test.ts: 14/14",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the jumbo's versions of the 18 runner source files this change touches (migration applied): 13 pass, 1 fail, this test among the failures"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "ab3f717ae38acf23009cbb30b96dd5c955459297",
+      "result": "pass",
+      "detail": "api tsc 0; web typecheck 0, eslint 0 errors, web tests 523/523; runner test files one by one: runnersHistory.int 10/10, runnersAbuse.int 6/6, runners.int 6/6, runnersLogs.int 5/5, runnersWebhook.int 11/11, adminRunners.int 5/5, cacheBinding.int 10/10, sticky.int 10/10, detector 4/4, labels 5/5, stickyRules 4/4, runners-import.int 2/2, alert-cron.runners.int 10/10, ownership 9/9; giga runners.dashboard_reads pass",
+      "source": "cd apps/api && bunx tsc --noEmit -p . && bun test per file; cd apps/web && bun run typecheck && bun run lint && bun test test; giga.py run --target local --check runners.dashboard_reads"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "b788a4f3ce76fea35f02c45ec9cbc07e7ec550b4",
+      "result": "pass",
+      "detail": "template platinum-runner-2404-falcondev-2.338.0-22.23.3-302de5f7 built on rig3585 (jang); in a VM: run-job.sh exits 2 without stdin; the runner logged Env arg 'jitconfig' read from ACTIONS_RUNNER_INPUT_JITCONFIG; sysctls applied, BBR on the default route, /tmp bound to the root disk, archive steering steered 1 of 9 addresses, loopback-rcvbuf --check passed; 2 warm images loaded and wait-warm-images returned; a FUSE sticky volume broke every container (overlayfs), a block one worked",
+      "source": "rig3585 CP :3592, hosts allen-metal and jang; scratch driver calling /v1/sandboxes exec"
+    },
+    {
+      "kind": "ci",
+      "commit": "b788a4f3ce76fea35f02c45ec9cbc07e7ec550b4",
+      "result": "pass",
+      "detail": "apps/api tsc exit 0; runner image tests 74/74 in 6 files; apps/runner-cache 83/83; infra/ci 127/127; shellcheck clean on the 5 scripts",
+      "source": "cd apps/api && bunx tsc --noEmit -p . && bun test per file; cd apps/runner-cache && bun test; bun test infra/ci; shellcheck"
+    },
+    {
+      "kind": "giga",
+      "commit": "7c748147dc4a53c6d6034bda998cdb64debb61a9",
+      "detail": "16 runner giga checks pass against a local control plane of this commit with a seeded org, a linked installation and GitHub answered in-process (no request left the machine)",
+      "source": "GIGA_TARGETS=tro-targets.json (localhost:3471) python3 -I verify/giga/giga.py run --target tro --match runners.,admin.runners_: 16 pass, 0 fail, 0 error, 0 skip",
+      "result": "pass"
+    },
+    {
+      "kind": "ci",
+      "commit": "9d15d84f7d0ec0d19c7afdec1720af26d2b9795a",
+      "result": "pass",
+      "detail": "no migration; bunx tsc --noEmit -p . exit 0; every runner test file passes in its own process on a freshly migrated scratch database (201 drizzle migrations plus migrations/*.sql)",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55731/pt_rch bun src/db/migrate.ts && bunx tsc --noEmit -p . && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "2dba68c86b4c74fee86147212a4962dec4376609",
+      "result": "pass",
+      "detail": "repository ids: api tsc 0; per file on scratch Postgres migrated through 0204: repoIdentity.int 8/8, repoIds.int 7/7, controller.int 24/24, controllerHardening.int 22/22, sticky.int 11/11, cacheBinding.int 11/11, abuseResponse.int 11/11, runnersWebhook.int 14/14, runnersLogs.int 6/6, runners.int 6/6, runnersHistory.int 10/10, adminRunners.int 5/5, schemaDrift 5/5",
+      "source": "cd apps/api && bunx tsc --noEmit -p . && DATABASE_URL=postgres://localhost:5432/pt_repoid_scratch bun test ./src/runners/repoIdentity.int.test.ts (and each file above, one process each)"
+    },
+    {
+      "kind": "ci",
+      "commit": "eda0d056e50483e9591e2495f88fd8dfcd316c6d",
+      "result": "pass",
+      "detail": "migration 0204 fills on seeded rows: a live job, a sticky disk and an abuse flag took the id; a finished job was left for the leader; a job and a disk older than their name's row kept NULL. Its runner_repos unique index was skipped with a NOTICE while two rows shared an id, and built once they did not",
+      "source": "psql -f of the 0204 UPDATE statements and DO block on a seeded copy of the scratch database (pt_repoid_mig, dropped after)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "src/runners/billing.int.test.ts on the scratch database",
+      "why": "it fails 0/3 there on main's source too (the uptime sampler bills nothing in that database), so it says nothing about this change; CI runs it on its own database"
+    },
+    {
+      "what": "Rightsize against real runner VMs",
+      "why": "the samples were seeded; the guard's recording was exercised by runnersAbuse.int with heartbeat rows, not by a live host"
+    },
+    {
+      "what": "Tests and Cache tabs",
+      "why": "they stay hidden: the test-report backend lands in its own PR and the control plane has no runner-cache stats yet"
+    },
+    {
+      "what": "a real GitHub job's step receiving the custom results URL",
+      "why": "no GitHub App on the rig; the runner build carries CUSTOM_ACTIONS_RESULTS_URL (checked in Runner.Worker.dll) and the toolkit round trip used the URL run-job.sh wrote"
+    },
+    {
+      "what": "the template built from this exact commit",
+      "why": "the rig template (302de5f7) predates the FUSE guard in run-job.sticky.sh; the guard is covered by run-job.sticky.test.ts"
+    },
+    {
+      "what": "uploads from a real runner VM",
+      "why": "upload tokens are minted by the runner controller (PR 3436, not merged); the VM scripts were run against a live server in tests.int.test.ts with tokens minted directly"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "this branch is folded into a combined runners pull request whose gate run covers it"
+    },
+    {
+      "what": "the safety poll, the runner group and the rename path against real GitHub with a real runner App",
+      "why": "no runner App is configured on any test target; GitHub is faked at fetch in the integration tests"
+    },
+    {
+      "what": "sticky-disk promotion gated on /mnt/sticky/.clean-stop with a real runner image",
+      "why": "the in-VM scripts that write the marker land separately; until they do, no fork is promoted"
+    },
+    {
+      "what": "a runner job uploading its test reports from a real runner VM",
+      "why": "the new runner template is built by the runner-images workflow after merge; the upload path ran locally against the CP with a minted token and the scripts ran under run-job.test.ts and tests.int.test.ts"
+    },
+    {
+      "what": "egress samples fed to onEgressSample",
+      "why": "no host or guest component reports per-VM connections to the control plane yet; pool addresses are denied at create through deny_out instead"
+    },
+    {
+      "what": "a real GitHub rename, transfer or deleted-and-recreated repository on a live installation",
+      "why": "GitHub is faked in every test; the /repositories/{id} endpoints were not called against GitHub from this change"
+    },
+    {
+      "what": "0204 and the leader backfill on a production-sized runner_jobs",
+      "why": "run on scratch data only; the migration fills live rows only and leaves finished history to 500-row batches"
+    }
+  ],
+  "rollback": "git revert of the squash. Migrations 0202 and 0203 only add tables the reverted code never reads, so they stay. Runners keep booting the current template until the new one is built.",
+  "links": [
+    "apps/web/app/dashboard/RunnersTab.tsx",
+    "docs/internal/runner-cache.md"
+  ]
+}
