@@ -1045,5 +1045,90 @@ class Off(unittest.TestCase):
             self.assertEqual(len(passes), runs, (value, event))
 
 
+class StaleGate(unittest.TestCase):
+    """2026-11-23 #3720: the pass that posted the bench success at 18:08 died (RemoteDisconnected) before it reran
+    the gate; the gate had run at 18:03 while the head was queued, and every later pass left it "settled"."""
+    POSTED = dt.datetime(2026, 11, 23, 18, 8, 25, tzinfo=dt.timezone.utc)
+
+    @staticmethod
+    def gate(conclusion="failure", completed_at="2026-11-23T18:03:17Z", status="completed"):
+        return {"id": 9, "name": "gate", "status": status, "conclusion": conclusion, "completed_at": completed_at}
+
+    def test_only_a_gate_that_failed_before_the_success_was_posted_is_stale(self):
+        self.assertTrue(pdc.stale_gate(self.gate(), self.POSTED))
+        self.assertTrue(pdc.stale_gate(self.gate(), "2026-11-23T18:08:25Z"))             # ISO is read too
+        self.assertFalse(pdc.stale_gate(self.gate(completed_at="2026-11-23T18:35:03Z"), self.POSTED))  # after: real
+        self.assertFalse(pdc.stale_gate(self.gate("success"), self.POSTED))
+        self.assertFalse(pdc.stale_gate(self.gate(status="in_progress", conclusion=None), self.POSTED))
+        self.assertFalse(pdc.stale_gate(self.gate(completed_at=None), self.POSTED))
+        self.assertFalse(pdc.stale_gate(self.gate(), None))
+
+    def client(self, runs, gate):
+        calls = []
+        g = pdc.GitHub.__new__(pdc.GitHub)
+        g.repo = REPO
+        def call(method, path, body=None):
+            calls.append((method, path))
+            if "/runs?head_sha=" in path:
+                return 200, {"workflow_runs": runs}
+            if path.endswith("/jobs?per_page=100"):
+                return 200, {"jobs": [gate]}
+            return 201, None
+        g.call = call
+        return g, calls
+
+    DONE = [{"id": 2, "status": "completed", "conclusion": "failure"},
+            {"id": 1, "status": "completed", "conclusion": "cancelled"}]
+
+    def test_a_stale_gate_of_the_live_run_is_rerun_once(self):
+        g, calls = self.client(self.DONE, self.gate())
+        self.assertEqual(g.rerun_stale_gate(SHA, self.POSTED), "stale gate rerun")
+        self.assertIn(("GET", f"/repos/{REPO}/actions/runs/2/jobs?per_page=100"), calls)    # the live run, not 1
+        self.assertEqual(calls[-1], ("POST", f"/repos/{REPO}/actions/jobs/9/rerun"))
+
+    def test_a_gate_that_failed_after_the_success_is_left_alone(self):
+        g, calls = self.client(self.DONE, self.gate(completed_at="2026-11-23T18:35:03Z"))
+        self.assertIsNone(g.rerun_stale_gate(SHA, self.POSTED))
+        self.assertNotIn("POST", [m for m, _ in calls])
+
+    def test_nothing_is_rerun_while_a_run_of_the_head_is_going(self):
+        g, calls = self.client([{"id": 2, "status": "in_progress", "conclusion": None}], self.gate())
+        self.assertIsNone(g.rerun_stale_gate(SHA, self.POSTED))
+        self.assertEqual([m for m, _ in calls], ["GET"])                                  # no jobs read, no rerun
+
+    def test_the_status_read_remembers_when_it_was_posted(self):
+        g = pdc.GitHub.__new__(pdc.GitHub)
+        g.repo = REPO
+        g.call = lambda m, path, body=None: (200, {"statuses": [
+            {"context": pdc.CONTEXT, "state": "success", "updated_at": "2026-11-23T18:08:25Z"},
+            {"context": "preprod-gate", "state": "pending", "updated_at": "2026-11-23T18:09:00Z"}]})
+        self.assertEqual(g.dynamic_state(SHA), "success")
+        self.assertEqual(g.posted_at[SHA], "2026-11-23T18:08:25Z")
+
+    class Recording(FakeGitHub):
+        def __init__(self, state, posted_at):
+            super().__init__(state)
+            self.posted_at, self.stale_checks = {SHA: posted_at}, []
+
+        def rerun_stale_gate(self, sha, at):
+            self.stale_checks.append((sha, at))
+            return "stale gate rerun"
+
+    def test_a_recently_settled_success_checks_its_gate(self):
+        now = self.POSTED + dt.timedelta(minutes=25)
+        g, lines = self.Recording("success", "2026-11-23T18:08:25Z"), []
+        self.assertEqual(pdc.handle(pr(), g, FakeBench(None), now, log=lines.append), "settled")
+        self.assertEqual(g.stale_checks, [(SHA, self.POSTED)])
+        self.assertTrue(lines[-1].endswith("; stale gate rerun"), lines[-1])
+        self.assertEqual((g.posted, g.reruns), ([], 0))                                   # nothing posted again
+
+    def test_an_old_success_or_a_failure_is_not_checked(self):
+        old = self.Recording("success", "2026-11-23T18:08:25Z")
+        pdc.handle(pr(), old, FakeBench(None), self.POSTED + dt.timedelta(minutes=pdc.STALE_GATE_WINDOW_MIN + 1), log=lambda *_: None)
+        failed = self.Recording("failure", "2026-11-23T18:08:25Z")
+        pdc.handle(pr(), failed, FakeBench(None), self.POSTED + dt.timedelta(minutes=5), log=lambda *_: None)
+        self.assertEqual((old.stale_checks, failed.stale_checks), ([], []))
+
+
 if __name__ == "__main__":
     unittest.main()

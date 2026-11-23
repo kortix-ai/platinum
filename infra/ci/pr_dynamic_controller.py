@@ -164,6 +164,24 @@ def gate_run(runs):
     return max(done, key=lambda r: r.get("id", 0)), None
 
 
+# A head whose success was posted this recently is checked for a stale gate on each pass (two reads per head);
+# older ones are left alone, so a pass costs nothing extra for the PRs that settled long ago.
+STALE_GATE_WINDOW_MIN = 45
+
+
+def stale_gate(job, posted_at):
+    """The gate job failed before the head's success was posted, so it read the head as not yet passed.
+    Posting the verdict and rerunning the gate are two calls in one pass ("post"); when the rerun never happens,
+    every later pass finds the status final and leaves the head "settled" for ever, its gate red after a bench
+    pass. 2026-11-23 #3720: the pass that posted success at 18:08 died on RemoteDisconnected before the rerun;
+    the PR sat green on the bench, red on its gate, unmergeable, 25 min and counting. One rerun per posted
+    status: the rerun completes after posted_at, and a failure it reads then is a real one."""
+    if job.get("status") != "completed" or job.get("conclusion") != "failure":
+        return False
+    done, at = parse_at(job.get("completed_at")), (posted_at if isinstance(posted_at, dt.datetime) else parse_at(posted_at))
+    return done is not None and at is not None and done < at
+
+
 # ------------------------------------------------------------------ GitHub and bench I/O
 class GitHub:
     def __init__(self, repo, token):
@@ -211,6 +229,8 @@ class GitHub:
         if st != 200:
             raise RuntimeError(f"cannot read statuses of {sha[:12]} (HTTP {st})")
         mine = [x for x in s.get("statuses", []) if x.get("context") == context]
+        if mine and context == CONTEXT:  # when it was posted, for rerun_stale_gate (no extra call)
+            self.__dict__.setdefault("posted_at", {})[sha] = mine[0].get("updated_at") or mine[0].get("created_at")
         return mine[0]["state"] if mine else None  # newest first
 
     def deploy_ok(self, sha, branch):
@@ -280,6 +300,22 @@ class GitHub:
         st, _ = self.call("POST", f"/repos/{self.repo}/actions/workflows/{workflow}/dispatches",
                           {"ref": ref, "inputs": inputs})
         return st in (200, 204)
+
+    def rerun_stale_gate(self, sha, posted_at):
+        """Rerun the head's gate when it concluded failure BEFORE the success it must read was posted (see
+        stale_gate). None when there is nothing to do, else what was done."""
+        st, runs = self.call("GET", f"/repos/{self.repo}/actions/workflows/tests.yml/runs?head_sha={sha}&per_page=20")
+        if st != 200 or not runs or not runs.get("workflow_runs"):
+            return None
+        run, _ = gate_run(runs["workflow_runs"])
+        if run is None:
+            return None
+        st, jobs = self.call("GET", f"/repos/{self.repo}/actions/runs/{run['id']}/jobs?per_page=100")
+        gate = [j for j in (jobs or {}).get("jobs", []) if j.get("name") == "gate"] if st == 200 else []
+        if not gate or not stale_gate(gate[0], posted_at):
+            return None
+        st, _ = self.call("POST", f"/repos/{self.repo}/actions/jobs/{gate[0]['id']}/rerun")
+        return "stale gate rerun" if st == 201 else f"stale gate rerun refused (HTTP {st})"
 
     def rerun_gate(self, sha):
         st, runs = self.call("GET", f"/repos/{self.repo}/actions/workflows/tests.yml/runs?head_sha={sha}&per_page=20")
@@ -782,7 +818,12 @@ def handle(pr, gh, bench, now, log=print, report=post_report, current=False, all
         bench.submit(n, sha, mode(pr) or "", prio=True)
         log(f"#{n} {sha[:12]}: queued; bench-priority marked on the bench")
     else:
-        log(f"#{n} {sha[:12]}: {action} (status {current}, bench {(status or {}).get('state')})")
+        note = None
+        if action == "settled" and current == "success" and hasattr(gh, "rerun_stale_gate"):
+            at = parse_at((getattr(gh, "posted_at", None) or {}).get(sha))
+            if at is not None and (now - at).total_seconds() <= STALE_GATE_WINDOW_MIN * 60:
+                note = gh.rerun_stale_gate(sha, at)
+        log(f"#{n} {sha[:12]}: {action} (status {current}, bench {(status or {}).get('state')})" + (f"; {note}" if note else ""))
     return action
 
 
