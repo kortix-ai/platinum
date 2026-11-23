@@ -33,7 +33,8 @@ WEB = {
 # The footer's Privacy link, with whatever attributes the site gives it. #3594 (5c7f48fda, 2026-11-21) added
 # class="hit-area-y-3 hit-area-x-2" to every footer link; the literal 'href="/privacy">Privacy</a>' then failed
 # web.cm_qr_link and web.contact_booking on every head on the lane (#3666, #3667, #3669, 13:37-13:50 UTC).
-PRIVACY_LINK = re.compile(r'<a\s[^>]*\bhref="/privacy"[^>]*>Privacy</a>')
+# #3725 (the shared site footer) names it "Privacy policy" on /contact; the /cm card page keeps "Privacy".
+PRIVACY_LINK = re.compile(r'<a\s[^>]*\bhref="/privacy"[^>]*>Privacy(?: [Pp]olicy)?</a>')
 
 
 def _has(marker, body: str) -> bool:
@@ -327,11 +328,14 @@ def _assert_page(ctx, origin: str):
 # /contact (apps/web/app/contact): the site's "Talk to us" page. Book a 20-min call is the owner's booking page tagged
 # utm_source=site + utm_content=contact (lib/cm-links.ts bookingUrl, built on the server), Email us is a plain
 # mailto, and the inquiry form still posts to /v1/contact. Owner, 2026-11-13: "better contact page ... add cal link".
+# The form's email field. Before #3725 it was a bare input with aria-label="Email"; #3725 gives it a visible label
+# ("Work email", components/ui Field). Both render one <input type="email">.
+EMAIL_INPUT = re.compile(r'<input\s[^>]*\btype="email"')
 CONTACT_MUST = (
     "Talk to us.",
     "Book a 20-min call",
     'href="mailto:hello@platinum.dev?subject=Platinum"',
-    'aria-label="Email"',            # the inquiry form is still there (contact-form.tsx)
+    EMAIL_INPUT,                     # the inquiry form is still there (contact-form.tsx)
     PRIVACY_LINK,
     "<title>Contact",                # layout.tsx appends the site suffix ("Contact — Platinum")
 )
