@@ -97,6 +97,14 @@ def s3_roundtrip(ctx):
                 bad.append(f"ListObjectsV2 delimiter -> {code} {body[:200]!r}")
             if s3("PUT", f"/{v}/copy.bin", headers={"x-amz-copy-source": f"/{v}/docs/a.bin"})[0] != 200 or s3("GET", f"/{v}/copy.bin")[1] != data:
                 bad.append("CopyObject did not copy the bytes")
+            # Never versioned: versionId=null is the current object, any other id is refused.
+            if s3("GET", f"/{v}/docs/a.bin?versionId=null")[1] != data:
+                bad.append("GetObject versionId=null did not read the current object")
+            for m, p, hd in (("GET", f"/{v}/docs/a.bin?versionId=old", None), ("DELETE", f"/{v}/docs/a.bin?versionId=old", None),
+                             ("PUT", f"/{v}/copy2.bin", {"x-amz-copy-source": f"/{v}/docs/a.bin?versionId=old"})):
+                code, body, _ = s3(m, p, headers=hd)
+                if code != 400 or _code(body) != "InvalidArgument":
+                    bad.append(f"{m} with versionId=old -> {code} {_code(body)}, want 400 InvalidArgument")
             part1, part2 = os.urandom(MIB * 5), os.urandom(12345)
             code, body, _ = s3("POST", f"/{v}/big.bin?uploads")
             m = re.search(rb"<UploadId>([^<]+)</UploadId>", body)

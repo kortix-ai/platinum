@@ -1,0 +1,51 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-s3-version-id",
+  "pr": 3727,
+  "commit": "5e1079510d8eed88324156616a44288a36b2a4a6",
+  "claim": "Volume S3 API: a versionId other than null now answers 400 InvalidArgument on GET, HEAD, DELETE and copy, instead of 200 with the current file's bytes.",
+  "metrics": [
+    {
+      "name": "HTTP status of a signed GET /bucket/key?versionId=old on a volume bucket",
+      "unit": "status",
+      "before": 200,
+      "after": 400,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/volumeS3.int.test.ts against a scratch migrated Postgres 16; before = the parent's volumeS3.ts"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumeS3.int.test.ts: an API key's S3 credential drives its org's shared volume: write, read, list, copy, delete",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/volumeS3.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the parent's volumeS3.ts the test fails at line 117: GET with versionId=old answers 200 with the current bytes, not 400 InvalidArgument"
+    },
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.object_roundtrip",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.s3.object_roundtrip (run by the PR bench lane, Benchmaxxer / dynamic, on this head)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "5e1079510d8eed88324156616a44288a36b2a4a6",
+      "result": "pass",
+      "detail": "volumeS3.int.test.ts 2 pass 0 fail against a scratch migrated Postgres 16 with a real sharedfs metad; versionId=null still reads the current file",
+      "source": "cd apps/api && bun test src/api/volumeS3.int.test.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on the PR head",
+      "why": "the PR bench lane (Benchmaxxer / dynamic) gates it; the release gate runs on the merge commit"
+    }
+  ],
+  "rollback": "git revert of the PR; no schema or config change"
+}
