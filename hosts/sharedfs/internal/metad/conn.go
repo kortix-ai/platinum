@@ -384,6 +384,13 @@ func (c *conn) reader() {
 				log.Printf("metad conn %s mux req without session", c.hello.ClientID)
 				return
 			}
+			if errno, why := c.refuseSession(reqL.SCid); errno != 0 { // access.go
+				c.mu.Lock()
+				c.resps = append(c.resps, &wire2.RespL{Resp: wire2.Resp{ID: upID, Errno: errno, Detail: why}})
+				c.mu.Unlock()
+				c.wake()
+				continue
+			}
 			cid, ep = reqL.SCid, reqL.SEp
 			sess = cid + "\x00" + ep
 			req.ID = reqL.SOid // the guest's id is the idempotency key

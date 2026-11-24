@@ -263,6 +263,24 @@ func (c *conn) refuseForkOp(op, name2 string) (int, string) {
 	return wire2.EACCES, "the session's credential covers only the fork between its two volumes"
 }
 
+// refuseSession: the errno a mux (hostd) connection gets for a request it
+// sends as guest session scid (0 = run it). A hostd carries the clients of
+// its own host: with a credential, the session's client id must be of the
+// credential's host, as a hello's must (verify), or one host could act as
+// another host's client: release or break its leases, renew them, unlock
+// its locks. Without a credential nothing is scoped (any client id may say
+// hello directly).
+func (c *conn) refuseSession(scid string) (int, string) {
+	c.acc.mu.Lock()
+	has, host := c.acc.has, c.acc.cl.Host
+	c.acc.mu.Unlock()
+	if has && !access.HostOf(scid, host) {
+		c.srv.stats.access.refused.Add(1)
+		return wire2.EACCES, "the session's credential is for another host"
+	}
+	return 0, ""
+}
+
 // readOnlyOp: an op a read-only scope may send.
 func readOnlyOp(op string) bool {
 	switch op {

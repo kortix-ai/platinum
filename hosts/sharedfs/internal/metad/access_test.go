@@ -549,3 +549,43 @@ func TestStatsAndKeymapOfOtherHosts(t *testing.T) {
 		t.Fatalf("/keymap from another host: %d, want 403", st)
 	}
 }
+
+// A mux (hostd) connection names, per request, the guest session it acts
+// for (ReqL.SCid). That id was taken as is: a host with a credential for
+// the volume could act as another host's client, and read-only scope still
+// allows unlease, renew and unlock, so it could release that host's lease
+// from under it. A session's client id must now be of the connection's
+// credential host, as a hello's must.
+func TestMuxSessionCidBoundToCredentialHost(t *testing.T) {
+	e := accessEnv(t, true)
+	h2 := e.dialCred("va", "h2/va", testKeys.Mint("h2", "va", access.RW, time.Hour))
+	dir := h2.ok(mkdir(root, "d")).Inode.Ino
+	gen := h2.mustLease(dir)
+	mux := dialHello(t, mustDial(t, e.ops), wire2.Hello{Volume: "va", ClientID: "h1/hostd/va/0", Epoch: "m1", Mux: true,
+		Cred: testKeys.Mint("h1", "va", access.RO, time.Hour)})
+	as := func(scid string, r wire2.ReqL) *wire2.RespL {
+		r.SCid, r.SEp, r.SOid = scid, "e1", mux.id.Load()+1000
+		return mux.doL(r)
+	}
+	for _, r := range []wire2.ReqL{
+		{Req: wire2.Req{Op: wire2.OUnlease, Ino: dir}, Gen: gen},
+		{Req: wire2.Req{Op: wire2.ORenew}},
+		{Req: wire2.Req{Op: wire2.OUnlock, Ino: dir}, LockKind: wire2.LockFlock, LockOwner: 1},
+		{Req: wire2.Req{Op: wire2.OLookup, Parent: root, Name: "d"}},
+	} {
+		if got := as("h2/va", r); got.Errno != wire2.EACCES {
+			t.Fatalf("%s as another host's client: errno %d (%s), want EACCES", r.Op, got.Errno, got.Detail)
+		}
+	}
+	// the lease is still h2's: its batch under it commits
+	if r := h2.batch(dir, gen, wire2.Req{Op: wire2.OMkdir, Parent: dir, Name: "still-mine", ID: 1}); r.Errno != 0 {
+		t.Fatalf("h2's batch after the refused unlease: errno %d %s", r.Errno, r.Detail)
+	}
+	// its own host's sessions run, as hostd sends them
+	if r := as("h1/va", wire2.ReqL{Req: wire2.Req{Op: wire2.OLookup, Parent: root, Name: "d"}}); r.Errno != 0 || r.Inode == nil || r.Inode.Ino != dir {
+		t.Fatalf("own host's session: errno %d %s", r.Errno, r.Detail)
+	}
+	if r := as("h1", wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew}}); r.Errno != 0 {
+		t.Fatalf("the host id itself: errno %d %s", r.Errno, r.Detail)
+	}
+}
