@@ -1000,25 +1000,46 @@ function sourceStream(ctx: Ctx, bucket: string, path: string, st: Stat, range?: 
   };
 }
 
+/**
+ * A CopyObject whose bytes go through this server (another volume, or a
+ * shared volume, which has no copy of its own) is S3's own CopyObject: a
+ * source of at most 5 GiB (larger copies are multipart, UploadPartCopy by
+ * range, which every SDK does by itself), and one of the org's server-side
+ * copy slots while it runs. Before, one write token started an unbounded
+ * copy that kept running after its client left.
+ */
+export const COPY_OBJECT_MAX_BYTES = 5 * 1024 ** 3;
+
 async function copyObject(ctx: Ctx): Promise<Response> {
   const src = copySource(ctx);
   const dst = objectPath(ctx.key);
   if (dst.folder) throw new S3Err(400, 'InvalidRequest', 'a copy must name a file key, not a folder');
   const from = await objectAt(ctx, src.key, src.bucket);
   if (from.folder) throw new S3Err(400, 'InvalidRequest', 'a copy source must be a file key, not a folder');
+  const streamed = () => {
+    if (from.st.size > COPY_OBJECT_MAX_BYTES) {
+      throw new S3Err(400, 'InvalidRequest', `The specified copy source is larger than the maximum allowable size for a copy source: ${COPY_OBJECT_MAX_BYTES}; copy it with a multipart upload (UploadPartCopy by range)`);
+    }
+    const release = takePartSlot(ctx.auth.orgId, 'copy');
+    return writeWhole(ctx, ctx.bucket, dst.path, [{ open: sourceStream(ctx, src.bucket, from.path, from.st), size: from.st.size }], null).finally(release);
+  };
+  const sameVolume = src.bucket.toLowerCase() === ctx.bucket.toLowerCase();
+  // Refused before the answer starts: a too-large or over-slot copy is a plain error, not one inside a 200.
+  if (!sameVolume) {
+    const run = streamed();
+    return slowXml(ctx, run.then((version) => `<CopyObjectResult xmlns="${NS}">${el('LastModified', iso(Date.now()))}${el('ETag', quoted(version))}</CopyObjectResult>`));
+  }
   const work = (async () => {
     let version: string;
-    if (src.bucket.toLowerCase() === ctx.bucket.toLowerCase() && from.path === dst.path) {
+    if (from.path === dst.path) {
       version = from.st.version;   // onto itself: nothing to copy (no metadata here to replace)
-    } else if (src.bucket.toLowerCase() === ctx.bucket.toLowerCase()) {
+    } else {
       // The volume's own copy (a block volume shares the blocks); a shared
       // volume has none (422) and is streamed.
       const res = await api(ctx, 'POST', '/files/copy', {}, { json: { src: from.path, dst: dst.path, overwrite: true } });
       if (res.ok) version = (await statObject(ctx, dst.path)).version;
-      else if (res.status === 422) version = await writeWhole(ctx, ctx.bucket, dst.path, [{ open: sourceStream(ctx, src.bucket, from.path, from.st), size: from.st.size }], null);
+      else if (res.status === 422) version = await streamed();
       else throw await fromApi(res);
-    } else {
-      version = await writeWhole(ctx, ctx.bucket, dst.path, [{ open: sourceStream(ctx, src.bucket, from.path, from.st), size: from.st.size }], null);
     }
     return `<CopyObjectResult xmlns="${NS}">${el('LastModified', iso(Date.now()))}${el('ETag', quoted(version))}</CopyObjectResult>`;
   })();

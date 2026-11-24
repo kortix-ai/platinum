@@ -250,6 +250,28 @@ dbTest('DeleteObjects: a key still waiting for the budget at the deadline answer
   }
 }, 60_000);
 
+dbTest('a CopyObject from another volume holds one of the org\'s server-side copy slots: copies, gives it back, and is SlowDown when all are taken', async () => {
+  if (!hasGo) return;
+  const { org, s3 } = await orgWithKey();
+  const a = `s3cpa-${process.pid}`, b = `s3cpb-${process.pid}`;
+  for (const v of [a, b]) expect((await call(s3, 'PUT', `/${v}`)).status).toBe(200);
+  expect((await call(s3, 'PUT', `/${a}/src.txt`, { body: 'cross volume bytes' })).status).toBe(200);
+  const copy = () => call(s3, 'PUT', `/${b}/dst.txt`, { headers: { 'x-amz-copy-source': `/${a}/src.txt` } });
+  const ok = await copy();
+  expect(ok.status, await ok.clone().text()).toBe(200);
+  expect(await (await call(s3, 'GET', `/${b}/dst.txt`)).text()).toBe('cross volume bytes');
+  // Before: a cross-volume copy took no slot, so any number ran server-side at once.
+  const { takePartSlot } = await import('./volumeS3');
+  const held: Array<() => void> = [];
+  try {
+    for (let i = 0; i < 16; i++) held.push(takePartSlot(org, 'copy'));
+    const refused = await copy();
+    expect([refused.status, await code(refused)]).toEqual([503, 'SlowDown']);
+  } finally { for (const r of held) r(); }
+  // The successful copy gave its slot back: with the 16 released, one more runs.
+  expect((await copy()).status).toBe(200);
+}, 60_000);
+
 dbTest('UploadPartCopy draws an org write (a server-side copy); a body part stays exempt', async () => {
   if (!hasGo) return;
   const { s3 } = await orgWithKey();
