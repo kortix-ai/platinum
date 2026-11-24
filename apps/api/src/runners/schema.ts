@@ -183,7 +183,7 @@ export const runnerVms = pgTable('runner_vms', {
   state: index('runner_vms_org_repo_label_state_idx').on(t.orgId, t.repo, t.label, t.state),
 }));
 
-/** Webhook deliveries already handled (X-GitHub-Delivery), so a redelivery is acknowledged and dropped. */
+/** Webhook deliveries already handled (`sha256:` and the signed body's hash, else X-GitHub-Delivery), so a redelivery is acknowledged and dropped. */
 export const runnerWebhookDeliveries = pgTable('runner_webhook_deliveries', {
   id: text('id').primaryKey(),
   // Null until (or unless) the delivery resolves to an org.

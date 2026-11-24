@@ -26,10 +26,17 @@
 // refusal, not as a job: runners/abuse.ts); a delivery naming one of the
 // org's runners as the refused job's runner stops that VM.
 //
-// Deduplicated on X-GitHub-Delivery. The receipt is written in the same
-// transaction as the delivery's changes, so a redelivery of one that was
-// applied is dropped, and one that failed (rolled back, receipt and all) runs
-// again when redelivered. A delivery that changes nothing leaves no receipt.
+// GitHub signs the body, not the headers: X-GitHub-Event and X-GitHub-Delivery
+// are whatever the sender says. So a payload must be the event its header
+// names (PAYLOAD_OF: a repository.deleted body resent as installation.deleted
+// would unlink the installation), and a delivery is deduplicated on the
+// SHA-256 of its signed body (the HTTP route passes it; a caller that does
+// not, on X-GitHub-Delivery): GitHub's redelivery of a delivery is the same
+// body, and a captured body resent under a new delivery id is a duplicate
+// too. The receipt is written in the same transaction as the delivery's
+// changes, so a redelivery of one that was applied is dropped, and one that
+// failed (rolled back, receipt and all) runs again when redelivered. A
+// delivery that changes nothing leaves no receipt.
 
 import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import { runnersOn } from '../config';
@@ -48,7 +55,8 @@ import { ensureRun } from './runs';
 import { observeJobDelivery } from './ops/metrics';
 import { jobCompleted } from './tests/service';
 
-export type Delivery = { id: string | null; event: string; payload: any };
+/** bodySha256: the hex SHA-256 of the signed body, the receipt's key when given. */
+export type Delivery = { id: string | null; event: string; payload: any; bodySha256?: string | null };
 export type Outcome =
   | { ok: true; duplicate: true }
   | { ok: true; ignored: string }
@@ -57,11 +65,29 @@ export type Outcome =
 const ignored = (why: string): Outcome => ({ ok: true, ignored: why });
 const EVENTS = new Set(['workflow_job', 'workflow_run', 'installation', 'installation_repositories', 'repository', 'installation_target']);
 
+const isObj = (v: unknown): boolean => typeof v === 'object' && v !== null && !Array.isArray(v);
+/**
+ * Whether a payload is one of the event its (unsigned) header names, by what
+ * only that event's payload carries among the events this App gets.
+ */
+const PAYLOAD_OF: Record<string, (p: any) => boolean> = {
+  workflow_job: (p) => isObj(p.workflow_job) && !isObj(p.workflow_run),
+  workflow_run: (p) => isObj(p.workflow_run) && !isObj(p.workflow_job),
+  // Only installation events carry the whole installation, with its account
+  // (every other event's is { id, node_id }); installation_repositories' also
+  // lists the repositories added and removed.
+  installation: (p) => isObj(p.installation?.account) && !Array.isArray(p.repositories_added),
+  installation_repositories: (p) => Array.isArray(p.repositories_added) && Array.isArray(p.repositories_removed),
+  installation_target: (p) => isObj(p.account) && typeof p.target_type === 'string',
+  repository: (p) => isObj(p.repository) && !isObj(p.workflow_job) && !isObj(p.workflow_run),
+};
+
 /** Apply one verified delivery. Throws only on a database failure, with nothing applied. */
 export async function handleDelivery(d: Delivery): Promise<Outcome> {
   const p = d.payload;
   if (!EVENTS.has(d.event)) return ignored(d.event || 'no event');
   if (!p || typeof p !== 'object') return ignored('no payload');
+  if (!PAYLOAD_OF[d.event]!(p)) return ignored(`payload does not match the ${d.event} event`);
   const action: string | null = typeof p.action === 'string' ? p.action : null;
   const instId = p.installation?.id;
   if (typeof instId !== 'number') return ignored('no installation');
@@ -250,19 +276,20 @@ async function rememberRepoIds(tx: DbTx, repo: RepoRef, r: any): Promise<void> {
 const DUPLICATE = Symbol('duplicate');
 
 /**
- * Run `work` once per delivery id, in one transaction with its receipt. A
- * concurrent copy of the same delivery waits on the receipt's row and then
- * finds it taken. A request without a delivery id (GitHub always sends one)
- * is applied without a receipt.
+ * Run `work` once per delivery (its signed body's hash, else its delivery
+ * id), in one transaction with its receipt. A concurrent copy of the same
+ * delivery waits on the receipt's row and then finds it taken. A request
+ * with neither is applied without a receipt.
  */
 async function once<T>(
   d: Delivery, inst: LinkedInstallation, o: { action: string | null; jobId?: number },
   work: (tx: DbTx) => Promise<T>,
 ): Promise<T | typeof DUPLICATE> {
+  const key = d.bodySha256 ? `sha256:${d.bodySha256}` : d.id;
   return db.transaction(async (tx) => {
-    if (d.id) {
+    if (key) {
       const won = await tx.insert(runnerWebhookDeliveries).values({
-        id: d.id, orgId: inst.orgId, kind: d.event, jobId: o.jobId ?? null, action: o.action,
+        id: key, orgId: inst.orgId, kind: d.event, jobId: o.jobId ?? null, action: o.action,
       }).onConflictDoNothing({ target: runnerWebhookDeliveries.id }).returning({ id: runnerWebhookDeliveries.id });
       if (!won.length) return DUPLICATE;
     }
