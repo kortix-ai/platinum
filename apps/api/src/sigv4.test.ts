@@ -3,6 +3,7 @@
 // signature and every chunk signature verify, the bytes come out unframed, and
 // one altered byte fails the chunk it is in.
 import { expect, test } from 'bun:test';
+import { createHmac } from 'node:crypto';
 import { parseSigV4, signingKeyIfValid, verifiedBody, type SigV4Request } from './sigv4';
 
 const SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
@@ -95,4 +96,39 @@ test('an aws-chunked chunk over 16 MiB is refused before it is buffered', async 
   const framed = enc.encode(`${(16 * 1024 * 1024 + 1).toString(16)}\r\n`);
   const { req, p } = chunkedRequest(framed, 16 * 1024 * 1024 + 1, 1024);
   await expect(new Response(verifiedBody(req, p, Buffer.alloc(32)).body).arrayBuffer()).rejects.toMatchObject({ code: 'InvalidRequest', message: 'an aws-chunked chunk is too large' });
+});
+
+// The AWS CLI v2's CRT transfer client signs `content-length: 0` on its
+// bodyless requests (DeleteObject, GetObject, the HeadObject before a
+// download); the classic client does not. A Go reverse proxy in front of the
+// control plane (net/http, as the CP's TLS frontend is) sends no
+// Content-Length for an empty GET, HEAD or DELETE, so the header the client
+// signed arrived missing and every such call was refused as unsigned.
+test('a signed content-length: 0 a proxy dropped from a bodyless request still verifies', () => {
+  const secret = 'crt-test-secret';
+  const now = Date.UTC(2026, 10, 24, 22, 41, 0);
+  // The recorded shape of the CRT client's DeleteObject (aws-cli/2.34, preferred_transfer_client = crt).
+  const shape = (headers: Record<string, string>, signature = '0'.repeat(64)) => new Request('http://s3.platinum.test/b/x.txt', {
+    method: 'DELETE',
+    headers: {
+      host: 's3.platinum.test', 'x-amz-date': '20261124T224100Z', 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD',
+      authorization: `AWS4-HMAC-SHA256 Credential=AKIATEST/20261124/us-east-1/s3/aws4_request, SignedHeaders=content-length;host;x-amz-content-sha256;x-amz-date, Signature=${signature}`,
+      ...headers,
+    },
+  });
+  const signed = parseSigV4(shape({ 'content-length': '0' }), { now })!;
+  const kDate = createHmac('sha256', `AWS4${secret}`).update('20261124').digest();
+  const key = ['us-east-1', 's3', 'aws4_request'].reduce((k, s) => createHmac('sha256', k).update(s).digest(), kDate);
+  const sig = createHmac('sha256', key).update(signed.stringToSign).digest('hex');
+
+  const sent = parseSigV4(shape({ 'content-length': '0' }, sig), { now })!;
+  expect(signingKeyIfValid(sent, secret)).not.toBeNull();
+  // as it arrives through the proxy: the same request, no Content-Length
+  const proxied = parseSigV4(shape({}, sig), { now });
+  expect(proxied).not.toBeNull();
+  expect(signingKeyIfValid(proxied!, secret)).not.toBeNull();
+  // a body framed some other way is not taken for an empty one
+  expect(parseSigV4(shape({ 'transfer-encoding': 'chunked' }, sig), { now })).toBeNull();
+  // a length other than the one signed still fails the signature
+  expect(signingKeyIfValid(parseSigV4(shape({ 'content-length': '5' }, sig), { now })!, secret)).toBeNull();
 });

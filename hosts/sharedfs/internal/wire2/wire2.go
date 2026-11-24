@@ -378,6 +378,11 @@ type Quota struct {
 	Used  int64 `json:"used"`  // the volume's logical bytes
 	Grant int64 `json:"grant"` // the client's limit on its consumed counter
 	TTLMs int64 `json:"ttl,omitempty"`
+	// Held: the budget other clients hold and have not used yet. A grant
+	// short of what was asked while Held covers the shortfall is not a full
+	// volume: that budget comes back as its holders renew (0 from an older
+	// metad: the client refuses at once, as before).
+	Held int64 `json:"held,omitempty"`
 }
 
 // Event kinds (stream). One per committed mutation, in versionstamp order.
