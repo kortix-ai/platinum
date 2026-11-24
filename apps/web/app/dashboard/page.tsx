@@ -785,15 +785,15 @@ console.log(r.choices[0].message.content);`;
         className: 'mt-3',
         head: [
           h('th', { key: 'm' }, 'model'), h('th', { key: 'r', className: 'text-right' }, 'requests'),
-          h('th', { key: 'i', className: 'text-right hidden sm:table-cell' }, 'input'),
-          h('th', { key: 'c', className: 'text-right hidden sm:table-cell' }, 'cached'),
+          h('th', { key: 'i', className: 'text-right' }, 'input'),
+          h('th', { key: 'c', className: 'text-right' }, 'cached'),
           h('th', { key: 'o', className: 'text-right' }, 'output'), h('th', { key: 'u', className: 'text-right' }, 'cost'),
         ],
       }, usage.models.map(u => h('tr', { key: u.model },
         h('td', { className: 'text-zinc-200' }, nameOf(u.model)),
         h('td', { className: 'text-right tabular-nums' }, u.requests.toLocaleString()),
-        h('td', { className: 'text-right tabular-nums hidden sm:table-cell' }, u.input_tokens.toLocaleString()),
-        h('td', { className: 'text-right tabular-nums hidden sm:table-cell' }, u.cached_input_tokens.toLocaleString()),
+        h('td', { className: 'text-right tabular-nums' }, u.input_tokens.toLocaleString()),
+        h('td', { className: 'text-right tabular-nums' }, u.cached_input_tokens.toLocaleString()),
         h('td', { className: 'text-right tabular-nums' }, u.output_tokens.toLocaleString()),
         h('td', { className: 'text-right tabular-nums text-zinc-200' }, fmtCost(u.cost_usd)))))),
 
@@ -806,15 +806,15 @@ console.log(r.choices[0].message.content);`;
         head: [
           h('th', { key: 'm' }, 'model'),
           h('th', { key: 'cx', className: 'text-right' }, 'context'),
-          h('th', { key: 'mo', className: 'text-right hidden md:table-cell' }, 'max output'),
+          h('th', { key: 'mo', className: 'text-right' }, 'max output'),
           h('th', { key: 'pi', className: 'text-right' }, 'input'),
-          h('th', { key: 'pc', className: 'text-right hidden sm:table-cell' }, 'cached'),
+          h('th', { key: 'pc', className: 'text-right' }, 'cached'),
           h('th', { key: 'po', className: 'text-right' }, 'output'),
-          h('th', { key: 'cap', className: 'hidden lg:table-cell' }, 'capabilities'),
+          h('th', { key: 'cap' }, 'capabilities'),
         ],
       },
         models == null
-          ? SkelRows([{ w: 180 }, { w: 40, num: true }, { w: 40, num: true, cls: 'hidden md:table-cell' }, { w: 44, num: true }, { w: 44, num: true, cls: 'hidden sm:table-cell' }, { w: 44, num: true }, { type: 'badge', cls: 'hidden lg:table-cell' }], 2)
+          ? SkelRows([{ w: 180 }, { w: 40, num: true }, { w: 40, num: true }, { w: 44, num: true }, { w: 44, num: true }, { w: 44, num: true }, { type: 'badge' }], 2)
           : models.length === 0
             ? h('tr', null, h('td', { colSpan: 7, className: 'py-8 text-center text-zinc-500' }, 'No models are available right now.'))
             : models.map(m => h(InferenceModelRow, { key: m.id, m })))),
@@ -886,11 +886,11 @@ function InferenceModelRow({ m }) {
         h('code', { className: 'text-[12px] text-zinc-500 truncate' }, m.id),
         h(CopyButton, { value: m.id, label: 'copy' }))),
     h('td', { className: 'text-right tabular-nums' }, fmtTokens(m.context_length || 0)),
-    h('td', { className: 'text-right tabular-nums hidden md:table-cell' }, fmtTokens(m.max_output_tokens || 0)),
+    h('td', { className: 'text-right tabular-nums' }, fmtTokens(m.max_output_tokens || 0)),
     h('td', { className: 'text-right tabular-nums text-zinc-200' }, fmtPrice(p.input || 0)),
-    h('td', { className: 'text-right tabular-nums hidden sm:table-cell' }, fmtPrice(p.cached_input || 0)),
+    h('td', { className: 'text-right tabular-nums' }, fmtPrice(p.cached_input || 0)),
     h('td', { className: 'text-right tabular-nums text-zinc-200' }, fmtPrice(p.output || 0)),
-    h('td', { className: 'hidden lg:table-cell' },
+    h('td', null,
       h('div', { className: 'flex flex-wrap gap-1.5' },
         m.zdr && cap('ZDR', 'Zero data retention: prompts and outputs are never stored or used for training'),
         cap('Tools'),
@@ -8283,7 +8283,6 @@ function ApiKeys({ api, me, authedAt }) {
         : remRows('keys', shown.length, shown.map(k => {
             const expired = !!k.expiresAt && new Date(k.expiresAt).getTime() <= Date.now();
             const scopes = k.scopes && k.scopes.length ? k.scopes : ['*'];
-            const extra = scopes.slice(2);
             return h('tr', { key: k.id },
               h('td', { className: 'text-[13px]' },
                 h('div', { className: 'flex items-center gap-2' },
@@ -8292,9 +8291,9 @@ function ApiKeys({ api, me, authedAt }) {
               // Only the visible prefix ever exists after creation; the full key is shown once, at create time.
               h('td', { className: 'whitespace-nowrap' }, h('code', { className: 'text-[12px] text-zinc-500', title: 'Key prefix' }, k.prefix + '…')),
               h('td', null,
-                h('div', { className: 'flex items-center gap-1.5' },
-                  scopes.slice(0, 2).map(s => h(Badge, { key: s, tone: s === '*' ? 'green' : 'neutral' }, scopeLabel(s))),
-                  extra.length > 0 && h('span', { className: 'text-[11px] text-zinc-500', title: extra.map(scopeLabel).join(', ') }, '+' + extra.length))),
+                // Every scope stays on screen (wrapping), never behind a hover-only "+N": touch and keyboard read it too.
+                h('div', { className: 'flex flex-wrap items-center gap-1.5' },
+                  scopes.map(s => h(Badge, { key: s, tone: s === '*' ? 'green' : 'neutral' }, scopeLabel(s))))),
               h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap', title: k.createdAt || '' }, fmtDay(k.createdAt)),
               h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' },
                 k.revokedAt ? fmtDay(k.revokedAt) : k.lastUsedAt ? fmtRel(k.lastUsedAt) : 'never'),

@@ -6,8 +6,11 @@
 //
 // Behaviour: the buttons and ArrowUp/ArrowDown step by `step` (Shift: ×10); Home/End jump to min/max; the wheel steps
 // when `allowMouseWheel` and the field has focus. Typed text that cannot be a number is refused. A committed value is
-// rounded to `step` when one is given and clamped to min/max; while you type, the field shows what you typed and
-// reformats on blur. A stepper press keeps focus in the field, so the keys keep working.
+// rounded to `step` when one is given and clamped to min/max only when it comes from a stepper, a key, the wheel or the
+// scrubber. Typed text is passed on exactly as typed, never silently changed: a typed value outside min/max or off
+// `step` is reported through the input's validity (setCustomValidity), so a form refuses to submit it the way it
+// refuses an out-of-range `<input type="number">`. While you type, the field shows what you typed and reformats on
+// blur. A stepper press keeps focus in the field, so the keys keep working.
 //
 // NumberField is the drop-in for `<input type="number">`: the same value / onChange(e) / min / max / step props, so a
 // call site swaps one element for the other. Styles: ui.css (.ui-number*).
@@ -22,7 +25,8 @@ import { cx } from './cx';
 
 interface NumberStore {
   allowMouseWheel: boolean;
-  commit: (next: number | null) => void;
+  /** `typed`: from the keyboard text, so passed on as is (no rounding, no clamping). */
+  commit: (next: number | null, typed?: boolean) => void;
   disabled?: boolean;
   formatOptions?: Intl.NumberFormatOptions;
   formatted: string;
@@ -35,6 +39,7 @@ interface NumberStore {
   setInputId: (id: string | undefined) => void;
   step: number;
   stepBy: (count: number) => void;
+  explicitStep?: number;
   value: number | null;
   /** Which stepper a key just pressed, for ~120 ms: the button shows its pressed state, so a keyboard step is seen. */
   pulse: 'up' | 'down' | null;
@@ -129,9 +134,9 @@ export function NumberInput(props: NumberInputProps) {
   }, []);
   useEffect(() => () => clearTimeout(pulseTimer.current), []);
 
-  const commit = useCallback((next: number | null) => {
+  const commit = useCallback((next: number | null, typed = false) => {
     let resolved = next;
-    if (resolved !== null) resolved = clamp(explicitStep === undefined ? resolved : roundToStep(resolved, explicitStep), min, max);
+    if (resolved !== null && !typed) resolved = clamp(explicitStep === undefined ? resolved : roundToStep(resolved, explicitStep), min, max);
     if (resolved === current) return;
     if (!controlled) setUncontrolled(resolved);
     onValueChange?.({ value: toStringValue(resolved) });
@@ -150,7 +155,7 @@ export function NumberInput(props: NumberInputProps) {
   return (
     <NumberInputContext.Provider value={{
       allowMouseWheel, commit, disabled, formatOptions, formatted, inputId, inputRef, invalid,
-      max, min, readOnly, setInputId, step, stepBy, value: current, pulse, flash,
+      max, min, readOnly, setInputId, step, explicitStep, stepBy, value: current, pulse, flash,
     }}>
       <div className={cx('ui-number', className)} data-disabled={disabled || undefined}
         data-invalid={invalid || undefined} data-size={size} {...rest} />
@@ -227,6 +232,25 @@ export function NumberInputInput({ className, id, onBlur, onChange, onKeyDown, r
     return () => input.removeEventListener('wheel', handleWheel);
   }, [allowMouseWheel, disabled, inputRef, readOnly, stepBy]);
 
+  // A typed value outside the limits or off the step blocks form submission, like a native number input's
+  // rangeOverflow / rangeUnderflow / stepMismatch. The step counts from min, as it does natively.
+  const { value: current, min, max } = store;
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    let message = '';
+    if (current !== null) {
+      if (min !== undefined && current < min) message = `Value must be greater than or equal to ${min}.`;
+      else if (max !== undefined && current > max) message = `Value must be less than or equal to ${max}.`;
+      else if (store.explicitStep !== undefined) {
+        const base = min ?? 0;
+        const off = Math.abs((current - base) / store.explicitStep - Math.round((current - base) / store.explicitStep));
+        if (off > 1e-9) message = `Enter a value that is a multiple of ${store.explicitStep}${base ? ` from ${base}` : ''}.`;
+      }
+    }
+    input.setCustomValidity(message);
+  }, [current, inputRef, max, min, store.explicitStep]);
+
   const setRef = useCallback((node: HTMLInputElement | null) => {
     inputRef.current = node;
     if (typeof ref === 'function') ref(node);
@@ -240,8 +264,9 @@ export function NumberInputInput({ className, id, onBlur, onChange, onKeyDown, r
     setDraft(text);
     if (text.trim() === '') { store.commit(null); return; }
     const parsed = parseNumber(text, formatOptions);
-    if (!Number.isNaN(parsed)) store.commit(parsed);
+    if (!Number.isNaN(parsed)) store.commit(parsed, true);
   };
+  const outOfRange = current !== null && ((min !== undefined && current < min) || (max !== undefined && current > max));
   const handleBlur = (event: FocusEvent<HTMLInputElement>) => { onBlur?.(event); setDraft(null); };
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     onKeyDown?.(event);
@@ -269,7 +294,7 @@ export function NumberInputInput({ className, id, onBlur, onChange, onKeyDown, r
   };
 
   return (
-    <input aria-invalid={store.invalid || undefined} aria-roledescription="Number field"
+    <input aria-invalid={store.invalid || outOfRange || undefined} aria-roledescription="Number field"
       className={cx('ui-number-input', className)} disabled={disabled} id={inputId} inputMode="decimal"
       readOnly={readOnly} ref={setRef} value={draft ?? store.formatted} autoComplete="off" spellCheck={false}
       {...rest} onBlur={handleBlur} onChange={handleChange} onKeyDown={handleKeyDown} />

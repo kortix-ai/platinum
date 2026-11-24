@@ -9,7 +9,7 @@ import * as P from '@radix-ui/react-popover';
 import * as T from '@radix-ui/react-tabs';
 import * as TT from '@radix-ui/react-tooltip';
 import { X } from '@phosphor-icons/react';
-import type { ComponentProps, ReactNode } from 'react';
+import { useState, type ComponentProps, type ReactNode } from 'react';
 import { Button } from './button';
 import { cx } from './cx';
 import { usePortalContainer } from './portal';
@@ -34,10 +34,15 @@ export const TooltipProvider = ({ children }: { children: ReactNode }) =>
  * A short label for a control that has no visible text (an icon button) or a shortcut hint.
  * Never the only place a fact lives: a tooltip does not open on touch.
  */
-export function Tooltip({ content, children, side = 'top' }: { content: ReactNode; children: ReactNode; side?: 'top' | 'bottom' | 'left' | 'right' }) {
+export function Tooltip({ content, children, side = 'top', disabled = false }: {
+  content: ReactNode; children: ReactNode; side?: 'top' | 'bottom' | 'left' | 'right';
+  /** Keeps the tooltip closed without unmounting the trigger, so a focused control stays focused. */
+  disabled?: boolean;
+}) {
   const container = usePortalContainer();
+  const [open, setOpen] = useState(false);
   return (
-    <TT.Root>
+    <TT.Root open={open && !disabled} onOpenChange={setOpen}>
       <TT.Trigger asChild>{children}</TT.Trigger>
       <TT.Portal container={container}>
         <TT.Content side={side} sideOffset={6} collisionPadding={8} className="ui-tooltip ui-motion">{content}</TT.Content>

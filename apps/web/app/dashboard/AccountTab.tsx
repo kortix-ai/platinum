@@ -131,10 +131,11 @@ function AvatarRow({ api, user, onRefreshMe, fileToAvatarDataUrl }: {
   const fileRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
 
-  const save = async (image: string | null, done: string) => {
+  // `image` may be a pending conversion: a corrupt file rejects there, and that lands in the same catch as the upload.
+  const save = async (image: string | null | Promise<string>, done: string) => {
     setBusy(true);
     try {
-      await api.patch('/v1/auth/profile', { image });
+      await api.patch('/v1/auth/profile', { image: await image });
       toast.success(done);
       onRefreshMe?.();
     } catch (err) {
@@ -146,7 +147,7 @@ function AvatarRow({ api, user, onRefreshMe, fileToAvatarDataUrl }: {
     e.target.value = '';   // picking the same file again fires onChange again
     if (!file) return;
     if (!file.type.startsWith('image/')) { toast.error('Choose an image file.'); return; }
-    await save(await fileToAvatarDataUrl(file), 'Picture updated');
+    await save(fileToAvatarDataUrl(file), 'Picture updated');
   };
   const pick = () => fileRef.current?.click();
 

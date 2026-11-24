@@ -4317,7 +4317,7 @@ const OrgVolumeLimits = ({ token, orgId, onSaved }) => {
                   <${NumberField} min=${unlimited ? '0' : '1'} style=${{ width: '7rem' }}
                     placeholder="tier"
                     value=${value}
-                    onInput=${(e) => setDraft((d) => ({ ...d, [f]: e.target.value }))} />
+                    onChange=${(e) => setDraft((d) => ({ ...d, [f]: e.target.value }))} />
                 </td>
                 <td class=${'tabular-nums ' + (has ? 'text-zinc-100' : 'text-zinc-400')}>${fmtVolLimit(data.effective[f])}</td>
                 <td class="text-right whitespace-nowrap">
@@ -4487,7 +4487,7 @@ const OrgTiersView = ({ token }) => {
               <tr key=${name}>
                 <td class="font-mono text-zinc-200">${name}</td>
                 ${CAP_FIELDS.map(([f]) => html`
-                  <td key=${f}><${NumberField} min="1" style=${{ width: '5.5rem' }} value=${tiers[name]?.[f] ?? ''} onInput=${(e) => setTierField(name, f, e.target.value)} /></td>`)}
+                  <td key=${f}><${NumberField} min="1" style=${{ width: '5.5rem' }} value=${tiers[name]?.[f] ?? ''} onChange=${(e) => setTierField(name, f, e.target.value)} /></td>`)}
                 <td class="text-right">${builtInTiers.has(name)
                   ? html`<span class="text-[10px] text-zinc-700">built-in</span>`
                   : html`<button class="text-[11px] text-zinc-600 hover:text-red-300" onClick=${() => removeTier(name)}>remove</button>`}</td>
@@ -4530,7 +4530,7 @@ const OrgTiersView = ({ token }) => {
                     <td key=${f}>
                       ${isCustom
                         ? html`<${NumberField} min="1" style=${{ width: '5.5rem' }} value=${entry[f] ?? ''}
-                            onInput=${(ev) => setOvrFieldDraft(orgId, f, ev.target.value)}
+                            onChange=${(ev) => setOvrFieldDraft(orgId, f, ev.target.value)}
                             onBlur=${(ev) => saveOvrField(orgId, f, ev.target.value)} />`
                         : html`<span class="tabular-nums text-zinc-400">${caps[f]}</span>`}
                     </td>`)}

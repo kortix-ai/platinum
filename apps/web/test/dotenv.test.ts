@@ -28,3 +28,16 @@ test('a paste fills the empty row, updates existing keys, and leaves one empty r
   assert.equal(r.added, 1);
   assert.equal(r.updated, 1);
 });
+
+test('a comment with quotes after a quoted value stays out of the value', () => {
+  assert.deepEqual(parseDotenv('A="value" # user said "ok"\nB="say \\"hi\\""'), [
+    { key: 'A', value: 'value' }, { key: 'B', value: 'say "hi"' },
+  ]);
+});
+
+test('a pasted key updates every duplicate row, so the value submitted (the last) is the pasted one', () => {
+  const rows = [{ key: 'A', value: 'first' }, { key: 'A', value: 'last' }, { key: '', value: '' }];
+  const r = mergeEnvPairs(rows, 2, [{ key: 'A', value: 'pasted' }]);
+  assert.deepEqual(r.rows.filter(x => x.key === 'A').map(x => x.value), ['pasted', 'pasted']);
+  assert.equal(r.updated, 1);
+});

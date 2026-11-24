@@ -168,7 +168,10 @@ export function installDevFetch() {
     if (!route || mode === 'live') return real(input, init);
     if (mode === 'loading') return new Promise<Response>(() => {});   // never answers: the view stays in its loading state
     if (mode === 'error') return json({ error: `Simulated failure (dev tools: ${route.label})`, code: 'dev_tools' }, 500);
-    const live = await real(input, init).then(r => r.json()).catch(() => null);
+    // An upstream error passes through as is: dressing `{ error }` up as a 200 would hand a list view an object.
+    const res = await real(input, init).catch(() => null);
+    if (res && !res.ok) return res;
+    const live = res ? await res.json().catch(() => null) : null;
     if (mode === 'empty') return json(emptied(live));
     return json(route.mock ? route.mock(live, c, url) : live);
   };

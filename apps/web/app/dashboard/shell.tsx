@@ -100,8 +100,9 @@ function TipKeys({ label, keys }: { label: string; keys: string }) {
   return <span className="dx-tip">{label}<ShortcutKeys keys={keys.replace('⌘', '')} className="dx-tip-kbd" /></span>;
 }
 
+// Always the same tree: swapping a Tooltip for a fragment when the rail peeks open would unmount the focused button.
 function RailTip({ show, label, children }: { show: boolean; label: ReactNode; children: ReactNode }) {
-  return show ? <Tooltip content={label} side="right">{children as never}</Tooltip> : <>{children}</>;
+  return <Tooltip content={label} side="right" disabled={!show}>{children as never}</Tooltip>;
 }
 
 export function Rail({
@@ -187,14 +188,18 @@ export function Rail({
         onKeyDown={(e) => { if (e.key === 'Escape' && peek && !menuOpen.current) { setPeek(false); (document.activeElement as HTMLElement | null)?.blur(); } }}>
         <div className="dx-rail-panel">
         <div className="dx-rail-head">
-          {iconOnly ? (
-            // Collapsed: the mark is the toggle. Hover or focus shows the sidebar glyph in its place.
-            <RailTip show label={<TipKeys label="Expand sidebar" keys="⌘B" />}>
-              <button type="button" className="dx-rail-logo" aria-label={toggleLabel} aria-expanded={false} onClick={onToggle}>
-                <span className="dx-rail-logo-mark"><PtMark size={14} /></span>
-                <span className="dx-rail-logo-toggle"><SidebarIcon /></span>
-              </button>
-            </RailTip>
+          {collapsed && !mobileOpen ? (
+            // Collapsed (and peeking): the mark is the toggle. Hover or focus shows the sidebar glyph in its place.
+            // The button stays mounted while the rail peeks open, so keyboard focus on it is not lost.
+            <>
+              <RailTip show={iconOnly} label={<TipKeys label="Expand sidebar" keys="⌘B" />}>
+                <button type="button" className="dx-rail-logo" aria-label={toggleLabel} aria-expanded={false} onClick={onToggle}>
+                  <span className="dx-rail-logo-mark"><PtMark size={14} /></span>
+                  <span className="dx-rail-logo-toggle"><SidebarIcon /></span>
+                </button>
+              </RailTip>
+              {peek && <span className="dx-rail-brand" aria-hidden><PtWordmark size={12} /></span>}
+            </>
           ) : (
             <>
               <a href="/dashboard#sandboxes" className="dx-rail-brand" aria-label="Platinum home"

@@ -12,6 +12,15 @@ export type EnvPair = { key: string; value: string };
 
 const KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 
+/** Index of the first closing quote that is not escaped (`\"` inside double quotes), or -1. */
+function closingQuote(value: string, q: string): number {
+  for (let i = 1; i < value.length; i++) {
+    if (q === '"' && value[i] === '\\') { i++; continue; }
+    if (value[i] === q) return i;
+  }
+  return -1;
+}
+
 export function parseDotenv(text: string): EnvPair[] | null {
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   const out = new Map<string, string>();
@@ -25,8 +34,12 @@ export function parseDotenv(text: string): EnvPair[] | null {
     if (!KEY_RE.test(key)) return null;
     let value = body.slice(eq + 1).trim();
     const q = value[0];
-    if ((q === '"' || q === "'") && value.lastIndexOf(q) > 0) {
-      value = value.slice(1, value.lastIndexOf(q));
+    const close = q === '"' || q === "'" ? closingQuote(value, q) : -1;
+    if (close > 0) {
+      // Only whitespace or a comment may follow the closing quote; anything else is not .env.
+      const after = value.slice(close + 1).trim();
+      if (after && !after.startsWith('#')) return null;
+      value = value.slice(1, close);
       if (q === '"') value = value.replace(/\\n/g, '\n').replace(/\\"/g, '"');
     } else {
       // An unquoted value ends at an inline comment (" #").
@@ -48,8 +61,10 @@ export function mergeEnvPairs(rows: EnvPair[], at: number, pasted: EnvPair[]): {
   let added = 0, updated = 0;
   const fresh: EnvPair[] = [];
   for (const p of pasted) {
-    const hit = next.findIndex(r => r.key.trim() === p.key);
-    if (hit >= 0) { next[hit].value = p.value; updated++; } else fresh.push(p);
+    // Every row with that key takes the pasted value: submission keeps the last duplicate, so updating only the
+    // first one would leave the old value active.
+    const hits = next.filter(r => r.key.trim() === p.key);
+    if (hits.length) { for (const r of hits) r.value = p.value; updated++; } else fresh.push(p);
   }
   if (fresh.length) {
     const target = next[at];
