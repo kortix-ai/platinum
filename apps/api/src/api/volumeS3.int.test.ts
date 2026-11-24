@@ -199,7 +199,7 @@ async function withMutationBudget<T>(rate: number, burst: number, fn: () => Prom
   }
 }
 
-dbTest('DeleteObjects draws one org write per key: past the burst a key waits for its token, and every key is deleted', async () => {
+dbTest('DeleteObjects draws one org write per 10 keys: past the burst a block waits for its token, and every key is deleted', async () => {
   if (!hasGo) return;
   const { s3 } = await orgWithKey();
   const b = `s3del-${process.pid}`;
@@ -208,9 +208,10 @@ dbTest('DeleteObjects draws one org write per key: past the burst a key waits fo
   for (const k of keys) expect((await call(s3, 'PUT', `/${b}/${k}`, { body: k })).status).toBe(200);
   // Before: one token for the request, then 30 internal deletes the org
   // budget never saw (1000 keys a call, so ~20k commits/s at 20 calls/s).
-  // Now: 5 at once (the burst), the other 25 at 10/s, so at least ~2.4 s.
+  // Now: the call's token covers keys 0-9; keys 10-19 and 20-29 each wait for
+  // one more at 1/s, so at least ~1.5 s, and every key is still deleted.
   const t0 = Date.now();
-  const x = await withMutationBudget(10, 5, async () => {
+  const x = await withMutationBudget(1, 1, async () => {
     const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
     expect(r.status).toBe(200);
     return r.text();
@@ -218,11 +219,11 @@ dbTest('DeleteObjects draws one org write per key: past the burst a key waits fo
   const took = Date.now() - t0;
   const deleted = [...x.matchAll(/<Deleted><Key>([^<]*)<\/Key><\/Deleted>/g)].map((m) => m[1]!);
   expect(deleted.length, x).toBe(30);
-  expect(took).toBeGreaterThanOrEqual(2000);
+  expect(took).toBeGreaterThanOrEqual(1500);
   expect((await (await call(s3, 'GET', `/${b}?list-type=2&prefix=k/`)).text())).not.toContain('<Key>k/');
 }, 60_000);
 
-dbTest('DeleteObjects: a key still waiting for the budget at the deadline answers SlowDown and is not deleted', async () => {
+dbTest('DeleteObjects: keys whose block still waits for the budget at the deadline answer SlowDown and are not deleted', async () => {
   if (!hasGo) return;
   const { s3 } = await orgWithKey();
   const b = `s3delcap-${process.pid}`;
@@ -232,17 +233,15 @@ dbTest('DeleteObjects: a key still waiting for the budget at the deadline answer
   const { __setDeletePaceDeadlineForTests } = await import('./volumeS3');
   __setDeletePaceDeadlineForTests(600);
   try {
-    const x = await withMutationBudget(1, 5, async () => {
+    const x = await withMutationBudget(1, 1, async () => {
       const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
       expect(r.status).toBe(200);
       return r.text();
     });
     const deleted = [...x.matchAll(/<Deleted><Key>([^<]*)<\/Key><\/Deleted>/g)].map((m) => m[1]!);
     const slow = [...x.matchAll(/<Error><Key>([^<]*)<\/Key><Code>SlowDown<\/Code>/g)].map((m) => m[1]!);
-    expect(deleted.length + slow.length, x).toBe(30);
-    expect(deleted.length).toBeGreaterThanOrEqual(5);
-    expect(deleted.length).toBeLessThanOrEqual(8);
-    // A refused key was never attempted: its file is still there.
+    // The first block rides the call's own token; the next needs one more at 1/s, past a 600 ms deadline.
+    expect([deleted.length, slow.length], x).toEqual([10, 20]);
     const left = [...(await (await call(s3, 'GET', `/${b}?list-type=2&prefix=k/`)).text()).matchAll(/<Key>([^<]*)<\/Key>/g)].map((m) => m[1]!);
     expect(left).toEqual(slow.sort());
   } finally {

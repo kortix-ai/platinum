@@ -689,15 +689,19 @@ const DELETE_MAX = 1000;
 const DELETES_IN_FLIGHT = 8;
 
 /**
- * How long one DeleteObjects may wait for the org's write budget, in all. Each
- * key is a commit and an audit row, as a DeleteObject is, so each draws one
- * org write (the call's own charge, in serve, covers the first). A key waits
- * for its token at the org's rate rather than being refused: SDKs do not retry
- * a per-key error inside a DeleteResult (boto3 hands it back in Errors and the
- * object stays), so refusing would make `aws s3 rm --recursive` leave files
- * behind. Only a key still waiting at this deadline answers SlowDown, and it
- * is never attempted. The answer streams (slowXml) while it waits.
+ * DeleteObjects and the org's write budget. Each key is a commit and an audit
+ * row, so one call used to be up to 1000 of each for a single write token
+ * (20 calls/s = 20k commits/s for one org). Now every DELETE_KEYS_PER_TOKEN
+ * keys draw one more org write (the call's own charge, in serve, covers the
+ * first block): a 1000-key delete draws 100, so a bulk `aws s3 rm --recursive`
+ * runs at ~200 keys/s sustained past the burst, 100x below the old ceiling
+ * and near its old speed. A block waits for its token rather than being
+ * refused: SDKs do not retry a per-key error inside a DeleteResult (boto3
+ * hands it back in Errors and the object stays). Blocks take their tokens in
+ * order; only keys whose block is still waiting at the deadline answer
+ * SlowDown, unattempted. The answer streams (slowXml) while it waits.
  */
+export const DELETE_KEYS_PER_TOKEN = 10;
 let deletePaceDeadlineMs = 300_000;
 export function __setDeletePaceDeadlineForTests(ms: number): void { deletePaceDeadlineMs = ms; }
 
@@ -725,12 +729,18 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
   const deadline = Date.now() + deletePaceDeadlineMs;
   const work = async (): Promise<string> => {
     const results: Array<{ key: string; err: S3Err | null }> = keys.map((key) => ({ key, err: null }));
+    // Block b's gate resolves once blocks 1..b each drew their token, in order.
+    const gates: Promise<void>[] = [Promise.resolve()];
+    const gate = (b: number): Promise<void> => {
+      while (gates.length <= b) gates.push(gates[gates.length - 1]!.then(() => deleteWriteToken(ctx, deadline)));
+      return gates[b]!;
+    };
     let next = 0;
     const worker = async () => {
       for (let i = next++; i < results.length; i = next++) {
         try {
           objectPath(results[i]!.key);
-          if (i > 0) await deleteWriteToken(ctx, deadline);
+          await gate(Math.floor(i / DELETE_KEYS_PER_TOKEN));
           await deleteOne(ctx, results[i]!.key);
         } catch (e) {
           results[i]!.err = e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error');
