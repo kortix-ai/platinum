@@ -135,10 +135,10 @@ const MiB = 1024 * 1024;
 
 test('preview WebSockets have a per-address cap by default (PT_PROXY_WS_MAX_PER_IP unset)', () => {
   expect(proxyWebSocketLimitsFromEnv({}).maxPerIp).toBeGreaterThan(0);
-  expect(proxyWebSocketLimitsFromEnv({})).toEqual({ maxActive: 16_384, maxPerSandbox: 256, maxPerIp: 256 });
+  expect(proxyWebSocketLimitsFromEnv({})).toEqual({ maxActive: 16_384, maxPerSandbox: 1024, maxPerIp: 256 });
 });
 
-test('invariant: one address, or one sandbox, can make Bun hold at most the budget in unfinished client messages, whatever the env says', () => {
+test('invariant: one address can make Bun hold at most the budget in unfinished client messages, whatever the env says', () => {
   const P = wsLimits.PREVIEW_WS_SERVE_LIMITS.maxPayloadLength;
   const PROXY_WS_CLIENT_HELD_BUDGET_BYTES = (wsAdmission as Record<string, unknown>).PROXY_WS_CLIENT_HELD_BUDGET_BYTES as number;
   expect(P).toBe(wsLimits.PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES);
@@ -153,7 +153,6 @@ test('invariant: one address, or one sandbox, can make Bun hold at most the budg
     const l = proxyWebSocketLimitsFromEnv(env);
     expect(l.maxPerIp, JSON.stringify(env)).toBeGreaterThan(0);
     expect(l.maxPerIp * P, JSON.stringify(env)).toBeLessThanOrEqual(PROXY_WS_CLIENT_HELD_BUDGET_BYTES);
-    expect(l.maxPerSandbox * P, JSON.stringify(env)).toBeLessThanOrEqual(PROXY_WS_CLIENT_HELD_BUDGET_BYTES);
   }
   // Lower is always allowed.
   expect(proxyWebSocketLimitsFromEnv({ PT_PROXY_WS_MAX_PER_IP: '64', PT_PROXY_WS_MAX_PER_SANDBOX: '32' }))

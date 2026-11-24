@@ -72,9 +72,9 @@ test('a browser that is backed up pauses the edge leg: nothing past the backed-u
   expect(sandboxProxyWsBudgetDiagnostics().heldBytes).toBe(0);
 });
 
-test('preview WebSockets have a pool of their own: 256 per sandbox by default, and a sandbox at its cap still gets preview HTTP', () => {
+test('preview WebSockets have a pool of their own: 1024 per sandbox by default, and a sandbox at its cap still gets preview HTTP', () => {
   _resetProxyWebSocketsForTests(); _resetProxyAdmissionForTests();
-  expect(PROXY_WS_DEFAULT_MAX_PER_SANDBOX).toBe(256);
+  expect(PROXY_WS_DEFAULT_MAX_PER_SANDBOX).toBe(1024);
   const held = Array.from({ length: PROXY_WS_DEFAULT_MAX_PER_SANDBOX }, () => acquireProxyWebSocket('sbx_busy'));
   expect(() => acquireProxyWebSocket('sbx_busy')).toThrow(ProxyAdmissionRefused);
   const other = acquireProxyWebSocket('sbx_quiet');
@@ -86,7 +86,7 @@ test('preview WebSockets have a pool of their own: 256 per sandbox by default, a
 });
 
 test('pool and budget knobs: defaults, clamping, a per-address cap by default (proxyAdmission.test.ts holds the budget invariant)', () => {
-  expect(proxyWebSocketLimitsFromEnv({})).toEqual({ maxActive: 16_384, maxPerSandbox: 256, maxPerIp: 256 });
+  expect(proxyWebSocketLimitsFromEnv({})).toEqual({ maxActive: 16_384, maxPerSandbox: 1024, maxPerIp: 256 });
   expect(proxyWebSocketLimitsFromEnv({ PT_PROXY_WS_MAX_ACTIVE: '10', PT_PROXY_WS_MAX_PER_SANDBOX: '50', PT_PROXY_WS_MAX_PER_IP: '20' })).toEqual({ maxActive: 10, maxPerSandbox: 10, maxPerIp: 10 });
   expect(proxyWebSocketLimitsFromEnv({ PT_PROXY_MAX_ACTIVE_RESPONSES: '1' }).maxActive).toBe(16_384);
   expect(cpWsBudgetLimitsFromEnv({})).toEqual({ maxBytes: CP_WS_BUDGET_DEFAULT_BYTES, maxPerSandboxBytes: CP_WS_BUDGET_DEFAULT_PER_SANDBOX_BYTES });
