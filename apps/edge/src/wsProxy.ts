@@ -22,6 +22,14 @@ export type WsProxyData = {
   clientClosed?: { code?: number; reason?: string };
   /** Release this connection's admission slot (server.ts); called once, on close. */
   release?: () => void;
+  /**
+   * The preview token a private port's socket was let in on, and the first
+   * moment it no longer verifies (previewTokenExpiresAtMs). The socket is
+   * closed 1008 then, or as soon as the token is on the revocation list
+   * (closeRevokedGrants). A public port's socket has none.
+   */
+  grant?: { token: string; expiresAtMs: number | null };
+  grantTimer?: ReturnType<typeof setTimeout>;
 };
 
 export type ClientSocket = {
@@ -117,11 +125,72 @@ const messageBytes = (m: string | Uint8Array) => typeof m === 'string' ? m.lengt
 
 export const WS_UPSTREAM_MAX_BUFFERED_BYTES = Number.parseInt(process.env.PT_EDGE_WS_MAX_BUFFERED_BYTES ?? '') || 32 * 1024 * 1024;
 
+// ── an open socket is held to its token ─────────────────────────────────────
+//
+// The gate (previewGate.ts) judges a token once, at the upgrade. A socket
+// opened with it then lived as long as either end wanted: past the token's
+// expiry, and past a revocation (the 30 s token_revocations refresh, server.ts),
+// so a leaked CDP URL kept the browser. Every socket upgraded on a token is
+// indexed here; it is closed 1008 when the token expires, and when the
+// revocation list names it. An unexpose or rotate is a generation bump this
+// edge learns only from the next request's route, so those are the control
+// plane's to enforce (apps/api/src/sandboxProxy.ts rejudgeProxySockets): every
+// preview reaches a prod edge through it.
+const grantSockets = new Map<string, Set<ClientSocket>>();
+/** setTimeout's ceiling (2^31 - 1 ms); a later expiry is re-armed in steps. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+function closeForGrant(ws: ClientSocket, reason: string): void {
+  disarmGrant(ws);
+  try { ws.close(1008, reason); } catch {}
+}
+
+function armGrant(ws: ClientSocket): void {
+  const g = ws.data.grant;
+  if (!g) return;
+  let set = grantSockets.get(g.token);
+  if (!set) grantSockets.set(g.token, set = new Set());
+  set.add(ws);
+  if (g.expiresAtMs == null) return;
+  const at = g.expiresAtMs;
+  const fire = () => {
+    const left = at - Date.now();
+    if (left > 0) { ws.data.grantTimer = setTimeout(fire, Math.min(left, MAX_TIMER_MS)); return; }
+    ws.data.grantTimer = undefined;
+    closeForGrant(ws, 'preview token expired');
+  };
+  ws.data.grantTimer = setTimeout(fire, Math.min(Math.max(0, at - Date.now()), MAX_TIMER_MS));
+}
+
+function disarmGrant(ws: ClientSocket): void {
+  if (ws.data.grantTimer !== undefined) { clearTimeout(ws.data.grantTimer); ws.data.grantTimer = undefined; }
+  const g = ws.data.grant;
+  if (!g) return;
+  const set = grantSockets.get(g.token);
+  if (!set) return;
+  set.delete(ws);
+  if (set.size === 0) grantSockets.delete(g.token);
+}
+
+/** Close every open socket whose token `isRevoked` names (server.ts, after each revocation refresh). How many. */
+export function closeRevokedGrants(isRevoked: (token: string) => boolean): number {
+  let n = 0;
+  for (const [token, set] of [...grantSockets]) {
+    if (!isRevoked(token)) continue;
+    for (const ws of [...set]) { closeForGrant(ws, 'preview token revoked'); n++; }
+  }
+  return n;
+}
+
+/** Open sockets held to a token (tests). */
+export const grantSocketCount = (): number => [...grantSockets.values()].reduce((n, s) => n + s.size, 0);
+
 export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (line: string) => void }) {
   const log = opts.log ?? ((l: string) => console.log(l));
   return {
     open(ws: ClientSocket) {
       const data = ws.data;
+      armGrant(ws);
       if (data.prepared) {
         data.prepared.attach(ws);
         return;
@@ -184,6 +253,7 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
       // connecting. An upstream that outlived its client would be one guest
       // socket per reconnect, and a control-plane swap makes every client
       // reconnect at once.
+      disarmGrant(ws);
       ws.data.clientClosed ??= { code, reason };
       const release = ws.data.release;
       ws.data.release = undefined;

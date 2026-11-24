@@ -40,7 +40,7 @@ import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxAct
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
-import { forgetRoute } from '../sandboxProxy';
+import { closeRevokedPreviewToken, forgetRoute } from '../sandboxProxy';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
@@ -12069,6 +12069,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // waiting on the follow-up refresh. Fire-and-forget; if NOTIFY fails
     // the 5-min safety-net poll on the edge catches up eventually.
     db.execute(sqlExpr`SELECT pg_notify('pt_token_revoked', ${body.token})`).catch(() => {});
+    // And a socket this process already opened with it ends now, not when it closes.
+    closeRevokedPreviewToken(id, body.token);
     await audit(auth, 'sandbox.revoke_token', id, c);
     return c.json({ ok: true });
   })
