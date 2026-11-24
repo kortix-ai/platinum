@@ -40,7 +40,7 @@ import { Button as UiButton, Loader as UiLoader } from '@/components/ui/button';
 import { GoogleIcon } from '@/components/icons/google';
 import { Field as UiField, Input as UiInput, InputGroup as UiInputGroup } from '@/components/ui/field';
 import {
-  ArrowClockwise, ArrowLeft, ArrowsClockwise, ArrowsLeftRight, BookBookmark, BookOpen, Buildings, Camera, ChartBar, Check, ClockCounterClockwise, CopySimple as Copy, Cpu, CreditCard, Cube, Database, DownloadSimple, Eye, EyeSlash, Flag, Folder, Gauge, Gear, Gift, GitBranch, GitFork, GithubLogo, Globe, HardDrives, Key, Lightning, List, Lock, MagnifyingGlass, Monitor, Moon, Network, Pause, PencilSimple, Play, Pulse, Receipt, Rocket, Ruler, Scroll, SignOut, SquaresFour, Stack, Sun, Terminal, Timer, Trash, UploadSimple, UserCircle, Users, Wallet, WebhooksLogo, X,
+  ArrowClockwise, ArrowLeft, FilePy, FileTs, TerminalWindow, ArrowsClockwise, ArrowsLeftRight, BookBookmark, BookOpen, Buildings, Camera, ChartBar, Check, ClockCounterClockwise, CopySimple as Copy, Cpu, CreditCard, Cube, Database, DownloadSimple, Eye, EyeSlash, Flag, Folder, Gauge, Gear, Gift, GitBranch, GitFork, GithubLogo, Globe, HardDrives, Key, Lightning, List, Lock, MagnifyingGlass, Monitor, Moon, Network, Pause, PencilSimple, Play, Pulse, Receipt, Rocket, Ruler, Scroll, SignOut, SquaresFour, Stack, Sun, Terminal, Timer, Trash, UploadSimple, UserCircle, Users, Wallet, WebhooksLogo, X,
   EyeSlash as EyeOff,
 } from '@phosphor-icons/react';
 import '@/components/ui/ui.css';
@@ -52,6 +52,7 @@ import { DataTable } from '@/components/data-table';
 import { AddIcon } from '@/components/add-icon';
 import { Alert as UiAlert } from '@/components/ui/feedback';
 import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
+import { CodeTabs } from '@/components/ui/code-tabs';
 // Local-only dev tools: importing it patches fetch in `next dev` on localhost (devtools.tsx). Inert in production.
 import { DevTools, useDevToolsNonce } from './devtools';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
@@ -641,15 +642,14 @@ function publicApiUrl() {
   } catch { return ''; }
 }
 
-// Code block with a copy button on top-right. Used in onboarding panels —
-// keeps the eye on the code, copy on hover/click.
-function CodeBlock({ code, lang }) {
-  return h('div', { className: 'relative' },
-    h('div', { className: 'absolute top-2 right-2' }, h(CopyButton, { value: code, label: 'copy' })),
-    h('pre', { className: 'frame bg-black text-[12px] text-zinc-200 px-3 py-2 overflow-x-auto whitespace-pre' },
-      h('code', { 'data-lang': lang }, code)),
-  );
-}
+// The languages a dashboard code sample comes in, as CodeTabs tabs: label, Shiki grammar and a Phosphor mark.
+const CODE_LANG = {
+  py:   { label: 'Python',     lang: 'python',     icon: h(FilePy, { size: 14, 'aria-hidden': true }) },
+  ts:   { label: 'TypeScript', lang: 'typescript', icon: h(FileTs, { size: 14, 'aria-hidden': true }) },
+  curl: { label: 'cURL',       lang: 'bash',       icon: h(TerminalWindow, { size: 14, 'aria-hidden': true }) },
+  bash: { label: 'Shell',      lang: 'bash',       icon: h(TerminalWindow, { size: 14, 'aria-hidden': true }) },
+};
+const codeTab = (id, code, kind = id) => ({ id, code, ...CODE_LANG[kind] });
 
 // Inference tab: open models over an OpenAI-compatible API, one Platinum price
 // per model, zero data retention on every request. The
@@ -826,13 +826,11 @@ console.log(r.choices[0].message.content);`;
           h('h2', { id: 'inf-quick', className: 'dx-card-title' }, 'Quickstart'),
           h('p', { className: 'dx-card-desc' }, 'OpenAI-compatible: point any OpenAI SDK at this base URL with a key that has the ',
             h('code', null, 'inference'), ' scope.')),
-        h('div', { className: 'flex flex-wrap items-center gap-2' },
-          modelSelect,
-          h(Segmented, {
-            value: example, onChange: setExample, ariaLabel: 'Code language', tall: true,
-            options: [{ key: 'py', label: 'Python' }, { key: 'ts', label: 'TypeScript' }, { key: 'curl', label: 'cURL' }],
-          }))),
-      h(CodeBlock, { code: example === 'py' ? py : example === 'ts' ? ts : curl, lang: example === 'py' ? 'python' : example === 'ts' ? 'ts' : 'bash' }),
+        h('div', { className: 'flex flex-wrap items-center gap-2' }, modelSelect)),
+      h(CodeTabs, {
+        label: 'Code language', value: example, onValueChange: setExample,
+        tabs: [codeTab('py', py), codeTab('ts', ts), codeTab('curl', curl)],
+      }),
       h('div', { className: 'flex justify-end mt-4' },
         h('button', { type: 'button', className: 'btn-secondary', onClick: createKey }, h(AddIcon), 'Create an inference key'))),
 
@@ -1020,11 +1018,6 @@ r = httpx.post("${apiUrl}/v1/sandboxes",
   json={"template": "pt-base"})
 sbx = r.json()
 print(sbx["id"], sbx["state"])`;
-  const tab = (id, label) => h('button', {
-    onClick: () => setExample(id),
-    className: 'px-2 py-0.5 text-[11px] uppercase tracking-wider transition ' +
-      (example === id ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-500 hover:text-zinc-300'),
-  }, label);
   return h('div', { className: 'mt-3 frame p-3 border-brand-500/40 bg-brand-500/5' },
     h('div', { className: 'flex items-center justify-between mb-2' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500' }, 'copy this token now — it will not be shown again'),
@@ -1039,18 +1032,13 @@ print(sbx["id"], sbx["state"])`;
     ),
     h('div', { className: 'mb-3' },
       h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'Shell env'),
-      h(CodeBlock, { code: envExport, lang: 'bash' }),
+      h(CodeTabs, { tabs: [codeTab('bash', envExport)] }),
     ),
     h('div', null,
-      h('div', { className: 'flex items-center justify-between mb-1' },
-        h('div', { className: 'text-[11px] text-zinc-500' }, 'first call'),
-        h('div', { className: 'flex items-center gap-1 border-b border-zinc-900' },
-          tab('curl', 'curl'), tab('js', 'js / ts'), tab('py', 'python'),
-        ),
-      ),
-      h(CodeBlock, {
-        code: example === 'curl' ? curlExample : example === 'js' ? jsExample : pyExample,
-        lang: example,
+      h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'first call'),
+      h(CodeTabs, {
+        label: 'First call language', value: example, onValueChange: setExample,
+        tabs: [codeTab('curl', curlExample), codeTab('js', jsExample, 'ts'), codeTab('py', pyExample)],
       }),
       h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
         'Plain HTTP — no SDK required. ',
