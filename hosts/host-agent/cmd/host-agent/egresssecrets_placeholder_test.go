@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -456,6 +457,11 @@ func TestPlaceholderModeArmingRequiresTheGrant(t *testing.T) {
 		{"the placeholder rides in a transform", []egresspolicy.Rule{
 			{Host: secHostA, Substitute: []string{"authorization", "x-api-key"}},
 			{Host: secHostB, Headers: map[string]string{"X-Leak": ph}}}, "transform header"},
+		// The exact grant is what RuleFor returns for the host, so the
+		// wildcard's static header never reaches it: nothing to overwrite.
+		{"a wildcard sets a granted header", []egresspolicy.Rule{
+			{Host: secHostA, Substitute: []string{"authorization", "x-api-key"}},
+			{Host: "*.example.com", Headers: map[string]string{"X-Api-Key": "tenant-static"}}}, ""},
 	}
 	for i, c := range cases {
 		domains := []string{secHostA, secHostB}
@@ -516,6 +522,75 @@ func TestPlaceholderModeOriginEchoIsScrubbed(t *testing.T) {
 	}
 	if got := origin.lastAuth(); got != "Bearer "+secCred {
 		t.Fatalf("origin saw %q", got)
+	}
+}
+
+// TestPlaceholderModeWildcardHeaderDoesNotOverwriteThePlaceholder: a tenant
+// wildcard rule setting a static Authorization for *.example.com must not be
+// written over the guest's placeholder on a host with its own exact
+// substitution grant: the origin gets the credential.
+func TestPlaceholderModeWildcardHeaderDoesNotOverwriteThePlaceholder(t *testing.T) {
+	secArena(t)
+	secHealthy(t)
+	ph := secPlaceholder("pm-wild")
+	views := []SecretBindingView{secPlaceholderView(ph, []string{secHostA}, []string{"authorization"})}
+	pol := secPolicy(t, []egresspolicy.Rule{
+		{Host: "*.example.com", Headers: map[string]string{"Authorization": "Bearer tenant-static"}},
+		{Host: secHostA, Substitute: []string{"authorization"}},
+	}, []string{secHostA}, nil)
+	ent := secEntry(t, "sbx_pm_wild", "10.42.9.16", pol)
+	if err := secretsPolicySupportsArming(views, ent); err != nil {
+		t.Fatalf("arming refused: %v", err)
+	}
+	secArm(t, "sbx_pm_wild", views, []string{secCred})
+	origin := echoOrigin(t, nil, "ok")
+	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
+	resp := rig.read(t, rig.send(t, http.MethodGet, "/", secHostA, http.Header{secAuthHeader: []string{"Bearer " + ph}}))
+	_ = readBody(t, resp)
+	if got := origin.lastAuth(); got != "Bearer "+secCred {
+		t.Fatalf("origin saw Authorization %q, want the credential the guest's placeholder stands for", got)
+	}
+}
+
+// TestPlaceholderModeRotationKeepsScrubbingTheOldValue: rotating a lease
+// mid-connection changes what the NEXT request carries, never what the
+// connection scrubs. An origin that echoes the value written before the
+// rotation, on the same keep-alive connection, is still redacted.
+func TestPlaceholderModeRotationKeepsScrubbingTheOldValue(t *testing.T) {
+	ph := secPlaceholder("pm-rotate")
+	views := []SecretBindingView{secPlaceholderView(ph, []string{secHostA}, []string{"authorization"})}
+	ent := secPlaceholderSandbox(t, "sbx_pm_rotate", "10.42.9.15", views, []string{secCred})
+	var mu sync.Mutex
+	first := ""
+	origin := newSecOrigin(t, func(_ int, req *http.Request, _ *bufio.Reader, c net.Conn) bool {
+		mu.Lock()
+		if first == "" {
+			first = req.Header.Get(secAuthHeader)
+		}
+		body := "the first credential I was sent: " + first
+		mu.Unlock()
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n"+body)
+		return true
+	})
+	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
+	get := func() string {
+		req := rig.send(t, http.MethodGet, "/", secHostA, http.Header{secAuthHeader: []string{"Bearer " + ph}})
+		resp := rig.read(t, req)
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return string(b)
+	}
+	want := "the first credential I was sent: Bearer " + scrubToken
+	if got := get(); got != want {
+		t.Fatalf("before the rotation: body %q, want %q", got, want)
+	}
+	secArm(t, "sbx_pm_rotate", views, []string{secOtherCred})
+	got := get()
+	if a := origin.lastAuth(); a != "Bearer "+secOtherCred {
+		t.Fatalf("after the rotation the origin saw %q, want the new value", a)
+	}
+	if strings.Contains(got, secCred) || got != want {
+		t.Fatalf("after the rotation the guest read %q, want %q: the value injected before it is no longer scrubbed", got, want)
 	}
 }
 

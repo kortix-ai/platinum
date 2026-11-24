@@ -6618,9 +6618,6 @@ func jsonStr(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
-func ulidShort() string {
-	return fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000_000)
-}
 
 // recoverRunningVMs scans /var/platinum/data/vms/* for CH processes that survived
 // a host-agent restart. For each one with a live api.sock that responds to
