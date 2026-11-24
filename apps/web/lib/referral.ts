@@ -68,7 +68,11 @@ export function referralDecision(url: URL, existingRef: string | undefined | nul
   const code = normalizeRefCode(url.searchParams.get(REF_PARAM));
   const clean = new URL(url.toString());
   clean.searchParams.delete(REF_PARAM);
-  const location = clean.pathname + (clean.searchParams.size ? `?${clean.searchParams.toString()}` : '') + clean.hash;
+  // Same-origin only: a path that starts with // or /\ (//evil.example/?r=x)
+  // would make the Location protocol-relative, an open redirect. Vercel
+  // normalizes such paths before the proxy today; this does not rely on it.
+  const path = clean.pathname.replace(/^[\/\\]+/, '/');
+  const location = path + (clean.searchParams.size ? `?${clean.searchParams.toString()}` : '') + clean.hash;
   const cookies: RefCookie[] = [];
   if (code) {
     const base = { path: '/' as const, sameSite: 'lax' as const, secure: url.protocol === 'https:', domain: refCookieDomain(url.hostname) };

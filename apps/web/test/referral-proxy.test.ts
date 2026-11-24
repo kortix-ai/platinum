@@ -56,6 +56,20 @@ test('on ANY page, other query parameters stay and only r goes', async () => {
   assert.equal(d.headers.get('location'), 'https://platinum.dev/dashboard');
 });
 
+test('a path starting with // or /\\ redirects on the same origin, never to another host', async () => {
+  for (const u of ['https://platinum.dev//evil.example/?r=abcd2345', 'https://platinum.dev/%2F%2Fevil.example/?r=abcd2345']) {
+    const r = await call(u);
+    assert.equal(r.status, 307, u);
+    assert.equal(new URL(r.headers.get('location')!).origin, 'https://platinum.dev', u);
+  }
+  // Pure: the decision's Location is a single-slash path whatever the request path.
+  for (const p of ['//evil.example/', '/\\evil.example/', '///evil.example/x']) {
+    const d = referralDecision(new URL(`https://platinum.dev${p}?r=abcd2345`), null);
+    assert.equal(d.kind, 'redirect');
+    assert.match((d as { location: string }).location, /^\/(?![\/\\])/, p);
+  }
+});
+
 test('first touch wins: an existing pt_ref is not overwritten, but the landing still counts', async () => {
   const r = await call('https://platinum.dev/?r=newcode22', { cookie: 'theme=dark; pt_ref=firstone2' });
   assert.equal(r.status, 307);
