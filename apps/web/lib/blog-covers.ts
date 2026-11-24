@@ -16,6 +16,7 @@ export const BLOG_COVERS: Record<string, CoverChoice> = {
   'code-execution-sandbox-ai-agents': { art: 'code-interpreter', label: 'Code execution' },
   'docker-sandboxes-alternative': { art: 'boot', label: 'Docker' },
   'firecracker-vs-cloud-hypervisor': { art: 'hallmark', label: 'MicroVMs' },
+  'microvm-vs-gvisor-vs-container': { art: 'isolate', label: 'Isolation' },
   'nvidia-openshell-alternatives': { art: 'research-agents', label: 'Agent runtimes' },
   'rl-environments-fork': { art: 'fork', label: 'Reinforcement learning' },
   'stop-keeps-memory': { art: 'pause', label: 'Persistence' },
