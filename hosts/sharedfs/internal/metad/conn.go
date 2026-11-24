@@ -223,7 +223,7 @@ func (s *Server) serveConn(nc net.Conn) {
 
 func (c *conn) handshake() (*wire2.HelloOK, error) {
 	c.nc.SetReadDeadline(time.Now().Add(30 * time.Second))
-	typ, js, _, err := wire.ReadFrame(c.nc)
+	typ, js, _, err := wire.ReadFrameUnverified(c.nc) // not verified yet: hold only what arrives
 	if err != nil {
 		return nil, err
 	}

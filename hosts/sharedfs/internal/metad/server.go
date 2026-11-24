@@ -251,9 +251,31 @@ func (s *Server) Serve(opsLn, httpLn net.Listener) {
 		}
 	}()
 	if httpLn != nil {
-		s.httpSrv = &http.Server{Handler: s.httpHandler()}
+		// a client that sends its headers or a chunk's body slowly holds a
+		// connection (and the body's buffer) only so long; no ReadTimeout or
+		// WriteTimeout: a usage, reach or changes answer may stream for long
+		s.httpSrv = &http.Server{Handler: s.httpHandler(), ReadHeaderTimeout: httpHeaderTimeout, IdleTimeout: httpIdleTimeout}
 		go s.httpSrv.Serve(httpLn)
 	}
+}
+
+var (
+	httpHeaderTimeout = 30 * time.Second
+	httpIdleTimeout   = 2 * time.Minute
+	// chunkBodyTimeout: the time a chunk PUT's or a missing check's body has
+	// to arrive (a client gives up on a whole request after 120 s)
+	chunkBodyTimeout = 2 * time.Minute
+)
+
+// bodyDeadline bounds the read of a request body. lift removes it once the
+// body was read (a deadline left on the connection would fire in net/http's
+// background read while the handler still works); after a failed read it
+// stays, so the connection ends instead of waiting for the rest of a body
+// that is not coming.
+func bodyDeadline(w http.ResponseWriter) (lift func()) {
+	rc := http.NewResponseController(w)
+	rc.SetReadDeadline(time.Now().Add(chunkBodyTimeout))
+	return func() { rc.SetReadDeadline(time.Time{}) }
 }
 
 func (s *Server) Close() {
@@ -470,6 +492,7 @@ func (s *Server) orgStore(w http.ResponseWriter, r *http.Request) (*ChunkStore, 
 func (s *Server) httpHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /chunk/{sha}", func(w http.ResponseWriter, r *http.Request) {
+		lift := bodyDeadline(w) // also bounds the discard of a refused request's body
 		sha := r.PathValue("sha")
 		if !validSha(sha) {
 			http.Error(w, "bad sha", 400)
@@ -487,6 +510,7 @@ func (s *Server) httpHandler() http.Handler {
 			http.Error(w, err.Error(), 400)
 			return
 		}
+		lift()
 		var fc *freshChunk
 		if b, fc, err = acceptChunk(sha, b, r.Header); err != nil {
 			http.Error(w, err.Error(), 400)
@@ -511,6 +535,10 @@ func (s *Server) httpHandler() http.Handler {
 	})
 	mux.HandleFunc("GET /chunk/{sha}", func(w http.ResponseWriter, r *http.Request) {
 		sha := r.PathValue("sha")
+		if !validSha(sha) { // before any tier: a short one panicked in the S3 fetch
+			http.Error(w, "bad sha", 400)
+			return
+		}
 		if !s.chunkAccess(w, r) {
 			return
 		}
@@ -539,6 +567,10 @@ func (s *Server) httpHandler() http.Handler {
 		w.Write(b)
 	})
 	mux.HandleFunc("HEAD /chunk/{sha}", func(w http.ResponseWriter, r *http.Request) {
+		if !validSha(r.PathValue("sha")) {
+			http.Error(w, "bad sha", 400)
+			return
+		}
 		if !s.chunkAccess(w, r) {
 			return
 		}
@@ -553,6 +585,7 @@ func (s *Server) httpHandler() http.Handler {
 		w.WriteHeader(200)
 	})
 	mux.HandleFunc("POST /chunks/missing", func(w http.ResponseWriter, r *http.Request) {
+		lift := bodyDeadline(w)
 		if !s.chunkAccess(w, r) {
 			return
 		}
@@ -561,6 +594,7 @@ func (s *Server) httpHandler() http.Handler {
 			http.Error(w, err.Error(), 400)
 			return
 		}
+		lift()
 		cs, ok := s.orgStore(w, r)
 		if !ok {
 			return

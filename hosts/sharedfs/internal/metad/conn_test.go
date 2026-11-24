@@ -1,7 +1,9 @@
 package metad
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"runtime"
 	"testing"
 	"time"
 
@@ -136,4 +138,39 @@ func TestReaderPanicClosesOnlyItsConn(t *testing.T) {
 		t.Fatal("the sender's connection stayed open")
 	}
 	b.ok(create(root, "after"))
+}
+
+// A connection that has not said hello yet holds what it sent, not what its
+// first frame's length claims: four bytes announcing MaxFrame (256 MiB) made
+// metad allocate that much per connection before any credential was looked
+// at, from any source the allow list admits.
+func TestHelloFrameMemoryBounded(t *testing.T) {
+	e := newEnv(t, nil)
+	var before, during runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	const conns = 4
+	for i := 0; i < conns; i++ {
+		nc := mustDial(t, e.ops)
+		defer nc.Close()
+		hdr := make([]byte, 9)
+		binary.BigEndian.PutUint32(hdr, wire.MaxFrame)
+		hdr[4] = wire2.FHello
+		if _, err := nc.Write(hdr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(300 * time.Millisecond) // every handshake is reading its frame
+	runtime.ReadMemStats(&during)
+	if grew := int64(during.HeapAlloc) - int64(before.HeapAlloc); grew > 64<<20 {
+		t.Fatalf("%d stalled hellos announcing %d bytes each: heap grew %d MiB", conns, wire.MaxFrame, grew>>20)
+	}
+	// a real hello still goes through, a large one too (a client's hello
+	// carries every inode it has cached: megabytes)
+	big := make([]uint64, 300000)
+	for i := range big {
+		big[i] = uint64(1_000_000_000 + i)
+	}
+	c := dialHello(t, mustDial(t, e.ops), wire2.Hello{Volume: "v", ClientID: "A", Epoch: "e1", Create: true, Interest: big})
+	c.ok(create(root, "f"))
 }

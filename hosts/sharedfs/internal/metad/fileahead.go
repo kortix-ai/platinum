@@ -1,6 +1,9 @@
 package metad
 
 import (
+	"fmt"
+	"log"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 )
@@ -129,7 +132,7 @@ func (s *ChunkStore) noteFetch(sha string) {
 
 // fetchOnce fetches a chunk from S3 into the local store, one fetch per
 // chunk however many readers want it.
-func (s *ChunkStore) fetchOnce(sha string) ([]byte, error) {
+func (s *ChunkStore) fetchOnce(sha string) (b []byte, err error) {
 	fa := &s.fa
 	fa.mu.Lock()
 	fa.initLocked()
@@ -141,17 +144,26 @@ func (s *ChunkStore) fetchOnce(sha string) ([]byte, error) {
 	f := &fetchFlight{done: make(chan struct{})}
 	fa.inFl[sha] = f
 	fa.mu.Unlock()
-	if b, err := s.Get(sha); err == nil { // landed while we waited for the lock
-		f.b = b
+	// the flight ends whatever the fetch does: one that panicked left its
+	// entry behind, and every later reader of the chunk waited on it forever
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("metad PANIC fetching chunk %q: %v\n%s", sha, p, debug.Stack())
+			f.b, f.err = nil, fmt.Errorf("fetch chunk %q: %v", sha, p)
+			b, err = f.b, f.err
+		}
+		fa.mu.Lock()
+		delete(fa.inFl, sha)
+		fa.mu.Unlock()
+		close(f.done)
+	}()
+	if got, gerr := s.Get(sha); gerr == nil { // landed while we waited for the lock
+		f.b = got
 	} else {
 		f.b, f.err = s.fetchS3(sha)
 		if f.err == nil {
 			s.putLocalC(sha, f.b, true)
 		}
 	}
-	fa.mu.Lock()
-	delete(fa.inFl, sha)
-	fa.mu.Unlock()
-	close(f.done)
 	return f.b, f.err
 }

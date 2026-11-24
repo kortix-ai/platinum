@@ -93,3 +93,67 @@ func TestF2RewritesFragmentedChunk(t *testing.T) {
 		t.Fatalf("read back: %v", err)
 	}
 }
+
+// A chunk name that is not one is refused before any tier: a 1-character
+// name reached the S3 fetch, whose key building panicked after the fetch
+// had registered itself, so every later GET of that name waited forever on
+// a fetch that would never finish.
+func TestChunkGetBadShaIs400AndDoesNotWedge(t *testing.T) {
+	e, _ := s3Env(t)
+	hc := &http.Client{Timeout: 5 * time.Second}
+	for _, method := range []string{"GET", "GET", "HEAD"} {
+		req, _ := http.NewRequest(method, "http://"+e.http+"/chunk/a", nil)
+		resp, err := hc.Do(req)
+		if err != nil {
+			t.Fatalf("%s /chunk/a: %v", method, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 400 {
+			t.Fatalf("%s /chunk/a: %d, want 400", method, resp.StatusCode)
+		}
+	}
+	// a fetch that fails however it fails ends its flight: the next reader
+	// of the same name gets an answer, not a wait
+	for i := 0; i < 2; i++ {
+		done := make(chan error, 1)
+		go func() { _, err := e.s.chunks.fetchOnce("a"); done <- err }()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("fetch %d of a bad name: no error", i)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("fetch %d of a bad name: still waiting", i)
+		}
+	}
+}
+
+// A client that sends its headers, or a chunk's body, slowly is cut off
+// instead of holding the connection (and the body's buffer, up to a chunk)
+// for as long as it likes.
+func TestChunkHTTPSlowClientIsCut(t *testing.T) {
+	oh, ob := httpHeaderTimeout, chunkBodyTimeout
+	httpHeaderTimeout, chunkBodyTimeout = 300*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { httpHeaderTimeout, chunkBodyTimeout = oh, ob })
+	e := newEnv(t, nil)
+	sha := shaHex([]byte("x"))
+	for _, c := range []struct{ what, send string }{
+		{"headers", "GET /stats HTTP/1.1\r\nHost: m\r\n"},
+		{"chunk body", "PUT /chunk/" + sha + " HTTP/1.1\r\nHost: m\r\nContent-Length: 1000\r\n\r\npartial"},
+		{"missing body", "POST /chunks/missing HTTP/1.1\r\nHost: m\r\nContent-Length: 1000\r\n\r\n[\"" + sha[:10]},
+	} {
+		nc := mustDial(t, e.http)
+		if _, err := io.WriteString(nc, c.send); err != nil {
+			t.Fatal(err)
+		}
+		nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+		t0 := time.Now()
+		_, err := io.Copy(io.Discard, nc) // until metad closes it
+		nc.Close()
+		if err != nil {
+			t.Fatalf("slow %s: connection still open after %v (%v)", c.what, time.Since(t0).Round(time.Millisecond), err)
+		}
+	}
+	// a client that sends at speed is served as before
+	putChunk(t, e.http, []byte("x"))
+}
