@@ -57,8 +57,9 @@ type quota struct {
 	max, vused  int64       // the volume's quota and logical bytes, as of the last grant
 	ahead       atomic.Bool // a renewal ahead of need is in flight
 	refusals    atomic.Int64
-	waits       atomic.Int64 // waits for budget other mounts held (consume)
-	openGrowth  atomic.Int64 // growth let through with no grant (metad unreachable)
+	waits       atomic.Int64  // waits for budget other mounts held (consume)
+	every, wait time.Duration // grantRenew and quotaWait as of New
+	openGrowth  atomic.Int64  // growth let through with no grant (metad unreachable)
 }
 
 // consume takes n bytes of growth from the budget: nil, or ENOSPC.
@@ -76,7 +77,7 @@ func (c *Client) consume(n int64) error {
 	if q.take(c, n) {
 		return nil
 	}
-	deadline := time.Now().Add(quotaWait)
+	deadline := time.Now().Add(q.wait)
 	back := 20 * time.Millisecond
 	for {
 		got, granted, held, err := c.renew(n, false)
@@ -191,7 +192,7 @@ func (c *Client) renew(need int64, handBack bool) (got bool, granted, held int64
 func (c *Client) quotaLoop() {
 	c.quotaRenew(false)
 	last := time.Now()
-	t := time.NewTicker(grantRenew)
+	t := time.NewTicker(c.q.every)
 	defer t.Stop()
 	var tickUsed int64
 	for {
@@ -225,7 +226,7 @@ func (c *Client) quotaLoop() {
 func (q *quota) renewDue(idle bool) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if time.Until(q.exp) <= grantRenew+grantRenew/5 {
+	if time.Until(q.exp) <= q.every+q.every/5 {
 		return true
 	}
 	return idle && q.limit > q.used
