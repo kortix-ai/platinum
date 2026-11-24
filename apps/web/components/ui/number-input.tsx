@@ -6,10 +6,10 @@
 //
 // Behaviour: the buttons and ArrowUp/ArrowDown step by `step` (Shift: ×10); Home/End jump to min/max; the wheel steps
 // when `allowMouseWheel` and the field has focus. Typed text that cannot be a number is refused. A committed value is
-// rounded to `step` when one is given and clamped to min/max only when it comes from a stepper, a key, the wheel or the
-// scrubber. Typed text is passed on exactly as typed, never silently changed: a typed value outside min/max or off
-// `step` is reported through the input's validity (setCustomValidity), so a form refuses to submit it the way it
-// refuses an out-of-range `<input type="number">`. While you type, the field shows what you typed and reformats on
+// rounded to a multiple of `step` when one is given and clamped to min/max only when it comes from a stepper, a key,
+// the wheel or the scrubber. Typed text is passed on exactly as typed, never silently changed: text that cannot be
+// the value (not a number, outside min/max, finer than the step) is reported through the input's validity
+// (setCustomValidity), so a form refuses to submit it the way it refuses a bad `<input type="number">`. While you type, the field shows what you typed and reformats on
 // blur. A stepper press keeps focus in the field, so the keys keep working.
 //
 // NumberField is the drop-in for `<input type="number">`: the same value / onChange(e) / min / max / step props, so a
@@ -40,6 +40,8 @@ interface NumberStore {
   step: number;
   stepBy: (count: number) => void;
   explicitStep?: number;
+  /** step="any": any decimal is valid, nothing is rounded; the buttons still move by 1. */
+  anyStep: boolean;
   value: number | null;
   /** Which stepper a key just pressed, for ~120 ms: the button shows its pressed state, so a keyboard step is seen. */
   pulse: 'up' | 'down' | null;
@@ -66,7 +68,9 @@ const clamp = (value: number, min?: number, max?: number) => {
   return next;
 };
 const decimalPlaces = (value: number) => value.toString().split('.')[1]?.length ?? 0;
-const roundToStep = (value: number, step: number) => Number((Math.round(value / step) * step).toFixed(decimalPlaces(step)));
+/** `value` snapped to a multiple of `step` (0, 256, 512 …): the grid people mean by a step, not one counted from min. */
+const roundToStep = (value: number, step: number, how: (n: number) => number = Math.round) =>
+  Number((how(value / step) * step).toFixed(decimalPlaces(step)));
 /** `value` moved by `count` steps, without floating-point noise (0.1 + 0.2). */
 const addSteps = (value: number, step: number, count: number) =>
   Number((value + step * count).toFixed(Math.max(decimalPlaces(value), decimalPlaces(step))));
@@ -85,10 +89,15 @@ const isNumberText = (text: string, formatOptions?: Intl.NumberFormatOptions) =>
   return [...text].every(c => allowed.has(c));
 };
 
-/** The number in the text, or NaN while it holds no digit to read. */
-const parseNumber = (text: string, formatOptions?: Intl.NumberFormatOptions) => {
+/** The text as a plain JS number literal: grouping dropped, the locale's decimal separator turned into a dot. */
+const normalize = (text: string, formatOptions?: Intl.NumberFormatOptions) => {
   const decimal = decimalSeparator(formatOptions);
-  const plain = text.replaceAll('−', '-').replace(new RegExp(`[^0-9${decimal === '.' ? '\\.' : decimal}-]`, 'g'), '').replace(decimal, '.');
+  return text.replaceAll('−', '-').replace(new RegExp(`[^0-9${decimal === '.' ? '\\.' : decimal}-]`, 'g'), '').split(decimal).join('.');
+};
+
+/** The number in the text, or NaN while it holds no digit to read (or holds two decimal points). */
+const parseNumber = (text: string, formatOptions?: Intl.NumberFormatOptions) => {
+  const plain = normalize(text, formatOptions);
   const parsed = /\d/.test(plain) ? Number(plain) : Number.NaN;
   return formatOptions?.style === 'percent' ? parsed / 100 : parsed;   // a percent field shows 0.25 as 25%
 };
@@ -118,7 +127,8 @@ export function NumberInput(props: NumberInputProps) {
   } = props;
   const min = toNumber(minProp) ?? undefined;
   const max = toNumber(maxProp) ?? undefined;
-  const explicitStep = toNumber(stepProp) ?? undefined;
+  const anyStep = stepProp === 'any';
+  const explicitStep = anyStep ? undefined : toNumber(stepProp) ?? undefined;
   const step = explicitStep ?? 1;
   const controlled = value !== undefined;
   const [uncontrolled, setUncontrolled] = useState(() => toNumber(defaultValue));
@@ -145,8 +155,13 @@ export function NumberInput(props: NumberInputProps) {
   const stepBy = useCallback((count: number) => {
     // From empty, the first step lands on the lower limit instead of on 0 ± step.
     if (current === null) { commit(min ?? 0); return; }
+    // Off the grid (320 with step 256), the first step lands on the next multiple in that direction (512 or 256).
+    if (explicitStep !== undefined && current !== roundToStep(current, explicitStep)) {
+      commit(addSteps(roundToStep(current, explicitStep, count > 0 ? Math.ceil : Math.floor), step, count - Math.sign(count)));
+      return;
+    }
     commit(addSteps(current, step, count));
-  }, [commit, current, min, step]);
+  }, [commit, current, explicitStep, min, step]);
 
   const formatted = formatOptions && current !== null
     ? new Intl.NumberFormat(undefined, formatOptions).format(current)
@@ -155,7 +170,7 @@ export function NumberInput(props: NumberInputProps) {
   return (
     <NumberInputContext.Provider value={{
       allowMouseWheel, commit, disabled, formatOptions, formatted, inputId, inputRef, invalid,
-      max, min, readOnly, setInputId, step, explicitStep, stepBy, value: current, pulse, flash,
+      max, min, readOnly, setInputId, step, explicitStep, anyStep, stepBy, value: current, pulse, flash,
     }}>
       <div className={cx('ui-number', className)} data-disabled={disabled || undefined}
         data-invalid={invalid || undefined} data-size={size} {...rest} />
@@ -232,24 +247,22 @@ export function NumberInputInput({ className, id, onBlur, onChange, onKeyDown, r
     return () => input.removeEventListener('wheel', handleWheel);
   }, [allowMouseWheel, disabled, inputRef, readOnly, stepBy]);
 
-  // A typed value outside the limits or off the step blocks form submission, like a native number input's
-  // rangeOverflow / rangeUnderflow / stepMismatch. The step counts from min, as it does natively.
-  const { value: current, min, max } = store;
-  useEffect(() => {
-    const input = inputRef.current;
-    if (!input) return;
-    let message = '';
-    if (current !== null) {
-      if (min !== undefined && current < min) message = `Value must be greater than or equal to ${min}.`;
-      else if (max !== undefined && current > max) message = `Value must be less than or equal to ${max}.`;
-      else if (store.explicitStep !== undefined) {
-        const base = min ?? 0;
-        const off = Math.abs((current - base) / store.explicitStep - Math.round((current - base) / store.explicitStep));
-        if (off > 1e-9) message = `Enter a value that is a multiple of ${store.explicitStep}${base ? ` from ${base}` : ''}.`;
-      }
+  // A value the field cannot take blocks a form submit (as a native number input's validity does) and marks the field
+  // aria-invalid: text that is not a number (1.2.3, even though the value underneath has not changed), a value
+  // outside min/max, or finer than the step allows (3000.5 where the step is 1, the default; step="any" takes any).
+  // Being off the step's grid is not an error: with min 64 and step 256, 2048 is fine, and the steppers snap to it.
+  const { value: current, min, max, step } = store;
+  const unreadable = draft !== null && draft.trim() !== '' && Number.isNaN(Number(normalize(draft, formatOptions)));
+  let message = '';
+  if (unreadable) message = 'Enter a number.';
+  else if (current !== null) {
+    if (min !== undefined && current < min) message = `Value must be greater than or equal to ${min}.`;
+    else if (max !== undefined && current > max) message = `Value must be less than or equal to ${max}.`;
+    else if (!formatOptions && !store.anyStep && decimalPlaces(current) > decimalPlaces(step)) {
+      message = decimalPlaces(step) ? `Use at most ${decimalPlaces(step)} decimal places.` : 'Enter a whole number.';
     }
-    input.setCustomValidity(message);
-  }, [current, inputRef, max, min, store.explicitStep]);
+  }
+  useEffect(() => { inputRef.current?.setCustomValidity(message); }, [inputRef, message]);
 
   const setRef = useCallback((node: HTMLInputElement | null) => {
     inputRef.current = node;
@@ -266,7 +279,6 @@ export function NumberInputInput({ className, id, onBlur, onChange, onKeyDown, r
     const parsed = parseNumber(text, formatOptions);
     if (!Number.isNaN(parsed)) store.commit(parsed, true);
   };
-  const outOfRange = current !== null && ((min !== undefined && current < min) || (max !== undefined && current > max));
   const handleBlur = (event: FocusEvent<HTMLInputElement>) => { onBlur?.(event); setDraft(null); };
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     onKeyDown?.(event);
@@ -294,7 +306,7 @@ export function NumberInputInput({ className, id, onBlur, onChange, onKeyDown, r
   };
 
   return (
-    <input aria-invalid={store.invalid || outOfRange || undefined} aria-roledescription="Number field"
+    <input aria-invalid={store.invalid || !!message || undefined} aria-roledescription="Number field"
       className={cx('ui-number-input', className)} disabled={disabled} id={inputId} inputMode="decimal"
       readOnly={readOnly} ref={setRef} value={draft ?? store.formatted} autoComplete="off" spellCheck={false}
       {...rest} onBlur={handleBlur} onChange={handleChange} onKeyDown={handleKeyDown} />
@@ -344,6 +356,8 @@ type NativeLike = Omit<ComponentProps<'input'>, 'value' | 'onChange' | 'min' | '
 
 /** A native input's min / max / step arrive as strings ("1", "128") as often as numbers. */
 const num = (v: number | string | undefined) => (v === undefined || v === '' || Number.isNaN(Number(v)) ? undefined : Number(v));
+/** step="any" passes through as is; anything else as a number. */
+const stepOf = (v: number | string | undefined) => (v === 'any' ? 'any' : num(v));
 
 /** `<input type="number">` with steppers: same props, so swapping one for the other changes no logic. */
 export function NumberField({
@@ -353,7 +367,7 @@ export function NumberField({
   const isInvalid = invalid || classes.includes('input-error');
   const outer = classes.filter(c => c !== 'input' && c !== 'input-error').join(' ');
   return (
-    <NumberInput value={value ?? ''} min={num(min)} max={num(max)} step={num(step)} size={size} invalid={isInvalid}
+    <NumberInput value={value ?? ''} min={num(min)} max={num(max)} step={stepOf(step)} size={size} invalid={isInvalid}
       allowMouseWheel={allowMouseWheel} disabled={disabled} readOnly={readOnly} className={outer} style={style}
       onValueChange={({ value: v }) => onChange?.({ target: { value: v }, currentTarget: { value: v } })}>
       <NumberInputGroup data-prefix={prefix ? '' : undefined}>
@@ -364,4 +378,14 @@ export function NumberField({
       </NumberInputGroup>
     </NumberInput>
   );
+}
+
+/** For a handler that is not a form submit (a button's onClick): reports the first invalid field under `root` the way
+ *  a form submit would, and returns true when there was one, so the caller stops. */
+export function reportInvalidFields(root: Element | null | undefined): boolean {
+  const bad = [...(root?.querySelectorAll('input') ?? [])].find(i => !i.checkValidity());
+  if (!bad) return false;
+  bad.reportValidity();
+  bad.focus();
+  return true;
 }

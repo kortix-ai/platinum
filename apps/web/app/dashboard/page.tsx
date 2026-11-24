@@ -51,7 +51,7 @@ import { AccountTab } from './AccountTab';
 import { DataTable } from '@/components/data-table';
 import { AddIcon } from '@/components/add-icon';
 import { Alert as UiAlert } from '@/components/ui/feedback';
-import { NumberField } from '@/components/ui/number-input';
+import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
 // Local-only dev tools: importing it patches fetch in `next dev` on localhost (devtools.tsx). Inert in production.
 import { DevTools, useDevToolsNonce } from './devtools';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
@@ -2725,7 +2725,9 @@ function ResizeRow({ api, s, running }) {
   const [disk, setDisk] = useState(s.diskGb ?? s.disk_gb ?? 10);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg]   = useState('');
+  const root = useRef(null);
   const apply = async () => {
+    if (reportInvalidFields(root.current)) return;   // a button, not a form: refuse an out-of-range or off-step field
     setBusy(true); setMsg('');
     try {
       await api.post(`/v1/sandboxes/${s.id}/resize`, { cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk) });
@@ -2733,7 +2735,7 @@ function ResizeRow({ api, s, running }) {
     } catch (e) { setMsg(String(e?.message || e)); }
     finally { setBusy(false); }
   };
-  return h('div', { className: 'py-3 border-t border-zinc-900' },
+  return h('div', { ref: root, className: 'py-3 border-t border-zinc-900' },
     h('div', { className: 'flex items-center justify-between gap-4 mb-2' },
       h('div', null,
         h('div', { className: 'text-zinc-200 text-[13px]' }, 'Resize'),

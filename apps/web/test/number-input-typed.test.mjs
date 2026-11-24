@@ -47,14 +47,13 @@ test('a typed port over the max is sent as typed and marked invalid', async () =
   expect(f.input.getAttribute('aria-invalid')).toBe('true');
 });
 
-test('a typed value off the step is sent as typed and marked invalid', async () => {
+test('a typed value off the step grid is sent as typed (320 MiB was sent as 256) and stays valid', async () => {
   const f = await mount({ min: 64, max: 32768, step: 256 });
-  await f.type('320');   // 64 + 256: on the step, which counts from min as it does natively
+  await f.type('320');
   expect(f.sent.at(-1)).toBe('320');
   expect(f.input.validationMessage).toBe('');
-  await f.type('300');
-  expect(f.sent.at(-1)).toBe('300');
-  expect(f.input.validationMessage).not.toBe('');
+  await f.type('2048');   // a multiple of 256, though not of 256 counted from min
+  expect(f.input.validationMessage).toBe('');
 });
 
 test('an in-range typed value is valid; the + stepper still clamps to max', async () => {
@@ -64,4 +63,35 @@ test('an in-range typed value is valid; the + stepper still clamps to max', asyn
   await f.type('9');
   await act(async () => f.node.querySelector('[aria-label="Increment"]').click());
   expect(f.sent.at(-1)).toBe('10');
+});
+
+test('text that is not a number (1.2.3) is invalid, though the value underneath is unchanged', async () => {
+  const f = await mount({ min: 1, max: 65535, value: '3000' });
+  await f.type('1.2.3');
+  expect(f.input.validationMessage).toBe('Enter a number.');
+  expect(f.input.getAttribute('aria-invalid')).toBe('true');
+});
+
+test('a decimal in an integer field is invalid (the default step is 1, as natively)', async () => {
+  const f = await mount({ min: 1, max: 65535 });
+  await f.type('3000.5');
+  expect(f.input.validationMessage).not.toBe('');
+});
+
+test('step="any" takes decimals', async () => {
+  const f = await mount({ step: 'any' });
+  await f.type('12.5');
+  expect(f.sent.at(-1)).toBe('12.5');
+  expect(f.input.validationMessage).toBe('');
+});
+
+test('off the grid, the steppers land on the next multiple of the step in their direction', async () => {
+  const f = await mount({ min: 64, max: 32768, step: 256, value: '320' });
+  await act(async () => f.node.querySelector('[aria-label="Increment"]').click());
+  expect(f.sent.at(-1)).toBe('512');
+  await act(async () => f.node.querySelector('[aria-label="Increment"]').click());
+  expect(f.sent.at(-1)).toBe('768');
+  await f.type('320');
+  await act(async () => f.node.querySelector('[aria-label="Decrement"]').click());
+  expect(f.sent.at(-1)).toBe('256');
 });

@@ -41,3 +41,7 @@ test('a pasted key updates every duplicate row, so the value submitted (the last
   assert.deepEqual(r.rows.filter(x => x.key === 'A').map(x => x.value), ['pasted', 'pasted']);
   assert.equal(r.updated, 1);
 });
+
+test('an unterminated quote is not .env', () => {
+  assert.equal(parseDotenv('KEY="value'), null);
+});

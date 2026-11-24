@@ -9,7 +9,7 @@ import * as P from '@radix-ui/react-popover';
 import * as T from '@radix-ui/react-tabs';
 import * as TT from '@radix-ui/react-tooltip';
 import { X } from '@phosphor-icons/react';
-import { useState, type ComponentProps, type ReactNode } from 'react';
+import { useEffect, useState, type ComponentProps, type ReactNode } from 'react';
 import { Button } from './button';
 import { cx } from './cx';
 import { usePortalContainer } from './portal';
@@ -41,8 +41,11 @@ export function Tooltip({ content, children, side = 'top', disabled = false }: {
 }) {
   const container = usePortalContainer();
   const [open, setOpen] = useState(false);
+  useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
   return (
-    <TT.Root open={open && !disabled} onOpenChange={setOpen}>
+    // While disabled, a request to open is dropped instead of stored: Radix does not send the matching close while the
+    // controlled `open` is already false, so a stored open would surface later with focus elsewhere.
+    <TT.Root open={open && !disabled} onOpenChange={(o) => setOpen(o && !disabled)}>
       <TT.Trigger asChild>{children}</TT.Trigger>
       <TT.Portal container={container}>
         <TT.Content side={side} sideOffset={6} collisionPadding={8} className="ui-tooltip ui-motion">{content}</TT.Content>

@@ -11,7 +11,7 @@ import { PlatinumSelect } from '@/components/platinum-select';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { AddIcon } from '@/components/add-icon';
-import { NumberField } from '@/components/ui/number-input';
+import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
 import { X } from '@phosphor-icons/react';
 import { mergeEnvPairs, parseDotenv } from '@/lib/dotenv';
 import React, { useState, useEffect } from 'react';
@@ -391,6 +391,9 @@ export function SpawnSandboxModal({
   };
 
   const submit = async () => {
+    // Create is a button, not a form submit: refuse a field the browser would (a RAM value off its step, a CPU over
+    // the max) the way a form would, instead of sending it.
+    if (reportInvalidFields(document.querySelector('[role="dialog"]'))) return;
     setErr('');
     setNoCredit(false);
     let env: any, metadata: any;

@@ -35,6 +35,7 @@ export function parseDotenv(text: string): EnvPair[] | null {
     let value = body.slice(eq + 1).trim();
     const q = value[0];
     const close = q === '"' || q === "'" ? closingQuote(value, q) : -1;
+    if ((q === '"' || q === "'") && close < 0) return null;   // an unterminated quote: not .env, paste as text
     if (close > 0) {
       // Only whitespace or a comment may follow the closing quote; anything else is not .env.
       const after = value.slice(close + 1).trim();

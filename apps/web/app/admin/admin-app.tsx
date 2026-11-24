@@ -66,7 +66,7 @@ import {
 } from '@phosphor-icons/react';
 import './cache-statistics.css';
 import { DateTimePicker } from '@/components/date-picker';
-import { NumberField } from '@/components/ui/number-input';
+import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
 import {
   cacheDeviceBlocked,
   cacheDeviceCeilingGiB,
@@ -4470,7 +4470,7 @@ const OrgTiersView = ({ token }) => {
           <div class="text-[11px] uppercase tracking-wider text-zinc-400">tier definitions</div>
           <span class="text-[10px] text-zinc-600">caps each tier grants · blank = fall back to default</span>
           <button class="btn-secondary ml-auto" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} onClick=${addTierRow}>+ tier</button>
-          <button class="btn-secondary" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} disabled=${busy === 'limits.tiers'} onClick=${() => putKey('limits.tiers', tiers, 'tiers')}>save tiers</button>
+          <button class="btn-secondary" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} disabled=${busy === 'limits.tiers'} onClick=${(ev) => { if (!reportInvalidFields(ev.currentTarget.parentElement?.nextElementSibling)) putKey('limits.tiers', tiers, 'tiers'); }}>save tiers</button>
         </div>
         <div class="table-scroll">
         <table class="w-full text-xs data-table">
@@ -4531,7 +4531,7 @@ const OrgTiersView = ({ token }) => {
                       ${isCustom
                         ? html`<${NumberField} min="1" style=${{ width: '5.5rem' }} value=${entry[f] ?? ''}
                             onChange=${(ev) => setOvrFieldDraft(orgId, f, ev.target.value)}
-                            onBlur=${(ev) => saveOvrField(orgId, f, ev.target.value)} />`
+                            onBlur=${(ev) => { if (ev.target.checkValidity()) saveOvrField(orgId, f, ev.target.value); else ev.target.reportValidity(); }} />`
                         : html`<span class="tabular-nums text-zinc-400">${caps[f]}</span>`}
                     </td>`)}
                   <td class="tabular-nums text-zinc-500">${org?.activeSandboxes ?? '—'}</td>
@@ -5185,7 +5185,7 @@ const ConfigView = ({ token }) => {
                             onClick=${() => put(item, String(draft))}>save</button>
                         </div>`
                       : html`<div class="flex items-center gap-2">
-                          <${NumberField} value=${cur} min=${item.min} max=${item.max} style=${{ width: '9rem' }}
+                          <${NumberField} value=${cur} min=${item.min} max=${item.max} step="any" style=${{ width: '9rem' }}
                             onChange=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
                           <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
                             disabled=${!changed || busy === item.key}
@@ -5367,7 +5367,7 @@ const BillingCreditsView = ({ token }) => {
           </div>
           <div>
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">amount usd</div>
-            <${NumberField} value=${amount} placeholder="25" prefix="$" style=${{ width: '10rem' }}
+            <${NumberField} value=${amount} step="any" placeholder="25" prefix="$" style=${{ width: '10rem' }}
               onChange=${e => setAmount(e.target.value)} />
           </div>
           <div class="flex-1" style=${{ minWidth: '14rem' }}>
