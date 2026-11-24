@@ -268,9 +268,10 @@ test('a client that leaves a guest that never reads: the guest leg is cut after 
     expect(budget.diagnostics().heldBytes).toBeGreaterThan(0);   // the guest's kernel buffers are full; the rest is queued
     const leftAt = Date.now();
     prepared.close();   // the client left (wsProxy close)
-    // Inside the window the guest may still take its tail.
-    await Bun.sleep(lingerMs / 3);
-    expect(edgeGuestClosedAt).toBe(0);
+    // Whether the guest leg is still open inside the window depends on the
+    // platform (an empty edge queue ends it at once; Linux then closes sooner
+    // than macOS); the tail a reading guest still takes is the slow-guest test
+    // above. What this pins: it is gone by the linger, and its charge with it.
     for (let i = 0; i < 100 && !(edgeGuestClosedAt && budget.diagnostics().heldBytes === 0); i++) await Bun.sleep(20);
     expect(budget.diagnostics().heldBytes).toBe(0);
     expect(edgeGuestClosedAt).toBeGreaterThan(0);
