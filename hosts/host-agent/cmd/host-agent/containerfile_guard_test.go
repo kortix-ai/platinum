@@ -675,6 +675,13 @@ func TestContainerfileGuardRefusesAnotherBuildsLocalImage(t *testing.T) {
 		"oci-archive:":              {"FROM oci-archive:/var/lib/pt-builder/x.tar\n", "through the oci-archive: transport"},
 		"COPY --from dir:":          {"FROM alpine\nCOPY --from=dir:/var/lib/pt-builder /a /b\n", "through the dir: transport"},
 		"FROM an unset variable":    {"FROM ${BASE}\n", "variable BASE in FROM is not set in this Dockerfile; set it with ARG or ENV"},
+		// docker:// names a registry, yet the rest is looked up locally first.
+		"FROM docker://localhost/":  {"FROM docker://localhost/aec-build/x:T\n", "FROM docker://localhost/aec-build/x:T names another build's local image"},
+		"FROM docker://aec-build/":  {"FROM docker://aec-build/x:T\n", "FROM docker://aec-build/x:T names another build's local image"},
+		"COPY --from=docker://":     {"FROM alpine\nCOPY --from=docker://aec-build/x:T /a /b\n", "COPY --from=docker://aec-build/x:T names another build's local image"},
+		"DOCKER:// in another case": {"FROM DOCKER://Localhost/Aec-Build/x:T\n", "names another build's local image"},
+		"mount from=docker://":      {"FROM alpine\nRUN --mount=type=bind,from=docker://aec-build/x:T,target=/x true\n", "names another build's local image"},
+		"docker:// and an image ID": {"FROM docker://sha256:" + id + "\n", "names a local image by its ID"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := refusalOf(t, checkContainerfileText(c.df))
@@ -690,6 +697,24 @@ func TestContainerfileGuardRefusesAnotherBuildsLocalImage(t *testing.T) {
 	}
 }
 
+// The tag a build commits its image under is not one another build can guess:
+// 128 random bits, not the build's start time.
+func TestLocalBuildTagIsRandom(t *testing.T) {
+	re := regexp.MustCompile(`^aec-build/acme-app:[0-9a-f]{32}$`)
+	seen := map[string]bool{}
+	for i := 0; i < 1000; i++ {
+		tag := localBuildTag("acme-app")
+		if !re.MatchString(tag) || seen[tag] {
+			t.Fatalf("tag %q: want aec-build/acme-app:<32 hex>, never repeated", tag)
+		}
+		seen[tag] = true
+	}
+	// The guard refuses every one of them as a FROM.
+	if err := checkContainerfileText("FROM " + localBuildTag("acme-app") + "\n"); err == nil {
+		t.Fatal("FROM a local build tag passed")
+	}
+}
+
 func TestContainerfileGuardAllowsStagesAndRegistryImages(t *testing.T) {
 	for name, df := range map[string]string{
 		"named stage":            "FROM python:3.12 AS build\nRUN true\nFROM build AS test\nRUN --mount=type=bind,from=build,source=/a,target=/b true\nFROM alpine\nCOPY --from=build /a /b\nCOPY --from=Test /a /b\n",
@@ -700,6 +725,7 @@ func TestContainerfileGuardAllowsStagesAndRegistryImages(t *testing.T) {
 		"aec-build later":        "FROM ghcr.io/acme/aec-build/tools:1\nCOPY --from=registry.example.com/aec-build/x:1 /a /b\n",
 		"a Docker Hub aec-build": "FROM docker.io/aec-build/x:1\nFROM aec-build-tools\n",
 		"a digest":               "FROM python@sha256:3f57d9401f8d42f986df300f0c69192fc41da28ccc8d797829467780db3dd741\n",
+		"docker:// a registry":   "FROM docker://docker.io/library/python:3.12\nCOPY --from=docker://ghcr.io/acme/tools:1 /a /b\n",
 		"an ARG base":            "ARG BASE=python:3.12-slim\nFROM ${BASE} AS base\nARG GO=1.23\nFROM --platform=$BUILDPLATFORM golang:${GO}-alpine\n",
 		"an ARG without default": "ARG BASE\nFROM ${BASE:-python:3.12}\n",
 		"scratch":                "FROM scratch\nCOPY app /app\n",

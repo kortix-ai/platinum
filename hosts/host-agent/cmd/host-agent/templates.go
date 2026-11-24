@@ -565,7 +565,7 @@ func specLineField(step int, field, value string) error {
 // finishSpecBuild runs podman against the rendered context and hands the image
 // to template-from-docker.sh.
 func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint, kernelModuleProfile string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
-	localTag := "aec-build/" + name + ":" + ulidShort()
+	localTag := localBuildTag(name)
 	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
 	// --network=host: a build only needs outbound internet (apt/pip/npm), never an
 	// isolated netns. Routing RUN steps through the host net skips netavark's
@@ -716,7 +716,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name,
 	}
 
 	// 3. podman build.
-	localTag := "aec-build/" + name + ":" + ulidShort()
+	localTag := localBuildTag(name)
 	log.Printf("[host-agent] context-build: podman build -t %s -f %s (ctx %s)", localTag, df, ctxDir)
 	// host net — see spec-build (avoids netavark chain race). idle I/O class via
 	// lowPrioBuildCommand → the build's disk I/O never starves a guest boot.
@@ -946,7 +946,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	}
 
 	// 3. podman build — context per the note above (repo root for a Dockerfile).
-	localTag := "aec-build/" + name + ":" + ulidShort()
+	localTag := localBuildTag(name)
 	log.Printf("[host-agent] git-build: podman build -t %s -f %s (ctx %s)", localTag, dfPath, buildCtx)
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	// Rootful, or pt-builder's rootless podman (build_rootless.go).

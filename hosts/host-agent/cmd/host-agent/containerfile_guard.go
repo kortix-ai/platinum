@@ -80,8 +80,8 @@ package main
 // the same variable resolution (FROM, which reads the ARGs before the first
 // FROM and the platform args, is given every value an ARG or ENV before it
 // assigns), unless it names an earlier stage of this file. Built images
-// stay in the shared store tagged aec-build/<name>:<id> (templates.go
-// localTag), and libimage's LookupImage finds a local image before it pulls:
+// stay in the shared store tagged aec-build/<name>:<id> (localBuildTag), and
+// libimage's LookupImage finds a local image before it pulls:
 //
 //   - aec-build/... or localhost/aec-build/..., in any case: another build's
 //     image.
@@ -90,6 +90,9 @@ package main
 //   - a transport other than docker:// (containers-storage:, oci:,
 //     oci-archive:, docker-archive:, dir:, docker-daemon:, sif:, tarball:,
 //     ostree:), which reads local storage or files on the host.
+//
+// A docker:// prefix (any case) is taken off first: it names a registry, but
+// with podman's default pull policy the rest is looked up locally all the same.
 //
 // and the whole file is refused for a heredoc expandHeredocs left in place (a
 // builder that parses heredocs itself would take the following lines as the
@@ -122,6 +125,8 @@ package main
 //     nor walked by sanitizeBuildCache.
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -317,10 +322,25 @@ var localTransports = map[string]bool{
 	"docker-daemon": true, "sif": true, "tarball": true, "ostree": true,
 }
 
+// localBuildTag is the tag a Dockerfile build commits its image under in the
+// shared store: aec-build/<name>:<128 random bits, hex>. The guard refuses any
+// reference to it; the tag is also not one another build could guess (it was
+// UnixNano % 1e9, the build's start time).
+func localBuildTag(name string) string {
+	var b [16]byte
+	rand.Read(b[:]) // never fails (crypto/rand, Go 1.24+)
+	return "aec-build/" + name + ":" + hex.EncodeToString(b[:])
+}
+
 // localImageRef says how ref would resolve to a local image or file instead of
 // a registry pull, or "" when it would be pulled.
 func localImageRef(ref string) string {
 	r := strings.ToLower(strings.TrimSpace(ref))
+	// docker:// names a registry, but libimage still looks the rest of the
+	// name up in local storage first (pull policy missing).
+	for strings.HasPrefix(r, "docker://") {
+		r = strings.TrimPrefix(r, "docker://")
+	}
 	if r == "" {
 		return ""
 	}
