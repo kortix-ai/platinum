@@ -93,7 +93,7 @@ export function startProxy(upstream: string) {
       return new Response('upgrade failed', { status: 400 });
     },
     websocket: {
-      maxPayloadLength: 16 * 1024 * 1024,   // the real preview proxy's ceiling
+      maxPayloadLength: 8 * 1024 * 1024,    // the real preview proxy's ceiling (apps/edge/src/guestWebSocket.ts)
       open(ws: any) {
         sockets.add(ws);
         const up = new WebSocket(upstream);

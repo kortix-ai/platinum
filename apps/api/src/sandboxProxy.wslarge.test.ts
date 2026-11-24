@@ -92,9 +92,10 @@ test('a 40 MiB guest message reaches the client intact, and the messages behind 
   c.ws.close(1000);
 }, 30_000);
 
-test('a client message up to 16 MiB reaches the guest intact, and the one behind it too', async () => {
+test('a client message up to the 8 MiB cap reaches the guest intact, and the one behind it too', async () => {
   const c = await connect();
   const atCap = BIG.slice(0, PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES);
+  expect(atCap.length).toBe(8 * MiB);
   c.ws.send(atCap);
   c.ws.send('next');
   await until(() => c.messages.length >= 2);

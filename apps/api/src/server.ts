@@ -5,7 +5,7 @@ import { capabilityLost } from './capabilityLoss';
 import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
-import { proxyAdmissionStats } from './proxyAdmission';
+import { proxyAdmissionStats, proxyWebSocketStats } from './proxyAdmission';
 import { releaseSocketHold, sandboxHoldStats, SANDBOX_HOLD_KINDS, upgradeUnderHold } from './sandboxHolds';
 import { bindServerRequest, responseStreamDiagnostics, setServerRequestTimeout, suspendServerIdleTimeout } from './responseStream';
 import { canonicalSandboxRequest } from './sandboxIdPath';
@@ -2512,6 +2512,7 @@ app.get('/metrics', async (c) => {
   const responseStreams = responseStreamDiagnostics();
   const bodyTransfers = bodyBudgetStats();
   const proxyResponses = proxyAdmissionStats();
+  const proxyWebSockets = proxyWebSocketStats();
   const holds = sandboxHoldStats();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
@@ -3020,6 +3021,22 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_proxy_responses_busiest_client Active proxied responses of the busiest client address (no address label, by design).`,
     `# TYPE platinum_cp_proxy_responses_busiest_client gauge`,
     `platinum_cp_proxy_responses_busiest_client ${proxyResponses.busiestClient}`,
+    `# HELP platinum_cp_proxy_websockets Preview WebSockets: open now, refused since boot (proxyAdmission.ts).`,
+    `# TYPE platinum_cp_proxy_websockets gauge`,
+    `platinum_cp_proxy_websockets{state="active"} ${proxyWebSockets.active}`,
+    `platinum_cp_proxy_websockets{state="refused"} ${proxyWebSockets.refused}`,
+    `# HELP platinum_cp_proxy_websockets_refused_sandbox_cap_total Preview WebSockets refused because their sandbox was at its cap (PT_PROXY_WS_MAX_PER_SANDBOX).`,
+    `# TYPE platinum_cp_proxy_websockets_refused_sandbox_cap_total counter`,
+    `platinum_cp_proxy_websockets_refused_sandbox_cap_total ${proxyWebSockets.refusedSandboxCap}`,
+    `# HELP platinum_cp_proxy_websockets_refused_ip_cap_total Preview WebSockets refused because their client address was at its cap (PT_PROXY_WS_MAX_PER_IP).`,
+    `# TYPE platinum_cp_proxy_websockets_refused_ip_cap_total counter`,
+    `platinum_cp_proxy_websockets_refused_ip_cap_total ${proxyWebSockets.refusedIpCap}`,
+    `# HELP platinum_cp_proxy_websockets_busiest_sandbox Open preview WebSockets of the busiest sandbox (no sandbox label, by design).`,
+    `# TYPE platinum_cp_proxy_websockets_busiest_sandbox gauge`,
+    `platinum_cp_proxy_websockets_busiest_sandbox ${proxyWebSockets.busiestSandbox}`,
+    `# HELP platinum_cp_proxy_websockets_busiest_client Open preview WebSockets of the busiest client address (no address label, by design).`,
+    `# TYPE platinum_cp_proxy_websockets_busiest_client gauge`,
+    `platinum_cp_proxy_websockets_busiest_client ${proxyWebSockets.busiestClient}`,
     `# HELP platinum_cp_sandbox_holds Long-held guest calls open now (process waits, process streams, file watches, terminals); see sandboxHolds.ts.`,
     `# TYPE platinum_cp_sandbox_holds gauge`,
     ...SANDBOX_HOLD_KINDS.map((k) => `platinum_cp_sandbox_holds{kind="${k}"} ${holds.active[k]}`),
