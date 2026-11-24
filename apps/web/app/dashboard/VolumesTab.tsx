@@ -366,11 +366,12 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     }),
     view.kind === 'new' && h(CreateVolumeWizard, { api, ui, onClose: () => setView({ kind: 'list' }), onCreated: created }),
     // The top bar already names the page: no breadcrumb or heading repeating it.
-    h('div', { className: 'flex flex-wrap items-center justify-end gap-3 mb-5' },
-      limits?.max_volumes != null && h('span', { className: 'text-[12px] text-zinc-500 tabular-nums mr-auto', title: 'volumes this organization can keep' },
-        `${limits.used_volumes ?? vols?.length ?? 0} of ${limits.max_volumes} volumes`),
-      !empty && h('div', { className: 'w-full sm:w-[260px] order-last sm:order-none' },
+    // Search on the left, actions on the right (the list-page toolbar). The volume cap shows only where it bites:
+    // at the limit, New volume is disabled and its title says why.
+    h('div', { className: 'flex flex-wrap items-center gap-3 mb-5' },
+      !empty && h('div', { className: 'w-full sm:w-[320px]' },
         h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search volumes…' })),
+      h('div', { className: 'flex-1 hidden sm:block' }),
       h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
       // The empty state carries the one "New volume".
       !empty && h('button', {
