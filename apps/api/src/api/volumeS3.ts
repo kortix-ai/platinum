@@ -36,7 +36,7 @@ import { creditGateBlockReason } from '../billingGate';
 import { resolveVolume } from '../vol/service';
 import { isSharedfs } from '../vol/sharedfs';
 import { SINGLE_PUT_MAX_BYTES } from '../vol/limits';
-import { keyCmp, listKeys, type DirEntry, type Lister } from '../vol/s3Listing';
+import { keyCmp, LIST_CALLS_MAX, listKeys, type DirEntry, type Lister } from '../vol/s3Listing';
 import {
   BLOCK, MAX_PARTS, StagingUnavailable, createUpload, dropUpload, openUploads, partInfos, partStream, putPart, uploadMeta, validUploadId,
   type PartInfo,
@@ -389,15 +389,21 @@ async function createBucket(ctx: Ctx): Promise<Response> {
   return new Response(null, { status: 200, headers: { location: `/${ctx.bucket}` } });
 }
 
-/** Anything but folders anywhere in the volume (a file, a symlink): what S3 would call a non-empty bucket. */
+/**
+ * Anything but folders anywhere in the volume (a file, a symlink): what S3
+ * would call a non-empty bucket. A volume LIST_CALLS_MAX folder listings do
+ * not prove empty counts as holding something.
+ */
 async function holdsAnything(ctx: Ctx): Promise<boolean> {
   await rootPeek(ctx);
   const l = volumeLister(ctx, undefined);
   const dirs = [''];
+  let calls = 0;
   while (dirs.length) {
     const dir = dirs.pop()!;
     let after: string | undefined;
     for (;;) {
+      if (++calls > LIST_CALLS_MAX) return true;
       const page = await l.list(dir, after, 1000);
       for (const e of page.entries) {
         if (e.type !== 'dir') return true;
@@ -415,7 +421,9 @@ async function holdsAnything(ctx: Ctx): Promise<boolean> {
  * its contents. Empty folders are not S3 objects and go with the volume.
  */
 async function deleteBucket(ctx: Ctx): Promise<Response> {
-  if (await holdsAnything(ctx)) throw new S3Err(409, 'BucketNotEmpty', 'the bucket (volume) is not empty; delete its files first');
+  if (await holdsAnything(ctx)) {
+    throw new S3Err(409, 'BucketNotEmpty', `the bucket (volume) is not empty, or has more folders than ${LIST_CALLS_MAX} listings read; delete its files first, or delete the volume with DELETE /v1/volumes/:volume`);
+  }
   const vol = await resolveVolume(ctx.auth.orgId, ctx.bucket);
   const res = await api(ctx, 'DELETE', '');
   if (!res.ok) {
@@ -502,8 +510,9 @@ async function listObjects(ctx: Ctx, v2: boolean): Promise<Response> {
   if (delim) out += el('Delimiter', enc(delim));
   if (urlEnc) out += el('EncodingType', 'url');
   out += el('IsTruncated', page.truncated);
-  const last = page.items[page.items.length - 1]?.key;
-  if (page.truncated && last !== undefined) out += v2 ? el('NextContinuationToken', encodeToken(last, lister.at())) : el('NextMarker', enc(last));
+  // Where the next page starts: the last key given, or (a page that read its
+  // folder-listing bound first) the position its walk reached.
+  if (page.truncated && page.next !== undefined) out += v2 ? el('NextContinuationToken', encodeToken(page.next, lister.at())) : el('NextMarker', enc(page.next));
   for (const it of page.items) {
     if (!it.entry) continue;
     out += `<Contents>${el('Key', enc(it.key))}${el('LastModified', iso(it.entry.mtime))}${el('Size', it.entry.size)}${el('StorageClass', 'STANDARD')}</Contents>`;

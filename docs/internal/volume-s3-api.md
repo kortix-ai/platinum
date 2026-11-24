@@ -82,7 +82,7 @@ exempt, as block uploads are.
 | HeadBucket, GetBucketLocation | `GET /:v/files?path=/&limit=1` | location answers empty (us-east-1) |
 | GetBucketVersioning | none | never enabled: `versionId=null` names the current object; any other `versionId` (on a request or a copy source) is `400 InvalidArgument` |
 | CreateBucket | `POST /v1/volumes {name}` | type is the create default (`createFsType`); TooManyBuckets past `max_volumes` |
-| DeleteBucket | walk, then `DELETE /:v` | BucketNotEmpty while any file or link exists; empty folders go with the volume; staged uploads dropped |
+| DeleteBucket | walk, then `DELETE /:v` | BucketNotEmpty while any file or link exists, or when 1000 folder listings do not prove it empty; empty folders go with the volume; staged uploads dropped |
 | HeadObject, GetObject | `GET /:v/files/stat`, then `GET /:v/files/content?at=` | read pinned to the stat's commit (block) or stamp (shared); Range incl. suffix; If-Match / If-None-Match / If-(Un)Modified-Since; `response-*` overrides |
 | PutObject | `PUT /:v/files/content?overwrite=true` | key ending `/` with 0 bytes = folder (`POST /:v/files/folder`); `If-None-Match: *` = create-only; `If-Match` passed through |
 | DeleteObject | `DELETE /:v/files?path=` | missing key is success; a folder key whose folder has files is success |
@@ -117,6 +117,11 @@ needs whose names sort before the key are its own prefixes ending before a byte
 below `/`, each asked by one stat. `GET /:v/files` gained `after=<name>` for
 this. Only delimiter `/` is served. Folders are not keys: without a delimiter
 only files are listed; with one, every folder (empty too) is a common prefix.
+A page reads at most 1000 folder listings (`LIST_CALLS_MAX`): a tree of many
+folders with no files (each a listing that yields nothing) ends a page early,
+`IsTruncated` with fewer keys than asked (possibly none), and the continuation
+token or `NextMarker` names where the walk stopped. Every page moves past where
+it started.
 ListObjects does not return an ETag (the folder listing does not carry versions).
 
 ## Consistency

@@ -241,3 +241,30 @@ dbTest('UploadPartCopy draws an org write (a server-side copy); a body part stay
   expect([copy.status, await code(copy)]).toEqual([503, 'SlowDown']);
   expect([part.status, await code(part)]).toEqual([404, 'NoSuchUpload']);
 }, 60_000);
+
+dbTest('DeleteBucket reads a bounded number of folders: one it cannot prove empty is BucketNotEmpty', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3wide-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  // 1,001 empty folders: one listing of the root, then one listing each.
+  await withMutationBudget(0, 0, async () => {
+    for (let i = 0; i < 1001; i++) expect((await call(s3, 'PUT', `/${b}/d${String(i).padStart(4, '0')}/`, { body: '' })).status).toBe(200);
+  });
+  // Before: the emptiness walk listed every folder (no bound however many) and deleted the volume.
+  const r = await call(s3, 'DELETE', `/${b}`);
+  expect([r.status, await code(r)]).toEqual([409, 'BucketNotEmpty']);
+  // A listing of it pages at the same bound, every page empty, and ends.
+  let token: string | undefined;
+  let pages = 0;
+  for (;;) {
+    pages++;
+    const x = await (await call(s3, 'GET', `/${b}?list-type=2${token ? `&continuation-token=${encodeURIComponent(token)}` : ''}`)).text();
+    expect(x).not.toContain('<Contents>');
+    token = /<NextContinuationToken>([^<]*)</.exec(x)?.[1];
+    if (!token) { expect(x).toContain('<IsTruncated>false</IsTruncated>'); break; }
+    expect(x).toContain('<IsTruncated>true</IsTruncated>');
+    expect(pages).toBeLessThan(5);
+  }
+  expect(pages).toBe(2);
+}, 120_000);
