@@ -240,6 +240,87 @@ func TestContainerfileGuardRefusesTheOtherWaysOut(t *testing.T) {
 	}
 }
 
+// buildah joins a cache's effective id (its id, else its target) under the
+// cache dir and follows symlinks on the way. A RUN can leave a link inside a
+// cache it mounts, so a cache inside one an earlier RUN mounted is a way out:
+// the first file listed the build host's /var/lib/pt-builder and /var/platinum
+// on Dev. The cache dir itself and buildah's lock tree are refused outright.
+func TestContainerfileGuardRefusesNestedCacheIds(t *testing.T) {
+	const inside = "lies inside the cache at"
+	for name, c := range map[string]struct {
+		df   string
+		line int
+		want string
+	}{
+		"the Dev reproduction": {"FROM docker.io/library/busybox:1.36\n" +
+			"RUN --mount=type=cache,id=/root,target=/r ln -sfn / /r/.cache\n" +
+			"RUN --mount=type=cache,id=/root/.cache,target=/host ls /host/var/lib/pt-builder\n", 3, `the cache at "/root/.cache" ` + inside + ` "/root", which the RUN on line 2 mounts`},
+		"ids taken from the targets": {"FROM busybox\nRUN --mount=type=cache,target=/root ln -sfn / /root/.cache\n" +
+			"RUN --mount=type=cache,target=/root/.cache ls /root/.cache\n", 3, `"/root/.cache" ` + inside + ` "/root"`},
+		"an id, then a target":                 {"FROM busybox\nRUN --mount=type=cache,id=root,target=/r true\nRUN --mount=type=cache,target=/root/x true\n", 3, inside},
+		"a target, then an id":                 {"FROM busybox\nRUN --mount=type=cache,target=/srv true\nRUN --mount=type=cache,id=srv/a/b,target=/x true\n", 3, `"/srv/a/b" ` + inside + ` "/srv"`},
+		"an empty id falls back to the target": {"FROM busybox\nRUN --mount=type=cache,id=/root,target=/r true\nRUN --mount=type=cache,id=,target=/root/.cache true\n", 3, inside},
+		"a relative target under WORKDIR":      {"FROM busybox\nWORKDIR /root\nRUN --mount=type=cache,id=/root,target=/r true\nRUN --mount=type=cache,target=.cache true\n", 4, `"/root/.cache" ` + inside},
+		"WORKDIR of the stage it is FROM":      {"FROM busybox AS b\nWORKDIR /root\nRUN --mount=type=cache,id=/root,target=/r true\nFROM b\nRUN --mount=type=cache,target=.cache true\n", 5, inside},
+		"through a variable":                   {"FROM busybox\nARG D=/root\nRUN --mount=type=cache,id=$D,target=/r true\nRUN --mount=type=cache,id=$D/.cache,target=/h true\n", 4, inside},
+		"an earlier stage's RUN":               {"FROM busybox AS a\nRUN --mount=type=cache,id=/root,target=/r true\nFROM alpine\nRUN --mount=type=cache,id=/root/.cache/x,target=/h true\n", 4, inside},
+		"deeper inside":                        {"FROM busybox\nRUN --mount=type=cache,id=a,target=/a true\nRUN --mount=type=cache,id=a/b/c/d,target=/h true\n", 3, inside},
+		"the cache dir as id /":                {"FROM busybox\nRUN --mount=type=cache,id=/,target=/r true\n", 2, "the whole build cache directory"},
+		"the cache dir as id .":                {"FROM busybox\nRUN --mount=type=cache,id=.,target=/r true\n", 2, "the whole build cache directory"},
+		"the cache dir as target /":            {"FROM busybox\nRUN --mount=type=cache,target=/ true\n", 2, "the whole build cache directory"},
+		"the cache dir as target .":            {"FROM busybox\nWORKDIR /\nRUN --mount=type=cache,target=. true\n", 3, "the whole build cache directory"},
+		"buildah's lock tree":                  {"FROM busybox\nRUN --mount=type=cache,id=buildah-cache-lockfiles,target=/l true\n", 2, "keeps its cache locks"},
+		"inside buildah's lock tree":           {"FROM busybox\nRUN --mount=type=cache,id=/buildah-cache-lockfiles/root,target=/l true\n", 2, "keeps its cache locks"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := refusalOf(t, checkContainerfileText(c.df))
+			if r.line != c.line || !strings.Contains(r.reason, c.want) {
+				t.Fatalf("refused at line %d: %q; want line %d naming %q", r.line, r.reason, c.line, c.want)
+			}
+		})
+	}
+	for name, df := range map[string]string{
+		// compose and the docker CLI: the inner cache first, the outer later.
+		"inner first, outer later":    "FROM golang\nRUN --mount=type=cache,target=/root/.cache/go-build go build\nRUN --mount=type=cache,target=/root/.cache golangci-lint run\n",
+		"nested in one RUN":           "FROM golang\nRUN --mount=type=cache,target=/root/.cache --mount=type=cache,target=/root/.cache/go-build true\n",
+		"the same id again":           "FROM python\nRUN --mount=type=cache,id=/root/.cache/pip,target=/a true\nRUN --mount=type=cache,target=/root/.cache/pip true\n",
+		"siblings":                    "FROM python\nRUN --mount=type=cache,target=/root/.cache/pip true\nRUN --mount=type=cache,target=/root/.cache/uv true\n",
+		"a prefix that is not a dir":  "FROM python\nRUN --mount=type=cache,id=pip,target=/a true\nRUN --mount=type=cache,id=pip-3.12/x,target=/b true\n",
+		"one platform per build":      "FROM debian\nARG TARGETPLATFORM\nRUN --mount=type=cache,id=m-$TARGETPLATFORM,target=/a true\nRUN --mount=type=cache,id=m-$TARGETPLATFORM,target=/b true\n",
+		"an ONBUILD outer cache":      "FROM busybox\nONBUILD RUN --mount=type=cache,id=/root,target=/r true\nRUN --mount=type=cache,id=/root/.cache,target=/h true\n",
+		"a bind mount is not a cache": "FROM busybox\nRUN --mount=type=bind,target=/root true\nRUN --mount=type=cache,target=/root/.cache true\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := checkContainerfileText(df); err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+		})
+	}
+}
+
+// The scan hands the host the paths the build's caches take: every RUN's (not
+// ONBUILD's), relative to the cache dir, on every platform, each once.
+func TestContainerfileScanListsTheCacheIds(t *testing.T) {
+	scan, err := scanContainerfileText("FROM golang\nWORKDIR /src\nARG TARGETARCH\n" +
+		"RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,id=mod-$TARGETARCH,target=/go/pkg/mod " +
+		"--mount=type=bind,target=/x --mount=type=cache,target=node_modules true\n" +
+		"ONBUILD RUN --mount=type=cache,id=onbuild,target=/o true\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"mod-amd64", "mod-arm64", "root/.cache/go-build", "src/node_modules"}
+	if !scan.cacheMounts || scan.unplaced || !reflect.DeepEqual(scan.ids, want) {
+		t.Fatalf("scan %+v, want cache mounts with ids %q", scan, want)
+	}
+	if scan, err := scanContainerfileText("FROM alpine\nRUN --mount=type=bind,target=/x true\nONBUILD RUN --mount=type=cache,target=/c true\n"); err != nil || scan.cacheMounts {
+		t.Fatalf("no cache mount in this build: %+v %v", scan, err)
+	}
+	// A relative target after a WORKDIR built from a variable has no known path.
+	if scan, err := scanContainerfileText("FROM alpine\nWORKDIR $HOME\nRUN --mount=type=cache,target=c true\n"); err != nil || !scan.unplaced {
+		t.Fatalf("unplaced cache: %+v %v", scan, err)
+	}
+}
+
 // The escape directive changes what continues a line. Read it wrong in either
 // direction and a RUN's flags land in some other instruction.
 func TestContainerfileGuardFollowsTheEscapeDirective(t *testing.T) {
