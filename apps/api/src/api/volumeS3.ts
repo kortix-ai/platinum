@@ -36,9 +36,10 @@ import { creditGateBlockReason } from '../billingGate';
 import { resolveVolume } from '../vol/service';
 import { isSharedfs } from '../vol/sharedfs';
 import { SINGLE_PUT_MAX_BYTES } from '../vol/limits';
+import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { keyCmp, LIST_CALLS_MAX, listKeys, type DirEntry, type Lister } from '../vol/s3Listing';
 import {
-  BLOCK, MAX_PARTS, StagingUnavailable, createUpload, dropUpload, openUploads, partInfos, partStream, putPart, uploadMeta, validUploadId,
+  BLOCK, MAX_PARTS, PartTooLarge, StagingUnavailable, createUpload, dropUpload, openUploads, partInfos, partStream, putPart, uploadMeta, validUploadId,
   type PartInfo,
 } from '../vol/s3Multipart';
 
@@ -144,12 +145,16 @@ async function fromApi(res: Response, what: 'key' | 'bucket' | 'upload' = 'key')
 
 type Target = { bucket: string; key: string };
 
+/** Whether `host` (a Host header, port and all) is the S3 host, s3.<domain>, where every path is /<bucket>/<key>. Pure. */
+export function isS3Host(host: string): boolean {
+  return /^s3\.[^.]/.test(host.toLowerCase().replace(/:\d+$/, ''));
+}
+
 /** The bucket and key of an S3 request, or null when the request is not one. */
 function s3Target(req: Request): Target | null {
   const url = new URL(req.url);
-  const host = (req.headers.get('host') ?? url.host).toLowerCase().replace(/:\d+$/, '');
   let path: string;
-  if (/^s3\.[^.]/.test(host)) path = url.pathname;
+  if (isS3Host(req.headers.get('host') ?? url.host)) path = url.pathname;
   else if (url.pathname === VOLUME_S3_PATH || url.pathname.startsWith(`${VOLUME_S3_PATH}/`)) path = url.pathname.slice(VOLUME_S3_PATH.length) || '/';
   else return null;
   const rest = path.replace(/^\//, '');
@@ -272,6 +277,7 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     if (e instanceof S3Err) return fail(e);
     if (e instanceof SigV4BodyError) return fail(new S3Err(400, e.code, e.message));
     if (e instanceof StagingUnavailable) return fail(new S3Err(503, 'ServiceUnavailable', e.message));
+    if (e instanceof PartTooLarge) return fail(new S3Err(400, 'EntityTooLarge', e.message));
     console.warn(`[volume-s3] ${logSafe(req.method)} ${logSafe(resource.slice(0, 200))}: ${logSafe((e as any)?.message ?? e)}`);
     return fail(new S3Err(500, 'InternalError', 'internal error'));
   }
@@ -1089,7 +1095,7 @@ async function uploadPart(ctx: Ctx): Promise<Response> {
     if (from.folder) throw new S3Err(400, 'InvalidRequest', 'a copy source must be a file key');
     const range = partCopyRange(ctx.req.headers.get('x-amz-copy-source-range'), from.st.size);
     const release = takePartSlot(vol.orgId, 'copy');
-    const work = putPart(vol.orgId, vol.id, id, n, sourceStream(ctx, src.bucket, from.path, from.st, range)())
+    const work = putPart(vol.orgId, vol.id, id, n, sourceStream(ctx, src.bucket, from.path, from.st, range)(), PART_COPY_MAX_BYTES)
       .then((p) => `<CopyPartResult xmlns="${NS}">${el('LastModified', iso(p.at))}${el('ETag', quoted(p.etag))}</CopyPartResult>`)
       .finally(release);
     return slowXml(ctx, work);
@@ -1099,7 +1105,8 @@ async function uploadPart(ctx: Ctx): Promise<Response> {
   const release = takePartSlot(vol.orgId, 'upload');
   let p: PartInfo;
   try {
-    p = await putPart(vol.orgId, vol.id, id, n, w.body);
+    // Counted here too: the ingress cap is the only other bound on a part's bytes.
+    p = await putPart(vol.orgId, vol.id, id, n, w.body, MAX_REQUEST_BODY_BYTES);
   } catch (e) {
     throw bodyFailure(w.failure()) ?? e;
   } finally {

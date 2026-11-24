@@ -37,3 +37,21 @@ test('a chunked body fails past the cap with a 413-mapped error; under it the by
   expect(cappedChunkedBody(new Request('http://cp/x'), '/x', 1000)).toBeNull();
   expect(cappedChunkedBody(chunked(5000, 'PUT'), '/v1/volumes/v/files/content', 1000)).toBeNull();
 });
+
+test('on the S3 host a volume-file path is an S3 object (bucket "v1"), held to the cap like every other S3 request', async () => {
+  const path = '/v1/volumes/x/files/content';
+  const put = (host: string, headers: Record<string, string> = {}, body: ReadableStream<Uint8Array> | string = 'x') =>
+    new Request(`http://${host}${path}?partNumber=1&uploadId=u`, { method: 'PUT', headers: { host, ...headers }, body, duplex: 'half' } as RequestInit);
+  // Before: exempt by path alone, so an UploadPart into bucket "v1" streamed with no byte cap.
+  for (const host of ['s3.platinum.dev', 'S3.platinum.dev:443', 's3.localhost']) {
+    expect(declaredBodyRefusal(put(host, { 'content-length': '200000000' }), path, 1000)?.status, host).toBe(413);
+    const capped = cappedChunkedBody(put(host, {}, chunked(5000, 'PUT').body!), path, 1000);
+    expect(capped, host).not.toBeNull();
+    expect(await new Response(capped).arrayBuffer().catch((e) => e)).toBeInstanceOf(RequestBodyTooLargeError);
+  }
+  // The files API's own host keeps the exemption.
+  for (const host of ['api.platinum.dev', 'localhost:3000', 'files3.platinum.dev']) {
+    expect(declaredBodyRefusal(put(host, { 'content-length': '200000000' }), path, 1000), host).toBeNull();
+    expect(cappedChunkedBody(put(host, {}, chunked(5000, 'PUT').body!), path, 1000), host).toBeNull();
+  }
+});

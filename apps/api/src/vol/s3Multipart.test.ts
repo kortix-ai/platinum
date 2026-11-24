@@ -62,3 +62,18 @@ test('the expiry sweep reaches an expired upload past the first 1000 pages of st
   expect([...store.objects.keys()].filter((k) => k.startsWith(stale))).toEqual([]);
   expect(store.objects.size).toBe(live);   // nothing live touched
 });
+
+test('a staged part is counted as it streams: past its cap the write fails and no part is recorded', async () => {
+  const body = (n: number) => new ReadableStream<Uint8Array>({
+    start(c) { for (let i = 0; i < n; i += 1000) c.enqueue(new Uint8Array(Math.min(1000, n - i))); c.close(); },
+  });
+  const id = idAt(Date.now(), 7);
+  // Before: no cap, however many bytes the stream held.
+  const err = await mp.putPart('org_a', 'vol_a', id, 1, body(5001), 5000).then(() => null, (e) => e);
+  expect(err).toBeInstanceOf(Error);
+  expect(err.name).toBe('PartTooLarge');
+  expect([...store.objects.keys()].filter((k) => k.includes('/parts/'))).toEqual([]);
+  const ok = await mp.putPart('org_a', 'vol_a', id, 2, body(5000), 5000);
+  expect(ok.size).toBe(5000);
+  expect([...store.objects.keys()].filter((k) => k.includes('/parts/')).length).toBe(2);
+});

@@ -17,6 +17,7 @@
 
 import { JsonBodyTooLargeError } from './jsonBodyCap';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
+import { isS3Host } from './api/volumeS3';
 
 /** A chunked body read past the cap. */
 export class RequestBodyTooLargeError extends JsonBodyTooLargeError {
@@ -32,15 +33,19 @@ const VOLUME_FILE_PUT = /^\/v1\/volumes\/[^/]+\/files\/content\/?$/;
  * The routes whose body is not held to MAX_REQUEST_BODY_BYTES at ingress: a
  * volume file PUT. A block volume's handler refuses past SINGLE_PUT_MAX_BYTES
  * on the declared length and buffers a chunked body only up to it; a shared
- * volume's handler checks the length against the volume's size.
+ * volume's handler checks the length against the volume's size. On the S3
+ * host (api/volumeS3.ts) every path is /<bucket>/<key>, so that path is an
+ * object in bucket "v1" and is held to the cap like any S3 request.
  */
-export function bodyCapExempt(method: string, pathname: string): boolean {
-  return method === 'PUT' && VOLUME_FILE_PUT.test(pathname);
+export function bodyCapExempt(method: string, pathname: string, host = ''): boolean {
+  return method === 'PUT' && VOLUME_FILE_PUT.test(pathname) && !isS3Host(host);
 }
+
+const hostOf = (req: Request) => req.headers.get('host') ?? new URL(req.url).host;
 
 /** A 413 for a declared length over the cap, or null when the request may go on. */
 export function declaredBodyRefusal(req: Request, pathname: string, max = MAX_REQUEST_BODY_BYTES): Response | null {
-  if (bodyCapExempt(req.method, pathname)) return null;
+  if (bodyCapExempt(req.method, pathname, hostOf(req))) return null;
   const raw = req.headers.get('content-length');
   if (raw === null) return null;
   const declared = Number(raw);
@@ -57,7 +62,7 @@ export function declaredBodyRefusal(req: Request, pathname: string, max = MAX_RE
  * wrapping (no body, a declared length, or an exempt route).
  */
 export function cappedChunkedBody(req: Request, pathname: string, max = MAX_REQUEST_BODY_BYTES): ReadableStream<Uint8Array> | null {
-  if (!req.body || req.headers.get('content-length') !== null || bodyCapExempt(req.method, pathname)) return null;
+  if (!req.body || req.headers.get('content-length') !== null || bodyCapExempt(req.method, pathname, hostOf(req))) return null;
   let seen = 0;
   return req.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, ctl) {
