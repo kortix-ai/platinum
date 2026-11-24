@@ -9808,7 +9808,7 @@ function App() {
   else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, platformAdmin: me?.role === 'admin', onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, view: 'members' });
   else if (tab === 'account')   body = h(AccountTab, { api, me, onLogout: logout, onRefreshMe: refreshMe, theme: resolvedTheme, onSetTheme: setTheme, fileToAvatarDataUrl, trackCredentialChange });
   // The user's own referral page — reached from the account footer, not the nav.
-  else if (tab === 'referrals') body = h(ReferralsTab, { key: me?.user?.id || 'referrals', api, me, toast, ui: { Card: BillingCard, Stat: BillingStat, Badge, CopyButton, EmptyState, EaArt, InlineError } });
+  else if (tab === 'referrals') body = h(ReferralsTab, { key: me?.user?.id || 'referrals', api, me, toast, ui: { Stat: BillingStat, Badge, CopyButton, EmptyState, EaArt, InlineError } });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
   const goTab = (k) => { setTab(k); setNavOpen(false); };

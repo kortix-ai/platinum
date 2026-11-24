@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ReferralsTab, fmtUsd, howItWorks, payoutFormState, statTiles, type ReferralData } from '../app/dashboard/ReferralsTab';
+import { ReferralsTab, fmtUsd, offerLine, payoutFormState, payoutLine, statTiles, type ReferralData } from '../app/dashboard/ReferralsTab';
 
 const here = import.meta.dirname;
 const api = { get: async () => ({}), post: async () => ({}) };
@@ -50,14 +50,11 @@ test('money is whole cents from integer micros; negatives read as such', () => {
   assert.equal(fmtUsd(undefined), '$0.00');
 });
 
-test('"how it works" quotes the live terms, so a config change shows without a release', () => {
-  const steps = howItWorks(TERMS, 90).map((s) => s.body).join(' ');
-  assert.match(steps, /within 90 days/);
-  assert.match(steps, /10% of what they pay for 12 months, up to \$500 per account/);
-  assert.match(steps, /clear after 30 days\. From \$25/);
-  const other = howItWorks({ ...TERMS, commission_pct: 15, window_months: 1, hold_days: 1, cap_per_referral_usd: 250.5 }, 90).map((s) => s.body).join(' ');
-  assert.match(other, /15% of what they pay for 1 month, up to \$250\.50/);
-  assert.match(other, /after 1 day\./);
+test('the offer and payout lines quote the live terms, so a config change shows without a release', () => {
+  assert.equal(offerLine(TERMS, 90), 'Up to $500 per account. Anyone who signs up within 90 days of opening your link counts.');
+  assert.equal(payoutLine(fresh()), 'Earnings clear 30 days after each payment. A payout takes your whole available balance, from $25.');
+  assert.match(offerLine({ ...TERMS, cap_per_referral_usd: 250.5 }, 1), /Up to \$250\.50 per account\..* within 1 day of/);
+  assert.match(payoutLine(fresh({ terms: { ...TERMS, hold_days: 1, min_payout_usd: 10 } })), /clear 1 day after .* from \$10\./);
 });
 
 test('stat tiles: four in one row, the secondary numbers as hints under the tile they belong to', () => {
@@ -92,6 +89,8 @@ test('loading: skeletons at every section, marked busy, no numbers invented', ()
 
 test('a new user: both links with copy buttons, live terms, zero stats, empty states for accounts and payouts', () => {
   const t = text(render({ initialData: fresh() }));
+  assert.match(t, /within 90 days of opening your link/);
+  assert.match(t, /Earnings clear 30 days after each payment/);
   assert.match(t, /Your referral link/);
   assert.match(t, /https:\/\/platinum\.dev\/r\/abcd2345/);
   assert.match(t, /https:\/\/platinum\.dev\/\?r=abcd2345/);

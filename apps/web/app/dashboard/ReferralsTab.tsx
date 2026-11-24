@@ -53,13 +53,14 @@ export const METHOD_LABEL: Record<PayoutMethod, string> = { paypal: 'PayPal', ba
 export const PAYOUT_LABEL: Record<PayoutState, string> = { requested: 'requested', paid: 'paid', rejected: 'rejected' };
 export const PAYOUT_TONE: Record<PayoutState, string> = { requested: 'amber', paid: 'green', rejected: 'red' };
 
-/** The three "how it works" steps, with the program's live numbers. */
-export function howItWorks(t: ReferralData['terms'], cookieDays = Math.round(REF_COOKIE_MAX_AGE_S / 86400)): { title: string; body: string }[] {
-  return [
-    { title: 'Share your link', body: `Anyone who signs up within ${cookieDays} days of opening it counts as your referral.` },
-    { title: 'They pay, you earn', body: `You earn ${t.commission_pct}% of what they pay for ${plural(t.window_months, 'month')}, up to ${usdPlain(t.cap_per_referral_usd)} per account.` },
-    { title: 'Get paid', body: `Earnings clear after ${plural(t.hold_days, 'day')}. From ${usdPlain(t.min_payout_usd)}, take them by PayPal, bank transfer or as Platinum credits.` },
-  ];
+/** The line under the offer: the cap and how long a link counts, with the program's live numbers. */
+export function offerLine(t: ReferralData['terms'], cookieDays = Math.round(REF_COOKIE_MAX_AGE_S / 86400)): string {
+  return `Up to ${usdPlain(t.cap_per_referral_usd)} per account. Anyone who signs up within ${plural(cookieDays, 'day')} of opening your link counts.`;
+}
+
+/** The payout card's line: when earnings clear, and what a payout takes. */
+export function payoutLine(d: ReferralData): string {
+  return `Earnings clear ${plural(d.terms.hold_days, 'day')} after each payment. A payout takes your whole available balance, from ${usdPlain(d.terms.min_payout_usd)}.`;
 }
 
 /** The four stat tiles, the funnel then the money. The secondary numbers (landings, on hold, requested, paid out)
@@ -102,10 +103,6 @@ const fmtDay = (iso: string | null) => {
 
 /** Fallbacks so the tab renders on its own (tests); page.tsx passes the real primitives. */
 const DEFAULT_UI = {
-  Card: ({ title, desc, actions, children }: any) => h('section', { className: 'frame bg-zinc-950/40 p-4 sm:p-5 min-w-0' },
-    h('div', { className: 'flex flex-wrap items-start gap-x-3 gap-y-2 mb-3.5' },
-      h('div', { className: 'min-w-0 mr-auto' }, h('h2', { className: 'text-[13px] font-medium text-zinc-100' }, title), desc && h('div', { className: 'text-[12px] text-zinc-500 mt-0.5' }, desc)),
-      actions), children),
   Stat: ({ label, value, hint, tone, className = '' }: any) => h('div', { className: 'bg-zinc-950/40 px-4 py-3.5 min-w-0 ' + className },
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 truncate' }, label),
     value == null ? h('span', { className: 'skeleton', style: { display: 'block', width: '84px', height: '1.5rem', marginTop: '0.35rem' } })
@@ -130,7 +127,14 @@ interface Props {
 
 export function ReferralsTab({ api, me, toast, ui: given, initialData = null, initialError = '' }: Props) {
   const ui = { ...DEFAULT_UI, ...(given || {}) };
-  const { Card, Stat, Badge, CopyButton, EmptyState, EaArt, InlineError } = ui;
+  const { Stat, Badge, CopyButton, EmptyState, EaArt, InlineError } = ui;
+  // A headed section, not a framed card: the table or the empty state below carries the one frame.
+  const Card = ({ title, desc, children }: any) => h('section', { className: 'space-y-3 min-w-0' },
+    h('div', null,
+      h('h2', { className: 'text-[15px] leading-6 font-medium text-zinc-100' }, title),
+      desc && h('p', { className: 'text-[13px] leading-5 text-zinc-500 mt-0.5' }, desc)),
+    children);
+  const emptyBox = (node: any) => h('div', { className: 'frame py-10' }, node);
   const [data, setData] = useState<ReferralData | null>(initialData);
   const [err, setErr] = useState(initialError);
   const [busy, setBusy] = useState(false);
@@ -172,15 +176,15 @@ export function ReferralsTab({ api, me, toast, ui: given, initialData = null, in
   const paused = d && !d.enabled;
 
   const skel = (w: string, hgt = '0.9rem') => h('span', { className: 'skeleton', style: { display: 'inline-block', width: w, height: hgt } });
-  return h('div', { className: 'max-w-5xl space-y-8', 'aria-busy': d ? undefined : 'true' },
+  return h('div', { className: 'max-w-5xl space-y-10', 'aria-busy': d ? undefined : 'true' },
     // ── the offer and the link ──
     h('section', { 'aria-labelledby': 'ref-offer', className: 'space-y-5' },
       h('div', null,
-        h('h2', { id: 'ref-offer', className: 'text-[20px] leading-7 font-medium text-zinc-100' },
+        h('h2', { id: 'ref-offer', className: 'text-[24px] leading-8 font-medium tracking-[-0.01em] text-zinc-100' },
           terms ? `Earn ${terms.commission_pct}% of what they pay for ${plural(terms.window_months, 'month')}` : skel('22rem', '1.4rem')),
         h('p', { className: 'text-[14px] leading-6 text-zinc-400 mt-1 max-w-[60ch]' },
-          paused ? 'The referral program is paused: links do not count new signups right now. Earnings you already have can still be paid out.'
-            : terms ? `Up to ${usdPlain(terms.cap_per_referral_usd)} per account you bring to Platinum. Share your link; we do the rest.` : skel('16rem'))),
+          paused ? 'The referral program is paused. Links do not count new signups right now, and earnings you already have can still be paid out.'
+            : terms ? offerLine(terms) : skel('16rem'))),
       h('div', { className: 'ui-field' },
         h('span', { className: 'ui-label' }, 'Your referral link'),
         !d ? h('span', { className: 'skeleton', style: { display: 'block', height: '2.5rem' } })
@@ -195,16 +199,6 @@ export function ReferralsTab({ api, me, toast, ui: given, initialData = null, in
                 h(CopyButton, { value: d.links.query, label: 'Copy' })))
             : h('div', { className: 'text-[13px] text-zinc-500' }, 'No link while the program is paused.'))),
 
-    // ── how it works: three steps with the live numbers ──
-    h('section', { 'aria-labelledby': 'ref-how' },
-      h('h2', { id: 'ref-how', className: 'sr-only' }, 'How it works'),
-      h('ol', { className: 'grid grid-cols-1 sm:grid-cols-3 gap-x-6 gap-y-4 border-t border-zinc-900 pt-5' },
-        (terms ? howItWorks(terms) : [0, 1, 2].map(() => null)).map((s, i) => h('li', { key: i, className: 'min-w-0' },
-          h('div', { className: 'flex items-center gap-2' },
-            h('span', { className: 'dx-ref-step', 'aria-hidden': 'true' }, String(i + 1)),
-            h('span', { className: 'text-[13px] font-medium text-zinc-100' }, s?.title ?? skel('7rem'))),
-          s && h('p', { className: 'text-[13px] text-zinc-400 mt-1.5 leading-5' }, s.body))))),
-
     // ── stats: the funnel, then the money ──
     h('section', { 'aria-labelledby': 'ref-stats' },
       h('h2', { id: 'ref-stats', className: 'sr-only' }, 'Your numbers'),
@@ -213,10 +207,10 @@ export function ReferralsTab({ api, me, toast, ui: given, initialData = null, in
           h(Stat, { key: t.label, label: t.label, value: t.value, hint: t.hint, tone: t.accent ? 'text-brand-400' : undefined })))),
 
     // ── referred accounts ──
-    h(Card, { title: 'Referred accounts', desc: 'People who signed up through your link. Emails are masked.' },
+    h(Card, { title: 'Referred accounts' },
       !d ? h('span', { className: 'skeleton', style: { display: 'block', height: '4rem' } })
         : d.referred.length === 0
-          ? h('div', { className: 'py-6' }, h(EmptyState, { art: EaArt.radar?.(), title: 'No signups yet', hint: 'When someone signs up through your link, they show up here.' }))
+          ? emptyBox(h(EmptyState, { art: EaArt.radar?.(), title: 'No signups yet', hint: 'People who sign up through your link show up here.' }))
           : h('div', { className: 'frame overflow-x-auto -mx-px', role: 'region', 'aria-label': 'Accounts you referred', tabIndex: 0 },
             h('table', { className: 'data-table w-full text-[12px]' },
               h('caption', { className: 'sr-only' }, 'Accounts you referred'),
@@ -236,7 +230,7 @@ export function ReferralsTab({ api, me, toast, ui: given, initialData = null, in
     // ── payout ──
     h(Card, {
       title: 'Request a payout',
-      desc: d ? `You take the whole available balance: ${fmtUsd(d.stats.available_micros)}. Minimum ${usdPlain(d.terms.min_payout_usd)}.` : 'Loading your balance.',
+      desc: d ? payoutLine(d) : null,
     },
       d && h('form', { onSubmit: submit, className: 'space-y-4', 'aria-describedby': 'ref-payout-why', noValidate: true },
         h('fieldset', { className: 'min-w-0' },
@@ -283,7 +277,7 @@ export function ReferralsTab({ api, me, toast, ui: given, initialData = null, in
     h(Card, { title: 'Payout history' },
       !d ? h('span', { className: 'skeleton', style: { display: 'block', height: '3rem' } })
         : d.payouts.length === 0
-          ? h('div', { className: 'py-6' }, h(EmptyState, { art: EaArt.receipt?.(), title: 'No payouts yet', hint: 'Your requests and what happened to them show up here.' }))
+          ? emptyBox(h(EmptyState, { art: EaArt.receipt?.(), title: 'No payouts yet', hint: 'Your payout requests and their status show up here.' }))
           : h('div', { className: 'frame overflow-x-auto -mx-px', role: 'region', 'aria-label': 'Your payout requests', tabIndex: 0 },
             h('table', { className: 'data-table w-full text-[12px]' },
               h('caption', { className: 'sr-only' }, 'Your payout requests'),
