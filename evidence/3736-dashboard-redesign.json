@@ -52,6 +52,13 @@
       "without_change": "against https://platinum.dev (prod, still the pre-redesign dashboard): Fail /dashboard ships no styles for Alert, NumberField, CodeTabs; against this branch on localhost:3000: pass, 2 stylesheets"
     },
     {
+      "id": "verify/giga/test_web_dashboard.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_web_dashboard (6 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
       "id": "apps/web/test/number-input-typed.test.mjs: a typed number reaches the caller as typed; text that is not a usable number is refused",
       "kind": "unit",
       "command": "cd apps/web && bun test test/number-input-typed.test.mjs",
