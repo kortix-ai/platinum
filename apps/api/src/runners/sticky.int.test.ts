@@ -300,7 +300,7 @@ dbTest('deleting a disk discards its current version; the next job starts cold',
   expect(vols.get(l.volumeId)!.from).toBeNull();
 });
 
-dbTest('a debug shell opens on the org\'s live, running runner VM only, under the terminal\'s rules', async () => {
+dbTest('a debug shell opens on the org\'s live, running runner VM only, for an owner or admin, under the terminal\'s rules', async () => {
   const sbx = await makeSandbox(pg, { orgId: orgA, templateId: tpl }, { state: 'running' });
   await pg`INSERT INTO runner_vms (sandbox_id, org_id, repo, label, runner_name, state, hold_until)
            VALUES (${sbx}, ${orgA}, ${REPO}, 'platinum-2vcpu-ubuntu-2404', 'r-shell', 'busy', ${new Date(Date.now() + 10 * 60_000)})`;
@@ -308,8 +308,14 @@ dbTest('a debug shell opens on the org\'s live, running runner VM only, under th
   const t = await shellTarget(owner, sbx);
   expect(t).toMatchObject({ sandbox_id: sbx, runner_name: 'r-shell', repo: REPO, terminal_path: `/v1/sandboxes/${sbx}/terminal` });
   expect(typeof t.api_url).toBe('string');
-  // Any member with a shell-capable credential, as for a sandbox terminal.
-  await expect(shellTarget({ ...owner, orgRole: 'member' }, sbx)).resolves.toMatchObject({ sandbox_id: sbx });
+  // An owner or admin with a shell-capable credential; a member never (the VM's job holds its tokens and secrets).
+  await expect(shellTarget({ ...owner, orgRole: 'admin' }, sbx)).resolves.toMatchObject({ sandbox_id: sbx });
+  await expect(shellTarget({ ...owner, orgRole: 'member' }, sbx)).rejects.toMatchObject({ status: 403, code: 'forbidden' });
+  await expect(shellTarget({ ...owner, orgRole: 'member', apiKeyId: 'k', scopes: ['sandboxes:write'] }, sbx)).rejects.toMatchObject({ status: 403 });
+  await configure(true);
+  expect((await call({ orgId: orgA, orgRole: 'member' }, 'GET', `/v1/runners/vms/${sbx}/shell`)).status).toBe(403);
+  const viaRoute = await call({ orgId: orgA, orgRole: 'owner' }, 'GET', `/v1/runners/vms/${sbx}/shell`);
+  expect([viaRoute.status, viaRoute.body.sandbox_id]).toEqual([200, sbx]);
   // A read-only key, another org, a host credential: refused.
   await expect(shellTarget({ ...owner, apiKeyId: 'k', scopes: ['sandboxes:read'] }, sbx)).rejects.toMatchObject({ status: 403 });
   await expect(shellTarget({ ...owner, orgId: orgB }, sbx)).rejects.toMatchObject({ status: 404 });
