@@ -60,7 +60,7 @@ type FakeJob = {
 };
 const gh: string[] = [];                                   // "METHOD path?query" of every call
 const jobs = new Map<number, FakeJob>();
-const runMeta = new Map<number, { status: string }>();
+const runMeta = new Map<number, { status: string; origin?: Record<string, unknown> }>();
 const registered = new Map<number, { name: string; at: string; group: number }>();
 let groups: Array<{ id: number; name: string }> = [];
 let orgLogin = 'acme';                                     // the organization's login GitHub answers to
@@ -88,7 +88,10 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
     const j = jobs.get(Number(m[1]));
     return j ? json(j) : json({ message: 'Not Found' }, 404);
   }
-  if ((m = /^\/repos\/acme\/[a-z]+\/actions\/runs\/(\d+)$/.exec(p))) return json({ id: Number(m[1]), status: runMeta.get(Number(m[1]))?.status ?? 'in_progress' });
+  if ((m = /^\/repos\/acme\/[a-z]+\/actions\/runs\/(\d+)$/.exec(p))) {
+    const r = runMeta.get(Number(m[1]));
+    return json({ id: Number(m[1]), status: r?.status ?? 'in_progress', ...r?.origin });
+  }
   if ((m = /^\/orgs\/([a-z-]+)\/actions\/runner-groups$/.exec(p))) {
     if (m[1] !== orgLogin) return json({ message: 'Not Found' }, 404);
     return json({ runner_groups: slice(groups) });
@@ -347,6 +350,41 @@ dbTest("a finished job's VM is kept while run-job.sh still runs, and reaped once
   await pg`UPDATE runner_jobs SET completed_at = now() - interval '61 seconds' WHERE org_id = ${org} AND id = 2`;
   await pass();
   expect((await byName())[b.runner_name]).toMatchObject({ state: 'done', reason: 'job finished' });
+});
+
+// ── a refused job on our runner ────────────────────────────────────────────
+// A fork's pull request on a public repository is refused at the webhook, but
+// GitHub still hands it to any idle runner of the repository's scope.
+
+dbTest('a refused fork pull request job that one of our idle runners took anyway stops that VM', async () => {
+  await pg`UPDATE runner_repos SET private = false WHERE org_id = ${org} AND full_name = 'acme/api'`;
+  await heldQueued(1, 1, 0);
+  await pass();
+  const [vm] = await vms();
+  expect(vm.state).toBe('idle');
+  // The fork's job: refused when queued, recorded only as a refusal.
+  runMeta.set(900, { status: 'in_progress', origin: { event: 'pull_request', repository: { id: 31 }, head_repository: { id: 999, full_name: 'mallory/api' } } });
+  const fork = ghJob(900, 900);
+  const deliver = (id: string, j: FakeJob) => handleDelivery({
+    id: `dlv-${id}-${org}`, event: 'workflow_job',
+    payload: { action: j.status, installation: { id: INST }, repository: { id: 31, full_name: 'acme/api', private: false }, workflow_job: j },
+  });
+  expect(await deliver('fork-queued', fork)).toMatchObject({ ignored: 'refused: fork pull request' });
+  expect((await vms())[0].state).toBe('idle');
+  // GitHub gives it to our idle runner instead of job 1.
+  take(900, vm.runner_name);
+  const started = await deliver('fork-started', jobs.get(900)!);
+  await pass();
+  const after = (await vms()).find((v: any) => v.runner_name === vm.runner_name);
+  expect(after).toMatchObject({ state: 'failed', reason: 'took refused job 900: a pull request from a fork (mallory/api) on a public repository; fork pull requests do not run on this org\'s runners' });
+  expect((await pg`SELECT deleted_at FROM sandboxes WHERE id = ${vm.sandbox_id}`)[0].deleted_at).toBeInstanceOf(Date);
+  expect(started).toMatchObject({ ignored: 'refused: fork pull request; the runner that took it is stopped' });
+  expect(await recorded(900)).toBe(false);
+  // Job 1 still waits, and gets a VM of its own.
+  expect((await vms()).filter((v: any) => v.runner_name !== vm.runner_name).map((v: any) => v.state)).toEqual(['idle']);
+  // A refused job's delivery naming a runner that is not the org's changes nothing.
+  ghJob(901, 900, { status: 'in_progress', runner: 'GitHub Actions 7' });
+  expect(await deliver('fork-elsewhere', jobs.get(901)!)).toMatchObject({ ignored: 'refused: fork pull request' });
 });
 
 // ── the rate limit ─────────────────────────────────────────────────────────

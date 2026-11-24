@@ -23,7 +23,8 @@
 // switched off: jobs already recorded still close in history (their VMs
 // finish them), no new job is recorded, and nothing is woken. A new job of a
 // public repository from a fork's pull request is refused (recorded as a
-// refusal, not as a job: runners/abuse.ts).
+// refusal, not as a job: runners/abuse.ts); a delivery naming one of the
+// org's runners as the refused job's runner stops that VM.
 //
 // Deduplicated on X-GitHub-Delivery. The receipt is written in the same
 // transaction as the delivery's changes, so a redelivery of one that was
@@ -42,7 +43,7 @@ import {
   unsuspendInstallation, type LinkedInstallation,
 } from './service';
 import { wakeRunners } from './wake';
-import { forkRefusal, recordRefusal, runViaCache } from './abuse';
+import { forkRefusal, recordRefusal, runViaCache, stopRefusedJobRunner } from './abuse';
 import { ensureRun } from './runs';
 import { observeJobDelivery } from './ops/metrics';
 import { jobCompleted } from './tests/service';
@@ -86,8 +87,15 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
       const refusal = !fresh ? null : await forkRefusal(repo.orgId, inst.installationId, repo.fullName, p.repository, j.run_id);
       if (refusal) {
         const label = runnerLabelOf(j.labels)!;
-        const r = await once(d, inst, { action, jobId: j.id }, (tx) => recordRefusal(tx, repo.orgId, repo.fullName, label, j.id, refusal, withPayloadId(repo, p.repository).repoId ?? null));
-        return r === DUPLICATE ? { ok: true, duplicate: true } : ignored('refused: fork pull request');
+        const r = await once(d, inst, { action, jobId: j.id }, async (tx) => {
+          await recordRefusal(tx, repo.orgId, repo.fullName, label, j.id, refusal, withPayloadId(repo, p.repository).repoId ?? null);
+          // One of the org's idle runners took it anyway: that VM goes.
+          return typeof j.runner_name === 'string' && j.runner_name !== ''
+            && stopRefusedJobRunner(tx, repo.orgId, j.runner_name, j.id, refusal);
+        });
+        if (r === DUPLICATE) return { ok: true, duplicate: true };
+        if (r) wakeRunners({ orgId: repo.orgId, repo: repo.fullName, label, jobId: j.id, status: j.status });
+        return ignored(r ? 'refused: fork pull request; the runner that took it is stopped' : 'refused: fork pull request');
       }
       const change = await once(d, inst, { action, jobId: j.id }, async (tx) => {
         await rememberRepoIds(tx, repo, p.repository);

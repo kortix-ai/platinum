@@ -8,7 +8,10 @@
 //              at the webhook before the job is recorded, so the controller
 //              never sees it; the refusal is a runner_spawn_failures row
 //              (attempts 0) the org and operators both see. One org opts in
-//              with limits.org_overrides[org].runnerForkPrs = true.
+//              with limits.org_overrides[org].runnerForkPrs = true. GitHub
+//              still hands a refused job to any idle runner of its scope
+//              and labels: a delivery naming one of the org's VMs as the
+//              refused job's runner stops that VM (reaping).
 //              pull_request_target runs the base branch's workflow and is
 //              not a fork's code by itself, so it is let through.
 //   job time   a busy runner VM whose job has run past the org's limit
@@ -30,7 +33,7 @@
 // in memory: a new leader starts it empty and needs one detection window
 // before it can flag again.
 
-import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import type { DbTx } from '../db/global';
@@ -104,6 +107,23 @@ export async function recordRefusal(tx: DbTx, orgId: string, repo: string, label
     INSERT INTO ${runnerSpawnFailures} (id, org_id, repo, repo_id, label, attempts, reason, job_id)
     SELECT ${`rsf_${ulid()}`}, ${orgId}, ${repo}, ${repoId}::bigint, ${label}, 0, ${reason.slice(0, 500)}, ${jobId}
     WHERE NOT EXISTS (SELECT 1 FROM ${runnerSpawnFailures} f WHERE f.org_id = ${orgId} AND f.job_id = ${jobId})`);
+}
+
+/**
+ * GitHub gave a refused job (recordRefusal) to the org's runner `runnerName`
+ * anyway: an idle runner takes any queued job of its scope with its labels,
+ * whether or not Platinum spawned it for that job. That VM is stopped as the
+ * guard stops one (reaping: the controller deregisters and deletes it), with
+ * the reason on its row. Only on GitHub's word that this runner has this job,
+ * never on a busy runner whose job is merely unknown here. True when stopped now.
+ */
+export async function stopRefusedJobRunner(tx: DbTx, orgId: string, runnerName: string, jobId: number, refusal: string): Promise<boolean> {
+  const why = `took refused job ${jobId}: ${refusal.replace(/^refused: /, '')}`;
+  const moved = await tx.update(runnerVms).set({ state: 'reaping', reason: why.slice(0, 500) })
+    .where(and(eq(runnerVms.orgId, orgId), eq(runnerVms.runnerName, runnerName), inArray(runnerVms.state, ['booting', 'idle', 'busy'])))
+    .returning({ k: runnerVms.sandboxId });
+  if (moved.length) console.warn(`[runners] ${runnerName} (${orgId}) stopped: ${why}`);
+  return moved.length > 0;
 }
 
 // ── the guard: job time and mining ─────────────────────────────────────────
