@@ -982,3 +982,26 @@ html:is(.pt-dash-dark, .pt-boot-light) :is([role='tab'], [role='tablist'] > butt
 .dx-ws-create svg { color: var(--ui-accent); }
 .dx-ws-create[data-disabled] { color: var(--ui-muted); }
 .dx-ws-logout { color: var(--ui-muted); }
+
+/* ── create volume (VolumesTab CreateVolumeWizard): one dialog ─────────────────────────────────────────────────────
+ * 520px so the bucket fields fit when they open; the data choice is a pair of radio cards (dot, title, one line). */
+.dx-create-vol { width: min(520px, calc(100vw - 32px)); }
+.dx-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+@media (max-width: 480px) { .dx-choices { grid-template-columns: 1fr; } }
+.dx-choice {
+  display: flex; align-items: flex-start; gap: 10px; padding: 12px; text-align: left;
+  border: 1px solid var(--ui-hair); background: transparent; cursor: pointer;
+  transition: border-color .15s ease, background-color .15s ease;
+}
+@media (hover: hover) and (pointer: fine) { .dx-choice:hover:not(:disabled) { border-color: var(--ui-edge); } }
+.dx-choice[aria-checked='true'] { border-color: var(--ui-accent); background: color-mix(in oklab, var(--ui-accent) 6%, transparent); }
+.dx-choice-dot {
+  flex: none; width: 14px; height: 14px; margin-top: 3px;   /* square, like the design system's radio (ui.css) */
+  border: 1px solid var(--ui-edge); background: var(--ui-page);
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.dx-choice[aria-checked='true'] .dx-choice-dot { border-color: var(--ui-accent); background: var(--ui-accent); box-shadow: inset 0 0 0 3px var(--ui-page); }
+.dx-choice-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dx-choice-title { display: flex; align-items: center; gap: 8px; color: var(--ui-head); font-size: 13px; font-weight: 500; line-height: 20px; }
+.dx-choice-line { color: var(--ui-muted); font-size: 12px; line-height: 16px; }
+.dx-create-vol-bucket { border-top: 1px solid var(--ui-hair); padding-top: 16px; }

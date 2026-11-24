@@ -8,19 +8,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Cube as Box,
   Calendar,
   CaretDown as ChevronDown,
   CaretRight as ChevronRight,
-  CheckCircle as CircleCheck,
   Clock,
-  CloudArrowDown as CloudDownload,
   Code,
   Package as Container,
   CopySimple as Copy,
   Database,
   DotsThree as Ellipsis,
-  Eye,
   File as FileIcon,
   FileArchive,
   FileAudio,
@@ -34,32 +30,29 @@ import {
   FolderOpen,
   FolderPlus,
   ArrowElbowLeftUp as FolderUp,
-  Globe,
   HardDrive,
   ClockCounterClockwise as HistoryIcon,
   Link as LinkIcon,
   MapPin,
-  PencilSimple as Pencil,
-  Plug,
-  Plus,
   ArrowClockwise as RefreshCw,
-  ShareNetwork as Share2,
   TerminalWindow as SquareTerminal,
   Trash as Trash2,
   UploadSimple as Upload,
-  X,
 } from '@phosphor-icons/react';
 import { InlineError } from '@/components/inline-error';
+import { Dialog, DialogContent } from '@/components/ui/overlay';
+import { Field, Input } from '@/components/ui/field';
+import { Select as UiSelect } from '@/components/ui/select';
+import { Button as UiButton } from '@/components/ui/button';
 import { BusyLabel } from '@/components/busy-label';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { AddIcon } from '@/components/add-icon';
-import { ProviderLogo } from '@/components/provider-logos';
 import { BucketFields, RailSection, SourceChip, SourceSection, type TestState } from './VolumeSource';
 import {
   attachMountUrl, buildAttach, collectDrop, commitAuthor, detachMountUrl, mountErrorText, suggestMountPath, commitKindLabel, commitResultLine, fmtVolBytes, hashChunks, joinVolPath,
   looksBinary, mountSnippet, normalizeVolPath, planBatches, previewKind, sandboxInitials, shortCommit, toneIndex, uploadPlan, volAncestors, volBase, volCrumbs,
-  volErrorText, volFileUrl, volPath, volQuery, volumeNameError, VOL_PREVIEW_TEXT_BYTES, VOL_SUGGESTED_MOUNT, SOURCE_PROVIDERS,
-  type HashedItem, type UploadPhase, emptySourceForm, sourceBody, sourceFormError, sourceLabel, sourceProviderLabel, type SourceForm,
+  volErrorText, volFileUrl, volPath, volQuery, volumeNameError, VOL_PREVIEW_TEXT_BYTES, VOL_SUGGESTED_MOUNT,
+  type HashedItem, type UploadPhase, emptySourceForm, sourceBody, sourceFormError, type SourceForm,
 } from '@/lib/volumes';
 const h = React.createElement as any;
 
@@ -364,7 +357,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       onBack: () => { setView({ kind: 'list' }); load(); }, onChanged: load, onDelete: del,
       onOpen: (v: string) => { load(); setView({ kind: 'vol', id: v }); },
     }),
-    view.kind === 'new' && h(CreateVolumeWizard, { api, ui, onClose: () => setView({ kind: 'list' }), onCreated: created }),
+    view.kind === 'new' && h(CreateVolumeWizard, { api, onClose: () => setView({ kind: 'list' }), onCreated: created }),
     // The top bar already names the page: no breadcrumb or heading repeating it.
     // Search on the left, actions on the right (the list-page toolbar). The volume cap shows only where it bites:
     // at the limit, New volume is disabled and its title says why.
@@ -670,19 +663,18 @@ function FolderTree({ api, vol, name, at, cwd, onPick, nonce }: any) {
 // ── create ───────────────────────────────────────────────────────────────────
 
 /**
- * New volume, guided: name it (and pick a region when there is a choice),
- * optionally sync a bucket, review and create. Beside the steps, a live
- * preview of the volume and the snippet that mounts it. The API picks the
- * type: shared (sharedfs) where a host serves shared volumes, block otherwise.
+ * New volume: one dialog, the shape the platform's other create dialogs take. A name (with its rules as help), the
+ * region when there is a choice, then where the data starts: empty, or synced from a bucket, whose fields open in
+ * place. Cancel and Create at the foot; Enter in the name creates an empty volume. The API picks the type: shared
+ * (sharedfs) where a host serves shared volumes, block otherwise.
  */
-function CreateVolumeWizard({ api, ui, onClose, onCreated }: any) {
-  const { toast } = ui;
-  const [step, setStep] = useState(0);
+function CreateVolumeWizard({ api, onClose, onCreated }: any) {
   const [name, setName] = useState('');
+  const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  // The regions this org may create in (GET /v1/regions, as the template
-  // dialog uses). One region or none: no picker, the volume lands here.
+  // The regions this org may create in (GET /v1/regions, as the template dialog uses). One region or none: no
+  // picker, the volume lands in the default.
   const [regions, setRegions] = useState<any[]>([]);
   const [region, setRegion] = useState('');
   useEffect(() => {
@@ -690,150 +682,74 @@ function CreateVolumeWizard({ api, ui, onClose, onCreated }: any) {
     api.get('/v1/regions', { quiet: true }).then((rows: any) => { if (active) setRegions(Array.isArray(rows) ? rows : []); }).catch(() => {});
     return () => { active = false; };
   }, [api]);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !busy) onClose(); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [busy, onClose]);
   const [fromBucket, setFromBucket] = useState(false);
   const [src, setSrc] = useState<SourceForm>(emptySourceForm());
-  const [test, setTest] = useState<TestState>({ state: 'idle' });
-  const nameErr = name.trim() ? volumeNameError(name.trim()) : 'Enter a name.';
+  const [, setTest] = useState<TestState>({ state: 'idle' });
+  const nameErr = volumeNameError(name.trim());
   const srcErr = fromBucket ? sourceFormError(src) : null;
-  const regionLabel = region ? (regions.find((r) => r.region === region)?.label || region) : 'Default region';
-  const shownName = name.trim() || 'my-volume';
+  const canCreate = !nameErr && !srcErr && !busy;
 
   const submit = async () => {
-    if (nameErr || srcErr || busy) return;
+    setTouched(true);
+    if (!canCreate) return;
     setBusy(true); setErr('');
-    // No type: the API makes a shared volume where a host serves them and a
-    // block one where none does (api/volumes.ts createFsType). Naming
-    // "sharedfs" here refused every create while shared volumes are off.
+    // No type: the API makes a shared volume where a host serves them and a block one where none does
+    // (api/volumes.ts createFsType). Naming "sharedfs" here refused every create while shared volumes are off.
     const body = { name: name.trim(), ...(region ? { region } : {}), ...(fromBucket ? { source: sourceBody(src) } : {}) };
     try { onCreated(await api.post('/v1/volumes', body, { quiet: true })); }
     catch (e: any) { setErr(volErrorText(e)); setBusy(false); }
   };
-  const next = () => {
-    if (step === 0 && nameErr) return;
-    if (step === 1 && srcErr) return;
-    setStep((s) => Math.min(2, s + 1));
-  };
 
-  // A plain function, not a component: a component made here would remount
-  // (and drop the name field's focus) on every keystroke.
-  const step_ = ({ i, title, optional, summary, children }: any) => {
-    const done = step > i, cur = step === i;
-    return h('li', { key: i, className: 'relative grid grid-cols-[32px_1fr] gap-4 pb-8 last:pb-0' },
-      // the rail between nodes: lit once the step is done
-      i < 2 && h('span', { className: 'absolute left-[15px] top-9 bottom-0 w-px ' + (done ? 'bg-zinc-400' : 'bg-zinc-800'), 'aria-hidden': true }),
-      h('span', {
-        className: 'relative z-[1] grid place-items-center h-8 w-8 rounded-full border text-[12px] font-mono '
-          + (done ? 'border-zinc-300 bg-zinc-200 text-zinc-950' : cur ? 'border-zinc-300 text-zinc-100 bg-zinc-950' : 'border-zinc-700 text-zinc-500 bg-zinc-950'),
-        'aria-hidden': true,
-      }, done ? ic(CircleCheck, 15) : String(i + 1)),
-      h('div', { className: 'min-w-0' },
-        h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-1 min-h-8' },
-          h('h3', { className: 'text-[15px] font-medium ' + (cur || done ? 'text-zinc-100' : 'text-zinc-500') }, title),
-          optional && h('span', { className: 'text-[11px] text-zinc-500 border border-zinc-800 px-1.5' }, 'optional'),
-          done && summary && h('span', { className: 'ml-auto flex items-center gap-2 text-[12.5px] text-zinc-400 min-w-0' }, summary),
-          done && h('button', { type: 'button', className: 'btn-ghost text-[12px] inline-flex items-center gap-1 ' + (summary ? '' : 'ml-auto'), onClick: () => setStep(i), disabled: busy }, ic(Pencil, 12), 'Edit')),
-        cur && h('div', { className: 'mt-4' }, children)));
-  };
-
-  const nameStep = h(React.Fragment, null,
-    h('label', { htmlFor: 'vol-name', className: 'sr-only' }, 'Name'),
-    h('div', { className: 'flex items-center gap-3 h-14 px-4 border bg-zinc-950 ' + (name.trim() && nameErr ? 'border-amber-700/70' : 'border-zinc-700 focus-within:border-zinc-300') },
-      ic(HardDrive, 20, 'text-zinc-500'),
-      h('input', {
-        id: 'vol-name', value: name, onChange: (e: any) => setName(e.target.value), maxLength: 63, autoFocus: true,
-        onKeyDown: (e: any) => { if (e.key === 'Enter') next(); },
-        placeholder: 'datasets', spellCheck: false, autoComplete: 'off',
-        // The frame around it shows focus; the global input outline would draw a second box.
-        style: { outline: 'none' },
-        className: 'flex-1 min-w-0 bg-transparent font-mono text-[18px] text-zinc-100 placeholder:text-zinc-700',
-      }),
-      name.trim() && !nameErr && h('span', { className: 'flex items-center gap-1.5 text-[12px] text-emerald-300 shrink-0' }, ic(CircleCheck, 14), 'Valid')),
-    name.trim() && nameErr ? h('div', { className: 'text-[12px] text-amber-400 mt-2' }, nameErr) : null,
-    regions.length > 1 && h('div', { className: 'mt-5' },
-      h('div', { className: 'flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, ic(Globe, 12, 'text-zinc-600'), 'Region'),
-      h('div', { role: 'radiogroup', 'aria-label': 'Volume region', className: 'grid grid-cols-1 sm:grid-cols-3 gap-2' },
-        [{ region: '', label: 'Default region' }, ...regions].map((r: any) => {
-          const on = region === r.region;
-          return h('button', {
-            key: r.region || 'default', type: 'button', role: 'radio', 'aria-checked': on, onClick: () => setRegion(r.region),
-            className: 'flex items-center gap-2 h-10 px-3 border text-left text-[12.5px] transition-colors '
-              + (on ? 'border-zinc-300 bg-zinc-900/60 text-zinc-100' : 'border-zinc-800 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'),
-          }, ic(r.region ? MapPin : Globe, 14, on ? 'text-zinc-200' : 'text-zinc-600'), h('span', { className: 'truncate' }, r.label || r.region));
-        }))),
-    h('div', { className: 'mt-5' }, h('button', { className: 'btn-secondary', onClick: next, disabled: !!nameErr }, 'Continue')));
-
-  const dataCard = (on: boolean, pick: () => void, art: any, title: string, line: string) => h('button', {
-    type: 'button', role: 'radio', 'aria-checked': on, onClick: pick, disabled: busy,
-    className: 'relative flex flex-col items-start gap-3 p-4 border text-left transition-colors '
-      + (on ? 'border-zinc-300 bg-zinc-900/60' : 'border-zinc-800 hover:border-zinc-600'),
+  const choice = (on: boolean, pick: () => void, title: string, line: string) => h('button', {
+    type: 'button', role: 'radio', 'aria-checked': on, onClick: pick, disabled: busy, className: 'dx-choice',
   },
-    on && h(CircleCheck, { size: 14, strokeWidth: 2, className: 'absolute top-3 right-3 text-zinc-200', 'aria-hidden': true }),
-    h('span', { className: 'h-9 flex items-center gap-2 pr-6' }, art),
-    h('span', { className: 'text-[13.5px] text-zinc-100' }, title),
-    h('span', { className: 'text-[12px] text-zinc-500 -mt-2' }, line));
-  const bucketStep = h(React.Fragment, null,
-    h('div', { role: 'radiogroup', 'aria-label': 'Sync a bucket', className: 'grid grid-cols-1 sm:grid-cols-2 gap-2' },
-      dataCard(!fromBucket, () => setFromBucket(false), ic(Box, 26, 'text-zinc-400'), 'Start empty', 'Write to it from any sandbox.'),
-      dataCard(fromBucket, () => setFromBucket(true),
-        h('span', { className: 'flex items-center gap-2' }, ...SOURCE_PROVIDERS.map((p) => h(ProviderLogo, { key: p.id, id: p.id, size: 20 }))),
-        'Sync an existing bucket', 'Import its objects; export changes back.')),
-    fromBucket && h('div', { className: 'mt-5' }, h(BucketFields, { api, value: src, onChange: setSrc, disabled: busy, onTest: setTest })),
-    h('div', { className: 'mt-5' }, h('button', { className: 'btn-secondary', onClick: next, disabled: !!srcErr }, 'Continue')));
+    h('span', { className: 'dx-choice-dot', 'aria-hidden': true }),
+    h('span', { className: 'dx-choice-text' },
+      h('span', { className: 'dx-choice-title' }, title),
+      h('span', { className: 'dx-choice-line' }, line)));
 
-  const reviewRow = (Icon: any, k: string, val: any) => h('div', { key: k, className: 'flex items-center gap-3 py-2 border-b border-zinc-900 last:border-b-0 text-[12.5px]' },
-    ic(Icon, 14, 'text-zinc-600'), h('span', { className: 'text-zinc-500 w-24 shrink-0' }, k), h('span', { className: 'text-zinc-200 min-w-0 flex items-center gap-2' }, val));
-  const dataVal = fromBucket
-    ? h(React.Fragment, null, h(ProviderLogo, { id: src.provider, size: 14 }), h('span', { className: 'font-mono truncate' }, src.bucket.trim() ? sourceLabel({ bucket: src.bucket.trim(), prefix: src.prefix.trim() }) : sourceProviderLabel(src.provider)))
-    : h(React.Fragment, null, ic(Box, 13, 'text-zinc-500'), 'Empty');
-  const reviewStep = h(React.Fragment, null,
-    h('div', { className: 'border-y border-zinc-900' },
-      reviewRow(HardDrive, 'Name', h('span', { className: 'font-mono' }, name.trim())),
-      regions.length > 1 && reviewRow(Globe, 'Region', regionLabel),
-      reviewRow(Database, 'Data', dataVal),
-      fromBucket && reviewRow(Plug, 'Connection', test.state === 'ok' ? h('span', { className: 'text-emerald-300' }, 'Tested') : h('span', { className: 'text-zinc-400' }, 'Not tested; checked on create'))),
-    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300 mt-3' }),
-    h('div', { className: 'flex items-center gap-2 mt-5' },
-      h('button', { className: 'btn-primary inline-flex items-center gap-1.5', onClick: submit, disabled: busy || !!nameErr || !!srcErr },
-        ic(fromBucket ? CloudDownload : Plus, 14), h(BusyLabel, { busy, idle: fromBucket ? 'Create and sync' : 'Create volume', working: 'Creating…' })),
-      h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel')));
+  return h(Dialog, { open: true, onOpenChange: (o: boolean) => { if (!o && !busy) onClose(); } },
+    h(DialogContent, {
+      title: 'Create volume',
+      description: 'Persistent storage you mount into any sandbox. It grows as it fills.',
+      className: 'dx-create-vol',
+      onOpenAutoFocus: (e: any) => { e.preventDefault(); document.getElementById('vol-name')?.focus(); },
+      actions: h(React.Fragment, null,
+        h(UiButton, { variant: 'ghost', onClick: onClose, disabled: busy }, 'Cancel'),
+        h(UiButton, { variant: 'primary', onClick: submit, disabled: busy || (touched && !canCreate) },
+          h(BusyLabel, { busy, idle: fromBucket ? 'Create and sync' : 'Create volume', working: 'Creating…' }))),
+    },
+      h(Field, {
+        id: 'vol-name', label: 'Name',
+        // The rule shows once, as help or as the error that names it: never both.
+        ...((touched || name.trim()) && nameErr
+          ? { error: nameErr }
+          : { help: 'Letters, numbers, dots, dashes or underscores. Sandboxes mount it by this name.' }),
+      },
+        h(Input, {
+          value: name, maxLength: 63, placeholder: 'datasets', spellCheck: false, autoComplete: 'off', disabled: busy,
+          className: 'font-mono',
+          onChange: (e: any) => setName(e.target.value),
+          onBlur: () => { if (name.trim()) setTouched(true); },
+          onKeyDown: (e: any) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } },
+        })),
 
-  const previewRow = (Icon: any, k: string, val: any) => h('div', { key: k, className: 'flex items-center gap-2.5 px-4 py-2.5 border-b border-zinc-900 text-[12.5px]' },
-    ic(Icon, 13, 'text-zinc-600'), h('span', { className: 'text-zinc-500' }, k), h('span', { className: 'ml-auto text-zinc-200 flex items-center gap-1.5 min-w-0 text-right' }, val));
-  const preview = h('aside', { className: 'frame lg:sticky lg:top-6 self-start w-full' },
-    h('div', { className: 'px-4 pt-4 pb-3 border-b border-zinc-900' },
-      h('div', { className: 'flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-zinc-500 mb-3' }, ic(Eye, 12, 'text-zinc-600'), 'Preview'),
-      h('div', { className: 'flex items-center gap-3' },
-        h('span', { className: 'ea shrink-0 -my-3 -ml-3 scale-[0.6] origin-left w-[84px]' }, h(VolumeArt, { still: true })),
-        h('div', { className: 'min-w-0' },
-          h('div', { className: 'font-mono text-[15px] truncate ' + (name.trim() ? 'text-zinc-100' : 'text-zinc-600') }, shownName),
-          h('div', { className: 'font-mono text-[11px] text-zinc-600' }, 'vol_ id on create')))),
-    regions.length > 1 && previewRow(Globe, 'Region', regionLabel),
-    previewRow(Database, 'Data', dataVal),
-    fromBucket && previewRow(Plug, 'Connection', test.state === 'ok' ? h('span', { className: 'text-emerald-300' }, 'Tested') : test.state === 'error' ? h('span', { className: 'text-red-300' }, 'Failed') : 'Not tested'),
-    previewRow(Share2, 'Shared', 'Every sandbox, live'),
-    previewRow(Upload, 'Size', 'Grows as it fills'),
-    h('div', { className: 'px-4 py-3' },
-      h('div', { className: 'flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, ic(SquareTerminal, 12, 'text-zinc-600'), 'Mount it',
-        h('button', { type: 'button', className: 'icon-btn !w-6 !h-6 ml-auto', onClick: () => copyText(mountSnippet(shownName), toast, 'Copied the mount snippet'), 'aria-label': 'copy the mount snippet', title: 'copy' }, ic(Copy, 12))),
-      h('pre', { className: 'font-mono text-[11.5px] leading-[1.6] text-zinc-400 whitespace-pre-wrap break-all border-l border-zinc-700 pl-3' }, mountSnippet(shownName))));
+      regions.length > 1 && h(Field, { label: 'Region' },
+        h(UiSelect, {
+          value: region || 'default', onValueChange: (v: string) => setRegion(v === 'default' ? '' : v), disabled: busy,
+          options: [{ value: 'default', label: 'Default region' }, ...regions.map((r: any) => ({ value: r.region, label: r.label || r.region }))],
+        })),
 
-  return h('div', { className: 'fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 sm:p-6 dlg-fade', onMouseDown: (e: any) => { if (e.target === e.currentTarget && !busy) onClose(); } },
-    h('div', { role: 'dialog', 'aria-modal': true, 'aria-label': 'Create a volume', className: 'modal-shell dlg-pop !max-w-[960px] w-full !max-h-[calc(100dvh-2rem)] overflow-y-auto p-5 sm:p-7' },
-    h('div', { className: 'grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_300px] gap-8 items-start' },
-      h('div', { className: 'min-w-0' },
-        h('div', { className: 'flex items-center gap-3 mb-7' },
-          h('h2', { className: 'text-[24px] leading-tight font-medium tracking-[-0.01em] text-zinc-100' }, 'Create a volume'),
-          h('button', { type: 'button', className: 'icon-btn ml-auto', onClick: onClose, disabled: busy, 'aria-label': 'close', title: 'close' }, ic(X, 16))),
-        h('ol', { className: 'relative' },
-          step_({ i: 0, title: 'Name it', children: nameStep, summary: h(React.Fragment, null, ic(HardDrive, 13, 'text-zinc-500'), h('span', { className: 'font-mono truncate' }, name.trim()), regions.length > 1 ? h('span', { className: 'text-zinc-500 truncate' }, '· ' + regionLabel) : null) }),
-          step_({ i: 1, title: 'Sync a bucket', optional: true, summary: dataVal, children: bucketStep }),
-          step_({ i: 2, title: 'Review and create', children: reviewStep }))),
-      h('div', { className: 'hidden lg:block' }, preview))));
+      h('div', { className: 'ui-field' },
+        h('span', { className: 'ui-label', id: 'vol-data-label' }, 'Data'),
+        h('div', { role: 'radiogroup', 'aria-labelledby': 'vol-data-label', className: 'dx-choices' },
+          choice(!fromBucket, () => setFromBucket(false), 'Start empty', 'Write to it from any sandbox.'),
+          choice(fromBucket, () => setFromBucket(true), 'Sync a bucket', 'Import its objects and export changes back.'))),
+
+      fromBucket && h('div', { className: 'dx-create-vol-bucket' },
+        h(BucketFields, { api, value: src, onChange: setSrc, disabled: busy, onTest: setTest })),
+
+      h(InlineError, { msg: err, busy, alert: true, className: '' })));
 }
 
 // ── live mounts ──────────────────────────────────────────────────────────────
