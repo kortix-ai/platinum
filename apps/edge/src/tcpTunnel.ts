@@ -15,6 +15,11 @@ import type { WsBudget } from './wsBudget';
 // direction is dropped past MAX_QUEUED instead.
 const MAX_QUEUED = 16 * 1024 * 1024;
 
+/** After the client leaves, how long the guest gets to read what is still
+ *  queued for it and close; then its socket is cut and the charge released.
+ *  The same window as guestWebSocket.ts GUEST_WS_CLOSE_LINGER_MS. */
+export const TCP_TUNNEL_CLOSE_LINGER_MS = 5_000;
+
 export type TcpTunnelTarget = { hostname: string; port: number };
 
 const PROXY_UNKNOWN = 'PROXY UNKNOWN\r\n';
@@ -221,6 +226,8 @@ export function prepareTcpTunnel(
     log?: (line: string) => void; connect?: typeof Bun.connect; proxyLine?: string;
     /** Bytes queued for a guest that is not reading are charged here (wsBudget.ts), like a WebSocket's. */
     budget?: WsBudget; sandboxKey?: string;
+    /** TCP_TUNNEL_CLOSE_LINGER_MS (tests shorten it). */
+    closeLingerMs?: number;
   } = {},
 ): Promise<PreparedWsProxy & { drain(): void }> {
   const log = opts.log ?? ((l: string) => console.log(l));
@@ -236,6 +243,7 @@ export function prepareTcpTunnel(
   const early: Uint8Array[] = [];
   let earlyBytes = 0;
   let guestPaused = false;
+  let linger: ReturnType<typeof setTimeout> | undefined;
 
   const endClient = (code: number, reason: string) => {
     if (client) { try { client.close(code, reason); } catch {} }
@@ -253,7 +261,20 @@ export function prepareTcpTunnel(
           settled = true;
           if (opts.proxyLine) guest.write(opts.proxyLine);
           // The client finished: hand the guest what is still queued, then end.
-          const endGuest = () => { if (guest.data.queue.length === 0) guest.end(); else guest.data.ending = true; };
+          // Only `drain` ends a guest with bytes queued, and the client's
+          // admission slot is already released (wsProxy close), so a guest that
+          // never reads would keep its socket and the charged bytes for good:
+          // past the linger it is cut, as guestWebSocket.ts cuts a guest that
+          // never answers the edge's close frame.
+          const endGuest = () => {
+            if (!linger) {
+              linger = setTimeout(() => {
+                guest.data.queue = []; guest.data.queued = 0; uncharge(charged);
+                try { guest.terminate(); } catch {}
+              }, opts.closeLingerMs ?? TCP_TUNNEL_CLOSE_LINGER_MS);
+            }
+            if (guest.data.queue.length === 0) guest.end(); else guest.data.ending = true;
+          };
           const writeToGuest = (bytes: Uint8Array) => {
             const st = guest.data;
             if (st.queue.length === 0) {
@@ -308,7 +329,10 @@ export function prepareTcpTunnel(
           }
           if (st.ending) guest.end();
         },
-        close(guest) { guest.data.queue = []; guest.data.queued = 0; uncharge(charged); endClient(1000, 'guest closed'); },
+        close(guest) {
+          if (linger) clearTimeout(linger);
+          guest.data.queue = []; guest.data.queued = 0; uncharge(charged); endClient(1000, 'guest closed');
+        },
         error(_guest, e) { endClient(1011, `guest error: ${e?.message ?? e}`); },
         connectError(_guest, e) {
           if (!settled) { settled = true; reject(new Error(`guest refused ${target.hostname}:${target.port}: ${e?.message ?? e}`)); }
