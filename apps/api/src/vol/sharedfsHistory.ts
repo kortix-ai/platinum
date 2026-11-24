@@ -343,19 +343,34 @@ export function sfsDeleteTag(vol: VolumeRecord, name: string): Promise<boolean> 
 }
 
 /**
+ * Volumes with a restore running on this server. One at a time per volume: a
+ * restore from a block commit copies the whole tree (8 files at once), and
+ * nothing else bounded how many of those ran side by side.
+ */
+const restoring = new Set<string>();
+
+/**
  * Restore the volume, or one path of it, to `to`. The state before is kept
  * as an automatic commit and the result is a `restore` commit, so the
- * restore can itself be undone.
+ * restore can itself be undone. 409 while another restore of it runs here.
  */
 export async function sfsRestore(vol: VolumeRecord, to: string, path: string) {
-  if (blockRef(vol, to)) return restoreFromBlock(vol, to, path);
-  const r = await sfsResolve(vol, to);
-  if (!r.stamp) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(to)}`, { ref: to });
-  if (r.head) await impl.snapshot(vol.id, { name: snapName('pre-restore'), kind: 'auto' });
-  const res = await impl.restore(vol.id, r.stamp, path);
-  const s = await impl.snapshot(vol.id, { name: withChanges(snapName('restore'), { changed: res.created + res.updated, deleted: res.removed, truncated: false }), kind: 'restore' });
-  const g: Group = { stamp: s.stamp, snaps: [s] };
-  return { commit: serializeSfsCommit(vol, g, r.head, { changed: res.created + res.updated, deleted: res.removed }), restore: res };
+  if (restoring.has(vol.id)) {
+    throw new VolConflict(409, 'restore_in_progress', `volume ${vol.name} has a restore in progress; retry when it finishes`, { retryable: true });
+  }
+  restoring.add(vol.id);
+  try {
+    if (blockRef(vol, to)) return await restoreFromBlock(vol, to, path);
+    const r = await sfsResolve(vol, to);
+    if (!r.stamp) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(to)}`, { ref: to });
+    if (r.head) await impl.snapshot(vol.id, { name: snapName('pre-restore'), kind: 'auto' });
+    const res = await impl.restore(vol.id, r.stamp, path);
+    const s = await impl.snapshot(vol.id, { name: withChanges(snapName('restore'), { changed: res.created + res.updated, deleted: res.removed, truncated: false }), kind: 'restore' });
+    const g: Group = { stamp: s.stamp, snaps: [s] };
+    return { commit: serializeSfsCommit(vol, g, r.head, { changed: res.created + res.updated, deleted: res.removed }), restore: res };
+  } finally {
+    restoring.delete(vol.id);
+  }
 }
 
 /**
