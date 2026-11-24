@@ -2,8 +2,12 @@ package metad
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -379,3 +383,209 @@ func mustDialB(b *testing.B, addr string) net.Conn {
 
 func BenchmarkGetattrNoCredential(b *testing.B) { benchOps(b, "") }
 func BenchmarkGetattrCredential(b *testing.B)   { benchOps(b, testSecret) }
+
+// asOtherHost serves e's chunk port to requests as if they came from
+// another host (source 10.1.2.3): metad lets its own host's through.
+func asOtherHost(t *testing.T, e *tenv) string {
+	h := e.s.httpHandler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.RemoteAddr = "10.1.2.3:40000"
+		h.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return strings.TrimPrefix(srv.URL, "http://")
+}
+
+// chunkReq sends one chunk request to a metad's chunk port with tok (if
+// any) in wire2.AccessHeader; it answers the status.
+func chunkReq(t *testing.T, addr, method, path, tok string, body []byte) int {
+	t.Helper()
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, _ := http.NewRequest(method, "http://"+addr+path, rd)
+	if tok != "" {
+		req.Header.Set(wire2.AccessHeader, tok)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func orgCred(org string, exp time.Time) string {
+	now := time.Now()
+	return testKeys.Sign(access.Claims{Host: "h1", Vol: "va", Mode: access.RW, Iat: now.Add(-time.Hour).Unix(), Exp: exp.Unix(), Nonce: "n1", Org: org})
+}
+
+// The chunk port (:7601) took ?o=<any org> from any allowed source with no
+// credential: any host could write junk into any org's store (filling the
+// disk every org shares) or read chunks by hash. A presented credential now
+// scopes a request to its org; with "chunkcred" in -allow one is required.
+// Without it (the rollout) a request without one is still served, counted.
+func TestChunkHTTPRequiresCredentialAndOrg(t *testing.T) {
+	data := []byte("a chunk of org A")
+	sha := shaHex(data)
+	credA := orgCred("orgA", time.Now().Add(time.Hour))
+	expired := orgCred("orgA", time.Now().Add(-time.Minute))
+	missing, _ := json.Marshal([]string{sha})
+	all := func(t *testing.T, addr, q, tok string) [4]int {
+		return [4]int{
+			chunkReq(t, addr, "PUT", "/chunk/"+sha+q, tok, data),
+			chunkReq(t, addr, "GET", "/chunk/"+sha+q, tok, nil),
+			chunkReq(t, addr, "HEAD", "/chunk/"+sha+q, tok, nil),
+			chunkReq(t, addr, "POST", "/chunks/missing"+q, tok, missing),
+		}
+	}
+	ok := [4]int{200, 200, 200, 200}
+
+	t.Run("enforced", func(t *testing.T) {
+		e := newEnv(t, func(c *Config) { c.AccessSecret, c.Allow = testSecret, "cred,chunkcred,"+DefaultAllow })
+		other := asOtherHost(t, e)
+		if got := all(t, other, "?o=orgA", ""); got != [4]int{401, 401, 401, 401} {
+			t.Fatalf("no credential: %v, want 401s", got)
+		}
+		if got := all(t, other, "?o=orgB", credA); got != [4]int{403, 403, 403, 403} {
+			t.Fatalf("org A's credential on org B's store: %v, want 403s", got)
+		}
+		for _, tok := range []string{expired, "sfa1.garbage.mac"} {
+			if got := all(t, other, "?o=orgA", tok); got != [4]int{401, 401, 401, 401} {
+				t.Fatalf("credential %.12s: %v, want 401s", tok, got)
+			}
+		}
+		if got := all(t, other, "?o=orgA", credA); got != ok {
+			t.Fatalf("org A's credential on its store: %v", got)
+		}
+		if got := all(t, other, "", credA); got != ok { // the base store every org store reads through
+			t.Fatalf("org A's credential, no org: %v", got)
+		}
+		if got := all(t, other, "?o=orgB", e.s.peerCred()); got != ok {
+			t.Fatalf("a peer metad's credential: %v", got)
+		}
+		if n := e.s.stats.access.chunkRefused.Load(); n != 16 {
+			t.Fatalf("chunk_refused=%d, want 16", n)
+		}
+		// the file API and tools on metad's own host need none
+		if got := all(t, e.http, "?o=orgA", ""); got != ok {
+			t.Fatalf("from this host without a credential: %v", got)
+		}
+	})
+
+	t.Run("rollout", func(t *testing.T) {
+		e := newEnv(t, func(c *Config) { c.AccessSecret = testSecret })
+		other := asOtherHost(t, e)
+		if got := all(t, other, "?o=orgA", ""); got != ok {
+			t.Fatalf("no credential, not enforced: %v", got)
+		}
+		if got := all(t, other, "?o=orgA", expired); got != ok {
+			t.Fatalf("expired credential, not enforced: %v", got)
+		}
+		if got := all(t, other, "?o=orgB", credA); got != [4]int{403, 403, 403, 403} {
+			t.Fatalf("org A's credential on org B's store, not enforced: %v, want 403s", got)
+		}
+		if got := all(t, other, "?o=orgA", credA); got != ok {
+			t.Fatalf("org A's credential on its store: %v", got)
+		}
+		a := e.s.Stats()["access"].(map[string]int64)
+		if a["chunk_uncredentialed"] != 4 || a["chunk_bad_credential"] != 4 || a["chunk_refused"] != 4 || a["chunk_credentialed"] != 4 {
+			t.Fatalf("access counters %v", a)
+		}
+	})
+
+	t.Run("peer", func(t *testing.T) {
+		// replica requests of a metad to its peer carry its credential
+		peer := newEnv(t, func(c *Config) { c.AccessSecret, c.Allow = testSecret, "chunkcred,"+DefaultAllow })
+		e := newEnv(t, func(c *Config) { c.AccessSecret, c.Peer = testSecret, "http://"+asOtherHost(t, peer) })
+		if st := chunkReq(t, e.http, "PUT", "/chunk/"+sha+"?o=orgA", credA, data); st != 200 || !peer.s.chunks.Has(sha) {
+			t.Fatalf("replicated put: %d, on the peer: %v", st, peer.s.chunks.Has(sha))
+		}
+		only := []byte("only on the peer")
+		peer.s.chunks.putLocal(shaHex(only), only)
+		if st := chunkReq(t, e.http, "GET", "/chunk/"+shaHex(only), credA, nil); st != 200 {
+			t.Fatalf("read through the peer: %d", st)
+		}
+	})
+
+	t.Run("no key", func(t *testing.T) { // nothing checked, as on the ops port
+		e := newEnv(t, nil)
+		if got := all(t, asOtherHost(t, e), "?o=orgB", credA); got != ok {
+			t.Fatalf("no key configured: %v", got)
+		}
+	})
+}
+
+// /stats answers its counters to any allowed source (alerting reads them
+// over the private network) but names tenants' volumes only to this host;
+// /keymap is this host's only.
+func TestStatsAndKeymapOfOtherHosts(t *testing.T) {
+	e := newEnv(t, nil)
+	e.dial("tenant-vol", "A", false, "")
+	get := func(addr, path string) (int, map[string]any) {
+		resp, err := http.Get("http://" + addr + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var m map[string]any
+		json.NewDecoder(resp.Body).Decode(&m)
+		return resp.StatusCode, m
+	}
+	if st, m := get(e.http, "/stats"); st != 200 || m["volumes"].(map[string]any)["tenant-vol"] == nil {
+		t.Fatalf("/stats from this host: %d, volumes %v", st, m["volumes"])
+	}
+	if st, _ := get(e.http, "/keymap"); st != 200 {
+		t.Fatalf("/keymap from this host: %d", st)
+	}
+	other := asOtherHost(t, e)
+	st, m := get(other, "/stats")
+	if st != 200 || m["volumes"] != nil || m["chunks"] == nil || m["ops_total"] == nil || m["access"] == nil {
+		t.Fatalf("/stats from another host: %d volumes=%v chunks=%v", st, m["volumes"], m["chunks"] != nil)
+	}
+	if st, _ := get(other, "/keymap"); st != 403 {
+		t.Fatalf("/keymap from another host: %d, want 403", st)
+	}
+}
+
+// A mux (hostd) connection names, per request, the guest session it acts
+// for (ReqL.SCid). That id was taken as is: a host with a credential for
+// the volume could act as another host's client, and read-only scope still
+// allows unlease, renew and unlock, so it could release that host's lease
+// from under it. A session's client id must now be of the connection's
+// credential host, as a hello's must.
+func TestMuxSessionCidBoundToCredentialHost(t *testing.T) {
+	e := accessEnv(t, true)
+	h2 := e.dialCred("va", "h2/va", testKeys.Mint("h2", "va", access.RW, time.Hour))
+	dir := h2.ok(mkdir(root, "d")).Inode.Ino
+	gen := h2.mustLease(dir)
+	mux := dialHello(t, mustDial(t, e.ops), wire2.Hello{Volume: "va", ClientID: "h1/hostd/va/0", Epoch: "m1", Mux: true,
+		Cred: testKeys.Mint("h1", "va", access.RO, time.Hour)})
+	as := func(scid string, r wire2.ReqL) *wire2.RespL {
+		r.SCid, r.SEp, r.SOid = scid, "e1", mux.id.Load()+1000
+		return mux.doL(r)
+	}
+	for _, r := range []wire2.ReqL{
+		{Req: wire2.Req{Op: wire2.OUnlease, Ino: dir}, Gen: gen},
+		{Req: wire2.Req{Op: wire2.ORenew}},
+		{Req: wire2.Req{Op: wire2.OUnlock, Ino: dir}, LockKind: wire2.LockFlock, LockOwner: 1},
+		{Req: wire2.Req{Op: wire2.OLookup, Parent: root, Name: "d"}},
+	} {
+		if got := as("h2/va", r); got.Errno != wire2.EACCES {
+			t.Fatalf("%s as another host's client: errno %d (%s), want EACCES", r.Op, got.Errno, got.Detail)
+		}
+	}
+	// the lease is still h2's: its batch under it commits
+	if r := h2.batch(dir, gen, wire2.Req{Op: wire2.OMkdir, Parent: dir, Name: "still-mine", ID: 1}); r.Errno != 0 {
+		t.Fatalf("h2's batch after the refused unlease: errno %d %s", r.Errno, r.Detail)
+	}
+	// its own host's sessions run, as hostd sends them
+	if r := as("h1/va", wire2.ReqL{Req: wire2.Req{Op: wire2.OLookup, Parent: root, Name: "d"}}); r.Errno != 0 || r.Inode == nil || r.Inode.Ino != dir {
+		t.Fatalf("own host's session: errno %d %s", r.Errno, r.Detail)
+	}
+	if r := as("h1", wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew}}); r.Errno != 0 {
+		t.Fatalf("the host id itself: errno %d %s", r.Errno, r.Detail)
+	}
+}

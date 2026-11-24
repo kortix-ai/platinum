@@ -20,6 +20,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
 // store is the HTTP content-store client (seqd :7401).
@@ -29,6 +30,10 @@ type store struct {
 	vol  string
 	oq   atomic.Pointer[string] // "?o=<org>": the org whose store holds the volume's chunks ("" none)
 	hc   *http.Client
+	// cred: the control plane's credential, as the hello carries it ("" or
+	// nil: none), sent with every chunk request (wire2.AccessHeader). A
+	// metad that predates it ignores the header.
+	cred func() string
 
 	bytesFetched  atomic.Int64
 	chunksFetched atomic.Int64
@@ -88,6 +93,15 @@ func (s *store) orgQ() string {
 	return ""
 }
 
+// auth adds the credential to a chunk request.
+func (s *store) auth(req *http.Request) {
+	if s.cred != nil {
+		if tok := s.cred(); tok != "" {
+			req.Header.Set(wire2.AccessHeader, tok)
+		}
+	}
+}
+
 func shaHex(b []byte) string {
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
@@ -102,6 +116,7 @@ func (s *store) getFrom(ctx context.Context, base, url string) ([]byte, int, err
 	if err != nil {
 		return nil, 0, err
 	}
+	s.auth(req)
 	resp, err := s.hc.Do(req)
 	if err != nil {
 		return nil, 0, err
@@ -148,6 +163,7 @@ func (s *store) missing(ctx context.Context, shas []string) ([]string, error) {
 			return err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		s.auth(req)
 		resp, err := s.hc.Do(req)
 		if err != nil {
 			return unavailable(err)
@@ -180,6 +196,7 @@ func (s *store) putChunk(ctx context.Context, sha string, raw []byte) error {
 			return err
 		}
 		req.Header.Set("X-Sfs-Codec", "1") // already encoded (bare = did not compress)
+		s.auth(req)
 		resp, err := s.hc.Do(req)
 		if err != nil {
 			return unavailable(err)

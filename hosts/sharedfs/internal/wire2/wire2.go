@@ -43,6 +43,12 @@ const (
 // a client stops reconnecting and fails every call (client2: ENODEV).
 const CodeVolumeDeleted = "volume_deleted"
 
+// AccessHeader carries a client's credential (Hello.Cred, as it is now) on
+// its chunk HTTP requests (:7601), so metad can tell whose they are: a
+// metad that checks it refuses one for another org's store, and with
+// "chunkcred" in -allow one without it (metad access.go chunkAccess).
+const AccessHeader = "X-Sfs-Access"
+
 // Cred: an in-band credential refresh.
 type Cred struct {
 	Cred string `json:"cred"`

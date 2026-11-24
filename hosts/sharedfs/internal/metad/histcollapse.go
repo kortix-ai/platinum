@@ -64,6 +64,10 @@ type ucState struct {
 	// (MultiHist, conflict ranges recorded), as of before this transaction
 	hist map[string]bool
 	pend []ucPend
+	// xgone: the xattr rows of inodes reaped in this transaction, read
+	// before they were cleared; their bytes leave the volume's count in
+	// finishUncollapse (xattr.go xattrGone)
+	xgone []*vfut
 }
 
 type ucPend struct {
@@ -154,6 +158,11 @@ func (c *txc) finishUncollapse() {
 		c.resolveUC(p)
 	}
 	c.uc.pend = nil
+	for _, f := range c.uc.xgone {
+		v, _ := f.Get()
+		c.addXattrBytes(-xattrRowBytes(v))
+	}
+	c.uc.xgone = nil
 }
 
 // layerDirHB: one layer's listing; for a collapsible history layer, the

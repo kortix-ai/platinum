@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -222,7 +223,7 @@ func (s *Server) serveConn(nc net.Conn) {
 
 func (c *conn) handshake() (*wire2.HelloOK, error) {
 	c.nc.SetReadDeadline(time.Now().Add(30 * time.Second))
-	typ, js, _, err := wire.ReadFrame(c.nc)
+	typ, js, _, err := wire.ReadFrameUnverified(c.nc) // not verified yet: hold only what arrives
 	if err != nil {
 		return nil, err
 	}
@@ -331,11 +332,22 @@ func (c *conn) wake() {
 
 func (c *conn) reader() {
 	defer c.close()
+	defer func() {
+		// a frame that makes the decoding below panic ends only this
+		// connection: nothing above the reader recovers, and a panic left
+		// to the runtime exits metad, every volume's sessions with it
+		if p := recover(); p != nil {
+			log.Printf("metad PANIC conn %s vol=%s remote=%s (connection closed): %v\n%s", c.hello.ClientID, c.hello.Volume, c.nc.RemoteAddr(), p, debug.Stack())
+		}
+	}()
 	br := bufio.NewReaderSize(c.nc, 256<<10)
 	for {
 		typ, js, payload, err := wire.ReadFrame(br)
 		if err != nil {
 			return
+		}
+		if h := testHookReaderFrame; h != nil {
+			h(js)
 		}
 		if typ == wire2.FCred {
 			if err := c.refresh(js); err != nil {
@@ -371,6 +383,13 @@ func (c *conn) reader() {
 			if reqL.SCid == "" {
 				log.Printf("metad conn %s mux req without session", c.hello.ClientID)
 				return
+			}
+			if errno, why := c.refuseSession(reqL.SCid); errno != 0 { // access.go
+				c.mu.Lock()
+				c.resps = append(c.resps, &wire2.RespL{Resp: wire2.Resp{ID: upID, Errno: errno, Detail: why}})
+				c.mu.Unlock()
+				c.wake()
+				continue
 			}
 			cid, ep = reqL.SCid, reqL.SEp
 			sess = cid + "\x00" + ep
@@ -458,6 +477,9 @@ func (c *conn) reader() {
 		}()
 	}
 }
+
+// testHookReaderFrame: tests only (runs on each frame the reader takes).
+var testHookReaderFrame func(js []byte)
 
 const writeTimeout = 60 * time.Second
 

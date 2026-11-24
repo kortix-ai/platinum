@@ -1,8 +1,13 @@
 package metad
 
 import (
+	"encoding/binary"
+	"encoding/json"
+	"runtime"
 	"testing"
+	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -79,4 +84,93 @@ func TestReadUnorderedNeedsClientFlag(t *testing.T) {
 			t.Errorf("%s: waits for the session's batch = %v, want %v", c.name, got, !c.expect)
 		}
 	}
+}
+
+// One malformed frame ends only the connection that sent it. A batch whose
+// nested data lengths overflow when summed (1, then MaxInt64) used to panic
+// in the connection reader (wire2.DecodeBatch sliced past the payload), and
+// the reader has no caller to recover it: metad exited, and under
+// Restart=always it crash-looped while the sender kept sending.
+func TestBadBatchFrameClosesOnlyItsConn(t *testing.T) {
+	e := newEnv(t, nil)
+	a := e.dial("v", "A", false, "")
+	b := e.dial("v", "B", false, "")
+	b.ok(create(root, "before"))
+	js := []byte(`{"id":1,"op":"batch","ls":1,"gen":1,"ops":[{"op":"create","p":1,"n":"x","dl":1},{"op":"create","p":1,"n":"y","dl":9223372036854775807}]}`)
+	a.wmu.Lock()
+	err := wire.WriteFrame(a.nc, wire2.FReq, json.RawMessage(js), []byte{0})
+	a.wmu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-a.dead:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sender's connection stayed open")
+	}
+	// metad is up: the other session and a new one work
+	b.ok(create(root, "after"))
+	c := e.dial("v", "C", false, "")
+	c.ok(wire2.Req{Op: wire2.OLookup, Parent: root, Name: "after"})
+}
+
+// Whatever else in the reader panics on a frame (a decoder bug not found
+// yet) also ends only that connection, logged, never the process.
+func TestReaderPanicClosesOnlyItsConn(t *testing.T) {
+	e := newEnv(t, nil)
+	testHookReaderFrame = func(js []byte) {
+		if string(js) == `{"boom":1}` {
+			panic("decoder bug")
+		}
+	}
+	t.Cleanup(func() { testHookReaderFrame = nil })
+	a := e.dial("v", "A", false, "")
+	b := e.dial("v", "B", false, "")
+	a.wmu.Lock()
+	err := wire.WriteFrame(a.nc, wire2.FReq, json.RawMessage(`{"boom":1}`))
+	a.wmu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-a.dead:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sender's connection stayed open")
+	}
+	b.ok(create(root, "after"))
+}
+
+// A connection that has not said hello yet holds what it sent, not what its
+// first frame's length claims: four bytes announcing MaxFrame (256 MiB) made
+// metad allocate that much per connection before any credential was looked
+// at, from any source the allow list admits.
+func TestHelloFrameMemoryBounded(t *testing.T) {
+	e := newEnv(t, nil)
+	var before, during runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	const conns = 4
+	for i := 0; i < conns; i++ {
+		nc := mustDial(t, e.ops)
+		defer nc.Close()
+		hdr := make([]byte, 9)
+		binary.BigEndian.PutUint32(hdr, wire.MaxFrame)
+		hdr[4] = wire2.FHello
+		if _, err := nc.Write(hdr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(300 * time.Millisecond) // every handshake is reading its frame
+	runtime.ReadMemStats(&during)
+	if grew := int64(during.HeapAlloc) - int64(before.HeapAlloc); grew > 64<<20 {
+		t.Fatalf("%d stalled hellos announcing %d bytes each: heap grew %d MiB", conns, wire.MaxFrame, grew>>20)
+	}
+	// a real hello still goes through, a large one too (a client's hello
+	// carries every inode it has cached: megabytes)
+	big := make([]uint64, 300000)
+	for i := range big {
+		big[i] = uint64(1_000_000_000 + i)
+	}
+	c := dialHello(t, mustDial(t, e.ops), wire2.Hello{Volume: "v", ClientID: "A", Epoch: "e1", Create: true, Interest: big})
+	c.ok(create(root, "f"))
 }

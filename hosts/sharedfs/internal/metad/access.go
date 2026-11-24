@@ -32,6 +32,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,12 +47,18 @@ type accessStats struct {
 	credentialed, uncredentialed, refused, refreshed, expired atomic.Int64
 	uncredLive                                                atomic.Int64 // open sessions admitted without a credential
 	logged                                                    sync.Map     // client id -> struct{}: uncredentialed hello logged once
+	// chunk HTTP requests (chunkAccess)
+	chunkCred, chunkUncred, chunkBadCred, chunkRefused atomic.Int64
+	chunkLogged                                        sync.Map // remote ip -> struct{}: logged once
 }
 
 func (a *accessStats) out() map[string]int64 {
 	return map[string]int64{"credentialed": a.credentialed.Load(), "uncredentialed": a.uncredentialed.Load(),
 		"refused": a.refused.Load(), "refreshed": a.refreshed.Load(), "expired": a.expired.Load(),
-		"uncredentialed_live": a.uncredLive.Load()}
+		"uncredentialed_live":  a.uncredLive.Load(),
+		"chunk_credentialed":   a.chunkCred.Load(),
+		"chunk_uncredentialed": a.chunkUncred.Load(), "chunk_bad_credential": a.chunkBadCred.Load(),
+		"chunk_refused": a.chunkRefused.Load()}
 }
 
 // connAccess: a session's scope (zero = unscoped: no key, or an
@@ -255,6 +263,24 @@ func (c *conn) refuseForkOp(op, name2 string) (int, string) {
 	return wire2.EACCES, "the session's credential covers only the fork between its two volumes"
 }
 
+// refuseSession: the errno a mux (hostd) connection gets for a request it
+// sends as guest session scid (0 = run it). A hostd carries the clients of
+// its own host: with a credential, the session's client id must be of the
+// credential's host, as a hello's must (verify), or one host could act as
+// another host's client: release or break its leases, renew them, unlock
+// its locks. Without a credential nothing is scoped (any client id may say
+// hello directly).
+func (c *conn) refuseSession(scid string) (int, string) {
+	c.acc.mu.Lock()
+	has, host := c.acc.has, c.acc.cl.Host
+	c.acc.mu.Unlock()
+	if has && !access.HostOf(scid, host) {
+		c.srv.stats.access.refused.Add(1)
+		return wire2.EACCES, "the session's credential is for another host"
+	}
+	return 0, ""
+}
+
 // readOnlyOp: an op a read-only scope may send.
 func readOnlyOp(op string) bool {
 	switch op {
@@ -263,6 +289,86 @@ func readOnlyOp(op string) bool {
 		return true
 	}
 	return false
+}
+
+// Chunk HTTP (:7601). A client sends its credential (the one its hello
+// carried, as renewed) in wire2.AccessHeader on every chunk request:
+//
+//   - one that verifies scopes the request to its org: ?o= naming another
+//     org's store is refused (403). No org (the base store, which every
+//     org's store reads through anyway) is allowed. A credential that names
+//     no org (the file API's own, or from a control plane that predates
+//     orgs) and a peer metad's (peerCred) may name any.
+//   - none, or one that does not verify (expired in a long control-plane
+//     outage): served and counted, chunk_uncredentialed and
+//     chunk_bad_credential in /stats access, unless -allow has "chunkcred",
+//     which refuses them (401). Both counters standing still on every
+//     metad, with every host's client on a build that sends it, is the gate
+//     for adding "chunkcred" (and every metad of a -peer pair upgraded: a
+//     metad's replica requests carry peerCred).
+//   - requests from metad's own host need none (the file API next to it,
+//     operator tools): only other hosts' are counted or refused.
+//   - no key (SFS_FILES_TOKEN unset): nothing is checked, as on the ops port.
+
+// peerVol: the volume a metad's credential for its peer's chunk port names.
+// Never a volume's name (validVolName refuses it), so no credential issued
+// for a volume is one.
+const peerVol = "*"
+
+const peerCredTTL = 10 * time.Minute
+
+// peerCred: this metad's credential on its peer's chunk port ("" with no key).
+func (s *Server) peerCred() string {
+	if s.keys == nil {
+		return ""
+	}
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if s.peerTok == "" || time.Since(s.peerAt) > peerCredTTL/2 {
+		s.peerTok, s.peerAt = s.keys.Mint("metad", peerVol, access.RW, peerCredTTL), time.Now()
+	}
+	return s.peerTok
+}
+
+// chunkAccess authorizes a chunk request; a refused one is answered here.
+func (s *Server) chunkAccess(w http.ResponseWriter, r *http.Request) bool {
+	if s.keys == nil {
+		return true
+	}
+	st := &s.stats.access
+	tok := r.Header.Get(wire2.AccessHeader)
+	if tok == "" && fromThisHost(r) {
+		return true
+	}
+	why := "no credential"
+	if tok != "" {
+		cl, err := s.keys.Verify(tok, time.Now())
+		if err == nil {
+			if o := r.URL.Query().Get("o"); cl.Vol != peerVol && cl.Org != "" && o != "" && o != cl.Org {
+				st.chunkRefused.Add(1)
+				http.Error(w, "access: the credential is for another org", http.StatusForbidden)
+				return false
+			}
+			st.chunkCred.Add(1)
+			return true
+		}
+		why = "credential refused: " + err.Error()
+	}
+	if s.requireChunkCred {
+		st.chunkRefused.Add(1)
+		http.Error(w, "access: "+why, http.StatusUnauthorized)
+		return false
+	}
+	if tok == "" {
+		st.chunkUncred.Add(1)
+	} else {
+		st.chunkBadCred.Add(1)
+	}
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if _, seen := st.chunkLogged.LoadOrStore(ip, struct{}{}); !seen {
+		log.Printf("metad access: chunk request %s %s from %s: %s (served: -allow has no \"chunkcred\")", r.Method, r.URL.Path, r.RemoteAddr, why)
+	}
+	return true
 }
 
 // writeCredAcks writes queued FCredOK frames (writer goroutine).

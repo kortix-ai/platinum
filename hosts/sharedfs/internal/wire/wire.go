@@ -36,6 +36,7 @@ package wire
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -253,18 +254,52 @@ func WriteFrame(w io.Writer, typ byte, v any, payload ...[]byte) error {
 
 // ReadFrame reads one frame: type, json bytes, raw payload.
 func ReadFrame(r io.Reader) (byte, []byte, []byte, error) {
-	var l [4]byte
-	if _, err := io.ReadFull(r, l[:]); err != nil {
+	n, err := readFrameLen(r)
+	if err != nil {
 		return 0, nil, nil, err
-	}
-	n := binary.BigEndian.Uint32(l[:])
-	if n > MaxFrame || n < 5 {
-		return 0, nil, nil, fmt.Errorf("wire: bad frame length %d", n)
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return 0, nil, nil, err
 	}
+	return splitFrame(buf)
+}
+
+// ReadFrameUnverified is ReadFrame for a peer that has not authenticated
+// yet (a server reading a hello): the buffer grows with the bytes that
+// arrive instead of being allocated at the length the peer announced, so
+// four bytes cannot make the reader hold MaxFrame (256 MiB) per
+// connection. A legitimate hello can be large (a client's interest set),
+// so the limit itself stays MaxFrame.
+func ReadFrameUnverified(r io.Reader) (byte, []byte, []byte, error) {
+	n, err := readFrameLen(r)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	var b bytes.Buffer
+	b.Grow(min(int(n), 64<<10))
+	if m, err := io.CopyN(&b, r, int64(n)); err != nil {
+		if err == io.EOF && m < int64(n) {
+			err = io.ErrUnexpectedEOF
+		}
+		return 0, nil, nil, err
+	}
+	return splitFrame(b.Bytes())
+}
+
+func readFrameLen(r io.Reader) (uint32, error) {
+	var l [4]byte
+	if _, err := io.ReadFull(r, l[:]); err != nil {
+		return 0, err
+	}
+	n := binary.BigEndian.Uint32(l[:])
+	if n > MaxFrame || n < 5 {
+		return 0, fmt.Errorf("wire: bad frame length %d", n)
+	}
+	return n, nil
+}
+
+func splitFrame(buf []byte) (byte, []byte, []byte, error) {
 	jl := binary.BigEndian.Uint32(buf[1:5])
 	if int(jl) > len(buf)-5 {
 		return 0, nil, nil, fmt.Errorf("wire: bad json length %d", jl)
@@ -303,7 +338,7 @@ func DecodeSubmit(js, payload []byte) (Submit, error) {
 	off := 0
 	for i := range s.Ops {
 		n := s.Ops[i].InlineLen
-		if n < 0 || off+n > len(payload) {
+		if n < 0 || n > len(payload)-off { // never off+n: it can wrap
 			return s, fmt.Errorf("wire: inline overrun")
 		}
 		if n > 0 {
@@ -322,7 +357,7 @@ func DecodeEntries(js, payload []byte) (Entries, error) {
 	off := 0
 	for i := range s.Entries {
 		n := s.Entries[i].InlineLen
-		if n < 0 || off+n > len(payload) {
+		if n < 0 || n > len(payload)-off { // never off+n: it can wrap
 			return s, fmt.Errorf("wire: inline overrun")
 		}
 		if n > 0 {

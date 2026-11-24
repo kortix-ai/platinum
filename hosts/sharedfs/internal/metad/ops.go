@@ -235,6 +235,7 @@ func (c *txc) reapInode(in *wire2.Inode) {
 	c.vclear(kI, in.Ino)
 	c.vclear(kPA, in.Ino)
 	if c.xattrsUsed() {
+		c.xattrGone(in.Ino)
 		c.clearXattrs(in.Ino)
 	}
 	c.statAdd("files", -1)
@@ -663,7 +664,9 @@ func (c *txc) read() (any, error) {
 		f := c.tx.Get(c.k.stat("files"))
 		b := c.tx.Get(c.k.stat("bytes"))
 		q := c.tx.SnapGet(quotaKey(c.v.srv.cfg.Prefix, c.v.name))
-		return &wire2.Resp{Statfs: &wire2.Statfs{Files: leInt(must(f)), Bytes: leInt(must(b)), Max: leInt(must(q))}}, nil
+		// never below 0: a volume's xattrs written before they were counted
+		// take off bytes that were never put on when removed (xattr.go)
+		return &wire2.Resp{Statfs: &wire2.Statfs{Files: leInt(must(f)), Bytes: max(0, leInt(must(b))), Max: leInt(must(q))}}, nil
 	}
 	return nil, fail(wire2.EINVAL, "op %s", r.Op)
 }

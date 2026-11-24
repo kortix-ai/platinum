@@ -2,6 +2,7 @@ package metad
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"testing"
@@ -325,5 +326,195 @@ func TestLockRowIsBounded(t *testing.T) {
 	a.doL(unlockReq(f, P, 0, 0, 1))
 	if r := b.doL(lockReq(f, P, "w", 0, 0, 7, false)); r.Errno != 0 {
 		t.Fatalf("lock after the unlock: errno %d", r.Errno)
+	}
+}
+
+// What one client holds across the volume is bounded too: its renew reads
+// and rewrites the lock row of every file it holds a lock on, in a commit
+// group other tenants' volumes share. Past maxLockedInodes files a new one
+// answers ENOLCK; locks it holds still change, other clients keep their own
+// budget, and an unlock makes room again.
+func TestLockedInodesPerClientBounded(t *testing.T) {
+	e := newEnv(t, nil)
+	a := e.dial("lv", "A", false, "")
+	b := e.dial("lv", "B", false, "")
+	F := wire2.LockFlock
+	files := make([]uint64, maxLockedInodes+2)
+	var ws []func() *wire2.Resp
+	for i := range files {
+		ws = append(ws, a.send(create(root, fmt.Sprintf("f%d", i))))
+	}
+	for i, w := range ws {
+		r := w()
+		if r.Errno != 0 {
+			t.Fatalf("create %d: errno %d", i, r.Errno)
+		}
+		files[i] = r.Inode.Ino
+	}
+	lockAll := func(c *tc, inos []uint64) {
+		var ws []func() *wire2.RespL
+		for _, f := range inos {
+			ws = append(ws, c.sendL(lockReq(f, F, "w", 0, 0, 1, false)))
+		}
+		for i, w := range ws {
+			if r := w(); r.Errno != 0 {
+				t.Fatalf("lock %d: errno %d %s", i, r.Errno, r.Detail)
+			}
+		}
+	}
+	lockAll(a, files[:maxLockedInodes-1])
+	lockAll(a, files[maxLockedInodes-1:maxLockedInodes]) // the last one alone: exactly at the bound
+	extra := files[maxLockedInodes]
+	if r := a.doL(lockReq(extra, F, "w", 0, 0, 1, false)); r.Errno != wire2.ENOLCK {
+		t.Fatalf("lock of file %d: errno %d (%s), want ENOLCK", maxLockedInodes+1, r.Errno, r.Detail)
+	}
+	if r := a.doL(lockReq(files[0], F, "r", 0, 0, 1, false)); r.Errno != 0 {
+		t.Fatalf("change of a held lock at the bound: errno %d %s", r.Errno, r.Detail)
+	}
+	if r := b.doL(lockReq(extra, F, "w", 0, 0, 1, false)); r.Errno != 0 {
+		t.Fatalf("another client: errno %d %s", r.Errno, r.Detail)
+	}
+	a.doL(unlockReq(files[1], F, 0, 0, 1))
+	if r := a.doL(lockReq(files[maxLockedInodes+1], F, "w", 0, 0, 1, false)); r.Errno != 0 {
+		t.Fatalf("lock after an unlock made room: errno %d %s", r.Errno, r.Detail)
+	}
+	// its renew still extends all of them
+	v, _, err := e.s.volume("lv", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _, _, err := e.kv.Update(func(tx Tx) (any, error) {
+		now := time.Now().UnixNano()
+		return v.renewLocks(tx, "A", "e1", now, now+int64(time.Minute)), nil
+	})
+	if err != nil || r.(int) != maxLockedInodes {
+		t.Fatalf("renew extended %v entries (%v), want %d", r, err, maxLockedInodes)
+	}
+}
+
+// The client's own entries, summed over its files, are bounded as well: a
+// file's row keeps up to maxLockEnts, and a client spreading that many over
+// every file it may hold would make each renew rewrite megabytes.
+func TestLockEntriesPerClientBounded(t *testing.T) {
+	e := newEnv(t, nil)
+	a := e.dial("lv", "A", false, "")
+	P := wire2.LockPosix
+	perFile := maxClientLockEnts / maxLockEnts
+	var files []uint64
+	for i := 0; i <= perFile; i++ {
+		files = append(files, a.ok(create(root, fmt.Sprintf("f%d", i))).Inode.Ino)
+	}
+	for _, f := range files[:perFile] {
+		var ws []func() *wire2.RespL
+		for i := 0; i < maxLockEnts; i++ {
+			ws = append(ws, a.sendL(lockReq(f, P, "w", int64(2*i), 1, 1, false)))
+		}
+		for i, w := range ws {
+			if r := w(); r.Errno != 0 {
+				t.Fatalf("range %d: errno %d %s", i, r.Errno, r.Detail)
+			}
+		}
+	}
+	if r := a.doL(lockReq(files[perFile], P, "w", 0, 1, 1, false)); r.Errno != wire2.ENOLCK {
+		t.Fatalf("entry %d: errno %d (%s), want ENOLCK", maxClientLockEnts+1, r.Errno, r.Detail)
+	}
+	if r := a.doL(lockReq(files[0], P, "r", 0, 1, 1, false)); r.Errno != 0 {
+		t.Fatalf("change of a held range at the bound: errno %d %s", r.Errno, r.Detail)
+	}
+	a.doL(unlockReq(files[0], P, 0, 0, 1))
+	if r := a.doL(lockReq(files[perFile], P, "w", 0, 1, 1, false)); r.Errno != 0 {
+		t.Fatalf("lock after an unlock made room: errno %d %s", r.Errno, r.Detail)
+	}
+}
+
+// lazyTx models a store that sends the reads a transaction has requested
+// when a result is first needed, all of them in one round trip (Postgres:
+// pgTx, pgsTx). trips counts those round trips.
+type lazyTx struct {
+	Tx
+	pend  []*lazyFut
+	trips int
+}
+
+type lazyFut struct {
+	t    *lazyTx
+	f    Future
+	done bool
+	v    []byte
+	err  error
+}
+
+func (t *lazyTx) Get(k []byte) Future {
+	f := &lazyFut{t: t, f: t.Tx.Get(k)}
+	t.pend = append(t.pend, f)
+	return f
+}
+
+func (t *lazyTx) GetRange(b, e []byte, limit int) RangeFuture {
+	t.flush()
+	return t.Tx.GetRange(b, e, limit)
+}
+
+func (t *lazyTx) flush() {
+	t.trips++
+	for _, f := range t.pend {
+		f.v, f.err = f.f.Get()
+		f.done = true
+	}
+	t.pend = nil
+}
+
+func (f *lazyFut) Get() ([]byte, error) {
+	if !f.done {
+		f.t.flush()
+	}
+	return f.v, f.err
+}
+
+// A renew of a client holding locks on many files reads their rows in one
+// round trip, not one each: at 15 ms per round trip to prod's Postgres, a
+// few hundred locked files made each renew outlast its commit group.
+func TestRenewLocksOneRoundTrip(t *testing.T) {
+	e := newEnv(t, nil)
+	a := e.dial("lv", "A", false, "")
+	const n = 200
+	var ws []func() *wire2.RespL
+	for i := 0; i < n; i++ {
+		f := a.ok(create(root, fmt.Sprintf("f%d", i))).Inode.Ino
+		ws = append(ws, a.sendL(lockReq(f, wire2.LockFlock, "w", 0, 0, 1, false)))
+	}
+	for _, w := range ws {
+		if r := w(); r.Errno != 0 {
+			t.Fatalf("lock: errno %d %s", r.Errno, r.Detail)
+		}
+	}
+	v, _, err := e.s.volume("lv", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var trips, renewed int
+	_, _, _, err = e.kv.UpdateHi(func(tx Tx) (any, error) {
+		lt := &lazyTx{Tx: tx}
+		now := time.Now().UnixNano()
+		renewed = v.renewLocks(lt, "A", "e1", now, now+int64(time.Minute))
+		trips = lt.trips
+		return nil, nil
+	})
+	if err != nil || renewed != n {
+		t.Fatalf("renewed %d of %d: %v", renewed, n, err)
+	}
+	if trips > 2 { // the lkby range, then every lock row at once
+		t.Fatalf("renew of %d locked files: %d read round trips, want <= 2", n, trips)
+	}
+	if os.Getenv("SFS_PG") != "" { // the real store, through ORenew
+		r0 := pgTrips.read.Load()
+		if r := a.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew}}); r.Errno != 0 {
+			t.Fatalf("renew: errno %d %s", r.Errno, r.Detail)
+		}
+		if d := pgTrips.read.Load() - r0; d > 20 {
+			t.Fatalf("ORenew with %d locked files: %d Postgres read round trips", n, d)
+		} else {
+			t.Logf("ORenew with %d locked files: %d Postgres read round trips", n, d)
+		}
 	}
 }
