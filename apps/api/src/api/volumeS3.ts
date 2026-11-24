@@ -84,11 +84,19 @@ class S3Err extends Error {
 }
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+/** A character reference names a Unicode scalar value, or the document is MalformedXML (never a RangeError's 500). */
+function codePoint(ref: string): string {
+  const n = ref[1] === 'x' ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+  if (!(n <= 0x10ffff) || (n >= 0xd800 && n <= 0xdfff)) throw new S3Err(400, 'MalformedXML', `&${ref}; is not a character`);
+  return String.fromCodePoint(n);
+}
 const unesc = (s: string) => s.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, (_, e: string) =>
-  e === 'amp' ? '&' : e === 'lt' ? '<' : e === 'gt' ? '>' : e === 'quot' ? '"' : e === 'apos' ? "'"
-    : String.fromCodePoint(e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)));
+  e === 'amp' ? '&' : e === 'lt' ? '<' : e === 'gt' ? '>' : e === 'quot' ? '"' : e === 'apos' ? "'" : codePoint(e));
 const el = (tag: string, v: string | number | boolean) => `<${tag}>${esc(String(v))}</${tag}>`;
 const xmlDoc = (body: string) => `<?xml version="1.0" encoding="UTF-8"?>\n${body}`;
+const CTRL_ESC: Record<string, string> = { '\n': '\\n', '\r': '\\r', '\t': '\\t' };
+/** A value for a log line: a key is the client's, and a control character in it must not start a line (or a terminal sequence) of its own. */
+const logSafe = (v: unknown) => String(v).replace(/[\x00-\x1f\x7f-\x9f]/g, (c) => CTRL_ESC[c] ?? `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
 const iso = (ms: number) => new Date(ms > 0 ? ms : 0).toISOString();
 const httpDate = (ms: number) => new Date(ms > 0 ? ms : 0).toUTCString();
 const quoted = (etag: string) => `"${etag}"`;
@@ -264,7 +272,7 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     if (e instanceof S3Err) return fail(e);
     if (e instanceof SigV4BodyError) return fail(new S3Err(400, e.code, e.message));
     if (e instanceof StagingUnavailable) return fail(new S3Err(503, 'ServiceUnavailable', e.message));
-    console.warn(`[volume-s3] ${req.method} ${resource.slice(0, 200)}: ${(e as any)?.message ?? e}`);
+    console.warn(`[volume-s3] ${logSafe(req.method)} ${logSafe(resource.slice(0, 200))}: ${logSafe((e as any)?.message ?? e)}`);
     return fail(new S3Err(500, 'InternalError', 'internal error'));
   }
 }
@@ -812,7 +820,7 @@ async function writeWhole(ctx: Ctx, bucket: string, path: string, segments: Segm
       break;
     } catch (e) {
       if (!(e instanceof PlanLost) || attempt >= PLAN_ATTEMPTS) throw e instanceof PlanLost ? e.cause : e;
-      console.warn(`[volume-s3] upload plan for ${bucket}${path} lost (${(e.cause as any)?.message ?? e.cause}); planning again`);
+      console.warn(`[volume-s3] upload plan for ${logSafe(bucket + path)} lost (${logSafe((e.cause as any)?.message ?? e.cause)}); planning again`);
     }
   }
   return (await statObject(ctx, path, bucket)).version;
@@ -917,7 +925,7 @@ async function slowXml(ctx: Ctx, work: Promise<string>): Promise<Response> {
       else {
         const e = r.e instanceof S3Err ? r.e : bodyFailure(r.e) ?? new S3Err(500, 'InternalError', 'internal error');
         // Logged whatever it was: the client only sees it inside a 200, and may retry.
-        console.warn(`[volume-s3] slow answer failed: ${e.code} ${(r.e as any)?.message ?? r.e}`);
+        console.warn(`[volume-s3] slow answer failed: ${e.code} ${logSafe((r.e as any)?.message ?? r.e)}`);
         c.enqueue(enc.encode(`<Error>${el('Code', e.code)}${el('Message', e.message)}${el('RequestId', ctx.rid)}</Error>`));
       }
       c.close();
@@ -1126,7 +1134,7 @@ async function completeMultipart(ctx: Ctx): Promise<Response> {
   const blocks = aligned ? parts.flatMap((p) => p.blocks) : null;
   const work = (async () => {
     const version = await writeWhole(ctx, ctx.bucket, path, parts.map((p) => ({ open: () => partStream(vol.orgId, vol.id, id, p.n), size: p.size })), blocks);
-    await dropUpload(vol.orgId, vol.id, id).catch((e) => console.warn(`[volume-s3] upload ${id} written, its parts not deleted: ${e?.message ?? e}`));
+    await dropUpload(vol.orgId, vol.id, id).catch((e) => console.warn(`[volume-s3] upload ${id} written, its parts not deleted: ${logSafe(e?.message ?? e)}`));
     return `<CompleteMultipartUploadResult xmlns="${NS}">${el('Location', `/${ctx.bucket}/${ctx.key}`)}${el('Bucket', ctx.bucket)}${el('Key', ctx.key)}${el('ETag', quoted(version))}</CompleteMultipartUploadResult>`;
   })();
   return slowXml(ctx, work);

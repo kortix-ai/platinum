@@ -268,3 +268,38 @@ dbTest('DeleteBucket reads a bounded number of folders: one it cannot prove empt
   }
   expect(pages).toBe(2);
 }, 120_000);
+
+dbTest('a character reference no code point has is MalformedXML, not a 500', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3xml-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  // Before: String.fromCodePoint threw a RangeError (500 InternalError) past U+10FFFF,
+  // and a lone surrogate became a key no path spells back.
+  for (const ref of ['&#x110000;', '&#1114112;', '&#99999999999999999999;', '&#xD800;', '&#57343;']) {
+    const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete><Object><Key>k${ref}</Key></Object></Delete>` });
+    expect([r.status, await code(r)], ref).toEqual([400, 'MalformedXML']);
+  }
+  const ok = await call(s3, 'POST', `/${b}?delete`, { body: '<Delete><Object><Key>k&#x10FFFF;&#233;&amp;</Key></Object></Delete>' });
+  expect(await ok.text()).toContain('<Deleted><Key>k\u{10FFFF}é&amp;</Key></Deleted>');
+}, 60_000);
+
+dbTest('a key never writes a control character into the log', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3log-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const lines: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
+  try {
+    // Staging is a placeholder store here: opening the upload fails, and the failure is logged with the key.
+    const r = await call(s3, 'POST', `/${b}/x%0A%5Bvolume-s3%5D%20forged%0D%1B%5B2J?uploads`);
+    expect(r.status).toBe(500);
+  } finally { console.warn = warn; }
+  const logged = lines.filter((l) => l.includes('[volume-s3]'));
+  expect(logged.length).toBeGreaterThan(0);
+  // Before: the decoded key went in raw, so one request wrote a second, forged log line.
+  for (const l of logged) expect(l).not.toMatch(/[\x00-\x1f\x7f]/);
+  expect(logged.join('\n')).toContain('x\\n[volume-s3] forged\\r\\x1b[2J');
+}, 60_000);
