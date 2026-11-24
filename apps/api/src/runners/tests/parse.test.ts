@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   detectFormat, MESSAGE_MAX, parseGoJson, parseJUnit, parseReport, parseTap, parseXml, ParseError, secondsToMs, type TestResult,
+  XML_DEPTH_MAX, XML_ELEMENTS_MAX,
 } from './parse';
 
 const fixture = (f: string) => readFileSync(join(import.meta.dir, 'fixtures', f), 'utf8');
@@ -161,6 +162,80 @@ describe('TAP', () => {
       .toEqual([['suite', 'test 1', 'passed'], ['suite', 'test 2', 'failed']]);
     expect(() => parseTap('hello\n')).toThrow(ParseError);
   });
+});
+
+// An upload is parsed on the API's event loop: hostile reports of 1-2 MB
+// (the cap is 10 MB) must cost what a normal report of that size does, not
+// seconds or minutes. Each shape below was quadratic.
+describe('hostile reports parse in linear time', () => {
+  const BUDGET_MS = 300;
+  const timed = (f: () => unknown): { ms: number; out?: unknown; err?: unknown } => {
+    const t0 = performance.now();
+    try { const out = f(); return { ms: performance.now() - t0, out }; } catch (err) { return { ms: performance.now() - t0, err }; }
+  };
+
+  test('XML: deep nesting is a ParseError, not a stack walk per close tag', () => {
+    const block = `<x>${'<a>'.repeat(5_000)}${'</b>'.repeat(5_000)}</x>`;
+    const r = timed(() => parseJUnit(`<testsuite>${block.repeat(20)}</testsuite>`)); // 1.4 MB
+    expect(r.err).toBeInstanceOf(ParseError);
+    expect(String(r.err)).toContain(`more than ${XML_DEPTH_MAX} deep`);
+    expect(r.ms).toBeLessThan(BUDGET_MS);
+  });
+
+  test('XML: stray close tags under the depth cap are ignored without scanning the stack', () => {
+    const depth = XML_DEPTH_MAX - 2;
+    const body = `<testsuite name="s">${'<a>'.repeat(depth)}${'</b>'.repeat(400_000)}${'</a>'.repeat(depth)}<testcase name="t"/></testsuite>`; // 1.6 MB
+    const r = timed(() => parseJUnit(body));
+    expect(r.err).toBeUndefined();
+    expect((r.out as TestResult[]).map(x => [x.suite, x.name, x.status])).toEqual([['s', 't', 'passed']]);
+    expect(r.ms).toBeLessThan(BUDGET_MS);
+  });
+
+  test('XML: long attribute-less runs, "< " text and empty DOCTYPEs', () => {
+    const attrs = timed(() => parseJUnit(`<testsuite>${`<x ${'a'.repeat(10_000)}/>`.repeat(100)}<testcase name="t" x='1'/></testsuite>`)); // 1 MB
+    expect(attrs.err).toBeUndefined();
+    expect((attrs.out as TestResult[]).map(x => x.name)).toEqual(['t']);
+    expect(attrs.ms).toBeLessThan(BUDGET_MS);
+    const lt = timed(() => parseJUnit(`<testsuite>${`${'< '.repeat(5_000)}>`.repeat(100)}<testcase name="t"/></testsuite>`)); // 1 MB
+    expect((lt.out as TestResult[]).map(x => x.name)).toEqual(['t']);
+    expect(lt.ms).toBeLessThan(BUDGET_MS);
+    const dt = timed(() => parseJUnit(`<testsuite>${'<!>'.repeat(350_000)}<testcase name="t"/></testsuite>`)); // 1 MB
+    expect((dt.out as TestResult[]).map(x => x.name)).toEqual(['t']);
+    expect(dt.ms).toBeLessThan(BUDGET_MS);
+  });
+
+  test('XML: more elements than any report has is a ParseError, before memory balloons', () => {
+    const r = timed(() => parseJUnit(`<testsuite>${'<a/>'.repeat(XML_ELEMENTS_MAX + 1)}</testsuite>`)); // 2 MB, ~10 KB gzipped
+    expect(r.err).toBeInstanceOf(ParseError);
+    expect(r.ms).toBeLessThan(BUDGET_MS);
+  });
+
+  test('TAP: a long run of spaces in a test line', () => {
+    const r = timed(() => parseReport(`TAP version 13\n${`ok 1 x${' '.repeat(8_000)}y # SKIP why\n`.repeat(130)}`, 'tap')); // 1 MB
+    expect(r.err).toBeUndefined();
+    const rs = r.out as TestResult[];
+    expect(rs.length).toBe(130);
+    expect([rs[0]!.name.length, rs[0]!.status, rs[0]!.message]).toEqual([8_002, 'skipped', 'why']);
+    expect(r.ms).toBeLessThan(BUDGET_MS);
+  });
+
+  test('TAP: blank lines in YAML diagnostics without a duration_ms', () => {
+    const r = timed(() => parseReport(`TAP version 13\n${`not ok 1 - t\n  ---\n${'\n'.repeat(10_000)}  error: e\n  ...\n`.repeat(100)}`, 'tap')); // 1 MB
+    expect(r.err).toBeUndefined();
+    expect((r.out as TestResult[]).map(x => [x.status, x.durationMs, x.message])).toEqual(Array(100).fill(['failed', null, 'error: e']));
+    expect(r.ms).toBeLessThan(BUDGET_MS);
+    // A block too long to spread into Math.min (it threw a RangeError: a 500, not a 422 or a result).
+    const long = timed(() => parseTap(`not ok 1 - t\n  ---\n${'  x\n'.repeat(1_500_000)}  ...\n`));
+    expect(long.err).toBeUndefined();
+    expect((long.out as TestResult[])[0]!.message).toStartWith('x\nx\n');
+  });
+});
+
+test('TAP: a test line is read up to TAP_LINE_MAX; the directive and escaped # as before', () => {
+  expect(parseTap('not ok 1 - a \\# b # todo later\nnot ok 2 issue #42\nok 3 # skipped\n').map(r => [r.name, r.status, r.message]))
+    .toEqual([['a \\# b', 'skipped', 'later'], ['issue #42', 'failed', null], ['# skipped', 'passed', null]]);
+  const [long] = parseTap(`ok 1 ${'n'.repeat(20_000)} # SKIP x\n`);
+  expect([long!.name.length, long!.status]).toEqual([8192 - 'ok 1 '.length, 'passed']);
 });
 
 test('detectFormat reads the content, not the name', () => {

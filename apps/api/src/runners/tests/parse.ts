@@ -70,6 +70,40 @@ const decode = (s: string) => s.indexOf('&') < 0 ? s : s.replace(/&(#x[0-9a-f]+|
 });
 // Only the local name: <ns:testcase> is a testcase.
 const localName = (n: string) => n.slice(n.lastIndexOf(':') + 1);
+const WS = /\s/;
+
+export const XML_DEPTH_MAX = 256;
+export const XML_ELEMENTS_MAX = 500_000;
+
+/**
+ * The name="value" and name='value' attributes of a start tag's `body` from
+ * `from` on, into `attrs`; anything else between them is skipped. What the
+ * regex /([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g matched, in one pass: that
+ * regex retried every suffix of a long run without '=' (quadratic).
+ */
+function readAttrs(body: string, from: number, attrs: Record<string, string>): void {
+  const n = body.length;
+  const lastQuote: Record<string, number> = { '"': body.lastIndexOf('"'), "'": body.lastIndexOf("'") };
+  let k = from;
+  while (k < n) {
+    while (k < n && (body[k] === '=' || WS.test(body[k]!))) k++;
+    const start = k;
+    while (k < n && body[k] !== '=' && !WS.test(body[k]!)) k++;
+    if (k === start) break;
+    let p = k;
+    while (p < n && WS.test(body[p]!)) p++;
+    if (body[p] !== '=') continue;
+    p++;
+    while (p < n && WS.test(body[p]!)) p++;
+    const q = body[p];
+    if (q !== '"' && q !== "'") continue;
+    // No closing quote anywhere after p: known without scanning to the end.
+    const close = lastQuote[q]! > p ? body.indexOf(q, p + 1) : -1;
+    if (close < 0) continue;
+    attrs[localName(body.slice(start, k))] = decode(body.slice(p + 1, close));
+    k = close + 1;
+  }
+}
 
 /**
  * Elements, attributes and text; comments, processing instructions and
@@ -77,10 +111,19 @@ const localName = (n: string) => n.slice(n.lastIndexOf(':') + 1);
  * and numeric ones). Tolerant: a mismatched close tag closes up to its
  * opener, and a truncated file yields what was read. Text is kept up to
  * `textCap` characters per element (system-out can be megabytes).
+ *
+ * Linear in the input: an upload is parsed on the API's event loop, so no
+ * step may rescan what an earlier one read. Nesting deeper than XML_DEPTH_MAX
+ * or more than XML_ELEMENTS_MAX elements is a ParseError (no test report
+ * comes near either; a few KB of gzip can, and costs ~300 bytes an element).
  */
 export function parseXml(src: string, textCap = 16_384): XmlNode {
   const root: XmlNode = { name: '#document', attrs: {}, children: [], text: '' };
   const stack: XmlNode[] = [root];
+  // How many elements of each name are open: a stray close tag is known
+  // without scanning the stack.
+  const open = new Map<string, number>();
+  let elements = 0;
   const top = () => stack[stack.length - 1]!;
   const addText = (t: string) => {
     const n = top();
@@ -104,17 +147,26 @@ export function parseXml(src: string, textCap = 16_384): XmlNode {
       i = end < 0 ? src.length : end + 2;
     } else if (src.startsWith('<!', lt)) {
       // DOCTYPE, possibly with an internal subset: skipped, never expanded.
-      const bracket = src.indexOf('[', lt);
+      // The subset's '[' is looked for only before the '>', never to the end.
       const gt = src.indexOf('>', lt);
-      const end = bracket >= 0 && bracket < gt ? src.indexOf(']>', bracket) : gt - 1;
+      const bracket = gt < 0 ? -1 : src.slice(lt, gt).indexOf('[');
+      const end = bracket >= 0 ? src.indexOf(']>', lt + bracket) : gt - 1;
       i = end < 0 ? src.length : end + 2;
     } else if (src[lt + 1] === '/') {
       const gt = src.indexOf('>', lt);
       const name = localName(src.slice(lt + 2, gt < 0 ? src.length : gt).trim());
       // Close up to the matching opener; a stray close tag is ignored.
-      const at = stack.findLastIndex(n => n.name === name);
-      if (at > 0) stack.length = at;
+      if (open.get(name)) {
+        let at = stack.length - 1;
+        while (stack[at]!.name !== name) at--;
+        for (let k = at; k < stack.length; k++) open.set(stack[k]!.name, open.get(stack[k]!.name)! - 1);
+        stack.length = at;
+      }
       i = gt < 0 ? src.length : gt + 1;
+    } else if (src[lt + 1] === '>' || WS.test(src[lt + 1] ?? '')) {
+      // "< " or "<>" is not a tag: text, without looking for its '>'.
+      addText('<');
+      i = lt + 1;
     } else {
       // A start tag: find its end outside quoted attribute values.
       let j = lt + 1;
@@ -129,12 +181,15 @@ export function parseXml(src: string, textCap = 16_384): XmlNode {
       if (selfClosing) body = body.slice(0, -1);
       const m = /^[^\s/>]+/.exec(body);
       if (!m) { addText('<'); i = lt + 1; continue; }
+      if (++elements > XML_ELEMENTS_MAX) throw new ParseError(`more than ${XML_ELEMENTS_MAX} elements`);
       const node: XmlNode = { name: localName(m[0]), attrs: {}, children: [], text: '' };
-      for (const a of body.slice(m[0].length).matchAll(/([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
-        node.attrs[localName(a[1]!)] = decode(a[2] ?? a[3] ?? '');
-      }
+      readAttrs(body, m[0].length, node.attrs);
       top().children.push(node);
-      if (!selfClosing) stack.push(node);
+      if (!selfClosing) {
+        if (stack.length > XML_DEPTH_MAX) throw new ParseError(`elements nested more than ${XML_DEPTH_MAX} deep`);
+        stack.push(node);
+        open.set(node.name, (open.get(node.name) ?? 0) + 1);
+      }
       i = j + 1;
     }
   }
@@ -259,7 +314,30 @@ export function parseGoJson(body: string): TestResult[] {
 
 // ─── TAP ───────────────────────────────────────────────────────────────────
 
-const TAP_LINE = /^(\s*)(not )?ok\b\s*(\d+)?\s*(?:-\s*)?(.*?)\s*(?:(?<!\\)#\s*(skip|todo)\b\s*(.*))?$/i;
+/** A TAP line longer than this is read up to here (a name of 8 KiB is no test's). */
+export const TAP_LINE_MAX = 8192;
+const TAP_HEAD = /^(\s*)(not )?ok\b\s*(\d+)?\s*(?:-\s*)?/i;
+const TAP_DIRECTIVE = /#\s*(skip|todo)\b\s*/iy;
+type TapLine = { indent: number; failed: boolean; num: string | undefined; desc: string; directive: string | undefined; reason: string | undefined };
+
+/**
+ * "[not ]ok [n] [- ]description [# SKIP|TODO reason]": the description runs
+ * to the first unescaped '#' that starts a directive. In one pass: the
+ * regex this replaces, /…(.*?)\s*(?:(?<!\\)#…)?$/, rescanned a run of
+ * spaces from each of its positions (quadratic).
+ */
+function tapLine(line: string): TapLine | null {
+  const h = TAP_HEAD.exec(line);
+  if (!h) return null;
+  const from = h[0].length;
+  for (let at = line.indexOf('#', from); at >= 0; at = line.indexOf('#', at + 1)) {
+    if (line[at - 1] === '\\') continue;
+    TAP_DIRECTIVE.lastIndex = at;
+    const d = TAP_DIRECTIVE.exec(line);
+    if (d) return { indent: h[1]!.length, failed: !!h[2], num: h[3], desc: line.slice(from, at), directive: d[1], reason: line.slice(TAP_DIRECTIVE.lastIndex) };
+  }
+  return { indent: h[1]!.length, failed: !!h[2], num: h[3], desc: line.slice(from), directive: undefined, reason: undefined };
+}
 
 /**
  * TAP 13/14, including node:test's nested subtests ("# Subtest: name"
@@ -277,11 +355,14 @@ export function parseTap(body: string, suite = ''): TestResult[] {
     if (!yaml) return;
     const r = yaml.for;
     const text = yaml.lines.join('\n');
-    const d = /^\s*duration_ms:\s*([\d.]+)/m.exec(text);
+    // [ \t]*, not \s*: \s* crossed lines, rescanning a run of blank lines from each.
+    const d = /^[ \t]*duration_ms:\s*([\d.]+)/m.exec(text);
     if (d) r.durationMs = Math.round(Number(d[1]));
     if (r.status === 'failed') {
       const lines = text.split('\n').filter(l => l.trim() && !/^\s*duration_ms:/.test(l));
-      const pad = Math.min(...lines.map(l => l.search(/\S/)));
+      // A loop, not Math.min(...): spreading a long block overflows the stack.
+      let pad = Infinity;
+      for (const l of lines) pad = Math.min(pad, l.search(/\S/));
       r.message = truncate([r.message, ...lines.map(l => l.slice(pad))].filter(Boolean).join('\n'));
     }
     yaml = null;
@@ -304,20 +385,20 @@ export function parseTap(body: string, suite = ''): TestResult[] {
       parents.push({ indent, name: sub[2]!.trim() });
       continue;
     }
-    const m = TAP_LINE.exec(line);
+    const m = tapLine(line.length > TAP_LINE_MAX ? line.slice(0, TAP_LINE_MAX) : line);
     if (!m) { if (/^(TAP version|1\.\.\d)/.test(line.trim())) seen = true; continue; }
     seen = true;
-    const indent = m[1]!.length;
+    const indent = m.indent;
     while (parents.length && parents[parents.length - 1]!.indent > indent) parents.pop();
     if (parents.length && parents[parents.length - 1]!.indent === indent) parents.pop();
-    const directive = m[5]?.toLowerCase();
-    const failed = !!m[2];
+    const directive = m.directive?.toLowerCase();
+    const failed = m.failed;
     const status: TestStatus = directive === 'skip' || (failed && directive === 'todo') ? 'skipped' : failed ? 'failed' : 'passed';
     out.push({
       suite: parents.length ? parents.map(p => p.name).join(' > ') : suite,
-      name: m[4]?.trim() || `test ${m[3] ?? out.length + 1}`,
+      name: m.desc.trim() || `test ${m.num ?? out.length + 1}`,
       file: null, status, durationMs: null,
-      message: status === 'skipped' ? truncate(m[6]) : null,
+      message: status === 'skipped' ? truncate(m.reason) : null,
       retries: 0, flaky: false,
     });
   }
