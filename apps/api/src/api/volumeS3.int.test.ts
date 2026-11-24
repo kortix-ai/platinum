@@ -223,3 +223,21 @@ dbTest('DeleteObjects draws one org write per key: past the budget a key answers
   const left = [...(await (await call(s3, 'GET', `/${b}?list-type=2&prefix=k/`)).text()).matchAll(/<Key>([^<]*)<\/Key>/g)].map((m) => m[1]!);
   expect(left).toEqual(slow.sort());
 }, 60_000);
+
+dbTest('UploadPartCopy draws an org write (a server-side copy); a body part stays exempt', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3upc-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  expect((await call(s3, 'PUT', `/${b}/src.bin`, { body: 'source bytes' })).status).toBe(200);
+  // The budget's one token goes to a PUT; the copy right after finds none.
+  // (The upload id names no upload: a charged call is refused before it is looked up.)
+  const [put, copy, part] = await withMutationBudget(1, 1, async () => [
+    await call(s3, 'PUT', `/${b}/other.bin`, { body: 'x' }),
+    await call(s3, 'PUT', `/${b}/dst.bin?partNumber=1&uploadId=nosuch`, { headers: { 'x-amz-copy-source': `/${b}/src.bin` } }),
+    await call(s3, 'PUT', `/${b}/dst.bin?partNumber=1&uploadId=nosuch`, { body: 'part bytes' }),
+  ]);
+  expect(put.status).toBe(200);
+  expect([copy.status, await code(copy)]).toEqual([503, 'SlowDown']);
+  expect([part.status, await code(part)]).toEqual([404, 'NoSuchUpload']);
+}, 60_000);

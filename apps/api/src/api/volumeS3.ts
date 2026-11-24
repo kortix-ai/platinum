@@ -250,8 +250,9 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     // One S3 call is one write against the org's mutation budget, however many
     // files-API requests it takes (those are exempt: server.ts), but for
     // DeleteObjects, which charges each key it deletes. A part's bytes are
-    // exempt, as a block upload's are.
-    const partUpload = req.method === 'PUT' && q.has('uploadId');
+    // exempt, as a block upload's are; a copied part (UploadPartCopy) is a
+    // server-side copy and is charged.
+    const partUpload = req.method === 'PUT' && q.has('uploadId') && !req.headers.has('x-amz-copy-source');
     if (write && !partUpload) {
       const d = orgWriteDecision(auth.orgId, req.method, '/v1/volumes');
       if (!d.ok) throw new S3Err(503, 'SlowDown', `too many write requests for this org (${d.ratePerS}/s sustained); retry shortly`, { 'retry-after': String(d.retryAfterS) });
@@ -1018,6 +1019,43 @@ async function createMultipart(ctx: Ctx): Promise<Response> {
   return xmlResponse(xmlDoc(`<InitiateMultipartUploadResult xmlns="${NS}">${el('Bucket', ctx.bucket)}${el('Key', ctx.key)}${el('UploadId', id)}</InitiateMultipartUploadResult>`));
 }
 
+/** S3's own largest part: a copied part (a whole source, or its range) past it is EntityTooLarge. */
+export const PART_COPY_MAX_BYTES = 5 * 1024 ** 3;
+
+/** The bytes an UploadPartCopy copies from a source of `size` bytes: the asked range, else the whole source. Pure. */
+export function partCopyRange(raw: string | null, size: number): { start: number; end: number } {
+  const r = (raw ? byteRange(raw, size) : null) ?? { start: 0, end: size - 1 };
+  if (r.end - r.start + 1 > PART_COPY_MAX_BYTES) {
+    throw new S3Err(400, 'EntityTooLarge', `a copied part is at most ${PART_COPY_MAX_BYTES} bytes; name a range of the source (x-amz-copy-source-range)`);
+  }
+  return r;
+}
+
+/**
+ * Part writes one org may have running on this server: a body part streams
+ * from its client; a copied part runs server-side to its end, whether or not
+ * its client still waits. Common clients run 4 to 16 parts at once.
+ */
+const PARTS_IN_FLIGHT = { upload: 64, copy: 16 } as const;
+const partsInFlight = new Map<string, number>();
+
+/** A part write's slot (call the release when it ends), or SlowDown when the org has its cap running. */
+export function takePartSlot(org: string, kind: keyof typeof PARTS_IN_FLIGHT): () => void {
+  const k = `${kind}:${org}`;
+  const n = partsInFlight.get(k) ?? 0;
+  if (n >= PARTS_IN_FLIGHT[kind]) {
+    throw new S3Err(503, 'SlowDown', `this organization has ${n} part ${kind === 'copy' ? 'copies' : 'uploads'} in flight; retry shortly`, { 'retry-after': '1' });
+  }
+  partsInFlight.set(k, n + 1);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    const m = (partsInFlight.get(k) ?? 1) - 1;
+    if (m > 0) partsInFlight.set(k, m); else partsInFlight.delete(k);
+  };
+}
+
 function partNumber(ctx: Ctx): number {
   const n = Number(ctx.q.get('partNumber'));
   if (!Number.isInteger(n) || n < 1 || n > MAX_PARTS) throw new S3Err(400, 'InvalidArgument', `partNumber must be 1 to ${MAX_PARTS}`);
@@ -1032,19 +1070,23 @@ async function uploadPart(ctx: Ctx): Promise<Response> {
     const src = copySource(ctx);
     const from = await objectAt(ctx, src.key, src.bucket);
     if (from.folder) throw new S3Err(400, 'InvalidRequest', 'a copy source must be a file key');
-    const rawRange = ctx.req.headers.get('x-amz-copy-source-range');
-    const range = rawRange ? byteRange(rawRange, from.st.size) : null;
-    const work = putPart(vol.orgId, vol.id, id, n, sourceStream(ctx, src.bucket, from.path, from.st, range ?? undefined)())
-      .then((p) => `<CopyPartResult xmlns="${NS}">${el('LastModified', iso(p.at))}${el('ETag', quoted(p.etag))}</CopyPartResult>`);
+    const range = partCopyRange(ctx.req.headers.get('x-amz-copy-source-range'), from.st.size);
+    const release = takePartSlot(vol.orgId, 'copy');
+    const work = putPart(vol.orgId, vol.id, id, n, sourceStream(ctx, src.bucket, from.path, from.st, range)())
+      .then((p) => `<CopyPartResult xmlns="${NS}">${el('LastModified', iso(p.at))}${el('ETag', quoted(p.etag))}</CopyPartResult>`)
+      .finally(release);
     return slowXml(ctx, work);
   }
   const w = watchedBody(ctx);
   if (w.length === null) throw new S3Err(411, 'MissingContentLength', 'a part needs a Content-Length');
+  const release = takePartSlot(vol.orgId, 'upload');
   let p: PartInfo;
   try {
     p = await putPart(vol.orgId, vol.id, id, n, w.body);
   } catch (e) {
     throw bodyFailure(w.failure()) ?? e;
+  } finally {
+    release();
   }
   return new Response(null, { status: 200, headers: { etag: quoted(p.etag) } });
 }

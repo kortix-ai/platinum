@@ -155,9 +155,14 @@ S3 does, so a multi-GiB complete survives the server's 60 s idle timeout and
 the edge's 90 s header timeout.
 
 Bounds: 100 open uploads per volume, 10,000 parts, a part at most the request
-body cap (128 MiB), 24 h life. Abort deletes the parts; an upload nobody
-completes is deleted by the hourly `s3-multipart-expiry` loop (`vol/gc.ts`).
-Staged parts are not billed to the org while they wait.
+body cap (128 MiB), a copied part (UploadPartCopy) at most 5 GiB (S3's own part
+maximum; a bigger source needs `x-amz-copy-source-range`), 24 h life. A copied
+part is one write token; a body part is none. One org may have 64 part uploads
+and 16 part copies running per control plane; past that, `SlowDown`. Abort
+deletes the parts; an upload nobody completes is deleted by the hourly
+`s3-multipart-expiry` loop (`vol/gc.ts`), which walks org, volume and upload
+folders so it lists only expired uploads' keys. Staged parts are not billed to
+the org while they wait.
 
 ## Limits
 

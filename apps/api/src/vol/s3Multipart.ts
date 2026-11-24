@@ -159,20 +159,27 @@ export async function dropUpload(org: string, vol: string, id: string): Promise<
   await deleteAll(s3, keys.filter((k) => k.endsWith('/meta.json')));
 }
 
-/** Delete every upload older than UPLOAD_TTL_MS, in every org. Returns how many. */
+/**
+ * Delete every upload older than UPLOAD_TTL_MS, in every org. Returns how
+ * many. Walked org, volume, upload (folder listings): only an expired
+ * upload's own keys are listed, so no number of parts staged anywhere keeps
+ * the sweep from reaching one (a listing of every key stopped at its
+ * 1000-page bound, a million keys in).
+ */
 export async function sweepExpiredUploads(now = Date.now()): Promise<number> {
   if (!s3Cfg()) return 0;
   const { s3, root } = store();
-  const { keys } = await listAll(s3, root);
-  const stale = new Map<string, string[]>();
-  for (const k of keys) {
-    const parts = k.slice(root.length).split('/');   // org / vol / id / ...
-    const id = parts[2];
-    if (parts.length < 4 || !id || !validUploadId(id) || now - createdAt(id) <= UPLOAD_TTL_MS) continue;
-    const dir = `${root}${parts[0]}/${parts[1]}/${id}/`;
-    if (!stale.has(dir)) stale.set(dir, []);
-    stale.get(dir)!.push(k);
+  const name = (prefix: string) => prefix.slice(0, -1).split('/').pop()!;
+  let n = 0;
+  for (const org of (await listAll(s3, root, '/')).prefixes) {
+    for (const vol of (await listAll(s3, org, '/')).prefixes) {
+      for (const up of (await listAll(s3, vol, '/')).prefixes) {
+        const id = name(up);
+        if (!validUploadId(id) || now - createdAt(id) <= UPLOAD_TTL_MS) continue;
+        await dropUpload(name(org), name(vol), id);
+        n++;
+      }
+    }
   }
-  for (const ks of stale.values()) await deleteAll(s3, ks);
-  return stale.size;
+  return n;
 }
