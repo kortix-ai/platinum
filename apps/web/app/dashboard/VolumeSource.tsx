@@ -40,10 +40,11 @@ export function ProviderPicker({ value, onPick, disabled }: { value: SourceProvi
         ref: (el: HTMLButtonElement | null) => { refs.current[p.id] = el; },
         onClick: () => onPick(p.id),
         className: 'group relative flex flex-col items-center justify-center gap-2.5 h-[92px] px-2 border text-center transition-colors '
-          + 'focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-1 focus-visible:outline-zinc-300 disabled:opacity-50 '
-          + (on ? 'border-zinc-300 bg-zinc-900/60 text-zinc-100' : 'border-zinc-800 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'),
+          + 'disabled:opacity-50 '
+          // Picked: the accent edge, a faint accent wash and an accent check, like the other choice cards.
+          + (on ? 'dx-pick-on text-zinc-100' : 'border-zinc-800 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'),
       },
-        on && h(CircleCheck, { size: 13, strokeWidth: 2, className: 'absolute top-2 right-2 text-zinc-200', 'aria-hidden': true }),
+        on && h(CircleCheck, { size: 13, strokeWidth: 2, className: 'absolute top-2 right-2 dx-pick-check', 'aria-hidden': true }),
         h('span', { className: 'flex h-7 items-center justify-center transition-[filter,opacity] ' + (on ? '' : 'grayscale opacity-70 group-hover:grayscale-0 group-hover:opacity-100') },
           h(ProviderLogo, { id: p.id, size: 26 })),
         h('span', { className: 'text-[11.5px] leading-tight' }, p.label));

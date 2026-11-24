@@ -533,6 +533,9 @@ html:is(.pt-dash-dark, .pt-boot-light) .input {
   font-size: 14px;
 }
 html:is(.pt-dash-dark, .pt-boot-light) .input::placeholder { color: var(--dx-muted); }
+/* The rule above is more specific than globals.css `.input:focus`, so it kept the dim border on focus and only the
+ * 15 % halo changed: a field read as barely focused. Focus is the accent edge plus the halo, like .ui-input. */
+html:is(.pt-dash-dark, .pt-boot-light) .input:focus:not([readonly]) { border-color: var(--ui-accent); box-shadow: 0 0 0 3px var(--ui-ring); }
 /* Search field as one input group: the bordered box is the wrapper, and the icon, the text field and the end slot
  * ("/" hint or clear button) sit in a single flex row inside it, so all three share one centre line at any height.
  * The field itself has no border or ring of its own; the wrapper shows focus. */
@@ -1005,3 +1008,6 @@ html:is(.pt-dash-dark, .pt-boot-light) :is([role='tab'], [role='tablist'] > butt
 .dx-choice-title { display: flex; align-items: center; gap: 8px; color: var(--ui-head); font-size: 13px; font-weight: 500; line-height: 20px; }
 .dx-choice-line { color: var(--ui-muted); font-size: 12px; line-height: 16px; }
 .dx-create-vol-bucket { border-top: 1px solid var(--ui-hair); padding-top: 16px; }
+/* A picked option card (VolumeSource provider cards): the accent, as .dx-choice. */
+.dx-pick-on { border-color: var(--ui-accent) !important; background: color-mix(in oklab, var(--ui-accent) 6%, transparent); }
+.dx-pick-check { color: var(--ui-accent); }
