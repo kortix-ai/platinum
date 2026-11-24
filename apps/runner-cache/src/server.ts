@@ -50,6 +50,8 @@ export type RunnerCacheConfig = {
   getsPerMin?: number;        // default 1500 per repository
   bindingWaitMs?: number;     // default 3 s
   downloadUrlTtlS?: number;   // default 30 min
+  /** Request bodies buffered at once, every caller together (default BUFFERED_MAX). */
+  bufferedMaxBytes?: number;
   log?: (msg: string, fields?: Record<string, unknown>) => void;
 };
 
@@ -58,7 +60,59 @@ type Ctx = { claims: Claims; binding: VmBinding; tenant: Tenant; holder: UrlHold
 const KEY_MAX = 512;
 // Results calls are small Twirp JSON; artifact and log bytes go to signed
 // storage URLs, never through here.
-const PASSTHROUGH_MAX = 16 * 1024 * 1024;
+export const PASSTHROUGH_MAX = 16 * 1024 * 1024;
+/** A CacheService request is a key, up to ten restore keys and a version. */
+export const TWIRP_MAX = 64 * 1024;
+/**
+ * Bytes of request bodies held in memory at once, every caller together. The
+ * listener takes bodies up to 1 GiB (main.ts, for blob uploads, which stream
+ * to disk); the Twirp and results bodies are buffered, so each is capped and
+ * all of them together are too: parallel requests from a guest cannot add up
+ * to the service's memory limit.
+ */
+export const BUFFERED_MAX = 256 * 1024 * 1024;
+
+/** Why a body was not read whole: over its own cap, or over what all buffered bodies may hold. */
+type Unread = 'too_large' | 'busy';
+class BodyBudget {
+  held = 0;
+  constructor(private max: number) {}
+  /**
+   * The body, read only up to `cap`: refused by its Content-Length before a
+   * byte is read, and a body without one (chunked) is cut off at the cap.
+   * `release` gives its bytes back to the budget.
+   */
+  async read(req: Request, cap: number): Promise<{ body: Uint8Array; release: () => void } | Unread> {
+    const declared = req.headers.get('content-length');
+    if (declared !== null && Number(declared) > cap) { await cancel(req); return 'too_large'; }
+    const parts: Uint8Array[] = [];
+    let n = 0;
+    const release = () => { this.held -= n; n = 0; };
+    const reader = req.body?.getReader();
+    try {
+      for (;;) {
+        if (!reader) break;
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (n + value.byteLength > cap || this.held + value.byteLength > this.max) {
+          const why: Unread = n + value.byteLength > cap ? 'too_large' : 'busy';
+          release();
+          await reader.cancel().catch(() => {});
+          return why;
+        }
+        n += value.byteLength;
+        this.held += value.byteLength;
+        parts.push(value);
+      }
+    } catch (e) { release(); throw e; }
+    const body = new Uint8Array(n);
+    let at = 0;
+    for (const p of parts) { body.set(p, at); at += p.byteLength; }
+    return { body, release };
+  }
+}
+
+async function cancel(req: Request) { try { await req.body?.cancel(); } catch { /* gone */ } }
 const HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'host', 'content-length']);
 
 class RateLimiter {
@@ -92,6 +146,7 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
   const store = cfg.store instanceof Store ? cfg.store : new Store({ log, ...cfg.store });
   const metrics = new Metrics();
   const rate = new RateLimiter();
+  const buffered = new BodyBudget(cfg.bufferedMaxBytes ?? BUFFERED_MAX);
   const o = {
     repoBudgetBytes: cfg.repoBudgetBytes ?? 25e9,
     prShare: cfg.prShare ?? 0.3,
@@ -218,16 +273,30 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
 
   async function twirp(req: Request, server: Server<unknown>, method: Method): Promise<Response> {
     const enc: Encoding = encodingOf(req.headers.get('content-type'));
+    let release = () => {};
     try {
-      const body = new Uint8Array(await req.arrayBuffer());
-      let parsed;
-      try { parsed = decodeRequest(method, body, enc); } catch { return twirpResponse(method, notOk(method, 'malformed request'), enc); }
+      if (Number(req.headers.get('content-length')) > TWIRP_MAX) {
+        await drain(req);
+        metrics.inc('body_refused_total');
+        return twirpResponse(method, notOk(method, 'request too large'), enc);
+      }
+      // Who is calling, from the headers and the address alone: only a runner VM with a live token has its body read.
       const ctx = await authenticate(req, server);
       if (typeof ctx === 'string') {
+        await drain(req);
         metrics.inc('auth_denied_total');
         log('auth denied', { method, why: ctx });
         return twirpResponse(method, notOk(method, `cache unavailable: ${ctx}`), enc);
       }
+      const read = await buffered.read(req, TWIRP_MAX);
+      if (typeof read === 'string') {
+        metrics.inc('body_refused_total');
+        return twirpResponse(method, notOk(method, read === 'busy' ? 'cache busy' : 'request too large'), enc);
+      }
+      release = read.release;
+      let parsed;
+      try { parsed = decodeRequest(method, read.body, enc); } catch { return twirpResponse(method, notOk(method, 'malformed request'), enc); }
+      release();
       let res: Res[Method];
       if (method === 'CreateCacheEntry') res = await create(req, server, ctx, parsed as CreateReq);
       else if (method === 'FinalizeCacheEntryUpload') res = await finalize(ctx, parsed as FinalizeReq);
@@ -237,6 +306,8 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
       metrics.inc('internal_error_total');
       log('twirp error', { method, err: String(e) });
       return twirpResponse(method, notOk(method, 'cache unavailable'), enc);
+    } finally {
+      release();
     }
   }
 
@@ -250,7 +321,7 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     { status, headers: { 'content-type': 'application/xml', 'x-ms-error-code': code, ...azureHeaders() } },
   );
 
-  async function drain(req: Request) { try { await req.body?.cancel(); } catch { /* gone */ } }
+  const drain = cancel;
 
   async function upload(req: Request, server: Server<unknown>, uploadId: string, url: URL): Promise<Response> {
     const vm = await vmOf(req, server);
@@ -322,9 +393,15 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     const headers = new Headers();
     req.headers.forEach((v, k) => { if (!HOP.has(k)) headers.append(k, v); });
     const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
+    let release = () => {};
     try {
-      const body = hasBody ? await req.arrayBuffer() : undefined;
-      if (body && body.byteLength > PASSTHROUGH_MAX) return new Response('request too large\n', { status: 413 });
+      let body: Uint8Array | undefined;
+      if (hasBody) {
+        const read = await buffered.read(req, PASSTHROUGH_MAX);
+        if (read === 'too_large') { metrics.inc('body_refused_total'); return new Response('request too large\n', { status: 413 }); }
+        if (read === 'busy') { metrics.inc('body_refused_total'); return new Response('busy\n', { status: 503, headers: { 'retry-after': '1' } }); }
+        ({ body, release } = read);
+      }
       const up = await fetch(`${o.upstream}${url.pathname}${url.search}`, {
         method: req.method, headers, body, redirect: 'manual', decompress: false, signal: AbortSignal.timeout(60_000),
       } as RequestInit);
@@ -338,6 +415,8 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
       metrics.inc('passthrough_failed_total');
       log('passthrough failed', { path: url.pathname, err: String(e).slice(0, 200) });
       return new Response('upstream unreachable\n', { status: 502 });
+    } finally {
+      release();
     }
   }
 
