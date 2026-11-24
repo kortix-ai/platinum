@@ -204,7 +204,7 @@ Write your code to reconnect, and to sign in again when a login is gone. To keep
 
 ## Get a fresh CDP URL
 
-A CDP URL expires, and a connection opened with it is closed (WebSocket code 1008) when it does: mint a URL that outlives the session. Mint a new one with `cdp-url`. This works while the browser is paused.
+A CDP URL expires: after that it opens no new connection, while a connection already open with it stays open. Mint a new one with `cdp-url`. This works while the browser is paused.
 
 ```ts
 const { cdp_url, expires_at } = await client.browsers.cdpUrl(browser.id, { ttlSeconds: 600 });

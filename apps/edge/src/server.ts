@@ -6,7 +6,7 @@
 // WebSocket upgrade: open client WS to upstream, forward messages bidirectionally.
 
 import postgres from 'postgres';
-import { extractPreviewToken, previewTokenExpiresAtMs, resolveEdgePreviewSecret, verifyPreviewToken } from './previewToken';
+import { extractPreviewToken, resolveEdgePreviewSecret, verifyPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
 import { decodeRouteHint, HINT_MAX_AGE_MS_DEFAULT, maxAgeMsFromEnv, resolveRouteHintSecret } from './routeHint';
 import { makeRouteLookup, msFromEnv, withDeadline, isTimedOut, LOOKUP_TIMEOUT_MS_DEFAULT, LOOKUP_BREAKER_MS_DEFAULT } from './routeLookup';
@@ -632,9 +632,9 @@ const server = Bun.serve<WSData>({
         return edgeVerdict('client aborted', 499, 'client-aborted');
       }
       // A private port's socket is held to the token it was let in on: closed
-      // when the token expires or is revoked (wsProxy.ts armGrant).
+      // when that token is revoked (wsProxy.ts armGrant).
       const isPublic = (route.exposures[String(parsed.port)] as { public?: boolean } | undefined)?.public === true;
-      const grant = !isPublic && token ? { token, expiresAtMs: previewTokenExpiresAtMs(token) } : undefined;
+      const grant = !isPublic && token ? { token } : undefined;
       const ok = srv.upgrade(req, {
         data: {
           upstreamUrl,

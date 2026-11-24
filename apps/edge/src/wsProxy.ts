@@ -23,13 +23,11 @@ export type WsProxyData = {
   /** Release this connection's admission slot (server.ts); called once, on close. */
   release?: () => void;
   /**
-   * The preview token a private port's socket was let in on, and the first
-   * moment it no longer verifies (previewTokenExpiresAtMs). The socket is
-   * closed 1008 then, or as soon as the token is on the revocation list
+   * The preview token a private port's socket was let in on. The socket is
+   * closed 1008 as soon as the token is on the revocation list
    * (closeRevokedGrants). A public port's socket has none.
    */
-  grant?: { token: string; expiresAtMs: number | null };
-  grantTimer?: ReturnType<typeof setTimeout>;
+  grant?: { token: string };
 };
 
 export type ClientSocket = {
@@ -131,14 +129,14 @@ export const WS_UPSTREAM_MAX_BUFFERED_BYTES = Number.parseInt(process.env.PT_EDG
 // opened with it then lived as long as either end wanted: past the token's
 // expiry, and past a revocation (the 30 s token_revocations refresh, server.ts),
 // so a leaked CDP URL kept the browser. Every socket upgraded on a token is
-// indexed here; it is closed 1008 when the token expires, and when the
-// revocation list names it. An unexpose or rotate is a generation bump this
+// indexed here and closed 1008 when the revocation list names it. Expiry is
+// judged at the upgrade only: it decides whether a URL opens a new connection,
+// and never cuts an open one mid-use (a dashboard live view, an agent's CDP
+// session). An unexpose or rotate is a generation bump this
 // edge learns only from the next request's route, so those are the control
 // plane's to enforce (apps/api/src/sandboxProxy.ts rejudgeProxySockets): every
 // preview reaches a prod edge through it.
 const grantSockets = new Map<string, Set<ClientSocket>>();
-/** setTimeout's ceiling (2^31 - 1 ms); a later expiry is re-armed in steps. */
-const MAX_TIMER_MS = 2_147_483_647;
 
 function closeForGrant(ws: ClientSocket, reason: string): void {
   disarmGrant(ws);
@@ -151,19 +149,9 @@ function armGrant(ws: ClientSocket): void {
   let set = grantSockets.get(g.token);
   if (!set) grantSockets.set(g.token, set = new Set());
   set.add(ws);
-  if (g.expiresAtMs == null) return;
-  const at = g.expiresAtMs;
-  const fire = () => {
-    const left = at - Date.now();
-    if (left > 0) { ws.data.grantTimer = setTimeout(fire, Math.min(left, MAX_TIMER_MS)); return; }
-    ws.data.grantTimer = undefined;
-    closeForGrant(ws, 'preview token expired');
-  };
-  ws.data.grantTimer = setTimeout(fire, Math.min(Math.max(0, at - Date.now()), MAX_TIMER_MS));
 }
 
 function disarmGrant(ws: ClientSocket): void {
-  if (ws.data.grantTimer !== undefined) { clearTimeout(ws.data.grantTimer); ws.data.grantTimer = undefined; }
   const g = ws.data.grant;
   if (!g) return;
   const set = grantSockets.get(g.token);

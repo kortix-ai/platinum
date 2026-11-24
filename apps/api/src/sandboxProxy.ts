@@ -42,7 +42,7 @@ import { sandboxes as sandboxesT } from './db/schema';
 import { sql as sqlExpr } from 'drizzle-orm';
 import { connect as bunConnect } from 'bun';
 import { previewRevocationDenial } from './previewRevocation';
-import { extractPreviewToken, previewTokenExpiresAtMs, verifyPreviewToken } from '../../edge/src/previewToken';
+import { extractPreviewToken, verifyPreviewToken } from '../../edge/src/previewToken';
 import { parseSandboxHost } from '../../edge/src/sandboxHost';
 import { matchEnvdHost } from './compat/e2b/host';
 import { resolveRouteHintSecret } from '../../edge/src/routeHint';
@@ -691,15 +691,13 @@ export type SandboxProxyWSData = {
   /**
    * The grant this socket was upgraded on (sandbox hosts only; an app host has
    * no token to judge): its port, the preview token it presented on a private
-   * port, when that token stops verifying, and routeReadSeq() before its route
-   * was read. Judged again on every forgetRoute (unexpose, rotate, a
-   * public/private flip) and when the token expires (liveProxySockets below).
+   * port, and routeReadSeq() before its route was read. Judged again on every
+   * forgetRoute (unexpose, rotate, a public/private flip) and on a revoke
+   * (liveProxySockets below).
    */
   previewPort?: number;
   previewToken?: string | null;
-  tokenExpiresAtMs?: number | null;
   judgedSeq?: number;
-  expiryTimer?: ReturnType<typeof setTimeout>;
 };
 
 const SANDBOX_PROXY_PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -928,13 +926,13 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
     return { kind: 'response', response: r };
   }
 
-  // What the socket was let in on, so a later unexpose, rotate or expiry can end
+  // What the socket was let in on, so a later unexpose, rotate or revoke can end
   // it (rejudgeProxySockets). A private port's token passed privatePortVerdict above.
-  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'tokenExpiresAtMs' | 'judgedSeq'> = {};
+  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'judgedSeq'> = {};
   if (!appHost) {
     const isPublic = route.exposures[String(parsed!.port)]?.public === true;
     const token = isPublic ? null : extractPreviewToken(req.headers, url);
-    grant = { previewPort: parsed!.port, previewToken: token, tokenExpiresAtMs: token ? previewTokenExpiresAtMs(token) : null, judgedSeq };
+    grant = { previewPort: parsed!.port, previewToken: token, judgedSeq };
   }
 
   return {
@@ -960,24 +958,24 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
 // A preview WebSocket was judged once, at its upgrade: port exposed, token of
 // the current generation, not revoked, not expired. Nothing judged it again, so
 // a leaked CDP URL (docs/browsers.md: "Rotate to cut off every URL") kept full
-// control of the browser over a socket opened before the rotate, and a socket
-// outlived its token's expiry for as long as either end kept it open.
+// control of the browser over a socket opened before the rotate.
 //
 // Every socket upgraded on a sandbox host is indexed by sandbox here. When the
 // sandbox's route is forgotten after a committed write (forgetRoute: expose,
 // unexpose, rotate) its sockets are judged against the route as it is now, by
-// the same rules as the upgrade; one whose grant is gone is closed 1008. A
-// token-gated socket is also closed 1008 when its token expires, and one whose
-// token is revoked (POST /expose/revoke) is closed by closeRevokedPreviewToken.
+// the same rules as the upgrade; one whose grant is gone is closed 1008, and
+// one whose token is revoked (POST /expose/revoke) is closed by
+// closeRevokedPreviewToken. Expiry is judged at the upgrade only: it decides
+// whether a URL opens a NEW connection, and an open one (the dashboard's live
+// view on a 15-minute URL, an agent's CDP session) is not cut mid-use by it;
+// rotate, revoke or unexpose is how an owner ends access that is already open.
 //
 // This process only: another control-plane process (the other colour during a
-// handover) is not told and keeps its sockets until they close or their token
-// expires. The host edge closes token-gated sockets at expiry and on the
-// revocation list itself (apps/edge/src/wsProxy.ts).
+// handover) is not told and keeps its sockets until they close. The host edge
+// closes token-gated sockets on the revocation list itself
+// (apps/edge/src/wsProxy.ts).
 type ProxySocket = import('bun').ServerWebSocket<SandboxProxyWSData>;
 const liveProxySockets = new Map<string, Set<ProxySocket>>();
-/** setTimeout's ceiling (2^31 - 1 ms); a later expiry is re-armed in steps. */
-const MAX_TIMER_MS = 2_147_483_647;
 
 /** How many open preview sockets this process holds to their grant (tests, diagnostics). */
 export function trackedProxySocketCount(sbxId?: string): number {
@@ -993,26 +991,12 @@ function closeForGrant(ws: ProxySocket, reason: string): void {
   try { ws.close(1008, reason); } catch {}
 }
 
-function armTokenExpiry(ws: ProxySocket): void {
-  const d = ws.data;
-  if (d.expiryTimer !== undefined || !d.previewToken || d.tokenExpiresAtMs == null) return;
-  const at = d.tokenExpiresAtMs;
-  const fire = () => {
-    const left = at - Date.now();
-    if (left > 0) { d.expiryTimer = setTimeout(fire, Math.min(left, MAX_TIMER_MS)); return; }
-    d.expiryTimer = undefined;
-    closeForGrant(ws, 'preview token expired');
-  };
-  d.expiryTimer = setTimeout(fire, Math.min(Math.max(0, at - Date.now()), MAX_TIMER_MS));
-}
-
 function trackProxySocket(ws: ProxySocket): void {
   const d = ws.data;
   if (d.previewPort === undefined) return;
   let set = liveProxySockets.get(d.sbxId);
   if (!set) liveProxySockets.set(d.sbxId, set = new Set());
   set.add(ws);
-  armTokenExpiry(ws);
   // Forgotten between this socket's route read and its open (the edge leg is
   // dialled in between): judge it now, or it would miss that write.
   if (d.judgedSeq !== undefined && forgottenSince(routeShortId(d.sbxId), d.judgedSeq)) rejudgeProxySockets(d.sbxId);
@@ -1020,7 +1004,6 @@ function trackProxySocket(ws: ProxySocket): void {
 
 function untrackProxySocket(ws: ProxySocket): void {
   const d = ws.data;
-  if (d.expiryTimer !== undefined) { clearTimeout(d.expiryTimer); d.expiryTimer = undefined; }
   const set = liveProxySockets.get(d.sbxId);
   if (!set) return;
   set.delete(ws);
@@ -1036,7 +1019,9 @@ async function revokedGrant(d: SandboxProxyWSData, route: RouteRow | null): Prom
   if (cfg.public) return null;
   if (!d.previewToken) return 'port is private now';
   const secret = previewTokenSecret();
-  if (!secret || !(await verifyPreviewToken(d.previewToken, secret, route.sbxId, port, cfg.generation ?? 0))) return 'preview token revoked';
+  // nowSec 0: expiry gates new connections (the upgrade), never an open one;
+  // only the signature and the generation (rotate, unexpose) are re-judged.
+  if (!secret || !(await verifyPreviewToken(d.previewToken, secret, route.sbxId, port, cfg.generation ?? 0, 0))) return 'preview token revoked';
   return null;
 }
 
@@ -1045,7 +1030,7 @@ const rejudging = new Map<string, Promise<void>>();
  * Judge every open preview socket of the sandbox against a fresh read of its
  * route. One at a time per sandbox: a forget that lands while one runs is
  * judged again after it, so the later write is the one that counts. A read
- * that fails leaves the sockets open (expiry still ends token-gated ones):
+ * that fails leaves the sockets open:
  * closing every socket of a sandbox on a database hiccup would be an outage.
  */
 function rejudgeProxySockets(sbxId: string): void {
@@ -1061,7 +1046,6 @@ function rejudgeProxySockets(sbxId: string): void {
       if (!liveProxySockets.get(sbxId)?.has(ws)) continue;
       const why = await revokedGrant(ws.data, route);
       if (why) closeForGrant(ws, why);
-      else armTokenExpiry(ws);
     }
   }).catch((e: any) => console.warn(`[sbx-proxy-ws] ${sbxId}: re-judging open sockets failed: ${e?.message ?? e}`));
   rejudging.set(sbxId, run);

@@ -84,26 +84,6 @@ export async function verifyPreviewToken(
 }
 
 /**
- * The first moment a token no longer verifies, in ms since the epoch, or null
- * when it carries no usable expiry. The verifiers accept through the whole
- * second `x` (`x < nowSec` refuses), so that moment is (x + 1) s. Not a
- * verification: call it on a token a verifier already accepted, to end what it
- * opened when it ends.
- */
-export function previewTokenExpiresAtMs(token: string): number | null {
-  const parts = token.split('.');
-  if (parts.length !== 2 || !isCanonicalB64u(parts[0])) return null;
-  try {
-    let v = parts[0].replace(/-/g, '+').replace(/_/g, '/'); while (v.length % 4) v += '=';
-    const raw = atob(v);
-    const bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    const x = JSON.parse(new TextDecoder().decode(bytes))?.x;
-    return typeof x === 'number' && Number.isFinite(x) ? (x + 1) * 1000 : null;
-  } catch { return null; }
-}
-
-/**
  * Whether `token` is one the CP minted for this sandbox and has not expired:
  * canonical encoding, a valid HMAC, `s` = sandboxId and a future `x`. Port and
  * generation are NOT judged (the verifier above does that against the route).

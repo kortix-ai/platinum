@@ -218,19 +218,19 @@ dbTest('an open socket on a private port is closed 1008 within a second of the u
   n.ws.close();
 }, 60_000);
 
-dbTest('an open socket whose token expires is closed 1008 at its expiry, not before', async () => {
+dbTest('an open socket outlives its token\'s expiry (expiry gates new connections); the expired URL opens nothing new', async () => {
   const id = await box();
   await expose(id, 8080, false);
   const short = await mintHmacToken(id, 8080, 1, await generationOf(id, 8080));
-  const t0 = Date.now();
   const s = await openWs(id, 8080, short);
   expect(await s.echo('x')).toBe('x');
-  const c = await within(s.closed, 4000);
-  expect(c).not.toBe('still open');
-  expect((c as any).code).toBe(1008);
-  expect((c as any).reason).toBe('preview token expired');
-  // A 1 s token verifies through its whole last second: never closed under a second in.
-  expect((c as any).at - t0).toBeGreaterThanOrEqual(1000);
+  // Past the 1 s token: the open socket is not cut mid-use (a dashboard live
+  // view on a 15-minute URL, an agent's CDP session)...
+  expect(await within(s.closed, 2500)).toBe('still open');
+  expect(await s.echo('after expiry')).toBe('after expiry');
+  // ...but the same URL no longer opens a connection.
+  await expect(openWs(id, 8080, short)).rejects.toBeDefined();
+  s.ws.close();
 }, 60_000);
 
 dbTest('a revoked token closes the socket it opened; a socket on another token stays', async () => {
