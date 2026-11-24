@@ -3,17 +3,18 @@
 //
 //   cd apps/web
 //   npm i --no-save opentype.js@1.3.4        # once; sharp is already a dependency of next
-//   node scripts/build-brand-assets.mjs <JetBrainsMono-Regular.ttf>
+//   node scripts/build-brand-assets.mjs <ObelMono-Regular.ttf>
 //
-// The font is OFL (github.com/JetBrains/JetBrainsMono, v2.304 fonts/ttf); it is NOT committed. With that font
-// the SVGs come out byte-identical to the committed ones: the geometry has not changed since #1837.
+// The font is Obel Mono (typographic.systems/obel-mono, v1.004, SIL OFL 1.1); it is NOT committed. Make the static
+// Regular from the release's ObelMono-VF.woff2 with fontTools: instancer.instantiateVariableFont(font, {"wght": 400}).
+// With that font the SVGs come out byte-identical to the committed ones.
 //
 // Geometry (PtLogo draws the same thing in CSS, components/pt-logo.tsx):
 //   mark      = a flat square, edge to edge.
 //   app icon  = the square at 14/24 of a 24 tile, inset 5 on every side: the favicon and install icon only,
 //               not a brand asset (not on /design-system, not in the kit; owner 2026-11-14). Its corners sit 9.9/24
 //               from the centre, inside a 12/24 circle, so a round avatar crop never cuts the square.
-//   wordmark  = square (side F = font size) + gap F + "PLATINUM" in JetBrains Mono Regular, tracked 0.22F,
+//   wordmark  = square (side F = font size) + gap F + "PLATINUM" in Obel Mono Regular, tracked 0.22F,
 //               cap glyphs centred on the square, outlined to paths.
 import opentype from 'opentype.js';
 import sharp from 'sharp';
@@ -22,7 +23,7 @@ import { deflateRawSync } from 'node:zlib';
 import { writeBrandManifest } from './brand-manifest.mjs';
 
 const fontPath = process.argv[2];
-if (!fontPath) throw new Error('usage: node scripts/build-brand-assets.mjs <JetBrainsMono-Regular.ttf>');
+if (!fontPath) throw new Error('usage: node scripts/build-brand-assets.mjs <ObelMono-Regular.ttf>');
 const out = new URL('../public/brand/', import.meta.url).pathname;
 const font = opentype.loadSync(fontPath);
 const INK = { dark: '#0a0a0a', light: '#fafafb' };
@@ -90,7 +91,7 @@ Colors
   The logo is only ever ink or paper.
 
 Type
-  JetBrains Mono  the wordmark (Regular, uppercase, tracked 0.22em), headings, labels, buttons, code
+  Obel Mono       the wordmark (Regular, uppercase, tracked 0.22em), headings, labels, buttons, code
   Inter           running text
 
 Rules

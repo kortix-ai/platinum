@@ -3,7 +3,7 @@
 // open payout, under the minimum, a paused program, and a load error. Plus the
 // pure decisions it renders from (money formatting, the live "how it works"
 // numbers, the payout form's reasons) and how the dashboard reaches it (the
-// account footer, not the main nav). node:test like the other web tests.
+// foot of the rail, not the main nav). node:test like the other web tests.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -141,13 +141,15 @@ test('a load error is shown, not an empty page', () => {
   assert.doesNotMatch(t, /Your referral link/);
 });
 
-test('the dashboard reaches it from the account footer, not the main nav, and renders it on #referrals', () => {
+test('the dashboard reaches it from the foot of the rail, not the main nav, and renders it on #referrals', () => {
   const page = readFileSync(resolve(here, '../app/dashboard/page.tsx'), 'utf8');
-  const nav = page.slice(page.indexOf('const groups = ['), page.indexOf('const orgs = me?.orgs ?? [];'));
+  const nav = page.slice(page.indexOf('const groups = ['), page.indexOf('return groups;'));
   assert.doesNotMatch(nav, /referrals/);
-  const footer = page.slice(page.indexOf('// Account footer'), page.indexOf("'Sign out',"));
-  assert.match(footer, /onClick: \(\) => onTab\('referrals'\)/);
-  assert.match(footer, /'aria-current': tab === 'referrals' \? 'page' : undefined/);
+  // Its home is the foot of the rail, with the account rows: a tab row, not an organization nav item.
+  const footer = page.slice(page.indexOf('const footer = ['), page.indexOf('return h(Rail, {'));
+  assert.match(footer, /\{ key: 'referrals', label: 'Referrals', icon: Ico\.gift\?\.\(\), meta: 'Earn' \}/);
+  const shell = readFileSync(resolve(here, '../app/dashboard/shell.tsx'), 'utf8');
+  assert.match(shell, /aria-current=\{tab === f\.key \? 'page' : undefined\} onClick=\{\(\) => onTab\(f\.key\)\}/);
   assert.match(page, /else if \(tab === 'referrals'\) body = h\(ReferralsTab, /);
   assert.match(page, /referrals: {4}\['Referrals', /);
   const cfg = readFileSync(resolve(here, '../next.config.ts'), 'utf8');

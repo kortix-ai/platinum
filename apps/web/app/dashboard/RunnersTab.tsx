@@ -1183,7 +1183,7 @@ function JobLog({ api, ui, job }) {
   const hits = needle ? steps.flatMap((s) => s.lines.filter((l) => l.text.toLowerCase().includes(needle))) : null;
   return h('div', { className: 'flex flex-col gap-2' },
     h('div', { className: 'rn-row' },
-      h(ui.SearchInput, { value: q, onChange: setQ, placeholder: 'Find in the log', className: 'flex-1 min-w-[160px]' }),
+      h(ui.SearchInput, { value: q, onChange: setQ, placeholder: 'Find in the log', slash: false, className: 'flex-1 min-w-[160px]' }),
       h('button', { type: 'button', className: 'btn-secondary', onClick: download }, 'Download'),
       (d.data.html_url || job.html_url) && h('a', { href: d.data.html_url || job.html_url, target: '_blank', rel: 'noopener noreferrer', className: 'link text-[12.5px]' }, 'Open on GitHub'),
     ),

@@ -5,7 +5,7 @@
 // (sync in either direction, disconnect). Same primitives and tokens as
 // VolumesTab; flat, keylines only.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CircleAlert, CircleCheck, Cloud, CloudDownload, CloudUpload, Database, Folder, Globe, KeyRound, Link2, LoaderCircle, Lock, Plug, Unplug } from 'lucide-react';
+import { WarningCircle as CircleAlert, CheckCircle as CircleCheck, Cloud, CloudArrowDown as CloudDownload, CloudArrowUp as CloudUpload, Database, Folder, Globe, Key as KeyRound, LinkSimple as Link2, CircleNotch as LoaderCircle, Lock, Plug, Plugs as Unplug } from '@phosphor-icons/react';
 import { ProviderLogo } from '@/components/provider-logos';
 import {
   SOURCE_PROVIDERS, emptySourceForm, runSummary, sourceBody, sourceFormError, sourceLabel, sourceProviderLabel, volErrorText, volPath, withProvider,

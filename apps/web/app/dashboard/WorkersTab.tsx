@@ -165,7 +165,7 @@ export function WorkersTab({ api, ui }: { api: any; ui: any }) {
     // state below shows the command); nothing else sits where the button would.
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
       h('div', { className: 'flex-1 min-w-[260px]' },
-        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search workers…' }),
+        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search workers…' }),
       ),
       h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
     ),
@@ -436,7 +436,7 @@ export function CellLogs({ api, cell, ui, busy, onStart, onClose }: any) {
       h(Segmented, { ariaLabel: 'lines', options: LOG_TAILS.map((n) => ({ key: n, label: String(n) })), value: tail, onChange: setTail }),
       h('button', {
         type: 'button', 'aria-pressed': auto, onClick: () => setAuto(!auto), title: auto ? 'auto-refresh is on — every 5 s' : 'refresh every 5 s while on',
-        className: segBtn + (auto ? 'seg-on font-medium' : 'text-zinc-400 hover:text-zinc-100'),
+        className: segBtn + (auto ? 'seg-on' : 'text-zinc-400 hover:text-zinc-100'),
       }, auto ? 'auto · 5 s' : 'auto'),
       h(IconBtn, { icon: 'refresh', label: loading ? 'refreshing…' : 'refresh', onClick: load, disabled: loading }),
       h(IconBtn, { icon: 'close', label: 'close logs', onClick: onClose }),

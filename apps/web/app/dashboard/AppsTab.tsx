@@ -23,6 +23,8 @@
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
+import { AddIcon } from '@/components/add-icon';
+import { NumberField } from '@/components/ui/number-input';
 
 const h = React.createElement as any;
 
@@ -64,7 +66,7 @@ function EnvEditor({ ui, rows, onChange, kind }) {
         className: 'icon-btn danger',
       }, ui.Ico.trash?.()),
     )),
-    h('button', { type: 'button', onClick: add, className: 'btn-secondary text-[12px]' }, '+ add variable'),
+    h('button', { type: 'button', onClick: add, className: 'btn-secondary text-[12px]' }, h(AddIcon), 'Add variable'),
   );
 }
 
@@ -157,7 +159,7 @@ export function AppsTab({ api, me, ui }) {
     h('div', { className: 'flex items-center gap-2 mb-4' },
       h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' },
         'Long-running services on a stable URL — build → deploy → health → live, blue-green.'),
-      h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ new app'),
+      h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, h(AddIcon), 'New app'),
     ),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
@@ -436,7 +438,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
             h('select', { value: connId, onChange: (e) => { setConnId(e.target.value); setRepo(''); }, className: 'input flex-1' },
               h('option', { value: '' }, 'Public repo (paste URL)'),
               conns.map((c) => h('option', { key: c.id, value: c.id }, (c.account_login || c.name || 'connection') + (c.kind === 'pat' ? ' · token' : ' · app')))),
-            h('button', { type: 'button', onClick: ghApp?.configured ? connectApp : () => setPatMode(!patMode), className: 'btn-secondary text-[12px] whitespace-nowrap' }, ghApp?.configured ? '+ account' : '+ token')),
+            h('button', { type: 'button', onClick: ghApp?.configured ? connectApp : () => setPatMode(!patMode), className: 'btn-secondary text-[12px] whitespace-nowrap' }, h(AddIcon), ghApp?.configured ? 'Account' : 'Token')),
 
           // repo: picker when a connection is active, else a plain URL box
           connId
@@ -513,13 +515,13 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
         // Resources — VISIBLE so you actually choose specs before deploying.
         h('div', { className: 'grid grid-cols-4 gap-3' },
           h('div', null, h('div', { className: 'label' }, 'port'),
-            h('input', { type: 'number', min: 1, max: 65535, value: port, onChange: (e) => { setPort(e.target.value); setPortDirty(true); }, className: 'input' })),
+            h(NumberField, { min: 1, max: 65535, value: port, onChange: (e) => { setPort(e.target.value); setPortDirty(true); }, className: 'input' })),
           h('div', null, h('div', { className: 'label' }, 'cpu'),
-            h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: (e) => setCpu(e.target.value), className: 'input' })),
+            h(NumberField, { min: 1, max: 16, value: cpu, onChange: (e) => setCpu(e.target.value), className: 'input' })),
           h('div', null, h('div', { className: 'label' }, 'ram (MiB)'),
-            h('input', { type: 'number', min: 128, max: 32768, step: 128, value: ram, onChange: (e) => setRam(e.target.value), className: 'input' })),
+            h(NumberField, { min: 128, max: 32768, step: 128, value: ram, onChange: (e) => setRam(e.target.value), className: 'input' })),
           h('div', null, h('div', { className: 'label' }, 'disk (GiB)'),
-            h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: (e) => setDisk(e.target.value), className: 'input' }))),
+            h(NumberField, { min: 1, max: 100, value: disk, onChange: (e) => setDisk(e.target.value), className: 'input' }))),
         h('div', { className: 'text-[11px] text-zinc-600 -mt-1.5' }, 'port = where your app listens ($PORT is injected) · cpu / ram / disk = the VM size'),
 
         h('div', null, h('div', { className: 'label' }, 'region'),

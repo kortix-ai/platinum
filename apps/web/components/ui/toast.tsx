@@ -8,7 +8,7 @@
 // Danger toasts are announced at once (role=alert); others politely. A toast with an action stays until it
 // is dismissed or acted on when `duration: 0`; otherwise it leaves after its duration (5s default, 8s danger).
 
-import { X } from 'lucide-react';
+import { X } from '@phosphor-icons/react';
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { Button } from './button';
 import type { Tone } from './feedback';

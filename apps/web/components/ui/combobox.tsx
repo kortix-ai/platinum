@@ -4,7 +4,7 @@
 // Focus stays in the input; the active option is announced through aria-activedescendant.
 // Keys: ArrowDown/ArrowUp open and move, Home/End jump, Enter picks, Escape closes then clears.
 
-import { Check, ChevronDown, Search } from 'lucide-react';
+import { Check, CaretDown as ChevronDown, MagnifyingGlass as Search } from '@phosphor-icons/react';
 import { useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { cx } from './cx';
 

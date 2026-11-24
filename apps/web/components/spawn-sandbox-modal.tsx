@@ -10,6 +10,10 @@
 import { PlatinumSelect } from '@/components/platinum-select';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
+import { AddIcon } from '@/components/add-icon';
+import { NumberField } from '@/components/ui/number-input';
+import { X } from '@phosphor-icons/react';
+import { mergeEnvPairs, parseDotenv } from '@/lib/dotenv';
 import React, { useState, useEffect } from 'react';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
@@ -217,6 +221,8 @@ export function SpawnSandboxModal({
   // mode. We sync one into the other only on toggle so neither view loses input.
   const [envPairs, setEnvPairs] = useState<{ key: string; value: string }[]>([{ key: '', value: '' }]);
   const [envMode,  setEnvMode]  = useState<'table' | 'raw'>('table');
+  // What the last .env paste did ("2 added"), shown beside Add variable.
+  const [envNote,  setEnvNote]  = useState('');
 
   // Lifecycle — three independent thresholds that fully describe how the box
   // moves through its stages (no separate "type" axis; that was just a preset).
@@ -345,6 +351,24 @@ export function SpawnSandboxModal({
     setEnvPairs(ps => ps.map((p, idx) => idx === i ? { ...p, [field]: val } : p));
   const pairsToObj = (ps: { key: string; value: string }[]) =>
     Object.fromEntries(ps.filter(p => p.key.trim()).map(p => [p.key.trim(), p.value]));
+  // Pasting a .env block (KEY=value lines) into any row fills the table instead of one field (lib/dotenv.ts).
+  // Into a key field, any KEY=value text is read; into a value field only a multi-line paste, so pasting a single
+  // value that happens to contain "=" (a URL, a base64 token) still pastes as typed.
+  const pasteEnv =(i: number, field: 'key' | 'value') => (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const text = e.clipboardData.getData('text');
+    if (!text.includes('=') || (field === 'value' && !/\n/.test(text.trim()))) return;
+    const pasted = parseDotenv(text);
+    if (!pasted) return;
+    e.preventDefault();
+    const { rows, added, updated } = mergeEnvPairs(envPairs, i, pasted);
+    setEnvPairs(rows);
+    setEnvNote([added && `${added} added`, updated && `${updated} updated`].filter(Boolean).join(', '));
+  };
+  const dupKeys = (() => {
+    const seen = new Set<string>(), dup = new Set<string>();
+    for (const p of envPairs) { const k = p.key.trim(); if (!k) continue; if (seen.has(k)) dup.add(k); seen.add(k); }
+    return dup;
+  })();
   const switchEnvMode = () => {
     if (envMode === 'table') {
       const obj = pairsToObj(envPairs);
@@ -357,7 +381,11 @@ export function SpawnSandboxModal({
           const pairs = Object.entries(obj).map(([k, v]) => ({ key: k, value: typeof v === 'string' ? v : JSON.stringify(v) }));
           setEnvPairs(pairs.length ? pairs : [{ key: '', value: '' }]);
         }
-      } catch { /* raw was invalid JSON — keep the table rows we had */ }
+      } catch {
+        // Not JSON: a pasted .env block is read as one; anything else keeps the table rows we had.
+        const pairs = parseDotenv(envRaw);
+        if (pairs) setEnvPairs([...pairs, { key: '', value: '' }]);
+      }
       setEnvMode('table');
     }
   };
@@ -371,7 +399,12 @@ export function SpawnSandboxModal({
       env = Object.keys(obj).length ? obj : undefined;
     } else {
       try { env = envRaw.trim() ? JSON.parse(envRaw) : undefined; }
-      catch { setErr('env: invalid JSON (use {"KEY":"value"})'); return; }
+      catch {
+        // A .env block is accepted here too.
+        const pairs = parseDotenv(envRaw);
+        if (!pairs) { setErr('Env: use JSON ({"KEY": "value"}) or KEY=value lines'); return; }
+        env = Object.fromEntries(pairs.map(p => [p.key, p.value]));
+      }
     }
     try { metadata = metadataRaw.trim() ? JSON.parse(metadataRaw) : undefined; }
     catch { setErr('metadata: invalid JSON'); return; }
@@ -427,10 +460,9 @@ export function SpawnSandboxModal({
     // out of line with its neighbours.
     h('label', { className: 'flex flex-col gap-1 justify-end' },
       h('span', { className: subLabelCls }, label),
-      h('input', {
-        type: 'number', min: 0, max, value,
+      h(NumberField, {
+        min: 0, max, value,
         onChange: (e: any) => setValue(Math.max(0, Math.min(max, parseInt(e.target.value) || 0))),
-        className: numericCls,
       }),
     );
 
@@ -559,34 +591,30 @@ export function SpawnSandboxModal({
       !managed && h('div', { className: 'grid gap-2 grid-cols-' + (gpuEnabled && canGpu ? '4' : '3') },
         h('label', { className: 'flex flex-col gap-1' },
           h('span', { className: labelCls }, 'CPU · cores'),
-          h('input', {
-            type: 'number', min: 1, max: 64, value: cpu,
+          h(NumberField, {
+            min: 1, max: 64, value: cpu,
             onChange: (e: any) => setCpu(e.target.value),
-            className: numericCls,
           }),
         ),
         h('label', { className: 'flex flex-col gap-1' },
           h('span', { className: labelCls }, 'RAM · MiB'),
-          h('input', {
-            type: 'number', min: 64, max: 32768, step: 256, value: ram,
+          h(NumberField, {
+            min: 64, max: 32768, step: 256, value: ram,
             onChange: (e: any) => setRam(e.target.value),
-            className: numericCls,
           }),
         ),
         h('label', { className: 'flex flex-col gap-1' },
           h('span', { className: labelCls }, 'Disk · GiB'),
-          h('input', {
-            type: 'number', min: 1, max: 100, value: disk,
+          h(NumberField, {
+            min: 1, max: 100, value: disk,
             onChange: (e: any) => setDisk(e.target.value),
-            className: numericCls,
           }),
         ),
         gpuEnabled && canGpu && h('label', { className: 'flex flex-col gap-1' },
           h('span', { className: labelCls }, 'GPUs'),
-          h('input', {
-            type: 'number', min: 0, max: 8, value: gpus,
+          h(NumberField, {
+            min: 0, max: 8, value: gpus,
             onChange: (e: any) => setGpus(e.target.value),
-            className: numericCls,
           }),
         ),
       ),
@@ -815,43 +843,55 @@ export function SpawnSandboxModal({
       }),
       h('div', { className: 'flex-1 overflow-y-auto p-5' },
         rightTab === 'env'
-          ? h('div', { className: 'flex flex-col gap-2' },
-              h('div', { className: 'flex items-center justify-between' },
-                h('span', { className: labelCls }, 'Env variables'),
+          ? h('div', { className: 'flex flex-col gap-3' },
+              // One line of guidance and the mode switch. The tab above already names the section.
+              h('div', { className: 'flex items-center justify-between gap-3' },
+                h('span', { className: 'text-[12px] text-zinc-500' },
+                  envMode === 'table' ? 'Set at boot. Paste a .env block into any field to add them all.' : 'JSON object or KEY=value lines.'),
                 h('button', {
                   type: 'button', onClick: switchEnvMode,
-                  className: 'text-[10px] text-zinc-600 hover:text-zinc-300',
-                }, envMode === 'table' ? 'edit as JSON' : 'edit as table'),
+                  className: 'btn-ghost text-[12px] shrink-0',
+                }, envMode === 'table' ? 'Edit as text' : 'Edit as table'),
               ),
               envMode === 'table'
-                ? h('div', { className: 'flex flex-col gap-1.5' },
-                    envPairs.map((p, i) => h('div', { key: i, className: 'flex items-center gap-1.5' },
-                      h('input', {
-                        value: p.key, onChange: (e: any) => updatePair(i, 'key', e.target.value),
-                        placeholder: 'KEY', spellCheck: false, autoComplete: 'off', autoCapitalize: 'off',
-                        className: fieldCls + ' font-mono flex-1',
-                      }),
-                      h('input', {
-                        value: p.value, onChange: (e: any) => updatePair(i, 'value', e.target.value),
-                        placeholder: 'value', spellCheck: false, autoComplete: 'off',
-                        className: fieldCls + ' font-mono flex-1',
-                      }),
-                      h('button', {
-                        type: 'button', onClick: () => removePair(i),
-                        className: 'btn-ghost text-zinc-600 hover:text-zinc-300 px-1.5 text-[15px] leading-none shrink-0',
-                        'aria-label': 'remove variable', title: 'remove',
-                      }, '×'),
-                    )),
-                    h('button', {
-                      type: 'button', onClick: addPair,
-                      className: 'text-[11px] text-zinc-500 hover:text-zinc-300 self-start',
-                    }, '+ add variable'),
-                    h('span', { className: hintCls }, 'Injected into the sandbox environment at boot.'),
+                ? h('div', { className: 'flex flex-col gap-2' },
+                    envPairs.map((p, i) => {
+                      const dup = !!p.key.trim() && dupKeys.has(p.key.trim());
+                      return h('div', { key: i, className: 'flex items-center gap-2' },
+                        h('input', {
+                          value: p.key, onChange: (e: any) => updatePair(i, 'key', e.target.value),
+                          onPaste: pasteEnv(i, 'key'),
+                          placeholder: 'KEY', spellCheck: false, autoComplete: 'off', autoCapitalize: 'off',
+                          'aria-label': `Variable ${i + 1} name`, 'aria-invalid': dup || undefined,
+                          title: dup ? 'Repeated key: the last one wins' : undefined,
+                          className: fieldCls + ' font-mono flex-1 min-w-0' + (dup ? ' input-error' : ''),
+                        }),
+                        h('input', {
+                          value: p.value, onChange: (e: any) => updatePair(i, 'value', e.target.value),
+                          onPaste: pasteEnv(i, 'value'),
+                          placeholder: 'value', spellCheck: false, autoComplete: 'off',
+                          'aria-label': `Variable ${i + 1} value`,
+                          className: fieldCls + ' font-mono flex-[1.4] min-w-0',
+                        }),
+                        h('button', {
+                          type: 'button', onClick: () => removePair(i),
+                          className: 'icon-btn shrink-0',
+                          'aria-label': `Remove variable ${i + 1}`, title: 'Remove',
+                        }, h(X, { size: 14, 'aria-hidden': true })),
+                      );
+                    }),
+                    h('div', { className: 'flex items-center gap-3 pt-1' },
+                      h('button', { type: 'button', onClick: addPair, className: 'btn-secondary' }, h(AddIcon), 'Add variable'),
+                      // Says what a paste did, politely, so the rows appearing is not a surprise.
+                      h('span', { className: 'text-[12px] text-zinc-500', role: 'status' }, envNote),
+                    ),
+                    dupKeys.size > 0 && h('span', { className: 'text-[12px] text-amber-400' },
+                      'Repeated keys are highlighted. The last one wins.'),
                   )
                 : h('textarea', {
                     value: envRaw, onChange: (e: any) => setEnvRaw(e.target.value),
-                    placeholder: '{"OPENAI_API_KEY": "sk-…"}',
-                    rows: 14, className: areaCls,
+                    placeholder: 'OPENAI_API_KEY=sk-…\nDEBUG=1',
+                    rows: 14, spellCheck: false, className: areaCls,
                   }),
             )
           : h('div', { className: 'flex flex-col gap-1.5' },

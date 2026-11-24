@@ -6,7 +6,7 @@
 //   |  ■ PLATINUM  Sandboxes                                       |  lockup, top left
 //   |                                                 [voxel art]  |  at most one cube piece, right
 //   |  EYEBROW (optional, mono label)                              |
-//   |  Headline in JetBrains Mono 500,                             |  the one thing to read at 300 px
+//   |  Headline in Obel Mono 500,                             |  the one thing to read at 300 px
 //   |  two or three lines.                                         |
 //   |  One short line in Inter.                                    |
 //   +-------------------------------------------------------------+
@@ -100,8 +100,8 @@ let fonts: Promise<{ name: string; data: Buffer; weight: 400 | 500; style: 'norm
 function loadFonts() {
   const at = (f: string) => readFile(join(process.cwd(), 'app/fonts/og', f));
   fonts ??= Promise.all([
-    at('JetBrainsMono-Regular.ttf').then((data) => ({ name: 'JetBrains Mono', data, weight: 400 as const, style: 'normal' as const })),
-    at('JetBrainsMono-Medium.ttf').then((data) => ({ name: 'JetBrains Mono', data, weight: 500 as const, style: 'normal' as const })),
+    at('ObelMono-Regular.ttf').then((data) => ({ name: 'Obel Mono', data, weight: 400 as const, style: 'normal' as const })),
+    at('ObelMono-Medium.ttf').then((data) => ({ name: 'Obel Mono', data, weight: 500 as const, style: 'normal' as const })),
     at('Inter-Regular.ttf').then((data) => ({ name: 'Inter', data, weight: 400 as const, style: 'normal' as const })),
     at('Inter-Medium.ttf').then((data) => ({ name: 'Inter', data, weight: 500 as const, style: 'normal' as const })),
   ]);
@@ -150,7 +150,7 @@ export async function ogImage(card: OgCard): Promise<ImageResponse> {
           padding: MARGIN,
           backgroundColor: PAGE,
           color: HEADING,
-          fontFamily: 'JetBrains Mono',
+          fontFamily: 'Obel Mono',
           position: 'relative',
         }}
       >

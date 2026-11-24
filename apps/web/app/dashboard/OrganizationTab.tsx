@@ -12,8 +12,9 @@
 import { PlatinumSelect } from '@/components/platinum-select';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
+import { AddIcon } from '@/components/add-icon';
 import React, { useCallback, useEffect, useState } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { Check, CopySimple as Copy } from '@phosphor-icons/react';
 import { DatePicker } from '@/components/date-picker';
 import { Avatar } from './Avatar';
 import { PlanPanel } from './PlanPanel';
@@ -1042,7 +1043,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
       <Card
         label={`Members${members.length ? ` · ${members.length}` : ''}`}
         right={canInvite
-          ? <button onClick={() => setInviteOpen(true)} className="btn-primary text-[12px]">+ Add member</button>
+          ? <button onClick={() => setInviteOpen(true)} className="btn-primary text-[12px]"><AddIcon />Add member</button>
           : <span className="text-[11px] text-zinc-600">read-only</span>}
       >
         <div className="frame overflow-x-auto">

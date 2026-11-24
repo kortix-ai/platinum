@@ -2,7 +2,7 @@
 
 // Table pieces, pagination, breadcrumb, kbd, separator, card, empty state, code block.
 
-import { ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronLeft, ChevronRight, Copy } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowsDownUp as ArrowUpDown, Check, CaretLeft as ChevronLeft, CaretRight as ChevronRight, CopySimple as Copy } from '@phosphor-icons/react';
 import { Fragment, useEffect, useRef, useState, type ReactNode, type ThHTMLAttributes } from 'react';
 import { Button } from './button';
 import { cx } from './cx';

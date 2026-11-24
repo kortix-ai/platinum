@@ -12,7 +12,7 @@
 // API: apps/api/src/api/adminRunners.ts. Typed JSX like admin-card-links.tsx.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Activity, AlertTriangle, Check, Clock, RefreshCw, RotateCw, ShieldAlert, Square, Webhook, X } from 'lucide-react';
+import { Pulse as Activity, Warning as AlertTriangle, Check, Clock, ArrowClockwise as RefreshCw, ArrowClockwise as RotateCw, ShieldWarning as ShieldAlert, Square, WebhooksLogo as Webhook, X } from '@phosphor-icons/react';
 import {
   FLAG_KINDS, RANGES, dur, healthTones, isAbuseReport, isLiveReport, isOrgsReport, orgLabel, pct, since, sortFlags, usd, visibleVms,
   type AbuseReport, type LiveReport, type OrgsReport, type RunnersRange, type Tone,

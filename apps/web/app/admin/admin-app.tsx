@@ -21,15 +21,52 @@ import { BusyLabel } from '@/components/busy-label';
 import { useAnchoredDialog } from '@/components/use-anchored-dialog';
 import dynamic from 'next/dynamic';
 import {
-  Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
-  Server, Box, FileBox, Activity, ClipboardList, LogOut, RefreshCw, TrendingUp,
-  ChevronRight, Cpu, MemoryStick, HardDrive,
-  Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
-  ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
-  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText, UserPlus, Workflow,
-} from 'lucide-react';
+  Play,
+  Pause,
+  Camera,
+  GitFork,
+  Archive,
+  Trash as Trash2,
+  Terminal as TerminalIcon,
+  X,
+  HardDrives as Server,
+  Cube as Box,
+  Package as FileBox,
+  Pulse as Activity,
+  ClipboardText as ClipboardList,
+  SignOut as LogOut,
+  ArrowClockwise as RefreshCw,
+  TrendUp as TrendingUp,
+  CaretRight as ChevronRight,
+  Cpu,
+  Memory as MemoryStick,
+  HardDrive,
+  Gauge,
+  Warning as AlertTriangle,
+  WarningCircle as AlertCircle,
+  CheckCircle as CheckCircle2,
+  Users,
+  ShieldSlash as ShieldOff,
+  SlidersHorizontal,
+  Truck,
+  MagnifyingGlass as Search,
+  Sun,
+  Moon,
+  Monitor,
+  Envelope as Mail,
+  PaperPlaneTilt as Send,
+  CopySimple as Copy,
+  Plus,
+  ArrowCounterClockwise as RotateCcw,
+  CreditCard,
+  Square,
+  Scroll as ScrollText,
+  UserPlus,
+  FlowArrow as Workflow,
+} from '@phosphor-icons/react';
 import './cache-statistics.css';
 import { DateTimePicker } from '@/components/date-picker';
+import { NumberField } from '@/components/ui/number-input';
 import {
   cacheDeviceBlocked,
   cacheDeviceCeilingGiB,
@@ -1631,10 +1668,10 @@ const NewTemplateModal = ({ token, onClose, onCreated }) => {
         <//>
         <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 mt-4">resources</div>
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-1">
-          <${Field} label="cpu"><${Input} type="number" min="1" max="16" value=${cpu} onChange=${(e) => setCpu(+e.target.value)} /><//>
-          <${Field} label="ram (mb)"><${Input} type="number" min="128" step="128" value=${ram} onChange=${(e) => setRam(+e.target.value)} /><//>
-          <${Field} label="disk (gb)"><${Input} type="number" min="1" max="100" value=${disk} onChange=${(e) => setDisk(+e.target.value)} /><//>
-          <${Field} label="rootfs build size (mb)" hint="how big the ext4 we mkfs is"><${Input} type="number" min="128" step="128" value=${sizeMb} onChange=${(e) => setSizeMb(+e.target.value)} /><//>
+          <${Field} label="cpu"><${NumberField} min="1" max="16" value=${cpu} onChange=${(e) => setCpu(+e.target.value)} /><//>
+          <${Field} label="ram (mb)"><${NumberField} min="128" step="128" value=${ram} onChange=${(e) => setRam(+e.target.value)} /><//>
+          <${Field} label="disk (gb)"><${NumberField} min="1" max="100" value=${disk} onChange=${(e) => setDisk(+e.target.value)} /><//>
+          <${Field} label="rootfs build size (mb)" hint="how big the ext4 we mkfs is"><${NumberField} min="128" step="128" value=${sizeMb} onChange=${(e) => setSizeMb(+e.target.value)} /><//>
         </div>
         <p class="text-[10px] text-zinc-600 mt-2 mb-3">
           we'll <span class="text-zinc-400">podman pull</span> the image on a healthy host, extract the rootfs, inject our in-vm agent + kernel modules, and register the template. Build runs async — the templates tab will flip from "building" to "ready" (or "failed" with logs).
@@ -1714,7 +1751,7 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
           <//>
         <//>
         <${Field} label="token lifetime (seconds, 60–86400)">
-          <${Input} type="number" min="60" max="86400" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
+          <${NumberField} min="60" max="86400" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
         <//>
         <p class="text-[10px] text-zinc-600 mt-2 mb-3">
           single-use. mint → copy install command → run on new box as root. host self-registers.
@@ -2063,11 +2100,11 @@ const EditCacheNodeModal = ({ node, token, onClose, onSaved }) => {
       <form onSubmit=${submit}>
         <${Field} label="label"><${Input} required value=${label} onInput=${(e) => setLabel(e.target.value)} /><//>
         <${Field} label="placement weight" hint="relative capacity/throughput weight; topology changes on the next compute-host discovery refresh">
-          <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
+          <${NumberField} required min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
         <//>
         ${canRaise ? html`
           <${Field} label="raise capacity (GiB)" hint=${`now ${(currentBytes / 1024 ** 3).toFixed(1)} GiB · max ${maxRaiseGiB} GiB (70% of this node's free space). leave blank to keep it. the node picks the new budget up on a heartbeat — nothing is evicted.`}>
-            <${Input} type="number" min=${minRaiseGiB} max=${maxRaiseGiB} step="1" placeholder="unchanged" value=${capacityGiB} onChange=${(e) => setCapacityGiB(e.target.value)} />
+            <${NumberField} min=${minRaiseGiB} max=${maxRaiseGiB} step="1" placeholder="unchanged" value=${capacityGiB} onChange=${(e) => setCapacityGiB(e.target.value)} />
           <//>` : html`
           <p class="text-[10px] text-zinc-600 mb-3">Capacity cannot be raised right now: this node has not reported its free space recently enough for the control plane to validate a new budget.</p>`}
         <p class="text-[10px] text-zinc-600 mb-3">Region and endpoint are enrollment attestations and cannot be edited. Capacity can be raised (never lowered) up to 70% of the node's free space.</p>
@@ -2143,7 +2180,7 @@ const NewCacheNodeModal = ({ token, onClose, onMinted }) => {
           <${Input} required value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="fr-par" />
         <//>
         <${Field} label="token lifetime (seconds)" hint="60–604800; single-use">
-          <${Input} required type="number" min="60" max="604800" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
+          <${NumberField} required min="60" max="604800" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
         <//>
         <p class="text-[10px] text-zinc-600 mt-1 mb-3">
           the box reports its disks and network interfaces after install. endpoint and capacity are picked from that report, not typed here or on the box.
@@ -2386,10 +2423,10 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
         <${React.Fragment}>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
             <${Field} label="cache budget (GiB)" hint=${`disposable byte limit. max ${dirMaxGiB} GiB (70% of free space on ${selectedFs.mount}).`}>
-              <${Input} required type="number" min="1" max=${dirMaxGiB} step="1" value=${dirCapacityGiB ?? ''} onChange=${(e) => setDirCapacityGiB(+e.target.value)} />
+              <${NumberField} required min="1" max=${dirMaxGiB} step="1" value=${dirCapacityGiB ?? ''} onChange=${(e) => setDirCapacityGiB(+e.target.value)} />
             <//>
             <${Field} label="placement weight" hint="relative capacity/throughput weight">
-              <${Input} required type="number" min="1" max="10000" value=${dirWeight} onChange=${(e) => setDirWeight(+e.target.value)} />
+              <${NumberField} required min="1" max="10000" value=${dirWeight} onChange=${(e) => setDirWeight(+e.target.value)} />
             <//>
           </div>
           <${Field} label="cache directory" hint="created for the cache; nothing else is touched.">
@@ -2403,7 +2440,7 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
               <//>
             <//>
             <${Field} label="port">
-              <${Input} required type="number" min="1" max="65535" value=${dirPort} onChange=${(e) => setDirPort(+e.target.value)} style=${{ width: '6rem' }} />
+              <${NumberField} required min="1" max="65535" value=${dirPort} onChange=${(e) => setDirPort(+e.target.value)} style=${{ width: '6rem' }} />
             <//>
           </div>
         <//>` : html`<p class="text-[11px] text-zinc-500 mb-3">select a filesystem above to continue.</p>`}
@@ -2477,10 +2514,10 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
         <${React.Fragment}>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
             <${Field} label="cache budget (GiB)" hint=${`disposable byte limit — prefilled to the whole of ${selected.name}, which is the number to accept: the box formats this device for the cache alone, measures the real filesystem after mounting it, and clamps the budget to what mkfs actually left`}>
-              <${Input} required type="number" min="1" max=${CACHE_NODE_MAX_GIB} step="1" value=${capacityGiB ?? ''} onChange=${(e) => setCapacityGiB(+e.target.value)} />
+              <${NumberField} required min="1" max=${CACHE_NODE_MAX_GIB} step="1" value=${capacityGiB ?? ''} onChange=${(e) => setCapacityGiB(+e.target.value)} />
             <//>
             <${Field} label="placement weight" hint="relative capacity/throughput weight">
-              <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
+              <${NumberField} required min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
             <//>
           </div>
           <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-x-3">
@@ -2491,7 +2528,7 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
               <//>
             <//>
             <${Field} label="port">
-              <${Input} required type="number" min="1" max="65535" value=${port} onChange=${(e) => setPort(+e.target.value)} style=${{ width: '6rem' }} />
+              <${NumberField} required min="1" max="65535" value=${port} onChange=${(e) => setPort(+e.target.value)} style=${{ width: '6rem' }} />
             <//>
           </div>
         <//>` : html`<p class="text-[11px] text-zinc-500 mb-3">select an eligible disk above to continue.</p>`}
@@ -2768,7 +2805,7 @@ const CasTierPanel = ({ token }) => {
         </div>
         <div class="inline-flex frame overflow-hidden shrink-0" role="group" aria-label="Statistics window">
           ${[['24h', '24h'], ['7d', '7d']].map(([k, l], i) => html`
-            <button key=${k} onClick=${() => setWin(k)} aria-pressed=${win === k} class=${'px-4 py-2 text-xs leading-5 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:-outline-offset-2 ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (win === k ? 'bg-emerald-500/10 text-emerald-300 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
+            <button key=${k} onClick=${() => setWin(k)} aria-pressed=${win === k} class=${'px-4 py-2 text-xs leading-5 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:-outline-offset-2 ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (win === k ? 'bg-emerald-500/10 text-emerald-300' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
         </div>
       </div>
       ${err ? html`<div class="py-6 text-red-400 text-sm">${err}</div>` :
@@ -2914,7 +2951,7 @@ const L2ContentsPanel = ({ token }) => {
         ${nodes.length > 1 && html`
         <div class="inline-flex frame overflow-hidden shrink-0 max-w-full overflow-x-auto" role="group" aria-label="Cache node">
           ${nodes.map((n, i) => html`
-            <button key=${n.id} onClick=${() => setPick(n.id)} aria-pressed=${n.id === node.id} class=${'px-4 py-2 text-xs leading-5 whitespace-nowrap transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:-outline-offset-2 ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (n.id === node.id ? 'bg-emerald-500/10 text-emerald-300 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${n.label}</button>`)}
+            <button key=${n.id} onClick=${() => setPick(n.id)} aria-pressed=${n.id === node.id} class=${'px-4 py-2 text-xs leading-5 whitespace-nowrap transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:-outline-offset-2 ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (n.id === node.id ? 'bg-emerald-500/10 text-emerald-300' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${n.label}</button>`)}
         </div>`}
       </div>
       ${!p ? html`<div class="py-12 text-center text-zinc-500 text-sm">this node has not reported its contents yet. it starts once its agent is rolled.</div>` : html`
@@ -3378,7 +3415,7 @@ const MeteringSourceSwitch = ({ token }) => {
     title=${usable ? '' : (d.lockedReason || '')}
     onClick=${() => choose(name)}
     class=${'relative z-10 px-3 py-1 text-[11px] tracking-wide transition-colors '
-      + (source === name ? 'text-zinc-950 font-medium'
+      + (source === name ? 'text-zinc-950'
          : usable ? 'text-zinc-400 hover:text-zinc-200 cursor-pointer'
          : 'text-zinc-600 cursor-not-allowed')}>${label}</button>`;
 
@@ -4277,7 +4314,7 @@ const OrgVolumeLimits = ({ token, orgId, onSaved }) => {
                 <td class="text-zinc-300">${label}${hint && html`<div class="text-[10px] text-zinc-600">${hint}</div>`}</td>
                 <td class="tabular-nums text-zinc-500">${fmtVolLimit(data.tier_defaults[f])}</td>
                 <td>
-                  <${Input} type="number" min=${unlimited ? '0' : '1'} style=${{ width: '7rem' }}
+                  <${NumberField} min=${unlimited ? '0' : '1'} style=${{ width: '7rem' }}
                     placeholder="tier"
                     value=${value}
                     onInput=${(e) => setDraft((d) => ({ ...d, [f]: e.target.value }))} />
@@ -4450,7 +4487,7 @@ const OrgTiersView = ({ token }) => {
               <tr key=${name}>
                 <td class="font-mono text-zinc-200">${name}</td>
                 ${CAP_FIELDS.map(([f]) => html`
-                  <td key=${f}><${Input} type="number" min="1" style=${{ width: '5.5rem' }} value=${tiers[name]?.[f] ?? ''} onInput=${(e) => setTierField(name, f, e.target.value)} /></td>`)}
+                  <td key=${f}><${NumberField} min="1" style=${{ width: '5.5rem' }} value=${tiers[name]?.[f] ?? ''} onInput=${(e) => setTierField(name, f, e.target.value)} /></td>`)}
                 <td class="text-right">${builtInTiers.has(name)
                   ? html`<span class="text-[10px] text-zinc-700">built-in</span>`
                   : html`<button class="text-[11px] text-zinc-600 hover:text-red-300" onClick=${() => removeTier(name)}>remove</button>`}</td>
@@ -4492,7 +4529,7 @@ const OrgTiersView = ({ token }) => {
                   ${CAP_FIELDS.map(([f]) => html`
                     <td key=${f}>
                       ${isCustom
-                        ? html`<${Input} type="number" min="1" style=${{ width: '5.5rem' }} value=${entry[f] ?? ''}
+                        ? html`<${NumberField} min="1" style=${{ width: '5.5rem' }} value=${entry[f] ?? ''}
                             onInput=${(ev) => setOvrFieldDraft(orgId, f, ev.target.value)}
                             onBlur=${(ev) => saveOvrField(orgId, f, ev.target.value)} />`
                         : html`<span class="tabular-nums text-zinc-400">${caps[f]}</span>`}
@@ -5148,9 +5185,8 @@ const ConfigView = ({ token }) => {
                             onClick=${() => put(item, String(draft))}>save</button>
                         </div>`
                       : html`<div class="flex items-center gap-2">
-                          <input type="number" value=${cur} min=${item.min} max=${item.max} step="any"
-                            class="input tabular-nums" style=${{ width: '7rem' }}
-                            onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
+                          <${NumberField} value=${cur} min=${item.min} max=${item.max} style=${{ width: '9rem' }}
+                            onChange=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
                           <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
                             disabled=${!changed || busy === item.key}
                             onClick=${() => put(item, Number(draft))}>save</button>
@@ -5331,9 +5367,8 @@ const BillingCreditsView = ({ token }) => {
           </div>
           <div>
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">amount usd</div>
-            <input type="number" step="any" value=${amount} placeholder="25"
-              class="input tabular-nums" style=${{ width: '8rem' }}
-              onInput=${e => setAmount(e.target.value)} />
+            <${NumberField} value=${amount} placeholder="25" prefix="$" style=${{ width: '10rem' }}
+              onChange=${e => setAmount(e.target.value)} />
           </div>
           <div class="flex-1" style=${{ minWidth: '14rem' }}>
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">reason (required)</div>
@@ -5635,10 +5670,10 @@ const RefundForm = ({ payment, stripe, token, onDone, onCancel }) => {
       <div class="flex flex-wrap items-end gap-2">
         <div>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">amount usd</div>
-          <input type="number" step="0.01" min="0" value=${amount}
+          <${NumberField} step="0.01" min="0" value=${amount} prefix="$"
             placeholder=${refundable == null ? 'full' : (refundable / 100).toFixed(2)}
-            class=${'input tabular-nums ' + (overLimit || badAmount ? 'border-red-500/60' : '')}
-            style=${{ width: '9rem' }} onInput=${e => setAmount(e.target.value)} />
+            invalid=${!!(overLimit || badAmount)}
+            style=${{ width: '11rem' }} onChange=${e => setAmount(e.target.value)} />
         </div>
         <div>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">stripe reason</div>
@@ -6110,7 +6145,7 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
         <${Field} label="credit amount (usd)">
           <div class="relative" style=${{ width: '140px' }}>
             <span class="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500">$</span>
-            <${Input} type="number" min="0" step="1" value=${creditUsd}
+            <${NumberField} min="0" step="1" value=${creditUsd}
               onChange=${(e) => setCreditUsd(e.target.value)} placeholder="25"
               className="tabular-nums" style=${{ paddingLeft: '1.4rem', width: '100%' }} />
           </div>
@@ -6138,7 +6173,7 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <${Field} label="credit lifetime (days)" hint="after each claim; blank = never expires">
-            <${Input} type="number" min="0" step="1" value=${ttlDays}
+            <${NumberField} min="0" step="1" value=${ttlDays}
               onChange=${(e) => setTtlDays(e.target.value)} placeholder="7"
               className="tabular-nums" style=${{ width: '140px' }} />
           <//>
@@ -6155,7 +6190,7 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
             : 'typed into Billing → promo code; refusals stay uniform'}</span>
         </label>
         <${Field} label="max total redemptions">
-          <${Input} type="number" min="1" step="1" value=${maxRedemptions}
+          <${NumberField} min="1" step="1" value=${maxRedemptions}
             onChange=${(e) => setMaxRedemptions(e.target.value)} placeholder="500"
             className="tabular-nums" style=${{ width: '140px' }} />
         <//>
@@ -6395,7 +6430,7 @@ const ProfitabilityView = ({ token }) => {
   // segmented control — dashboard chrome (crisp white active segment).
   const seg = (opts, val, on) => html`
     <div class="inline-flex frame bg-black/40 overflow-hidden">
-      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
+      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-violet-600 text-white' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
     </div>`;
   const chart = (data.series && data.series.points || []).map((pt) => ({
     label: data.series.bucket === 'hour' ? new Date(pt.bucket).toISOString().slice(11, 16) + 'Z' : new Date(pt.bucket).toISOString().slice(5, 10),
@@ -7102,7 +7137,7 @@ const InferenceAdminView = ({ token }) => {
   const mColor = (m) => (m >= 30 ? 'text-emerald-400' : m >= 0 ? 'text-amber-400' : 'text-red-400');
   const seg = (opts, val, on) => html`
     <div class="inline-flex frame bg-black/40 overflow-hidden">
-      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
+      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-violet-600 text-white' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
     </div>`;
   if (loading && !data) return html`<div class="fade-in space-y-3"><${SkelChart} height=${220} /><${SkelStatRow} n=${6} cols=${6} /></div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;

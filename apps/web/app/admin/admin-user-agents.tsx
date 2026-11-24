@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState, type ComponentType, type FormEvent } from 'react';
-import { Copy, RefreshCw, Search } from 'lucide-react';
+import { CopySimple as Copy, ArrowClockwise as RefreshCw, MagnifyingGlass as Search } from '@phosphor-icons/react';
 
 interface UserAgentRow {
   fingerprint: string;

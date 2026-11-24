@@ -3,7 +3,7 @@
 // Text fields. <Field> owns the label, help text and error and wires them to the control by id
 // (aria-describedby, aria-invalid), so a control never needs to know which of them exist.
 
-import { ChevronDown } from 'lucide-react';
+import { CaretDown as ChevronDown } from '@phosphor-icons/react';
 import {
   cloneElement, isValidElement, useId,
   type InputHTMLAttributes, type ReactElement, type ReactNode, type Ref, type SelectHTMLAttributes, type TextareaHTMLAttributes,

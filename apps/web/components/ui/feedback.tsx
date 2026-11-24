@@ -3,6 +3,7 @@
 // Slider, progress, skeleton, alert, badge, status. Small, stateless pieces that report state.
 
 import { useId, type CSSProperties, type InputHTMLAttributes, type ReactNode } from 'react';
+import { CheckCircle, Info, Warning, WarningCircle, type Icon } from '@phosphor-icons/react';
 import { cx } from './cx';
 
 export type Tone = 'ok' | 'warn' | 'danger' | 'info' | 'neutral';
@@ -80,15 +81,51 @@ export function Skeleton({ width = '100%', height = 16, className, style }: { wi
   return <span className={cx('ui-skeleton', className)} aria-hidden style={{ width, height, ...style }} />;
 }
 
+/* ── alert ───────────────────────────────────────────────────────────────────
+ * The inline callout (the Kortix Callout, square): the variant is a 15% tone fill and a solid 16px glyph in the
+ * tone; the title and the body stay ink, because tone-coloured type on a tone fill reads ~2:1.
+ *   default → the violet accent · success → green · warning → orange · destructive → red
+ * Compose it: <Alert variant="warning" title="…">body</Alert>, plus `actions` on the right, or `media` to replace
+ * the glyph for a state the glyph cannot say (a spinner while loading). */
+
+export type AlertVariant = 'default' | 'success' | 'warning' | 'destructive';
+
+const ALERT_GLYPH: Record<AlertVariant, Icon> = {
+  default: Info,
+  success: CheckCircle,
+  warning: Warning,
+  destructive: WarningCircle,
+};
+
+/** The older tone names, still accepted: ok → success, warn → warning, danger → destructive, info → default. */
+const TONE_TO_VARIANT: Record<Exclude<Tone, 'neutral'>, AlertVariant> = {
+  ok: 'success', warn: 'warning', danger: 'destructive', info: 'default',
+};
+
 export function Alert({
-  tone = 'info', title, children, actions, className,
-}: { tone?: Exclude<Tone, 'neutral'>; title: ReactNode; children?: ReactNode; actions?: ReactNode; className?: string }) {
-  // danger interrupts (role=alert); the rest wait their turn (role=status)
+  variant, tone, title, children, actions, media, className,
+}: {
+  variant?: AlertVariant;
+  /** @deprecated use `variant`. */
+  tone?: Exclude<Tone, 'neutral'>;
+  title?: ReactNode;
+  children?: ReactNode;
+  /** Buttons on the right, centred on the alert. */
+  actions?: ReactNode;
+  /** Replaces the variant's glyph. */
+  media?: ReactNode;
+  className?: string;
+}) {
+  const v: AlertVariant = variant ?? (tone ? TONE_TO_VARIANT[tone] : 'default');
+  const Glyph = ALERT_GLYPH[v];
+  // destructive interrupts (role=alert); the rest wait their turn (role=status)
   return (
-    <div className={cx('ui-alert', className)} data-tone={tone} role={tone === 'danger' ? 'alert' : 'status'}>
-      <span className="ui-square" aria-hidden />
-      <div className="ui-alert-title">{title}</div>
-      {children && <div className="ui-alert-body">{children}</div>}
+    <div className={cx('ui-alert', className)} data-variant={v} role={v === 'destructive' ? 'alert' : 'status'}>
+      <span className="ui-alert-media">{media ?? <Glyph weight="fill" size={16} aria-hidden />}</span>
+      <div className="ui-alert-content">
+        {title && <div className="ui-alert-title">{title}</div>}
+        {children && <div className="ui-alert-body">{children}</div>}
+      </div>
       {actions && <div className="ui-alert-actions">{actions}</div>}
     </div>
   );

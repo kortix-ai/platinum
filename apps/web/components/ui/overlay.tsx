@@ -8,7 +8,7 @@ import * as D from '@radix-ui/react-dialog';
 import * as P from '@radix-ui/react-popover';
 import * as T from '@radix-ui/react-tabs';
 import * as TT from '@radix-ui/react-tooltip';
-import { X } from 'lucide-react';
+import { X } from '@phosphor-icons/react';
 import type { ComponentProps, ReactNode } from 'react';
 import { Button } from './button';
 import { cx } from './cx';

@@ -14,7 +14,7 @@
 // Typed JSX like admin-card-links.tsx.
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { ChevronRight, RefreshCw } from 'lucide-react';
+import { CaretRight as ChevronRight, ArrowClockwise as RefreshCw } from '@phosphor-icons/react';
 import { InlineError } from '@/components/inline-error';
 
 type ApiFetch = (path: string, token: string, opts?: RequestInit) => Promise<Response>;

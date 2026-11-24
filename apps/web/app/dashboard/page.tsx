@@ -36,12 +36,24 @@ import { ReferralsTab } from './ReferralsTab';
 import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volumes   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import LaunchPane from './_launch/launch-pane';
-import { Button as UiButton } from '@/components/ui/button';
+import { Button as UiButton, Loader as UiLoader } from '@/components/ui/button';
 import { GoogleIcon } from '@/components/icons/google';
 import { Field as UiField, Input as UiInput, InputGroup as UiInputGroup } from '@/components/ui/field';
-import { Eye, EyeOff } from 'lucide-react';
+import {
+  ArrowClockwise, ArrowLeft, ArrowsClockwise, ArrowsLeftRight, BookBookmark, BookOpen, Buildings, Camera, ChartBar, Check, ClockCounterClockwise, CopySimple as Copy, Cpu, CreditCard, Cube, Database, DownloadSimple, Eye, EyeSlash, Flag, Folder, Gauge, Gear, Gift, GitBranch, GitFork, GithubLogo, Globe, HardDrives, Key, Lightning, List, Lock, MagnifyingGlass, Monitor, Moon, Network, Pause, PencilSimple, Play, Pulse, Receipt, Rocket, Ruler, Scroll, SignOut, SquaresFour, Stack, Sun, Terminal, Timer, Trash, UploadSimple, UserCircle, Users, Wallet, WebhooksLogo, X,
+  EyeSlash as EyeOff,
+} from '@phosphor-icons/react';
 import '@/components/ui/ui.css';
 import './login.css';
+import './shell.css';
+import { Rail, TopBar, CommandMenu, useCommandShortcut, useRailExpanded } from './shell';
+import { AccountTab } from './AccountTab';
+import { DataTable } from '@/components/data-table';
+import { AddIcon } from '@/components/add-icon';
+import { Alert as UiAlert } from '@/components/ui/feedback';
+import { NumberField } from '@/components/ui/number-input';
+// Local-only dev tools: importing it patches fetch in `next dev` on localhost (devtools.tsx). Inert in production.
+import { DevTools, useDevToolsNonce } from './devtools';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
 const h = React.createElement as any;
@@ -270,19 +282,59 @@ function TablePager({ page, pages, total, size, setSize, setPage, noun = 'item',
 }
 
 // ── reusable bits ──────────────────────────────────────────────────
-const SearchIcon = () => h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
-  h('circle', { cx: 11, cy: 11, r: 7 }),
-  h('path', { d: 'm21 21-4.3-4.3' }),
-);
-function SearchInput({ value, onChange, placeholder, className = '', onKeyDown, disabled = false }) {
+const SearchIcon = () => h(MagnifyingGlass, { size: 15, 'aria-hidden': true });
+// A page's search field: icon, input, then on the right either a "/" hint (press / anywhere on the page to land
+// here) or, once there is text, a button that clears it. Escape clears the text, then leaves the field.
+// `slash: false` for a field that is not the page's own search (a filter inside a panel or a log).
+function SearchInput({ value, onChange, placeholder, className = '', onKeyDown, disabled = false, slash = true }) {
+  const ref = useRef(null);
+  const hasText = value != null && String(value).length > 0;
   return h('div', { className: `search-wrap ${className}` + (disabled ? ' opacity-45' : '') },
     h(SearchIcon),
     h('input', {
-      value, onChange: e => onChange(e.target.value), placeholder, className: 'input',
-      onKeyDown, disabled,
+      ref, value, placeholder, className: 'input', disabled, type: 'text', spellCheck: false, autoComplete: 'off',
+      'aria-label': placeholder ? placeholder.replace(/…$/, '') : 'Search',
+      'data-page-search': slash ? '' : undefined,
+      'aria-keyshortcuts': slash ? '/' : undefined,
+      onChange: e => onChange(e.target.value),
+      onKeyDown: (e) => {
+        if (e.key === 'Escape') {
+          if (hasText) { e.preventDefault(); e.stopPropagation(); onChange(''); return; }
+          e.currentTarget.blur();
+        }
+        onKeyDown?.(e);
+      },
       ...(disabled ? { style: { cursor: 'not-allowed' } } : {}),
     }),
+    hasText && !disabled
+      ? h('button', {
+          type: 'button', className: 'search-clear', 'aria-label': 'Clear search',
+          // Keep focus in the field: the click clears and the caret stays.
+          onMouseDown: (e) => e.preventDefault(),
+          onClick: () => { onChange(''); ref.current?.focus(); },
+        }, h(X, { size: 14, strokeWidth: 1.75, 'aria-hidden': true }))
+      : slash && !disabled ? h('kbd', { className: 'search-kbd', 'aria-hidden': true }, '/') : null,
   );
+}
+
+// "/" anywhere on a dashboard page focuses that page's search field (the first visible one marked
+// data-page-search). Not while typing in another field or while a dialog is open.
+function useSlashToSearch() {
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
+      const t = e.target;
+      if (t?.closest?.('input, textarea, select, [contenteditable="true"], [role="dialog"], [role="alertdialog"]')) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) return;
+      const field = [...document.querySelectorAll('input[data-page-search]')].find(el => el.offsetParent !== null && !el.disabled);
+      if (!field) return;
+      e.preventDefault();
+      field.focus();
+      field.select();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
 }
 function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
   // Document-level Escape — the previous onKeyDown on the div needed focus
@@ -420,6 +472,9 @@ function Callout({ tone = 'info', title, children }) {
 }
 
 // Small status/label pill. tone: 'neutral' | 'red' | 'amber' | 'green' | 'blue'.
+// How a runtime reads in a badge: acronyms stay capitals (the badge's sentence-case rule would print "Vm").
+const RUNTIME_LABEL = { vm: 'VM', microvm: 'microVM', cell: 'Cell', gpu: 'GPU' };
+
 function Badge({ tone = 'neutral', children, title }) {
   const T = {
     neutral: 'text-zinc-400 border-zinc-700',
@@ -428,7 +483,8 @@ function Badge({ tone = 'neutral', children, title }) {
     green:   'text-emerald-300 border-emerald-900',
     blue:    'text-blue-300 border-blue-900',
   }[tone] || '';
-  return h('span', { title, className: `inline-flex items-center px-1.5 py-0.5 text-[10px] tracking-wide border ${T}` }, children);
+  // The shared status pill (.badge, shell.css): same size, weight and tint as every other badge; the tone sets its colour.
+  return h('span', { title, className: `badge ${T}` }, children);
 }
 
 async function copyToClipboard(text) {
@@ -507,7 +563,7 @@ function ConfirmHost() {
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-ghost', disabled: busy, onClick: () => close(false) }, opts.cancelLabel || 'Cancel'),
       h('button', {
-        className: danger ? 'btn-danger' : 'btn-primary',
+        className: danger ? 'btn-danger-solid' : 'btn-primary',
         disabled: !wordOk || !inputOk || busy,
         onClick: onConfirm,
       }, h(BusyLabel, { busy: busy, idle: opts.confirmLabel || (danger ? 'Delete' : 'Confirm'), working: '…' })),
@@ -556,7 +612,7 @@ function ConfirmHost() {
         className: 'input',
       }),
     ),
-    h(InlineError, { msg: actionErr, busy, className: 'mt-4 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 whitespace-pre-line' }),
+    h(InlineError, { msg: actionErr, busy, alert: true, className: 'mt-4 whitespace-pre-line' }),
   );
 }
 
@@ -622,6 +678,8 @@ function InferenceOff() {
 }
 
 const INFERENCE_402 = 'Add credits to use Inference.';
+// ⌘ on Apple platforms, Ctrl elsewhere (read at render; the playground only renders client-side after data loads).
+const isMacPlatform = () => typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent);
 
 function Inference({ api, authedAt }) {
   const apiUrl = publicApiUrl();
@@ -684,136 +742,160 @@ console.log(r.choices[0].message.content);`;
   -H "Authorization: Bearer $PT_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"${id}","messages":[{"role":"user","content":"Hello"}]}'`;
-  const tab = (k, label) => h('button', {
-    key: k, onClick: () => setExample(k),
-    className: 'px-2 py-0.5 text-[11px] uppercase tracking-wider transition ' +
-      (example === k ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-500 hover:text-zinc-300'),
-  }, label);
   const createKey = () => {
     try { sessionStorage.setItem(KEY_PRESET, 'inference'); } catch {}
     window.location.hash = 'apikeys';
   };
   const modelSelect = models && models.length > 0 && h(PlatinumSelect, {
-    value: id, onChange: e => setSelected(e.target.value), className: 'input', style: { width: 'auto' }, 'aria-label': 'Model',
+    value: id, onChange: e => setSelected(e.target.value), className: 'input', style: { width: 'auto', minWidth: 200 }, 'aria-label': 'Model',
   }, models.map(m => h('option', { key: m.id, value: m.id }, m.name || m.id)));
 
-  const periodBtn = (hrs, label) => h('button', {
-    key: hrs, onClick: () => setPeriod(hrs),
-    className: 'px-2 py-0.5 text-[11px] uppercase tracking-wider transition ' +
-      (period === hrs ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-500 hover:text-zinc-300'),
-  }, label);
   const n = (v) => usage ? v.toLocaleString() : null;
-  return h('div', { className: 'max-w-5xl space-y-6' },
-    // Usage at a glance
-    h('div', null,
-      h('div', { className: 'flex items-center justify-between gap-3 mb-2 flex-wrap' },
-        h('div', { className: 'flex items-center gap-3' },
-          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Usage'),
-          account && h('div', { className: 'text-[12px] text-zinc-400' },
-            'Credit balance ',
-            h('span', { className: Number(account.balance_usd) <= 0 ? 'text-red-300' : 'text-zinc-200' }, '$' + Number(account.balance_usd || 0).toFixed(2)),
-            ' · ', h('a', { href: '#billing', className: 'underline hover:text-zinc-200' }, 'Add credits'))),
-        h('div', { className: 'flex items-center gap-1 border-b border-zinc-900' },
-          periodBtn(24, '24h'), periodBtn(24 * 7, '7d'), periodBtn(24 * 30, '30d'))),
-      h('div', { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 frame' },
+  const balance = account ? Number(account.balance_usd || 0) : null;
+  // A section header: a 15 px title and one muted line, the controls on the right (same shape as Billing's cards).
+  const section = (title, desc, right) => h('div', { className: 'flex flex-wrap items-end justify-between gap-3 mb-3' },
+    h('div', { className: 'min-w-0' },
+      h('h2', { className: 'dx-card-title' }, title),
+      desc && h('p', { className: 'dx-card-desc' }, desc)),
+    right);
+
+  return h('div', { className: 'space-y-10' },
+    // ── Usage ──
+    h('section', { 'aria-labelledby': 'inf-usage' },
+      h('div', { className: 'flex flex-wrap items-end justify-between gap-3 mb-3' },
+        h('div', { className: 'min-w-0' },
+          h('h2', { id: 'inf-usage', className: 'dx-card-title' }, 'Usage'),
+          h('p', { className: 'dx-card-desc' },
+            balance == null ? 'Requests, tokens and cost for this organization.'
+              : h(React.Fragment, null, 'Credit balance ',
+                  h('span', { className: 'tabular-nums ' + (balance <= 0 ? 'text-red-400' : 'text-zinc-200') }, '$' + balance.toFixed(2)),
+                  ' · ', h('a', { href: '#billing', className: 'underline underline-offset-4 hover:text-zinc-200' }, 'Add credits')))),
+        h(Segmented, {
+          value: String(period), onChange: (k) => setPeriod(Number(k)), ariaLabel: 'Usage period',
+          options: [{ key: '24', label: '24 hours' }, { key: String(24 * 7), label: '7 days' }, { key: String(24 * 30), label: '30 days' }],
+        })),
+      h('div', { className: 'dx-kpis dx-kpis-5' },
         h(BillingStat, { label: 'Requests', value: n(t.requests) }),
         h(BillingStat, { label: 'Input tokens', value: n(t.input_tokens) }),
         h(BillingStat, { label: 'Cached tokens', value: n(t.cached_input_tokens) }),
         h(BillingStat, { label: 'Output tokens', value: n(t.output_tokens) }),
-        h(BillingStat, { label: 'Cost', value: usage ? fmtCost(t.cost_usd) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' })),
+        h(BillingStat, { label: 'Cost', value: usage ? fmtCost(t.cost_usd) : null })),
       h(InferenceUsageChart, { usage }),
-      usage?.models?.length > 0 && h('div', { className: 'frame mt-2 overflow-x-auto' },
-        h('table', { className: 'data-table w-full text-[12px]' },
-          h('thead', null, h('tr', null,
-            h('th', null, 'Model'), h('th', { className: 'text-right' }, 'Requests'), h('th', { className: 'text-right hidden sm:table-cell' }, 'Input'),
-            h('th', { className: 'text-right hidden sm:table-cell' }, 'Cached'), h('th', { className: 'text-right' }, 'Output'), h('th', { className: 'text-right' }, 'Cost'))),
-          h('tbody', null, usage.models.map(u => h('tr', { key: u.model },
-            h('td', { className: 'text-zinc-200' }, nameOf(u.model)),
-            h('td', { className: 'text-right tabular-nums' }, u.requests.toLocaleString()),
-            h('td', { className: 'text-right tabular-nums hidden sm:table-cell' }, u.input_tokens.toLocaleString()),
-            h('td', { className: 'text-right tabular-nums hidden sm:table-cell' }, u.cached_input_tokens.toLocaleString()),
-            h('td', { className: 'text-right tabular-nums' }, u.output_tokens.toLocaleString()),
-            h('td', { className: 'text-right tabular-nums text-zinc-200' }, fmtCost(u.cost_usd)))))))),
-    // Models
-    h('div', null,
-      h('div', { className: 'flex items-baseline justify-between gap-3 mb-2 flex-wrap' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Models'),
-        h('div', { className: 'text-[11px] text-zinc-500' }, 'Zero data retention on every request · one price at all hours, per 1M tokens')),
-      models == null
-        ? h('div', { className: 'frame divide-y divide-zinc-900' }, [0, 1].map(i => h('div', { key: i, className: 'px-4 py-4 fade-in' }, SkelLine(i ? 180 : 240))))
-        : models.length === 0
-          ? h('div', { className: 'frame p-4 text-[13px] text-zinc-500' }, 'No models are available right now.')
-          : h('div', { className: 'frame divide-y divide-zinc-900' }, models.map(m => h(InferenceModelRow, { key: m.id, m })))),
-    // Quickstart
-    h('div', { className: 'frame p-4' },
-      h('div', { className: 'flex items-center justify-between gap-3 mb-3 flex-wrap' },
-        h('div', { className: 'flex items-center gap-3 flex-wrap' },
-          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Quickstart'),
-          modelSelect),
-        h('div', { className: 'flex items-center gap-1 border-b border-zinc-900' },
-          tab('py', 'python'), tab('ts', 'typescript'), tab('curl', 'curl'))),
+      usage?.models?.length > 0 && h(DataTable, {
+        className: 'mt-3',
+        head: [
+          h('th', { key: 'm' }, 'model'), h('th', { key: 'r', className: 'text-right' }, 'requests'),
+          h('th', { key: 'i', className: 'text-right hidden sm:table-cell' }, 'input'),
+          h('th', { key: 'c', className: 'text-right hidden sm:table-cell' }, 'cached'),
+          h('th', { key: 'o', className: 'text-right' }, 'output'), h('th', { key: 'u', className: 'text-right' }, 'cost'),
+        ],
+      }, usage.models.map(u => h('tr', { key: u.model },
+        h('td', { className: 'text-zinc-200' }, nameOf(u.model)),
+        h('td', { className: 'text-right tabular-nums' }, u.requests.toLocaleString()),
+        h('td', { className: 'text-right tabular-nums hidden sm:table-cell' }, u.input_tokens.toLocaleString()),
+        h('td', { className: 'text-right tabular-nums hidden sm:table-cell' }, u.cached_input_tokens.toLocaleString()),
+        h('td', { className: 'text-right tabular-nums' }, u.output_tokens.toLocaleString()),
+        h('td', { className: 'text-right tabular-nums text-zinc-200' }, fmtCost(u.cost_usd)))))),
+
+    // ── Models ──
+    h('section', { 'aria-labelledby': 'inf-models' },
+      h('div', { className: 'mb-3' },
+        h('h2', { id: 'inf-models', className: 'dx-card-title' }, 'Models'),
+        h('p', { className: 'dx-card-desc' }, 'Prices per 1M tokens, the same at all hours. Zero data retention on every request.')),
+      h(DataTable, {
+        head: [
+          h('th', { key: 'm' }, 'model'),
+          h('th', { key: 'cx', className: 'text-right' }, 'context'),
+          h('th', { key: 'mo', className: 'text-right hidden md:table-cell' }, 'max output'),
+          h('th', { key: 'pi', className: 'text-right' }, 'input'),
+          h('th', { key: 'pc', className: 'text-right hidden sm:table-cell' }, 'cached'),
+          h('th', { key: 'po', className: 'text-right' }, 'output'),
+          h('th', { key: 'cap', className: 'hidden lg:table-cell' }, 'capabilities'),
+        ],
+      },
+        models == null
+          ? SkelRows([{ w: 180 }, { w: 40, num: true }, { w: 40, num: true, cls: 'hidden md:table-cell' }, { w: 44, num: true }, { w: 44, num: true, cls: 'hidden sm:table-cell' }, { w: 44, num: true }, { type: 'badge', cls: 'hidden lg:table-cell' }], 2)
+          : models.length === 0
+            ? h('tr', null, h('td', { colSpan: 7, className: 'py-8 text-center text-zinc-500' }, 'No models are available right now.'))
+            : models.map(m => h(InferenceModelRow, { key: m.id, m })))),
+
+    // ── Quickstart ──
+    h('section', { 'aria-labelledby': 'inf-quick', className: 'dx-bcard' },
+      h('div', { className: 'dx-bcard-head' },
+        h('div', { className: 'min-w-0 mr-auto' },
+          h('h2', { id: 'inf-quick', className: 'dx-card-title' }, 'Quickstart'),
+          h('p', { className: 'dx-card-desc' }, 'OpenAI-compatible: point any OpenAI SDK at this base URL with a key that has the ',
+            h('code', null, 'inference'), ' scope.')),
+        h('div', { className: 'flex flex-wrap items-center gap-2' },
+          modelSelect,
+          h(Segmented, {
+            value: example, onChange: setExample, ariaLabel: 'Code language', tall: true,
+            options: [{ key: 'py', label: 'Python' }, { key: 'ts', label: 'TypeScript' }, { key: 'curl', label: 'cURL' }],
+          }))),
       h(CodeBlock, { code: example === 'py' ? py : example === 'ts' ? ts : curl, lang: example === 'py' ? 'python' : example === 'ts' ? 'ts' : 'bash' }),
-      h('div', { className: 'flex items-center justify-between gap-3 mt-3 flex-wrap' },
-        h('div', { className: 'text-[11px] text-zinc-500' },
-          'OpenAI-compatible: any OpenAI SDK works with this base URL. Needs a key with the ',
-          h('code', { className: 'text-zinc-400' }, 'inference'), ' scope.'),
-        h('button', { className: 'btn-ghost text-[12px]', onClick: createKey }, 'Create an inference key'))),
-    // Playground
+      h('div', { className: 'flex justify-end mt-4' },
+        h('button', { type: 'button', className: 'btn-secondary', onClick: createKey }, h(AddIcon), 'Create an inference key'))),
+
+    // ── Playground ──
     // Metering is written just after the response ends: refetch a moment later.
     models && models.length > 0 && h(InferencePlayground, { models, model: id, onModel: setSelected, onRan: () => setTimeout(() => setUsageTick(t => t + 1), 1500) }),
   );
 }
 
-// Requests per bucket (hour for 24h, day otherwise) as bars; hover shows the
-// bucket's requests, tokens and cost. Plain divs: the dashboard has no chart lib.
+// Requests per bucket (hour for 24h, day otherwise) as bars; hover shows the bucket's requests, tokens and cost.
+// Plain divs: the dashboard has no chart lib. The bars are one image to assistive tech, named with the totals.
 function InferenceUsageChart({ usage }) {
   const series = usage?.series || [];
-  if (!usage) return h('div', { className: 'frame mt-2 h-28 fade-in' });
+  if (!usage) return h('div', { className: 'frame mt-3 h-36 fade-in' });
   const max = Math.max(1, ...series.map(d => d.requests));
+  const total = series.reduce((a, d) => a + d.requests, 0);
   const label = (iso) => usage.bucket === 'hour'
     ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     : new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' });
-  return h('div', { className: 'frame mt-2 px-4 pt-3 pb-2' },
-    h('div', { className: 'flex items-end gap-px h-24', role: 'img', 'aria-label': `Requests per ${usage.bucket}` },
+  return h('div', { className: 'frame mt-3 px-5 pt-4 pb-3' },
+    h('div', { className: 'flex items-center justify-between mb-3' },
+      h('span', { className: 'text-[12px] text-zinc-500' }, `Requests per ${usage.bucket}`),
+      h('span', { className: 'text-[12px] text-zinc-500 tabular-nums' }, total ? `${total.toLocaleString()} total · peak ${max.toLocaleString()}` : 'No requests in this period')),
+    h('div', {
+      className: 'flex items-end gap-[3px] h-28', role: 'img',
+      'aria-label': total ? `Requests per ${usage.bucket}: ${total.toLocaleString()} in total, peak ${max.toLocaleString()}.` : 'No requests in this period.',
+    },
       series.map(d => h('div', {
         key: d.start, className: 'flex-1 min-w-0 h-full flex items-end group relative',
         title: `${label(d.start)} · ${d.requests} req · ${(d.input_tokens + d.cached_input_tokens + d.output_tokens).toLocaleString()} tok · ${fmtCost(d.cost_usd)}`,
       }, h('div', {
-        className: (d.requests ? 'bg-brand-500/70 group-hover:bg-brand-400' : 'bg-zinc-800') + ' w-full',
+        className: 'w-full transition-colors ' + (d.requests ? 'bg-brand-500/70 group-hover:bg-brand-400' : 'bg-zinc-800'),
         style: { height: d.requests ? `${Math.max(4, (d.requests / max) * 100)}%` : '2px' },
       })))),
-    h('div', { className: 'flex justify-between text-[10px] text-zinc-600 mt-1.5 tabular-nums' },
+    h('div', { className: 'flex justify-between text-[11px] text-zinc-500 mt-2 tabular-nums', 'aria-hidden': true },
       h('span', null, series[0] ? label(series[0].start) : ''),
-      h('span', null, `requests per ${usage.bucket} · max ${max.toLocaleString()}`),
       h('span', null, series.length ? label(series[series.length - 1].start) : '')));
 }
 
+// One model, one table row (the list-page DataTable): name and id with copy, then the numbers right-aligned so
+// they line up row to row, then the capabilities as badges.
 function InferenceModelRow({ m }) {
   const p = m.pricing || {};
   const efforts = m.reasoning_efforts || [];
   const vision = (m.modalities?.input || []).includes('image');
-  const chip = (text, title) => h('span', { title, className: 'text-[10px] uppercase tracking-wider text-zinc-400 border border-zinc-800 px-1.5 py-0.5' }, text);
-  // Label above value, fixed columns: the five numbers line up row to row.
-  const cell = (label, value) => h('div', { className: 'min-w-0' },
-    h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 whitespace-nowrap' }, label),
-    h('div', { className: 'text-[13px] text-zinc-200 tabular-nums mt-0.5' }, value));
-  return h('div', { className: 'px-4 py-3.5 grid gap-3 lg:grid-cols-[minmax(0,15rem)_1fr_auto] lg:items-center' },
-    h('div', { className: 'min-w-0' },
-      h('div', { className: 'text-[14px] text-zinc-100 truncate' }, m.name || m.id),
+  const cap = (text, title) => h('span', { title, className: 'badge text-zinc-400' }, text);
+  return h('tr', null,
+    h('td', null,
+      h('div', { className: 'text-zinc-100' }, m.name || m.id),
       h('div', { className: 'flex items-center gap-1.5 min-w-0' },
-        h('code', { className: 'text-[11px] text-zinc-500 truncate' }, m.id),
+        h('code', { className: 'text-[12px] text-zinc-500 truncate' }, m.id),
         h(CopyButton, { value: m.id, label: 'copy' }))),
-    h('div', { className: 'grid grid-cols-3 sm:grid-cols-5 gap-x-4 gap-y-2' },
-      cell('Context', fmtTokens(m.context_length || 0)),
-      cell('Max out', fmtTokens(m.max_output_tokens || 0)),
-      cell('Input', fmtPrice(p.input || 0)),
-      cell('Cached', fmtPrice(p.cached_input || 0)),
-      cell('Output', fmtPrice(p.output || 0))),
-    h('div', { className: 'flex flex-wrap items-center gap-1.5 lg:justify-end' },
-      m.zdr && chip('ZDR', 'Zero data retention: prompts and outputs are never stored or used for training'),
-      chip('Tools'),
-      vision && chip('Vision'),
-      efforts.length > 0 && chip('Reasoning', 'reasoning_effort: ' + efforts.join(', '))),
+    h('td', { className: 'text-right tabular-nums' }, fmtTokens(m.context_length || 0)),
+    h('td', { className: 'text-right tabular-nums hidden md:table-cell' }, fmtTokens(m.max_output_tokens || 0)),
+    h('td', { className: 'text-right tabular-nums text-zinc-200' }, fmtPrice(p.input || 0)),
+    h('td', { className: 'text-right tabular-nums hidden sm:table-cell' }, fmtPrice(p.cached_input || 0)),
+    h('td', { className: 'text-right tabular-nums text-zinc-200' }, fmtPrice(p.output || 0)),
+    h('td', { className: 'hidden lg:table-cell' },
+      h('div', { className: 'flex flex-wrap gap-1.5' },
+        m.zdr && cap('ZDR', 'Zero data retention: prompts and outputs are never stored or used for training'),
+        cap('Tools'),
+        vision && cap('Vision'),
+        efforts.length > 0 && cap('Reasoning', 'reasoning_effort: ' + efforts.join(', ')))),
   );
 }
 
@@ -869,31 +951,36 @@ function InferencePlayground({ models, model, onModel, onRan }) {
     } finally { setBusy(false); ctl.current = null; onRan?.(); }
   };
   const u = stats?.usage;
-  return h('div', { className: 'frame p-4' },
-    h('div', { className: 'flex items-center justify-between gap-3 mb-3 flex-wrap' },
-      h('div', { className: 'flex items-center gap-3 flex-wrap' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Playground'),
-        h(PlatinumSelect, { value: model, onChange: e => onModel(e.target.value), className: 'input', style: { width: 'auto' }, 'aria-label': 'Playground model' },
-          models.map(m => h('option', { key: m.id, value: m.id }, m.name || m.id)))),
-      h('div', { className: 'text-[11px] text-zinc-500' }, 'Billed to this organization at the model price.')),
+  const sendKeys = isMacPlatform() ? '⌘ Enter' : 'Ctrl Enter';
+  return h('section', { 'aria-labelledby': 'inf-play', className: 'dx-bcard' },
+    h('div', { className: 'dx-bcard-head' },
+      h('div', { className: 'min-w-0 mr-auto' },
+        h('h2', { id: 'inf-play', className: 'dx-card-title' }, 'Playground'),
+        h('p', { className: 'dx-card-desc' }, 'Try a model here. Billed to this organization at the model price.')),
+      h(PlatinumSelect, { value: model, onChange: e => onModel(e.target.value), className: 'input', style: { width: 'auto', minWidth: 200 }, 'aria-label': 'Playground model' },
+        models.map(m => h('option', { key: m.id, value: m.id }, m.name || m.id)))),
+    h('label', { htmlFor: 'inf-prompt', className: 'label' }, 'Prompt'),
     h('textarea', {
-      value: prompt, onChange: e => setPrompt(e.target.value), rows: 3, 'aria-label': 'Prompt',
+      id: 'inf-prompt', value: prompt, onChange: e => setPrompt(e.target.value), rows: 3,
+      'aria-describedby': 'inf-prompt-hint',
       onKeyDown: e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) run(); },
-      className: 'input', style: { resize: 'vertical' },
+      className: 'input', style: { resize: 'vertical', height: 'auto', lineHeight: '20px', paddingTop: 8, paddingBottom: 8 },
     }),
-    h('div', { className: 'flex items-center justify-between gap-3 mt-2 flex-wrap' },
-      h('div', { className: 'text-[11px] text-zinc-600' }, '⌘/Ctrl + Enter to send'),
+    h('div', { className: 'flex items-center justify-between gap-3 mt-3 flex-wrap' },
+      h('span', { id: 'inf-prompt-hint', className: 'text-[12px] text-zinc-500' }, sendKeys + ' to send'),
       busy
-        ? h('button', { className: 'btn-ghost text-[12px]', onClick: () => ctl.current?.abort() }, 'Stop')
-        : h('button', { className: 'btn-primary', disabled: !prompt.trim(), onClick: run }, 'Send')),
-    h(InlineError, { msg: err, busy, className: 'mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' },
+        ? h('button', { type: 'button', className: 'btn-secondary', onClick: () => ctl.current?.abort() }, 'Stop')
+        : h('button', { type: 'button', className: 'btn-primary', disabled: !prompt.trim(), onClick: run }, 'Send')),
+    h(InlineError, { msg: err, busy, alert: true, className: 'mt-3' },
       err === INFERENCE_402 && h('a', { href: '#billing', className: 'ml-2 underline' }, 'Add credits')),
-    reasoning && h('details', { className: 'mt-3' },
-      h('summary', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 cursor-pointer' }, 'Reasoning'),
+    reasoning && h('details', { className: 'mt-4' },
+      h('summary', { className: 'text-[12px] text-zinc-500 cursor-pointer' }, 'Reasoning'),
       h('pre', { className: 'mt-2 text-[12px] text-zinc-500 whitespace-pre-wrap' }, reasoning)),
-    (out || busy) && h('pre', { className: 'mt-3 frame bg-black text-[13px] text-zinc-200 px-3 py-2 whitespace-pre-wrap min-h-[3rem]', 'aria-live': 'polite' },
-      out || h('span', { className: 'text-zinc-600' }, busy ? 'Thinking…' : '')),
-    u && h('div', { className: 'mt-2 text-[11px] text-zinc-500 tabular-nums' },
+    (out || busy) && h('div', { className: 'mt-4' },
+      h('div', { className: 'label' }, 'Response'),
+      h('pre', { className: 'frame text-[13px] leading-5 text-zinc-200 px-3 py-2.5 whitespace-pre-wrap min-h-[3rem] font-sans', 'aria-live': 'polite', 'aria-busy': busy || undefined },
+        out || h('span', { className: 'text-zinc-500' }, busy ? 'Thinking…' : ''))),
+    u && h('div', { className: 'mt-2 text-[12px] text-zinc-500 tabular-nums' },
       `${u.prompt_tokens?.toLocaleString?.() ?? 0} in · ${u.completion_tokens?.toLocaleString?.() ?? 0} out`,
       stats.ttft != null ? ` · first token ${(stats.ttft / 1000).toFixed(1)} s` : '',
       ` · ${(stats.total / 1000).toFixed(1)} s`,
@@ -974,295 +1061,68 @@ print(sbx["id"], sbx["state"])`;
   );
 }
 
-// ── action icons — vendored Lucide SVG paths (MIT, https://lucide.dev) ─
-// Inline so we don't bundle a runtime icon lib; same stroke weight + 24×24
-// viewBox as the lucide-react components, just rendered through our `h()`.
-const _icoSvg = (paths) => h('svg', {
-  viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
-  strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round',
-  width: 16, height: 16, 'aria-hidden': 'true',
-}, ...paths);
+// ── icons ─────────────────────────────────────────────────────────────
+// Phosphor (@phosphor-icons/react), the site's one icon set. Each entry is a function so call sites read `Ico.box()`;
+// 16px unless a size is passed (`Ico.github(15)`). The rail and other places also size them with CSS.
+const _ph = (C) => (size = 16) => h(C, { size, 'aria-hidden': true });
 const Ico = {
-  // ── runners (Lucide: layout-dashboard, flag, list, activity, cpu, book-marked, database, scroll-text, arrow-right-left, timer) ──
-  overview: () => _icoSvg([
-    h('rect', { width: 7, height: 9, x: 3, y: 3, rx: 1 }), h('rect', { width: 7, height: 5, x: 14, y: 3, rx: 1 }),
-    h('rect', { width: 7, height: 9, x: 14, y: 12, rx: 1 }), h('rect', { width: 7, height: 5, x: 3, y: 16, rx: 1 }),
-  ]),
-  flag: () => _icoSvg([h('path', { d: 'M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z' }), h('path', { d: 'M4 22v-7' })]),
-  rows: () => _icoSvg([h('path', { d: 'M3 12h.01M3 18h.01M3 6h.01M8 12h13M8 18h13M8 6h13' })]),
-  activity: () => _icoSvg([h('path', { d: 'M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2' })]),
-  cpu: () => _icoSvg([
-    h('rect', { width: 16, height: 16, x: 4, y: 4, rx: 2 }), h('rect', { width: 6, height: 6, x: 9, y: 9, rx: 1 }),
-    h('path', { d: 'M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2' }),
-  ]),
-  repo: () => _icoSvg([h('path', { d: 'M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20' }), h('path', { d: 'M8 11V2h5v9l-2.5-1.5z' })]),
-  database: () => _icoSvg([h('ellipse', { cx: 12, cy: 5, rx: 9, ry: 3 }), h('path', { d: 'M3 5v14a9 3 0 0 0 18 0V5' }), h('path', { d: 'M3 12a9 3 0 0 0 18 0' })]),
-  logs: () => _icoSvg([h('path', { d: 'M15 12h-5M15 8h-5M19 17V5a2 2 0 0 0-2-2H4' }), h('path', { d: 'M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3' })]),
-  migrate: () => _icoSvg([h('path', { d: 'm16 3 4 4-4 4M20 7H4M8 21l-4-4 4-4M4 17h16' })]),
-  receipt: () => _icoSvg([
-    h('path', { d: 'M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z' }),
-    h('path', { d: 'M16 8h-6a2 2 0 1 0 0 4h4a2 2 0 1 1 0 4H8M12 17.5v-11' }),
-  ]),
-  timer: () => _icoSvg([h('path', { d: 'M10 2h4M12 14l3-3' }), h('circle', { cx: 12, cy: 14, r: 8 })]),
-  // Lucide chart-column, ruler, server: Runners' Analytics, Rightsize and Runners.
-  chart: () => _icoSvg([h('path', { d: 'M3 3v16a2 2 0 0 0 2 2h16M18 17V9M13 17V5M8 17v-3' })]),
-  ruler: () => _icoSvg([
-    h('path', { d: 'M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.41 2.41 0 0 1 0-3.4l2.6-2.6a2.41 2.41 0 0 1 3.4 0Z' }),
-    h('path', { d: 'm14.5 12.5 2-2M11.5 9.5l2-2M8.5 6.5l2-2M17.5 15.5l2-2' }),
-  ]),
-  server: () => _icoSvg([
-    h('rect', { width: 20, height: 8, x: 2, y: 2, rx: 2 }), h('rect', { width: 20, height: 8, x: 2, y: 14, rx: 2 }),
-    h('path', { d: 'M6 6h.01M6 18h.01' }),
-  ]),
-  back: () => _icoSvg([h('path', { d: 'm12 19-7-7 7-7M19 12H5' })]),
-  check: () => _icoSvg([h('path', { d: 'M20 6 9 17l-5-5' })]),
-  // The GitHub mark itself (a brand logo, filled, not a Lucide stroke).
-  github: (size = 16) => h('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'currentColor', 'aria-hidden': 'true' },
-    h('path', { d: 'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z' })),
-  // worker — a bolt: something that runs on demand, not a thing you store
-  worker: () => _icoSvg([
-    h('rect', { width: 18, height: 18, x: 3, y: 3, rx: 3 }),
-    h('path', { d: 'M13 6.5 9.5 12.5H12l-1 5 3.5-6H12l1-5z' }),
-  ]),
-  // network-port (Lucide "Network") — three-pin chip, intuitive for "expose ports"
-  ports: () => _icoSvg([
-    h('rect', { width: 6, height: 6, x: 16, y: 16, rx: 1 }),
-    h('rect', { width: 6, height: 6, x: 2,  y: 16, rx: 1 }),
-    h('rect', { width: 6, height: 6, x: 9,  y: 2,  rx: 1 }),
-    h('path', { d: 'M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3' }),
-    h('path', { d: 'M12 12V8' }),
-  ]),
-  // terminal cursor (Lucide "Terminal")
-  shell: () => _icoSvg([
-    h('polyline', { points: '4 17 10 11 4 5' }),
-    h('line',     { x1: 12, x2: 20, y1: 19, y2: 19 }),
-  ]),
-  // pause / play (Lucide "Pause" + "Play")
-  pause: () => _icoSvg([
-    h('rect', { x: 14, y: 4, width: 4, height: 16, rx: 1 }),
-    h('rect', { x: 6,  y: 4, width: 4, height: 16, rx: 1 }),
-  ]),
-  resume: () => _icoSvg([
-    h('polygon', { points: '6 3 20 12 6 21 6 3' }),
-  ]),
-  // git-fork
-  fork: () => _icoSvg([
-    h('circle', { cx: 12, cy: 18, r: 3 }),
-    h('circle', { cx: 6,  cy: 6,  r: 3 }),
-    h('circle', { cx: 18, cy: 6,  r: 3 }),
-    h('path',   { d: 'M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9' }),
-    h('path',   { d: 'M12 12v3' }),
-  ]),
-  // pencil / edit
-  edit: () => _icoSvg([
-    h('path', { d: 'M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z' }),
-    h('path', { d: 'm15 5 4 4' }),
-  ]),
-  // trash-2
-  trash: () => _icoSvg([
-    h('path', { d: 'M3 6h18' }),
-    h('path', { d: 'M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6' }),
-    h('path', { d: 'M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2' }),
-    h('line', { x1: 10, x2: 10, y1: 11, y2: 17 }),
-    h('line', { x1: 14, x2: 14, y1: 11, y2: 17 }),
-  ]),
-  // refresh-cw
-  refresh: () => _icoSvg([
-    h('path', { d: 'M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8' }),
-    h('path', { d: 'M21 3v5h-5' }),
-    h('path', { d: 'M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16' }),
-    h('path', { d: 'M8 16H3v5' }),
-  ]),
-  // rotate-cw wrapped around a keyhole — secret rotation, not a generic reload.
-  // The ring is Lucide "RotateCw" verbatim; the keyhole inside is ours, and it
-  // echoes the closed padlock this tab is filed under so the row action reads
-  // as "turn the key over", never "refresh the table".
-  rotate: () => _icoSvg([
-    h('path',   { d: 'M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8' }),
-    h('path',   { d: 'M21 3v5h-5' }),
-    h('circle', { cx: 12, cy: 10.6, r: 1.6 }),
-    h('path',   { d: 'M12 12.2v2.6' }),
-  ]),
-  // copy
-  copy: () => _icoSvg([
-    h('rect', { width: 14, height: 14, x: 8, y: 8, rx: 2, ry: 2 }),
-    h('path', { d: 'M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2' }),
-  ]),
-  // x (close)
-  close: () => _icoSvg([
-    h('path', { d: 'M18 6 6 18' }),
-    h('path', { d: 'm6 6 12 12' }),
-  ]),
-  // logout (Lucide "LogOut")
-  logout: () => _icoSvg([
-    h('path',     { d: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4' }),
-    h('polyline', { points: '16 17 21 12 16 7' }),
-    h('line',     { x1: 21, x2: 9, y1: 12, y2: 12 }),
-  ]),
-  // gift (Lucide "Gift") — Referrals, in the account footer
-  gift: () => _icoSvg([
-    h('rect', { x: 3, y: 8, width: 18, height: 4, rx: 1 }),
-    h('path', { d: 'M12 8v13' }),
-    h('path', { d: 'M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7' }),
-    h('path', { d: 'M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5' }),
-  ]),
-  // book-open (Lucide "BookOpen") — Docs link
-  book: () => _icoSvg([
-    h('path', { d: 'M12 7v14' }),
-    h('path', { d: 'M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z' }),
-  ]),
-  // settings cog (Lucide "Settings")
-  cog: () => _icoSvg([
-    h('path',   { d: 'M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z' }),
-    h('circle', { cx: 12, cy: 12, r: 3 }),
-  ]),
-  // camera (Lucide "Camera") — used for the snapshots action button
-  camera: () => _icoSvg([
-    h('path',   { d: 'M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z' }),
-    h('circle', { cx: 12, cy: 13, r: 3 }),
-  ]),
-  // database (Lucide "Database") — Volumes tab
-  disk: () => _icoSvg([
-    h('ellipse', { cx: 12, cy: 5, rx: 9, ry: 3 }),
-    h('path',    { d: 'M3 5v14a9 3 0 0 0 18 0V5' }),
-    h('path',    { d: 'M3 12a9 3 0 0 0 18 0' }),
-  ]),
-  // globe (Lucide "Globe") — Browsers
-  globe: () => _icoSvg([
-    h('circle', { cx: 12, cy: 12, r: 10 }),
-    h('path',   { d: 'M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20' }),
-    h('path',   { d: 'M2 12h20' }),
-  ]),
-  // history (Lucide "History") — Webhook deliveries
-  history: () => _icoSvg([
-    h('path',     { d: 'M3 12a9 9 0 1 0 9-9 9.74 9.74 0 0 0-6.74 2.74L3 8' }),
-    h('path',     { d: 'M3 3v5h5' }),
-    h('path',     { d: 'M12 7v5l4 2' }),
-  ]),
-  // folder (Lucide "Folder") — guest file browser
-  files: () => _icoSvg([
-    h('path', { d: 'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z' }),
-  ]),
-  upload: () => _icoSvg([
-    h('path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }),
-    h('polyline', { points: '17 8 12 3 7 8' }),
-    h('line', { x1: 12, x2: 12, y1: 3, y2: 15 }),
-  ]),
-  download: () => _icoSvg([
-    h('path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }),
-    h('polyline', { points: '7 10 12 15 17 10' }),
-    h('line', { x1: 12, x2: 12, y1: 15, y2: 3 }),
-  ]),
-  // eye (Lucide "Eye") — reveal password
-  eye: () => _icoSvg([
-    h('path',   { d: 'M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0' }),
-    h('circle', { cx: 12, cy: 12, r: 3 }),
-  ]),
-  // eye-off (Lucide "EyeOff") — hide password
-  eyeOff: () => _icoSvg([
-    h('path', { d: 'M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49' }),
-    h('path', { d: 'M14.084 14.158a3 3 0 0 1-4.242-4.242' }),
-    h('path', { d: 'M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143' }),
-    h('path', { d: 'm2 2 20 20' }),
-  ]),
-  // ── sidebar nav icons (Lucide, same vendored style) ──────────────────
-  // box (Lucide "Box") — Compute units
-  box: () => _icoSvg([
-    h('path', { d: 'M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z' }),
-    h('path', { d: 'm3.3 7 8.7 5 8.7-5' }),
-    h('path', { d: 'M12 22V12' }),
-  ]),
-  // rocket (Lucide "Rocket") — Apps (EXPERIMENTAL, flag-gated)
-  rocket: () => _icoSvg([
-    h('path', { d: 'M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z' }),
-    h('path', { d: 'm12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z' }),
-    h('path', { d: 'M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0' }),
-    h('path', { d: 'M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5' }),
-  ]),
-  // layers (Lucide "Layers") — Templates
-  layers: () => _icoSvg([
-    h('path', { d: 'M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z' }),
-    h('path', { d: 'M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12' }),
-    h('path', { d: 'M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17' }),
-  ]),
-  // git-branch (Lucide "GitBranch") — deploy-from-repo source
-  git: () => _icoSvg([
-    h('line', { x1: '6', x2: '6', y1: '3', y2: '15' }),
-    h('circle', { cx: '18', cy: '6', r: '3' }),
-    h('circle', { cx: '6', cy: '18', r: '3' }),
-    h('path', { d: 'M18 9a9 9 0 0 1-9 9' }),
-  ]),
-  // key-round (Lucide "KeyRound") — API Keys
-  key: () => _icoSvg([
-    h('path',   { d: 'M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z' }),
-    h('circle', { cx: 16.5, cy: 7.5, r: 0.5, fill: 'currentColor' }),
-  ]),
-  // lock (Lucide "Lock") — Secrets. Deliberately a CLOSED padlock and not the
-  // open "unlock" glyph: the value behind it is never returned to anyone.
-  lock: () => _icoSvg([
-    h('rect',  { width: 18, height: 11, x: 3, y: 11, rx: 2, ry: 2 }),
-    h('path',  { d: 'M7 11V7a5 5 0 0 1 10 0v4' }),
-  ]),
-  // webhook (Lucide "Webhook") — Webhooks
-  webhook: () => _icoSvg([
-    h('path', { d: 'M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2' }),
-    h('path', { d: 'm6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06' }),
-    h('path', { d: 'm12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8' }),
-  ]),
-  // building-2 (Lucide "Building2") — Organization
-  building: () => _icoSvg([
-    h('path', { d: 'M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z' }),
-    h('path', { d: 'M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2' }),
-    h('path', { d: 'M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2' }),
-    h('path', { d: 'M10 6h4' }),
-    h('path', { d: 'M10 10h4' }),
-    h('path', { d: 'M10 14h4' }),
-    h('path', { d: 'M10 18h4' }),
-  ]),
-  // users (Lucide "Users") — Members
-  users: () => _icoSvg([
-    h('path',   { d: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2' }),
-    h('circle', { cx: 9, cy: 7, r: 4 }),
-    h('path',   { d: 'M22 21v-2a4 4 0 0 0-3-3.87' }),
-    h('path',   { d: 'M16 3.13a4 4 0 0 1 0 7.75' }),
-  ]),
-  // credit-card (Lucide "CreditCard") — Billing
-  card: () => _icoSvg([
-    h('rect', { width: 20, height: 14, x: 2, y: 5, rx: 2 }),
-    h('line', { x1: 2, x2: 22, y1: 10, y2: 10 }),
-  ]),
-  // wallet (Lucide "Wallet") — the credit balance
-  wallet: () => _icoSvg([
-    h('path', { d: 'M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1' }),
-    h('path', { d: 'M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4' }),
-  ]),
-  // gauge (Lucide "Gauge") — Limits
-  gauge: () => _icoSvg([
-    h('path', { d: 'm12 14 4-4' }),
-    h('path', { d: 'M3.34 19a10 10 0 1 1 17.32 0' }),
-  ]),
-  // circle-user (Lucide "CircleUser") — Account
-  user: () => _icoSvg([
-    h('circle', { cx: 12, cy: 12, r: 10 }),
-    h('circle', { cx: 12, cy: 10, r: 3 }),
-    h('path',   { d: 'M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662' }),
-  ]),
-  // scroll-text (Lucide "ScrollText") — Audit log
-  scroll: () => _icoSvg([
-    h('path', { d: 'M15 12h-5' }),
-    h('path', { d: 'M15 8h-5' }),
-    h('path', { d: 'M19 17V5a2 2 0 0 0-2-2H4' }),
-    h('path', { d: 'M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3' }),
-  ]),
-  // cpu (Lucide "Cpu") — Inference
-  inference: () => _icoSvg([
-    h('rect', { width: 16, height: 16, x: 4, y: 4, rx: 2 }),
-    h('rect', { width: 6, height: 6, x: 9, y: 9, rx: 1 }),
-    h('path', { d: 'M15 2v2' }), h('path', { d: 'M15 20v2' }),
-    h('path', { d: 'M2 15h2' }), h('path', { d: 'M2 9h2' }),
-    h('path', { d: 'M20 15h2' }), h('path', { d: 'M20 9h2' }),
-    h('path', { d: 'M9 2v2' }), h('path', { d: 'M9 20v2' }),
-  ]),
+  overview: _ph(SquaresFour),   // Runners: overview
+  flag: _ph(Flag),
+  rows: _ph(List),
+  activity: _ph(Pulse),
+  cpu: _ph(Cpu),
+  repo: _ph(BookBookmark),
+  database: _ph(Database),
+  logs: _ph(Scroll),
+  migrate: _ph(ArrowsLeftRight),
+  receipt: _ph(Receipt),
+  timer: _ph(Timer),
+  chart: _ph(ChartBar),   // Runners: analytics
+  ruler: _ph(Ruler),   // Runners: rightsize
+  server: _ph(HardDrives),   // Runners: runners
+  back: _ph(ArrowLeft),
+  check: _ph(Check),
+  worker: _ph(Lightning),   // a bolt: something that runs on demand
+  ports: _ph(Network),   // expose ports
+  shell: _ph(Terminal),
+  pause: _ph(Pause),
+  resume: _ph(Play),
+  fork: _ph(GitFork),
+  edit: _ph(PencilSimple),
+  trash: _ph(Trash),
+  refresh: _ph(ArrowClockwise),
+  rotate: _ph(ArrowsClockwise),   // secret rotation, not a table refresh
+  copy: _ph(Copy),
+  close: _ph(X),
+  logout: _ph(SignOut),
+  gift: _ph(Gift),   // Referrals
+  book: _ph(BookOpen),   // Docs
+  cog: _ph(Gear),
+  camera: _ph(Camera),   // snapshots
+  disk: _ph(Database),   // Volumes
+  globe: _ph(Globe),   // Browsers
+  history: _ph(ClockCounterClockwise),   // webhook deliveries
+  files: _ph(Folder),   // guest file browser
+  upload: _ph(UploadSimple),
+  download: _ph(DownloadSimple),
+  eye: _ph(Eye),   // reveal password
+  eyeOff: _ph(EyeSlash),   // hide password
+  box: _ph(Cube),   // Sandboxes
+  rocket: _ph(Rocket),   // Apps
+  layers: _ph(Stack),   // Templates
+  git: _ph(GitBranch),   // deploy from a repo
+  key: _ph(Key),   // API keys
+  lock: _ph(Lock),   // Secrets: a closed padlock
+  webhook: _ph(WebhooksLogo),   // Webhooks
+  building: _ph(Buildings),   // Organization
+  users: _ph(Users),   // Members
+  card: _ph(CreditCard),   // Billing
+  wallet: _ph(Wallet),   // credit balance
+  gauge: _ph(Gauge),   // Limits
+  user: _ph(UserCircle),   // Account
+  scroll: _ph(Scroll),   // Audit log
+  inference: _ph(Cpu),   // Inference
+  github: _ph(GithubLogo),   // the GitHub mark
 };
 
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
@@ -1279,10 +1139,16 @@ function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
 // Every fill/stroke reads an --ea-* custom property declared on the .ea
 // wrapper in globals.css, so one set of SVGs carries both the dark palette
 // and the designer's light variant under .pt-light.
-const _eaStyle = (fill, stroke, w) => ({
-  ...(fill ? { fill: `var(${fill})` } : { fill: 'none' }),
-  ...(stroke ? { stroke: `var(${stroke})`, strokeWidth: w ?? 1 } : {}),
-});
+
+// True cubes: the vertical edge equals the 13 x 7 tile's slanted edge, sqrt(13^2 + 7^2) = 14.8, as on the landing
+// (feature-art.tsx). At 13 every piece read subtly squashed.
+const EA_Z = 14.8;
+// Centre of a cube's top face, and the accent dot that sits on it (one per piece).
+const eaTop = (x, y, l, z = EA_Z) => [(x - y) * 13, (x + y) * 7 - l * z - z + 7];
+const eaDot = (x, y, l, z = EA_Z, rx = 3.4) => {
+  const [cx, cy] = eaTop(x, y, l, z);
+  return h('ellipse', { key: 'dot', cx, cy, rx, ry: rx * 0.55, style: { fill: 'var(--ea-accent)' } });
+};
 
 // Voxel renderer — isometric unit cubes in two passes: a fat-stroked
 // silhouette underlay (only its outer edge survives) below shaded faces with
@@ -1290,10 +1156,13 @@ const _eaStyle = (fill, stroke, w) => ({
 // `extra` is painted last, in the same viewBox, for marks engraved onto a
 // finished face (see the padlock's keyhole). `z` is the cube height; a thinner
 // cell makes a slab (see the billing card).
-function eaVoxelSvg(cells, maxH, extra, z = 13) {
+function eaVoxelSvg(cells, maxH, extra, z = EA_Z, reach = 0) {
   const w = 13, vh2 = 7;
   const sorted = cells.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l || 0) - (b.l || 0));
   let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+  // A face another cube covers is never painted: drawing it anyway left its anti-aliased edge (and the rim under
+  // it) showing as a faint grid seam across big flat faces, clearest in the light ramp.
+  const has = new Set(cells.map((c) => `${c.x},${c.y},${c.l || 0}`));
   const faces = sorted.map((c) => {
     const l = c.l || 0;
     const cx = (c.x - c.y) * w, cy = (c.x + c.y) * vh2 - l * z;
@@ -1301,6 +1170,7 @@ function eaVoxelSvg(cells, maxH, extra, z = 13) {
     minY = Math.min(minY, cy - z); maxY = Math.max(maxY, cy + 2 * vh2);
     return {
       p: c.p,
+      hl: has.has(`${c.x},${c.y + 1},${l}`), hr: has.has(`${c.x + 1},${c.y},${l}`), ht: has.has(`${c.x},${c.y},${l + 1}`),
       top:   `${cx},${cy - z} ${cx + w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx - w},${cy + vh2 - z}`,
       left:  `${cx - w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx},${cy + 2 * vh2} ${cx - w},${cy + vh2}`,
       right: `${cx + w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx},${cy + 2 * vh2} ${cx + w},${cy + vh2}`,
@@ -1310,15 +1180,18 @@ function eaVoxelSvg(cells, maxH, extra, z = 13) {
   // silhouette per cube those spikes read as a jagged, dotted outline.
   const face = (points, v, sw) => h('polygon', { points, style: { fill: `var(${v})`, stroke: `var(${v})`, strokeWidth: sw, strokeLinejoin: 'round' } });
   const under = faces.map((f, i) => h('g', { key: 'u' + i },
-    face(f.left,  f.p ? '--ea-vox-rim-p' : '--ea-vox-rim', 1.5),
-    face(f.right, f.p ? '--ea-vox-rim-p' : '--ea-vox-rim', 1.5),
-    face(f.top,   f.p ? '--ea-vox-rim-p' : '--ea-vox-rim', 1.5),
+    // 2.4 against the faces' 1.5, so a thin rim survives outside the silhouette.
+    face(f.left,  f.p ? '--ea-vox-rim-p' : '--ea-vox-rim', 2.4),
+    face(f.right, f.p ? '--ea-vox-rim-p' : '--ea-vox-rim', 2.4),
+    face(f.top,   f.p ? '--ea-vox-rim-p' : '--ea-vox-rim', 2.4),
   ));
   const over = faces.map((f, i) => h('g', { key: 'o' + i },
-    face(f.left,  f.p ? '--ea-vox-l-p' : '--ea-vox-l', 1),
-    face(f.right, f.p ? '--ea-vox-r-p' : '--ea-vox-r', 1),
-    face(f.top,   f.p ? '--ea-vox-t-p' : '--ea-vox-t', 1),
+    !f.hl && face(f.left,  f.p ? '--ea-vox-l-p' : '--ea-vox-l', 1.5),
+    !f.hr && face(f.right, f.p ? '--ea-vox-r-p' : '--ea-vox-r', 1.5),
+    !f.ht && face(f.top,   f.p ? '--ea-vox-t-p' : '--ea-vox-t', 1.5),
   ));
+  // `reach` grows the box upward for marks drawn above the cubes (the radar's arcs), so they are not clipped.
+  minY -= reach;
   const pad = 6;
   const vw = maxX - minX + 2 * pad, vh = maxY - minY + 2 * pad;
   const s = Math.min(0.72, (maxH || 118) / vh, 210 / vw);
@@ -1347,12 +1220,16 @@ const WALLET_TONES = {
 };
 
 const EaArt = {
-  // sandboxes — isometric cube, purple right face
-  cube: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
-    h('polygon', { points: '70,6 106,25 70,44 34,25',   style: _eaStyle('--ea-top', '--ea-line') }),
-    h('polygon', { points: '34,25 70,44 70,84 34,65',   style: _eaStyle('--ea-left', '--ea-line') }),
-    h('polygon', { points: '106,25 106,65 70,84 70,44', style: _eaStyle('--ea-p-face', '--ea-p-line') }),
-  ),
+  // sandboxes — a 4 x 4 x 4 voxel block (one sandbox, built from unit cubes), its front-top cube inlaid a tonal
+  // step brighter with the accent dot on it. Shipped as a shell: an interior cube never shows a face.
+  cube: () => {
+    const cells = [];
+    for (let x = 0; x < 4; x++) for (let y = 0; y < 4; y++) for (let l = 0; l < 4; l++) {
+      if (x < 3 && y < 3 && l < 3) continue;
+      cells.push({ x, y, l, p: x === 3 && y === 3 && l === 3 ? 1 : 0 });
+    }
+    return eaVoxelSvg(cells, 118, [eaDot(3, 3, 3)]);
+  },
   // api keys — the voxel key
   key: () => {
     const cells = [];
@@ -1362,21 +1239,32 @@ const EaArt = {
     cells.push({ x: 9, y: 3 }, { x: 11, y: 3 }, { x: 11, y: 4 }, { x: 14, y: 3, p: 1 }, { x: 14, y: 4, p: 1 });
     return eaVoxelSvg(cells, 118);
   },
-  // webhooks — signal arcs radiating from a hub
-  radar: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
-    h('circle', { cx: 70, cy: 44, r: 10, style: _eaStyle('--ea-top', '--ea-line', 1.5) }),
-    h('circle', { cx: 70, cy: 44, r: 3, style: _eaStyle('--ea-accent') }),
-    h('path', { d: 'M70 24 A20 20 0 0 1 90 44',  strokeLinecap: 'round', style: _eaStyle(null, '--ea-line', 1.5) }),
-    h('path', { d: 'M70 12 A32 32 0 0 1 102 44', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
-    h('path', { d: 'M70 64 A20 20 0 0 1 50 44',  strokeLinecap: 'round', style: _eaStyle(null, '--ea-line', 1.5) }),
-    h('path', { d: 'M70 76 A32 32 0 0 1 38 44',  strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
-  ),
-  // templates — three stacked layers, the top edged purple
-  layers: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
-    h('polygon', { points: '70,50 106,66 70,82 34,66', style: _eaStyle('--ea-left', '--ea-line') }),
-    h('polygon', { points: '70,30 106,46 70,62 34,46', style: _eaStyle('--ea-mid', '--ea-line') }),
-    h('polygon', { points: '70,10 106,26 70,42 34,26', style: _eaStyle('--ea-top', '--ea-p-line') }),
-  ),
+  // webhooks — a broadcast mast: a 3 x 3 base, a mast three cubes tall with its top a tonal step brighter and the
+  // accent dot on it, and two pairs of signal arcs either side, the inner pair brighter.
+  radar: () => {
+    const cells = [];
+    for (let x = 0; x < 3; x++) for (let y = 0; y < 3; y++) cells.push({ x, y, l: 0 });
+    for (let l = 1; l <= 3; l++) cells.push({ x: 1, y: 1, l, p: l === 3 ? 1 : 0 });
+    const [cx, cy] = eaTop(1, 1, 3);
+    const arc = (r, v, k, side) => {
+      const a0 = side > 0 ? -0.6 : Math.PI + 0.6, a1 = side > 0 ? 0.6 : Math.PI - 0.6;
+      const at = (a) => [cx + r * Math.cos(a), cy + 2 + r * Math.sin(a)];
+      const [x0, y0] = at(a0), [x1, y1] = at(a1);
+      return h('path', { key: k, d: `M${x0} ${y0} A${r} ${r} 0 0 ${side > 0 ? 1 : 0} ${x1} ${y1}`, style: { fill: 'none', stroke: `var(${v})`, strokeWidth: 2.2 } });
+    };
+    return eaVoxelSvg(cells, 118, [
+      arc(20, '--ea-vox-edge-p', 'r1', 1), arc(32, '--ea-vox-edge', 'r2', 1),
+      arc(20, '--ea-vox-edge-p', 'l1', -1), arc(32, '--ea-vox-edge', 'l2', -1),
+      eaDot(1, 1, 3),
+    ], EA_Z, 5);   // the outer arcs' stroke tops out ~4 units above the mast
+  },
+  // templates — three 4 x 4 slabs stacked with air between them (an image's layers), the top one a tonal step
+  // brighter with the accent dot on its front corner.
+  layers: () => {
+    const cells = [];
+    [0, 3, 6].forEach((l, i) => { for (let x = 0; x < 4; x++) for (let y = 0; y < 4; y++) cells.push({ x, y, l, p: i === 2 ? 1 : 0 }); });
+    return eaVoxelSvg(cells, 104, [eaDot(3, 3, 6, 5, 2.8)], 5);
+  },
   // billing — a voxel card in the key and padlock's family: an 8 x 5 slab of
   // half-height cells with the chip inlaid one tonal step brighter, its
   // contacts, a masked number and the accent dot engraved on the top face.
@@ -1402,18 +1290,21 @@ const EaArt = {
     );
     return eaVoxelSvg(cells, 118, [face], 6);
   },
-  // browsers — a globe in the cube's line style: the sphere, its equator and
-  // two parallels, one meridian, and a second meridian edged purple with the
-  // accent dot where it crosses the equator.
-  browser: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
-    h('circle', { cx: 70, cy: 46, r: 38, style: _eaStyle('--ea-left', '--ea-line', 1.5) }),
-    h('path', { d: 'M38 26 Q70 37 102 26', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
-    h('path', { d: 'M32 46 Q70 59 108 46', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line', 1.5) }),
-    h('path', { d: 'M38 66 Q70 77 102 66', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
-    h('ellipse', { cx: 70, cy: 46, rx: 32, ry: 38, style: _eaStyle(null, '--ea-line-dim', 1.5) }),
-    h('ellipse', { cx: 70, cy: 46, rx: 15, ry: 38, style: _eaStyle(null, '--ea-p-line', 1.5) }),
-    h('circle', { cx: 85, cy: 51, r: 3, style: _eaStyle('--ea-accent') }),
-  ),
+  // browsers — a standing browser window, 7 x 5 cubes, the title row a tonal step brighter. The window's interface
+  // is engraved into its front (+y) face through one matrix, the padlock keyhole's technique: three traffic-light
+  // dots and the address bar on the title row, four content lines below, the accent dot at the bar's end.
+  browser: () => {
+    const cells = [];
+    for (let x = 0; x < 7; x++) for (let l = 0; l < 5; l++) cells.push({ x, y: 0, l, p: l === 4 ? 1 : 0 });
+    const ui = h('g', { key: 'ui', transform: `matrix(13 7 0 ${EA_Z} -13 ${7 - 5 * EA_Z})` },
+      h('g', { style: { fill: 'var(--ea-vox-edge-p)' } },
+        [0.4, 0.75, 1.1].map((u, i) => h('circle', { key: i, cx: u, cy: 0.5, r: 0.12 })),
+        h('rect', { x: 1.6, y: 0.38, width: 4.3, height: 0.24 })),
+      h('g', { style: { fill: 'var(--ea-vox-edge)' } },
+        [[1.6, 4.4], [2.3, 3.2], [3.0, 3.8], [3.7, 2.4]].map(([v, w], i) => h('rect', { key: i, x: 0.6, y: v, width: w, height: 0.16 }))),
+      h('circle', { cx: 6.3, cy: 0.5, r: 0.17, style: { fill: 'var(--ea-accent)' } }));
+    return eaVoxelSvg(cells, 104, [ui]);
+  },
   // invoices — a receipt slip from the card's half-height slab: line items,
   // a tear line, the total and the accent dot engraved on its top face.
   receipt: () => {
@@ -1436,8 +1327,8 @@ const EaArt = {
   meter: () => {
     const cells = [];
     [1, 3, 2, 4, 2].forEach((n, i) => { for (let l = 0; l < n; l++) cells.push({ x: i * 2, y: 0, l, p: i === 3 ? 1 : 0 }); });
-    // Top face centre of the cube at x = 6, l = 3: (78, 42 - 4 * 13 + 7).
-    const dot = h('ellipse', { key: 'dot', cx: 78, cy: -3, rx: 3.6, ry: 2, style: { fill: 'var(--ea-accent)' } });
+    // On the tallest bar's top face (x = 6, l = 3).
+    const dot = eaDot(6, 0, 3, EA_Z, 3.6);
     return eaVoxelSvg(cells, 118, [dot]);
   },
   // billing balance — a voxel wallet: two-cell-high body, the flap folded
@@ -1480,7 +1371,7 @@ const EaArt = {
     // legible against the face in both the dark and the light ramp.
     const u = 2.5, v = 2.3, r = 0.5;
     const keyhole = h('g', {
-      key: 'keyhole', transform: 'matrix(13 7 0 13 -39 -44)',
+      key: 'keyhole', transform: `matrix(13 7 0 ${EA_Z} -39 ${-(3 * EA_Z + 8.6)})`,
       style: { fill: 'var(--ea-vox-edge)' },
     },
       h('circle', { cx: u, cy: v, r }),
@@ -1495,8 +1386,10 @@ const EaArt = {
 // carries the design's stagger offsets so pieces never bob in sync.
 function EmptyState({ art, delay = 0, title, hint, action }) {
   const dl = delay ? { animationDelay: delay + 's' } : {};
-  return h('div', { className: 'ea flex flex-col items-center' },
-    h('div', { className: 'flex flex-col items-center' },
+  // Spacing lives in shell.css (.ea-empty): room above for the float, a clear gap under the ground shadow, so the
+  // piece reads as hovering, not crowded by the copy.
+  return h('div', { className: 'ea ea-empty flex flex-col items-center' },
+    h('div', { className: 'ea-empty-art flex flex-col items-center' },
       h('div', { className: 'ea-float', style: dl }, art),
       // Shadow tucked to the piece's base (negative margin eats the art SVG's
       // bottom whitespace) so the float reads as one grounded object, not a
@@ -1507,9 +1400,9 @@ function EmptyState({ art, delay = 0, title, hint, action }) {
           style: { fill: 'var(--ea-shadow)', opacity: 'var(--ea-shadow-hi)', transformOrigin: '70px 8px', ...dl },
         })),
     ),
-    h('div', { className: 'text-[14px] text-zinc-400 mt-3' }, title),
-    hint && h('div', { className: 'text-[12px] text-zinc-600 mt-1' }, hint),
-    action && h('div', { className: 'mt-5' }, action),
+    h('div', { className: 'ea-empty-title text-[14px] text-zinc-400' }, title),
+    hint && h('div', { className: 'ea-empty-hint text-[12px] text-zinc-600' }, hint),
+    action && h('div', { className: 'ea-empty-action' }, action),
   );
 }
 
@@ -2128,24 +2021,10 @@ function ForgotPassword({ email: initialEmail, onBack }) {
 }
 
 // ── sidebar ────────────────────────────────────────────────────────
-function Sidebar({ tab, onTab, onLogout, api, me, onSwitchOrg, onCreateOrg, theme, onSetTheme, mobileOpen, onMobileClose }) {
-  // Nav is grouped so the (now longer) list doesn't read as one crowded column.
-  // Each group is [HEADER, [[hashKey, label], …]]. Compute / Developers / Team /
-  // Billing / Account mirror how the sections relate conceptually.
-  // Cluster/fleet management lives on /_admin/ for operators — not here. End
-  // users (even admin ones) don't need to think about which host their sandbox
-  // lands on; that's the scheduler's job.
-  // Each item is [hashKey, label, iconKey] — iconKey resolves against `Ico`.
-  // Same predicate the AuditLog panel and the server's audit gate use.
+// The rail (shell.tsx). Same items and the same feature gates as before; the shell renders them as
+// an icon rail that opens over the page, with the organization switcher at its foot.
+function navGroups(me) {
   const canViewAudit = me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin';
-  // Org-creation allowance, straight from GET /v1/auth/me (`orgLimit`), which
-  // computes it with the same helper POST /v1/auth/orgs enforces with. Never
-  // recount `me.orgs` here: that list is every org the user BELONGS to, while
-  // the cap counts only the ones they OWN, so a member of several teams would be
-  // wrongly locked out. Absent field (older CP) → no cap, never block the button.
-  const orgCap = me?.orgLimit?.cap ?? null;
-  const orgOwned = me?.orgLimit?.owned ?? 0;
-  const orgCapReached = !!me?.orgLimit && !me.orgLimit.exempt && orgCap != null && orgOwned >= orgCap;
   const groups = [
     ['Compute', [
       ['sandboxes', 'Sandboxes', 'box'],
@@ -2193,230 +2072,34 @@ function Sidebar({ tab, onTab, onLogout, api, me, onSwitchOrg, onCreateOrg, them
       ['account', 'Account', 'user'],
     ]],
   ];
-  // Coming back out of Runners slides the main list in from the left.
-  const prevTab = React.useRef(tab);
-  const leftRunners = prevTab.current === 'runners' && tab !== 'runners';
-  useEffect(() => { prevTab.current = tab; }, [tab]);
-  const orgs = me?.orgs ?? [];
-  const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
-  const [orgMenuOpen, setOrgMenuOpen] = useState(false);
-  const [creatingOrg, setCreatingOrg] = useState(false);   // inline "+ Create organization" input in the dropdown
-  const [newOrgName, setNewOrgName] = useState('');
-  const submitCreateOrg = async () => {
-    const n = newOrgName.trim();
-    if (!n) return;
-    setCreatingOrg(false); setNewOrgName(''); setOrgMenuOpen(false);
-    await onCreateOrg?.(n);
-  };
-  // Click-outside to close — without this, the popover stays open until you
-  // click the toggle again, which is jarring after a switch.
-  const orgMenuRef = React.useRef(null);
-  useEffect(() => {
-    if (!orgMenuOpen) return;
-    const onClick = (e) => {
-      if (orgMenuRef.current && !orgMenuRef.current.contains(e.target)) setOrgMenuOpen(false);
-    };
-    const onKey = (e) => { if (e.key === 'Escape') setOrgMenuOpen(false); };
-    document.addEventListener('mousedown', onClick);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onClick);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [orgMenuOpen]);
-  // Mobile: the rail becomes an overlay drawer behind a hamburger (the
-  // desktop layout is untouched — md+ renders exactly the old static aside).
-  return h(React.Fragment, null,
-    h('div', {
-      className: 'fixed inset-0 z-40 bg-black/60 md:hidden transition-opacity duration-200 ' +
-        (mobileOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'),
-      onClick: onMobileClose,
-    }),
-    h('aside', {
-      // always mounted; on mobile it slides — snappy 200ms ease-out both ways
-      className:
-        'w-64 shrink-0 border-r border-zinc-900 h-screen overflow-hidden flex flex-col bg-zinc-950 ' +
-        'fixed inset-y-0 left-0 z-50 transition-transform duration-200 ease-out will-change-transform ' +
-        (mobileOpen ? 'translate-x-0 ' : '-translate-x-full ') +
-        'md:static md:z-auto md:translate-x-0 md:transition-none',
-    },
-    h('div', { className: 'px-4 h-14 flex items-center border-b border-zinc-900 flex-shrink-0 text-zinc-100' },
-      h(PtLogo),
-    ),
-    h('div', { className: 'p-4 border-b border-zinc-900 flex-shrink-0' },
-      me?.user && h('div', { className: 'flex items-center gap-2 mb-2' },
-        h(Avatar, { user: me.user, size: 32, className: 'frame' }),
-        h('div', { className: 'text-[12px] text-zinc-500 truncate min-w-0' },
-          h('div', { className: 'text-zinc-300 truncate' }, me.user.name || me.user.email),
-          me.user.name && h('div', { className: 'text-zinc-600 truncate text-[11px]' }, me.user.email),
-        ),
-      ),
-      // Org switcher — popover, no page reload. Click-outside / Escape close.
-      // Gated on the SESSION, not on activeOrg resolving inside orgs[]: the
-      // active org can legitimately be missing from that list (it was deleted
-      // out from under you by another owner — the list drops archived orgs, the
-      // session still points at one). Hiding the switcher there would take the
-      // only way out — switching org, and "+ Create organization" — with it.
-      me?.user && h('div', { className: 'relative', ref: orgMenuRef },
-        h('button', {
-          onClick: () => setOrgMenuOpen(v => !v),
-          className: 'w-full text-left frame frame-hover px-2 py-1.5 flex items-center justify-between text-[12px]',
-        },
-          h('span', { className: 'truncate' },
-            activeOrg
-              ? h('span', { className: 'text-zinc-200' }, activeOrg.name)
-              : h('span', { className: 'text-zinc-500' }, 'No organization'),
-          ),
-          h('span', { className: 'text-zinc-500 ml-2' }, orgMenuOpen ? '▾' : '▸'),
-        ),
-        orgMenuOpen && h('div', {
-          className: 'absolute z-10 left-0 right-0 mt-1 frame bg-zinc-950 py-1 text-[12px]',
-        },
-          orgs.map(o => h('button', {
-            key: o.id,
-            onClick: () => { setOrgMenuOpen(false); if (o.id !== me.activeOrgId) onSwitchOrg(o.id); },
-            className: 'w-full text-left px-3 py-1.5 flex items-center justify-between hover:bg-zinc-900',
-          },
-            h('span', { className: 'truncate' },
-              h('span', { className: 'text-zinc-200' }, o.name),
-              o.personal && h('span', { className: 'ml-2 text-[10px] text-zinc-600 uppercase' }, 'personal'),
-            ),
-            o.id === me.activeOrgId
-              ? h('span', { className: 'text-brand-500 ml-2' }, '●')
-              : h('span', { className: 'text-zinc-600 text-[10px] uppercase ml-2' }, o.role),
-          )),
-          // + Create organization — the ONLY way to make a new org (the settings
-          // page has no create/join; joining is via a shared invite link).
-          // Opens the standard Modal — never an inline input crammed into the
-          // popover (user-rejected).
-          // At the ceiling the button is disabled rather than hidden: a control
-          // that vanishes reads as a missing feature, while a disabled one that
-          // says why reads as a limit — and the limit is the thing we want
-          // understood. `title` carries the reason on hover; aria-disabled keeps
-          // it reachable by screen readers, which a bare `disabled` would mute.
-          h('div', { className: 'border-t border-zinc-900 mt-1 pt-1' },
-            h('button', {
-              onClick: (e) => {
-                e.stopPropagation();
-                if (orgCapReached) return;
-                setOrgMenuOpen(false); setCreatingOrg(true);
-              },
-              disabled: orgCapReached,
-              'aria-disabled': orgCapReached || undefined,
-              title: orgCapReached
-                ? `Organization limit reached (${orgCap}). Delete one to create another.`
-                : undefined,
-              className: 'w-full text-left px-3 py-1.5 flex items-center gap-2 '
-                + (orgCapReached
-                  ? 'text-zinc-600 cursor-not-allowed'
-                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100'),
-            },
-              h('span', { className: 'w-3 text-center text-[14px] leading-none' }, '+'),
-              h('span', null, 'Create organization'),
-              orgCapReached && h('span', { className: 'ml-auto text-[10px] tabular-nums text-zinc-700' }, `${orgOwned}/${orgCap}`),
-            ),
-            // The tooltip alone is not enough: it needs a hover, which is a
-            // no-op on touch. State the limit inline too, once, in one line.
-            orgCapReached && h('div', { className: 'px-3 pb-1 pt-0.5 text-[10.5px] text-zinc-600 leading-snug' },
-              `Limit of ${orgCap} reached. Delete one to create another.`),
-          ),
-        ),
-        // modal lives OUTSIDE the orgMenuOpen conditional — closing the
-        // popover must not unmount it
-        creatingOrg && h(Modal, {
-          title: 'Create organization',
-          subtitle: 'Sandboxes, templates, and billing are scoped per organization.',
-          onClose: () => { setCreatingOrg(false); setNewOrgName(''); },
-          footer: h(React.Fragment, null,
-            h('button', { className: 'btn-ghost', onClick: () => { setCreatingOrg(false); setNewOrgName(''); } }, 'Cancel'),
-            h('button', { className: 'btn-primary', disabled: !newOrgName.trim(), onClick: submitCreateOrg }, 'Create'),
-          ),
-        },
-          h('label', { className: 'text-[11px] uppercase tracking-wide text-zinc-500 block mb-1.5' }, 'Name'),
-          h('input', {
-            autoFocus: true, value: newOrgName,
-            onChange: (e) => setNewOrgName(e.target.value),
-            onKeyDown: (e) => { if (e.key === 'Enter') submitCreateOrg(); },
-            placeholder: 'Acme Inc.',
-            className: 'input w-full',
-          }),
-        ),
-      ),
-    ),
-    // Runners drills in: the rail swaps to Runners' own sections behind a back
-    // arrow, and the back arrow returns to this list.
-    tab === 'runners' && me?.features?.runnersEnabled
-      ? h('nav', { className: 'flex-1 min-h-0 overflow-y-auto py-2' }, h(RunnersNav, { api, Ico, onBack: () => onTab('sandboxes') }))
-      : h('nav', { className: 'flex-1 min-h-0 overflow-y-auto py-2' + (leftRunners ? ' rn-nav-return' : '') },
-      // Flat item list — no section headers. groups still carries the
-      // feature-flag conditionals (apps); we just render every item.
-      groups.flatMap(([, items]) => items).map(([k, label, icon]) =>
-        h('button', {
-          key: k,
-          onClick: () => onTab(k),
-          // Active accent is an INSET box-shadow, not a border — painted, not
-          // laid out, so the row never shifts a pixel between states.
-          style: tab === k ? { boxShadow: 'inset 2px 0 0 var(--color-brand-500)' } : undefined,
-          className:
-            'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 ' +
-            (tab === k
-              ? 'bg-brand-500/10 text-brand-400'
-              : 'text-zinc-400 hover:text-zinc-100'),
-        },
-          h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico[icon]?.()),
-          h('span', { className: 'truncate' }, label),
-        ),
-      ),
-    ),
-    // PTXP — the cloud-first dev surface (app/ptxp/app); a page, not a tab.
-    // Only for an org with PTXP (me.features.ptxpEnabled, flags.ptxp_enabled);
-    // for every other org it does not exist (the page answers 404).
-    me?.features?.ptxpEnabled && h('a', {
-      href: '/ptxp/app',
-      className: 'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 text-zinc-400 hover:text-zinc-100 flex-shrink-0',
-    },
-      h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico.shell?.()),
-      h('span', { className: 'truncate' }, 'PTXP'),
-    ),
-    // Docs — a nav-item-styled external link pinned below the scrollable
-    // list (it's a page link, not a tab, so it lives outside `groups`)
-    h('a', {
-      href: '/docs', target: '_blank', rel: 'noopener',
-      className: 'w-full text-left py-1.5 px-4 mb-2 text-[14px] flex items-center gap-2.5 text-zinc-400 hover:text-zinc-100 flex-shrink-0',
-    },
-      h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico.book?.()),
-      h('span', { className: 'truncate' }, 'Docs'),
-    ),
-    // Account footer — sign out + the light/dark toggle. This is logout's single
-    // home now (removed from the org dropdown); Account settings live in the
-    // Account nav item above.
-    h('div', { className: 'p-3 border-t border-zinc-900 flex-shrink-0' },
-      // Referrals — the user's own page (ReferralsTab.tsx), deliberately here in
-      // the account footer and not in the main nav: it is about the person, not
-      // the organization the nav is scoped to.
-      h('button', {
-        onClick: () => onTab('referrals'),
-        'aria-current': tab === 'referrals' ? 'page' : undefined,
-        className: 'w-full mb-2 flex items-center gap-2 text-[13px] transition-colors ' +
-          (tab === 'referrals' ? 'text-brand-400' : 'text-zinc-400 hover:text-zinc-100'),
-      },
-        h('span', { className: 'shrink-0', 'aria-hidden': 'true' }, Ico.gift?.()),
-        'Referrals',
-        h('span', { className: 'ml-auto text-[10px] uppercase tracking-wider text-zinc-600' }, 'earn'),
-      ),
-    h('div', { className: 'flex items-center justify-between gap-2' },
-      h('button', {
-        onClick: onLogout,
-        className: 'flex items-center gap-2 text-[13px] text-zinc-400 hover:text-red-400 transition-colors',
-      },
-        h('span', { className: 'shrink-0', 'aria-hidden': 'true' }, Ico.logout?.()),
-        'Sign out',
-      ),
-      h(ThemeToggle, { theme, onSet: onSetTheme }),
-    ),
-    ),
-    ),
-  );
+  return groups;
+}
+
+function Sidebar({ tab, onTab, api, me, onSwitchOrg, onCreateOrg, mobileOpen, onMobileClose, expanded, onToggle }) {
+  // Org-creation allowance, straight from GET /v1/auth/me (`orgLimit`), computed with the same helper
+  // POST /v1/auth/orgs enforces. Never recount `me.orgs`: it lists every org the user BELONGS to, the cap
+  // counts the ones they OWN. Absent field (older CP) → no cap, never block the button.
+  const orgCap = me?.orgLimit?.cap ?? null;
+  const orgOwned = me?.orgLimit?.owned ?? 0;
+  const orgCapReached = !!me?.orgLimit && !me.orgLimit.exempt && orgCap != null && orgOwned >= orgCap;
+  const items = navGroups(me).flatMap(([, items]) => items).map(([key, label, icon]) => ({ key, label, icon: Ico[icon]?.() }));
+  // Runners drills in: the rail swaps to Runners' own sections behind a back arrow and stays open.
+  const drilled = tab === 'runners' && me?.features?.runnersEnabled;
+  const footer = [
+    // PTXP: a page, not a tab, and only for an org with it (me.features.ptxpEnabled).
+    ...(me?.features?.ptxpEnabled ? [{ key: 'ptxp', label: 'PTXP', icon: Ico.shell?.(), href: '/ptxp/app' }] : []),
+    { key: 'docs', label: 'Docs', icon: Ico.book?.(), href: '/docs', external: true },
+    // Referrals: the person's own page (ReferralsTab.tsx), so it sits with the account rows at the foot of the rail,
+    // not in the organization's nav above.
+    { key: 'referrals', label: 'Referrals', icon: Ico.gift?.(), meta: 'Earn' },
+  ];
+  return h(Rail, {
+    items, tab, onTab, footer, mobileOpen, onMobileClose,
+    expanded, onToggle,
+    drill: drilled ? h(RunnersNav, { api, Ico, onBack: () => onTab('sandboxes') }) : undefined,
+    orgs: me?.orgs ?? [], activeOrgId: me?.activeOrgId, onSwitchOrg, onCreateOrg,
+    orgCap, orgOwned, orgCapReached,
+  });
 }
 
 // ── sandboxes tab ─────────────────────────────────────────────────
@@ -2453,7 +2136,7 @@ function Checkbox({ checked, indeterminate, onChange, label }) {
     indeterminate
       ? h('span', { className: 'w-2 h-0.5 bg-zinc-950' })
       : checked
-        ? h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 3.5, strokeLinecap: 'round', strokeLinejoin: 'round' }, h('path', { d: 'M20 6L9 17l-5-5' }))
+        ? h(Check, { size: 11, weight: 'bold', 'aria-hidden': true })
         : null,
   );
 }
@@ -2742,8 +2425,8 @@ function Sandboxes({ api, me, authedAt }) {
     // Clean toolbar — full-width search · state filter · new sandbox. The tab
     // description renders above this row (App shell), like the no-toolbar tabs.
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
-      h('div', { className: 'flex-1 min-w-[260px]' },
-        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search sandboxes…' }),
+      h('div', { className: 'w-full sm:w-[320px] sm:mr-auto' },
+        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search sandboxes…' }),
       ),
       h(PlatinumSelect, {
         value: stateFilter, onChange: e => setStateFilter(e.target.value),
@@ -2764,37 +2447,31 @@ function Sandboxes({ api, me, authedAt }) {
       ) : null,
       h('button', {
         onClick: () => setSpawnOpen(true), className: 'btn-primary whitespace-nowrap',
-      }, '+ New sandbox'),
+      }, h(AddIcon), 'New sandbox'),
     ),
     spawnModal,
 
     // Prominent banner for failed-start sandboxes. Used to be a tiny ghost
     // button in the corner that operators with 20 failed rows didn't notice;
     // now it's an amber strip across the top of the list.
-    failedCount > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 px-3 py-2 mb-3 flex items-center justify-between gap-3' },
-      h('span', { className: 'text-[12px] text-amber-300' },
-        h('strong', { className: 'font-medium' }, failedCount), ' sandbox',
-        failedCount === 1 ? ' ' : 'es ', 'failed to start.',
-        h('span', { className: 'text-amber-400 ml-2' }, 'Capacity is held until they\'re cleared.'),
-      ),
-      h('button', { onClick: sweepFailed, className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap' },
-        'Clear all ' + failedCount),
-    ),
+    failedCount > 0 && h(UiAlert, {
+      variant: 'warning', className: 'mb-3',
+      title: failedCount + ' sandbox' + (failedCount === 1 ? '' : 'es') + ' failed to start.',
+      actions: h(UiButton, { variant: 'secondary', size: 'sm', onClick: sweepFailed }, 'Clear all ' + failedCount),
+    }, 'Capacity is held until they\'re cleared.'),
 
     // Scheduled-maintenance notice — a host is being updated; these units will
     // restart at the deadline and resume automatically on another host.
-    maint.length > 0 && h('div', { className: 'frame border-sky-900/60 bg-sky-950/15 px-3 py-2 mb-3' },
-      h('span', { className: 'text-[12px] text-sky-300' },
-        h('strong', { className: 'font-medium' }, maint.length), ' sandbox',
-        maint.length === 1 ? ' is' : 'es are', ' scheduled to restart for host maintenance ',
-        h('strong', { className: 'font-medium' }, relRestart(soonestRestart)), '.',
-        h('span', { className: 'text-sky-400 ml-2' }, 'They resume automatically on another host — no action needed.'),
-        maint[0].reason ? h('span', { className: 'text-sky-400 ml-2 italic' }, '“' + maint[0].reason + '”') : null,
-      ),
+    maint.length > 0 && h(UiAlert, {
+      variant: 'default', className: 'mb-3',
+      title: maint.length + ' sandbox' + (maint.length === 1 ? ' is' : 'es are') + ' scheduled to restart for host maintenance ' + relRestart(soonestRestart) + '.',
+    },
+      'They resume automatically on another host. No action needed.',
+      maint[0].reason ? ' “' + maint[0].reason + '”' : null,
     ),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
-    !!data.unavailableRegions?.length && h('div', { role: 'status', className: 'frame border-amber-700 text-amber-400 text-[13px] px-3 py-2 mb-4' },
+    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
+    !!data.unavailableRegions?.length && h(UiAlert, { variant: 'warning', className: 'mb-4' },
       'Some regional sandboxes could not be loaded: ' + data.unavailableRegions.map(r => r.region).join(', ') + '. Showing responding regions.'),
 
     h('div', { className: 'frame overflow-x-auto' },
@@ -2827,8 +2504,9 @@ function Sandboxes({ api, me, authedAt }) {
                   data.total === 0
                     ? h(EmptyState, {
                         art: EaArt.cube(),
-                        title: 'No sandboxes yet.',
-                        hint: 'spawn one to get started',
+                        title: 'No sandboxes',
+                        hint: 'Isolated computers for your agents.',
+                        action: h('button', { className: 'btn-primary', onClick: () => setSpawnOpen(true) }, 'Create sandbox'),
                       })
                     : h('span', { className: 'text-zinc-500' }, 'no matches on this page'),
                 ))
@@ -2858,7 +2536,7 @@ function Sandboxes({ api, me, authedAt }) {
                     (s.runtime && s.runtime !== 'microvm') ? h('span', {
                       className: 'badge border-violet-800 text-violet-300 ml-1',
                       title: 'runtime: ' + s.runtime,
-                    }, s.runtime) : null,
+                    }, RUNTIME_LABEL[s.runtime] || s.runtime) : null,
                     // A cell's Worker: the folder it boots from (workers/<name>).
                     s.worker ? h('span', {
                       className: 'badge border-violet-900 text-violet-400 ml-1 font-mono',
@@ -2921,7 +2599,7 @@ function Sandboxes({ api, me, authedAt }) {
       return h(SelectionBar, { count: selCount, onClear: sel.clear },
         anyStopped && h('button', { className: 'btn-ghost text-[12px]', onClick: () => bulkAct('resume') }, 'Start'),
         anyRunning && h('button', { className: 'btn-ghost text-[12px]', onClick: () => bulkAct('pause') }, 'Stop'),
-        h('button', { className: 'btn-ghost text-[12px] text-red-400', onClick: bulkDelete }, 'Delete'),
+        h('button', { className: 'dx-bulk-danger', onClick: bulkDelete }, 'Delete'),
       );
     })(),
 
@@ -2999,7 +2677,7 @@ function RowMenu({ s, running, onOpen, onFork, onRename, onArchive, onDelete }) 
         h('div', { className: 'fixed inset-0 z-30', onClick: () => setOpen(false) }),
         h('div', {
           ref: menuRef,
-          className: 'fixed z-40 min-w-[150px] border border-zinc-800 bg-zinc-950 py-1 shadow-2xl',
+          className: 'fixed z-40 min-w-[150px] bg-zinc-950 py-1 shadow-ring-md',
           // hidden until measured so the first (unpositioned) paint doesn't flash
           style: pos ? { top: pos.top, left: pos.left } : { top: 0, left: 0, visibility: 'hidden' },
         },
@@ -3034,10 +2712,8 @@ function CopyBtn({ value }) {
     className: 'shrink-0 ml-2 ' + (done ? 'text-emerald-500' : 'text-zinc-600 hover:text-zinc-200'),
   },
     done
-      ? h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, strokeLinecap: 'round', strokeLinejoin: 'round' }, h('path', { d: 'M20 6L9 17l-5-5' }))
-      : h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2 },
-          h('rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }),
-          h('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' })),
+      ? h(Check, { size: 12, weight: 'bold', 'aria-hidden': true })
+      : h(Copy, { size: 12, 'aria-hidden': true }),
   );
 }
 
@@ -3066,11 +2742,11 @@ function ResizeRow({ api, s, running }) {
     ),
     h('div', { className: 'grid grid-cols-3 gap-2', style: running ? { opacity: 0.5, pointerEvents: 'none' } : undefined },
       h('div', null, h('div', { className: 'label' }, 'vCPU'),
-        h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value), className: 'input' })),
+        h(NumberField, { min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value), className: 'input' })),
       h('div', null, h('div', { className: 'label' }, 'RAM (MiB)'),
-        h('input', { type: 'number', min: 128, max: 32768, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'input' })),
+        h(NumberField, { min: 128, max: 32768, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'input' })),
       h('div', null, h('div', { className: 'label' }, 'Disk (GiB)'),
-        h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
+        h(NumberField, { min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
     ),
     msg && h('div', { className: 'text-[11px] mt-1.5 ' + (msg.includes('✓') ? 'text-emerald-400' : 'text-red-400') }, msg),
   );
@@ -3208,8 +2884,7 @@ function SandboxDetail({ s, api, initialTab, onClose, onFork, onRename, onDelete
     h(CellLogs, { api, ui: { Segmented, IconBtn }, cell: s, busy: '', onStart: () => act(s.id, 'resume'), onClose: () => setTab('settings') }));
   const notRunning = h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
     h('div', { className: 'w-11 h-11 border border-zinc-800 flex items-center justify-center mb-1 text-zinc-600' },
-      h('svg', { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
-        h('path', { d: 'M4 17l6-6-6-6' }), h('path', { d: 'M12 19h8' }))),
+      h(Terminal, { size: 17, 'aria-hidden': true })),
     h('div', { className: 'text-zinc-300 text-[13px]' }, isCell ? 'Cell is not running' : 'Sandbox is not running'),
     h('div', { className: 'text-zinc-600 text-[12px]' }, isCell ? 'Start it to see its network. Its logs are readable from the Logs tab.' : 'Start it to open a terminal or browse files.'),
     stopped ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
@@ -3366,7 +3041,7 @@ function FilesModal({ api, sandbox }) {
   const toolbar = h(React.Fragment, null,
     h('input', { type: 'file', multiple: true, ref: fileInputRef, style: { display: 'none' },
       onChange: e => { upload(e.target.files); e.target.value = ''; } }),
-    h('button', { className: 'btn-ghost text-[12px]', onClick: mkdir, disabled: busy }, '+ folder'),
+    h('button', { className: 'btn-ghost text-[12px]', onClick: mkdir, disabled: busy }, h(AddIcon), 'New folder'),
     h('button', { className: 'btn-ghost text-[12px]', onClick: () => fileInputRef.current?.click(), disabled: busy }, busy ? 'working…' : '↑ upload'),
     h('button', { className: 'btn-ghost text-[12px]', onClick: refresh, disabled: busy }, '↻ refresh'),
   );
@@ -3394,7 +3069,7 @@ function FilesModal({ api, sandbox }) {
           return out;
         })(),
       ),
-      err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
+      err && h(UiAlert, { variant: 'destructive' }, err),
       h('div', { className: 'frame' },
         rows === null
           ? h('table', { className: 'w-full data-table' },
@@ -3480,7 +3155,7 @@ function SnapshotsModal({ api, sandbox }) {
     err && h('div', { className: 'text-red-400 text-[12px] mb-2' }, err),
     h('div', { className: 'flex justify-between items-center mb-3' },
       h('div', { className: 'text-[12px] text-zinc-500' }, 'A snapshot captures the full state of the sandbox — restore it at any time.'),
-      h('button', { onClick: take, disabled: busy, className: 'btn-primary text-[12px]' }, busy ? 'snapshotting…' : '+ snapshot now'),
+      h('button', { onClick: take, disabled: busy, className: 'btn-primary text-[12px]' }, busy ? 'snapshotting…' : [h(AddIcon, { key: 'i' }), 'Snapshot now']),
     ),
     rows == null ? h('table', { className: 'w-full data-table text-[12px]' },
         h('thead', { className: 'text-zinc-500' }, h('tr', null,
@@ -3846,8 +3521,8 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     // The effect sentence gets its own full-width line. It is the most useful
     // text in the panel — truncating it to share a row was exactly backwards.
     h('div', { className: 'text-[12px] text-zinc-300 mb-4 leading-relaxed' }, effect),
-    err  && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
-    warn && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' }, warn),
+    err  && h(UiAlert, { variant: 'destructive', className: 'mb-3' }, err),
+    warn && h(UiAlert, { variant: 'warning', className: 'mb-3' }, warn),
 
     resi && h('div', { className: 'flex items-center gap-2 mb-3' },
       rowLabel('Exit country', 'ISO code such as us or de · empty = any country'),
@@ -3931,7 +3606,7 @@ function NetworkSection({ api, sandboxId, onApplied }) {
       h('button', {
         type: 'button', className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
         onClick: () => setRules([...rules, { host: '', name: '', value: '' }]),
-      }, '+ add header'),
+      }, h(AddIcon), 'Add header'),
       // Honest about what a header on an HTTPS host costs: the platform has to
       // terminate TLS for that host to write into the request. A binding's host
       // is terminated on exactly the same terms, so it is named here too.
@@ -3941,7 +3616,7 @@ function NetworkSection({ api, sandboxId, onApplied }) {
         ' under a CA minted for this sandbox alone; every other host passes through untouched.'),
     ),
 
-    problems.length > 0 && h('div', { className: 'frame border-red-900/50 bg-red-950/15 text-red-300/90 text-[11px] px-3 py-2 mt-3 space-y-0.5' },
+    problems.length > 0 && h(UiAlert, { variant: 'destructive', className: 'mt-3' },
       problems.slice(0, 4).map((p, i) => h('div', { key: i }, p)),
     ),
 
@@ -4050,7 +3725,7 @@ function PortsModal({ api, sandbox }) {
   };
 
   const body = h(React.Fragment, null,
-    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4' }),
+    h(InlineError, { msg: err, busy, alert: true, className: 'mb-4' }),
 
     // ─ list of currently exposed ports ─
     h('div', { className: 'mb-5' },
@@ -4084,7 +3759,7 @@ function PortsModal({ api, sandbox }) {
       // optional TTL, and the button, all on a single centered baseline. The
       // controls are self-explanatory, so no stacked labels cluttering it.
       h('div', { className: 'flex flex-wrap items-center gap-2.5' },
-        h('input', { type: 'number', min: 1, max: 65535, value: port, onChange: e => setPort(e.target.value), placeholder: 'port', 'aria-label': 'port', className: 'input', style: { width: 96 } }),
+        h(NumberField, { min: 1, max: 65535, value: port, onChange: e => setPort(e.target.value), placeholder: 'port', 'aria-label': 'port', style: { width: 128 } }),
         h(Segmented, {
           options: [{ key: 'public', label: 'Public' }, { key: 'private', label: 'Private' }],
           value: pub ? 'public' : 'private',
@@ -4092,8 +3767,8 @@ function PortsModal({ api, sandbox }) {
           ariaLabel: 'visibility',
           tall: true,
         }),
-        !pub && h('input', { type: 'number', min: 60, max: 31536000, value: ttl, onChange: e => setTtl(e.target.value), title: 'token TTL (seconds)', placeholder: 'TTL (s)', 'aria-label': 'token TTL seconds', className: 'input', style: { width: 104 } }),
-        h('button', { type: 'submit', disabled: busy || !port, className: 'btn-primary ml-auto' }, h(BusyLabel, { busy: busy, idle: '+ Expose', working: 'exposing…' })),
+        !pub && h(NumberField, { min: 60, max: 31536000, value: ttl, onChange: e => setTtl(e.target.value), title: 'token TTL (seconds)', placeholder: 'TTL (s)', 'aria-label': 'token TTL seconds', style: { width: 144 } }),
+        h('button', { type: 'submit', disabled: busy || !port, className: 'btn-primary ml-auto' }, h(AddIcon), h(BusyLabel, { busy: busy, idle: 'Expose', working: 'exposing…' })),
       ),
       // Common-port suggestions — framed chips, click to fill the port field.
       h('div', { className: 'flex items-center flex-wrap gap-1.5 mt-3 text-[11px]' },
@@ -4171,7 +3846,7 @@ const XTERM_LIGHT = {
 // window resize can no longer desynchronise the two ends — it only rescales.
 const PTY_COLS = 80;
 const PTY_ROWS = 24;
-const TERM_FONT = 'JetBrains Mono, ui-monospace, Menlo, monospace';
+const TERM_FONT = 'ui-monospace, Menlo, monospace';
 // Cell box of one character per 1px of font-size, measured off a throwaway span.
 // xterm derives its own cell box from the real font exactly this way (a span
 // holding a 'W'), and both metrics scale linearly with font-size — so measuring
@@ -4248,7 +3923,7 @@ function TerminalPane({ sandbox }) {
         if (cancelled) return;
 
         term = new window.Terminal({
-          fontFamily: 'JetBrains Mono, ui-monospace, Menlo, monospace',
+          fontFamily: 'ui-monospace, Menlo, monospace',
           fontSize: 13,
           theme: theme === 'light' ? XTERM_LIGHT : XTERM_DARK,
           cursorBlink: true,
@@ -4419,13 +4094,13 @@ function Templates({ api, me, authedAt }) {
   };
 
   return h(React.Fragment, null,
-    h('div', { className: 'flex items-center gap-2 mb-4' },
-      h('div', { className: 'flex-1 min-w-0' }),   // spacer (description strip removed)
-      h('div', { style: { width: 280 } }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search templates…' })),
-      h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ New template'),
+    h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
+      // Search left, action right: the same toolbar as Sandboxes.
+      h('div', { className: 'w-full sm:w-[320px] sm:mr-auto' }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search templates…' })),
+      h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, h(AddIcon), 'New template'),
     ),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
@@ -4455,10 +4130,11 @@ function Templates({ api, me, authedAt }) {
                   data.total === 0
                     ? h(EmptyState, {
                         art: EaArt.layers(), delay: -2.4,
-                        title: 'No templates yet.',
-                        hint: 'build a template to reuse setups',
+                        title: 'No templates',
+                        hint: 'Reusable setups your sandboxes start from.',
+                        action: h('button', { className: 'btn-primary', onClick: () => setShowNew(true) }, 'Create template'),
                       })
-                    : 'no matches'))
+                    : 'No templates match.'))
               : sorted.map(t => {
                 const editable = canMutate(t) && t.state !== 'deprecated' && t.state !== 'building';
                 const deletable = canMutate(t) && t.state !== 'deprecated';
@@ -4497,7 +4173,7 @@ function Templates({ api, me, authedAt }) {
 
     // Floating bulk-action bar — counts rows selected on this page.
     h(SelectionBar, { count: sorted.filter(t => sel.isSel(tid(t))).length, onClear: sel.clear },
-      h('button', { className: 'btn-ghost text-[12px] text-red-400', onClick: bulkDelete }, 'Delete'),
+      h('button', { className: 'dx-bulk-danger', onClick: bulkDelete }, 'Delete'),
     ),
 
     showNew && h(NewTemplateModal, {
@@ -4797,11 +4473,11 @@ function BuildErrorModal({ api, template, onClose }) {
       ? h('div', { className: 'p-3 fade-in' },
           ...[75, 88, 80, 92, 70, 85, 60, 90, 78, 66].map((w, i) => h('span', { key: i, className: 'skeleton skel-line', style: { width: w + '%', height: '0.72rem' } })))
       : err
-        ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err)
+        ? h(UiAlert, { variant: 'destructive' }, err)
         : logs
           ? h(React.Fragment, null,
               // Headline: the salient error first, full log below.
-              h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-3 break-words' }, salientErrorLine(logs)),
+              h(UiAlert, { variant: 'destructive', className: 'mb-3 break-words' }, salientErrorLine(logs)),
               h('div', { className: 'label mb-1' }, 'full build log'),
               h('pre', { className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[50vh] overflow-y-auto frame bg-black px-3 py-2' }, logs))
           : h('div', { className: 'text-zinc-500 text-[13px] py-6 text-center' }, 'No build log was captured for this failure.'),
@@ -4857,11 +4533,11 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
       ),
       h('div', { className: 'grid grid-cols-3 gap-3' },
         h('div', null, h('div', { className: 'label' }, 'default cpu'),
-          h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value), className: 'input' })),
+          h(NumberField, { min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value), className: 'input' })),
         h('div', null, h('div', { className: 'label' }, 'default ram (MiB)'),
-          h('input', { type: 'number', min: 128, max: 16384, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'input' })),
+          h(NumberField, { min: 128, max: 16384, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'input' })),
         h('div', null, h('div', { className: 'label' }, 'default disk (GiB)'),
-          h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
+          h(NumberField, { min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
       ),
       h('div', null,
         h('div', { className: 'label' }, 'entrypoint (optional)'),
@@ -4871,7 +4547,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
         h('div', { className: 'label' }, 'ready command (optional — must exit 0 before the sandbox is marked ready)'),
         h('input', { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -fsS http://localhost:8000/health', className: 'input font-mono' }),
       ),
-      h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }),
+      h(InlineError, { msg: err, busy, alert: true, className: '' }),
     ),
   );
 }
@@ -4967,7 +4643,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
 
   const numField = (lbl, k, val, set, opts) => h('div', null,
     h('div', { className: 'label' }, lbl),
-    h('input', { type: 'number', ...opts, value: val, onChange: e => { set(e.target.value); clearField(k); }, className: eClass(k) }),
+    h(NumberField, { ...opts, value: val, onChange: e => { set(e.target.value); clearField(k); }, className: eClass(k) }),
     eHint(k));
 
   const gitMode = appsEnabled && source === 'git';
@@ -4997,7 +4673,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
       mobile && h(PaneTabs, { tabs: mobileTabs, active: mtab, onSelect: pickMobileTab }),
       // ── LEFT pane: core config (source · name · image/repo · resources) ──
       (!mobile || mtab === 'basics') && h('div', { className: (mobile ? 'flex-1 min-h-0' : 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900') + ' overflow-y-auto p-5 space-y-5' },
-        h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }),
+        h(InlineError, { msg: err, busy, alert: true, className: '' }),
 
         regions.length > 1 && h('label', { className: 'block' },
           h('span', { className: 'label' }, 'Region'),
@@ -5016,7 +4692,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
               'aria-pressed': source === m,
               className: 'flex-1 h-9 text-[11px] uppercase tracking-wider transition-colors border border-zinc-800 ' +
                 (i ? 'border-l-0 ' : '') +
-                (source === m ? 'bg-zinc-100 text-zinc-950 font-medium' : 'bg-black text-zinc-500 hover:text-zinc-300'),
+                (source === m ? 'bg-zinc-100 text-zinc-950' : 'bg-black text-zinc-500 hover:text-zinc-300'),
             }, lbl)),
           ),
         ),
@@ -5093,7 +4769,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
                       h('button', { type: 'button', onClick: () => rmEnv(i), className: 'btn-ghost text-zinc-600 hover:text-red-400 px-2', title: 'remove' }, '✕'),
                     )),
                   ),
-                  h('button', { type: 'button', onClick: addEnv, className: 'btn-ghost text-[12px] text-zinc-400 mt-2' }, '+ add variable'),
+                  h('button', { type: 'button', onClick: addEnv, className: 'btn-ghost text-[12px] text-zinc-400 mt-2' }, h(AddIcon), 'Add variable'),
                   h('div', { className: 'text-[11px] text-zinc-600 mt-3' }, 'Baked into the image at build time (ENV) — available to setup commands and every sandbox from this template.'),
                 )
               : rtab === 'setup'
@@ -5194,7 +4870,7 @@ function Segmented({ options, value, onChange, ariaLabel, full, tall, disabled }
       className: (full ? 'flex-1 text-center ' : '') + 'px-3 text-[12px] whitespace-nowrap transition-colors flex items-center justify-center ' +
         (tall ? 'h-[var(--ctl-h)] ' : 'py-1 leading-5 ') +
         (i > 0 ? 'border-l border-zinc-800 ' : '') +
-        (value === o.key ? 'seg-on font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]'),
+        (value === o.key ? 'seg-on' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]'),
     }, o.label)),
   );
 }
@@ -5279,13 +4955,14 @@ function UsageHistoryChart({ api, authedAt }) {
 // actions pinned right, then the body. One shape keeps the four sub-tabs
 // reading as one page instead of a stack of differently-built boxes.
 function BillingCard({ title, desc, meta, actions, children, className = '', cardRef }) {
-  return h('section', { ref: cardRef, className: 'frame bg-zinc-950/40 p-4 sm:p-5 min-w-0 flex flex-col ' + className },
-    (title || actions) && h('div', { className: 'flex flex-wrap items-start gap-x-3 gap-y-2 mb-3.5' },
+  // The settings-card shape (shell.css .dx-bcard): 15px title, one muted line, actions on the right.
+  return h('section', { ref: cardRef, className: 'dx-bcard min-w-0 flex flex-col ' + className },
+    (title || actions) && h('div', { className: 'dx-bcard-head' },
       h('div', { className: 'min-w-0 mr-auto' },
         h('div', { className: 'flex flex-wrap items-center gap-2' },
-          title && h('h2', { className: 'text-[13px] font-medium text-zinc-100' }, title),
+          title && h('h2', { className: 'dx-card-title' }, title),
           meta),
-        desc && h('div', { className: 'text-[12px] text-zinc-500 mt-0.5' }, desc)),
+        desc && h('div', { className: 'dx-card-desc' }, desc)),
       actions && h('div', { className: 'flex flex-wrap items-center gap-2' }, actions)),
     children);
 }
@@ -5293,12 +4970,13 @@ function BillingCard({ title, desc, meta, actions, children, className = '', car
 // A labelled figure. `value == null` skeletons at the final height so the row
 // never jumps when the number lands.
 function BillingStat({ label, value, hint, tone = 'text-zinc-100', className = '' }) {
-  return h('div', { className: 'bg-zinc-950/40 px-4 py-3.5 min-w-0 ' + className },
-    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 truncate' }, label),
+  // A KPI tile (shell.css .dx-kpi): label, then the figure, then one line of context.
+  return h('div', { className: 'dx-kpi min-w-0 ' + className },
+    h('div', { className: 'dx-kpi-label truncate' }, label),
     value == null
-      ? h('span', { className: 'skeleton', style: { display: 'block', width: '84px', height: '1.5rem', marginTop: '0.35rem' } })
-      : h('div', { className: 'text-2xl mt-1 tabular-nums truncate ' + tone }, value),
-    hint && h('div', { className: 'text-[11px] text-zinc-600 mt-1 truncate' }, hint));
+      ? h('span', { className: 'skeleton', style: { display: 'block', width: '84px', height: '1.75rem', marginTop: '0.5rem' } })
+      : h('div', { className: 'dx-kpi-value tabular-nums truncate ' + tone }, value),
+    hint && h('div', { className: 'dx-kpi-hint truncate' }, hint));
 }
 
 // Spend-against-ceiling bar. Tone escalates at 90% and 100%, the same steps the
@@ -5399,7 +5077,9 @@ const fmtLedgerWhen = (v) => {
 };
 const fmtLedgerUsd = (n, type) => {
   const v = Number(n) || 0;
-  return (v >= 0 ? '+' : '−') + '$' + Math.abs(v).toFixed(type === 'usage' ? 4 : 2);
+  // Usage keeps sub-cent precision (4 places) but drops trailing zeros down to cents: 3.0000 → 3.00, 0.0042 stays.
+  const abs = type === 'usage' ? Math.abs(v).toFixed(4).replace(/(\.\d\d\d*?)0+$/, '$1') : Math.abs(v).toFixed(2);
+  return (v >= 0 ? '+' : '−') + '$' + abs;
 };
 
 function LedgerPanel({ api, authedAt, reloadKey }) {
@@ -6064,59 +5744,57 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   // never money spent. An older server without the field keeps the old label.
   const notCharged = account?.billing_live === false;
   const fmtSpend = (n) => '$' + (n > 0 && n < 1 ? n.toFixed(4) : fmtUsd(n));
-  const cellLabel = (t, extra) => h('div', { className: 'flex items-center gap-2 text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, t, extra);
   const skel = (w) => h('span', { className: 'skeleton', style: { display: 'inline-block', width: w, height: '0.9em', verticalAlign: 'bottom' } });
 
-  // ── summary strip ── one frame, hairline cells, numbers only. The 30-day
-  // cell names its window because it is ROLLING while Limits counts the
-  // calendar month (UTC): on the 2nd of the month the two differ by ~30x.
-  const strip = h('div', { className: 'frame grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-zinc-900 mb-4' },
-    // The wallet cell is the one the eye should land on: a purple wash (red
-    // when out of credits counts) with an oversized wallet mark bleeding off
-    // its right edge.
-    h('div', {
-      className: 'relative overflow-hidden px-5 py-4 min-w-0',
-      style: { background: alarm
-        ? 'linear-gradient(135deg, rgba(239,68,68,0.20), rgba(239,68,68,0.04))'
-        : 'linear-gradient(135deg, rgba(124,58,237,0.32), rgba(124,58,237,0.08))' },
-    },
+  // ── summary row ── three KPI cards: balance, rolling 30-day spend, auto top-up. Each is a label, one figure
+  // and one line of context (shell.css .dx-kpi). Colour is for status only: the balance goes red when out of
+  // credits. The 30-day card names its window because it is ROLLING while Limits counts the calendar month (UTC):
+  // on the 2nd of the month the two differ by ~30x.
+  const kpiLabel = (t, ...extra) => h('div', { className: 'dx-kpi-label' }, t, ...extra);
+  const strip = h('div', { className: 'dx-kpis mb-4' },
+    h('div', { className: 'dx-kpi dx-kpi-art' + (alarm ? ' dx-kpi-alarm' : '') },
+      // The wallet voxel, as before the restyle: bleeds off the right edge, tones from WALLET_TONES.
       h('span', {
         'aria-hidden': 'true',
         className: 'ea pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 hidden sm:block',
         style: alarm ? WALLET_TONES.alarm : WALLET_TONES.ok,
       }, EaArt.wallet()),
-      cellLabel(h(React.Fragment, null, h('span', { className: alarm ? 'text-red-300' : 'text-violet-300' }, Ico.wallet()), h('span', { className: alarm ? 'text-red-200/80' : 'text-violet-200/80' }, 'Credit balance')),
-        alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits'),
-        due && h('span', { className: 'badge b-stop text-[10px] normal-case tracking-normal' }, 'amount due')),
-      h('div', { className: 'relative text-3xl tabular-nums leading-none ' + (alarm ? 'text-red-300' : 'text-white') },
+      kpiLabel('Credit balance',
+        alarm && h('span', { className: 'badge b-err' }, balanceUsd < 0 ? 'Overdrawn' : 'Out of credits'),
+        due && h('span', { className: 'badge b-stop' }, 'Amount due')),
+      h('div', { className: 'dx-kpi-value tabular-nums' },
         balanceUsd == null
-          ? (acctErr ? '—' : skel('160px'))
+          ? (acctErr ? '—' : skel('140px'))
           : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
       // A failed read is worth saying, because the number above is then a lie.
-      acctErr && h('button', { type: 'button', onClick: loadAccount, className: 'text-[12px] text-amber-400/90 underline mt-2' }, 'Unavailable, retry'),
-      due && h('div', { className: 'relative text-[12px] text-zinc-400 mt-2 max-w-[22rem]' },
-        'Your sandboxes keep running. Pay with Buy credits, or add a card and turn on auto top-up to be charged automatically.'),
+      acctErr
+        ? h('button', { type: 'button', onClick: loadAccount, className: 'dx-kpi-link dx-kpi-warn' }, 'Unavailable. Retry')
+        : h('div', { className: 'dx-kpi-hint' }, due
+            ? 'Sandboxes keep running. Buy credits or turn on auto top-up.'
+            : 'Prepaid. Usage draws it down.'),
     ),
-    h('div', { className: 'px-5 py-4 min-w-0' },
-      cellLabel(notCharged ? 'Usage, last 30 days' : 'Spent, last 30 days',
-        notCharged && h('span', { className: 'badge b-mut text-[10px] normal-case tracking-normal' }, 'not charged yet'),
-        h('span', { className: 'normal-case tracking-normal text-zinc-600', title: 'A rolling 30-day window. The Limits tab counts the calendar month (UTC), so the two differ.' }, 'ⓘ')),
-      h('div', { className: 'text-3xl tabular-nums leading-none ' + (notCharged ? 'text-zinc-400' : 'text-zinc-100') },
-        spendTotal == null ? (spend?.err ? '—' : skel('120px')) : fmtSpend(spendTotal)),
-      spend?.onView && h('button', { type: 'button', onClick: spend.onView, className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors mt-2' }, 'View usage →'),
+    h('div', { className: 'dx-kpi' },
+      kpiLabel(notCharged ? 'Usage, last 30 days' : 'Spent, last 30 days',
+        notCharged && h('span', { className: 'badge b-mut' }, 'Not charged yet')),
+      h('div', { className: 'dx-kpi-value tabular-nums' + (notCharged ? ' dx-kpi-dim' : '') },
+        spendTotal == null ? (spend?.err ? '—' : skel('110px')) : fmtSpend(spendTotal)),
+      spend?.onView
+        ? h('button', { type: 'button', onClick: spend.onView, className: 'dx-kpi-link',
+            title: 'A rolling 30-day window. The Limits tab counts the calendar month (UTC), so the two differ.' }, 'View usage →')
+        : h('div', { className: 'dx-kpi-hint' }, 'Rolling 30 days'),
     ),
-    h('div', { className: 'px-5 py-4 min-w-0' },
-      cellLabel('Auto top-up'),
+    h('div', { className: 'dx-kpi' },
+      kpiLabel('Auto top-up'),
       !account
-        ? h('div', { className: 'text-3xl leading-none' }, acctErr ? '—' : skel('90px'))
+        ? h('div', { className: 'dx-kpi-value' }, acctErr ? '—' : skel('80px'))
         : h(React.Fragment, null,
-            h('div', { className: 'text-3xl leading-none capitalize ' + atTone }, showMoney ? atState : 'off'),
-            showMoney && seed.enabled && seed.threshold !== '' && seed.target !== '' && h('button', {
-              type: 'button', onClick: focusAuto, className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors mt-2 tabular-nums',
-            }, `Below $${fmtUsd(Number(seed.threshold))}, back to $${fmtUsd(Number(seed.target))}`),
-            showMoney && !seed.enabled && h('button', {
-              type: 'button', onClick: focusAuto, className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors mt-2',
-            }, 'Set up →'),
+            h('div', { className: 'dx-kpi-value capitalize ' + (atState === 'off' || !showMoney ? 'dx-kpi-dim' : atTone) }, showMoney ? atState : 'off'),
+            showMoney && seed.enabled && seed.threshold !== '' && seed.target !== ''
+              ? h('button', { type: 'button', onClick: focusAuto, className: 'dx-kpi-link tabular-nums' },
+                  `Below $${fmtUsd(Number(seed.threshold))}, back to $${fmtUsd(Number(seed.target))}`)
+              : showMoney && !seed.enabled
+                ? h('button', { type: 'button', onClick: focusAuto, className: 'dx-kpi-link' }, 'Set up →')
+                : h('div', { className: 'dx-kpi-hint' }, 'Refills credits when they run low'),
           ),
     ),
   );
@@ -6153,13 +5831,12 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
           // just a silently disabled button.
           sel === 'custom' && customOk && h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-1 mt-2' },
             h('div', { className: 'relative w-[220px]' },
-              h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-              h('input', {
-                type: 'number', min: custom.min_usd, max: custom.max_usd, step: '1', autoFocus: true,
+              h(NumberField, { prefix: '$',
+                min: custom.min_usd, max: custom.max_usd, step: '1', autoFocus: true,
                 value: customUsd, onChange: e => setCustomUsd(e.target.value),
                 onKeyDown: e => { if (e.key === 'Enter' && picked && !busy) buy(); },
                 placeholder: String(custom.min_usd), 'aria-label': 'Custom amount in dollars', 'aria-invalid': !!customErr,
-                className: 'input', style: { paddingLeft: '1.5rem' },
+                className: 'input',
               }),
             ),
             h('span', { className: 'text-[12px] tabular-nums ' + (customErr ? 'text-amber-400' : 'text-zinc-500') },
@@ -6276,30 +5953,26 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   },
     // Suspension is a stop, not a warning — show it first and name the one
     // recovery step that applies.
-    suspended && h('div', { className: 'mb-3 frame border-red-900/60 bg-red-950/15 px-3 py-2.5' },
-      h('div', { className: 'text-[12px] text-red-300' }, 'Paused. ', h('span', { className: 'text-red-400/90' }, suspendedFix)),
+    suspended && h(UiAlert, { variant: 'destructive', className: 'mb-3', title: 'Auto top-up paused.' },
+      suspendedFix,
       // Both actions, always. The copy tells a card-problem customer to fix
       // the card THEN turn auto top-up back on; offering only the card link
       // left no way back short of deactivating and activating again.
       !onHold && h('div', { className: 'flex flex-wrap gap-2 mt-2.5' },
-        (needsAuth || cardIssue) && h('button', { type: 'button', onClick: focusCards, className: 'btn-secondary' }, 'Go to payment methods'),
-        h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy, className: 'btn-secondary' },
-          atBusy ? 'saving…' : 'Turn auto top-up back on'),
+        (needsAuth || cardIssue) && h(UiButton, { variant: 'secondary', size: 'sm', onClick: focusCards }, 'Go to payment methods'),
+        h(UiButton, { variant: 'secondary', size: 'sm', onClick: () => saveAutoTopup(true), disabled: atBusy },
+          atBusy ? 'Saving…' : 'Turn auto top-up back on'),
       ),
     ),
     // Not charging yet: settings are kept but no card is charged, so nothing
     // may call it active. The daily cap is used up: it resumes on its own.
-    seed.enabled && !suspended && atUnavailable && h('div', { className: 'mb-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5' },
-      h('div', { className: 'text-[12px] text-amber-300' }, 'Automatic top-ups are not live yet.'),
-      h('div', { className: 'text-[12px] text-zinc-400 mt-1' },
-        'Your settings are saved and no card is charged until they go live. Until then, add credits manually when the balance runs low.'),
-    ),
-    seed.enabled && !suspended && !atUnavailable && capPausedUntil && h('div', { className: 'mb-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5' },
-      h('div', { className: 'text-[12px] text-amber-300' },
-        'Daily limit reached' + (dailyCapUsd != null ? ` ($${fmtUsd(dailyCapUsd)} in 24 hours)` : '') + '.'),
-      h('div', { className: 'text-[12px] text-zinc-400 mt-1' },
-        'Auto top-up resumes on its own around ' + capPausedUntil.toLocaleString() + '. Nothing to turn back on.'),
-    ),
+    seed.enabled && !suspended && atUnavailable && h(UiAlert, {
+      variant: 'warning', className: 'mb-3', title: 'Automatic top-ups are not live yet.',
+    }, 'Your settings are saved and no card is charged until they go live. Until then, add credits manually when the balance runs low.'),
+    seed.enabled && !suspended && !atUnavailable && capPausedUntil && h(UiAlert, {
+      variant: 'warning', className: 'mb-3',
+      title: 'Daily limit reached' + (dailyCapUsd != null ? ` ($${fmtUsd(dailyCapUsd)} in 24 hours)` : '') + '.',
+    }, 'Auto top-up resumes on its own around ' + capPausedUntil.toLocaleString() + '. Nothing to turn back on.'),
     // No card on file: nothing to configure, so no inputs. Same conservative
     // detection as everywhere else (`noCards`), and no second Add card button:
     // Payment methods sits right beside this.
@@ -6310,15 +5983,13 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
             h('label', { className: 'block' },
               h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'When below'),
               h('div', { className: 'relative w-[140px]' },
-                h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-                h('input', { type: 'number', min: '0', step: '1', value: at.threshold,
+                h(NumberField, { prefix: '$', min: '0', step: '1', value: at.threshold,
                   onChange: e => onThresholdChange(e.target.value),
                   placeholder: '10', className: 'input', style: { paddingLeft: '1.5rem' } }))),
             h('label', { className: 'block' },
               h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'Top up to'),
               h('div', { className: 'relative w-[140px]' },
-                h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-                h('input', { type: 'number', min: '0', step: '1', value: at.target,
+                h(NumberField, { prefix: '$', min: '0', step: '1', value: at.target,
                   onChange: e => setAt(s => ({ ...s, target: e.target.value })),
                   // Snap up on the way OUT, never mid-keystroke.
                   onBlur: onTargetBlur,
@@ -6410,14 +6081,13 @@ function LimitsPanel({ api, authedAt, canManage }) {
   const field = (which, value, setValue, placeholder) =>
     h('div', { className: 'flex items-center gap-2' },
       h('div', { className: 'relative flex-1 max-w-[260px]' },
-        h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-        h('input', {
-          type: 'number', min: '0', step: '1', value, placeholder,
+        h(NumberField, { prefix: '$',
+          min: '0', step: '1', value, placeholder,
           onChange: e => setValue(e.target.value),
           onKeyDown: e => { if (e.key === 'Enter' && canManage) save(which); },
           readOnly: !canManage, disabled: !canManage,
           'aria-label': which === 'limit' ? 'Usage limit in dollars' : 'Usage alert in dollars',
-          className: 'input' + (canManage ? '' : ' opacity-60 cursor-not-allowed'), style: { paddingLeft: '1.5rem' },
+          className: 'input',
         }),
       ),
       canManage && h('button', {
@@ -6680,14 +6350,13 @@ function MemberCapsPanel({ api, authedAt }) {
                   ? h('div', { className: 'text-[12px] text-zinc-600 shrink-0' }, 'uncapped')
                   : h('div', { className: 'flex items-center gap-2 shrink-0' },
                       h('div', { className: 'relative w-[112px]' },
-                        h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-                        h('input', {
-                          type: 'number', min: '0', step: '1',
+                        h(NumberField, { prefix: '$',
+                          min: '0', step: '1',
                           value: inputs[m.user_id] ?? '',
                           onChange: e => setInputs(s => ({ ...s, [m.user_id]: e.target.value })),
                           onKeyDown: e => { if (e.key === 'Enter') save(m); },
                           'aria-label': 'Spend cap for ' + (m.name || m.email || 'member'),
-                          placeholder: 'no cap', className: 'input', style: { paddingLeft: '1.5rem' },
+                          placeholder: 'no cap', className: 'input',
                         })),
                       h('button', {
                         type: 'button', onClick: () => save(m), disabled: busy === m.user_id || !rowDirty,
@@ -6810,10 +6479,9 @@ function useVerificationMail({ api, me, enabled = true, returnTab = 'billing' })
 }
 
 function verifyMailButton(mail) {
-  return h('button', {
-    type: 'button', onClick: mail.send, disabled: mail.busy || mail.cooldown > 0,
-    className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
-  }, mail.busy ? 'sending…' : mail.cooldown > 0 ? `Sent, resend in ${mail.cooldown}s` : 'Send verification email');
+  return h(UiButton, {
+    variant: 'secondary', size: 'sm', onClick: mail.send, disabled: mail.busy || mail.cooldown > 0,
+  }, mail.busy ? 'Sending…' : mail.cooldown > 0 ? `Sent, resend in ${mail.cooldown}s` : 'Send verification email');
 }
 
 // Two quiet, actionable strips above the Billing tab. Both are nudges, not
@@ -6886,22 +6554,12 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
     || (me?.user?.emailVerified === false && emailEnabled !== false));
   if (!showCard && !showEmail) return null;
 
-  // Amber, not neutral: both strips are an unfinished setup step, which is the
-  // same "needs attention, nothing is broken" tone the rest of the dashboard
-  // already paints amber (failed starts, the auto-top-up no-card notice, host
-  // warnings). Red stays reserved for consequences that have already landed,
-  // like the low-credit banner. The amber-* scale is inverted under .pt-light in
-  // globals.css, so these exact classes carry both themes.
-  const strip = (key, headline, detail, cta) => h('div', {
-    key,
-    className: 'frame border-amber-900/60 bg-amber-950/15 px-3 py-2 mb-2 flex flex-wrap items-center justify-between gap-3',
-  },
-    h('span', { className: 'text-[12px] text-amber-300' },
-      h('strong', { className: 'font-medium' }, headline),
-      h('span', { className: 'text-amber-400/90 ml-2' }, detail),
-    ),
-    cta,
-  );
+  // A warning Alert (components/ui/feedback.tsx), not neutral: both are an unfinished setup step, the same "needs
+  // attention, nothing is broken" tone as failed starts and host warnings. Destructive stays reserved for
+  // consequences that have already landed, like the low-credit banner.
+  const strip = (key, headline, detail, cta) => h(UiAlert, {
+    key, variant: 'warning', className: 'mb-2', title: headline, actions: cta || undefined,
+  }, detail);
 
   return h('div', { className: 'mb-3' },
     // The only amount promised is the one the server says verifying still grants
@@ -6909,10 +6567,7 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
     // milestone grants are config-driven and never reach the browser.
     showCard && strip('card', 'No card on file.',
       'Add one to turn on automatic top-ups. Nothing is charged when you add it.',
-      h('button', {
-        type: 'button', onClick: addCard, disabled: addBusy,
-        className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
-      }, addBusy ? 'opening Stripe…' : 'Add card')),
+      h(UiButton, { variant: 'secondary', size: 'sm', onClick: addCard, disabled: addBusy }, addBusy ? 'Opening Stripe…' : 'Add card')),
     showEmail && strip('email',
       verifyPitchUsd(acct, me) > 0 ? `Verify your email to get $${verifyPitchUsd(acct, me)} of free credit.` : 'Verify your email address.',
       // Kept short on purpose: the strip is one flex row that wraps, and a longer
@@ -7030,7 +6685,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
       h('button', {
         key: id, type: 'button', role: 'tab', 'aria-selected': sub === id, title: hint,
         onClick: () => setSub(id),
-        className: 'px-3 py-2.5 text-[13px] whitespace-nowrap transition-colors ' + (sub === id ? 'text-zinc-100 font-medium' : 'text-zinc-500 hover:text-zinc-300'),
+        className: 'px-3 py-2.5 text-[13px] whitespace-nowrap transition-colors ' + (sub === id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
         style: sub === id ? { boxShadow: 'inset 0 -2px 0 currentColor' } : undefined,
       }, label)),
     balanceChip);
@@ -7091,7 +6746,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     tabBar,
     h(UsageHistoryChart, { api, authedAt }),
     err
-      ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err)
+      ? h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err)
       : h(React.Fragment, null,
           h('div', { className: 'flex items-baseline justify-between gap-3 mb-2' },
             h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'totals · last 30 days'),
@@ -7143,7 +6798,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false, runners = 
     sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.runner?.label || '', r.runner?.repo || '', r.cpu_hours, r.ram_gb_hours, r.disk_gb_hours, r.requests, r.cost_usd]));
 
   const body = error
-    ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, error)
+    ? h(UiAlert, { variant: 'destructive' }, error)
     : rows == null
       ? h('table', { className: 'w-full data-table text-[12px] fade-in' },
           h('tbody', { className: 'divide-y divide-zinc-900' },
@@ -7430,7 +7085,7 @@ function InvoicesPanel({ api, authedAt }) {
       ),
     },
       invErr
-        ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, invErr)
+        ? h(UiAlert, { variant: 'destructive' }, invErr)
         : invoices == null
           ? h('table', { className: 'w-full data-table text-[12px]' }, h('tbody', { className: 'divide-y divide-zinc-900' },
               SkelRows([{ w: 150 }, { w: 90 }, { w: 90 }, { w: 70, num: true }, { w: 60 }, { w: 100 }], 5)))
@@ -7702,12 +7357,19 @@ function Webhooks({ api, authedAt }) {
     try { await api.patch(`/v1/webhooks/${w.id}`, { enabled }); refresh(); }
     catch (e) { setErr(String(e?.message || e)); }
   };
-  const { sorted, sort, onSort } = useSorted(rows || []);
+  // Search filters the loaded endpoints in place: the URL and the events it subscribes to.
+  const [hookQuery, setHookQuery] = useState('');
+  const hq = hookQuery.trim().toLowerCase();
+  const { sorted: allSorted, sort, onSort } = useSorted(rows || []);
+  const sorted = hq ? allSorted.filter(w => [w.url, ...(w.events || ['*'])].some(v => String(v || '').toLowerCase().includes(hq))) : allSorted;
   return h(React.Fragment, null,
-    h('div', { className: 'flex items-center justify-end gap-4 mb-4' },
-      h('button', { className: 'btn-primary shrink-0', onClick: () => setDrawerOpen(true) }, '+ New webhook'),
+    // The list-page header (same as Sandboxes): search on the left, the primary action on the right.
+    h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
+      h('div', { className: 'w-full sm:w-[320px] sm:mr-auto' },
+        h(SearchInput, { value: hookQuery, onChange: setHookQuery, placeholder: 'Search webhooks…' })),
+      h('button', { className: 'btn-primary shrink-0', onClick: () => setDrawerOpen(true) }, h(AddIcon), 'New webhook'),
     ),
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
@@ -7722,6 +7384,8 @@ function Webhooks({ api, authedAt }) {
         h('tbody', { className: 'divide-y divide-zinc-900' },
           rows == null
             ? SkelRows([{ w: 250, cls: 'font-mono' }, { w: 150 }, { type: 'badge' }, { w: 100 }, { type: 'btns', n: 4, cls: 'text-right' }], 6)
+            : sorted.length === 0 && hq
+              ? h('tr', null, h('td', { colSpan: 5, className: 'py-10 text-center text-zinc-500 text-[13px]' }, 'No webhooks match that search.'))
             : sorted.length === 0
               ? h('tr', null, h('td', { colSpan: 5, className: 'py-10 text-center' },
                   h(EmptyState, {
@@ -7896,9 +7560,9 @@ function Cluster({ api, me, authedAt }) {
         'Cluster operator view. ',
         h('b', { className: 'text-zinc-300' }, 'Add host'),
         ' mints a one-time bootstrap token + an install command — paste it on a fresh Ubuntu 24.04 bare-metal box with /dev/kvm and the host joins automatically.'),
-      h('button', { onClick: () => setAddOpen(true), className: 'btn-primary text-[12px]' }, '+ add host'),
+      h('button', { onClick: () => setAddOpen(true), className: 'btn-primary text-[12px]' }, h(AddIcon), 'Add host'),
     ),
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
 
     // ── Fleet spend summary ─────────────────────────────────────────────
     // One glance answer to "how much is this fleet costing me right now".
@@ -7979,10 +7643,10 @@ function Cluster({ api, me, authedAt }) {
                   return h('div', { className: 'flex flex-col gap-1' },
                     h('div', { className: 'flex items-center gap-1' },
                       h('span', { className: 'text-zinc-600 text-[10px]' }, '$'),
-                      h('input', {
-                        type: 'number', step: '0.01', min: '0',
+                      h(NumberField, {
+                        step: '0.01', min: '0',
                         value: e.usdPerHour, onChange: ev => setEditPrice(p => ({ ...p, [host.id]: { ...p[host.id], usdPerHour: ev.target.value } })),
-                        className: 'input w-20 text-right py-0.5', title: 'USD per hour',
+                        className: 'w-36', size: 'sm', title: 'USD per hour',
                       }),
                       h('span', { className: 'text-zinc-600 text-[10px]' }, '/h'),
                     ),
@@ -8097,14 +7761,14 @@ function AddHostModal({ api, onClose, onMinted }) {
       h('div', { className: 'label' }, 'region hint (optional)'),
       h('input', { value: region, onChange: e => setRegion(e.target.value), placeholder: 'e.g. eu-west', className: 'input mb-3' }),
       h('div', { className: 'label' }, 'token lifetime (seconds, max 24 h)'),
-      h('input', { type: 'number', min: 60, max: 86400, value: ttl, onChange: e => setTtl(e.target.value), className: 'input mb-4' }),
+      h(NumberField, { min: 60, max: 86400, value: ttl, onChange: e => setTtl(e.target.value), className: 'input mb-4' }),
       h('div', { className: 'flex justify-end gap-2' },
         h('button', { onClick: onClose, className: 'btn-ghost' }, 'cancel'),
         h('button', { onClick: submit, disabled: busy, className: 'btn-primary' }, busy ? 'minting…' : 'mint token'),
       ),
     ) : h(React.Fragment, null,
-      h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' },
-        '⚠ Copy this now — the plaintext token is shown ONCE. Closing the modal forfeits it.'),
+      h(UiAlert, { variant: 'warning', className: 'mb-3', title: 'Copy this now.' },
+        'The plaintext token is shown once. Closing this window forfeits it.'),
       h('div', { className: 'label' }, 'install command — run this on the new host as root'),
       h('div', { className: 'relative mb-3' },
         h('textarea', { readOnly: true, value: minted.install_command, className: 'input font-mono text-[11px]', style: { height: 90, resize: 'none' }, onClick: e => e.target.select() }),
@@ -8179,13 +7843,7 @@ function MaskedKv({ label, value }) {
   if (!value) return null;
   const s = String(value);
   const masked = s.length <= 10 ? s : s.slice(0, 4) + '••••••••' + s.slice(-4);
-  const eye = shown
-    ? h('svg', { width: 13, height: 13, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
-        h('path', { d: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z' }), h('circle', { cx: 12, cy: 12, r: 3 }))
-    : h('svg', { width: 13, height: 13, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
-        h('path', { d: 'M9.9 4.24A9.12 9.12 0 0 1 12 4c6.5 0 10 7 10 7a13.2 13.2 0 0 1-1.67 2.68' }),
-        h('path', { d: 'M6.6 6.6A13.5 13.5 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6' }),
-        h('path', { d: 'M2 2l20 20' }));
+  const eye = shown ? h(Eye, { size: 13, 'aria-hidden': true }) : h(EyeOff, { size: 13, 'aria-hidden': true });
   return h('div', { className: 'flex items-center justify-between gap-4 py-2 text-[12.5px] border-b border-zinc-900/70' },
     h('span', { className: 'text-zinc-500 shrink-0' }, label),
     h('span', { className: 'flex items-center min-w-0 justify-end font-mono text-zinc-300 text-[12px]' },
@@ -8319,20 +7977,22 @@ function AuditLog({ api, me, authedAt }) {
   const statusBadge = (r) => {
     const v = r.status || 'ok';
     const tone = v === 'ok' ? 'b-run' : v === 'denied' ? 'b-arch' : 'b-err';
-    return h('span', { className: 'badge ' + tone }, v);
+    return h('span', { className: 'badge ' + tone }, v === 'ok' ? 'OK' : v);
   };
 
   return h(React.Fragment, null,
-    h('div', { className: 'flex items-center justify-end gap-2 mb-4' },
-      h('div', { className: 'flex-1' }),
-      h('div', { style: { width: 280 } }, h(SearchInput, { value: queryRaw, onChange: setQuery, placeholder: 'search actions / resources…' })),
+    // The list-page header (same as Sandboxes): search on the left, the filter on the right. The status filter is
+    // the standard select (the `input` trigger every other filter uses), not a one-off black box.
+    h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
+      h('div', { className: 'w-full sm:w-[320px] sm:mr-auto' },
+        h(SearchInput, { value: queryRaw, onChange: setQuery, placeholder: 'Search actions or resources…' })),
       h(PlatinumSelect, {
         'aria-label': 'Filter by status', value: status, onChange: e => setStatus(e.target.value),
-        className: 'frame bg-black px-2 py-1.5 text-[13px]',
-      }, ['all', 'ok', 'denied', 'error'].map(sv => h('option', { key: sv, value: sv }, sv === 'all' ? 'all statuses' : sv))),
+        className: 'input', style: { width: 'auto', minWidth: 140 },
+      }, [['all', 'All statuses'], ['ok', 'OK'], ['denied', 'Denied'], ['error', 'Error']].map(([sv, label]) => h('option', { key: sv, value: sv }, label))),
     ),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
@@ -8536,29 +8196,6 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
   );
 }
 
-// One key in the list — name/prefix, status, scope chips, timeline, revoke.
-function KeyRow({ k, onRevoke }) {
-  const expired = k.expiresAt && new Date(k.expiresAt).getTime() <= Date.now();
-  const status = k.revokedAt ? 'revoked' : (expired ? 'expired' : null);
-  return h('div', { className: 'flex items-start justify-between gap-3 frame p-3 bg-zinc-950/40' },
-    h('div', { className: 'min-w-0' },
-      h('div', { className: 'flex items-center gap-2 flex-wrap' },
-        h('span', { className: 'text-zinc-100 text-[13px]' }, k.name || '(unnamed)'),
-        h('code', { className: 'text-[11px] text-zinc-500' }, k.prefix + '…'),
-        status && h(Badge, { tone: status === 'revoked' ? 'red' : 'amber' }, status),
-      ),
-      h('div', { className: 'flex items-center gap-1.5 mt-1.5 flex-wrap' },
-        (k.scopes && k.scopes.length ? k.scopes : ['*']).map(s => h(Badge, { key: s, tone: s === '*' ? 'green' : 'neutral' }, scopeLabel(s)))),
-      h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
-        'created ' + fmtDay(k.createdAt),
-        ' · ' + (k.lastUsedAt ? 'last used ' + fmtRel(k.lastUsedAt) : 'never used'),
-        k.expiresAt ? ' · ' + (expired ? 'expired ' : 'expires ') + fmtDay(k.expiresAt) : '',
-      ),
-    ),
-    !k.revokedAt && h('button', { onClick: () => onRevoke(k.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-1 frame frame-hover shrink-0' }, 'revoke'),
-  );
-}
-
 function ApiKeys({ api, me, authedAt }) {
   // null = not yet fetched. Starting at [] made the first render flash the
   // animated key empty-state (and 0-count tabs) for users who DO have keys,
@@ -8600,38 +8237,76 @@ function ApiKeys({ api, me, authedAt }) {
   const shown = tab === 'active' ? active : revoked;
 
   return h(React.Fragment, null,
-    // Standard toolbar row — description left, primary create button right,
-    // OUTSIDE the content card (same shape as every other list screen).
-    h('div', { className: 'flex items-center justify-between gap-4 mb-4' },
+    // Header row: what the keys belong to on the left; the docs link and the create button on the right. No panel
+    // around the tabs: they sit straight on the page above the shared list table.
+    h('div', { className: 'flex items-center justify-between gap-4 mb-5' },
       activeOrg
-        ? h('div', { className: 'text-[12px] text-zinc-500' }, 'Keys scoped to ', h('span', { className: 'text-zinc-300' }, activeOrg.name))
+        ? h('div', { className: 'text-[13px] text-zinc-500' }, 'Keys scoped to ', h('span', { className: 'text-zinc-300' }, activeOrg.name))
         : h('div', null),
-      h('button', { className: 'btn-primary shrink-0', onClick: () => setDrawerOpen(true) }, '+ New API key'),
-    ),
-    h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
-      h('div', { className: 'flex items-center justify-between mb-3' },
-        h(Segmented, {
-          value: tab, onChange: setTab, ariaLabel: 'Key status',
-          options: [
-            { key: 'active',  label: 'Active' + (active.length ? ' · ' + active.length : '') },
-            { key: 'revoked', label: 'Revoked' + (revoked.length ? ' · ' + revoked.length : '') },
-          ],
-        }),
-        h('a', { href: '/docs/api-keys', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'API key docs ↗'),
+      h('div', { className: 'flex items-center gap-2 shrink-0' },
+        h('a', { href: '/docs/api-keys', target: '_blank', rel: 'noopener', className: 'dx-docs-link' }, 'Docs', h('span', { 'aria-hidden': true }, ' ↗')),
+        h('button', { className: 'btn-primary shrink-0', onClick: () => setDrawerOpen(true) }, h(AddIcon), 'New API key'),
       ),
+    ),
+    h('div', { className: 'mb-3' },
+      h(Segmented, {
+        value: tab, onChange: setTab, ariaLabel: 'Key status',
+        options: [
+          { key: 'active',  label: 'Active' + (active.length ? ' · ' + active.length : '') },
+          { key: 'revoked', label: 'Revoked' + (revoked.length ? ' · ' + revoked.length : '') },
+        ],
+      }),
+    ),
+    // The shared list table (components/data-table.tsx): the same frame, header and rows as secrets, webhooks,
+    // sandboxes. Revoke is an icon in the actions column, like the secrets table's mutations.
+    h(DataTable, {
+      head: [
+        h('th', { key: 'n' }, 'name'),
+        h('th', { key: 'k' }, 'key'),
+        h('th', { key: 'p' }, 'permissions'),
+        h('th', { key: 'c' }, 'created'),
+        h('th', { key: 'u' }, tab === 'revoked' ? 'revoked' : 'last used'),
+        h('th', { key: 'e' }, 'expires'),
+        h('th', { key: 'a', className: 'text-right' }, 'actions'),
+      ],
+    },
       keys === null
         // Still fetching — quiet placeholder, never the empty-state animation
         // (that's a statement about having no keys, which we don't know yet).
-        ? h('div', { className: 'space-y-2 fade-in' }, SkelCard(), SkelCard(), SkelCard(), SkelCard())
+        ? SkelRows([{ w: 120 }, { w: 70, cls: 'font-mono' }, { type: 'badge', w: 80 }, { w: 80 }, { w: 60 }, { w: 60 }, { type: 'btns', n: 1, cls: 'text-right' }], rowMemo('keys', 4))
         : shown.length === 0
-        ? h('div', { className: 'py-6' }, h(EmptyState, {
+        ? h('tr', null, h('td', { colSpan: 7, className: 'py-10 text-center' }, h(EmptyState, {
             art: EaArt.key(), delay: -1.2,
             title: tab === 'active' ? 'No active API keys.' : 'No revoked keys.',
             hint: tab === 'active' ? 'create a key to call the API' : '',
-          }))
-        : h('div', { className: 'space-y-2' }, shown.map(k => h(KeyRow, { key: k.id, k, onRevoke: revokeKey }))),
-      keysErr && h('div', { className: 'text-[12px] text-red-400 mt-2' }, keysErr),
+          })))
+        : remRows('keys', shown.length, shown.map(k => {
+            const expired = !!k.expiresAt && new Date(k.expiresAt).getTime() <= Date.now();
+            const scopes = k.scopes && k.scopes.length ? k.scopes : ['*'];
+            const extra = scopes.slice(2);
+            return h('tr', { key: k.id },
+              h('td', { className: 'text-[13px]' },
+                h('div', { className: 'flex items-center gap-2' },
+                  h('span', { className: 'text-zinc-200' }, k.name || 'Unnamed key'),
+                  expired && !k.revokedAt && h(Badge, { tone: 'amber' }, 'expired'))),
+              // Only the visible prefix ever exists after creation; the full key is shown once, at create time.
+              h('td', { className: 'whitespace-nowrap' }, h('code', { className: 'text-[12px] text-zinc-500', title: 'Key prefix' }, k.prefix + '…')),
+              h('td', null,
+                h('div', { className: 'flex items-center gap-1.5' },
+                  scopes.slice(0, 2).map(s => h(Badge, { key: s, tone: s === '*' ? 'green' : 'neutral' }, scopeLabel(s))),
+                  extra.length > 0 && h('span', { className: 'text-[11px] text-zinc-500', title: extra.map(scopeLabel).join(', ') }, '+' + extra.length))),
+              h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap', title: k.createdAt || '' }, fmtDay(k.createdAt)),
+              h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' },
+                k.revokedAt ? fmtDay(k.revokedAt) : k.lastUsedAt ? fmtRel(k.lastUsedAt) : 'never'),
+              h('td', { className: 'text-[12px] whitespace-nowrap ' + (expired ? 'text-amber-400' : 'text-zinc-500') },
+                k.expiresAt ? fmtDay(k.expiresAt) : 'never'),
+              h('td', { className: 'text-right whitespace-nowrap' },
+                !k.revokedAt && h('div', { className: 'inline-flex items-center justify-end gap-0.5' },
+                  h(IconBtn, { icon: 'trash', label: 'revoke key', onClick: () => revokeKey(k.id), danger: true }))),
+            );
+          })),
     ),
+    keysErr && h('div', { className: 'text-[12px] text-red-400 mt-2' }, keysErr),
 
     drawerOpen && h(CreateKeyDrawer, { api, resources, preset: keyPreset, onClose: () => { setDrawerOpen(false); setKeyPreset(null); }, onCreated: refreshKeys }),
   );
@@ -8765,6 +8440,7 @@ function Secrets({ api, me, authedAt }) {
   const [editFor, setEditFor] = useState(null);
   const [rotateFor, setRotateFor] = useState(null);
   const [bindFor, setBindFor] = useState(null);
+  const [secretQuery, setSecretQuery] = useState('');
   // Mirrors canManageSecrets (apps/api/src/api/secrets.ts): a platform admin, or
   // an org owner/admin. Reads stay open to any member because they return
   // metadata only, so a member gets the inventory and none of the buttons that
@@ -8812,27 +8488,31 @@ function Secrets({ api, me, authedAt }) {
     return a.length <= 2 ? a.join(', ') : `${a.slice(0, 2).join(', ')} +${a.length - 2}`;
   };
 
+  // Search filters the loaded inventory in place: name, the hosts it is sent to, its headers and description.
+  const q = secretQuery.trim().toLowerCase();
+  const shown = (rows || []).filter(s => !q || [s.name, s.description, ...(s.allow || []), ...(s.headers || [])]
+    .some(v => String(v || '').toLowerCase().includes(q)));
+
   return h(React.Fragment, null,
-    h('div', { className: 'flex items-center justify-end gap-4 mb-4' },
+    // The list-page header (same as Sandboxes): search on the left, the primary action on the right.
+    h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
+      h('div', { className: 'w-full sm:w-[320px] sm:mr-auto' },
+        h(SearchInput, { value: secretQuery, onChange: setSecretQuery, placeholder: 'Search secrets…', disabled: !!unavailable })),
       canManage && !unavailable && h('button', {
         onClick: () => setCreateOpen(true),
         className: 'btn-primary shrink-0',
-      }, '+ New secret'),
+      }, h(AddIcon), 'New secret'),
     ),
 
     // A CP with no secrets keyring answers 503 on every route here. That is a
     // deployment state, not a page failure — name the env vars an operator sets
     // instead of dropping a red strip over an empty table.
-    unavailable && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 px-3 py-2.5 mb-4' },
-      h('div', { className: 'text-[13px] text-amber-300 mb-1' }, 'Secrets are not enabled on this control plane.'),
-      h('div', { className: 'text-[12px] text-zinc-400 leading-relaxed' },
-        'There is no encryption keyring configured, so nothing here can seal or open a value. ',
-        'An operator turns the feature on by setting ',
-        h('code', { className: 'text-zinc-300' }, 'PT_SECRETS_ACTIVE_KID'), ' and ',
-        h('code', { className: 'text-zinc-300' }, 'PT_SECRETS_KEY_<KID>'), '.'),
-      h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, unavailable),
-    ),
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+    unavailable && h(UiAlert, { variant: 'warning', className: 'mb-4', title: 'Secrets are not enabled on this control plane.' },
+      'There is no encryption keyring configured, so nothing here can seal or open a value. ',
+      'An operator turns the feature on by setting ',
+      h('code', null, 'PT_SECRETS_ACTIVE_KID'), ' and ', h('code', null, 'PT_SECRETS_KEY_<KID>'), '.',
+      h('div', { className: 'text-[12px] text-zinc-400 mt-1' }, unavailable)),
+    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
 
     // The table is skipped entirely when the feature is off: an empty inventory
     // is not a fact about this org, and rendering one under the notice above
@@ -8855,7 +8535,8 @@ function Secrets({ api, me, authedAt }) {
                   ? 'store a credential your sandboxes can spend without holding it'
                   : 'an owner or admin stores these',
               })))
-          : rows.map(s => h('tr', { key: s.id },
+          : shown.length === 0 ? h('tr', null, h('td', { colSpan: 7, className: 'py-10 text-center text-zinc-500 text-[13px]' }, 'No secrets match that search.'))
+          : shown.map(s => h('tr', { key: s.id },
               // Name only. The generation and the description are per-secret
               // facts you read once, not columns you scan down — both are in
               // the bindings drawer.
@@ -9030,7 +8711,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
         onChange: e => setDescription(e.target.value),
       })),
 
-    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }),
+    h(InlineError, { msg: err, busy, alert: true, className: 'mt-4' }),
   );
 }
 
@@ -9133,7 +8814,7 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
         onChange: e => setDescription(e.target.value), placeholder: 'Optional',
       })),
 
-    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }),
+    h(InlineError, { msg: err, busy, alert: true, className: 'mt-4' }),
   );
 }
 
@@ -9197,7 +8878,7 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
       valueProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, valueProblem),
     ),
 
-    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }),
+    h(InlineError, { msg: err, busy, alert: true, className: 'mt-4' }),
   );
 }
 
@@ -9318,7 +8999,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
     onClose,
     footer: h('button', { className: 'btn-primary', onClick: onClose }, 'Done'),
   },
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4 leading-relaxed' }, err),
+    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
 
     h('div', { className: 'frame bg-zinc-950/40 p-3 mb-5 grid grid-cols-2 gap-3' },
       meta('generation', String(detail?.current_gen ?? secret.current_gen ?? 1)),
@@ -9363,7 +9044,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
     canManage && h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
       h('div', { className: 'label mb-3' }, 'bind to a sandbox'),
 
-      h(InlineError, { msg: bindErr, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3 leading-relaxed' }),
+      h(InlineError, { msg: bindErr, busy, alert: true, className: 'mb-3' }),
 
       h(Field, {
         label: 'Sandbox',
@@ -9397,221 +9078,14 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
   );
 }
 
-function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
-  const [pwCur, setPwCur] = useState('');
-  const [pwNew, setPwNew] = useState('');
-  const [pwMsg, setPwMsg] = useState('');
-  // Profile-picture editor state. `picMenu` toggles the upload/remove popover
-  // anchored to the pencil; `savingPic` disables the control mid-request.
-  const [picMenu, setPicMenu]   = useState(false);
-  const [savingPic, setSavingPic] = useState(false);
-  const fileRef = React.useRef(null);
-  const picRef  = React.useRef(null);
-  // Close the popover on outside click / Escape — mirrors the org switcher.
-  useEffect(() => {
-    if (!picMenu) return;
-    const onDown = (e) => { if (picRef.current && !picRef.current.contains(e.target)) setPicMenu(false); };
-    const onKey  = (e) => { if (e.key === 'Escape') setPicMenu(false); };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey); };
-  }, [picMenu]);
-
-  const onPickFile = () => { setPicMenu(false); fileRef.current && fileRef.current.click(); };
-  const onFileChosen = async (e) => {
-    const file = e.target.files && e.target.files[0];
-    e.target.value = '';   // reset so picking the same file again re-fires onChange
-    if (!file) return;
-    if (!file.type.startsWith('image/')) { toast.error('Please choose an image file.'); return; }
-    setSavingPic(true);
-    try {
-      const dataUrl = await fileToAvatarDataUrl(file);
-      await api.patch('/v1/auth/profile', { image: dataUrl });
-      toast.success('Profile picture updated');
-      onRefreshMe && onRefreshMe();
-    } catch (err) { toast.error('Could not update picture: ' + String(err?.message || err)); }
-    finally { setSavingPic(false); }
-  };
-  const removePic = async () => {
-    setPicMenu(false);
-    setSavingPic(true);
-    try {
-      await api.patch('/v1/auth/profile', { image: null });
-      toast.success('Profile picture removed');
-      onRefreshMe && onRefreshMe();
-    } catch (err) { toast.error('Could not remove picture: ' + String(err?.message || err)); }
-    finally { setSavingPic(false); }
-  };
-
-  const changePassword = async () => {
-    setPwMsg('');
-    if (pwNew.length < 8) { setPwMsg('New password must be ≥ 8 chars.'); return; }
-    try {
-      // Better Auth: POST /api/auth/change-password expects camelCase
-      // {newPassword, currentPassword, revokeOtherSessions?}. Direct fetch
-      // (not via useApi) so we can attach Origin for the CSRF check.
-      // Revokes this session too and sets a new cookie: 401s from requests
-      // already in flight wait for it (sessionGone) instead of signing out.
-      const r = await trackCredentialChange(fetch(API + '/api/auth/change-password', {
-        method: 'POST', credentials: 'include',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ newPassword: pwNew, currentPassword: pwCur, revokeOtherSessions: true }),
-      }));
-      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.message || ('HTTP ' + r.status)); }
-      setPwCur(''); setPwNew(''); setPwMsg('Password updated. Other sessions signed out.');
-    } catch (e) { setPwMsg('Failed: ' + String(e?.message || e)); }
-  };
-
-  const user = me?.user;
-  const oauthProviders = (me?.providers || []).filter(p => p && p !== 'credential');
-  // Only offer password change when a credential account exists. If the API
-  // doesn't report it yet (older control plane), default to showing it — no regression.
-  const hasPassword = me?.hasPassword !== false;
-  const provLabel = (p) => ({ google: 'Google', github: 'GitHub' }[p] || (p ? p[0].toUpperCase() + p.slice(1) : p));
-
-  return h(React.Fragment, null,
-    user && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-3' }, 'profile'),
-      h('div', { className: 'flex items-center gap-4' },
-        // Avatar with a pencil "edit" affordance pinned to the lower-right corner.
-        h('div', { className: 'relative', ref: picRef, style: { width: 72, height: 72 } },
-          h(Avatar, { user, size: 72, className: 'frame' }),
-          h('button', {
-            onClick: () => setPicMenu(v => !v),
-            disabled: savingPic,
-            title: 'Change profile picture',
-            'aria-label': 'Change profile picture',
-            className: 'absolute -bottom-1.5 -right-1.5 w-6 h-6 flex items-center justify-center frame bg-zinc-800 hover:bg-zinc-700 text-zinc-200 disabled:opacity-50',
-          },
-            savingPic
-              ? h('span', { className: 'text-[11px] animate-pulse' }, '…')
-              : h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
-                  h('path', { d: 'M12 20h9' }),
-                  h('path', { d: 'M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z' }),
-                ),
-          ),
-          picMenu && h('div', { className: 'absolute z-20 top-full left-0 mt-2 frame bg-zinc-900 py-1 w-36 text-[12px] shadow-lg' },
-            h('button', { onClick: onPickFile, className: 'block w-full text-left px-3 py-1.5 text-zinc-200 hover:bg-zinc-800' }, 'Upload photo'),
-            user.image && h('button', { onClick: removePic, className: 'block w-full text-left px-3 py-1.5 text-red-400 hover:bg-zinc-800' }, 'Remove photo'),
-          ),
-        ),
-        h('div', { className: 'min-w-0' },
-          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-0.5' }, 'signed in as'),
-          h('div', { className: 'text-[14px] text-zinc-100 truncate' }, user.name || user.email),
-          h('div', { className: 'text-[12px] text-zinc-500 truncate' }, user.email),
-          oauthProviders.length ? h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
-            'Connected with ' + oauthProviders.map(provLabel).join(' + ')) : null,
-        ),
-      ),
-      // Hidden file input driven by the pencil → "Upload photo" item.
-      h('input', {
-        ref: fileRef, type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif',
-        onChange: onFileChosen, className: 'hidden',
-      }),
-    ),
-
-    // Change password — only for accounts that actually have one. OAuth-only
-    // users (e.g. Google) have no password; they see "Connected with …" above.
-    user && hasPassword && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'change password'),
-      h('div', { className: 'flex flex-col gap-2 max-w-md' },
-        h('input', { type: 'password', value: pwCur, onChange: e => setPwCur(e.target.value), placeholder: 'current password', className: 'input text-[13px]' }),
-        h('input', { type: 'password', value: pwNew, onChange: e => setPwNew(e.target.value), placeholder: 'new password (≥ 8)', className: 'input text-[13px]' }),
-        h('div', null,
-          h('button', { onClick: changePassword, disabled: !pwCur || !pwNew, className: 'btn-primary' }, 'update password'),
-          pwMsg && h('span', { className: 'ml-3 text-[12px] ' + (pwMsg.startsWith('Failed') ? 'text-red-400' : 'text-zinc-400') }, pwMsg),
-        ),
-      ),
-    ),
-
-    // Connection info + API keys now live in the dedicated API Keys tab
-    // (the ApiKeys component). Organizations/members/invites live in the
-    // Organization + Members tabs. Sign out moved to the sidebar account menu.
-
-    // ── Danger zone — account deletion (GDPR + general hygiene) ──
-    h(DangerZone, { api, me, onLogout }),
-  );
-}
-
-// DangerZone — wraps POST /v1/auth/delete-account. Server requires current
-// password + the user typing their email back; this UI surfaces both fields
-// + collapsed-by-default so the destructive action isn't visible until
-// explicitly opened.
-function DangerZone({ api, me, onLogout }) {
-  const [open, setOpen]     = useState(false);
-  const [pw, setPw]         = useState('');
-  const [email, setEmail]   = useState('');
-  const [busy, setBusy]     = useState(false);
-  const [err, setErr]       = useState('');
-  const userEmail = me?.user?.email || '';
-  const canSubmit = pw.length > 0 && email.toLowerCase().trim() === userEmail.toLowerCase();
-  const submit = async () => {
-    if (!canSubmit) return;
-    setBusy(true); setErr('');
-    try {
-      // Better Auth: POST /api/auth/delete-user takes {password} and the
-      // current session is destroyed on success. Direct fetch so we can
-      // attach Origin (CSRF) — useApi adds the bearer header, not Origin.
-      const r = await fetch(API + '/api/auth/delete-user', {
-        method: 'POST', credentials: 'include',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ password: pw }),
-      });
-      if (!r.ok) {
-        const j = await r.json().catch(() => ({}));
-        throw new Error(j.message || ('HTTP ' + r.status));
-      }
-      toast.success('Account deleted.');
-      onLogout();
-    } catch (e) { setErr(String(e?.message || e)); }
-    finally { setBusy(false); }
-  };
-  return h('div', { className: 'frame border-red-900/60 bg-red-950/15 p-4 mb-4' },
-    h('div', { className: 'flex items-center justify-between' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-red-400' }, 'Danger zone'),
-      h('button', { onClick: () => setOpen(v => !v), className: 'text-[12px] text-zinc-500 hover:text-zinc-300' }, open ? 'cancel' : 'delete my account →'),
-    ),
-    open && h(React.Fragment, null,
-      h('div', { className: 'text-[12px] text-zinc-400 mt-3 mb-3 leading-relaxed' },
-        'Permanently removes your user, API keys, and org memberships. ',
-        'If you\'re the sole owner of an org with other members, the server will refuse — transfer ownership first. ',
-        'Personal orgs are detached; audit + billing rows persist (append-only).'),
-      h('input', {
-        type: 'password', value: pw, onChange: e => setPw(e.target.value),
-        placeholder: 'Current password',
-        className: 'w-full frame bg-black px-3 py-2 text-[13px] mb-2',
-        autoComplete: 'current-password',
-      }),
-      h('input', {
-        value: email, onChange: e => setEmail(e.target.value),
-        placeholder: `Type your email (${userEmail}) to confirm`,
-        className: 'w-full frame bg-black px-3 py-2 text-[13px] mb-2',
-      }),
-      h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 mb-2' }),
-      h('button', {
-        onClick: submit, disabled: busy || !canSubmit,
-        className: 'frame px-4 py-1.5 text-[13px] border-red-700 text-red-300 hover:bg-red-900/30 disabled:opacity-40',
-      }, h(BusyLabel, { busy: busy, idle: 'Delete account permanently', working: 'deleting…' })),
-    ),
-  );
-}
+// Account and its danger zone live in AccountTab.tsx.
 
 // ── root app — cookie-only auth, no token state. ─────────────────
 // Theme control — 2-state toggle: light (sun) · dark (moon), active mode
 // highlighted violet. No "system" — the app is dark-first and the choice is
 // explicit. The light theme is scoped to the authed app; the sign-in screen
-// stays dark regardless. No lucide here, so the icons are inline SVGs.
-const ThemeIcon = ({ mode }) => {
-  const p = { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' };
-  if (mode === 'light') return h('svg', p,
-    h('circle', { cx: 12, cy: 12, r: 4 }),
-    h('path', { d: 'M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41' }));
-  if (mode === 'dark') return h('svg', p,
-    h('path', { d: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z' }));
-  return h('svg', p, // system → monitor
-    h('rect', { x: 2, y: 3, width: 20, height: 14, rx: 1 }),
-    h('path', { d: 'M8 21h8M12 17v4' }));
-};
+// stays dark regardless. Its few icons are inline SVGs.
+const ThemeIcon = ({ mode }) => h(mode === 'light' ? Sun : mode === 'dark' ? Moon : Monitor, { size: 15, 'aria-hidden': true });   // system → monitor
 const ThemeToggle = ({ theme, onSet }) => h('div',
   { className: 'inline-flex frame overflow-hidden', role: 'group', 'aria-label': 'Color theme' },
   ['light', 'dark'].map((m) => h('button', {
@@ -9647,6 +9121,8 @@ const TAB_META = {
   account:      ['Account',      'Your profile and sign-in settings.'],
   referrals:    ['Referrals',    'Your referral link, what it earned, and payouts.'],
 };
+// Tabs that read as a document rather than a list: their body sits in one centred column.
+const CENTERED_TABS = new Set(['account', 'billing', 'invoices', 'limits', 'audit', 'inference', 'secrets', 'apikeys', 'webhooks', 'organization', 'members', 'referrals']);
 // Tabs whose toolbar row shows the description inline.
 
 // ── pending-purchase watcher (post-Stripe-checkout processing UX) ──
@@ -9805,51 +9281,47 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
   if (!visible || !mine.length) return null;   // strip renders on Billing only; hooks above always run
 
   const dismiss = (cs) => { const s = lsRead(); delete s[cs]; lsWrite(s); setRecs({ ...s }); };
-  const strip = (cls, body, key) => h('div', { key, className: 'frame px-3 py-2 mb-5 flex items-center justify-between gap-3 ' + cls }, body);
+  // Every state is the shared Alert (components/ui/feedback.tsx): success once credits land, destructive when a
+  // checkout is lost, warning while confirmation runs late, default while it is simply in flight.
+  const note = (key, variant, body, extra = {}) => h(UiAlert, { key, variant, className: 'mb-5', ...extra }, body);
+  const dismissBtn = (cs) => h(UiButton, { variant: 'secondary', size: 'sm', onClick: () => dismiss(cs) }, 'Dismiss');
 
   return h(React.Fragment, null, mine.map(([cs, r]) => {
     const age = Date.now() - (r.startedAt || 0);
     const ref = cs.slice(0, 18) + '…';
-    // granted — green flash
-    if (r.state === 'granted') return h('div', { key: cs, className: 'frame border-emerald-900/60 bg-emerald-950/15 px-3 py-2 mb-5' },
-      h('span', { className: 'text-[12px] text-emerald-300' }, '✓ ',
-        h('strong', { className: 'font-medium' }, `$${Number(r.amountUsd ?? 0).toFixed(2)} in credits added.`)));
+    // granted
+    if (r.state === 'granted') return note(cs, 'success', null, { title: `$${Number(r.amountUsd ?? 0).toFixed(2)} in credits added.` });
     // lost — 78h with no confirmation
-    if (r.state === 'lost') return h('div', { key: cs, className: 'frame border-red-900/60 bg-red-950/15 px-3 py-2 mb-5 flex items-center justify-between gap-3' },
-      h('span', { className: 'text-[12px] text-red-300' },
-        `We couldn't confirm a checkout from ${new Date(r.startedAt).toLocaleDateString()}. If your card was charged, contact support with reference ${ref}`),
-      h('button', { onClick: () => dismiss(cs), className: 'text-[12px] px-2.5 py-1 frame frame-hover text-red-200 whitespace-nowrap' }, 'Dismiss'));
+    if (r.state === 'lost') return note(cs, 'destructive',
+      `We couldn't confirm a checkout from ${new Date(r.startedAt).toLocaleDateString()}. If your card was charged, contact support with reference ${ref}`,
+      { actions: dismissBtn(cs) });
     // open — buyer bailed; resumable (managers only get the link)
-    if (r.state === 'open') return h('div', { key: cs, className: 'frame border-zinc-800 bg-zinc-950/40 px-3 py-2 mb-5 flex items-center justify-between gap-3' },
-      h('span', { className: 'text-[12px] text-zinc-400' }, 'Checkout not finished — no charge made.'),
-      h('span', { className: 'flex gap-2' },
-        canManage && r.resumeUrl && h('a', { href: r.resumeUrl, className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-200 whitespace-nowrap' }, 'Resume payment'),
-        h('button', { onClick: () => dismiss(cs), className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-400 whitespace-nowrap' }, 'Dismiss')));
+    if (r.state === 'open') return note(cs, 'default', 'Checkout not finished. No charge was made.', {
+      actions: h(React.Fragment, null,
+        canManage && r.resumeUrl && h('a', { href: r.resumeUrl, className: 'btn-primary', style: { height: 28 } }, 'Resume payment'),
+        dismissBtn(cs)),
+    });
     // expired — Stripe closed the session before it was paid. Terminal, and it
-    // used to be deleted silently (the strip just disappeared mid-purchase).
-    if (r.state === 'expired') return h('div', { key: cs, className: 'frame border-zinc-800 bg-zinc-950/40 px-3 py-2 mb-5 flex items-center justify-between gap-3' },
-      h('span', { className: 'text-[12px] text-zinc-400' },
-        'That checkout expired before payment. No charge was made, so start a new one to add credits.'),
-      h('button', { onClick: () => dismiss(cs), className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-400 whitespace-nowrap' }, 'Dismiss'));
+    // used to vanish silently (the strip just disappeared mid-purchase).
+    if (r.state === 'expired') return note(cs, 'default',
+      'That checkout expired before payment. No charge was made, so start a new one to add credits.', { actions: dismissBtn(cs) });
     // pending_async — slow rail
-    if (r.state === 'pending_async') return strip('border-sky-900/60 bg-sky-950/15', h('span', { className: 'text-[12px] text-sky-300' },
-      'Payment initiated — your payment method takes longer to settle. Credits will be added automatically once it clears.'), cs);
+    if (r.state === 'pending_async') return note(cs, 'default',
+      'Payment initiated. Your payment method takes longer to settle; credits are added automatically once it clears.');
     // rate-limited — the status endpoint told us to slow down. Not the same thing
     // as "can't reach the server", and nothing about the payment is at risk.
-    if (r.rateLimited) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
-      'Still confirming your payment. Credits are added automatically, so it is safe to close this page.'), cs);
+    if (r.rateLimited) return note(cs, 'warning',
+      'Still confirming your payment. Credits are added automatically, so it is safe to close this page.');
     // network trouble — zero successful polls in a row
-    if ((r.failedPolls || 0) >= 3) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
-      "Couldn't confirm your payment yet — retrying…"), cs);
+    if ((r.failedPolls || 0) >= 3) return note(cs, 'warning', "Couldn't confirm your payment yet. Retrying…");
     // delayed — >5min without a grant (webhook slow / CP was down)
-    if (age > 300_000) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
+    if (age > 300_000) return note(cs, 'warning',
       r.state === 'processing'
         ? 'Payment approved. Your credits are taking a little longer than usual and will be added automatically. Safe to close this page.'
-        : "We haven't seen confirmation for this checkout yet. If you completed payment, credits will be added automatically — safe to close this page."), cs);
-    // fresh — confirming. Copy stays conditional until the server has spoken.
-    return strip('border-zinc-800 bg-zinc-950/40', h('span', { className: 'text-[12px] text-zinc-300 flex items-center gap-2' },
-      h('span', { className: 'inline-block w-3 h-3 border-2 border-zinc-600 border-t-zinc-200 rounded-full animate-spin' }),
-      r.state === 'processing' ? 'Payment approved — adding your credits…' : 'Confirming your payment…'), cs);
+        : "We haven't seen confirmation for this checkout yet. If you completed payment, credits will be added automatically. Safe to close this page.");
+    // fresh — confirming. Copy stays conditional until the server has spoken; the loader stands in for the glyph.
+    return note(cs, 'default', r.state === 'processing' ? 'Payment approved. Adding your credits…' : 'Confirming your payment…',
+      { media: h(UiLoader, { size: 'sm', label: 'Confirming' }) });
   }));
 }
 
@@ -9913,14 +9385,10 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage, me, onBilling 
   const pitch = fresh && mail.emailEnabled !== false ? verifyPitchUsd(acct, me) : 0;
   if (pitch > 0) {
     if (onBilling) return null;
-    return h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 px-3 py-2 mb-5 flex flex-wrap items-center justify-between gap-3' },
-      h('span', { className: 'text-[12px] text-amber-300' },
-        h('strong', { className: 'font-medium' }, `Verify your email to get $${pitch} of free credit.`),
-        h('span', { className: 'text-amber-400/90 ml-2' },
-          'One click on the emailed link confirms ' + (me?.user?.email || 'your address') + '.'),
-      ),
-      verifyMailButton(mail),
-    );
+    return h(UiAlert, {
+      variant: 'warning', className: 'mb-5', title: `Verify your email to get $${pitch} of free credit.`,
+      actions: verifyMailButton(mail),
+    }, 'One click on the emailed link confirms ' + (me?.user?.email || 'your address') + '.');
   }
 
   const headline = fired ? 'Sandboxes stopped: out of credits.'
@@ -9941,26 +9409,16 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage, me, onBilling 
             : 'New sandboxes are blocked. Running ones stop once the balance goes negative.')
         : 'Your sandboxes stop once the balance runs out. Top up to avoid interruption.';
 
-  // Red for consequences that landed or are coming; the neutral frame for a
-  // new org that simply has not added credit yet.
-  const tone = fresh
-    ? { box: 'border-zinc-800 bg-zinc-900/40', text: 'text-zinc-200', sub: 'text-zinc-400', btn: 'text-zinc-100 hover:text-white', ask: 'text-zinc-400' }
-    : { box: 'border-red-900/60 bg-red-950/15', text: 'text-red-300', sub: 'text-red-400', btn: 'text-red-200 hover:text-red-100', ask: 'text-red-400/80' };
-  return h('div', { className: `frame ${tone.box} px-3 py-2 mb-5 flex items-center justify-between gap-3` },
-    h('span', { className: `text-[12px] ${tone.text}` },
-      h('strong', { className: 'font-medium' }, headline),
-      h('span', { className: `${tone.sub} ml-2` }, detail),
-    ),
+  // The Alert (components/ui/feedback.tsx): destructive for consequences that landed or are coming; the default
+  // (accent) callout for a new org that simply has not added credit yet.
+  return h(UiAlert, {
+    variant: fresh ? 'default' : 'destructive', className: 'mb-5', title: headline,
     // Members can't buy (server 403s POST /checkout; CreditsPanel shows the
     // same wall) — don't dead-end them on a CTA they can't complete.
-    canManage
-      ? h('button', {
-          onClick: onGoBilling,
-          className: `text-[12px] px-2.5 py-1 frame frame-hover ${tone.btn} whitespace-nowrap`,
-        }, 'Add credits')
-      : h('span', { className: `text-[11px] ${tone.ask} whitespace-nowrap` },
-          'Ask an org owner or admin to add credits'),
-  );
+    actions: canManage
+      ? h(UiButton, { variant: fresh ? 'primary' : 'secondary', size: 'sm', onClick: onGoBilling }, 'Add credits')
+      : h('span', { className: 'text-[12px] text-zinc-400 whitespace-nowrap' }, 'Ask an org owner or admin to add credits'),
+  }, detail);
 }
 
 function App() {
@@ -9986,6 +9444,11 @@ function App() {
   const [authedAt, setAuthedAt] = useState(0);
   const [bootMe, setBootMe] = useState(null);   // { at: authedAt, me } from the session probe, reused by useMe
   const [navOpen, setNavOpen] = useState(false);  // mobile sidebar drawer
+  const [cmdOpen, setCmdOpen] = useState(false);  // ⌘K command menu
+  useCommandShortcut(setCmdOpen);
+  const [railExpanded, toggleRail] = useRailExpanded();
+  const devNonce = useDevToolsNonce();   // local dev tools: a settings change remounts the page body so it refetches
+  useSlashToSearch();
   const [inviteHandled, setInviteHandled] = useState(false);
   // Theme: 'light' | 'dark'. Dark-first — SSR-stable default 'dark' so the
   // server pass and first client render agree (reading localStorage in the
@@ -10351,35 +9814,36 @@ function App() {
   // panel that lives on this tab needs to tell an operator apart from an owner.
   else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, platformAdmin: me?.role === 'admin', onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, platformAdmin: me?.role === 'admin', onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, view: 'members' });
-  else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
+  else if (tab === 'account')   body = h(AccountTab, { api, me, onLogout: logout, onRefreshMe: refreshMe, theme: resolvedTheme, onSetTheme: setTheme, fileToAvatarDataUrl, trackCredentialChange });
   // The user's own referral page — reached from the account footer, not the nav.
   else if (tab === 'referrals') body = h(ReferralsTab, { key: me?.user?.id || 'referrals', api, me, toast, ui: { Card: BillingCard, Stat: BillingStat, Badge, CopyButton, EmptyState, EaArt, InlineError } });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
+  const goTab = (k) => { setTab(k); setNavOpen(false); };
+  // ⌘K: every place the rail and the account menu can take you, plus the few actions that live there.
+  const commands = [
+    ...navGroups(me).flatMap(([, items]) => items).map(([k, label, icon]) =>
+      ({ id: 'nav-' + k, group: 'Go to', label, icon: Ico[icon]?.(), run: () => goTab(k) })),
+    // Account is already a rail item; Referrals lives only in the account menu.
+    { id: 'nav-referrals', group: 'Go to', label: 'Referrals', icon: Ico.gift?.(), run: () => goTab('referrals') },
+    { id: 'act-theme', group: 'Actions', label: resolvedTheme === 'light' ? 'Switch to dark theme' : 'Switch to light theme',
+      keywords: 'theme appearance dark light', run: () => setTheme(resolvedTheme === 'light' ? 'dark' : 'light') },
+    { id: 'act-docs', group: 'Actions', label: 'Open docs', icon: Ico.book?.(), keywords: 'documentation help api',
+      run: () => window.open('/docs', '_blank', 'noopener') },
+    { id: 'act-logout', group: 'Actions', label: 'Sign out', icon: Ico.logout?.(), keywords: 'log out', run: logout },
+  ];
+
   return h(React.Fragment, null, h(ChartThemeCtx.Provider, { value: resolvedTheme },
-    h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'flex h-screen overflow-hidden' },
-    h(Sidebar, { tab, onTab: (k) => { setTab(k); setNavOpen(false); }, onLogout: logout, api, me, onSwitchOrg: switchOrg, onCreateOrg: createOrg, theme, onSetTheme: setTheme, mobileOpen: navOpen, onMobileClose: () => setNavOpen(false) }),
-    h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
-      h('div', {
-        className: 'px-4 md:px-8 lg:px-10 h-14 flex items-center gap-3 border-b border-zinc-900 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm',
-      },
-        // mobile-only hamburger — opens the sidebar drawer
-        h('button', {
-          className: 'md:hidden p-2 -ml-2 text-zinc-400 hover:text-zinc-100',
-          onClick: () => setNavOpen(true), 'aria-label': 'Open navigation',
-        },
-          h('svg', { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2 },
-            h('line', { x1: 3, x2: 21, y1: 6, y2: 6 }),
-            h('line', { x1: 3, x2: 21, y1: 12, y2: 12 }),
-            h('line', { x1: 3, x2: 21, y1: 18, y2: 18 }),
-          ),
-        ),
-        h('h1', { className: 'text-[15px] font-medium text-zinc-100' },
-          TAB_META[tab]?.[0] ?? tab),
-      ),
-      // Only Account (pure profile/password form) keeps a readable column; every
-      // other settings page carries tables/wide content and goes full-width.
-      h('div', { className: 'px-8 lg:px-10 py-6' + (tab === 'account' ? ' max-w-5xl' : '') },
+    h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'dx-app' },
+    h(Sidebar, { tab, onTab: goTab, api, me, onSwitchOrg: switchOrg, onCreateOrg: createOrg, mobileOpen: navOpen, onMobileClose: () => setNavOpen(false), expanded: railExpanded, onToggle: toggleRail }),
+    h('main', { className: 'dx-main' },
+      h(TopBar, {
+        title: TAB_META[tab]?.[0] ?? tab, user: me?.user, theme: resolvedTheme, onSetTheme: setTheme,
+        onTab: goTab, onLogout: logout, onOpenNav: () => setNavOpen(true), onOpenCommand: () => setCmdOpen(true),
+      }),
+      // Lists (sandboxes, templates, volumes…) use the full width. Pages read as a document (account, billing,
+      // audit, inference, secrets, referrals…) sit in one centred column (shell.css .dx-center).
+      h('div', { className: 'px-4 md:px-6 py-6' + (CENTERED_TABS.has(tab) ? ' dx-center' : '') },
         h(PendingPurchaseWatcher, { api, me, visible: tab === 'billing',
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
           onGranted: () => setAuthedAt(Date.now()) }),
@@ -10387,14 +9851,14 @@ function App() {
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
           // These three tabs mount Billing, whose own strip carries the verify line.
           me, onBilling: tab === 'billing' || tab === 'limits' || tab === 'invoices' }),
-        // Page-top description strips removed (user feedback: the one-liner
-        // under every heading read as clutter and mis-aligned pages like Audit
-        // log). TAB_META keeps titles; descriptions stay for tooltips later.
-        body,
+        // Keyed on the dev-tools nonce (always 0 outside local dev): a change there remounts the page in place.
+        h(React.Fragment, { key: 'dev' + devNonce }, body),
       ),
     ),
     h(ToastHost, null),
     h(ConfirmHost, null),
+    h(CommandMenu, { open: cmdOpen, onOpenChange: setCmdOpen, commands }),
+    h(DevTools, null),
   )), loginEl);
 }
 

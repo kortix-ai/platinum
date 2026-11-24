@@ -46,7 +46,7 @@
 
   background: var(--pt-950);
   color: var(--pt-200);
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
   -webkit-font-smoothing: antialiased;
   letter-spacing: -0.005em;
 }
@@ -924,7 +924,7 @@
 
 
 /* ── READABILITY PASS ─────────────────────────────────────────────────────
- * Base font flips to Inter for prose comprehension; JetBrains Mono stays on
+ * Base font flips to Inter for prose comprehension; Obel Mono stays on
  * the machined surfaces — headlines, labels, tabs, buttons, numbers, code,
  * HUD, console — so the brand look survives while body text becomes text. */
 .landing-root {
@@ -943,7 +943,7 @@
 .landing-root .pt-console, .landing-root .pt-console *,
 .landing-root .pt-left header,
 .landing-root .tabular-nums {
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
   letter-spacing: -0.005em;
 }
 

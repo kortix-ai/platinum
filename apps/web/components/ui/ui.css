@@ -24,11 +24,12 @@
   --ui-ctl-hover: #8e8e97;   /* hover on a field: one quiet step up from --ui-ctl, never focus-bright */
   --ui-ok: #84d6b0;
   --ui-warn: #f1bd76;
+  --ui-orange: #f5a86a;     /* the warning alert's tone */
   --ui-danger: #ff9e9e;
   --ui-info: #8fc6ef;
   --ui-scrim: rgba(4, 4, 6, 0.72);
 
-  --ui-mono: var(--font-jetbrains), 'IBM Plex Mono', ui-monospace, Menlo, monospace;
+  --ui-mono: var(--font-obel), ui-monospace, Menlo, monospace;
   --ui-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
 
   --ui-h: 40px;              /* controls; sm is 32px and grows its target to 44px with hit-area */
@@ -65,6 +66,7 @@ html[data-pt-theme='light'] .pt-site {   /* the Site pages' own light theme (app
   --ui-ctl-hover: #5c5c66;
   --ui-ok: #176846;
   --ui-warn: #865200;
+  --ui-orange: #c2410c;
   --ui-danger: #992f42;
   --ui-info: #24628a;
   --ui-scrim: rgba(19, 19, 22, 0.36);
@@ -82,8 +84,6 @@ html[data-pt-theme='light'] .pt-site {   /* the Site pages' own light theme (app
 [class*='ui-']::before,
 [class*='ui-']::after { border-radius: 0; }
 
-/* lucide draws round caps and joins; machined icons are cut square */
-[class*='ui-'] svg.lucide { stroke-linecap: square; stroke-linejoin: miter; }
 
 /* focus: the accent ring. A bordered control turns its border accent and grows a 3px halo of
  * accent at 15% (`focus:border-ring focus:ring-3 focus:ring-ring/15 focus:outline-none`).
@@ -325,7 +325,7 @@ html[data-pt-theme='light'] .pt-site {   /* the Site pages' own light theme (app
 
 .ui-layer {
   z-index: 90; box-sizing: border-box;
-  background: var(--ui-surface); color: var(--ui-body); border: 1px solid var(--ui-edge);
+  background: var(--ui-surface); color: var(--ui-body); box-shadow: var(--shadow-md), 0 0 0 1px var(--shadow-ring-color);
   font-family: var(--ui-mono); font-size: 13px;
 }
 .ui-listbox { padding: 4px; min-width: var(--radix-select-trigger-width, 180px); max-height: min(320px, var(--radix-select-content-available-height, 320px)); overflow-y: auto; }
@@ -396,6 +396,7 @@ html[data-pt-theme='light'] .pt-site {   /* the Site pages' own light theme (app
   font-family: var(--ui-mono); font-size: 12px; line-height: 16px;
   background: var(--ui-head); color: var(--ui-page);
   display: flex; align-items: center;
+  box-shadow: var(--shadow-md);
 }
 /* the tooltip is inverted (light on dark): its keycaps invert too, and the gap sits before the
  * whole chord, not between its keys */
@@ -415,6 +416,7 @@ html[data-pt-theme='light'] .pt-site {   /* the Site pages' own light theme (app
   position: fixed; z-index: 86; left: 50%; top: 50%; translate: -50% -50%;
   width: min(480px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow-y: auto;
   padding: 24px; display: flex; flex-direction: column; gap: 16px;
+  box-shadow: var(--shadow-2xl), 0 0 0 1px var(--shadow-ring-color);
 }
 .ui-dialog:focus { outline: none; }
 .ui-dialog-title { margin: 0; font-family: var(--ui-sans); font-size: 18px; line-height: 24px; font-weight: 600; color: var(--ui-head); }
@@ -440,17 +442,26 @@ html[data-pt-theme='light'] .pt-site {   /* the Site pages' own light theme (app
 @keyframes ui-fade-in { from { opacity: 0; } }
 @keyframes ui-fade-out { to { opacity: 0; } }
 
-/* ── alert / inline banner ────────────────────────────────────────────────── */
+/* ── alert / inline callout (feedback.tsx Alert) ──────────────────────────────
+ * The tone is a 15% fill and the solid glyph; title and body stay ink. Square, no border. */
 
 .ui-alert {
-  display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; padding: 12px 16px;
-  border: 1px solid color-mix(in srgb, var(--tone) 40%, var(--ui-hair));
-  background: color-mix(in srgb, var(--tone) 6%, var(--ui-page));
+  display: flex; align-items: flex-start; gap: 10px; width: 100%; box-sizing: border-box; padding: 10px 14px;
+  background: color-mix(in srgb, var(--alert) 15%, transparent);
 }
-.ui-alert > .ui-square { margin-top: 6px; }
-.ui-alert-title { font-family: var(--ui-mono); font-size: 13px; line-height: 20px; font-weight: 500; color: var(--tone); }
-.ui-alert-body { grid-column: 2; font-family: var(--ui-sans); font-size: 14px; line-height: 21px; color: var(--ui-body); }
-.ui-alert-actions { grid-column: 2; display: flex; flex-wrap: wrap; gap: 8px; padding-top: 8px; }
+.ui-alert[data-variant='default']     { --alert: var(--ui-accent); }
+.ui-alert[data-variant='success']     { --alert: var(--ui-ok); }
+.ui-alert[data-variant='warning']     { --alert: var(--ui-orange); }
+.ui-alert[data-variant='destructive'] { --alert: var(--ui-danger); }
+/* 2px down centres the 16px glyph on the first 20px line, of the title or of the body. */
+.ui-alert-media { flex: none; width: 16px; height: 16px; display: flex; align-items: center; justify-content: center; margin-top: 2px; color: var(--alert); }
+.ui-alert-media svg { width: 16px; height: 16px; flex: none; }
+.ui-alert-content { flex: 1; min-width: 0; display: flex; flex-direction: column; font-family: var(--ui-sans); font-size: 14px; line-height: 20px; }
+.ui-alert-title { font-weight: 550; color: var(--ui-head); }
+.ui-alert-body { color: var(--ui-head); text-wrap: pretty; }
+.ui-alert-body a { color: inherit; text-decoration: underline; text-underline-offset: 4px; }
+@media (hover: hover) and (pointer: fine) { .ui-alert-body a:hover { color: var(--ui-accent); } }
+.ui-alert-actions { flex: none; align-self: center; display: flex; align-items: center; gap: 8px; }
 .ui-alert code { font-family: var(--ui-mono); font-size: 13px; color: var(--ui-head); }
 
 /* ── toast ────────────────────────────────────────────────────────────────── */
@@ -465,6 +476,7 @@ html[data-pt-theme='light'] .pt-site {   /* the Site pages' own light theme (app
   pointer-events: auto; width: 100%; box-sizing: border-box;
   display: grid; grid-template-columns: auto 1fr auto; gap: 4px 12px; align-items: start; padding: 12px 12px 12px 16px;
   opacity: 1; transform: none;
+  box-shadow: var(--shadow-lg), 0 0 0 1px var(--shadow-ring-color);
   transition: opacity var(--ui-t-enter) var(--ui-ease), transform var(--ui-t-enter) var(--ui-ease);
 }
 @starting-style { .ui-toast { opacity: 0; transform: translateY(4px); } }
@@ -654,3 +666,43 @@ html[data-pt-theme='light'] .pt-site {   /* the Site pages' own light theme (app
   .ui-skeleton { animation: none; }
   .ui-loader > span { animation-duration: 1500ms; }
 }
+
+/* ── number input (number-input.tsx) ──────────────────────────────────────── */
+/* One bordered box: [−] value [+]. Steppers are ghost squares on the edges; the value is centred between them. The box
+ * shows focus and the invalid state; the inner field has no border or ring of its own. */
+.ui-number { display: flex; flex-direction: column; gap: 6px; width: 100%; min-width: 0; }
+.ui-number-group {
+  position: relative; display: flex; align-items: stretch; width: 100%;
+  height: var(--ctl-h, var(--ui-h)); border: 1px solid var(--dx-ctl, var(--ui-ctl)); background: var(--dx-page, var(--ui-page));
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+.ui-number[data-size='sm'] .ui-number-group { height: var(--ui-h-sm); }
+.ui-number-group:focus-within { border-color: var(--ui-accent); box-shadow: 0 0 0 3px var(--ui-ring); }
+.ui-number[data-invalid] .ui-number-group { border-color: var(--ui-danger); }
+.ui-number[data-invalid] .ui-number-group:focus-within { box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-danger) 18%, transparent); }
+.ui-number-group[data-disabled] { opacity: .5; pointer-events: none; }
+.ui-number-input,
+.ui-number-input:focus {
+  flex: 1; min-width: 0; height: 100%; padding: 0 4px; border: 0; outline: none; box-shadow: none; background: transparent;
+  color: var(--dx-text, var(--ui-head)); font: inherit; font-size: 14px; text-align: center; font-variant-numeric: tabular-nums;
+}
+.ui-number-input::placeholder { color: var(--dx-muted, var(--ui-muted)); }
+.ui-number-step {
+  position: relative; flex: none; width: 32px; display: inline-flex; align-items: center; justify-content: center;
+  border: 0; background: transparent; color: var(--dx-muted, var(--ui-muted)); cursor: pointer;
+  transition: color 150ms ease, background-color 150ms ease;
+}
+.ui-number-step svg { display: block; }
+@media (hover: hover) and (pointer: fine) {
+  .ui-number-step:not(:disabled):hover { color: var(--dx-text, var(--ui-head)); background: var(--dx-hover, var(--ui-raised)); }
+}
+.ui-number-step:not(:disabled):active svg { transform: scale(0.9); }
+/* A key step (↑ ↓ + −) shows the same press on the matching button, so the keyboard change is visible. */
+.ui-number-step[data-active]:not(:disabled) { color: var(--dx-text, var(--ui-head)); background: var(--dx-hover, var(--ui-raised)); }
+.ui-number-step[data-active]:not(:disabled) svg { transform: scale(0.9); }
+.ui-number-step:disabled { opacity: .35; cursor: default; }
+@media (pointer: coarse) { .ui-number-step::after { content: ''; position: absolute; inset: 50% auto auto 50%; width: 44px; height: 44px; transform: translate(-50%, -50%); } }
+.ui-number-scrub { display: inline-flex; cursor: ew-resize; user-select: none; }
+.ui-number-scrub .ui-label { cursor: ew-resize; }
+.ui-number-prefix { flex: none; align-self: center; padding-left: 6px; color: var(--dx-muted, var(--ui-muted)); font-size: 14px; }
+.ui-number-group[data-prefix] .ui-number-input { text-align: left; padding-left: 2px; }

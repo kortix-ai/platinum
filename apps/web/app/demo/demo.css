@@ -1,0 +1,13 @@
+/* /demo specimen page. Each column paints its own ramp's page colour so the components sit on their real
+ * background; the light column is a .pt-light scope (components/ui/ui.css light tokens). */
+.demo { min-height: 100vh; background: #0a0a0c; color: #e8e8ec; font-family: var(--font-inter), system-ui, sans-serif; }
+.demo-head { max-width: 1280px; margin: 0 auto; padding: 40px 24px 24px; }
+.demo-head h1 { margin: 0; font-size: 24px; line-height: 32px; font-weight: 600; }
+.demo-head p { margin: 8px 0 0; max-width: 72ch; font-size: 14px; line-height: 21px; color: #8e8e8e; }
+.demo-cols { max-width: 1280px; margin: 0 auto; padding: 0 24px 48px; display: grid; grid-template-columns: 1fr; gap: 16px; }
+@media (min-width: 1024px) { .demo-cols { grid-template-columns: 1fr 1fr; } }
+.demo-col { min-width: 0; padding: 24px; display: flex; flex-direction: column; gap: 28px; background: var(--ui-page); color: var(--ui-body); border: 1px solid var(--ui-hair); }
+.demo-theme { margin: 0; font-size: 13px; font-weight: 500; letter-spacing: .06em; text-transform: uppercase; color: var(--ui-muted); }
+.demo-group { display: flex; flex-direction: column; gap: 10px; }
+.demo-label { margin: 0 0 2px; font-size: 14px; font-weight: 500; color: var(--ui-head); }
+.demo-label code { margin-left: 6px; font-family: var(--ui-mono); font-size: 12px; font-weight: 400; color: var(--ui-muted); }

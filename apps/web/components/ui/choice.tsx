@@ -4,7 +4,7 @@
 // arrow keys inside a radio group, form submission and reset for free. The input sits invisibly over the
 // drawn square (and 10px past it, so the target is at least 36px) and the square follows its state.
 
-import { Check } from 'lucide-react';
+import { Check } from '@phosphor-icons/react';
 import { useEffect, useId, useRef, type InputHTMLAttributes, type ReactNode } from 'react';
 import { cx } from './cx';
 

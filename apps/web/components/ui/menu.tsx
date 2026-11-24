@@ -3,7 +3,7 @@
 // Dropdown menu on Radix (roving focus, typeahead, submenus, Escape, focus return to the trigger).
 
 import * as M from '@radix-ui/react-dropdown-menu';
-import { Check, ChevronDown, ChevronRight } from 'lucide-react';
+import { Check, CaretDown as ChevronDown, CaretRight as ChevronRight } from '@phosphor-icons/react';
 import type { ComponentProps, ReactNode } from 'react';
 import { Button, type ButtonProps } from './button';
 import { cx } from './cx';

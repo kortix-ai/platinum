@@ -11,7 +11,7 @@
 // Written as typed JSX like admin-user-agents.tsx and admin-card-links.tsx.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { ArrowClockwise as RefreshCw } from '@phosphor-icons/react';
 import {
   GROWTH_WINDOWS, ago, cameBackLabel, clicksLine, creditLine, isGrowthReport, pct, usd, usesLabel,
   visibleCampaigns, visibleSignups, type CampaignKind, type GrowthReport, type GrowthWindow,

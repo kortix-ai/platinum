@@ -2,7 +2,7 @@
 
 import { Children, isValidElement, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import * as Select from '@radix-ui/react-select';
-import { Check, ChevronDown, ChevronUp } from 'lucide-react';
+import { Check, CaretDown as ChevronDown, CaretUp as ChevronUp } from '@phosphor-icons/react';
 
 // Keep option children and value-only handlers compatible with existing filters.
 type Props = Omit<ComponentProps<typeof Select.Trigger>, 'value' | 'defaultValue' | 'onChange'> & {

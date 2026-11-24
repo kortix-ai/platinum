@@ -12,7 +12,7 @@
 // Modelled on the promotions panel, written as typed JSX like admin-user-agents.tsx.
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { ChevronRight, Copy, Download, Plus, RefreshCw } from 'lucide-react';
+import { CaretRight as ChevronRight, CopySimple as Copy, DownloadSimple as Download, Plus, ArrowClockwise as RefreshCw } from '@phosphor-icons/react';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import {

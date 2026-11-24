@@ -8,14 +8,51 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Box, Calendar, ChevronDown, ChevronRight, CircleCheck, Clock, CloudDownload, Code, Container, Copy, Database, Ellipsis, Eye,
-  File as FileIcon, FileArchive, FileAudio, FileCode, FileImage, FileJson, FileSpreadsheet, FileText, FileVideo, Folder, FolderOpen,
-  FolderPlus, FolderUp, Globe, HardDrive, History as HistoryIcon, Link as LinkIcon, MapPin, Pencil, Plug, Plus, RefreshCw, Share2,
-  SquareTerminal, Trash2, Upload, X,
-} from 'lucide-react';
+  Cube as Box,
+  Calendar,
+  CaretDown as ChevronDown,
+  CaretRight as ChevronRight,
+  CheckCircle as CircleCheck,
+  Clock,
+  CloudArrowDown as CloudDownload,
+  Code,
+  Package as Container,
+  CopySimple as Copy,
+  Database,
+  DotsThree as Ellipsis,
+  Eye,
+  File as FileIcon,
+  FileArchive,
+  FileAudio,
+  FileCode,
+  FileImage,
+  FileCode as FileJson,
+  FileCsv as FileSpreadsheet,
+  FileText,
+  FileVideo,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  ArrowElbowLeftUp as FolderUp,
+  Globe,
+  HardDrive,
+  ClockCounterClockwise as HistoryIcon,
+  Link as LinkIcon,
+  MapPin,
+  PencilSimple as Pencil,
+  Plug,
+  Plus,
+  ArrowClockwise as RefreshCw,
+  ShareNetwork as Share2,
+  TerminalWindow as SquareTerminal,
+  Trash as Trash2,
+  UploadSimple as Upload,
+  X,
+} from '@phosphor-icons/react';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { PlatinumSelect } from '@/components/platinum-select';
+import { AddIcon } from '@/components/add-icon';
 import { ProviderLogo } from '@/components/provider-logos';
 import { BucketFields, RailSection, SourceChip, SourceSection, type TestState } from './VolumeSource';
 import {
@@ -32,8 +69,8 @@ const absTime = (d: any) => { try { return d ? new Date(d).toLocaleString() : ''
 const rethrow = (e: any): never => { throw new Error(volErrorText(e)); };
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const isShared = (v: any) => v?.type === 'sharedfs';
-/** One lucide icon at the dashboard's size and stroke. */
-const ic = (Icon: any, size = 14, cls = '') => h(Icon, { size, strokeWidth: 1.75, className: 'shrink-0 ' + cls, 'aria-hidden': true });
+/** One Phosphor icon at the dashboard's size. */
+const ic = (Icon: any, size = 14, cls = '') => h(Icon, { size, className: 'shrink-0 ' + cls, 'aria-hidden': true });
 
 async function copyText(text: string, toast: any, what = 'Copied') {
   try { await navigator.clipboard.writeText(text); toast.success(what); }
@@ -131,7 +168,7 @@ function ActionMenu({ items, label = 'more actions', size = 'sm' }: { items: Arr
     open && typeof document !== 'undefined' && createPortal(h(React.Fragment, null,
       h('div', { className: 'fixed inset-0 z-[65]', onClick: () => setOpen(false) }),
       h('div', {
-        ref: menu, role: 'menu', className: 'fixed z-[66] min-w-[180px] border border-zinc-800 bg-zinc-950 py-1 shadow-2xl',
+        ref: menu, role: 'menu', className: 'fixed z-[66] min-w-[180px] bg-zinc-950 py-1 shadow-ring-md',
         style: pos ? { top: pos.top, left: pos.left } : { top: 0, left: 0, visibility: 'hidden' },
       },
         items.map((it, i) => !it
@@ -333,13 +370,13 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       limits?.max_volumes != null && h('span', { className: 'text-[12px] text-zinc-500 tabular-nums mr-auto', title: 'volumes this organization can keep' },
         `${limits.used_volumes ?? vols?.length ?? 0} of ${limits.max_volumes} volumes`),
       !empty && h('div', { className: 'w-full sm:w-[260px] order-last sm:order-none' },
-        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search volumes' })),
+        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search volumes…' })),
       h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
       // The empty state carries the one "New volume".
       !empty && h('button', {
         className: 'btn-primary inline-flex items-center gap-1.5', onClick: create, disabled: atCap,
         title: atCap ? `This organization has reached its ${limits.max_volumes}-volume limit` : undefined,
-      }, ic(Plus, 14), 'New volume'),
+      }, h(AddIcon), 'New volume'),
     ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
@@ -373,7 +410,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
                         art: h(VolumeArt), delay: -1.1,
                         title: 'No volumes yet.',
                         hint: 'A volume is a folder every sandbox can mount at once. It grows as you write.',
-                        action: h('button', { className: 'btn-primary inline-flex items-center gap-1.5', onClick: create, disabled: atCap }, ic(Plus, 14), 'New volume'),
+                        action: h('button', { className: 'btn-primary inline-flex items-center gap-1.5', onClick: create, disabled: atCap }, h(AddIcon), 'New volume'),
                       })
                     : h('span', { className: 'text-zinc-500' }, serverSearch && found?.q !== q ? 'searching…' : 'no matches')))
               : pg.slice.map((v: any) => {

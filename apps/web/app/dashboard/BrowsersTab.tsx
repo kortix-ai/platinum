@@ -15,6 +15,10 @@
 // storage or to the console.
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
+import {
+  ArrowRight, ArrowsClockwise, CaretDown, Check, Clock, CopySimple as Copy, CornersOut, Cpu, Crosshair, Cursor,
+  FloppyDisk, Globe, Lock, Memory, Pause, Play, Plus, Trash, X,
+} from '@phosphor-icons/react';
 import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
@@ -33,36 +37,14 @@ const label = (b) => b.name || b.id;
 
 const errText = (e) => String(e?.body?.error || e?.message || e);
 
-// ── icons (lucide paths) ────────────────────────────────────────────────────
+// ── icons: Phosphor, the site's one icon set. `Svg({ n, s })` keeps the old call shape. ──
 const ICONS = {
-  globe: ['c12,12,10', 'M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20', 'M2 12h20'],
-  cpu: ['r4,4,16,16', 'r9,9,6,6', 'M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2'],
-  mem: ['r2,6,20,12', 'M6 10v4M10 10v4M14 10v4M18 10v4'],
-  clock: ['c12,12,10', 'M12 6v6l4 2'],
-  copy: ['r8,8,14,14', 'M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2'],
-  rotate: ['M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8', 'M21 3v5h-5', 'M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16', 'M8 16H3v5'],
-  max: ['M8 3H5a2 2 0 0 0-2 2v3', 'M21 8V5a2 2 0 0 0-2-2h-3', 'M3 16v3a2 2 0 0 0 2 2h3', 'M16 21h3a2 2 0 0 0 2-2v-3'],
-  lock: ['r5,11,14,10', 'M8 11V7a4 4 0 0 1 8 0v4'],
-  follow: ['c12,12,8', 'c12,12,2', 'M12 2v2M12 20v2M2 12h2M20 12h2'],
-  pointer: ['M4 4l7.07 16.97 2.51-7.39 7.39-2.51z'],
-  plus: ['M12 5v14', 'M5 12h14'],
-  x: ['M18 6 6 18', 'M6 6l12 12'],
-  arrow: ['M5 12h14', 'm12 5 7 7-7 7'],
-  chev: ['m6 9 6 6 6-6'],
-  pause: ['r6,4,4,16', 'r14,4,4,16'],
-  play: ['M6 3l14 9-14 9z'],
-  trash: ['M3 6h18', 'M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6', 'M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2'],
-  check: ['M20 6 9 17l-5-5'],
-  save: ['M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z', 'M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7', 'M7 3v4a1 1 0 0 0 1 1h7'],
+  globe: Globe, cpu: Cpu, mem: Memory, clock: Clock, copy: Copy, rotate: ArrowsClockwise, max: CornersOut, lock: Lock,
+  follow: Crosshair, pointer: Cursor, plus: Plus, x: X, arrow: ArrowRight, chev: CaretDown, pause: Pause, play: Play,
+  trash: Trash, check: Check, save: FloppyDisk,
 };
 function Svg({ n, s = 14 }) {
-  return h('svg', { width: s, height: s, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.75,
-    strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
-    ICONS[n].map((d, i) => {
-      if (d[0] === 'c') { const [cx, cy, r] = d.slice(1).split(','); return h('circle', { key: i, cx, cy, r }); }
-      if (d[0] === 'r') { const [x, y, width, height] = d.slice(1).split(','); return h('rect', { key: i, x, y, width, height, rx: 1.5 }); }
-      return h('path', { key: i, d });
-    }));
+  return h(ICONS[n], { size: s, 'aria-hidden': true });
 }
 
 // ── top toasts (browser actions only; the dashboard's own toasts stay bottom-right) ──

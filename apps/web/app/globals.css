@@ -154,7 +154,7 @@
 }
 
 @theme {
-  --font-mono: var(--font-jetbrains), 'IBM Plex Mono', ui-monospace, Menlo, monospace;
+  --font-mono: var(--font-obel), ui-monospace, Menlo, monospace;
   --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
 
   /* `brand-*` is the platinum ramp now, not purple. Used by the dashboard +
@@ -166,7 +166,53 @@
   --color-brand-700: #fafafb;
 }
 
-:root { color-scheme: dark; }
+/* ── shadows: the smooth scale ──────────────────────────────────────────────
+ * Tailwind's own names (shadow-xs … shadow-2xl) with layered "smooth" values: five or six stacked layers whose
+ * offset and blur grow together and whose opacity falls off, so the edge fades the way real light does instead of
+ * one hard drop. `static` emits every token on :root, so plain CSS reads them too (`box-shadow: var(--shadow-lg)`).
+ * `shadow-black/10` style tinting still works: Tailwind swaps each layer's colour for --tw-shadow-color.
+ *
+ * A floating layer never pairs a border with a shadow (two edges that fight). It takes a ring variant instead,
+ * `shadow-ring-*` (in plain CSS: `box-shadow: var(--shadow-lg), 0 0 0 1px var(--shadow-ring-color)`; written out, never a
+ * composite var, so the ring colour resolves on the element and a light scope below <html> still recolours it): the same layers with a 1px hairline baked in as the last layer, in
+ * --shadow-ring-color (set per theme: :root below, the dashboard and ui light scopes override it). */
+@theme static {
+  --shadow-2xs: 0 0 2px color-mix(in srgb, black 4%, transparent);
+  --shadow-xs: 0 0 4px color-mix(in srgb, black 4%, transparent);
+  --shadow-sm:
+    0 18px 47px color-mix(in srgb, black 3%, transparent), 0 7.5px 19px color-mix(in srgb, black 2%, transparent),
+    0 4px 10.5px color-mix(in srgb, black 2%, transparent), 0 2.3px 5.8px color-mix(in srgb, black 1%, transparent),
+    0 1.2px 3.1px color-mix(in srgb, black 1%, transparent), 0 0.5px 1.3px color-mix(in srgb, black 1%, transparent);
+  --shadow-md:
+    0 17.54px 23.39px color-mix(in srgb, black 4%, transparent), 0 9.4px 12.5px color-mix(in srgb, black 3%, transparent),
+    0 5.25px 7px color-mix(in srgb, black 2%, transparent), 0 2.79px 3.72px -2px color-mix(in srgb, black 1%, transparent),
+    0 1.16px 1.5px color-mix(in srgb, black 1%, transparent);
+  --shadow-lg:
+    0 25px 50px color-mix(in srgb, black 5%, transparent), 0 12px 24px color-mix(in srgb, black 4%, transparent),
+    0 6px 12px color-mix(in srgb, black 3%, transparent), 0 3px 6px color-mix(in srgb, black 2%, transparent),
+    0 1.5px 3px color-mix(in srgb, black 2%, transparent);
+  --shadow-xl:
+    0 40px 80px color-mix(in srgb, black 6%, transparent), 0 20px 40px color-mix(in srgb, black 5%, transparent),
+    0 10px 20px color-mix(in srgb, black 4%, transparent), 0 5px 10px color-mix(in srgb, black 3%, transparent),
+    0 2px 4px color-mix(in srgb, black 2%, transparent);
+  --shadow-2xl:
+    0 60px 120px color-mix(in srgb, black 7%, transparent), 0 30px 60px color-mix(in srgb, black 6%, transparent),
+    0 15px 30px color-mix(in srgb, black 5%, transparent), 0 7.5px 15px color-mix(in srgb, black 4%, transparent),
+    0 3px 6px color-mix(in srgb, black 3%, transparent);
+}
+
+:root {
+  color-scheme: dark;
+  --shadow-ring-color: rgb(255 255 255 / .14);
+}
+html.pt-boot-light, .pt-light, html[data-pt-theme='light'] { --shadow-ring-color: rgb(0 0 0 / .05); }
+
+@utility shadow-ring-xs { box-shadow: var(--shadow-xs), 0 0 0 1px var(--shadow-ring-color); }
+@utility shadow-ring-sm { box-shadow: var(--shadow-sm), 0 0 0 1px var(--shadow-ring-color); }
+@utility shadow-ring-md { box-shadow: var(--shadow-md), 0 0 0 1px var(--shadow-ring-color); }
+@utility shadow-ring-lg { box-shadow: var(--shadow-lg), 0 0 0 1px var(--shadow-ring-color); }
+@utility shadow-ring-xl { box-shadow: var(--shadow-xl), 0 0 0 1px var(--shadow-ring-color); }
+@utility shadow-ring-2xl { box-shadow: var(--shadow-2xl), 0 0 0 1px var(--shadow-ring-color); }
 
 html, body {
   font-family: var(--font-mono);

@@ -25,11 +25,11 @@ import { getPrefs, usePrefs, xtermTheme } from './prefs';
 // affect selection.
 const MOUSE_MODES = new Set([9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016]);
 
-// next/font only exposes JetBrains Mono through a CSS var — xterm's renderer needs a
+// next/font only exposes Obel Mono through a CSS var — xterm's renderer needs a
 // concrete font-family list or it silently falls back to the default mono.
 function monoFamily(): string {
   let v = '';
-  try { v = getComputedStyle(document.documentElement).getPropertyValue('--font-jetbrains').trim(); } catch {}
+  try { v = getComputedStyle(document.documentElement).getPropertyValue('--font-obel').trim(); } catch {}
   return (v ? v + ', ' : '') + 'ui-monospace, Menlo, monospace';
 }
 

@@ -18,7 +18,7 @@ Open [http://localhost:3000](http://localhost:3000) with your browser to see the
 
 You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
 
-Typography uses JetBrains Mono and Inter through `next/font`. Inter is bundled
+Typography uses two families, Inter and Obel Mono, through `next/font/local`. Inter is bundled
 locally: Next 16.2.6's generated Google Inter loader failed in Vercel with
 `next/font/google queries have exactly one entry`. The local variable font keeps
 the existing `--font-inter`, normal style, 400–600 weights and `swap` behavior.
@@ -30,12 +30,12 @@ which `app/layout.tsx` stacks into `--font-inter`. The files cover exactly the
 complete font's codepoints, glyph outlines untouched; `test/inter-fonts.test.ts`
 checks both. Until 2026-11-16 every page preloaded the complete 342 KB file.
 
-JetBrains Mono and the docs' IBM Plex Sans followed on 2026-11-16, after the same
-error failed the prod web deploy of 3af3d0691 (and a main deploy on 11-14). Their
-files are the ones `next/font/google` served on prod, one per script with the
-same `unicode-range`, so nothing renders differently: `app/fonts/jetbrains-mono.ts`
-and `app/fonts/ibm-plex-sans.ts` pin each file's sha256. No font is fetched from
-Google at build time any more; `test/self-hosted-fonts.test.ts` keeps it that way.
+Obel Mono (typographic.systems/obel-mono, SIL OFL 1.1) is the monospace face. It
+replaced JetBrains Mono, and Inter replaced the docs' IBM Plex Sans, on 2026-11-24.
+`scripts/build-obel-subsets.py` cuts the release's variable font to weights
+300–600 and splits it by script with the same `unicode-range` scheme (Latin 26 KB,
+preloaded); `app/fonts/obel-mono.ts` pins each file's sha256. No font is fetched
+from Google at build time; `test/self-hosted-fonts.test.ts` keeps it that way.
 
 Source: [Google Fonts Inter](https://github.com/google/fonts/tree/main/ofl/inter),
 `Inter[opsz,wght].ttf` Git blob `047c92f6e2212473dc436020afed689527076d44`.

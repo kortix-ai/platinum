@@ -81,10 +81,10 @@ test('the detector catches every form of rounding and passes square code', () =>
   for (const [src, css] of square) assert.deepEqual(roundings(src, css), [], `should pass: ${src}`);
 });
 
-test('ui.css squares every primitive and its pseudo-elements, and cuts icon strokes square', () => {
+test('ui.css squares every primitive and its pseudo-elements', () => {
   const css = stripComments(readFileSync(join(DIR, 'ui.css'), 'utf8'), true);
   assert.match(css, /\[class\*='ui-'\],\s*\[class\*='ui-'\]::before,\s*\[class\*='ui-'\]::after\s*\{\s*border-radius:\s*0;\s*\}/);
-  assert.match(css, /\[class\*='ui-'\] svg\.lucide\s*\{\s*stroke-linecap:\s*square;\s*stroke-linejoin:\s*miter;\s*\}/);
+  // Icons are Phosphor: filled glyphs, no strokes, so there are no stroke caps to square off.
   // the native range thumb and track draw outside the class guard, so each sets its own zero
   for (const part of ['::-webkit-slider-thumb', '::-moz-range-thumb', '::-webkit-slider-runnable-track', '::-moz-range-track']) {
     const rule = css.match(new RegExp(`\\.ui-slider${part.replace(/[-:]/g, m => `\\${m}`)}\\s*\\{([^}]*)\\}`));

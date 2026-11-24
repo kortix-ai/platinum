@@ -4,7 +4,7 @@
 // Use it when an option needs more than a word (a hint, a price); otherwise NativeSelect.
 
 import * as S from '@radix-ui/react-select';
-import { Check, ChevronDown } from 'lucide-react';
+import { Check, CaretDown as ChevronDown } from '@phosphor-icons/react';
 import type { ReactNode } from 'react';
 import { cx } from './cx';
 import { usePortalContainer } from './portal';
