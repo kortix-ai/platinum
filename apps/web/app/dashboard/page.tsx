@@ -2063,7 +2063,7 @@ function navGroups(me) {
   return groups;
 }
 
-function Sidebar({ tab, onTab, api, me, onSwitchOrg, onCreateOrg, mobileOpen, onMobileClose, expanded, onToggle }) {
+function Sidebar({ tab, onTab, api, me, onSwitchOrg, onCreateOrg, mobileOpen, onMobileClose, expanded, onToggle, theme, onSetTheme, onLogout }) {
   // Org-creation allowance, straight from GET /v1/auth/me (`orgLimit`), computed with the same helper
   // POST /v1/auth/orgs enforces. Never recount `me.orgs`: it lists every org the user BELONGS to, the cap
   // counts the ones they OWN. Absent field (older CP) → no cap, never block the button.
@@ -2087,6 +2087,8 @@ function Sidebar({ tab, onTab, api, me, onSwitchOrg, onCreateOrg, mobileOpen, on
     drill: drilled ? h(RunnersNav, { api, Ico, onBack: () => onTab('sandboxes') }) : undefined,
     orgs: me?.orgs ?? [], activeOrgId: me?.activeOrgId, onSwitchOrg, onCreateOrg,
     orgCap, orgOwned, orgCapReached,
+    // The one workspace menu at the foot of the rail carries the account too (no avatar menu in the top bar).
+    user: me?.user, orgRole: me?.orgRole, theme, onSetTheme, onLogout,
   });
 }
 
@@ -9824,11 +9826,10 @@ function App() {
 
   return h(React.Fragment, null, h(ChartThemeCtx.Provider, { value: resolvedTheme },
     h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'dx-app' },
-    h(Sidebar, { tab, onTab: goTab, api, me, onSwitchOrg: switchOrg, onCreateOrg: createOrg, mobileOpen: navOpen, onMobileClose: () => setNavOpen(false), expanded: railExpanded, onToggle: toggleRail }),
+    h(Sidebar, { tab, onTab: goTab, api, me, onSwitchOrg: switchOrg, onCreateOrg: createOrg, mobileOpen: navOpen, onMobileClose: () => setNavOpen(false), expanded: railExpanded, onToggle: toggleRail, theme: resolvedTheme, onSetTheme: setTheme, onLogout: logout }),
     h('main', { className: 'dx-main' },
       h(TopBar, {
-        title: TAB_META[tab]?.[0] ?? tab, user: me?.user, theme: resolvedTheme, onSetTheme: setTheme,
-        onTab: goTab, onLogout: logout, onOpenNav: () => setNavOpen(true), onOpenCommand: () => setCmdOpen(true),
+        title: TAB_META[tab]?.[0] ?? tab, onOpenNav: () => setNavOpen(true), onOpenCommand: () => setCmdOpen(true),
       }),
       // Lists (sandboxes, templates, volumes…) use the full width. Pages read as a document (account, billing,
       // audit, inference, secrets, referrals…) sit in one centred column (shell.css .dx-center).

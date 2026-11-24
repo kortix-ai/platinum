@@ -1,8 +1,13 @@
 'use client';
 
 // The signed-in dashboard shell, per docs/internal/dashboard-redesign.md: a rail that is open (icon + label, 240px)
-// or collapsed (icons, 56px) by the user's choice and stays that way, a top bar with the ⌘K search trigger and the
-// account menu, and the command menu itself. Styles: ./shell.css (`dx-*`).
+// or collapsed (icons, 56px) by the user's choice and stays that way, a top bar with the ⌘K search trigger, and the
+// command menu itself. Styles: ./shell.css (`dx-*`).
+//
+// One workspace menu at the foot of the rail holds both the organization and the account: the trigger is the active
+// organization (tile, name, chevron); the menu opens on that organization (settings, invite, billing), then the
+// signed-in person's organizations under their email (switch, create), then their own settings (account, theme),
+// then Log out. There is no separate avatar menu in the top bar.
 //
 // Collapsed, the rail also opens while the pointer rests on it (or keyboard focus is in it): an overlay over the page,
 // not a pinned state, so nothing under it moves. It stays open while its organization menu is open and closes when the
@@ -10,7 +15,10 @@
 // The command menu opens and closes with no animation: it is a keyboard surface used many times a day.
 
 import * as D from '@radix-ui/react-dialog';
-import { Check, CaretUpDown as ChevronsUpDown, Command, SignOut as LogOut, List as MenuIcon, Plus, MagnifyingGlass as Search } from '@phosphor-icons/react';
+import {
+  Check, CaretUpDown as ChevronsUpDown, Command, CreditCard, Gear, SignOut as LogOut, List as MenuIcon, Moon, Plus,
+  MagnifyingGlass as Search, Sun, UserCircle, UserPlus,
+} from '@phosphor-icons/react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { PtMark, PtWordmark } from '@/components/brand';
 import { Button } from '@/components/ui/button';
@@ -21,10 +29,12 @@ import {
 } from '@/components/ui/menu';
 import { Dialog, DialogContent, Tooltip, TooltipProvider } from '@/components/ui/overlay';
 import { usePortalContainer } from '@/components/ui/portal';
-import { Avatar, type AvatarUser } from './Avatar';
 
 export type NavItem = { key: string; label: string; icon: ReactNode };
 export type Org = { id: string; name: string; role?: string; personal?: boolean };
+
+const ROLE_LABEL: Record<string, string> = { owner: 'Owner', admin: 'Admin', member: 'Member', viewer: 'Viewer' };
+const roleLabel = (role?: string | null) => (role ? ROLE_LABEL[role] ?? role[0].toUpperCase() + role.slice(1) : null);
 
 const initialsOf = (name?: string | null) =>
   (name || '?').trim().split(/\s+/).slice(0, 2).map(w => w[0]?.toUpperCase() ?? '').join('') || '?';
@@ -107,7 +117,7 @@ function RailTip({ show, label, children }: { show: boolean; label: ReactNode; c
 
 export function Rail({
   items, tab, onTab, footer, drill, expanded, onToggle, mobileOpen, onMobileClose,
-  orgs, activeOrgId, onSwitchOrg, onCreateOrg, orgCap, orgOwned, orgCapReached,
+  orgs, activeOrgId, onSwitchOrg, onCreateOrg, orgCap, orgOwned, orgCapReached, user, orgRole, theme, onSetTheme, onLogout,
 }: {
   items: NavItem[];
   tab: string;
@@ -129,6 +139,13 @@ export function Rail({
   orgCap: number | null;
   orgOwned: number;
   orgCapReached: boolean;
+  /** The signed-in person: their email heads the organization list. */
+  user?: { name?: string | null; email?: string | null } | null;
+  /** Their role in the active organization, shown under its name. */
+  orgRole?: string | null;
+  theme: 'light' | 'dark';
+  onSetTheme: (t: 'light' | 'dark') => void;
+  onLogout: () => void;
 }) {
   const open = expanded || !!drill;
   const collapsed = !open;
@@ -256,16 +273,34 @@ export function Rail({
 
           <Menu onOpenChange={onMenuOpenChange}>
             <MenuTrigger asChild>
-              <button type="button" className="dx-rail-item dx-rail-team" aria-label={`Organization: ${activeOrg?.name ?? 'none'}. Switch organization`}>
+              <button type="button" className="dx-rail-item dx-rail-team"
+                aria-label={`${activeOrg?.name ?? 'No organization'}: organization and account menu`}>
                 <span className="dx-rail-icon" aria-hidden><span className="dx-team-tile">{initialsOf(activeOrg?.name)}</span></span>
                 <span className="dx-rail-label">{activeOrg?.name ?? 'No organization'}</span>
                 <ChevronsUpDown className="dx-rail-chev" size={14} strokeWidth={1.75} aria-hidden />
               </button>
             </MenuTrigger>
-            {/* Open or peeking: the menu rises from the row, as wide as the rail. Icon-only: it opens beside the tile. */}
+            {/* Open or peeking: the menu rises from the row. Icon-only: it opens beside the tile. */}
             <MenuContent side={showing ? 'top' : 'right'} align={showing ? 'start' : 'end'} sideOffset={showing ? 6 : 10}
-              className={'dx-menu dx-org-menu' + (showing ? ' dx-org-menu-wide' : '')}>
-              <MenuLabel>Organizations</MenuLabel>
+              className="dx-menu dx-ws-menu">
+              {/* The active organization: what the first group of items acts on. */}
+              <div className="dx-ws-head">
+                <span className="dx-team-tile dx-team-tile-lg" aria-hidden>{initialsOf(activeOrg?.name)}</span>
+                <span className="dx-ws-head-text">
+                  <span className="dx-ws-head-name">{activeOrg?.name ?? 'No organization'}</span>
+                  <span className="dx-ws-head-sub">
+                    {[activeOrg?.personal ? 'Personal' : null, roleLabel(orgRole ?? activeOrg?.role)].filter(Boolean).join(' · ') || 'Organization'}
+                  </span>
+                </span>
+              </div>
+              <MenuSeparator />
+              <MenuItem icon={<Gear size={15} strokeWidth={1.5} />} onSelect={() => onTab('organization')}>Settings</MenuItem>
+              <MenuItem icon={<UserPlus size={15} strokeWidth={1.5} />} onSelect={() => onTab('organization')}>Invite members</MenuItem>
+              <MenuItem icon={<CreditCard size={15} strokeWidth={1.5} />} onSelect={() => onTab('billing')}>Billing</MenuItem>
+              <MenuSeparator />
+
+              {/* The person's organizations, under the account they belong to. */}
+              <MenuLabel className="dx-ws-email">{user?.email || user?.name || 'Organizations'}</MenuLabel>
               {orgs.map(o => {
                 const current = o.id === activeOrgId;
                 return (
@@ -279,16 +314,32 @@ export function Rail({
                   </MenuItem>
                 );
               })}
-              <MenuSeparator />
               {/* At the cap the item stays and says why: a control that vanishes reads as a missing feature. */}
-              <MenuItem disabled={orgCapReached} icon={<Plus size={14} strokeWidth={1.75} />}
+              <MenuItem disabled={orgCapReached} className="dx-ws-create" icon={<Plus size={15} strokeWidth={1.75} />}
                 onSelect={() => { if (!orgCapReached) setCreating(true); }}>
-                Create organization
+                New organization
                 {orgCapReached && orgCap != null && <span className="dx-menu-meta"> {orgOwned}/{orgCap}</span>}
               </MenuItem>
               {orgCapReached && orgCap != null && (
                 <div className="dx-menu-note">Limit of {orgCap} reached. Delete one to create another.</div>
               )}
+              <MenuSeparator />
+
+              {/* The person's own settings. */}
+              <MenuItem icon={<UserCircle size={15} strokeWidth={1.5} />} onSelect={() => onTab('account')}>Account</MenuItem>
+              <MenuSub>
+                <MenuSubTrigger icon={theme === 'dark' ? <Moon size={15} strokeWidth={1.5} /> : <Sun size={15} strokeWidth={1.5} />}>
+                  Theme <span className="dx-menu-meta dx-cap">{theme}</span>
+                </MenuSubTrigger>
+                <MenuSubContent className="dx-menu">
+                  <MenuRadioGroup value={theme} onValueChange={(v: string) => onSetTheme(v as 'light' | 'dark')}>
+                    <MenuRadioItem value="light">Light</MenuRadioItem>
+                    <MenuRadioItem value="dark">Dark</MenuRadioItem>
+                  </MenuRadioGroup>
+                </MenuSubContent>
+              </MenuSub>
+              <MenuSeparator />
+              <MenuItem className="dx-ws-logout" icon={<LogOut size={15} strokeWidth={1.5} />} onSelect={onLogout}>Log out</MenuItem>
             </MenuContent>
           </Menu>
         </div>
@@ -312,15 +363,8 @@ export function Rail({
 
 /* ── top bar ──────────────────────────────────────────────────────────────── */
 
-export function TopBar({
-  title, user, theme, onSetTheme, onTab, onLogout, onOpenNav, onOpenCommand,
-}: {
+export function TopBar({ title, onOpenNav, onOpenCommand }: {
   title: string;
-  user: AvatarUser & { name?: string | null; email?: string | null };
-  theme: 'light' | 'dark';
-  onSetTheme: (t: 'light' | 'dark') => void;
-  onTab: (key: string) => void;
-  onLogout: () => void;
   onOpenNav: () => void;
   onOpenCommand: () => void;
 }) {
@@ -337,38 +381,6 @@ export function TopBar({
         <span className="dx-search-text">Find anything…</span>
         <ShortcutKeys keys="K" className="dx-kbd" />
       </button>
-      <div className="dx-top-end">
-        <Menu>
-          <MenuTrigger asChild>
-            <button type="button" className="dx-avatar-btn" aria-label="Account menu">
-              <Avatar user={user} size={28} />
-            </button>
-          </MenuTrigger>
-          <MenuContent align="end" sideOffset={8} className="dx-menu dx-account-menu">
-            <div className="dx-menu-head">
-              <div className="dx-menu-head-name">{user?.name || user?.email}</div>
-              {user?.name && <div className="dx-menu-head-sub">{user.email}</div>}
-            </div>
-            <MenuSeparator />
-            <MenuItem onSelect={() => onTab('account')}>Account</MenuItem>
-            <MenuItem onSelect={() => window.open('/docs', '_blank', 'noopener')}>Docs</MenuItem>
-            <MenuSeparator />
-            <MenuSub>
-              <MenuSubTrigger>
-                Theme <span className="dx-menu-meta dx-cap">{theme}</span>
-              </MenuSubTrigger>
-              <MenuSubContent className="dx-menu">
-                <MenuRadioGroup value={theme} onValueChange={(v: string) => onSetTheme(v as 'light' | 'dark')}>
-                  <MenuRadioItem value="light">Light</MenuRadioItem>
-                  <MenuRadioItem value="dark">Dark</MenuRadioItem>
-                </MenuRadioGroup>
-              </MenuSubContent>
-            </MenuSub>
-            <MenuSeparator />
-            <MenuItem onSelect={onLogout} icon={<LogOut size={14} strokeWidth={1.5} />}>Sign out</MenuItem>
-          </MenuContent>
-        </Menu>
-      </div>
     </header>
   );
 }

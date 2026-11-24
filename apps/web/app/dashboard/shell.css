@@ -417,7 +417,6 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
 .dx-search:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: 1px; }
 @media (max-width: 767px) { .dx-search .dx-kbd { display: none; } }
 
-.dx-top-end { margin-left: auto; display: flex; align-items: center; gap: 8px; }
 .dx-icon-btn {
   width: 36px;
   height: 36px;
@@ -425,25 +424,10 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
   justify-content: center;
   color: var(--dx-muted);
 }
-/* Square, like everything else in the dashboard. */
-.dx-avatar-btn {
-  position: relative;
-  width: 28px;
-  height: 28px;
-  border: 1px solid var(--dx-line-strong);
-  overflow: hidden;
-  transition: border-color 150ms ease;
-}
-.dx-avatar-btn::after { content: ''; position: absolute; inset: -8px; }   /* 44px target */
-.dx-avatar-btn > * { width: 100% !important; height: 100% !important; border-radius: 0 !important; }
-@media (hover: hover) and (pointer: fine) { .dx-avatar-btn:hover { border-color: var(--dx-muted); } }
-.dx-avatar-btn[data-state='open'] { border-color: var(--dx-text); }
-.dx-avatar-btn:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: 2px; }
 
 /* ── menus ────────────────────────────────────────────────────────────────── */
 
 .dx-menu { min-width: 220px; }
-.dx-account-menu { min-width: 240px; }
 .dx-menu-head { padding: 8px 10px 6px; }
 .dx-menu-head-name { color: var(--ui-head); font-size: 13px; font-weight: 500; }
 .dx-menu-head-sub { color: var(--ui-muted); font-size: 12px; margin-top: 2px; }
@@ -451,9 +435,7 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
 .dx-cap { text-transform: capitalize; }
 .dx-menu-note { padding: 2px 10px 8px; color: var(--ui-muted); font-size: 12px; max-width: 240px; }
 .dx-menu-org { display: inline-flex; align-items: center; gap: 8px; min-width: 0; width: 100%; }
-/* Organization menu. Open rail: as wide as the rail's foot row. Check on the right, only with a choice. */
-.dx-org-menu { min-width: 220px; }
-.dx-org-menu-wide { width: calc(var(--dx-rail-open) - 20px); min-width: 0; }
+/* Organization rows in the workspace menu: the check on the right, only when there is a choice. */
 .dx-org-item { gap: 8px; }
 .dx-org-item > span:last-child { display: flex; align-items: center; flex: 1; min-width: 0; }
 .dx-org-item .dx-menu-meta { padding-left: 8px; }
@@ -985,3 +967,18 @@ html:is(.pt-dash-dark, .pt-boot-light) :is(.dx-bulk-danger, .btn-danger-solid, .
 html:is(.pt-dash-dark, .pt-boot-light) :is([role='tab'], [role='tablist'] > button):not([tabindex='-1']):focus-visible {
   box-shadow: inset 0 0 0 1px var(--ui-accent), inset 0 0 0 4px var(--ui-ring);
 }
+
+/* ── workspace menu (shell.tsx Rail foot): the organization and the account in one menu ───────────────────────────
+ * Head: the active organization, a 32px tile, name and role. Then its items, the person's organizations under their
+ * email, New organization in the accent, their own settings, Log out. Wider than the rail so names do not clip. */
+.dx-ws-menu { width: 272px; min-width: 0; }
+.dx-ws-head { display: flex; align-items: center; gap: 10px; padding: 10px 10px 8px; min-width: 0; }
+.dx-team-tile-lg { width: 32px; height: 32px; font-size: 12px; flex: none; }
+.dx-ws-head-text { display: flex; flex-direction: column; min-width: 0; }
+.dx-ws-head-name { color: var(--ui-head); font-size: 14px; font-weight: 500; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dx-ws-head-sub { color: var(--ui-muted); font-size: 12px; line-height: 16px; }
+.dx-ws-email { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dx-ws-create { color: var(--ui-accent); }
+.dx-ws-create svg { color: var(--ui-accent); }
+.dx-ws-create[data-disabled] { color: var(--ui-muted); }
+.dx-ws-logout { color: var(--ui-muted); }
