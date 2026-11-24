@@ -16,7 +16,7 @@ if (S3) {
   process.env.PT_S3_SECRET_KEY = process.env.PT_INT_S3_SECRET_KEY ?? '';
   process.env.PT_S3_REGION = process.env.PT_INT_S3_REGION ?? 'us-east-1';
 }
-const { workersRoute, forgetWorkerList, __setWorkerUploadsClient } = await import('./api/workers');
+const { workersRoute, forgetWorkerList, __setWorkerUploadsClient, __setWorkerStoreForTests } = await import('./api/workers');
 import type { UploadsClient, WorkerUpload } from './workerUploads';
 const { s3Cfg, makeClient } = await import('./s3');
 const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
@@ -480,5 +480,67 @@ s3Test('storage-credentials names the API origin by default, and PT_WORKER_STORA
     for (const [k, v] of [['PT_PUBLIC_API_URL', saved.pub], ['PT_WORKER_STORAGE_URL', saved.direct], ['PT_PRODUCTION', saved.prod]] as const) {
       if (v === undefined) delete process.env[k]; else process.env[k] = v;
     }
+  }
+});
+
+// ACTIVATE READS THE OUTGOING MANIFEST FROM A POINTER THE TENANT CAN WRITE.
+// deploy/<script>/current.json is writable through /v1/worker-storage, and its
+// `prefix` was joined into a key unchecked: `../../<another org>/…` named a
+// manifest outside the caller's folder (an S3 client that resolves dot segments
+// reads it). Only the shape this API's pointer() and `celld deploy` write is
+// read now: deploy/<the same script>/<16 hex>. No S3: a bucket in memory that
+// records every key read.
+function memBucket(objects: Record<string, string>) {
+  const reads: string[] = [];
+  const writes: Record<string, string> = {};
+  return {
+    reads, writes,
+    client: {
+      file(k: string) {
+        return { text: async () => {
+          reads.push(k);
+          if (k in writes) return writes[k]!;
+          if (k in objects) return objects[k]!;
+          throw Object.assign(new Error('NoSuchKey'), { code: 'NoSuchKey' });
+        } };
+      },
+      async write(k: string, body: string | Uint8Array) { writes[k] = typeof body === 'string' ? body : new TextDecoder().decode(body); },
+      async list() { return { contents: [] }; },
+    },
+  };
+}
+
+dbTest('activate reads the outgoing manifest only at a pointer prefix of the shape it writes; a tenant-written one that leaves the folder is not read', async () => {
+  const v1 = '1a1a1a1a1a1a1a1a', v2 = '2b2b2b2b2b2b2b2b';
+  const at = (rest: string) => `orgs/${orgId}/workers/w7/${rest}`;
+  const consumerOf = (q: string) => at(`deploy/queues/${q}/consumer.json`);
+  const objects = (pointerPrefix: string) => ({
+    [at(`versions/${v2}.json`)]: JSON.stringify({ script_name: 'shop' }),
+    [at(`deploy/shop/${v2}/manifest.json`)]: JSON.stringify({ script_name: 'shop', version: v2 }),
+    [at(`deploy/shop/${v1}/manifest.json`)]: JSON.stringify({ script_name: 'shop', version: v1, queue_consumers: [{ queue: 'jobs' }] }),
+    [consumerOf('jobs')]: JSON.stringify({ schema_version: 1, queue: 'jobs', consumer: { script_name: 'shop', version: v1, prefix: `deploy/shop/${v1}` } }),
+    [at('deploy/shop/current.json')]: JSON.stringify({ script_name: 'shop', version: v1, prefix: pointerPrefix }),
+  });
+  try {
+    // The shape it writes: the outgoing manifest is read, and the queue only it consumed is detached.
+    const good = memBucket(objects(`deploy/shop/${v1}`));
+    __setWorkerStoreForTests(good.client);
+    const ok = await app.request('/w7/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: v2 }) });
+    expect(ok.status, await ok.clone().text()).toBe(200);
+    expect(good.reads).toContain(at(`deploy/shop/${v1}/manifest.json`));
+    expect(JSON.parse(good.writes[consumerOf('jobs')]!)).toEqual({ schema_version: 1, queue: 'jobs' });
+
+    // Every other shape: nothing outside deploy/shop/<16 hex> is read, and activation still succeeds.
+    for (const bad of [`../../${otherOrg}/workers/w7/deploy/shop/${v1}`, `deploy/shop/${v1}/../../../../${otherOrg}/workers/w7/deploy/shop/${v1}`,
+      `deploy/other/${v1}`, `deploy/shop/${v1}x`, '/etc', 'deploy/shop/' + v1.toUpperCase()]) {
+      const b = memBucket(objects(bad));
+      __setWorkerStoreForTests(b.client);
+      const r = await app.request('/w7/activate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: v2 }) });
+      expect(r.status, `${bad}: ${await r.clone().text()}`).toBe(200);
+      expect(b.reads.filter((k) => k.endsWith('/manifest.json') && k !== at(`deploy/shop/${v2}/manifest.json`)), bad).toEqual([]);
+      expect(b.reads.some((k) => k.includes('..')), bad).toBe(false);
+    }
+  } finally {
+    __setWorkerStoreForTests(null);
   }
 });

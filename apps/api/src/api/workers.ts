@@ -70,6 +70,8 @@ const Manifest = z.object({
 const root = (orgId: string, name: string) => `orgs/${orgId}/workers/${name}/`;
 const pointer = (script: string, version: string) =>
   JSON.stringify({ script_name: script, version, prefix: `deploy/${script}/${version}`, rollout: { percent: 100 } }, null, 2) + '\n';
+/** A pointer's `prefix` as pointer() and `celld deploy` write it: deploy/<script>/<version>. */
+const POINTER_PREFIX = /^deploy\/([a-z0-9][a-z0-9-]{0,62})\/([0-9a-f]{16})$/;
 
 /** Test seam: the multipart client Worker DELETE aborts uploads with. */
 let uploadsOverride: UploadsClient | null = null;
@@ -471,7 +473,14 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // script consumes; the pointers move last.
     const consumes = (m: any): string[] => (m?.queue_consumers ?? []).map((q: any) => String(q?.queue));
     const current = await readJson(client, root(auth.orgId, name) + `deploy/${script}/current.json`);
-    const outgoing = current?.prefix ? await readJson(client, root(auth.orgId, name) + `${current.prefix}/manifest.json`) : null;
+    // The pointer is a file the tenant can write through /v1/worker-storage, and
+    // its prefix becomes part of a key: one that is not deploy/<this script>/<16
+    // hex> (a `../` out of the folder, another script's) is not read. Activation
+    // then goes on as if nothing were active, which only skips detaching the
+    // queues an unreadable outgoing version consumed. 2026-11-24 review.
+    const outgoingPrefix = typeof current?.prefix === 'string' && POINTER_PREFIX.exec(current.prefix)?.[1] === script ? current.prefix as string : null;
+    if (current?.prefix && !outgoingPrefix) console.warn(`[workers] activate ${auth.orgId}/${name}: deploy/${script}/current.json names prefix ${JSON.stringify(String(current.prefix).slice(0, 120))}, not deploy/${script}/<version>; not read`);
+    const outgoing = outgoingPrefix ? await readJson(client, root(auth.orgId, name) + `${outgoingPrefix}/manifest.json`) : null;
     const wanted = new Set(consumes(target));
     const attachments: [string, object][] = [];
     for (const queue of new Set([...wanted, ...consumes(outgoing)])) {
