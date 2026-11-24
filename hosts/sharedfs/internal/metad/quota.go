@@ -437,7 +437,7 @@ func (s *Server) Usage(vol string, wait bool) (*Usage, error) {
 		qF := tx.SnapGet(quotaKey(s.cfg.Prefix, vol))
 		if k != nil {
 			bF, fF, hF := tx.SnapGet(k.stat("bytes")), tx.SnapGet(k.stat("files")), tx.SnapGet(k.head())
-			out.Bytes, out.Files = leInt(must(bF)), leInt(must(fF))
+			out.Bytes, out.Files = max(0, leInt(must(bF))), leInt(must(fF)) // >= 0: see xattr.go
 			if h := must(hF); h != nil {
 				out.Head = stampHex(h)
 			}
@@ -501,7 +501,8 @@ func (v *Volume) runStoredScan(head string) {
 
 // storedScan: the bytes of the distinct chunks the volume's live files
 // name (each chunk's raw size; a chunk shared by several files or versions
-// counts once), plus inline file bytes. Pages of live inode rows, each in
+// counts once), plus inline file bytes and the inodes' xattrs (names and
+// values: rows in the store like any other). Pages of live rows, each in
 // its own read: a scan across concurrent writes is an approximation of one
 // instant. A fork (whose rows fall through to its parent) and a volume past
 // storedMax distinct chunks answer exact=false.
@@ -509,8 +510,12 @@ func (v *Volume) storedScan() (int64, bool, error) {
 	if len(v.chain) > 1 {
 		return 0, false, nil
 	}
+	xb, err := v.storedXattrs()
+	if err != nil {
+		return 0, false, err
+	}
 	seen := map[string]struct{}{}
-	var stored int64
+	stored := xb
 	b, e := prefixRange(cat(v.k.p, pack("i")))
 	for {
 		var last []byte
@@ -569,6 +574,50 @@ func (v *Volume) storedScan() (int64, bool, error) {
 		}
 		b = cat(last, []byte{0x00})
 	}
+}
+
+// storedXattrs: the bytes of the volume's live xattr rows (storedScan):
+// each kX list's names and values, and the legacy per-name rows (name in
+// the key, value) of inodes not rewritten since.
+func (v *Volume) storedXattrs() (int64, error) {
+	var total int64
+	for _, tag := range []string{kX.cur, "x"} {
+		pre := cat(v.k.p, pack(tag))
+		b, e := prefixRange(pre)
+		for {
+			var last []byte
+			var n int
+			_, err := v.srv.kv.Read(func(tx Tx) (any, error) {
+				kvs := mustRange(tx.SnapGetRange(b, e, 1000))
+				n = len(kvs)
+				for _, p := range kvs {
+					last = p.Key
+					if tag == kX.cur {
+						if !isTomb(p.Value) {
+							total += xattrRowBytes(p.Value)
+						}
+						continue
+					}
+					_, rest, err := decodeInt(p.Key[len(pre):])
+					if err != nil {
+						continue
+					}
+					if name, _, err := decodeStr(rest); err == nil {
+						total += int64(len(name) + len(p.Value))
+					}
+				}
+				return nil, nil
+			})
+			if err != nil {
+				return 0, err
+			}
+			if n < 1000 {
+				break
+			}
+			b = cat(last, []byte{0x00})
+		}
+	}
+	return total, nil
 }
 
 // usageHTTP: GET /vol/{vol}/usage[?wait=1] and PUT /vol/{vol}/quota?max=N,

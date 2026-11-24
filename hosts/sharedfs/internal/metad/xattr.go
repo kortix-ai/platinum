@@ -11,6 +11,15 @@ package metad
 // Volumes written before kX kept one unversioned row per name ("x", ino,
 // name); those are still read (own layer, over the kX list) and are folded
 // into the kX row by the next set or remove on that inode.
+//
+// Usage: an inode's xattrs (names + values) count in the volume's logical
+// bytes, ("stat", "bytes"), like file contents: statfs, the usage the
+// control plane meters and the byte quota all see them, and a set that
+// would take the volume past its quota answers ENOSPC. Each set and remove
+// moves the counter by the change in the inode's list, and an inode's
+// reaping takes its list off. Lists written before this was counted were
+// never added: changing or dropping one takes off bytes that were never
+// put on (the counter can read low by at most what existed then).
 
 import (
 	"encoding/json"
@@ -94,6 +103,55 @@ func (c *txc) writeXattrs(ino uint64, xs []wire2.Xattr, legacy bool) {
 	c.vset(kX, v, ino)
 }
 
+// xattrBytes: what a list counts in the volume's bytes.
+func xattrBytes(xs []wire2.Xattr) int64 {
+	var n int64
+	for _, x := range xs {
+		n += int64(len(x.Name) + len(x.Value))
+	}
+	return n
+}
+
+// xattrRowBytes: what a stored kX row's list counts (nil: none).
+func xattrRowBytes(v []byte) int64 {
+	if v == nil {
+		return 0
+	}
+	var xs []wire2.Xattr
+	if json.Unmarshal(v, &xs) != nil {
+		return 0
+	}
+	return xattrBytes(xs)
+}
+
+// addXattrBytes moves the volume's bytes by an xattr change. Not through
+// statAdd: a client's quota grant is spent on the file growth it makes
+// itself (quota.go addGrow), and an xattr set is not one.
+func (c *txc) addXattrBytes(d int64) {
+	if d == 0 {
+		return
+	}
+	if c.batch {
+		c.dBytes += d
+		return
+	}
+	c.tx.Add(c.k.stat("bytes"), d)
+}
+
+// xattrGone takes the xattrs of an inode being reaped off the volume's
+// bytes. Their row is requested now, before clearXattrs writes it, and
+// used at the end of the transaction (finishUncollapse) with the other
+// deferred reads, so reaping many inodes adds no round trip per inode.
+func (c *txc) xattrGone(ino uint64) {
+	f := c.vget(kX, ino)
+	if c.uc != nil && c.uc.deferred {
+		c.uc.xgone = append(c.uc.xgone, f)
+		return
+	}
+	v, _ := f.Get()
+	c.addXattrBytes(-xattrRowBytes(v))
+}
+
 func xattrNameOK(n string) bool {
 	return strings.HasPrefix(n, "user.") && len(n) > len("user.") && len(n) <= wire2.XattrNameMax && !strings.ContainsRune(n, 0)
 }
@@ -138,6 +196,15 @@ func (c *txc) setxattr() (*wire2.Resp, error) {
 	if total+len(r.Name)+len(r.Data) > wire2.XattrListMax {
 		return nil, fail(wire2.ENOSPC, "xattrs of ino %d would exceed %d bytes", r.Ino, wire2.XattrListMax)
 	}
+	grow := int64(total+len(r.Name)+len(r.Data)) - xattrBytes(cur)
+	if max := c.v.quotaMax(); grow > 0 && max > 0 {
+		// against the volume's bytes as committed (a snapshot read: no
+		// conflict with every write that moves them), as a grant is
+		used := leInt(must(c.tx.SnapGet(c.k.stat("bytes")))) + c.dBytes
+		if used+grow > max {
+			return nil, fail(wire2.ENOSPC, "xattr of %d bytes: the volume holds %d of its %d byte quota", grow, used, max)
+		}
+	}
 	if !c.xattrsUsed() {
 		c.tx.Set(c.k.xused(), []byte{1})
 		c.xused = 2
@@ -145,6 +212,7 @@ func (c *txc) setxattr() (*wire2.Resp, error) {
 	next = append(next, wire2.Xattr{Name: r.Name, Value: append([]byte{}, r.Data...)})
 	sort.Slice(next, func(i, j int) bool { return next[i].Name < next[j].Name })
 	c.writeXattrs(r.Ino, next, legacy)
+	c.addXattrBytes(grow)
 	in.Ctime = c.now
 	c.putInode(in)
 	c.logEvent(&wire2.Event{Kind: wire2.EvAttr, Ino: in.Ino, Inode: in})
@@ -168,6 +236,7 @@ func (c *txc) removexattr() (*wire2.Resp, error) {
 		return nil, fail(wire2.ENODATA, "xattr %s missing", r.Name)
 	}
 	c.writeXattrs(r.Ino, next, legacy)
+	c.addXattrBytes(xattrBytes(next) - xattrBytes(cur))
 	in.Ctime = c.now
 	c.putInode(in)
 	c.logEvent(&wire2.Event{Kind: wire2.EvAttr, Ino: in.Ino, Inode: in})
