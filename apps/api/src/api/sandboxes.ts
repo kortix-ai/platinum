@@ -726,9 +726,26 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // not 400: SDKs pass metadata through opaquely and a reject would break them.
 // liveResize (an open live-resize claim) and liveResizeRange (what the host
 // says the VM can be resized to) are written by liveResize.ts and the heartbeat.
+// browser_id marks the sandbox the browsers service made for a browser, and
+// deleting the browser deletes it (browsers/service.ts deleteSandboxes): a
+// caller's tag put any sandbox in the reach of a browsers:write key. The
+// service sets it through serviceMetadataOf below.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, ...rest } = m;
   return rest;
+}
+
+const BROWSER_ID = /^brw_[0-9A-HJKMNP-TV-Z]{26}$/;
+/**
+ * The reserved metadata an in-process service asked a create to carry
+ * (compat/core/dispatch.ts internalRequest's `service`), or null. Read from the
+ * request's env, which only that dispatcher fills: an HTTP request's env is the
+ * Bun server. Only browser_id, in the shape the browsers service mints.
+ */
+export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string } | null {
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown } } | undefined)?.__serviceMetadata;
+  const id = s && typeof s === 'object' ? s.browser_id : undefined;
+  return typeof id === 'string' && BROWSER_ID.test(id) ? { browser_id: id } : null;
 }
 
 /** The create's ceilings on auto_stop_minutes and on auto_archive_days / auto_delete_days. */
@@ -3869,6 +3886,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       throw e;
     }
     const raw = CreateBody.parse(createJson);
+    // The caller's reserved keys are gone (stripReservedMetadata); a service's go back on.
+    const serviceMeta = serviceMetadataOf(c);
+    if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
     // The same bounds as POST /:id/ssh-keys: at most 64 keys of 1..16 KiB each.
     // Create took any number of any length and wrote them all to the guest.
     {

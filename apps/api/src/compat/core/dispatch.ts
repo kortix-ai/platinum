@@ -26,7 +26,15 @@ import type { AuthCtx } from './types';
 import { apiOnError } from '../../apiOnError';
 
 type Vars = { auth: AuthCtx };
-type Env = { Bindings: { __auth: AuthCtx }; Variables: Vars };
+/**
+ * Reserved sandbox metadata an in-process service sets on a create it sends
+ * here (the browsers service's `browser_id`). The create strips the same keys
+ * from the caller's metadata (sandboxes.ts stripReservedMetadata) and adds
+ * these back (serviceMetadataOf). Only this dispatcher can put them in a
+ * request's env: an HTTP request's env is the Bun server.
+ */
+export type ServiceMetadata = { browser_id: string };
+type Env = { Bindings: { __auth: AuthCtx; __serviceMetadata?: ServiceMetadata }; Variables: Vars };
 
 const dispatcher = new Hono<Env>();
 
@@ -156,6 +164,7 @@ export async function internalRequest<T = unknown>(
   path: string,
   body?: unknown,
   query?: Record<string, string | number | undefined>,
+  service?: ServiceMetadata,
 ): Promise<InternalResponse<T>> {
   const qs = query
     ? '?' + Object.entries(query)
@@ -168,7 +177,7 @@ export async function internalRequest<T = unknown>(
     init.body = JSON.stringify(body);
     init.headers = { 'content-type': 'application/json' };
   }
-  const res = await dispatcher.request(path + qs, init, { __auth: auth });
+  const res = await dispatcher.request(path + qs, init, { __auth: auth, ...(service ? { __serviceMetadata: service } : {}) });
   const text = await res.text();
   let parsed: unknown = null;
   try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
