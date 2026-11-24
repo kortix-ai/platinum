@@ -3,22 +3,26 @@
 // signature and every chunk signature verify, the bytes come out unframed, and
 // one altered byte fails the chunk it is in.
 import { expect, test } from 'bun:test';
-import { parseSigV4, signingKeyIfValid, verifiedBody } from './sigv4';
+import { parseSigV4, signingKeyIfValid, verifiedBody, type SigV4Request } from './sigv4';
 
 const SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
 const SEED = '4f232c4386841ef735655705268965c44a0e4690baa4adea153f7db9fa80a0a9';
 const CHUNKS = ['ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648', '0055627c9e194cb4542bae2aa5492e3c1575bbb81b612b7d234b86a503ef5497', 'b6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9'];
 
-function exampleRequest(body: Uint8Array): Request {
+/** The example request; with `piece`, its body arrives in reads of that many bytes. */
+function exampleRequest(body: Uint8Array, piece = 0): Request {
+  const stream = piece ? new ReadableStream<Uint8Array>({
+    start(c) { for (let o = 0; o < body.byteLength; o += piece) c.enqueue(body.slice(o, o + piece)); c.close(); },
+  }) : body;
   return new Request('http://s3.amazonaws.com/examplebucket/chunkObject.txt', {
-    method: 'PUT', body,
+    method: 'PUT', body: stream, duplex: 'half',
     headers: {
       host: 's3.amazonaws.com', 'x-amz-date': '20130524T000000Z', 'x-amz-storage-class': 'REDUCED_REDUNDANCY',
       authorization: `AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=content-encoding;content-length;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-storage-class,Signature=${SEED}`,
       'x-amz-content-sha256': 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD', 'content-encoding': 'aws-chunked',
       'x-amz-decoded-content-length': '66560', 'content-length': String(body.byteLength),
     },
-  });
+  } as RequestInit);
 }
 
 test('the AWS streaming example verifies, unframes, and fails on one altered byte', async () => {
@@ -44,4 +48,51 @@ test('the AWS streaming example verifies, unframes, and fails on one altered byt
   const altered = Buffer.from(body);
   altered[66_000] = 98;   // inside the second chunk
   await expect(new Response(verifiedBody(exampleRequest(altered), p, key).body).arrayBuffer()).rejects.toMatchObject({ code: 'SignatureDoesNotMatch' });
+
+  // Framing split anywhere across reads (inside a header, between CR and LF, inside a chunk) unframes the same.
+  for (const piece of [1, 2, 7, 85, 4096, 65_537]) {
+    const got = new Uint8Array(await new Response(verifiedBody(exampleRequest(body, piece), p, key).body).arrayBuffer());
+    expect(got.byteLength, `piece ${piece}`).toBe(66560);
+    expect(got.every((b) => b === 97), `piece ${piece}`).toBe(true);
+  }
+  await expect(new Response(verifiedBody(exampleRequest(altered, 7), p, key).body).arrayBuffer()).rejects.toMatchObject({ code: 'SignatureDoesNotMatch' });
+  await expect(new Response(verifiedBody(exampleRequest(body.subarray(0, 66_000), 7), p, key).body).arrayBuffer()).rejects.toMatchObject({ code: 'IncompleteBody' });
+});
+
+/** An unsigned-trailer aws-chunked request whose body arrives in `piece`-byte reads. */
+function chunkedRequest(framed: Uint8Array, decoded: number, piece: number): { req: Request; p: SigV4Request } {
+  const body = new ReadableStream<Uint8Array>({
+    start(c) {
+      for (let o = 0; o < framed.byteLength; o += piece) c.enqueue(framed.slice(o, o + piece));
+      c.close();
+    },
+  });
+  const req = new Request('http://s3.example.test/b/k', {
+    method: 'PUT', body, duplex: 'half',
+    headers: { 'x-amz-content-sha256': 'STREAMING-UNSIGNED-PAYLOAD-TRAILER', 'x-amz-decoded-content-length': String(decoded) },
+  } as RequestInit);
+  const p: SigV4Request = { accessKeyId: 'k', region: 'r', payload: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER', presigned: false, scopeDate: '', amzDate: '', signature: '', stringToSign: '' };
+  return { req, p };
+}
+
+test('an aws-chunked chunk is unframed in time linear in its size, whatever the read size', async () => {
+  const size = 8 * 1024 * 1024;
+  const data = new Uint8Array(size);
+  for (let i = 0; i < size; i++) data[i] = (i * 31) & 0xff;
+  const enc = new TextEncoder();
+  const framed = Buffer.concat([enc.encode(`${size.toString(16)}\r\n`), data, enc.encode('\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n')]);
+  const { req, p } = chunkedRequest(framed, size, 1024);
+  const t0 = performance.now();
+  const out = new Uint8Array(await new Response(verifiedBody(req, p, Buffer.alloc(32)).body).arrayBuffer());
+  const ms = performance.now() - t0;
+  expect(Buffer.compare(out, data)).toBe(0);
+  // Before: every 1 KiB read copied everything buffered so far (~34 GB copied for this chunk, seconds).
+  expect(ms).toBeLessThan(150);
+});
+
+test('an aws-chunked chunk over 16 MiB is refused before it is buffered', async () => {
+  const enc = new TextEncoder();
+  const framed = enc.encode(`${(16 * 1024 * 1024 + 1).toString(16)}\r\n`);
+  const { req, p } = chunkedRequest(framed, 16 * 1024 * 1024 + 1, 1024);
+  await expect(new Response(verifiedBody(req, p, Buffer.alloc(32)).body).arrayBuffer()).rejects.toMatchObject({ code: 'InvalidRequest', message: 'an aws-chunked chunk is too large' });
 });

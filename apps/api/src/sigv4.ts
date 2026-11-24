@@ -238,6 +238,15 @@ function checkDigests(src: ReadableStream<Uint8Array>, sha256: string | null, md
 }
 
 /**
+ * The largest aws-chunked chunk taken: a chunk is held whole until its
+ * signature is checked. SDKs send 8 KiB to 1 MiB (the aws CLI and boto3
+ * 1 MiB; Go and minio clients 64 KiB; Java 128 KiB).
+ */
+const CHUNK_MAX_BYTES = 16 * 1024 * 1024;
+/** The longest aws-chunked header or trailer line looked for. */
+const LINE_MAX_BYTES = 8192;
+
+/**
  * aws-chunked, unframed: `<hex size>[;chunk-signature=<sig>]\r\n<bytes>\r\n`
  * until a zero-size chunk, then optional trailer lines and a blank line. With
  * `signed`, every chunk's signature is checked against the chain that starts
@@ -247,37 +256,58 @@ function checkDigests(src: ReadableStream<Uint8Array>, sha256: string | null, md
  */
 function unchunk(src: ReadableStream<Uint8Array>, signed: { key: Buffer; p: SigV4Request } | null, decodedLength: number): ReadableStream<Uint8Array> {
   const reader = src.getReader();
-  let buf = new Uint8Array(0);
+  // What is read and not yet taken, as the reads delivered it: each byte is
+  // copied once, into the line or chunk it belongs to. (Joining every read
+  // onto one buffer copied the whole chunk so far on each read: quadratic.)
+  const pieces: Uint8Array[] = [];
+  let avail = 0;
   let prevSig = signed?.p.signature ?? '';
   let total = 0;
   let finished = false;
   const scope = signed ? `${signed.p.scopeDate}/${signed.p.region}/s3/aws4_request` : '';
+  const ended = () => new SigV4BodyError('IncompleteBody', 'the aws-chunked body ended early');
   const more = async (): Promise<boolean> => {
     const { done, value } = await reader.read();
     if (done) return false;
-    const next = new Uint8Array(buf.byteLength + value.byteLength);
-    next.set(buf); next.set(value, buf.byteLength);
-    buf = next;
+    if (value.byteLength) { pieces.push(value); avail += value.byteLength; }
     return true;
   };
+  /** The next `n` buffered bytes, removed from the buffer. */
+  const consume = (n: number): Uint8Array => {
+    const out = new Uint8Array(n);
+    let o = 0, i = 0;
+    while (o < n) {
+      const p = pieces[i]!;
+      const k = Math.min(p.byteLength, n - o);
+      out.set(k === p.byteLength ? p : p.subarray(0, k), o);
+      o += k;
+      if (k < p.byteLength) { pieces[i] = p.subarray(k); break; }
+      i++;
+    }
+    pieces.splice(0, i);
+    avail -= n;
+    return out;
+  };
   const line = async (): Promise<string> => {
+    // The pieces before index i (o bytes) hold no newline.
+    let i = 0, o = 0;
     for (;;) {
-      const i = buf.indexOf(10);
-      if (i >= 0) {
-        if (i === 0 || buf[i - 1] !== 13) throw new SigV4BodyError('InvalidRequest', 'malformed aws-chunked framing');
-        const s = new TextDecoder().decode(buf.subarray(0, i - 1));
-        buf = buf.subarray(i + 1);
-        return s;
+      for (; i < pieces.length; i++) {
+        const j = pieces[i]!.indexOf(10);
+        if (j >= 0) {
+          const l = consume(o + j + 1);
+          if (o + j === 0 || l[o + j - 1] !== 13) throw new SigV4BodyError('InvalidRequest', 'malformed aws-chunked framing');
+          return new TextDecoder().decode(l.subarray(0, o + j - 1));
+        }
+        o += pieces[i]!.byteLength;
+        if (o > LINE_MAX_BYTES) throw new SigV4BodyError('InvalidRequest', 'an aws-chunked header line is too long');
       }
-      if (buf.byteLength > 8192) throw new SigV4BodyError('InvalidRequest', 'an aws-chunked header line is too long');
-      if (!(await more())) throw new SigV4BodyError('IncompleteBody', 'the aws-chunked body ended early');
+      if (!(await more())) throw ended();
     }
   };
   const take = async (n: number): Promise<Uint8Array> => {
-    while (buf.byteLength < n) if (!(await more())) throw new SigV4BodyError('IncompleteBody', 'the aws-chunked body ended early');
-    const out = buf.slice(0, n);
-    buf = buf.subarray(n);
-    return out;
+    while (avail < n) if (!(await more())) throw ended();
+    return consume(n);
   };
   return new ReadableStream<Uint8Array>({
     async pull(ctl) {
@@ -287,7 +317,7 @@ function unchunk(src: ReadableStream<Uint8Array>, signed: { key: Buffer; p: SigV
         const m = /^([0-9a-fA-F]{1,16})(?:;chunk-signature=([0-9a-f]{64}))?$/.exec(head);
         if (!m) throw new SigV4BodyError('InvalidRequest', 'malformed aws-chunked chunk header');
         const size = parseInt(m[1]!, 16);
-        if (size > 64 * 1024 * 1024) throw new SigV4BodyError('InvalidRequest', 'an aws-chunked chunk is too large');
+        if (size > CHUNK_MAX_BYTES) throw new SigV4BodyError('InvalidRequest', 'an aws-chunked chunk is too large');
         const data = await take(size);
         if (signed) {
           if (!m[2]) throw new SigV4BodyError('SignatureDoesNotMatch', 'an aws-chunked chunk has no signature');
@@ -299,7 +329,7 @@ function unchunk(src: ReadableStream<Uint8Array>, signed: { key: Buffer; p: SigV
         if (size === 0) {
           // Trailer lines until the blank one (or the end of the body).
           for (;;) {
-            if (buf.byteLength === 0 && !(await more())) break;
+            if (avail === 0 && !(await more())) break;
             if ((await line()) === '') break;
           }
           if (total !== decodedLength) throw new SigV4BodyError('IncompleteBody', `the body ended after ${total} of ${decodedLength} bytes`);

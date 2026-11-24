@@ -48,7 +48,8 @@ id and type, for multipart staging and for big writes).
 SigV4: header auth, presigned URLs (up to 7 days), payload modes hex sha256,
 `UNSIGNED-PAYLOAD`, and aws-chunked (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`, which
 the aws CLI uses over HTTPS, and the signed `STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]`,
-each chunk's signature checked). Any region in the credential scope is accepted.
+each chunk's signature checked; a chunk at most 16 MiB, clients send 8 KiB to
+1 MiB). Any region in the credential scope is accepted.
 
 - **Access key id** = an org API key's public prefix (`pt_live_xxxx`).
 - **Secret** = `HMAC(credentialKey('platinum/volume-s3/v1'), prefix + "\n" + key hash)`,
