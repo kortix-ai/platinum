@@ -765,7 +765,7 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 		// disagree, and the only other symptom is a request that quietly
 		// carries no credential.
 		if len(headers) > 0 {
-			proxyLog(ent, "splice-with-headers", sni, dst, fmt.Sprintf("%d header(s), armed=%v ca=%v", len(headers), armed, ent.ca != nil))
+			proxyLog(ent, "splice-with-headers", sni, dst, fmt.Sprintf("%d header(s), armed=%t ca=%t", len(headers), armed != nil, ent.ca != nil))
 		}
 		// Through the same seam pumpHTTP uses. It defaults to dialUpstream and
 		// only a test reassigns it; the splice branch calling the function
@@ -922,11 +922,12 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// upHead bounds each response head read through upBr (egresshead.go).
 		upHead *headCapReader
 		upKey  string
-		// sticky is the last armed credential set seen on this connection. It
-		// is never cleared: revoking a lease mid-connection must stop INJECTION
+		// sticky is every armed credential set seen on this connection, merged
+		// (keepScrubbing). It is never cleared and never loses a value:
+		// revoking or rotating a lease mid-connection must stop INJECTION
 		// (which reads the registry fresh, below) without ever turning the
-		// response scrubber off, because the responses still in flight are
-		// exactly the ones that might carry what was already injected.
+		// response scrubber off for what was already injected, because the
+		// responses still in flight are exactly the ones that might carry it.
 		sticky *armedSet
 		// forcedByName pins this connection to resolve-the-name dialing once
 		// any request on it has substituted a credential. Monotonic on purpose:
@@ -1161,8 +1162,10 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if cur != nil {
 			// basicScrub: the encoded Basic credentials this connection has
 			// written so far, carried into every later exchange on it, the same
-			// way sticky itself never turns scrubbing off mid-connection.
-			sticky = cur.withExtra(basicScrub)
+			// way sticky itself never turns scrubbing off mid-connection. It was
+			// replaced by this request's set, so a value injected before a
+			// rotation stopped being scrubbed on the same connection.
+			sticky = cur.withExtra(basicScrub).keepScrubbing(sticky)
 		}
 		// ── request/response hygiene ────────────────────────────────────────
 		//

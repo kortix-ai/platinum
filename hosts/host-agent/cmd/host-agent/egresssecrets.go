@@ -369,6 +369,56 @@ func (a *armedSet) withExtra(extra []scrubExtra) *armedSet {
 	return &c
 }
 
+// keepScrubbing returns a copy of a (the armed set of this exchange) that also
+// scrubs every value prev (the set the connection carried so far) scrubbed, a
+// first, up to the 64 values blockMask can mark. A value written onto an
+// earlier request of the connection can come back in a later response after a
+// rotation or a revocation took it out of a. prev's bindings for placeholders
+// a no longer has are kept too: on this set they decide only hygiene
+// (credentialDest), which never turns off mid-connection.
+func (a *armedSet) keepScrubbing(prev *armedSet) *armedSet {
+	if prev == nil || prev == a {
+		return a
+	}
+	if a == nil {
+		return prev
+	}
+	c := *a
+	c.values = append([][]byte(nil), a.values...)
+	idx := make(map[string]int, len(c.values)+len(prev.values))
+	for i, v := range c.values {
+		idx[string(v)] = i
+	}
+	for i, v := range prev.values {
+		blocked := prev.blockMask&(1<<uint(i)) != 0
+		if j, ok := idx[string(v)]; ok {
+			if blocked {
+				c.blockMask |= 1 << uint(j)
+			}
+			continue
+		}
+		if len(c.values) >= 64 {
+			break
+		}
+		idx[string(v)] = len(c.values)
+		if blocked {
+			c.blockMask |= 1 << uint(len(c.values))
+		}
+		c.values = append(c.values, v)
+		c.maxLen = max(c.maxLen, len(v))
+	}
+	if len(prev.byPlaceholder) > 0 {
+		c.byPlaceholder = make(map[string]*armedBinding, len(a.byPlaceholder)+len(prev.byPlaceholder))
+		for k, b := range prev.byPlaceholder {
+			c.byPlaceholder[k] = b
+		}
+		for k, b := range a.byPlaceholder {
+			c.byPlaceholder[k] = b
+		}
+	}
+	return &c
+}
+
 func (b *armedBinding) matches(normalizedHost string) bool {
 	for _, a := range b.allow {
 		// egresspolicy.MatchOne, not a second matcher written here: ONE
@@ -407,6 +457,22 @@ type armedSet struct {
 	values    [][]byte
 	blockMask uint64
 	maxLen    int
+}
+
+// Format prints what an armed set holds, never a value, whatever the verb:
+// the struct's own %v printed every credential in it.
+func (a armedSet) Format(f fmt.State, _ rune) {
+	fmt.Fprintf(f, "armedSet{bindings:%d values:%d}", len(a.byPlaceholder), len(a.values))
+}
+
+// Format prints a binding's shape, never its value.
+func (b armedBinding) Format(f fmt.State, _ rune) {
+	fmt.Fprintf(f, "armedBinding{allow:%d headers:%d}", len(b.allow), len(b.headers))
+}
+
+// Format prints that an encoded credential is there, never its bytes.
+func (e scrubExtra) Format(f fmt.State, _ rune) {
+	fmt.Fprintf(f, "scrubExtra{len:%d block:%t}", len(e.b), e.block)
 }
 
 // armedFor snapshots a sandbox's armed credentials, or returns nil when the
@@ -644,7 +710,9 @@ func placeholderBindingSupported(v SecretBindingView, headers map[string]bool, p
 		for _, n := range pol.ExactSubstituteFor(host) {
 			granted[textproto.CanonicalMIMEHeaderKey(n)] = true
 		}
-		set := pol.ExactRuleFor(host)
+		// What the datapath will write for the host (RuleFor, as handleTLS and
+		// pumpHTTP read it), not only the exact rule's own headers.
+		set := pol.RuleFor(host)
 		for h := range headers {
 			if !granted[h] {
 				return fmt.Errorf("allow %q has no substitution grant for header %q, so TLS would not be terminated for it", host, strings.ToLower(h))

@@ -304,6 +304,29 @@ func TestDecideUnmapsV4In6(t *testing.T) {
 	}
 }
 
+// An exact rule wins whenever there is one, even one that sets no header (a
+// placeholder-substitution grant): the wildcard's static header would otherwise
+// overwrite the header the guest put its placeholder in for that host.
+func TestRuleForPrefersAnExactRuleWithNoHeaders(t *testing.T) {
+	for _, order := range [][]Rule{
+		{{Host: "*.example.com", Headers: map[string]string{"Authorization": "Bearer tenant-static"}},
+			{Host: "api.example.com", Substitute: []string{"authorization"}}},
+		{{Host: "api.example.com", Substitute: []string{"authorization"}},
+			{Host: "*.example.com", Headers: map[string]string{"Authorization": "Bearer tenant-static"}}},
+	} {
+		p := mustParse(t, Wire{V: 2, Proxy: true, Rules: order})
+		if got := p.RuleFor("api.example.com"); len(got) != 0 {
+			t.Fatalf("RuleFor(api.example.com) = %v: the wildcard's header would overwrite the guest's placeholder", got)
+		}
+		if got := p.ExactSubstituteFor("api.example.com"); len(got) != 1 || got[0] != "authorization" {
+			t.Fatalf("substitute = %v", got)
+		}
+		if got := p.RuleFor("other.example.com")["Authorization"]; got != "Bearer tenant-static" {
+			t.Fatalf("the wildcard no longer applies to other hosts: %q", got)
+		}
+	}
+}
+
 func TestRuleForPrefersExactOverWildcard(t *testing.T) {
 	p := mustParse(t, Wire{V: 2, Proxy: true, Rules: []Rule{
 		{Host: "*.example.com", Headers: map[string]string{"X-Which": "wild"}},
