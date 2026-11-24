@@ -10,6 +10,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
 import { PlatinumSelect } from '@/components/platinum-select';
+import { ModelLogo, ModelLabel, InternalBadge } from '@/components/model-logo';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { useAnchoredDialog } from '@/components/use-anchored-dialog';
@@ -597,8 +598,11 @@ function CodeBlock({ code, lang }) {
 
 // Inference tab: open models over an OpenAI-compatible API, one Platinum price
 // per model, zero data retention on every request. The
-// catalog is GET /v1/inference/models; nothing here names an upstream vendor,
-// a region or the failover chain — that is Platinum's business, not the
+// catalog is GET /v1/inference/models: every model this org may use, private
+// ones it was granted included (marked Internal). Each shows its MAKER's logo
+// (components/model-logo.tsx: DeepSeek, Z.ai, Kortix...), as the ids already
+// name the maker; nothing here names an upstream vendor that serves it, a
+// region or the failover chain — that is Platinum's business, not the
 // caller's. Orgs without the inference override see the early-access state.
 
 // Session handoff to the API Keys tab: open its create drawer with only the
@@ -656,7 +660,8 @@ function Inference({ api, authedAt }) {
 
   const id = selected || 'deepseek-v4.1-flash';
   const t = usage?.totals || { requests: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cost_usd: 0 };
-  const nameOf = (mid) => models?.find(m => m.id === mid)?.name || mid;
+  const modelOf = (mid) => models?.find(m => m.id === mid) || { id: mid };
+  const nameOf = (mid) => modelOf(mid).name || mid;
 
   const py = `from openai import OpenAI
 
@@ -695,7 +700,7 @@ console.log(r.choices[0].message.content);`;
   };
   const modelSelect = models && models.length > 0 && h(PlatinumSelect, {
     value: id, onChange: e => setSelected(e.target.value), className: 'input', style: { width: 'auto' }, 'aria-label': 'Model',
-  }, models.map(m => h('option', { key: m.id, value: m.id }, m.name || m.id)));
+  }, models.map(m => h('option', { key: m.id, value: m.id }, h(ModelLabel, { model: m }))));
 
   const periodBtn = (hrs, label) => h('button', {
     key: hrs, onClick: () => setPeriod(hrs),
@@ -728,7 +733,8 @@ console.log(r.choices[0].message.content);`;
             h('th', null, 'Model'), h('th', { className: 'text-right' }, 'Requests'), h('th', { className: 'text-right hidden sm:table-cell' }, 'Input'),
             h('th', { className: 'text-right hidden sm:table-cell' }, 'Cached'), h('th', { className: 'text-right' }, 'Output'), h('th', { className: 'text-right' }, 'Cost'))),
           h('tbody', null, usage.models.map(u => h('tr', { key: u.model },
-            h('td', { className: 'text-zinc-200' }, nameOf(u.model)),
+            h('td', { className: 'text-zinc-200' },
+              h('span', { className: 'inline-flex items-center gap-2' }, h(ModelLogo, { model: modelOf(u.model), size: 16 }), nameOf(u.model))),
             h('td', { className: 'text-right tabular-nums' }, u.requests.toLocaleString()),
             h('td', { className: 'text-right tabular-nums hidden sm:table-cell' }, u.input_tokens.toLocaleString()),
             h('td', { className: 'text-right tabular-nums hidden sm:table-cell' }, u.cached_input_tokens.toLocaleString()),
@@ -792,26 +798,36 @@ function InferenceModelRow({ m }) {
   const p = m.pricing || {};
   const efforts = m.reasoning_efforts || [];
   const vision = (m.modalities?.input || []).includes('image');
+  // Audio models are priced per hour of audio or per 1M characters, not per token.
+  const stt = p.audio_hour != null, tts = p.characters_million != null;
   const chip = (text, title) => h('span', { title, className: 'text-[10px] uppercase tracking-wider text-zinc-400 border border-zinc-800 px-1.5 py-0.5' }, text);
   // Label above value, fixed columns: the five numbers line up row to row.
   const cell = (label, value) => h('div', { className: 'min-w-0' },
     h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 whitespace-nowrap' }, label),
     h('div', { className: 'text-[13px] text-zinc-200 tabular-nums mt-0.5' }, value));
-  return h('div', { className: 'px-4 py-3.5 grid gap-3 lg:grid-cols-[minmax(0,15rem)_1fr_auto] lg:items-center' },
+  return h('div', { className: 'px-4 py-3.5 grid gap-3 lg:grid-cols-[minmax(0,18rem)_1fr_auto] lg:items-center', 'data-model-row': m.id },
     h('div', { className: 'min-w-0' },
-      h('div', { className: 'text-[14px] text-zinc-100 truncate' }, m.name || m.id),
-      h('div', { className: 'flex items-center gap-1.5 min-w-0' },
+      h('div', { className: 'flex items-center gap-2 min-w-0' },
+        h(ModelLogo, { model: m, size: 20 }),
+        h('div', { className: 'text-[14px] text-zinc-100 truncate', title: m.name || m.id }, m.name || m.id),
+        m.private && h(InternalBadge)),
+      h('div', { className: 'flex items-center gap-1.5 min-w-0 pl-7' },
         h('code', { className: 'text-[11px] text-zinc-500 truncate' }, m.id),
         h(CopyButton, { value: m.id, label: 'copy' }))),
-    h('div', { className: 'grid grid-cols-3 sm:grid-cols-5 gap-x-4 gap-y-2' },
-      cell('Context', fmtTokens(m.context_length || 0)),
-      cell('Max out', fmtTokens(m.max_output_tokens || 0)),
-      cell('Input', fmtPrice(p.input || 0)),
-      cell('Cached', fmtPrice(p.cached_input || 0)),
-      cell('Output', fmtPrice(p.output || 0))),
+    stt || tts
+      ? h('div', { className: 'grid grid-cols-3 sm:grid-cols-5 gap-x-4 gap-y-2' },
+          cell('Kind', stt ? 'Speech to text' : 'Text to speech'),
+          stt ? cell('Per hour', fmtPrice(p.audio_hour || 0)) : cell('Per 1M chars', fmtPrice(p.characters_million || 0)),
+          stt && p.min_seconds ? cell('Minimum', `${p.min_seconds} s`) : null)
+      : h('div', { className: 'grid grid-cols-3 sm:grid-cols-5 gap-x-4 gap-y-2' },
+          cell('Context', fmtTokens(m.context_length || 0)),
+          cell('Max out', fmtTokens(m.max_output_tokens || 0)),
+          cell('Input', fmtPrice(p.input || 0)),
+          cell('Cached', fmtPrice(p.cached_input || 0)),
+          cell('Output', fmtPrice(p.output || 0))),
     h('div', { className: 'flex flex-wrap items-center gap-1.5 lg:justify-end' },
       m.zdr && chip('ZDR', 'Zero data retention: prompts and outputs are never stored or used for training'),
-      chip('Tools'),
+      !stt && !tts && chip('Tools'),
       vision && chip('Vision'),
       efforts.length > 0 && chip('Reasoning', 'reasoning_effort: ' + efforts.join(', '))),
   );
@@ -874,7 +890,7 @@ function InferencePlayground({ models, model, onModel, onRan }) {
       h('div', { className: 'flex items-center gap-3 flex-wrap' },
         h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Playground'),
         h(PlatinumSelect, { value: model, onChange: e => onModel(e.target.value), className: 'input', style: { width: 'auto' }, 'aria-label': 'Playground model' },
-          models.map(m => h('option', { key: m.id, value: m.id }, m.name || m.id)))),
+          models.map(m => h('option', { key: m.id, value: m.id }, h(ModelLabel, { model: m }))))),
       h('div', { className: 'text-[11px] text-zinc-500' }, 'Billed to this organization at the model price.')),
     h('textarea', {
       value: prompt, onChange: e => setPrompt(e.target.value), rows: 3, 'aria-label': 'Prompt',
@@ -891,8 +907,11 @@ function InferencePlayground({ models, model, onModel, onRan }) {
     reasoning && h('details', { className: 'mt-3' },
       h('summary', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 cursor-pointer' }, 'Reasoning'),
       h('pre', { className: 'mt-2 text-[12px] text-zinc-500 whitespace-pre-wrap' }, reasoning)),
-    (out || busy) && h('pre', { className: 'mt-3 frame bg-black text-[13px] text-zinc-200 px-3 py-2 whitespace-pre-wrap min-h-[3rem]', 'aria-live': 'polite' },
-      out || h('span', { className: 'text-zinc-600' }, busy ? 'Thinking…' : '')),
+    // The answer carries the model's logo, larger: the one place the selected model speaks.
+    (out || busy) && h('div', { className: 'mt-3 flex items-start gap-3' },
+      h(ModelLogo, { model: models.find(m => m.id === model) || { id: model }, size: 32, className: 'mt-1' }),
+      h('pre', { className: 'flex-1 min-w-0 frame bg-black text-[13px] text-zinc-200 px-3 py-2 whitespace-pre-wrap min-h-[3rem]', 'aria-live': 'polite' },
+        out || h('span', { className: 'text-zinc-600' }, busy ? 'Thinking…' : ''))),
     u && h('div', { className: 'mt-2 text-[11px] text-zinc-500 tabular-nums' },
       `${u.prompt_tokens?.toLocaleString?.() ?? 0} in · ${u.completion_tokens?.toLocaleString?.() ?? 0} out`,
       stats.ttft != null ? ` · first token ${(stats.ttft / 1000).toFixed(1)} s` : '',

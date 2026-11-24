@@ -1,0 +1,135 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "inference-model-logos",
+ "pr": 3652,
+ "commit": "24f89e6cdeb6bca60ce0e3174b1c3587080e62a2",
+ "claim": "The dashboard's Inference tab marks every model with its maker: 10 of 10 mocked models (6 with a logo, 4 Inworld monograms) and 8 Internal badges, up from 0.",
+ "metrics": [
+  {
+   "name": "Inference tab model rows showing their maker's logo (SVG, mono mask or the animated Kortix mark)",
+   "unit": "rows",
+   "before": 0,
+   "after": 6,
+   "n": 10,
+   "where": "local",
+   "source": "PLAYWRIGHT_BROWSERS_PATH=/opt/pt/ms-playwright node inference-shot.mjs http://localhost:3917 shots after (Playwright 1.56.1 Chromium, 1440x1000 at DPR 2) against next dev of apps/web with every /v1 call mocked: 10 named models (deepseek-v4.1-flash, glm-5.3-flash, qwen3.8-27b, gpt-oss-20b, gemini-3.5-flash-lite, hula, both whisper ids, both inworld-tts ids; 8 private). Counted rows with a [data-logo-kind] other than monogram. before: main's page.tsx (gh/main 600dffc5a) on the same server, 10 rows, 0 [data-model-logo] elements; after: this commit"
+  },
+  {
+   "name": "Inference tab model rows marked with their maker (logo or maker monogram)",
+   "unit": "rows",
+   "before": 0,
+   "after": 10,
+   "n": 10,
+   "where": "local",
+   "source": "same render: rows whose [data-model-logo] names a maker (deepseek x3, zai, gemini, kortix, inworld x4); the 4 Inworld rows show an I monogram because the icon set has no Inworld logo"
+  },
+  {
+   "name": "Internal badges on the 8 private models",
+   "unit": "badges",
+   "before": 0,
+   "after": 8,
+   "n": 10,
+   "where": "local",
+   "source": "same render: rows containing .pt-model-internal; the 2 public models (deepseek-v4.1-flash, glm-5.3-flash) carry none"
+  },
+  {
+   "name": "model logo files the web serves under /model-logos/",
+   "unit": "files",
+   "before": 0,
+   "after": 5,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "giga web.inference_model_logos metric inference_logo_files: prodweb run 20261120T133003-4e614d, GET https://platinum.dev/model-logos/makers.json 404; lanesim run 20261120T133709-5d4bec on next start of this commit, 5 files, each 200 image/svg+xml"
+  },
+  {
+   "name": "models the Dev API lists for the Dev org that resolve to a logo",
+   "unit": "models",
+   "after": 2,
+   "n": 2,
+   "where": "dev",
+   "source": "giga web.inference_model_logos, target devlocalweb (api https://api-dev.platinum.dev with the Dev org key, meta.web local), run 20261120T133613-5bcc14: inference_models_listed 2, inference_models_with_logo 2"
+  },
+  {
+   "name": "requests for a model logo to any origin other than the page's",
+   "unit": "requests",
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "same Playwright render, context-wide request listener: the only third-party origin was https://va.vercel-scripts.com (the Vercel analytics script next dev loads on main too); all 7 logo images loaded from /model-logos/ on the page's own origin"
+  },
+  {
+   "name": "Kortix Hula mark frames that change under prefers-reduced-motion",
+   "unit": "frames",
+   "after": 0,
+   "n": 6,
+   "where": "local",
+   "source": "same render with REDUCED=1 THEME=light: canvas.toDataURL read 6 times 44 ms apart for the 32 px answer mark and the 20 px list mark; md5 of all 6 equal for each (the still hoop)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/web/test/model-logos.test.tsx",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/model-logos.test.tsx (31 pass, node:test): maker resolution on today's catalog (name first, then id), logo files and README, origin-only URLs and no vendor names, rendered markup and the Internal badge, source fences on the Inference tab, the Hula frames (still frame, clean rim, spinning ghost, loop seams)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on gh/main 600dffc5a with only this test copied in: 0 pass, 1 fail (Cannot find module '../lib/model-makers'). With this PR's components and lib but main's page.tsx: 28 pass, 3 fail (the three Inference tab fences)"
+  },
+  {
+   "id": "verify/giga/test_web_inference_logos.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m pytest -q test_web_inference_logos.py (11 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on gh/main 600dffc5a with only this test copied in, pytest stops at collection: 1 error, no checks_web_inference_logos module; within the file, prod's 404 table, a CDN href in an SVG, a missing logo file, a table without kortix and a dashboard chunk without the logo code each fail"
+  },
+  {
+   "id": "verify/giga/checks_web_inference_logos.py::web.inference_model_logos",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=giga-targets.json python3 -I giga.py run --check web.inference_model_logos --target lanesim (api 127.0.0.1:9, no web: builds and serves this checkout), devlocalweb (Dev API, meta.web local), prodweb (platinum.dev). Local runs unset AI_AGENT and CLAUDECODE, as on the lane: next 16.4.1 build stops on an agent-only upgrade prompt",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "prodweb run 20261120T133003-4e614d on platinum.dev (main before this PR): FAIL GET https://platinum.dev/model-logos/makers.json -> 404: the web serves no maker table, so the Inference tab shows no logos"
+  },
+  {
+   "id": "inference-shot.mjs (Playwright, mocked API)",
+   "kind": "visual",
+   "command": "node inference-shot.mjs http://localhost:3917 shots after, THEME=dark and THEME=light REDUCED=1: the Inference tab, the open Quickstart picker, the Playground sending to hula (thinking, then the answer), and canvas frames of the Hula mark at 32 px and 20 px; 0 page errors, 0 unmocked calls",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/web suite, typecheck, lint",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test (508 pass, 0 fail, 89 files, bun 1.3.14); bun run typecheck (tsc exit 0); npx eslint on the 3 new source files (0 problems) and page.tsx (0 errors, 12 warnings all on lines this PR does not touch)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "24f89e6cdeb6bca60ce0e3174b1c3587080e62a2",
+   "result": "pass",
+   "detail": "lanesim run 20261120T133709-5d4bec: web.inference_model_logos PASS, 5 logo files, the dashboard chunk draws from /model-logos/ with the Internal badge (API unreachable on lanesim: the table's anchors stand in). devlocalweb run 20261120T133613-5bcc14 on the same build: PASS, the Dev org lists 2 models, both with a logo. prodweb run 20261120T133003-4e614d on platinum.dev: FAIL 404, no maker table before this PR",
+   "source": "verify/giga/giga.py run on the PTXP box, worktree feat/inference-model-logos; both local runs share one build (build key from the content of this commit)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the logos on a deployed web (Dev, Staging, prod)",
+   "why": "Dev and Staging web sit behind Vercel SSO for an anonymous check (it skips there), and prod serves this only after merge and promotion; web.inference_model_logos runs against platinum.dev on every release from then on"
+  },
+  {
+   "what": "an Inworld logo",
+   "why": "neither @lobehub/icons-static-svg 1.101.0 nor simple-icons 16.36.0 has an Inworld mark, so the 4 Inworld models show an I monogram; adding one is a file and a makers.json row"
+  }
+ ],
+ "rollback": "Revert this PR on main and promote. The Inference tab shows model names without logos or badges again, /model-logos/ is no longer served, and web.inference_model_logos goes with the revert. No API, data or config change.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3652",
+  "https://github.com/kortix-ai/platinum/tree/evidence/3652-inference-model-logos-screenshots/3652-inference-model-logos",
+  "apps/web/public/model-logos/README.md"
+ ]
+}

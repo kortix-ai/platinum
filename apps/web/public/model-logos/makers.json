@@ -1,0 +1,11 @@
+{
+  "makers": [
+    { "key": "deepseek", "label": "DeepSeek", "prefixes": ["deepseek"], "logo": "deepseek.svg" },
+    { "key": "zai", "label": "Z.ai", "prefixes": ["glm"], "logo": "zai.svg", "mono": true },
+    { "key": "qwen", "label": "Qwen", "prefixes": ["qwen"], "logo": "qwen.svg" },
+    { "key": "gemini", "label": "Google Gemini", "prefixes": ["gemini"], "logo": "gemini.svg" },
+    { "key": "openai", "label": "OpenAI", "prefixes": ["gpt-", "whisper"], "logo": "openai.svg", "mono": true },
+    { "key": "inworld", "label": "Inworld", "prefixes": ["inworld"] },
+    { "key": "kortix", "label": "Kortix", "prefixes": ["hula", "kortix"], "animated": true }
+  ]
+}

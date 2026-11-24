@@ -1353,6 +1353,28 @@ html.pt-boot-light body { background: #ffffff; }
 .pt-light .pt-select-option[data-highlighted], html.pt-boot-light .pt-select-option[data-highlighted] { background: #e4e4e7; color: #09090b; }
 .pt-light .pt-select-trigger:focus-visible, html.pt-boot-light .pt-select-trigger:focus-visible { outline-color: #52525b; }
 
+/* Inference models: the maker's logo beside a model's name (components/model-logo.tsx) and the
+ * Internal badge. A mono mark is a mask filled with the text colour, so it follows the theme. */
+.pt-model-logo { display: inline-block; flex-shrink: 0; vertical-align: middle; }
+.pt-model-logo-mono {
+  background-color: currentColor;
+  -webkit-mask-position: center; mask-position: center;
+  -webkit-mask-size: contain; mask-size: contain;
+  -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat;
+}
+.pt-model-monogram {
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--color-zinc-700); border-radius: 9999px;
+  color: var(--color-zinc-300); font-family: var(--font-mono), monospace; line-height: 1;
+}
+.pt-model-internal {
+  display: inline-flex; align-items: center; flex-shrink: 0; padding: 0 5px;
+  font-size: 10px; line-height: 16px; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--color-blue-300); border: 1px solid var(--color-blue-900);
+}
+.pt-model-label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; vertical-align: middle; }
+.pt-model-label-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* Credit selection stays inside the amount tile; checkout has a steady surface. */
 .billing-amount {
   border: 1px solid #27272a;
