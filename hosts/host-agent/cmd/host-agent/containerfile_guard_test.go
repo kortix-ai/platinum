@@ -107,7 +107,6 @@ func TestContainerfileGuardTriesEveryValueAVariableCanHold(t *testing.T) {
 	for name, c := range map[string]struct {
 		df, want string
 	}{
-		"a later ARG in another stage": {"FROM alpine AS a\nARG ID=pip\nRUN --mount=type=cache,id=$ID,target=/c true\nFROM alpine\nARG ID=../x\n", `id "../x"`},
 		"an ENV value":                 {"FROM alpine\nENV CACHE=../../x\nRUN --mount=type=cache,id=${CACHE},target=/c true\n", `(with CACHE="../../x")`},
 		"old-form ENV":                 {"FROM alpine\nENV CACHE ../../x\nRUN --mount=type=cache,id=$CACHE,target=/c true\n", `id "../../x"`},
 		"two values that make ..":      {"FROM alpine\nARG D=.\nRUN --mount=type=cache,id=$D$D/x,target=/c true\n", `id "../x"`},
@@ -130,6 +129,66 @@ func TestContainerfileGuardTriesEveryValueAVariableCanHold(t *testing.T) {
 				t.Errorf("reason %q does not name %q", r.reason, c.want)
 			}
 		})
+	}
+}
+
+// A RUN flag or COPY --from reads its stage's own ARGs (declared on an earlier
+// line of that stage) and ENV (the stage's, or the stage it is FROM). An ARG or
+// ENV in another stage, or further down, does not reach it: at build time the
+// name is unset there, so the base image's ENV is what sets it. The image here
+// is an attacker's, whose ENV says X=../../../.. (or ONBUILD-free; the point is
+// that the file alone does not set X where the RUN reads it).
+func TestContainerfileGuardDoesNotLetAnotherStageSetAMountVariable(t *testing.T) {
+	const notHere = "is not set by an ARG or ENV of its build stage before this line"
+	for name, c := range map[string]struct{ df, want string }{
+		"ENV in an earlier stage": {"FROM docker.io/library/busybox:1.36 AS a\nENV X=pip\nFROM docker.io/attacker/e:1\n" +
+			"RUN --mount=type=cache,id=$X,target=/h ls /h\n", "variable X in a --mount option " + notHere},
+		"ARG after the RUN": {"FROM docker.io/attacker/e:1\nRUN --mount=type=cache,id=$X,target=/h ls /h\nARG X=pip\n",
+			"variable X in a --mount option " + notHere},
+		"ENV after the RUN": {"FROM docker.io/attacker/e:1\nRUN --mount=type=cache,id=$X,target=/h ls /h\nENV X=pip\n",
+			"variable X in a --mount option " + notHere},
+		"ARG in a later stage": {"FROM docker.io/attacker/e:1\nRUN --mount=type=cache,id=$X,target=/h ls /h\nFROM alpine\nARG X=pip\n",
+			"variable X in a --mount option " + notHere},
+		"ARG of an earlier stage this one is FROM": {"FROM alpine AS a\nARG X=pip\nFROM a\nRUN --mount=type=cache,id=$X,target=/h ls /h\n",
+			"variable X in a --mount option " + notHere},
+		"global ARG not declared again in the stage": {"ARG X=pip\nFROM docker.io/attacker/e:1\nRUN --mount=type=cache,id=$X,target=/h ls /h\n",
+			"variable X in a --mount option " + notHere},
+		"a value read from another stage's ENV": {"FROM alpine AS a\nENV Y=pip\nFROM docker.io/attacker/e:1\nENV X=$Y\n" +
+			"RUN --mount=type=cache,id=$X,target=/h ls /h\n", "Y is not set before it in its build stage, so it can come from the base image"},
+		"COPY --from an earlier stage's ENV": {"FROM alpine AS a\nENV IMG=python:3.12\nFROM docker.io/attacker/e:1\nCOPY --from=$IMG /a /b\n",
+			"variable IMG in COPY --from " + notHere},
+		// A bare FROM still starts a stage: the ENV is in that one.
+		"after a bare FROM": {"FROM alpine AS a\nFROM\nENV X=pip\nFROM docker.io/attacker/e:1\nRUN --mount=type=cache,id=$X,target=/h true\n",
+			"variable X in a --mount option " + notHere},
+		// The stage that names the value is not the one the RUN is in.
+		"ENV of a stage the RUN is not FROM": {"FROM alpine AS a\nENV X=pip\nFROM alpine AS b\nFROM b\nRUN --mount=type=cache,id=$X,target=/h true\n",
+			"variable X in a --mount option " + notHere},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if r := refusalOf(t, checkContainerfileText(c.df)); !strings.Contains(r.reason, c.want) {
+				t.Errorf("reason %q does not name %q", r.reason, c.want)
+			}
+		})
+	}
+	// What does reach the RUN is what it checks, and no more.
+	for name, df := range map[string]string{
+		"an ARG of another stage never reaches it":   "FROM alpine AS a\nARG ID=pip\nRUN --mount=type=cache,id=$ID,target=/c true\nFROM alpine\nARG ID=../x\n",
+		"ENV of the stage it is FROM":                "FROM alpine AS base\nENV X=pip\nFROM base AS build\nRUN --mount=type=cache,id=$X,target=/c true\n",
+		"ENV two stages up":                          "FROM alpine AS a\nENV X=pip\nFROM a AS b\nFROM b\nRUN --mount=type=cache,id=$X,target=/c true\n",
+		"global ARG declared again in the stage":     "ARG X=pip\nFROM alpine\nARG X\nRUN --mount=type=cache,id=$X,target=/c true\n",
+		"the stage's later ENV replaces its earlier": "FROM alpine\nENV X=../..\nENV X=pip\nRUN --mount=type=cache,id=$X,target=/c true\n",
+		"stage named through a global ARG":           "ARG V=a\nFROM alpine AS build-a\nENV X=pip\nFROM build-${V}\nRUN --mount=type=cache,id=$X,target=/c true\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := checkContainerfileText(df); err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+		})
+	}
+	// An ENV that does reach the RUN is checked with the value it has there.
+	r := refusalOf(t, checkContainerfileText("FROM alpine AS a\nENV X=pip\nFROM a\nENV X=../../..\nRUN --mount=type=cache,id=$X,target=/c true\n"))
+	if !strings.Contains(r.reason, `id "../../.."`) {
+		t.Fatalf("reason %q", r.reason)
 	}
 }
 

@@ -33,12 +33,13 @@ package main
 //     through ProcessWord (quotes, escapes, $VAR, ${VAR}, ${VAR:-w}, ${VAR:+w},
 //     ${VAR:?w}) after the parser has unquoted it once, and buildah splits the
 //     mount on commas only after that. ProcessWord is emulated here, and every
-//     variable is given every value this Dockerfile can give it: each value an
-//     ARG or ENV anywhere assigns it, plus empty (an ARG without a default is
-//     empty; the API passes no build args); for TARGETARCH and the other
-//     platform args, their platform values. Every combination is checked. A
-//     variable no ARG or ENV in the file sets can come from the base image's
-//     ENV, which no Containerfile check can see, so it is refused.
+//     variable is given the value it has where the RUN reads it (cfVars.at):
+//     its stage's ENV, or the ENV of the stage it is FROM, else an ARG of its
+//     stage on an earlier line (the API passes no build args), on each
+//     platform a build host can have. An ARG or ENV in another stage, or
+//     further down, does not reach the RUN: there the name is unset and the
+//     base image's ENV, which no Containerfile check can see, sets it, so a
+//     variable no ARG or ENV sets where it is read is refused.
 //   - a variable's value adds a ",", decides an option name or its "=", or
 //     decides the mount type: that rewrites which options the mount has.
 //   - it is type=cache with from=: its source resolves through the stage.
@@ -48,8 +49,9 @@ package main
 //
 // Every image reference is refused when it would resolve to a local image
 // rather than a pull: FROM, COPY/ADD --from= and any --mount's from=, after
-// the same variable resolution (FROM also sees the ARGs before it and the
-// platform args), unless it names an earlier stage of this file. Built images
+// the same variable resolution (FROM, which reads the ARGs before the first
+// FROM and the platform args, is given every value an ARG or ENV before it
+// assigns), unless it names an earlier stage of this file. Built images
 // stay in the shared store tagged aec-build/<name>:<id> (templates.go
 // localTag), and libimage's LookupImage finds a local image before it pulls:
 //
@@ -80,7 +82,12 @@ package main
 //   - ONBUILD triggers in its config: imagebuilder splices them in front of the
 //     stage's own instructions (Builder.FromImage).
 //   - its ENV overriding an ARG or platform arg of the same name: the RUN flags
-//     are expanded against mergeEnv(args, env), and env wins.
+//     are expanded against mergeEnv(args, env), and env wins. Refusing every
+//     name only an ARG sets would refuse the multi-arch Dockerfiles that key
+//     cache ids by $TARGETARCH (testdata/containerfile-corpus), and podman
+//     image inspect cannot show ONBUILD (libimage ImageData.Config is the OCI
+//     config) nor pin the image a later stage resolves, so both wait for
+//     podman >= 5.2.5, which hashes the id.
 
 import (
 	"errors"
@@ -168,9 +175,9 @@ func checkContainerfile(path string) error {
 func checkContainerfileText(src string) error {
 	ins, escape := containerfileInstructions(src)
 	vars := collectVars(ins, escape)
-	st := &cfStages{names: map[string]bool{}}
+	st := &cfStages{names: map[string]bool{}, idx: -1}
 	for _, in := range ins {
-		if err := checkInstruction(in, in.text, vars, st); err != nil {
+		if err := checkInstruction(in, in.text, vars, st, false); err != nil {
 			return err
 		}
 	}
@@ -178,10 +185,12 @@ func checkContainerfileText(src string) error {
 }
 
 // cfStages is the build stages declared so far: each FROM ... AS <name>, and
-// how many FROMs there have been.
+// how many FROMs there have been; idx is the index of the stage being read
+// (cfVarOp.stage), which an ONBUILD FROM does not start.
 type cfStages struct {
 	names map[string]bool
 	count int
+	idx   int
 }
 
 // isStage reports whether ref names an earlier stage: by name, or (where
@@ -236,23 +245,61 @@ func withValues(names []string, a map[string]string) string {
 	return " (with " + strings.Join(parts, ", ") + ")"
 }
 
+// cfWordVars is what the variables of one word can hold, as options returns
+// it: the values to try for each, or the variable that cannot be checked.
+type cfWordVars struct {
+	opts    map[string][]string
+	names   []string
+	bad     string // the variable that cannot be checked
+	unknown string
+	unset   bool // bad is not set where the word is read
+}
+
+// fromVars is what the variables of a FROM word can hold: every value an ARG
+// or ENV before the line gives them, and the platform values.
+func fromVars(vars *cfVars, segs []swSeg, line int) []cfWordVars {
+	opts, names, bad, unknown := vars.options(segs, line)
+	return []cfWordVars{{opts: opts, names: names, bad: bad, unknown: unknown, unset: unknown != "" && vars.candidates(bad, line) == nil}}
+}
+
+// stageVars is what the variables of a word read by a RUN flag or COPY --from
+// of stage at line hold, one cfWordVars per platform (cfWorlds).
+func stageVars(vars *cfVars, segs []swSeg, stage, line int) []cfWordVars {
+	out := make([]cfWordVars, len(cfWorlds))
+	for w := range cfWorlds {
+		o := &out[w]
+		o.opts, o.names, o.bad, o.unknown, o.unset = vars.optionsAt(segs, stage, line, w)
+	}
+	return out
+}
+
 // checkImageRef refuses an image reference (label + ref reads like the
 // instruction: "FROM ", "COPY --from=") that resolves to a local image, for
-// any value its variables can take before the given line.
-func checkImageRef(in cfInstruction, label string, segs []swSeg, before int, vars *cfVars, st *cfStages, allowIndex bool) error {
+// any value its variables can take.
+func checkImageRef(in cfInstruction, label string, segs []swSeg, worlds []cfWordVars, vars *cfVars, st *cfStages, allowIndex bool) error {
 	refuse := func(format string, args ...any) error {
 		return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf(format, args...)}
 	}
 	what := strings.TrimRight(label, " =")
-	opts, names, badName, unknown := vars.options(segs, before)
-	if unknown != "" {
-		if vars.candidates(badName, before) == nil {
-			return refuse("variable %s in %s is not set in this Dockerfile; set it with ARG or ENV", badName, what)
+	for _, wv := range worlds {
+		if wv.bad != "" {
+			return refuse("%s", vars.varRefusal(wv.bad, what, wv.unknown, wv.unset))
 		}
-		return refuse("variable %s in %s cannot be checked: %s; set it with ARG or ENV", badName, what, unknown)
 	}
+	for _, wv := range worlds {
+		if err := checkImageRefValues(label, segs, wv, st, allowIndex, refuse); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkImageRefValues is checkImageRef for one set of values.
+func checkImageRefValues(label string, segs []swSeg, wv cfWordVars, st *cfStages, allowIndex bool, refuse func(string, ...any) error) error {
+	what := strings.TrimRight(label, " =")
+	names := wv.names
 	var bad error
-	if !forEachAssignment(names, opts, maxCombinations, func(a map[string]string) bool {
+	if !forEachAssignment(names, wv.opts, maxCombinations, func(a map[string]string) bool {
 		out, ok := evalShellWord(segs, func(n string) string { return a[n] })
 		if !ok {
 			return true
@@ -862,6 +909,30 @@ type cfVars struct {
 	declared    map[string]bool
 	dynamicLine int // first ARG/ENV whose name is not written out; 0 if none
 	memo        map[string]*cfCands
+
+	// What a RUN flag or COPY --from reads (at): every ARG and ENV with its
+	// build stage, and each stage's parent stage.
+	ops    []cfVarOp
+	stages []cfStage
+	memoAt map[string]*cfCands
+}
+
+// cfVarOp is one name an ARG or ENV sets, in file order.
+type cfVarOp struct {
+	line     int
+	stage    int // the build stage's index (FROMs before it, minus one); -1 before the first FROM
+	env      bool
+	name     string
+	raw      string
+	hasValue bool // ARG NAME=..., or any ENV; a bare ARG NAME has none
+}
+
+// cfStage is one FROM: the image word as written, and per platform (cfWorlds)
+// the earlier stage it names, or -1 for an image.
+type cfStage struct {
+	name   string // AS <name>, lowercased
+	image  string
+	parent []int
 }
 
 // cfAssign is one ARG or ENV value, as written, and its line.
@@ -881,8 +952,9 @@ type cfCands struct {
 const anyLine = int(^uint(0) >> 1)
 
 func collectVars(ins []cfInstruction, escape byte) *cfVars {
-	v := &cfVars{assigned: map[string][]cfAssign{}, declared: map[string]bool{}, memo: map[string]*cfCands{}}
-	add := func(line int, name, raw string, hasValue bool) {
+	v := &cfVars{assigned: map[string][]cfAssign{}, declared: map[string]bool{}, memo: map[string]*cfCands{}, memoAt: map[string]*cfCands{}}
+	stage := -1
+	add := func(line int, name, raw string, hasValue, env bool) {
 		// ProcessWord runs on the name too: one built from $ or quotes could
 		// be any name.
 		if name == "" || strings.ContainsAny(name, `$'"\`) {
@@ -895,10 +967,25 @@ func collectVars(ins []cfInstruction, escape byte) *cfVars {
 		if hasValue {
 			v.assigned[name] = append(v.assigned[name], cfAssign{line, raw})
 		}
+		v.ops = append(v.ops, cfVarOp{line: line, stage: stage, env: env, name: name, raw: raw, hasValue: hasValue})
 	}
 	for _, in := range ins {
 		parts := instructionWSRe.Split(strings.TrimSpace(in.text), 2)
 		cmd := strings.ToLower(parts[0])
+		if cmd == "from" {
+			stage++
+			st := cfStage{}
+			if len(parts) == 2 {
+				rest, _ := splitBuilderFlags(parts[1])
+				words := instructionWSRe.Split(strings.TrimSpace(rest), -1)
+				st.image = words[0]
+				if len(words) == 3 && strings.EqualFold(words[1], "as") {
+					st.name = strings.ToLower(words[2])
+				}
+			}
+			v.stages = append(v.stages, st)
+			continue
+		}
 		if (cmd != "arg" && cmd != "env") || len(parts) < 2 {
 			continue
 		}
@@ -911,7 +998,7 @@ func collectVars(ins []cfInstruction, escape byte) *cfVars {
 		if cmd == "env" && !strings.Contains(words[0], "=") {
 			// The old form, ENV NAME value with spaces (parseNameVal).
 			if kv := instructionWSRe.Split(rest, 2); len(kv) == 2 {
-				add(in.line, kv[0], kv[1], true)
+				add(in.line, kv[0], kv[1], true, true)
 			}
 			continue
 		}
@@ -920,7 +1007,21 @@ func collectVars(ins []cfInstruction, escape byte) *cfVars {
 			if cmd == "env" && !hasValue {
 				continue // buildah fails this ENV
 			}
-			add(in.line, name, raw, hasValue)
+			add(in.line, name, raw, hasValue, cmd == "env")
+		}
+	}
+	for i := range v.stages {
+		st := &v.stages[i]
+		st.parent = make([]int, len(cfWorlds))
+		for w := range cfWorlds {
+			st.parent[w] = -1
+			name := strings.ToLower(v.fromImage(st.image, w))
+			for j := i - 1; j >= 0; j-- {
+				if v.stages[j].name != "" && v.stages[j].name == name {
+					st.parent[w] = j
+					break
+				}
+			}
 		}
 	}
 	return v
@@ -1040,18 +1141,275 @@ func (v *cfVars) options(segs []swSeg, before int) (opts map[string][]string, na
 	return opts, names, "", ""
 }
 
+// ---- what a variable holds where a RUN flag or COPY --from reads it ---------
+//
+// imagebuilder expands a RUN flag, and COPY's --from, against mergeEnv(args,
+// env): the stage's environment wins over its ARGs. Both are the stage's own,
+// as they stand when the instruction runs:
+//
+//   - env: the base's ENV, then each ENV of the stage in order. A stage FROM an
+//     earlier stage starts with that stage's environment (its committed image).
+//     One FROM an image starts with the image's, which this check cannot see.
+//   - args: only the names an ARG of THIS stage declared on an earlier line. A
+//     bare ARG takes the value of the same ARG before the first FROM if there
+//     is one, a platform arg its platform value; a later ARG of the same name
+//     replaces an earlier one. An ARG in another stage, or below the
+//     instruction, is not an ARG of it (Builder.AllowedArgs is per stage).
+//
+// No build args are passed, so every name has one value per build, given the
+// build host's platform (cfWorlds, each checked). A name neither set here nor
+// a platform arg is the base image's to set, so it is refused; and the base
+// image's ENV still overrides a name only an ARG sets (the header's NOT
+// covered).
+
+// cfWorlds are the platforms a build host can have. The platform args take one
+// of these sets of values for a whole build (imagebuilder builtinBuildArgs,
+// from the host's platforms.DefaultSpec).
+var cfWorlds = []map[string]string{
+	{"TARGETPLATFORM": "linux/amd64", "TARGETOS": "linux", "TARGETARCH": "amd64", "TARGETVARIANT": "",
+		"BUILDPLATFORM": "linux/amd64", "BUILDOS": "linux", "BUILDARCH": "amd64", "BUILDVARIANT": ""},
+	{"TARGETPLATFORM": "linux/arm64/v8", "TARGETOS": "linux", "TARGETARCH": "arm64", "TARGETVARIANT": "v8",
+		"BUILDPLATFORM": "linux/arm64/v8", "BUILDOS": "linux", "BUILDARCH": "arm64", "BUILDVARIANT": "v8"},
+	{"TARGETPLATFORM": "linux/arm64", "TARGETOS": "linux", "TARGETARCH": "arm64", "TARGETVARIANT": "",
+		"BUILDPLATFORM": "linux/arm64", "BUILDOS": "linux", "BUILDARCH": "arm64", "BUILDVARIANT": ""},
+}
+
+// targetPlatformParts: ARG TARGETPLATFORM=<os/arch[/variant]> also sets these
+// (imagebuilder's arg), each to its part of the value.
+var targetPlatformParts = map[string]int{"TARGETOS": 0, "TARGETARCH": 1, "TARGETVARIANT": 2}
+
+// heading is the value an ARG before the first FROM gives name, as it stands
+// before line (imagebuilder's HeadingArgs); ok is false when none sets one.
+// Those ARGs see only each other and the platform args they declare.
+func (v *cfVars) heading(name string, line, w int) (val string, ok bool) {
+	for _, op := range v.ops {
+		if op.stage != -1 || op.line >= line {
+			break
+		}
+		if op.env || op.name != name {
+			continue
+		}
+		if op.hasValue {
+			segs, err := parseShellWord([]rune(op.raw))
+			if err != nil {
+				continue // buildah fails this ARG
+			}
+			out, _ := evalShellWord(segs, func(n string) string {
+				h, _ := v.heading(n, op.line, w)
+				return h
+			})
+			val, ok = string(runesOf(out)), true
+		} else if b, isBuiltin := cfWorlds[w][name]; isBuiltin {
+			val, ok = b, true
+		}
+	}
+	return val, ok
+}
+
+// fromImage is a FROM's image word as imagebuilder's from expands it: with the
+// ARGs before the first FROM, overridden by the platform args.
+func (v *cfVars) fromImage(word string, w int) string {
+	segs, err := parseShellWord([]rune(word))
+	if err != nil {
+		return ""
+	}
+	out, _ := evalShellWord(segs, func(n string) string {
+		if b, ok := cfWorlds[w][n]; ok {
+			return b
+		}
+		h, _ := v.heading(n, anyLine, w)
+		return h
+	})
+	return string(runesOf(out))
+}
+
+// at is what name holds for an instruction at line in stage, on platform w:
+// nil when this file does not set it there (the base image can).
+func (v *cfVars) at(name string, stage, line, w int) *cfCands {
+	if v.dynamicLine != 0 {
+		return &cfCands{unknown: fmt.Sprintf("line %d sets a variable whose name is built from a variable or quotes, so it could be %s", v.dynamicLine, name)}
+	}
+	key := fmt.Sprintf("%s@%d:%d:%d", name, stage, line, w)
+	if c, ok := v.memoAt[key]; ok {
+		return c
+	}
+	c := v.atUncached(name, stage, line, w)
+	v.memoAt[key] = c
+	return c
+}
+
+func (v *cfVars) atUncached(name string, stage, line, w int) *cfCands {
+	// The environment: the stage's last ENV of name before line, else the one
+	// the stage it is FROM ends with.
+	for s, before := stage, line; s >= 0; s, before = v.stages[s].parent[w], anyLine {
+		var last *cfVarOp
+		for i := range v.ops {
+			if op := &v.ops[i]; op.stage == s && op.line < before && op.env && op.name == name {
+				last = op
+			}
+		}
+		if last != nil {
+			return v.expandAt(last.raw, s, last.line, w)
+		}
+	}
+	// The stage's ARGs before line. A bare one takes the platform value of a
+	// platform arg, else the value before the first FROM, else keeps what an
+	// earlier ARG of the stage gave the name.
+	declared := false
+	var vals *cfCands
+	for i := range v.ops {
+		op := &v.ops[i]
+		if op.stage != stage || op.line >= line || op.env {
+			continue
+		}
+		part, isPart := targetPlatformParts[name]
+		switch {
+		case op.name == name && op.hasValue:
+			declared, vals = true, v.expandAt(op.raw, stage, op.line, w)
+		case op.name == name:
+			declared = true
+			if b, ok := cfWorlds[w][name]; ok {
+				vals = &cfCands{values: []string{b}}
+			} else if h, ok := v.heading(name, anyLine, w); ok {
+				vals = &cfCands{values: []string{h}}
+			}
+		case isPart && op.name == "TARGETPLATFORM" && op.hasValue:
+			declared = true
+			p := v.expandAt(op.raw, stage, op.line, w)
+			if p.unknown != "" {
+				vals = p
+				continue
+			}
+			set := map[string]bool{}
+			for _, x := range p.values {
+				f := strings.Split(x, "/")
+				if part < len(f) {
+					set[f[part]] = true
+				}
+				if part == 2 {
+					set[""] = true // platforms.Parse normalizes some variants away
+				}
+			}
+			vals = &cfCands{values: sortedKeys(set)}
+		}
+	}
+	if declared {
+		if vals == nil {
+			vals = &cfCands{values: []string{""}} // declared, never given a value
+		}
+		return vals
+	}
+	if b, ok := cfWorlds[w][name]; ok {
+		// Never declared, imagebuilder leaves a platform arg unset; its value
+		// is tried too.
+		return &cfCands{values: sortedKeys(map[string]bool{"": true, b: true})}
+	}
+	return nil
+}
+
+// expandAt is every result of ProcessWord on an ARG or ENV value of stage at
+// line. A value ProcessWord cannot read fails that instruction, so the build
+// never gets past it: it stands for "".
+func (v *cfVars) expandAt(raw string, stage, line, w int) *cfCands {
+	segs, err := parseShellWord([]rune(raw))
+	if err != nil {
+		return &cfCands{values: []string{""}}
+	}
+	opts, names, bad, unknown, _ := v.optionsAt(segs, stage, line, w)
+	if unknown != "" {
+		return &cfCands{unknown: unknown}
+	}
+	if bad != "" {
+		where := "in this Dockerfile"
+		if v.declared[bad] {
+			where = "before it in its build stage"
+		}
+		return &cfCands{unknown: fmt.Sprintf("%s is not set %s, so it can come from the base image", bad, where)}
+	}
+	set := map[string]bool{}
+	if !forEachAssignment(names, opts, maxCombinations, func(a map[string]string) bool {
+		if out, ok := evalShellWord(segs, func(n string) string { return a[n] }); ok {
+			set[string(runesOf(out))] = true
+		}
+		return true
+	}) {
+		return &cfCands{unknown: fmt.Sprintf("the value %q can expand in more than %d ways", raw, maxCombinations)}
+	}
+	if len(set) > maxVarValues {
+		return &cfCands{unknown: fmt.Sprintf("the value %q can take more than %d values", raw, maxVarValues)}
+	}
+	return &cfCands{values: sortedKeys(set)}
+}
+
+// optionsAt is options for a word read at line in stage on platform w. bad
+// names a variable whose value can appear in the result and that this file
+// does not set there (unset), or whose values cannot be known (unknown).
+func (v *cfVars) optionsAt(segs []swSeg, stage, line, w int) (opts map[string][]string, names []string, bad, unknown string, unset bool) {
+	value, test := map[string]bool{}, map[string]bool{}
+	shellWordNames(segs, value, test)
+	opts = map[string][]string{}
+	for _, n := range sortedKeys(value) {
+		c := v.at(n, stage, line, w)
+		if c == nil {
+			return nil, nil, n, "", true
+		}
+		if c.unknown != "" {
+			return nil, nil, n, c.unknown, false
+		}
+		opts[n] = c.values
+	}
+	for n := range test {
+		if _, done := opts[n]; done {
+			continue
+		}
+		if c := v.at(n, stage, line, w); c != nil && c.unknown == "" {
+			opts[n] = c.values
+		} else {
+			opts[n] = []string{"", "1"}
+		}
+	}
+	for n := range opts {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return opts, names, "", "", false
+}
+
+// varRefusal says why a variable in where (a --mount option, COPY --from)
+// cannot be checked.
+func (v *cfVars) varRefusal(name, where, unknown string, unset bool) string {
+	switch {
+	case unset && v.declared[name]:
+		return fmt.Sprintf("variable %s in %s is not set by an ARG or ENV of its build stage before this line "+
+			"(one in another stage or further down does not reach it), so the base image can set it; "+
+			"set it with ARG or ENV in this stage, before this line", name, where)
+	case unset:
+		return fmt.Sprintf("variable %s in %s is not set in this Dockerfile; set it with ARG or ENV", name, where)
+	}
+	return fmt.Sprintf("variable %s in %s cannot be checked: %s; set it with ARG or ENV", name, where, unknown)
+}
+
 // ---- the checks -------------------------------------------------------------
 
 // checkInstruction checks one instruction; text is in.text, or what follows
-// ONBUILD in it.
-func checkInstruction(in cfInstruction, text string, vars *cfVars, st *cfStages) error {
+// ONBUILD in it (trigger: it runs in a later build FROM this image, and is
+// read as if it stood at its line).
+func checkInstruction(in cfInstruction, text string, vars *cfVars, st *cfStages, trigger bool) error {
 	parts := instructionWSRe.Split(strings.TrimSpace(text), 2)
-	if len(parts) < 2 {
-		return nil
-	}
 	cmd := strings.ToLower(parts[0])
 	if cmd == "from" {
-		return checkFrom(in, parts[1], vars, st)
+		// Even a bare FROM starts a stage (imagebuilder's SplitBy, and
+		// collectVars): a stage nothing uses is skipped before its FROM is
+		// read, so the file still builds, and the stages after it must be
+		// counted as buildah counts them.
+		args := ""
+		if len(parts) == 2 {
+			args = parts[1]
+		}
+		return checkFrom(in, args, vars, st, trigger)
+	}
+	if len(parts) < 2 {
+		return nil
 	}
 	if cmd != "run" && cmd != "copy" && cmd != "add" && cmd != "onbuild" {
 		return nil
@@ -1068,7 +1426,7 @@ func checkInstruction(in cfInstruction, text string, vars *cfVars, st *cfStages)
 	case "onbuild":
 		// parseSubCommand: what follows ONBUILD's own flags is parsed as an
 		// instruction of its own, and runs in every build FROM this image.
-		return checkInstruction(in, strings.TrimSpace(rest), vars, st)
+		return checkInstruction(in, strings.TrimSpace(rest), vars, st, true)
 	case "copy", "add":
 		// --from=<image|stage>; imagebuilder runs the flag through ProcessWord.
 		label := strings.ToUpper(cmd) + " --from="
@@ -1080,7 +1438,7 @@ func checkInstruction(in cfInstruction, text string, vars *cfVars, st *cfStages)
 			case !ok:
 				return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf("the name of %s flag %q is built from a variable; write it out", strings.ToUpper(cmd), f)}
 			case hasValue && strings.EqualFold(name, "--from"):
-				if err := checkImageRef(in, label, value, anyLine, vars, st, true); err != nil {
+				if err := checkImageRef(in, label, value, stageVars(vars, value, st.idx, in.line), vars, st, true); err != nil {
 					return err
 				}
 			}
@@ -1098,7 +1456,7 @@ func checkInstruction(in cfInstruction, text string, vars *cfVars, st *cfStages)
 // checkFrom checks FROM [--platform=...] <image> [AS <name>] and records the
 // stage. The image goes through ProcessWord with the ARGs declared before it
 // and the platform args (imagebuilder's from).
-func checkFrom(in cfInstruction, args string, vars *cfVars, st *cfStages) error {
+func checkFrom(in cfInstruction, args string, vars *cfVars, st *cfStages, trigger bool) error {
 	rest, _ := splitBuilderFlags(args)
 	words := instructionWSRe.Split(strings.TrimSpace(rest), -1)
 	defer func() {
@@ -1106,6 +1464,9 @@ func checkFrom(in cfInstruction, args string, vars *cfVars, st *cfStages) error 
 			st.names[strings.ToLower(words[2])] = true
 		}
 		st.count++
+		if !trigger {
+			st.idx++
+		}
 	}()
 	if len(words) == 0 || words[0] == "" {
 		return nil
@@ -1114,7 +1475,7 @@ func checkFrom(in cfInstruction, args string, vars *cfVars, st *cfStages) error 
 	if err != nil {
 		return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf("FROM %q cannot be read the way this builder reads it (%v)", words[0], err)}
 	}
-	return checkImageRef(in, "FROM ", segs, in.line, vars, st, false)
+	return checkImageRef(in, "FROM ", segs, fromVars(vars, segs, in.line), vars, st, false)
 }
 
 var bindPropagations = map[string]bool{"shared": true, "rshared": true, "private": true, "rprivate": true, "slave": true, "rslave": true}
@@ -1136,25 +1497,29 @@ func checkRunFlag(in cfInstruction, flag string, vars *cfVars, st *cfStages) err
 	if !hasValue || !strings.EqualFold(name, "--mount") {
 		return nil
 	}
-	opts, names, badName, unknown := vars.options(value, anyLine)
-	if unknown != "" {
-		if vars.candidates(badName, anyLine) == nil {
-			return refuse("variable %s in a --mount option is not set in this Dockerfile; set it with ARG or ENV", badName)
+	worlds := stageVars(vars, value, st.idx, in.line)
+	for _, wv := range worlds {
+		if wv.bad != "" {
+			return refuse("%s", vars.varRefusal(wv.bad, "a --mount option", wv.unknown, wv.unset))
 		}
-		return refuse("variable %s in a --mount option cannot be checked: %s; set it with ARG or ENV", badName, unknown)
 	}
-	var bad error
-	if !forEachAssignment(names, opts, maxCombinations, func(a map[string]string) bool {
-		out, ok := evalShellWord(value, func(n string) string { return a[n] })
-		if !ok {
-			return true // buildah fails this RUN: no mount
+	for _, wv := range worlds {
+		var bad error
+		if !forEachAssignment(wv.names, wv.opts, maxCombinations, func(a map[string]string) bool {
+			out, ok := evalShellWord(value, func(n string) string { return a[n] })
+			if !ok {
+				return true // buildah fails this RUN: no mount
+			}
+			bad = checkMount(out, a, st, refuse)
+			return bad == nil
+		}) {
+			return refuse("the variables in this --mount option can take more than %d combinations of values; write the option out", maxCombinations)
 		}
-		bad = checkMount(out, a, st, refuse)
-		return bad == nil
-	}) {
-		return refuse("the variables in this --mount option can take more than %d combinations of values; write the option out", maxCombinations)
+		if bad != nil {
+			return bad
+		}
 	}
-	return bad
+	return nil
 }
 
 func sortedKeys(m map[string]bool) []string {
