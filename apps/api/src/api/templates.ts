@@ -88,6 +88,22 @@ import { imageRefZ } from '../imageRef';
 // whole fleet's live-set request on the database at once, every time, until
 // those requests hit the statement timeout together.
 const TEMPLATE_DELETE_GC_COOLDOWN_MIN = 30;
+/**
+ * How many of a template DELETE's host commands are queued at once. Each
+ * enqueue is two round trips on the request pool (8 connections by default),
+ * and a delete fans out to (derived children + itself) × ready hosts: 200 warm
+ * seeds on 10 hosts was 2,000+ enqueues in one Promise.all (#3623 took them
+ * off the serial path), every other request waiting behind them. Four leaves
+ * that pool half free; 7 hosts still take two waves, not 21 serial enqueues.
+ */
+export const TEMPLATE_DELETE_FANOUT = 4;
+
+/** `fn` over `items`, at most `limit` running at once; rejects with the first failure, like Promise.all. */
+async function forEachBounded<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<unknown>): Promise<void> {
+  let next = 0;
+  const worker = async () => { while (next < items.length) await fn(items[next++]!); };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
 
 // Fully-qualify a Docker image ref to its registry, Docker-CLI style. podman on
 // our hosts has no unqualified-search-registries fallback, so a bare `oven/bun`
@@ -2029,16 +2045,17 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Stateful templates carry warm snapshots (snapshot-templates/stateful-<id>)
     // on every host — those dirs are NOT covered by the orphan-template disk
     // reaper (different directory tree), so drop them explicitly.
-    // The hosts' commands are independent: queued all at once, not one host
-    // after another (see evictRootfs).
+    // The hosts' commands are independent: queued TEMPLATE_DELETE_FANOUT at a
+    // time, not one host after another (see evictRootfs).
     const dropSnapshots = async (tplIds: string[]) => {
       if (!tplIds.length) return;
       const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`);
-      await Promise.all((ready as any[]).flatMap((h) => tplIds.map((t) => enqueueHostCommand({
-        hostId: h.id, sandboxId: null,
+      const commands = (ready as any[]).flatMap((h) => tplIds.map((t) => ({ hostId: h.id as string, t })));
+      await forEachBounded(commands, TEMPLATE_DELETE_FANOUT, ({ hostId, t }) => enqueueHostCommand({
+        hostId, sandboxId: null,
         op: 'template.drop_snapshot',
         payload: { name: `stateful-${t}` },
-      }))));
+      }));
     };
     await dropSnapshots(tpl.capture === 'stateful' && !neverOnAHost ? [id] : []);
     // Cascade to DERIVED children (warm seeds). They share this template's
@@ -2097,17 +2114,17 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE op = 'cas.gc'
            AND created_at > now() - make_interval(mins => ${TEMPLATE_DELETE_GC_COOLDOWN_MIN})`) as any[])
         .map((r) => r.host_id));
-      // Every host at once; on one host the evict is queued before its cas.gc.
-      // One host after another, each enqueue two round trips, made the delete
-      // itself slow: prod 2026-11-19, 819 deletes in 12 h, p90 963 ms, 28 over
-      // 3 s and one 10.6 s (an org deleting templates in a loop), with 7 ready
-      // hosts and 3 enqueues each for a stateful template.
-      await Promise.all(ready.map(async (h) => {
+      // TEMPLATE_DELETE_FANOUT hosts at a time; on one host the evict is queued
+      // before its cas.gc. One host after another, each enqueue two round
+      // trips, made the delete itself slow: prod 2026-11-19, 819 deletes in
+      // 12 h, p90 963 ms, 28 over 3 s and one 10.6 s (an org deleting templates
+      // in a loop), with 7 ready hosts and 3 enqueues each for a stateful template.
+      await forEachBounded(ready, TEMPLATE_DELETE_FANOUT, async (h) => {
         await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'template.evict', payload: { name: dir } });
         if (!recentlySwept.has(h.id)) {
           await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'cas.gc', payload: {} });
         }
-      }));
+      });
     };
     await evictRootfs();
     await audit(c, 'template.delete', { resourceType: 'template', resourceId: id,
