@@ -114,7 +114,7 @@ export function VolumeArt({ still = false }: { still?: boolean } = {}) {
 
 // ── small shared pieces ──────────────────────────────────────────────────────
 
-/** The square tile a volume's drive icon sits in, in the list and the page header. */
+/** The square tile a volume's drive icon sits in, in the page header. */
 const DriveTile = ({ size = 30 }: { size?: number }) => h('span', {
   className: 'grid place-items-center shrink-0 border border-zinc-800 bg-zinc-950 text-zinc-400', style: { width: size, height: size },
 }, ic(HardDrive, size >= 40 ? 20 : 15));
@@ -420,9 +420,8 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
                     key: v.id, onClick: open, tabIndex: 0, onKeyDown: (e: any) => { if (e.key === 'Enter') open(); },
                     className: 'group cursor-pointer hover:bg-zinc-900/40 focus-visible:outline focus-visible:outline-1 focus-visible:outline-zinc-600',
                   },
-                    h('td', { className: 'min-w-0 !py-2.5' },
-                      h('div', { className: 'flex items-center gap-3 min-w-0' },
-                        h(DriveTile, null),
+                    h('td', { className: 'min-w-0' },
+                      h('div', { className: 'flex items-center gap-2 min-w-0' },
                         h('span', { className: 'truncate text-[14px] text-zinc-100', title: `${v.name} · ${v.id}` }, v.name),
                         h(SourceChip, { source: v.source }))),
                     h('td', { className: 'whitespace-nowrap font-mono text-[13px] text-zinc-200 tabular-nums' }, usedText(v._u)),
