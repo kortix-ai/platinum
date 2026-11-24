@@ -155,6 +155,29 @@ dbTest('a credential reaches only its own org, dies with its key, and binds the 
   const url = (await a.s3.sign(`http://api.platinum.test/v1/s3/${b}/secret.txt?X-Amz-Expires=60`, { method: 'GET', aws: { signQuery: true } })).url;
   expect(await (await app.fetch(new Request(url))).text()).toBe('org a only');
 
+  // An object is never a page on the API origin: a .html key, signed or
+  // presigned, with or without response-content-type=text/html and
+  // response-content-disposition=inline, is an attachment under a CSP sandbox.
+  // Before the guard it was text/html with no CSP, running the tenant's script
+  // with the visitor's session.
+  const page = '<script>document.title="pt"</script>';
+  expect((await call(a.s3, 'PUT', `/${b}/x.html`, { body: page })).status).toBe(200);
+  const presigned = async (q: string) => (await a.s3.sign(`http://api.platinum.test/v1/s3/${b}/x.html?X-Amz-Expires=60${q}`, { method: 'GET', aws: { signQuery: true } })).url;
+  for (const r of [
+    await call(a.s3, 'GET', `/${b}/x.html`),
+    await app.fetch(new Request(await presigned(''))),
+    await app.fetch(new Request(await presigned('&response-content-type=text%2Fhtml&response-content-disposition=inline'))),
+  ]) {
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe(page);
+    expect(r.headers.get('content-disposition')).toBe('attachment');
+    expect(r.headers.get('content-security-policy')).toContain('sandbox');
+  }
+  const passive = await call(a.s3, 'GET', `/${b}/secret.txt`);
+  expect([passive.headers.get('content-disposition'), passive.headers.get('content-security-policy')]).toEqual([null, "default-src 'none'; sandbox"]);
+  // Errors too: nothing the S3 front answers is a page.
+  expect((await call(a.s3, 'GET', `/${b}/missing.html`)).headers.get('content-security-policy')).toContain('sandbox');
+
   // Revoked: the credential stops with the key (the revoke route evicts the
   // cached row; this process holds it, so the test does what the route does).
   await pg`UPDATE api_keys SET revoked_at = now() WHERE id = ${a.keyId}`;

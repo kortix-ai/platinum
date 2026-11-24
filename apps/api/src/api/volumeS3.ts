@@ -217,7 +217,10 @@ export function volumeS3Front(dispatch: Dispatch) {
   return async (c: any, next: () => Promise<void>) => {
     const t = s3Target(c.req.raw);
     if (!t) return next();
-    return serve(c.req.raw, t, dispatch, (auth) => c.set('auth', auth));
+    const res = await serve(c.req.raw, t, dispatch, (auth) => c.set('auth', auth));
+    // Errors, listings and 304s too: nothing the S3 front answers is a page.
+    for (const [k, v] of Object.entries(S3_RESPONSE_GUARD)) res.headers.set(k, v);
+    return res;
   };
 }
 
@@ -562,6 +565,36 @@ function byteRange(raw: string | null, size: number): { start: number; end: numb
   return { start, end };
 }
 
+// An object is never a page. The S3 API answers on the API's own origin
+// (/v1/s3 on api.<domain>, and on the dashboard's origin through its /v1
+// rewrite), whose session cookie a browser sends with every request. A key
+// ending in .html (or a presigned URL with response-content-type=text/html)
+// was served as text/html there, so a tenant's script ran as whoever opened
+// the link: same-origin to /v1, with that user's session. Every S3 answer
+// therefore carries a CSP sandbox (no script, an opaque origin), and an
+// object whose type is not on the passive list below is an attachment
+// whatever the request asked for.
+export const S3_RESPONSE_GUARD: Readonly<Record<string, string>> = {
+  'content-security-policy': "default-src 'none'; sandbox",
+  'x-content-type-options': 'nosniff',
+};
+const PASSIVE_TYPE = /^(?:image\/(?:png|jpeg|gif|webp|avif|bmp|tiff|x-icon|vnd\.microsoft\.icon|heic|heif)|audio\/[\w.+-]+|video\/[\w.+-]+|font\/[\w.+-]+|text\/(?:plain|csv|tab-separated-values)|application\/(?:octet-stream|json|x-ndjson|pdf|zip|gzip|x-gzip|x-tar|zstd|x-bzip2|x-xz|x-7z-compressed|wasm|x-directory|vnd\.apache\.parquet))$/;
+
+/** Whether a browser would only display or download this type, never run it. Pure. */
+export function passiveContentType(t: string | undefined): boolean {
+  return PASSIVE_TYPE.test((t ?? '').split(';')[0]!.trim().toLowerCase());
+}
+
+/** The object headers with a non-passive type made an attachment. Pure; mutates and returns `h`. */
+export function guardObjectHeaders(h: Record<string, string>): Record<string, string> {
+  Object.assign(h, S3_RESPONSE_GUARD);
+  if (!passiveContentType(h['content-type'])) {
+    const asked = h['content-disposition'];
+    h['content-disposition'] = asked && /^\s*attachment\b/i.test(asked) ? asked : 'attachment';
+  }
+  return h;
+}
+
 const RESPONSE_OVERRIDES: Array<[string, string]> = [
   ['response-content-type', 'content-type'], ['response-content-disposition', 'content-disposition'],
   ['response-content-encoding', 'content-encoding'], ['response-content-language', 'content-language'],
@@ -575,6 +608,7 @@ async function getObject(ctx: Ctx, head: boolean): Promise<Response> {
     etag, 'last-modified': httpDate(o.st.mtime), 'content-type': contentType(ctx.key, o.folder), 'accept-ranges': 'bytes',
   };
   for (const [qk, hk] of RESPONSE_OVERRIDES) { const v = ctx.q.get(qk); if (v !== null) headers[hk] = v; }
+  guardObjectHeaders(headers);
   const not = preconditions(ctx.req, etag, o.st.mtime);
   if (not) return not;
   const size = o.folder ? 0 : o.st.size;
