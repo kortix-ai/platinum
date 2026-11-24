@@ -60,9 +60,13 @@ test('"how it works" quotes the live terms, so a config change shows without a r
   assert.match(other, /after 1 day\./);
 });
 
-test('stat tiles: landings, signups, paying, earned, on hold, available, paid', () => {
-  assert.deepEqual(statTiles(busy().stats).map((t) => t.label), ['Landings · 30 d', 'Signups', 'Paying accounts', 'Earned', 'On hold', 'Available', 'Paid out']);
-  assert.equal(statTiles(busy().stats)[6].hint, '$30.00 requested');
+test('stat tiles: four in one row, the secondary numbers as hints under the tile they belong to', () => {
+  const tiles = statTiles(busy().stats);
+  assert.deepEqual(tiles.map((t) => t.label), ['Signups', 'Paying accounts', 'Earned', 'Available']);
+  assert.equal(tiles[0].hint, '41 visits in 30 days');
+  assert.equal(tiles[2].hint, '$12.50 on hold');
+  assert.equal(tiles[3].hint, '$30.00 requested');
+  assert.equal(statTiles({ ...busy().stats, in_payout_micros: 0 })[3].hint, '$20.00 paid out');
 });
 
 test('the payout form says why it cannot be sent: open request, nothing, under the minimum, missing email or org', () => {

@@ -617,13 +617,14 @@ function ConfirmHost() {
   );
 }
 
-function CopyButton({ value, label = 'copy' }) {
+// `primary`: the page's main action (the referral link), a solid button with the CopySimple icon.
+function CopyButton({ value, label = 'copy', primary = false }) {
   const [hit, setHit] = useState(false);
   return h('button', {
     onClick: async () => { if (await copyToClipboard(value)) { setHit(true); setTimeout(() => setHit(false), 1200); } },
-    className: 'btn-ghost text-[11px]',
+    className: primary ? 'btn-primary inline-flex items-center gap-1.5 shrink-0' : 'btn-ghost text-[11px]',
     title: 'copy to clipboard',
-  }, hit ? '✓ copied' : label);
+  }, primary && h(hit ? Check : Copy, { size: 14, 'aria-hidden': true }), hit ? (primary ? 'Copied' : '✓ copied') : label);
 }
 
 // Public API URL the user's SDK / CLI should hit. Browser is on the apex
