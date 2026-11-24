@@ -131,7 +131,10 @@ function errText(e: unknown): string {
 
 // ── icons: Phosphor, the site's one icon set. Neutral tone only: an icon here labels a number, it never carries
 // meaning by colour. `Icon.cpu(14)` keeps the old call shape.
-const ph = (C: React.ComponentType<{ size?: number; 'aria-hidden'?: boolean }>, d: number) => (s = d) => <C size={s} aria-hidden />;
+const ph = (C: React.ComponentType<{ size?: number; 'aria-hidden'?: boolean }>, d: number) => {
+  function PlanIcon(s = d) { return <C size={s} aria-hidden />; }
+  return PlanIcon;
+};
 
 // What a tier is called on screen. The keys are config names (limits.tiers),
 // and the bottom rung's key is 'free' — a name for its CEILINGS, not a price:
