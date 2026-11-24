@@ -2,8 +2,9 @@
 
 Platinum sandbox provider for [Mastra](https://mastra.ai) workspaces. Agent
 commands, background processes and file tools run in a Platinum sandbox: a
-hardware-isolated microVM that boots in about a second, keeps memory and running
-processes across stop/start, and bills only its disk while stopped.
+hardware-isolated microVM with sub-second starts that keeps its memory and running
+processes across a stop where it can, and bills only its disk while stopped.
+Guide: [platinum.dev/docs/sdk/mastra](https://platinum.dev/docs/sdk/mastra).
 
 ```bash
 npm install @platinum-dev/mastra @mastra/core
@@ -69,7 +70,7 @@ await sandbox._destroy();
 | `volumes` | | Platinum volumes to mount at create, keyed by guest path. |
 | `metadata` | | Metadata stored on the sandbox. |
 | `workingDirectory` | `/workspace` | Where commands start and relative paths resolve. Created if missing. |
-| `pauseOnStop` | `true` | `stop()` (and `Mastra.shutdown()`) stops the sandbox, keeping memory, processes and disk. `false`: `stop()` deletes it. |
+| `pauseOnStop` | `true` | `stop()` (and `Mastra.shutdown()`) stops the sandbox, keeping its disk and, where it can, memory and processes. `false`: `stop()` deletes it. |
 | `timeout` | `300000` | Default `executeCommand` timeout, in ms. |
 | `timeouts` | | `execSyncMaxMs` (80 000), `startMs` (120 000), `fileTransferMs` (600 000), `snapshotMs` (300 000). |
 | `publicPorts` | `false` | `networking.getPortUrl()` publishes ports without a token. |
@@ -86,7 +87,7 @@ await sandbox._destroy();
 | `filesystem` | The files API (`/files`). Append, copy, move, no-clobber writes and recursive listings run as one short command in the guest. |
 | `writeFiles()` | `PUT /files` per file; an explicit `mode` is applied. |
 | `networking.getPortUrl()` | `POST /expose` (a signed URL, or a public one with `publicPorts`). |
-| `stop()` | `POST /stop`: memory, processes and disk are kept; the next `start()` resumes them. |
+| `stop()` | `POST /stop`: the disk is kept, and memory and processes where Platinum can ([what a stop saved](https://platinum.dev/docs/sandboxes#what-a-stop-saved)); the next `start()` resumes them. |
 | `destroy()` | `DELETE /v1/sandboxes/:id`. |
 | `snapshot()` | A disk snapshot of the running sandbox. Roll back with `restoreSnapshot()`, or boot a copy with `sandbox.platinum.clone({ snapshotId })`. |
 | `setEnv()` | Mastra's per-command overlay, merged into every command and process. |
@@ -102,14 +103,5 @@ one deleted behind the provider's back is replaced, as other providers do.
   name, so Mastra's `checkpointName` / `seedCheckpointName` are not supported.
 - No `computer` capability (`pt-base` has no desktop) and no FUSE `mount()`;
   mount Platinum volumes with the `volumes` option instead.
-- A stop detaches process handles; the processes keep running in the stopped
-  VM and `processes.get(pid)` reattaches after `start()`.
-
-## Development
-
-```bash
-(cd ../sdk-ts && bun install && bun run build)   # the SDK is bundled from source
-bun install
-bun run typecheck && bun test                    # offline, against an in-memory API
-PT_E2E=1 PT_API_URL=https://api-dev.platinum.dev PT_TOKEN=… bun test test/live.test.ts
-```
+- A stop detaches process handles. When the stop saved memory, the processes
+  resume with it and `processes.get(pid)` reattaches after `start()`.

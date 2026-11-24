@@ -14,6 +14,7 @@ test('a release tag starts release-sdks and no branch workflow', () => {
   for (const f of ['deploy-cp.yml', 'deploy-hosts.yml', 'quality.yml', 'secret-scan.yml', 'sdk-ci.yml', 'tests.yml']) {
     expect([f, workflowTriggered(workflowOn(f), tag)]).toEqual([f, false]);
   }
+  expect(workflowTriggered(workflowOn('release-sdks.yml'), { name: 'push', tag: 'platinum-mastra-v0.1.0' })).toBe(true);
   expect(workflowTriggered(workflowOn('release-sdks.yml'), { name: 'push', tag: 'v1.0.0' })).toBe(false);
   expect(workflowTriggered(workflowOn('release-sdks.yml'), { name: 'push', branch: 'main', changed: null })).toBe(false);
   // A bare push block fires for a tag on GitHub; here it never does.

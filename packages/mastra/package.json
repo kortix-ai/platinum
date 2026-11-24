@@ -26,19 +26,21 @@
   },
   "scripts": {
     "build": "bun run build:esm && bun run build:cjs && bun run build:types",
-    "build:esm": "bun build src/index.ts --outdir dist --target node --format esm --external '@mastra/*'",
-    "build:cjs": "bun build src/index.ts --outfile dist/index.cjs --target node --format cjs --external '@mastra/*'",
+    "build:esm": "bun build src/index.ts --outdir dist --target node --format esm --external '@mastra/*' --external '@platinum-dev/sdk'",
+    "build:cjs": "bun build src/index.ts --outfile dist/index.cjs --target node --format cjs --external '@mastra/*' --external '@platinum-dev/sdk'",
     "build:types": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "bun test",
     "prepublishOnly": "bun run build"
+  },
+  "dependencies": {
+    "@platinum-dev/sdk": "^0.10.1"
   },
   "peerDependencies": {
     "@mastra/core": ">=1.80.0 <2.0.0"
   },
   "devDependencies": {
     "@mastra/core": "1.85.0",
-    "@platinum-dev/sdk": "file:../sdk-ts",
     "@types/bun": "latest",
     "@types/node": "^22",
     "typescript": "^5.7.2"
