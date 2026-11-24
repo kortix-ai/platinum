@@ -96,7 +96,7 @@ dbTest('a renamed repository keeps its disk and its opt-in; the disk, its copies
 });
 
 dbTest('a job that started before a rename and ended after it is the disk\'s own repository; one of another id at the name is not', () => {
-  const job = { repo: 'acme/app', repoId: 501, conclusion: 'success', completedAt: new Date(), event: 'push', repoPrivate: true };
+  const job = { repo: 'acme/app', repoId: 501, conclusion: 'success', completedAt: new Date(), event: 'push', headBranch: 'main', defaultBranch: 'main' };
   expect(refusal({ repo: 'acme/app2', repoId: 501 }, job)).toBeNull();
   expect(refusal({ repo: 'acme/app', repoId: 777 }, job)).toBe('the VM ran a job of acme/app, not acme/app');
   // Without an id on either side the name decides, as before ids.

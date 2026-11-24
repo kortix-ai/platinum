@@ -17,6 +17,11 @@ export const tokenTtlMs = () => (cfgNumber(K.RUNNERS_MAX_JOB_MINUTES) || 360) * 
 
 export type UploadGrant = { orgId: string; repo: string; sandboxId: string; runnerName: string };
 
+/** What mintUploadToken makes: the prefix and 32 random bytes in base64url. Anything else never reaches the database. */
+const TOKEN_SHAPE = /^ptt_[A-Za-z0-9_-]{43}$/;
+/** Uploads one token (one VM, one job) may make; the post-job hook sends at most 50 files. */
+export const UPLOADS_PER_TOKEN_MAX = 500;
+
 const hash = (t: string) => createHash('sha256').update(t).digest('hex');
 
 /** A new token for one runner VM. Only its hash is stored. */
@@ -27,14 +32,21 @@ export async function mintUploadToken(g: UploadGrant, now = Date.now()): Promise
   return token;
 }
 
-/** The grant behind a live token, or null (unknown, malformed or expired). Counts the use. */
-export async function verifyUploadToken(token: string | null | undefined, now = Date.now()): Promise<UploadGrant | null> {
-  if (!token?.startsWith(TOKEN_PREFIX) || token.length > 100) return null;
-  const [r] = await sql<Array<{ org_id: string; repo: string; sandbox_id: string; runner_name: string }>>`
+/**
+ * The grant behind a live token, or null (unknown, malformed or expired), or
+ * 'capped' once the token has made UPLOADS_PER_TOKEN_MAX uploads. Counts the
+ * use, in the same statement that reads the count: telling a capped token
+ * from an unknown one costs no second query.
+ */
+export async function verifyUploadToken(token: string | null | undefined, now = Date.now()): Promise<UploadGrant | 'capped' | null> {
+  if (!token || !TOKEN_SHAPE.test(token)) return null;
+  const [r] = await sql<Array<{ org_id: string; repo: string; sandbox_id: string; runner_name: string; uploads: number }>>`
     UPDATE runner_test_tokens SET uploads = uploads + 1
     WHERE token_hash = ${hash(token)} AND expires_at > ${now}
-    RETURNING org_id, repo, sandbox_id, runner_name`;
-  return r ? { orgId: r.org_id, repo: r.repo, sandboxId: r.sandbox_id, runnerName: r.runner_name } : null;
+    RETURNING org_id, repo, sandbox_id, runner_name, uploads`;
+  if (!r) return null;
+  if (Number(r.uploads) > UPLOADS_PER_TOKEN_MAX) return 'capped';
+  return { orgId: r.org_id, repo: r.repo, sandboxId: r.sandbox_id, runnerName: r.runner_name };
 }
 
 /** The runner's job is done: its token lives only `graceMs` more. */

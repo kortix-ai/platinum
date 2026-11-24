@@ -15,6 +15,7 @@
 // sandboxes, the API); these are the Runners-specific signals.
 
 import { sql } from '../../db/client';
+import { cachedProbe } from '../../probeCache';
 import { runnerAppConfigured, runnerWebhookSecret } from '../github';
 import { recentIncidents, type Impact } from './incidents';
 
@@ -53,9 +54,16 @@ export async function checkDb(): Promise<{ ok: boolean; ms: number; error: strin
   }
 }
 
+/**
+ * readyz's database check: one at a time, reused for READY_DB_TTL_MS.
+ * readyz is public and unauthenticated; uncached, every hit was a query.
+ */
+export const READY_DB_TTL_MS = 5000;
+const readyDb = cachedProbe(READY_DB_TTL_MS, checkDb);
+
 /** /v1/runners/readyz: this instance can serve Runners. */
 export async function readiness() {
-  const db = await checkDb();
+  const db = await readyDb();
   const checks = {
     database: { ok: db.ok, ms: db.ms },
     github_app: { ok: runnerAppConfigured() },

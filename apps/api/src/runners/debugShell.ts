@@ -4,8 +4,9 @@
 // who may open one (sessions and keys with sandboxes:write, never a host
 // credential, a sandbox-scoped key only on its own sandbox), the org check,
 // and the per-sandbox cap. This module only answers which sandbox a runner VM
-// is and whether a shell can open on it now, and keeps a VM after a failed
-// job when the repository asks for it (a debug hold).
+// is and whether a shell can open on it now (for an org owner or admin only:
+// a VM running a job holds its tokens and secrets), and keeps a VM after a
+// failed job when the repository asks for it (a debug hold).
 //
 // A hold: when a job fails (conclusion failure or timed_out) on a repository
 // with debug_hold_minutes > 0, the controller keeps its VM until the job's
@@ -21,7 +22,7 @@ import { terminalScopeAllowed } from '../scopes';
 import { apiOriginForRegion, publicRegionForDatacenter } from '../regions';
 import { runnerVms } from './schema';
 import { LIVE_STATES, isPendingId } from './vm';
-import { RunnerError } from './service';
+import { RunnerError, canManageRunners } from './service';
 
 /** The longest a repository may hold a failed job's VM. */
 export const MAX_HOLD_MINUTES = 60;
@@ -48,10 +49,14 @@ const notFound = () => new RunnerError(404, 'not_found', 'runner VM not found');
 /**
  * The sandbox to open a shell on for the org's runner VM `sandboxId`: 404
  * for anything not the org's live runner VM, 403 for a credential the
- * terminal refuses, 409 while its sandbox is not running.
+ * terminal refuses or a caller who is not an owner or admin, 409 while its
+ * sandbox is not running.
  */
 export async function shellTarget(auth: AuthCtx, sandboxId: string) {
   if (!terminalScopeAllowed(auth)) throw new RunnerError(403, 'insufficient_scope', 'a shell requires sandboxes:write');
+  // A live VM may be running a job: its GitHub token, OIDC request token and
+  // the environment's secrets are in that job's processes.
+  if (!canManageRunners(auth)) throw new RunnerError(403, 'forbidden', 'only an org owner or admin can open a shell on a runner VM');
   if (isPendingId(sandboxId)) throw notFound();
   const [row] = await db.select({ vm: runnerVms, state: sandboxes.state, region: sandboxes.region, deletedAt: sandboxes.deletedAt, sbxOrg: sandboxes.orgId })
     .from(runnerVms).leftJoin(sandboxes, eq(sandboxes.id, runnerVms.sandboxId))

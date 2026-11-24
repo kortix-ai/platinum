@@ -7,9 +7,9 @@ import { leaseVolumeName, newerThan, refusal } from './sticky';
 import { MAX_HOLD_MINUTES, held, holdUntil } from './debugShell';
 
 const job = (o: Partial<Parameters<typeof refusal>[1] & object> = {}) =>
-  ({ repo: 'acme/app', conclusion: 'success', completedAt: new Date(0), event: 'push', repoPrivate: true, ...o });
+  ({ repo: 'acme/app', conclusion: 'success', completedAt: new Date(0), event: 'push', headBranch: 'main', defaultBranch: 'main', ...o });
 
-test('only a successful job of the disk\'s own repository that may write the cache is promoted', () => {
+test('only a successful job of the disk\'s own repository, on its default branch, is promoted', () => {
   const l = { repo: 'acme/app' };
   expect(refusal(l, job())).toBeNull();
   expect(refusal(l, job({ repo: 'ACME/App' }))).toBeNull();
@@ -18,11 +18,25 @@ test('only a successful job of the disk\'s own repository that may write the cac
   expect(refusal(l, job({ conclusion: 'cancelled' }))).toBe('the job ended cancelled');
   expect(refusal(l, job({ conclusion: null }))).toBe('the job ended without a conclusion');
   expect(refusal(l, job({ repo: 'acme/other' }))).toBe('the VM ran a job of acme/other, not acme/app');
-  // A private repository's pull requests write; a public one's never do.
-  expect(refusal(l, job({ event: 'pull_request' }))).toBeNull();
-  expect(refusal(l, job({ event: 'pull_request_target', repoPrivate: false }))).toBe('a pull_request_target job of a public repository');
-  expect(refusal(l, job({ event: 'push', repoPrivate: false }))).toBeNull();
-  expect(refusal(l, job({ event: null, repoPrivate: false }))).toBe('the job\'s event is unknown and the repository is public');
+});
+
+test('the disk the default branch builds from is written only by code already on the default branch', () => {
+  const l = { repo: 'acme/app' };
+  // A push to the default branch, and the other trusted events run on it.
+  expect(refusal(l, job())).toBeNull();
+  for (const event of ['schedule', 'workflow_dispatch', 'repository_dispatch']) expect(refusal(l, job({ event }))).toBeNull();
+  // A push to any other branch: whoever can push a branch would plant what main builds from.
+  expect(refusal(l, job({ headBranch: 'feature' }))).toBe('a job on feature, not the default branch main');
+  expect(refusal(l, job({ event: 'workflow_dispatch', headBranch: 'feature' }))).toBe('a job on feature, not the default branch main');
+  expect(refusal(l, job({ headBranch: null }))).toBe('a job on an unknown branch, not the default branch main');
+  // Pull requests, private repository or not, and events handling someone else's content.
+  expect(refusal(l, job({ event: 'pull_request' }))).toBe('a job of event pull_request may not write the disk');
+  expect(refusal(l, job({ event: 'pull_request_target' }))).toBe('a job of event pull_request_target may not write the disk');
+  expect(refusal(l, job({ event: 'issue_comment' }))).toBe('a job of event issue_comment may not write the disk');
+  expect(refusal(l, job({ event: 'workflow_run' }))).toBe('a job of event workflow_run may not write the disk');
+  expect(refusal(l, job({ event: null }))).toBe('the job\'s event is unknown');
+  // The default branch not known: nothing is promoted.
+  expect(refusal(l, job({ defaultBranch: null }))).toBe('the repository\'s default branch is not known');
 });
 
 test('a copy replaces the version only if its job finished no earlier', () => {

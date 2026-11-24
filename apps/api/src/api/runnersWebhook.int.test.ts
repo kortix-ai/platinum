@@ -4,7 +4,7 @@
 // its repositories are seeded as linking leaves them; the rest is real.
 
 import { expect, beforeAll, afterAll } from 'bun:test';
-import { createHmac } from 'crypto';
+import { createHash, createHmac } from 'crypto';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, cleanupOrg } from '../test/factories';
@@ -22,8 +22,8 @@ app.post('/v1/runners/webhook/github', runnersWebhookHandler);
 
 let n = 0;
 const nextId = () => `dlv-${Date.now()}-${++n}`;
-async function deliver(event: string, payload: unknown, o: { id?: string; secret?: string; sig?: string } = {}) {
-  const body = JSON.stringify(payload);
+async function deliver(event: string, payload: unknown, o: { id?: string; secret?: string; sig?: string; body?: string } = {}) {
+  const body = o.body ?? JSON.stringify(payload);
   const sig = o.sig ?? 'sha256=' + createHmac('sha256', o.secret ?? SECRET).update(body).digest('hex');
   const res = await app.request('/v1/runners/webhook/github', {
     method: 'POST', body,
@@ -53,6 +53,7 @@ async function seed() {
   await pg`DELETE FROM runner_vms WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_repos WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_installations WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_webhook_deliveries WHERE org_id = ${org}`;
   await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, account_id, link_method)
            VALUES (${INST}, ${org}, 'acme', 900, 'verified')`;
   await pg`INSERT INTO runner_repos (org_id, full_name, repo_id, installation_id, enabled) VALUES
@@ -111,8 +112,33 @@ dbTest('a redelivery is acknowledged and changes nothing', async () => {
   expect(again).toEqual({ status: 200, body: { ok: true, duplicate: true } });
   expect(await updated()).toBe(before);
   expect(woken.map((w) => w.jobId)).toEqual([2]);
-  expect((await pg`SELECT kind, action, job_id FROM runner_webhook_deliveries WHERE id = ${id}`)[0])
+  // The receipt is the signed body's hash.
+  const key = `sha256:${createHash('sha256').update(JSON.stringify(job(2, 'queued'))).digest('hex')}`;
+  expect((await pg`SELECT kind, action, job_id FROM runner_webhook_deliveries WHERE id = ${key}`)[0])
     .toMatchObject({ kind: 'workflow_job', action: 'queued' });
+});
+
+dbTest('a captured signed body resent under another event\'s header, or under a new delivery id, changes nothing', async () => {
+  await configure(SECRET);
+  await seed();
+  // GitHub signed this as repository.deleted; the event header is not signed.
+  const deleted = JSON.stringify({ action: 'deleted', installation: { id: INST }, repository: repository('off', 13) });
+  expect((await deliver('installation', null, { body: deleted })).body).toEqual({ ok: true, ignored: 'payload does not match the installation event' });
+  expect((await pg`SELECT count(*)::int AS n FROM runner_installations WHERE installation_id = ${INST}`)[0].n).toBe(1);
+  expect(await repos()).toEqual([`acme/api:on:${INST}`, `acme/off:off:${INST}`, `acme/web:on:${INST}`]);
+  // A workflow_job body as a repository event, a repository body as installation_repositories: refused alike.
+  expect((await deliver('repository', { ...job(40, 'queued'), action: 'deleted' })).body.ignored).toBe('payload does not match the repository event');
+  expect((await deliver('installation_repositories', { action: 'removed', installation: { id: INST }, repository: repository('api', 11) })).body.ignored)
+    .toBe('payload does not match the installation_repositories event');
+  expect(await repos()).toEqual([`acme/api:on:${INST}`, `acme/off:off:${INST}`, `acme/web:on:${INST}`]);
+
+  // An old suspend, replayed after the unsuspend under a delivery id of the sender's choosing.
+  const inst = { id: INST, account: { login: 'acme', id: 900, type: 'Organization' }, suspended_at: '2026-11-15T12:00:00Z' };
+  const suspend = JSON.stringify({ action: 'suspend', installation: inst });
+  expect((await deliver('installation', null, { body: suspend })).body).toMatchObject({ ok: true, event: 'installation', action: 'suspend' });
+  await deliver('installation', { action: 'unsuspend', installation: { ...inst, suspended_at: null } });
+  expect((await deliver('installation', null, { body: suspend, id: 'dlv-replayed-with-a-new-id' })).body).toEqual({ ok: true, duplicate: true });
+  expect(await repos()).toEqual([`acme/api:on:${INST}`, `acme/off:off:${INST}`, `acme/web:on:${INST}`]);
 });
 
 dbTest('a job only moves forward, and each forward move wakes the controller once', async () => {
@@ -125,7 +151,8 @@ dbTest('a job only moves forward, and each forward move wakes the controller onc
   expect((await deliver('workflow_job', job(3, 'completed'))).body.status).toBe('completed');
   // Late, out of order: neither moves the job back, nor wakes anything.
   expect((await deliver('workflow_job', job(3, 'in_progress'))).body.status).toBe('completed');
-  expect((await deliver('workflow_job', job(3, 'queued'))).body.status).toBe('completed');
+  // The queued delivery again, byte for byte (GitHub's duplicate, or a replay): dropped as a duplicate.
+  expect((await deliver('workflow_job', job(3, 'queued'))).body).toEqual({ ok: true, duplicate: true });
   const row = await jobRow(3);
   expect(row).toMatchObject({ status: 'completed', conclusion: 'success', seen_via: 'webhook' });
   expect(row.seen_at.getTime()).toBe(seen.seen_at.getTime());
