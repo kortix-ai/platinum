@@ -51,14 +51,24 @@ export default async function Home() {
                 '@type': 'Organization',
                 '@id': `${SITE_ORIGIN}/#org`,
                 name: 'Platinum',
+                // "platinum.dev" in search returns other Platinums: the domain name and the public profiles tell
+                // search engines which Platinum this is.
+                alternateName: 'platinum.dev',
+                description: 'The microVM sandbox API for AI agents.',
                 url: SITE_ORIGIN,
                 parentOrganization: { '@type': 'Organization', name: 'Kortix', url: 'https://kortix.com' },
-                sameAs: ['https://github.com/kortix-ai/platinum'],
+                sameAs: [
+                  'https://github.com/kortix-ai/platinum',
+                  'https://x.com/platinumdotdev',
+                  'https://pypi.org/project/platinum-sdk/',
+                  'https://www.npmjs.com/package/@platinum-dev/sdk',
+                ],
               },
               {
                 '@type': 'SoftwareApplication',
                 '@id': `${SITE_ORIGIN}/#app`,
                 name: 'Platinum',
+                url: SITE_ORIGIN,
                 applicationCategory: 'DeveloperApplication',
                 operatingSystem: 'Cloud',
                 description:
