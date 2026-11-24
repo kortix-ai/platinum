@@ -11,11 +11,14 @@ const text = (q: any): string => { try { return dialect.sqlToQuery(q).sql; } cat
 
 let tplRow: any = null;
 const executed: string[] = [];
+let readyHosts = ['host_1', 'host_2', 'host_3'];
+let derivedChildren: string[] = [];
 const dbMock: any = {
   execute: async (q: any) => {
     const t = text(q);
     executed.push(t);
-    if (/FROM "hosts" WHERE state = 'ready'/.test(t)) return [{ id: 'host_1' }, { id: 'host_2' }, { id: 'host_3' }];
+    if (/FROM "hosts" WHERE state = 'ready'/.test(t)) return readyHosts.map((id) => ({ id }));
+    if (t.includes("build_spec->>'derived_from'")) return derivedChildren.map((id) => ({ id }));
     if (t.includes('count(*)')) return [{ count: 0 }];
     return [];
   },
@@ -102,5 +105,31 @@ test('the hosts are sent their commands together, not one host after another', a
   for (const h of ['host_1', 'host_2', 'host_3']) {
     const mine = enqueued.filter((e) => e.hostId === h && e.op !== 'template.drop_snapshot').map((e) => e.op);
     expect(mine).toEqual(['template.evict', 'cas.gc']);
+  }
+});
+
+test('the fan-out is bounded: (derived children + itself) × ready hosts commands, never more than TEMPLATE_DELETE_FANOUT at once', async () => {
+  // Since #3623 every command went out in one Promise.all: a stateful template
+  // with 200 warm-seed children on 10 ready hosts was 2,000+ enqueues at once
+  // against a request pool of 8 connections, every other request waiting behind them.
+  const { TEMPLATE_DELETE_FANOUT } = await import('./templates') as Record<string, any>;
+  readyHosts = Array.from({ length: 10 }, (_, i) => `host_${i + 1}`);
+  derivedChildren = Array.from({ length: 30 }, (_, i) => `tpl_child_${i}`);
+  try {
+    await del({ ...base, state: 'ready', manifestS3Key: 'templates/x/manifest.json', buildLastOutputAt: new Date() });
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    expect(TEMPLATE_DELETE_FANOUT).toBe(4);
+    expect(maxInFlight).toBe(TEMPLATE_DELETE_FANOUT);            // and it does use the room it has
+    const ops = (op: string) => enqueued.filter((e) => e.op === op).length;
+    expect(ops('template.drop_snapshot')).toBe(10 * (1 + 30));     // still every one of them
+    expect(ops('template.evict')).toBe(10);
+    expect(ops('cas.gc')).toBe(10);
+    for (const h of readyHosts) {
+      const mine = enqueued.filter((e) => e.hostId === h && e.op !== 'template.drop_snapshot').map((e) => e.op);
+      expect(mine).toEqual(['template.evict', 'cas.gc']);
+    }
+  } finally {
+    readyHosts = ['host_1', 'host_2', 'host_3'];
+    derivedChildren = [];
   }
 });

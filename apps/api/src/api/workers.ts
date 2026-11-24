@@ -70,6 +70,8 @@ const Manifest = z.object({
 const root = (orgId: string, name: string) => `orgs/${orgId}/workers/${name}/`;
 const pointer = (script: string, version: string) =>
   JSON.stringify({ script_name: script, version, prefix: `deploy/${script}/${version}`, rollout: { percent: 100 } }, null, 2) + '\n';
+/** A pointer's `prefix` as pointer() and `celld deploy` write it: deploy/<script>/<version>. */
+const POINTER_PREFIX = /^deploy\/([a-z0-9][a-z0-9-]{0,62})\/([0-9a-f]{16})$/;
 
 /** Test seam: the multipart client Worker DELETE aborts uploads with. */
 let uploadsOverride: UploadsClient | null = null;
@@ -331,14 +333,29 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Every upload goes, whatever its age. A failed abort is left to the
     // meter's pass, which aborts what is older than seven days.
     const up = uploadsClient();
+    // A folder that holds only unfinished uploads: the deletion revokes the
+    // credential that started them, so it is recorded before the first abort,
+    // as it is before the first object. A failed record used to be logged and
+    // answered 200, with the uploads gone and that credential still live.
+    const notRecorded = (e: any, aborted: number) => {
+      console.warn(`[workers] delete ${auth.orgId}/${name}: recording the deletion failed, aborted ${aborted} upload(s): ${e?.message ?? e}`);
+      return c.json({ error: 'could not record the deletion; retry the delete', code: 'delete_not_recorded', deleted_objects: deleted, aborted_uploads: aborted }, 503);
+    };
+    if (up && !recorded) {
+      const first = await up.list(prefix).catch(() => null);   // a listing that fails is the sweep's to report
+      if (first?.uploads.some((u) => u.key.startsWith(prefix))) {
+        try { await markDeleted(); } catch (e: any) { return notRecorded(e, 0); }
+      }
+    }
     const sw = up ? await sweepUploads(up, prefix, Infinity, (k) => k.startsWith(prefix) ? name : null).catch((e: any) => {
       console.warn(`[workers] delete ${auth.orgId}/${name}: listing unfinished uploads failed, left to the meter: ${e?.message ?? e}`);
       return null;
     }) : null;
     const aborted = sw?.aborted ?? 0;
-    // A folder that held only unfinished uploads: nothing was readable, so the
-    // record can come after; it still revokes the credential that started them.
-    if (aborted > 0 && !recorded) await markDeleted().catch((e: any) => console.warn(`[workers] delete ${auth.orgId}/${name}: recording the deletion failed: ${e?.message ?? e}`));
+    // Uploads started after the look above: record now; failing that, the delete is not done.
+    if (aborted > 0 && !recorded) {
+      try { await markDeleted(); } catch (e: any) { return notRecorded(e, aborted); }
+    }
     if (sw?.failed) console.warn(`[workers] delete ${auth.orgId}/${name}: ${sw.failed} unfinished upload(s) not aborted`);
     if (deleted === 0 && aborted === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
     forgetWorkerList(auth.orgId);
@@ -456,7 +473,14 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // script consumes; the pointers move last.
     const consumes = (m: any): string[] => (m?.queue_consumers ?? []).map((q: any) => String(q?.queue));
     const current = await readJson(client, root(auth.orgId, name) + `deploy/${script}/current.json`);
-    const outgoing = current?.prefix ? await readJson(client, root(auth.orgId, name) + `${current.prefix}/manifest.json`) : null;
+    // The pointer is a file the tenant can write through /v1/worker-storage, and
+    // its prefix becomes part of a key: one that is not deploy/<this script>/<16
+    // hex> (a `../` out of the folder, another script's) is not read. Activation
+    // then goes on as if nothing were active, which only skips detaching the
+    // queues an unreadable outgoing version consumed. 2026-11-24 review.
+    const outgoingPrefix = typeof current?.prefix === 'string' && POINTER_PREFIX.exec(current.prefix)?.[1] === script ? current.prefix as string : null;
+    if (current?.prefix && !outgoingPrefix) console.warn(`[workers] activate ${auth.orgId}/${name}: deploy/${script}/current.json names prefix ${JSON.stringify(String(current.prefix).slice(0, 120))}, not deploy/${script}/<version>; not read`);
+    const outgoing = outgoingPrefix ? await readJson(client, root(auth.orgId, name) + `${outgoingPrefix}/manifest.json`) : null;
     const wanted = new Set(consumes(target));
     const attachments: [string, object][] = [];
     for (const queue of new Set([...wanted, ...consumes(outgoing)])) {

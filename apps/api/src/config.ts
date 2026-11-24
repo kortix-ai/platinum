@@ -140,8 +140,9 @@ export function validateOrgIdList(v: unknown): string | null {
   return null;
 }
 
-/** workers.deleted_at — {"<org>/<worker>": <ms since epoch>, ...}, at most WORKER_DELETIONS_MAX entries. */
+/** workers.deleted_at — {"<org>/<worker>": <ms since epoch>, ...}, at most WORKER_DELETIONS_MAX entries, WORKER_DELETIONS_PER_ORG_MAX of one org. */
 export const WORKER_DELETIONS_MAX = 2000;
+export const WORKER_DELETIONS_PER_ORG_MAX = 100;
 const WORKER_DELETION_KEY = /^[A-Za-z0-9_-]{1,128}\/[a-z0-9][a-z0-9-]{0,62}$/;
 export function validateWorkerDeletions(v: unknown): string | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT {"<org>/<worker>": <ms>}, got ${j(v)}`;
@@ -2975,33 +2976,57 @@ export function workerDeletedAt(orgId: string, worker: string): number | null {
   return typeof ms === 'number' && Number.isSafeInteger(ms) ? ms : null;
 }
 
+/** The deletion record holds `max` live entries of other orgs: this one cannot be added without dropping one of theirs. */
+export class WorkerDeletionsFull extends Error {
+  constructor(max: number) {
+    super(`the Worker deletion record holds ${max} live deletions of other organizations`);
+    this.name = 'WorkerDeletionsFull';
+  }
+}
+
 /**
  * Record that a Worker was deleted now, for every control plane.
  *
  * The longest a storage credential lives bounds what is kept: a credential
  * issued before a deletion has expired once that deletion is older than
- * `keepMs`, so older entries are dropped on every write. Past `max` entries
- * (a create/delete loop) the oldest go first, and only their own stale
- * credentials could still be in use. Serialized on the key, like
- * patchOrgOverride, and written through dbGlobal: app_config is GLOBAL.
+ * `keepMs`, so older entries are dropped on every write.
+ *
+ * Room is made from THIS org's entries only: its oldest go first, past
+ * `perOrgMax` of its own or past `max` in all. Another org's entry is never
+ * dropped while a credential could still need it. It was one newest-first map
+ * of `max` across all orgs, so ~2000 create/delete loops in one org pushed
+ * another org's deletion out, and that org's leaked credential for its deleted
+ * Worker worked again. Dropping an org's own entry only revives a credential
+ * of that org, which whoever is deleting its Workers could mint anyway. When
+ * other orgs' live entries alone fill `max`, this throws WorkerDeletionsFull
+ * and nothing is recorded (the delete answers 503 and deletes nothing).
+ *
+ * Serialized on the key, like patchOrgOverride, and written through dbGlobal:
+ * app_config is GLOBAL.
  */
 export async function recordWorkerDeletion(
-  orgId: string, worker: string, opts: { at?: number; keepMs: number; max?: number },
+  orgId: string, worker: string, opts: { at?: number; keepMs: number; max?: number; perOrgMax?: number },
 ): Promise<number> {
   const at = opts.at ?? Date.now();
   const key = `${orgId}/${worker}`;
   if (!WORKER_DELETION_KEY.test(key)) throw new Error('invalid org or worker');
   const max = opts.max ?? WORKER_DELETIONS_MAX;
+  const perOrgMax = opts.perOrgMax ?? WORKER_DELETIONS_PER_ORG_MAX;
+  const own = `${orgId}/`;
   await dbGlobal.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${K.WORKER_DELETIONS}))`);
     const rows = await tx.execute(sql`SELECT value FROM app_config WHERE key = ${K.WORKER_DELETIONS} FOR UPDATE`) as unknown as Array<{ value: unknown }>;
     const current = rows[0]?.value;
-    const kept = (current && typeof current === 'object' && !Array.isArray(current) ? Object.entries(current as Record<string, unknown>) : [])
-      .filter(([k, ms]) => k !== key && WORKER_DELETION_KEY.test(k) && typeof ms === 'number' && Number.isSafeInteger(ms) && ms > at - opts.keepMs)
+    const live = (current && typeof current === 'object' && !Array.isArray(current) ? Object.entries(current as Record<string, unknown>) : [])
+      .filter(([k, ms]) => k !== key && WORKER_DELETION_KEY.test(k) && typeof ms === 'number' && Number.isSafeInteger(ms) && ms > at - opts.keepMs);
+    const others = live.filter(([k]) => !k.startsWith(own));
+    const room = max - 1 - others.length;
+    if (room < 0) throw new WorkerDeletionsFull(max);
+    const mine = live.filter(([k]) => k.startsWith(own))
       .sort((a, b) => (b[1] as number) - (a[1] as number))
-      .slice(0, Math.max(0, max - 1));
+      .slice(0, Math.min(room, Math.max(0, perOrgMax - 1)));
     const next: Record<string, number> = { [key]: at };
-    for (const [k, ms] of kept) next[k] = ms as number;
+    for (const [k, ms] of [...mine, ...others]) next[k] = ms as number;
     await tx.insert(appConfig).values({ key: K.WORKER_DELETIONS, value: next as any, updatedBy: 'workers.delete', updatedAt: new Date() })
       .onConflictDoUpdate({ target: appConfig.key, set: { value: next as any, updatedBy: 'workers.delete', updatedAt: new Date() } });
   });

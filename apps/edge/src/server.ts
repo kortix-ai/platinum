@@ -13,7 +13,7 @@ import { makeRouteLookup, msFromEnv, withDeadline, isTimedOut, LOOKUP_TIMEOUT_MS
 import { edgeVerdict } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { gatePreviewRequest } from './previewGate';
-import { makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
+import { closeRevokedGrants, makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
 import { PREVIEW_WS_SERVE_LIMITS } from './guestWebSocket';
 import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
@@ -307,6 +307,8 @@ async function refreshRevoked() {
     for (const r of rows) next.add(r.token as string);
     revokedTokens.clear();
     for (const t of next) revokedTokens.add(t);
+    // A socket already open on a token that is now revoked ends now (wsProxy.ts).
+    closeRevokedGrants((t) => revokedTokens.has(t));
   } catch {} finally { revokedInFlight = false; }
 }
 refreshRevoked();
@@ -321,7 +323,7 @@ setInterval(refreshRevoked, 30 * 1000);
 //   NOTIFY pt_token_revoked, '<token>'
 function subscribeRevocations(): void {
   DB.listen('pt_token_revoked', (payload?: string) => {
-    if (payload) revokedTokens.add(payload);
+    if (payload) { revokedTokens.add(payload); closeRevokedGrants((t) => t === payload); }
     refreshRevoked();
   }).catch((e) => console.warn('[edge] LISTEN pt_token_revoked failed:', e?.message));
 }
@@ -629,6 +631,10 @@ const server = Bun.serve<WSData>({
         release();
         return edgeVerdict('client aborted', 499, 'client-aborted');
       }
+      // A private port's socket is held to the token it was let in on: closed
+      // when that token is revoked (wsProxy.ts armGrant).
+      const isPublic = (route.exposures[String(parsed.port)] as { public?: boolean } | undefined)?.public === true;
+      const grant = !isPublic && token ? { token } : undefined;
       const ok = srv.upgrade(req, {
         data: {
           upstreamUrl,
@@ -637,6 +643,7 @@ const server = Bun.serve<WSData>({
           pendingBytes: 0,
           prepared,
           release,
+          ...(grant ? { grant } : {}),
         },
         // The client is told the subprotocol the guest chose. Without it Bun
         // answers the first one the client offered, whatever the guest picked.

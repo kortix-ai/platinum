@@ -18,7 +18,7 @@ import { BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, envFor } from '../browsers/im
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
 const pg = intPg();
-type Call = { orgId: string; method: string; path: string; body?: any };
+type Call = { orgId: string; method: string; path: string; body?: any; service?: any };
 const calls: Call[] = [];
 let bootState = 'running';
 // Runs inside the faked sandbox create, before it answers: a DELETE that lands
@@ -37,13 +37,17 @@ const builds: { body: any; id: string }[] = [];
 // private port-3000 exposure the real create writes; delete tombstones it.
 mock.module('../compat/core/dispatch', () => ({
   internalRequestRaw: async () => { throw new Error('unused'); },
-  internalRequest: async (auth: any, method: string, path: string, body?: any) => {
-    calls.push({ orgId: auth.orgId, method, path, body });
+  // `service`: the reserved metadata only an in-process service may set, which
+  // the real create adds after it strips the caller's (sandboxes.ts serviceMetadataOf).
+  internalRequest: async (auth: any, method: string, path: string, body?: any, _query?: any, service?: any) => {
+    calls.push({ orgId: auth.orgId, method, path, body, service });
     if (method === 'POST' && path === '/') {
-      if (duringCreate) { const f = duringCreate; duringCreate = null; await f(body.metadata.browser_id); }
+      const { browser_id: _callerTag, ...callerMeta } = body.metadata ?? {};
+      const metadata = { ...callerMeta, ...(service ?? {}) };
+      if (duringCreate) { const f = duringCreate; duringCreate = null; await f(metadata.browser_id); }
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: bootState });
       await pg`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb,
-                 metadata = ${pg.json({ ...body.metadata, exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
+                 metadata = ${pg.json({ ...metadata, exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
                WHERE id = ${id}`;
       lastSandbox = id;
       // A create whose hold saw the box running exposes the port and says so.
@@ -202,7 +206,7 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
   const created = calls.find((c) => c.method === 'POST' && c.path === '/')!;
   const [row] = await pg`SELECT id, sandbox_id FROM browsers WHERE org_id = ${orgA} AND failed_at IS NOT NULL`;
   expect(row.sandbox_id).toBeTruthy();
-  expect(created.body.metadata.browser_id).toBe(row.id);
+  expect(created.service).toEqual({ browser_id: row.id });
   expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${row.sandbox_id}`)).toBe(true);
 
   const got = await call(orgA, 'GET', `/v1/browsers/${row.id}`);
@@ -242,6 +246,41 @@ dbTest('deleting a deleted browser again still removes a sandbox left behind', a
   expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
   const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${sid}`;
   expect(sbx.deleted_at).not.toBeNull();
+}, 20_000);
+
+dbTest('deleting a browser deletes its own sandbox, never another sandbox that carries its id', async () => {
+  // A key with browsers:write and nothing on sandboxes deleted every live org
+  // sandbox whose metadata named the browser, and a caller could put any
+  // browser's id in a sandbox's metadata on create.
+  await setFlag(true);
+  bootState = 'running';
+  const made = await call(orgA, 'POST', '/v1/browsers', { name: 'owner' });
+  expect(made.status).toBe(201);
+  const { id, sandbox_id: own } = made.body;
+  const other = await makeSandbox(pg, { orgId: orgA, templateId }, { state: 'running' });
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ browser_id: id, team: 'growth' })} WHERE id = ${other}`;
+  calls.length = 0;
+  const r = await call(orgA, 'DELETE', `/v1/browsers/${id}`, undefined, ['browsers:write']);
+  expect(r.status).toBe(200);
+  expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.path)).toEqual([`/${own}`]);
+  const [kept] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${other}`;
+  expect(kept.deleted_at).toBeNull();
+  const [gone] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${own}`;
+  expect(gone.deleted_at).not.toBeNull();
+}, 20_000);
+
+dbTest('the browser\'s tag rides on the service channel, not in the create body a caller could also send', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  calls.length = 0;
+  const made = await call(orgA, 'POST', '/v1/browsers', { name: 'channel' });
+  expect(made.status).toBe(201);
+  const create = calls.find((c) => c.method === 'POST' && c.path === '/')!;
+  expect(create.service).toEqual({ browser_id: made.body.id });
+  expect(create.body.metadata?.browser_id).toBeUndefined();
+  const [row] = await pg`SELECT metadata->>'browser_id' AS b FROM sandboxes WHERE id = ${made.body.sandbox_id}`;
+  expect(row.b).toBe(made.body.id);
+  await call(orgA, 'DELETE', `/v1/browsers/${made.body.id}`);
 }, 20_000);
 
 dbTest('a browser whose Chromium stops answering reads unresponsive and refuses a CDP URL until it answers again', async () => {

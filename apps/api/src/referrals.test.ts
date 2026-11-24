@@ -65,6 +65,20 @@ describe('codes', () => {
     expect(refFromCookieHeader('')).toBeNull();
     expect(refFromCookieHeader(null)).toBeNull();
   });
+
+  test('two pt_ref cookies that disagree name nobody: a preview cannot outrank the real one with a narrower Path', () => {
+    // pt_ref is Domain=.platinum.dev, so any *.sbx.platinum.dev preview can set
+    // its own pt_ref for platinum.dev (Path=/api/auth sorts first). The browser
+    // then sends both, and the first one used to win.
+    expect(refFromCookieHeader('pt_ref=aaaaaaaa; pt_ref=bbbbbbbb')).toBeNull();
+    expect(refFromCookieHeader('pt_ref=attacker1; theme=dark; pt_ref=abcd2345')).toBeNull();
+    // A malformed copy beside a good one is a disagreement too.
+    expect(refFromCookieHeader('pt_ref=<script>; pt_ref=abcd2345')).toBeNull();
+    expect(refFromCookieHeader('pt_ref=abcd2345; pt_ref=')).toBeNull();
+    // Copies that name the same code are that code (case and encoding aside).
+    expect(refFromCookieHeader('pt_ref=abcd2345; pt_ref=ABCD2345')).toBe('abcd2345');
+    expect(refFromCookieHeader('pt_ref=abcd2345; pt_ref=abcd%32345')).toBe('abcd2345');
+  });
 });
 
 describe('self-referral by mailbox', () => {

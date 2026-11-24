@@ -32,6 +32,8 @@
 // sandbox 503 until they go away. That is the trade for keeping every OTHER
 // sandbox on the host served; watch the refusal log line below, and cap per
 // source address in front of the edge if it fires.
+import { PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES } from './guestWebSocket';
+
 export const EDGE_TRANSPORT_DEFAULT_MAX_ACTIVE = 1024;
 export const EDGE_TRANSPORT_DEFAULT_MAX_PER_SANDBOX = 256;
 export const EDGE_TRANSPORT_CEILING = 65_536;
@@ -168,20 +170,40 @@ export const _resetEdgeTransportForTests = processAdmission.resetForTests;
 // never refuses a terminal. Over a cap the upgrade is a 503 with retry-after
 // before the guest is dialled.
 //
+// Bun.serve assembles each client→guest message, up to
+// PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES (guestWebSocket.ts), before the relay
+// sees it, uncharged to the WebSocket budget, and holds a half-sent one for as
+// long as the socket lives. So one sandbox's sockets may make this edge hold at
+// most EDGE_UPGRADE_CLIENT_HELD_BUDGET_BYTES that way (cap × message cap ≤
+// budget, for any env; asserted at load). 8 GiB: 1024 sockets at 8 MiB, half
+// of the 16 GiB a sandbox could make it hold at 16 MiB messages. Not lower
+// because TCP tunnels from the control plane's ingress share this pool (up to
+// 256 per public port, docs/networking.md), and they never carry a large
+// message: the control plane forwards whole frames it assembled itself. Only
+// a client that reaches the edge directly can leave one half-sent, and on prod
+// the peer gate admits the control planes alone.
+//
 // Defaults: 16384 per process, 1024 per sandbox (PT_EDGE_WS_MAX_ACTIVE,
-// PT_EDGE_WS_MAX_PER_SANDBOX), same clamping as above. 1024 is a thousand
+// PT_EDGE_WS_MAX_PER_SANDBOX), same clamping as above, and the env may lower
+// the per-sandbox cap, not raise it past the budget. 1024 is a thousand
 // concurrent viewers of one sandbox's live app on this host.
 export const EDGE_UPGRADE_DEFAULT_MAX_ACTIVE = 16_384;
 export const EDGE_UPGRADE_DEFAULT_MAX_PER_SANDBOX = 1024;
+export const EDGE_UPGRADE_CLIENT_HELD_BUDGET_BYTES = 8 * 1024 * 1024 * 1024;
 
 export function edgeUpgradeLimitsFromEnv(env: Record<string, string | undefined>): EdgeTransportLimits {
   const maxActive = parseCap(env.PT_EDGE_WS_MAX_ACTIVE, EDGE_UPGRADE_DEFAULT_MAX_ACTIVE);
-  const maxPerSandbox = Math.min(maxActive, parseCap(env.PT_EDGE_WS_MAX_PER_SANDBOX, EDGE_UPGRADE_DEFAULT_MAX_PER_SANDBOX));
+  const withinBudget = Math.floor(EDGE_UPGRADE_CLIENT_HELD_BUDGET_BYTES / PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES);
+  const maxPerSandbox = Math.min(maxActive, withinBudget, parseCap(env.PT_EDGE_WS_MAX_PER_SANDBOX, EDGE_UPGRADE_DEFAULT_MAX_PER_SANDBOX));
   return { maxActive, maxPerSandbox };
 }
 
+const upgradeLimits = edgeUpgradeLimitsFromEnv(process.env);
+if (upgradeLimits.maxPerSandbox * PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES > EDGE_UPGRADE_CLIENT_HELD_BUDGET_BYTES) {
+  throw new Error(`edge upgrade cap per sandbox (${upgradeLimits.maxPerSandbox}) × client message cap is outside the ${EDGE_UPGRADE_CLIENT_HELD_BUDGET_BYTES} B budget`);
+}
 const upgradeAdmission = createEdgeTransportAdmission(
-  edgeUpgradeLimitsFromEnv(process.env),
+  upgradeLimits,
   rateLimitedRefusalLog(console.warn, 10_000, Date.now, 'WebSocket/TCP upgrade'),
 );
 

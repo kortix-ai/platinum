@@ -19,9 +19,48 @@ import { ulid } from 'ulid';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 
+import { __setConfigLoadedForTest } from './config';
+
 process.env.PT_SBX_DOMAIN = 'sbx.test';
+// A host edge that accepts every upgrade and echoes: the open sockets below are
+// real ones, client → this file's control plane → here.
+const edge = Bun.serve<{ echo: true }>({
+  port: 0, hostname: '127.0.0.1',
+  fetch(req, srv) { return srv.upgrade(req, { data: { echo: true } }) ? undefined : new Response('no upgrade', { status: 500 }); },
+  websocket: { message(ws, m) { ws.send(m); } },
+});
+process.env.PT_EDGE_PORT = String(edge.port);
+__setConfigLoadedForTest(true);   // the request meter admits nothing before config is read
 const { sandboxesRoute } = await import('./api/sandboxes');
-const { resolveSandboxWebSocketUpgrade, ROUTE_CACHE_TTL_MS } = await import('./sandboxProxy');
+const {
+  resolveSandboxWebSocketUpgrade, ROUTE_CACHE_TTL_MS, prepareSandboxProxyUpstream, openSandboxProxyUpstream,
+  forwardSandboxProxyMessage, closeSandboxProxyUpstream, drainSandboxProxy, trackedProxySocketCount,
+} = await import('./sandboxProxy');
+const { mintHmacToken } = await import('./hmac');
+
+// This file's control plane: server.ts's preview upgrade, without the rest of server.ts.
+// The sandbox host rides in `?h=` (the client cannot set Host), the token in `?t=`.
+const cp = Bun.serve<import('./sandboxProxy').SandboxProxyWSData>({
+  port: 0, hostname: '127.0.0.1',
+  async fetch(req, srv) {
+    const u = new URL(req.url);
+    const host = u.searchParams.get('h') ?? '';
+    const t = u.searchParams.get('t');
+    const headers = new Headers(req.headers);
+    headers.set('host', host);
+    const r = await resolveSandboxWebSocketUpgrade(new Request(`http://${host}/${t ? '?t=' + t : ''}`, { headers }));
+    if (r.kind === 'response') return r.response;
+    const up = await prepareSandboxProxyUpstream(r.data);
+    if (!up.ok) { r.data.release?.(); return up.response; }
+    return srv.upgrade(req, { data: r.data }) ? undefined : new Response('upgrade failed', { status: 500 });
+  },
+  websocket: {
+    open(ws) { openSandboxProxyUpstream(ws); },
+    message(ws, m) { forwardSandboxProxyMessage(ws, m); },
+    drain(ws) { drainSandboxProxy(ws); },
+    close(ws, code, reason) { closeSandboxProxyUpstream(ws, code, reason); },
+  },
+});
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '';
@@ -69,9 +108,12 @@ beforeAll(async () => {
   pg = intPg();
   ORG = await makeOrg(pg);
   HOST = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE hosts SET public_ip = '127.0.0.1' WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg);
 });
 afterAll(async () => {
+  cp.stop(true);
+  edge.stop(true);
   if (!pg) return;
   try {
     for (const id of SBXS) {
@@ -125,4 +167,102 @@ dbTest('a newly exposed port is served at once, not after the cached route expir
     await expose(id, 9090, true);
     expect(await verdictOf(id, 9090, null)).toBe('upgrade');
   });
+}, 60_000);
+
+// ── sockets already open when the grant goes ───────────────────────────────
+//
+// The checks above are the upgrade's. A WebSocket upgraded before an unexpose,
+// a rotate, a revoke or its token's expiry used to stay open for as long as
+// either end kept it: a leaked CDP URL kept the browser after
+// POST /cdp-url {rotate} (docs/browsers.md promises the rotate cuts it off).
+
+type Opened = { ws: WebSocket; closed: Promise<{ code: number; reason: string; at: number }>; echo: (m: string) => Promise<string> };
+async function openWs(id: string, port: number, token: string | null): Promise<Opened> {
+  const host = `${port}-${id.slice(4).toLowerCase()}.sbx.test`;
+  const ws = new WebSocket(`ws://127.0.0.1:${cp.port}/?h=${host}${token ? '&t=' + token : ''}`);
+  const closed = new Promise<{ code: number; reason: string; at: number }>((res) => ws.addEventListener('close', (e) => res({ code: e.code, reason: e.reason, at: Date.now() })));
+  await new Promise<void>((res, rej) => { ws.addEventListener('open', () => res()); ws.addEventListener('error', () => rej(new Error('ws did not open'))); });
+  const echo = (m: string) => new Promise<string>((res) => {
+    const on = (e: MessageEvent) => { ws.removeEventListener('message', on); res(String(e.data)); };
+    ws.addEventListener('message', on);
+    ws.send(m);
+  });
+  return { ws, closed, echo };
+}
+const within = <T>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<'still open'>((r) => setTimeout(() => r('still open'), ms))]);
+const generationOf = async (id: string, port: number) =>
+  Number((await pg!`SELECT metadata #>> ARRAY['exposures', ${String(port)}, 'generation'] AS g FROM sandboxes WHERE id = ${id}`)[0]?.g ?? 0);
+
+dbTest('an open socket on a private port is closed 1008 within a second of the unexpose, and of a rotate', async () => {
+  const id = await box();
+  const token = await expose(id, 8080, false);
+  const a = await openWs(id, 8080, token);
+  expect(await a.echo('hi')).toBe('hi');
+  const t0 = Date.now();
+  await unexpose(id, 8080);
+  const c = await within(a.closed, 1000);
+  expect(c).not.toBe('still open');
+  expect((c as any).code).toBe(1008);
+  expect((c as any).at - t0).toBeLessThan(1000);
+  expect(trackedProxySocketCount(id)).toBe(0);
+
+  // The rotate the browsers API does: unexpose, then expose again at the next generation.
+  const old = await expose(id, 8080, false);
+  const b = await openWs(id, 8080, old);
+  await unexpose(id, 8080);
+  const fresh = await expose(id, 8080, false);
+  expect((await within(b.closed, 1000) as any).code).toBe(1008);
+  // The new URL opens and stays open.
+  const n = await openWs(id, 8080, fresh);
+  expect(await n.echo('still here')).toBe('still here');
+  n.ws.close();
+}, 60_000);
+
+dbTest('an open socket outlives its token\'s expiry (expiry gates new connections); the expired URL opens nothing new', async () => {
+  const id = await box();
+  await expose(id, 8080, false);
+  const short = await mintHmacToken(id, 8080, 1, await generationOf(id, 8080));
+  const s = await openWs(id, 8080, short);
+  expect(await s.echo('x')).toBe('x');
+  // Past the 1 s token: the open socket is not cut mid-use (a dashboard live
+  // view on a 15-minute URL, an agent's CDP session)...
+  expect(await within(s.closed, 2500)).toBe('still open');
+  expect(await s.echo('after expiry')).toBe('after expiry');
+  // ...but the same URL no longer opens a connection.
+  await expect(openWs(id, 8080, short)).rejects.toBeDefined();
+  s.ws.close();
+}, 60_000);
+
+dbTest('a revoked token closes the socket it opened; a socket on another token stays', async () => {
+  const id = await box();
+  const t1 = await expose(id, 8080, false);
+  const t2 = await mintHmacToken(id, 8080, 900, await generationOf(id, 8080));   // not 600: the same second would mint t1 again
+  expect(t2).not.toBe(t1);
+  const a = await openWs(id, 8080, t1);
+  const b = await openWs(id, 8080, t2);
+  const r = await app.request(`/v1/sandboxes/${id}/expose/revoke`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: t1 }),
+  });
+  expect(r.status).toBe(200);
+  expect((await within(a.closed, 1000) as any).code).toBe(1008);
+  expect(await b.echo('other token')).toBe('other token');
+  b.ws.close();
+}, 60_000);
+
+dbTest('what does not take a grant away closes nothing: another port exposed or unexposed, a token still current', async () => {
+  const id = await box();
+  await expose(id, 8080, true);
+  const token = await expose(id, 3000, false);
+  const pub = await openWs(id, 8080, null);
+  const priv = await openWs(id, 3000, token);
+  await expose(id, 9090, true);        // forgetRoute: nothing changed for 8080 or 3000
+  await unexpose(id, 9090);
+  expect(await within(pub.closed, 300)).toBe('still open');
+  expect(await pub.echo('public')).toBe('public');
+  expect(await priv.echo('private')).toBe('private');
+  // A public port flipped private: the tokenless socket's grant is gone, the token-bearing one's is not.
+  await expose(id, 8080, false);
+  expect((await within(pub.closed, 1000) as any).code).toBe(1008);
+  expect(await priv.echo('still')).toBe('still');
+  priv.ws.close();
 }, 60_000);

@@ -318,6 +318,9 @@ export function forgetRoute(sbxId: string): void {
   // A lookup already running answers its own waiters only: a request arriving now
   // starts a new one instead of joining a read that may predate the write.
   routeQueries.delete(routeShortId(sbxId));
+  // And the sockets this process already upgraded are judged again against what
+  // the write left: the grant above was checked only at their upgrade.
+  rejudgeProxySockets(sbxId);
 }
 
 /**
@@ -685,6 +688,16 @@ export type SandboxProxyWSData = {
   release?: () => void;
   /** Settles the request meter for a leg prepared before the 101: served on open, released if the upgrade fails. */
   meterFinish?: (served: boolean) => void;
+  /**
+   * The grant this socket was upgraded on (sandbox hosts only; an app host has
+   * no token to judge): its port, the preview token it presented on a private
+   * port, and routeReadSeq() before its route was read. Judged again on every
+   * forgetRoute (unexpose, rotate, a public/private flip) and on a revoke
+   * (liveProxySockets below).
+   */
+  previewPort?: number;
+  previewToken?: string | null;
+  judgedSeq?: number;
 };
 
 const SANDBOX_PROXY_PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -806,6 +819,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   if (!appHost && !parsed) return { kind: 'response', response: notFound('host-format') };
 
   let route: RouteRow | null;
+  const judgedSeq = routeReadSeq();
   try {
     const missKey = previewMissKey(previewClientKey(req.headers));
     route = appHost ? await lookupAppRoute(appHost.slug, missKey) : await lookupRoute(parsed!.shortId, { missKey });
@@ -912,6 +926,15 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
     return { kind: 'response', response: r };
   }
 
+  // What the socket was let in on, so a later unexpose, rotate or revoke can end
+  // it (rejudgeProxySockets). A private port's token passed privatePortVerdict above.
+  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'judgedSeq'> = {};
+  if (!appHost) {
+    const isPublic = route.exposures[String(parsed!.port)]?.public === true;
+    const token = isPublic ? null : extractPreviewToken(req.headers, url);
+    grant = { previewPort: parsed!.port, previewToken: token, judgedSeq };
+  }
+
   return {
     kind: 'upgrade',
     data: {
@@ -925,8 +948,119 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
       upstreamHeaders: fwd,
       pendingFromClient: [],
       pendingBytes: 0,
+      ...grant,
     },
   };
+}
+
+// ── OPEN PREVIEW SOCKETS ARE HELD TO THEIR GRANT, NOT ONLY AT THE UPGRADE ────
+//
+// A preview WebSocket was judged once, at its upgrade: port exposed, token of
+// the current generation, not revoked, not expired. Nothing judged it again, so
+// a leaked CDP URL (docs/browsers.md: "Rotate to cut off every URL") kept full
+// control of the browser over a socket opened before the rotate.
+//
+// Every socket upgraded on a sandbox host is indexed by sandbox here. When the
+// sandbox's route is forgotten after a committed write (forgetRoute: expose,
+// unexpose, rotate) its sockets are judged against the route as it is now, by
+// the same rules as the upgrade; one whose grant is gone is closed 1008, and
+// one whose token is revoked (POST /expose/revoke) is closed by
+// closeRevokedPreviewToken. Expiry is judged at the upgrade only: it decides
+// whether a URL opens a NEW connection, and an open one (the dashboard's live
+// view on a 15-minute URL, an agent's CDP session) is not cut mid-use by it;
+// rotate, revoke or unexpose is how an owner ends access that is already open.
+//
+// This process only: another control-plane process (the other colour during a
+// handover) is not told and keeps its sockets until they close. The host edge
+// closes token-gated sockets on the revocation list itself
+// (apps/edge/src/wsProxy.ts).
+type ProxySocket = import('bun').ServerWebSocket<SandboxProxyWSData>;
+const liveProxySockets = new Map<string, Set<ProxySocket>>();
+
+/** How many open preview sockets this process holds to their grant (tests, diagnostics). */
+export function trackedProxySocketCount(sbxId?: string): number {
+  if (sbxId !== undefined) return liveProxySockets.get(sbxId)?.size ?? 0;
+  let n = 0;
+  for (const set of liveProxySockets.values()) n += set.size;
+  return n;
+}
+
+function closeForGrant(ws: ProxySocket, reason: string): void {
+  untrackProxySocket(ws);
+  console.log(`[sbx-proxy-ws] ${ws.data.sbxId}:${ws.data.previewPort}: closing an open preview socket 1008: ${reason}`);
+  try { ws.close(1008, reason); } catch {}
+}
+
+function trackProxySocket(ws: ProxySocket): void {
+  const d = ws.data;
+  if (d.previewPort === undefined) return;
+  let set = liveProxySockets.get(d.sbxId);
+  if (!set) liveProxySockets.set(d.sbxId, set = new Set());
+  set.add(ws);
+  // Forgotten between this socket's route read and its open (the edge leg is
+  // dialled in between): judge it now, or it would miss that write.
+  if (d.judgedSeq !== undefined && forgottenSince(routeShortId(d.sbxId), d.judgedSeq)) rejudgeProxySockets(d.sbxId);
+}
+
+function untrackProxySocket(ws: ProxySocket): void {
+  const d = ws.data;
+  const set = liveProxySockets.get(d.sbxId);
+  if (!set) return;
+  set.delete(ws);
+  if (set.size === 0) liveProxySockets.delete(d.sbxId);
+}
+
+/** Why an open socket's grant is gone under `route`, or null while it holds. The upgrade's rules (privatePortVerdict). */
+async function revokedGrant(d: SandboxProxyWSData, route: RouteRow | null): Promise<string | null> {
+  const port = d.previewPort!;
+  if (!route || route.deleted) return 'sandbox no longer routable';
+  if (!route.exposedPorts.includes(port)) return 'port no longer exposed';
+  const cfg = (route.exposures[String(port)] ?? { public: false }) as { public?: boolean; generation?: number };
+  if (cfg.public) return null;
+  if (!d.previewToken) return 'port is private now';
+  const secret = previewTokenSecret();
+  // nowSec 0: expiry gates new connections (the upgrade), never an open one;
+  // only the signature and the generation (rotate, unexpose) are re-judged.
+  if (!secret || !(await verifyPreviewToken(d.previewToken, secret, route.sbxId, port, cfg.generation ?? 0, 0))) return 'preview token revoked';
+  return null;
+}
+
+const rejudging = new Map<string, Promise<void>>();
+/**
+ * Judge every open preview socket of the sandbox against a fresh read of its
+ * route. One at a time per sandbox: a forget that lands while one runs is
+ * judged again after it, so the later write is the one that counts. A read
+ * that fails leaves the sockets open:
+ * closing every socket of a sandbox on a database hiccup would be an outage.
+ */
+function rejudgeProxySockets(sbxId: string): void {
+  if (!liveProxySockets.has(sbxId)) return;
+  const prior = rejudging.get(sbxId) ?? Promise.resolve();
+  const run = prior.then(async () => {
+    const sockets = liveProxySockets.get(sbxId);
+    if (!sockets?.size) return;
+    let route: RouteRow | null;
+    try { route = await lookupRoute(routeShortId(sbxId), { fresh: true }); }
+    catch (e: any) { console.warn(`[sbx-proxy-ws] ${sbxId}: open sockets not re-judged, route read failed: ${e?.message ?? e}`); return; }
+    for (const ws of [...sockets]) {
+      if (!liveProxySockets.get(sbxId)?.has(ws)) continue;
+      const why = await revokedGrant(ws.data, route);
+      if (why) closeForGrant(ws, why);
+    }
+  }).catch((e: any) => console.warn(`[sbx-proxy-ws] ${sbxId}: re-judging open sockets failed: ${e?.message ?? e}`));
+  rejudging.set(sbxId, run);
+  void run.finally(() => { if (rejudging.get(sbxId) === run) rejudging.delete(sbxId); });
+}
+
+/** A token was revoked (POST /:id/expose/revoke): close this process's open sockets that presented it. */
+export function closeRevokedPreviewToken(sbxId: string, token: string): number {
+  const sockets = liveProxySockets.get(sbxId);
+  if (!sockets) return 0;
+  let n = 0;
+  for (const ws of [...sockets]) {
+    if (ws.data.previewToken === token) { closeForGrant(ws, 'preview token revoked'); n++; }
+  }
+  return n;
 }
 
 /**
@@ -1044,6 +1178,7 @@ export function abandonSandboxProxyUpstream(data: SandboxProxyWSData): void {
  */
 export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>): void {
   const data = ws.data;
+  trackProxySocket(ws);
   // Prepared before the 101 (server.ts): the edge already accepted.
   if (data.prepared) {
     // The edge accepted the upgrade: one WebSocket connection is one request,
@@ -1167,6 +1302,7 @@ export function forwardSandboxProxyMessage(
 }
 
 export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>, code?: number, reason?: string): void {
+  untrackProxySocket(ws);
   ws.data.pendingFromClient = [];
   ws.data.pendingBytes = 0;
   ws.data.clientClosed ??= { code, reason };

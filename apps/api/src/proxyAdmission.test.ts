@@ -116,3 +116,52 @@ test('maxPerIp 0 counts addresses but refuses none (busiest_client is what a cap
   for (let i = 0; i < 8; i++) keyless.acquire(`sbx_${i}`);
   expect(keyless.stats()).toMatchObject({ active: 8, clients: 0 });
 });
+
+// ── preview WebSockets: what Bun holds before our code runs ─────────────────
+//
+// Bun.serve assembles a client→guest message (up to maxPayloadLength) before the
+// relay sees it, so it is never charged to a budget, and a half-sent one is held
+// for as long as the socket lives. With 16 MiB messages, 1024 sockets per
+// sandbox and no per-address cap, ~450 sockets of half-sent messages from one
+// address would have filled the CP's 7G.
+// Namespace imports, so the file still loads where a constant is missing and the
+// assertions below are what fail.
+import * as wsAdmission from './proxyAdmission';
+import * as wsLimits from '../../edge/src/guestWebSocket';
+
+const { proxyWebSocketLimitsFromEnv } = wsAdmission;
+
+const MiB = 1024 * 1024;
+
+test('preview WebSockets have a per-address cap by default (PT_PROXY_WS_MAX_PER_IP unset)', () => {
+  expect(proxyWebSocketLimitsFromEnv({}).maxPerIp).toBeGreaterThan(0);
+  expect(proxyWebSocketLimitsFromEnv({})).toEqual({ maxActive: 16_384, maxPerSandbox: 1024, maxPerIp: 256 });
+});
+
+test('invariant: one address can make Bun hold at most the budget in unfinished client messages, whatever the env says', () => {
+  const P = wsLimits.PREVIEW_WS_SERVE_LIMITS.maxPayloadLength;
+  const PROXY_WS_CLIENT_HELD_BUDGET_BYTES = (wsAdmission as Record<string, unknown>).PROXY_WS_CLIENT_HELD_BUDGET_BYTES as number;
+  expect(P).toBe(wsLimits.PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES);
+  // 2 GiB: from the CP's ~1 GB steady state it stays under the 3.5 GB handover
+  // line (0.5 × MemoryMax=7G, infra/systemd/platinum-control-plane@.service).
+  expect(PROXY_WS_CLIENT_HELD_BUDGET_BYTES).toBe(2 * 1024 * MiB);
+  for (const env of [
+    {},
+    { PT_PROXY_WS_MAX_PER_IP: '100000', PT_PROXY_WS_MAX_PER_SANDBOX: '65536', PT_PROXY_WS_MAX_ACTIVE: '65536' },
+    { PT_PROXY_WS_MAX_PER_IP: '0' }, { PT_PROXY_WS_MAX_PER_IP: 'off' }, { PT_PROXY_WS_MAX_PER_IP: '-1' },
+  ] as Record<string, string>[]) {
+    const l = proxyWebSocketLimitsFromEnv(env);
+    expect(l.maxPerIp, JSON.stringify(env)).toBeGreaterThan(0);
+    expect(l.maxPerIp * P, JSON.stringify(env)).toBeLessThanOrEqual(PROXY_WS_CLIENT_HELD_BUDGET_BYTES);
+  }
+  // Lower is always allowed.
+  expect(proxyWebSocketLimitsFromEnv({ PT_PROXY_WS_MAX_PER_IP: '64', PT_PROXY_WS_MAX_PER_SANDBOX: '32' }))
+    .toEqual({ maxActive: 16_384, maxPerSandbox: 32, maxPerIp: 64 });
+});
+
+test('the client message cap still carries PTXP\'s largest message: a 4 MiB file chunk as base64 JSON', () => {
+  // ptxp/crates/ptxp-link/src/protocol.rs CHUNK (4 MiB): fs.read_at answers carry
+  // it base64-encoded from the computer (the WebSocket client) to the box.
+  const chunkAsJson = Math.ceil((4 * MiB) / 3) * 4 + 64 * 1024;
+  expect(wsLimits.PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES).toBeGreaterThan(chunkAsJson);
+});

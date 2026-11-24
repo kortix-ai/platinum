@@ -121,3 +121,20 @@ test('server.ts takes an upgrade slot before dialling the guest on both upgrade 
   expect(ws).toContain("'Sec-WebSocket-Protocol': prepared.protocol");
   expect(ws).toContain('sandboxKey: parsed.shortId');
 });
+
+// Bun.serve assembles a client→guest message (up to maxPayloadLength) before the
+// relay sees it, uncharged to any budget, and holds a half-sent one for as long
+// as the socket lives. 1024 sockets × 16 MiB was 16 GiB one sandbox could make
+// this edge hold, on a host whose VMs share its memory, and the env could raise
+// the count to 65536.
+test('invariant: one sandbox can make Bun hold at most the edge budget in unfinished client messages, whatever the env says', async () => {
+  const admission = await import('./transportAdmission');
+  const limits = await import('./guestWebSocket');
+  const budget = (admission as Record<string, unknown>).EDGE_UPGRADE_CLIENT_HELD_BUDGET_BYTES as number;
+  const P = limits.PREVIEW_WS_SERVE_LIMITS.maxPayloadLength;
+  expect(budget).toBe(8 * 1024 * 1024 * 1024);
+  for (const env of [{}, { PT_EDGE_WS_MAX_PER_SANDBOX: '65536', PT_EDGE_WS_MAX_ACTIVE: '65536' }, { PT_EDGE_WS_MAX_PER_SANDBOX: '0' }] as Record<string, string>[]) {
+    expect(admission.edgeUpgradeLimitsFromEnv(env).maxPerSandbox * P, JSON.stringify(env)).toBeLessThanOrEqual(budget);
+  }
+  expect(admission.edgeUpgradeLimitsFromEnv({ PT_EDGE_WS_MAX_PER_SANDBOX: '100' }).maxPerSandbox).toBe(100);
+});

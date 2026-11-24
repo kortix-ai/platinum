@@ -1,7 +1,7 @@
 // The edge's WebSocket proxy against a fake upstream that counts its sockets.
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { makeWsProxyHandlers, prepareWsProxy, relayedClose, WS_GUEST_MAX_MESSAGE_BYTES, WS_UPSTREAM_MAX_BUFFERED_BYTES, type ClientSocket, type WsProxyData } from './wsProxy';
+import { closeRevokedGrants, grantSocketCount, makeWsProxyHandlers, prepareWsProxy, relayedClose, WS_GUEST_MAX_MESSAGE_BYTES, WS_UPSTREAM_MAX_BUFFERED_BYTES, type ClientSocket, type WsProxyData } from './wsProxy';
 
 const seen = { open: 0, closed: 0, messages: [] as string[], closeCodes: [] as number[] };
 const upstream = Bun.serve<{ path: string }>({
@@ -190,4 +190,50 @@ test('a guest message over 16 MiB closes both legs with 1009 instead of being qu
   expect(ws.sent).toContain('echo:ok'.slice(5));
   expect(ws.sent.some((m) => m.startsWith('bin:'))).toBe(false);
   expect(ws.closed?.[0]).toBe(1009);
+});
+
+// An open socket is held to the token it was let in on. Before, a socket opened
+// with a CDP URL lived past that URL's revocation. Expiry is the upgrade's to
+// judge: an open socket is not cut mid-use when its URL expires.
+test('a socket opened on a token is not closed when its URL expires: expiry gates new connections only', async () => {
+  const ws = client('/ok');
+  ws.data.grant = { token: 'tok-expiring' };
+  h.open(ws);
+  await new Promise((r) => setTimeout(r, 300));
+  expect(ws.closed).toBeNull();
+  expect(grantSocketCount()).toBe(1);
+  h.close(ws, 1000, 'done'); await settle();
+  expect(grantSocketCount()).toBe(0);
+});
+
+test('a revoked token closes the sockets it opened, and only those', async () => {
+  const a = client('/ok'); a.data.grant = { token: 'tok-revoked' };
+  const b = client('/ok'); b.data.grant = { token: 'tok-kept' };
+  const pub = client('/ok');   // a public port: no grant, never judged
+  h.open(a); h.open(b); h.open(pub);
+  await settle();
+  expect(closeRevokedGrants((t) => t === 'tok-revoked')).toBe(1);
+  expect(a.closed).toEqual([1008, 'preview token revoked']);
+  expect(b.closed).toBeNull();
+  expect(pub.closed).toBeNull();
+  for (const w of [a, b, pub]) h.close(w, 1000, 'done');
+  await settle();
+  expect(grantSocketCount()).toBe(0);
+});
+
+test('a socket that closed on its own is forgotten: a later revocation of its token closes nothing', async () => {
+  const ws = client('/ok');
+  ws.data.grant = { token: 'tok-gone' };
+  h.open(ws);
+  h.close(ws, 1000, 'bye');
+  await settle();
+  expect(grantSocketCount()).toBe(0);
+  expect(closeRevokedGrants((t) => t === 'tok-gone')).toBe(0);
+  expect(ws.closed).toBeNull();          // only the client's own close
+});
+
+test('server.ts holds a private port\'s socket to its token and closes the revoked ones on every refresh', () => {
+  const source = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+  expect(source).toMatch(/const grant = !isPublic && token \? \{ token \} : undefined;/);
+  expect(source).toMatch(/for \(const t of next\) revokedTokens\.add\(t\);\s*\/\/[^\n]*\n\s*closeRevokedGrants\(\(t\) => revokedTokens\.has\(t\)\);/);
 });
