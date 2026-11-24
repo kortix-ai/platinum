@@ -28,8 +28,9 @@ const { MAX_REQUEST_BODY_BYTES } = await import('./limits');
 const { _setFileUploadSpoolDirForTests, _setFileUploadSpoolLimitsForTests, _resetFileUploadSpoolForTests, FILE_UPLOAD_SPOOL_DIR } = await import('./fileUploadSpool');
 const { mintWorkerStorageCredential, WORKER_STORAGE_REGION } = await import('./workerStorage');
 const { s3Cfg, makeClient } = await import('./s3');
-const { patchOrgOverride, recordWorkerDeletion, workerDeletedAt, K } = await import('./config');
-const { workersRoute } = await import('./api/workers');
+const { patchOrgOverride, recordWorkerDeletion, workerDeletedAt, loadConfig, K, WORKER_DELETIONS_MAX } = await import('./config');
+const { workersRoute, __setWorkerStoreForTests, __setWorkerUploadsClient } = await import('./api/workers');
+const { grantPredatesDeletion, CREDENTIAL_TTL_MAX_S } = await import('./workerStorage');
 const { dbGlobal } = await import('./db/global');
 const { appConfig } = await import('./db/schema');
 const { eq } = await import('drizzle-orm');
@@ -640,3 +641,87 @@ dbTest('a session-minted credential dies with its user\'s membership or a ban', 
     }
   }
 });
+
+// ── one org's deletions never push out another org's ──────────────────────────
+//
+// The record was one map of the newest WORKER_DELETIONS_MAX entries across ALL
+// orgs, oldest out first. An org with Workers that created and deleted ~2000 of
+// its own pushed out another org's entry, and a leaked storage credential of
+// that org's deleted Worker worked again until its own expiry (up to 12 h).
+// No S3 here: the record, the grant check, and the route with a fake bucket.
+
+/** Replace the record with exactly `entries`, for one test; restored after. */
+async function withDeletionRecord(entries: Record<string, number>, fn: () => Promise<void>) {
+  const saved = await dbGlobal.select().from(appConfig).where(eq(appConfig.key, K.WORKER_DELETIONS));
+  try {
+    await dbGlobal.insert(appConfig).values({ key: K.WORKER_DELETIONS, value: entries as any, updatedBy: 'workerStorage.int', updatedAt: new Date() })
+      .onConflictDoUpdate({ target: appConfig.key, set: { value: entries as any } });
+    await loadConfig();
+    await fn();
+  } finally {
+    if (saved[0]) await dbGlobal.insert(appConfig).values(saved[0]).onConflictDoUpdate({ target: appConfig.key, set: { value: saved[0].value } });
+    else await dbGlobal.delete(appConfig).where(eq(appConfig.key, K.WORKER_DELETIONS));
+    await loadConfig();
+  }
+}
+const KEEP_MS = CREDENTIAL_TTL_MAX_S * 1000;
+
+dbTest('a create/delete loop in one org cannot push another org\'s deletion out of the record', async () => {
+  const now = Date.now();
+  const victimAt = now - 60_000;                       // the oldest entry, deleted a minute ago
+  const entries: Record<string, number> = { [`org_victim_${orgId}/shop`]: victimAt };
+  for (let i = 0; i < WORKER_DELETIONS_MAX - 1; i++) entries[`${orgId}/loop-${i}`] = now - 30_000 + i;
+  await withDeletionRecord(entries, async () => {
+    // The victim's credential, minted before its Worker was deleted, is dead.
+    const grant = { orgId: `org_victim_${orgId}`, worker: 'shop', issuedAt: victimAt - 1000, expiresAt: Math.floor(now / 1000) + 3600 } as any;
+    expect(grantPredatesDeletion(grant, workerDeletedAt(`org_victim_${orgId}`, 'shop'))).toBe(true);
+    // One more delete in the looping org.
+    await recordWorkerDeletion(orgId, 'loop-next', { at: now, keepMs: KEEP_MS });
+    expect(workerDeletedAt(`org_victim_${orgId}`, 'shop')).toBe(victimAt);
+    expect(grantPredatesDeletion(grant, workerDeletedAt(`org_victim_${orgId}`, 'shop'))).toBe(true);
+    // The looping org's newest deletion landed; its own oldest made room.
+    expect(workerDeletedAt(orgId, 'loop-next')).toBe(now);
+    expect(workerDeletedAt(orgId, 'loop-0')).toBeNull();
+  });
+}, 60_000);
+
+dbTest('a record full of other orgs\' live deletions refuses a new one instead of pushing theirs out', async () => {
+  const now = Date.now();
+  const entries: Record<string, number> = {};
+  for (let i = 0; i < WORKER_DELETIONS_MAX; i++) entries[`org_other_${i % 40}/w-${i}`] = now - 1000 + (i % 500);
+  await withDeletionRecord(entries, async () => {
+    await expect(recordWorkerDeletion(orgId, 'mine', { at: now, keepMs: KEEP_MS })).rejects.toThrow();
+    expect(workerDeletedAt('org_other_0', 'w-0')).toBe(entries['org_other_0/w-0']);
+    expect(workerDeletedAt(orgId, 'mine')).toBeNull();
+  });
+}, 60_000);
+
+dbTest('DELETE /v1/workers/:name answers 503 and aborts nothing when the deletion cannot be recorded, for a folder of unfinished uploads too', async () => {
+  // It used to abort the uploads, swallow the failed record and answer 200:
+  // the credential that started them stayed live.
+  const now = Date.now();
+  const entries: Record<string, number> = {};
+  for (let i = 0; i < WORKER_DELETIONS_MAX; i++) entries[`org_other_${i % 40}/w-${i}`] = now - 1000;
+  const prefix = `orgs/${orgId}/workers/uploads-only/`;
+  const aborted: string[] = [];
+  __setWorkerStoreForTests({ list: async () => ({ contents: [] }), file: () => ({ text: async () => { throw Object.assign(new Error('no'), { code: 'NoSuchKey' }); } }) });
+  __setWorkerUploadsClient({
+    list: async () => ({ uploads: [{ key: `${prefix}data/big.bin`, uploadId: 'u1', initiated: now - 1000 }] }),
+    partBytes: async () => 0,
+    abort: async (key: string) => { aborted.push(key); },
+  } as any);
+  try {
+    await withDeletionRecord(entries, async () => {
+      const app = new Hono();
+      app.use('*', async (c: any, next: any) => { c.set('auth', { orgId, apiKeyId: 'key_live', role: 'org' }); await next(); });
+      app.route('/', workersRoute);
+      const r = await app.request('/uploads-only', { method: 'DELETE' });
+      expect(r.status, await r.clone().text()).toBe(503);
+      expect(((await r.json()) as any).code).toBe('delete_not_recorded');
+      expect(aborted).toEqual([]);
+    });
+  } finally {
+    __setWorkerStoreForTests(null);
+    __setWorkerUploadsClient(null);
+  }
+}, 60_000);

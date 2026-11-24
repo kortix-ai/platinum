@@ -331,14 +331,29 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Every upload goes, whatever its age. A failed abort is left to the
     // meter's pass, which aborts what is older than seven days.
     const up = uploadsClient();
+    // A folder that holds only unfinished uploads: the deletion revokes the
+    // credential that started them, so it is recorded before the first abort,
+    // as it is before the first object. A failed record used to be logged and
+    // answered 200, with the uploads gone and that credential still live.
+    const notRecorded = (e: any, aborted: number) => {
+      console.warn(`[workers] delete ${auth.orgId}/${name}: recording the deletion failed, aborted ${aborted} upload(s): ${e?.message ?? e}`);
+      return c.json({ error: 'could not record the deletion; retry the delete', code: 'delete_not_recorded', deleted_objects: deleted, aborted_uploads: aborted }, 503);
+    };
+    if (up && !recorded) {
+      const first = await up.list(prefix).catch(() => null);   // a listing that fails is the sweep's to report
+      if (first?.uploads.some((u) => u.key.startsWith(prefix))) {
+        try { await markDeleted(); } catch (e: any) { return notRecorded(e, 0); }
+      }
+    }
     const sw = up ? await sweepUploads(up, prefix, Infinity, (k) => k.startsWith(prefix) ? name : null).catch((e: any) => {
       console.warn(`[workers] delete ${auth.orgId}/${name}: listing unfinished uploads failed, left to the meter: ${e?.message ?? e}`);
       return null;
     }) : null;
     const aborted = sw?.aborted ?? 0;
-    // A folder that held only unfinished uploads: nothing was readable, so the
-    // record can come after; it still revokes the credential that started them.
-    if (aborted > 0 && !recorded) await markDeleted().catch((e: any) => console.warn(`[workers] delete ${auth.orgId}/${name}: recording the deletion failed: ${e?.message ?? e}`));
+    // Uploads started after the look above: record now; failing that, the delete is not done.
+    if (aborted > 0 && !recorded) {
+      try { await markDeleted(); } catch (e: any) { return notRecorded(e, aborted); }
+    }
     if (sw?.failed) console.warn(`[workers] delete ${auth.orgId}/${name}: ${sw.failed} unfinished upload(s) not aborted`);
     if (deleted === 0 && aborted === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
     forgetWorkerList(auth.orgId);
