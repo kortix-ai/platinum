@@ -168,7 +168,10 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
   background: var(--dx-page);
   color: var(--dx-body);
 }
-.dx-main { flex: 1; min-width: 0; height: 100vh; overflow-y: auto; }
+/* position: relative makes the pane the containing block of anything absolutely positioned inside it (sr-only inputs,
+ * popovers that do not portal): such an element then scrolls inside the pane. Without it, it was placed against the
+ * page wrapper, below the fold, and the whole document grew a scrollbar that moved the rail (Referrals, 2026-11-25). */
+.dx-main { position: relative; flex: 1; min-width: 0; height: 100vh; overflow-y: auto; }
 
 /* ── rail ─────────────────────────────────────────────────────────────────── */
 /* Open (240px, icon + label) or collapsed (56px, icon only), the user's choice. Pinning it changes the width at
@@ -996,6 +999,7 @@ html:is(.pt-dash-dark, .pt-boot-light) :is([role='tab'], [role='tablist'] > butt
 .dx-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 @media (max-width: 480px) { .dx-choices { grid-template-columns: 1fr; } }
 .dx-choice {
+  position: relative;   /* the containing block of a visually hidden radio inside the card */
   display: flex; align-items: flex-start; gap: 10px; padding: 12px; text-align: left;
   border: 1px solid var(--ui-hair); background: transparent; cursor: pointer;
   transition: border-color .15s ease, background-color .15s ease;
