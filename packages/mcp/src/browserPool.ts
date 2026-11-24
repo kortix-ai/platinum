@@ -7,6 +7,14 @@
 // entries outlive the request but stay keyed to the key that made them, and a
 // request can only reach an entry by presenting the same key again.
 //
+// Eviction is per caller too, because that one pool serves every key: a caller
+// past its own cap (maxEntriesPerCaller) closes its OWN least recently used
+// browser, and so does one past the pool's (maxEntries), unless an entry nobody
+// has used for idleMs (its socket idle, the sweeper's to close) can go instead.
+// An entry joins the pool only when the browser was vouched for: the API
+// returned it (remember) or a connection to it opened (link). A made-up
+// browser id fails its lookup without having displaced anyone.
+//
 // A CDP URL is a credential. It lives only in an entry (url) and in the open
 // socket; it is never returned to a tool, never put in an error message.
 //
@@ -57,6 +65,8 @@ export interface BrowserLink {
 }
 
 interface Entry {
+  /** Who made it (hash of API URL + key): eviction counts per caller. */
+  caller: string;
   browserId: string;
   url?: string;
   urlExpiresAt?: number;
@@ -70,8 +80,11 @@ interface Entry {
 }
 
 export interface BrowserPoolOpts {
-  /** Most entries kept; the least recently used is closed past it. */
+  /** Most entries kept across all callers. Past it the least recently used is
+   *  closed: the adding caller's own or one idle past idleMs, else the oldest. */
   maxEntries?: number;
+  /** Most entries one caller keeps; past it that caller's own least recently used is closed. */
+  maxEntriesPerCaller?: number;
   /** An open connection unused this long is closed (the tab choice is kept). */
   idleMs?: number;
   /** TTL of minted CDP URLs (60..86400). */
@@ -90,9 +103,13 @@ export interface CdpRoute {
 }
 
 export class BrowserPool {
+  /** Pooled entries; Map order is the LRU order. */
   private entries = new Map<string, Entry>();
+  /** Entries whose first connection is opening: outside the LRU until it opens. */
+  private opening = new Map<string, Entry>();
   private sweeper?: ReturnType<typeof setInterval>;
   private readonly maxEntries: number;
+  private readonly maxEntriesPerCaller: number;
   private readonly idleMs: number;
   readonly urlTtlSeconds: number;
   private readonly connectTimeoutMs: number;
@@ -100,7 +117,8 @@ export class BrowserPool {
   private readonly nearRoute?: (cdpUrl: string) => CdpRoute | undefined;
 
   constructor(opts: BrowserPoolOpts = {}) {
-    this.maxEntries = opts.maxEntries ?? 64;
+    this.maxEntries = Math.max(1, opts.maxEntries ?? 64);
+    this.maxEntriesPerCaller = Math.max(1, opts.maxEntriesPerCaller ?? 16);
     this.idleMs = opts.idleMs ?? 10 * 60_000;
     this.urlTtlSeconds = opts.urlTtlSeconds ?? CDP_URL_TTL_SECONDS;
     this.connectTimeoutMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
@@ -111,14 +129,19 @@ export class BrowserPool {
   /** Keep a URL the API just returned (create/resume) for the next connect. */
   remember(client: Platinum, browserId: string, url: string | undefined, expiresAt: string | undefined): void {
     if (!url) return;
-    const e = this.entry(client, browserId);
+    // The API just returned this browser to this caller: it exists, so it is pooled now.
+    const caller = this.caller(client);
+    const key = `${caller}:${browserId}`;
+    const e = this.entries.get(key) ?? this.opening.get(key) ?? this.newEntry(caller, browserId);
+    this.pool(key, e);
     e.url = url;
     e.urlExpiresAt = expiresAt ? Date.parse(expiresAt) : Date.now() + 5 * 60_000;
   }
 
   /** Close and forget everything held for this browser (pause, resume, delete). */
   forget(client: Platinum, browserId: string): void {
-    const key = this.key(client, browserId);
+    const key = `${this.caller(client)}:${browserId}`;
+    this.opening.delete(key);   // its socket is closed when it opens (link)
     const e = this.entries.get(key);
     if (!e) return;
     e.conn?.close();
@@ -128,7 +151,14 @@ export class BrowserPool {
   /** An open connection to the browser, made or re-made as needed. `notes`
    *  collects what the agent should know (a reconnect, a wake). */
   async link(client: Platinum, browserId: string, notes: string[]): Promise<BrowserLink> {
-    const e = this.entry(client, browserId);
+    const caller = this.caller(client);
+    const key = `${caller}:${browserId}`;
+    const pooled = this.entries.get(key);
+    const e = pooled ?? this.opening.get(key) ?? this.newEntry(caller, browserId);
+    if (pooled) this.pool(key, e);
+    // Not pooled yet: the entry joins once a connection opened, which means
+    // the API vouched for the browser. A lookup that fails displaces nobody.
+    else this.opening.set(key, e);
     e.lastUsed = Date.now();
     const live = e.conn && !e.conn.closed && (e.connExpiresAt ?? 0) - Date.now() > 15_000;
     if (!live) {
@@ -139,7 +169,22 @@ export class BrowserPool {
       if (!e.connecting) {
         e.connecting = this.open(client, e, notes).finally(() => { e.connecting = undefined; });
       }
-      const conn = await e.connecting;
+      let conn: CdpConnection;
+      try {
+        conn = await e.connecting;
+      } catch (err) {
+        if (this.opening.get(key) === e) this.opening.delete(key);
+        throw err;
+      }
+      if (this.opening.get(key) === e) this.pool(key, e);
+      if (this.entries.get(key) !== e) {
+        // Evicted or forgotten while the socket opened: no entry holds it, so
+        // nothing else would ever close it.
+        conn.close();
+        throw new BrowserToolError(`The connection to browser ${browserId} was dropped as it opened: more browsers `
+          + 'were in use at once than the server keeps connections for, or the browser was paused or deleted meanwhile. '
+          + 'Call again.');
+      }
       if (e.conn !== conn) {
         e.conn = conn;
         e.sessions = new Map();
@@ -170,34 +215,53 @@ export class BrowserPool {
   closeAll(): void {
     for (const e of this.entries.values()) e.conn?.close();
     this.entries.clear();
+    this.opening.clear();   // a socket still opening is closed when it opens (link)
     if (this.sweeper) clearInterval(this.sweeper);
     this.sweeper = undefined;
   }
 
   // ── internals ──────────────────────────────────────────────────────────────
 
-  private key(client: Platinum, browserId: string): string {
-    const caller = createHash('sha256').update(`${client.apiUrl}\n${client.token}`).digest('hex').slice(0, 32);
-    return `${caller}:${browserId}`;
+  private caller(client: Platinum): string {
+    return createHash('sha256').update(`${client.apiUrl}\n${client.token}`).digest('hex').slice(0, 32);
   }
 
-  private entry(client: Platinum, browserId: string): Entry {
-    const key = this.key(client, browserId);
-    let e = this.entries.get(key);
-    if (e) {
+  private newEntry(caller: string, browserId: string): Entry {
+    return { caller, browserId, sessions: new Map(), lastUsed: Date.now() };
+  }
+
+  /** Make `e` the most recently used entry under `key`, pooling it if it is
+   *  new. Room for a new one comes out of its own caller's entries first. */
+  private pool(key: string, e: Entry): void {
+    this.opening.delete(key);
+    if (this.entries.get(key) === e) {
       this.entries.delete(key);       // re-insert: Map order is the LRU order
       this.entries.set(key, e);
-      return e;
+      return;
     }
-    e = { browserId, sessions: new Map(), lastUsed: Date.now() };
+    let own = 0;
+    for (const x of this.entries.values()) if (x.caller === e.caller) own++;
+    for (; own >= this.maxEntriesPerCaller; own--) this.evictOldest((x) => x.caller === e.caller);
+    // The pool is full: room comes out of this caller's own entries, or ones
+    // unused past idleMs (idle sockets, the sweeper's to close anyway); another
+    // caller's recent entry goes only when there is neither.
+    const now = Date.now();
+    while (this.entries.size >= this.maxEntries) {
+      if (!this.evictOldest((x) => x.caller === e.caller || now - x.lastUsed > this.idleMs) && !this.evictOldest(() => true)) break;
+    }
     this.entries.set(key, e);
-    while (this.entries.size > this.maxEntries) {
-      const [oldKey, old] = this.entries.entries().next().value as [string, Entry];
-      old.conn?.close();
-      this.entries.delete(oldKey);
-    }
     this.startSweeper();
-    return e;
+  }
+
+  /** Close the least recently used entry `which` accepts; false when there is none. */
+  private evictOldest(which: (e: Entry) => boolean): boolean {
+    for (const [k, x] of this.entries) {
+      if (!which(x)) continue;
+      x.conn?.close();
+      this.entries.delete(k);
+      return true;
+    }
+    return false;
   }
 
   private touch(e: Entry) { e.lastUsed = Date.now(); }
