@@ -1,8 +1,11 @@
 package metad
 
 import (
+	"encoding/json"
 	"testing"
+	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -79,4 +82,58 @@ func TestReadUnorderedNeedsClientFlag(t *testing.T) {
 			t.Errorf("%s: waits for the session's batch = %v, want %v", c.name, got, !c.expect)
 		}
 	}
+}
+
+// One malformed frame ends only the connection that sent it. A batch whose
+// nested data lengths overflow when summed (1, then MaxInt64) used to panic
+// in the connection reader (wire2.DecodeBatch sliced past the payload), and
+// the reader has no caller to recover it: metad exited, and under
+// Restart=always it crash-looped while the sender kept sending.
+func TestBadBatchFrameClosesOnlyItsConn(t *testing.T) {
+	e := newEnv(t, nil)
+	a := e.dial("v", "A", false, "")
+	b := e.dial("v", "B", false, "")
+	b.ok(create(root, "before"))
+	js := []byte(`{"id":1,"op":"batch","ls":1,"gen":1,"ops":[{"op":"create","p":1,"n":"x","dl":1},{"op":"create","p":1,"n":"y","dl":9223372036854775807}]}`)
+	a.wmu.Lock()
+	err := wire.WriteFrame(a.nc, wire2.FReq, json.RawMessage(js), []byte{0})
+	a.wmu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-a.dead:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sender's connection stayed open")
+	}
+	// metad is up: the other session and a new one work
+	b.ok(create(root, "after"))
+	c := e.dial("v", "C", false, "")
+	c.ok(wire2.Req{Op: wire2.OLookup, Parent: root, Name: "after"})
+}
+
+// Whatever else in the reader panics on a frame (a decoder bug not found
+// yet) also ends only that connection, logged, never the process.
+func TestReaderPanicClosesOnlyItsConn(t *testing.T) {
+	e := newEnv(t, nil)
+	testHookReaderFrame = func(js []byte) {
+		if string(js) == `{"boom":1}` {
+			panic("decoder bug")
+		}
+	}
+	t.Cleanup(func() { testHookReaderFrame = nil })
+	a := e.dial("v", "A", false, "")
+	b := e.dial("v", "B", false, "")
+	a.wmu.Lock()
+	err := wire.WriteFrame(a.nc, wire2.FReq, json.RawMessage(`{"boom":1}`))
+	a.wmu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-a.dead:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sender's connection stayed open")
+	}
+	b.ok(create(root, "after"))
 }

@@ -128,12 +128,15 @@ func EncodeBatch(r *ReqL) []byte {
 	return pl
 }
 
-// DecodeBatch assigns nested ops' Data from the frame payload.
+// DecodeBatch assigns nested ops' Data from the frame payload. The lengths
+// come from the sender: each is checked against what is left of the
+// payload, never summed first (1 then MaxInt64 would wrap the sum negative
+// and pass a check of off+n).
 func DecodeBatch(r *ReqL, payload []byte) bool {
 	off := 0
 	for i := range r.Ops {
 		n := r.Ops[i].DataLen
-		if n < 0 || off+n > len(payload) {
+		if n < 0 || n > len(payload)-off {
 			return false
 		}
 		if n > 0 {

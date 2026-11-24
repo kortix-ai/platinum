@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -331,11 +332,22 @@ func (c *conn) wake() {
 
 func (c *conn) reader() {
 	defer c.close()
+	defer func() {
+		// a frame that makes the decoding below panic ends only this
+		// connection: nothing above the reader recovers, and a panic left
+		// to the runtime exits metad, every volume's sessions with it
+		if p := recover(); p != nil {
+			log.Printf("metad PANIC conn %s vol=%s remote=%s (connection closed): %v\n%s", c.hello.ClientID, c.hello.Volume, c.nc.RemoteAddr(), p, debug.Stack())
+		}
+	}()
 	br := bufio.NewReaderSize(c.nc, 256<<10)
 	for {
 		typ, js, payload, err := wire.ReadFrame(br)
 		if err != nil {
 			return
+		}
+		if h := testHookReaderFrame; h != nil {
+			h(js)
 		}
 		if typ == wire2.FCred {
 			if err := c.refresh(js); err != nil {
@@ -458,6 +470,9 @@ func (c *conn) reader() {
 		}()
 	}
 }
+
+// testHookReaderFrame: tests only (runs on each frame the reader takes).
+var testHookReaderFrame func(js []byte)
 
 const writeTimeout = 60 * time.Second
 

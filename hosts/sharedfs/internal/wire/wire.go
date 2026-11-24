@@ -303,7 +303,7 @@ func DecodeSubmit(js, payload []byte) (Submit, error) {
 	off := 0
 	for i := range s.Ops {
 		n := s.Ops[i].InlineLen
-		if n < 0 || off+n > len(payload) {
+		if n < 0 || n > len(payload)-off { // never off+n: it can wrap
 			return s, fmt.Errorf("wire: inline overrun")
 		}
 		if n > 0 {
@@ -322,7 +322,7 @@ func DecodeEntries(js, payload []byte) (Entries, error) {
 	off := 0
 	for i := range s.Entries {
 		n := s.Entries[i].InlineLen
-		if n < 0 || off+n > len(payload) {
+		if n < 0 || n > len(payload)-off { // never off+n: it can wrap
 			return s, fmt.Errorf("wire: inline overrun")
 		}
 		if n > 0 {
