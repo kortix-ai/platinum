@@ -183,7 +183,7 @@ afterAll(async () => {
   if (!DB_READY) return;
   await spawnsSettled();
   await configure(false);
-  for (const t of ['runner_test_tokens', 'runner_test_settings', 'runner_sticky_leases', 'runner_sticky_disks', 'runner_spawn_failures', 'runner_vms', 'runner_jobs', 'runner_repos', 'runner_installations']) {
+  for (const t of ['runner_test_tokens', 'runner_test_settings', 'runner_sticky_leases', 'runner_sticky_disks', 'runner_spawn_failures', 'runner_vms', 'runner_jobs', 'runner_runs', 'runner_repos', 'runner_installations']) {
     await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [org]);
   }
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
@@ -484,7 +484,7 @@ dbTest('every finished pass records passed_at in region_state, and a failed one 
 // ── sticky disks and the debug hold ────────────────────────────────────────
 
 const leases = () => pg`SELECT * FROM runner_sticky_leases WHERE org_id = ${org} ORDER BY created_at`;
-const sticky = (repo = 'acme/api') => pg`UPDATE runner_repos SET sticky_disk = true, private = true WHERE org_id = ${org} AND full_name = ${repo}`;
+const sticky = (repo = 'acme/api') => pg`UPDATE runner_repos SET sticky_disk = true, private = true, default_branch = 'main' WHERE org_id = ${org} AND full_name = ${repo}`;
 const finish = (id: number, runner: string, conclusion: string) =>
   pg`UPDATE runner_jobs SET status = 'completed', conclusion = ${conclusion}, runner_name = ${runner}, completed_at = now() WHERE org_id = ${org} AND id = ${id}`;
 
@@ -503,6 +503,10 @@ dbTest('a repository with a sticky disk: its VM mounts its own fork, registers a
   // An organization's repository, but registered at the repository: no other repository's job gets this disk.
   expect([...registered.values()]).toEqual([{ name: vm.runner_name, at: 'repos/acme/api' }]);
 
+  // A push to the default branch: only such a job writes the disk (sticky.ts refusal).
+  await pg`INSERT INTO runner_runs (org_id, id, repo, workflow, status, event, head_branch, created_at)
+           VALUES (${org}, 500, 'acme/api', 'ci', 'in_progress', 'push', 'main', now()) ON CONFLICT DO NOTHING`;
+  await pg`UPDATE runner_jobs SET head_branch = 'main' WHERE org_id = ${org} AND id = ${job!}`;
   await setJob(job!, 'in_progress', vm.runner_name);
   await pass();
   await finish(job!, vm.runner_name, 'success');

@@ -367,7 +367,7 @@ const TITLES = {
 const TAB_SUB = {
   performance: null, usage: null, tests: 'Results from the JUnit, TAP and go test reports your jobs write, uploaded after each job.',
   live: 'One fresh VM per job, deleted when the job ends.', labels: 'Every machine a job can ask for in runs-on.',
-  sticky: 'A disk per repository that its jobs find as the last successful job left it.',
+  sticky: 'A disk per repository that its jobs find as the last successful default-branch build left it.',
   repositories: null, billing: null,
 };
 
@@ -1452,7 +1452,7 @@ function ReposPage({ api, ui, canManage, linked }) {
             td('rn-n rn-dim rn-hide-sm', ago(r.last_job_at)),
             td('rn-n rn-hide-sm', h('button', {
               type: 'button', className: 'rn-switch', role: 'switch', 'aria-checked': !!r.sticky_disk, 'aria-label': `Sticky disk for ${r.full_name}`,
-              title: `Jobs of ${r.full_name} find /mnt/sticky as the last successful job left it`,
+              title: `Jobs of ${r.full_name} find /mnt/sticky as the last successful default-branch build left it`,
               disabled: !canManage || busy === r.full_name, onClick: () => patch(r, { sticky_disk: !r.sticky_disk }),
             })),
             td('rn-n rn-hide-md', h('select', {

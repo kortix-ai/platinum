@@ -9,8 +9,10 @@
 // sweep (settleSticky) decides:
 //
 //   promote  the fork becomes the disk's next version when its job succeeded,
-//            the job is of the disk's own repository, the job may write the
-//            cache (trusted), the VM shut the disk down cleanly (the image's
+//            the job is of the disk's own repository, it ran code already on
+//            the repository's default branch (a trusted event on that branch:
+//            every job of the repository, the default branch's included,
+//            starts from this disk), the VM shut the disk down cleanly (the image's
 //            run-job.sh writes CLEAN_STOP at the disk's root once the job's
 //            writes are flushed: a fork without a fresh one is a VM cut off
 //            mid-write), and no job that finished later was promoted
@@ -18,7 +20,9 @@
 //            Copies never merge, so a version is always exactly what one
 //            successful job left.
 //   discard  anything else: a failed or cancelled job, a job of another
-//            repository, an untrusted one, one older than the version.
+//            repository, a pull request or other untrusted event, a job on
+//            another branch or of a repository whose default branch is not
+//            known, one older than the version.
 //
 // The replaced version is discarded too. Every volume a disk owns is one
 // lease's, so the lease row is also how a volume is deleted: state
@@ -70,8 +74,14 @@ export const LEASE_STALE_MS = 15 * 60_000;
 /** Discards tried per org per sweep. */
 const DISCARD_BATCH = 50;
 
-/** Events whose jobs may run code the repository's maintainers did not merge. */
-const UNTRUSTED_EVENTS = new Set(['pull_request', 'pull_request_target', 'pull_request_review', 'pull_request_review_comment']);
+/**
+ * Events whose jobs run code that is already on a ref of the repository
+ * itself: the set apps/runner-cache/src/scope.ts (TRUSTED_WRITE_EVENTS) lets
+ * write a cache scope the default branch reads. Everything else (a pull
+ * request's code, issue_comment, workflow_run, pull_request_target handling
+ * someone else's content) never writes the disk.
+ */
+const TRUSTED_EVENTS = new Set(['push', 'schedule', 'workflow_dispatch', 'merge_group', 'repository_dispatch', 'release']);
 
 export type LeaseState = 'forking' | 'leased' | 'current' | 'discarding' | 'discarded';
 
@@ -210,7 +220,9 @@ export async function dropLease(orgId: string, leaseId: string, reason: string):
 }
 
 type JobFacts = {
-  repo: string; repoId?: number | null; conclusion: string | null; completedAt: Date | null; event: string | null; repoPrivate: boolean | null;
+  repo: string; repoId?: number | null; conclusion: string | null; completedAt: Date | null; event: string | null;
+  /** The branch the job ran on (runner_jobs, else its run), and the repository's default branch (runner_repos). */
+  headBranch: string | null; defaultBranch: string | null;
 };
 
 /** Whether the job is of the lease's repository: by GitHub's id when both know it, else by name. Pure. */
@@ -222,11 +234,15 @@ export function refusal(lease: { repo: string; repoId?: number | null }, job: Jo
   if (!job) return 'no job ran on the VM';
   if (job.conclusion !== 'success') return `the job ended ${job.conclusion ?? 'without a conclusion'}`;
   if (!sameRepository(lease, job)) return `the VM ran a job of ${job.repo}, not ${lease.repo}`;
-  // A pull request may run a fork's code: on a public repository it never
-  // writes the cache the default branch builds from. A private repository's
-  // forks cannot run its workflows by default.
-  if (job.repoPrivate !== true && job.event && UNTRUSTED_EVENTS.has(job.event)) return `a ${job.event} job of a public repository`;
-  if (job.repoPrivate !== true && !job.event) return 'the job\'s event is unknown and the repository is public';
+  // The disk is what the default branch's next build starts from: only code
+  // already on the default branch writes it. A pull request (a fork's on a
+  // public repository, anyone with push access's on a private one) or a push
+  // to any other branch would otherwise plant the Docker data root and build
+  // cache the default branch then builds and ships from.
+  if (!job.event) return 'the job\'s event is unknown';
+  if (!TRUSTED_EVENTS.has(job.event)) return `a job of event ${job.event} may not write the disk`;
+  if (!job.defaultBranch) return 'the repository\'s default branch is not known';
+  if (job.headBranch !== job.defaultBranch) return `a job on ${job.headBranch ?? 'an unknown branch'}, not the default branch ${job.defaultBranch}`;
   return null;
 }
 
@@ -296,7 +312,9 @@ export async function settleSticky(orgId: string, vols: StickyVolumes, at = Date
       const [j] = await db.select({
         repo: runnerJobs.repo, repoId: sql<number | null>`COALESCE(${runnerJobs.repoId}, ${runnerRepos.repoId})`.mapWith(Number),
         conclusion: runnerJobs.conclusion, completedAt: runnerJobs.completedAt,
-        event: runnerRuns.event, repoPrivate: runnerRepos.private,
+        event: runnerRuns.event,
+        headBranch: sql<string | null>`COALESCE(${runnerJobs.headBranch}, ${runnerRuns.headBranch})`,
+        defaultBranch: runnerRepos.defaultBranch,
       }).from(runnerJobs)
         .leftJoin(runnerRuns, and(eq(runnerRuns.orgId, runnerJobs.orgId), eq(runnerRuns.id, runnerJobs.runId)))
         .leftJoin(runnerRepos, and(eq(runnerRepos.orgId, runnerJobs.orgId), sameRepo(runnerJobs)))
