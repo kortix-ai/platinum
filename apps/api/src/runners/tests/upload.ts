@@ -25,20 +25,38 @@ import type { Context } from 'hono';
 import { sql } from '../../db/client';
 import { runnersOn } from '../../config';
 import { readBoundedBody } from '../../api/stripeWebhook';
+import { clientIp, rateCheck, rateIpKey, rateRefund } from '../../rateLimit';
 import { ingest } from './ingest';
 import { detectFormat, FORMATS, parseReport, ParseError, type Format } from './parse';
 import { testSettings, testsConfig } from './settings';
-import { verifyUploadToken, type UploadGrant } from './token';
+import { UPLOADS_PER_TOKEN_MAX, verifyUploadToken, type UploadGrant } from './token';
 
 const str = (v: string | null | undefined, max = 200) => (v ? v.slice(0, max) : null);
 const int = (v: string | null | undefined) => (v && /^\d{1,15}$/.test(v) ? Number(v) : null);
+
+/**
+ * Refused tokens per client address (unknown, expired or capped): the route
+ * is public, and each attempt is a database statement. Charged before the
+ * token is checked and given back when it is accepted, so the runner VMs
+ * behind one host's address never use it up with their own uploads.
+ */
+export const REFUSED_PER_S = 1;
+export const REFUSED_BURST = 30;
 
 export async function testsUploadHandler(c: Context): Promise<Response> {
   const fail = (status: number, error: string, code: string) => c.json({ error, code }, status as any);
   if (!runnersOn()) return fail(404, 'no such route', 'not_found');
   const bearer = /^Bearer\s+(\S+)$/i.exec(c.req.header('authorization') ?? '')?.[1];
+  const ipKey = `tests-upload:ip:${rateIpKey(clientIp(c.req.raw.headers)) || 'noip'}`;
+  const limit = rateCheck(ipKey, REFUSED_PER_S, REFUSED_BURST);
+  if (!limit.ok) {
+    c.header('retry-after', String(limit.retryAfterS));
+    return fail(429, 'too many refused upload tokens from this address', 'rate_limited');
+  }
   const grant = await verifyUploadToken(bearer);
+  if (grant === 'capped') return fail(429, `this runner's upload token has made its ${UPLOADS_PER_TOKEN_MAX} uploads`, 'upload_limit');
   if (!grant) return fail(401, 'invalid or expired upload token', 'unauthorized');
+  rateRefund(ipKey, REFUSED_BURST);
   // The org comes from the verified token, never from the request.
   if (!(await testSettings(grant.orgId)).collect) return fail(403, 'test report collection is off for this org', 'collection_off');
 
