@@ -165,6 +165,22 @@ test('capture: does nothing without the marker, or with a malformed one; host-on
   assert.deepEqual(runCapture({ cookie: 'pt_ref_hit=abcd2345', host: 'localhost' }).writes, ['pt_ref_hit=; Max-Age=0; Path=/']);
 });
 
+test('capture: two pt_ref_hit values that disagree are nobody\'s landing (a preview tossed one in with a narrower Path)', () => {
+  // pt_ref_hit is Domain=.platinum.dev, so a *.sbx.platinum.dev preview can add
+  // its own beside ours; the first in document.cookie used to be kept as the
+  // first touch and sent as the sign-up's `ref`.
+  for (const cookie of ['pt_ref_hit=attacker1; pt_ref_hit=abcd2345', 'pt_ref_hit=abcd2345; a=1; pt_ref_hit=<x>']) {
+    const r = runCapture({ cookie });
+    assert.equal(r.code, null, cookie);
+    assert.equal(r.posts.length, 0, cookie);
+    assert.equal(r.stored, null, cookie);
+  }
+  // Copies that agree are that code.
+  const same = runCapture({ cookie: 'pt_ref_hit=abcd2345; pt_ref_hit=abcd2345' });
+  assert.equal(same.code, 'abcd2345');
+  assert.equal(JSON.parse(same.stored!).code, 'abcd2345');
+});
+
 test('storedRefCode: the stored code while it is inside 90 days, else nothing', () => {
   const now = 1_800_000_000_000;
   const s = (v: unknown) => ({ getItem: () => (v === null ? null : JSON.stringify(v)) });

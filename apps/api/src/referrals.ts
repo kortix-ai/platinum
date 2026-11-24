@@ -78,18 +78,33 @@ export function normalizeReferralCode(raw: unknown): string | null {
   return CODE_RE.test(s) ? s : null;
 }
 
-/** pt_ref out of a Cookie header, normalized; null when absent or malformed. */
+/**
+ * pt_ref out of a Cookie header, normalized; null when absent, malformed, or
+ * when the header carries pt_ref more than once with different values.
+ *
+ * Why the last: pt_ref is Domain=.platinum.dev, and so is every sandbox preview
+ * (*.sbx.platinum.dev), whose page is tenant code. A preview can set its own
+ * `pt_ref=<its code>; Domain=platinum.dev; Path=/api/auth` (document.cookie can
+ * add one beside the HttpOnly original, it just cannot replace it), the browser
+ * sends the narrower Path first, and the first copy used to win: the tenant was
+ * paid the referral of whoever really brought the user. Two copies that
+ * disagree name nobody, and the sign-up falls back to the body's `ref` (the
+ * dashboard's localStorage, which no other host can write).
+ */
 export function refFromCookieHeader(cookie: string | null | undefined): string | null {
   if (!cookie) return null;
+  let found: string | null | undefined;
   for (const part of cookie.split(';')) {
     const eq = part.indexOf('=');
     if (eq < 0) continue;
     if (part.slice(0, eq).trim() !== REF_COOKIE) continue;
     let v = part.slice(eq + 1).trim();
     try { v = decodeURIComponent(v); } catch { /* keep the raw value; it fails the shape check */ }
-    return normalizeReferralCode(v);
+    const code = normalizeReferralCode(v);
+    if (found === undefined) found = code;
+    else if (found !== code) return null;
   }
-  return null;
+  return found ?? null;
 }
 
 /** Two addresses are one mailbox when Gmail would deliver both to the same inbox (credits.ts mailboxHash). */

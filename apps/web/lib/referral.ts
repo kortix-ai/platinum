@@ -100,9 +100,13 @@ export interface CaptureEnv {
  */
 export function captureReferralLanding(env: CaptureEnv): string | null {
   try {
-    const m = new RegExp(`(?:^|;\\s*)${REF_HIT_COOKIE}=([a-z0-9]{6,16})(?:;|$)`).exec(env.document.cookie);
-    if (!m) return null;
-    const code = m[1];
+    // Every pt_ref_hit the page can see. It is Domain=.platinum.dev, so a
+    // sandbox preview (*.sbx.platinum.dev, tenant code) can add its own beside
+    // ours with a narrower Path, and the first copy used to be the one kept and
+    // sent as the sign-up's `ref`. Copies that disagree are nobody's landing.
+    const values = [...env.document.cookie.matchAll(new RegExp(`(?:^|;)\\s*${REF_HIT_COOKIE}=([^;]*)`, 'g'))].map((m) => m[1].trim());
+    if (!values.length || values.some((v) => v !== values[0]) || !/^[a-z0-9]{6,16}$/.test(values[0])) return null;
+    const code = values[0];
     const now = (env.now ?? Date.now)();
     const domain = refCookieDomain(env.location.hostname);
     env.document.cookie = `${REF_HIT_COOKIE}=; Max-Age=0; Path=/${domain ? `; Domain=${domain}` : ''}`;
