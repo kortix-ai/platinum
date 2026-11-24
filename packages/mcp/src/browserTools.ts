@@ -17,6 +17,13 @@
 // at MAX_TEXT_BYTES; screenshots are JPEG under a byte cap (one CDP message
 // through the preview proxy tops out near 16 MiB, and a model needs far less);
 // evaluate results are size-capped inside the page before they cross the wire.
+// So are page titles, URLs and element labels (PAGE_TITLE_MAX_CHARS,
+// PAGE_URL_MAX_CHARS, ELEMENT_LABEL_MAX_CHARS), and each is cut again before it
+// reaches a result (clip), because a page can replace the built-ins those
+// scripts call. One value crosses whole: a string that a statement list ends
+// in, run in REPL mode (the fallback for a page that refuses eval, or for
+// top-level await). CDP hands a primitive over by value and the value cannot
+// be wrapped without parsing the code, so it is cut only here.
 
 import { randomUUID } from 'node:crypto';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -48,6 +55,25 @@ export const SCREENSHOT_MAX_BYTES = 1_000_000;
 export const FULL_PAGE_MAX_HEIGHT = 8_000;
 /** Characters of a JSON-serialised evaluate result returned at most. */
 export const EVALUATE_MAX_CHARS = 20_000;
+/** Characters of a page title returned at most: Chromium's own tab-title cap
+ *  (content::kMaxTitleChars), so every tool reports the same title. */
+export const PAGE_TITLE_MAX_CHARS = 4_096;
+/** Characters of a page URL returned at most: as long as the longest URL browser_navigate accepts. */
+export const PAGE_URL_MAX_CHARS = 8_192;
+/** Characters of an element label (tag#id.class) returned at most. */
+export const ELEMENT_LABEL_MAX_CHARS = 200;
+
+/** A page-controlled value as a string of at most `max` characters, never cut
+ *  inside a surrogate pair; a cut one ends in "…". The page scripts cut one
+ *  character past `max`, so a string they cut is marked here. */
+function clip(v: unknown, max: number): string {
+  const s = typeof v === 'string' ? v : v === null || v === undefined ? '' : String(v);
+  if (s.length <= max) return s;
+  let end = max - 1;
+  const c = s.charCodeAt(end - 1);
+  if (c >= 0xd800 && c <= 0xdbff) end--;
+  return `${s.slice(0, end)}…`;
+}
 
 export const BROWSERS_OFF =
   'Browsers are not enabled on this Platinum server: every /v1/browsers call answers 404 until the operator '
@@ -192,7 +218,7 @@ function exceptionText(d: any): string {
 async function where(conn: CdpConnection, page: Page): Promise<{ url: string; title: string }> {
   try {
     const { targetInfo: t } = await conn.send<{ targetInfo: TargetInfo }>('Target.getTargetInfo', { targetId: page.targetId }, { timeoutMs: 5_000 });
-    return { url: t.url, title: t.title === t.url ? '' : t.title };
+    return { url: clip(t.url, PAGE_URL_MAX_CHARS), title: t.title === t.url ? '' : clip(t.title, PAGE_TITLE_MAX_CHARS) };
   } catch (e) {
     if (e instanceof CdpClosedError) throw e;
     return { url: '', title: '' };
@@ -309,7 +335,7 @@ const FIND_SCRIPT = `(sel) => {
   if (!el) return { found: false };
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   const r = el.getBoundingClientRect();
-  const label = (n) => n ? n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') + (typeof n.className === 'string' && n.className.trim() ? '.' + n.className.trim().split(/\\s+/).slice(0, 2).join('.') : '') : null;
+  const label = (n) => n ? (n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') + (typeof n.className === 'string' && n.className.trim() ? '.' + n.className.trim().split(/\\s+/).slice(0, 2).join('.') : '')).slice(0, ${ELEMENT_LABEL_MAX_CHARS + 1}) : null;
   const desc = { tag: label(el), text: String(el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 80) };
   if (r.width === 0 || r.height === 0) return { found: true, visible: false, ...desc };
   const x = r.left + r.width / 2, y = r.top + r.height / 2;
@@ -421,21 +447,40 @@ const READ_SCRIPT = `(mode, sel, off, lim) => {
   }
   let end = Math.min(s.length, off + lim);
   if (end < s.length && end > off) { const c = s.charCodeAt(end - 1); if (c >= 0xd800 && c <= 0xdbff) end--; }
-  return { url: location.href, title: document.title, total: s.length, slice: off < s.length ? s.slice(off, end) : '' };
+  return { url: String(location.href).slice(0, ${PAGE_URL_MAX_CHARS + 1}), title: String(document.title).slice(0, ${PAGE_TITLE_MAX_CHARS + 1}),
+    total: s.length, slice: off < s.length ? s.slice(off, end) : '' };
 }`;
 
-const EVAL_WRAPPER = (src: string, cap: number) => `(async () => {
-  let v = (0, eval)(${JSON.stringify(src)});
-  if (v && typeof v.then === 'function') v = await v;
+/** In the page: a value as { type, total, json (cut at `cap`), note }, DOM nodes shown as <tag>. */
+const SERIALIZE = (cap: number) => `(v) => {
   const type = v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v;
   let s, note = null;
   try {
     s = JSON.stringify(v, (k, x) => typeof x === 'bigint' ? x.toString()
       : (typeof Node !== 'undefined' && x instanceof Node) ? '<' + (x.nodeName || 'node').toLowerCase() + '>' : x);
-  } catch (e) { note = 'not JSON-serialisable (' + e.message + '); shown with String()'; }
+  } catch (e) { note = 'not JSON-serialisable (' + String(e && e.message).slice(0, 500) + '); shown with String()'; }
   if (s === undefined) s = String(v);
   return { type, total: s.length, json: s.slice(0, ${cap}), note };
+}`;
+
+const EVAL_WRAPPER = (src: string, cap: number) => `(async () => {
+  let v = (0, eval)(${JSON.stringify(src)});
+  if (v && typeof v.then === 'function') v = await v;
+  return (${SERIALIZE(cap)})(v);
 })()`;
+
+/** `src` run as one expression, without eval (the debugger compiles it, so a
+ *  page's CSP does not apply) and with await allowed; its value serialised in the page. */
+const EXPRESSION_WRAPPER = (src: string, cap: number) => `(async () => {
+  const v = await (async () => (
+${src}
+))();
+  return (${SERIALIZE(cap)})(v);
+})()`;
+/** Compiles exactly when EXPRESSION_WRAPPER(src) does, and runs nothing. */
+const EXPRESSION_PROBE = (src: string) => `void (async () => (
+${src}
+))`;
 
 // ── registration ────────────────────────────────────────────────────────────
 
@@ -721,18 +766,19 @@ export function registerBrowserTools(
           `(${READ_SCRIPT})(${JSON.stringify(mode)}, ${JSON.stringify(selector ?? null)}, ${offset}, ${limit})`, 30_000),
       }));
       if (r?.missing) return fail(new PageError(`No element matches ${JSON.stringify(selector)}.`), browser_id);
+      const url = clip(r.url, PAGE_URL_MAX_CHARS), title = clip(r.title, PAGE_TITLE_MAX_CHARS);
       const capped = capBytes(String(r.slice ?? ''), MAX_TEXT_BYTES);
       const end = offset + capped.text.length;
       const more = end < r.total;
       const next = more ? end : null;
-      const head = [...notes.map((n) => `[${n}]`), `url: ${r.url}`, `title: ${r.title || '(none)'}`];
+      const head = [...notes.map((n) => `[${n}]`), `url: ${url}`, `title: ${title || '(none)'}`];
       if (offset > r.total) head.push(`[offset ${offset} is past the end (${r.total} characters)]`);
       else if (offset > 0 || more) head.push(`[characters ${offset}–${end} of ${r.total}${more ? `; re-call with offset=${next} for more` : ''}]`);
       if (!r.total) head.push(mode === 'links' ? '[no visible links]' : '[the page has no visible text]');
       return {
         content: [text([...head, '', capped.text].join('\n'))],
         structuredContent: {
-          browser_id, tab_id: page.targetId, url: r.url, title: r.title, mode, content: capped.text, offset,
+          browser_id, tab_id: page.targetId, url, title, mode, content: capped.text, offset,
           total_chars: r.total, truncated: more, next_offset: next,
         },
       };
@@ -841,13 +887,13 @@ export function registerBrowserTools(
         try {
           if (selector) {
             const el = await findElement(conn, page, selector, timeout_ms);
-            element = `${el.tag}${el.text ? ` "${el.text}"` : ''}`;
+            element = `${clip(el.tag, ELEMENT_LABEL_MAX_CHARS)}${el.text ? ` "${clip(el.text, 80)}"` : ''}`;
             if (!el.visible) {
               await evalIn(conn, page, `document.querySelector(${JSON.stringify(selector)}).click()`);
               notes.push('the element has no box on screen; clicked it with element.click()');
               px = py = null;
             } else {
-              if (!el.hit && el.covered_by) notes.push(`${el.covered_by} covers the element's center; the click landed on it`);
+              if (!el.hit && el.covered_by) notes.push(`${clip(el.covered_by, ELEMENT_LABEL_MAX_CHARS)} covers the element's center; the click landed on it`);
               px = el.x; py = el.y;
               await mouseClick(conn, page, el.x, el.y, button, click_count);
             }
@@ -909,8 +955,12 @@ export function registerBrowserTools(
           const el = document.activeElement;
           if (!el || el === document.body) return { focused: null, value: null };
           const v = typeof el.value === 'string' ? el.value : el.isContentEditable ? el.innerText : null;
-          return { focused: el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (el.name ? '[name=' + el.name + ']' : ''), value: v === null ? null : String(v).slice(0, 500) };
-        })()`);
+          return { focused: (el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (el.name ? '[name=' + el.name + ']' : '')).slice(0, ${ELEMENT_LABEL_MAX_CHARS + 1}),
+            value: v === null ? null : String(v).slice(0, 500) };
+        })()`).then((st) => ({
+          focused: st.focused === null ? null : clip(st.focused, ELEMENT_LABEL_MAX_CHARS),
+          value: st.value === null ? null : clip(st.value, 500),
+        }));
         if (!state.focused && input.length) notes.push('nothing editable has focus, so the text went nowhere; pass a selector');
         let a = { navigated: false, loaded: true, new_tabs: [] as string[] };
         if (press_enter) {
@@ -983,24 +1033,55 @@ export function registerBrowserTools(
         if (!first.exceptionDetails) return { page, v: first.result?.value };
         const why = exceptionText(first.exceptionDetails);
         // eval refused (a page CSP without 'unsafe-eval') or code eval cannot
-        // parse (top-level await): run it as a console line instead.
+        // parse (top-level await): run it without eval instead, and still cut
+        // its value in the page.
         if (!/EvalError|unsafe-eval|await is only valid|SyntaxError/i.test(why)) {
           throw new PageError(`The expression threw: ${why}`);
         }
-        const second = await conn.send<{ result?: { value?: any; type?: string; description?: string }; exceptionDetails?: any }>('Runtime.evaluate', {
-          expression, returnByValue: true, awaitPromise: true, userGesture: true, replMode: true,
-        }, { sessionId: page.sessionId, timeoutMs: timeout_ms });
-        if (second.exceptionDetails) throw new PageError(`The expression threw: ${exceptionText(second.exceptionDetails)}`);
-        const val = second.result?.value;
-        let s: string;
-        try { s = val === undefined ? (second.result?.description ?? 'undefined') : JSON.stringify(val); } catch { s = String(val); }
-        const type = val === null ? 'null' : Array.isArray(val) ? 'array' : second.result?.type ?? typeof val;
-        return { page, v: { type, total: s.length, json: s.slice(0, EVALUATE_MAX_CHARS), note: null } };
+        type Evaluated = { result?: { value?: any; type?: string; description?: string; objectId?: string }; exceptionDetails?: any };
+        const sid = { sessionId: page.sessionId, timeoutMs: timeout_ms };
+        // One expression: wrapped like the first try, minus eval. The probe
+        // only compiles it, so code that is not an expression never runs twice.
+        const src = expression.replace(/[\s;]+$/, '');
+        const probe = await conn.send<Evaluated>('Runtime.evaluate', { expression: EXPRESSION_PROBE(src), returnByValue: true }, sid);
+        if (!probe.exceptionDetails) {
+          const one = await conn.send<Evaluated>('Runtime.evaluate', {
+            expression: EXPRESSION_WRAPPER(src, EVALUATE_MAX_CHARS), returnByValue: true, awaitPromise: true, userGesture: true,
+          }, sid);
+          if (one.exceptionDetails) throw new PageError(`The expression threw: ${exceptionText(one.exceptionDetails)}`);
+          return { page, v: one.result?.value };
+        }
+        // Statements: as a console line (REPL mode). An object result stays in
+        // the page (returnByValue false) and is serialised and cut there; a
+        // primitive comes back by value and is cut here.
+        const objectGroup = 'pt-mcp-evaluate';
+        try {
+          const second = await conn.send<Evaluated>('Runtime.evaluate', {
+            expression, returnByValue: false, awaitPromise: true, userGesture: true, replMode: true, objectGroup,
+          }, sid);
+          if (second.exceptionDetails) throw new PageError(`The expression threw: ${exceptionText(second.exceptionDetails)}`);
+          const res = second.result;
+          if (res?.objectId) {
+            const cut = await conn.send<Evaluated>('Runtime.callFunctionOn', {
+              functionDeclaration: `function () { 'use strict'; return (${SERIALIZE(EVALUATE_MAX_CHARS)})(this); }`,
+              objectId: res.objectId, returnByValue: true,
+            }, sid);
+            if (cut.exceptionDetails) throw new PageError(`The expression's value could not be read: ${exceptionText(cut.exceptionDetails)}`);
+            return { page, v: cut.result?.value };
+          }
+          const val = res?.value;
+          let s: string;
+          try { s = val === undefined ? (res?.description ?? 'undefined') : JSON.stringify(val); } catch { s = String(val); }
+          const type = val === null ? 'null' : res?.type ?? typeof val;
+          return { page, v: { type, total: s.length, json: s.slice(0, EVALUATE_MAX_CHARS), note: null } };
+        } finally {
+          await conn.send('Runtime.releaseObjectGroup', { objectGroup }, { sessionId: page.sessionId }).catch(() => {});
+        }
       });
       const v = r.v ?? { type: 'undefined', total: 9, json: 'undefined', note: null };
       const shown = capBytes(String(v.json), MAX_TEXT_BYTES).text;
       const truncated = v.total > shown.length;
-      if (v.note) notes.push(v.note);
+      if (v.note) notes.push(clip(v.note, 600));
       if (truncated) notes.push(`result cut at ${shown.length} of ${v.total} characters; return a smaller slice of it`);
       return out(notes, [`(${v.type}) ${shown}`],
         { browser_id, tab_id: r.page.targetId, type: v.type, result: shown, total_chars: v.total, truncated });
@@ -1088,7 +1169,7 @@ export function registerBrowserTools(
     try {
       const r = await drive(browser_id, notes, true, async (link, page) => {
         const tabs = (await pageTargets(link)).slice(0, 100).map((t) => ({
-          tab_id: t.targetId, url: t.url, title: t.title, current: t.targetId === page.targetId,
+          tab_id: t.targetId, url: clip(t.url, PAGE_URL_MAX_CHARS), title: clip(t.title, PAGE_TITLE_MAX_CHARS), current: t.targetId === page.targetId,
         }));
         return { tabs, current: page.targetId };
       });

@@ -295,3 +295,183 @@ describe('BrowserPool across callers', () => {
     } finally { pool.closeAll(); slow.stop(); fast.stop(); }
   });
 });
+
+// Page-controlled strings were returned whole: browser_read_page's title and
+// url (document.title / location.href, any size), element labels (id and class
+// names), and browser_evaluate's fallback for pages that refuse eval or code
+// with top-level await (Runtime.evaluate returnByValue on the raw value). Each
+// crossed the CDP socket into the control plane at full size, and the title
+// went on into the tool result twice (text and structured).
+describe('page-controlled sizes', () => {
+  const BIG_TITLE = 'T'.repeat(5_000_000);
+  const BIG_URL = `https://example.com/${'u'.repeat(3_000_000)}`;
+  const BIG_ID = 'i'.repeat(1_000_000);
+  type Mode = 'page' | 'raw';
+  // A fake browser behind a CDP socket. In 'page' mode it RUNS the scripts the
+  // tools send against a stub page (document, location) whose strings are huge,
+  // as Chromium would; in 'raw' mode it answers the huge strings whatever the
+  // script asked for (a page that replaced String.prototype.slice). Every reply
+  // is measured: that is what crosses into the control plane.
+  function fakeBrowser(opts: { refuseEval?: boolean; mode?: Mode } = {}) {
+    const replies: Array<{ method: string; bytes: number }> = [];
+    const held = new Map<string, unknown>();
+    const el = {
+      tagName: 'BUTTON', id: BIG_ID, className: `${'c'.repeat(500_000)} b`, name: 'n'.repeat(500_000), innerText: 'Go', value: undefined,
+      scrollIntoView() {}, focus() {}, getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }),
+      contains: () => true,
+    };
+    const stubs = {
+      document: {
+        title: BIG_TITLE, body: { innerText: 'hello' }, documentElement: { outerHTML: '<html></html>' },
+        querySelector: () => el, elementFromPoint: () => el, get activeElement() { return el; },
+      },
+      location: { href: BIG_URL },
+    };
+    const inPage = async (src: string) => {
+      const g = globalThis as Record<string, unknown>;
+      const saved = { document: g.document, location: g.location };
+      Object.assign(g, stubs);
+      try { return await (0, eval)(src); } finally { Object.assign(g, saved); }
+    };
+    const thrown = (e: unknown) => ({ exceptionDetails: { text: 'Uncaught', exception: { description: String((e as Error)?.stack ?? e) } } });
+    const answer = async (method: string, p: any): Promise<unknown> => {
+      switch (method) {
+        case 'Target.getTargets': return { targetInfos: [{ targetId: 'T1', type: 'page', url: BIG_URL, title: BIG_TITLE }] };
+        case 'Target.getTargetInfo': return { targetInfo: { targetId: 'T1', type: 'page', url: BIG_URL, title: BIG_TITLE } };
+        case 'Target.attachToTarget': return { sessionId: 'S1' };
+        case 'Runtime.evaluate': {
+          const x = String(p.expression);
+          if (opts.refuseEval && x.includes('(0, eval)(')) {
+            return thrown('EvalError: Refused to evaluate a string as JavaScript because \'unsafe-eval\' is not an allowed source of script');
+          }
+          if (opts.mode === 'raw' && x.includes('location.href')) return { result: { type: 'object', value: { url: BIG_URL, title: BIG_TITLE, total: 5, slice: 'hello' } } };
+          let v: unknown;
+          try { v = await inPage(x); } catch (e) { return thrown(e); }
+          if (!p.returnByValue && v !== null && (typeof v === 'object' || typeof v === 'function')) {
+            const objectId = `obj${held.size + 1}`;
+            held.set(objectId, v);
+            return { result: { type: typeof v, objectId } };
+          }
+          return { result: v === undefined ? { type: 'undefined' } : { type: v === null ? 'object' : typeof v, value: v } };
+        }
+        case 'Runtime.callFunctionOn': {
+          try { return { result: { value: await (0, eval)(`(${p.functionDeclaration})`).call(held.get(p.objectId)) } }; } catch (e) { return thrown(e); }
+        }
+        default: return {};
+      }
+    };
+    const s = Bun.serve({
+      port: 0, hostname: '127.0.0.1',
+      fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response('no', { status: 400 }); },
+      websocket: {
+        maxPayloadLength: 64 * 1024 * 1024,
+        async message(ws, m) {
+          const { id, method, params } = JSON.parse(String(m));
+          const out = JSON.stringify({ id, result: await answer(method, params) });
+          replies.push({ method, bytes: out.length });
+          ws.send(out);
+        },
+      },
+    });
+    return {
+      url: `ws://127.0.0.1:${s.port}/devtools/browser?t=SECRET-cdp-token-123`,
+      replies,
+      /** The largest reply to `method` since the last reset. */
+      largest: (method: string) => Math.max(0, ...replies.filter((r) => r.method === method).map((r) => r.bytes)),
+      reset: () => { replies.length = 0; },
+      stop: () => s.stop(true),
+    };
+  }
+  async function tools(fake: ReturnType<typeof fakeBrowser>) {
+    const pool = new BrowserPool({ connectTimeoutMs: 2_000 });
+    const platinum = new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: routeMock([]).fetch, retries: 0 });
+    pool.remember(platinum, 'brw_1', fake.url, new Date(Date.now() + 600_000).toISOString());
+    const c = await connectServer(platinum, { permissions: ALL_PERMISSIONS, browserPool: pool });
+    return {
+      call: async (name: string, args: Record<string, unknown>) => {
+        const r = await callTool(c.client, name, { browser_id: 'brw_1', ...args });
+        expect(JSON.stringify(r)).not.toContain('SECRET-cdp-token');
+        return r as typeof r & { structuredContent: any };
+      },
+      close: async () => { await c.close(); pool.closeAll(); fake.stop(); },
+    };
+  }
+
+  it('browser_read_page cuts the title and url inside the page, and again in the result', async () => {
+    const fake = fakeBrowser();
+    const t = await tools(fake);
+    try {
+      const r = await t.call('browser_read_page', {});
+      expect(r.isError).toBeFalsy();
+      expect(fake.largest('Runtime.evaluate')).toBeLessThan(64_000);      // the CDP reply itself is small
+      expect(r.structuredContent.title.length).toBeLessThanOrEqual(4_096);
+      expect(r.structuredContent.url.length).toBeLessThanOrEqual(8_192);
+      expect(r.structuredContent.title.endsWith('…')).toBe(true);
+      expect(r.structuredContent.content).toBe('hello');
+      expect(r.text.length).toBeLessThan(16_000);
+    } finally { await t.close(); }
+  });
+
+  it('a page that defeats the in-page cut still gets a capped result; browser-side titles and urls are capped too', async () => {
+    const fake = fakeBrowser({ mode: 'raw' });
+    const t = await tools(fake);
+    try {
+      const r = await t.call('browser_read_page', {});
+      expect(r.structuredContent.title.length).toBeLessThanOrEqual(4_096);
+      expect(r.structuredContent.url.length).toBeLessThanOrEqual(8_192);
+      expect(JSON.stringify(r).length).toBeLessThan(64_000);
+      // Target.getTargetInfo / getTargets (browser_wait_for, browser_tab_switch, browser_tab_list, …).
+      const w = await t.call('browser_wait_for', { url_contains: 'example.com', timeout_ms: 100 });
+      expect(JSON.stringify(w).length).toBeLessThan(64_000);
+      const l = await t.call('browser_tab_list', {});
+      expect(JSON.stringify(l).length).toBeLessThan(64_000);
+    } finally { await t.close(); }
+  });
+
+  it('element labels (id, class names) are cut inside the page', async () => {
+    const fake = fakeBrowser();
+    const t = await tools(fake);
+    try {
+      const r = await t.call('browser_click', { selector: '#go', timeout_ms: 200 });
+      expect(r.isError).toBeFalsy();
+      expect(fake.largest('Runtime.evaluate')).toBeLessThan(64_000);
+      expect(r.structuredContent.element.length).toBeLessThanOrEqual(300);
+      const ty = await t.call('browser_type', { selector: '#go', text: 'a', timeout_ms: 200 });
+      expect(fake.largest('Runtime.evaluate')).toBeLessThan(64_000);
+      expect(ty.structuredContent.focused.length).toBeLessThanOrEqual(200);
+    } finally { await t.close(); }
+  });
+
+  it('browser_evaluate on a page that refuses eval: the value is cut inside the page, as on any other page', async () => {
+    const fake = fakeBrowser({ refuseEval: true });
+    const t = await tools(fake);
+    try {
+      // An expression (top-level await or a CSP page): cut in the page.
+      fake.reset();
+      const s = await t.call('browser_evaluate', { expression: '"x".repeat(5000000)' });
+      expect(s.isError).toBeFalsy();
+      expect(fake.largest('Runtime.evaluate')).toBeLessThan(64_000);
+      expect(s.structuredContent).toMatchObject({ type: 'string', total_chars: 5_000_002, truncated: true });
+      expect(s.structuredContent.result.length).toBeLessThanOrEqual(20_000);
+      // Statements ending in an object: it stays in the page and is cut there.
+      fake.reset();
+      const o = await t.call('browser_evaluate', { expression: 'const rows = Array.from({ length: 300000 }, (_, i) => "row" + i); rows' });
+      expect(o.isError).toBeFalsy();
+      expect(Math.max(fake.largest('Runtime.evaluate'), fake.largest('Runtime.callFunctionOn'))).toBeLessThan(64_000);
+      expect(o.structuredContent.type).toBe('array');
+      expect(o.structuredContent.truncated).toBe(true);
+      expect(o.structuredContent.result.length).toBeLessThanOrEqual(20_000);
+      // Statements ending in a string: CDP hands a primitive over whole (no
+      // way to keep it in the page); the result is still cut.
+      const p = await t.call('browser_evaluate', { expression: 'const big = "y".repeat(5000000); big' });
+      expect(p.isError).toBeFalsy();
+      expect(p.structuredContent.result.length).toBeLessThanOrEqual(20_000);
+      expect(p.structuredContent.total_chars).toBe(5_000_002);
+      // A plain throw is reported once, not re-run.
+      const th = await t.call('browser_evaluate', { expression: 'globalThis.__runs = (globalThis.__runs || 0) + 1; throw new Error("boom")' });
+      expect(th.isError).toBe(true);
+      expect((globalThis as Record<string, unknown>).__runs).toBe(1);
+    } finally { await t.close(); delete (globalThis as Record<string, unknown>).__runs; }
+  });
+});
