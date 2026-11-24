@@ -688,6 +688,29 @@ async function deleteObject(ctx: Ctx): Promise<Response> {
 const DELETE_MAX = 1000;
 const DELETES_IN_FLIGHT = 8;
 
+/**
+ * How long one DeleteObjects may wait for the org's write budget, in all. Each
+ * key is a commit and an audit row, as a DeleteObject is, so each draws one
+ * org write (the call's own charge, in serve, covers the first). A key waits
+ * for its token at the org's rate rather than being refused: SDKs do not retry
+ * a per-key error inside a DeleteResult (boto3 hands it back in Errors and the
+ * object stays), so refusing would make `aws s3 rm --recursive` leave files
+ * behind. Only a key still waiting at this deadline answers SlowDown, and it
+ * is never attempted. The answer streams (slowXml) while it waits.
+ */
+let deletePaceDeadlineMs = 300_000;
+export function __setDeletePaceDeadlineForTests(ms: number): void { deletePaceDeadlineMs = ms; }
+
+async function deleteWriteToken(ctx: Ctx, deadline: number): Promise<void> {
+  for (;;) {
+    const d = orgWriteDecision(ctx.auth.orgId, 'DELETE', '/v1/volumes');
+    if (d.ok) return;
+    const step = Math.max(10, Math.ceil(1000 / Math.max(1, d.ratePerS)));
+    if (Date.now() + step > deadline) throw new S3Err(503, 'SlowDown', `too many write requests for this org (${d.ratePerS}/s sustained); retry shortly`);
+    await Bun.sleep(step);
+  }
+}
+
 async function deleteObjects(ctx: Ctx): Promise<Response> {
   const xml = await smallBody(ctx);
   if (!/<Delete[\s>]/.test(xml)) throw new S3Err(400, 'MalformedXML', 'the body is not a <Delete> document');
@@ -699,32 +722,30 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
     keys.push(unesc(k[1]!));
   }
   if (!keys.length || keys.length > DELETE_MAX) throw new S3Err(400, 'MalformedXML', `a DeleteObjects names 1 to ${DELETE_MAX} keys`);
-  const results: Array<{ key: string; err: S3Err | null }> = keys.map((key) => ({ key, err: null }));
-  let next = 0;
-  const worker = async () => {
-    for (let i = next++; i < results.length; i = next++) {
-      try {
-        // Each key is a commit and an audit row, as a DeleteObject is, so each
-        // is one write against the org's budget (the call's own charge, in
-        // serve, covers the first). A key past it is not attempted.
-        objectPath(results[i]!.key);
-        if (i > 0) {
-          const d = orgWriteDecision(ctx.auth.orgId, 'DELETE', '/v1/volumes');
-          if (!d.ok) throw new S3Err(503, 'SlowDown', `too many write requests for this org (${d.ratePerS}/s sustained); retry shortly`);
+  const deadline = Date.now() + deletePaceDeadlineMs;
+  const work = async (): Promise<string> => {
+    const results: Array<{ key: string; err: S3Err | null }> = keys.map((key) => ({ key, err: null }));
+    let next = 0;
+    const worker = async () => {
+      for (let i = next++; i < results.length; i = next++) {
+        try {
+          objectPath(results[i]!.key);
+          if (i > 0) await deleteWriteToken(ctx, deadline);
+          await deleteOne(ctx, results[i]!.key);
+        } catch (e) {
+          results[i]!.err = e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error');
         }
-        await deleteOne(ctx, results[i]!.key);
-      } catch (e) {
-        results[i]!.err = e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error');
       }
+    };
+    await Promise.all(Array.from({ length: Math.min(DELETES_IN_FLIGHT, keys.length) }, worker));
+    let out = `<DeleteResult xmlns="${NS}">`;
+    for (const r of results) {
+      if (r.err) out += `<Error>${el('Key', r.key)}${el('Code', r.err.code)}${el('Message', r.err.message)}</Error>`;
+      else if (!quiet) out += `<Deleted>${el('Key', r.key)}</Deleted>`;
     }
+    return `${out}</DeleteResult>`;
   };
-  await Promise.all(Array.from({ length: Math.min(DELETES_IN_FLIGHT, keys.length) }, worker));
-  let out = `<DeleteResult xmlns="${NS}">`;
-  for (const r of results) {
-    if (r.err) out += `<Error>${el('Key', r.key)}${el('Code', r.err.code)}${el('Message', r.err.message)}</Error>`;
-    else if (!quiet) out += `<Deleted>${el('Key', r.key)}</Deleted>`;
-  }
-  return xmlResponse(xmlDoc(`${out}</DeleteResult>`));
+  return slowXml(ctx, work());
 }
 
 // ── writing a whole file from a stream ──────────────────────────────────────
