@@ -1,6 +1,7 @@
 package client2
 
 import (
+	"bytes"
 	"net"
 	"sync"
 	"testing"
@@ -129,5 +130,85 @@ func TestCredRenewedAfterExpiry(t *testing.T) {
 	}
 	if _, e := c.Mkdir(wire2.RootIno, "after", 0o755); e != 0 {
 		t.Fatal(e)
+	}
+}
+
+// remoteListener: a listener whose connections report a source on another
+// host, so metad treats its own test clients as other hosts' (it lets
+// requests from its own host through without a credential).
+type remoteListener struct{ net.Listener }
+
+type remoteConn struct{ net.Conn }
+
+func (l remoteListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return remoteConn{c}, nil
+}
+
+func (c remoteConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP("10.1.2.3"), Port: 40000}
+}
+
+// Chunk requests carry the session's credential (wire2.AccessHeader): with
+// "chunkcred" in metad's -allow, a client writes and another reads a
+// chunked file, and metad counts every chunk request credentialed. A client
+// that sent none got 401 on every chunk.
+func TestChunkRequestsCarryCredential(t *testing.T) {
+	cfg := metad.DefaultConfig()
+	cfg.Prefix, cfg.Chunks, cfg.Fsync = "sfstest", t.TempDir(), false
+	cfg.AccessSecret = credTestSecret
+	cfg.Allow = "cred,chunkcred," + metad.DefaultAllow
+	s, err := metad.New(cfg, metad.NewMemKV())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ol, _ := net.Listen("tcp", "127.0.0.1:0")
+	hl, _ := net.Listen("tcp", "127.0.0.1:0")
+	s.Serve(ol, remoteListener{hl})
+	t.Cleanup(s.Close)
+	keys := access.NewKeyring(credTestSecret)
+	now := time.Now()
+	src := &credSource{tok: keys.Sign(access.Claims{Host: "h1", Vol: "va", Mode: access.RW, Iat: now.Unix(), Exp: now.Add(time.Hour).Unix(), Nonce: "n1", Org: "orgA"})}
+	open := func(id string) *Client {
+		c, err := New(Config{Metad: ol.Addr().String(), HTTP: hl.Addr().String(), Vol: "va", Cache: t.TempDir(), ID: id, Mountpoint: "/x", Cred: src.get})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		return c
+	}
+	w := open("h1/va")
+	data := make([]byte, 3*wire2.ChunkSize+123)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	ino, e := w.LibCreateFile(wire2.RootIno, "big", data)
+	if e != 0 {
+		t.Fatalf("write: %v", e)
+	}
+	if e := w.LibFsync(ino); e != 0 {
+		t.Fatalf("fsync: %v", e)
+	}
+	r := open("h1/va/b")
+	f, e := r.OpenName(wire2.RootIno, "big", false)
+	if e != 0 {
+		t.Fatalf("open: %v", e)
+	}
+	got, _, e := f.ReadAll()
+	f.Close()
+	if e != 0 || !bytes.Equal(got, data) {
+		t.Fatalf("read back: %v, %d of %d bytes equal", e, len(got), len(data))
+	}
+	if n := accessStat(s, "chunk_refused"); n != 0 {
+		t.Fatalf("chunk_refused=%d", n)
+	}
+	if n := accessStat(s, "chunk_credentialed"); n < 4 {
+		t.Fatalf("chunk_credentialed=%d, want the PUTs and GETs of 4 chunks", n)
 	}
 }

@@ -116,8 +116,13 @@ type Server struct {
 	orgs  *orgStores // a chunk store per org, s.chunks the base one (orgstore.go)
 	drops dropRuns   // drops this metad is running (drop.go)
 
-	keys        *access.Keyring // nil: no credential checked (access.go)
-	requireCred bool            // -allow has "cred": a hello must carry one
+	keys             *access.Keyring // nil: no credential checked (access.go)
+	requireCred      bool            // -allow has "cred": a hello must carry one
+	requireChunkCred bool            // -allow has "chunkcred": a chunk request must carry one (access.go chunkAccess)
+
+	peerMu  sync.Mutex // peerTok, peerAt: this metad's credential on its peer (peerCred)
+	peerTok string
+	peerAt  time.Time
 }
 
 func New(cfg Config, kv KV) (*Server, error) {
@@ -132,9 +137,12 @@ func New(cfg Config, kv KV) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, kv: kv, chunks: cs, vols: map[string]*Volume{}, quit: make(chan struct{}), trashCid: newTrashCid(),
-		keys: access.NewKeyring(cfg.AccessSecret), requireCred: AllowRequiresCred(cfg.Allow)}
-	if s.requireCred && s.keys == nil {
-		return nil, errors.New(`-allow "cred" needs the control plane's shared secret (SFS_FILES_TOKEN)`)
+		keys: access.NewKeyring(cfg.AccessSecret), requireCred: AllowRequiresCred(cfg.Allow), requireChunkCred: AllowRequiresChunkCred(cfg.Allow)}
+	if (s.requireCred || s.requireChunkCred) && s.keys == nil {
+		return nil, errors.New(`-allow "cred" or "chunkcred" needs the control plane's shared secret (SFS_FILES_TOKEN)`)
+	}
+	if s.keys != nil {
+		cs.auth = s.peerCred // replica requests to the peer carry it (access.go)
 	}
 	s.trash.s, s.trash.kick = s, make(chan struct{}, 1)
 	s.stats.ops = map[string]*opStats{}
@@ -467,6 +475,9 @@ func (s *Server) httpHandler() http.Handler {
 			http.Error(w, "bad sha", 400)
 			return
 		}
+		if !s.chunkAccess(w, r) {
+			return
+		}
 		cs, ok := s.orgStore(w, r)
 		if !ok {
 			return
@@ -500,6 +511,9 @@ func (s *Server) httpHandler() http.Handler {
 	})
 	mux.HandleFunc("GET /chunk/{sha}", func(w http.ResponseWriter, r *http.Request) {
 		sha := r.PathValue("sha")
+		if !s.chunkAccess(w, r) {
+			return
+		}
 		cs, ok := s.orgStore(w, r)
 		if !ok {
 			return
@@ -525,6 +539,9 @@ func (s *Server) httpHandler() http.Handler {
 		w.Write(b)
 	})
 	mux.HandleFunc("HEAD /chunk/{sha}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.chunkAccess(w, r) {
+			return
+		}
 		cs, ok := s.orgStore(w, r)
 		if !ok {
 			return
@@ -536,6 +553,9 @@ func (s *Server) httpHandler() http.Handler {
 		w.WriteHeader(200)
 	})
 	mux.HandleFunc("POST /chunks/missing", func(w http.ResponseWriter, r *http.Request) {
+		if !s.chunkAccess(w, r) {
+			return
+		}
 		var shas []string
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<20)).Decode(&shas); err != nil {
 			http.Error(w, err.Error(), 400)
@@ -574,7 +594,7 @@ func (s *Server) httpHandler() http.Handler {
 	}
 	// per-schema-tag KV traffic and where each tag and each shard of a
 	// volume lives (?vol=name): tracing a hot storage team to its keys
-	mux.HandleFunc("/keymap", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/keymap", loop(func(w http.ResponseWriter, r *http.Request) {
 		out := map[string]any{"tags": keyTagsOut()}
 		if l, ok := s.kv.(locator); ok {
 			loc := map[string]any{}
@@ -610,7 +630,7 @@ func (s *Server) httpHandler() http.Handler {
 			}
 		}
 		writeJSON(w, out)
-	})
+	}))
 	mux.HandleFunc("/debug/pprof/", loop(pprof.Index))
 	mux.HandleFunc("/debug/pprof/cmdline", loop(pprof.Cmdline))
 	mux.HandleFunc("/debug/pprof/profile", loop(pprof.Profile))
@@ -618,6 +638,15 @@ func (s *Server) httpHandler() http.Handler {
 	mux.HandleFunc("/debug/pprof/trace", loop(pprof.Trace))
 	s.usageHTTP(mux)
 	s.dropHTTP(mux)
-	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.Stats()) })
+	// counters for any allowed source (alerting reads them from the private
+	// network); the per-volume section names every tenant's volumes, so
+	// only this host sees it
+	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
+		st := s.Stats()
+		if !fromThisHost(r) {
+			delete(st, "volumes")
+		}
+		writeJSON(w, st)
+	})
 	return mux
 }

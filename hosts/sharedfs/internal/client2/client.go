@@ -415,6 +415,7 @@ func New(cfg Config) (*Client, error) {
 	// a chunk request waits out a metad restart for as long as a publish
 	// under a lease waits for its batch (journal.go: 4 x ReqTimeout)
 	c.st.attempt, c.st.outage = cfg.ReqTimeout, putMax(c)
+	c.st.cred = c.cred // chunk requests carry the session's credential (metad access.go chunkAccess)
 	c.econd = sync.NewCond(&c.emu)
 	c.fqcond = sync.NewCond(&c.fqmu)
 	c.scond = sync.NewCond(&c.smu)
