@@ -46,7 +46,7 @@ jobs:
         env:
           INPUT_IMAGES: ${{ inputs.images }}
         # shellcheck disable=SC2086 # the image list splits on purpose
-        run: bun scripts/runner-images.ts --names $INPUT_IMAGES
+        run: bun --no-install scripts/runner-images.ts --names $INPUT_IMAGES
       - name: Build
         working-directory: apps/api
         env:
@@ -64,4 +64,4 @@ jobs:
           [ -n "$PT_ADMIN_TOKEN" ] || { echo "::error::PT_ADMIN_TOKEN is not set in the selected GitHub Environment"; exit 1; }
           export PT_API_URL
           # shellcheck disable=SC2086 # the image list splits on purpose
-          bun scripts/runner-images.ts --wait-min 100 $INPUT_IMAGES
+          bun --no-install scripts/runner-images.ts --wait-min 100 $INPUT_IMAGES

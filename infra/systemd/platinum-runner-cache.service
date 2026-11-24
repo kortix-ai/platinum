@@ -17,6 +17,10 @@ WorkingDirectory=/opt/platinum/apps/runner-cache
 # render-edge-env.sh on every deploy: the cache asks the control plane which
 # runner VM is at a guest address as this host, exactly as the edge does.
 EnvironmentFile=-/etc/platinum/edge-proxy.env
+# The edge's own secrets in that file are not the cache's: the fleet-wide
+# preview-token signing secret, and a database credential older edge envs
+# kept. The cache reads only CONTROL_PLANE_URL, ADMIN_TOKEN and HOST_ID.
+UnsetEnvironment=EDGE_HMAC_SECRET DATABASE_URL EDGE_HINT_SECRET
 # The cache's own settings (infra/runner-cache.env.example), written by
 # infra/scripts/install-runner-cache.sh, mode 0600.
 EnvironmentFile=/etc/platinum/runner-cache.env
