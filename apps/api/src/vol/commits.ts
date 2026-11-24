@@ -1710,14 +1710,23 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       imageSha: body.imageSha, indexSha: body.indexSha, sizeBytes: body.sizeBytes,
       logicalBytes: body.logicalBytes, fileCount: body.fileCount, stats: body.stats ?? {}, createdAt: now,
     }).returning();
-    // Drive mode: what the batch changed, for the sub_path mounts it did
-    // not reach: every job still running under the command (a partial
-    // hand-off's left-out jobs were requeued above). A sub_path job only ever writes under its sub_path (the
+    // Drive mode: what the batch changed and who wrote it, for the mounts it
+    // did not reach or whose own change it was: every job still running
+    // under the command (a partial hand-off's left-out jobs were requeued
+    // above). A sub_path job only ever writes under its sub_path (the
     // gateway refuses any change that leaves it), so the batch's subtrees
-    // are the whole change; one whole-volume job and nothing is skipped.
+    // are the whole change. A job whose result names a path it did not
+    // take as written (a conflict copy, an overwrite, a skip) left head
+    // different from what its own mount holds.
+    const results = new Map(body.jobs.map((j) => [j.jobId, j]));
     const changed = vol.syncMode === 'drive'
-      ? (await tx.select({ subPath: volumeMergeJobs.subPath }).from(volumeMergeJobs)
-        .where(eq(volumeMergeJobs.commandId, body.commandId))).map((j: { subPath: string }) => j.subPath)
+      ? (await tx.select({ id: volumeMergeJobs.id, subPath: volumeMergeJobs.subPath, mountId: volumeCommits.mountId }).from(volumeMergeJobs)
+        .leftJoin(volumeCommits, eq(volumeCommits.id, volumeMergeJobs.sideCommitId))
+        .where(eq(volumeMergeJobs.commandId, body.commandId))).map((j: { id: string; subPath: string; mountId: string | null }) => {
+          const r = results.get(j.id);
+          const clean = !!r && !r.overwritten?.length && !r.skipped?.length && !r.foreignSkipped;
+          return { subPath: j.subPath, mountId: j.mountId, clean };
+        })
       : [];
     // The merged commit first (the rows below reference it), then the rest in one round trip.
     const [, current] = await Promise.all([

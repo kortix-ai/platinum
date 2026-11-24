@@ -1287,6 +1287,13 @@ const (
 // mergeBehind reports whether a drive mount's background commits wait for
 // its merges (see driveMergesInFlight).
 func (m *Mount) mergeBehind() bool {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	return m.mergeBehindLocked()
+}
+
+// mergeBehindLocked is mergeBehind for a caller that holds stMu.
+func (m *Mount) mergeBehindLocked() bool {
 	if !m.st.Drive || m.closed.Load() {
 		return false
 	}
@@ -1294,7 +1301,7 @@ func (m *Mount) mergeBehind() bool {
 	if m.st.Policy.DriveLog {
 		limit = driveLogMergesInFlight
 	}
-	return len(m.pendingJobs()) >= limit
+	return len(m.st.PendingJobs) >= limit
 }
 
 // awaitOldestJob follows the mount's oldest queued side commit until its
@@ -2021,6 +2028,10 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 // duration up to the submit.
 func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFinish) (CommitResult, error) {
 	t0 := time.Now()
+	// In flight until the last of its bookkeeping (LastCommitAt, lastErr)
+	// is done: deferred first, it runs last (unsavedWhy relies on it).
+	m.commitSince.Store(monoclock.FromTime(t0))
+	defer m.commitSince.Store(0)
 	res := CommitResult{CommitID: e.commitID, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}
 	// Every try is in the daemon's in-flight set, whoever runs it (the loop,
 	// a stop's flush): a handoff waits for it, or cuts it before its submit

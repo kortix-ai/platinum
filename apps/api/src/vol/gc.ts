@@ -22,7 +22,8 @@ import { db, sql as rawSql } from '../db/client';
 // A namespace, not named imports: suites that mock db/client with a partial
 // stub would fail at load on a name their stub lacks (db/poolSize.ts).
 import * as dbClient from '../db/client';
-import { SWEEP_DB_MAX } from '../db/poolSize';
+import { SWEEP_DB_MAX, VOL_LOOP_DB_MAX } from '../db/poolSize';
+import { runInLane } from '../db/lane';
 import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
 import { cfgBool, K, platformSweepMode, retiredNumber, VOL_EAGER_EMPTY_MAX_GIB, VOL_SIZE_CLASSES_GIB } from '../config';
 import { historyPolicy, rpoPolicy } from './policy';
@@ -1877,7 +1878,41 @@ export function loopDue(st: LoopState, now: number, intervalMs: number, retryMs:
 export const reapDriveLog = () => compactDriveLog(10, 5000, sweepDb());
 export const reconcileLateIndexes = async () => (await import('./lateIndex')).reconcilePendingIndexes(sweepDb());
 
-export async function runReapers(): Promise<void> {
+/**
+ * How long one reaper statement may take, queue wait included, before the
+ * client cancels it (db/lane.ts withStatementDeadline). Each step's statements
+ * take tens to hundreds of milliseconds when the database is well; the slowest
+ * measured on prod was reapDeletedSandboxMounts at 1.4 s, before it read only
+ * recent deletes. A statement past 10 s is a stalled database, and the next
+ * minute's pass retries it.
+ */
+export const VOL_LOOP_STATEMENT_DEADLINE_MS = 10_000;
+
+/**
+ * The reapers' own client: VOL_LOOP_DB_MAX connections, named
+ * platinum-cp-vol-loops-<pid>, with VOL_LOOP_STATEMENT_DEADLINE_MS on each
+ * statement. runReapers runs in a lane on it (db/lane.ts), so every statement
+ * the steps send, through whichever module, lands here and never on the
+ * request pool: during a database stall on prod they held request connections
+ * for 40-48 s while user requests queued behind them.
+ */
+let volLoopClient: object | null | undefined;
+function volLoopDb(): object | null {
+  if (volLoopClient === undefined) {
+    // A test's partial stub of db/client has no makeClient: no lane, its db.
+    const make = (dbClient as { makeClient?: typeof dbClient.makeClient }).makeClient;
+    volLoopClient = typeof make === 'function' && dbClient.url
+      ? make(dbClient.url, VOL_LOOP_DB_MAX, `platinum-cp-vol-loops-${process.pid}`, { statementDeadlineMs: VOL_LOOP_STATEMENT_DEADLINE_MS }).sql
+      : null;
+  }
+  return volLoopClient;
+}
+
+export function runReapers(): Promise<void> {
+  return runInLane(volLoopDb(), reapAll);
+}
+
+async function reapAll(): Promise<void> {
   const step = async (name: string, fn: () => Promise<unknown>) => {
     try { await fn(); } catch (e: any) { console.warn(`[vol] reaper ${name}: ${e?.message ?? e}`); }
   };
@@ -1937,16 +1972,30 @@ export async function runReapers(): Promise<void> {
  * backup, or redelivered after a CP outage, finishes well past 10 minutes.
  * Waited on for an hour: a delete queued to a host that never polls again
  * must not keep the rows open for good.
+ *
+ * Each minute reads only the sandboxes deleted in the last 3 hours
+ * (sandboxes_deleted_at_idx), then their mounts: the hour's wait for a
+ * queued delete fits in that with room. Walking every open mount instead,
+ * and probing sandboxes for each, took 1.2-1.4 s every minute on prod (about
+ * 7,500 open mounts, 5,600 of them parked). Once an hour the pass reads every
+ * deleted sandbox, as it always did, for whatever the window missed: a
+ * control plane down for longer, an unflushed mount that turned lost later.
  */
-export async function reapDeletedSandboxMounts(): Promise<void> {
+const DELETED_MOUNTS_FULL_MS = 60 * 60_000;
+let deletedMountsFullAt = 0;
+export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): Promise<void> {
+  const full = opts.full ?? Date.now() - deletedMountsFullAt >= DELETED_MOUNTS_FULL_MS;
+  const recent = full ? sql`` : sql`AND s.deleted_at > now() - interval '3 hours'`;
   await db.execute(sql`
     UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
       FROM sandboxes s
      WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
+       ${recent}
        AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
        AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
                          AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')
   `);
+  if (full) deletedMountsFullAt = Date.now();
 }
 
 /**

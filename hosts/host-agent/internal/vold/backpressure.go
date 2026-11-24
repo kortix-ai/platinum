@@ -85,9 +85,19 @@ const (
 	bpBurst = 50 * time.Millisecond
 	// drainDefault is the drain rate assumed before this mount's commits
 	// measured one; drainMinSample the least a commit must drain to count
-	// (a small one times its round trips, not the bandwidth).
+	// (a small one times its round trips, not the bandwidth), and
+	// drainMinTime the least time it must take. A commit that drains its
+	// cut in under a second was not held by the store's bandwidth: its
+	// blocks deduped, or its wave was mostly the index (left out of the
+	// measure), so the rate says how little there was to send. Such a
+	// sample once read as ~47 GB/s, put the throttle limit at a quarter of
+	// that, and the brake did nothing while the alert said writes were
+	// slowed (prod 2026-11-25). A mount whose commits all land that fast
+	// never nears its target, so leaving it on the host's or the default
+	// drain costs nothing.
 	drainDefault   = 128 << 20
 	drainMinSample = 64 << 20
+	drainMinTime   = time.Second
 )
 
 // rpoCutAfter is the bounded RPO's cut deadline: past it a cadence commit
@@ -157,9 +167,10 @@ func uploadTime(chunked bool, wave, index time.Duration) time.Duration {
 }
 
 // noteDrain records how fast a commit drained the mount's dirty bytes (n
-// in d, from its cut to its blocks and metadata stored).
+// in d, from its cut to its blocks and metadata stored). A sample under
+// drainMinSample or drainMinTime is not a bandwidth and is left out.
 func (m *Mount) noteDrain(n int64, d time.Duration) {
-	if n < drainMinSample || d <= 0 {
+	if n < drainMinSample || d < drainMinTime {
 		return
 	}
 	r := int64(float64(n) / d.Seconds())
@@ -434,6 +445,15 @@ func (m *Mount) rpoCheck(now time.Time) {
 	age := m.judgedAge(now, since, at)
 	dirty := m.dirtyBytes()
 	usable := bpUsable(m.d.cfg.GuestDiskBps)
+	// Why the writes are unsaved, read once for every alert of this check
+	// (and only when one is raised), so they all tell the same story.
+	var whyText string
+	why := func() string {
+		if whyText == "" {
+			whyText = m.unsavedWhy(at)
+		}
+		return whyText
+	}
 	var rate int64
 	alertS := p.RpoAlertS
 	if p.rpoTarget() > 0 {
@@ -447,8 +467,8 @@ func (m *Mount) rpoCheck(now time.Time) {
 			alertS = p.rpoTarget()
 		}
 		if proj > target*3/4 && age <= target {
-			m.alertOnce(&m.rpoRiskAlert, now, "vold.rpo_at_risk", fmt.Errorf("a volume mount's unsaved writes are close to its RPO (target %s, projected %s, %d dirty bytes, draining %d B/s; writes slowed to %d B/s): %s",
-				target, proj.Round(time.Second), dirty, m.drain(), rate, m.lastErrText()), age)
+			m.alertOnce(&m.rpoRiskAlert, now, "vold.rpo_at_risk", fmt.Errorf("a volume mount's unsaved writes are close to its RPO (target %s, projected %s, %d dirty bytes, drain estimate %d B/s, %s): %s",
+				target, proj.Round(time.Second), dirty, m.drain(), throttleText(rate), why()), age)
 		}
 	} else {
 		over := (p.BackpressureS > 0 && age > time.Duration(p.BackpressureS)*time.Second) ||
@@ -464,14 +484,14 @@ func (m *Mount) rpoCheck(now time.Time) {
 	// Said when writes are really held (the target's brake or harder, or
 	// the old cliff's rate), not for the light touch at half the target.
 	if rate > 0 && rate <= max(bpLegacyRate, rpoLo(m.drain(), usable)) {
-		m.alertOnce(&m.bpAlert, now, "vold.rpo_backpressure", fmt.Errorf("a volume mount's unsaved writes passed the RPO limit; its writes are slowed until a commit lands (unsaved %s, %d dirty bytes, %d B/s): %s",
-			age.Round(time.Second), dirty, rate, m.lastErrText()), age)
+		m.alertOnce(&m.bpAlert, now, "vold.rpo_backpressure", fmt.Errorf("a volume mount's unsaved writes passed the RPO limit; its writes are slowed until a commit lands (unsaved %s, %d dirty bytes, %s): %s",
+			age.Round(time.Second), dirty, throttleText(rate), why()), age)
 	}
 	// The breach is judged by the worst the age could be.
 	if worst := now.Sub(since); alertS > 0 && worst > time.Duration(alertS)*time.Second {
 		// One message that does not change with the duration, so the
 		// alerts group instead of paging per mount per minute.
-		m.alertOnce(&m.rpoAlert, now, "vold.rpo_breach", fmt.Errorf("a volume mount has writes older than its RPO that are not saved: %s", m.lastErrText()), worst)
+		m.alertOnce(&m.rpoAlert, now, "vold.rpo_breach", fmt.Errorf("a volume mount has writes older than its RPO that are not saved: %s", why()), worst)
 	}
 }
 
@@ -535,34 +555,75 @@ func (m *Mount) alertOnce(last *atomic.Int64, now time.Time, where string, err e
 	}
 }
 
-// lastErrText says why the unsaved writes are not saved yet: the last
-// commit error, else what keeps the commits from running.
-func (m *Mount) lastErrText() string {
-	if p := m.lastErr.Load(); p != nil && *p != "" {
-		return "last commit error: " + *p
+// throttleText names the rate the throttle holds writes to (0: none). It
+// is a ceiling, not a measure of how fast the guest writes.
+func throttleText(rate int64) string {
+	if rate <= 0 {
+		return "no throttle"
 	}
-	now := time.Now()
-	switch p := m.putOff.Load(); {
-	case p != nil:
-		return "no commit error; commits put off: " + *p
-	case m.held(now):
-		return fmt.Sprintf("no commit error; commits held by a sync for another %s", time.Duration(m.holdUntil.Load()-monoclock.FromTime(now)).Round(time.Second))
-	case m.mergeBehind():
-		return fmt.Sprintf("no commit error; commits wait for %d earlier side commit(s) to merge", len(m.pendingJobs()))
-	}
-	if since, ok := m.inFlightSince(); ok {
-		up := "?"
-		if !since.IsZero() {
-			up = now.Sub(since).Round(time.Second).String()
-		}
-		return "no commit error; a commit is in flight (uploading for " + up + ")"
-	}
+	return fmt.Sprintf("throttle limit %d B/s", rate)
+}
+
+// lastErrText says why the unsaved writes are not saved yet, without the
+// oldest unsaved write's stamp (unsavedWhy).
+func (m *Mount) lastErrText() string { return m.unsavedWhy(0) }
+
+// unsavedWhy says why the unsaved writes are not saved yet: the last
+// commit error, else what keeps the commits from running. at is the
+// oldest unsaved write's stamp (monoclock; 0: not known).
+//
+// Every fact comes from one read (the in-flight commit first, then the
+// rest under stMu): read one at a time, a commit could land between two
+// of them and the text said "no commit tried" beside "last commit 0s ago"
+// (prod 2026-11-25). The in-flight commit is read first because a commit
+// ends it only after its landing is in the state: no commit seen in flight
+// means the state already holds the last one that landed.
+func (m *Mount) unsavedWhy(at int64) string {
+	nowStamp := monoclock.Now()
+	flight := m.commitSince.Load()
+	cut, frozen := m.inFlightSince()
 	m.stMu.Lock()
+	errp, offp := m.lastErr.Load(), m.putOff.Load()
+	holdUntil := m.holdUntil.Load()
+	behind, jobs := m.mergeBehindLocked(), len(m.st.PendingJobs)
 	last := m.st.LastCommitAt
 	m.stMu.Unlock()
-	ago := "never"
-	if !last.IsZero() {
-		ago = now.Sub(last).Round(time.Second).String() + " ago"
+
+	inFlight := ""
+	switch {
+	case flight > 0:
+		inFlight = "commit in flight for " + time.Duration(nowStamp-flight).Round(time.Second).String()
+	case frozen && !cut.IsZero():
+		inFlight = "commit in flight for " + time.Since(cut).Round(time.Second).String()
+	case frozen:
+		inFlight = "commit in flight for ?"
+	}
+	if errp != nil && *errp != "" {
+		if inFlight != "" {
+			return "last commit error: " + *errp + " (retry: " + inFlight + ")"
+		}
+		return "last commit error: " + *errp
+	}
+	switch {
+	case offp != nil:
+		return "no commit error; commits put off: " + *offp
+	case !m.closed.Load() && nowStamp < holdUntil:
+		return fmt.Sprintf("no commit error; commits held by a sync for another %s", time.Duration(holdUntil-nowStamp).Round(time.Second))
+	case behind:
+		return fmt.Sprintf("no commit error; commits wait for %d earlier side commit(s) to merge", jobs)
+	case inFlight != "":
+		return "no commit error; " + inFlight
+	}
+	if last.IsZero() {
+		return "no commit error; no commit tried since the oldest unsaved write (last commit never)"
+	}
+	lastStamp := monoclock.FromTime(last)
+	ago := time.Duration(nowStamp-lastStamp).Round(time.Second).String() + " ago"
+	if at > 0 && lastStamp >= at {
+		// A commit landed after the oldest unsaved write: it was cut before
+		// that write (the write came in while it uploaded), so the write
+		// waits for the next one.
+		return "no commit error; the last commit (" + ago + ") was cut before the oldest unsaved write, which waits for the next one"
 	}
 	return "no commit error; no commit tried since the oldest unsaved write (last commit " + ago + ")"
 }
