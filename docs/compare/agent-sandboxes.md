@@ -31,11 +31,11 @@ Prices are USD list rates for CPU sandboxes, excluding storage, network, subscri
 
 ## Identify microVM providers
 
-E2B and Vercel Sandbox use Firecracker microVMs. Cloudflare's Linux Containers also run inside Firecracker microVMs, despite the product name. Platinum uses Cloud Hypervisor microVMs on KVM. Northflank uses microVMs for CPU sandboxes, but gVisor for GPU sandboxes. The isolation cells above link each provider's description.
+E2B and Vercel Sandbox use Firecracker microVMs. Cloudflare's Linux Containers also run inside Firecracker microVMs, despite the product name. Platinum uses Cloud Hypervisor microVMs on KVM. [Firecracker vs Cloud Hypervisor](/blog/firecracker-vs-cloud-hypervisor) compares the two monitors. Northflank uses microVMs for CPU sandboxes, but gVisor for GPU sandboxes. The isolation cells above link each provider's description.
 
 Docker Sandboxes runs each agent in a microVM on a VMM Docker built, on the operating system's hypervisor locally or on Docker's cloud. Fly.io Sprites supplies KVM isolation. Beam offers an opt-in microVM sandbox runtime. Daytona offers VM classes alongside its default containers. Modal offers VM and gVisor runtimes. Do not infer a particular hypervisor from “VM” alone, or assume GPU support applies to the same runtime.
 
-NVIDIA OpenShell is a runtime you operate rather than a provider: it runs each agent in a container or a libkrun microVM on your own hardware, under a default-deny policy ([OpenShell alternatives](/blog/nvidia-openshell-alternatives)).
+NVIDIA OpenShell is a runtime you operate rather than a provider: it runs each agent in a container or a libkrun microVM on your own hardware, under a default-deny policy ([OpenShell alternatives](/blog/nvidia-openshell-alternatives)). Google's Agent Substrate is another runtime you operate. It runs agents in gVisor or Cloud Hypervisor sandboxes on your Kubernetes cluster ([Agent Substrate on Kubernetes](/blog/agent-substrate)).
 
 ## Compare bills and saved state
 

@@ -126,3 +126,4 @@ Code that tries to reach the internet now fails, and the error comes back to the
 - [Managed processes](processes.md): read the interpreter's logs, restart it
 - [Stop and start](sandboxes.md#stop-and-start): when a stop keeps memory
 - [Networking](networking.md): previews and egress rules
+- [Code execution sandbox for AI agents](/blog/code-execution-sandbox-ai-agents): choose by isolation boundary, saved state and network reach

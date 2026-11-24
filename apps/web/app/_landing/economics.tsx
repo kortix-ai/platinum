@@ -63,6 +63,15 @@ const HOURS_PER_MONTH = 730; // avg hours/month — the divisor that prorates a 
 type Rates = { cpu: number; ram: number; disk: number; diskFree?: number }; // $/vCPU·hr, $/GB·hr, disk $/GB·mo, free GB
 type Provider = { name: string; rates: Rates; hero?: boolean; url?: string };
 
+// The docs' comparison pages, linked from the footnote: the homepage's only links to them, and the one block where
+// competitor names may appear.
+const COMPARE = [
+  { label: 'E2B', href: '/docs/compare/e2b-alternative' },
+  { label: 'Daytona', href: '/docs/compare/daytona-alternative' },
+  { label: 'Modal', href: '/docs/compare/modal-alternative' },
+  { label: 'every agent sandbox', href: '/docs/compare/agent-sandboxes' },
+];
+
 export const PROVIDERS: Provider[] = [
   { name: 'Platinum',       rates: { cpu: 0.0324, ram: 0.0108,  disk: 0.0526 }, hero: true },
   { name: 'E2B',            rates: { cpu: 0.0504, ram: 0.0162,  disk: 0,     diskFree: 10 },   url: 'https://e2b.dev/pricing' },
@@ -221,6 +230,9 @@ export default function Economics() {
             Published list prices · verified Nov 2026 · compute &amp; disk billed per running hour (disk $/GB·mo prorated ÷ 730, after each vendor's free storage) ·
             AWS = Lambda MicroVMs · Vercel &amp; Cloudflare active-CPU at full util · Cloudflare = Containers · Fly = Sprites · base fees &amp; credits excluded ·
             egress left out of these totals, billed by Platinum at $0.04/GiB · <a href="/docs/billing" style={{ textDecoration: 'underline', textUnderlineOffset: 2 }}>all Platinum rates</a>
+            {' · '}features side by side: {COMPARE.map((c, i) => (
+              <span key={c.href}>{i > 0 && ', '}<a href={c.href} style={{ textDecoration: 'underline', textUnderlineOffset: 2 }}>{c.label}</a></span>
+            ))}
           </div>
         </div>
       </div>
