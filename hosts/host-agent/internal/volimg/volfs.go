@@ -651,8 +651,58 @@ func (v *Volfs) Stat(path string) (*Entry, error) {
 	return decodeEntry(resp)
 }
 
-// IGetN reads many inodes; unallocated ones come back nil.
+// IGetN reads many inodes; unallocated ones come back nil. An inode named
+// more than once (a directory's hard links of one file) is read once
+// (igetOnce).
 func (v *Volfs) IGetN(inos []uint32) ([]*Entry, error) {
+	return igetOnce(inos, v.igetN)
+}
+
+// igetOnce answers inos with get, asking it for each inode once: pt-volfs
+// writes an inode's whole extent list into the reply every time the request
+// names it, so a directory of 65k links to one 25k-extent file was a 39 GB
+// reply for one 600 KB list. Every link gets an Entry of its own (the caller
+// sets its Path); they share the one extent list, which nothing writes to
+// after the decode.
+func igetOnce(inos []uint32, get func([]uint32) ([]*Entry, error)) ([]*Entry, error) {
+	pos := make(map[uint32]int, len(inos))
+	uniq := make([]uint32, 0, len(inos))
+	for _, i := range inos {
+		if _, ok := pos[i]; !ok {
+			pos[i] = len(uniq)
+			uniq = append(uniq, i)
+		}
+	}
+	if len(uniq) == len(inos) {
+		return get(inos)
+	}
+	got, err := get(uniq)
+	if err != nil {
+		return nil, err
+	}
+	if len(got) != len(uniq) {
+		return nil, errors.New("volfs: malformed IGETN reply")
+	}
+	used := make([]bool, len(uniq))
+	out := make([]*Entry, len(inos))
+	for k, i := range inos {
+		j := pos[i]
+		e := got[j]
+		if e == nil {
+			continue
+		}
+		if !used[j] {
+			used[j], out[k] = true, e
+			continue
+		}
+		c := *e
+		out[k] = &c
+	}
+	return out, nil
+}
+
+// igetN is the IGETN call itself, in batches the helper takes.
+func (v *Volfs) igetN(inos []uint32) ([]*Entry, error) {
 	out := make([]*Entry, 0, len(inos))
 	for len(inos) > 0 {
 		n := min(len(inos), 65536)
