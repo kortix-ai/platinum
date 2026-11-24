@@ -9,7 +9,7 @@ import { Window } from 'happy-dom';
 const boot = new Window();
 Object.assign(globalThis, { window: boot, document: boot.document, navigator: boot.navigator });
 const { createRoot } = await import('react-dom/client');
-const { NumberField } = await import('../components/ui/number-input.tsx');
+const { NumberField, reportInvalidFields } = await import('../components/ui/number-input.tsx');
 
 const cleanup = [];
 afterEach(async () => { for (const c of cleanup.splice(0)) await c(); });
@@ -94,4 +94,37 @@ test('off the grid, the steppers land on the next multiple of the step in their 
   await f.type('320');
   await act(async () => f.node.querySelector('[aria-label="Decrement"]').click());
   expect(f.sent.at(-1)).toBe('256');
+});
+
+test('refused text stays on screen after blur, so the old value is not shown (and sent) as if it were valid', async () => {
+  const f = await mount({ min: 1, max: 65535, value: '8000' });
+  await f.type('1.2.3');
+  await act(async () => { f.input.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true })); });
+  expect(f.input.value).toBe('1.2.3');
+  expect(f.input.validationMessage).toBe('Enter a number.');
+});
+
+test('a stepper press replaces typed text with the stepped value', async () => {
+  const f = await mount({ min: 1 });
+  await f.type('12');
+  await act(async () => f.node.querySelector('[aria-label="Increment"]').click());
+  expect(f.sent.at(-1)).toBe('13');
+  expect(f.input.value).toBe('13');
+});
+
+test('precision is read from the text on screen, and 1e-7 is not whole', async () => {
+  const f = await mount({ min: 0, max: 365 });
+  await f.type('7.5');
+  expect(f.input.validationMessage).toBe('Enter a whole number.');
+  await f.type('0.0000001');
+  expect(f.input.validationMessage).toBe('Enter a whole number.');
+});
+
+test('a button handler refuses text that is not a number, but leaves an out-of-range value to the API', async () => {
+  const f = await mount({ min: 1, max: 100, value: '200' });   // a 200 GiB root disk over the field's 100
+  expect(f.input.validationMessage).not.toBe('');
+  expect(reportInvalidFields(f.node)).toBe(false);
+  expect(reportInvalidFields(f.node, { range: true })).toBe(true);
+  await f.type('2.5.0');
+  expect(reportInvalidFields(f.node)).toBe(true);
 });

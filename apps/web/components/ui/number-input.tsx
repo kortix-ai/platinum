@@ -39,6 +39,8 @@ interface NumberStore {
   setInputId: (id: string | undefined) => void;
   step: number;
   stepBy: (count: number) => void;
+  /** Drops what is being typed so the field shows the value: set by the input, called by a stepper or the scrubber. */
+  resetDraft: RefObject<(() => void) | null>;
   explicitStep?: number;
   /** step="any": any decimal is valid, nothing is rounded; the buttons still move by 1. */
   anyStep: boolean;
@@ -67,7 +69,12 @@ const clamp = (value: number, min?: number, max?: number) => {
   if (max !== undefined) next = Math.min(max, next);
   return next;
 };
-const decimalPlaces = (value: number) => value.toString().split('.')[1]?.length ?? 0;
+/** Digits after the point, counting a JS exponent (1e-7 has 7, 1.5e-7 has 8). */
+const decimalPlaces = (value: number) => {
+  const [mantissa, exp] = value.toString().split('e');
+  const frac = mantissa.split('.')[1]?.length ?? 0;
+  return Math.max(0, frac - Number(exp ?? 0));
+};
 /** `value` snapped to a multiple of `step` (0, 256, 512 …): the grid people mean by a step, not one counted from min. */
 const roundToStep = (value: number, step: number, how: (n: number) => number = Math.round) =>
   Number((how(value / step) * step).toFixed(decimalPlaces(step)));
@@ -134,6 +141,7 @@ export function NumberInput(props: NumberInputProps) {
   const [uncontrolled, setUncontrolled] = useState(() => toNumber(defaultValue));
   const [inputId, setInputId] = useState<string>();
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const resetDraft = useRef<(() => void) | null>(null);
   const current = controlled ? toNumber(value) : uncontrolled;
   const [pulse, setPulse] = useState<'up' | 'down' | null>(null);
   const pulseTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -170,7 +178,7 @@ export function NumberInput(props: NumberInputProps) {
   return (
     <NumberInputContext.Provider value={{
       allowMouseWheel, commit, disabled, formatOptions, formatted, inputId, inputRef, invalid,
-      max, min, readOnly, setInputId, step, explicitStep, anyStep, stepBy, value: current, pulse, flash,
+      max, min, readOnly, setInputId, step, explicitStep, anyStep, stepBy, resetDraft, value: current, pulse, flash,
     }}>
       <div className={cx('ui-number', className)} data-disabled={disabled || undefined}
         data-invalid={invalid || undefined} data-size={size} {...rest} />
@@ -205,6 +213,7 @@ function Stepper({ direction: dir, className, children, onClick, onPointerDown, 
   const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
     onClick?.(event);
     if (store.disabled || store.readOnly) return;
+    store.resetDraft.current?.();   // the field shows the stepped value, not text typed before the press
     store.stepBy(dir);
   };
   return (
@@ -251,18 +260,26 @@ export function NumberInputInput({ className, id, onBlur, onChange, onKeyDown, r
   // aria-invalid: text that is not a number (1.2.3, even though the value underneath has not changed), a value
   // outside min/max, or finer than the step allows (3000.5 where the step is 1, the default; step="any" takes any).
   // Being off the step's grid is not an error: with min 64 and step 256, 2048 is fine, and the steppers snap to it.
+  // Precision is read from the text on screen while there is any: a caller may store a converted value (7.5 typed,
+  // parseInt keeps 7), and the field must not call 7.5 valid because the value underneath is 7.
+  // `kind` sorts the error: 'input' (not a number, too precise) is always refused; 'range' blocks a native form submit
+  // like a native input does, while reportInvalidFields leaves it to the API by default (a plan can allow more).
   const { value: current, min, max, step } = store;
-  const unreadable = draft !== null && draft.trim() !== '' && Number.isNaN(Number(normalize(draft, formatOptions)));
+  const typed = draft !== null && draft.trim() !== '' ? normalize(draft, formatOptions) : null;
+  const places = typed !== null ? (typed.split('.')[1]?.length ?? 0) : current !== null ? decimalPlaces(current) : 0;
   let message = '';
-  if (unreadable) message = 'Enter a number.';
-  else if (current !== null) {
+  let kind: 'input' | 'range' | undefined;
+  if (typed !== null && Number.isNaN(Number(typed))) { message = 'Enter a number.'; kind = 'input'; }
+  else if (!formatOptions && !store.anyStep && places > decimalPlaces(step)) {
+    message = decimalPlaces(step) ? `Use at most ${decimalPlaces(step)} decimal places.` : 'Enter a whole number.';
+    kind = 'input';
+  } else if (current !== null) {
     if (min !== undefined && current < min) message = `Value must be greater than or equal to ${min}.`;
     else if (max !== undefined && current > max) message = `Value must be less than or equal to ${max}.`;
-    else if (!formatOptions && !store.anyStep && decimalPlaces(current) > decimalPlaces(step)) {
-      message = decimalPlaces(step) ? `Use at most ${decimalPlaces(step)} decimal places.` : 'Enter a whole number.';
-    }
+    if (message) kind = 'range';
   }
   useEffect(() => { inputRef.current?.setCustomValidity(message); }, [inputRef, message]);
+  useEffect(() => { store.resetDraft.current = () => setDraft(null); }, [store.resetDraft]);
 
   const setRef = useCallback((node: HTMLInputElement | null) => {
     inputRef.current = node;
@@ -279,7 +296,9 @@ export function NumberInputInput({ className, id, onBlur, onChange, onKeyDown, r
     const parsed = parseNumber(text, formatOptions);
     if (!Number.isNaN(parsed)) store.commit(parsed, true);
   };
-  const handleBlur = (event: FocusEvent<HTMLInputElement>) => { onBlur?.(event); setDraft(null); };
+  // Text the field refuses stays on screen after blur: clearing it would show the previous value as if it were valid,
+  // and a submit right after would send that.
+  const handleBlur = (event: FocusEvent<HTMLInputElement>) => { onBlur?.(event); if (kind !== 'input') setDraft(null); };
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     onKeyDown?.(event);
     if (event.defaultPrevented || disabled || readOnly) return;
@@ -306,7 +325,7 @@ export function NumberInputInput({ className, id, onBlur, onChange, onKeyDown, r
   };
 
   return (
-    <input aria-invalid={store.invalid || !!message || undefined} aria-roledescription="Number field"
+    <input aria-invalid={store.invalid || !!message || undefined} data-invalid-kind={kind} aria-roledescription="Number field"
       className={cx('ui-number-input', className)} disabled={disabled} id={inputId} inputMode="decimal"
       readOnly={readOnly} ref={setRef} value={draft ?? store.formatted} autoComplete="off" spellCheck={false}
       {...rest} onBlur={handleBlur} onChange={handleChange} onKeyDown={handleKeyDown} />
@@ -326,6 +345,7 @@ export function NumberInputScrubber({ className, children, ...rest }: ComponentP
       }}
       onPointerMove={(e) => {
         if (!origin.current) return;
+        store.resetDraft.current?.();
         store.commit(addSteps(origin.current.value, store.step, Math.round((e.clientX - origin.current.x) / 8)));
       }}
       onPointerUp={() => { origin.current = null; }}
@@ -380,10 +400,13 @@ export function NumberField({
   );
 }
 
-/** For a handler that is not a form submit (a button's onClick): reports the first invalid field under `root` the way
- *  a form submit would, and returns true when there was one, so the caller stops. */
-export function reportInvalidFields(root: Element | null | undefined): boolean {
-  const bad = [...(root?.querySelectorAll('input') ?? [])].find(i => !i.checkValidity());
+/** For a handler that is not a form submit (a button's onClick): reports the first field under `root` whose text is
+ *  not a usable number (not a number, or finer than its step) and returns true when there is one, so the caller stops.
+ *  Out-of-range values are left to the API unless `range` is set: the field limits are a guide, and a plan or an
+ *  existing resource can sit above them (a 200 GiB root disk, a stored 0 that means "use the default"). */
+export function reportInvalidFields(root: Element | null | undefined, { range = false } = {}): boolean {
+  const bad = [...(root?.querySelectorAll('input') ?? [])].find(i =>
+    !i.checkValidity() && (range || i.getAttribute('data-invalid-kind') !== 'range'));
   if (!bad) return false;
   bad.reportValidity();
   bad.focus();
