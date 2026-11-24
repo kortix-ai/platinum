@@ -248,8 +248,9 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     for (const h of FORWARDED) { const v = req.headers.get(h); if (v !== null) fwd.set(h, v); }
     const ctx: Ctx = { req, q, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key, rid, fwd };
     // One S3 call is one write against the org's mutation budget, however many
-    // files-API requests it takes (those are exempt: server.ts). A part's bytes
-    // are exempt, as a block upload's are.
+    // files-API requests it takes (those are exempt: server.ts), but for
+    // DeleteObjects, which charges each key it deletes. A part's bytes are
+    // exempt, as a block upload's are.
     const partUpload = req.method === 'PUT' && q.has('uploadId');
     if (write && !partUpload) {
       const d = orgWriteDecision(auth.orgId, req.method, '/v1/volumes');
@@ -678,7 +679,17 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
   let next = 0;
   const worker = async () => {
     for (let i = next++; i < results.length; i = next++) {
-      try { await deleteOne(ctx, results[i]!.key); } catch (e) {
+      try {
+        // Each key is a commit and an audit row, as a DeleteObject is, so each
+        // is one write against the org's budget (the call's own charge, in
+        // serve, covers the first). A key past it is not attempted.
+        objectPath(results[i]!.key);
+        if (i > 0) {
+          const d = orgWriteDecision(ctx.auth.orgId, 'DELETE', '/v1/volumes');
+          if (!d.ok) throw new S3Err(503, 'SlowDown', `too many write requests for this org (${d.ratePerS}/s sustained); retry shortly`);
+        }
+        await deleteOne(ctx, results[i]!.key);
+      } catch (e) {
         results[i]!.err = e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error');
       }
     }

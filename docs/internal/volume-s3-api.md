@@ -68,7 +68,9 @@ each chunk's signature checked). Any region in the credential scope is accepted.
   different body never reaches the volume (`sigv4.ts checkDigests`).
 
 One S3 write is one token of the org's mutation budget (`writeLimit.ts`);
-the files-API requests it sends are exempt (`server.ts`). Part uploads are
+the files-API requests it sends are exempt (`server.ts`). DeleteObjects is one
+token per key (the call's own token covers its first): a key past the budget is
+not attempted and answers a per-key `SlowDown` in the result. Part uploads are
 exempt, as block uploads are.
 
 ## Operations
@@ -83,7 +85,7 @@ exempt, as block uploads are.
 | HeadObject, GetObject | `GET /:v/files/stat`, then `GET /:v/files/content?at=` | read pinned to the stat's commit (block) or stamp (shared); Range incl. suffix; If-Match / If-None-Match / If-(Un)Modified-Since; `response-*` overrides |
 | PutObject | `PUT /:v/files/content?overwrite=true` | key ending `/` with 0 bytes = folder (`POST /:v/files/folder`); `If-None-Match: *` = create-only; `If-Match` passed through |
 | DeleteObject | `DELETE /:v/files?path=` | missing key is success; a folder key whose folder has files is success |
-| DeleteObjects | DeleteObject per key, 8 at once | up to 1000 keys, `Quiet` honoured |
+| DeleteObjects | DeleteObject per key, 8 at once | up to 1000 keys, `Quiet` honoured; one write token per key, `SlowDown` per key past the budget |
 | ListObjectsV2, ListObjects | `GET /:v/files?path=&after=&at=` per folder | see Listing |
 | CopyObject | same volume: `POST /:v/files/copy`; else stream | a shared volume (no copy, 422) and another volume are streamed read-then-write |
 | CreateMultipartUpload / UploadPart / UploadPartCopy / ListParts / AbortMultipartUpload / ListMultipartUploads | object storage staging | see Multipart |

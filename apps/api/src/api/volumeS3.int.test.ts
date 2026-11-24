@@ -186,3 +186,40 @@ dbTest('a credential reaches only its own org, dies with its key, and binds the 
   expect(await code(await call(a.s3, 'GET', `/${b}/secret.txt`))).toBe('SignatureDoesNotMatch');
   expect(await volumeS3Credential(a.keyId)).toBeNull();
 }, 60_000);
+
+/** Run `fn` with the org mutation budget at `rate`/s, burst `burst` (writeLimit.ts reads both per call). */
+async function withMutationBudget<T>(rate: number, burst: number, fn: () => Promise<T>): Promise<T> {
+  const was = { rate: process.env.PT_ORG_MUT_RATE, burst: process.env.PT_ORG_MUT_BURST };
+  process.env.PT_ORG_MUT_RATE = String(rate);
+  process.env.PT_ORG_MUT_BURST = String(burst);
+  try { return await fn(); } finally {
+    for (const [k, v] of [['PT_ORG_MUT_RATE', was.rate], ['PT_ORG_MUT_BURST', was.burst]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+}
+
+dbTest('DeleteObjects draws one org write per key: past the budget a key answers SlowDown and is not deleted', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3del-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const keys = Array.from({ length: 50 }, (_, i) => `k/${String(i).padStart(2, '0')}`);
+  for (const k of keys) expect((await call(s3, 'PUT', `/${b}/${k}`, { body: k })).status).toBe(200);
+  // Before: one token for the request, then 50 internal deletes the org
+  // budget never saw (1000 keys a call, so ~20k commits/s at 20 calls/s).
+  const x = await withMutationBudget(1, 5, async () => {
+    const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
+    expect(r.status).toBe(200);
+    return r.text();
+  });
+  const deleted = [...x.matchAll(/<Deleted><Key>([^<]*)<\/Key><\/Deleted>/g)].map((m) => m[1]!);
+  const slow = [...x.matchAll(/<Error><Key>([^<]*)<\/Key><Code>SlowDown<\/Code>/g)].map((m) => m[1]!);
+  expect(deleted.length + slow.length, x).toBe(50);
+  // 5 tokens (the request's own covers its first key), and what 1/s refills meanwhile.
+  expect(deleted.length).toBeGreaterThanOrEqual(5);
+  expect(deleted.length).toBeLessThanOrEqual(8);
+  // A refused key was never attempted: its file is still there.
+  const left = [...(await (await call(s3, 'GET', `/${b}?list-type=2&prefix=k/`)).text()).matchAll(/<Key>([^<]*)<\/Key>/g)].map((m) => m[1]!);
+  expect(left).toEqual(slow.sort());
+}, 60_000);
