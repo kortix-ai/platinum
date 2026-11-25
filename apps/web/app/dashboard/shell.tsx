@@ -7,7 +7,7 @@
 // One workspace menu at the foot of the rail holds both the organization and the account: the trigger is the active
 // organization (tile, name, chevron); the menu opens on that organization (settings, invite, billing), then the
 // signed-in person's organizations under their email (switch, create), then their own settings (account, theme),
-// then Log out. There is no separate avatar menu in the top bar.
+// then Sign out. There is no separate avatar menu in the top bar.
 //
 // Collapsed, the rail also opens while the pointer rests on it (or keyboard focus is in it): an overlay over the page,
 // not a pinned state, so nothing under it moves. It stays open while its organization menu is open and closes when the
@@ -337,7 +337,7 @@ export function Rail({
                 </MenuSubContent>
               </MenuSub>
               <MenuSeparator />
-              <MenuItem className="dx-ws-logout" icon={<LogOut size={15} strokeWidth={1.5} />} onSelect={onLogout}>Log out</MenuItem>
+              <MenuItem className="dx-ws-logout" icon={<LogOut size={15} strokeWidth={1.5} />} onSelect={onLogout}>Sign out</MenuItem>
             </MenuContent>
           </Menu>
         </div>
