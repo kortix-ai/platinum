@@ -910,3 +910,56 @@ def admin_runners_cache_storage(ctx):
     status, one, _ = _req(ctx, "GET", f"{base}.json?org=org_giga_none", token=admin)
     if status != 200 or one.get("policy") is not None:
         raise Fail(f"a refused retention was stored: {str(one)[:200]}")
+
+
+@check("admin.runners_images", "admin", kind="correctness", cost="light")
+def admin_runners_images(ctx):
+    """The runner image pipeline's operator view (/internal/admin/runners/images*): refused to an org
+    key; with an admin token every buildable image names its pinned recipe template and boots either
+    that or its promoted build, and the actions refuse a malformed request (400) or a build asked of
+    a non-leader (409) without queueing anything. Read-only, prod included."""
+    import gutil as g
+    from checks_card_links import _req
+    from core import Skip
+
+    base = "/internal/admin/runners"
+    for method, path, body in (("GET", f"{base}/images.json", None), ("POST", f"{base}/images/rebuild", {"images": []}),
+                               ("POST", f"{base}/images/rollback", {"image": "2404"})):
+        status, _, _ = _req(ctx, method, path, body, token=ctx.t.key)
+        if status not in (401, 403):
+            raise Fail(f"an org key on {method} {path} -> {status}, wanted 401/403")
+    try:
+        admin = g.admin_token(ctx)
+    except Skip:
+        raise Skip("no admin token for this target: only the org-key refusals ran")
+
+    status, ov, ms = _req(ctx, "GET", f"{base}/images.json", token=admin)
+    if status != 200 or not isinstance(ov, dict) or not isinstance(ov.get("images"), list) or not isinstance(ov.get("requests"), list):
+        raise Fail(f"GET images.json -> {status}: {str(ov)[:200]}")
+    names = [i.get("image") for i in ov["images"]]
+    if "2404" not in names:
+        raise Fail(f"images.json lacks the 2404 image: {names}")
+    for i in ov["images"]:
+        if not str(i.get("pinned") or "").startswith(f"platinum-runner-{i['image']}-"):
+            raise Fail(f"image {i['image']}: pinned template {i.get('pinned')!r}")
+        if i.get("boots") not in (None, i["pinned"], i.get("promoted")):
+            raise Fail(f"image {i['image']} boots {i.get('boots')!r}: neither its pinned nor its promoted template")
+        if not isinstance(i.get("versions"), list):
+            raise Fail(f"image {i['image']}: versions {i.get('versions')!r}")
+    pending = len(ov["requests"])
+    ctx.metric("admin_runner_images_ms", round(ms, 1))
+    ctx.metric("runner_images_promoted", sum(1 for i in ov["images"] if i.get("promoted")))
+
+    for method, path, body, want in (
+        ("POST", f"{base}/images/rebuild", {"images": ["no-such-image"]}, 400),
+        ("POST", f"{base}/images/rebuild", {"force": "yes"}, 400),
+        ("POST", f"{base}/images/promote", {"id": 0}, 400),
+        ("POST", f"{base}/images/rollback", {"image": "no-such-image"}, 400),
+        ("POST", f"{base}/maintenance/images", None, 409),
+    ):
+        status, b, _ = _req(ctx, method, path, body, token=admin)
+        if status != want:
+            raise Fail(f"{method} {path} {body} -> {status}, wanted {want}: {str(b)[:200]}")
+    status, ov2, _ = _req(ctx, "GET", f"{base}/images.json", token=admin)
+    if status != 200 or len(ov2.get("requests", [])) > pending:
+        raise Fail("a refused request queued a rebuild")
