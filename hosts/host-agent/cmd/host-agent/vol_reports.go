@@ -22,12 +22,14 @@ import (
 // route would answer it.
 //
 // A send goes out once the oldest queued item has waited its linger, or the
-// batch is full: a stored report waits volReportStoredLinger, so the packs a
+// batch is full. A stored report waits volReportStoredLinger, so the packs a
 // write finishes together go together and the next write's claims see them
-// soon after; metadata, which nothing waits on but its own flusher, waits
-// volReportMetaLinger for company; a flushed report waits nothing (vold
-// already gathered a tick's worth). At most volReportInFlight sends run at
-// once, and what is queued meanwhile goes with the next.
+// soon after. A flushed report waits nothing: vold already gathered a tick's
+// worth. Metadata waits volReportMetaLinger for company, on a sender of its
+// own (volMetaReports), because the control plane reads every object in S3
+// before it answers it and a chunk write's caller waits for its stored
+// reports. At most volReportInFlight sends run at once per sender, and what
+// is queued meanwhile goes with the next.
 //
 // Only while vold.CPTakesReports: a control plane that answers the route 404
 // (rolled back) turns it off, and every item of that send, and every report
@@ -85,7 +87,14 @@ type volReporter struct {
 	post func(ctx context.Context, body map[string]any, out any) error
 }
 
-var volReports = &volReporter{}
+// Two senders: a chunk write's caller waits for its stored reports, and the
+// control plane checks every metadata object in S3 before it answers a
+// meta-flushed item (~100 ms), so the two never share a request. Flushed
+// reports (a statement each) go with the stored ones.
+var (
+	volReports     = &volReporter{}
+	volMetaReports = &volReporter{}
+)
 
 func (r *volReporter) start() {
 	r.once.Do(func() {

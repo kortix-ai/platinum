@@ -373,7 +373,7 @@ func (volCP) WaitApplied(ctx context.Context, mountID, commit string, wait time.
 // (vol_reports.go).
 func (volCP) MetaFlushed(ctx context.Context, volumeID, commitID string) error {
 	if vold.CPTakesReports() {
-		err := volReports.do(ctx, volReportMeta, map[string]any{"commitId": commitID, "volumeId": volumeID}, 0, volReportMetaLinger)
+		err := volMetaReports.do(ctx, volReportMeta, map[string]any{"commitId": commitID, "volumeId": volumeID}, 0, volReportMetaLinger)
 		if !errors.Is(err, errVolReportsGone) {
 			return err
 		}
