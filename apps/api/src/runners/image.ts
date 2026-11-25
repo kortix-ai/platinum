@@ -61,7 +61,7 @@ export function sandboxSpec(templateId: string, l: Label, runnerName: string, re
  * layer's per-sandbox deny_out applies it on the VM's TAP. Nothing resolved
  * yet: no policy. At most DENY_OUT_MAX addresses (the sandbox layer's cap),
  * the same ones every time; the guard still matches any pool address a
- * producer reports (abuseResponse.ts onEgressSample).
+ * host's flow sampler reports (egressFlows.ts, abuseResponse.ts onEgressSample).
  */
 export function runnerNetwork(): { network?: { deny_out: string[] } } {
   const deny = poolDenyCidrs().sort().slice(0, DENY_OUT_MAX);

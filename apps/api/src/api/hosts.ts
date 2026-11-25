@@ -3107,6 +3107,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ acked });
   })
 
+  // POST /internal/hosts/:id/egress-flows {ask?: [sandboxId], flows?: [{sandboxId, ip, port, proto}]}
+  //
+  // The host's flow sampler (netflows.go): which of the asked sandboxes are
+  // runner VMs (the host records no one else's flows), and the runner VMs' new
+  // internet destinations for the mining-pool check (runners/egressFlows.ts).
+  .post('/:id/egress-flows', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { EgressFlowsBody, ingestEgressFlows } = await import('../runners/egressFlows');
+    const parsed = EgressFlowsBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid egress-flows body', issues: parsed.error.issues.slice(0, 5) }, 400);
+    const { runners } = await ingestEgressFlows(id, parsed.data);
+    return c.json({ runners });
+  })
+
   // POST /internal/hosts/:id/residential-proxy {sandboxIds}
   //
   // The proxy URL, with Platinum's provider credential in it, for each

@@ -54,6 +54,8 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/claimed-ips',
   // Cumulative per-sandbox egress counters for the egress meter (egressMetering.ts).
   'POST /internal/hosts/:hostId/net-usage',
+  // The flow sampler: which sandboxes are runner VMs, and their new destinations (runners/egressFlows.ts).
+  'POST /internal/hosts/:hostId/egress-flows',
   // The residential proxy URL for sandboxes on this host (residentialProxy.ts).
   'POST /internal/hosts/:hostId/residential-proxy',
   // Each running cell's celld /state summary, for the admin Workers view (cellStates.ts).
