@@ -14,6 +14,7 @@
 // API: apps/api/src/api/adminRunners.ts. Typed JSX like admin-card-links.tsx.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Button } from '@/components/ui/button';
 import { Pulse as Activity, Warning as AlertTriangle, ArrowLeft, Check, Clock, Database, HardDrive, ArrowClockwise as RefreshCw, ArrowClockwise as RotateCw, HardDrives as Server, ShieldWarning as ShieldAlert, Square, WebhooksLogo as Webhook, X } from '@phosphor-icons/react';
 import {
   FLAG_KINDS, RANGES, dur, durablePct, fmtBytes, healthTones, isAbuseReport, isCacheOrgState, isCacheOverview, isLiveReport, isOrgsReport,
@@ -156,10 +157,10 @@ function LiveView({ r, now, act, busy }: { r: LiveReport; now: number; act: (kin
                     <td className="max-w-[14rem] truncate text-zinc-500" title={v.reason ?? ''}>{v.reason ?? v.spawn_why ?? '—'}</td>
                     <td className="whitespace-nowrap text-right">
                       {v.state !== 'reaping' && (
-                        <button type="button" className="btn-ghost text-xs" disabled={busy === v.key} onClick={() => act('stop', v.key)}
+                        <Button variant="ghost" size="sm" disabled={busy === v.key} onClick={() => act('stop', v.key)}
                           title="move it to reaping: the controller deregisters the runner and deletes its sandbox">
                           <Square size={12} className="inline" /> stop
-                        </button>
+                        </Button>
                       )}
                     </td>
                   </tr>
@@ -191,11 +192,11 @@ function LiveView({ r, now, act, busy }: { r: LiveReport; now: number; act: (kin
                     <td className="whitespace-nowrap text-zinc-500">{j.seen_via ?? '—'}</td>
                     <td className="max-w-[16rem] truncate text-amber-400/80" title={j.refusal ?? ''}>{j.refusal ?? ''}</td>
                     <td className="whitespace-nowrap text-right">
-                      <button type="button" className="btn-ghost text-xs" disabled={busy === `${j.org_id}:${j.job_id}`}
+                      <Button variant="ghost" size="sm" disabled={busy === `${j.org_id}:${j.job_id}`}
                         onClick={() => act('resync', j.org_id, j.job_id)}
                         title="re-read the job from GitHub: settles a job GitHub already finished, wakes the controller for one still queued">
                         <RotateCw size={12} className="inline" /> resync
-                      </button>
+                      </Button>
                     </td>
                   </tr>
                 ))}
@@ -307,18 +308,18 @@ function AbuseView({ r, now, act, busy }: { r: AbuseReport; now: number; act: (k
                     <td className="whitespace-nowrap font-mono text-[11px] text-zinc-500">
                       {f.vm_state ?? 'gone'}
                       {f.vm_state && !['reaping', 'done', 'failed'].includes(f.vm_state) && (
-                        <button type="button" className="btn-ghost ml-2 text-xs" disabled={busy === f.sandbox_id} onClick={() => act('stop', f.sandbox_id)}>
+                        <Button variant="ghost" size="sm" className="ml-2" disabled={busy === f.sandbox_id} onClick={() => act('stop', f.sandbox_id)}>
                           <Square size={12} className="inline" /> stop
-                        </button>
+                        </Button>
                       )}
                     </td>
                     <td className="whitespace-nowrap">
                       {f.reviewed_at ? <span className="text-zinc-500">{f.resolution} · {since(f.reviewed_at, now)}</span> : (
                         <>
-                          <button type="button" className="btn-ghost text-xs" disabled={busy === f.id} onClick={() => act('review', f.id, 'confirmed')}
-                            title="it was abuse: suspend the org from orgs → flags if it should stop running"><Check size={12} className="inline" /> confirm</button>
-                          <button type="button" className="btn-ghost text-xs" disabled={busy === f.id} onClick={() => act('review', f.id, 'dismissed')}>
-                            <X size={12} className="inline" /> dismiss</button>
+                          <Button variant="ghost" size="sm" disabled={busy === f.id} onClick={() => act('review', f.id, 'confirmed')}
+                            title="it was abuse: suspend the org from orgs → flags if it should stop running"><Check size={12} className="inline" /> confirm</Button>
+                          <Button variant="ghost" size="sm" disabled={busy === f.id} onClick={() => act('review', f.id, 'dismissed')}>
+                            <X size={12} className="inline" /> dismiss</Button>
                         </>
                       )}
                     </td>
@@ -435,7 +436,7 @@ function CacheOrgView({ r, now, act, busy, back }: { r: CacheOrgState; now: numb
   return (
     <>
       <div className="flex items-center gap-2 border-b border-zinc-800 px-4 py-2 text-xs">
-        <button type="button" className="btn-ghost text-xs" onClick={back}><ArrowLeft size={12} className="inline" /> all orgs</button>
+        <Button variant="ghost" size="sm" onClick={back}><ArrowLeft size={12} className="inline" /> all orgs</Button>
         <span className="font-mono text-zinc-400">{r.orgId}</span>
       </div>
       <CacheStats t={r.totals} now={now} retention={
@@ -445,8 +446,8 @@ function CacheOrgView({ r, now, act, busy, back }: { r: CacheOrgState; now: numb
             <div className="text-[11px] text-zinc-500">retention</div>
             <div className="text-sm tabular-nums text-zinc-300">{p ? `${p.retentionDays} days` : 'cache default'}</div>
           </div>
-          <button type="button" className="btn-ghost ml-auto text-xs" disabled={busy === r.orgId} onClick={() => act('retention', r.orgId)}>set</button>
-          {p && <button type="button" className="btn-ghost text-xs" disabled={busy === r.orgId} onClick={() => act('clear', r.orgId)}>default</button>}
+          <Button variant="ghost" size="sm" className="ml-auto" disabled={busy === r.orgId} onClick={() => act('retention', r.orgId)}>set</Button>
+          {p && <Button variant="ghost" size="sm" disabled={busy === r.orgId} onClick={() => act('clear', r.orgId)}>default</Button>}
         </div>
       } />
       <CacheNodes nodes={r.nodes} now={now} />
@@ -537,9 +538,9 @@ export default function RunnersAdminView({ token, view, apiFetch, uiPrompt }: Pr
           <button key={x} type="button" onClick={() => setRange(x)} className={`badge ${range === x ? 'b-run' : 'b-mut'}`}>{x}</button>
         ))}
         {note && <span className={note.ok ? 'text-emerald-400' : 'text-red-400'} role="status">{note.text}</span>}
-        <button type="button" className="btn-ghost ml-auto text-xs" onClick={() => void cur.reload()} aria-label="refresh">
+        <Button variant="ghost" size="sm" className="ml-auto" onClick={() => void cur.reload()} aria-label="refresh">
           <RefreshCw size={12} className="inline" /> refresh
-        </button>
+        </Button>
       </div>
       {cur.err && <div role="alert" className="px-4 py-2 text-xs text-red-400">{cur.err}</div>}
       {!cur.data && !cur.err && <div className="p-6 text-center text-xs text-zinc-500" role="status">loading…</div>}

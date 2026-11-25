@@ -13,6 +13,7 @@ import {
 } from './lib';
 import { Confirm, CopyCmd, Glyph, Label, Sheet, cx } from './ui';
 import { PortsPanel } from './ports';
+import { Button } from '@/components/ui/button';
 
 const CPU_STEPS = [1, 2, 4, 8, 16];
 const RAM_STEPS = [1024, 2048, 4096, 8192, 16384, 32768];
@@ -90,10 +91,10 @@ export function BoxesSection({ boxes, onChanged, onTerminal }: {
                   )}
                 </div>
                 <div className="-mr-1.5 -mt-0.5 flex shrink-0 items-center">
-                  <button className="icon-btn" title="Rename" aria-label={`Rename ${b.name}`} disabled={!!step || editing === b.id} onClick={() => setEditing(b.id)}>{Glyph.pencil(15)}</button>
-                  <button className="icon-btn" title="Fork into a new box" disabled={!!step} onClick={() => setForkOf(b)}>{Glyph.fork(15)}</button>
-                  <button className="icon-btn" title="Resize cpu / ram" disabled={!!step || moving} onClick={() => setResizeOf(b)}>{Glyph.resize(15)}</button>
-                  <button className="icon-btn danger" title="Delete box" disabled={!!step} onClick={() => setDeleteOf(b)}>{Glyph.trash(15)}</button>
+                  <Button variant="ghost" size="sm" icon title="Rename" aria-label={`Rename ${b.name}`} disabled={!!step || editing === b.id} onClick={() => setEditing(b.id)}>{Glyph.pencil(15)}</Button>
+                  <Button variant="ghost" size="sm" icon aria-label="Fork into a new box" title="Fork into a new box" disabled={!!step} onClick={() => setForkOf(b)}>{Glyph.fork(15)}</Button>
+                  <Button variant="ghost" size="sm" icon aria-label="Resize cpu / ram" title="Resize cpu / ram" disabled={!!step || moving} onClick={() => setResizeOf(b)}>{Glyph.resize(15)}</Button>
+                  <Button variant="danger-ghost" size="sm" icon aria-label="Delete box" title="Delete box" disabled={!!step} onClick={() => setDeleteOf(b)}>{Glyph.trash(15)}</Button>
                   <a href={`/tabs?id=${encodeURIComponent(b.id)}`} target="_blank" rel="noopener" title="Open the full Tabs workspace"
                     className="icon-btn">{Glyph.external(14)}</a>
                 </div>
@@ -124,20 +125,20 @@ export function BoxesSection({ boxes, onChanged, onTerminal }: {
               <div className="mt-1 truncate text-[10px] text-[var(--x-faint)]" title={b.id}>{b.sandboxName} · {b.id}{b.unlabelled ? ' · fork, unlabelled' : ''}</div>
 
               <div className="mt-4 flex flex-wrap items-center gap-2">
-                <button className="btn-primary h-8 px-3 text-[12px]" disabled={!!step} onClick={() => onTerminal(b)}>
+                <Button variant="primary" disabled={!!step} onClick={() => onTerminal(b)}>
                   {Glyph.term(14)} Terminal
-                </button>
+                </Button>
                 {stopped && (
-                  <button className="btn-secondary h-8 px-3 text-[12px]" disabled={!!step}
-                    onClick={() => run(b, 'starting', () => startBox(b))}>{Glyph.play(12)} Start</button>
+                  <Button variant="secondary" disabled={!!step}
+                    onClick={() => run(b, 'starting', () => startBox(b))}>{Glyph.play(12)} Start</Button>
                 )}
                 {running && (
-                  <button className="btn-secondary h-8 px-3 text-[12px]" disabled={!!step}
-                    onClick={() => run(b, 'stopping', () => stopBox(b))}>{Glyph.stop(12)} Stop</button>
+                  <Button variant="secondary" disabled={!!step}
+                    onClick={() => run(b, 'stopping', () => stopBox(b))}>{Glyph.stop(12)} Stop</Button>
                 )}
                 {running && (
-                  <button className={cx('btn-secondary h-8 px-3 text-[12px]', portsOf[b.id] && '!border-[var(--x-dim)] !text-[var(--x-fg)]')}
-                    aria-expanded={!!portsOf[b.id]} onClick={() => setPortsOf((p) => ({ ...p, [b.id]: !p[b.id] }))}>Ports</button>
+                  <Button variant="secondary" className={cx(portsOf[b.id] && '!border-[var(--x-dim)] !text-[var(--x-fg)]')}
+                    aria-expanded={!!portsOf[b.id]} onClick={() => setPortsOf((p) => ({ ...p, [b.id]: !p[b.id] }))}>Ports</Button>
                 )}
                 {moving && !step && <span className="text-[11px] text-[var(--x-mut)]">working…</span>}
               </div>
@@ -229,8 +230,8 @@ function ResizeSheet({ box, onClose, onDone, mark }: { box: Box; onClose: () => 
   return (
     <Sheet title={`Resize ${box.name}`} subtitle={`now ${box.cpu} vCPU · ${fmtRam(box.ramMb)} · ${box.diskGb} GB disk`} onClose={() => { if (!busy) onClose(); }}
       footer={<>
-        <button className="btn-secondary" onClick={onClose} disabled={busy}>Cancel</button>
-        <button className="btn-primary" onClick={go} disabled={busy || same}>{busy ? 'Resizing…' : box.state === 'running' ? 'Stop, resize, start' : 'Resize and start'}</button>
+        <Button variant="secondary" onClick={onClose} disabled={busy}>Cancel</Button>
+        <Button variant="primary" onClick={go} disabled={busy || same}>{busy ? 'Resizing…' : box.state === 'running' ? 'Stop, resize, start' : 'Resize and start'}</Button>
       </>}>
       <Label className="mb-2">vCPU</Label>
       <Seg value={cpu} opts={CPU_STEPS} fmt={String} onPick={setCpu} disabled={busy} />

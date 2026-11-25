@@ -12,6 +12,8 @@ import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { AddIcon } from '@/components/add-icon';
 import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
+import { Button } from '@/components/ui/button';
+import { Input, Textarea } from '@/components/ui/field';
 import { X } from '@phosphor-icons/react';
 import { mergeEnvPairs, parseDotenv } from '@/lib/dotenv';
 import React, { useState, useEffect } from 'react';
@@ -136,15 +138,10 @@ const DEFAULT_TPL = '__platinum_default__';
 const DEFAULT_SPEC = { cpu: 1, ramMb: 512, diskGb: 2 };   // defaultImageSpec() in apps/api
 const CELL_RUNNER = /(^|__)pt-celld$/;
 
-// One standard control across the whole panel so every field lines up: same
-// height (h-9 = 36px) and text size for name, template, resources,
-// lifecycle and env inputs. `inputCls` is the height-less base so multi-line
-// textareas can reuse it with their own rows; `fieldCls` is the single-line
-// input/select; `numericCls` right-aligns numbers; `areaCls` is for textareas.
+// Text fields and textareas are the components/ui Input/Textarea (36px). `fieldCls` is the matching look for the
+// PlatinumSelect triggers, which take a className instead.
 const inputCls   = 'w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-3 text-[13px] outline-none focus:ring-1 focus:ring-zinc-200/30';
 const fieldCls   = inputCls + ' h-9';
-const numericCls = fieldCls + ' text-right font-mono';
-const areaCls    = inputCls + ' py-2 font-mono';
 const labelCls   = 'text-[11px] uppercase tracking-wider text-zinc-500';
 const hintCls    = 'text-[10px] text-zinc-600 leading-snug';
 // The warning tone of the same hint. A SEPARATE class rather than
@@ -475,19 +472,17 @@ export function SpawnSandboxModal({
     onClose: () => !busy && onClose?.(),
     panel: true,
     footer: h(React.Fragment, null,
-      h('button', {
-        type: 'button',
+      h(Button, {
+        variant: 'ghost',
         onClick: onClose,
         disabled: busy,
-        className: 'h-9 px-3 text-[12px] text-zinc-400 hover:text-zinc-200 disabled:opacity-50',
       }, 'Cancel'),
       // Primary = white-on-dark (the house primary), not purple. Purple stays a
       // rare accent, never the main action.
-      h('button', {
-        type: 'button',
+      h(Button, {
+        variant: 'primary',
         onClick: submit,
         disabled: busy || (!managed && !tpl) || (canVolumes && !!mountPlan.error),
-        className: 'h-9 px-4 text-[12px] bg-zinc-100 text-zinc-950 font-medium hover:bg-white disabled:opacity-50 disabled:cursor-not-allowed',
       }, h(BusyLabel, { busy, idle: 'Create sandbox', working: 'creating…' })),
     ),
   },
@@ -517,14 +512,14 @@ export function SpawnSandboxModal({
       // ── 0. Name (optional) ───────────────────────────────────────────────
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Name'),
-        h('input', {
+        h(Input, {
           type: 'text',
           value: name,
           onChange: (e: any) => setName(e.target.value),
           placeholder: 'my-sandbox',
           maxLength: 63,
           autoComplete: 'off', spellCheck: false,
-          className: fieldCls,
+          className: 'w-full',
           onKeyDown: (e: any) => { if (e.key === 'Enter' && (managed || tpl) && !busy) submit(); },
         }),
         h('span', { className: hintCls },
@@ -569,10 +564,10 @@ export function SpawnSandboxModal({
       // ── 2. Worker — a cell's folder: workers/<name> ─────────────────────
       managed && h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Worker'),
-        h('input', {
+        h(Input, {
           value: worker, onChange: (e: any) => setWorker(e.target.value),
           placeholder: 'pi-agent — one plain segment, [a-z0-9-]', spellCheck: false,
-          className: fieldCls,
+          className: 'w-full',
           title: 'The Worker this cell serves: its own deploy/, cells/ and fleet/ under workers/<name>. Empty = the org root (one Worker per org).',
         }),
       ),
@@ -696,11 +691,11 @@ export function SpawnSandboxModal({
         ),
         residential && h('label', { className: 'flex items-center gap-2' },
           h('span', { className: subLabelCls }, 'Country'),
-          h('input', {
+          h(Input, {
             value: resiCountry, placeholder: 'any', maxLength: 2, spellCheck: false,
             'aria-label': 'Exit country (ISO code)',
             onChange: (e: { target: { value: string } }) => setResiCountry(e.target.value.replace(/[^a-zA-Z]/g, '').toLowerCase()),
-            className: fieldCls.replace('w-full', 'w-16') + ' font-mono text-center',
+            className: 'w-16 text-center',
           }),
           h('span', { className: hintCls }, 'ISO code such as us or de'),
         ),
@@ -733,21 +728,21 @@ export function SpawnSandboxModal({
                 className: 'h-9 w-12 shrink-0 text-[11px] font-mono border transition-colors ' +
                   (m.readOnly ? 'border-sky-900/70 bg-sky-950/20 text-sky-200' : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'),
               }, m.readOnly ? 'RO' : 'RW'),
-              h('button', {
-                type: 'button', onClick: () => removeMount(i), 'aria-label': `remove mount ${i + 1}`,
-                className: 'h-9 w-8 shrink-0 text-zinc-500 hover:text-zinc-200 text-[15px]',
+              h(Button, {
+                variant: 'ghost', size: 'sm', icon: true, onClick: () => removeMount(i), 'aria-label': `remove mount ${i + 1}`,
+                className: 'shrink-0',
               }, '×'),
             ),
             h('div', { className: 'grid grid-cols-2 gap-1.5' },
-              h('input', {
+              h(Input, {
                 value: m.mountPath, onChange: (e: any) => updateMount(i, { mountPath: e.target.value }),
                 placeholder: '/data', spellCheck: false, autoComplete: 'off',
-                className: fieldCls + ' font-mono', 'aria-label': `mount path for mount ${i + 1}`,
+                className: 'w-full', 'aria-label': `mount path for mount ${i + 1}`,
               }),
-              h('input', {
+              h(Input, {
                 value: m.subdir, onChange: (e: any) => updateMount(i, { subdir: e.target.value }),
                 placeholder: 'subdir (optional)', title: 'A folder inside the volume to mount instead of all of it', spellCheck: false, autoComplete: 'off',
-                className: fieldCls + ' font-mono', 'aria-label': `subdir for mount ${i + 1}`,
+                className: 'w-full', 'aria-label': `subdir for mount ${i + 1}`,
               }),
             ),
           )),
@@ -795,12 +790,12 @@ export function SpawnSandboxModal({
               // names more than one — with a single name there is no choice to
               // make and the control would be noise.
               sel && h('div', { className: 'px-3 pb-2 pt-0.5 flex items-center gap-2' },
-                h('input', {
+                h(Input, {
                   value: sel.alias,
                   onChange: (e: any) => updateSecret(s.id, 'alias', e.target.value),
                   placeholder: s.name, spellCheck: false, autoComplete: 'off',
                   'aria-label': `alias for ${s.name}`,
-                  className: fieldCls + ' font-mono flex-1 h-8',
+                  className: 'w-full flex-1',
                 }),
                 hdrs.length > 1 && h(PlatinumSelect, {
                   value: sel.header || hdrs[0],
@@ -851,9 +846,9 @@ export function SpawnSandboxModal({
               h('div', { className: 'flex items-center justify-between gap-3' },
                 h('span', { className: 'text-[12px] text-zinc-500' },
                   envMode === 'table' ? 'Set at boot. Paste a .env block into any field to add them all.' : 'JSON object or KEY=value lines.'),
-                h('button', {
-                  type: 'button', onClick: switchEnvMode,
-                  className: 'btn-ghost text-[12px] shrink-0',
+                h(Button, {
+                  variant: 'ghost', size: 'sm', onClick: switchEnvMode,
+                  className: 'shrink-0',
                 }, envMode === 'table' ? 'Edit as text' : 'Edit as table'),
               ),
               envMode === 'table'
@@ -861,48 +856,48 @@ export function SpawnSandboxModal({
                     envPairs.map((p, i) => {
                       const dup = !!p.key.trim() && dupKeys.has(p.key.trim());
                       return h('div', { key: i, className: 'flex items-center gap-2' },
-                        h('input', {
+                        h(Input, {
                           value: p.key, onChange: (e: any) => updatePair(i, 'key', e.target.value),
                           onPaste: pasteEnv(i, 'key'),
                           placeholder: 'KEY', spellCheck: false, autoComplete: 'off', autoCapitalize: 'off',
                           'aria-label': `Variable ${i + 1} name`, 'aria-invalid': dup || undefined,
                           title: dup ? 'Repeated key: the last one wins' : undefined,
-                          className: fieldCls + ' font-mono flex-1 min-w-0' + (dup ? ' input-error' : ''),
+                          className: 'w-full flex-1 min-w-0',
                         }),
-                        h('input', {
+                        h(Input, {
                           value: p.value, onChange: (e: any) => updatePair(i, 'value', e.target.value),
                           onPaste: pasteEnv(i, 'value'),
                           placeholder: 'value', spellCheck: false, autoComplete: 'off',
                           'aria-label': `Variable ${i + 1} value`,
-                          className: fieldCls + ' font-mono flex-[1.4] min-w-0',
+                          className: 'w-full flex-[1.4] min-w-0',
                         }),
-                        h('button', {
-                          type: 'button', onClick: () => removePair(i),
-                          className: 'icon-btn shrink-0',
+                        h(Button, {
+                          variant: 'ghost', size: 'sm', icon: true, onClick: () => removePair(i),
+                          className: 'shrink-0',
                           'aria-label': `Remove variable ${i + 1}`, title: 'Remove',
                         }, h(X, { size: 14, 'aria-hidden': true })),
                       );
                     }),
                     h('div', { className: 'flex items-center gap-3 pt-1' },
-                      h('button', { type: 'button', onClick: addPair, className: 'btn-secondary' }, h(AddIcon), 'Add variable'),
+                      h(Button, { variant: 'secondary', onClick: addPair }, h(AddIcon), 'Add variable'),
                       // Says what a paste did, politely, so the rows appearing is not a surprise.
                       h('span', { className: 'text-[12px] text-zinc-500', role: 'status' }, envNote),
                     ),
                     dupKeys.size > 0 && h('span', { className: 'text-[12px] text-amber-400' },
                       'Repeated keys are highlighted. The last one wins.'),
                   )
-                : h('textarea', {
+                : h(Textarea, {
                     value: envRaw, onChange: (e: any) => setEnvRaw(e.target.value),
                     placeholder: 'OPENAI_API_KEY=sk-…\nDEBUG=1',
-                    rows: 14, spellCheck: false, className: areaCls,
+                    rows: 14, spellCheck: false, className: 'w-full',
                   }),
             )
           : h('div', { className: 'flex flex-col gap-1.5' },
               h('span', { className: labelCls }, 'Metadata · JSON'),
-              h('textarea', {
+              h(Textarea, {
                 value: metadataRaw, onChange: (e: any) => setMetadataRaw(e.target.value),
                 placeholder: '{"runId": "…"}',
-                rows: 14, className: areaCls,
+                rows: 14, className: 'w-full',
               }),
               h('span', { className: hintCls }, 'Arbitrary JSON stored on the sandbox — returned by the API and shown in its detail panel.'),
             ),

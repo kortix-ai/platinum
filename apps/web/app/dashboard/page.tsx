@@ -12,7 +12,6 @@
 import { PlatinumSelect } from '@/components/platinum-select';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
-import { useAnchoredDialog } from '@/components/use-anchored-dialog';
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
@@ -38,7 +37,8 @@ import { Avatar } from './Avatar';
 import LaunchPane from './_launch/launch-pane';
 import { Button as UiButton, Loader as UiLoader } from '@/components/ui/button';
 import { GoogleIcon } from '@/components/icons/google';
-import { Field as UiField, Input as UiInput, InputGroup as UiInputGroup } from '@/components/ui/field';
+import { Field as UiField, Input as UiInput, InputGroup as UiInputGroup, Textarea as UiTextarea } from '@/components/ui/field';
+import { Frame as UiFrame } from '@/components/ui/data';
 import {
   ArrowClockwise, ArrowLeft, FilePy, FileTs, TerminalWindow, ArrowsClockwise, ArrowsLeftRight, BookBookmark, BookOpen, Buildings, Camera, ChartBar, Check, ClockCounterClockwise, CopySimple as Copy, Cpu, CreditCard, Cube, Database, DownloadSimple, Eye, EyeSlash, Flag, Folder, Gauge, Gear, Gift, GitBranch, GitFork, GithubLogo, Globe, HardDrives, Key, Lightning, List, Lock, MagnifyingGlass, Monitor, Moon, Network, Pause, PencilSimple, Play, Pulse, Receipt, Rocket, Ruler, Scroll, SignOut, SquaresFour, Stack, Sun, Terminal, Timer, Trash, UploadSimple, UserCircle, Users, Wallet, WebhooksLogo, X,
   EyeSlash as EyeOff,
@@ -51,6 +51,7 @@ import { AccountTab } from './AccountTab';
 import { DataTable } from '@/components/data-table';
 import { AddIcon } from '@/components/add-icon';
 import { Alert as UiAlert } from '@/components/ui/feedback';
+import { Dialog as UiDialog, DialogContent as UiDialogContent } from '@/components/ui/overlay';
 import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
 import { CodeTabs } from '@/components/ui/code-tabs';
 // Local-only dev tools: importing it patches fetch in `next dev` on localhost (devtools.tsx). Inert in production.
@@ -99,7 +100,7 @@ const SkelRows = (cols, n = 8) =>
 const SkelStat = (labelW = 90, valueW = 130) => h('div', { className: 'fade-in' },
   SkelLine(labelW, { height: '0.6rem', marginBottom: '0.5rem', opacity: 0.7 }),
   h('span', { className: 'skeleton skel-value block', style: { width: valueW + 'px' } }));
-const SkelCard = () => h('div', { className: 'frame p-3 flex items-center justify-between fade-in' },
+const SkelCard = () => h(UiFrame, { className: 'p-3 flex items-center justify-between fade-in' },
   h('div', { className: 'space-y-2' }, SkelLine(160), SkelLine(220, { opacity: 0.7 })),
   SkelBtns(2));
 const SkelChart = (height = 240) => h('div', { className: 'skeleton skel-chart fade-in', style: { height: height + 'px', width: '100%' } });
@@ -179,13 +180,13 @@ function Pager({ total, offset, limit, has_more, onOffset, onLimit, sizes = [25,
         className: 'frame bg-black px-1.5 py-0.5 text-[12px]',
       }, sizes.map(s => h('option', { key: s, value: s }, s))),
       h('div', { className: 'text-zinc-600 tabular-nums ml-3' }, `page ${page} / ${pages}`),
-      h('button', {
+      h(UiFrame, { render: h('button'), interactive: true,
         onClick: prev, disabled: offset === 0,
-        className: 'frame frame-hover px-2.5 py-1 text-[12px] disabled:opacity-30 disabled:cursor-default',
+        className: 'px-2.5 py-1 text-[12px] disabled:opacity-30 disabled:cursor-default',
       }, '‹ prev'),
-      h('button', {
+      h(UiFrame, { render: h('button'), interactive: true,
         onClick: next, disabled: !has_more,
-        className: 'frame frame-hover px-2.5 py-1 text-[12px] disabled:opacity-30 disabled:cursor-default',
+        className: 'px-2.5 py-1 text-[12px] disabled:opacity-30 disabled:cursor-default',
       }, 'next ›'),
     ),
   );
@@ -257,9 +258,9 @@ function usePaged(rows, defaultSize = 25, resetKey = null) {
 function TablePager({ page, pages, total, size, setSize, setPage, noun = 'item', nounPlural = null }) {
   if (total <= 10) return null; // no chrome when everything fits on the smallest page
   const label = total === 1 ? noun : (nounPlural || noun + 's');
-  const nav = (glyph, to, disabled) => h('button', {
-    onClick: () => !disabled && setPage(to), disabled, title: `page ${to}`,
-    className: 'icon-btn !w-7 !h-7 ' + (disabled ? 'opacity-30 pointer-events-none' : ''),
+  const nav = (glyph, to, disabled) => h(UiButton, {
+    variant: 'ghost', size: 'sm', icon: true,
+    onClick: () => !disabled && setPage(to), disabled, title: `page ${to}`, 'aria-label': `page ${to}`,
   }, glyph);
   return h('div', { className: 'flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-[12px] text-zinc-500' },
     h('div', { className: 'flex items-center gap-3' },
@@ -338,60 +339,15 @@ function useSlashToSearch() {
   }, []);
 }
 function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
-  // Document-level Escape — the previous onKeyDown on the div needed focus
-  // (which the div didn't have, so Escape silently did nothing).
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onClose?.(); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
-  // PORTALLED TO <body>, and that is load-bearing rather than tidiness.
-  //
-  // `position: fixed` resolves against the nearest ancestor that establishes a
-  // containing block — any transform, filter, backdrop-filter, perspective,
-  // contain, or will-change among them. The sidebar <aside> carries
-  // `transition-transform … will-change-transform` (it slides on mobile), so a
-  // Modal rendered from the org switcher inside it was positioned against the
-  // SIDEBAR, not the viewport: `inset-0` meant the sidebar's box, and "Create
-  // organization" came out as a cramped ~200px column overlapping the nav
-  // instead of a centred dialog.
-  //
-  // Portalling makes that impossible for every caller, not just this one — the
-  // next modal opened from inside any transformed subtree cannot regress it.
-  const body = typeof document !== 'undefined' ? document.body : null;
-  const shellRef = useRef(null);
-  useAnchoredDialog(shellRef);
-  const overlay = h('div', {
-    // z-[70] sits ABOVE the drawer (.drawer-backdrop z-60 / .drawer-panel z-61 in
-    // globals.css). A confirm() opened from INSIDE the drawer (Snapshots delete/
-    // restore, Ports revoke, Settings delete) goes through this Modal. At the old
-    // z-50 it rendered behind the drawer: invisible, unclickable, so clicking the
-    // action silently did nothing ("delete isn't working"). Keep it above the drawer.
-    className: 'fixed inset-0 z-[70] bg-black/80 flex items-center justify-center p-6',
-    // Close ONLY when the backdrop itself is clicked — not when a click bubbles
-    // up from inside. stopPropagation on the shell isn't enough: a footer button
-    // that unmounts itself (e.g. the wizard's "continue →" calling setStep) drops
-    // React's synthetic bubble, leaking the click to here and closing the modal.
-    onClick: e => { if (e.target === e.currentTarget) onClose?.(); },
-  },
-    h('div', {
-      ref: shellRef,
-      onClick: e => e.stopPropagation(),
-      className: 'modal-shell',
-      style: wide ? { maxWidth: '900px' } : {},
-    },
-      h('div', { className: 'modal-head' },
-        h('div', null,
-          h('div', { className: 'text-zinc-100 text-[15px]' }, title),
-          subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
-        ),
-        h('button', { onClick: onClose, className: 'drawer-x', 'aria-label': 'close' }, '×'),
-      ),
-      h('div', { className: 'modal-body' }, children),
-      footer && h('div', { className: 'modal-foot' }, footer),
-    ),
+  // The shared Dialog (components/ui/overlay): header (title + description), a scrolling panel for the body and the
+  // footer bar. It portals to <body>, stacks above the drawer (a confirm opened from inside the drawer stays on top),
+  // closes on Escape and on a click outside, traps focus and hands it back to the opener.
+  return h(UiDialog, { open: true, onOpenChange: (open) => { if (!open) onClose?.(); } },
+    h(UiDialogContent, {
+      title, description: subtitle || undefined, actions: footer || undefined,
+      className: wide ? 'max-w-[900px]' : undefined,
+    }, children),
   );
-  return body ? createPortal(overlay, body) : overlay;
 }
 // Right-side sliding drawer — the standard surface for create/edit flows.
 // Slides in on the iOS/Vaul sheet curve (see .drawer-* in globals.css). The enter
@@ -461,7 +417,7 @@ function Callout({ tone = 'info', title, children }) {
     warn:    { fg: '#fcd34d', bd: 'rgba(245,158,11,.35)', bg: 'rgba(217,119,6,.08)', icon: '⚠' },
     success: { fg: '#6ee7b7', bd: 'rgba(16,185,129,.35)', bg: 'rgba(5,150,105,.08)', icon: '✓' },
   }[tone] || {};
-  return h('div', { className: 'frame p-3', style: { background: T.bg, borderColor: T.bd } },
+  return h(UiFrame, { className: 'p-3', style: { background: T.bg, borderColor: T.bd } },
     h('div', { className: 'flex items-start gap-2.5' },
       h('span', { style: { color: T.fg }, className: 'text-[13px] leading-5 shrink-0' }, T.icon),
       h('div', { className: 'min-w-0' },
@@ -562,17 +518,17 @@ function ConfirmHost() {
     subtitle: opts.subtitle,
     onClose: () => { if (!busy) close(false); },
     footer: h(React.Fragment, null,
-      h('button', { className: 'btn-ghost', disabled: busy, onClick: () => close(false) }, opts.cancelLabel || 'Cancel'),
-      h('button', {
-        className: danger ? 'btn-danger-solid' : 'btn-primary',
+      h(UiButton, { variant: 'ghost', disabled: busy, onClick: () => close(false) }, opts.cancelLabel || 'Cancel'),
+      h(UiButton, {
+        variant: danger ? 'danger' : 'primary',
         disabled: !wordOk || !inputOk || busy,
         onClick: onConfirm,
       }, h(BusyLabel, { busy: busy, idle: opts.confirmLabel || (danger ? 'Delete' : 'Confirm'), working: '…' })),
     ),
   },
     opts.body && h('div', { className: 'text-[13px] text-zinc-300 whitespace-pre-line' }, opts.body),
-    opts.input && h('div', { className: 'mt-4 flex flex-col gap-1' },
-      opts.input.label && h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, opts.input.label),
+    opts.input && h('div', { className: 'mt-4 flex flex-col gap-2' },
+      opts.input.label && h('label', { htmlFor: 'pt-confirm-input', className: 'text-[13px] leading-5 text-zinc-400' }, opts.input.label),
       opts.input.options
         ? h(PlatinumSelect, {
             autoFocus: true,
@@ -584,7 +540,8 @@ function ConfirmHost() {
             value: option.value,
             disabled: !!option.disabled,
           }, option.label)))
-        : h('input', {
+        : h(UiInput, {
+            id: 'pt-confirm-input',
             autoFocus: true,
             value: typed,
             placeholder: opts.input.placeholder,
@@ -594,23 +551,23 @@ function ConfirmHost() {
             // (a rename selects the name, not the folder or the extension).
             onFocus: opts.input.selection ? e => { try { e.target.setSelectionRange(...opts.input.selection); } catch {} } : undefined,
             onKeyDown: e => { if (e.key === 'Enter' && inputOk && !busy) onConfirm(); },
-            className: 'input',
           }),
       // An empty field keeps the button disabled but is not an error yet:
       // nobody has typed anything to be wrong about.
       inputErr && typed !== '' && h('span', { className: 'text-[11px] text-red-400' }, inputErr),
       opts.input.hint && (!inputErr || typed === '') && h('span', { className: 'text-[11px] text-zinc-600' }, opts.input.hint),
     ),
-    opts.confirmWord && h('div', { className: 'mt-4 flex flex-col gap-1' },
-      h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' },
-        // normal-case: show the word VERBATIM — the parent span is `uppercase`,
-        // which displayed lowercase names as caps and misled the user's typing.
-        'Type ', h('code', { className: 'text-zinc-300 normal-case' }, opts.confirmWord), ' to confirm'),
-      h('input', {
-        autoFocus: true,
+    opts.confirmWord && h('div', { className: 'mt-4 flex flex-col gap-2' },
+      // The word to type sits in a chip, verbatim (never re-cased), so it reads as the thing to copy.
+      h('label', { htmlFor: 'pt-confirm-word', className: 'text-[13px] leading-5 text-zinc-400' },
+        'Type ',
+        h('code', { className: 'mx-0.5 inline-block border border-border bg-muted px-1.5 py-px font-mono text-[12px] leading-[18px] text-primary' }, opts.confirmWord),
+        ' to confirm'),
+      h(UiInput, {
+        id: 'pt-confirm-word',
+        autoFocus: true, autoComplete: 'off', spellCheck: false,
         value: typed, onChange: e => setTyped(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter' && wordOk && !busy) onConfirm(); },
-        className: 'input',
       }),
     ),
     h(InlineError, { msg: actionErr, busy, alert: true, className: 'mt-4 whitespace-pre-line' }),
@@ -620,9 +577,9 @@ function ConfirmHost() {
 // `primary`: the page's main action (the referral link), a solid button with the CopySimple icon.
 function CopyButton({ value, label = 'copy', primary = false }) {
   const [hit, setHit] = useState(false);
-  return h('button', {
+  return h(UiButton, {
     onClick: async () => { if (await copyToClipboard(value)) { setHit(true); setTimeout(() => setHit(false), 1200); } },
-    className: primary ? 'btn-primary inline-flex items-center gap-1.5 shrink-0' : 'btn-ghost text-[11px]',
+    variant: primary ? 'primary' : 'ghost', size: primary ? 'md' : 'sm', className: primary ? 'shrink-0' : undefined,
     title: 'copy to clipboard',
   }, primary && h(hit ? Check : Copy, { size: 14, 'aria-hidden': true }), hit ? (primary ? 'Copied' : '✓ copied') : label);
 }
@@ -670,7 +627,7 @@ const fmtCost = (usd) => usd === 0 ? '$0' : usd < 0.01 ? '$' + usd.toFixed(6).re
 // Only an org whose `inference` override is false sees this: Inference is on
 // for every org by default.
 function InferenceOff() {
-  return h('div', { className: 'max-w-3xl frame p-6' },
+  return h(UiFrame, { className: 'max-w-3xl p-6' },
     h('div', { className: 'text-[18px] text-zinc-100 mb-2' }, 'Inference is turned off for this organization'),
     h('p', { className: 'text-[13px] text-zinc-400 leading-relaxed mb-4 max-w-xl' },
       'Contact us to turn it back on.'),
@@ -833,7 +790,7 @@ console.log(r.choices[0].message.content);`;
         tabs: [codeTab('py', py), codeTab('ts', ts), codeTab('curl', curl)],
       }),
       h('div', { className: 'flex justify-end mt-4' },
-        h('button', { type: 'button', className: 'btn-secondary', onClick: createKey }, h(AddIcon), 'Create an inference key'))),
+        h(UiButton, { type: 'button', variant: 'secondary', onClick: createKey }, h(AddIcon), 'Create an inference key'))),
 
     // ── Playground ──
     // Metering is written just after the response ends: refetch a moment later.
@@ -845,13 +802,13 @@ console.log(r.choices[0].message.content);`;
 // Plain divs: the dashboard has no chart lib. The bars are one image to assistive tech, named with the totals.
 function InferenceUsageChart({ usage }) {
   const series = usage?.series || [];
-  if (!usage) return h('div', { className: 'frame mt-3 h-36 fade-in' });
+  if (!usage) return h(UiFrame, { className: 'mt-3 h-36 fade-in' });
   const max = Math.max(1, ...series.map(d => d.requests));
   const total = series.reduce((a, d) => a + d.requests, 0);
   const label = (iso) => usage.bucket === 'hour'
     ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     : new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' });
-  return h('div', { className: 'frame mt-3 px-5 pt-4 pb-3' },
+  return h(UiFrame, { className: 'mt-3 px-5 pt-4 pb-3' },
     h('div', { className: 'flex items-center justify-between mb-3' },
       h('span', { className: 'text-[12px] text-zinc-500' }, `Requests per ${usage.bucket}`),
       h('span', { className: 'text-[12px] text-zinc-500 tabular-nums' }, total ? `${total.toLocaleString()} total · peak ${max.toLocaleString()}` : 'No requests in this period')),
@@ -959,17 +916,17 @@ function InferencePlayground({ models, model, onModel, onRan }) {
       h(PlatinumSelect, { value: model, onChange: e => onModel(e.target.value), className: 'input', style: { width: 'auto', minWidth: 200 }, 'aria-label': 'Playground model' },
         models.map(m => h('option', { key: m.id, value: m.id }, m.name || m.id)))),
     h('label', { htmlFor: 'inf-prompt', className: 'label' }, 'Prompt'),
-    h('textarea', {
+    h(UiTextarea, {
       id: 'inf-prompt', value: prompt, onChange: e => setPrompt(e.target.value), rows: 3,
       'aria-describedby': 'inf-prompt-hint',
       onKeyDown: e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) run(); },
-      className: 'input', style: { resize: 'vertical', height: 'auto', lineHeight: '20px', paddingTop: 8, paddingBottom: 8 },
+      style: { resize: 'vertical', height: 'auto', lineHeight: '20px', paddingTop: 8, paddingBottom: 8 },
     }),
     h('div', { className: 'flex items-center justify-between gap-3 mt-3 flex-wrap' },
       h('span', { id: 'inf-prompt-hint', className: 'text-[12px] text-zinc-500' }, sendKeys + ' to send'),
       busy
-        ? h('button', { type: 'button', className: 'btn-secondary', onClick: () => ctl.current?.abort() }, 'Stop')
-        : h('button', { type: 'button', className: 'btn-primary', disabled: !prompt.trim(), onClick: run }, 'Send')),
+        ? h(UiButton, { type: 'button', variant: 'secondary', onClick: () => ctl.current?.abort() }, 'Stop')
+        : h(UiButton, { type: 'button', variant: 'primary', disabled: !prompt.trim(), onClick: run }, 'Send')),
     h(InlineError, { msg: err, busy, alert: true, className: 'mt-3' },
       err === INFERENCE_402 && h('a', { href: '#billing', className: 'ml-2 underline' }, 'Add credits')),
     reasoning && h('details', { className: 'mt-4' },
@@ -977,7 +934,7 @@ function InferencePlayground({ models, model, onModel, onRan }) {
       h('pre', { className: 'mt-2 text-[12px] text-zinc-500 whitespace-pre-wrap' }, reasoning)),
     (out || busy) && h('div', { className: 'mt-4' },
       h('div', { className: 'label' }, 'Response'),
-      h('pre', { className: 'frame text-[13px] leading-5 text-zinc-200 px-3 py-2.5 whitespace-pre-wrap min-h-[3rem] font-sans', 'aria-live': 'polite', 'aria-busy': busy || undefined },
+      h(UiFrame, { render: h('pre'), className: 'text-[13px] leading-5 text-zinc-200 px-3 py-2.5 whitespace-pre-wrap min-h-[3rem] font-sans', 'aria-live': 'polite', 'aria-busy': busy || undefined },
         out || h('span', { className: 'text-zinc-500' }, busy ? 'Thinking…' : ''))),
     u && h('div', { className: 'mt-2 text-[12px] text-zinc-500 tabular-nums' },
       `${u.prompt_tokens?.toLocaleString?.() ?? 0} in · ${u.completion_tokens?.toLocaleString?.() ?? 0} out`,
@@ -1019,15 +976,15 @@ r = httpx.post("${apiUrl}/v1/sandboxes",
   json={"template": "pt-base"})
 sbx = r.json()
 print(sbx["id"], sbx["state"])`;
-  return h('div', { className: 'mt-3 frame p-3 border-brand-500/40 bg-brand-500/5' },
+  return h(UiFrame, { className: 'mt-3 p-3 border-brand-500/40 bg-brand-500/5' },
     h('div', { className: 'flex items-center justify-between mb-2' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500' }, 'copy this token now — it will not be shown again'),
-      h('button', { onClick: onDismiss, className: 'btn-ghost text-[12px]' }, 'dismiss'),
+      h(UiButton, { onClick: onDismiss, variant: 'ghost', size: 'sm' }, 'dismiss'),
     ),
     h('div', { className: 'mb-3' },
       h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'Token'),
       h('div', { className: 'flex items-center gap-2' },
-        h('code', { className: 'flex-1 frame bg-black text-[12px] text-zinc-100 px-2 py-1.5 break-all' }, token),
+        h(UiFrame, { render: h('code'), className: 'flex-1 bg-black text-[12px] text-zinc-100 px-2 py-1.5 break-all' }, token),
         h(CopyButton, { value: token, label: 'copy' }),
       ),
     ),
@@ -1115,9 +1072,9 @@ const Ico = {
 };
 
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
-  return h('button', {
+  return h(UiButton, {
     onClick, disabled,
-    className: 'icon-btn' + (danger ? ' danger' : ''),
+    variant: danger ? 'danger-ghost' : 'ghost', size: 'sm', icon: true,
     title: label, 'aria-label': label,
   }, Ico[icon]?.());
 }
@@ -1950,17 +1907,12 @@ function ForgotPassword({ email: initialEmail, onBack }) {
     finally { setBusy(false); }
   };
 
-  // Plain elements with the components/ui classes, not the components: the
-  // test renders this block cut out of the page, with only h and useState.
+  // The test renders this block cut out of the page, with h, useState and UiButton in scope.
   const head = (title, sub) => h('div', { className: 'pt-login-head' },
     h('h1', { className: 'pt-login-title' }, title),
     sub && h('p', { className: 'pt-login-sub' }, sub));
-  const btn = (label, onClick, { variant = 'primary', disabled = false, loading = false } = {}) => h('button', {
-    type: 'button', onClick, disabled,
-    className: 'ui-btn pt-login-submit' + (variant === 'text' ? ' hit-area-y-3' : ' hit-area-y-[2px]'),
-    'data-variant': variant, 'data-size': 'md',
-    'data-loading': loading ? '' : undefined, 'aria-busy': loading || undefined,
-  }, loading && h('span', { className: 'ui-loader', 'data-size': 'sm', 'aria-hidden': true }, h('span'), h('span'), h('span')), label);
+  const btn = (label, onClick, { variant = 'primary', disabled = false, loading = false } = {}) =>
+    h(UiButton, { onClick, disabled, loading, variant, className: 'pt-login-submit' }, label);
   const back_ = h('p', { className: 'pt-login-switch' }, h('a', { href: '#login', onClick: (e) => { e.preventDefault(); back(); } }, 'Back to sign in'));
   const error = msg && h('div', { role: 'alert', className: 'pt-login-error' }, msg);
 
@@ -2135,7 +2087,7 @@ function Checkbox({ checked, indeterminate, onChange, label }) {
 // Floating bulk-action bar — appears while count>0. Bulk actions are children.
 function SelectionBar({ count, onClear, children }) {
   if (!count) return null;
-  return h('div', { className: 'fixed bottom-6 left-1/2 -translate-x-1/2 z-40 frame bg-zinc-950 flex items-center gap-1 pl-4 pr-2 py-2 text-[13px]' },
+  return h(UiFrame, { className: 'fixed bottom-6 left-1/2 -translate-x-1/2 z-40 bg-zinc-950 flex items-center gap-1 pl-4 pr-2 py-2 text-[13px]' },
     h('span', { className: 'text-zinc-200 tabular-nums whitespace-nowrap' }, count, ' selected'),
     h('button', { onClick: onClear, className: 'text-zinc-500 hover:text-zinc-200 px-2 text-[12px]', 'aria-label': 'clear selection' }, '✕'),
     h('div', { className: 'w-px self-stretch bg-zinc-800 mx-1' }),
@@ -2436,8 +2388,8 @@ function Sandboxes({ api, me, authedAt }) {
         h('option', { value: 'all' }, 'all runtimes (cells are under Workers)'),
         runtimes.filter(r => r.status !== 'planned').map(r => h('option', { key: r.key, value: r.key }, (r.label || r.key) + (r.stage ? ` (${r.stage})` : ''))),
       ) : null,
-      h('button', {
-        onClick: () => setSpawnOpen(true), className: 'btn-primary whitespace-nowrap',
+      h(UiButton, {
+        onClick: () => setSpawnOpen(true), variant: 'primary', className: 'whitespace-nowrap',
       }, h(AddIcon), 'New sandbox'),
     ),
     spawnModal,
@@ -2465,7 +2417,7 @@ function Sandboxes({ api, me, authedAt }) {
     !!data.unavailableRegions?.length && h(UiAlert, { variant: 'warning', className: 'mb-4' },
       'Some regional sandboxes could not be loaded: ' + data.unavailableRegions.map(r => r.region).join(', ') + '. Showing responding regions.'),
 
-    h('div', { className: 'frame overflow-x-auto' },
+    h(UiFrame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
@@ -2497,7 +2449,7 @@ function Sandboxes({ api, me, authedAt }) {
                         art: EaArt.cube(),
                         title: 'No sandboxes',
                         hint: 'Isolated computers for your agents.',
-                        action: h('button', { className: 'btn-primary', onClick: () => setSpawnOpen(true) }, 'Create sandbox'),
+                        action: h(UiButton, { variant: 'primary', onClick: () => setSpawnOpen(true) }, 'Create sandbox'),
                       })
                     : h('span', { className: 'text-zinc-500' }, 'no matches on this page'),
                 ))
@@ -2588,9 +2540,9 @@ function Sandboxes({ api, me, authedAt }) {
       const anyStopped = sorted.some(s => sel.isSel(s.id) && s.state === 'stopped');
       const anyRunning = sorted.some(s => sel.isSel(s.id) && s.state === 'running');
       return h(SelectionBar, { count: selCount, onClear: sel.clear },
-        anyStopped && h('button', { className: 'btn-ghost text-[12px]', onClick: () => bulkAct('resume') }, 'Start'),
-        anyRunning && h('button', { className: 'btn-ghost text-[12px]', onClick: () => bulkAct('pause') }, 'Stop'),
-        h('button', { className: 'dx-bulk-danger', onClick: bulkDelete }, 'Delete'),
+        anyStopped && h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => bulkAct('resume') }, 'Start'),
+        anyRunning && h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => bulkAct('pause') }, 'Stop'),
+        h(UiButton, { variant: 'danger', size: 'sm', onClick: bulkDelete }, 'Delete'),
       );
     })(),
 
@@ -2662,7 +2614,7 @@ function RowMenu({ s, running, onOpen, onFork, onRename, onArchive, onDelete }) 
   }, label);
 
   return h('span', { className: 'relative inline-block align-middle', onClick: (e) => e.stopPropagation() },
-    h('button', { ref: btnRef, onClick: () => setOpen(o => !o), 'aria-label': 'more actions', title: 'more', className: 'icon-btn' }, '⋯'),
+    h(UiButton, { ref: btnRef, onClick: () => setOpen(o => !o), 'aria-label': 'more actions', title: 'more', variant: 'ghost', size: 'sm', icon: true }, '⋯'),
     open && typeof document !== 'undefined' && createPortal(
       h(React.Fragment, null,
         h('div', { className: 'fixed inset-0 z-30', onClick: () => setOpen(false) }),
@@ -2731,15 +2683,15 @@ function ResizeRow({ api, s, running }) {
       h('div', null,
         h('div', { className: 'text-zinc-200 text-[13px]' }, 'Resize'),
         h('div', { className: 'text-zinc-600 text-[11px]' }, running ? 'Stop the sandbox to change its resources.' : 'Change vCPU / RAM / disk. Disk can only grow.')),
-      h('button', { className: 'btn-secondary text-[12px] shrink-0', disabled: running || busy, onClick: apply }, busy ? 'resizing…' : 'Apply'),
+      h(UiButton, { variant: 'secondary', className: 'shrink-0', disabled: running || busy, onClick: apply }, busy ? 'resizing…' : 'Apply'),
     ),
     h('div', { className: 'grid grid-cols-3 gap-2', style: running ? { opacity: 0.5, pointerEvents: 'none' } : undefined },
       h('div', null, h('div', { className: 'label' }, 'vCPU'),
-        h(NumberField, { min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value), className: 'input' })),
+        h(NumberField, { min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value) })),
       h('div', null, h('div', { className: 'label' }, 'RAM (MiB)'),
-        h(NumberField, { min: 128, max: 32768, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'input' })),
+        h(NumberField, { min: 128, max: 32768, step: 128, value: ram, onChange: e => setRam(e.target.value) })),
       h('div', null, h('div', { className: 'label' }, 'Disk (GiB)'),
-        h(NumberField, { min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
+        h(NumberField, { min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value) })),
     ),
     msg && h('div', { className: 'text-[11px] mt-1.5 ' + (msg.includes('✓') ? 'text-emerald-400' : 'text-red-400') }, msg),
   );
@@ -2802,9 +2754,9 @@ function SandboxDetail({ s, api, initialTab, onClose, onFork, onRename, onDelete
         h('span', { className: 'w-2 h-2 rounded-full ' + stateDotColour(s.state) }),
         h('span', { className: 'text-zinc-200 capitalize' }, (s.state || 'unknown').replace(/_/g, ' ')),
       ),
-      stopped && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'resume') }, 'Start'),
-      s.state === 'archived' && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'start') }, 'Start'),
-      running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'pause') }, 'Stop'),
+      stopped && h(UiButton, { variant: 'secondary', onClick: () => act(s.id, 'resume') }, 'Start'),
+      s.state === 'archived' && h(UiButton, { variant: 'secondary', onClick: () => act(s.id, 'start') }, 'Start'),
+      running && h(UiButton, { variant: 'secondary', onClick: () => act(s.id, 'pause') }, 'Stop'),
     ),
     // Placement
     section(null, h('div', null,
@@ -2880,8 +2832,8 @@ function SandboxDetail({ s, api, initialTab, onClose, onFork, onRename, onDelete
       h(Terminal, { size: 17, 'aria-hidden': true })),
     h('div', { className: 'text-zinc-300 text-[13px]' }, isCell ? 'Cell is not running' : 'Sandbox is not running'),
     h('div', { className: 'text-zinc-600 text-[12px]' }, isCell ? 'Start it to see its network. Its logs are readable from the Logs tab.' : 'Start it to open a terminal or browse files.'),
-    stopped ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
-    s.state === 'archived' ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'start') }, 'Start sandbox') : null,
+    stopped ? h(UiButton, { variant: 'primary', className: 'mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
+    s.state === 'archived' ? h(UiButton, { variant: 'primary', className: 'mt-3', onClick: () => act(s.id, 'start') }, 'Start sandbox') : null,
   );
   // Settings tab — management + danger zone. Renders regardless of run state.
   const settingsRow = (title, desc, btn) => h('div', { className: 'flex items-center justify-between gap-4 py-3 border-t border-zinc-900' },
@@ -2894,14 +2846,14 @@ function SandboxDetail({ s, api, initialTab, onClose, onFork, onRename, onDelete
   const settingsPanel = h('div', { className: 'flex-1 min-h-0 overflow-y-auto p-5' },
     h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1' }, 'Management'),
     settingsRow('Rename', "Change this sandbox's display name.",
-      h('button', { className: 'btn-secondary text-[12px] shrink-0', onClick: () => onRename(s) }, 'Rename')),
+      h(UiButton, { variant: 'secondary', className: 'shrink-0', onClick: () => onRename(s) }, 'Rename')),
     settingsRow('Fork', running ? 'Create a running copy from its current state.' : 'Start the sandbox to fork it.',
-      h('button', { className: 'btn-secondary text-[12px] shrink-0', onClick: () => onFork(s), disabled: !running }, 'Fork')),
+      h(UiButton, { variant: 'secondary', className: 'shrink-0', onClick: () => onFork(s), disabled: !running }, 'Fork')),
     h(ResizeRow, { api, s, running }),
     h('div', { className: 'mt-6' },
       h('div', { className: 'text-[10px] uppercase tracking-wider text-red-400 mb-1' }, 'Danger zone'),
       settingsRow('Delete sandbox', 'Permanently remove this sandbox and its data.',
-        h('button', { className: 'btn-danger text-[12px] shrink-0', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete')),
+        h(UiButton, { variant: 'danger', className: 'shrink-0', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete')),
     ),
   );
   // bg-zinc-950 (not a raw hex) so it flips to near-white under .pt-light; the
@@ -3034,9 +2986,9 @@ function FilesModal({ api, sandbox }) {
   const toolbar = h(React.Fragment, null,
     h('input', { type: 'file', multiple: true, ref: fileInputRef, style: { display: 'none' },
       onChange: e => { upload(e.target.files); e.target.value = ''; } }),
-    h('button', { className: 'btn-ghost text-[12px]', onClick: mkdir, disabled: busy }, h(AddIcon), 'New folder'),
-    h('button', { className: 'btn-ghost text-[12px]', onClick: () => fileInputRef.current?.click(), disabled: busy }, busy ? 'working…' : '↑ upload'),
-    h('button', { className: 'btn-ghost text-[12px]', onClick: refresh, disabled: busy }, '↻ refresh'),
+    h(UiButton, { variant: 'ghost', size: 'sm', onClick: mkdir, disabled: busy }, h(AddIcon), 'New folder'),
+    h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => fileInputRef.current?.click(), disabled: busy }, busy ? 'working…' : '↑ upload'),
+    h(UiButton, { variant: 'ghost', size: 'sm', onClick: refresh, disabled: busy }, '↻ refresh'),
   );
   const body = h('div', { onDrop, onDragOver, className: 'flex flex-col gap-2' },
       // Clickable breadcrumb. Each segment jumps to that level — no .. button.
@@ -3063,7 +3015,7 @@ function FilesModal({ api, sandbox }) {
         })(),
       ),
       err && h(UiAlert, { variant: 'destructive' }, err),
-      h('div', { className: 'frame' },
+      h(UiFrame, null,
         rows === null
           ? h('table', { className: 'w-full data-table' },
               h('thead', { className: 'bg-zinc-950 text-zinc-500' }, h('tr', null,
@@ -3148,7 +3100,7 @@ function SnapshotsModal({ api, sandbox }) {
     err && h('div', { className: 'text-red-400 text-[12px] mb-2' }, err),
     h('div', { className: 'flex justify-between items-center mb-3' },
       h('div', { className: 'text-[12px] text-zinc-500' }, 'A snapshot captures the full state of the sandbox — restore it at any time.'),
-      h('button', { onClick: take, disabled: busy, className: 'btn-primary text-[12px]' }, busy ? 'snapshotting…' : [h(AddIcon, { key: 'i' }), 'Snapshot now']),
+      h(UiButton, { onClick: take, disabled: busy, variant: 'primary' }, busy ? 'snapshotting…' : [h(AddIcon, { key: 'i' }), 'Snapshot now']),
     ),
     rows == null ? h('table', { className: 'w-full data-table text-[12px]' },
         h('thead', { className: 'text-zinc-500' }, h('tr', null,
@@ -3164,9 +3116,9 @@ function SnapshotsModal({ api, sandbox }) {
               h('td', { className: 'tabular-nums text-zinc-400' }, ((s.sizeBytes ?? s.size_bytes ?? 0) / 1024 / 1024).toFixed(0), ' MiB'),
               h('td', { className: 'text-zinc-500' }, fmtDate(s.createdAt || s.created_at)),
               h('td', { className: 'text-right whitespace-nowrap' },
-                h('button', { onClick: () => clone(s.id),   className: 'btn-ghost text-[11px] mr-1' }, 'clone'),
-                h('button', { onClick: () => restore(s.id), className: 'btn-ghost text-[11px] mr-1' }, 'restore'),
-                h('button', { onClick: () => del(s.id),    className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
+                h(UiButton, { onClick: () => clone(s.id),   variant: 'ghost', size: 'sm', className: 'mr-1' }, 'clone'),
+                h(UiButton, { onClick: () => restore(s.id), variant: 'ghost', size: 'sm', className: 'mr-1' }, 'restore'),
+                h(UiButton, { onClick: () => del(s.id),    variant: 'danger', size: 'sm' }, 'delete'),
               ),
             ),
           )),
@@ -3247,7 +3199,7 @@ function EntryChips({ items, onChange, placeholder, allow, disabled }) {
     onChange([...items, ...parts.filter(p => !items.includes(p))]);
     setDraft('');
   };
-  return h('div', { className: 'frame bg-black/20 px-2 py-2 flex flex-wrap gap-1.5 items-center min-h-[var(--ctl-h)]' },
+  return h(UiFrame, { className: 'bg-black/20 px-2 py-2 flex flex-wrap gap-1.5 items-center min-h-[var(--ctl-h)]' },
     items.map((it, i) => {
       const c = classifyEntry(it);
       // 'host' / 'header' are the Secrets tab's modes: `allow` takes EXACT
@@ -3483,12 +3435,12 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     hint && h('div', { className: 'text-[11px] text-zinc-600' }, hint),
   );
 
-  const quick = (label, tone, onClick) => h('button', {
+  const quick = (label, tone, onClick) => h(UiFrame, { render: h('button'), interactive: true,
     type: 'button', disabled: busy, onClick,
-    className: 'frame frame-hover px-2 py-1 text-[11px] text-zinc-500 ' + tone,
+    className: 'px-2 py-1 text-[11px] text-zinc-500 ' + tone,
   }, label);
 
-  return h('div', { className: 'frame bg-zinc-950/30 p-4 mt-4' },
+  return h(UiFrame, { className: 'bg-zinc-950/30 p-4 mt-4' },
     h('div', { className: 'flex items-center gap-2 mb-2.5' },
       h('div', { className: 'label' }, 'network'),
       h('span', { className: 'text-[11px] ' + statusTone }, statusText),
@@ -3519,9 +3471,9 @@ function NetworkSection({ api, sandboxId, onApplied }) {
 
     resi && h('div', { className: 'flex items-center gap-2 mb-3' },
       rowLabel('Exit country', 'ISO code such as us or de · empty = any country'),
-      h('input', {
+      h(UiInput, {
         value: resi.country || '', placeholder: 'any', spellCheck: false, maxLength: 2, disabled: busy,
-        className: 'input font-mono text-[12px] w-16',
+        className: 'w-16',
         onChange: e => setResi({ ...resi, country: e.target.value.trim().toLowerCase() || null }),
       }),
     ),
@@ -3561,10 +3513,10 @@ function NetworkSection({ api, sandboxId, onApplied }) {
       managedRows.length > 0 && h('div', { className: 'mb-2' },
         h('div', { className: 'grid gap-1.5', style: { gridTemplateColumns: 'minmax(0,1.2fr) minmax(0,1fr) minmax(0,1.4fr) auto' } },
           ...managedRows.flatMap((r, i) => [
-            h('div', { key: `mh${i}`, className: 'frame bg-black/20 px-2 h-[var(--ctl-h)] flex items-center font-mono text-[12px] text-zinc-400 truncate', title: r.host }, r.host),
-            h('div', { key: `mn${i}`, className: 'frame bg-black/20 px-2 h-[var(--ctl-h)] flex items-center font-mono text-[12px] text-zinc-400 truncate', title: r.name }, r.name),
-            h('div', {
-              key: `mv${i}`, className: 'frame bg-black/20 px-2 h-[var(--ctl-h)] flex items-center font-mono text-[12px] text-zinc-600 truncate',
+            h(UiFrame, { key: `mh${i}`, className: 'bg-black/20 px-2 h-[var(--ctl-h)] flex items-center font-mono text-[12px] text-zinc-400 truncate', title: r.host }, r.host),
+            h(UiFrame, { key: `mn${i}`, className: 'bg-black/20 px-2 h-[var(--ctl-h)] flex items-center font-mono text-[12px] text-zinc-400 truncate', title: r.name }, r.name),
+            h(UiFrame, {
+              key: `mv${i}`, className: 'bg-black/20 px-2 h-[var(--ctl-h)] flex items-center font-mono text-[12px] text-zinc-600 truncate',
               title: 'the credential is never returned — the proxy substitutes it on the way out',
             }, r.value),
             h('span', { key: `mt${i}`, className: 'flex items-center text-[11px] text-zinc-600 px-1' }, 'managed'),
@@ -3574,30 +3526,27 @@ function NetworkSection({ api, sandboxId, onApplied }) {
       ),
       rules.length > 0 && h('div', { className: 'grid gap-1.5 mb-1.5', style: { gridTemplateColumns: 'minmax(0,1.2fr) minmax(0,1fr) minmax(0,1.4fr) auto' } },
         ...rules.flatMap((r, i) => [
-          h('input', {
+          h(UiInput, {
             key: `h${i}`, value: r.host, placeholder: 'api.example.com', spellCheck: false,
-            className: 'input font-mono text-[12px]',
             onChange: e => setRules(rules.map((x, j) => j === i ? { ...x, host: e.target.value.trim() } : x)),
           }),
-          h('input', {
+          h(UiInput, {
             key: `n${i}`, value: r.name, placeholder: 'X-Header', spellCheck: false,
-            className: 'input font-mono text-[12px]',
             onChange: e => setRules(rules.map((x, j) => j === i ? { ...x, name: e.target.value.trim() } : x)),
           }),
-          h('input', {
+          h(UiInput, {
             key: `v${i}`, value: r.value, placeholder: 'value', spellCheck: false,
-            className: 'input font-mono text-[12px]',
             onChange: e => setRules(rules.map((x, j) => j === i ? { ...x, value: e.target.value } : x)),
           }),
-          h('button', {
+          h(UiFrame, { render: h('button'), interactive: true,
             key: `x${i}`, type: 'button', 'aria-label': 'remove rule',
-            className: 'frame frame-hover px-2 text-[12px] text-zinc-500 hover:text-red-300',
+            className: 'px-2 text-[12px] text-zinc-500 hover:text-red-300',
             onClick: () => setRules(rules.filter((_, j) => j !== i)),
           }, '×'),
         ]),
       ),
-      h('button', {
-        type: 'button', className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
+      h(UiFrame, { render: h('button'), interactive: true,
+        type: 'button', className: 'px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
         onClick: () => setRules([...rules, { host: '', name: '', value: '' }]),
       }, h(AddIcon), 'Add header'),
       // Honest about what a header on an HTTPS host costs: the platform has to
@@ -3614,13 +3563,13 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     ),
 
     h('div', { className: 'flex items-center gap-2 mt-3' },
-      h('button', {
+      h(UiButton, {
         type: 'button', onClick: () => apply(), disabled: busy || !!problems.length || !dirty,
-        className: 'btn-primary whitespace-nowrap',
+        variant: 'primary', className: 'whitespace-nowrap',
       }, busy ? 'applying…' : (ok ? 'applied ✓' : 'Apply')),
-      dirty && h('button', {
+      dirty && h(UiFrame, { render: h('button'), interactive: true,
         type: 'button', onClick: () => hydrate(loaded), disabled: busy,
-        className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
+        className: 'px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
       }, 'Revert'),
       dirty && h('span', { className: 'text-[11px] text-amber-300/80' }, 'unsaved'),
       h('div', { className: 'ml-auto text-[11px] text-zinc-600' }, 'applies immediately · no restart'),
@@ -3724,8 +3673,8 @@ function PortsModal({ api, sandbox }) {
     h('div', { className: 'mb-5' },
       h('div', { className: 'label mb-2' }, 'currently exposed'),
       exposed.length === 0
-        ? h('div', { className: 'text-zinc-500 text-[13px] frame px-3 py-6 text-center' }, 'no ports exposed yet')
-        : h('div', { className: 'frame divide-y divide-zinc-900' },
+        ? h(UiFrame, { className: 'text-zinc-500 text-[13px] px-3 py-6 text-center' }, 'no ports exposed yet')
+        : h(UiFrame, { className: 'divide-y divide-zinc-900' },
             exposed.map(p => {
               const m = meta[String(p)] || {};
               const liveUrl = (last?.port === p && last.url) ? last.url : buildUrl(p) + (m.has_token ? '?t=…' : '');
@@ -3739,14 +3688,14 @@ function PortsModal({ api, sandbox }) {
                   className: 'btn-ghost text-[12px]', title: 'open in new tab',
                 }, 'open ↗'),
                 h(CopyButton, { value: liveUrl, label: 'copy' }),
-                h('button', { onClick: () => revoke(p), disabled: busy, className: 'btn-ghost danger' }, 'revoke'),
+                h(UiButton, { onClick: () => revoke(p), disabled: busy, variant: 'danger', size: 'sm' }, 'revoke'),
               );
             }),
           ),
     ),
 
     // ─ add new port ─
-    h('form', { onSubmit: expose, className: 'frame bg-zinc-950/30 p-4' },
+    h(UiFrame, { render: h('form'), onSubmit: expose, className: 'bg-zinc-950/30 p-4' },
       h('div', { className: 'label mb-3' }, 'expose new port'),
       // One clean control row — the port field, a Public/Private toggle, an
       // optional TTL, and the button, all on a single centered baseline. The
@@ -3761,14 +3710,14 @@ function PortsModal({ api, sandbox }) {
           tall: true,
         }),
         !pub && h(NumberField, { min: 60, max: 31536000, value: ttl, onChange: e => setTtl(e.target.value), title: 'token TTL (seconds)', placeholder: 'TTL (s)', 'aria-label': 'token TTL seconds', style: { width: 144 } }),
-        h('button', { type: 'submit', disabled: busy || !port, className: 'btn-primary ml-auto' }, h(AddIcon), h(BusyLabel, { busy: busy, idle: 'Expose', working: 'exposing…' })),
+        h(UiButton, { type: 'submit', disabled: busy || !port, variant: 'primary', className: 'ml-auto' }, h(AddIcon), h(BusyLabel, { busy: busy, idle: 'Expose', working: 'exposing…' })),
       ),
       // Common-port suggestions — framed chips, click to fill the port field.
       h('div', { className: 'flex items-center flex-wrap gap-1.5 mt-3 text-[11px]' },
         h('span', { className: 'text-zinc-600 mr-0.5' }, 'common'),
-        COMMON_PORTS.map(({ p, hint }) => h('button', {
+        COMMON_PORTS.map(({ p, hint }) => h(UiFrame, { render: h('button'), interactive: true,
           key: p, type: 'button', onClick: () => setPort(String(p)), title: hint,
-          className: 'frame frame-hover px-2 py-0.5 text-zinc-400 hover:text-zinc-100 tabular-nums',
+          className: 'px-2 py-0.5 text-zinc-400 hover:text-zinc-100 tabular-nums',
         }, String(p))),
       ),
       h('div', { className: 'text-[11px] text-zinc-600 mt-3 leading-relaxed' },
@@ -3778,7 +3727,7 @@ function PortsModal({ api, sandbox }) {
     ),
 
     // ─ just-issued URL (highlights the token for private) ─
-    last && h('div', { className: 'frame bg-brand-600/10 border-brand-700/40 p-3 mt-4' },
+    last && h(UiFrame, { className: 'bg-brand-600/10 border-brand-700/40 p-3 mt-4' },
       h('div', { className: 'text-[11px] uppercase text-brand-400 tracking-wider mb-1' }, 'just exposed — copy or open it now'),
       h('div', { className: 'flex items-center gap-2' },
         h('code', { className: 'flex-1 text-zinc-100 text-[12px] break-all' }, last.url),
@@ -4090,11 +4039,11 @@ function Templates({ api, me, authedAt }) {
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
       // Search left, action right: the same toolbar as Sandboxes.
       h('div', { className: 'w-full sm:w-[320px] sm:mr-auto' }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search templates…' })),
-      h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, h(AddIcon), 'New template'),
+      h(UiButton, { onClick: () => setShowNew(true), variant: 'primary', className: 'whitespace-nowrap' }, h(AddIcon), 'New template'),
     ),
 
     err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
-    h('div', { className: 'frame overflow-x-auto' },
+    h(UiFrame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
@@ -4125,7 +4074,7 @@ function Templates({ api, me, authedAt }) {
                         art: EaArt.layers(), delay: -2.4,
                         title: 'No templates',
                         hint: 'Reusable setups your sandboxes start from.',
-                        action: h('button', { className: 'btn-primary', onClick: () => setShowNew(true) }, 'Create template'),
+                        action: h(UiButton, { variant: 'primary', onClick: () => setShowNew(true) }, 'Create template'),
                       })
                     : 'No templates match.'))
               : sorted.map(t => {
@@ -4166,7 +4115,7 @@ function Templates({ api, me, authedAt }) {
 
     // Floating bulk-action bar — counts rows selected on this page.
     h(SelectionBar, { count: sorted.filter(t => sel.isSel(tid(t))).length, onClear: sel.clear },
-      h('button', { className: 'dx-bulk-danger', onClick: bulkDelete }, 'Delete'),
+      h(UiButton, { variant: 'danger', size: 'sm', onClick: bulkDelete }, 'Delete'),
     ),
 
     showNew && h(NewTemplateModal, {
@@ -4333,12 +4282,12 @@ function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, can
       h('div', { className: 'flex items-center gap-3' },
         // Cancel is the stop button for an in-flight build (kills the host build +
         // makes the template deletable). Only shown while building + mutable.
-        building && mutable && h('button', {
-          className: 'btn-ghost text-[11px] text-zinc-500 hover:text-red-400 disabled:opacity-50',
+        building && mutable && h(UiButton, {
+          variant: 'danger-ghost', size: 'sm',
           disabled: cancelling, onClick: onCancel,
         }, cancelling ? 'cancelling…' : 'Cancel build'),
-        editable && h('button', { className: 'btn-secondary text-[12px]', onClick: () => onEdit(t) }, 'Edit'),
-        deletable && h('button', { className: 'btn-ghost text-[11px] text-zinc-600 hover:text-red-400', onClick: () => onDelete(t) }, 'Delete'),
+        editable && h(UiButton, { variant: 'secondary', onClick: () => onEdit(t) }, 'Edit'),
+        deletable && h(UiButton, { variant: 'danger', size: 'sm', onClick: () => onDelete(t) }, 'Delete'),
       ),
     ),
     section(null, h('div', null,
@@ -4472,7 +4421,7 @@ function BuildErrorModal({ api, template, onClose }) {
               // Headline: the salient error first, full log below.
               h(UiAlert, { variant: 'destructive', className: 'mb-3 break-words' }, salientErrorLine(logs)),
               h('div', { className: 'label mb-1' }, 'full build log'),
-              h('pre', { className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[50vh] overflow-y-auto frame bg-black px-3 py-2' }, logs))
+              h(UiFrame, { render: h('pre'), className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[50vh] overflow-y-auto bg-black px-3 py-2' }, logs))
           : h('div', { className: 'text-zinc-500 text-[13px] py-6 text-center' }, 'No build log was captured for this failure.'),
   );
 }
@@ -4511,34 +4460,34 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
     subtitle: 'The base image is fixed — rebuild the template to change it.',
     onClose,
     footer: h(React.Fragment, null,
-      h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
-      h('button', { type: 'submit', form: 'edit-tpl-form', disabled: busy, className: 'btn-primary' }, h(BusyLabel, { busy: busy, idle: 'save', working: 'saving…' })),
+      h(UiButton, { type: 'button', onClick: onClose, disabled: busy, variant: 'secondary' }, 'cancel'),
+      h(UiButton, { type: 'submit', form: 'edit-tpl-form', disabled: busy, variant: 'primary' }, h(BusyLabel, { busy: busy, idle: 'save', working: 'saving…' })),
     ),
   },
     h('form', { id: 'edit-tpl-form', onSubmit: save, className: 'space-y-4' },
       h('div', null,
         h('div', { className: 'label' }, 'image (read-only)'),
-        h('input', { value: t.image || '—', disabled: true, className: 'input opacity-60 font-mono' }),
+        h(UiInput, { value: t.image || '—', disabled: true }),
       ),
       h('div', null,
         h('div', { className: 'label' }, 'version'),
-        h('input', { value: version, onChange: e => setVersion(e.target.value), className: 'input' }),
+        h(UiInput, { value: version, onChange: e => setVersion(e.target.value) }),
       ),
       h('div', { className: 'grid grid-cols-3 gap-3' },
         h('div', null, h('div', { className: 'label' }, 'default cpu'),
-          h(NumberField, { min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value), className: 'input' })),
+          h(NumberField, { min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value) })),
         h('div', null, h('div', { className: 'label' }, 'default ram (MiB)'),
-          h(NumberField, { min: 128, max: 16384, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'input' })),
+          h(NumberField, { min: 128, max: 16384, step: 128, value: ram, onChange: e => setRam(e.target.value) })),
         h('div', null, h('div', { className: 'label' }, 'default disk (GiB)'),
-          h(NumberField, { min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
+          h(NumberField, { min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value) })),
       ),
       h('div', null,
         h('div', { className: 'label' }, 'entrypoint (optional)'),
-        h('input', { value: entrypoint, onChange: e => setEntrypoint(e.target.value), placeholder: '/usr/local/bin/start', className: 'input font-mono' }),
+        h(UiInput, { value: entrypoint, onChange: e => setEntrypoint(e.target.value), placeholder: '/usr/local/bin/start' }),
       ),
       h('div', null,
         h('div', { className: 'label' }, 'ready command (optional — must exit 0 before the sandbox is marked ready)'),
-        h('input', { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -fsS http://localhost:8000/health', className: 'input font-mono' }),
+        h(UiInput, { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -fsS http://localhost:8000/health' }),
       ),
       h(InlineError, { msg: err, busy, alert: true, className: '' }),
     ),
@@ -4582,7 +4531,6 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
   const [fieldErr, setFieldErr] = useState({});       // { fieldKey: message } from zod issues
 
   const clearField = (k) => setFieldErr(fe => (fe[k] ? { ...fe, [k]: undefined } : fe));
-  const eClass = (k, extra) => 'input' + (extra ? ' ' + extra : '') + (fieldErr[k] ? ' input-error' : '');
   const eHint  = (k) => fieldErr[k] ? h('div', { className: 'text-[11px] text-red-400 mt-1' }, fieldErr[k]) : null;
 
   const setEnv = (i, patch) => setEnvRows(rs => rs.map((r, j) => j === i ? { ...r, ...patch } : r));
@@ -4636,7 +4584,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
 
   const numField = (lbl, k, val, set, opts) => h('div', null,
     h('div', { className: 'label' }, lbl),
-    h(NumberField, { ...opts, value: val, onChange: e => { set(e.target.value); clearField(k); }, className: eClass(k) }),
+    h(NumberField, { ...opts, value: val, onChange: e => { set(e.target.value); clearField(k); }, invalid: !!fieldErr[k] }),
     eHint(k));
 
   const gitMode = appsEnabled && source === 'git';
@@ -4656,8 +4604,8 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
       : 'Built from any Docker image. Bake in env + setup, then it streams the build.',
     onClose, width: 'min(1000px, 94vw)', flush: true,
     footer: h(React.Fragment, null,
-      h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
-      h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || (gitMode ? !repo : !image), className: 'btn-primary' }, h(BusyLabel, { busy, working: 'queueing…', idle: 'Build template' })),
+      h(UiButton, { type: 'button', onClick: onClose, disabled: busy, variant: 'secondary' }, 'cancel'),
+      h(UiButton, { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || (gitMode ? !repo : !image), variant: 'primary' }, h(BusyLabel, { busy, working: 'queueing…', idle: 'Build template' })),
     ),
   },
     h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'flex flex-col md:flex-row w-full min-h-0 md:h-full' + (mobile ? ' flex-1' : '') },
@@ -4692,28 +4640,28 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
 
         // name
         h('div', null, h('div', { className: 'label' }, 'name'),
-          h('input', { value: name, onChange: e => { setName(e.target.value); clearField('name'); }, placeholder: 'my-python', required: true,
-            pattern: '[a-z0-9][a-z0-9._\\-]*', className: eClass('name') }),
+          h(UiInput, { value: name, onChange: e => { setName(e.target.value); clearField('name'); }, placeholder: 'my-python', required: true,
+            pattern: '[a-z0-9][a-z0-9._\\-]*', 'aria-invalid': fieldErr.name ? true : undefined }),
           eHint('name')),
 
         // docker image OR repo url
         !gitMode && h('div', null, h('div', { className: 'label' }, 'docker image · pinned, no :latest'),
-          h('input', { value: image, onChange: e => { setImage(e.target.value); clearField('image'); }, placeholder: 'python:3.13-slim', required: true,
-            className: eClass('image', 'font-mono') }),
+          h(UiInput, { value: image, onChange: e => { setImage(e.target.value); clearField('image'); }, placeholder: 'python:3.13-slim', required: true,
+            'aria-invalid': fieldErr.image ? true : undefined }),
           eHint('image', 'base_image')),
         gitMode && h('div', null, h('div', { className: 'label' }, 'repository · http(s) git URL'),
-          h('input', { value: repo, onChange: e => { setRepo(e.target.value); clearField('repo'); }, placeholder: 'https://github.com/acme/app', required: true,
-            className: eClass('repo', 'font-mono') }),
+          h(UiInput, { value: repo, onChange: e => { setRepo(e.target.value); clearField('repo'); }, placeholder: 'https://github.com/acme/app', required: true,
+            'aria-invalid': fieldErr.repo ? true : undefined }),
           eHint('repo')),
 
         // git ref / subdir / dockerfile
         gitMode && h('div', { className: 'grid grid-cols-3 gap-3' },
           h('div', null, h('div', { className: 'label' }, 'ref'),
-            h('input', { value: gitRef, onChange: e => setGitRef(e.target.value), placeholder: 'main', className: 'input font-mono' })),
+            h(UiInput, { value: gitRef, onChange: e => setGitRef(e.target.value), placeholder: 'main' })),
           h('div', null, h('div', { className: 'label' }, 'subdir'),
-            h('input', { value: subdir, onChange: e => setSubdir(e.target.value), placeholder: 'apps/api', className: 'input font-mono' })),
+            h(UiInput, { value: subdir, onChange: e => setSubdir(e.target.value), placeholder: 'apps/api' })),
           h('div', null, h('div', { className: 'label' }, 'dockerfile'),
-            h('input', { value: dockerfile, onChange: e => setDockerfile(e.target.value), placeholder: 'Dockerfile', className: 'input font-mono' })),
+            h(UiInput, { value: dockerfile, onChange: e => setDockerfile(e.target.value), placeholder: 'Dockerfile' })),
         ),
 
         // resources
@@ -4743,10 +4691,9 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
           gitMode
             ? h('div', { className: 'space-y-4 max-w-[440px]' },
                 h('div', null, h('div', { className: 'label' }, 'access token · private repos only'),
-                  h('input', { type: 'password', value: gitToken, onChange: e => setGitToken(e.target.value), placeholder: 'ghp_…', autoComplete: 'off',
-                    className: 'input font-mono' }),
+                  h(UiInput, { type: 'password', value: gitToken, onChange: e => setGitToken(e.target.value), placeholder: 'ghp_…', autoComplete: 'off' }),
                   h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, 'Used once to clone — never stored on the template or in build logs. Leave blank for public repos.')),
-                h('div', { className: 'text-[12px] text-zinc-500 leading-relaxed frame bg-zinc-950/40 p-3' },
+                h(UiFrame, { className: 'text-[12px] text-zinc-500 leading-relaxed bg-zinc-950/40 p-3' },
                   'The repo is cloned on a build host and built from its ',
                   h('code', { className: 'text-zinc-300' }, 'Dockerfile'),
                   ' (or the path above). No Dockerfile? A framework is auto-detected and packed. Env vars, setup commands, and the entrypoint come from the repo — not this form.'),
@@ -4756,31 +4703,31 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
                   h('div', { className: 'label mb-2' }, 'environment variables'),
                   h('div', { className: 'space-y-2' },
                     ...envRows.map((row, i) => h('div', { key: i, className: 'flex items-center gap-2' },
-                      h('input', { value: row.k, onChange: e => setEnv(i, { k: e.target.value }), placeholder: 'KEY', className: 'input font-mono flex-1' }),
+                      h(UiInput, { value: row.k, onChange: e => setEnv(i, { k: e.target.value }), placeholder: 'KEY', className: 'flex-1' }),
                       h('span', { className: 'text-zinc-600' }, '='),
-                      h('input', { value: row.v, onChange: e => setEnv(i, { v: e.target.value }), placeholder: 'value', className: 'input font-mono flex-1' }),
-                      h('button', { type: 'button', onClick: () => rmEnv(i), className: 'btn-ghost text-zinc-600 hover:text-red-400 px-2', title: 'remove' }, '✕'),
+                      h(UiInput, { value: row.v, onChange: e => setEnv(i, { v: e.target.value }), placeholder: 'value', className: 'flex-1' }),
+                      h(UiButton, { type: 'button', onClick: () => rmEnv(i), variant: 'danger-ghost', size: 'sm', icon: true, title: 'remove', 'aria-label': 'remove' }, '✕'),
                     )),
                   ),
-                  h('button', { type: 'button', onClick: addEnv, className: 'btn-ghost text-[12px] text-zinc-400 mt-2' }, h(AddIcon), 'Add variable'),
+                  h(UiButton, { type: 'button', onClick: addEnv, variant: 'ghost', size: 'sm', className: 'mt-2' }, h(AddIcon), 'Add variable'),
                   h('div', { className: 'text-[11px] text-zinc-600 mt-3' }, 'Baked into the image at build time (ENV) — available to setup commands and every sandbox from this template.'),
                 )
               : rtab === 'setup'
                 ? h('div', null,
                     h('div', { className: 'label mb-2' }, 'setup commands'),
-                    h('textarea', {
+                    h(UiTextarea, {
                       value: setup, onChange: e => setSetup(e.target.value), rows: 12, spellCheck: false,
                       placeholder: 'pip install -r requirements.txt\napt-get update && apt-get install -y ffmpeg',
-                      className: 'input w-full font-mono text-[12px] leading-relaxed', style: { height: 'auto' },
+                      className: 'w-full', style: { height: 'auto' },
                     }),
                     h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, 'One shell command per line — each runs during the build (RUN), in order.'),
                   )
                 : h('div', { className: 'space-y-4 max-w-[440px]' },
                     h('div', null, h('div', { className: 'label' }, 'entrypoint'),
-                      h('input', { value: entrypoint, onChange: e => setEntrypoint(e.target.value), placeholder: '/usr/local/bin/start', className: 'input font-mono' }),
+                      h(UiInput, { value: entrypoint, onChange: e => setEntrypoint(e.target.value), placeholder: '/usr/local/bin/start' }),
                       h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, 'Overrides the image entrypoint. Optional.')),
                     h('div', null, h('div', { className: 'label' }, 'ready command'),
-                      h('input', { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -sf localhost:8000/health', className: 'input font-mono' }),
+                      h(UiInput, { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -sf localhost:8000/health' }),
                       h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, 'Run to decide when a sandbox is ready. Optional.')),
                   ),
         ),
@@ -4849,8 +4796,8 @@ function usageBucketLabel(iso, bucket) {
 function Segmented({ options, value, onChange, ariaLabel, full, tall, disabled }) {
   // `tall` = match the standard control height (--ctl-h) so the toggle lines up
   // with inputs/buttons on the same row; default stays the compact height.
-  return h('div', {
-    className: (full ? 'flex w-full' : 'inline-flex') + ' frame bg-black/[0.03] overflow-hidden' + (disabled ? ' opacity-40 pointer-events-none' : ''),
+  return h(UiFrame, {
+    className: (full ? 'flex w-full' : 'inline-flex') + ' bg-black/[0.03] overflow-hidden' + (disabled ? ' opacity-40 pointer-events-none' : ''),
     role: 'tablist', 'aria-label': ariaLabel,
   },
     // type='button' is load-bearing, not decoration. A <button> inside a <form>
@@ -4992,9 +4939,9 @@ function SpendGauge({ pct, className = '' }) {
 function SeqPager({ offset, limit, count, hasMore, onOffset, onLimit, noun = 'row', nounPlural = null, sizes = [10, 25, 50, 100] }) {
   if (offset === 0 && !hasMore && count <= sizes[0]) return null;
   const label = nounPlural || noun + 's';
-  const nav = (glyph, title, to, disabled) => h('button', {
+  const nav = (glyph, title, to, disabled) => h(UiButton, {
     type: 'button', onClick: () => !disabled && onOffset(to), disabled, title, 'aria-label': title,
-    className: 'icon-btn !w-7 !h-7 ' + (disabled ? 'opacity-30 pointer-events-none' : ''),
+    variant: 'ghost', size: 'sm', icon: true,
   }, glyph);
   return h('div', { className: 'flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-[12px] text-zinc-500' },
     h('div', { className: 'flex items-center gap-3' },
@@ -5807,7 +5754,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       : h(React.Fragment, null,
           h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2' },
             packs === null
-              ? [0, 1, 2, 3].map(i => h('div', { key: 'skpack' + i, className: 'frame px-3 py-3' },
+              ? [0, 1, 2, 3].map(i => h(UiFrame, { key: 'skpack' + i, className: 'px-3 py-3' },
                   h('span', { className: 'skeleton', style: { display: 'block', width: '52px', height: '1.125rem' } })))
               : packList.map(p =>
                   h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), 'aria-pressed': sel === p.id, className: 'billing-amount px-3 py-3 text-left' },
@@ -5829,14 +5776,13 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
                 value: customUsd, onChange: e => setCustomUsd(e.target.value),
                 onKeyDown: e => { if (e.key === 'Enter' && picked && !busy) buy(); },
                 placeholder: String(custom.min_usd), 'aria-label': 'Custom amount in dollars', 'aria-invalid': !!customErr,
-                className: 'input',
               }),
             ),
             h('span', { className: 'text-[12px] tabular-nums ' + (customErr ? 'text-amber-400' : 'text-zinc-500') },
               customErr || `$${customMin.toLocaleString()} – $${customMax.toLocaleString()}`),
           ),
           h('div', { className: 'flex flex-wrap items-center gap-3 mt-3' },
-            h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-primary' },
+            h(UiButton, { type: 'button', disabled: !picked || busy, onClick: buy, variant: 'primary' },
               busy ? 'redirecting…' : picked ? `Add $${fmtUsd(picked.usd)}`
                 : sel !== 'custom' ? 'Select an amount' : String(customUsd).trim() === '' ? 'Enter an amount' : 'Add credits'),
             h('span', { className: 'text-[11px] text-zinc-600' }, 'Checkout by Stripe'),
@@ -5851,14 +5797,14 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
         ? h('button', { type: 'button', onClick: () => setPromoOpen(true), className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors' }, 'Have a promo code?')
         : h('div', { className: 'flex items-center gap-2' },
             h('div', { className: 'flex-1 min-w-0 sm:flex-none sm:w-[200px]' },
-              h('input', {
+              h(UiInput, {
                 type: 'text', value: promoCode, disabled: promoBusy, autoFocus: true,
                 onChange: e => setPromoCode(e.target.value),
                 onKeyDown: e => { if (e.key === 'Enter') redeemPromo(); if (e.key === 'Escape' && !promoCode) setPromoOpen(false); },
-                placeholder: 'Promo code', 'aria-label': 'Promo code', className: 'input',
+                placeholder: 'Promo code', 'aria-label': 'Promo code',
               })),
-            h('button', {
-              type: 'button', onClick: redeemPromo, disabled: promoBusy || !promoCode.trim(), className: 'btn-secondary shrink-0',
+            h(UiButton, {
+              type: 'button', onClick: redeemPromo, disabled: promoBusy || !promoCode.trim(), variant: 'secondary', className: 'shrink-0',
             }, h(BusyLabel, { busy: promoBusy, idle: 'Redeem', working: 'redeeming…' })),
           ),
       h(InlineError, { msg: promoErr, busy: promoBusy, className: 'text-[12px] text-amber-400 mt-2' }),
@@ -5870,7 +5816,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   const cardsCard = showMoney && h(BillingCard, {
     title: 'Payment methods',
     cardRef: cardsRef,
-    actions: h('button', { type: 'button', onClick: addCard, disabled: addCardBusy, className: 'btn-secondary' },
+    actions: h(UiButton, { type: 'button', onClick: addCard, disabled: addCardBusy, variant: 'secondary' },
       addCardBusy ? 'opening Stripe…' : 'Add card'),
   },
     cards === null
@@ -5891,13 +5837,13 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
                   isAtCard(pm) && !pm.is_default && h('span', { className: 'text-[11px] text-zinc-500' }, 'auto top-up'),
                 ),
                 h('span', { className: 'ml-auto flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity' + ((cardBusy === pm.id || defaultBusy === pm.id) ? ' opacity-100' : '') },
-                  pm.id && !pm.is_default && h('button', {
+                  pm.id && !pm.is_default && h(UiButton, {
                     type: 'button', onClick: () => makeDefault(pm), disabled: !!defaultBusy,
-                    className: 'btn-ghost text-[12px]',
+                    variant: 'ghost', size: 'sm',
                   }, defaultBusy === pm.id ? 'setting…' : 'Make default'),
-                  pm.id && h('button', {
+                  pm.id && h(UiButton, {
                     type: 'button', onClick: () => removeCard(pm), disabled: cardBusy === pm.id,
-                    className: 'btn-ghost danger text-[12px]',
+                    variant: 'danger', size: 'sm',
                   }, cardBusy === pm.id ? 'removing…' : 'Remove'),
                 ),
               ))),
@@ -5908,15 +5854,15 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
                 (collapsedAny ? '' : `${cardPage * CARD_PAGE_SIZE + 1}–${Math.min(cardTotal, cardPage * CARD_PAGE_SIZE + cardRows.length)} of ${cardTotal} · `)
                 + `Page ${cardPage + 1} of ${Math.max(1, Math.ceil(cardTotal / CARD_PAGE_SIZE))}`),
               h('span', { className: 'flex items-center gap-0.5' },
-                h('button', {
+                h(UiButton, {
                   type: 'button', disabled: cardPage === 0, onClick: () => setCardPage(p => Math.max(0, p - 1)),
                   title: 'Previous page', 'aria-label': 'Previous page',
-                  className: 'icon-btn !w-7 !h-7 ' + (cardPage === 0 ? 'opacity-30 pointer-events-none' : ''),
+                  variant: 'ghost', size: 'sm', icon: true,
                 }, '‹'),
-                h('button', {
+                h(UiButton, {
                   type: 'button', disabled: (cardPage + 1) * CARD_PAGE_SIZE >= cardTotal, onClick: () => setCardPage(p => p + 1),
                   title: 'Next page', 'aria-label': 'Next page',
-                  className: 'icon-btn !w-7 !h-7 ' + ((cardPage + 1) * CARD_PAGE_SIZE >= cardTotal ? 'opacity-30 pointer-events-none' : ''),
+                  variant: 'ghost', size: 'sm', icon: true,
                 }, '›'),
               ),
             ),
@@ -5939,9 +5885,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
     // the pair typed below; Turn off resends the STORED pair, never the raw
     // inputs.
     actions: !noCards && (seed.enabled
-      ? h('button', { type: 'button', onClick: () => saveAutoTopup(false), disabled: atBusy, className: 'btn-secondary' },
+      ? h(UiButton, { type: 'button', onClick: () => saveAutoTopup(false), disabled: atBusy, variant: 'secondary' },
           'Turn off')
-      : h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy || !!atErr, className: 'btn-primary' },
+      : h(UiButton, { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy || !!atErr, variant: 'primary' },
           atBusy ? 'saving…' : 'Turn on')),
   },
     // Suspension is a stop, not a warning — show it first and name the one
@@ -5978,7 +5924,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
               h('div', { className: 'relative w-[140px]' },
                 h(NumberField, { prefix: '$', min: '0', step: '1', value: at.threshold,
                   onChange: e => onThresholdChange(e.target.value),
-                  placeholder: '10', className: 'input', style: { paddingLeft: '1.5rem' } }))),
+                  placeholder: '10', style: { paddingLeft: '1.5rem' } }))),
             h('label', { className: 'block' },
               h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'Top up to'),
               h('div', { className: 'relative w-[140px]' },
@@ -5986,11 +5932,11 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
                   onChange: e => setAt(s => ({ ...s, target: e.target.value })),
                   // Snap up on the way OUT, never mid-keystroke.
                   onBlur: onTargetBlur,
-                  placeholder: '35', className: 'input', style: { paddingLeft: '1.5rem' } }))),
+                  placeholder: '35', style: { paddingLeft: '1.5rem' } }))),
             // Only while running and edited: apply the new pair.
-            seed.enabled && atDirty && h('button', {
+            seed.enabled && atDirty && h(UiButton, {
               type: 'button', onClick: () => saveAutoTopup(true),
-              disabled: atBusy || !!atErr, className: 'btn-primary',
+              disabled: atBusy || !!atErr, variant: 'primary',
             }, atBusy ? 'saving…' : 'Save'),
           ),
           atErrShown && h('div', { className: 'text-[12px] text-amber-400 mt-2' }, atErrShown),
@@ -6080,11 +6026,10 @@ function LimitsPanel({ api, authedAt, canManage }) {
           onKeyDown: e => { if (e.key === 'Enter' && canManage) save(which); },
           readOnly: !canManage, disabled: !canManage,
           'aria-label': which === 'limit' ? 'Usage limit in dollars' : 'Usage alert in dollars',
-          className: 'input',
         }),
       ),
-      canManage && h('button', {
-        type: 'button', onClick: () => save(which), disabled: busy === which, className: 'btn-primary',
+      canManage && h(UiButton, {
+        type: 'button', onClick: () => save(which), disabled: busy === which, variant: 'primary',
       }, busy === which ? 'saving…' : 'Set'),
     );
   const fieldSkel = h('div', { className: 'skeleton', style: { width: '100%', maxWidth: '300px', height: 'var(--ctl-h)' } });
@@ -6305,7 +6250,7 @@ function MemberCapsPanel({ api, authedAt }) {
       h(SpendGauge, { pct: allocPct }),
     ),
     !data
-      ? h('div', { className: 'frame divide-y divide-zinc-900 fade-in' },
+      ? h(UiFrame, { className: 'divide-y divide-zinc-900 fade-in' },
           [0, 1, 2].map(i => h('div', { key: 'skcap' + i, className: 'flex items-center justify-between px-3 py-2.5' },
             SkelLine(140, { height: '0.85rem' }),
             h('div', { className: 'skeleton', style: { width: '110px', height: 'var(--ctl-h)' } }))))
@@ -6349,11 +6294,11 @@ function MemberCapsPanel({ api, authedAt }) {
                           onChange: e => setInputs(s => ({ ...s, [m.user_id]: e.target.value })),
                           onKeyDown: e => { if (e.key === 'Enter') save(m); },
                           'aria-label': 'Spend cap for ' + (m.name || m.email || 'member'),
-                          placeholder: 'no cap', className: 'input',
+                          placeholder: 'no cap',
                         })),
-                      h('button', {
+                      h(UiButton, {
                         type: 'button', onClick: () => save(m), disabled: busy === m.user_id || !rowDirty,
-                        className: 'btn-primary' + (rowDirty || busy === m.user_id ? '' : ' invisible'),
+                        variant: 'primary', className: rowDirty || busy === m.user_id ? undefined : 'invisible',
                       }, busy === m.user_id ? 'saving…' : 'Set'),
                     ),
               );
@@ -6745,7 +6690,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
             h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'totals · last 30 days'),
             since && h('div', { className: 'text-[11px] text-zinc-600' },
               'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))),
-          h('div', { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 frame mb-4' },
+          h(UiFrame, { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 mb-4' },
             h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + total.toFixed(4) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' }),
             h(BillingStat, { label: 'Sandboxes created', value: ready ? sbxCreated.toLocaleString() : null }),
             h(BillingStat, { label: 'CPU · core-hours', value: ready ? fmtQty(cpuSec / 3600) : null }),
@@ -6853,7 +6798,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false, runners = 
     className: 'mb-4',
     actions: list.length > 0 && h(React.Fragment, null,
       h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search id or name…', className: 'w-full sm:w-60' }),
-      h('button', { type: 'button', onClick: exportCsv, className: 'btn-secondary' }, 'Export CSV'),
+      h(UiButton, { type: 'button', onClick: exportCsv, variant: 'secondary' }, 'Export CSV'),
     ),
   }, body);
 }
@@ -6959,7 +6904,7 @@ function BillingByEventTable({ byEvent }) {
     className: 'mb-4',
     actions: rows.length > 0 && h(React.Fragment, null,
       rows.length > 8 && h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Filter…', className: 'w-full sm:w-52' }),
-      h('button', { type: 'button', onClick: exportCsv, className: 'btn-secondary' }, 'Export CSV'),
+      h(UiButton, { type: 'button', onClick: exportCsv, variant: 'secondary' }, 'Export CSV'),
     ),
   }, body);
 }
@@ -7267,7 +7212,7 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
 
   if (created) return h(Drawer, {
     title: 'Webhook added', onClose,
-    footer: h('button', { className: 'btn-primary', onClick: onClose }, 'Done'),
+    footer: h(UiButton, { variant: 'primary', onClick: onClose }, 'Done'),
   },
     created.secret
       ? h(React.Fragment, null,
@@ -7275,7 +7220,7 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
             'Use this as the HMAC key to verify the x-pt-signature header on deliveries. It can’t be shown again.'),
           h(Field, { label: 'Secret', className: 'mt-5 mb-0' },
             h('div', { className: 'flex items-stretch gap-2' },
-              h('code', { className: 'flex-1 frame bg-black text-emerald-300 px-3 py-2 text-[12px] break-all' }, created.secret),
+              h(UiFrame, { render: h('code'), className: 'flex-1 bg-black text-emerald-300 px-3 py-2 text-[12px] break-all' }, created.secret),
               h(CopyButton, { value: created.secret, label: 'copy' }))))
       : h('div', { className: 'text-[13px] text-zinc-400' }, 'Endpoint ', h('code', { className: 'text-zinc-200' }, created.url), ' added.'),
   );
@@ -7287,11 +7232,11 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
   return h(Drawer, {
     title: editing ? 'Edit webhook' : 'New webhook', onClose,
     footer: h(React.Fragment, null,
-      h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !url.trim() || busy }, h(BusyLabel, { busy, working: editing ? 'Saving…' : 'Adding…', idle: editing ? 'Save' : 'Add webhook' }))),
+      h(UiButton, { variant: 'secondary', onClick: onClose, disabled: busy }, 'Cancel'),
+      h(UiButton, { variant: 'primary', onClick: submit, disabled: !url.trim() || busy }, h(BusyLabel, { busy, working: editing ? 'Saving…' : 'Adding…', idle: editing ? 'Save' : 'Add webhook' }))),
   },
     h(Field, { label: 'Endpoint URL', hint: 'We POST signed events here. Must be publicly reachable over https.' },
-      h('input', { className: 'input w-full', value: url, autoFocus: true, placeholder: 'https://your.app/webhooks/platinum',
+      h(UiInput, { className: 'w-full', value: url, autoFocus: true, placeholder: 'https://your.app/webhooks/platinum',
         onChange: e => setUrl(e.target.value) })),
 
     // ── event selection ──
@@ -7300,7 +7245,7 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
       h('label', { className: 'flex items-center gap-2 text-[13px] cursor-pointer text-zinc-200 mb-2' },
         h('input', { type: 'checkbox', className: 'accent-brand-500', checked: allEvents, onChange: e => setAllEvents(e.target.checked) }),
         h('span', null, 'All events'), h('span', { className: 'text-zinc-600 font-mono text-[11px]' }, '*')),
-      h('div', { className: 'frame p-3 grid sm:grid-cols-2 gap-x-6 gap-y-1' },
+      h(UiFrame, { className: 'p-3 grid sm:grid-cols-2 gap-x-6 gap-y-1' },
         ...WEBHOOK_EVENT_GROUPS.map(g => h('div', { key: g.group },
           h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1' }, g.group),
           ...g.events.map(eventCheck))),
@@ -7313,7 +7258,7 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
         h('span', { className: 'inline-block transition-transform ' + (showSecret ? 'rotate-90' : '') }, '▸'),
         'Custom signing secret'),
       showSecret && h(React.Fragment, null,
-        h('input', { className: 'input w-full mt-2 font-mono text-[12px]', value: secret, placeholder: 'leave blank to auto-generate (≥16 chars)',
+        h(UiInput, { className: 'w-full mt-2', value: secret, placeholder: 'leave blank to auto-generate (≥16 chars)',
           onChange: e => setSecret(e.target.value) }),
         h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'The HMAC key for the x-pt-signature header. Blank → we generate a strong one, shown once.')),
     ),
@@ -7360,10 +7305,10 @@ function Webhooks({ api, authedAt }) {
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
       h('div', { className: 'w-full sm:w-[320px] sm:mr-auto' },
         h(SearchInput, { value: hookQuery, onChange: setHookQuery, placeholder: 'Search webhooks…' })),
-      h('button', { className: 'btn-primary shrink-0', onClick: () => setDrawerOpen(true) }, h(AddIcon), 'New webhook'),
+      h(UiButton, { variant: 'primary', className: 'shrink-0', onClick: () => setDrawerOpen(true) }, h(AddIcon), 'New webhook'),
     ),
     err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
-    h('div', { className: 'frame overflow-x-auto' },
+    h(UiFrame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
@@ -7396,11 +7341,11 @@ function Webhooks({ api, authedAt }) {
                   }, w.enabled === false ? 'paused' : 'active')),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(w.created_at || w.createdAt)),
                   h('td', { className: 'text-right whitespace-nowrap' },
-                    h('button', { onClick: () => sendTest(w), className: 'btn-ghost text-[12px] mr-1' }, 'send test'),
-                    h('button', { onClick: () => setDeliveriesFor(w), className: 'btn-ghost text-[12px] mr-1' }, 'deliveries'),
-                    h('button', { onClick: () => setEditFor(w), className: 'btn-ghost text-[12px] mr-1' }, 'edit'),
-                    h('button', { onClick: () => toggle(w), className: 'btn-ghost text-[12px] mr-1' }, w.enabled === false ? 'resume' : 'pause'),
-                    h('button', { onClick: () => del(w.id), className: 'btn-ghost danger' }, 'delete'),
+                    h(UiButton, { onClick: () => sendTest(w), variant: 'ghost', size: 'sm', className: 'mr-1' }, 'send test'),
+                    h(UiButton, { onClick: () => setDeliveriesFor(w), variant: 'ghost', size: 'sm', className: 'mr-1' }, 'deliveries'),
+                    h(UiButton, { onClick: () => setEditFor(w), variant: 'ghost', size: 'sm', className: 'mr-1' }, 'edit'),
+                    h(UiButton, { onClick: () => toggle(w), variant: 'ghost', size: 'sm', className: 'mr-1' }, w.enabled === false ? 'resume' : 'pause'),
+                    h(UiButton, { onClick: () => del(w.id), variant: 'danger', size: 'sm' }, 'delete'),
                   ),
                 ),
               ),
@@ -7443,9 +7388,9 @@ function DeliveriesModal({ api, webhook, onClose }) {
     h('div', { className: 'flex items-center gap-2 mb-3 text-[12px]' },
       h('span', { className: 'text-zinc-500' }, 'filter:'),
       ...['', 'success', 'failed', 'dead_letter', 'pending'].map(s =>
-        h('button', { key: s || 'all',
+        h(UiButton, { key: s || 'all',
           onClick: () => setFilter(s),
-          className: 'btn-ghost text-[11px] ' + (filter === s ? 'border-brand-700 text-brand-400' : ''),
+          variant: filter === s ? 'secondary' : 'ghost', size: 'sm',
         }, s || 'all')),
     ),
     rows == null ? h('table', { className: 'w-full data-table text-[12px] fade-in' },
@@ -7467,7 +7412,7 @@ function DeliveriesModal({ api, webhook, onClose }) {
               h('td', { className: 'text-zinc-500 max-w-[300px] truncate' }, d.error_message || (d.response_body_sample ?? '').slice(0, 120) || '—'),
               h('td', { className: 'text-right whitespace-nowrap' },
                 (d.status === 'failed' || d.status === 'dead_letter') &&
-                  h('button', { onClick: () => retry(d.id), className: 'btn-ghost text-[11px]' }, 'retry now'),
+                  h(UiButton, { onClick: () => retry(d.id), variant: 'ghost', size: 'sm' }, 'retry now'),
               ),
             ),
           )),
@@ -7553,14 +7498,14 @@ function Cluster({ api, me, authedAt }) {
         'Cluster operator view. ',
         h('b', { className: 'text-zinc-300' }, 'Add host'),
         ' mints a one-time bootstrap token + an install command — paste it on a fresh Ubuntu 24.04 bare-metal box with /dev/kvm and the host joins automatically.'),
-      h('button', { onClick: () => setAddOpen(true), className: 'btn-primary text-[12px]' }, h(AddIcon), 'Add host'),
+      h(UiButton, { onClick: () => setAddOpen(true), variant: 'primary' }, h(AddIcon), 'Add host'),
     ),
     err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
 
     // ── Fleet spend summary ─────────────────────────────────────────────
     // One glance answer to "how much is this fleet costing me right now".
     // Pulled from /v1/admin/spend, which the billing sampler updates every 60 s.
-    spend && h('div', { className: 'frame px-4 py-3 mb-6 grid grid-cols-3 gap-6 text-[12px]' },
+    spend && h(UiFrame, { className: 'px-4 py-3 mb-6 grid grid-cols-3 gap-6 text-[12px]' },
       h('div', null,
         h('div', { className: 'text-zinc-500 text-[10px] uppercase tracking-wider' }, 'Lifetime spend'),
         h('div', { className: 'text-zinc-100 text-[20px] tabular-nums font-semibold' }, '$', (spend.total_lifetime_usd ?? 0).toFixed(2)),
@@ -7581,7 +7526,7 @@ function Cluster({ api, me, authedAt }) {
     ),
 
     h('div', { className: 'text-[12px] text-zinc-500 mb-2' }, 'Hosts'),
-    h('div', { className: 'frame overflow-x-auto mb-6' },
+    h(UiFrame, { className: 'overflow-x-auto mb-6' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
@@ -7643,17 +7588,17 @@ function Cluster({ api, me, authedAt }) {
                       }),
                       h('span', { className: 'text-zinc-600 text-[10px]' }, '/h'),
                     ),
-                    h('input', {
+                    h(UiInput, {
                       type: 'text', placeholder: 'SKU',
                       value: e.sku, onChange: ev => setEditPrice(p => ({ ...p, [host.id]: { ...p[host.id], sku: ev.target.value } })),
-                      className: 'input w-32 py-0.5 text-[11px]',
+                      className: 'w-32',
                     }),
                     h('label', { className: 'flex items-center gap-1 text-[10px] text-zinc-500' },
                       h('input', { type: 'checkbox', checked: !!e.reset, onChange: ev => setEditPrice(p => ({ ...p, [host.id]: { ...p[host.id], reset: ev.target.checked } })) }),
                       'reset lifetime'),
                     h('div', { className: 'flex gap-1' },
-                      h('button', { className: 'btn-primary text-[10px] px-2 py-0.5', onClick: () => savePrice(host.id) }, 'save'),
-                      h('button', { className: 'btn-ghost text-[10px] px-2 py-0.5',
+                      h(UiButton, { variant: 'primary', onClick: () => savePrice(host.id) }, 'save'),
+                      h(UiButton, { variant: 'ghost', size: 'sm',
                         onClick: () => setEditPrice(p => { const n = { ...p }; delete n[host.id]; return n; }) }, 'cancel'),
                     ),
                   );
@@ -7675,10 +7620,10 @@ function Cluster({ api, me, authedAt }) {
                 host.hb_age_s < 300 ? h('span', { className: 'text-amber-400'  }, host.hb_age_s, 's ago') :
                                        h('span', { className: 'text-red-400'    }, Math.floor(host.hb_age_s/60), 'm ago')),
               h('td', { className: 'text-right whitespace-nowrap' },
-                host.state !== 'ready'       && h('button', { onClick: () => setState(host.id, 'ready'),       className: 'btn-ghost text-[11px] mr-1' }, 'ready'),
-                host.state !== 'draining'    && h('button', { onClick: () => setState(host.id, 'draining'),    className: 'btn-ghost text-[11px] mr-1' }, 'drain'),
-                host.state !== 'quarantined' && h('button', { onClick: () => setState(host.id, 'quarantined'), className: 'btn-ghost text-[11px] mr-1' }, 'quarantine'),
-                h('button', { onClick: () => delHost(host.id, host.sandbox_count ?? 0), className: 'btn-ghost text-[11px] text-red-400' }, 'remove'),
+                host.state !== 'ready'       && h(UiButton, { onClick: () => setState(host.id, 'ready'),       variant: 'ghost', size: 'sm', className: 'mr-1' }, 'ready'),
+                host.state !== 'draining'    && h(UiButton, { onClick: () => setState(host.id, 'draining'),    variant: 'ghost', size: 'sm', className: 'mr-1' }, 'drain'),
+                host.state !== 'quarantined' && h(UiButton, { onClick: () => setState(host.id, 'quarantined'), variant: 'ghost', size: 'sm', className: 'mr-1' }, 'quarantine'),
+                h(UiButton, { onClick: () => delHost(host.id, host.sandbox_count ?? 0), variant: 'danger', size: 'sm' }, 'remove'),
               ),
             )),
         ),
@@ -7688,7 +7633,7 @@ function Cluster({ api, me, authedAt }) {
     h('div', { className: 'text-[12px] text-zinc-500 mb-2' },
       'Active bootstrap tokens · ',
       h('span', { className: 'text-zinc-600' }, 'single-use · expire 1 h by default')),
-    h('div', { className: 'frame overflow-x-auto' },
+    h(UiFrame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
@@ -7712,7 +7657,7 @@ function Cluster({ api, me, authedAt }) {
                   expired  ? h('span', { className: 'badge border-zinc-700 text-zinc-500' }, 'expired') :
                              h('span', { className: 'badge border-amber-700 text-amber-400' }, 'pending')),
                 h('td', { className: 'text-right' },
-                  !used && h('button', { onClick: () => delTok(t.id), className: 'btn-ghost text-[11px] text-red-400' }, 'revoke'),
+                  !used && h(UiButton, { onClick: () => delTok(t.id), variant: 'danger', size: 'sm' }, 'revoke'),
                 ),
               );
             }),
@@ -7750,29 +7695,29 @@ function AddHostModal({ api, onClose, onMinted }) {
       h('div', { className: 'text-[12px] text-zinc-500 mb-3' },
         'Mint a one-time token. Run the install command shown next on a fresh Ubuntu 24.04 bare-metal box with /dev/kvm. The host joins the cluster within seconds.'),
       h('div', { className: 'label' }, 'label (optional, for the dashboard)'),
-      h('input', { value: label, onChange: e => setLabel(e.target.value), placeholder: 'e.g. us-east-1 expansion', className: 'input mb-3' }),
+      h(UiInput, { value: label, onChange: e => setLabel(e.target.value), placeholder: 'e.g. us-east-1 expansion', className: 'mb-3' }),
       h('div', { className: 'label' }, 'region hint (optional)'),
-      h('input', { value: region, onChange: e => setRegion(e.target.value), placeholder: 'e.g. eu-west', className: 'input mb-3' }),
+      h(UiInput, { value: region, onChange: e => setRegion(e.target.value), placeholder: 'e.g. eu-west', className: 'mb-3' }),
       h('div', { className: 'label' }, 'token lifetime (seconds, max 24 h)'),
-      h(NumberField, { min: 60, max: 86400, value: ttl, onChange: e => setTtl(e.target.value), className: 'input mb-4' }),
+      h(NumberField, { min: 60, max: 86400, value: ttl, onChange: e => setTtl(e.target.value), className: 'mb-4' }),
       h('div', { className: 'flex justify-end gap-2' },
-        h('button', { onClick: onClose, className: 'btn-ghost' }, 'cancel'),
-        h('button', { onClick: submit, disabled: busy, className: 'btn-primary' }, busy ? 'minting…' : 'mint token'),
+        h(UiButton, { onClick: onClose, variant: 'ghost', size: 'sm' }, 'cancel'),
+        h(UiButton, { onClick: submit, disabled: busy, variant: 'primary' }, busy ? 'minting…' : 'mint token'),
       ),
     ) : h(React.Fragment, null,
       h(UiAlert, { variant: 'warning', className: 'mb-3', title: 'Copy this now.' },
         'The plaintext token is shown once. Closing this window forfeits it.'),
       h('div', { className: 'label' }, 'install command — run this on the new host as root'),
       h('div', { className: 'relative mb-3' },
-        h('textarea', { readOnly: true, value: minted.install_command, className: 'input font-mono text-[11px]', style: { height: 90, resize: 'none' }, onClick: e => e.target.select() }),
-        h('button', { onClick: () => copy(minted.install_command), className: 'absolute top-2 right-2 btn-ghost text-[11px]' }, 'copy'),
+        h(UiTextarea, { readOnly: true, value: minted.install_command, style: { height: 90, resize: 'none' }, onClick: e => e.target.select() }),
+        h(UiButton, { onClick: () => copy(minted.install_command), variant: 'ghost', size: 'sm', className: 'absolute top-2 right-2' }, 'copy'),
       ),
       h('div', { className: 'text-[12px] text-zinc-500 mb-3' },
         'Bootstrap token: ', h('code', { className: 'font-mono text-zinc-300' }, minted.token_returned_once), ' · ',
         'expires ', fmtLedgerWhen(minted.expires_at), '. ',
         'The installer clones the repo, runs ', h('code', null, 'infra/01-bootstrap.sh'), ' + ', h('code', null, '03-network.sh'), ' + ', h('code', null, 'ch/install.sh'), ', builds the host-agent, writes ', h('code', null, '/etc/platinum/host.env'), ', and starts systemd.'),
       h('div', { className: 'flex justify-end gap-2' },
-        h('button', { onClick: onMinted, className: 'btn-primary' }, 'done'),
+        h(UiButton, { onClick: onMinted, variant: 'primary' }, 'done'),
       ),
     ),
   );
@@ -7912,7 +7857,7 @@ function AuditDetail({ r, onClose }) {
         h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'Metadata'),
         h(CopyBtn, { value: metaText }),
       ),
-      h('pre', { className: 'frame bg-black text-zinc-300 text-[11.5px] font-mono p-3 overflow-x-auto whitespace-pre leading-relaxed' }, metaText),
+      h(UiFrame, { render: h('pre'), className: 'bg-black text-zinc-300 text-[11.5px] font-mono p-3 overflow-x-auto whitespace-pre leading-relaxed' }, metaText),
     ) : null,
   );
 }
@@ -7951,7 +7896,7 @@ function AuditLog({ api, me, authedAt }) {
   }, [api, authedAt, canView, offset, limit, query, status]);
 
   if (!canView) {
-    return h('div', { className: 'frame bg-zinc-950/40 p-6 text-[13px] text-zinc-500' },
+    return h(UiFrame, { className: 'bg-zinc-950/40 p-6 text-[13px] text-zinc-500' },
       'The audit log is visible to organization owners and admins only.');
   }
 
@@ -7986,7 +7931,7 @@ function AuditLog({ api, me, authedAt }) {
     ),
 
     err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
-    h('div', { className: 'frame overflow-x-auto' },
+    h(UiFrame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
@@ -8112,13 +8057,13 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
 
   if (created) return h(Drawer, {
     title: 'Key created', onClose,
-    footer: h('button', { className: 'btn-primary', onClick: onClose }, 'Done'),
+    footer: h(UiButton, { variant: 'primary', onClick: onClose }, 'Done'),
   },
     h(Callout, { tone: 'warn', title: 'Shown once' },
       'Copy this token now — it isn’t stored in plaintext and can’t be shown again. Losing it means minting a new key.'),
     h(Field, { label: 'Secret', className: 'mt-5' },
       h('div', { className: 'flex items-stretch gap-2' },
-        h('code', { className: 'flex-1 frame bg-black text-emerald-300 px-3 py-2 text-[12px] break-all' }, created.token),
+        h(UiFrame, { render: h('code'), className: 'flex-1 bg-black text-emerald-300 px-3 py-2 text-[12px] break-all' }, created.token),
         h(CopyButton, { value: created.token, label: 'copy' }),
       ),
     ),
@@ -8132,13 +8077,13 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
   return h(Drawer, {
     title: 'Create API Key', onClose,
     footer: h(React.Fragment, null,
-      h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !valid || busy }, h(BusyLabel, { busy: busy, idle: 'Create key', working: 'Creating…' })),
+      h(UiButton, { variant: 'secondary', onClick: onClose, disabled: busy }, 'Cancel'),
+      h(UiButton, { variant: 'primary', onClick: submit, disabled: !valid || busy }, h(BusyLabel, { busy: busy, idle: 'Create key', working: 'Creating…' })),
     ),
   },
     h(Field, { label: 'Name' },
-      h('input', {
-        className: 'input w-full', value: name, autoFocus: true, placeholder: 'e.g. ci-deploy',
+      h(UiInput, {
+        className: 'w-full', value: name, autoFocus: true, placeholder: 'e.g. ci-deploy',
         onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === 'Enter') submit(); },
       })),
     h(Field, { label: 'Expires', hint: 'Leave empty for a key that never expires.' },
@@ -8155,7 +8100,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
       mode === 'full' && h('div', { className: 'text-[12px] text-zinc-500 mt-2.5' }, 'Everything — read and write on all resources, the same reach as your own session.'),
       mode === 'read' && h('div', { className: 'text-[12px] text-zinc-500 mt-2.5' }, 'Read every resource except secrets, change nothing. Good for dashboards, monitors, and CI checks.'),
       mode === 'custom' && h('div', { className: 'mt-3 space-y-2' },
-        resources.map(r => h('div', { key: r.key, className: 'frame p-3 bg-zinc-950/40' },
+        resources.map(r => h(UiFrame, { key: r.key, className: 'p-3 bg-zinc-950/40' },
           h('div', { className: 'flex items-baseline justify-between gap-2 mb-2' },
             h('span', { className: 'text-[13px] text-zinc-200' }, r.label),
             h('span', { className: 'text-[11px] text-zinc-600 truncate' }, r.blurb),
@@ -8238,7 +8183,7 @@ function ApiKeys({ api, me, authedAt }) {
         : h('div', null),
       h('div', { className: 'flex items-center gap-2 shrink-0' },
         h('a', { href: '/docs/api-keys', target: '_blank', rel: 'noopener', className: 'dx-docs-link' }, 'Docs', h('span', { 'aria-hidden': true }, ' ↗')),
-        h('button', { className: 'btn-primary shrink-0', onClick: () => setDrawerOpen(true) }, h(AddIcon), 'New API key'),
+        h(UiButton, { variant: 'primary', className: 'shrink-0', onClick: () => setDrawerOpen(true) }, h(AddIcon), 'New API key'),
       ),
     ),
     h('div', { className: 'mb-3' },
@@ -8490,9 +8435,9 @@ function Secrets({ api, me, authedAt }) {
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
       h('div', { className: 'w-full sm:w-[320px] sm:mr-auto' },
         h(SearchInput, { value: secretQuery, onChange: setSecretQuery, placeholder: 'Search secrets…', disabled: !!unavailable })),
-      canManage && !unavailable && h('button', {
+      canManage && !unavailable && h(UiButton, {
         onClick: () => setCreateOpen(true),
-        className: 'btn-primary shrink-0',
+        variant: 'primary', className: 'shrink-0',
       }, h(AddIcon), 'New secret'),
     ),
 
@@ -8509,7 +8454,7 @@ function Secrets({ api, me, authedAt }) {
     // The table is skipped entirely when the feature is off: an empty inventory
     // is not a fact about this org, and rendering one under the notice above
     // would state it as if it were.
-    !unavailable && h('div', { className: 'frame overflow-x-auto' },
+    !unavailable && h(UiFrame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
@@ -8556,7 +8501,7 @@ function Secrets({ api, me, authedAt }) {
               // danger tone the templates and files tables already use.
               h('td', { className: 'text-right whitespace-nowrap' },
                 h('div', { className: 'inline-flex items-center justify-end gap-0.5' },
-                  h('button', { onClick: () => setBindFor(s), className: 'btn-ghost text-[11px] mr-1' }, 'bindings'),
+                  h(UiButton, { onClick: () => setBindFor(s), variant: 'ghost', size: 'sm', className: 'mr-1' }, 'bindings'),
                   canManage && h(IconBtn, { icon: 'rotate', label: 'rotate to a new value',       onClick: () => setRotateFor(s) }),
                   canManage && h(IconBtn, { icon: 'edit',   label: 'edit routing / description',  onClick: () => setEditFor(s) }),
                   canManage && h(IconBtn, { icon: 'trash',  label: 'delete secret',               onClick: () => del(s), danger: true }),
@@ -8638,13 +8583,13 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     subtitle: 'A credential your sandboxes spend without ever holding it.',
     onClose: () => !busy && onClose(),
     footer: h(React.Fragment, null,
-      h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !ready || busy }, h(BusyLabel, { busy: busy, idle: 'Store secret', working: 'Storing…' })),
+      h(UiButton, { variant: 'secondary', onClick: onClose, disabled: busy }, 'Cancel'),
+      h(UiButton, { variant: 'primary', onClick: submit, disabled: !ready || busy }, h(BusyLabel, { busy: busy, idle: 'Store secret', working: 'Storing…' })),
     ),
   },
     h(Field, { label: 'Name', hint: 'Lowercase, unique in your org.' },
-      h('input', {
-        className: 'input w-full font-mono' + (nameProblem ? ' input-error' : ''),
+      h(UiInput, {
+        className: 'w-full', 'aria-invalid': nameProblem ? true : undefined,
         value: name, autoFocus: true, placeholder: 'search-api', spellCheck: false,
         // Lowercased as you type, the same kindness the binding-name field does
         // in reverse. The rest of the rule still answers inline.
@@ -8656,11 +8601,11 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     h(Callout, { tone: 'warn', title: 'Stored once, never returned' },
       'Nothing reads it back — rotate if you lose it.'),
     h(Field, { label: 'Value', className: 'mt-5', hint: 'The finished header value, e.g. Bearer abc123… — for Basic, "Basic " + base64(user:pass).' },
-      h('input', {
+      h(UiInput, {
         // No reveal toggle, deliberately: this field exists to accept a value,
         // never to display one, and a control that unmasks it here teaches the
         // wrong expectation about a stored secret.
-        type: 'password', className: 'input w-full' + (valueProblem ? ' input-error' : ''),
+        type: 'password', className: 'w-full', 'aria-invalid': valueProblem ? true : undefined,
         value, placeholder: 'Bearer abc123…', spellCheck: false,
         autoComplete: 'off', autoCorrect: 'off', autoCapitalize: 'off',
         onChange: e => setValue(e.target.value),
@@ -8697,8 +8642,8 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     ),
 
     h(Field, { label: 'Description', className: 'mb-0', hint: 'Optional.' },
-      h('input', {
-        className: 'input w-full', value: description, maxLength: SECRET_MAX_DESC,
+      h(UiInput, {
+        className: 'w-full', value: description, maxLength: SECRET_MAX_DESC,
         placeholder: 'Read-only key for the search API',
         onChange: e => setDescription(e.target.value),
       })),
@@ -8762,8 +8707,8 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
     subtitle: `gen ${secret.current_gen ?? 1} · the value itself is not editable, and not readable`,
     onClose: () => !busy && onClose(),
     footer: h(React.Fragment, null,
-      h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !ready || busy },
+      h(UiButton, { variant: 'secondary', onClick: onClose, disabled: busy }, 'Cancel'),
+      h(UiButton, { variant: 'primary', onClick: submit, disabled: !ready || busy },
         h(BusyLabel, { busy: busy, idle: routingEdit ? 'Save — this discloses the value' : 'Save', working: 'Saving…' })),
     ),
   },
@@ -8801,8 +8746,8 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
     ),
 
     h(Field, { label: 'Description', className: 'mb-0' },
-      h('input', {
-        className: 'input w-full', value: description, maxLength: SECRET_MAX_DESC,
+      h(UiInput, {
+        className: 'w-full', value: description, maxLength: SECRET_MAX_DESC,
         onChange: e => setDescription(e.target.value), placeholder: 'Optional',
       })),
 
@@ -8848,8 +8793,8 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
     onClose: () => !busy && onClose(),
     width: '480px',
     footer: h(React.Fragment, null,
-      h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !!secretValueProblem(value) || busy },
+      h(UiButton, { variant: 'secondary', onClick: onClose, disabled: busy }, 'Cancel'),
+      h(UiButton, { variant: 'primary', onClick: submit, disabled: !!secretValueProblem(value) || busy },
         h(BusyLabel, { busy: busy, idle: 'Store new value', working: 'Rotating…' })),
     ),
   },
@@ -8860,8 +8805,8 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
       ' picks the new value up on the next request.'),
 
     h(Field, { label: 'New value', className: 'mt-5', hint: 'Live within seconds. Revoke the old one at its provider too.' },
-      h('input', {
-        type: 'password', className: 'input w-full' + (valueProblem ? ' input-error' : ''),
+      h(UiInput, {
+        type: 'password', className: 'w-full', 'aria-invalid': valueProblem ? true : undefined,
         value, autoFocus: true, placeholder: 'Bearer abc123…', spellCheck: false,
         autoComplete: 'off', autoCorrect: 'off', autoCapitalize: 'off',
         onChange: e => setValue(e.target.value),
@@ -8974,8 +8919,9 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
 
   // armed is the only value that means "spend it"; arming resolves on its own;
   // unavailable needs something changed. A chip, not a sentence.
-  const stateChip = (st) => st && h('span', {
-    className: 'text-[10px] uppercase tracking-wider px-1.5 py-0.5 frame ' + (
+  const stateChip = (st) => st && h(UiFrame, {
+    render: h('span'),
+    className: 'text-[10px] uppercase tracking-wider px-1.5 py-0.5 ' + (
       st === 'armed' ? 'text-emerald-300 border-emerald-900/60'
         : st === 'arming' ? 'text-amber-300 border-amber-900/60'
         : 'text-red-300 border-red-900/60'),
@@ -8989,11 +8935,11 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
     title: `${secret.name} · bindings`,
     subtitle: 'A binding is what lets one sandbox spend one secret. Nothing reaches the guest.',
     onClose,
-    footer: h('button', { className: 'btn-primary', onClick: onClose }, 'Done'),
+    footer: h(UiButton, { variant: 'primary', onClick: onClose }, 'Done'),
   },
     err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
 
-    h('div', { className: 'frame bg-zinc-950/40 p-3 mb-5 grid grid-cols-2 gap-3' },
+    h(UiFrame, { className: 'bg-zinc-950/40 p-3 mb-5 grid grid-cols-2 gap-3' },
       meta('generation', String(detail?.current_gen ?? secret.current_gen ?? 1)),
       meta('last used',
         (detail?.last_used_at ?? secret.last_used_at) ? fmtDate(detail?.last_used_at ?? secret.last_used_at) : 'no lease recorded',
@@ -9011,8 +8957,8 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
       ? h('div', { className: 'text-[12px] text-zinc-500' }, 'loading…')
       : rows.length === 0
         ? h('div', { className: 'text-[12px] text-zinc-500 mb-1' }, 'No sandbox can spend this secret yet.')
-        : h('div', { className: 'space-y-2' }, rows.map(b => h('div', {
-            key: b.id, className: 'frame bg-zinc-950/40 p-3 flex items-start justify-between gap-3',
+        : h('div', { className: 'space-y-2' }, rows.map(b => h(UiFrame, {
+            key: b.id, className: 'bg-zinc-950/40 p-3 flex items-start justify-between gap-3',
           },
             h('div', { className: 'min-w-0' },
               h('div', { className: 'flex items-center gap-2' },
@@ -9028,9 +8974,9 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
                   (live[b.id]?.header || b.header) + ' · '),
                 'bound ' + fmtDate(b.created_at)),
             ),
-            canManage && h('button', {
+            canManage && h(UiFrame, { render: h('button'), interactive: true,
               onClick: () => unbind(b),
-              className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-1 frame frame-hover shrink-0',
+              className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-1 shrink-0',
             }, 'revoke'),
           ))),
     canManage && h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
@@ -9056,8 +9002,8 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
         )),
 
       h(Field, { label: 'Alias', hint: 'Names the binding. No env var of this name exists in the guest.' },
-        h('input', {
-          className: 'input w-full font-mono' + (aliasProblem ? ' input-error' : ''),
+        h(UiInput, {
+          className: 'w-full', 'aria-invalid': aliasProblem ? true : undefined,
           value: alias, placeholder: 'SEARCH_API', spellCheck: false,
           onChange: e => setAlias(e.target.value.toUpperCase().trim()),
           onKeyDown: e => { if (e.key === 'Enter') bind(); },
@@ -9065,7 +9011,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
         aliasProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, aliasProblem),
       ),
 
-      h('button', { onClick: bind, disabled: !canBind, className: 'btn-primary' }, h(BusyLabel, { busy: busy, idle: 'Bind', working: 'binding…' })),
+      h(UiButton, { onClick: bind, disabled: !canBind, variant: 'primary' }, h(BusyLabel, { busy: busy, idle: 'Bind', working: 'binding…' })),
     ),
   );
 }
@@ -9078,8 +9024,8 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
 // explicit. The light theme is scoped to the authed app; the sign-in screen
 // stays dark regardless. Its few icons are inline SVGs.
 const ThemeIcon = ({ mode }) => h(mode === 'light' ? Sun : mode === 'dark' ? Moon : Monitor, { size: 15, 'aria-hidden': true });   // system → monitor
-const ThemeToggle = ({ theme, onSet }) => h('div',
-  { className: 'inline-flex frame overflow-hidden', role: 'group', 'aria-label': 'Color theme' },
+const ThemeToggle = ({ theme, onSet }) => h(UiFrame,
+  { className: 'inline-flex overflow-hidden', role: 'group', 'aria-label': 'Color theme' },
   ['light', 'dark'].map((m) => h('button', {
     key: m,
     onClick: () => onSet(m),

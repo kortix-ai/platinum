@@ -14,7 +14,7 @@
 // pointer and the menu have both left. The toggle (logo row) or ⌘B pins it open or collapsed, remembered per browser.
 // The command menu opens and closes with no animation: it is a keyboard surface used many times a day.
 
-import * as D from '@radix-ui/react-dialog';
+import { Dialog as D } from '@base-ui/react/dialog';
 import {
   Check, CaretUpDown as ChevronsUpDown, Command, CreditCard, Gear, SignOut as LogOut, List as MenuIcon, Moon, Plus,
   MagnifyingGlass as Search, Sun, UserCircle, UserPlus,
@@ -46,8 +46,8 @@ export function SidebarIcon({ size = 16 }: { size?: number }) {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" width={size} height={size} viewBox="0 0 24 24" fill="none"
       stroke="currentColor" strokeWidth="2.25" aria-hidden="true" className="dx-rtl-flip">
-      <rect x="2.625" y="3.625" width="18.75" height="16.75" rx="4" />
-      <path d="M9.25 3.625v16.75" />
+      <rect x="2.625" y="3.625" width="18.75" height="16.75" strokeLinejoin="miter" />
+      <path d="M9.25 3.625v16.75" strokeLinecap="square" />
     </svg>
   );
 }
@@ -205,33 +205,19 @@ export function Rail({
         onKeyDown={(e) => { if (e.key === 'Escape' && peek && !menuOpen.current) { setPeek(false); (document.activeElement as HTMLElement | null)?.blur(); } }}>
         <div className="dx-rail-panel">
         <div className="dx-rail-head">
-          {collapsed && !mobileOpen ? (
-            // Collapsed (and peeking): the mark is the toggle. Hover or focus shows the sidebar glyph in its place.
-            // The button stays mounted while the rail peeks open, so keyboard focus on it is not lost.
-            <>
-              <RailTip show={iconOnly} label={<TipKeys label="Expand sidebar" keys="⌘B" />}>
-                <button type="button" className="dx-rail-logo" aria-label={toggleLabel} aria-expanded={false} onClick={onToggle}>
-                  <span className="dx-rail-logo-mark"><PtMark size={14} /></span>
-                  <span className="dx-rail-logo-toggle"><SidebarIcon /></span>
-                </button>
-              </RailTip>
-              {peek && <span className="dx-rail-brand" aria-hidden><PtWordmark size={12} /></span>}
-            </>
-          ) : (
-            <>
-              <a href="/dashboard#sandboxes" className="dx-rail-brand" aria-label="Platinum home"
-                onClick={(e) => { e.preventDefault(); onTab('sandboxes'); onMobileClose(); }}>
-                <PtMark size={14} />
-                <PtWordmark size={12} />
-              </a>
-              {!drill && (
-                <Tooltip content={<TipKeys label={toggleLabel} keys="⌘B" />} side="right">
-                  <button type="button" className="dx-rail-toggle" aria-label={toggleLabel} aria-expanded={open} onClick={onToggle}>
-                    <SidebarIcon />
-                  </button>
-                </Tooltip>
-              )}
-            </>
+          {/* Always the same row: the brand on the left, the sidebar toggle on the right. Collapsed, only the mark shows
+              (the rail expands on hover or focus, and the toggle appears with it); the link stays mounted, so focus holds. */}
+          <a href="/dashboard#sandboxes" className="dx-rail-brand" aria-label="Platinum home"
+            onClick={(e) => { e.preventDefault(); onTab('sandboxes'); onMobileClose(); }}>
+            <PtMark size={14} />
+            <span className="dx-rail-wordmark"><PtWordmark size={12} /></span>
+          </a>
+          {showing && !drill && (
+            <Tooltip content={<TipKeys label={toggleLabel} keys="⌘B" />} side="right">
+              <button type="button" className="dx-rail-toggle" aria-label={toggleLabel} aria-expanded={open} onClick={onToggle}>
+                <SidebarIcon />
+              </button>
+            </Tooltip>
           )}
         </div>
 
@@ -448,8 +434,8 @@ export function CommandMenu({ open, onOpenChange, commands }: {
   return (
     <D.Root open={open} onOpenChange={onOpenChange}>
       <D.Portal container={container}>
-        <D.Overlay className="dx-cmd-scrim" />
-        <D.Content className="dx-cmd" aria-describedby={undefined} onKeyDown={onKeyDown}>
+        <D.Backdrop className="dx-cmd-scrim" />
+        <D.Popup className="dx-cmd" aria-describedby={undefined} onKeyDown={onKeyDown}>
           <D.Title className="sr-only">Command menu</D.Title>
           <input className="dx-cmd-input" autoFocus value={q} onChange={(e) => setQ(e.target.value)}
             placeholder="Type a command or search…" aria-label="Search commands"
@@ -475,7 +461,7 @@ export function CommandMenu({ open, onOpenChange, commands }: {
             <span className="dx-cmd-foot-mark"><PtMark size={10} /></span>
             <span className="dx-cmd-keys"><kbd>↑</kbd><kbd>↓</kbd> to move <kbd>↵</kbd> to open <kbd>esc</kbd> to close</span>
           </div>
-        </D.Content>
+        </D.Popup>
       </D.Portal>
     </D.Root>
   );

@@ -22,6 +22,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { Check, Circle, CreditCard, Cpu, Cube, Envelope, HardDrive, Lock, Memory, Stack, Wallet } from '@phosphor-icons/react';
+import { Frame } from '@/components/ui/data';
 import type { OrgApi } from './OrganizationTab';
 
 // ── server shapes (mirror TierStatus in apps/api/src/tierUpgrade.ts) ───────
@@ -168,11 +169,11 @@ type Stat = { icon: React.ReactNode; value: string; unit: string };
 // reads as a spec strip rather than a row of buttons.
 function StatChip({ icon, value, unit }: Stat) {
   return (
-    <span className="frame inline-flex items-center gap-1.5 px-2 py-1">
+    <Frame render={<span />} className="inline-flex items-center gap-1.5 px-2 py-1">
       <span className="text-zinc-600">{icon}</span>
       <span className="text-[12px] text-zinc-200 tabular-nums">{value}</span>
       <span className="text-[11px] text-zinc-500">{unit}</span>
-    </span>
+    </Frame>
   );
 }
 
@@ -189,7 +190,7 @@ function StatRow({ label, stats }: { label: string; stats: Stat[] }) {
 }
 
 function PlanFrame({ children }: { children: React.ReactNode }) {
-  return <div className="frame p-4 mb-4 bg-zinc-950/40">{children}</div>;
+  return <Frame className="p-4 mb-4 bg-zinc-950/40">{children}</Frame>;
 }
 
 function PlanLabel() {
@@ -228,7 +229,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
   );
 
   if (!status) return (
-    <div className="frame p-4 mb-4 bg-zinc-950/40 fade-in">
+    <Frame className="p-4 mb-4 bg-zinc-950/40 fade-in">
       <span className="skeleton skel-line block" style={{ width: '40px', marginBottom: '0.6rem' }} />
       <span className="skeleton skel-value block" style={{ width: '90px', marginBottom: '0.9rem' }} />
       <div className="space-y-1.5">
@@ -241,7 +242,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
           </div>
         ))}
       </div>
-    </div>
+    </Frame>
   );
 
   const { enabled, managed, currentTier, limits, ladder, next, signals } = status;
@@ -310,7 +311,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
           {rungs.length > 0 && (
             <div className="mt-4 pt-4 border-t border-zinc-900">
               <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">tiers</div>
-              <div className="frame overflow-x-auto">
+              <Frame className="overflow-x-auto">
                 <table className="w-full border-collapse text-left">
                   <thead>
                     <tr className="border-b border-zinc-900 text-[10px] uppercase tracking-wider text-zinc-600">
@@ -358,7 +359,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
                     })}
                   </tbody>
                 </table>
-              </div>
+              </Frame>
             </div>
           )}
 

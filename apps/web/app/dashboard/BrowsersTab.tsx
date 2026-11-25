@@ -22,6 +22,9 @@ import {
 import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
+import { Button } from '@/components/ui/button';
+import { Frame } from '@/components/ui/data';
+import { Input, NativeSelect } from '@/components/ui/field';
 import { addKnown, agentOf, ago, applyEvent, hostOf, seedEntries, tabName, urlLabel } from './browser-tabs';
 
 const h = React.createElement as any;
@@ -351,7 +354,7 @@ function LiveScreen({ live, browser, onOpen }) {
         running && live.state !== 'closed' && h('span', { className: 'brw-dot wait' }),
         !running && browser.status === 'paused' && h(Svg, { n: 'pause', s: 13 }),
         h('span', null, msg),
-        running && live.state === 'closed' && h('button', { className: 'btn-ghost text-[11px]', onClick: (e) => { e.stopPropagation(); live.restart(); } }, 'Reconnect'))));
+        running && live.state === 'closed' && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.restart(); } }, 'Reconnect'))));
 }
 
 const KIND_ICON = { open: 'plus', close: 'x', nav: 'arrow', title: 'globe' };
@@ -462,7 +465,7 @@ function LiveWindow({ live, browser, onClose }) {
           }),
           h('div', { className: 'flex-1' }),
           compact && h('div', { className: 'relative', style: { marginBottom: 6 } },
-            h('button', { className: 'btn-ghost text-[11px]', onClick: () => setMenu(!menu) }, `${live.tabs.length} tabs `, h(Svg, { n: 'chev', s: 12 })),
+            h(Button, { variant: 'ghost', size: 'sm', onClick: () => setMenu(!menu) }, `${live.tabs.length} tabs `, h(Svg, { n: 'chev', s: 12 })),
             menu && h('div', { className: 'brw-menu' }, live.tabs.map((t) => h('button', { key: t.id, className: t.id === live.watched ? 'on' : '',
               onClick: () => { live.show(t.id); setMenu(false); } },
               h(Fav, { url: t.url }), h('span', { className: 'brw-trunc flex-1 text-left' }, tabName(t)),
@@ -517,12 +520,12 @@ function Connect({ api, ui, browser, onRotated }) {
     if (await mint({ rotate: true }, 'URL rotated and copied', 'old URLs stopped working')) onRotated?.();
   };
   return h('div', { className: 'flex items-center gap-1.5' },
-    h('input', { readOnly: true, spellCheck: false, autoComplete: 'off', className: 'input font-mono flex-1 text-[12px]', style: { minWidth: 0 },
+    h(Input, { readOnly: true, spellCheck: false, autoComplete: 'off', className: 'flex-1', style: { minWidth: 0 },
       value: shown ? (shown.full || shown.masked) : '', placeholder: 'wss://… · a fresh URL is minted on copy',
       onFocus: (e) => e.target.select() }),
-    h('button', { className: 'btn-primary', disabled: busy || browser.status === 'failed', onClick: () => mint({}, 'CDP URL copied', 'expires in 1 h') },
+    h(Button, { variant: 'primary', disabled: busy || browser.status === 'failed', onClick: () => mint({}, 'CDP URL copied', 'expires in 1 h') },
       h(Svg, { n: 'copy', s: 13 }), busy ? 'Working…' : 'Copy'),
-    browser.status === 'running' && h('button', { className: 'icon-btn', title: 'Rotate: every older URL stops working', 'aria-label': 'rotate URL', disabled: busy, onClick: rotate },
+    browser.status === 'running' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Rotate: every older URL stops working', 'aria-label': 'rotate URL', disabled: busy, onClick: rotate },
       h(Svg, { n: 'rotate', s: 15 })));
 }
 
@@ -568,10 +571,10 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
     h('span', null, b ? label(b) : 'Browser'),
     b && h('span', { className: 'badge ' + badgeClass(b.status) }, status));
   const actions = b && h(React.Fragment, null,
-    b.status === 'running' && h('button', { className: 'icon-btn', title: 'Save to profile', 'aria-label': 'save to profile', disabled: !!busy, onClick: () => setSaving(true) }, h(Svg, { n: 'save', s: 15 })),
-    b.status === 'running' && h('button', { className: 'icon-btn', title: 'Pause', 'aria-label': 'pause', disabled: !!busy, onClick: () => act(b, 'pause') }, h(Svg, { n: 'pause', s: 15 })),
-    b.status === 'paused' && h('button', { className: 'icon-btn', title: 'Resume', 'aria-label': 'resume', disabled: !!busy, onClick: () => act(b, 'resume') }, h(Svg, { n: 'play', s: 15 })),
-    h('button', { className: 'icon-btn danger', title: 'Delete', 'aria-label': 'delete', disabled: !!busy, onClick: async () => { if (await act(b, 'delete')) onClose(); } }, h(Svg, { n: 'trash', s: 15 })));
+    b.status === 'running' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Save to profile', 'aria-label': 'save to profile', disabled: !!busy, onClick: () => setSaving(true) }, h(Svg, { n: 'save', s: 15 })),
+    b.status === 'running' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Pause', 'aria-label': 'pause', disabled: !!busy, onClick: () => act(b, 'pause') }, h(Svg, { n: 'pause', s: 15 })),
+    b.status === 'paused' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Resume', 'aria-label': 'resume', disabled: !!busy, onClick: () => act(b, 'resume') }, h(Svg, { n: 'play', s: 15 })),
+    h(Button, { variant: 'danger-ghost', size: 'sm', icon: true, title: 'Delete', 'aria-label': 'delete', disabled: !!busy, onClick: async () => { if (await act(b, 'delete')) onClose(); } }, h(Svg, { n: 'trash', s: 15 })));
 
   const section = (name, extra, body) => h('div', { className: 'mt-7' },
     h('div', { className: 'flex items-baseline mb-2' }, h('div', { className: 'label flex-1', style: { marginBottom: 0 } }, name), extra),
@@ -582,7 +585,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
     !b && !err && h('div', { className: 'text-[13px] text-zinc-500' }, 'loading…'),
     b && h(React.Fragment, null,
       b.status !== 'failed' && h(LiveScreen, { live, browser: b, onOpen: () => setBig(true) }),
-      b.status === 'failed' && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, b.last_error || 'the browser failed to start'),
+      b.status === 'failed' && h(Frame, { className: 'border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, b.last_error || 'the browser failed to start'),
       h('div', { className: 'brw-meta' },
         b.region && h('span', null, h(Svg, { n: 'globe' }), b.region),
         sbx?.cpu != null && h('span', null, h(Svg, { n: 'cpu' }), sbx.cpu + ' vCPU'),
@@ -638,16 +641,16 @@ function SaveProfileModal({ api, ui, browser, onClose }) {
     title: 'Save to profile',
     onClose: busy ? () => {} : onClose,
     footer: h(React.Fragment, null,
-      h('button', { className: 'btn-ghost', disabled: busy, onClick: onClose }, 'Cancel'),
-      h('button', { className: 'btn-primary', disabled: busy, onClick: save }, h(BusyLabel, { busy, idle: 'Save', working: 'Saving…' })),
+      h(Button, { variant: 'ghost', disabled: busy, onClick: onClose }, 'Cancel'),
+      h(Button, { variant: 'primary', disabled: busy, onClick: save }, h(BusyLabel, { busy, idle: 'Save', working: 'Saving…' })),
     ),
   },
     h(Field, { label: 'Profile' },
-      h('select', { className: 'input w-full', value: target, disabled: busy, onChange: (e) => setTarget(e.target.value) },
+      h(NativeSelect, { className: 'w-full', value: target, disabled: busy, onChange: (e) => setTarget(e.target.value) },
         h('option', { value: '' }, 'New profile'),
         profiles.map((p) => h('option', { key: p.id, value: p.id }, p.name)))),
     isNew && h(Field, { label: 'Name' },
-      h('input', { className: 'input w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
+      h(Input, { className: 'w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
         placeholder: 'work', onChange: (e) => setName(e.target.value),
         onKeyDown: (e) => { if (e.key === 'Enter' && !busy) save(); } })),
     h('div', { className: 'text-[12px] text-zinc-500' }, 'Saves cookies and localStorage, replacing what the profile held. A profile signs in without a password: keep it private.'),
@@ -679,16 +682,16 @@ function NewBrowserModal({ api, ui, onClose, onCreated }) {
     title: 'New browser',
     onClose: busy ? () => {} : onClose,
     footer: h(React.Fragment, null,
-      h('button', { className: 'btn-ghost', disabled: busy, onClick: onClose }, 'Cancel'),
-      h('button', { className: 'btn-primary', disabled: busy, onClick: create }, h(BusyLabel, { busy, idle: 'Create', working: 'Starting…' })),
+      h(Button, { variant: 'ghost', disabled: busy, onClick: onClose }, 'Cancel'),
+      h(Button, { variant: 'primary', disabled: busy, onClick: create }, h(BusyLabel, { busy, idle: 'Create', working: 'Starting…' })),
     ),
   },
     h(Field, { label: 'Name (optional)' },
-      h('input', { className: 'input w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
+      h(Input, { className: 'w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
         placeholder: 'checkout-bot', onChange: (e) => setName(e.target.value),
         onKeyDown: (e) => { if (e.key === 'Enter' && !busy) create(); } })),
     profiles.length > 0 && h(Field, { label: 'Start from profile' },
-      h('select', { className: 'input w-full', value: profile, disabled: busy, onChange: (e) => setProfile(e.target.value) },
+      h(NativeSelect, { className: 'w-full', value: profile, disabled: busy, onChange: (e) => setProfile(e.target.value) },
         h('option', { value: '' }, 'None'),
         profiles.map((p) => h('option', { key: p.id, value: p.id }, p.name)))),
     // Always shown: a hint that mounted only while busy snapped the modal open and shut.
@@ -754,19 +757,19 @@ export function BrowsersTab({ api, me, ui }) {
       // An empty list's own empty state carries the one "New browser"; while
       // loading the header keeps its place hidden so nothing flashes or shifts.
       // A failed load keeps it, so there is always a way to create.
-      h('button', { className: 'btn-primary whitespace-nowrap' + (rows.length === 0 && !err ? ' invisible' : ''),
+      h(Button, { variant: 'primary', className: 'whitespace-nowrap' + (rows.length === 0 && !err ? ' invisible' : ''),
         'aria-hidden': rows.length === 0 && !err ? true : undefined, tabIndex: rows.length === 0 && !err ? -1 : undefined,
         onClick: () => setShowNew(true) }, 'New browser'),
     ),
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+    err && h(Frame, { className: 'border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
     !loading && rows.length === 0 && !err
       ? h(EmptyState, {
           art: EaArt.browser(), title: 'No browsers yet',
           hint: 'A browser is a headless Chromium you drive over CDP, with a profile that persists across pauses.',
-          action: h('button', { className: 'btn-primary', onClick: () => setShowNew(true) }, 'New browser'),
+          action: h(Button, { variant: 'primary', onClick: () => setShowNew(true) }, 'New browser'),
         })
-      : h('div', { className: 'frame overflow-x-auto' },
+      : h(Frame, { className: 'overflow-x-auto' },
           h('table', { className: 'w-full data-table' },
             h('thead', { className: 'bg-zinc-950 text-zinc-500' },
               h('tr', null,

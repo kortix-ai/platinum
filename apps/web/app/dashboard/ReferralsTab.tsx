@@ -8,6 +8,9 @@
 // The program: apps/api/src/referrals.ts; the doc: docs/referrals.md.
 import React, { useCallback, useEffect, useState } from 'react';
 import { REF_COOKIE_MAX_AGE_S } from '@/lib/referral';
+import { Button } from '@/components/ui/button';
+import { Frame } from '@/components/ui/data';
+import { Input, NativeSelect } from '@/components/ui/field';
 const h = React.createElement as any;
 
 export type ReferralStatus = 'signed_up' | 'paying' | 'capped' | 'window_ended';
@@ -109,10 +112,10 @@ const DEFAULT_UI = {
       : h('div', { className: 'text-2xl mt-1 tabular-nums truncate ' + (tone || 'text-zinc-100') }, value),
     hint && h('div', { className: 'text-[11px] text-zinc-600 mt-1 truncate' }, hint)),
   Badge: ({ children }: any) => h('span', { className: 'inline-flex items-center px-1.5 py-0.5 text-[10px] tracking-wide border' }, children),
-  CopyButton: ({ value, label = 'copy' }: any) => h('button', { type: 'button', className: 'btn-ghost text-[11px]', 'data-copy': value }, label),
+  CopyButton: ({ value, label = 'copy' }: any) => h(Button, { variant: 'ghost', size: 'sm', 'data-copy': value }, label),
   EmptyState: ({ title, hint }: any) => h('div', { className: 'ea flex flex-col items-center' }, h('div', { className: 'text-[14px] text-zinc-400 mt-3' }, title), hint && h('div', { className: 'text-[12px] text-zinc-600 mt-1' }, hint)),
   EaArt: {} as Record<string, () => any>,
-  InlineError: ({ msg }: any) => (msg ? h('div', { role: 'alert', className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, msg) : null),
+  InlineError: ({ msg }: any) => (msg ? h(Frame, { role: 'alert', className: 'border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, msg) : null),
 };
 
 interface Props {
@@ -134,7 +137,7 @@ export function ReferralsTab({ api, me, toast, ui: given, initialData = null, in
       h('h2', { className: 'text-[15px] leading-6 font-medium text-zinc-100' }, title),
       desc && h('p', { className: 'text-[13px] leading-5 text-zinc-500 mt-0.5' }, desc)),
     children);
-  const emptyBox = (node: any) => h('div', { className: 'frame py-10' }, node);
+  const emptyBox = (node: any) => h(Frame, { className: 'py-10' }, node);
   const [data, setData] = useState<ReferralData | null>(initialData);
   const [err, setErr] = useState(initialError);
   const [busy, setBusy] = useState(false);
@@ -202,7 +205,7 @@ export function ReferralsTab({ api, me, toast, ui: given, initialData = null, in
     // ── stats: the funnel, then the money ──
     h('section', { 'aria-labelledby': 'ref-stats' },
       h('h2', { id: 'ref-stats', className: 'sr-only' }, 'Your numbers'),
-      h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-px bg-zinc-900 frame' },
+      h(Frame, { className: 'grid grid-cols-2 sm:grid-cols-4 gap-px bg-zinc-900' },
         (stats ?? STAT_LABELS.map((label) => ({ label, value: null }) as any)).map((t: any) =>
           h(Stat, { key: t.label, label: t.label, value: t.value, hint: t.hint, tone: t.accent ? 'text-brand-400' : undefined })))),
 
@@ -255,13 +258,13 @@ export function ReferralsTab({ api, me, toast, ui: given, initialData = null, in
           ? h('label', { className: 'block' },
             h('span', { className: 'ui-label block mb-1.5' }, 'Organization to credit'),
             orgs.length
-              ? h('select', { className: 'input w-full sm:w-80', value: form.orgId, onChange: (e: any) => setForm((f) => ({ ...f, orgId: e.target.value })) },
+              ? h(NativeSelect, { className: 'w-full sm:w-80', value: form.orgId, onChange: (e: any) => setForm((f) => ({ ...f, orgId: e.target.value })) },
                 orgs.map((o) => h('option', { key: o.id, value: o.id }, o.name + (o.personal ? ' (personal)' : ''))))
               : h('div', { className: 'text-[12px] text-zinc-500' }, 'You have no organization to credit.'))
           : h('label', { className: 'block' },
             h('span', { className: 'ui-label block mb-1.5' }, form.method === 'paypal' ? 'PayPal email' : 'Email for the bank transfer'),
-            h('input', {
-              type: 'email', autoComplete: 'email', className: 'input w-full sm:w-80', value: form.email, required: true,
+            h(Input, {
+              type: 'email', autoComplete: 'email', className: 'w-full sm:w-80', value: form.email, required: true,
               placeholder: 'you@example.com',
               onChange: (e: any) => { const v = e.target.value; setForm((f) => ({ ...f, email: v })); setFormErr(''); },
             })),
@@ -278,7 +281,7 @@ export function ReferralsTab({ api, me, toast, ui: given, initialData = null, in
       !d ? h('span', { className: 'skeleton', style: { display: 'block', height: '3rem' } })
         : d.payouts.length === 0
           ? emptyBox(h(EmptyState, { art: EaArt.receipt?.(), title: 'No payouts yet', hint: 'Your payout requests and their status show up here.' }))
-          : h('div', { className: 'frame overflow-x-auto -mx-px', role: 'region', 'aria-label': 'Your payout requests', tabIndex: 0 },
+          : h(Frame, { className: 'overflow-x-auto -mx-px', role: 'region', 'aria-label': 'Your payout requests', tabIndex: 0 },
             h('table', { className: 'data-table w-full text-[12px]' },
               h('caption', { className: 'sr-only' }, 'Your payout requests'),
               h('thead', null, h('tr', null,

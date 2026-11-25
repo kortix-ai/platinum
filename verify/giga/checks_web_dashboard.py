@@ -2,7 +2,7 @@
 
 The dashboard redesign moved every page onto shared components: the Alert (default, success, warning and
 destructive banners), NumberField (− / + steppers in place of the browser's spin buttons), and CodeTabs (the code
-block with language tabs and Copy). They live in components/ui/ui.css, which /dashboard links. This check reads
+block with language tabs and Copy). They are styled in components/base (Tailwind, in the app stylesheet) and components/ui/ui.css, which /dashboard links. This check reads
 the served /dashboard the way a browser does: it answers 200 and its stylesheets carry each component's rules.
 Before the redesign none of the three existed, so a rollback, or a build that drops ui.css from the dashboard,
 fails it.
@@ -21,7 +21,8 @@ from core import Fail, Skip, check
 
 # Each shared component and a rule only it has. Matched with optional whitespace, so minified CSS passes too.
 COMPONENTS = (
-    ("Alert", re.compile(r"\.ui-alert\[data-variant=['\"]?destructive['\"]?\]")),
+    # The Alert's destructive tone (components/base/alert.tsx compiles to a `--alert: var(--ui-danger)` rule).
+    ("Alert", re.compile(r"--alert:\s*var\(--ui-danger\)")),
     ("NumberField", re.compile(r"\.ui-number-step\b")),
     ("CodeTabs", re.compile(r"\.ui-codetabs-tab\b")),
 )
@@ -77,5 +78,5 @@ def _assert_dashboard(ctx, origin: str):
         raise Fail(f"/dashboard stylesheets that do not load: {bad[:4]}")
     missing = missing_components("\n".join(css))
     if missing:
-        raise Fail(f"/dashboard ships no styles for {', '.join(missing)} (components/ui/ui.css): "
+        raise Fail(f"/dashboard ships no styles for {', '.join(missing)} (components/base, components/ui/ui.css): "
                    f"the shared components are missing from the build")

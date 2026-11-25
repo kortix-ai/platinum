@@ -9,6 +9,8 @@
 // to type a version.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { InlineError } from '@/components/inline-error';
+import { Button } from '@/components/ui/button';
+import { Frame } from '@/components/ui/data';
 const h = React.createElement as any;
 
 /** Newest first; the active version wins a tie so it is never buried. */
@@ -170,9 +172,9 @@ export function WorkersTab({ api, ui }: { api: any; ui: any }) {
       h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
     ),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+    err && h(Frame, { className: 'border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
-    h('div', { className: 'frame overflow-x-auto' },
+    h(Frame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
@@ -280,7 +282,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
   const section = (title: string | null, body: any) => h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
     title ? h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5' }, title) : null, body);
   const skelLine = (w: number) => h('span', { className: 'skeleton skel-line', style: { width: w + 'px' } });
-  const table = (head: any[], body: any) => h('div', { className: 'frame overflow-x-auto' },
+  const table = (head: any[], body: any) => h(Frame, { className: 'overflow-x-auto' },
     h('table', { className: 'w-full data-table' },
       h('thead', { className: 'bg-zinc-950 text-zinc-500' }, h('tr', null, ...head)),
       h('tbody', { className: 'divide-y divide-zinc-900' }, body)));
@@ -313,7 +315,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
               h('td', { className: 'text-zinc-400 text-[13px] whitespace-nowrap' }, v.uploaded_at ? (fmtDate ? fmtDate(v.uploaded_at) : v.uploaded_at) : h('span', { className: 'text-zinc-600' }, '—')),
               h('td', { className: 'text-right whitespace-nowrap' }, v.active
                 ? h('span', { className: 'badge ' + stateColour('running') }, 'active')
-                : h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: () => activate(v.version) },
+                : h(Button, { variant: 'secondary', disabled: !!busy, onClick: () => activate(v.version) },
                     busy === `activate:${v.version}` ? 'activating…' : 'activate')))))),
 
     section('cells', table(
@@ -337,8 +339,8 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
                 h('td', { className: 'text-right whitespace-nowrap' },
                   // A labelled button, not an icon: the log read is the one thing an
                   // operator opens a cell for (a cell has no terminal), so it is named.
-                  h('button', {
-                    type: 'button', className: 'btn-secondary text-[12px] mr-1', 'aria-pressed': logsFor === c.id,
+                  h(Button, {
+                    variant: 'secondary', className: 'mr-1', 'aria-pressed': logsFor === c.id,
                     title: 'read this cell\'s celld and boot logs below', onClick: () => setLogsFor(logsFor === c.id ? null : c.id),
                   }, logsFor === c.id ? 'logs ▾' : 'logs'),
                   isRunning
@@ -444,28 +446,28 @@ export function CellLogs({ api, cell, ui, busy, onStart, onClose }: any) {
 
     stopped
       // Not an error: the files are append-only, so the history is there once it runs again.
-      ? h('div', { className: 'frame bg-black px-4 py-6 text-center' },
+      ? h(Frame, { className: 'bg-black px-4 py-6 text-center' },
           h('div', { className: 'text-zinc-300 text-[13px]' }, describeLogsError(409, fail?.body)),
           h('div', { className: 'text-zinc-600 text-[11px] mt-1' }, 'the log files are append-only — what was written is still there once it runs'),
           canStartFrom(fail?.body?.state)
-            ? h('button', {
-                className: 'btn-primary text-[12px] mt-3', disabled: !!busy,
+            ? h(Button, {
+                variant: 'primary', className: 'mt-3', disabled: !!busy,
                 onClick: async () => { await onStart?.(); load(); },
               }, busy === `start:${cell.id}` ? 'starting…' : 'start cell')
             : null)
       : h(React.Fragment, null,
-          fail ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-2' }, describeLogsError(fail.status, fail.body)) : null,
+          fail ? h(Frame, { className: 'border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-2' }, describeLogsError(fail.status, fail.body)) : null,
           res === null
-            ? (fail ? null : h('div', { className: 'frame bg-black px-3 py-3 space-y-3' }, skelLine(320, 0), skelLine(260, 1), skelLine(410, 2), skelLine(180, 3)))
+            ? (fail ? null : h(Frame, { className: 'bg-black px-3 py-3 space-y-3' }, skelLine(320, 0), skelLine(260, 1), skelLine(410, 2), skelLine(180, 3)))
             : h(React.Fragment, null,
                 h('div', { className: 'flex items-center justify-between gap-3 text-[11px] text-zinc-500 font-mono mb-1' },
                   h('span', { className: 'truncate' }, logsTitle(res)),
                   res.truncated
                     ? h('span', { className: 'text-zinc-600 shrink-0' }, tail < LOG_TAIL_MAX ? 'older lines cut — raise the tail to see more' : `older lines cut — ${LOG_TAIL_MAX} is the most one read returns`)
                     : null),
-                h('pre', {
-                  ref: preRef, onScroll,
-                  className: 'frame bg-black font-mono text-[12px] leading-5 text-zinc-200 px-3 py-2 overflow-auto whitespace-pre',
+                h(Frame, {
+                  render: h('pre', { ref: preRef }), onScroll,
+                  className: 'bg-black font-mono text-[12px] leading-5 text-zinc-200 px-3 py-2 overflow-auto whitespace-pre',
                   style: { maxHeight: 380, minHeight: 120 },
                 },
                   res.exists === false

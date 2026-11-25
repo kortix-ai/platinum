@@ -9,7 +9,7 @@ PAGE = ('<link rel="stylesheet" href="/_next/static/chunks/a.css" data-precedenc
         '<link rel="stylesheet" href="/_next/static/chunks/b.css" data-precedence="next"/>'
         '<link rel="stylesheet" href="/_next/static/chunks/a.css"/>')
 # Minified, the way next build writes components/ui/ui.css.
-REDESIGN_CSS = ".ui-alert[data-variant=destructive]{color:red}.ui-number-step{width:32px}.ui-codetabs-tab{height:40px}"
+REDESIGN_CSS = ".\\[--alert\\:var\\(--ui-danger\\)\\]{--alert:var(--ui-danger)}.ui-number-step{width:32px}.ui-codetabs-tab{height:40px}"
 OLD_CSS = ".frame{border:1px solid}.btn-primary{color:#fff}"
 
 
@@ -36,11 +36,12 @@ class DashboardComponents(unittest.TestCase):
         self.assertEqual(d.stylesheets(PAGE), ["/_next/static/chunks/a.css", "/_next/static/chunks/b.css"])
 
     def test_redesign_passes_across_split_stylesheets(self):
-        m = run({"a.css": REDESIGN_CSS[:40], "b.css": REDESIGN_CSS[40:]})
+        cut = REDESIGN_CSS.index(".ui-number-step")
+        m = run({"a.css": REDESIGN_CSS[:cut], "b.css": REDESIGN_CSS[cut:]})
         self.assertEqual(m["dashboard_stylesheets"], 2)
 
-    def test_quoted_variant_matches_too(self):
-        self.assertEqual(d.missing_components(REDESIGN_CSS.replace("=destructive", "='destructive'")), [])
+    def test_unminified_alert_rule_matches_too(self):
+        self.assertEqual(d.missing_components(REDESIGN_CSS.replace("--alert:var", "--alert: var")), [])
 
     def test_pre_redesign_dashboard_fails_naming_each_component(self):
         with self.assertRaises(Fail) as e:

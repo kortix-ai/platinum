@@ -8,6 +8,7 @@
 // Actions go in the last column, right-aligned: icon buttons (IconBtn) or a "⋯" row menu, the same 28px controls
 // the secrets table uses.
 import type { ReactNode } from 'react';
+import { Frame } from '@/components/ui/data';
 
 export function DataTable({ head, children, className = '' }: {
   /** The <th> cells of the header row. */
@@ -18,13 +19,13 @@ export function DataTable({ head, children, className = '' }: {
   className?: string;
 }) {
   return (
-    <div className={('frame overflow-x-auto ' + className).trim()}>
+    <Frame className={('overflow-x-auto ' + className).trim()}>
       <table className="w-full data-table">
         <thead className="bg-zinc-950 text-zinc-500">
           <tr>{head}</tr>
         </thead>
         <tbody className="divide-y divide-zinc-900">{children}</tbody>
       </table>
-    </div>
+    </Frame>
   );
 }
