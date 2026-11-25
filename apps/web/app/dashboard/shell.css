@@ -264,6 +264,10 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
   gap: 2px;
 }
 .dx-rail-foot { flex: none; padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 2px; }
+/* The organization switcher: one row under the header, above the pages it scopes, with a hairline below. */
+.dx-rail-org { flex: none; padding: 8px 10px; border-bottom: 1px solid var(--dx-line); display: flex; flex-direction: column; }
+/* The person's picture sits in the same 18px icon slot as the tiles (it overhangs it by 1px a side). */
+.dx-rail-user .dx-rail-avatar { width: 20px; height: 20px; margin: -1px; flex: none; }
 
 /* A row is a 36px box: in the collapsed rail it is the square behind the icon, open it spans the row. */
 .dx-rail-item {

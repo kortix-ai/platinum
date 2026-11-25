@@ -222,6 +222,51 @@ export function Rail({
           )}
         </div>
 
+        {/* The organization switcher: which organization every page below acts on, and its own settings. */}
+        <div className="dx-rail-org">
+          <Menu onOpenChange={onMenuOpenChange}>
+            <MenuTrigger asChild>
+              <button type="button" className="dx-rail-item dx-rail-team"
+                aria-label={`${activeOrg?.name ?? 'No organization'}: switch organization`}>
+                <span className="dx-rail-icon" aria-hidden><span className="dx-team-tile">{initialsOf(activeOrg?.name)}</span></span>
+                <span className="dx-rail-label">{activeOrg?.name ?? 'No organization'}</span>
+                <ChevronsUpDown className="dx-rail-chev" size={14} strokeWidth={1.75} aria-hidden />
+              </button>
+            </MenuTrigger>
+            {/* Open or peeking: the menu drops from the row. Icon-only: it opens beside the tile. */}
+            <MenuContent side={showing ? 'bottom' : 'right'} align="start" sideOffset={showing ? 6 : 10}
+              className="dx-menu dx-ws-menu">
+              <MenuLabel className="dx-ws-email">Organizations</MenuLabel>
+              {orgs.map(o => {
+                const current = o.id === activeOrgId;
+                return (
+                  <MenuItem key={o.id} className="dx-org-item" aria-current={current ? 'true' : undefined}
+                    icon={<span className="dx-team-tile dx-team-tile-sm" aria-hidden>{initialsOf(o.name)}</span>}
+                    onSelect={() => { if (!current) onSwitchOrg(o.id); }}>
+                    <span className="dx-menu-org-name">{o.name}</span>
+                    {o.personal && <span className="dx-menu-meta">Personal</span>}
+                    {/* A check marks the current one only when there is a choice to make. */}
+                    {manyOrgs && <Check className="dx-org-check" data-on={current ? '' : undefined} size={14} strokeWidth={2} aria-hidden />}
+                  </MenuItem>
+                );
+              })}
+              {/* At the cap the item stays and says why: a control that vanishes reads as a missing feature. */}
+              <MenuItem disabled={orgCapReached} className="dx-ws-create" icon={<Plus size={15} strokeWidth={1.75} />}
+                onSelect={() => { if (!orgCapReached) setCreating(true); }}>
+                New organization
+                {orgCapReached && orgCap != null && <span className="dx-menu-meta"> {orgOwned}/{orgCap}</span>}
+              </MenuItem>
+              {orgCapReached && orgCap != null && (
+                <div className="dx-menu-note">Limit of {orgCap} reached. Delete one to create another.</div>
+              )}
+              <MenuSeparator />
+              <MenuItem icon={<Gear size={15} strokeWidth={1.5} />} onSelect={() => onTab('organization')}>Settings</MenuItem>
+              <MenuItem icon={<UserPlus size={15} strokeWidth={1.5} />} onSelect={() => onTab('organization')}>Invite members</MenuItem>
+              <MenuItem icon={<CreditCard size={15} strokeWidth={1.5} />} onSelect={() => onTab('billing')}>Billing</MenuItem>
+            </MenuContent>
+          </Menu>
+        </div>
+
         <nav className="dx-rail-nav">
           {drill ?? items.map(it => (
             <RailTip key={it.key} show={iconOnly} label={it.label}>
@@ -258,19 +303,19 @@ export function Rail({
             );
           })}
 
+          {/* The signed-in person: their picture and name; the menu holds their own settings. */}
           <Menu onOpenChange={onMenuOpenChange}>
             <MenuTrigger asChild>
-              <button type="button" className="dx-rail-item dx-rail-team"
-                aria-label={`${activeOrg?.name ?? 'No organization'}: organization and account menu`}>
-                <span className="dx-rail-icon" aria-hidden><span className="dx-team-tile">{initialsOf(activeOrg?.name)}</span></span>
-                <span className="dx-rail-label">{activeOrg?.name ?? 'No organization'}</span>
+              <button type="button" className="dx-rail-item dx-rail-team dx-rail-user"
+                aria-label={`${user?.name || user?.email || 'Account'}: account menu`}>
+                <span className="dx-rail-icon" aria-hidden><Avatar user={user} size={20} className="dx-rail-avatar" /></span>
+                <span className="dx-rail-label">{user?.name || user?.email || 'Account'}</span>
                 <ChevronsUpDown className="dx-rail-chev" size={14} strokeWidth={1.75} aria-hidden />
               </button>
             </MenuTrigger>
-            {/* Open or peeking: the menu rises from the row. Icon-only: it opens beside the tile. */}
+            {/* Open or peeking: the menu rises from the row. Icon-only: it opens beside the picture. */}
             <MenuContent side={showing ? 'top' : 'right'} align={showing ? 'start' : 'end'} sideOffset={showing ? 6 : 10}
               className="dx-menu dx-ws-menu">
-              {/* Who is signed in: their picture, name and email. The organization is on the trigger and in the list below. */}
               <div className="dx-ws-head">
                 <Avatar user={user} size={32} className="shrink-0" />
                 <span className="dx-ws-head-text">
@@ -279,38 +324,6 @@ export function Rail({
                 </span>
               </div>
               <MenuSeparator />
-              <MenuItem icon={<Gear size={15} strokeWidth={1.5} />} onSelect={() => onTab('organization')}>Settings</MenuItem>
-              <MenuItem icon={<UserPlus size={15} strokeWidth={1.5} />} onSelect={() => onTab('organization')}>Invite members</MenuItem>
-              <MenuItem icon={<CreditCard size={15} strokeWidth={1.5} />} onSelect={() => onTab('billing')}>Billing</MenuItem>
-              <MenuSeparator />
-
-              {/* The person's organizations, under the account they belong to. */}
-              <MenuLabel className="dx-ws-email">Organizations</MenuLabel>
-              {orgs.map(o => {
-                const current = o.id === activeOrgId;
-                return (
-                  <MenuItem key={o.id} className="dx-org-item" aria-current={current ? 'true' : undefined}
-                    icon={<span className="dx-team-tile dx-team-tile-sm" aria-hidden>{initialsOf(o.name)}</span>}
-                    onSelect={() => { if (!current) onSwitchOrg(o.id); }}>
-                    <span className="dx-menu-org-name">{o.name}</span>
-                    {o.personal && <span className="dx-menu-meta">Personal</span>}
-                    {/* A check marks the current one only when there is a choice to make. */}
-                    {manyOrgs && <Check className="dx-org-check" data-on={current ? '' : undefined} size={14} strokeWidth={2} aria-hidden />}
-                  </MenuItem>
-                );
-              })}
-              {/* At the cap the item stays and says why: a control that vanishes reads as a missing feature. */}
-              <MenuItem disabled={orgCapReached} className="dx-ws-create" icon={<Plus size={15} strokeWidth={1.75} />}
-                onSelect={() => { if (!orgCapReached) setCreating(true); }}>
-                New organization
-                {orgCapReached && orgCap != null && <span className="dx-menu-meta"> {orgOwned}/{orgCap}</span>}
-              </MenuItem>
-              {orgCapReached && orgCap != null && (
-                <div className="dx-menu-note">Limit of {orgCap} reached. Delete one to create another.</div>
-              )}
-              <MenuSeparator />
-
-              {/* The person's own settings. */}
               <MenuItem icon={<UserCircle size={15} strokeWidth={1.5} />} onSelect={() => onTab('account')}>Account</MenuItem>
               <MenuSub>
                 <MenuSubTrigger icon={theme === 'dark' ? <Moon size={15} strokeWidth={1.5} /> : <Sun size={15} strokeWidth={1.5} />}>
