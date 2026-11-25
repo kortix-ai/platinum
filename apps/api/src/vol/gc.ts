@@ -46,6 +46,7 @@ import { directoryPass } from './directory';
 import { PRECONVERT_KEEP_DAYS } from './convert';
 import { fencedDrops } from './fencedDrops';
 import { sharedfsReach } from './sharedfsReach';
+import { sharedfsFilesConfigured, sharedfsFilesReachable } from './sharedfsFiles';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -917,7 +918,7 @@ function sweepDb(): typeof db {
   return sweepClient;
 }
 
-type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
+type OrgSweepResult = { org: string; ran: boolean; reason?: string; kept?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
 /** What one call's walk and recipe resolve read. */
 type SweepWalkStats = { rootReads: number; mapReads: number; reachHits: number; recipeReads: number; recipeListed: number; wholeBlocks: number; cblkRecords: number; resolveMs: number; peakReachBytes: number };
 
@@ -1322,6 +1323,24 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
   }
 }
 
+/**
+ * Why this process cannot read the reach of an org's shared volumes (one
+ * live, or deleted within the trash window: the volumes the walk takes), or
+ * null when it can or the org has none: the shared volume service is not
+ * configured here (PT_SHAREDFS_FILES_URL / _TOKEN), or its file API does not
+ * answer. Read once per sweepOrg call; a service lost later in the walk still
+ * aborts the org (sharedfsReach.ts).
+ */
+async function sharedReachMissing(org: string, trashFrom: number): Promise<string | null> {
+  const [row] = await dbRetry(`${org} shared volumes`, () => db.execute(sql`
+    SELECT 1 AS x FROM volumes WHERE org_id = ${org} AND driver = 'vold' AND fs_type = 'sharedfs'
+       AND (deleted_at IS NULL OR deleted_at > ${new Date(trashFrom).toISOString()}::timestamptz) LIMIT 1`)) as any[];
+  if (!row) return null;
+  if (!sharedfsFilesConfigured()) return 'the org has shared volumes and this process is not connected to the shared volume service (PT_SHAREDFS_FILES_URL / PT_SHAREDFS_FILES_TOKEN unset)';
+  if (!(await sharedfsFilesReachable())) return 'the org has shared volumes and the shared volume service does not answer';
+  return null;
+}
+
 const reachKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.cfg, org)}${volumeId}/sweep-reach.bin`;
 const headKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.cfg, org)}${volumeId}/sweep-head.bin`;
 
@@ -1356,7 +1375,16 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       SELECT count(*)::int AS n FROM volume_commits WHERE org_id = ${org} AND meta_flushed = false
          AND created_at < ${new Date(now - META_UNFLUSHED_SWEEP_BLOCK_MS).toISOString()}::timestamptz`)) as any[];
     if (Number(stuck?.n ?? 0) > 0) throw new SweepAbort(`${stuck.n} commit(s) have held inline metadata unflushed for over an hour`);
-    const out = await sweepSharded(io, { now, trashMs, label: org, dryRun: opts.dryRun, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs, headSampleMax: opts.headSampleMax });
+    // A shared volume's chunks sit in this org's store, and only its
+    // metadata service can name them. Without it the org's block volumes are
+    // still walked and billed, and nothing is deleted (sweep.ts `keep`).
+    const keep = await sharedReachMissing(org, now - trashMs);
+    if (keep) {
+      res.kept = keep;
+      console.warn(`[vol-gc] sweep ${org}: ${keep}; billing as usual, deleting nothing this run`);
+      captureMessage('volume block sweep ran without deletes: shared volume service out of reach', 'warning', { alertKey: 'vol_sweep_shared_unreachable', org, reason: keep });
+    }
+    const out = await sweepSharded(io, { now, trashMs, label: org, dryRun: opts.dryRun, keep: !!keep, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs, headSampleMax: opts.headSampleMax });
     Object.assign(res, { live: out.live, listed: out.listed, quarantined: out.quarantined, skippedRelive: out.skippedRelive, trashDeleted: out.trashDeleted, trashRestored: out.trashRestored });
     const walk: SweepWalkStats = { rootReads: out.rootReads, mapReads: out.mapReads, reachHits: out.reachHits, recipeReads: out.recipeReads, recipeListed: out.recipeListed, wholeBlocks: out.wholeBlocks, cblkRecords: out.cblkRecords, resolveMs: out.resolveMs, peakReachBytes: out.peakReachBytes };
     res.walk = walk;

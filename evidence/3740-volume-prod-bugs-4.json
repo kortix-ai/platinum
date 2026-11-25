@@ -1,0 +1,148 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-prod-bugs-4",
+  "pr": 3740,
+  "commit": "3fc836269edd9d9b55e637c5df2f6974db503a73",
+  "claim": "Shared volumes: 0 of 64 room-fitting writes refused (was 64), a 1 GiB S3 PutObject answers 200 (was 413), CRT deletes 204 (was 403), sweeps bill instead of aborting.",
+  "metrics": [
+    {
+      "name": "1 MiB writes refused ENOSPC (of 64) on a 1 GiB volume 900 MiB full, rest held by another mount",
+      "unit": "writes",
+      "before": 64,
+      "after": 0,
+      "n": 4,
+      "where": "local",
+      "source": "cd hosts/sharedfs && go test ./internal/client2 -run TestQuotaHeldBudgetIsWaitedFor -count=4; before = the same scenario on the parent's quota.go (64 refusals, consumed 0, limit 0, volume_used 900 MiB)"
+    },
+    {
+      "name": "status of an aws-chunked PutObject (no Content-Length) of 134,217,727 bytes to a shared volume",
+      "unit": "status",
+      "before": 503,
+      "after": 200,
+      "n": 1,
+      "where": "local",
+      "source": "a Bun server with server.ts's ingress (declaredBodyRefusal, cappedChunkedBody) over volumeS3Front and volumesRoute with a real sharedfs metad, behind a Go net/http reverse proxy; before = the parent's requestBodyCap.ts"
+    },
+    {
+      "name": "status of a 1,073,741,824-byte put-object to a shared volume (read back, sha256 equal)",
+      "unit": "status",
+      "before": 413,
+      "after": 200,
+      "n": 1,
+      "where": "local",
+      "source": "same rig, aws-cli/2.34.48: put-object in 3.9 s, aws s3 cp back with preferred_transfer_client = crt, shasum -a 256 of both files equal; before = 413 at ingress (200 MiB measured)"
+    },
+    {
+      "name": "HTTP status of the DeleteObject of aws s3 rm with preferred_transfer_client = crt, through a Go net/http reverse proxy",
+      "unit": "status",
+      "before": 403,
+      "after": 204,
+      "n": 1,
+      "where": "local",
+      "source": "same rig; before = the parent's sigv4.ts (AccessDenied, not signed with AWS Signature Version 4; the CRT download's HeadObject 403 too). After, CRT cp down, sync up and down and rm --recursive succeed"
+    },
+    {
+      "name": "block volumes billed by the sweep of an org with a shared volume, run without PT_SHAREDFS_FILES_URL",
+      "unit": "volumes",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/sweepSharedUnreachable.int.test.ts; before = the parent's gc.ts, sweep.ts, sharedfsFiles.ts: the org aborts with reach not read, this control plane is not connected to the shared volume service"
+    },
+    {
+      "name": "objects deleted by that sweep (shared-only chunks and a stray kept)",
+      "unit": "objects",
+      "before": 0,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/sweepSharedUnreachable.int.test.ts (every object present before is present after)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/client2/quotaheld_test.go: TestQuotaHeldBudgetIsWaitedFor",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run TestQuotaHeldBudgetIsWaitedFor",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "all 64 writes refused ENOSPC while the volume had 124 MiB free"
+    },
+    {
+      "id": "apps/api/src/api/volumeS3.int.test.ts: a single PutObject past the request cap streams through (aws-chunked, no Content-Length), and reads back whole",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/volumeS3.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the PutObject answered 503, not 200"
+    },
+    {
+      "id": "apps/api/src/api/volumeS3.int.test.ts: the CRT client's signed content-length: 0, dropped by a proxy on a DELETE or GET, still verifies",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/volumeS3.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "GET and DELETE answered 403 AccessDenied"
+    },
+    {
+      "id": "apps/api/src/sigv4.test.ts: a signed content-length: 0 a proxy dropped from a bodyless request still verifies",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/sigv4.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "parseSigV4 returned null for the request without Content-Length"
+    },
+    {
+      "id": "apps/api/src/requestBodyCap.test.ts: on the S3 host a volume-file path is an S3 object (bucket \"v1\"), held to the cap like every other S3 request",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/requestBodyCap.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "a declared 200,000,000-byte PutObject got 413"
+    },
+    {
+      "id": "apps/api/src/vol/sweepSharedUnreachable.int.test.ts: a shared volume the sweep cannot reach: the org is billed, and nothing is deleted",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/sweepSharedUnreachable.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sweepOrg returned reason: aborted, nothing deleted in this pass: shared volume reach not read"
+    },
+    {
+      "id": "apps/api/src/vol/sweepShared.test.ts: without the shared volume service (keep): nothing is deleted, the block volume is billed as usual",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/sweepShared.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sweepSharded has no keep option: the run reads the shared reach and fails"
+    },
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.object_roundtrip",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.s3.object_roundtrip (run by the PR bench lane, Benchmaxxer / dynamic, on this head)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "3fc836269edd9d9b55e637c5df2f6974db503a73",
+      "result": "pass",
+      "detail": "local: tsc --noEmit clean; volumeS3.int 11 pass; sweep unit and int suites 139 pass; sigv4 and requestBodyCap pass; go build and vet clean for client2, metad, wire2, fileapi",
+      "source": "cd apps/api && bunx tsc --noEmit && bun test src/api/volumeS3.int.test.ts src/vol/sweep*.test.ts src/sigv4.test.ts src/requestBodyCap.test.ts against a scratch migrated Postgres 16"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the false 403 at prod's mount count and grant sizes",
+      "why": "no prod access from here; the test reproduces the mechanism (room held unused by another mount) on a 1 GiB volume"
+    },
+    {
+      "what": "where prod sets PT_SHAREDFS_FILES_URL and PT_SHAREDFS_FILES_TOKEN",
+      "why": "they are not in the lane profile (.env.prod); platinum-vol-sweep.service reads 2 env files (platinum.env, node.env), so a value set only for the API instances never reaches the sweep"
+    }
+  ],
+  "rollback": "git revert of the PR; no schema or config change. The quota answer's held field is optional on the wire: an older metad omits it and the client refuses at once, as before."
+}

@@ -194,12 +194,22 @@ export type SweepProgress = {
   /** A sample of the objects the measured heads reach, for the census's at-head split (HeadObjs). */
   headObjs?: { level: number; keys: string[] };
 };
-type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number; unreadable?: number; copyDeferred?: number };
+type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number; unreadable?: number; copyDeferred?: number; kept?: number };
 
 type SweepOpts = {
   now: number;
   trashMs: number;
   dryRun?: boolean;
+  /**
+   * Delete nothing: shared volumes are left out of the walk (their reach
+   * cannot be read: the shared volume service is out of this process's
+   * reach), so what they reference would look unreferenced. Candidates are
+   * counted (kept), the trash is left as it is, and the bill is made as
+   * usual: a shared volume ranks after every block volume, so no block
+   * volume's bill depends on its reach. No census (its unreferenced bytes
+   * would count the shared volumes' chunks).
+   */
+  keep?: boolean;
   /** 1, 16 or 256 (sha[:0], sha[:1], sha[:2]). */
   shards?: number;
   /** Shards per pass: fewer passes against a smaller live slice. */
@@ -1340,7 +1350,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let heads: HeadDedup | null = null;
   let headObjs: HeadObjs | null = null;
   let census: Census = emptyCensus();
-  let censusPartial = false;
+  let censusPartial = !!opts.keep;
   let resumed = false;
   if (!opts.dryRun) {
     const p = await io.loadProgress();
@@ -1598,7 +1608,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     };
     const reach = async (v: SweepVolume, owner: number) => {
       alive();
-      if (v.sharedfs) return reachShared(v, owner);
+      if (v.sharedfs) return opts.keep ? undefined : reachShared(v, owner);
       let roots = await io.roots(v);
       rootsSeen += roots.length;
       if (!v.deleted) logicalLive += v.logicalBytes ?? 0;
@@ -1879,13 +1889,14 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
               wouldQuarantine.bytes += o.size;
               continue;
             }
+            if (opts.keep) { counters.kept = (counters.kept ?? 0) + 1; continue; }
             if (quarantineLeft <= 0) { capped++; continue; }
             quarantineLeft--;
             page.push({ key: o.key, kind, sha, mtimeMs: o.mtimeMs });
             if (page.length >= 1000) { await drain(page, quarantine); page = []; }
           }
           await drain(page, quarantine);
-          if (opts.dryRun) return;
+          if (opts.dryRun || opts.keep) return;
           const handle = async (o: SweepListed) => {
             const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
             // What this pass moved to the trash sits there a full window

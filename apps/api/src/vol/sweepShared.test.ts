@@ -108,6 +108,23 @@ describe('shared volumes in the block sweep', () => {
     expect(w.store.has(okey('packs', w.p9))).toBe(true);
   });
 
+  test('without the shared volume service (keep): nothing is deleted, the block volume is billed as usual', async () => {
+    const w = world();
+    // an old stray in the trash, past its window: a normal run deletes it
+    w.store.set(tkey('packs', sha('gone')), { size: 10, mtimeMs: NOW - 100 * H });
+    const before = new Set(w.store.keys());
+    const io = fakeIO(w, () => { throw new Error('the shared reach must not be read in keep mode'); });
+    const out = await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4, keep: true });
+    expect(out.complete).toBe(true);
+    // c2 and p2 (only the shared volume reaches them) and the strays are all still there
+    expect(new Set(w.store.keys())).toEqual(before);
+    expect([out.quarantined, out.trashDeleted]).toEqual([0, 0]);
+    expect(out.kept).toBe(4); // c2, c9, p2, p9: unreferenced to a walk without the shared volume
+    expect(out.bill!.get('volB')).toBe(100 + 300 + 8000);
+    expect(out.bill!.has('volS')).toBe(false);
+    expect(out.census).toBeUndefined();
+  });
+
   test('a reach is read in batches and checked line by line', async () => {
     const many = Array.from({ length: 10_000 }, (_, i) => sha(`x${i}`));
     let n = 0;
