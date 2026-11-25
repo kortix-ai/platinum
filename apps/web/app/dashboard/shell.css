@@ -972,6 +972,7 @@ html:is(.pt-dash-dark, .pt-boot-light) :is([role='tab'], [role='tablist'] > butt
 .dx-ws-head-text { display: flex; flex-direction: column; min-width: 0; }
 .dx-ws-head-name { color: var(--ui-head); font-size: 14px; font-weight: 500; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dx-ws-head-sub { color: var(--ui-muted); font-size: 12px; line-height: 16px; }
+.dx-ws-head-email { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dx-ws-email { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dx-ws-create { color: var(--ui-accent); }
 .dx-ws-create svg { color: var(--ui-accent); }

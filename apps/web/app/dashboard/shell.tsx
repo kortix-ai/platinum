@@ -21,6 +21,7 @@ import {
 } from '@phosphor-icons/react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { PtMark, PtWordmark } from '@/components/brand';
+import { Avatar } from './Avatar';
 import { Button } from '@/components/ui/button';
 import { Field, Input } from '@/components/ui/field';
 import {
@@ -140,7 +141,7 @@ export function Rail({
   orgOwned: number;
   orgCapReached: boolean;
   /** The signed-in person: their email heads the organization list. */
-  user?: { name?: string | null; email?: string | null } | null;
+  user?: { name?: string | null; email?: string | null; image?: string | null } | null;
   /** Their role in the active organization, shown under its name. */
   orgRole?: string | null;
   theme: 'light' | 'dark';
@@ -269,14 +270,12 @@ export function Rail({
             {/* Open or peeking: the menu rises from the row. Icon-only: it opens beside the tile. */}
             <MenuContent side={showing ? 'top' : 'right'} align={showing ? 'start' : 'end'} sideOffset={showing ? 6 : 10}
               className="dx-menu dx-ws-menu">
-              {/* The active organization: what the first group of items acts on. */}
+              {/* Who is signed in: their picture, name and email. The organization is on the trigger and in the list below. */}
               <div className="dx-ws-head">
-                <span className="dx-team-tile dx-team-tile-lg" aria-hidden>{initialsOf(activeOrg?.name)}</span>
+                <Avatar user={user} size={32} className="shrink-0" />
                 <span className="dx-ws-head-text">
-                  <span className="dx-ws-head-name">{activeOrg?.name ?? 'No organization'}</span>
-                  <span className="dx-ws-head-sub">
-                    {[activeOrg?.personal ? 'Personal' : null, roleLabel(orgRole ?? activeOrg?.role)].filter(Boolean).join(' · ') || 'Organization'}
-                  </span>
+                  <span className="dx-ws-head-name">{user?.name || user?.email || 'Account'}</span>
+                  {user?.name && user?.email && <span className="dx-ws-head-sub dx-ws-head-email">{user.email}</span>}
                 </span>
               </div>
               <MenuSeparator />
@@ -286,7 +285,7 @@ export function Rail({
               <MenuSeparator />
 
               {/* The person's organizations, under the account they belong to. */}
-              <MenuLabel className="dx-ws-email">{user?.email || user?.name || 'Organizations'}</MenuLabel>
+              <MenuLabel className="dx-ws-email">Organizations</MenuLabel>
               {orgs.map(o => {
                 const current = o.id === activeOrgId;
                 return (
