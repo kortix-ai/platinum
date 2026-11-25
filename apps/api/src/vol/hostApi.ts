@@ -626,7 +626,9 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
   // rows a commit's last write waits on. The figures are advisory and every
   // beat sends them again, so a row skipped now is refreshed on the next.
   // A single-writer mount this host no longer lists (closed, moved, or the
-  // flag turned off) has no unsaved age to show: never a stale one.
+  // flag turned off) has no unsaved age to show: never a stale one. It reads
+  // the host's flagged rows through volume_mounts_unsaved_host_idx
+  // (migrations/2026-11-25-volume-mounts-unsaved-host-index.sql), not the table.
   if (whole) {
     await db.execute(sql`
       WITH l AS MATERIALIZED (

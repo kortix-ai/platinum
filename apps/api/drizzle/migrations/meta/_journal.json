@@ -1380,6 +1380,13 @@
       "when": 1795411049131,
       "tag": "0205_org_secret_mode",
       "breakpoints": true
+    },
+    {
+      "idx": 206,
+      "version": "7",
+      "when": 1795566163628,
+      "tag": "0206_volume_billing_record_default_collation",
+      "breakpoints": true
     }
   ]
 }
