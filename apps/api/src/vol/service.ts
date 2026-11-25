@@ -39,11 +39,20 @@ export { BUSY_MOUNT_STATES, LIVE_MOUNT_STATES };
 
 // ── lookup ────────────────────────────────────────────────────────────────
 
-/** A live v1 volume of `orgId` by id or name (case-insensitive), or null. */
+/** Not a volume cache entry's own volume: those belong to /v1/caches alone (volcache/service.ts). */
+export const CACHE_VOLUME_KIND = 'cache';
+const notCacheVolume = sql`${volumes.kind} IS DISTINCT FROM ${CACHE_VOLUME_KIND}`;
+
+/**
+ * A live v1 volume of `orgId` by id or name (case-insensitive), or null.
+ * Never a volume cache entry's own volume (kind 'cache', volcache/service.ts):
+ * nothing but a restore reads one, so no mount, write, tag or delete through
+ * the volume API can change what the next restore starts from.
+ */
 export async function resolveVolume(orgId: string, v: string, ex: Tx = db, forUpdate = false): Promise<VolumeRecord | null> {
   const byId = VOLUME_ID_RE.test(v);
   let q = ex.select().from(volumes).where(and(
-    eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
+    eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt), notCacheVolume,
     byId ? eq(volumes.id, v) : sql`lower(${volumes.name}) = lower(${v})`,
   )).limit(1);
   if (forUpdate) q = q.for('update');
@@ -262,7 +271,7 @@ export async function assertCountQuota(tx: Tx, orgId: string, opts: { lock?: boo
   if (max === null) return;
   const [{ n }] = await tx.execute(sql`
     SELECT count(*)::int AS n FROM volumes WHERE org_id = ${orgId} AND driver = 'vold' AND deleted_at IS NULL
-       AND mount_path IS DISTINCT FROM '/'
+       AND mount_path IS DISTINCT FROM '/' AND kind IS DISTINCT FROM ${CACHE_VOLUME_KIND}
   `) as any[];
   if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `organization has reached its ${max} volume limit`, { limit: 'volumes', max, used: Number(n), requested: 1 });
 }
@@ -453,7 +462,13 @@ export async function assertNameFree(orgId: string, name: string): Promise<void>
 }
 
 /** A new volume whose head is a byte copy of `at` in `src`: blocks are shared, nothing is uploaded. */
-export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: string, author: Author, opts: { root?: boolean } = {}): Promise<VolumeRecord> {
+/**
+ * opts.cache: the fork is a volume cache entry's own volume (kind 'cache',
+ * volcache/service.ts): hidden from the volume API, outside max_volumes (the
+ * org's cache budget bounds it), and never grown (no sandbox mounts it; a
+ * restore's fork of it grows as any fork does).
+ */
+export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: string, author: Author, opts: { root?: boolean; cache?: boolean } = {}): Promise<VolumeRecord> {
   const t0 = Date.now();
   const nameProblem = volumeNameProblem(name);
   if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
@@ -461,7 +476,8 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   // Refusals that need no object storage come before any of it: a fork over
   // the count limit or onto a taken name copied the source's files under a
   // volume id no row ever named, and nothing collects those.
-  if (!opts.root) await assertCountQuota(db, src.orgId, { lock: false });
+  const counted = !opts.root && !opts.cache;
+  if (counted) await assertCountQuota(db, src.orgId, { lock: false });
   await assertNameFree(src.orgId, name);
   const id = newVolumeId();
   const commitId = newCommitId();
@@ -478,7 +494,7 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   // (past about 64 TiB its inode count overflows); a larger class is reached
   // by a create at that class, whose empty image is made for it. A root disk
   // keeps its sandbox's size: that is /resize's to change.
-  const growTo = opts.root || !retiredBool(K.VOL_FORK_GROW, true) ? 0 : Math.min(volLimits(src.orgId).volNewGiB, VOL_EAGER_EMPTY_MAX_GIB) * GIB;
+  const growTo = opts.root || opts.cache || !retiredBool(K.VOL_FORK_GROW, true) ? 0 : Math.min(volLimits(src.orgId).volNewGiB, VOL_EAGER_EMPTY_MAX_GIB) * GIB;
   const grown = growTo > Number(at.sizeBytes) ? await growCommitFiles(s3, src.orgId, at, srcDir, dstDir, growTo) : null;
   if (!grown) await copyCommitFiles(s3, srcDir, dstDir, !indexPending(at), true);
   const ref = { ...refOf(at), ...(grown ?? {}) };
@@ -487,11 +503,11 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   try {
     row = await db.transaction(async (tx: Tx) => {
       // The root disk of a forked sandbox belongs to that sandbox (rootVolume.ts): not counted.
-      if (!opts.root) await assertCountQuota(tx, src.orgId);
+      if (counted) await assertCountQuota(tx, src.orgId);
       const now = new Date();
       const gib = Math.ceil(ref.sizeBytes / GIB);
       const [v] = await tx.insert(volumes).values({
-        id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
+        id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: opts.cache ? CACHE_VOLUME_KIND : 'volume', state: 'available',
         sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null,
         // A fork keeps its source's mode; with one sync mode a new data volume
         // gets it (a root disk still keeps its source's: it is never synced into).
@@ -854,7 +870,7 @@ export async function listVolumes(orgId: string, opts: { limit: number; before?:
   const q = (opts.q ?? '').trim().slice(0, 100);
   const like = q.replace(/[\\%_]/g, (m) => `\\${m}`);
   const rows = await db.select().from(volumes).where(and(
-    eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
+    eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt), notCacheVolume,
     opts.includeTemporary ? sql`true` : eq(volumes.temporary, false),
     opts.before ? lt(volumes.id, opts.before) : sql`true`,
     q ? sql`(${volumes.name} ILIKE ${`%${like}%`} OR ${volumes.id} LIKE ${`${like}%`})` : sql`true`,

@@ -124,6 +124,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'template_regions',
   // storage
   'volumes', 'volume_attachments', 'volume_snapshots', 'volume_write_leases', 'volume_org_usage',
+  // a volume cache entry names a volume of this region (volcache/schema.ts)
+  'volume_cache_entries',
   'local_volume_quota_reservations', 'local_volume_rate_events',
   'shared_volume_quota_reservations', 'shared_volume_rate_events', 'shared_volume_rw_capabilities',
   'shared_volume_rw_multipart_parts', 'shared_volume_rw_multipart_uploads', 'shared_volume_rw_operations',

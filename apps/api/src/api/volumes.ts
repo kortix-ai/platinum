@@ -144,12 +144,12 @@ const COMMIT_ASYNC_WAIT_MS = 20_000;
 /** Sandbox states whose mounts the host has already closed and parked (or never opened). */
 const SETTLED_STOPPED_STATES = new Set(['stopped', 'paused', 'archived', 'failed-start']);
 
-const authorOf = (auth: AuthCtx): Author => (auth.apiKeyId
+export const authorOf = (auth: AuthCtx): Author => (auth.apiKeyId
   ? { kind: 'api_key', id: auth.apiKeyId, userId: auth.userId ?? null }
   : { kind: 'user', id: auth.userId ?? null, userId: auth.userId ?? null });
 
 /** Map every error this surface can raise onto the {error, code, ...extra} envelope. */
-function fail(c: any, e: unknown) {
+export function fail(c: any, e: unknown) {
   if (e instanceof VolConflict || e instanceof GatewayError) {
     // The gateway names its own wait (retryAfterSeconds) on a full or
     // per-org-capped upload table; the CP's own refusals use retry_after.
@@ -194,7 +194,7 @@ function wrap(h: (c: any) => Promise<Response>) {
  * stay open: an org that ran out can still get its data out and shrink its
  * bill, and a sandbox's own lifecycle never waits on this.
  */
-async function volumeSpendGate(c: any): Promise<Response | null> {
+export async function volumeSpendGate(c: any): Promise<Response | null> {
   const auth = c.get('auth') as AuthCtx;
   if (auth.role === 'admin') return null;
   const reason = await creditGateBlockReason(auth.orgId);
@@ -498,6 +498,7 @@ export const volumesRoute = new Hono<Env>()
     const [{ n, roots }] = await db.execute(sql`
       SELECT count(*) FILTER (WHERE mount_path IS DISTINCT FROM '/')::int AS n, count(*) FILTER (WHERE mount_path = '/')::int AS roots
         FROM volumes WHERE org_id = ${auth.orgId} AND driver = 'vold' AND deleted_at IS NULL
+         AND kind IS DISTINCT FROM 'cache'
     `) as any[];
     const gib = 1024 ** 3;
     const rate = volumeFileRate(auth.orgId);

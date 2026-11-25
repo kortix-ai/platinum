@@ -192,6 +192,8 @@ const TIER_NUMERIC_FIELDS = new Set([
   'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
   // Runners: the longest one job of the org may run, in minutes (runnerJobLimitMs).
   'runnerMaxJobMinutes',
+  // Volume caches: the bytes one org's entries may hold together (volumeCacheMaxBytes).
+  'cacheMaxGiB',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -251,6 +253,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browsers',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
+  // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
+  'cacheMaxGiB',
 ]);
 
 /**
@@ -2582,6 +2586,21 @@ export const SCRATCH_MIN_GB = 1;
 export const SCRATCH_MAX_GB = 400;
 /** A stopped sandbox's scratch disk is kept on its host this long, then evicted. */
 export const SCRATCH_KEEP_STOPPED_MS = 7 * 86_400_000;
+
+/**
+ * Volume caches (/v1/caches, volcache/service.ts) for an org: the bytes its
+ * entries may hold together (each entry counted at its file bytes when saved),
+ * from limits.org_overrides[orgId].cacheMaxGiB. Absent, 0 or anything but a
+ * positive number is off, and every /v1/caches route answers 404 for the org.
+ * Experimental, so no tier carries it: an org is granted it alone.
+ */
+export function volumeCacheMaxBytes(orgId: string | null | undefined): number {
+  if (!orgId || !orgVolumesEnabled(orgId)) return 0;
+  let v: unknown;
+  try { v = (cfgJson<Record<string, { cacheMaxGiB?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.cacheMaxGiB; }
+  catch { v = undefined; }
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v * 1024 ** 3) : 0;
+}
 
 export function volPrewarmEnabled(orgId: string): boolean {
   if (!orgVolumesEnabled(orgId)) return false;

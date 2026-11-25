@@ -53,6 +53,13 @@ export const SCOPE_RESOURCES = [
   { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.',    actions: ['read', 'write'],        presetable: true },
   { key: 'inference', label: 'Inference', blurb: 'Run model inference.',          actions: ['read', 'write'],        presetable: true },
   { key: 'browsers',  label: 'Browsers',  blurb: 'Headless browsers over CDP.',   actions: ['read', 'write'],        presetable: true },
+  // Volume caches (/v1/caches, volcache/service.ts). `read` lists entries and
+  // restores one (POST /v1/caches/restore is graded read below; the restore's
+  // new volume also needs volumes:write, checked in the handler). `write`
+  // saves and deletes entries: the capability that decides what every later
+  // restore starts from, so a key that only restores never holds it. Not a
+  // one-click preset while the feature is granted per organization.
+  { key: 'caches',    label: 'Caches',    blurb: 'Saved directories a sandbox starts from.', actions: ['read', 'write'], presetable: false },
   // Organization secrets. `use` = bind a secret to a sandbox, i.e. authorize the
   // egress proxy to write the plaintext onto that sandbox's outbound requests.
   // It is deliberately NOT reachable from `secrets:write`, and deliberately not
@@ -253,6 +260,9 @@ export function requiredScope(method: string, path: string): { resource: Resourc
   // An S3 credential acts as the key that asks for it, with that key's scopes:
   // a read key may ask for its own (read-only) one.
   if (resource === 'volumes' && method === 'POST' && path === '/v1/volumes/s3-credentials') return { resource, action: 'read' };
+  // A restore reads an entry; it never changes one (the volume it makes is
+  // checked against volumes:write in the handler, api/caches.ts).
+  if (resource === 'caches' && method === 'POST' && path === '/v1/caches/restore') return { resource, action: 'read' };
   const action: ScopeAction = method === 'GET' || method === 'HEAD' ? 'read' : 'write';
   return { resource, action };
 }

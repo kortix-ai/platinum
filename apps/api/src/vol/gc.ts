@@ -2169,6 +2169,13 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     const r = await (await import('./sharedfsMeter')).meterSharedfs();
     if (r.errors || r.busy) console.log(`[vol] sharedfs meter: volumes=${r.volumes} measured=${r.measured} billed=${r.billed} busy=${r.busy} errors=${r.errors}`);
   });
+  // Volume caches (volcache/service.ts): expired entries, saves that never
+  // finished, and the volumes of evicted entries. One small table; empty, it
+  // is three reads of nothing.
+  every(10 * 60_000, 'cache-sweep', async () => {
+    const r = await (await import('../volcache/service')).sweepVolumeCaches();
+    if (r.expired || r.abandoned || r.dropped) console.log(`[cache] sweep: expired=${r.expired} abandoned=${r.abandoned} dropped=${r.dropped}`);
+  });
   // The mail at 70% and 90% of an org's stored-bytes budget (vol/storedBudgetAlerts.ts).
   every(15 * 60_000, 'stored-budget-alerts', async () => {
     const r = await (await import('./storedBudgetAlerts')).runStoredBudgetAlerts();
