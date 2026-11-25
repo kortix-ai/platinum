@@ -22,5 +22,8 @@ export function ToneBadge({ cls = '', className, children, ...rest }: {
   cls?: string; className?: string; children?: ReactNode; title?: string; onClick?: (e: any) => void; style?: any; [k: string]: any;
 }) {
   const keep = cls.split(/\s+/).filter(c => KEEP.test(c)).join(' ');
-  return <Badge tone={toneOf(cls)} className={[keep, className].filter(Boolean).join(' ')} {...rest}>{children}</Badge>;
+  // Sentence case, as the old badge drew it ("running" reads "Running"). The old one did it with ::first-letter,
+  // which a flex badge does not get, so the word is cased here; the value the caller passed is not changed.
+  const text = typeof children === 'string' && children ? children[0].toUpperCase() + children.slice(1) : children;
+  return <Badge tone={toneOf(cls)} className={[keep, className].filter(Boolean).join(' ')} {...rest}>{text}</Badge>;
 }
