@@ -1,7 +1,7 @@
 // Pasting a .env block into the env-variable editor (lib/dotenv.ts) turns it into rows.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeEnvPairs, parseDotenv } from '../lib/dotenv';
+import { envPairsFrom, mergeEnvPairs, parseDotenv } from '../lib/dotenv';
 
 test('KEY=value lines become pairs', () => {
   assert.deepEqual(parseDotenv('JAY=akddjdd\nVEIEKD=wkrjlr'), [
@@ -44,4 +44,23 @@ test('a pasted key updates every duplicate row, so the value submitted (the last
 
 test('an unterminated quote is not .env', () => {
   assert.equal(parseDotenv('KEY="value'), null);
+});
+
+test('several KEY=value words on one line become pairs', () => {
+  assert.deepEqual(parseDotenv('JAY=akddjdd VEIEKD=wkrjlr'), [
+    { key: 'JAY', value: 'akddjdd' }, { key: 'VEIEKD', value: 'wkrjlr' },
+  ]);
+});
+
+test('a one-line value with a plain word in it stays one pair', () => {
+  assert.deepEqual(parseDotenv('NOTE=hello world'), [{ key: 'NOTE', value: 'hello world' }]);
+  assert.deepEqual(parseDotenv('MSG="a b=c"'), [{ key: 'MSG', value: 'a b=c' }]);
+});
+
+test('a value field spreads only several pairs; a key field spreads any', () => {
+  assert.equal(envPairsFrom('https://x.dev/?a=1', 'value'), null);
+  assert.equal(envPairsFrom('A=1', 'value'), null);
+  assert.deepEqual(envPairsFrom('A=1 B=2', 'value'), [{ key: 'A', value: '1' }, { key: 'B', value: '2' }]);
+  assert.deepEqual(envPairsFrom('A=1', 'key'), [{ key: 'A', value: '1' }]);
+  assert.equal(envPairsFrom('JUSTAKEY', 'key'), null);
 });

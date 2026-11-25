@@ -276,3 +276,23 @@
 }
 .ui-codetabs-code code { white-space: pre; font: inherit; }
 .ui-codetabs-code:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--ui-accent), inset 0 0 0 4px var(--ui-ring); }
+
+/* ── time range picker (components/time-range-picker.tsx) ─────────────────── */
+.pt-range-trigger { gap: 8px; white-space: nowrap; }
+.pt-range-trigger .pt-range-caret { color: var(--ui-muted); margin-left: 2px; transition: rotate 150ms var(--ui-ease, ease); }
+.pt-range-trigger[data-popup-open] .pt-range-caret { rotate: 180deg; }
+.pt-range-menu { min-width: 200px; }
+.pt-range-cal { margin: 0 auto; }
+@media (prefers-reduced-motion: reduce) { .pt-range-trigger .pt-range-caret { transition: none; } }
+/* The dashboard paints every <thead>; the calendar's weekday row is a plain label row. */
+.pt-range-cal thead, .pt-range-cal thead tr, .pt-range-cal thead th { background: transparent !important; border: 0 !important; }
+.pt-range-cal thead th { color: var(--ui-muted); font-weight: 500; text-transform: none; letter-spacing: 0; }
+/* Days after today are dimmed, not struck through. */
+.pt-range-cal [data-disabled] button { text-decoration: none; opacity: .35; }
+/* The two months fill the panel edge to edge, lined up with the title and the buttons: the dialog is 600px, its
+   panel 552px inside its padding, so each of the 14 day columns is (552 - 8px between the months) / 14. */
+@media (min-width: 640px) { .pt-range-cal { --cell-size: 38.72px !important; } }
+/* Selected days use the accent: the two ends filled, the days between tinted. */
+.pt-range-cal [data-selected] button { background: var(--ui-accent) !important; color: var(--ui-on-accent) !important; }
+.pt-range-cal .range-middle[data-selected] button { background: color-mix(in srgb, var(--ui-accent) 14%, transparent) !important; color: var(--ui-head) !important; }
+.pt-range-cal .range-middle[data-selected] { background: transparent; }

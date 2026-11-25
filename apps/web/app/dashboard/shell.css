@@ -264,6 +264,36 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
   gap: 2px;
 }
 .dx-rail-foot { flex: none; padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 2px; }
+/* Rows keep their 36px when the list outgrows the rail: the nav scrolls instead of squeezing them. */
+.dx-rail-nav > *, .dx-rail-nav .dx-rail-item { flex: none; }
+
+/* A row with pages under it (Runners): the row opens the page, the caret beside it folds the list. */
+.dx-rail-group { display: flex; flex-direction: column; }
+.dx-rail-group-row { position: relative; }
+.dx-rail-group-row .dx-rail-item { padding-right: 36px; }
+.dx-rail-caret {
+  position: absolute; top: 4px; right: 4px; width: 28px; height: 28px;
+  display: inline-flex; align-items: center; justify-content: center; color: var(--dx-muted);
+}
+.dx-rail-caret svg { transition: transform 150ms cubic-bezier(.23, 1, .32, 1); transform: rotate(-90deg); }
+.dx-rail-caret[aria-expanded='true'] svg { transform: none; }
+@media (hover: hover) and (pointer: fine) { .dx-rail-caret:hover { color: var(--dx-text); background: var(--dx-hover); } }
+.dx-rail-caret:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: -2px; }
+@media (prefers-reduced-motion: reduce) { .dx-rail-caret svg { transition: none; } }
+
+/* The nested list: indented under the row's icon, a hairline on its left, quieter and shorter rows. */
+.dx-rail-sub { list-style: none; margin: 2px 0 4px 18px; padding: 0 0 0 9px; border-left: 1px solid var(--dx-line); display: flex; flex-direction: column; gap: 1px; }
+.dx-rail-subitem {
+  width: 100%; height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 10px;
+  font-size: 13px; color: var(--dx-muted); text-align: left;
+  transition: color 150ms ease, background-color 150ms ease;
+}
+@media (hover: hover) and (pointer: fine) { .dx-rail-subitem:hover { color: var(--dx-text); background: var(--dx-hover); } }
+.dx-rail-subitem[aria-current='page'] { color: var(--dx-text); background: var(--dx-select); }
+.dx-rail-subitem:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: -2px; }
+/* While a page under the row is the current one, the row keeps its text but gives up the fill: one mark per page. */
+.dx-rail-group:has(.dx-rail-sub [aria-current='page']) .dx-rail-group-row .dx-rail-item[aria-current='page'] { background: transparent; }
+.dx-rail-subnote { padding: 6px 10px 2px; font-size: 11px; color: var(--dx-muted); font-variant-numeric: tabular-nums; }
 /* The organization switcher: one row under the header, above the pages it scopes, with a hairline below. */
 .dx-rail-org { flex: none; padding: 8px 10px; border-bottom: 1px solid var(--dx-line); display: flex; flex-direction: column; }
 /* The person's picture sits in the same 18px icon slot as the tiles (it overhangs it by 1px a side). */
@@ -390,6 +420,8 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
   background: var(--dx-page);
 }
 @media (max-width: 767px) { .dx-top { padding: 0 16px; } }
+/* The page's docs, on the far right of the top bar. */
+.dx-top-docs { margin-left: auto; gap: 8px; }
 
 /* "Find anything…": a filled secondary field. Icon, text and key cap share one centre line. */
 .dx-search {
@@ -1026,3 +1058,16 @@ html:is(.pt-dash-dark, .pt-boot-light) :is([role='tab'], [role='tablist'] > butt
 .dx-ref-terms summary::-webkit-details-marker { display: none; }
 .dx-ref-terms summary::before { content: '+'; display: inline-block; width: 10px; color: var(--ui-muted); }
 .dx-ref-terms[open] summary::before { content: '−'; }
+
+/* An app's log console (AppsTab): fills the drawer under its controls instead of a fixed share of the window. */
+.app-console { height: calc(100dvh - 300px); min-height: 240px; }
+
+/* New app: the source radio cards (AppsTab). Hairline at rest, a step darker on hover, the text colour's outline and a
+ * faint tint when chosen. The mark takes the text colour; colours and borders ease, nothing moves. */
+.na-source { border-color: var(--dx-line); color: var(--dx-text); background: transparent;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease; }
+.na-source .na-source-mark { color: var(--dx-muted); transition: color 150ms ease; }
+@media (hover: hover) and (pointer: fine) { .na-source:hover { border-color: var(--dx-line-strong); } }
+.na-source:is([aria-checked='true'], [aria-pressed='true']) { border-color: var(--ui-head); background: color-mix(in srgb, var(--ui-head) 4%, transparent); }
+.na-source:is([aria-checked='true'], [aria-pressed='true']) .na-source-mark { color: var(--ui-head); }
+.na-source:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: 2px; }

@@ -718,7 +718,7 @@ function CreateVolumeWizard({ api, onClose, onCreated }: any) {
       onOpenAutoFocus: (e: any) => { e.preventDefault(); document.getElementById('vol-name')?.focus(); },
       actions: h(React.Fragment, null,
         h(UiButton, { variant: 'ghost', onClick: onClose, disabled: busy }, 'Cancel'),
-        h(UiButton, { variant: 'primary', onClick: submit, disabled: busy || (touched && !canCreate) },
+        h(UiButton, { variant: 'accent', onClick: submit, disabled: busy || (touched && !canCreate) },
           h(BusyLabel, { busy, idle: fromBucket ? 'Create and sync' : 'Create volume', working: 'Creating…' }))),
     },
       h(Field, {
@@ -1337,7 +1337,7 @@ function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: 
   const noOptions = options !== null && options.length === 0;
   const footer = h(React.Fragment, null,
     h(UiButton, { variant: 'ghost', size: 'sm', onClick: onClose, disabled: busy }, 'Cancel'),
-    h(UiButton, { variant: 'primary', onClick: submit, disabled: busy || !sbxId || !plan.body }, busy ? 'Mounting…' : 'Mount'));
+    h(UiButton, { variant: 'accent', onClick: submit, disabled: busy || !sbxId || !plan.body }, busy ? 'Mounting…' : 'Mount'));
 
   return h(Modal, {
     title: volume ? `Mount ${volume.name}` : 'Attach volume',
@@ -1425,7 +1425,7 @@ function FilePreview({ ui, vol, at, entry, onClose }: any) {
   return h(Modal, {
     title: name, subtitle: `${entry.path} · ${fmtVolBytes(entry.size)}${entry.mtime ? ' · modified ' + fmtDate(entry.mtime) : ''}`,
     onClose, wide: true,
-    footer: h(React.Fragment, null, download, h(UiButton, { variant: 'primary', onClick: onClose }, 'Close')),
+    footer: h(React.Fragment, null, download, h(UiButton, { variant: 'accent', onClick: onClose }, 'Close')),
   },
     state === null
       ? h('div', { className: 'skeleton', style: { height: 240 } })
