@@ -107,6 +107,8 @@ export type VmBinding = {
   /** Informational: scopes come from the token's `ac`. */
   ref?: string | null;
   defaultBranch?: string | null;
+  /** The ESLint result cache mode the control plane opted the repository into (eslint.ts); absent or null: refused. */
+  eslintCache?: 'safe' | 'local' | 'all' | null;
 };
 
 export interface BindingResolver {

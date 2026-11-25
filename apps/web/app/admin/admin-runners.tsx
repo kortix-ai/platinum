@@ -8,14 +8,17 @@
 //        POST /internal/admin/runners/jobs/:org/:job/resync  (re-read one job from GitHub)
 // Abuse: GET  /internal/admin/runners/abuse.json             (flags, fork refusals)
 //        POST /internal/admin/runners/abuse/:id/review       (confirmed | dismissed)
+// Cache: GET  /internal/admin/runners/cache-storage.json[?org=]   (the shared runner cache: every org, or one)
+//        PUT|DELETE /internal/admin/runners/cache-storage/:org/policy   (an org's retention)
 //
 // API: apps/api/src/api/adminRunners.ts. Typed JSX like admin-card-links.tsx.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Pulse as Activity, Warning as AlertTriangle, Check, Clock, ArrowClockwise as RefreshCw, ArrowClockwise as RotateCw, ShieldWarning as ShieldAlert, Square, WebhooksLogo as Webhook, X } from '@phosphor-icons/react';
+import { Pulse as Activity, Warning as AlertTriangle, ArrowLeft, Check, Clock, Database, HardDrive, ArrowClockwise as RefreshCw, ArrowClockwise as RotateCw, HardDrives as Server, ShieldWarning as ShieldAlert, Square, WebhooksLogo as Webhook, X } from '@phosphor-icons/react';
 import {
-  FLAG_KINDS, RANGES, dur, healthTones, isAbuseReport, isLiveReport, isOrgsReport, orgLabel, pct, since, sortFlags, usd, visibleVms,
-  type AbuseReport, type LiveReport, type OrgsReport, type RunnersRange, type Tone,
+  FLAG_KINDS, RANGES, dur, durablePct, fmtBytes, healthTones, isAbuseReport, isCacheOrgState, isCacheOverview, isLiveReport, isOrgsReport,
+  orgLabel, pct, since, sinceMs, sortFlags, usd, visibleVms,
+  type AbuseReport, type CacheNode, type CacheOrgState, type CacheOverview, type LiveReport, type OrgsReport, type RunnersRange, type Tone,
 } from '@/lib/runners-admin';
 
 type ApiFetch = (path: string, token: string, opts?: RequestInit) => Promise<Response>;
@@ -23,7 +26,7 @@ type Prompt = (props: { title: string; subtitle?: string; label?: string; body?:
 
 interface Props {
   token: string;
-  view: 'live' | 'orgs' | 'abuse';
+  view: 'live' | 'orgs' | 'abuse' | 'cache';
   apiFetch: ApiFetch;
   uiPrompt: Prompt;
 }
@@ -348,6 +351,131 @@ function AbuseView({ r, now, act, busy }: { r: AbuseReport; now: number; act: (k
   );
 }
 
+// Shared runner cache: saves land on a cache node's disk, then upload to
+// object storage; uploaded entries survive losing any node.
+function CacheStats({ t, now, retention }: { t: CacheOverview['totals']; now: number; retention?: ReactNode }) {
+  return (
+    <div className="flex flex-wrap border-b border-zinc-800">
+      <Stat icon={<Database size={14} />} label="entries" value={`${t.entries} · ${fmtBytes(t.bytes)}`} tone="ok" title="committed entries and their size" />
+      <Stat icon={<HardDrive size={14} />} label="durable" value={`${fmtBytes(t.durableBytes)} · ${durablePct(t.durableBytes, t.bytes)}`} tone="ok"
+        title="in object storage: survives losing any cache node" />
+      <Stat icon={<AlertTriangle size={14} />} label="not uploaded" value={t.pendingEntries ? `${t.pendingEntries} · ${fmtBytes(t.pendingBytes)}` : '0'}
+        tone={t.pendingEntries ? 'warn' : 'ok'} title={t.oldestPendingAt ? `oldest ${sinceMs(t.oldestPendingAt, now)}` : 'nothing at risk'} />
+      {retention}
+    </div>
+  );
+}
+
+function CacheNodes({ nodes, now }: { nodes: CacheNode[]; now: number }) {
+  return (
+    <Section icon={<Server size={12} />} title="cache nodes">
+      {nodes.length === 0 ? <Empty>no node holds an entry</Empty> : (
+        <div className="table-scroll" role="region" aria-label="entries per cache node" tabIndex={0}>
+          <table className="w-full text-xs data-table">
+            <thead className="bg-zinc-950 text-zinc-500"><tr className="text-left">
+              <Th>node</Th><Th num>saved here</Th><Th num>not uploaded</Th><Th num>oldest</Th><Th>last upload error</Th>
+            </tr></thead>
+            <tbody className="divide-y divide-zinc-900">
+              {nodes.map((n) => (
+                <tr key={n.node}>
+                  <td className="font-mono text-zinc-200">{n.node}</td>
+                  <Num>{n.entries} · {fmtBytes(n.bytes)}</Num>
+                  <Num dim={n.pendingEntries === 0} className={n.pendingEntries > 0 ? '!text-amber-400' : ''}>{n.pendingEntries ? `${n.pendingEntries} · ${fmtBytes(n.pendingBytes)}` : '0'}</Num>
+                  <Num dim>{sinceMs(n.oldestPendingAt, now)}</Num>
+                  <td className="max-w-[24rem] truncate font-mono text-zinc-500" title={n.lastError ?? ''}>{n.lastError ?? ''}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Section>
+  );
+}
+
+function CacheOverviewView({ r, now, open }: { r: CacheOverview; now: number; open: (org: string) => void }) {
+  if (r.totals.entries === 0) {
+    return <Empty>no entries in the shared cache. A cache that keeps its entries on each host (the default) leaves this empty.</Empty>;
+  }
+  return (
+    <>
+      <CacheStats t={r.totals} now={now} />
+      <CacheNodes nodes={r.nodes} now={now} />
+      <Section icon={<Database size={12} />} title="orgs">
+        <div className="table-scroll" role="region" aria-label="shared cache per org" tabIndex={0}>
+          <table className="w-full text-xs data-table">
+            <thead className="bg-zinc-950 text-zinc-500"><tr className="text-left">
+              <Th>org</Th><Th num>entries</Th><Th num>size</Th><Th num>durable</Th><Th num>not uploaded</Th><Th num>retention</Th>
+            </tr></thead>
+            <tbody className="divide-y divide-zinc-900">
+              {r.orgs.map((o) => (
+                <tr key={o.orgId}>
+                  <td className="max-w-[14rem] truncate">
+                    <button type="button" className="text-zinc-200 underline-offset-2 hover:underline" title={o.orgId} onClick={() => open(o.orgId)}>
+                      {o.orgName || o.orgId}
+                    </button>
+                  </td>
+                  <Num>{o.entries}</Num>
+                  <Num>{fmtBytes(o.bytes)}</Num>
+                  <Num dim>{durablePct(o.durableBytes, o.bytes)}</Num>
+                  <Num dim={o.pendingEntries === 0} className={o.pendingEntries > 0 ? '!text-amber-400' : ''}>{o.pendingEntries ? fmtBytes(o.pendingBytes) : '0'}</Num>
+                  <Num dim>{o.retentionDays ? `${o.retentionDays} d` : 'default'}</Num>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Section>
+    </>
+  );
+}
+
+function CacheOrgView({ r, now, act, busy, back }: { r: CacheOrgState; now: number; act: (kind: 'retention' | 'clear', a: string) => void; busy: string | null; back: () => void }) {
+  const p = r.policy;
+  return (
+    <>
+      <div className="flex items-center gap-2 border-b border-zinc-800 px-4 py-2 text-xs">
+        <button type="button" className="btn-ghost text-xs" onClick={back}><ArrowLeft size={12} className="inline" /> all orgs</button>
+        <span className="font-mono text-zinc-400">{r.orgId}</span>
+      </div>
+      <CacheStats t={r.totals} now={now} retention={
+        <div className="flex min-w-[11rem] flex-1 items-center gap-3 px-4 py-3">
+          <Clock size={14} className="text-zinc-400" />
+          <div>
+            <div className="text-[11px] text-zinc-500">retention</div>
+            <div className="text-sm tabular-nums text-zinc-300">{p ? `${p.retentionDays} days` : 'cache default'}</div>
+          </div>
+          <button type="button" className="btn-ghost ml-auto text-xs" disabled={busy === r.orgId} onClick={() => act('retention', r.orgId)}>set</button>
+          {p && <button type="button" className="btn-ghost text-xs" disabled={busy === r.orgId} onClick={() => act('clear', r.orgId)}>default</button>}
+        </div>
+      } />
+      <CacheNodes nodes={r.nodes} now={now} />
+      <Section icon={<Database size={12} />} title="repositories">
+        {r.repos.length === 0 ? <Empty>no entries for this org</Empty> : (
+          <div className="table-scroll" role="region" aria-label="shared cache per repository" tabIndex={0}>
+            <table className="w-full text-xs data-table">
+              <thead className="bg-zinc-950 text-zinc-500"><tr className="text-left">
+                <Th>repository</Th><Th num>entries</Th><Th num>size</Th><Th num>durable</Th><Th num>last used</Th>
+              </tr></thead>
+              <tbody className="divide-y divide-zinc-900">
+                {r.repos.map((x) => (
+                  <tr key={x.repoId}>
+                    <td className="font-mono text-zinc-200" title={`repository id ${x.repoId}`}>{x.repo ?? `#${x.repoId}`}</td>
+                    <Num>{x.entries}</Num>
+                    <Num>{fmtBytes(x.bytes)}</Num>
+                    <Num dim>{durablePct(x.durableBytes, x.bytes)}</Num>
+                    <Num dim>{sinceMs(x.lastUsedAt, now)}</Num>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Section>
+    </>
+  );
+}
+
 export default function RunnersAdminView({ token, view, apiFetch, uiPrompt }: Props) {
   const [range, setRange] = useState<RunnersRange>('7d');
   const [busy, setBusy] = useState<string | null>(null);
@@ -355,12 +483,27 @@ export default function RunnersAdminView({ token, view, apiFetch, uiPrompt }: Pr
   const live = usePoll(view === 'live' ? '/internal/admin/runners/live.json' : '', token, LIVE_POLL_MS, apiFetch, isLiveReport);
   const orgs = usePoll(view === 'orgs' ? `/internal/admin/runners/orgs.json?range=${range}` : '', token, ORGS_POLL_MS, apiFetch, isOrgsReport);
   const abuse = usePoll(view === 'abuse' ? '/internal/admin/runners/abuse.json' : '', token, ORGS_POLL_MS, apiFetch, isAbuseReport);
-  const cur = view === 'live' ? live : view === 'orgs' ? orgs : abuse;
+  const [cacheOrg, setCacheOrg] = useState<string | null>(null);
+  const cacheAll = usePoll(view === 'cache' && !cacheOrg ? '/internal/admin/runners/cache-storage.json' : '', token, ORGS_POLL_MS, apiFetch, isCacheOverview);
+  const cacheOne = usePoll(view === 'cache' && cacheOrg ? `/internal/admin/runners/cache-storage.json?org=${encodeURIComponent(cacheOrg)}` : '', token, LIVE_POLL_MS, apiFetch, isCacheOrgState);
+  const cur = view === 'live' ? live : view === 'orgs' ? orgs : view === 'abuse' ? abuse : cacheOrg ? cacheOne : cacheAll;
   const now = Date.now();
 
-  const act = useCallback(async (kind: 'stop' | 'resync' | 'review', a: string, b?: string) => {
-    let path = '', body: unknown;
-    if (kind === 'stop') {
+  const act = useCallback(async (kind: 'stop' | 'resync' | 'review' | 'retention' | 'clear', a: string, b?: string) => {
+    let path = '', body: unknown, method = 'POST';
+    if (kind === 'retention') {
+      const days = await uiPrompt({
+        title: 'Cache retention', subtitle: a, label: 'Days an entry may go unrestored', confirmLabel: 'Set retention', placeholder: '30',
+        body: 'The cache nodes delete an entry not restored for this many days, in object storage too. Their next sweep applies it.',
+      });
+      if (!days?.trim()) return;
+      path = `/internal/admin/runners/cache-storage/${encodeURIComponent(a)}/policy`;
+      body = { retentionDays: Number(days.trim()) };
+      method = 'PUT';
+    } else if (kind === 'clear') {
+      path = `/internal/admin/runners/cache-storage/${encodeURIComponent(a)}/policy`;
+      method = 'DELETE';
+    } else if (kind === 'stop') {
       const reason = await uiPrompt({
         title: 'Stop this runner VM?', subtitle: a, label: 'Reason (kept in the audit log)', confirmLabel: 'Stop VM', placeholder: 'stuck booting',
         body: 'The controller deregisters the runner at GitHub and deletes its sandbox. A job running on it fails at GitHub as a lost runner.',
@@ -377,10 +520,12 @@ export default function RunnersAdminView({ token, view, apiFetch, uiPrompt }: Pr
     const key = kind === 'resync' ? `${a}:${b}` : a;
     setBusy(key);
     try {
-      const r = await apiFetch(path, token, { method: 'POST', ...(body ? { body: JSON.stringify(body) } : {}) });
+      const r = await apiFetch(path, token, { method, ...(body ? { body: JSON.stringify(body) } : {}) });
       const res = await r.json().catch(() => ({})) as any;
       if (!r.ok) setNote({ ok: false, text: res.error ?? `HTTP ${r.status}` });
-      else setNote({ ok: true, text: kind === 'stop' ? 'VM moved to reaping' : kind === 'review' ? `flag ${res.resolution}` : `job ${res.job_id}: ${res.before} → ${res.after}${res.woke ? ' (controller woken)' : ''}` });
+      else setNote({ ok: true, text: kind === 'stop' ? 'VM moved to reaping' : kind === 'review' ? `flag ${res.resolution}`
+        : kind === 'retention' ? `retention ${res.retentionDays} days` : kind === 'clear' ? 'retention back to the cache default'
+        : `job ${res.job_id}: ${res.before} → ${res.after}${res.woke ? ' (controller woken)' : ''}` });
       void cur.reload();
     } finally { setBusy(null); }
   }, [apiFetch, token, uiPrompt, cur]);
@@ -401,6 +546,8 @@ export default function RunnersAdminView({ token, view, apiFetch, uiPrompt }: Pr
       {view === 'live' && live.data && <LiveView r={live.data} now={now} act={act} busy={busy} />}
       {view === 'orgs' && orgs.data && <OrgsView r={orgs.data} now={now} />}
       {view === 'abuse' && abuse.data && <AbuseView r={abuse.data} now={now} act={act} busy={busy} />}
+      {view === 'cache' && !cacheOrg && cacheAll.data && <CacheOverviewView r={cacheAll.data} now={now} open={setCacheOrg} />}
+      {view === 'cache' && cacheOrg && cacheOne.data && <CacheOrgView r={cacheOne.data} now={now} act={act} busy={busy} back={() => setCacheOrg(null)} />}
     </div>
   );
 }

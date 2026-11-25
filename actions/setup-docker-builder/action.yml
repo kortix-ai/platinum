@@ -1,0 +1,45 @@
+# A BuildKit builder whose cache lives on the Platinum Runners sticky disk
+# (apps/api/src/runners/images/run-job.sticky.sh), so `docker buildx build`
+# starts warm on every run.
+#
+#   - uses: kortix-ai/platinum/actions/setup-docker-builder@main
+#   - uses: kortix-ai/platinum/actions/build-push-action@main
+#     with: { tags: ghcr.io/acme/app:latest, push: true }
+#
+# Replaces docker/setup-buildx-action. On a runner without a sticky disk
+# (not opted in, or not a Platinum runner) it still sets the builder up and
+# says so: builds work, they just start cold.
+name: Platinum setup-docker-builder
+description: A buildx builder that keeps its BuildKit cache on the Platinum Runners sticky disk.
+author: Platinum
+inputs:
+  name:
+    description: Builder name. Keep the default to reuse the cache across runs.
+    default: platinum
+  driver:
+    description: "docker-container (default: a BuildKit container whose state volume is on the disk) or docker (dockerd's own BuildKit)."
+    default: docker-container
+  buildkitd-flags:
+    description: Extra buildkitd flags (docker-container driver only).
+    default: ''
+  buildkitd-config-inline:
+    description: buildkitd.toml contents (docker-container driver only).
+    default: ''
+outputs:
+  name:
+    description: The builder's name, for build-push-action's `builder`.
+    value: ${{ steps.setup.outputs.name }}
+  sticky:
+    description: "'true' when the builder's cache is on a sticky disk."
+    value: ${{ steps.setup.outputs.sticky }}
+runs:
+  using: composite
+  steps:
+    - id: setup
+      shell: bash
+      env:
+        PB_NAME: ${{ inputs.name }}
+        PB_DRIVER: ${{ inputs.driver }}
+        PB_FLAGS: ${{ inputs.buildkitd-flags }}
+        PB_CONFIG: ${{ inputs.buildkitd-config-inline }}
+      run: '"$GITHUB_ACTION_PATH/setup.sh"'

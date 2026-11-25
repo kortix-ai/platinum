@@ -17,7 +17,7 @@
 
 import { JsonBodyTooLargeError } from './jsonBodyCap';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
-import { isS3Host } from './api/volumeS3';
+import { isS3Host, VOLUME_S3_PATH } from './api/volumeS3';
 
 /** A chunked body read past the cap. */
 export class RequestBodyTooLargeError extends JsonBodyTooLargeError {
@@ -31,21 +31,30 @@ const VOLUME_FILE_PUT = /^\/v1\/volumes\/[^/]+\/files\/content\/?$/;
 
 /**
  * The routes whose body is not held to MAX_REQUEST_BODY_BYTES at ingress: a
- * volume file PUT. A block volume's handler refuses past SINGLE_PUT_MAX_BYTES
- * on the declared length and buffers a chunked body only up to it; a shared
- * volume's handler checks the length against the volume's size. On the S3
- * host (api/volumeS3.ts) every path is /<bucket>/<key>, so that path is an
- * object in bucket "v1" and is held to the cap like any S3 request.
+ * volume file PUT, and the S3 API's single PutObject, which is one. A block
+ * volume's handler refuses past SINGLE_PUT_MAX_BYTES on the declared length
+ * and buffers a chunked body only up to it; a shared volume's handler checks
+ * the length against the volume's size. The S3 front sends a PutObject there
+ * only with a declared length (411 without one), and an aws-chunked body ends
+ * at its x-amz-decoded-content-length (sigv4.ts). On the S3 host every path
+ * is /<bucket>/<key> (a files-API path there is an object in bucket "v1");
+ * on the API host the S3 API is under VOLUME_S3_PATH. UploadPart (uploadId or
+ * partNumber) stays held to the cap, a part's own limit.
  */
-export function bodyCapExempt(method: string, pathname: string, host = ''): boolean {
-  return method === 'PUT' && VOLUME_FILE_PUT.test(pathname) && !isS3Host(host);
+export function bodyCapExempt(method: string, pathname: string, host = '', search = ''): boolean {
+  if (method !== 'PUT') return false;
+  const s3 = isS3Host(host) ? pathname : pathname.startsWith(`${VOLUME_S3_PATH}/`) ? pathname.slice(VOLUME_S3_PATH.length) : null;
+  if (s3 === null) return VOLUME_FILE_PUT.test(pathname);
+  const q = new URLSearchParams(search);
+  return /^\/[^/]+\/./.test(s3) && !q.has('uploadId') && !q.has('partNumber');
 }
 
 const hostOf = (req: Request) => req.headers.get('host') ?? new URL(req.url).host;
+const exempt = (req: Request, pathname: string) => bodyCapExempt(req.method, pathname, hostOf(req), new URL(req.url).search);
 
 /** A 413 for a declared length over the cap, or null when the request may go on. */
 export function declaredBodyRefusal(req: Request, pathname: string, max = MAX_REQUEST_BODY_BYTES): Response | null {
-  if (bodyCapExempt(req.method, pathname, hostOf(req))) return null;
+  if (exempt(req, pathname)) return null;
   const raw = req.headers.get('content-length');
   if (raw === null) return null;
   const declared = Number(raw);
@@ -62,7 +71,7 @@ export function declaredBodyRefusal(req: Request, pathname: string, max = MAX_RE
  * wrapping (no body, a declared length, or an exempt route).
  */
 export function cappedChunkedBody(req: Request, pathname: string, max = MAX_REQUEST_BODY_BYTES): ReadableStream<Uint8Array> | null {
-  if (!req.body || req.headers.get('content-length') !== null || bodyCapExempt(req.method, pathname, hostOf(req))) return null;
+  if (!req.body || req.headers.get('content-length') !== null || exempt(req, pathname)) return null;
   let seen = 0;
   return req.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, ctl) {

@@ -350,3 +350,66 @@ dbTest('a key never writes a control character into the log', async () => {
   for (const l of logged) expect(l).not.toMatch(/[\x00-\x1f\x7f]/);
   expect(logged.join('\n')).toContain('x\\n[volume-s3] forged\\r\\x1b[2J');
 }, 60_000);
+
+// As server.ts's ingress takes a request: the body cap (here 1 MiB, in place
+// of MAX_REQUEST_BODY_BYTES), then the request on to the S3 front.
+async function ingress(req: Request, cap: number): Promise<Response> {
+  const { cappedChunkedBody, declaredBodyRefusal } = await import('../requestBodyCap');
+  const path = new URL(req.url).pathname;
+  const over = declaredBodyRefusal(req, path, cap);
+  if (over) return over;
+  const capped = cappedChunkedBody(req, path, cap);
+  return app.fetch(capped ? new Request(req, { body: capped, duplex: 'half' } as RequestInit) : req);
+}
+
+dbTest('a single PutObject past the request cap streams through (aws-chunked, no Content-Length), and reads back whole', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3big-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const CAP = 1 << 20;
+  const size = 3 * CAP + 12345;
+  const data = randomBytes(size);
+  // STREAMING-UNSIGNED-PAYLOAD-TRAILER in 64 KiB chunks with a checksum trailer, as SDKs stream a body
+  const enc = new TextEncoder();
+  const framed: Uint8Array[] = [];
+  for (let o = 0; o < size; o += 65536) {
+    const c = data.subarray(o, o + 65536);
+    framed.push(enc.encode(`${c.byteLength.toString(16)}\r\n`), c, enc.encode('\r\n'));
+  }
+  framed.push(enc.encode('0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n'));
+  const signed = await s3.sign(`${S3}/${b}/big.bin`, {
+    method: 'PUT',
+    headers: { 'x-amz-content-sha256': 'STREAMING-UNSIGNED-PAYLOAD-TRAILER', 'content-encoding': 'aws-chunked', 'x-amz-decoded-content-length': String(size), 'x-amz-trailer': 'x-amz-checksum-crc32' },
+  });
+  const body = new ReadableStream<Uint8Array>({ start(c) { for (const f of framed) c.enqueue(f); c.close(); } });
+  // Before: 503 "the shared volume service could not be reached" (the cap failed the stream the write was fed from).
+  const put = await ingress(new Request(signed.url, { method: 'PUT', headers: signed.headers, body, duplex: 'half' } as RequestInit), CAP);
+  expect(put.status, await put.clone().text()).toBe(200);
+  const got = await call(s3, 'GET', `/${b}/big.bin`);
+  expect(Buffer.from(await got.arrayBuffer()).equals(data)).toBe(true);
+  // An UploadPart is still held to the cap.
+  const part = await ingress(withLength(await s3.sign(`${S3}/${b}/big.bin?partNumber=1&uploadId=u`, { method: 'PUT', body: data }), data), CAP);
+  expect(part.status).toBe(413);
+}, 60_000);
+
+dbTest('the CRT client\'s signed content-length: 0, dropped by a proxy on a DELETE or GET, still verifies', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3crt-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  expect((await call(s3, 'PUT', `/${b}/a.txt`, { body: 'hello' })).status).toBe(200);
+  // signed with content-length: 0, delivered without it (as a Go reverse proxy forwards an empty GET or DELETE)
+  const bare = async (method: string) => {
+    const r = await s3.sign(`${S3}/${b}/a.txt`, { method, headers: { 'content-length': '0', 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD' }, aws: { allHeaders: true } });
+    expect(r.headers.get('authorization')).toContain('content-length;');
+    const h = new Headers(r.headers);
+    h.delete('content-length');
+    return app.fetch(new Request(r.url, { method, headers: h }));
+  };
+  const get = await bare('GET');
+  expect([get.status, await get.text()]).toEqual([200, 'hello']);
+  // Before: 403 AccessDenied "the request is not signed with AWS Signature Version 4".
+  expect((await bare('DELETE')).status).toBe(204);
+  expect(await code(await call(s3, 'GET', `/${b}/a.txt`))).toBe('NoSuchKey');
+}, 60_000);

@@ -1,7 +1,10 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { dur, healthTones, isAbuseReport, isLiveReport, isOrgsReport, since, sortFlags, visibleVms, type AbuseFlag, type LiveReport, type RunnerVm } from '../lib/runners-admin';
+import {
+  dur, durablePct, fmtBytes, healthTones, isAbuseReport, isCacheOrgState, isCacheOverview, isLiveReport, isOrgsReport, since, sinceMs, sortFlags, visibleVms,
+  type AbuseFlag, type LiveReport, type RunnerVm,
+} from '../lib/runners-admin';
 
 const vm = (o: Partial<RunnerVm>): RunnerVm => ({
   sandbox_id: 'sbx', key: 'sbx', org_id: 'o1', org_name: 'Acme', repo: 'acme/api', label: 'platinum-4vcpu-ubuntu-2404',
@@ -78,5 +81,27 @@ describe('runners admin helpers', () => {
     assert.match(view, /\/internal\/admin\/runners\/vms\/\$\{encodeURIComponent\(a\)\}\/stop/);
     assert.match(view, /\/internal\/admin\/runners\/abuse\/\$\{encodeURIComponent\(a\)\}\/review/);
     assert.match(view, /\/internal\/admin\/runners\/jobs\/\$\{encodeURIComponent\(a\)\}\/\$\{encodeURIComponent\(b!\)\}\/resync/);
+  });
+
+  test('shared cache: bytes, durable share, the two response shapes, and the panel route', () => {
+    assert.equal(fmtBytes(0), '0 B');
+    assert.equal(fmtBytes(512), '512 B');
+    assert.equal(fmtBytes(1536), '1.5 KiB');
+    assert.equal(fmtBytes(3.2 * 1024 ** 3), '3.2 GiB');
+    assert.equal(fmtBytes(null), '—');
+    assert.equal(durablePct(250, 1000), '25%');
+    assert.equal(durablePct(0, 0), '—');
+    assert.equal(sinceMs(NOW - 90_000, NOW), '1m 30s ago');
+    assert.equal(sinceMs(null, NOW), '—');
+    const totals = { entries: 0, bytes: 0, durableEntries: 0, durableBytes: 0, pendingEntries: 0, pendingBytes: 0, oldestPendingAt: null };
+    assert.equal(isCacheOverview({ totals, nodes: [], orgs: [] }), true);
+    assert.equal(isCacheOverview({ totals, nodes: [] }), false);
+    assert.equal(isCacheOrgState({ orgId: 'o1', totals, nodes: [], repos: [], policy: null }), true);
+    assert.equal(isCacheOrgState({ totals, nodes: [], orgs: [] }), false);
+    const app = readFileSync(new URL('../app/admin/admin-app.tsx', import.meta.url), 'utf8');
+    assert.match(app, /<\$\{RunnersAdminView\} key="cache"/);
+    const view = readFileSync(new URL('../app/admin/admin-runners.tsx', import.meta.url), 'utf8');
+    assert.match(view, /\/internal\/admin\/runners\/cache-storage\.json/);
+    assert.match(view, /\/internal\/admin\/runners\/cache-storage\/\$\{encodeURIComponent\(a\)\}\/policy/);
   });
 });

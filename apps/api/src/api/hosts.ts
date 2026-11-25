@@ -79,6 +79,7 @@ import { markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjec
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
+import { gitMirrorSource } from '../runners/caches';
 
 // Every sandboxes column but env_vars (~17 KB a row on prod, TOASTed). The
 // command-completion path locks and reads one sandbox row per lifecycle
@@ -3104,6 +3105,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { acked, skipped } = await ingestNetUsage(id, parsed.data.records);
     if (skipped) console.warn(`[egress] host ${id} sent ${skipped} malformed net-usage record(s); not acked`);
     return c.json({ acked });
+  })
+
+  // POST /internal/hosts/:id/egress-flows {ask?: [sandboxId], flows?: [{sandboxId, ip, port, proto}]}
+  //
+  // The host's flow sampler (netflows.go): which of the asked sandboxes are
+  // runner VMs (the host records no one else's flows), and the runner VMs' new
+  // internet destinations for the mining-pool check (runners/egressFlows.ts).
+  .post('/:id/egress-flows', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { EgressFlowsBody, ingestEgressFlows } = await import('../runners/egressFlows');
+    const parsed = EgressFlowsBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid egress-flows body', issues: parsed.error.issues.slice(0, 5) }, 400);
+    const { runners } = await ingestEgressFlows(id, parsed.data);
+    return c.json({ runners });
   })
 
   // POST /internal/hosts/:id/residential-proxy {sandboxIds}
@@ -6286,6 +6302,35 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!ip) return c.json({ error: 'ip must be an IPv4 address' }, 400);
     const binding = await cacheBindingFor(hostId, ip);
     return binding ? c.json({ binding }) : c.json({ error: 'not a runner vm' }, 404);
+  })
+  // RUNNER CACHE GIT SOURCE (apps/runner-cache src/gitmirror.ts): where the
+  // host's git warm cache fetches one (org, repository) from, and a token that
+  // reads only that repository's contents. Only for a repository the git warm
+  // cache is on for whose runner VMs ran on the asking host (runners/caches.ts
+  // gitMirrorSource); anything else is 404. The token is short-lived and the
+  // cache keeps it in memory.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/runner-cache/git-source', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host' && auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (auth.role !== 'host' || !auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else if (auth.role === 'host') { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // A cache asks once per mirror per refresh (minutes), and caches the answer.
+    if (!rateAllow(`runner-cache-git-source:${hostId}`, envFloat('PT_RUNNER_CACHE_GIT_SOURCE_RATE_PER_S', 5), envInt('PT_RUNNER_CACHE_GIT_SOURCE_BURST', 50))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const body = await c.req.json().catch(() => ({})) as { orgId?: unknown; repoId?: unknown };
+    const orgId = typeof body?.orgId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(body.orgId) ? body.orgId : null;
+    const repoId = typeof body?.repoId === 'number' && Number.isSafeInteger(body.repoId) && body.repoId > 0 ? body.repoId : null;
+    if (!orgId || !repoId) return c.json({ error: 'orgId (an org id) and repoId (a GitHub repository id) are required' }, 400);
+    const source = await gitMirrorSource(hostId, orgId, repoId);
+    return source ? c.json(source) : c.json({ error: 'not mirrored for this host' }, 404);
   })
   .post('/:id/egress-policies', async (c) => {
     const auth = c.get('auth');
