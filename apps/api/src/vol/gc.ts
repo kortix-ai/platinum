@@ -1985,16 +1985,29 @@ const DELETED_MOUNTS_FULL_MS = 60 * 60_000;
 let deletedMountsFullAt = 0;
 export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): Promise<void> {
   const full = opts.full ?? Date.now() - deletedMountsFullAt >= DELETED_MOUNTS_FULL_MS;
-  const recent = full ? sql`` : sql`AND s.deleted_at > now() - interval '3 hours'`;
-  await db.execute(sql`
-    UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
-      FROM sandboxes s
-     WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
-       ${recent}
-       AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
-       AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
-                         AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')
-  `);
+  const pending = sql`NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
+                         AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')`;
+  if (full) {
+    await db.execute(sql`
+      UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
+        FROM sandboxes s
+       WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
+         AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+         AND ${pending}
+    `);
+  } else {
+    // Materialized, so the recent deletes are read on their own, by their
+    // deleted_at, and only their mounts are looked up.
+    await db.execute(sql`
+      WITH gone AS MATERIALIZED (
+        SELECT s.id FROM sandboxes s
+         WHERE s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes' AND s.deleted_at > now() - interval '3 hours'
+           AND ${pending})
+      UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
+        FROM gone g
+       WHERE m.sandbox_id = g.id AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+    `);
+  }
   if (full) deletedMountsFullAt = Date.now();
 }
 
