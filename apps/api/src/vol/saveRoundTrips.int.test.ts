@@ -37,6 +37,7 @@ afterAll(async () => {
   const { __setVolCopyImpl } = await import('./s3');
   __setVolCopyImpl(null);
   await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}`;
   for (const v of vols) {
     await pg`DELETE FROM volume_pending_blocks WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_meta WHERE volume_id = ${v}`;
@@ -169,6 +170,8 @@ dbTest('the same commit sent again, even at once, is recorded once and answered 
   expect((await send()).outcome).toBe('fast');
 });
 
+const chunkRows = async (sha_: string) => (await pg`SELECT 1 FROM volume_chunk_refs WHERE org_id = ${orgId} AND sha = decode(${sha_}, 'hex')`).length;
+
 dbTest('a claim and a report that run out of time answer nothing and keep nothing', async () => {
   const { claimChunks, chunksStored, chunkReportsDrained, resetClaimed } = await import('./chunks');
   resetClaimed();
@@ -180,7 +183,7 @@ dbTest('a claim and a report that run out of time answer nothing and keep nothin
   const holder = await pg.reserve();
   try {
     await holder.unsafe('BEGIN');
-    await holder.unsafe('LOCK TABLE volume_chunks IN ACCESS EXCLUSIVE MODE');
+    await holder.unsafe('LOCK TABLE volume_chunk_refs IN ACCESS EXCLUSIVE MODE');
     // The delete of a gone pack and the lookup, blocked behind the lock: out of time.
     expect(await claimChunks(orgId, 'vc_rt_claim', [{ sha: c[0]!, raw: 1000 }], [pack], { callMs: 150 })).toEqual([]);
     // The report is answered without the table, and goes in once the lock is gone.
@@ -189,14 +192,13 @@ dbTest('a claim and a report that run out of time answer nothing and keep nothin
   } finally { holder.release(); }
   expect(await chunkReportsDrained()).toBe(true);
   // The gone pack's row is still there, and the report is recorded.
-  expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c[0]!}`)[0]!.n).toBe(1);
-  expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c[1]!}`)[0]!.n).toBe(1);
+  expect(await chunkRows(c[0]!)).toBe(1);
+  expect(await chunkRows(c[1]!)).toBe(1);
 });
 
 // ── the catalog calls carry their authority check in their own statements ──
 
 const refOf = (s: string, pack: string) => ({ sha: s, pack, off: 0, stored: 300, frameRaw: 1000, at: 0, raw: 1000 });
-const chunkRows = async (sha_: string) => (await pg`SELECT sha, pack_sha FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${sha_}`).length;
 
 dbTest('a host that does not serve the volume is refused, and its call changes nothing, once the volume is known to the control plane', async () => {
   const { hostClaimChunks, hostChunksStored } = await import('./hostApi');

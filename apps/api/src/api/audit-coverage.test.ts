@@ -72,8 +72,8 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/vol/commits/:commitId/lookup': 'machine channel — a read: what was recorded for a commit id, asked before a retry writes the commit\'s files',
   'hosts.ts:POST:/:id/vol/commits/:commitId/meta-flushed': 'machine channel — a commit\'s inline metadata reached S3; recorded as volume_commits.meta_flushed',
   'hosts.ts:POST:/:id/vol/blocks/flushed': 'machine channel — fast-acked blocks reached S3; recorded by deleting their volume_pending_blocks rows',
-  'hosts.ts:POST:/:id/vol/chunks/claim': 'machine channel — a format 2 commit asking the chunk catalog which of its chunks the org stores, per batch of chunks; recorded in volume_chunks',
-  'hosts.ts:POST:/:id/vol/chunks/stored': 'machine channel — where a format 2 commit stored a pack of chunks; recorded in volume_chunks',
+  'hosts.ts:POST:/:id/vol/chunks/claim': 'machine channel — a format 2 commit asking the chunk catalog which of its chunks the org stores, per batch of chunks; recorded in volume_chunk_refs',
+  'hosts.ts:POST:/:id/vol/chunks/stored': 'machine channel — where a format 2 commit stored a pack of chunks; recorded in volume_chunk_refs',
   'hosts.ts:POST:/:id/vol/sharedfs/credentials': 'machine channel — mints short-lived shared volume credentials for the attachments the host serves, on every refresh; writes nothing',
   // Volume data-plane traffic from a user credential.
   'volumes.ts:POST:/:v/heartbeat': 'a temporary volume\'s keep-alive every 30 s; one row each would bury the log',

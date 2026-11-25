@@ -1941,6 +1941,39 @@ export const volumeChunks = pgTable('volume_chunks', {
   stateCk: check('volume_chunks_state_ck', sql`${t.state} in ('pending','stored')`),
 }));
 
+// The chunk catalog as it is written now (vol/chunks.ts): the same sample as
+// volume_chunks, with binary shas and only what a stored ref needs. A report
+// inserts into it and nothing updates it: a row is inserted once and deleted
+// with its pack. volume_chunks is read beside it until it is retired
+// (docs/internal/chunk-catalog-refs.md); the copy job moves its sample here.
+export const volumeChunkRefs = pgTable('volume_chunk_refs', {
+  orgId: text('org_id').notNull(),
+  sha: bytea('sha').notNull(),
+  packSha: bytea('pack_sha').notNull(),
+  frameOff: bigint('frame_off', { mode: 'number' }).notNull(),
+  frameStored: integer('frame_stored').notNull(),
+  frameRaw: integer('frame_raw').notNull(),
+  frameAt: integer('frame_at').notNull(),
+  rawLen: integer('raw_len').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.sha] }),
+  packIdx: index('volume_chunk_refs_pack_idx').on(t.orgId, t.packSha),
+  shaLenCk: check('volume_chunk_refs_sha_len_ck', sql`octet_length(${t.sha}) = 32 and octet_length(${t.packSha}) = 32`),
+}));
+
+// Where the copy of volume_chunks' sample into volume_chunk_refs stands
+// (vol/chunkCatalogCopy.ts): one row, the next heap page to copy.
+export const volumeChunkCopy = pgTable('volume_chunk_copy', {
+  id: integer('id').primaryKey(),
+  nextPage: bigint('next_page', { mode: 'number' }).notNull().default(0),
+  copied: bigint('copied', { mode: 'number' }).notNull().default(0),
+  startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
+  doneAt: timestamp('done_at', { withTimezone: true }),
+}, (t) => ({
+  oneRowCk: check('volume_chunk_copy_one_row_ck', sql`${t.id} = 1`),
+}));
+
 export const volumeTags = pgTable('volume_tags', {
   volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
   name: text('name').notNull(),
