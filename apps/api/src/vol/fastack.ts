@@ -254,10 +254,12 @@ export const durableSeqOnAdvance = (volumeId: string, seq: number | SQL, ownPend
 /**
  * A host reports blocks in S3. Only its own rows go (the writer's, or the
  * rows a volume.flush_l2 on it was asked to copy); durable_seq advances and a
- * merge that was waiting on them is dispatched.
+ * merge that was waiting on them is dispatched. With `settle`, the volumes
+ * are added to it instead, for the caller to settle once after several
+ * reports (settleFlushed).
  */
 export async function blocksFlushed(hostId: string, shas: string[], commitId?: string | null, fromHostId?: string | null,
-  scope?: { volumeId: string; orgId: string }): Promise<number> {
+  scope?: { volumeId: string; orgId: string }, settle?: Set<string>): Promise<number> {
   if (!shas.length) return 0;
   const owner = fromHostId ?? hostId;
   const vols = new Set<string>();
@@ -276,12 +278,18 @@ export async function blocksFlushed(hostId: string, shas: string[], commitId?: s
       await db.execute(sql`DELETE FROM volume_pending_commits WHERE commit_id = ${e.commit_id} AND host_id = ${e.host_id} AND cardinality(shas) = 0`);
     }
   }
+  if (settle) for (const v of vols) settle.add(v);
+  else await settleFlushed(vols);
+  return n;
+}
+
+/** After blocks of these volumes were cleared: durable_seq moves on, and a merge waiting on them goes. */
+export async function settleFlushed(vols: Iterable<string>): Promise<void> {
   for (const v of vols) {
     await recomputeDurableSeqSoon(v);
     const { dispatchMerge } = await import('./commits');
     void dispatchMerge(v).catch((e) => console.warn(`[vol] merge dispatch ${v}: ${e?.message ?? e}`));
   }
-  return n;
 }
 
 /**
@@ -376,7 +384,7 @@ const UNSCOPED_FLUSH_HEADS = 4096;
  * whose copy exists go, scoped to their volume. A row not confirmed (S3
  * unreachable, past the HEAD budget) stays for healStalePending.
  */
-export async function blocksFlushedUnscoped(hostId: string, shas: string[], stat?: (key: string) => Promise<unknown | null>): Promise<number> {
+export async function blocksFlushedUnscoped(hostId: string, shas: string[], stat?: (key: string) => Promise<unknown | null>, settle?: Set<string>): Promise<number> {
   if (!shas.length) return 0;
   const rows: Array<{ org_id: string; volume_id: string; sha: string; chunked: boolean }> = [];
   for (let i = 0; i < shas.length; i += 5000) {
@@ -401,7 +409,7 @@ export async function blocksFlushedUnscoped(hostId: string, shas: string[], stat
     groups.set(k, g);
   }
   let n = 0;
-  for (const g of groups.values()) n += await blocksFlushed(hostId, g.shas, null, null, { volumeId: g.volumeId, orgId: g.orgId });
+  for (const g of groups.values()) n += await blocksFlushed(hostId, g.shas, null, null, { volumeId: g.volumeId, orgId: g.orgId }, settle);
   return n;
 }
 

@@ -22,7 +22,7 @@ import { recordEmptyImage, splitOverwritten } from './service';
 import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
 import { guardedMountUpdate, type MountState } from './volumeMountState';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, sha256Hex, verifyInlineMeta, type MetaKind } from './meta';
-import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
+import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX, settleFlushed } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { onShareCommandComplete, SHARE_OPS } from './sharedfs';
 import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, CLOSED_MOUNT_CATALOG_GRACE_MIN, hostConverting } from './chunks';
@@ -753,12 +753,12 @@ export function startHostVolSave(hostId: string, raw: unknown[], complete = fals
 const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCKS_MAX), commitId: z.string().max(64).nullish() });
 
 /** POST /vol/blocks/flushed: fast-acked blocks this host wrote are in S3 now. Only its own rows go. */
-export async function hostBlocksFlushed(hostId: string, raw: unknown): Promise<HostReply> {
+export async function hostBlocksFlushed(hostId: string, raw: unknown, settle?: Set<string>): Promise<HostReply> {
   try {
     const b = BlocksFlushedBody.parse(raw);
     // A report that names no commit does not say which org's copy it stored:
     // only the rows whose org's copy is in S3 go (blocksFlushedUnscoped).
-    return ok({ deleted: b.commitId ? await blocksFlushed(hostId, b.shas, b.commitId) : await blocksFlushedUnscoped(hostId, b.shas) });
+    return ok({ deleted: b.commitId ? await blocksFlushed(hostId, b.shas, b.commitId, null, undefined, settle) : await blocksFlushedUnscoped(hostId, b.shas, undefined, settle) });
   } catch (e) { return fail(e); }
 }
 
@@ -800,8 +800,11 @@ export async function hostReports(hostId: string, raw: unknown): Promise<HostRep
     const b = ReportsBody.parse(raw);
     const shas = b.flushed.reduce((n: number, f: any) => n + (Array.isArray(f?.shas) ? f.shas.length : 0), 0);
     if (shas > VOL_REPORT_SHAS_MAX) return { status: 400, body: { error: `at most ${VOL_REPORT_SHAS_MAX} flushed blocks per report`, code: 'bad_request' } };
+    // The flushed items' volumes are settled once, after all of them
+    // (durable_seq, the merge waiting on them), not once per item.
+    const settle = new Set<string>();
     const tasks: Array<() => Promise<HostReply>> = [
-      ...b.flushed.map((f) => () => hostBlocksFlushed(hostId, f)),
+      ...b.flushed.map((f) => () => hostBlocksFlushed(hostId, f, settle)),
       ...b.metaFlushed.map((m) => () => hostMetaFlushed(hostId, m.commitId)),
       ...b.stored.map((s) => () => hostChunksStored(hostId, s)),
     ];
@@ -822,6 +825,12 @@ export async function hostReports(hostId: string, raw: unknown): Promise<HostRep
     };
     await Promise.all(Array.from({ length: Math.min(VOL_REPORT_PARALLEL, tasks.length) }, worker));
     const nf = b.flushed.length, nm = b.metaFlushed.length;
+    // As on the route: the rows are cleared whatever this does, and a
+    // durable_seq it failed to move moves with the volume's next report or
+    // head move (durableSeqOnAdvance).
+    try { await settleFlushed(settle); } catch (e: any) {
+      console.warn(`[vol] host ${hostId} report: settling ${[...settle].join(',')}: ${e?.message ?? e}`);
+    }
     return ok({ flushed: out.slice(0, nf), metaFlushed: out.slice(nf, nf + nm), stored: out.slice(nf + nm) });
   } catch (e) { return fail(e); }
 }

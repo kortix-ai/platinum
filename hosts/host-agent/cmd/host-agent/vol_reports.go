@@ -159,8 +159,9 @@ func (r *volReporter) poke() {
 func (r *volReporter) loop() {
 	for {
 		r.mu.Lock()
-		var wait time.Duration = -1
-		if len(r.q) > 0 {
+		queued := len(r.q) > 0
+		var wait time.Duration
+		if queued {
 			due := r.q[0].due
 			for _, it := range r.q[1:] {
 				if it.due.Before(due) {
@@ -173,7 +174,7 @@ func (r *volReporter) loop() {
 			}
 		}
 		r.mu.Unlock()
-		if wait < 0 {
+		if !queued {
 			<-r.wake
 			continue
 		}

@@ -230,7 +230,10 @@ dbTest('row writes per fast-acked commit: one insert and one delete, whatever it
   const { blocksFlushed } = await import('./fastack');
   // Every row written to either pending table, counted by a trigger.
   await pg`CREATE SEQUENCE IF NOT EXISTS rt_pending_writes`;
-  await pg`CREATE OR REPLACE FUNCTION rt_pending_count() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval('rt_pending_writes'); RETURN NULL; END $$`;
+  // Only this file's org: other suites write these tables at the same time.
+  await pg.unsafe(`CREATE OR REPLACE FUNCTION rt_pending_count() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+    IF (CASE WHEN TG_OP = 'DELETE' THEN OLD.org_id ELSE NEW.org_id END) = '${orgId}' THEN PERFORM nextval('rt_pending_writes'); END IF;
+    RETURN NULL; END $$`);
   for (const t of ['volume_pending_blocks', 'volume_pending_commits']) {
     await pg.unsafe(`CREATE TRIGGER rt_pending_count AFTER INSERT OR UPDATE OR DELETE ON ${t} FOR EACH ROW EXECUTE FUNCTION rt_pending_count()`);
   }
@@ -254,4 +257,44 @@ dbTest('row writes per fast-acked commit: one insert and one delete, whatever it
   } finally {
     for (const t of ['volume_pending_blocks', 'volume_pending_commits']) await pg.unsafe(`DROP TRIGGER rt_pending_count ON ${t}`);
   }
+});
+
+dbTest('the reports of saves on one host: one request and fewer statements than one route each', async () => {
+  const { hostReports, hostBlocksFlushed, hostMetaFlushed, hostChunksStored } = await import('./hostApi');
+  const { roundTrips } = await import('../test/roundTrips');
+  const v = await volume(2);
+  const ref = (s: string) => ({ sha: s, pack: sha('p'), off: 0, stored: 100, frameRaw: 100, at: 0, raw: 100 });
+  // Four saves' worth of reports, as a host has them queued: each save's
+  // flushed blocks, its metadata flushed, and two packs stored.
+  const saves = async () => {
+    const out = [];
+    let base = v.head;
+    for (let i = 0; i < 4; i++) {
+      const blocks = shas(8);
+      const c = await fastAck(v, base, blocks);
+      base = c;
+      out.push({ c, blocks, packs: [[ref(sha('a')), ref(sha('b'))], [ref(sha('c'))]] });
+    }
+    return out;
+  };
+  const one = await saves();
+  const old = await roundTrips(async () => {
+    for (const s of one) {
+      await hostBlocksFlushed(hostId, { commitId: s.c, shas: s.blocks });
+      await hostMetaFlushed(hostId, s.c);
+      for (const p of s.packs) await hostChunksStored(hostId, { volumeId: v.id, upload: s.c, refs: p });
+    }
+  });
+  const two = await saves();
+  const batched = await roundTrips(() => hostReports(hostId, {
+    flushed: two.map((s) => ({ commitId: s.c, shas: s.blocks })),
+    metaFlushed: two.map((s) => ({ commitId: s.c, volumeId: v.id })),
+    stored: two.flatMap((s) => s.packs.map((p) => ({ volumeId: v.id, upload: s.c, refs: p }))),
+  }));
+  console.log(`[saveReports] 4 saves' reports: one route each ${one.length * 4} requests, ${old.stmts.length} statements, ${old.rt} sequential round trips; ` +
+    `batched 1 request, ${batched.stmts.length} statements, ${batched.rt} sequential round trips`);
+  expect((batched.result.body as any).flushed.every((x: any) => x.status === 200)).toBe(true);
+  expect(await rowsOf(two[3]!.c)).toEqual([]);
+  expect(batched.stmts.length).toBeLessThanOrEqual(old.stmts.length);
+  expect(batched.rt).toBeLessThan(old.rt);
 });
