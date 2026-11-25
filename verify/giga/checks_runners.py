@@ -845,3 +845,48 @@ def admin_runners_ops(ctx):
     status, _, _ = _req(ctx, "POST", "/internal/admin/runners/maintenance/everything", token=admin)
     if status != 400:
         raise Fail(f"POST /internal/admin/runners/maintenance/<unknown> -> {status}, wanted 400")
+
+
+@check("admin.runners_cache_storage", "admin", kind="correctness", cost="light")
+def admin_runners_cache_storage(ctx):
+    """The operator's shared runner cache view (/internal/admin/runners/cache-storage*): refused to an
+    org key; with an admin token the overview and an org with no cache answer with their shapes, and a
+    retention that is not a whole number of days is a 400 that stores nothing. Read-only, prod included."""
+    import gutil as g
+    from checks_card_links import _req
+    from core import Skip
+
+    base = "/internal/admin/runners/cache-storage"
+    for method, path, body in (("GET", f"{base}.json", None), ("PUT", f"{base}/org_giga_none/policy", {"retentionDays": 7}),
+                               ("DELETE", f"{base}/org_giga_none/policy", None)):
+        status, _, _ = _req(ctx, method, path, body, token=ctx.t.key)
+        if status not in (401, 403):
+            raise Fail(f"an org key on {method} {path} -> {status}, wanted 401/403")
+    try:
+        admin = g.admin_token(ctx)
+    except Skip:
+        raise Skip("no admin token for this target: only the org-key refusals ran")
+
+    status, ov, ms = _req(ctx, "GET", f"{base}.json", token=admin)
+    if status != 200 or not isinstance(ov, dict) or not {"totals", "nodes", "orgs"} <= set(ov):
+        raise Fail(f"GET cache-storage.json -> {status}: {str(ov)[:200]}")
+    t = ov["totals"]
+    if t.get("durableBytes", 0) > t.get("bytes", -1) or t.get("pendingBytes", 0) > t.get("bytes", -1):
+        raise Fail(f"cache totals do not add up: {t}")
+    if sum(o["bytes"] for o in ov["orgs"]) != t["bytes"]:
+        raise Fail("the orgs' cache bytes do not add up to the total")
+    ctx.metric("admin_runner_cache_ms", round(ms, 1))
+    ctx.metric("runner_cache_bytes", t["bytes"])
+
+    status, one, _ = _req(ctx, "GET", f"{base}.json?org=org_giga_none", token=admin)
+    if status != 200 or not isinstance(one, dict) or one.get("orgId") != "org_giga_none" or one.get("repos") != [] \
+            or one.get("policy") is not None or one.get("totals", {}).get("entries") != 0:
+        raise Fail(f"an org with no cache -> {status}: {str(one)[:200]}")
+
+    for body in ({"retentionDays": 1.5}, {"retentionDays": "7"}, {}):
+        status, b, _ = _req(ctx, "PUT", f"{base}/org_giga_none/policy", body, token=admin)
+        if status != 400:
+            raise Fail(f"PUT policy {body} -> {status}, wanted 400: {str(b)[:200]}")
+    status, one, _ = _req(ctx, "GET", f"{base}.json?org=org_giga_none", token=admin)
+    if status != 200 or one.get("policy") is not None:
+        raise Fail(f"a refused retention was stored: {str(one)[:200]}")
