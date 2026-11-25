@@ -39,6 +39,7 @@ afterAll(async () => {
   await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
   for (const v of vols) {
     await pg`DELETE FROM volume_pending_blocks WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_pending_commits WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_meta WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${v}`;
@@ -88,7 +89,7 @@ dbTest('a write failing at any position of a head update keeps nothing of the co
     ['volume_commits', 'INSERT', `NEW.id = '${c}'`],
     ['volumes', 'UPDATE', `NEW.id = '${v.id}'`],
     ['volume_commit_meta', 'INSERT', `NEW.commit_id = '${c}'`],
-    ['volume_pending_blocks', 'INSERT', `NEW.commit_id = '${c}'`],
+    ['volume_pending_commits', 'INSERT', `NEW.commit_id = '${c}'`],
     ['volume_commit_intents', 'UPDATE', `NEW.id = '${intent}'`],
     ['volume_mounts', 'UPDATE', `NEW.id = '${mount}'`],
   ];
@@ -111,7 +112,7 @@ dbTest('a write failing at any position of a head update keeps nothing of the co
     expect(`${table}: ${vol!.head_commit_id}/${vol!.seq}`).toBe(`${table}: ${v.head}/1`);
     expect((await pg`SELECT count(*)::int AS n FROM volume_commits WHERE id = ${c}`)[0]!.n).toBe(0);
     expect((await pg`SELECT count(*)::int AS n FROM volume_commit_meta WHERE commit_id = ${c}`)[0]!.n).toBe(0);
-    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c}`)[0]!.n).toBe(0);
+    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_rows WHERE commit_id = ${c}`)[0]!.n).toBe(0);
     expect((await pg`SELECT state FROM volume_commit_intents WHERE id = ${intent}`)[0]!.state).toBe('active');
     const [m] = await pg`SELECT base_commit_id, last_commit_id FROM volume_mounts WHERE id = ${mount}`;
     expect(`${table}: ${m!.base_commit_id}/${m!.last_commit_id}`).toBe(`${table}: ${v.head}/null`);
@@ -122,7 +123,7 @@ dbTest('a write failing at any position of a head update keeps nothing of the co
   const [vol] = await pg`SELECT head_commit_id, commit_seq::int AS seq FROM volumes WHERE id = ${v.id}`;
   expect(vol).toMatchObject({ head_commit_id: c, seq: 2 });
   expect((await pg`SELECT count(*)::int AS n FROM volume_commit_meta WHERE commit_id = ${c}`)[0]!.n).toBe(1);
-  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c}`)[0]!.n).toBe(1);
+  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_rows WHERE commit_id = ${c}`)[0]!.n).toBe(1);
   expect((await pg`SELECT state FROM volume_commit_intents WHERE id = ${intent}`)[0]!.state).toBe('done');
   expect((await pg`SELECT base_commit_id, last_commit_id FROM volume_mounts WHERE id = ${mount}`)[0]).toMatchObject({ base_commit_id: c, last_commit_id: c });
 });
