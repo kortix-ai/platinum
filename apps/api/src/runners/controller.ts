@@ -96,6 +96,7 @@ import { held, holdUntil } from './debugShell';
 import { SAFETY_POLL_MS, resetSafetyPoll, safetyPoll } from './poll';
 import { grantSpawns, resetSpawnRate, spawnRoom } from './abuseResponse';
 import { agentEnvFor } from './tests/service';
+import { cacheSwitches } from './caches';
 import { isOrgSuspended } from '../orgSuspension';
 
 /** How often a pass covers every org. */
@@ -118,7 +119,7 @@ type Vm = typeof runnerVms.$inferSelect;
  * runners register in, and its sticky disk and debug hold settings.
  */
 type Repo = {
-  fullName: string; repoId: number | null; installationId: number | null; enabled: boolean; scope: RunnerScope; stickyDisk: boolean; debugHoldMinutes: number;
+  fullName: string; repoId: number | null; ownerId: number | null; installationId: number | null; enabled: boolean; scope: RunnerScope; stickyDisk: boolean; debugHoldMinutes: number;
 };
 
 // ── in-process state ───────────────────────────────────────────────────────
@@ -139,7 +140,7 @@ const poolOf = (scope: RunnerScope, label: string) => `${scopeKey(scope)}|${labe
 /** Where a VM's runner is registered: its repository's installation and scope (a repository gone from the org: personal scope, no installation). */
 const placeOf = (vm: Vm, repos: Map<string, Repo>): Repo =>
   repoOfRow(repos, vm.repo, vm.repoId)
-  ?? { fullName: vm.repo, repoId: vm.repoId, installationId: null, enabled: false, scope: runnerScope(vm.repo, 'User'), stickyDisk: false, debugHoldMinutes: 0 };
+  ?? { fullName: vm.repo, repoId: vm.repoId, ownerId: null, installationId: null, enabled: false, scope: runnerScope(vm.repo, 'User'), stickyDisk: false, debugHoldMinutes: 0 };
 
 const byIdIndex = new WeakMap<Map<string, Repo>, Map<number, Repo>>();
 /**
@@ -408,11 +409,16 @@ async function spawn(row: Vm, l: Label, templateId: string, repo: Repo): Promise
     // (run-job.sh writes it to /opt/platinum/agent.env). None when the org has
     // collection off or the deployment hands out none; never fails the spawn.
     const agentEnv = await agentEnvFor({ orgId: vm.orgId, repo: vm.repo, sandboxId: id, runnerName: vm.runnerName });
+    // The caches beside actions/cache this VM uses (runners/caches.ts), on
+    // the same stdin: run-job.sh keeps them for itself, never the job's.
+    // A failure to decide is no caches, never a failed spawn.
+    const caches = await cacheSwitches({ orgId: vm.orgId, repoId: vm.repoId ?? repo.repoId, ownerId: repo.ownerId, repoOnly: repo.scope.kind === 'repo' })
+      .catch((e) => { console.warn(`[runners] ${vm.runnerName}: cache switches not decided (${String(e?.message ?? e).slice(0, 200)}); none`); return {}; });
     // Not retried: a second start is a second runner process.
     const proc = await sbx(vm.orgId, 'POST', `/${id}/processes`, runJobProcess);
     const handle = proc.body?.handle;
     if (proc.status >= 400 || typeof handle !== 'string') throw new Error(`starting ${RUN_JOB} answered ${answerOf(proc)}`);
-    const fed = await sbx(vm.orgId, 'POST', `/${id}/processes/${encodeURIComponent(handle)}/stdin`, jitStdin(jit.encoded_jit_config, agentEnv));
+    const fed = await sbx(vm.orgId, 'POST', `/${id}/processes/${encodeURIComponent(handle)}/stdin`, jitStdin(jit.encoded_jit_config, { ...agentEnv, ...caches }));
     if (fed.status >= 400) throw new Error(`writing the JIT config to ${RUN_JOB} answered ${answerOf(fed)}`);
     // Bound to a job already (one fast enough to beat this write): it stays busy.
     await db.update(runnerVms).set({ readyAt: new Date() }).where(eq(runnerVms.sandboxId, id));
@@ -474,12 +480,12 @@ async function orgRepos(orgId: string): Promise<Map<string, Repo>> {
   const rows = await db.select({
     fullName: runnerRepos.fullName, repoId: runnerRepos.repoId, installationId: runnerRepos.installationId, enabled: runnerRepos.enabled,
     ownerType: runnerRepos.ownerType, suspendedAt: runnerInstallations.suspendedAt, login: runnerInstallations.accountLogin,
-    stickyDisk: runnerRepos.stickyDisk, debugHoldMinutes: runnerRepos.debugHoldMinutes,
+    stickyDisk: runnerRepos.stickyDisk, debugHoldMinutes: runnerRepos.debugHoldMinutes, ownerId: runnerRepos.ownerId,
   })
     .from(runnerRepos).leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
     .where(eq(runnerRepos.orgId, orgId));
   return new Map(rows.map((r) => [r.fullName, {
-    fullName: r.fullName, repoId: r.repoId, installationId: r.installationId, enabled: r.enabled && r.installationId !== null && !r.suspendedAt,
+    fullName: r.fullName, repoId: r.repoId, ownerId: r.ownerId, installationId: r.installationId, enabled: r.enabled && r.installationId !== null && !r.suspendedAt,
     // A repository with a sticky disk registers its runners at itself even in
     // an organization: an organization's runner takes any of its repositories'
     // jobs, and another repository's job must not run with this one's disk.

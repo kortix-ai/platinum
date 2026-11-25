@@ -431,6 +431,26 @@ def runners_cache_binding_confined(ctx):
     ctx.metric("runner_cache_binding_confined", True)
 
 
+@check("runners.cache_git_source_confined", "meta", kind="correctness", cost="light")
+def runners_cache_git_source_confined(ctx):
+    """The host-side runner cache's git warm cache asks the control plane for a repository's
+    name and a contents:read token (POST /internal/hosts/<id>/runner-cache/git-source) with
+    its host's own key. The route exists, and an org's key never gets a source or a token
+    from it, for `self` or a named host: no tenant can mint a read token for a repository."""
+    for host in ("self", "host_giga_probe"):
+        path = f"/internal/hosts/{host}/runner-cache/git-source"
+        code, b, _ = ctx.req("POST", path, {"orgId": "org_giga_probe", "repoId": 1}, retry_503=False)
+        if isinstance(b, dict) and ("token" in b or "fullName" in b):
+            raise Fail(f"POST {path} answered a non-host key with a git source: {str(b)[:200]}")
+        # 401/403 for an org key; an operator's admin key is let in and gets no source for a
+        # repository no VM of ran on a host that does not exist (400 for `self`, which needs
+        # a host key). Any other 404 is a router's: the route is not deployed here.
+        handled = code in (400, 401, 403) or (code == 404 and isinstance(b, dict) and b.get("error") == "not mirrored for this host")
+        if not handled:
+            raise Fail(f"POST {path} with the run's key -> {code}: {str(b)[:200]}")
+    ctx.metric("runner_cache_git_source_confined", True)
+
+
 def _operator_key(ctx):
     """The target's operator credential (meta.admin_key_file), read, never printed; None without one."""
     p = ctx.t.meta.get("admin_key_file")

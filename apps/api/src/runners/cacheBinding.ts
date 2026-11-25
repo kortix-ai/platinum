@@ -15,6 +15,8 @@ import { and, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { runnerJobs, runnerRepos, runnerRuns, runnerVms } from './schema';
+import type { RunnerCacheMode } from '../config';
+import { eslintCacheMode } from './caches';
 
 export type CacheBinding = {
   sandboxId: string;
@@ -31,6 +33,8 @@ export type CacheBinding = {
   sha: string | null;
   ref: string | null;
   defaultBranch: string | null;
+  /** The ESLint result cache mode the repository is opted into (runners/caches.ts), or null: the host cache refuses /eslint/v1. */
+  eslintCache: RunnerCacheMode | null;
 };
 
 /** A runner VM can have a job (and so a cache) in these states; not before it boots, not once it is being reaped. */
@@ -96,5 +100,7 @@ export async function cacheBindingFor(hostId: string, ip: string): Promise<Cache
     // base repository's own refs (apps/runner-cache/src/scope.ts).
     headRepoId: null,
     sha: job?.headSha ?? run?.headSha ?? null, ref, defaultBranch: repo.defaultBranch ?? null,
+    // By the repository the VM caches for now (its job's once known).
+    eslintCache: eslintCacheMode({ repoId: repo.repoId, ownerId: repo.ownerId }),
   };
 }

@@ -73,8 +73,24 @@ async function installationToken(installationId: number): Promise<string> {
   tokenCache.set(installationId, { token: r.token, exp: new Date(r.expires_at).getTime() });
   return r.token;
 }
+// Read tokens: one repository's contents, read-only, for the host's git warm
+// cache (runners/caches.ts gitMirrorSource). Reused until 5 minutes before expiry.
+const readTokens = new Map<string, { token: string; exp: number }>();
+/** An installation token that can read `repoId`'s contents and nothing else. */
+export async function repoReadToken(installationId: number, repoId: number): Promise<string> {
+  const k = `${installationId}:${repoId}`;
+  const hit = readTokens.get(k);
+  if (hit && hit.exp > Date.now() + 5 * 60_000) return hit.token;
+  const r = await gh(`/app/installations/${installationId}/access_tokens`, jwt(), {
+    method: 'POST', body: { repository_ids: [repoId], permissions: { contents: 'read' } },
+  });
+  readTokens.set(k, { token: r.token, exp: new Date(r.expires_at).getTime() });
+  if (readTokens.size > 10_000) readTokens.delete(readTokens.keys().next().value!);
+  return r.token;
+}
+
 /** Forget every cached installation token (tests, and a credential rotation). */
-export const resetRunnerTokens = () => { tokenCache.clear(); rates.clear(); groupIds.clear(); groupWarned.clear(); };
+export const resetRunnerTokens = () => { tokenCache.clear(); readTokens.clear(); rates.clear(); groupIds.clear(); groupWarned.clear(); };
 /** Forget one installation's token (suspended or uninstalled: GitHub has revoked it). */
 export const forgetRunnerToken = (installationId: number) => { tokenCache.delete(installationId); };
 
