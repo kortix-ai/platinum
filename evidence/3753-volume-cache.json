@@ -33,6 +33,24 @@
       "source": "reports/Platinum Cache plan.md section 3: POST /v1/volumes/{v}/fork at a tag, 0.17-0.22 s each for the 7.79 GB workspace and 5.98 GB docker volumes; a restore runs the same forkVolume, so the before and after are one number"
     },
     {
+      "name": "volume lookup by id (resolveVolume's query) without vs with the kind filter, Kortix volumes",
+      "unit": "ms",
+      "before": 0.185,
+      "after": 0.185,
+      "n": 30,
+      "where": "prod",
+      "source": "EXPLAIN (ANALYZE, BUFFERS) on the prod CP, read-only transaction, 30 runs each over 5 live Kortix volumes: p50 execution time; both plans use volumes_vold_org_live_id_idx. By name: 0.207 vs 0.181 ms, both volumes_org_live_name_ci_uq"
+    },
+    {
+      "name": "Kortix volume-count quota query, kind filter on every row (first cut) vs plain count",
+      "unit": "ms",
+      "before": 22.8,
+      "after": 18.7,
+      "n": 12,
+      "where": "prod",
+      "source": "EXPLAIN (ANALYZE) on the prod CP, read-only, alternating 12 runs each over Kortix's 21,964 live volumes: the kind filter cost 4.1 ms p50, so the count stays plain and subtracts the org's entry volumes (vol/service.ts cacheVolumeCount, an index read of volume_cache_entries)"
+    },
+    {
       "name": "GET /v1/volumes/{id} of an entry's own volume answering 200, hiding reverted vs this change",
       "unit": "volumes",
       "before": 1,

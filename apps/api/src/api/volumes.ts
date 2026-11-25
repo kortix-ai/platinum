@@ -63,7 +63,7 @@ import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, limitRefusal, subPathMaxBytes, v
 import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFolder, mountedFolderSizes, releasePlan } from '../vol/folderUsage';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
-import { storedBytesEstimate, orgStoredBytes, assertNameFree, createSharedfsVolume } from '../vol/service';
+import { storedBytesEstimate, orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount } from '../vol/service';
 import { admitSharedfsWriter, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
@@ -495,10 +495,10 @@ export const volumesRoute = new Hono<Env>()
     const l = volLimits(auth.orgId);
     // Root disks of sandboxes (vol/rootVolume.ts) are counted apart: they are
     // not held against max_volumes.
+    // Volume cache entries' own volumes are not held against max_volumes either (cacheVolumeCount).
     const [{ n, roots }] = await db.execute(sql`
-      SELECT count(*) FILTER (WHERE mount_path IS DISTINCT FROM '/')::int AS n, count(*) FILTER (WHERE mount_path = '/')::int AS roots
+      SELECT (count(*) FILTER (WHERE mount_path IS DISTINCT FROM '/'))::int - ${cacheVolumeCount(auth.orgId)} AS n, count(*) FILTER (WHERE mount_path = '/')::int AS roots
         FROM volumes WHERE org_id = ${auth.orgId} AND driver = 'vold' AND deleted_at IS NULL
-         AND kind IS DISTINCT FROM 'cache'
     `) as any[];
     const gib = 1024 ** 3;
     const rate = volumeFileRate(auth.orgId);
