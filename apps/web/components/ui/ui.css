@@ -224,10 +224,8 @@
 @media (hover: hover) and (pointer: fine) {
   .ui-number-step:not(:disabled):hover { color: var(--dx-text, var(--ui-head)); background: var(--dx-hover, var(--ui-raised)); }
 }
-.ui-number-step:not(:disabled):active svg { transform: scale(0.9); }
 /* A key step (↑ ↓ + −) shows the same press on the matching button, so the keyboard change is visible. */
 .ui-number-step[data-active]:not(:disabled) { color: var(--dx-text, var(--ui-head)); background: var(--dx-hover, var(--ui-raised)); }
-.ui-number-step[data-active]:not(:disabled) svg { transform: scale(0.9); }
 .ui-number-step:disabled { opacity: .35; cursor: default; }
 @media (pointer: coarse) { .ui-number-step::after { content: ''; position: absolute; inset: 50% auto auto 50%; width: 44px; height: 44px; transform: translate(-50%, -50%); } }
 .ui-number-scrub { display: inline-flex; cursor: ew-resize; user-select: none; }

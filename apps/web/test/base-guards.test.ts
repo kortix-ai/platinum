@@ -87,3 +87,11 @@ test('the app imports no old overlay package: overlays and controls go through c
   const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).filter(d => d.startsWith('@radix-ui/'));
   assert.deepEqual(deps, []);
 });
+
+test('pressing a control never moves or scales it: no active translate or scale anywhere', () => {
+  const css = ['app', 'components'].flatMap(d => walk(join(WEB, d))).filter(f => f.endsWith('.css'));
+  const app = ['app', 'components'].flatMap(d => walk(join(WEB, d))).filter(f => /\.tsx?$/.test(f));
+  const inClasses = hits(/\bactive:[\w:-]*(?:translate|scale)[\w[\].-]*/g, app);
+  const inCss = hits(/:active[^{}]*\{[^}]*\b(?:translate[XYZ]?|scale[XYZ]?)\s*\(/g, css);
+  assert.deepEqual([...inClasses, ...inCss], []);
+});

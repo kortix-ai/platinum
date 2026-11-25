@@ -500,12 +500,11 @@ export function SpawnSandboxModal({
       // Error banner — pinned at the top so a spawn failure (e.g. the usage-limit
       // 402) is visible immediately, not hidden below the fold past the form.
       h(InlineError, {
-        msg: err, busy,
-        className: 'border border-red-900/60 bg-red-950/20 text-red-300 text-[11px] px-3 py-2',
+        msg: err, busy, alert: true, className: '',
       },
         noCredit && h('a', {
           href: '#billing', onClick: () => onClose?.(),
-          className: 'ml-2 underline text-red-200 hover:text-red-100 whitespace-nowrap',
+          className: 'ml-2 underline underline-offset-2 whitespace-nowrap',
         }, 'Open Billing'),
       ),
 

@@ -274,11 +274,11 @@ function PasswordRow({ trackCredentialChange }: { trackCredentialChange: (p: Pro
           }>
           <form className="dx-card-fields" onSubmit={(e) => { e.preventDefault(); submit(); }}>
             <Field label="Current password" error={error || undefined}>
-              <Input type="password" autoFocus value={current} autoComplete="current-password"
+              <Input type="password" autoFocus value={current} autoComplete="current-password" placeholder="Your current password"
                 onChange={(e) => { setCurrent(e.target.value); setError(''); }} />
             </Field>
             <Field label="New password" help="At least 8 characters." error={short ? 'Use at least 8 characters.' : undefined}>
-              <Input type="password" value={next} autoComplete="new-password" onChange={(e) => setNext(e.target.value)} />
+              <Input type="password" value={next} autoComplete="new-password" placeholder="At least 8 characters" onChange={(e) => setNext(e.target.value)} />
             </Field>
             <button type="submit" hidden aria-hidden tabIndex={-1} />
           </form>
@@ -339,11 +339,11 @@ function DeleteAccountRow({ email, onLogout }: { email: string; onLogout: () => 
           }>
           <form className="dx-card-fields" onSubmit={(e) => { e.preventDefault(); submit(); }}>
             <Field label="Current password" error={error || undefined}>
-              <Input type="password" autoFocus value={password} autoComplete="current-password"
+              <Input type="password" autoFocus value={password} autoComplete="current-password" placeholder="Your password"
                 onChange={(e) => { setPassword(e.target.value); setError(''); }} />
             </Field>
             <Field label={<>Type <span className="dx-mono-inline">{email}</span> to confirm</>}>
-              <Input value={typed} autoComplete="off" spellCheck={false} onChange={(e) => setTyped(e.target.value)} />
+              <Input value={typed} placeholder={email} autoComplete="off" spellCheck={false} onChange={(e) => setTyped(e.target.value)} />
             </Field>
             <button type="submit" hidden aria-hidden tabIndex={-1} />
           </form>

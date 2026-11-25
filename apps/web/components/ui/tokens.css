@@ -13,7 +13,8 @@
   --ui-head: #f4f4f7;        /* headings, primary fill */
   --ui-body: #d6d6db;
   --ui-muted: #a4a4ac;       /* the dimmest text: 8.0:1 */
-  --ui-accent: #a78bfa;      /* focus, selected, code strings. Nothing else */
+  --ui-accent: #a78bfa;      /* focus, selected, code strings, and the accent button (a page's one create action) */
+  --ui-on-accent: #141021;   /* text on an accent fill: 6.9:1 on #a78bfa */
   --ui-ring: rgb(167 139 250 / .15);   /* the soft focus halo: accent at 15% */
   --ui-ctl-hover: #8e8e97;   /* hover on a field: one quiet step up from --ui-ctl, never focus-bright */
   --ui-ok: #84d6b0;
@@ -57,6 +58,7 @@ html[data-pt-theme='light'] .landing-root {   /* the landing's light theme: toke
   --ui-body: #26262c;
   --ui-muted: #4a4a53;
   --ui-accent: #6d4fd6;
+  --ui-on-accent: #ffffff;   /* 5.6:1 on #6d4fd6 */
   --ui-ring: rgb(109 79 214 / .15);
   --ui-ctl-hover: #5c5c66;
   --ui-ok: #176846;

@@ -26,6 +26,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
+import { Alert as UiAlert } from '@/components/ui/feedback';
 import { NativeSelect } from '@/components/ui/field';
 
 const h = React.createElement as any;
@@ -1347,10 +1348,10 @@ function LivePage({ api, ui }) {
   const busy = live.filter((v) => v.state === 'busy').length;
   const recent = (fails.data?.failures || []).filter((f) => now - Date.parse(f.failed_at) < 86_400_000);
   return h('div', { className: 'rn-page' },
-    recent.length > 0 && h(Frame, { className: 'px-4 py-3 border-red-500/40' },
-      h('div', { className: 'rn-row' },
-        h('span', { className: 'text-red-300 text-[13px]' }, `${recent.length} job${recent.length === 1 ? '' : 's'} couldn't start a machine in the last 24 hours.`),
-        h('button', { type: 'button', className: 'rn-hint underline', 'aria-expanded': details, onClick: () => setDetails((d) => !d) }, details ? 'Hide' : 'Details')),
+    recent.length > 0 && h('div', { className: 'flex flex-col gap-2' },
+      h(UiAlert, { variant: 'destructive',
+        actions: h(Button, { variant: 'ghost', size: 'sm', 'aria-expanded': details, onClick: () => setDetails((d) => !d) }, details ? 'Hide' : 'Details') },
+        `${recent.length} job${recent.length === 1 ? '' : 's'} couldn't start a machine in the last 24 hours.`),
       details && h(Table, { heads: [['When'], ['Repository', 'rn-hide-sm'], ['Label'], ['Why']] },
         recent.slice(0, 20).map((f) => h('tr', { key: f.id },
           td('rn-dim', ago(f.failed_at)), td('rn-hide-sm', Tag(short(f.repo))), td('', Tag(labelShort(f.label))),

@@ -15,6 +15,7 @@ import { Button as UiButton } from '@/components/ui/button';
 import { Dialog as UiDialog, DialogContent as UiDialogContent } from '@/components/ui/overlay';
 import { Input as UiInput, Textarea as UiTextarea } from '@/components/ui/field';
 import { Frame } from '@/components/ui/data';
+import { Alert as UiAlert } from '@/components/ui/feedback';
 import { adminHostPath, regionGrantPatch } from './region-access-client';
 import { groupHostsByDatacenter } from './datacenter-groups';
 import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
@@ -377,7 +378,7 @@ const DrainDialog = ({ label, onClose }) => {
         <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-zinc-900 pt-3">
           <div>
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Restart deadline (min)</div>
-            <input value=${mins} inputMode="numeric"
+            <input value=${mins} inputMode="numeric" placeholder="30"
               onInput=${(e) => setMins(e.target.value.replace(/[^0-9]/g, ''))}
               class="w-full bg-black border border-zinc-800 focus:border-zinc-300 px-2.5 py-1.5 text-xs font-mono text-right outline-none focus:ring-1 focus:ring-zinc-200/30" />
             <div class="text-[10px] text-zinc-600 mt-1">Notice shows for ${fmtMins(mins)}.</div>
@@ -3947,16 +3948,15 @@ const TopOrgsView = ({ token }) => {
         <span class="text-[10px] uppercase tracking-wider text-zinc-600">running by region</span>
         <${RegionStrip} regions=${clusterRegions} width=${200} cap=${6} />
       </div>` : ''}
-      <div class="flex flex-wrap items-center justify-between gap-2 border border-amber-900/30 bg-amber-950/10 px-3 py-2 text-[10px] text-amber-300/80">
-        <span>Disk is logical allocation. Template bytes are source sizes. CAS chunks are deduplicated, so sums are not physical usage or guaranteed reclaim.</span>
-        <div class="flex items-center gap-1 shrink-0">
+      <${UiAlert} variant="warning" actions=${html`<div class="flex items-center gap-1 shrink-0">
           <span class="text-zinc-600">sort</span>
           <${PlatinumSelect} className="bg-zinc-950 border border-zinc-800 px-2 py-1 text-zinc-300" value=${sortKey} onChange=${e => setSortKey(e.target.value)}>
             ${sortOptions.map(([key, label]) => html`<option key=${key} value=${key}>${label}</option>`)}
           <//>
           <button class="border border-zinc-800 px-2 py-1 text-zinc-400 hover:text-zinc-200" onClick=${() => setSortDir(d => d === 'desc' ? 'asc' : 'desc')} title="toggle sort direction">${sortDir === 'desc' ? '↓' : '↑'}</button>
-        </div>
-      </div>
+        </div>`}>
+        Disk is logical allocation. Template bytes are source sizes. CAS chunks are deduplicated, so sums are not physical usage or guaranteed reclaim.
+      <//>
       <div class="table-scroll">
       <table class="w-full text-[11px] data-table">
         <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">

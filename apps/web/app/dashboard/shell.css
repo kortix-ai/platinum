@@ -148,10 +148,10 @@ html:is(.pt-dash-dark, .pt-boot-light) .dx-app tbody tr:hover { background: var(
 html:is(.pt-dash-dark, .pt-boot-light) .frame { border-color: var(--dx-line); }
 html:is(.pt-dash-dark, .pt-boot-light) .frame-hover:hover { border-color: var(--dx-line-strong); background: var(--dx-raised); }
 
-/* Status reads as a quiet pill, sentence case: the colour carries it, not capitals and a box. */
+/* The admin panel's leftover .badge class: square and tone-filled, like the Badge component. */
 html:is(.pt-dash-dark, .pt-boot-light) .badge {
   border: 0;
-  border-radius: 999px;
+  border-radius: 0;
   padding: 2px 8px;
   font-size: 11px;
   letter-spacing: 0;
@@ -605,7 +605,6 @@ html:is(.pt-dash-dark, .pt-boot-light) .search-wrap input::-webkit-search-cancel
 @media (hover: hover) and (pointer: fine) {
   .search-clear:hover { color: var(--dx-text); }
 }
-.search-clear:active { transform: scale(0.94); transition-duration: 100ms; }
 .search-clear:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 0; }
 
 
@@ -744,7 +743,6 @@ html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly]:focus { box-shad
   background: var(--dx-raised); color: var(--dx-text); box-shadow: var(--shadow-sm), 0 0 0 1px var(--shadow-ring-color);
   transition: transform 120ms ease-out, background-color 150ms ease;
 }
-.dx-dev-fab:active { transform: scale(0.96); }
 .dx-dev-fab[aria-expanded='true'] { background: var(--dx-text); color: var(--dx-page); }
 .dx-dev-badge {
   position: absolute; top: -6px; right: -6px; min-width: 16px; height: 16px; padding: 0 4px; display: inline-flex;
@@ -827,7 +825,6 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge::first-letter { text-transform: up
 @media (hover: hover) and (pointer: fine) {
   .dx-bulk-danger:hover { background: color-mix(in srgb, var(--dx-red) 22%, transparent); }
 }
-.dx-bulk-danger:active { transform: scale(0.97); }
 .dx-bulk-danger:focus-visible { outline: 2px solid var(--dx-red); outline-offset: 2px; }
 
 /* A quiet header link to the docs, beside the page's primary action. */

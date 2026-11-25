@@ -6,7 +6,7 @@ import { RadioGroupPrimitive, RadioPrimitive } from '@/components/base/radio-gro
 import { SegmentedControl, SegmentedControlItem } from '@/components/base/segmented-control';
 import { cx } from './cx';
 
-export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'text' | 'danger' | 'danger-outline' | 'danger-ghost';
+export type ButtonVariant = 'primary' | 'accent' | 'secondary' | 'ghost' | 'text' | 'danger' | 'danger-outline' | 'danger-ghost';
 export type ButtonSize = 'sm' | 'md';
 
 export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {

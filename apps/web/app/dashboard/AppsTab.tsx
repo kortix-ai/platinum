@@ -11,6 +11,9 @@
 //
 // ISOLATED + REMOVABLE: this whole file plus the two wiring lines in page.tsx
 // (the import + the `tab === 'apps'` route) and the one sidebar nav entry are
+import { Alert as UiAlert } from '@/components/ui/feedback';
+import { ToneBadge } from '@/components/tone-badge';
+import { reportPageError } from '@/lib/page-error';
 // the entire frontend footprint. The tab only renders when
 // me.features.appsEnabled is true (fed by the same flags.apps_enabled backend
 // flag), so it hides fleet-wide when apps are disabled. Delete this file + the
@@ -137,7 +140,7 @@ export function AppsTab({ api, me, ui }) {
       if (cancelled) return;
       setRows(Array.isArray(r) ? r : []);
       setErr('');
-    }).catch((e) => !cancelled && setErr(String(e?.message || e)))
+    }).catch((e) => !cancelled && setErr(reportPageError(e, String(e?.message || e))))
       .finally(() => !cancelled && setLoading(false));
     return () => { cancelled = true; };
   }, [api, tick]);
@@ -163,9 +166,8 @@ export function AppsTab({ api, me, ui }) {
     h('div', { className: 'flex items-center gap-2 mb-4' },
       h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' },
         'Long-running services on a stable URL — build → deploy → health → live, blue-green.'),
-      h(Button, { onClick: () => setShowNew(true), variant: 'primary', className: 'whitespace-nowrap' }, h(AddIcon), 'New app'),
+      h(Button, { onClick: () => setShowNew(true), variant: 'accent', className: 'whitespace-nowrap' }, h(AddIcon), 'New app'),
     ),
-    err && h(Frame, { className: 'border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
     h(Frame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
@@ -203,8 +205,8 @@ export function AppsTab({ api, me, ui }) {
                           a.url.replace(/^https?:\/\//, '').replace(/\/$/, ''))
                       : h('span', { className: 'text-zinc-600' }, '—')),
                   h('td', { className: 'text-zinc-500 text-[13px] tabular-nums' },
-                    a.currentDeploymentId ? h('span', { className: 'badge b-run' }, 'live') : h('span', { className: 'text-zinc-600' }, 'no release')),
-                  h('td', null, h('span', { className: 'badge ' + stateTone(a.state) }, a.state)),
+                    a.currentDeploymentId ? h(ToneBadge, { cls: 'b-run' }, 'live') : h('span', { className: 'text-zinc-600' }, 'no release')),
+                  h('td', null, h(ToneBadge, { cls: stateTone(a.state) }, a.state)),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(a.createdAt || a.created_at)),
                   h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
                     h(Button, { variant: 'ghost', size: 'sm', icon: true, title: a.state === 'failed' ? 'build logs (why it failed)' : 'logs', 'aria-label': a.state === 'failed' ? 'build logs (why it failed)' : 'logs',
@@ -513,7 +515,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
         h(Frame, { className: 'px-3 py-2.5 flex items-center gap-2' },
           h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-600' }, 'URL'),
           editSlug
-            ? h(Input, { value: slug, onChange: (e) => { setSlug(e.target.value); setSlugEdited(true); }, pattern: '[a-z0-9][a-z0-9-]*', autoFocus: true, className: 'flex-1' })
+            ? h(Input, { value: slug, onChange: (e) => { setSlug(e.target.value); setSlugEdited(true); }, placeholder: 'my-app', pattern: '[a-z0-9][a-z0-9-]*', autoFocus: true, className: 'flex-1' })
             : h('span', { className: 'font-mono text-[13px] flex-1 truncate' }, h('span', { className: 'text-brand-300' }, effectiveSlug), h('span', { className: 'text-zinc-600' }, '.apps.…')),
           h('button', { type: 'button', onClick: () => { if (!editSlug && !slugEdited) setSlug(effectiveSlug); setEditSlug(!editSlug); }, className: 'text-[12px] text-zinc-500 hover:text-zinc-300' }, editSlug ? 'done' : 'edit')),
 
@@ -550,7 +552,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
             h(EnvEditor, { ui, rows: buildRows, onChange: setBuildRows, kind: 'build' }))),
       ),
 
-      h(InlineError, { msg: err, busy: busy || connBusy, className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2 mt-3' }),
+      h(InlineError, { msg: err, busy: busy || connBusy, alert: true, className: 'mt-3' }),
     ),
   );
 }
@@ -639,7 +641,7 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
       : h(React.Fragment, null,
           // action bar
           h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
-            h('span', { className: 'badge ' + stateTone(app.state) }, app.state),
+            h(ToneBadge, { cls: stateTone(app.state) }, app.state),
             app.url && h('a', { href: app.url, target: '_blank', rel: 'noopener noreferrer', className: 'text-brand-400 hover:underline text-[13px] font-mono' },
               app.url.replace(/^https?:\/\//, '').replace(/\/$/, '')),
             h('div', { className: 'flex-1' }),
@@ -648,7 +650,7 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
             h(Button, { variant: 'secondary', disabled: !!busy, onClick: start }, 'start'),
             h(Button, { variant: 'secondary', disabled: !!busy, onClick: restart }, 'restart'),
           ),
-          h(InlineError, { msg: err, busy: !!busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }),
+          h(InlineError, { msg: err, busy: !!busy, alert: true, className: 'mb-3' }),
 
           // sub-nav (git apps get a "deploy hook" tab for push-to-deploy)
           h(Frame, { className: 'inline-flex overflow-hidden mb-3' },
@@ -671,7 +673,7 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
                   ? h('tr', null, h('td', { colSpan: 5, className: 'py-6 text-center text-zinc-500' }, 'no releases yet'))
                   : deployments.map((d) => h('tr', { key: d.id },
                       h('td', { className: 'text-zinc-200 tabular-nums' }, '#' + d.seq),
-                      h('td', null, h('span', { className: 'badge ' + dplTone(d.status) }, d.status)),
+                      h('td', null, h(ToneBadge, { cls: dplTone(d.status) }, d.status)),
                       h('td', { className: 'text-zinc-400 text-[12px] font-mono truncate', style: { maxWidth: 260 } },
                         sourceLabel(d.source)),
                       h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(d.createdAt || d.created_at)),
@@ -768,6 +770,6 @@ function EditEnvSection({ api, ui, app, onSaved }) {
       h(Button, { type: 'button', variant: 'primary', disabled: busy, onClick: save }, h(BusyLabel, { busy, idle: 'save + redeploy', working: 'saving…' })),
       msg && h('span', { className: 'text-[12px] text-brand-400' }, msg),
     ),
-    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }),
+    h(InlineError, { msg: err, busy, alert: true, className: '' }),
   );
 }

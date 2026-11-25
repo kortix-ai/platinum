@@ -37,7 +37,7 @@ export function ThemeColumn({ theme, children }: { theme: 'dark' | 'light'; chil
 }
 
 const TONES = ['ok', 'warn', 'danger', 'info', 'neutral'] as const;
-const VARIANTS = ['primary', 'secondary', 'ghost', 'text', 'danger', 'danger-outline', 'danger-ghost'] as const;
+const VARIANTS = ['primary', 'accent', 'secondary', 'ghost', 'text', 'danger', 'danger-outline', 'danger-ghost'] as const;
 
 function Group({ name, code, children }: { name: string; code?: string; children: ReactNode }) {
   return (

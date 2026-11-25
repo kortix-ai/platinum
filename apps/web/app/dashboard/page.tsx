@@ -10,6 +10,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
 import { PlatinumSelect } from '@/components/platinum-select';
+import { ToneBadge } from '@/components/tone-badge';
+import { reportPageError } from '@/lib/page-error';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
@@ -41,7 +43,7 @@ import { Field as UiField, Input as UiInput, InputGroup as UiInputGroup, Textare
 import { Frame as UiFrame } from '@/components/ui/data';
 import {
   ArrowClockwise, ArrowLeft, FilePy, FileTs, TerminalWindow, ArrowsClockwise, ArrowsLeftRight, BookBookmark, BookOpen, Buildings, Camera, ChartBar, Check, ClockCounterClockwise, CopySimple as Copy, Cpu, CreditCard, Cube, Database, DownloadSimple, Eye, EyeSlash, Flag, Folder, Gauge, Gear, Gift, GitBranch, GitFork, GithubLogo, Globe, HardDrives, Key, Lightning, List, Lock, MagnifyingGlass, Monitor, Moon, Network, Pause, PencilSimple, Play, Pulse, Receipt, Rocket, Ruler, Scroll, SignOut, SquaresFour, Stack, Sun, Terminal, Timer, Trash, UploadSimple, UserCircle, Users, Wallet, WebhooksLogo, X,
-  EyeSlash as EyeOff,
+  EyeSlash as EyeOff, PaperPlaneTilt, ShieldWarning, ArrowLineDown,
 } from '@phosphor-icons/react';
 import '@/components/ui/ui.css';
 import './login.css';
@@ -410,22 +412,10 @@ function Field({ label, hint, children, className = '' }) {
   );
 }
 
-// Inline callout. tone: 'info' | 'warn' | 'success'.
+// Inline callout: the shared Alert. tone: 'info' | 'warn' | 'success' | 'danger'.
+const CALLOUT_VARIANT = { info: 'default', warn: 'warning', success: 'success', danger: 'destructive' };
 function Callout({ tone = 'info', title, children }) {
-  const T = {
-    info:    { fg: '#93c5fd', bd: 'rgba(59,130,246,.35)', bg: 'rgba(37,99,235,.08)', icon: 'ⓘ' },
-    warn:    { fg: '#fcd34d', bd: 'rgba(245,158,11,.35)', bg: 'rgba(217,119,6,.08)', icon: '⚠' },
-    success: { fg: '#6ee7b7', bd: 'rgba(16,185,129,.35)', bg: 'rgba(5,150,105,.08)', icon: '✓' },
-  }[tone] || {};
-  return h(UiFrame, { className: 'p-3', style: { background: T.bg, borderColor: T.bd } },
-    h('div', { className: 'flex items-start gap-2.5' },
-      h('span', { style: { color: T.fg }, className: 'text-[13px] leading-5 shrink-0' }, T.icon),
-      h('div', { className: 'min-w-0' },
-        title && h('div', { className: 'text-[13px] mb-0.5', style: { color: T.fg } }, title),
-        h('div', { className: 'text-[12px] text-zinc-400 leading-relaxed' }, children),
-      ),
-    ),
-  );
+  return h(UiAlert, { variant: CALLOUT_VARIANT[tone] || 'default', title }, children);
 }
 
 // Small status/label pill. tone: 'neutral' | 'red' | 'amber' | 'green' | 'blue'.
@@ -564,7 +554,7 @@ function ConfirmHost() {
         h('code', { className: 'mx-0.5 inline-block border border-border bg-muted px-1.5 py-px font-mono text-[12px] leading-[18px] text-primary' }, opts.confirmWord),
         ' to confirm'),
       h(UiInput, {
-        id: 'pt-confirm-word',
+        id: 'pt-confirm-word', placeholder: opts.confirmWord,
         autoFocus: true, autoComplete: 'off', spellCheck: false,
         value: typed, onChange: e => setTyped(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter' && wordOk && !busy) onConfirm(); },
@@ -834,7 +824,7 @@ function InferenceModelRow({ m }) {
   const p = m.pricing || {};
   const efforts = m.reasoning_efforts || [];
   const vision = (m.modalities?.input || []).includes('image');
-  const cap = (text, title) => h('span', { title, className: 'badge text-zinc-400' }, text);
+  const cap = (text, title) => h(ToneBadge, { title }, text);
   return h('tr', null,
     h('td', null,
       h('div', { className: 'text-zinc-100' }, m.name || m.id),
@@ -917,7 +907,7 @@ function InferencePlayground({ models, model, onModel, onRan }) {
         models.map(m => h('option', { key: m.id, value: m.id }, m.name || m.id)))),
     h('label', { htmlFor: 'inf-prompt', className: 'label' }, 'Prompt'),
     h(UiTextarea, {
-      id: 'inf-prompt', value: prompt, onChange: e => setPrompt(e.target.value), rows: 3,
+      id: 'inf-prompt', value: prompt, onChange: e => setPrompt(e.target.value), rows: 3, placeholder: 'Ask the model something…',
       'aria-describedby': 'inf-prompt-hint',
       onKeyDown: e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) run(); },
       style: { resize: 'vertical', height: 'auto', lineHeight: '20px', paddingTop: 8, paddingBottom: 8 },
@@ -1068,7 +1058,10 @@ const Ico = {
   user: _ph(UserCircle),   // Account
   scroll: _ph(Scroll),   // Audit log
   inference: _ph(Cpu),   // Inference
-  github: _ph(GithubLogo),   // the GitHub mark
+  github: _ph(GithubLogo),
+  send: _ph(PaperPlaneTilt),   // send a test event
+  drain: _ph(ArrowLineDown),   // drain a host
+  quarantine: _ph(ShieldWarning),   // quarantine a host   // the GitHub mark
 };
 
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
@@ -1485,11 +1478,14 @@ function useApi(onAuthFail) {
         const isTransientConflict = r.status === 409;
         // Prefer the per-field zod detail so the toast reads
         // "name: lowercase + . _ - only" instead of "invalid request body".
-        if (!isMeProbe && !isTransientConflict && !quiet) toast.error(apiErrorSummary(body) || msg);
+        const toasted = !isMeProbe && !isTransientConflict && !quiet;
+        if (toasted) toast.error(apiErrorSummary(body) || msg);
         // Carry the full body so callers can render field-level errors inline.
         const err = new Error(msg);
         err.status = r.status;
         err.body = body;
+        // A page that reports its own failure (lib/page-error.ts) skips the toast this one already showed.
+        err.toasted = toasted;
         throw err;
       }
       return body;
@@ -1943,7 +1939,7 @@ function ForgotPassword({ email: initialEmail, onBack }) {
         h('label', { htmlFor: 'pt-reset-new-password', className: 'ui-label' }, 'New password'),
         h('input', {
           id: 'pt-reset-new-password',
-          type: 'password', value: newPw, onChange: e => setNewPw(e.target.value),
+          type: 'password', value: newPw, onChange: e => setNewPw(e.target.value), placeholder: 'At least 8 characters',
           onKeyDown: e => { if (e.key === 'Enter') submitReset(); },
           autoFocus: true, autoComplete: 'new-password', 'aria-describedby': 'pt-reset-new-password-help',
           className: 'ui-input',
@@ -2181,7 +2177,7 @@ function Sandboxes({ api, me, authedAt }) {
       setData({ rows: visible, total: r.total - (r.rows.length - rows.length), has_more: r.has_more, unavailableRegions: r.regions?.unavailable || [] });
       setErr('');
     } catch (e) {
-      setErr(String(e?.message || e));
+      setErr(reportPageError(e, String(e?.message || e)));
     } finally { setLoading(false); }
     // authedAt in deps so org-switch (which bumps it) forces an immediate
     // refetch under the new org context — without it, the cached `refresh`
@@ -2389,7 +2385,7 @@ function Sandboxes({ api, me, authedAt }) {
         runtimes.filter(r => r.status !== 'planned').map(r => h('option', { key: r.key, value: r.key }, (r.label || r.key) + (r.stage ? ` (${r.stage})` : ''))),
       ) : null,
       h(UiButton, {
-        onClick: () => setSpawnOpen(true), variant: 'primary', className: 'whitespace-nowrap',
+        onClick: () => setSpawnOpen(true), variant: 'accent', className: 'whitespace-nowrap',
       }, h(AddIcon), 'New sandbox'),
     ),
     spawnModal,
@@ -2413,7 +2409,6 @@ function Sandboxes({ api, me, authedAt }) {
       maint[0].reason ? ' “' + maint[0].reason + '”' : null,
     ),
 
-    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
     !!data.unavailableRegions?.length && h(UiAlert, { variant: 'warning', className: 'mb-4' },
       'Some regional sandboxes could not be loaded: ' + data.unavailableRegions.map(r => r.region).join(', ') + '. Showing responding regions.'),
 
@@ -2473,20 +2468,20 @@ function Sandboxes({ api, me, authedAt }) {
                     }, s.name || s.id),
                   ),
                   h('td', null,
-                    h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
+                    h(ToneBadge, { cls: stateColour(s.state) }, s.state || '?'),
                     // Non-default runtime only: every sandbox was a microVM until
                     // runtimes existed, and badging all of them says nothing.
-                    (s.runtime && s.runtime !== 'microvm') ? h('span', {
-                      className: 'badge border-violet-800 text-violet-300 ml-1',
+                    (s.runtime && s.runtime !== 'microvm') ? h(ToneBadge, {
+                      cls: 'border-violet-800 text-violet-300 ml-1',
                       title: 'runtime: ' + s.runtime,
                     }, RUNTIME_LABEL[s.runtime] || s.runtime) : null,
                     // A cell's Worker: the folder it boots from (workers/<name>).
-                    s.worker ? h('span', {
-                      className: 'badge border-violet-900 text-violet-400 ml-1 font-mono',
+                    s.worker ? h(ToneBadge, {
+                      cls: 'border-violet-900 text-violet-400 ml-1 font-mono',
                       title: 'worker: ' + s.worker,
                     }, s.worker) : null,
-                    (s.metadata && s.metadata.maintenance) ? h('span', {
-                      className: 'badge border-sky-700 text-sky-400 ml-1',
+                    (s.metadata && s.metadata.maintenance) ? h(ToneBadge, {
+                      cls: 'border-sky-700 text-sky-400 ml-1',
                       title: 'restarts for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically',
                     }, '↻') : null,
                   ),
@@ -2918,7 +2913,7 @@ function FilesModal({ api, sandbox }) {
       if (cwd !== '/' && e?.status === 404) {
         setCwd('/'); return;
       }
-      setErr(String(e?.message || e)); setRows([]);
+      setErr(reportPageError(e, String(e?.message || e))); setRows([]);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, sandbox.id, cwd]);
@@ -3014,7 +3009,6 @@ function FilesModal({ api, sandbox }) {
           return out;
         })(),
       ),
-      err && h(UiAlert, { variant: 'destructive' }, err),
       h(UiFrame, null,
         rows === null
           ? h('table', { className: 'w-full data-table' },
@@ -3116,9 +3110,11 @@ function SnapshotsModal({ api, sandbox }) {
               h('td', { className: 'tabular-nums text-zinc-400' }, ((s.sizeBytes ?? s.size_bytes ?? 0) / 1024 / 1024).toFixed(0), ' MiB'),
               h('td', { className: 'text-zinc-500' }, fmtDate(s.createdAt || s.created_at)),
               h('td', { className: 'text-right whitespace-nowrap' },
-                h(UiButton, { onClick: () => clone(s.id),   variant: 'ghost', size: 'sm', className: 'mr-1' }, 'clone'),
-                h(UiButton, { onClick: () => restore(s.id), variant: 'ghost', size: 'sm', className: 'mr-1' }, 'restore'),
-                h(UiButton, { onClick: () => del(s.id),    variant: 'danger', size: 'sm' }, 'delete'),
+                h('div', { className: 'inline-flex items-center justify-end gap-0.5' },
+                  h(IconBtn, { icon: 'fork',    label: 'clone into a new sandbox', onClick: () => clone(s.id) }),
+                  h(IconBtn, { icon: 'history', label: 'restore this snapshot',    onClick: () => restore(s.id) }),
+                  h(IconBtn, { icon: 'trash',   label: 'delete snapshot',          onClick: () => del(s.id), danger: true }),
+                ),
               ),
             ),
           )),
@@ -3681,14 +3677,14 @@ function PortsModal({ api, sandbox }) {
               const openable = m.public || (last?.port === p && last.url);
               return h('div', { key: p, className: 'flex items-center gap-3 px-3 py-2.5' },
                 h('div', { className: 'font-mono text-[13px] text-zinc-200', style: { width: 64 } }, ':', String(p)),
-                h('span', { className: 'badge ' + (m.public ? 'b-run' : 'b-stop') }, m.public ? 'public' : 'private'),
+                h(ToneBadge, { cls: (m.public ? 'b-run' : 'b-stop') }, m.public ? 'public' : 'private'),
                 h('div', { className: 'flex-1 font-mono text-[12px] text-zinc-500 truncate' }, liveUrl),
                 openable && h('a', {
                   href: liveUrl, target: '_blank', rel: 'noopener noreferrer',
                   className: 'btn-ghost text-[12px]', title: 'open in new tab',
                 }, 'open ↗'),
                 h(CopyButton, { value: liveUrl, label: 'copy' }),
-                h(UiButton, { onClick: () => revoke(p), disabled: busy, variant: 'danger', size: 'sm' }, 'revoke'),
+                h(IconBtn, { icon: 'trash', label: 'revoke public link', onClick: () => revoke(p), disabled: busy, danger: true }),
               );
             }),
           ),
@@ -3976,7 +3972,7 @@ function Templates({ api, me, authedAt }) {
         (t.state || '').toLowerCase().includes(q)) : r.rows;
       setData({ rows: visible, total: r.total, has_more: r.has_more });
       setErr('');
-    }).catch(e => !cancelled && setErr(String(e?.message || e)))
+    }).catch(e => !cancelled && setErr(reportPageError(e, String(e?.message || e))))
       .finally(() => !cancelled && setLoading(false));
     return () => { cancelled = true; };
   }, [api, limit, offset, debounced, tick, authedAt]);
@@ -4039,10 +4035,9 @@ function Templates({ api, me, authedAt }) {
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
       // Search left, action right: the same toolbar as Sandboxes.
       h('div', { className: 'w-full sm:w-[320px] sm:mr-auto' }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search templates…' })),
-      h(UiButton, { onClick: () => setShowNew(true), variant: 'primary', className: 'whitespace-nowrap' }, h(AddIcon), 'New template'),
+      h(UiButton, { onClick: () => setShowNew(true), variant: 'accent', className: 'whitespace-nowrap' }, h(AddIcon), 'New template'),
     ),
 
-    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
     h(UiFrame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
@@ -4089,7 +4084,7 @@ function Templates({ api, me, authedAt }) {
                   h('td', { className: 'w-9 pl-3', onClick: (e) => e.stopPropagation() },
                     h(Checkbox, { checked: sel.isSel(tid(t)), onChange: () => sel.toggle(tid(t)), label: 'select ' + (t.name || t.id) })),
                   h('td', { className: 'text-zinc-200' }, t.name),
-                  h('td', null, h('span', { className: 'badge ' + sc.tone }, sc.label)),
+                  h('td', null, h(ToneBadge, { cls: sc.tone }, sc.label)),
                   h('td', { className: 'text-zinc-400 text-[13px] font-mono' }, t.image || t.base_image || t.baseImage || '—'),
                   h('td', { className: 'text-zinc-400 text-[13px] font-mono' }, t.version || '—'),
                   h('td', { className: 'text-zinc-500 text-[13px] tabular-nums' }, `${t.defaultCpu ?? t.default_cpu ?? '—'}c · ${t.defaultRamMb ?? t.default_ram_mb ?? '—'}m`),
@@ -4097,10 +4092,10 @@ function Templates({ api, me, authedAt }) {
                     // Build logs are owner/admin-only (server enforces this too); a
                     // non-owner viewing a failed global template gets a static badge.
                     ? (canMutate(t)
-                        ? h('span', { className: 'badge b-err cursor-pointer hover:bg-red-500/10 transition-colors',
+                        ? h(ToneBadge, { cls: 'b-err cursor-pointer hover:bg-red-500/10 transition-colors',
                             title: 'click to see why the build failed', onClick: () => setErrorFor(t) }, 'failed')
-                        : h('span', { className: 'badge b-err', title: 'build failed — details are restricted to the template owner' }, 'failed'))
-                    : h('span', { className: 'badge ' + stateColour(t.state) }, t.state || 'ready')),
+                        : h(ToneBadge, { cls: 'b-err', title: 'build failed — details are restricted to the template owner' }, 'failed'))
+                    : h(ToneBadge, { cls: stateColour(t.state) }, t.state || 'ready')),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(t.created_at || t.createdAt)),
                   h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
                     editable  && h(IconBtn, { icon: 'edit',  label: 'edit defaults / version', onClick: () => setEditFor(t) }),
@@ -4277,7 +4272,7 @@ function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, can
         h('span', { className: 'truncate' }, t.id), copyBtn(t.id)),
     ),
     h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
-      h('span', { className: 'badge ' + stateColour(t.state) },
+      h(ToneBadge, { cls: stateColour(t.state) },
         building ? h('span', { className: 'inline-flex items-center gap-1.5' }, h('span', { className: 'pt-dot-pulse' }), 'building') : (t.state || 'ready')),
       h('div', { className: 'flex items-center gap-3' },
         // Cancel is the stop button for an in-flight build (kills the host build +
@@ -4471,7 +4466,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
       ),
       h('div', null,
         h('div', { className: 'label' }, 'version'),
-        h(UiInput, { value: version, onChange: e => setVersion(e.target.value) }),
+        h(UiInput, { value: version, onChange: e => setVersion(e.target.value), placeholder: 'e.g. v2' }),
       ),
       h('div', { className: 'grid grid-cols-3 gap-3' },
         h('div', null, h('div', { className: 'label' }, 'default cpu'),
@@ -5700,8 +5695,8 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
         style: alarm ? WALLET_TONES.alarm : WALLET_TONES.ok,
       }, EaArt.wallet()),
       kpiLabel('Credit balance',
-        alarm && h('span', { className: 'badge b-err' }, balanceUsd < 0 ? 'Overdrawn' : 'Out of credits'),
-        due && h('span', { className: 'badge b-stop' }, 'Amount due')),
+        alarm && h(ToneBadge, { cls: 'b-err' }, balanceUsd < 0 ? 'Overdrawn' : 'Out of credits'),
+        due && h(ToneBadge, { cls: 'b-stop' }, 'Amount due')),
       h('div', { className: 'dx-kpi-value tabular-nums' },
         balanceUsd == null
           ? (acctErr ? '—' : skel('140px'))
@@ -5715,7 +5710,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
     ),
     h('div', { className: 'dx-kpi' },
       kpiLabel(notCharged ? 'Usage, last 30 days' : 'Spent, last 30 days',
-        notCharged && h('span', { className: 'badge b-mut' }, 'Not charged yet')),
+        notCharged && h(ToneBadge, { cls: 'b-mut' }, 'Not charged yet')),
       h('div', { className: 'dx-kpi-value tabular-nums' + (notCharged ? ' dx-kpi-dim' : '') },
         spendTotal == null ? (spend?.err ? '—' : skel('110px')) : fmtSpend(spendTotal)),
       spend?.onView
@@ -5831,7 +5826,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
                   h('span', { className: 'text-zinc-200 whitespace-nowrap' }, cardLabel(pm)),
                   cardExp(pm) && h('span', { className: 'text-[12px] tabular-nums ' + (cardExpired(pm) ? 'text-red-400' : 'text-zinc-600') },
                     cardExpired(pm) ? 'expired' : cardExp(pm).label.replace('exp ', '')),
-                  pm.is_default && h('span', { className: 'badge b-mut text-[10px]' }, 'default'),
+                  pm.is_default && h(ToneBadge, { cls: 'b-mut text-[10px]' }, 'default'),
                   // The default card is the auto top-up card, so this only needs
                   // saying when they diverge (older data).
                   isAtCard(pm) && !pm.is_default && h('span', { className: 'text-[11px] text-zinc-500' }, 'auto top-up'),
@@ -6080,7 +6075,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
       // Usage Limit (hard)
       h(BillingCard, {
         title: 'Usage limit',
-        meta: data && h('span', { className: 'badge b-mut text-[10px]' }, limit != null ? 'hard stop' : 'not set'),
+        meta: data && h(ToneBadge, { cls: 'b-mut text-[10px]' }, limit != null ? 'hard stop' : 'not set'),
         desc: 'Once reached, blocks changes (creates, starts, writes). Reads still work.',
       },
         data ? field('limit', limitInput, setLimitInput, 'no limit') : fieldSkel,
@@ -6089,7 +6084,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
       // Usage Alert (soft)
       h(BillingCard, {
         title: 'Usage alert',
-        meta: data && h('span', { className: 'badge b-mut text-[10px]' }, alertAt != null ? 'email only' : 'not set'),
+        meta: data && h(ToneBadge, { cls: 'b-mut text-[10px]' }, alertAt != null ? 'email only' : 'not set'),
         desc: 'Emails your team. Nothing is blocked.',
       },
         data ? field('alert', alertInput, setAlertInput, 'no alert') : fieldSkel,
@@ -7058,7 +7053,7 @@ function InvoicesPanel({ api, authedAt }) {
                           h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtInvoiceDate(inv.due_at)),
                           h('td', { className: 'text-right tabular-nums text-zinc-300' },
                             '$', fmtUsd(inv.status === 'paid' ? inv.amount_paid_usd : inv.amount_due_usd)),
-                          h('td', null, h('span', { className: 'badge ' + (INVOICE_TONE[inv.status] || 'border-zinc-700 text-zinc-500') }, inv.status)),
+                          h('td', null, h(ToneBadge, { cls: (INVOICE_TONE[inv.status] || 'border-zinc-700 text-zinc-500') }, inv.status)),
                           h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, INVOICE_TYPE_LABEL[inv.type] || 'Other'),
                           h('td', { className: 'text-right whitespace-nowrap' },
                             // rel=noopener on both: these are third-party (Stripe) origins.
@@ -7126,7 +7121,7 @@ function InvoicesPanel({ api, authedAt }) {
                             '$', fmtUsd(ch.refunded_usd), ' refunded'),
                         ),
                         h('td', { className: 'text-right tabular-nums text-zinc-300' }, '$', fmtUsd(ch.amount_usd)),
-                        h('td', null, h('span', { className: 'badge ' + (CHARGE_TONE[ch.status] || 'border-zinc-700 text-zinc-500') },
+                        h('td', null, h(ToneBadge, { cls: (CHARGE_TONE[ch.status] || 'border-zinc-700 text-zinc-500') },
                           String(ch.status).replace(/_/g, ' '))),
                         h('td', { className: 'text-right whitespace-nowrap' },
                           ch.invoice_pdf_url || ch.invoice_hosted_url
@@ -7236,7 +7231,8 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
       h(UiButton, { variant: 'primary', onClick: submit, disabled: !url.trim() || busy }, h(BusyLabel, { busy, working: editing ? 'Saving…' : 'Adding…', idle: editing ? 'Save' : 'Add webhook' }))),
   },
     h(Field, { label: 'Endpoint URL', hint: 'We POST signed events here. Must be publicly reachable over https.' },
-      h(UiInput, { className: 'w-full', value: url, autoFocus: true, placeholder: 'https://your.app/webhooks/platinum',
+      h(UiInputGroup, { className: 'w-full', prefix: Ico.webhook(), 'aria-label': 'Endpoint URL', value: url, autoFocus: true, placeholder: 'https://your.app/webhooks/platinum',
+        type: 'url', inputMode: 'url', spellCheck: false, autoComplete: 'off',
         onChange: e => setUrl(e.target.value) })),
 
     // ── event selection ──
@@ -7245,8 +7241,9 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
       h('label', { className: 'flex items-center gap-2 text-[13px] cursor-pointer text-zinc-200 mb-2' },
         h('input', { type: 'checkbox', className: 'accent-brand-500', checked: allEvents, onChange: e => setAllEvents(e.target.checked) }),
         h('span', null, 'All events'), h('span', { className: 'text-zinc-600 font-mono text-[11px]' }, '*')),
-      h(UiFrame, { className: 'p-3 grid sm:grid-cols-2 gap-x-6 gap-y-1' },
-        ...WEBHOOK_EVENT_GROUPS.map(g => h('div', { key: g.group },
+      // One column, group after group: reads top to bottom like a list, never across.
+      h(UiFrame, { className: 'p-3 flex flex-col gap-3' },
+        ...WEBHOOK_EVENT_GROUPS.map(g => h('div', { key: g.group, className: 'flex flex-col' },
           h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1' }, g.group),
           ...g.events.map(eventCheck))),
       ),
@@ -7273,11 +7270,11 @@ function Webhooks({ api, authedAt }) {
   const [deliveriesFor, setDeliveriesFor] = useState(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editFor, setEditFor] = useState(null);
-  const refresh = () => api.get('/v1/webhooks').then(setRows).catch(e => setErr(String(e?.message || e)));
+  const refresh = () => api.get('/v1/webhooks').then(setRows).catch(e => setErr(reportPageError(e, String(e?.message || e))));
   useEffect(() => { setRows(null); refresh(); }, [api, authedAt]);
   const del = async (id) => {
     if (!await confirm({ title: 'Delete webhook?', body: 'Any in-flight events stop firing. Retry queue is dropped.', confirmLabel: 'Delete', danger: true })) return;
-    try { await api.del(`/v1/webhooks/${id}`); refresh(); } catch (e) { setErr(String(e?.message || e)); }
+    try { await api.del(`/v1/webhooks/${id}`); refresh(); } catch (e) { setErr(reportPageError(e, String(e?.message || e))); }
   };
   // Fire a synthetic `ping` through the real delivery path, then open the
   // deliveries panel so the user can watch it land (or fail). The single way to
@@ -7285,7 +7282,7 @@ function Webhooks({ api, authedAt }) {
   const sendTest = async (w) => {
     setErr('');
     try { await api.post(`/v1/webhooks/${w.id}/test`, {}); toast.success('test event sent'); setDeliveriesFor(w); }
-    catch (e) { setErr(String(e?.message || e)); }
+    catch (e) { setErr(reportPageError(e, String(e?.message || e))); }
   };
   // Pause / resume: flips the `enabled` flag. A paused hook receives no events
   // and its in-flight retries dead-letter.
@@ -7293,7 +7290,7 @@ function Webhooks({ api, authedAt }) {
     setErr('');
     const enabled = w.enabled === false;   // currently paused → resume; else pause
     try { await api.patch(`/v1/webhooks/${w.id}`, { enabled }); refresh(); }
-    catch (e) { setErr(String(e?.message || e)); }
+    catch (e) { setErr(reportPageError(e, String(e?.message || e))); }
   };
   // Search filters the loaded endpoints in place: the URL and the events it subscribes to.
   const [hookQuery, setHookQuery] = useState('');
@@ -7305,9 +7302,8 @@ function Webhooks({ api, authedAt }) {
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
       h('div', { className: 'w-full sm:w-[320px] sm:mr-auto' },
         h(SearchInput, { value: hookQuery, onChange: setHookQuery, placeholder: 'Search webhooks…' })),
-      h(UiButton, { variant: 'primary', className: 'shrink-0', onClick: () => setDrawerOpen(true) }, h(AddIcon), 'New webhook'),
+      h(UiButton, { variant: 'accent', className: 'shrink-0', onClick: () => setDrawerOpen(true) }, h(AddIcon), 'New webhook'),
     ),
-    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
     h(UiFrame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
@@ -7336,16 +7332,20 @@ function Webhooks({ api, authedAt }) {
                 h('tr', { key: w.id, className: w.enabled === false ? 'opacity-60' : '' },
                   h('td', { className: 'text-zinc-200 text-[13px] font-mono' }, w.url),
                   h('td', { className: 'text-zinc-400 text-[13px]' }, (w.events || ['*']).join(', ')),
-                  h('td', null, h('span', {
-                    className: 'badge ' + (w.enabled === false ? 'border-zinc-700 text-zinc-500' : 'border-emerald-700 text-emerald-400'),
+                  h('td', null, h(ToneBadge, {
+                    cls: (w.enabled === false ? 'border-zinc-700 text-zinc-500' : 'border-emerald-700 text-emerald-400'),
                   }, w.enabled === false ? 'paused' : 'active')),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(w.created_at || w.createdAt)),
                   h('td', { className: 'text-right whitespace-nowrap' },
-                    h(UiButton, { onClick: () => sendTest(w), variant: 'ghost', size: 'sm', className: 'mr-1' }, 'send test'),
-                    h(UiButton, { onClick: () => setDeliveriesFor(w), variant: 'ghost', size: 'sm', className: 'mr-1' }, 'deliveries'),
-                    h(UiButton, { onClick: () => setEditFor(w), variant: 'ghost', size: 'sm', className: 'mr-1' }, 'edit'),
-                    h(UiButton, { onClick: () => toggle(w), variant: 'ghost', size: 'sm', className: 'mr-1' }, w.enabled === false ? 'resume' : 'pause'),
-                    h(UiButton, { onClick: () => del(w.id), variant: 'danger', size: 'sm' }, 'delete'),
+                    h('div', { className: 'inline-flex items-center justify-end gap-0.5' },
+                      h(IconBtn, { icon: 'send',    label: 'send a test event', onClick: () => sendTest(w) }),
+                      h(IconBtn, { icon: 'history', label: 'deliveries',        onClick: () => setDeliveriesFor(w) }),
+                      h(IconBtn, { icon: 'edit',    label: 'edit webhook',      onClick: () => setEditFor(w) }),
+                      w.enabled === false
+                        ? h(IconBtn, { icon: 'resume', label: 'resume webhook', onClick: () => toggle(w) })
+                        : h(IconBtn, { icon: 'pause',  label: 'pause webhook',  onClick: () => toggle(w) }),
+                      h(IconBtn, { icon: 'trash',   label: 'delete webhook',    onClick: () => del(w.id), danger: true }),
+                    ),
                   ),
                 ),
               ),
@@ -7406,7 +7406,7 @@ function DeliveriesModal({ api, webhook, onClose }) {
             h('tr', { key: d.id },
               h('td', { className: 'text-zinc-500 whitespace-nowrap' }, fmtDate(d.created_at || d.createdAt)),
               h('td', { className: 'text-zinc-300 font-mono' }, d.event),
-              h('td', null, h('span', { className: 'badge ' + colour(d.status) }, d.status)),
+              h('td', null, h(ToneBadge, { cls: colour(d.status) }, d.status)),
               h('td', { className: 'text-zinc-400 tabular-nums' }, (d.attempt ?? 0) + 1),
               h('td', { className: 'text-zinc-400 tabular-nums' }, d.response_code ?? '—'),
               h('td', { className: 'text-zinc-500 max-w-[300px] truncate' }, d.error_message || (d.response_body_sample ?? '').slice(0, 120) || '—'),
@@ -7442,7 +7442,7 @@ function Cluster({ api, me, authedAt }) {
         api.get('/v1/admin/spend').catch(() => null),
       ]);
       setHosts(h); setTokens(t); setSpend(s); setErr('');
-    } catch (e) { setErr(String(e?.message || e)); }
+    } catch (e) { setErr(reportPageError(e, String(e?.message || e))); }
   }, [api]);
   const savePrice = async (id) => {
     const e = editPrice[id]; if (!e) return;
@@ -7498,9 +7498,8 @@ function Cluster({ api, me, authedAt }) {
         'Cluster operator view. ',
         h('b', { className: 'text-zinc-300' }, 'Add host'),
         ' mints a one-time bootstrap token + an install command — paste it on a fresh Ubuntu 24.04 bare-metal box with /dev/kvm and the host joins automatically.'),
-      h(UiButton, { onClick: () => setAddOpen(true), variant: 'primary' }, h(AddIcon), 'Add host'),
+      h(UiButton, { onClick: () => setAddOpen(true), variant: 'accent' }, h(AddIcon), 'Add host'),
     ),
-    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
 
     // ── Fleet spend summary ─────────────────────────────────────────────
     // One glance answer to "how much is this fleet costing me right now".
@@ -7544,7 +7543,7 @@ function Cluster({ api, me, authedAt }) {
               h('div', { className: 'text-[12px]' }, 'Click + add host to mint a bootstrap token + installer.')))
           : hosts.map(host => h('tr', { key: host.id },
               h('td', { className: 'text-zinc-300 text-[12px] font-mono' }, host.id),
-              h('td', null, h('span', { className: 'badge ' + hostState(host.state) }, host.state)),
+              h('td', null, h(ToneBadge, { cls: hostState(host.state) }, host.state)),
               h('td', { className: 'text-zinc-400 text-[12px]' }, host.region, ' / ', host.zone),
               h('td', { className: 'text-zinc-400 text-[12px] font-mono' }, host.publicIp ?? host.public_ip),
               h('td', { className: 'text-zinc-400 text-[12px] tabular-nums' },
@@ -7620,10 +7619,12 @@ function Cluster({ api, me, authedAt }) {
                 host.hb_age_s < 300 ? h('span', { className: 'text-amber-400'  }, host.hb_age_s, 's ago') :
                                        h('span', { className: 'text-red-400'    }, Math.floor(host.hb_age_s/60), 'm ago')),
               h('td', { className: 'text-right whitespace-nowrap' },
-                host.state !== 'ready'       && h(UiButton, { onClick: () => setState(host.id, 'ready'),       variant: 'ghost', size: 'sm', className: 'mr-1' }, 'ready'),
-                host.state !== 'draining'    && h(UiButton, { onClick: () => setState(host.id, 'draining'),    variant: 'ghost', size: 'sm', className: 'mr-1' }, 'drain'),
-                host.state !== 'quarantined' && h(UiButton, { onClick: () => setState(host.id, 'quarantined'), variant: 'ghost', size: 'sm', className: 'mr-1' }, 'quarantine'),
-                h(UiButton, { onClick: () => delHost(host.id, host.sandbox_count ?? 0), variant: 'danger', size: 'sm' }, 'remove'),
+                h('div', { className: 'inline-flex items-center justify-end gap-0.5' },
+                  host.state !== 'ready'       && h(IconBtn, { icon: 'check',      label: 'mark ready', onClick: () => setState(host.id, 'ready') }),
+                  host.state !== 'draining'    && h(IconBtn, { icon: 'drain',      label: 'drain host', onClick: () => setState(host.id, 'draining') }),
+                  host.state !== 'quarantined' && h(IconBtn, { icon: 'quarantine', label: 'quarantine host', onClick: () => setState(host.id, 'quarantined') }),
+                  h(IconBtn, { icon: 'trash', label: 'remove host', onClick: () => delHost(host.id, host.sandbox_count ?? 0), danger: true }),
+                ),
               ),
             )),
         ),
@@ -7653,11 +7654,11 @@ function Cluster({ api, me, authedAt }) {
                 h('td', { className: 'text-zinc-500 text-[12px]' }, t.region ?? '—'),
                 h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtLedgerWhen(t.expiresAt)),
                 h('td', null,
-                  used     ? h('span', { className: 'badge border-emerald-700 text-emerald-400' }, 'used → ' + (t.usedByHostId ?? '?').slice(0,16)) :
-                  expired  ? h('span', { className: 'badge border-zinc-700 text-zinc-500' }, 'expired') :
-                             h('span', { className: 'badge border-amber-700 text-amber-400' }, 'pending')),
+                  used     ? h(ToneBadge, { cls: 'border-emerald-700 text-emerald-400' }, 'used → ' + (t.usedByHostId ?? '?').slice(0,16)) :
+                  expired  ? h(ToneBadge, { cls: 'border-zinc-700 text-zinc-500' }, 'expired') :
+                             h(ToneBadge, { cls: 'border-amber-700 text-amber-400' }, 'pending')),
                 h('td', { className: 'text-right' },
-                  !used && h(UiButton, { onClick: () => delTok(t.id), variant: 'danger', size: 'sm' }, 'revoke'),
+                  !used && h(IconBtn, { icon: 'trash', label: 'revoke token', onClick: () => delTok(t.id), danger: true }),
                 ),
               );
             }),
@@ -7827,9 +7828,9 @@ function AuditDetail({ r, onClose }) {
     width: 'min(560px, 94vw)',
   },
     h('div', { className: 'flex items-center gap-2 mb-5' },
-      h('span', { className: 'badge ' + tone }, status),
+      h(ToneBadge, { cls: tone }, status),
       r.source ? h('span', { className: 'text-[12px] text-zinc-500' }, 'via ' + r.source) : null,
-      impersonated ? h('span', { className: 'badge b-arch', title: 'performed by a platform admin impersonating this user' }, 'impersonated') : null,
+      impersonated ? h(ToneBadge, { cls: 'b-arch', title: 'performed by a platform admin impersonating this user' }, 'impersonated') : null,
     ),
 
     heading('Event'),
@@ -7890,7 +7891,7 @@ function AuditLog({ api, me, authedAt }) {
     if (status !== 'all') params.set('status', status);
     api.get(`/v1/audit?${params.toString()}`, { quiet: true })
       .then(r => { if (live) { setData(r); setErr(''); } })
-      .catch(e => { if (live) setErr(String(e?.message || e)); })
+      .catch(e => { if (live) setErr(reportPageError(e, String(e?.message || e))); })
       .finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
   }, [api, authedAt, canView, offset, limit, query, status]);
@@ -7915,7 +7916,7 @@ function AuditLog({ api, me, authedAt }) {
   const statusBadge = (r) => {
     const v = r.status || 'ok';
     const tone = v === 'ok' ? 'b-run' : v === 'denied' ? 'b-arch' : 'b-err';
-    return h('span', { className: 'badge ' + tone }, v === 'ok' ? 'OK' : v);
+    return h(ToneBadge, { cls: tone }, v === 'ok' ? 'OK' : v);
   };
 
   return h(React.Fragment, null,
@@ -7930,7 +7931,6 @@ function AuditLog({ api, me, authedAt }) {
       }, [['all', 'All statuses'], ['ok', 'OK'], ['denied', 'Denied'], ['error', 'Error']].map(([sv, label]) => h('option', { key: sv, value: sv }, label))),
     ),
 
-    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
     h(UiFrame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
@@ -8183,7 +8183,7 @@ function ApiKeys({ api, me, authedAt }) {
         : h('div', null),
       h('div', { className: 'flex items-center gap-2 shrink-0' },
         h('a', { href: '/docs/api-keys', target: '_blank', rel: 'noopener', className: 'dx-docs-link' }, 'Docs', h('span', { 'aria-hidden': true }, ' ↗')),
-        h(UiButton, { variant: 'primary', className: 'shrink-0', onClick: () => setDrawerOpen(true) }, h(AddIcon), 'New API key'),
+        h(UiButton, { variant: 'accent', className: 'shrink-0', onClick: () => setDrawerOpen(true) }, h(AddIcon), 'New API key'),
       ),
     ),
     h('div', { className: 'mb-3' },
@@ -8393,7 +8393,7 @@ function Secrets({ api, me, authedAt }) {
       setErr(''); setUnavailable('');
     } catch (e) {
       if (e?.status === 503) { setUnavailable(String(e?.body?.error || e?.message || e)); setRows([]); setErr(''); }
-      else { setErr(secretErr(e)); }
+      else { setErr(reportPageError(e, secretErr(e))); }
     }
   }, [api]);
   useEffect(() => { setRows(null); refresh(); }, [api, authedAt, refresh]);
@@ -8437,7 +8437,7 @@ function Secrets({ api, me, authedAt }) {
         h(SearchInput, { value: secretQuery, onChange: setSecretQuery, placeholder: 'Search secrets…', disabled: !!unavailable })),
       canManage && !unavailable && h(UiButton, {
         onClick: () => setCreateOpen(true),
-        variant: 'primary', className: 'shrink-0',
+        variant: 'accent', className: 'shrink-0',
       }, h(AddIcon), 'New secret'),
     ),
 
@@ -8449,7 +8449,6 @@ function Secrets({ api, me, authedAt }) {
       'An operator turns the feature on by setting ',
       h('code', null, 'PT_SECRETS_ACTIVE_KID'), ' and ', h('code', null, 'PT_SECRETS_KEY_<KID>'), '.',
       h('div', { className: 'text-[12px] text-zinc-400 mt-1' }, unavailable)),
-    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
 
     // The table is skipped entirely when the feature is off: an empty inventory
     // is not a fact about this org, and rendering one under the notice above
@@ -8482,8 +8481,8 @@ function Secrets({ api, me, authedAt }) {
               ),
               h('td', { className: 'text-zinc-400 text-[12px] font-mono max-w-[220px] truncate', title: (s.allow || []).join(', ') }, listCell(s.allow)),
               h('td', { className: 'text-zinc-500 text-[12px] font-mono max-w-[160px] truncate', title: (s.headers || []).join(', ') }, listCell(s.headers)),
-              h('td', null, h('span', {
-                className: 'badge ' + (s.on_echo === 'redact' ? 'border-amber-700 text-amber-400' : 'border-zinc-700 text-zinc-400'),
+              h('td', null, h(ToneBadge, {
+                cls: (s.on_echo === 'redact' ? 'border-amber-700 text-amber-400' : 'border-zinc-700 text-zinc-400'),
                 title: s.on_echo === 'redact'
                   ? 'A response echoing the value has those bytes replaced.'
                   : 'A response echoing the value is refused with 502.',
@@ -8837,7 +8836,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
 
   const load = useCallback(async () => {
     try { setDetail(await api.get(`/v1/secrets/${secret.id}`, { quiet: true })); setErr(''); }
-    catch (e) { setErr(secretErr(e)); }
+    catch (e) { setErr(reportPageError(e, secretErr(e))); }
   }, [api, secret.id]);
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
@@ -8937,7 +8936,6 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
     onClose,
     footer: h(UiButton, { variant: 'primary', onClick: onClose }, 'Done'),
   },
-    err && h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err),
 
     h(UiFrame, { className: 'bg-zinc-950/40 p-3 mb-5 grid grid-cols-2 gap-3' },
       meta('generation', String(detail?.current_gen ?? secret.current_gen ?? 1)),
@@ -8974,10 +8972,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
                   (live[b.id]?.header || b.header) + ' · '),
                 'bound ' + fmtDate(b.created_at)),
             ),
-            canManage && h(UiFrame, { render: h('button'), interactive: true,
-              onClick: () => unbind(b),
-              className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-1 shrink-0',
-            }, 'revoke'),
+            canManage && h(IconBtn, { icon: 'trash', label: 'revoke binding', onClick: () => unbind(b), danger: true }),
           ))),
     canManage && h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
       h('div', { className: 'label mb-3' }, 'bind to a sandbox'),

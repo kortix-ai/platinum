@@ -21,6 +21,7 @@
 // synthesise a rung's numbers, and never print a grid of blanks.
 
 import React, { useEffect, useState } from 'react';
+import { Badge } from '@/components/ui/feedback';
 import { Check, Circle, CreditCard, Cpu, Cube, Envelope, HardDrive, Lock, Memory, Stack, Wallet } from '@phosphor-icons/react';
 import { Frame } from '@/components/ui/data';
 import type { OrgApi } from './OrganizationTab';
@@ -275,7 +276,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
         <PlanLabel />
         <div className="flex items-center gap-2">
           <span className="text-2xl text-zinc-100 leading-none">{tierLabel(currentTier)}</span>
-          {showProgress && <span className="badge b-mut">automatic</span>}
+          {showProgress && <Badge>automatic</Badge>}
         </div>
       </div>
 

@@ -7,6 +7,10 @@
 // reachable over a CDP WebSocket URL. Gated on me.features.browsersEnabled.
 //
 // ISOLATED + REMOVABLE: this file, the import + `tab === 'browsers'` branch,
+import { Alert as UiAlert } from '@/components/ui/feedback';
+import { ToneBadge } from '@/components/tone-badge';
+import { AddIcon } from '@/components/add-icon';
+import { reportPageError } from '@/lib/page-error';
 // the TAB_META entry, the `globe` icon and one sidebar entry in page.tsx are
 // the whole frontend footprint. Generic primitives arrive through the `ui` prop.
 //
@@ -569,7 +573,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
 
   const title = h('span', { className: 'inline-flex items-center gap-3' },
     h('span', null, b ? label(b) : 'Browser'),
-    b && h('span', { className: 'badge ' + badgeClass(b.status) }, status));
+    b && h(ToneBadge, { cls: badgeClass(b.status) }, status));
   const actions = b && h(React.Fragment, null,
     b.status === 'running' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Save to profile', 'aria-label': 'save to profile', disabled: !!busy, onClick: () => setSaving(true) }, h(Svg, { n: 'save', s: 15 })),
     b.status === 'running' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Pause', 'aria-label': 'pause', disabled: !!busy, onClick: () => act(b, 'pause') }, h(Svg, { n: 'pause', s: 15 })),
@@ -585,7 +589,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
     !b && !err && h('div', { className: 'text-[13px] text-zinc-500' }, 'loading…'),
     b && h(React.Fragment, null,
       b.status !== 'failed' && h(LiveScreen, { live, browser: b, onOpen: () => setBig(true) }),
-      b.status === 'failed' && h(Frame, { className: 'border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, b.last_error || 'the browser failed to start'),
+      b.status === 'failed' && h(UiAlert, { variant: 'destructive' }, b.last_error || 'the browser failed to start'),
       h('div', { className: 'brw-meta' },
         b.region && h('span', null, h(Svg, { n: 'globe' }), b.region),
         sbx?.cpu != null && h('span', null, h(Svg, { n: 'cpu' }), sbx.cpu + ' vCPU'),
@@ -717,7 +721,7 @@ export function BrowsersTab({ api, me, ui }) {
     let cancelled = false;
     api.get('/v1/browsers?limit=100', { quiet: true })
       .then((r) => { if (!cancelled) { setRows(r?.rows || []); setErr(''); } })
-      .catch((e) => { if (!cancelled) setErr(errText(e)); })
+      .catch((e) => { if (!cancelled) setErr(reportPageError(e, errText(e))); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [api, tick]);
@@ -757,17 +761,16 @@ export function BrowsersTab({ api, me, ui }) {
       // An empty list's own empty state carries the one "New browser"; while
       // loading the header keeps its place hidden so nothing flashes or shifts.
       // A failed load keeps it, so there is always a way to create.
-      h(Button, { variant: 'primary', className: 'whitespace-nowrap' + (rows.length === 0 && !err ? ' invisible' : ''),
+      h(Button, { variant: 'accent', className: 'whitespace-nowrap' + (rows.length === 0 && !err ? ' invisible' : ''),
         'aria-hidden': rows.length === 0 && !err ? true : undefined, tabIndex: rows.length === 0 && !err ? -1 : undefined,
-        onClick: () => setShowNew(true) }, 'New browser'),
+        onClick: () => setShowNew(true) }, h(AddIcon), 'New browser'),
     ),
-    err && h(Frame, { className: 'border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
     !loading && rows.length === 0 && !err
       ? h(EmptyState, {
           art: EaArt.browser(), title: 'No browsers yet',
           hint: 'A browser is a headless Chromium you drive over CDP, with a profile that persists across pauses.',
-          action: h(Button, { variant: 'primary', onClick: () => setShowNew(true) }, 'New browser'),
+          action: h(Button, { variant: 'accent', onClick: () => setShowNew(true) }, h(AddIcon), 'New browser'),
         })
       : h(Frame, { className: 'overflow-x-auto' },
           h('table', { className: 'w-full data-table' },
@@ -782,7 +785,7 @@ export function BrowsersTab({ api, me, ui }) {
                     const busy = pending[b.id];
                     return h('tr', { key: b.id, className: 'cursor-pointer hover:bg-zinc-950/40', onClick: () => setOpenId(b.id) },
                       h('td', { className: 'text-zinc-200 ' + (b.name ? '' : 'font-mono text-[13px]') }, label(b)),
-                      h('td', null, h('span', { className: 'badge ' + badgeClass(b.status) }, busy || b.status)),
+                      h('td', null, h(ToneBadge, { cls: badgeClass(b.status) }, busy || b.status)),
                       h('td', { className: 'text-zinc-400 text-[13px]' }, b.region || '—'),
                       h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(b.created_at)),
                       h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },

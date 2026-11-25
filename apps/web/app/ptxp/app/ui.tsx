@@ -7,6 +7,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
+import { Alert } from '@/components/ui/feedback';
 
 export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');
 
@@ -29,10 +30,9 @@ export function Dots({ label }: { label?: string }) {
 
 export function ErrorLine({ children, onRetry }: { children: React.ReactNode; onRetry?: () => void }) {
   return (
-    <div className="flex flex-wrap items-center gap-3 border border-red-900/60 bg-red-950/20 px-3 py-2 text-[12px] text-red-300" role="alert">
-      <span className="min-w-0 flex-1 break-words">{children}</span>
-      {onRetry && <Button variant="ghost" size="sm" onClick={onRetry}>Retry</Button>}
-    </div>
+    <Alert variant="destructive" actions={onRetry && <Button variant="ghost" size="sm" onClick={onRetry}>Retry</Button>}>
+      {children}
+    </Alert>
   );
 }
 

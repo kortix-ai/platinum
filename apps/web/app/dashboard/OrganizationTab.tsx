@@ -15,10 +15,11 @@ import { BusyLabel } from '@/components/busy-label';
 import { AddIcon } from '@/components/add-icon';
 import { Button } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
+import { Alert as UiAlert } from '@/components/ui/feedback';
 import { Dialog, DialogContent } from '@/components/ui/overlay';
 import { Input } from '@/components/ui/field';
 import React, { useCallback, useEffect, useState } from 'react';
-import { Check, CopySimple as Copy } from '@phosphor-icons/react';
+import { Check, CopySimple as Copy, PencilSimple, Trash } from '@phosphor-icons/react';
 import { DatePicker } from '@/components/date-picker';
 import { Avatar } from './Avatar';
 import { PlanPanel } from './PlanPanel';
@@ -481,7 +482,7 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
                   </button>
                 ))}
               </div>
-              <InlineError msg={err} busy={busy} className="frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2" />
+              <InlineError msg={err} busy={busy} alert className="" />
             </div>
           )}
         </div>
@@ -862,14 +863,11 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           an error body. Sits above the org card because it explains everything
           below it. */}
       {showOrg && quota?.suspended && (
-        <Frame className="border-red-900/60 bg-red-950/20 px-4 py-3 mb-4">
-          <div className="text-[11px] uppercase tracking-wider text-red-400/90 mb-1">Organization suspended</div>
-          <div className="text-[13px] text-zinc-200">{quota.suspended.reason}</div>
-          <div className="text-[11px] text-zinc-500 mt-1">
-            No new sandboxes or changes until {new Date(quota.suspended.expiresAt).toLocaleString()}.
-            Anything already running keeps running. Contact support if this looks wrong.
-          </div>
-        </Frame>
+        <UiAlert variant="destructive" title="Organization suspended" className="mb-4">
+          {quota.suspended.reason}{' '}
+          No new sandboxes or changes until {new Date(quota.suspended.expiresAt).toLocaleString()}.
+          Anything already running keeps running. Contact support if this looks wrong.
+        </UiAlert>
       )}
 
       {/* Header — active org + your access + quota. Switching orgs still happens
@@ -892,6 +890,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                   onKeyDown={(e) => { if (e.key === 'Escape') setRenaming(false); }}
                   maxLength={80}
                   aria-label="Organization name"
+                  placeholder="Acme Inc."
                   className="max-w-[18rem]"
                 />
                 <Button variant="primary" type="submit" disabled={renameBusy || !draftName.trim()}>
@@ -1026,7 +1025,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
       <Card
         label={`Members${members.length ? ` · ${members.length}` : ''}`}
         right={canInvite
-          ? <Button variant="primary" onClick={() => setInviteOpen(true)}><AddIcon />Add member</Button>
+          ? <Button variant="accent" onClick={() => setInviteOpen(true)}><AddIcon />Add member</Button>
           : <span className="text-[11px] text-zinc-600">read-only</span>}
       >
         <Frame className="overflow-x-auto">
@@ -1107,9 +1106,9 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                       </>}
                 </div>
                 {i.status === 'pending' && editingInvite !== i.id && (
-                  <div className="flex items-center gap-2 shrink-0">
-                    <Button variant="ghost" size="sm" onClick={() => setEditingInvite(i.id)}>edit</Button>
-                    <Button variant="danger-ghost" size="sm" onClick={() => revokeInvite(i.id)}>revoke</Button>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <Button variant="ghost" size="sm" icon title="edit invite" aria-label="edit invite" onClick={() => setEditingInvite(i.id)}><PencilSimple /></Button>
+                    <Button variant="danger-ghost" size="sm" icon title="revoke invite" aria-label="revoke invite" onClick={() => revokeInvite(i.id)}><Trash /></Button>
                   </div>
                 )}
               </div>

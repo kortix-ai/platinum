@@ -94,8 +94,8 @@ export function BucketFields({ api, value, onChange, disabled, onTest }: {
       : h('div', null, label('src-endpoint', Link2, 'Endpoint'),
           input('src-endpoint', 'endpoint', p.endpoint === '' ? { placeholder: p.endpointHint } : { readOnly: true, className: fieldCls })),
     h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-3' },
-      h('div', null, label('src-key', KeyRound, 'Access key'), input('src-key', 'accessKeyId', noFill)),
-      h('div', null, label('src-secret', Lock, 'Secret'), input('src-secret', 'secretAccessKey', { type: 'password', autoComplete: 'new-password', ...noFill }))),
+      h('div', null, label('src-key', KeyRound, 'Access key'), input('src-key', 'accessKeyId', { placeholder: 'AKIA…', ...noFill })),
+      h('div', null, label('src-secret', Lock, 'Secret'), input('src-secret', 'secretAccessKey', { type: 'password', placeholder: 'Secret access key', autoComplete: 'new-password', ...noFill }))),
     h('div', { className: 'flex items-center gap-3 min-h-[32px]' },
       h(Button, { variant: 'secondary', className: 'shrink-0', onClick: run, disabled: disabled || testing },
         testing

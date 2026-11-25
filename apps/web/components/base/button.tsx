@@ -1,5 +1,5 @@
 // The one button. Platinum's look: Obel Mono 13px, 40px tall (32px small), square, flat, the input focus ring on
-// keyboard focus, and a 1px press. Variants are Platinum's names; the library's own names map onto them so the other
+// keyboard focus. Pressing never moves or scales it. Variants are Platinum's names; the library's own names map onto them so the other
 // components in this folder (dialog close, pagination, sidebar…) keep working.
 "use client";
 
@@ -14,6 +14,8 @@ import { Spinner } from "@/components/base/spinner";
 const HOVER = "hover:not-disabled:not-aria-disabled:not-focus-visible";
 
 const PRIMARY = `border-primary bg-primary text-primary-foreground ${HOVER}:border-foreground ${HOVER}:bg-foreground`;
+// The page's one create action ("New sandbox", "New volume"…): the Platinum accent, its hover a step toward the text colour.
+const ACCENT = `border-(--ui-accent) bg-(--ui-accent) text-(--ui-on-accent) ${HOVER}:border-[color-mix(in_srgb,var(--ui-accent)_86%,var(--ui-head))] ${HOVER}:bg-[color-mix(in_srgb,var(--ui-accent)_86%,var(--ui-head))]`;
 const SECONDARY = `border-input bg-transparent text-primary ${HOVER}:border-primary ${HOVER}:bg-accent`;
 const GHOST = `border-transparent bg-transparent text-foreground ${HOVER}:bg-accent ${HOVER}:text-primary`;
 const TEXT =
@@ -26,8 +28,7 @@ export const buttonVariants = cva(
   [
     "relative inline-flex shrink-0 cursor-pointer select-none items-center justify-center whitespace-nowrap border",
     "font-medium font-[family-name:var(--ui-mono,var(--font-mono))] leading-[20px] tabular-nums no-underline outline-none",
-    "transition-[background-color,border-color,box-shadow,color,text-decoration-color,transform] duration-120 ease-[cubic-bezier(.2,.7,.2,1)]",
-    "active:not-disabled:not-aria-disabled:translate-y-px motion-reduce:active:translate-none",
+    "transition-[background-color,border-color,box-shadow,color,text-decoration-color] duration-120 ease-[cubic-bezier(.2,.7,.2,1)]",
     "disabled:cursor-not-allowed disabled:opacity-42 aria-disabled:cursor-not-allowed aria-disabled:opacity-42",
     "data-loading:cursor-progress data-loading:opacity-100",
     "pointer-coarse:after:absolute pointer-coarse:after:size-full pointer-coarse:after:min-h-[44px] pointer-coarse:after:min-w-[44px]",
@@ -53,6 +54,7 @@ export const buttonVariants = cva(
       },
       variant: {
         primary: PRIMARY,
+        accent: ACCENT,
         secondary: SECONDARY,
         ghost: GHOST,
         text: TEXT,

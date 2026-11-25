@@ -14,6 +14,7 @@ import {
 import { Confirm, CopyCmd, Glyph, Label, Sheet, cx } from './ui';
 import { PortsPanel } from './ports';
 import { Button } from '@/components/ui/button';
+import { Alert } from '@/components/ui/feedback';
 
 const CPU_STEPS = [1, 2, 4, 8, 16];
 const RAM_STEPS = [1024, 2048, 4096, 8192, 16384, 32768];
@@ -100,12 +101,13 @@ export function BoxesSection({ boxes, onChanged, onTerminal }: {
                 </div>
               </div>
               {failed && editing !== b.id && (
-                <div className="mt-2 flex items-start gap-2 border border-red-900/60 bg-red-950/20 px-2.5 py-1.5 text-[11px] text-red-300" role="alert">
-                  <span className="min-w-0 flex-1 break-words">Could not rename to {failed.name}: {failed.error}</span>
-                  <button className="shrink-0 text-red-300/80 hover:text-red-200" onClick={() => setEditing(b.id)}>Edit</button>
-                  <button className="shrink-0 text-red-300/80 hover:text-red-200" aria-label="Dismiss"
-                    onClick={() => setRenameErr((m) => { const n = { ...m }; delete n[b.id]; return n; })}>✕</button>
-                </div>
+                <Alert variant="destructive" className="mt-2" actions={<>
+                  <Button variant="ghost" size="sm" onClick={() => setEditing(b.id)}>Edit</Button>
+                  <Button variant="ghost" size="sm"
+                    onClick={() => setRenameErr((m) => { const n = { ...m }; delete n[b.id]; return n; })}>Dismiss</Button>
+                </>}>
+                  Could not rename to {failed.name}: {failed.error}
+                </Alert>
               )}
               <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[11px] text-[var(--x-mut)]">
                 <span className="uppercase tracking-[0.18em]">{step || b.state}</span>
@@ -189,7 +191,7 @@ function NameInput({ box, initial, taken, onSave, onCancel }: {
   const save = () => { const n = v.trim(); if (n === box.name) finish(onCancel); else if (!invalid) finish(() => onSave(n)); };
   return (
     <div className="min-w-0 flex-1">
-      <input autoFocus value={v} maxLength={NAME_MAX} onChange={(e) => setV(e.target.value)} onFocus={(e) => e.currentTarget.select()}
+      <input autoFocus value={v} placeholder={box.name} maxLength={NAME_MAX} onChange={(e) => setV(e.target.value)} onFocus={(e) => e.currentTarget.select()}
         onKeyDown={(e) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') finish(onCancel); }}
         onBlur={() => { if (v.trim() === box.name || invalid) finish(onCancel); else save(); }}
         aria-label={`New name for ${box.name}`} aria-invalid={!!invalid} spellCheck={false} autoCapitalize="off" autoCorrect="off"
@@ -241,7 +243,7 @@ function ResizeSheet({ box, onClose, onDone, mark }: { box: Box; onClose: () => 
         {box.state === 'running' ? 'The box stops, resizes and boots again. Files survive; running processes do not. ' : 'The box boots at the new size. '}
         Disk stays {box.diskGb} GB: a box&apos;s disk is a volume, and its size is fixed.
       </p>
-      {err && <div className="mt-4 border border-red-900/60 bg-red-950/20 px-3 py-2 text-[12px] text-red-300">{err}</div>}
+      {err && <Alert variant="destructive" className="mt-4">{err}</Alert>}
     </Sheet>
   );
 }

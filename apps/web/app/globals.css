@@ -415,7 +415,6 @@ details > summary::-webkit-details-marker { display: none; }
     0 4px 10px -4px rgba(0, 0, 0, .55),
     0 0 30px 2px rgba(228, 228, 236, .2);
 }
-.btn-platinum:active:not(:disabled) { transform: translateY(1px); }
 .btn-platinum:focus-visible { outline: none; box-shadow: 0 0 0 1px #a78bfa, 0 0 0 4px rgb(167 139 250 / .15); }
 .btn-platinum:disabled {
   cursor: not-allowed; color: #52525b;
@@ -936,7 +935,6 @@ body:has(.pt-light) { background: #ffffff; }
 }
 button.invite-banner { cursor: pointer; }
 .invite-banner:hover { background: rgba(139, 92, 246, .14); }
-.invite-banner:active { transform: translateY(1px); }
 .invite-banner:focus-visible { outline: 2px solid #a78bfa; outline-offset: 2px; }
 /* glowing = there are unseen invites */
 .invite-banner.is-new {

@@ -7,7 +7,7 @@ import { Progress as BaseProgress, ProgressIndicator, ProgressLabel, ProgressTra
 import { Skeleton as BaseSkeleton } from '@/components/base/skeleton';
 import { Slider as BaseSlider, SliderPrimitive } from '@/components/base/slider';
 import { Alert as BaseAlert, AlertAction, AlertDescription, AlertMedia, AlertTitle } from '@/components/base/alert';
-import { useId, type CSSProperties, type ReactNode } from 'react';
+import { useId, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react';
 import { CheckCircle, Info, Warning, WarningCircle, type Icon } from '@phosphor-icons/react';
 import { cx } from './cx';
 
@@ -23,11 +23,11 @@ export function Status({ tone = 'neutral', children, className }: { tone?: Tone;
 }
 
 export function Badge({
-  tone, variant = 'solid', square, children, className,
-}: { tone?: Tone; variant?: 'solid' | 'outline'; square?: boolean; children: ReactNode; className?: string }) {
+  tone, variant = 'solid', square, children, className, ...rest
+}: { tone?: Tone; variant?: 'solid' | 'outline'; square?: boolean; children: ReactNode; className?: string } & Omit<HTMLAttributes<HTMLSpanElement>, 'children' | 'className'>) {
   const v = tone ? (variant === 'outline' ? 'tone-outline' : 'tone') : variant === 'outline' ? 'outline' : 'default';
   return (
-    <BaseBadge className={cx('ui-badge', className)} variant={v} data-tone={tone} data-variant={variant}>
+    <BaseBadge {...rest} className={cx('ui-badge', className)} variant={v} data-tone={tone} data-variant={variant}>
       {(square ?? !!tone) && <span className="size-[6px] shrink-0 bg-(--tone,var(--ui-muted))" aria-hidden />}{children}
     </BaseBadge>
   );

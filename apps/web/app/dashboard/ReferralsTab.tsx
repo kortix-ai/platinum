@@ -7,6 +7,7 @@
 // `ui` from page.tsx like the other tab files, so nothing here invents a style.
 // The program: apps/api/src/referrals.ts; the doc: docs/referrals.md.
 import React, { useCallback, useEffect, useState } from 'react';
+import { Alert as UiAlert } from '@/components/ui/feedback';
 import { REF_COOKIE_MAX_AGE_S } from '@/lib/referral';
 import { Button } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
@@ -115,7 +116,7 @@ const DEFAULT_UI = {
   CopyButton: ({ value, label = 'copy' }: any) => h(Button, { variant: 'ghost', size: 'sm', 'data-copy': value }, label),
   EmptyState: ({ title, hint }: any) => h('div', { className: 'ea flex flex-col items-center' }, h('div', { className: 'text-[14px] text-zinc-400 mt-3' }, title), hint && h('div', { className: 'text-[12px] text-zinc-600 mt-1' }, hint)),
   EaArt: {} as Record<string, () => any>,
-  InlineError: ({ msg }: any) => (msg ? h(Frame, { role: 'alert', className: 'border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, msg) : null),
+  InlineError: ({ msg }: any) => (msg ? h(UiAlert, { variant: 'destructive' }, msg) : null),
 };
 
 interface Props {
