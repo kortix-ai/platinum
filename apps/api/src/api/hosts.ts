@@ -6321,6 +6321,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } else if (auth.role === 'host') { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
     // A cache asks once per mirror per refresh (minutes), and caches the answer.
     if (!rateAllow(`runner-cache-git-source:${hostId}`, envFloat('PT_RUNNER_CACHE_GIT_SOURCE_RATE_PER_S', 5), envInt('PT_RUNNER_CACHE_GIT_SOURCE_BURST', 50))) {
+      await brakeShed('ratelimit');
       c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
       return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
     }

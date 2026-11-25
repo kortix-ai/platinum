@@ -57,9 +57,14 @@ function vmRoot(o: { wrapper?: boolean } = {}) {
 }
 
 /** Source the script (asynchronously: the stand-in cache answers from this process). */
+// The test's own environment minus what the script reads: a CI runner that
+// already sets a mirror or a cache switch would otherwise decide the result.
+const hostEnv = () => Object.fromEntries(Object.entries(process.env)
+  .filter(([k]) => !/^(ELECTRON_|CI_|https?_proxy$|HTTPS?_PROXY$|no_proxy$|NO_PROXY$)/.test(k)));
+
 async function source(root: string, env: Record<string, string>) {
   const p = Bun.spawn(['bash', '-c', `. "${SCRIPT}"; echo "flags=\${CI_ACTION_CACHE:-}\${CI_RELEASE_CACHE:-}\${CI_RELEASE_REDIRECT:-}"`], {
-    env: { ...process.env, RUN_JOB_ROOT: root, CI_ACTIONS_WATCH_S: '3', CI_ACTIONS_POLL_S: '0.2', ...env }, stdout: 'pipe', stderr: 'pipe',
+    env: { ...hostEnv(), RUN_JOB_ROOT: root, CI_ACTIONS_WATCH_S: '3', CI_ACTIONS_POLL_S: '0.2', ...env }, stdout: 'pipe', stderr: 'pipe',
   });
   // Not waiting for the pipes to close: the background download keeps them open.
   await p.exited;
