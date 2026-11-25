@@ -1460,8 +1460,9 @@ async function isSharedfsMount(m: { volumeId: string; shareEffective: string | n
  */
 async function parkedShareInGuest(m: { state: string; volumeId: string; shareEffective: string | null }, sbx: { state: string; hostId: string | null }): Promise<boolean> {
   if (m.state !== 'parked' || sbx.state !== 'running' || !sbx.hostId || !(await isSharedfsMount(m))) return false;
-  const [h] = await db.select({ metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
-  return hostSharedfsV(h) >= 1;
+  // the one key, not the host's whole register metadata (dbEgress.guard.test.ts)
+  const [h] = await db.select({ sharedfsV: sql<string | null>`${hosts.metadata}->>'sharedfsV'` }).from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+  return hostSharedfsV({ metadata: { sharedfsV: h?.sharedfsV } }) >= 1;
 }
 
 /**
