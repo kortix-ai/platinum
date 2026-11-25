@@ -34,8 +34,10 @@ import { AdminRunnerError, adminRunnersLive, adminRunnersOrgs, resyncRunnerJob, 
 import { allIncidents, getIncident, InvalidInput, openIncident, updateIncident } from '../runners/ops/incidents';
 import { opsOverview } from '../runners/ops/status';
 import { isTask, LEADER_ONLY_TASKS, runOnce, TASKS } from '../runners/maintenance';
-import { BUILDABLE, imagesOverview } from '../runners/images/pipeline';
-import { ImageError, promote as promoteImage, requestRebuild, rollback as rollbackImage } from '../runners/images/store';
+import { BUILDABLE } from '../runners/labels';
+// Loaded when an image route is called: the pipeline reaches the whole API.
+const pipeline = () => import('../runners/images/pipeline');
+const imageStore = () => import('../runners/images/store');
 import { cacheOverview, cacheState, clearCachePolicy, InvalidRetention, setCachePolicy } from '../runners/sharedcache/policy';
 
 /** orgs.json is a polled aggregate over every org's jobs: one read per range per half minute. */
@@ -208,7 +210,7 @@ export const adminRunnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/runners/images.json', async (c) => {
     if (notAdmin(c)) return denied(c);
     c.header('Cache-Control', 'no-store');
-    return c.json(await imagesOverview());
+    return c.json(await (await pipeline()).imagesOverview());
   })
 
   .post('/runners/images/rebuild', async (c) => {
@@ -217,6 +219,7 @@ export const adminRunnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!parsed.success) return c.json({ error: `images: some of ${BUILDABLE.join(', ')}; force: a boolean; by: who asks`, code: 'bad_request' }, 400);
     const images = parsed.data.images?.length ? parsed.data.images : BUILDABLE;
     const by = parsed.data.by ?? 'operator';
+    const { requestRebuild } = await imageStore();
     for (const image of images) await requestRebuild(image, by, parsed.data.force ?? false);
     await audit(c, 'admin.runner.images.rebuild', { resourceType: 'runner_image', metadata: { images, force: parsed.data.force ?? false, by }, sync: true });
     return c.json({ queued: images, force: parsed.data.force ?? false }, 202);
@@ -227,11 +230,11 @@ export const adminRunnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = Number((await jsonObject(c)).id);
     if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'id: an image version id', code: 'bad_request' }, 400);
     try {
-      const row = await promoteImage(id);
+      const row = await (await imageStore()).promote(id);
       await audit(c, 'admin.runner.images.promote', { resourceType: 'runner_image', resourceId: String(id), metadata: { image: row.image, version: row.version, template: row.template }, sync: true });
       return c.json(row);
     } catch (e) {
-      if (e instanceof ImageError) return c.json({ error: e.message, code: 'conflict' }, 409);
+      if (e instanceof (await imageStore()).ImageError) return c.json({ error: e.message, code: 'conflict' }, 409);
       throw e;
     }
   })
@@ -241,11 +244,11 @@ export const adminRunnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const image = String((await jsonObject(c)).image ?? '');
     if (!BUILDABLE.includes(image)) return c.json({ error: `image: one of ${BUILDABLE.join(', ')}`, code: 'bad_request' }, 400);
     try {
-      const row = await rollbackImage(image, 'rolled back by an operator');
+      const row = await (await imageStore()).rollback(image, 'rolled back by an operator');
       await audit(c, 'admin.runner.images.rollback', { resourceType: 'runner_image', resourceId: image, metadata: { to: row.version, template: row.template }, sync: true });
       return c.json(row);
     } catch (e) {
-      if (e instanceof ImageError) return c.json({ error: e.message, code: 'conflict' }, 409);
+      if (e instanceof (await imageStore()).ImageError) return c.json({ error: e.message, code: 'conflict' }, 409);
       throw e;
     }
   })

@@ -33,11 +33,14 @@ import { prune } from './tests/ingest';
 import { testsConfig } from './tests/settings';
 import { pruneTokens } from './tests/token';
 import { checkLag } from './sharedcache/policy';
-import { cycle, platinumBackend, type ImageBackend } from './images/pipeline';
-import { githubSource, warmCycle } from './images/warm';
+// The image pipeline reaches the whole API (it builds through the templates
+// route); its tasks load it when they run, so reading this table does not.
+import type { ImageBackend } from './images/pipeline';
+const pipeline = () => import('./images/pipeline');
+const warm = () => import('./images/warm');
 
 let backend: ImageBackend | null = null;
-const imageBackend = () => (backend ??= platinumBackend());
+const imageBackend = async () => (backend ??= (await pipeline()).platinumBackend());
 /** Tests: swap the in-process template and sandbox routes for a fake. */
 export const setImageBackend = (b: ImageBackend | null) => { backend = b; };
 
@@ -51,8 +54,8 @@ export const TASKS = {
   'retention': { everyMs: 60 * 60_000, needsApp: false, run: async () => ({ ...(await prune(testsConfig().retentionDays)), tokens: await pruneTokens() }) },
   'mining-pools': { everyMs: 60 * 60_000, needsApp: false, run: async () => ({ addresses: await resolvePools() }) },
   'cache-upload-lag': { everyMs: 60_000, needsApp: false, run: async () => ({ behind: await checkLag() }) },
-  'images': { everyMs: 60_000, needsApp: false, run: (signal) => cycle(imageBackend(), signal) },
-  'warm-templates': { everyMs: 60_000, needsApp: true, run: async (signal) => ({ built: await warmCycle(imageBackend(), githubSource(), signal) }) },
+  'images': { everyMs: 60_000, needsApp: false, run: async (signal) => (await pipeline()).cycle(await imageBackend(), signal) },
+  'warm-templates': { everyMs: 60_000, needsApp: true, run: async (signal) => { const w = await warm(); return { built: await w.warmCycle(await imageBackend(), w.githubSource(), signal) }; } },
 } satisfies Record<string, Task>;
 export type TaskName = keyof typeof TASKS;
 /**

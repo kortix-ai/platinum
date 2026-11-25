@@ -23,7 +23,7 @@ import { db } from '../../db/client';
 import { sandboxes, templates } from '../../db/schema';
 import { getAdminOrgId, type AuthCtx } from '../../auth';
 import { internalRequest } from '../../compat/core/dispatch';
-import { IMAGES, sizeFor, type Vcpu } from '../labels';
+import { BUILDABLE, IMAGES, sizeFor, type Vcpu } from '../labels';
 import { readyRunnerTemplates, runnerPool } from '../image';
 import { GIT_MIN, IMAGE_JSON, RUN_JOB, WAIT_WARM_IMAGES, recipe, runnerTemplateName, type RunnerSpec } from './recipe';
 import { DEFAULT_RUNNER_FLAVOR } from './options';
@@ -321,7 +321,7 @@ export const REFRESH_MS = 7 * DAY;
 export const KEEP_MS = 28 * DAY;
 
 /** The image keys the pipeline builds: the x64 ones (no host builds or runs arm64). */
-export const BUILDABLE = Object.keys(IMAGES).filter((i) => IMAGES[i]!.arch === 'x64');
+export { BUILDABLE };
 
 /** Why an image cannot be built here, or null. */
 export const unbuildable = (image: string): string | null =>

@@ -139,3 +139,6 @@ export function catalogEntry(l: Label, limits: SpecLimits, prices: SamplePrices,
     available: reason === null, unavailable_reason: reason,
   };
 }
+
+/** The images this region builds: the x64 ones (runners/images/pipeline.ts). */
+export const BUILDABLE = Object.keys(IMAGES).filter((i) => IMAGES[i]!.arch === 'x64');
