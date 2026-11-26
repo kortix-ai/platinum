@@ -430,6 +430,9 @@ type Mount struct {
 	// drainBps is an EWMA of how fast this mount's commits drain their
 	// dirty bytes (noteDrain), bytes/s; 0 until the first commit.
 	drainBps atomic.Int64
+	// commitSince is when the commit try in flight began (a monoclock
+	// stamp; 0: none). Set and cleared by commitEpochFinish, under commitMu.
+	commitSince atomic.Int64
 	// rpoAlert throttles the vold.rpo_breach alert, rpoRiskAlert the
 	// vold.rpo_at_risk one and bpAlert vold.rpo_backpressure (unix nanos).
 	rpoAlert     atomic.Int64

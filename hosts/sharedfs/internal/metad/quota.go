@@ -42,7 +42,9 @@ package metad
 // used yet is not available to other clients: a write can see ENOSPC while
 // the volume is below its quota by up to the sum of live grants (generous
 // ones end below 80% of the quota; past it each is what its client asked,
-// at most client2's maxGrant).
+// at most client2's maxGrant). Each answer says how much of the room other
+// clients hold (Held), so a client refused for that reason waits for it to
+// come back (their renewals hand unused budget back) instead of failing.
 
 import (
 	"encoding/binary"
@@ -354,7 +356,7 @@ func (v *Volume) grantRun(batch []*grantReq) {
 			tx.Set(nh.key, encHold(nh.g, nh.exp))
 			holds[r.cid] = nh
 			total, live = others+outOf(nh, r.cid), nOthers+1
-			out[i] = &wire2.Resp{Quota: &wire2.Quota{Max: max, Used: u, Grant: r.used + g, TTLMs: ttl.Milliseconds()}}
+			out[i] = &wire2.Resp{Quota: &wire2.Quota{Max: max, Used: u, Grant: r.used + g, TTLMs: ttl.Milliseconds(), Held: max64(0, others)}}
 		}
 		return out, nil
 	})

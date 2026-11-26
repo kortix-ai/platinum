@@ -98,6 +98,7 @@ describe('runner cache binding', () => {
     expect(r.body.binding).toEqual({
       sandboxId: vm.id, orgId: ORG, repoId: 11, ownerId: 900, repo: 'acme/api', runnerName: vm.runnerName, enriched: true,
       jobId: 5001, runId: 6001, event: 'push', headRepoId: null, sha: 'abc123', ref: 'refs/heads/main', defaultBranch: 'main',
+      eslintCache: null,
     });
     // The host may name itself too.
     expect((await ask(vm.ip, { path: HOST })).body.binding.sandboxId).toBe(vm.id);
@@ -161,6 +162,28 @@ describe('runner cache binding', () => {
     expect((await ask(gone.ip)).status).toBe(404);
     // A repository whose GitHub ids are not known yet.
     expect((await ask((await runnerVm({ repo: 'acme/new' })).ip)).status).toBe(404);
+  });
+
+  dbTest('the ESLint result cache mode of the repository the VM caches for, by GitHub id (runners.caches)', async () => {
+    const { K, loadConfig, setConfig } = await import('../config');
+    const vm = await runnerVm({ jobId: 5101 });
+    await job(ORG, 5101, 6101, vm.runnerName, 'acme/web');
+    await run(ORG, 6101, 'push', null, 'acme/web');
+    try {
+      // acme/web (12) by its id; acme/api (11) by its owner, which the exact entry beats for 12.
+      await setConfig(K.RUNNERS_CACHES, { eslint: { on: true, repos: { 12: 'all' }, owners: { 900: 'safe' } } }, 'cacheBinding.int.test');
+      await loadConfig();
+      expect((await ask(vm.ip)).body.binding).toMatchObject({ repoId: 12, eslintCache: 'all' });
+      const idle = await runnerVm({ vmState: 'idle' });
+      expect((await ask(idle.ip)).body.binding).toMatchObject({ repoId: 11, eslintCache: 'safe' });
+      // The kill switch: off, no mode for anyone.
+      await setConfig(K.RUNNERS_CACHES, { eslint: { on: false, repos: { 12: 'all' }, owners: { 900: 'safe' } } }, 'cacheBinding.int.test');
+      await loadConfig();
+      expect((await ask(vm.ip)).body.binding.eslintCache).toBeNull();
+    } finally {
+      await setConfig(K.RUNNERS_CACHES, { }, 'cacheBinding.int.test');
+      await loadConfig();
+    }
   });
 
   dbTest('two running sandboxes claiming one address on the host: no answer', async () => {

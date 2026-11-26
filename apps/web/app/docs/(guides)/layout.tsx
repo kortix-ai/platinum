@@ -7,7 +7,6 @@ import { RootProvider } from 'fumadocs-ui/provider/next';
 import { ThemeSwitch } from 'fumadocs-ui/layouts/shared/slots/theme-switch';
 import { source } from '@/lib/source';
 import { AUTOMATION_POLICY } from '@/lib/agent-discovery';
-import { plexStack, plexVariables } from '@/app/fonts/ibm-plex-sans';
 import { AskAI } from '@/components/ask-ai';
 import PtLogo from '@/components/pt-logo';
 import type { ReactNode } from 'react';
@@ -15,7 +14,7 @@ import './docs.css';
 
 export default function Layout({ children }: { children: ReactNode }) {
   return (
-    <div className={`${plexVariables} pt-docs-root`} style={{ ['--font-plex' as string]: plexStack }}>
+    <div className="pt-docs-root">
       {/* storageKey pt-theme = the ONE global theme preference — shared with
           the landing toggle and the dashboard/admin SPAs (layout.tsx boot). */}
       <RootProvider theme={{ storageKey: 'pt-theme', defaultTheme: 'dark', enableSystem: false }}>

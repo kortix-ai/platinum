@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { specSteps } from '../../api/templateSpecSteps';
 import { IMAGES } from '../labels';
-import { runnerChoice } from './options';
-import { recipe, RUN_JOB, runnerTemplateName, TEMPLATE_NAME_MAX } from './recipe';
+import { cacheCaPem, CACHE_CA_PATH, mirrorConfig, needsInternalCa, runnerChoice } from './options';
+import { IMAGE_JSON, RELEASE_REDIRECT_NODE, recipe, RUN_JOB, runnerTemplateName, TEMPLATE_NAME_MAX } from './recipe';
+import { NODE_SHA256, PINNED } from './versions';
 
 test('every image has a spec the from-spec route accepts, under a name it accepts', () => {
   for (const image of Object.keys(IMAGES)) {
@@ -65,4 +66,93 @@ test('the bench check builds the 24.04 image from this recipe, not a stale copy'
   //   bun apps/api/scripts/runner-images.ts --dry-run 2404 > verify/giga/runner_image_2404.json
   const copy = await Bun.file(new URL('../../../../../verify/giga/runner_image_2404.json', import.meta.url)).json();
   expect(copy).toEqual(JSON.parse(JSON.stringify(recipe('2404').spec)));
+});
+
+describe('the caches beside actions/cache', () => {
+  test('the image carries each cache script and preload, and builds the static Node wrapper', () => {
+    const r = recipe('2404');
+    const paths = new Map(r.files.map((f) => [f.path, f.mode]));
+    for (const p of ['/opt/ci/run-job.git.sh', '/opt/ci/run-job.actions.sh', '/opt/ci/run-job.eslint.sh', '/opt/ci/eslint-cache.cjs', '/opt/ci/release-redirect.cjs', '/opt/ci/release-redirect-node.c']) {
+      expect(paths.get(p)).toBe('0644');
+    }
+    expect(JSON.stringify(r.spec.steps)).toContain(`cc -O2 -static -o ${RELEASE_REDIRECT_NODE} /opt/ci/release-redirect-node.c`);
+    // No mirror unless the build asks for one.
+    expect(JSON.stringify(r.spec.steps)).not.toContain('daemon.mirror.json');
+  });
+
+  test('a Docker Hub mirror: daemon.json and BuildKit\'s config, its own template name; an internal name needs the CA', () => {
+    const plain = recipe('2404');
+    const m = recipe('2404', { env: { PT_DOCKER_MIRROR: 'https://mirror.example.com' } });
+    expect(m.name).not.toBe(plain.name);
+    const copies = m.spec.steps.filter((s) => s.op === 'copy').map((s) => s as { dst: string; content_b64: string });
+    const daemon = copies.find((s) => s.dst === '/opt/ci/daemon.mirror.json')!;
+    expect(JSON.parse(Buffer.from(daemon.content_b64, 'base64').toString())).toEqual({ 'registry-mirrors': ['https://mirror.example.com'], 'max-concurrent-downloads': 10 });
+    const toml = Buffer.from(copies.find((s) => s.dst === '/home/runner/.docker/buildx/buildkitd.default.toml')!.content_b64, 'base64').toString();
+    expect(toml).toContain('mirrors = ["mirror.example.com"]');
+    expect(() => recipe('2404', { env: { PT_DOCKER_MIRROR: 'https://10.0.0.5:5000' } })).toThrow(/needs the cache CA/);
+    expect(() => recipe('2404', { env: { PT_DOCKER_MIRROR: 'ftp://x' } })).toThrow(/http\(s\)/);
+  });
+
+  test('mirrorConfig: plain http is an insecure registry and an http BuildKit host; with the CA, BuildKit is pointed at it', () => {
+    const http = mirrorConfig('http://10.0.0.5:5000');
+    expect(JSON.parse(http.daemonJson)).toMatchObject({ 'registry-mirrors': ['http://10.0.0.5:5000'], 'insecure-registries': ['10.0.0.5:5000'] });
+    expect(http.buildkitToml).toContain('[registry."10.0.0.5:5000"]\n  http = true\n');
+    expect(mirrorConfig('https://m.cache.internal', true).buildkitToml).toContain(`ca = ["${CACHE_CA_PATH}"]`);
+    expect(needsInternalCa('https://m.cache.internal')).toBe(true);
+    expect(needsInternalCa('https://mirror.example.com')).toBe(false);
+    expect(needsInternalCa('http://10.0.0.5')).toBe(false);
+  });
+
+  test('the cache CA: a PEM certificate, never a private key', () => {
+    const pem = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----';
+    expect(cacheCaPem({ PT_CACHE_CA: pem.replaceAll('\n', '\\n') })).toBe(`${pem}\n`);
+    expect(cacheCaPem({})).toBeNull();
+    expect(() => cacheCaPem({ PT_CACHE_CA: '-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----' })).toThrow(/not a PEM certificate/);
+    const withCa = recipe('2404', { env: { PT_DOCKER_MIRROR: 'https://m.cache.internal', PT_CACHE_CA: pem } });
+    expect(JSON.stringify(withCa.spec.steps)).toContain(`"dst":"${CACHE_CA_PATH}"`);
+    expect(JSON.stringify(withCa.spec.steps)).toContain('update-ca-certificates');
+  });
+});
+
+describe('refreshed versions (the rebuild pipeline)', () => {
+  const imageJson = (r: ReturnType<typeof recipe>) => JSON.parse(String(r.files.find((f) => f.path === IMAGE_JSON)!.body));
+
+  test('the pins, passed or not, are the same spec: the name the controller already boots does not move', () => {
+    for (const image of ['2404', '2204']) {
+      expect(recipe(image, { versions: PINNED }).name).toBe(recipe(image).name);
+      expect(JSON.stringify(recipe(image, { versions: { ...PINNED } }).spec)).toBe(JSON.stringify(recipe(image).spec));
+    }
+  });
+
+  test('a refreshed tool is a template of its own, checked against its vendor\'s checksums', () => {
+    const v = { ...PINNED, node: '22.99.0', bun: '1.9.9', nodeCache: ['26.0.0'], goCache: ['1.27.9'] };
+    const r = recipe('2404', { versions: v });
+    expect(r.name).not.toBe(recipe('2404').name);
+    expect(r.name).toContain('-22.99.0-');
+    const steps = JSON.stringify(r.spec.steps);
+    // Not the pinned hash: nodejs.org's SHASUMS256.txt for that version.
+    expect(steps).toContain('https://nodejs.org/dist/v22.99.0/SHASUMS256.txt');
+    expect(steps).not.toContain(NODE_SHA256.x64);
+    expect(steps).toContain('bun-v1.9.9/SHASUMS256.txt');
+    expect(steps).toContain('go1.27.9.linux-amd64.tar.gz');
+    expect(steps).toContain('node-v26.0.0-linux-x64.tar.xz');
+    // What the image says about itself, for the boot check and for debugging a job.
+    const j = imageJson(r);
+    expect([j.node, j.bun, j.toolchain.nodeCache, j.toolchain.goCache]).toEqual(['22.99.0', '1.9.9', ['26.0.0'], ['1.27.9']]);
+  });
+
+  test('a refreshed runner comes with its release\'s digest; an override of the runner still wins', () => {
+    const sha = 'c'.repeat(64);
+    const v = { ...PINNED, runner: { flavor: 'falcondev', version: '2.339.0', sha256: { x64: sha } } };
+    const r = recipe('2404', { versions: v });
+    expect(r.name).toStartWith('platinum-runner-2404-falcondev-2.339.0-');
+    expect(r.runner).toBe('2.339.0');
+    expect(JSON.stringify(r.spec.steps)).toContain(`echo '${sha}  actions-runner-linux-x64-2.339.0.tar.gz'`);
+    // Another flavour's release is not this build's.
+    expect(recipe('2404', { versions: { ...v, runner: { ...v.runner, flavor: 'upstream' } } }).name).toBe(recipe('2404').name);
+    // The build's own runner pin wins over a refresh.
+    expect(recipe('2404', { versions: v, env: { PT_RUNNER_VERSION: '2.338.0' } }).name).toBe(recipe('2404').name);
+    // No digest for the architecture: refused, never an unverified download.
+    expect(() => recipe('2404', { versions: { ...v, runner: { ...v.runner, sha256: {} } } })).toThrow(/no sha256/);
+  });
 });

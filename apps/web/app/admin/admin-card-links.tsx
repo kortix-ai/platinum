@@ -12,9 +12,11 @@
 // Modelled on the promotions panel, written as typed JSX like admin-user-agents.tsx.
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { ChevronRight, Copy, Download, Plus, RefreshCw } from 'lucide-react';
+import { CaretRight as ChevronRight, CopySimple as Copy, DownloadSimple as Download, Plus, ArrowClockwise as RefreshCw } from '@phosphor-icons/react';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/field';
 import {
   SCAN_ACTION_LABEL, cardLinkUrl, isPrinted, missingPrinted, printedImport, qrCode, qrSvgFile,
   type CardLinkRow, type CardScanRow,
@@ -61,11 +63,11 @@ function downloadQr(id: string, url: string) {
 function CopyBtn({ text, label }: { text: string; label: string }) {
   const [done, setDone] = useState(false);
   return (
-    <button type="button" className="btn-ghost" aria-label={label}
+    <Button variant="ghost" size="sm" aria-label={label}
       onClick={() => { void navigator.clipboard?.writeText(text).then(() => { setDone(true); setTimeout(() => setDone(false), 1200); }); }}>
       <Copy className="h-3 w-3" strokeWidth={1.5} />
       <span>{done ? 'copied' : 'copy'}</span>
-    </button>
+    </Button>
   );
 }
 
@@ -151,24 +153,24 @@ function CreateForm({ token, apiFetch, onCreated }: { token: string; apiFetch: A
       </p>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label><span className="label">label (who the card is for)</span>
-          <input className="input w-full" value={label} onChange={(e) => setLabel(e.target.value)} maxLength={80} placeholder="Acme" /></label>
+          <Input className="w-full" value={label} onChange={(e) => setLabel(e.target.value)} maxLength={80} placeholder="Acme" /></label>
         <label><span className="label">id (optional)</span>
-          <input className="input w-full font-mono" value={id} onChange={(e) => setId(e.target.value.toLowerCase())} maxLength={6} placeholder="generated" /></label>
+          <Input className="w-full" value={id} onChange={(e) => setId(e.target.value.toLowerCase())} maxLength={6} placeholder="generated" /></label>
       </div>
       <label className="block"><span className="label">offer (the page's one line)</span>
-        <input className="input w-full" value={offer} onChange={(e) => setOffer(e.target.value)} maxLength={200} placeholder="Try one of your workloads on Platinum." /></label>
+        <Input className="w-full" value={offer} onChange={(e) => setOffer(e.target.value)} maxLength={200} placeholder="Try one of your workloads on Platinum." /></label>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label><span className="label">reply subject</span>
-          <input className="input w-full" value={subject} onChange={(e) => setSubject(e.target.value)} maxLength={150} placeholder={`${label.trim() || 'Acme'} × Platinum`} /></label>
+          <Input className="w-full" value={subject} onChange={(e) => setSubject(e.target.value)} maxLength={150} placeholder={`${label.trim() || 'Acme'} × Platinum`} /></label>
         <label><span className="label">reply body</span>
-          <input className="input w-full" value={body} onChange={(e) => setBody(e.target.value)} maxLength={1000} placeholder="Let's try one of our workloads on Platinum." /></label>
+          <Input className="w-full" value={body} onChange={(e) => setBody(e.target.value)} maxLength={1000} placeholder="Let's try one of our workloads on Platinum." /></label>
       </div>
       <label className="block"><span className="label">notes (admin only)</span>
-        <input className="input w-full" value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={2000} placeholder="met at the meetup, wants GPU" /></label>
+        <Input className="w-full" value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={2000} placeholder="met at the meetup, wants GPU" /></label>
       <InlineError msg={err} busy={busy} className="text-[11px] text-red-400" />
-      <button type="submit" className="btn-primary" disabled={busy}>
+      <Button type="submit" variant="primary" disabled={busy}>
         <Plus className="mr-1 inline-block h-3 w-3" strokeWidth={1.5} /><BusyLabel busy={busy} idle="create card link" working="creating…" />
-      </button>
+      </Button>
     </form>
   );
 }
@@ -183,9 +185,9 @@ function Created({ row, origin }: { row: CardLinkRow; origin: string }) {
         <div className="font-mono text-zinc-100 break-all">{url}</div>
         <div className="flex flex-wrap gap-2">
           <CopyBtn text={url} label="copy link" />
-          <button type="button" className="btn-ghost" onClick={() => downloadQr(row.id, url)}>
+          <Button variant="ghost" size="sm" onClick={() => downloadQr(row.id, url)}>
             <Download className="h-3 w-3" strokeWidth={1.5} /><span>QR (.svg)</span>
-          </button>
+          </Button>
         </div>
       </div>
     </div>
@@ -253,15 +255,15 @@ export default function CardLinksView({ token, apiFetch, uiConfirm }: Props) {
       <div className="flex flex-wrap items-center gap-3 border-b border-zinc-800 p-3">
         <div className="text-[11px] text-zinc-500">{rows ? `${rows.length} card link(s)` : ''}</div>
         {missing.length > 0 && (
-          <button type="button" className="btn-secondary" disabled={busy === 'import'} onClick={() => void importPrinted()}>
+          <Button variant="secondary" disabled={busy === 'import'} onClick={() => void importPrinted()}>
             {busy === 'import' ? 'importing…' : `import ${missing.length} printed card(s)`}
-          </button>
+          </Button>
         )}
         <div className="ml-auto flex gap-2">
-          <button type="button" className="btn-secondary" onClick={reload}><RefreshCw className="h-3 w-3" strokeWidth={1.5} /> refresh</button>
-          <button type="button" className="btn-primary" onClick={() => setCreating((v) => !v)}>
+          <Button variant="secondary" onClick={reload}><RefreshCw className="h-3 w-3" strokeWidth={1.5} /> refresh</Button>
+          <Button variant="primary" onClick={() => setCreating((v) => !v)}>
             <Plus className="mr-1 inline-block h-3 w-3" strokeWidth={1.5} />new card link
-          </button>
+          </Button>
         </div>
       </div>
       {notice && <div role="status" className="border-b border-zinc-800 px-3 py-2 text-[11px] text-zinc-400">{notice}</div>}
@@ -295,12 +297,12 @@ export default function CardLinksView({ token, apiFetch, uiConfirm }: Props) {
                       <td><span className={`badge ${row.enabled ? 'b-run' : 'b-mut'}`}>{row.enabled ? 'enabled' : 'disabled'}</span></td>
                       <td className="whitespace-nowrap pr-2 text-right">
                         <CopyBtn text={url} label={`copy link for ${row.id}`} />
-                        <button type="button" className="btn-ghost" onClick={() => downloadQr(row.id, url)} aria-label={`QR for ${row.id}`}>
+                        <Button variant="ghost" size="sm" onClick={() => downloadQr(row.id, url)} aria-label={`QR for ${row.id}`}>
                           <Download className="h-3 w-3" strokeWidth={1.5} /><span>QR</span>
-                        </button>
-                        <button type="button" className="btn-ghost danger" disabled={!row.enabled || busy === row.id} onClick={() => void disable(row)}>
+                        </Button>
+                        <Button variant="danger-ghost" size="sm" disabled={!row.enabled || busy === row.id} onClick={() => void disable(row)}>
                           {busy === row.id ? 'disabling…' : 'disable'}
-                        </button>
+                        </Button>
                       </td>
                     </tr>,
                     open === row.id ? (

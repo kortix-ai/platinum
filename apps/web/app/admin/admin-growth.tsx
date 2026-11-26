@@ -11,7 +11,9 @@
 // Written as typed JSX like admin-user-agents.tsx and admin-card-links.tsx.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { ArrowClockwise as RefreshCw } from '@phosphor-icons/react';
+import { Button } from '@/components/ui/button';
+import { Frame } from '@/components/ui/data';
 import {
   GROWTH_WINDOWS, ago, cameBackLabel, clicksLine, creditLine, isGrowthReport, pct, usd, usesLabel,
   visibleCampaigns, visibleSignups, type CampaignKind, type GrowthReport, type GrowthWindow,
@@ -245,14 +247,14 @@ export default function GrowthView({ token, view, apiJSON }: Props) {
   return (
     <div className="min-w-0">
       <div className="flex flex-wrap items-center gap-3 border-b border-zinc-800 p-3">
-        <div className="inline-flex frame overflow-hidden" role="group" aria-label="window">
+        <Frame className="inline-flex overflow-hidden" role="group" aria-label="window">
           {GROWTH_WINDOWS.map((d) => (
             <button key={d} type="button" aria-pressed={days === d} onClick={() => setDays(d)}
               className={`px-2.5 py-1 text-[11px] ${days === d ? 'bg-brand-500/15 text-brand-400' : 'text-zinc-500 hover:text-zinc-200'}`}>
               {d} days
             </button>
           ))}
-        </div>
+        </Frame>
         {view === 'signups' ? (
           <label className="flex items-center gap-1.5 text-[11px] text-zinc-400">
             <input type="checkbox" checked={showInternal} onChange={(e) => setShowInternal(e.target.checked)} />
@@ -260,14 +262,14 @@ export default function GrowthView({ token, view, apiJSON }: Props) {
           </label>
         ) : (
           <>
-            <div className="inline-flex frame overflow-hidden" role="group" aria-label="campaign kind">
+            <Frame className="inline-flex overflow-hidden" role="group" aria-label="campaign kind">
               {(['all', 'promo', 'card'] as const).map((k) => (
                 <button key={k} type="button" aria-pressed={kind === k} onClick={() => setKind(k)}
                   className={`px-2.5 py-1 text-[11px] ${kind === k ? 'bg-brand-500/15 text-brand-400' : 'text-zinc-500 hover:text-zinc-200'}`}>
                   {k === 'all' ? 'all' : k === 'promo' ? 'promo codes' : 'mailed cards'}
                 </button>
               ))}
-            </div>
+            </Frame>
             <label className="flex items-center gap-1.5 text-[11px] text-zinc-400">
               <input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
               show disabled codes
@@ -276,9 +278,9 @@ export default function GrowthView({ token, view, apiJSON }: Props) {
         )}
         <div className="ml-auto flex items-center gap-3">
           {data && <span className="text-[11px] text-zinc-600">as of {when(data.generated_at)}{data.truncated ? ' · first 1000 signups' : ''}</span>}
-          <button type="button" className="btn-secondary" onClick={() => void reload()}>
+          <Button variant="secondary" onClick={() => void reload()}>
             <RefreshCw className="h-3 w-3" strokeWidth={1.5} /> refresh
-          </button>
+          </Button>
         </div>
       </div>
       {err && <div role="alert" className="border-b border-zinc-800 px-3 py-2 text-xs text-red-400">{err}</div>}

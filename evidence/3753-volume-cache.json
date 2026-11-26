@@ -1,0 +1,133 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-cache",
+  "pr": 3753,
+  "commit": "82235789267528b2d9943499cd79a4ad33533629",
+  "claim": "Volume caches for granted orgs: a CompanyOS session restores its prepared workspace instead of building it, setup 397 s to 35.7-47.6 s on Dev; other orgs unchanged.",
+  "metrics": [
+    {
+      "name": "CompanyOS session setup before the first test: today's layout vs started from a fork of the saved commit",
+      "unit": "s",
+      "before": 397,
+      "after": 47.6,
+      "n": 1,
+      "where": "dev",
+      "source": "seed copy + pnpm install --frozen-lockfile + one worktree install. reports/Platinum Cache plan.md section 3, Dev 2026-11-25 11:23-12:57 UTC, pt-base 4 vCPU/8 GB, CompanyOS dev b58bad2dd5, pnpm 8.11.0: before = 9.5 + 293 + 94.7 s timed in the guest; after = a box created with the forked volume (3.87 s create) then pnpm install no-op 5.2 s and worktree 30.5 s, the upper bound of 35.7-47.6 s. The fork of a tagged commit is the operation POST /v1/caches/restore performs (vol/service.ts forkVolume)."
+    },
+    {
+      "name": "Supabase images ready: vfs docker load (today) vs dockerd on a restored overlay2 data root",
+      "unit": "s",
+      "before": 1054,
+      "after": 3.9,
+      "n": 1,
+      "where": "dev",
+      "source": "reports/Platinum Cache plan.md section 3: before = vfs docker load ended ENOSPC after 1,054 s (the load never finished); after = dockerd start with the 7 images present on a forked /mnt/docker volume, timed in the guest"
+    },
+    {
+      "name": "fork of a saved commit into a new volume (what a restore costs the control plane), 5.98-7.79 GB entries",
+      "unit": "s",
+      "before": 0.22,
+      "after": 0.22,
+      "n": 2,
+      "where": "dev",
+      "source": "reports/Platinum Cache plan.md section 3: POST /v1/volumes/{v}/fork at a tag, 0.17-0.22 s each for the 7.79 GB workspace and 5.98 GB docker volumes; a restore runs the same forkVolume, so the before and after are one number"
+    },
+    {
+      "name": "volume lookup by id (resolveVolume's query) without vs with the kind filter, Kortix volumes",
+      "unit": "ms",
+      "before": 0.185,
+      "after": 0.185,
+      "n": 30,
+      "where": "prod",
+      "source": "EXPLAIN (ANALYZE, BUFFERS) on the prod CP, read-only transaction, 30 runs each over 5 live Kortix volumes: p50 execution time; both plans use volumes_vold_org_live_id_idx. By name: 0.207 vs 0.181 ms, both volumes_org_live_name_ci_uq"
+    },
+    {
+      "name": "Kortix volume-count quota query, kind filter on every row (first cut) vs plain count",
+      "unit": "ms",
+      "before": 22.8,
+      "after": 18.7,
+      "n": 12,
+      "where": "prod",
+      "source": "EXPLAIN (ANALYZE) on the prod CP, read-only, alternating 12 runs each over Kortix's 21,964 live volumes: the kind filter cost 4.1 ms p50, so the count stays plain and subtracts the org's entry volumes (vol/service.ts cacheVolumeCount, an index read of volume_cache_entries)"
+    },
+    {
+      "name": "GET /v1/volumes/{id} of an entry's own volume answering 200, hiding reverted vs this change",
+      "unit": "volumes",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/volcache/volcache.int.test.ts against a scratch migrated Postgres 16; before = resolveVolume without the kind filter (vol/service.ts): GET /v1/volumes/{entry volume id} answered 200"
+    },
+    {
+      "name": "saves refused 403 quota_exceeded in an org at its max_volumes, entry volumes counted vs not counted",
+      "unit": "saves",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/volcache/volcache.int.test.ts; before = forkVolume counting the entry volume (counted = !opts.root): the save answered 403"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/volcache/volcache.int.test.ts: save makes a hidden, uncounted volume; restore forks it into the caller's volume",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/volcache/volcache.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with resolveVolume not filtering kind 'cache', GET /v1/volumes/{entry volume id} answered 200 (expected 404); with the entry volume counted, the save answered 403 (expected 201)"
+    },
+    {
+      "id": "apps/api/src/volcache/volcache.int.test.ts: a namespace keeps max_entries; the budget evicts least recently used, the newest of a namespace last; too big is 413",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/volcache/volcache.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the change /v1/caches does not exist: every call answers 404"
+    },
+    {
+      "id": "apps/api/src/volcache/volcache.int.test.ts: another org never restores, lists or deletes an entry",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/volcache/volcache.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the change /v1/caches does not exist: every call answers 404"
+    },
+    {
+      "id": "apps/api/src/volcache/service.test.ts: scopes > caches is a scope resource with read and write; restore is graded read, save and delete write",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/volcache/service.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the restore override removed from requiredScope, POST /v1/caches/restore was graded caches:write"
+    },
+    {
+      "id": "verify/giga/checks_volume_cache.py::volume.cache.save_restore",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.cache.save_restore (run by the PR bench lane, Benchmaxxer / dynamic, on this head)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "82235789267528b2d9943499cd79a4ad33533629",
+      "result": "pass",
+      "detail": "local, bun 1.4.2 and Postgres 16: tsc --noEmit clean; volcache int 9 pass; service.test.ts with scopes, oauth, ownership, openapi and apiRootManifest 99 pass; volume integration files 144 of 145 pass (stallReadIndexes fails the same on the parent against the same database); api unit 731 of 734 files pass (bundle and release-redirect pass under umask 022; sweepIncremental timed out under 6-way load and imports no changed file); giga python tests 1031 pass",
+      "source": "cd apps/api && bunx tsc --noEmit; bun test src/volcache; find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | bash scripts/test-files.sh \"$SP/api-unit\" 6; ls src/vol/*.int.test.ts src/api/volumes*.int.test.ts src/runners/sticky*.int.test.ts src/volcache/*.int.test.ts | bash scripts/test-files.sh \"$SP/api-int\" 4 with TEST_DATABASE_TEMPLATE_URL"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the setup times through POST /v1/caches/restore on prod at the Kortix factory shape (6 vCPU)",
+      "why": "the routes reach prod only after the release; the Dev numbers above time the same fork the restore performs, and the prod run follows the release"
+    },
+    {
+      "what": "a cold first read of a restored volume on a host that has not read the entry's blocks",
+      "why": "volume prewarm (vol/prewarm.ts) stays off for Kortix in this change; Dev measured 31 MB/s cold against 145 MB/s warm for the 5.48 GB store"
+    }
+  ],
+  "rollback": "Unset limits.org_overrides[org].cacheMaxGiB: every route answers 404 again and entries expire after their idle TTL. Or git revert: migration 0208 only adds volume_cache_entries, and entry volumes (kind 'cache') then show in their org's volume list."
+}

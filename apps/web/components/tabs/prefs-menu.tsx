@@ -7,6 +7,7 @@
 // the left so it never clips off-screen.
 
 import React from 'react';
+import { Button } from '@/components/ui/button';
 import {
   usePrefs, setPrefs, THEME_LABELS, THEMES, SCHEMES, SCHEME_LABELS, xtermTheme, FONT_MIN, FONT_MAX,
 } from './prefs';
@@ -59,9 +60,9 @@ export function PrefsMenu({ onClose }: { onClose: () => void }) {
         <div className="mb-3 flex items-center justify-between">
           <span className="text-[var(--tb-dim)]">Font size</span>
           <div className="flex items-center gap-1">
-            <button className="icon-btn" onClick={() => setPrefs({ fontSize: p.fontSize - 1 })} disabled={p.fontSize <= FONT_MIN}>−</button>
+            <Button variant="ghost" size="sm" icon aria-label="Decrease font size" onClick={() => setPrefs({ fontSize: p.fontSize - 1 })} disabled={p.fontSize <= FONT_MIN}>−</Button>
             <span className="w-7 text-center tabular-nums text-[var(--tb-fg)]">{p.fontSize}</span>
-            <button className="icon-btn" onClick={() => setPrefs({ fontSize: p.fontSize + 1 })} disabled={p.fontSize >= FONT_MAX}>+</button>
+            <Button variant="ghost" size="sm" icon aria-label="Increase font size" onClick={() => setPrefs({ fontSize: p.fontSize + 1 })} disabled={p.fontSize >= FONT_MAX}>+</Button>
           </div>
         </div>
 

@@ -1,9 +1,12 @@
 'use client';
 
-import type { ButtonHTMLAttributes, MouseEvent, ReactNode, Ref } from 'react';
+import type { ButtonHTMLAttributes, ReactNode, Ref } from 'react';
+import { Button as BaseButton, type ButtonSize as BaseSize } from '@/components/base/button';
+import { RadioGroupPrimitive, RadioPrimitive } from '@/components/base/radio-group';
+import { SegmentedControl, SegmentedControlItem } from '@/components/base/segmented-control';
 import { cx } from './cx';
 
-export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'text' | 'danger';
+export type ButtonVariant = 'primary' | 'accent' | 'secondary' | 'ghost' | 'text' | 'danger' | 'danger-outline' | 'danger-ghost';
 export type ButtonSize = 'sm' | 'md';
 
 export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
@@ -19,34 +22,30 @@ export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
 /** Grows the target to 44px tall without moving anything (hit-area in app/globals.css). */
 export function hitArea(variant: ButtonVariant, size: ButtonSize) {
   if (variant === 'text') return 'hit-area-y-3';
-  return size === 'sm' ? 'hit-area-y-[6px]' : 'hit-area-y-[2px]';
+  return size === 'sm' ? 'hit-area-y-[6px]' : 'hit-area-y-[4px]';
 }
 
+/** The base Button (components/base/button.tsx) under Platinum's API. The `ui-btn` class and the data attributes
+ *  stay for the page styles that select on them (shell.css). */
 export function Button({
-  variant = 'secondary', size = 'md', icon, loading, className, children, type = 'button', onClick, disabled, ref, ...rest
+  variant = 'secondary', size = 'md', icon, loading, className, children, type = 'button', ref, ...rest
 }: ButtonProps) {
-  const block = (e: MouseEvent<HTMLButtonElement>) => {
-    if (loading) { e.preventDefault(); return; }
-    onClick?.(e);
-  };
+  const baseSize: BaseSize = icon ? (size === 'sm' ? 'icon-sm' : 'icon') : size;
   return (
-    <button
+    <BaseButton
       ref={ref}
       type={type}
+      variant={variant}
+      size={baseSize}
+      loading={loading}
       className={cx('ui-btn', hitArea(variant, size), className)}
       data-variant={variant}
       data-size={size}
       data-icon={icon ? '' : undefined}
-      data-loading={loading ? '' : undefined}
-      aria-busy={loading || undefined}
-      aria-disabled={loading || undefined}
-      disabled={disabled}
-      onClick={block}
       {...rest}
     >
-      {loading && <Loader />}
-      {icon && loading ? null : children}
-    </button>
+      {children}
+    </BaseButton>
   );
 }
 
@@ -62,7 +61,7 @@ export function Loader({ size = 'sm', label }: { size?: 'sm' | 'md'; label?: str
 
 export type SegmentOption = { value: string; label: ReactNode; disabled?: boolean };
 
-/** A segmented control: native radios, so arrow keys move the selection and the group has one tab stop. */
+/** A segmented control: radios, so arrow keys move the selection and the group has one tab stop. */
 export function Segmented({
   name, label, options, value, onChange, className,
 }: {
@@ -75,14 +74,14 @@ export function Segmented({
   className?: string;
 }) {
   return (
-    <div role="radiogroup" aria-label={label} className={cx('ui-segmented', className)}>
+    <RadioGroupPrimitive aria-label={label} name={name} value={value} onValueChange={v => onChange(String(v))}
+      render={<SegmentedControl className={cx('ui-segmented', className)} />}>
       {options.map(o => (
-        <label key={o.value}>
-          <input type="radio" name={name} value={o.value} checked={value === o.value} disabled={o.disabled}
-            onChange={() => onChange(o.value)} />
-          <span className="ui-segment">{o.label}</span>
-        </label>
+        <RadioPrimitive.Root key={o.value} value={o.value} disabled={o.disabled} nativeButton
+          render={<SegmentedControlItem className="ui-segment" />}>
+          {o.label}
+        </RadioPrimitive.Root>
       ))}
-    </div>
+    </RadioGroupPrimitive>
   );
 }

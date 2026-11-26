@@ -204,3 +204,22 @@ dbTest('the deleted-sandboxes reaper waits for a delete still queued or running'
   await deleteCompletes(held, { volUnflushed: [{ mountId: heldMount, generation: 2, dirtyBytes: 4096, closed: true }] });
   expect(await row(heldMount)).toMatchObject({ state: 'unflushed', dirty: 4096, unmounted_at: null });
 });
+
+dbTest('the deleted-sandboxes reaper reads recent deletes each minute and every delete in its hourly pass', async () => {
+  const { reapDeletedSandboxMounts } = await import('./gc');
+  const v = await volume();
+  const deletedAgo = async (ago: string) => {
+    const s = await sandbox();
+    await pg`UPDATE sandboxes SET deleted_at = now() - ${ago}::interval WHERE id = ${s}`;
+    return mount(v.id, v.head, s);
+  };
+  const recent = await deletedAgo('20 minutes');
+  const old = await deletedAgo('5 hours');
+  const fresh = await deletedAgo('2 minutes');
+  await reapDeletedSandboxMounts({ full: false });
+  expect((await row(recent)).state).toBe('unmounted');
+  expect((await row(old)).unmounted_at).toBeNull();
+  await reapDeletedSandboxMounts({ full: true });
+  expect((await row(old)).state).toBe('unmounted');
+  expect((await row(fresh)).unmounted_at).toBeNull();
+});

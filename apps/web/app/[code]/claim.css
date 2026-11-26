@@ -112,7 +112,7 @@
   display: inline-flex;
   align-items: center;
   gap: 3.2cqw;
-  font: 500 4.5cqw/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  font: 500 4.5cqw/1 var(--font-obel), ui-monospace, monospace;
   letter-spacing: 0.26em;
 }
 .pt-bar-brand i {
@@ -124,12 +124,12 @@
 }
 .pt-bar-value {
   margin: auto 0 0;
-  font: 500 27cqw/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  font: 500 27cqw/1 var(--font-obel), ui-monospace, monospace;
   letter-spacing: -0.05em;
 }
 .pt-bar-kind {
   margin: 3.4cqw 0 auto;
-  font: 500 3.5cqw/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  font: 500 3.5cqw/1 var(--font-obel), ui-monospace, monospace;
   letter-spacing: 0.3em;
   text-transform: uppercase;
 }
@@ -139,7 +139,7 @@
   align-items: end;
   width: 100%;
   gap: 2cqw;
-  font: 500 3.6cqw/1.2 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  font: 500 3.6cqw/1.2 var(--font-obel), ui-monospace, monospace;
   letter-spacing: 0.1em;
   text-transform: uppercase;
 }
@@ -152,7 +152,7 @@
   padding: 2.4cqw 4.4cqw;
   border: 0.7cqw solid #5a3fd0;
   color: #5a3fd0;
-  font: 600 6.4cqw/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  font: 600 6.4cqw/1 var(--font-obel), ui-monospace, monospace;
   letter-spacing: 0.16em;
   text-shadow: none;
   text-transform: uppercase;
@@ -180,7 +180,7 @@
 .pt-claim-copy { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
 .pt-claim-copy h1 {
   margin: 0;
-  font: 500 clamp(36px, 4.1vw, 56px)/1.06 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  font: 500 clamp(36px, 4.1vw, 56px)/1.06 var(--font-obel), ui-monospace, monospace;
   letter-spacing: -0.04em;
   color: #f4f4f7;
   white-space: nowrap;

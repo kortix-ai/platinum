@@ -21,7 +21,7 @@
 .landing-root .pt-cl-item + .pt-cl-item { border-top: 1px solid var(--pt-850); }
 .landing-root .pt-cl-tags {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin: 0 0 12px;
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
   font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--pt-500);
 }
 .landing-root .pt-cl-kind { display: inline-flex; align-items: center; gap: 8px; color: var(--pt-200); }

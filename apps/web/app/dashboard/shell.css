@@ -1,0 +1,1028 @@
+/* The signed-in dashboard: shell (rail, top bar, ⌘K) and the dashboard-wide re-skin.
+ * Plan: docs/internal/dashboard-redesign.md.
+ *
+ * Scope: App() sets html.pt-dash-dark (dark) or html.pt-boot-light (light) only while the signed-in
+ * dashboard is mounted, so every rule here hangs off one of those two classes or a dx-* class. The
+ * landing, docs and the sign-in gate are untouched.
+ *
+ * Direction: monochrome. Neutral greys with no blue cast, hairline borders, square corners, Inter for
+ * interface text, Obel Mono only for code, ids and keys. The violet accent survives only as the
+ * focus ring. */
+
+:root {
+  --dx-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --dx-rail: 56px;
+  --dx-rail-open: 240px;
+  --dx-top: 56px;
+}
+
+/* ── tokens ───────────────────────────────────────────────────────────────── */
+/* Ink on paper (docs/internal/dashboard-redesign.md, colour system): one ink colour at a few opacities on a near-white
+ * page, hairlines as ink at 6-8 %, tints for hover and selection, colour only for status. Dark mirrors it in white.
+ * The violet accent (--ui-accent, --ui-ring: focus and selection) is unchanged.
+ *
+ * Light: page #fcfcfc, elevated #fff, wash #f8f8f8, ink #191919, strong #000, secondary ink 62 % (#6f6f6f, 4.9:1 on
+ * the page; ink 56 % is 4.0:1, below AA at 14-16 px), disabled ink 40 %, tints black 6/4/2 %, borders black 8/6 %.
+ * Dark: page #141414, elevated #1f1f1f, wash #282828, ink white 90 % (#e8e8e8, 15:1), secondary white 52 %
+ * (#8e8e8e, 5.6:1), the same tints and borders in white.
+ * The light values sit on html AND on the app's inner .pt-light, which re-declares the legacy ramps for itself. */
+
+html.pt-dash-dark {
+  --dx-page: #141414;
+  --dx-raised: #1f1f1f;
+  --dx-wash: #282828;
+  --dx-tint: rgb(255 255 255 / .04);
+  --dx-hover: rgb(255 255 255 / .06);
+  --dx-select: rgb(255 255 255 / .08);
+  --dx-line: rgb(255 255 255 / .08);
+  --dx-line-strong: rgb(255 255 255 / .12);
+  --dx-text: #e8e8e8;
+  --dx-strong: #ffffff;
+  --dx-body: #e8e8e8;
+  --dx-muted: #8e8e8e;
+  --dx-disabled: #666666;
+  --dx-green: #7ff0b0;
+  --dx-red: #ff8a8a;
+  --dx-orange: #f5a86a;
+
+  /* The legacy zinc ramp the older views still use, re-cut from the same ink: 50-300 text, 400-600 secondary,
+   * 700-950 lines and surfaces. */
+  --color-zinc-50: #ffffff;
+  --color-zinc-100: #e8e8e8;
+  --color-zinc-200: #dcdcdc;
+  --color-zinc-300: #c4c4c4;
+  --color-zinc-400: #a3a3a3;
+  --color-zinc-500: #8e8e8e;
+  --color-zinc-600: #8e8e8e;
+  --color-zinc-700: #3a3a3a;
+  --color-zinc-800: #2b2b2b;
+  --color-zinc-900: #1f1f1f;
+  --color-zinc-950: #141414;
+
+  --ui-page: #141414;
+  --ui-surface: #141414;
+  --ui-raised: #1f1f1f;
+  --ui-hair: rgb(255 255 255 / .08);
+  --ui-edge: rgb(255 255 255 / .12);
+  --ui-head: #e8e8e8;
+  --ui-body: #e8e8e8;
+  --ui-muted: #8e8e8e;
+  --ui-ok: #7ff0b0;
+  --ui-orange: #f5a86a;
+  --ui-danger: #ff8a8a;
+  --ui-scrim: rgb(0 0 0 / .6);
+}
+
+html.pt-boot-light,
+html.pt-boot-light .pt-light {
+  --dx-page: #fcfcfc;   /* a neutral near-white; white surfaces sit on it */
+  --dx-raised: #ffffff;
+  --dx-wash: #f8f8f8;
+  --dx-tint: rgb(0 0 0 / .04);
+  --dx-hover: rgb(0 0 0 / .06);
+  --dx-select: rgb(0 0 0 / .08);
+  --dx-line: rgb(0 0 0 / .08);
+  --dx-line-strong: rgb(0 0 0 / .12);
+  --dx-text: #191919;
+  --dx-strong: #000000;
+  --dx-body: #191919;
+  --dx-muted: #6f6f6f;
+  --dx-disabled: #a1a1a1;
+  --dx-green: #00a558;
+  --dx-red: #f53b3a;
+  --dx-orange: #f58e3a;
+
+  --color-zinc-50: #000000;
+  --color-zinc-100: #191919;
+  --color-zinc-200: #2b2b2b;
+  --color-zinc-300: #3d3d3d;
+  --color-zinc-400: #575757;
+  --color-zinc-500: #6f6f6f;
+  --color-zinc-600: #6f6f6f;
+  --color-zinc-700: #d6d6d6;
+  --color-zinc-800: #e8e8e8;
+  --color-zinc-900: #f2f2f2;
+  --color-zinc-950: #f8f8f8;
+
+  --ui-page: #fcfcfc;
+  --ui-surface: #ffffff;
+  --ui-raised: #f2f2f2;
+  --ui-hair: rgb(0 0 0 / .06);
+  --ui-edge: rgb(0 0 0 / .08);
+  --ui-head: #191919;
+  --ui-body: #191919;
+  --ui-muted: #6f6f6f;
+  --ui-ok: #00a558;
+  --ui-orange: #f58e3a;
+  --ui-danger: #f53b3a;
+  --ui-scrim: rgb(0 0 0 / .32);
+}
+
+/* ── type ─────────────────────────────────────────────────────────────────── */
+
+/* On body, not the app root: menus and dialogs portal to <body>. */
+html.pt-dash-dark body,
+html.pt-boot-light body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  background: var(--dx-page);
+}
+html:is(.pt-dash-dark, .pt-boot-light) body :is(code, kbd, pre, samp, .font-mono) {
+  font-family: var(--font-mono);
+}
+html:is(.pt-dash-dark, .pt-boot-light) body .tabular-nums { font-variant-numeric: tabular-nums; }
+
+/* ── legacy chrome, re-skinned in place ───────────────────────────────────── */
+
+html:is(.pt-dash-dark, .pt-boot-light) .dx-app th {
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--dx-muted);
+  background: transparent;
+  border-bottom: 1px solid var(--dx-line);
+  white-space: nowrap;
+}
+html:is(.pt-dash-dark, .pt-boot-light) .dx-app tbody tr:hover { background: var(--dx-raised); }
+html:is(.pt-dash-dark, .pt-boot-light) .frame { border-color: var(--dx-line); }
+html:is(.pt-dash-dark, .pt-boot-light) .frame-hover:hover { border-color: var(--dx-line-strong); background: var(--dx-raised); }
+
+/* The admin panel's leftover .badge class: square and tone-filled, like the Badge component. */
+html:is(.pt-dash-dark, .pt-boot-light) .badge {
+  border: 0;
+  border-radius: 0;
+  padding: 2px 8px;
+  font-size: 11px;
+  letter-spacing: 0;
+  text-transform: none;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+/* ── app frame ────────────────────────────────────────────────────────────── */
+
+.dx-app {
+  display: flex;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--dx-page);
+  color: var(--dx-body);
+}
+/* position: relative makes the pane the containing block of anything absolutely positioned inside it (sr-only inputs,
+ * popovers that do not portal): such an element then scrolls inside the pane. Without it, it was placed against the
+ * page wrapper, below the fold, and the whole document grew a scrollbar that moved the rail (Referrals, 2026-11-25). */
+.dx-main { position: relative; flex: 1; min-width: 0; height: 100vh; overflow-y: auto; }
+
+/* ── rail ─────────────────────────────────────────────────────────────────── */
+/* Open (240px, icon + label) or collapsed (56px, icon only), the user's choice. Pinning it changes the width at
+ * once, with no animation: the width reflows the page.
+ * Peek: collapsed, the rail opens over the page while hovered or focused. The rail keeps its 56px in the layout and
+ * its panel goes absolute at 240px with a shadow, so nothing under it moves. It reveals with clip-path (composited)
+ * in 180ms ease-out and closes at once. */
+
+.dx-rail {
+  position: relative;
+  flex: none;
+  width: var(--dx-rail);
+  height: 100vh;
+  z-index: 40;
+  border-right: 1px solid var(--dx-line);
+  background: var(--dx-page);
+}
+.dx-rail[data-expanded] { width: var(--dx-rail-open); }
+.dx-rail-panel {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--dx-page);
+}
+.dx-rail[data-peek] .dx-rail-panel {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--dx-rail-open);
+  box-shadow: var(--shadow-lg), 0 0 0 1px var(--shadow-ring-color);
+  clip-path: inset(0 -48px 0 0);
+  animation: dx-peek 180ms var(--dx-ease-out);
+}
+@keyframes dx-peek {
+  from { clip-path: inset(0 calc(var(--dx-rail-open) - var(--dx-rail)) 0 0); }
+  to   { clip-path: inset(0 -48px 0 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dx-rail[data-peek] .dx-rail-panel { animation: none; }
+}
+
+/* Logo row: the same height as the top bar so their bottom edges line up. */
+.dx-rail-head {
+  height: var(--dx-top);
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px 0 21px;
+  border-bottom: 1px solid var(--dx-line);
+}
+/* Collapsed and not peeking: the mark alone, in the same place it sits when the rail is open. */
+.dx-rail:not([data-expanded]):not([data-peek]):not([data-open]) .dx-rail-wordmark { display: none; }
+.dx-rail-wordmark { display: inline-flex; }
+.dx-rail-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  height: 36px;
+  color: var(--dx-text);
+  white-space: nowrap;
+}
+
+/* The sidebar toggle: a 36px square on the right of the logo row. */
+.dx-rail-toggle {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dx-muted);
+  transition: background-color 150ms ease, color 150ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .dx-rail-toggle:hover { background: var(--dx-hover); color: var(--dx-text); }
+}
+.dx-rail-toggle:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: -2px; }
+[dir='rtl'] .dx-rtl-flip { transform: scaleX(-1); }
+
+.dx-rail-nav {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dx-rail-foot { flex: none; padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 2px; }
+/* The organization switcher: one row under the header, above the pages it scopes, with a hairline below. */
+.dx-rail-org { flex: none; padding: 8px 10px; border-bottom: 1px solid var(--dx-line); display: flex; flex-direction: column; }
+/* The person's picture sits in the same 18px icon slot as the tiles (it overhangs it by 1px a side). */
+.dx-rail-user .dx-rail-avatar { width: 20px; height: 20px; margin: -1px; flex: none; }
+
+/* A row is a 36px box: in the collapsed rail it is the square behind the icon, open it spans the row. */
+.dx-rail-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  width: 100%;
+  padding: 0 10px 0 9px;
+  font-size: 14px;
+  color: var(--dx-muted);
+  text-align: left;
+  white-space: nowrap;
+  transition: color 150ms ease, background-color 150ms ease;
+}
+.dx-rail-icon { flex: none; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; }
+.dx-rail-icon svg { width: 18px; height: 18px; }
+@media (hover: hover) and (pointer: fine) {
+  .dx-rail-item:hover { color: var(--dx-text); background: var(--dx-hover); }
+}
+.dx-rail-item[aria-current='page'] { color: var(--dx-text); background: var(--dx-select); }
+.dx-rail-item:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: -2px; }
+.dx-rail-item[data-popup-open] { color: var(--dx-text); background: var(--dx-hover); }
+.dx-rail-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dx-rail-chev { margin-left: auto; flex: none; color: var(--dx-muted); }
+.dx-rail-meta { margin-left: auto; flex: none; font-size: 11px; color: var(--dx-muted); }
+
+.dx-rail:not([data-expanded]):not([data-peek]) .dx-rail-item { width: 36px; padding: 0; justify-content: center; }
+.dx-rail:not([data-expanded]):not([data-peek]) .dx-rail-label,
+.dx-rail:not([data-expanded]):not([data-peek]) .dx-rail-meta,
+.dx-rail:not([data-expanded]):not([data-peek]) .dx-rail-chev { display: none; }
+
+.dx-team-tile {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--dx-line-strong);
+  background: var(--dx-raised);
+  color: var(--dx-text);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: .02em;
+}
+/* The tile sits in the same 18px icon slot as every other row (it overhangs it by 1px a side), so its centre lines
+ * up with the icons above and its name starts on the same line as theirs. A 22px slot pushed the name 4px right. */
+.dx-rail-team .dx-rail-icon { width: 18px; height: 18px; }
+.dx-rail-team .dx-team-tile { width: 20px; height: 20px; margin: -1px; font-size: 9px; flex: none; }
+.dx-team-tile-sm { width: 20px; height: 20px; font-size: 9px; flex: none; }
+
+/* Tooltip: label, then the shortcut as a key cap. */
+.dx-tip { display: inline-flex; align-items: center; gap: 8px; }
+/* Shortcut hints (shell.tsx ShortcutKeys): plain muted text, no box. On a Mac the ⌘ is a real icon sized to the
+ * letter; elsewhere it reads "Ctrl K". */
+.dx-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--dx-muted);
+}
+.dx-keys > span + span { margin-left: 2px; }
+.dx-keys svg { flex: none; }
+.dx-tip-kbd { color: inherit; opacity: .7; }
+
+/* Phones: the rail is a drawer behind the menu button, always open inside, no toggle. */
+.dx-scrim { display: none; }
+.dx-only-mobile { display: none; }
+@media (max-width: 767px) {
+  .dx-only-mobile { display: inline-flex; }
+  .dx-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 39;
+    background: var(--ui-scrim);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 200ms ease;
+  }
+  .dx-scrim[data-open] { opacity: 1; pointer-events: auto; }
+  .dx-rail, .dx-rail:not([data-expanded]) {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: var(--dx-rail-open);
+    transform: translateX(-100%);
+    transition: transform 240ms var(--dx-ease-out);
+  }
+  .dx-rail[data-open] { transform: none; }
+  .dx-rail:not([data-expanded]):not([data-peek]) .dx-rail-item { width: 100%; padding: 0 10px 0 9px; justify-content: flex-start; }
+  .dx-rail:not([data-expanded]):not([data-peek]) .dx-rail-label,
+  .dx-rail:not([data-expanded]):not([data-peek]) .dx-rail-meta,
+  .dx-rail:not([data-expanded]):not([data-peek]) .dx-rail-chev { display: inline; }
+  .dx-rail-toggle { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dx-rail { transition: opacity 150ms ease; }
+}
+
+/* ── top bar ──────────────────────────────────────────────────────────────── */
+
+.dx-top {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  height: var(--dx-top);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 24px;
+  border-bottom: 1px solid var(--dx-line);
+  background: var(--dx-page);
+}
+@media (max-width: 767px) { .dx-top { padding: 0 16px; } }
+
+/* "Find anything…": a filled secondary field. Icon, text and key cap share one centre line. */
+.dx-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  width: min(280px, 100%);
+  min-width: 0;
+  padding: 0 6px 0 10px;
+  border: 1px solid var(--dx-line);
+  background: var(--dx-tint);
+  color: var(--dx-muted);
+  font-size: 13px;
+  line-height: 1;
+  transition: color 150ms ease, border-color 150ms ease, background-color 150ms ease;
+}
+.dx-search-icon { flex: none; display: block; }
+.dx-search-text { flex: 1; min-width: 0; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 16px; }
+@media (hover: hover) and (pointer: fine) {
+  .dx-search:hover { color: var(--dx-text); border-color: var(--dx-line-strong); background: var(--dx-hover); }
+}
+.dx-search:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: 1px; }
+@media (max-width: 767px) { .dx-search .dx-kbd { display: none; } }
+
+.dx-icon-btn {
+  width: 36px;
+  height: 36px;
+  align-items: center;
+  justify-content: center;
+  color: var(--dx-muted);
+}
+
+/* ── menus ────────────────────────────────────────────────────────────────── */
+
+.dx-menu { min-width: 220px; }
+.dx-menu-head { padding: 8px 10px 6px; }
+.dx-menu-head-name { color: var(--ui-head); font-size: 13px; font-weight: 500; }
+.dx-menu-head-sub { color: var(--ui-muted); font-size: 12px; margin-top: 2px; }
+.dx-menu-meta { padding-left: 12px; color: var(--ui-muted); font-size: 12px; }
+.dx-cap { text-transform: capitalize; }
+.dx-menu-note { padding: 2px 10px 8px; color: var(--ui-muted); font-size: 12px; max-width: 240px; }
+.dx-menu-org { display: inline-flex; align-items: center; gap: 8px; min-width: 0; width: 100%; }
+/* Organization rows in the workspace menu: the check on the right, only when there is a choice. */
+.dx-org-item { gap: 8px; }
+.dx-org-item > span:last-child { display: flex; align-items: center; flex: 1; min-width: 0; }
+.dx-org-item .dx-menu-meta { padding-left: 8px; }
+.dx-org-check { margin-left: auto; flex: none; color: var(--ui-head); opacity: 0; }
+.dx-org-check[data-on] { opacity: 1; }
+.dx-org-item .dx-menu-meta + .dx-org-check { margin-left: 8px; }
+html:is(.pt-dash-dark, .pt-boot-light) .ui-menu-label { text-transform: none; letter-spacing: 0; font-size: 12px; font-weight: 400; }
+.dx-menu-org-name { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.dx-btn-block { width: 100%; }
+
+/* ── command menu ─────────────────────────────────────────────────────────── */
+/* No enter or exit motion on purpose: it opens from the keyboard many times a day. */
+
+.dx-cmd-scrim { position: fixed; inset: 0; z-index: 100; background: var(--ui-scrim); }
+.dx-cmd {
+  position: fixed;
+  left: 50%;
+  top: 14vh;
+  transform: translateX(-50%);
+  z-index: 101;
+  width: min(640px, calc(100vw - 32px));
+  max-height: min(480px, 72vh);
+  display: flex;
+  flex-direction: column;
+  background: var(--dx-page);
+  box-shadow: var(--shadow-xl), 0 0 0 1px var(--shadow-ring-color);
+  color: var(--dx-body);
+}
+.dx-cmd:focus { outline: none; }
+.dx-cmd-input {
+  flex: none;
+  height: 48px;
+  padding: 0 16px;
+  border: 0;
+  border-bottom: 1px solid var(--dx-line);
+  background: transparent;
+  color: var(--dx-text);
+  font: inherit;
+  font-size: 14px;
+}
+.dx-cmd-input::placeholder { color: var(--dx-muted); }
+.dx-cmd-input:focus { outline: none; border-color: var(--dx-line); box-shadow: none; }
+.dx-cmd-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px; }
+.dx-cmd-group { padding: 10px 10px 4px; font-size: 12px; color: var(--dx-muted); }
+.dx-cmd-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 10px;
+  font-size: 14px;
+  color: var(--dx-body);
+  cursor: pointer;
+}
+.dx-cmd-item[aria-selected='true'] { background: var(--dx-hover); color: var(--dx-text); }
+.dx-cmd-icon { display: inline-flex; color: var(--dx-muted); }
+.dx-cmd-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dx-cmd-hint { margin-left: auto; color: var(--dx-muted); font-size: 12px; }
+.dx-cmd-check { margin-left: 8px; color: var(--dx-muted); flex: none; }
+.dx-cmd-hint + .dx-cmd-check { margin-left: 8px; }
+.dx-cmd-label + .dx-cmd-check { margin-left: auto; }
+.dx-cmd-empty { padding: 28px 10px; text-align: center; color: var(--dx-muted); font-size: 13px; }
+.dx-cmd-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 12px;
+  border-top: 1px solid var(--dx-line);
+  font-size: 12px;
+  color: var(--dx-muted);
+}
+.dx-cmd-foot-mark { display: inline-flex; color: var(--dx-text); }
+.dx-cmd-keys { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; }
+.dx-cmd-keys kbd {
+  min-width: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--dx-line);
+  text-align: center;
+  font-size: 11px;
+}
+
+/* ── controls and tables, re-skinned in place ─────────────────────────────── */
+
+/* Fields sit on the page, not in a black well. Their border is ink at 16 %, twice a hairline, so a control still
+ * reads as one. */
+html.pt-dash-dark { --dx-ctl: rgb(255 255 255 / .16); }
+html.pt-boot-light, html.pt-boot-light .pt-light { --dx-ctl: rgb(0 0 0 / .16); }
+html:is(.pt-dash-dark, .pt-boot-light) .input {
+  background: var(--dx-page);
+  border-color: var(--dx-ctl);
+  color: var(--dx-text);
+  font-size: 14px;
+}
+html:is(.pt-dash-dark, .pt-boot-light) .input::placeholder { color: var(--dx-muted); }
+/* The rule above is more specific than globals.css `.input:focus`, so it kept the dim border on focus and only the
+ * 15 % halo changed: a field read as barely focused. Focus is the accent edge plus the halo, like .ui-input. */
+/* Read-only fields too (a provider's fixed endpoint): they take focus and can be selected, so focus must show. */
+html:is(.pt-dash-dark, .pt-boot-light) .input:focus { border-color: var(--ui-accent); box-shadow: 0 0 0 3px var(--ui-ring); }
+/* Search field as one input group: the bordered box is the wrapper, and the icon, the text field and the end slot
+ * ("/" hint or clear button) sit in a single flex row inside it, so all three share one centre line at any height.
+ * The field itself has no border or ring of its own; the wrapper shows focus. */
+html:is(.pt-dash-dark, .pt-boot-light) .search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--ctl-h);
+  padding: 0 6px 0 11px;
+  border: 1px solid var(--dx-ctl);
+  background: var(--dx-page);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+html:is(.pt-dash-dark, .pt-boot-light) .search-wrap:focus-within {
+  border-color: var(--ui-accent);
+  box-shadow: 0 0 0 3px var(--ui-ring);
+}
+html:is(.pt-dash-dark, .pt-boot-light) .search-wrap > svg {
+  position: static;
+  transform: none;
+  flex: none;
+  display: block;
+  width: 16px;
+  height: 16px;
+  color: var(--dx-muted);
+  pointer-events: none;
+}
+html:is(.pt-dash-dark, .pt-boot-light) .search-wrap input,
+html:is(.pt-dash-dark, .pt-boot-light) .search-wrap input:focus {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
+  line-height: normal;
+}
+html:is(.pt-dash-dark, .pt-boot-light) .search-wrap input::-webkit-search-cancel-button { display: none; }
+
+/* End slot: a 24px square, the same box for the hint and the clear button so the text never shifts. */
+.search-kbd, .search-clear {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  color: var(--dx-muted);
+}
+.search-kbd {
+  border: 0;
+  background: transparent;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  pointer-events: none;
+}
+.search-wrap:focus-within .search-kbd { visibility: hidden; }   /* in the field, the hint has done its job */
+.search-clear {
+  position: relative;
+  border: 0;
+  background: transparent;
+  transition: color 150ms ease, transform 100ms ease-out;
+}
+.search-clear svg { display: block; }
+.search-clear::after { content: ''; position: absolute; inset: -4px; }   /* 32px target */
+/* No box: inside a 34px field a filled square crowds the border. Hover darkens the glyph only. */
+@media (hover: hover) and (pointer: fine) {
+  .search-clear:hover { color: var(--dx-text); }
+}
+.search-clear:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 0; }
+
+
+/* Headers in sentence case without touching each label: "last active" reads "Last active". */
+html:is(.pt-dash-dark, .pt-boot-light) .dx-app th::first-letter { text-transform: uppercase; }
+
+/* Empty state: a title, a line, one action. No art. */
+.dx-empty { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 48px 16px; }
+.dx-empty-title { color: var(--dx-text); font-size: 15px; font-weight: 500; }
+.dx-empty-hint { color: var(--dx-muted); font-size: 13px; margin-top: 6px; max-width: 340px; line-height: 1.5; }
+.dx-empty-hint::first-letter { text-transform: uppercase; }
+.dx-empty-action { margin-top: 20px; }
+
+/* The ui primitives (components/ui) set their interface text in --ui-mono. In the dashboard that text is
+ * Inter; code, kbd and pre stay mono through the type rule above. */
+html:is(.pt-dash-dark, .pt-boot-light) { --ui-mono: var(--font-sans); }
+
+/* Menus at the reference density: 32px rows, 13px. */
+html:is(.pt-dash-dark, .pt-boot-light) .ui-menu-item { min-height: 32px; font-size: 13px; }
+
+/* Table heads sit on the page colour (opaque, so a sticky head still hides the rows under it). */
+html:is(.pt-dash-dark, .pt-boot-light) .dx-app thead { background: var(--dx-page); }
+
+/* Field labels and menu labels in sentence case, like the table headers. */
+html:is(.pt-dash-dark, .pt-boot-light) .ui-label { text-transform: none; letter-spacing: 0; font-size: 13px; }
+
+/* Status in the colour system's green, red and orange. Colour is for status only. */
+html:is(.pt-dash-dark, .pt-boot-light) .b-run { color: var(--dx-green); }
+html:is(.pt-dash-dark, .pt-boot-light) .b-err { color: var(--dx-red); }
+html:is(.pt-dash-dark, .pt-boot-light) .b-stop { color: var(--dx-orange); }
+html:is(.pt-dash-dark, .pt-boot-light) .b-mut { color: var(--dx-muted); }
+
+/* ── settings cards (AccountTab.tsx SettingsCard) ─────────────────────────── */
+/* One readable column. A card: title, one line of description, the control; then a footer strip with a hint on the
+ * left and the action on the right. The danger card has a red border and a red action. */
+
+.dx-settings { max-width: 640px; display: flex; flex-direction: column; gap: 16px; }
+.dx-card { border: 1px solid var(--dx-line); background: var(--dx-raised); }
+.dx-card[data-danger] { border-color: color-mix(in srgb, var(--dx-red) 45%, transparent); }
+.dx-card-body { padding: 20px; }
+.dx-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.dx-card-titles { min-width: 0; }
+.dx-card-title { margin: 0; font-size: 15px; font-weight: 500; line-height: 22px; color: var(--dx-text); }
+.dx-card-desc { margin: 4px 0 0; font-size: 13px; line-height: 20px; color: var(--dx-muted); text-wrap: pretty; }
+.dx-card-aside { flex: none; display: flex; align-items: center; }
+.dx-card-content { margin-top: 16px; }
+.dx-card-input { max-width: 320px; }
+.dx-card-select { min-width: 140px; }
+.dx-card-fields { display: flex; flex-direction: column; gap: 14px; max-width: 320px; }
+.dx-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 52px;
+  padding: 10px 20px;
+  border-top: 1px solid var(--dx-line);
+  background: var(--dx-wash);
+}
+.dx-card[data-danger] .dx-card-foot { border-top-color: color-mix(in srgb, var(--dx-red) 25%, transparent); }
+.dx-card-hint { font-size: 12px; line-height: 18px; color: var(--dx-muted); min-width: 0; }
+.dx-card-error { color: var(--dx-red); }
+.dx-card-action { flex: none; display: flex; gap: 8px; }
+.dx-mono-inline { font-family: var(--font-mono); font-size: .95em; color: var(--dx-text); }
+@media (max-width: 520px) {
+  .dx-card-foot { flex-direction: column; align-items: stretch; }
+  .dx-card-action > * { width: 100%; }
+  .dx-card-input, .dx-card-fields { max-width: none; }
+}
+
+/* Avatar: the picture is the button. Hover darkens it and shows a pencil-free cue: the cursor and the ring. */
+.dx-avatar-trigger { position: relative; display: block; border: 1px solid var(--dx-line-strong); padding: 0; }
+.dx-avatar-trigger::after { content: ''; position: absolute; inset: 0; background: rgb(0 0 0 / 0); transition: background-color 150ms ease; }
+@media (hover: hover) and (pointer: fine) { .dx-avatar-trigger:hover::after { background: rgb(0 0 0 / .12); } }
+.dx-avatar-trigger:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
+.dx-avatar-trigger[data-popup-open] { border-color: var(--dx-text); }
+.dx-avatar-edit { display: block; line-height: 0; }
+.dx-avatar-edit[data-busy] { opacity: .5; }
+/* A read-only field reads as a value, not a box to type in. */
+html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly] { background: var(--dx-wash); color: var(--dx-muted); cursor: default; }
+html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly]:focus { box-shadow: none; border-color: var(--dx-ctl); }
+.ui-dialog .dx-card-fields { max-width: none; margin-top: 4px; }
+
+/* ── centred page column (page.tsx CENTERED_TABS) ─────────────────────────── */
+.dx-center { max-width: calc(1040px + 48px); margin-inline: auto; }
+.dx-center .dx-settings { margin-inline: auto; }
+
+/* ── settings groups and rows (AccountTab.tsx SettingsGroup / SettingsRow) ──
+ * A quiet label above one surface; rows inside are title + one line on the left, the control on the right, split
+ * by hairlines inset to the surface's padding. Square corners; the surface's edge is the smooth ring shadow. */
+.dx-settings:has(.dx-sgroup) { gap: 32px; }
+.dx-sgroup-label { margin: 0 0 8px 2px; font-size: 13px; line-height: 20px; font-weight: 400; color: var(--dx-muted); }
+.dx-sgroup-card { padding: 0 20px; background: var(--dx-raised); box-shadow: var(--shadow-xs), 0 0 0 1px var(--shadow-ring-color); }
+.dx-srow { display: flex; align-items: center; justify-content: space-between; gap: 24px; min-height: 72px; padding: 14px 0; }
+.dx-srow + .dx-srow { border-top: 1px solid var(--dx-line); }
+.dx-srow-text { min-width: 0; }
+.dx-srow-title { font-size: 14px; line-height: 20px; font-weight: 500; color: var(--dx-text); }
+.dx-srow-desc { margin: 2px 0 0; font-size: 13px; line-height: 20px; color: var(--dx-muted); text-wrap: pretty; }
+.dx-srow-desc[data-error] { color: var(--dx-red); }
+.dx-srow-control { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.dx-srow-input { width: 280px; }
+.dx-srow-select { min-width: 160px; }
+.dx-srow-value { font-size: 13px; color: var(--dx-muted); text-align: right; }
+/* Row controls are filled, not outlined: the surface already frames them, a second edge would be noise. Focus
+ * still draws the accent edge. */
+.dx-srow-control :is(.ui-input, .ui-select-trigger, .ui-btn[data-variant='secondary']) {
+  border-color: transparent; background: var(--dx-hover); color: var(--dx-text);
+}
+.dx-srow-control .ui-input[readonly] { color: var(--dx-text); background: var(--dx-hover); }
+.dx-srow-control :is(.ui-input:focus, .ui-select-trigger:focus-visible, .ui-select-trigger[data-popup-open]) { border-color: var(--ui-accent); }
+.dx-srow-control .ui-input[readonly]:focus { border-color: transparent; box-shadow: none; }
+@media (hover: hover) and (pointer: fine) {
+  .dx-srow-control :is(.ui-select-trigger:not([data-popup-open]), .ui-btn[data-variant='secondary']):hover:not(:disabled) {
+    border-color: transparent; background: color-mix(in srgb, var(--dx-text) 12%, transparent);
+  }
+}
+.dx-srow-control .ui-btn[data-variant='danger'] {
+  border-color: transparent; background: color-mix(in srgb, var(--dx-red) 14%, transparent); color: var(--dx-red);
+}
+@media (hover: hover) and (pointer: fine) {
+  .dx-srow-control .ui-btn[data-variant='danger']:hover:not(:disabled) {
+    border-color: transparent; background: color-mix(in srgb, var(--dx-red) 22%, transparent); color: var(--dx-red);
+  }
+}
+@media (max-width: 640px) {
+  .dx-srow { flex-direction: column; align-items: stretch; gap: 10px; }
+  .dx-srow-control { justify-content: flex-start; }
+  .dx-srow-input, .dx-srow-select { width: 100%; }
+  .dx-srow-value { text-align: left; }
+}
+
+/* ── dev tools (devtools.tsx; next dev on localhost only) ─────────────────── */
+.dx-dev { position: fixed; right: 20px; bottom: 84px; z-index: 90; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; font-size: 12px; }
+.dx-dev-fab {
+  position: relative; width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center;
+  background: var(--dx-raised); color: var(--dx-text); box-shadow: var(--shadow-sm), 0 0 0 1px var(--shadow-ring-color);
+  transition: transform 120ms ease-out, background-color 150ms ease;
+}
+.dx-dev-fab[aria-expanded='true'] { background: var(--dx-text); color: var(--dx-page); }
+.dx-dev-badge {
+  position: absolute; top: -6px; right: -6px; min-width: 16px; height: 16px; padding: 0 4px; display: inline-flex;
+  align-items: center; justify-content: center; font-size: 10px; background: var(--ui-accent); color: #fff;
+}
+.dx-dev-panel {
+  width: 300px; max-height: min(620px, calc(100vh - 160px)); display: flex; flex-direction: column;
+  background: var(--dx-raised); color: var(--dx-text); box-shadow: var(--shadow-lg), 0 0 0 1px var(--shadow-ring-color);
+  transform-origin: bottom right; animation: dx-dev-in 160ms var(--dx-ease-out);
+}
+@keyframes dx-dev-in { from { opacity: 0; transform: scale(.97) translateY(4px); } }
+@media (prefers-reduced-motion: reduce) { .dx-dev-panel { animation: none; } }
+.dx-dev-head { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--dx-line); font-size: 13px; font-weight: 500; }
+.dx-dev-tag { padding: 1px 6px; border: 1px solid var(--dx-line-strong); color: var(--dx-muted); font-size: 11px; font-weight: 400; }
+.dx-dev-x { margin-left: auto; width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; color: var(--dx-muted); }
+.dx-dev-x:hover { color: var(--dx-text); }
+.dx-dev-sec { padding: 6px 12px; border-bottom: 1px solid var(--dx-line); }
+.dx-dev-list { overflow-y: auto; min-height: 0; flex: 1; }
+.dx-dev-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; color: var(--dx-body); }
+.dx-dev-row select {
+  height: 24px; min-width: 104px; padding: 0 6px; border: 1px solid var(--dx-line-strong); background: var(--dx-page);
+  color: var(--dx-text); font: inherit; font-size: 12px;
+}
+.dx-dev-row select[data-on] { border-color: var(--ui-accent); }
+.dx-dev-btns { display: inline-flex; gap: 6px; }
+.dx-dev-btns button { height: 24px; padding: 0 8px; border: 1px solid var(--dx-line-strong); background: var(--dx-page); color: var(--dx-text); font-size: 12px; }
+.dx-dev-btns button:hover { background: var(--dx-hover); }
+.dx-dev-btns .dx-dev-primary { background: var(--dx-text); color: var(--dx-page); border-color: var(--dx-text); }
+.dx-dev-btns .dx-dev-primary:disabled { opacity: .4; }
+.dx-dev-foot { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; }
+.dx-dev-foot .dx-dev-btns { justify-content: flex-end; }
+.dx-dev-note { color: var(--dx-muted); font-size: 11px; line-height: 16px; }
+
+/* ── billing: KPI row and cards (page.tsx Billing, BillingStat, BillingCard) ── */
+/* A KPI: sentence-case label, the figure at 28px regular weight, one line of context. Cards sit apart on the page,
+ * not fused into one strip, so each reads on its own. */
+.dx-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+/* Five figures (Inference usage): one row on wide screens, then 3 and 2. */
+.dx-kpis-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+@media (max-width: 1100px) { .dx-kpis-5 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 767px) { .dx-kpis { grid-template-columns: 1fr; } }
+@media (max-width: 767px) { .dx-kpis-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.dx-kpi { min-width: 0; padding: 16px 20px 18px; border: 1px solid var(--dx-line); background: var(--dx-raised); }
+.dx-kpi-art { position: relative; overflow: hidden; }
+.dx-kpi-art > :not(.ea) { position: relative; }
+.dx-kpi-label { display: flex; align-items: center; gap: 8px; min-height: 20px; font-size: 13px; color: var(--dx-muted); }
+.dx-kpi-value { margin-top: 10px; font-size: 28px; line-height: 32px; font-weight: 400; letter-spacing: -0.01em; color: var(--dx-text); }
+.dx-kpi-dim { color: var(--dx-muted); }
+.dx-kpi-hint { margin-top: 8px; font-size: 12px; line-height: 18px; color: var(--dx-muted); }
+.dx-kpi-link { display: inline-block; margin-top: 8px; font-size: 12px; line-height: 18px; color: var(--dx-muted); text-align: left; transition: color 150ms ease; }
+@media (hover: hover) and (pointer: fine) { .dx-kpi-link:hover { color: var(--dx-text); } }
+.dx-kpi-warn { color: var(--dx-orange); }
+.dx-kpi-alarm { border-color: color-mix(in srgb, var(--dx-red) 45%, transparent); }
+.dx-kpi-alarm .dx-kpi-value { color: var(--dx-red); }
+/* BillingStat tiles also sit in grids that draw their own hairlines: drop the double border there. */
+.grid > .dx-kpi { border: 0; }
+
+/* On the page background like every other list page (a raised fill made Billing's tables read differently and hid the
+ * row hover, which is the raised tone too). The hairline frame alone separates the card. */
+.dx-bcard { padding: 20px; border: 1px solid var(--dx-line); background: var(--dx-page); }
+.dx-bcard .border-zinc-900 { border-color: var(--dx-line); }
+.dx-bcard-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; margin-bottom: 16px; }
+/* Status pills in sentence case ("Paid", "Running") without touching each label. */
+html:is(.pt-dash-dark, .pt-boot-light) .badge::first-letter { text-transform: uppercase; }
+.dx-dev-btns button:disabled { opacity: .4; cursor: default; }
+
+/* The "+" in create/add buttons (components/add-icon.tsx): one size and weight everywhere, centred on the label,
+ * 6px from it. Any button holding it lays out as a row, whatever its own class says. */
+.dx-plus { flex: none; width: 16px; height: 16px; display: block; }
+:is(button, a):has(> .dx-plus) { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+:is(button, a):has(> .dx-plus) > .dx-plus { margin-left: -2px; }   /* optical: the glyph's own side bearing */
+
+/* ── destructive action in the floating selection bar (page.tsx SelectionBar: bulk Delete) ──
+ * The red-tinted fill the settings rows use for Delete: red text on a 14% red wash, 22% on hover. */
+.dx-bulk-danger {
+  height: 28px; padding: 0 10px; margin-left: 2px; font-size: 12px; font-weight: 500;
+  color: var(--dx-red); background: color-mix(in srgb, var(--dx-red) 14%, transparent); border: 0; cursor: pointer;
+  transition: background-color 150ms ease, transform 120ms ease-out;
+}
+@media (hover: hover) and (pointer: fine) {
+  .dx-bulk-danger:hover { background: color-mix(in srgb, var(--dx-red) 22%, transparent); }
+}
+.dx-bulk-danger:focus-visible { outline: 2px solid var(--dx-red); outline-offset: 2px; }
+
+/* A quiet header link to the docs, beside the page's primary action. */
+.dx-docs-link {
+  height: 36px; padding: 0 12px; display: inline-flex; align-items: center; font-size: 13px; color: var(--dx-muted);
+  transition: color 150ms ease, background-color 150ms ease;
+}
+@media (hover: hover) and (pointer: fine) { .dx-docs-link:hover { color: var(--dx-text); background: var(--dx-hover); } }
+.dx-docs-link:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
+
+/* ── type scale (every dashboard page) ─────────────────────────────────────────
+ * One scale, every step on a 4 px line grid: 11/16 badges and axis labels · 12/18 labels, hints, table headers ·
+ * 13/20 body, table cells, buttons · 14/20 row titles · 15/22 card titles · 28/32 figures. Nothing below 11 px,
+ * no running text below 12 px. Small labels are sentence case with no tracking (the colour and size carry the
+ * hierarchy, not capitals). Applied over the legacy utility classes in place, so no page markup changes. */
+html:is(.pt-dash-dark, .pt-boot-light) body {
+  font-kerning: normal;
+  font-optical-sizing: auto;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+html:is(.pt-dash-dark, .pt-boot-light) .dx-main {
+  line-height: 20px;
+}
+html:is(.pt-dash-dark, .pt-boot-light) .dx-main :is(.text-\[10px\]) { font-size: 11px; line-height: 16px; }
+html:is(.pt-dash-dark, .pt-boot-light) .dx-main :is(.text-\[11px\], .text-xs) { font-size: 12px; line-height: 18px; }
+html:is(.pt-dash-dark, .pt-boot-light) .dx-main :is(.text-\[12px\], .text-\[12\.5px\]) { font-size: 12px; line-height: 18px; }
+html:is(.pt-dash-dark, .pt-boot-light) .dx-main :is(.text-\[13px\], .text-sm) { font-size: 13px; line-height: 20px; }
+html:is(.pt-dash-dark, .pt-boot-light) .dx-main :is(.text-\[14px\], .text-base) { font-size: 14px; line-height: 20px; }
+html:is(.pt-dash-dark, .pt-boot-light) .dx-main .text-2xl { line-height: 32px; }
+
+/* Small labels: sentence case, no tracking. ::first-letter restores the capital on block-level labels. */
+html:is(.pt-dash-dark, .pt-boot-light) .dx-main :is(.uppercase, .label) { text-transform: none; }
+html:is(.pt-dash-dark, .pt-boot-light) .dx-main :is(.uppercase, .label)::first-letter { text-transform: uppercase; }
+html:is(.pt-dash-dark, .pt-boot-light) .dx-main :is(.tracking-wide, .tracking-wider, .tracking-widest, [class*='tracking-[']) { letter-spacing: 0; }
+html:is(.pt-dash-dark, .pt-boot-light) .label {
+  font-size: 12px; line-height: 18px; letter-spacing: 0; text-transform: none; color: var(--dx-muted); margin-bottom: 6px;
+}
+html:is(.pt-dash-dark, .pt-boot-light) .label::first-letter { text-transform: uppercase; }
+
+/* Tables: 13/20 cells with tabular figures so dates, sizes and money line up; 12/18 headers. */
+html:is(.pt-dash-dark, .pt-boot-light) .data-table td { font-size: 13px; line-height: 20px; font-variant-numeric: tabular-nums; }
+html:is(.pt-dash-dark, .pt-boot-light) .data-table td :is(span, div, a, button):not(.badge):not([class*='text-[']) { font-size: inherit; line-height: inherit; }
+html:is(.pt-dash-dark, .pt-boot-light) .data-table th { font-size: 12px; line-height: 18px; }
+
+/* Buttons: one size and weight. 13/20, medium; ghost and text buttons match their filled siblings. */
+html:is(.pt-dash-dark, .pt-boot-light) :is(.btn-primary, .btn-secondary, .btn-danger, .btn-danger-solid, .btn-success, .btn-ghost) {
+  font-size: 13px; line-height: 20px; font-weight: 500; letter-spacing: 0;
+}
+
+/* Badges: 11/16, medium, no tracking, whichever component drew them. */
+html:is(.pt-dash-dark, .pt-boot-light) .badge { font-size: 11px; line-height: 16px; font-weight: 500; letter-spacing: 0; }
+
+/* Light-ramp badge text: the status hues (#00a558, #f58e3a, #f53b3a) read 2.1–3.1:1 on their own 12 % tint, under
+ * WCAG AA for 11 px text. Badges take a deeper step of the same hue (≥ 4.9:1 on the tint); the bright hue stays
+ * for dots, bars and icons. */
+html.pt-boot-light .badge:is(.b-run, .text-emerald-300, .text-emerald-400) { color: #00703b; }
+html.pt-boot-light .badge:is(.b-stop, .text-amber-300, .text-amber-400) { color: #a24a06; }
+html.pt-boot-light .badge:is(.b-err, .text-red-300, .text-red-400) { color: #b81c1b; }
+
+/* Filter dropdowns (components/platinum-select.tsx) in the dashboard: the same surface, type and edge as every other
+ * menu (ui-layer): sans 13/20, raised fill, the smooth ring shadow instead of a hard border. */
+html:is(.pt-dash-dark, .pt-boot-light) .pt-select-menu {
+  font-family: var(--font-sans); font-size: 13px; color: var(--dx-text);
+  background: var(--dx-raised); border: 0; box-shadow: var(--shadow-md), 0 0 0 1px var(--shadow-ring-color);
+}
+html:is(.pt-dash-dark, .pt-boot-light) .pt-select-option[data-selected] { background: transparent; }
+html:is(.pt-dash-dark, .pt-boot-light) .pt-select-option[data-highlighted] { background: var(--dx-hover); color: var(--dx-text); }
+
+/* ── empty state spacing (page.tsx EmptyState) ────────────────────────────────
+ * The voxel floats 6 px up and down over its ground shadow; it needs air above it and a clear gap below the shadow,
+ * or the motion reads cramped against the table header and the copy. Same on every page, whatever row padding the
+ * page wraps it in. */
+.ea-empty { padding: 24px 16px 28px; }
+.ea-empty-art { padding-top: 12px; }
+.ea-empty-title { margin-top: 20px; }
+.ea-empty-hint { margin-top: 6px; max-width: 520px; text-wrap: pretty; }
+.ea-empty-action { margin-top: 24px; }
+/* An empty-state row is not a row you can point at: no hover tint. */
+html:is(.pt-dash-dark, .pt-boot-light) .dx-app tbody tr:has(.ea-empty):hover { background: transparent; }
+
+/* ── native checkboxes (spawn modal secrets, webhook events, key scopes…) ──────
+ * The browser draws them round-cornered and tinted by accent-color. Here they are the dashboard's square box: a
+ * 16 px control-edged square, filled ink with a page-colour tick when checked (a dash when indeterminate), the
+ * violet focus ring. The ui Checkbox (.ui-control > input) and switches draw their own and are left alone. */
+html:is(.pt-dash-dark, .pt-boot-light) input[type='checkbox']:not(.ui-control > input):not([role='switch']) {
+  appearance: none; -webkit-appearance: none;
+  flex: none; width: 16px; height: 16px; margin: 0; vertical-align: middle;
+  border: 1px solid var(--dx-ctl); border-radius: 0; background: var(--dx-page) center / 12px 12px no-repeat;
+  cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  html:is(.pt-dash-dark, .pt-boot-light) input[type='checkbox']:not(.ui-control > input):not([role='switch']):not(:disabled):hover { border-color: var(--dx-muted); }
+}
+html:is(.pt-dash-dark, .pt-boot-light) input[type='checkbox']:not(.ui-control > input):not([role='switch']):is(:checked, :indeterminate) {
+  background-color: var(--dx-text); border-color: var(--dx-text);
+}
+html.pt-dash-dark input[type='checkbox']:not(.ui-control > input):not([role='switch']):checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6.2 5 8.6 9.5 3.6' fill='none' stroke='%23141414' stroke-width='1.8' stroke-linecap='square'/%3E%3C/svg%3E");
+}
+html.pt-boot-light input[type='checkbox']:not(.ui-control > input):not([role='switch']):checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6.2 5 8.6 9.5 3.6' fill='none' stroke='%23ffffff' stroke-width='1.8' stroke-linecap='square'/%3E%3C/svg%3E");
+}
+html.pt-dash-dark input[type='checkbox']:not(.ui-control > input):not([role='switch']):indeterminate {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 6h6' stroke='%23141414' stroke-width='1.8'/%3E%3C/svg%3E");
+}
+html.pt-boot-light input[type='checkbox']:not(.ui-control > input):not([role='switch']):indeterminate {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 6h6' stroke='%23ffffff' stroke-width='1.8'/%3E%3C/svg%3E");
+}
+html:is(.pt-dash-dark, .pt-boot-light) input[type='checkbox']:not(.ui-control > input):not([role='switch']):focus-visible {
+  outline: 2px solid var(--ui-accent); outline-offset: 2px;
+}
+html:is(.pt-dash-dark, .pt-boot-light) input[type='checkbox']:not(.ui-control > input):not([role='switch']):disabled { opacity: .4; cursor: not-allowed; }
+
+/* ── keyboard focus, one look everywhere (WCAG 2.4.7) ──────────────────────────
+ * The input's focus, on every interactive thing: a 1 px accent edge plus a 3 px halo of the accent at 15 %
+ * (--ui-focus, components/ui/ui.css). Replaces the mix of browser outlines, white borders and inset rings that
+ * tabbing used to show. Keyboard focus only (:focus-visible), so a mouse click never draws it. Text fields keep
+ * their own focus (the same look, drawn by the field). Placed last so it wins over the per-component rules above. */
+html:is(.pt-dash-dark, .pt-boot-light) :is(a[href], button, summary, [role='tab'], [role='button'], [role='menuitem'], [role='option'], [role='switch'], [role='checkbox'], [tabindex]:not([tabindex='-1']), input[type='checkbox'], input[type='radio']):focus-visible {
+  outline: none;
+  border-color: var(--ui-accent);
+  box-shadow: 0 0 0 1px var(--ui-accent), 0 0 0 4px var(--ui-ring);
+}
+/* Tabs and segmented options sit edge to edge: lift the focused one so its neighbour does not cover the halo. */
+html:is(.pt-dash-dark, .pt-boot-light) :is([role='tab'], .seg-on, [role='tablist'] > button):focus-visible { position: relative; z-index: 1; }
+/* The danger action keeps a red ring: the colour still says what Enter will do. */
+html:is(.pt-dash-dark, .pt-boot-light) :is(.dx-bulk-danger, .btn-danger-solid, .ui-btn[data-variant='danger'], .icon-btn.danger):focus-visible {
+  border-color: var(--dx-red);
+  box-shadow: 0 0 0 1px var(--dx-red), 0 0 0 4px color-mix(in srgb, var(--dx-red) 18%, transparent);
+}
+/* Tabs and segmented options often live in an overflow-hidden strip that would clip an outer halo: the same ring is
+ * drawn inside the tab instead (inset edge + inset halo). */
+html:is(.pt-dash-dark, .pt-boot-light) :is([role='tab'], [role='tablist'] > button):not([tabindex='-1']):focus-visible {
+  box-shadow: inset 0 0 0 1px var(--ui-accent), inset 0 0 0 4px var(--ui-ring);
+}
+
+/* ── workspace menu (shell.tsx Rail foot): the organization and the account in one menu ───────────────────────────
+ * Head: the active organization, a 32px tile, name and role. Then its items, the person's organizations under their
+ * email, New organization in the accent, their own settings, Log out. Wider than the rail so names do not clip. */
+.dx-ws-menu { width: 272px; min-width: 0; }
+.dx-ws-head { display: flex; align-items: center; gap: 10px; padding: 10px 10px 8px; min-width: 0; }
+.dx-team-tile-lg { width: 32px; height: 32px; font-size: 12px; flex: none; }
+.dx-ws-head-text { display: flex; flex-direction: column; min-width: 0; }
+.dx-ws-head-name { color: var(--ui-head); font-size: 14px; font-weight: 500; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dx-ws-head-sub { color: var(--ui-muted); font-size: 12px; line-height: 16px; }
+.dx-ws-head-email { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dx-ws-email { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dx-ws-create { color: var(--ui-accent); }
+.dx-ws-create svg { color: var(--ui-accent); }
+.dx-ws-create[data-disabled] { color: var(--ui-muted); }
+.dx-ws-logout { color: var(--ui-muted); }
+
+/* ── create volume (VolumesTab CreateVolumeWizard): one dialog ─────────────────────────────────────────────────────
+ * 520px so the bucket fields fit when they open; the data choice is a pair of radio cards (dot, title, one line). */
+.dx-create-vol { width: min(520px, calc(100vw - 32px)); }
+.dx-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+@media (max-width: 480px) { .dx-choices { grid-template-columns: 1fr; } }
+.dx-choice {
+  position: relative;   /* the containing block of a visually hidden radio inside the card */
+  display: flex; align-items: flex-start; gap: 10px; padding: 12px; text-align: left;
+  border: 1px solid var(--ui-hair); background: transparent; cursor: pointer;
+  transition: border-color .15s ease, background-color .15s ease;
+}
+@media (hover: hover) and (pointer: fine) { .dx-choice:hover:not(:disabled) { border-color: var(--ui-edge); } }
+.dx-choice:is([aria-checked='true'], [data-on]) { border-color: var(--ui-accent); background: color-mix(in oklab, var(--ui-accent) 6%, transparent); }
+/* A label card around a visually hidden native radio: keyboard focus on the radio shows on the card. */
+.dx-choice:has(input:focus-visible) { border-color: var(--ui-accent); box-shadow: 0 0 0 3px var(--ui-ring); }
+.dx-choice-dot {
+  flex: none; width: 14px; height: 14px; margin-top: 3px;   /* square, like the design system's radio (ui.css) */
+  border: 1px solid var(--ui-edge); background: var(--ui-page);
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.dx-choice:is([aria-checked='true'], [data-on]) .dx-choice-dot { border-color: var(--ui-accent); background: var(--ui-accent); box-shadow: inset 0 0 0 3px var(--ui-page); }
+.dx-choice-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dx-choice-title { display: flex; align-items: center; gap: 8px; color: var(--ui-head); font-size: 13px; font-weight: 500; line-height: 20px; }
+.dx-choice-line { color: var(--ui-muted); font-size: 12px; line-height: 16px; }
+.dx-create-vol-bucket { border-top: 1px solid var(--ui-hair); padding-top: 16px; }
+/* A picked option card (VolumeSource provider cards): the accent, as .dx-choice. */
+.dx-pick-on { border-color: var(--ui-accent) !important; background: color-mix(in oklab, var(--ui-accent) 6%, transparent); }
+.dx-pick-check { color: var(--ui-accent); }
+
+/* ── referrals (ReferralsTab) ─────────────────────────────────────────────────────────────────────────────────────
+ * The link as one field with its Copy at the end; the steps numbered in small square tiles; terms as a disclosure. */
+.dx-ref-link {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  min-height: 44px; padding: 4px 4px 4px 14px; border: 1px solid var(--dx-ctl); background: var(--dx-page);
+}
+.dx-ref-step {
+  display: inline-grid; place-items: center; width: 20px; height: 20px; flex: none;
+  border: 1px solid var(--ui-hair); font-size: 11px; color: var(--ui-muted); font-variant-numeric: tabular-nums;
+}
+.dx-ref-terms summary { list-style: none; display: inline-flex; align-items: center; gap: 6px; }
+.dx-ref-terms summary::-webkit-details-marker { display: none; }
+.dx-ref-terms summary::before { content: '+'; display: inline-block; width: 10px; color: var(--ui-muted); }
+.dx-ref-terms[open] summary::before { content: '−'; }

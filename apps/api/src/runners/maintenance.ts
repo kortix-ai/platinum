@@ -9,6 +9,17 @@
 //   reconcile         linked installations re-read from GitHub (service.ts)        every 15 min
 //   retention         old test results and expired upload tokens (runners/tests)   hourly
 //   mining pools      the blocklist's hosts re-resolved (blocklist.ts)             hourly
+//   cache upload lag  orgs whose shared-cache uploads to S3 are behind, logged     every minute
+//                     once per episode (sharedcache/policy.ts)
+//   images            runner image rebuilds asked for, built, boot-checked and     every minute
+//                     promoted; stale builds marked, old templates pruned
+//                     (images/pipeline.ts)
+//   warm templates    per-repository warm templates rebuilt when their inputs     every minute
+//                     change, retired and pruned (images/warm.ts)
+//
+// A task running when this process stops leading is told so (its signal
+// aborts): a build in flight is then recorded interrupted, never promoted by
+// a process that no longer leads.
 //
 // runOnce runs one task now (the operator's POST /internal/admin/runners/maintenance/:task).
 
@@ -21,6 +32,17 @@ import { reconcileInstallations } from './service';
 import { prune } from './tests/ingest';
 import { testsConfig } from './tests/settings';
 import { pruneTokens } from './tests/token';
+import { checkLag } from './sharedcache/policy';
+// The image pipeline reaches the whole API (it builds through the templates
+// route); its tasks load it when they run, so reading this table does not.
+import type { ImageBackend } from './images/pipeline';
+const pipeline = () => import('./images/pipeline');
+const warm = () => import('./images/warm');
+
+let backend: ImageBackend | null = null;
+const imageBackend = async () => (backend ??= (await pipeline()).platinumBackend());
+/** Tests: swap the in-process template and sandbox routes for a fake. */
+export const setImageBackend = (b: ImageBackend | null) => { backend = b; };
 
 type Task = { everyMs: number; needsApp: boolean; run: (signal: AbortSignal) => Promise<unknown> };
 
@@ -31,8 +53,17 @@ export const TASKS = {
   'reconcile': { everyMs: 15 * 60_000, needsApp: true, run: () => reconcileInstallations() },
   'retention': { everyMs: 60 * 60_000, needsApp: false, run: async () => ({ ...(await prune(testsConfig().retentionDays)), tokens: await pruneTokens() }) },
   'mining-pools': { everyMs: 60 * 60_000, needsApp: false, run: async () => ({ addresses: await resolvePools() }) },
+  'cache-upload-lag': { everyMs: 60_000, needsApp: false, run: async () => ({ behind: await checkLag() }) },
+  'images': { everyMs: 60_000, needsApp: false, run: async (signal) => (await pipeline()).cycle(await imageBackend(), signal) },
+  'warm-templates': { everyMs: 60_000, needsApp: true, run: async (signal) => { const w = await warm(); return { built: await w.warmCycle(await imageBackend(), w.githubSource(), signal) }; } },
 } satisfies Record<string, Task>;
 export type TaskName = keyof typeof TASKS;
+/**
+ * Tasks that build for up to two hours and must stay on the leader: not run
+ * from the operator route (which answers on any instance, inline). Their work
+ * is asked for with POST /internal/admin/runners/images/rebuild instead.
+ */
+export const LEADER_ONLY_TASKS: ReadonlySet<TaskName> = new Set<TaskName>(['images', 'warm-templates']);
 export const isTask = (s: string): s is TaskName => s in TASKS;
 
 const lastRun = new Map<TaskName, number>();
@@ -51,9 +82,13 @@ export async function runOnce(name: TaskName, signal = new AbortController().sig
 
 /** The leader's timer: every TICK_MS, each task that is due runs (in the background, logged on failure). */
 export function startRunnerMaintenance(leader: () => boolean, tickMs = 30_000): () => void {
-  const ac = new AbortController();
+  let ac = new AbortController();
   const tick = () => {
-    if (!leader()) return;
+    if (!leader()) {
+      // What runs now was started while leading: tell it, and start afresh when leading again.
+      if (running.size) { ac.abort(); ac = new AbortController(); }
+      return;
+    }
     const now = Date.now();
     for (const name of Object.keys(TASKS) as TaskName[]) {
       if (running.has(name) || now - (lastRun.get(name) ?? 0) < TASKS[name].everyMs) continue;

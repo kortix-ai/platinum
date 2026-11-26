@@ -33,7 +33,7 @@
 .landing-root .pt-ct-sent { display: grid; gap: 8px; padding: 18px; border: var(--pt-hair); }
 .landing-root .pt-ct-sent-t {
   display: inline-flex; align-items: center; gap: 10px; color: var(--pt-100);
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 14px; font-weight: 500;
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace; font-size: 14px; font-weight: 500;
 }
 .landing-root .pt-ct-sq { width: 8px; height: 8px; background: var(--pt-100); }
 
@@ -54,5 +54,5 @@
 .landing-root .pt-cm-act:has(> .pt-ct-act-arrow) { position: relative; padding-right: 44px; }
 .landing-root .pt-ct-act-arrow {
   position: absolute; top: 16px; right: 18px; line-height: 1;
-  font-family: var(--font-jetbrains), ui-monospace, monospace; font-size: 14px;
+  font-family: var(--font-obel), ui-monospace, monospace; font-size: 14px;
 }

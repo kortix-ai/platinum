@@ -1,5 +1,5 @@
 // A volume write reads its open billing interval through the index
-// (migration 0206). The trigger passed the table's name, collation "C", and
+// (migration 0209). The trigger passed the table's name, collation "C", and
 // every comparison in volume_billing_record ran under it, which the
 // interval index (database collation) cannot serve: each write of a volume
 // row was a sequential scan of volume_billing_intervals.

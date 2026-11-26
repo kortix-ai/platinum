@@ -431,6 +431,26 @@ def runners_cache_binding_confined(ctx):
     ctx.metric("runner_cache_binding_confined", True)
 
 
+@check("runners.cache_git_source_confined", "meta", kind="correctness", cost="light")
+def runners_cache_git_source_confined(ctx):
+    """The host-side runner cache's git warm cache asks the control plane for a repository's
+    name and a contents:read token (POST /internal/hosts/<id>/runner-cache/git-source) with
+    its host's own key. The route exists, and an org's key never gets a source or a token
+    from it, for `self` or a named host: no tenant can mint a read token for a repository."""
+    for host in ("self", "host_giga_probe"):
+        path = f"/internal/hosts/{host}/runner-cache/git-source"
+        code, b, _ = ctx.req("POST", path, {"orgId": "org_giga_probe", "repoId": 1}, retry_503=False)
+        if isinstance(b, dict) and ("token" in b or "fullName" in b):
+            raise Fail(f"POST {path} answered a non-host key with a git source: {str(b)[:200]}")
+        # 401/403 for an org key; an operator's admin key is let in and gets no source for a
+        # repository no VM of ran on a host that does not exist (400 for `self`, which needs
+        # a host key). Any other 404 is a router's: the route is not deployed here.
+        handled = code in (400, 401, 403) or (code == 404 and isinstance(b, dict) and b.get("error") == "not mirrored for this host")
+        if not handled:
+            raise Fail(f"POST {path} with the run's key -> {code}: {str(b)[:200]}")
+    ctx.metric("runner_cache_git_source_confined", True)
+
+
 def _operator_key(ctx):
     """The target's operator credential (meta.admin_key_file), read, never printed; None without one."""
     p = ctx.t.meta.get("admin_key_file")
@@ -845,3 +865,101 @@ def admin_runners_ops(ctx):
     status, _, _ = _req(ctx, "POST", "/internal/admin/runners/maintenance/everything", token=admin)
     if status != 400:
         raise Fail(f"POST /internal/admin/runners/maintenance/<unknown> -> {status}, wanted 400")
+
+
+@check("admin.runners_cache_storage", "admin", kind="correctness", cost="light")
+def admin_runners_cache_storage(ctx):
+    """The operator's shared runner cache view (/internal/admin/runners/cache-storage*): refused to an
+    org key; with an admin token the overview and an org with no cache answer with their shapes, and a
+    retention that is not a whole number of days is a 400 that stores nothing. Read-only, prod included."""
+    import gutil as g
+    from checks_card_links import _req
+    from core import Skip
+
+    base = "/internal/admin/runners/cache-storage"
+    for method, path, body in (("GET", f"{base}.json", None), ("PUT", f"{base}/org_giga_none/policy", {"retentionDays": 7}),
+                               ("DELETE", f"{base}/org_giga_none/policy", None)):
+        status, _, _ = _req(ctx, method, path, body, token=ctx.t.key)
+        if status not in (401, 403):
+            raise Fail(f"an org key on {method} {path} -> {status}, wanted 401/403")
+    try:
+        admin = g.admin_token(ctx)
+    except Skip:
+        raise Skip("no admin token for this target: only the org-key refusals ran")
+
+    status, ov, ms = _req(ctx, "GET", f"{base}.json", token=admin)
+    if status != 200 or not isinstance(ov, dict) or not {"totals", "nodes", "orgs"} <= set(ov):
+        raise Fail(f"GET cache-storage.json -> {status}: {str(ov)[:200]}")
+    t = ov["totals"]
+    if t.get("durableBytes", 0) > t.get("bytes", -1) or t.get("pendingBytes", 0) > t.get("bytes", -1):
+        raise Fail(f"cache totals do not add up: {t}")
+    if sum(o["bytes"] for o in ov["orgs"]) != t["bytes"]:
+        raise Fail("the orgs' cache bytes do not add up to the total")
+    ctx.metric("admin_runner_cache_ms", round(ms, 1))
+    ctx.metric("runner_cache_bytes", t["bytes"])
+
+    status, one, _ = _req(ctx, "GET", f"{base}.json?org=org_giga_none", token=admin)
+    if status != 200 or not isinstance(one, dict) or one.get("orgId") != "org_giga_none" or one.get("repos") != [] \
+            or one.get("policy") is not None or one.get("totals", {}).get("entries") != 0:
+        raise Fail(f"an org with no cache -> {status}: {str(one)[:200]}")
+
+    for body in ({"retentionDays": 1.5}, {"retentionDays": "7"}, {}):
+        status, b, _ = _req(ctx, "PUT", f"{base}/org_giga_none/policy", body, token=admin)
+        if status != 400:
+            raise Fail(f"PUT policy {body} -> {status}, wanted 400: {str(b)[:200]}")
+    status, one, _ = _req(ctx, "GET", f"{base}.json?org=org_giga_none", token=admin)
+    if status != 200 or one.get("policy") is not None:
+        raise Fail(f"a refused retention was stored: {str(one)[:200]}")
+
+
+@check("admin.runners_images", "admin", kind="correctness", cost="light")
+def admin_runners_images(ctx):
+    """The runner image pipeline's operator view (/internal/admin/runners/images*): refused to an org
+    key; with an admin token every buildable image names its pinned recipe template and boots either
+    that or its promoted build, and the actions refuse a malformed request (400) or a build asked of
+    a non-leader (409) without queueing anything. Read-only, prod included."""
+    import gutil as g
+    from checks_card_links import _req
+    from core import Skip
+
+    base = "/internal/admin/runners"
+    for method, path, body in (("GET", f"{base}/images.json", None), ("POST", f"{base}/images/rebuild", {"images": []}),
+                               ("POST", f"{base}/images/rollback", {"image": "2404"})):
+        status, _, _ = _req(ctx, method, path, body, token=ctx.t.key)
+        if status not in (401, 403):
+            raise Fail(f"an org key on {method} {path} -> {status}, wanted 401/403")
+    try:
+        admin = g.admin_token(ctx)
+    except Skip:
+        raise Skip("no admin token for this target: only the org-key refusals ran")
+
+    status, ov, ms = _req(ctx, "GET", f"{base}/images.json", token=admin)
+    if status != 200 or not isinstance(ov, dict) or not isinstance(ov.get("images"), list) or not isinstance(ov.get("requests"), list):
+        raise Fail(f"GET images.json -> {status}: {str(ov)[:200]}")
+    names = [i.get("image") for i in ov["images"]]
+    if "2404" not in names:
+        raise Fail(f"images.json lacks the 2404 image: {names}")
+    for i in ov["images"]:
+        if not str(i.get("pinned") or "").startswith(f"platinum-runner-{i['image']}-"):
+            raise Fail(f"image {i['image']}: pinned template {i.get('pinned')!r}")
+        if i.get("boots") not in (None, i["pinned"], i.get("promoted")):
+            raise Fail(f"image {i['image']} boots {i.get('boots')!r}: neither its pinned nor its promoted template")
+        if not isinstance(i.get("versions"), list):
+            raise Fail(f"image {i['image']}: versions {i.get('versions')!r}")
+    pending = len(ov["requests"])
+    ctx.metric("admin_runner_images_ms", round(ms, 1))
+    ctx.metric("runner_images_promoted", sum(1 for i in ov["images"] if i.get("promoted")))
+
+    for method, path, body, want in (
+        ("POST", f"{base}/images/rebuild", {"images": ["no-such-image"]}, 400),
+        ("POST", f"{base}/images/rebuild", {"force": "yes"}, 400),
+        ("POST", f"{base}/images/promote", {"id": 0}, 400),
+        ("POST", f"{base}/images/rollback", {"image": "no-such-image"}, 400),
+        ("POST", f"{base}/maintenance/images", None, 409),
+    ):
+        status, b, _ = _req(ctx, method, path, body, token=admin)
+        if status != want:
+            raise Fail(f"{method} {path} {body} -> {status}, wanted {want}: {str(b)[:200]}")
+    status, ov2, _ = _req(ctx, "GET", f"{base}/images.json", token=admin)
+    if status != 200 or len(ov2.get("requests", [])) > pending:
+        raise Fail("a refused request queued a rebuild")

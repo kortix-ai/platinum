@@ -2,7 +2,7 @@
 // `next build` runs, and two of the last 100 web deploys failed there with "next/font/google queries have exactly
 // one entry": main on 2026-11-14 and the prod deploy of 3af3d0691 on 2026-11-16, which needed a rerun before the
 // release reached www.platinum.dev. Inter had already moved to next/font/local for the same error (README.md);
-// JetBrains Mono and IBM Plex Sans now ship as the files prod served, one face per script.
+// Obel Mono (scripts/build-obel-subsets.py) ships the same way, one face per script.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -21,8 +21,7 @@ test('no source file loads a font through next/font/google', () => {
 });
 
 const MODULES = [
-  { module: 'app/fonts/jetbrains-mono.ts', dir: 'app/fonts/jetbrains-mono', file: 'JetBrainsMono', stack: 'jetbrainsStack' },
-  { module: 'app/fonts/ibm-plex-sans.ts', dir: 'app/fonts/ibm-plex-sans', file: 'IBMPlexSans', stack: 'plexStack' },
+  { module: 'app/fonts/obel-mono.ts', dir: 'app/fonts/obel-mono', file: 'ObelMono', stack: 'obelStack' },
 ];
 const SUBSETS = ['latin', 'latin-ext', 'vietnamese', 'cyrillic', 'cyrillic-ext', 'greek'];
 
@@ -46,9 +45,10 @@ for (const m of MODULES) {
 
 test('the layouts stack each face into the variable the CSS reads', () => {
   const root = readFileSync(join(WEB, 'app/layout.tsx'), 'utf8');
-  assert.match(root, /\["--font-jetbrains" as string\]: jetbrainsStack/);
-  assert.match(root, /className=\{`\$\{jetbrainsVariables\}/);
-  const docs = readFileSync(join(WEB, 'app/docs/(guides)/layout.tsx'), 'utf8');
-  assert.match(docs, /\['--font-plex' as string\]: plexStack/);
-  assert.match(docs, /className=\{`\$\{plexVariables\} pt-docs-root`\}/);
+  assert.match(root, /\["--font-obel" as string\]: obelStack/);
+  assert.match(root, /className=\{`\$\{obelVariables\}/);
+  // Two families only: Inter and Obel Mono. The docs read Inter from the root, with no face of their own.
+  const docs = readFileSync(join(WEB, 'app/docs/(guides)/docs.css'), 'utf8');
+  assert.match(docs, /font-family: var\(--font-inter, ui-sans-serif\)/);
+  assert.doesNotMatch(readFileSync(join(WEB, 'app/docs/(guides)/layout.tsx'), 'utf8'), /app\/fonts\//);
 });

@@ -127,6 +127,8 @@ export async function listSyncModeCandidates(orgs: string[], opts: { from?: Sync
       FROM volumes v
      WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND v.sync_mode = ${opts.from ?? 'git'}
        AND COALESCE(v.fs_type, 'block') = 'block' AND v.mount_path IS DISTINCT FROM '/'
+       -- a volume cache entry is immutable and never mounted (volcache/service.ts)
+       AND v.kind IS DISTINCT FROM 'cache'
        AND ${orgs.length ? sql`v.org_id = ANY(${arr(orgs)})` : sql`true`}
        AND ${opts.only?.length ? sql`v.id = ANY(${arr(opts.only)})` : sql`true`}
      ORDER BY v.org_id, v.id

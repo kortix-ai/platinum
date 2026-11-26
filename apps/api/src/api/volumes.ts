@@ -11,7 +11,7 @@ import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
-import { hostCommands, sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
+import { hostCommands, hosts, sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
@@ -64,8 +64,8 @@ import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFold
 import { readVolumeView } from '../vol/volumeView';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
-import { orgStoredBytes, assertNameFree, createSharedfsVolume } from '../vol/service';
-import { admitSharedfsWriter, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
+import { orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount } from '../vol/service';
+import { admitSharedfsWriter, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
 import { noteSharedfsWrite } from '../vol/sharedfsCheckpoint';
@@ -145,12 +145,12 @@ const COMMIT_ASYNC_WAIT_MS = 20_000;
 /** Sandbox states whose mounts the host has already closed and parked (or never opened). */
 const SETTLED_STOPPED_STATES = new Set(['stopped', 'paused', 'archived', 'failed-start']);
 
-const authorOf = (auth: AuthCtx): Author => (auth.apiKeyId
+export const authorOf = (auth: AuthCtx): Author => (auth.apiKeyId
   ? { kind: 'api_key', id: auth.apiKeyId, userId: auth.userId ?? null }
   : { kind: 'user', id: auth.userId ?? null, userId: auth.userId ?? null });
 
 /** Map every error this surface can raise onto the {error, code, ...extra} envelope. */
-function fail(c: any, e: unknown) {
+export function fail(c: any, e: unknown) {
   if (e instanceof VolConflict || e instanceof GatewayError) {
     // The gateway names its own wait (retryAfterSeconds) on a full or
     // per-org-capped upload table; the CP's own refusals use retry_after.
@@ -195,7 +195,7 @@ function wrap(h: (c: any) => Promise<Response>) {
  * stay open: an org that ran out can still get its data out and shrink its
  * bill, and a sandbox's own lifecycle never waits on this.
  */
-async function volumeSpendGate(c: any): Promise<Response | null> {
+export async function volumeSpendGate(c: any): Promise<Response | null> {
   const auth = c.get('auth') as AuthCtx;
   if (auth.role === 'admin') return null;
   const reason = await creditGateBlockReason(auth.orgId);
@@ -496,8 +496,9 @@ export const volumesRoute = new Hono<Env>()
     const l = volLimits(auth.orgId);
     // Root disks of sandboxes (vol/rootVolume.ts) are counted apart: they are
     // not held against max_volumes.
+    // Volume cache entries' own volumes are not held against max_volumes either (cacheVolumeCount).
     const [{ n, roots }] = await db.execute(sql`
-      SELECT count(*) FILTER (WHERE mount_path IS DISTINCT FROM '/')::int AS n, count(*) FILTER (WHERE mount_path = '/')::int AS roots
+      SELECT (count(*) FILTER (WHERE mount_path IS DISTINCT FROM '/'))::int - ${cacheVolumeCount(auth.orgId)} AS n, count(*) FILTER (WHERE mount_path = '/')::int AS roots
         FROM volumes WHERE org_id = ${auth.orgId} AND driver = 'vold' AND deleted_at IS NULL
     `) as any[];
     const gib = 1024 ** 3;
@@ -1459,6 +1460,22 @@ async function isSharedfsMount(m: { volumeId: string; shareEffective: string | n
 }
 
 /**
+ * Whether a parked shared-volume attachment is in its running sandbox's guest.
+ * A stop parks the row and a start does not re-point it: the boot hands it to
+ * the guest as it stands (vol/mounts.ts sharedfsBootEntry), a memory resume
+ * brings the guest's share back with the image, and the row stays parked
+ * until the host reports it mounted, a few seconds later. Only a host running
+ * the shared-volume client is handed one (without it a required one refuses
+ * the boot and an optional one is left out of it).
+ */
+async function parkedShareInGuest(m: { state: string; volumeId: string; shareEffective: string | null }, sbx: { state: string; hostId: string | null }): Promise<boolean> {
+  if (m.state !== 'parked' || sbx.state !== 'running' || !sbx.hostId || !(await isSharedfsMount(m))) return false;
+  // the one key, not the host's whole register metadata (dbEgress.guard.test.ts)
+  const [h] = await db.select({ sharedfsV: sql<string | null>`${hosts.metadata}->>'sharedfsV'` }).from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+  return hostSharedfsV({ metadata: { sharedfsV: h?.sharedfsV } }) >= 1;
+}
+
+/**
  * The answer to a held request whose commit (or pull) is still running: not a
  * failure, so `reason` says commit_pending (pull_pending). `code` stays
  * commit_failed, the retryable code every SDK already retries and polls on.
@@ -2042,7 +2059,13 @@ export const sandboxVolumesRoute = new Hono<Env>()
       throw new VolConflict(503, 'commit_failed', 'the mount has changes that are not yet committed; retry once they flush', { retryable: true });
     }
     // A held optional mount has no device anywhere: detaching it ends the row.
-    const attached = ['mounted', 'pulling', 'pending'].includes(m.state) && !isHeld(m);
+    // A parked shared-volume attachment can be in the running guest
+    // (parkedShareInGuest): its host takes it out, as from a mounted one.
+    // Ended here instead, the guest kept the share and refused every attach
+    // at the path, and the host's client, which the control plane no longer
+    // vouched for, lost its credential with the mount still in use (prod
+    // 2026-11-24, a Kortix /drives/me detached 1 s into a memory resume).
+    const attached = !isHeld(m) && (['mounted', 'pulling', 'pending'].includes(m.state) || await parkedShareInGuest(m, sbx));
     // A sandbox between states (stopping, starting, restoring) has a host
     // command deciding this mount right now: a stop's final commit, a boot's
     // device. Ended here, the row answered commit:null while the stop's
