@@ -23,14 +23,14 @@
  *
  * Light: page #fefdff (1% accent), elevated #fff, wash #f8f8f8, ink #191919, strong #000, secondary ink 62 % (#6f6f6f, 4.9:1 on
  * the page; ink 56 % is 4.0:1, below AA at 14-16 px), disabled ink 40 %, tints black 6/4/2 %, borders black 8/6 %.
- * Dark: page #0e0c14, elevated #17141f, wash #211d2b (the accent at its deepest), ink white 90 % (#e8e8e8, 15:1), secondary white 52 %
+ * Dark: page #08070c, elevated #110f17, wash #1a1722 (the accent at its deepest), ink white 90 % (#e8e8e8, 15:1), secondary white 52 %
  * (#8e8e8e, 5.6:1), the same tints and borders in white.
  * The light values sit on html AND on the app's inner .pt-light, which re-declares the legacy ramps for itself. */
 
 html.pt-dash-dark {
-  --dx-page: #0e0c14;   /* the accent at its deepest: violet-black */
-  --dx-raised: #17141f;
-  --dx-wash: #211d2b;
+  --dx-page: #08070c;   /* the accent at its deepest: violet-black */
+  --dx-raised: #110f17;
+  --dx-wash: #1a1722;
   --dx-tint: rgb(255 255 255 / .04);
   --dx-hover: rgb(255 255 255 / .06);
   --dx-select: rgb(255 255 255 / .08);
@@ -54,14 +54,14 @@ html.pt-dash-dark {
   --color-zinc-400: #a3a3a3;
   --color-zinc-500: #8e8e8e;
   --color-zinc-600: #8e8e8e;
-  --color-zinc-700: #36313f;
-  --color-zinc-800: #282431;
-  --color-zinc-900: #17141f;
-  --color-zinc-950: #0e0c14;
+  --color-zinc-700: #302b3a;
+  --color-zinc-800: #221e2a;
+  --color-zinc-900: #110f17;
+  --color-zinc-950: #08070c;
 
-  --ui-page: #0e0c14;
-  --ui-surface: #0e0c14;
-  --ui-raised: #17141f;
+  --ui-page: #08070c;
+  --ui-surface: #08070c;
+  --ui-raised: #110f17;
   --ui-hair: rgb(255 255 255 / .08);
   --ui-edge: rgb(255 255 255 / .12);
   --ui-head: #e8e8e8;
