@@ -287,12 +287,36 @@ dbTest('max_bytes is local, inclusive, per save, and refuses oversize without si
   expect(e.body.evicted).toEqual([]);
 });
 
+dbTest('a capped finalization refuses un-evictable reservations without destructive eviction', async () => {
+  const src = await sourceVolume(ORG_B, 10 * MIB);
+  const { newEntryId } = await import('./service');
+  const pending = newEntryId();
+  await pg`INSERT INTO volume_cache_entries (id, org_id, namespace, key, source_volume_id, source_commit_id, size_bytes, file_count, ttl_seconds)
+    VALUES (${pending}, ${ORG_B}, 'pending-cap', 'pending', ${src.id}, ${src.head}, ${20 * MIB}, 1, 3600)`;
+  try {
+    const r = await save(ORG_B, 'pending-cap', 'new', src.id, { max_bytes: 20 * MIB });
+    expect(r.status).toBe(409);
+    expect(r.body.code).toBe('cache_save_in_progress');
+    const rows = await pg`SELECT id, evicted_at FROM volume_cache_entries WHERE org_id = ${ORG_B} AND namespace = 'pending-cap'`;
+    expect([...rows]).toEqual([expect.objectContaining({ id: pending, evicted_at: null })]);
+    const [{ n }] = await pg`SELECT count(*)::int AS n FROM volumes WHERE org_id = ${ORG_B} AND kind = 'cache' AND deleted_at IS NULL
+      AND name NOT IN (SELECT 'vcache-' || lower(substring(id from 5)) FROM volume_cache_entries WHERE org_id = ${ORG_B})`;
+    expect(n).toBe(0);
+  } finally {
+    await pg`DELETE FROM volume_cache_entries WHERE id = ${pending}`;
+  }
+});
+
 dbTest('concurrent capped saves serialize eviction and keep the namespace within its cap', async () => {
   const src = await sourceVolume(ORG_B, 10 * MIB);
   as(ORG_B);
   const results = await Promise.all(['one', 'two', 'three'].map((key) =>
     call('POST', '/v1/caches', { namespace: 'concurrent', key, volume: src.id, max_bytes: 20 * MIB })));
-  expect(results.map((r) => r.status)).toEqual([201, 201, 201]);
+  expect(results.some((r) => r.status === 201)).toBe(true);
+  for (const r of results) {
+    expect([201, 409]).toContain(r.status);
+    if (r.status === 409) expect(r.body.code).toBe('cache_save_in_progress');
+  }
   const rows = await pg`SELECT id, size_bytes FROM volume_cache_entries WHERE org_id = ${ORG_B}
     AND namespace = 'concurrent' AND evicted_at IS NULL`;
   expect(rows.length).toBeGreaterThan(0);

@@ -63,7 +63,9 @@ An entry larger than the minimum of `max_bytes` (when supplied), the org budget,
 `413 cache_too_large` before reserving a key, forking a volume, or evicting anything. Existing keys
 remain immutable (`409 cache_key_exists` for a fitting duplicate); saving never replaces an entry.
 Saves serialize their eviction decisions under the existing org lock. In-flight reservations count
-toward bytes but are never evicted; each finishing save applies its own cap. This is a per-save
+toward bytes but are never evicted; each finishing save applies its own cap. If reservations alone
+prevent fitting, finalization returns `409 cache_save_in_progress`, cleans up its own new entry and
+volume, and evicts nothing. Retry after the other saves finish. This is a per-save
 policy, not a persistent namespace quota against subsequent uncapped saves.
 
 The new entry is never evicted. The leader's volume loop (`vol/gc.ts`, every 10 minutes) expires

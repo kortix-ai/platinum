@@ -197,11 +197,19 @@ export async function saveEntry(orgId: string, author: Author, input: SaveInput)
     throw e;
   }
 
-  const evicted = await db.transaction(async (tx: Tx) => {
-    await lockOrg(tx, orgId);
-    await tx.update(volumeCacheEntries).set({ volumeId: fork.id }).where(eq(volumeCacheEntries.id, id));
-    return evictForBudget(tx, orgId, { keep: id, namespace: input.namespace, maxEntries: input.maxEntries, maxBytes, namespaceMaxBytes: input.maxBytes });
-  });
+  let evicted: string[];
+  try {
+    evicted = await db.transaction(async (tx: Tx) => {
+      await lockOrg(tx, orgId);
+      await tx.update(volumeCacheEntries).set({ volumeId: fork.id }).where(eq(volumeCacheEntries.id, id));
+      return evictForBudget(tx, orgId, { keep: id, namespace: input.namespace, maxEntries: input.maxEntries, maxBytes, namespaceMaxBytes: input.maxBytes });
+    });
+  } catch (e) {
+    // Finalization rolled back before marking any victims. Remove only this save.
+    await db.delete(volumeCacheEntries).where(eq(volumeCacheEntries.id, id));
+    await deleteVolume(fork);
+    throw e;
+  }
   if (evicted.length) void dropEntries(orgId, evicted).catch((e) => console.warn(`[cache] drop after save: ${e?.message ?? e}`));
   const [entry] = await db.select().from(volumeCacheEntries).where(eq(volumeCacheEntries.id, id)).limit(1);
   return { entry: entry as CacheEntry, evicted };
@@ -265,7 +273,10 @@ async function evictForBudget(tx: Tx, orgId: string, opts: { keep: string; names
     createdAt: volumeCacheEntries.createdAt, lastHitAt: volumeCacheEntries.lastHitAt, volumeId: volumeCacheEntries.volumeId,
   }).from(volumeCacheEntries).where(and(eq(volumeCacheEntries.orgId, orgId), isNull(volumeCacheEntries.evictedAt)));
   const plan = planEviction(rows as BudgetRow[], opts);
-  if (!plan.size) return [];
+  if (opts.namespaceMaxBytes !== undefined && rows.filter((r: BudgetRow) => r.namespace === opts.namespace && !plan.has(r.id))
+    .reduce((sum: number, r: BudgetRow) => sum + Number(r.sizeBytes), 0) > opts.namespaceMaxBytes) {
+    throw new VolConflict(409, 'cache_save_in_progress', 'another save in this namespace is in progress; retry after it finishes');
+  }
   const now = new Date();
   for (const reason of new Set(plan.values())) {
     const ids = [...plan].filter(([, r]) => r === reason).map(([id]) => id);
