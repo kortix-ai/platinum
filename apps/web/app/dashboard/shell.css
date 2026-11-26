@@ -21,16 +21,16 @@
  * page, hairlines as ink at 6-8 %, tints for hover and selection, colour only for status. Dark mirrors it in white.
  * The violet accent (--ui-accent, --ui-ring: focus and selection) is unchanged.
  *
- * Light: page #fcfcfc, elevated #fff, wash #f8f8f8, ink #191919, strong #000, secondary ink 62 % (#6f6f6f, 4.9:1 on
+ * Light: page #fefdff (1% accent), elevated #fff, wash #f8f8f8, ink #191919, strong #000, secondary ink 62 % (#6f6f6f, 4.9:1 on
  * the page; ink 56 % is 4.0:1, below AA at 14-16 px), disabled ink 40 %, tints black 6/4/2 %, borders black 8/6 %.
- * Dark: page #141414, elevated #1f1f1f, wash #282828, ink white 90 % (#e8e8e8, 15:1), secondary white 52 %
+ * Dark: page #0e0c14, elevated #17141f, wash #211d2b (the accent at its deepest), ink white 90 % (#e8e8e8, 15:1), secondary white 52 %
  * (#8e8e8e, 5.6:1), the same tints and borders in white.
  * The light values sit on html AND on the app's inner .pt-light, which re-declares the legacy ramps for itself. */
 
 html.pt-dash-dark {
-  --dx-page: #141414;
-  --dx-raised: #1f1f1f;
-  --dx-wash: #282828;
+  --dx-page: #0e0c14;   /* the accent at its deepest: violet-black */
+  --dx-raised: #17141f;
+  --dx-wash: #211d2b;
   --dx-tint: rgb(255 255 255 / .04);
   --dx-hover: rgb(255 255 255 / .06);
   --dx-select: rgb(255 255 255 / .08);
@@ -54,14 +54,14 @@ html.pt-dash-dark {
   --color-zinc-400: #a3a3a3;
   --color-zinc-500: #8e8e8e;
   --color-zinc-600: #8e8e8e;
-  --color-zinc-700: #3a3a3a;
-  --color-zinc-800: #2b2b2b;
-  --color-zinc-900: #1f1f1f;
-  --color-zinc-950: #141414;
+  --color-zinc-700: #36313f;
+  --color-zinc-800: #282431;
+  --color-zinc-900: #17141f;
+  --color-zinc-950: #0e0c14;
 
-  --ui-page: #141414;
-  --ui-surface: #141414;
-  --ui-raised: #1f1f1f;
+  --ui-page: #0e0c14;
+  --ui-surface: #0e0c14;
+  --ui-raised: #17141f;
   --ui-hair: rgb(255 255 255 / .08);
   --ui-edge: rgb(255 255 255 / .12);
   --ui-head: #e8e8e8;
@@ -75,7 +75,7 @@ html.pt-dash-dark {
 
 html.pt-boot-light,
 html.pt-boot-light .pt-light {
-  --dx-page: #fcfcfc;   /* a neutral near-white; white surfaces sit on it */
+  --dx-page: #fefdff;   /* white with 1% of the accent; white surfaces sit on it */
   --dx-raised: #ffffff;
   --dx-wash: #f8f8f8;
   --dx-tint: rgb(0 0 0 / .04);
@@ -104,7 +104,7 @@ html.pt-boot-light .pt-light {
   --color-zinc-900: #f2f2f2;
   --color-zinc-950: #f8f8f8;
 
-  --ui-page: #fcfcfc;
+  --ui-page: #fefdff;
   --ui-surface: #ffffff;
   --ui-raised: #f2f2f2;
   --ui-hair: rgb(0 0 0 / .06);
