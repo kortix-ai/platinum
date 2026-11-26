@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "kimi-k31-pro",
   "pr": 3507,
-  "commit": "53fa222a0bbda0605c347bbd0712645dd667c3c5",
-  "claim": "Kimi K3.1 Pro on /v1/inference, listed first (Kortix's default): Zen first, Morph morph-kimik31 second, 1,048,576 context, at Moonshot's list $2 / $0.20 / $10 per 1M.",
+  "commit": "320893b3aa8d7c3c7935ae102e27f012a0ced1c8",
+  "claim": "Kimi K3.1 Pro on /v1/inference, listed first (Kortix's default): Morph morph-kimik31 first, Zen second, 1,048,576 context, at Morph's $2.50 / $0.29 / $14 per 1M.",
   "metrics": [
     {
       "name": "kimi-k3.1-pro requests the real router served from the real vendors",
@@ -13,15 +13,15 @@
       "n_before": 3,
       "n_after": 3,
       "where": "local",
-      "source": "bun scratch script mounting apps/api/src/api/inference.ts inferenceRoute (admin caller, no meter) with Development's Zen and Morph keys, POST /v1/inference/chat/completions model kimi-k3.1-pro max_tokens 64 effort low, 2026-11-26: origin/main inferenceModels.ts 503 in 7, 0, 0 ms; this commit 200 'OK' from upstream=zen in 673, 482, 492 ms"
+      "source": "bun scratch script mounting apps/api/src/api/inference.ts inferenceRoute (admin caller, no meter) with Development's Zen and Morph keys, POST /v1/inference/chat/completions model kimi-k3.1-pro max_tokens 64 effort low, 2026-11-26: origin/main inferenceModels.ts 503 in 7, 0, 0 ms; this commit 200 'OK' in 1182, 1161, 1021 ms (Development's Morph key answered 401, the router failed over, upstream=zen, attempts=2)"
     },
     {
-      "name": "what the caller pays minus what Zen charged, per kimi-k3.1-pro request",
-      "unit": "µ$ margin",
-      "after": 0,
+      "name": "what the caller pays minus what Zen charged, per Zen-served kimi-k3.1-pro request",
+      "unit": "µ$ (mean)",
+      "after": 158.5,
       "n": 3,
       "where": "local",
-      "source": "same runs, the router's served log line: charge_micros=546/376/476, upstream_cost_micros=546/376/476"
+      "source": "same runs, the router's served log line: charge_micros=596.5/652.5/624.5, upstream_cost_micros=446/486/466, margin 150.5/166.5/158.5"
     },
     {
       "name": "Zen's kimi-k3.1-pro output price, derived from its usage.cost",
@@ -74,9 +74,9 @@
   ],
   "tests": [
     {
-      "id": "apps/api/src/api/inference.router.test.ts: Kimi K3.1 Pro: Zen serves it under its public id; on a Zen 5xx Morph serves morph-kimik31; the caller pays Moonshot's list",
+      "id": "apps/api/src/api/inference.router.test.ts: Kimi K3.1 Pro: Morph serves it as morph-kimik31; on a Morph 5xx Zen serves it under its public id; the caller pays Morph's price",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/api/inference.router.test.ts src/inferenceVendorHealth.test.ts src/api/inference.private.test.ts src/api/inference.models.test.ts (bun 1.4.2): 70 pass, 0 fail",
+      "command": "cd apps/api && bun test src/api/inference.router.test.ts src/inferenceVendorHealth.test.ts src/api/inference.private.test.ts src/api/inference.models.test.ts (bun 1.4.2): pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with origin/main's inferenceModels.ts (first three files): 63 pass, 4 fail (both Kimi tests, the public model order, Zen's vendor list)"
@@ -108,9 +108,9 @@
   "eval": [
     {
       "kind": "bench",
-      "commit": "53fa222a0bbda0605c347bbd0712645dd667c3c5",
+      "commit": "320893b3aa8d7c3c7935ae102e27f012a0ced1c8",
       "result": "pass",
-      "detail": "every inference unit suite (115 pass) and tsc --noEmit are clean on this commit's catalog, and the real router serves kimi-k3.1-pro from Zen with Development's keys",
+      "detail": "every inference unit suite (115 pass) is clean on this commit's catalog, and the real router serves kimi-k3.1-pro with Development's keys (Morph 401, failed over to Zen)",
       "source": "bun test and bunx tsc --noEmit in apps/api of worktree platinum-kimi; the bun scratch script above"
     }
   ],
@@ -121,7 +121,7 @@
     },
     {
       "what": "Morph serving kimi-k3.1-pro through the router on this commit",
-      "why": "Development's and Staging's Morph keys answer 401; Production's key is not used from a workstation without the owner's go-ahead. The router test covers the Zen-to-Morph failover against a fake Morph"
+      "why": "Development's and Staging's Morph keys answer 401, so locally and on those lanes Zen serves it; Production's key is not used from a workstation without the owner's go-ahead. The router test covers Morph-first against a fake Morph"
     },
     {
       "what": "the pre-prod gate on this head",
