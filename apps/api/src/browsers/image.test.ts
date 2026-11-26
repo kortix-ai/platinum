@@ -232,24 +232,30 @@ test('the template is captured held before Chromium, with the builder env, never
 const bashMajor = Number(/version (\d+)/.exec(Bun.spawnSync(['bash', '--version']).stdout.toString())?.[1] ?? 0);
 
 test.skipIf(bashMajor < 4)('a held guest waits through the builder env and starts on the create env or a probe', async () => {
-  const d = mkdtempSync(join(tmpdir(), 'browser-hold-'));
-  writeFileSync(join(d, 'pt-env'), 'PT_BROWSER_CAPTURE=1\n');
-  expect(Bun.spawnSync(['mkfifo', join(d, 'go')]).exitCode).toBe(0);
-  const a = Bun.spawn(holdWait(d), { stdout: 'ignore', stderr: 'ignore' });
-  const b = Bun.spawn(holdWait(d), { stdout: 'ignore', stderr: 'ignore' });
+  // One waiter per FIFO, as in the guest: two bash readers on one FIFO race for its line, and
+  // the one that loses blocks in read() for good (bash 5.2 polls, then reads blocking).
+  const held = () => {
+    const d = mkdtempSync(join(tmpdir(), 'browser-hold-'));
+    writeFileSync(join(d, 'pt-env'), 'PT_BROWSER_CAPTURE=1\n');
+    expect(Bun.spawnSync(['mkfifo', join(d, 'go')]).exitCode).toBe(0);
+    return { d, p: Bun.spawn(holdWait(d), { stdout: 'ignore', stderr: 'ignore' }) };
+  };
+  const a = held();
+  const b = held();
   try {
-    // Started by a CDP probe when no env arrives (one waiter takes the probe's line).
-    expect(await exited(a, 300)).toBe(false);
-    expect(await exited(b, 1)).toBe(false);
-    const probe = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(d, 'go'));
+    // Neither the builder's env nor time alone starts it.
+    expect(await exited(a.p, 300)).toBe(false);
+    expect(await exited(b.p, 1)).toBe(false);
+    // Started by a CDP probe when no env arrives.
+    const probe = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(a.d, 'go'));
     expect(Bun.spawnSync(['sh', '-c', probe]).exitCode).toBe(0);
-    const [first] = await Promise.race([a.exited.then(() => [a]), b.exited.then(() => [b])]);
-    const other = first === a ? b : a;
-    expect(await exited(other, 300)).toBe(false);
+    expect(await exited(a.p, 2000)).toBe(true);
     // Started by the create's env, which the host writes after it reseeds the guest.
-    writeFileSync(join(d, 'pt-env'), 'PT_BROWSER_START=1\n');
-    expect(await exited(other, 2000)).toBe(true);
-  } finally { a.kill(9); b.kill(9); }
+    expect(await exited(b.p, 1)).toBe(false);
+    writeFileSync(join(b.d, 'pt-env'), 'PT_BROWSER_START=1\n');
+    expect(await exited(b.p, 2000)).toBe(true);
+  } finally { a.p.kill(9); b.p.kill(9); }
+  const d = a.d;
   // A probe of a browser that is not held (no FIFO) neither blocks nor fails.
   const none = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(d, 'absent'));
   expect(Bun.spawnSync(['sh', '-c', `${none}; true`]).exitCode).toBe(0);
