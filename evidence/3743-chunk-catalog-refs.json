@@ -69,8 +69,8 @@
     {
       "id": "verify/giga/checks_volume_catalog.py::volume.catalog.refs_dedupe_two_volumes",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --check volume.catalog.refs_dedupe_two_volumes (the PR bench lane, Benchmaxxer / dynamic, on this head)",
-      "result": "not_run",
+      "command": "python3 verify/giga/giga.py run --check volume.catalog.refs_dedupe_two_volumes (the PR bench lane, Benchmaxxer / dynamic, lane c9145ad56 on d86cc4c27)",
+      "result": "pass",
       "fails_without_change": false
     }
   ],
@@ -81,6 +81,13 @@
       "result": "pass",
       "detail": "api-int and api-unit pass on the PR head; locally the catalog, sweep, convert, save round-trip and ownership suites pass file by file against a scratch Postgres 16 with both migration lanes",
       "source": "gh pr checks 3743; scratch perfile.sh over src/vol and src/db suites"
+    },
+    {
+      "kind": "giga",
+      "commit": "d86cc4c2728a8f3544d35981ad5fcc00d8864571",
+      "result": "pass",
+      "detail": "PR bench lane c9145ad56 on d86cc4c27: volume.catalog.refs_dedupe_two_volumes PASS (mount_commit 920 ms), light 222/222, heavy and destructive 129/129",
+      "source": "Benchmaxxer / dynamic on PR 3743 (the platinum-pr-report comment for d86cc4c27)"
     }
   ],
   "not_measured": [
