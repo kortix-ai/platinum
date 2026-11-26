@@ -70,7 +70,7 @@ def s3_roundtrip(ctx):
     with _VOL:
         vols = Vols(ctx)
         try:
-            v, _ = vols.make("s3", type=None)
+            v, made = vols.make("s3", type=None)
             data = os.urandom(300_000)
             code, _, h = s3("PUT", f"/{v}/docs/a.bin", data)
             if code != 200 or not h.get("etag"):
@@ -97,6 +97,14 @@ def s3_roundtrip(ctx):
                 bad.append(f"ListObjectsV2 delimiter -> {code} {body[:200]!r}")
             if s3("PUT", f"/{v}/copy.bin", headers={"x-amz-copy-source": f"/{v}/docs/a.bin"})[0] != 200 or s3("GET", f"/{v}/copy.bin")[1] != data:
                 bad.append("CopyObject did not copy the bytes")
+            # Never versioned: versionId=null is the current object, any other id is refused.
+            if s3("GET", f"/{v}/docs/a.bin?versionId=null")[1] != data:
+                bad.append("GetObject versionId=null did not read the current object")
+            for m, p, hd in (("GET", f"/{v}/docs/a.bin?versionId=old", None), ("DELETE", f"/{v}/docs/a.bin?versionId=old", None),
+                             ("PUT", f"/{v}/copy2.bin", {"x-amz-copy-source": f"/{v}/docs/a.bin?versionId=old"})):
+                code, body, _ = s3(m, p, headers=hd)
+                if code != 400 or _code(body) != "InvalidArgument":
+                    bad.append(f"{m} with versionId=old -> {code} {_code(body)}, want 400 InvalidArgument")
             part1, part2 = os.urandom(MIB * 5), os.urandom(12345)
             code, body, _ = s3("POST", f"/{v}/big.bin?uploads")
             m = re.search(rb"<UploadId>([^<]+)</UploadId>", body)
@@ -110,11 +118,26 @@ def s3_roundtrip(ctx):
                 bad.append(f"CompleteMultipartUpload -> {code} {body[:200]!r}")
             elif s3("GET", f"/{v}/big.bin")[1] != part1 + part2:
                 bad.append("the multipart object does not read back as its parts")
+            if made.get("type") == "sharedfs":
+                # One PutObject past the 128 MiB request cap: a shared volume's file write streams.
+                # Before: 413 at ingress with a Content-Length, 503 with an aws-chunked stream.
+                huge = os.urandom(129 * MIB)
+                code, body, _ = s3("PUT", f"/{v}/huge.bin", huge)
+                hcode, _, h = s3("HEAD", f"/{v}/huge.bin")
+                if code != 200 or hcode != 200 or h.get("content-length") != str(len(huge)):
+                    bad.append(f"a 129 MiB PutObject -> {code} {_code(body)}, HEAD {hcode} length={h.get('content-length')}")
+                del huge
+            # A signed "content-length: 0" on a DELETE (the CRT transfer client's shape), which a
+            # proxy in front of the API may drop. Before: 403 "not signed with AWS Signature Version 4".
+            s3("PUT", f"/{v}/crt.txt", b"crt")
+            code, body, _ = s3("DELETE", f"/{v}/crt.txt", headers={"content-length": "0"})
+            if code != 204:
+                bad.append(f"DeleteObject with a signed content-length: 0 -> {code} {_code(body)}")
             wrong = _signer(ctx, cred["access_key_id"], "0" * 64)
             code, body, _ = wrong("GET", f"/{v}/docs/a.bin")
             if code != 403 or _code(body) != "SignatureDoesNotMatch":
                 bad.append(f"a wrong secret -> {code} {_code(body)}")
-            keys = ["docs/a.bin", "docs/a-2/x", "docs/a/b", "docs/z", "copy.bin", "big.bin"]
+            keys = ["docs/a.bin", "docs/a-2/x", "docs/a/b", "docs/z", "copy.bin", "big.bin"] + (["huge.bin"] if made.get("type") == "sharedfs" else [])
             xml = "<Delete>" + "".join(f"<Object><Key>{k}</Key></Object>" for k in keys) + "</Delete>"
             code, body, _ = s3("POST", f"/{v}?delete", xml.encode())
             if code != 200 or body.count(b"<Deleted>") != len(keys):

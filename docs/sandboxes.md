@@ -343,7 +343,7 @@ For a value the sandbox should never be able to read, use a
 
 ## Stop and start
 
-`stop` saves the sandbox's memory, CPU state and every running process, and `start` resumes them where they were. A stopped sandbox bills only its disk. Each stop answers `memory_saved` and each start answers `restore`, so you know what came back. `start` also unarchives an `archived` sandbox first.
+`stop` saves the sandbox's memory, CPU state and every running process, and `start` resumes them where they were. A stopped sandbox bills only its disk. Each stop answers `memory_saved` and each start answers `restore`, so you know what came back. `start` also unarchives an `archived` sandbox first. [Stop keeps memory](/blog/stop-keeps-memory) pauses an agent mid-task this way.
 
 ```ts
 await sbx.stop({ waitForStopped: true });

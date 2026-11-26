@@ -61,7 +61,7 @@ jobs:
           # Topological order: cli bundles mcp/src (noExternal), which resolves
           # its imports against packages/mcp/node_modules — so mcp must be
           # installed before cli builds. mcp wraps sdk-ts, so sdk-ts is first.
-          # mastra bundles sdk-ts's dist too.
+          # mastra installs the published SDK from npm, so its place in the order is free.
           for p in sdk-ts mcp cli mastra; do
             echo "── build $p ──"; (cd "packages/$p" && bun install && bun run build)
           done

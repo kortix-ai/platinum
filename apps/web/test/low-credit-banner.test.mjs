@@ -18,6 +18,9 @@ import { Window } from 'happy-dom';
 const boot = new Window();
 Object.assign(globalThis, { window: boot, document: boot.document, navigator: boot.navigator });
 const { createRoot } = await import('react-dom/client');
+// The banner draws the shared Alert and Button (components/ui); hand the real ones to the cut-out code.
+const { Alert: UiAlert } = await import('../components/ui/feedback.tsx');
+const { Button: UiButton } = await import('../components/ui/button.tsx');
 
 const source = readFileSync(new URL('../app/dashboard/page.tsx', import.meta.url), 'utf8');
 const event = /const BALANCE_CHANGED = '([^']+)';/.exec(source)?.[1];
@@ -50,11 +53,11 @@ async function mount(replies, { me, onBilling = false, emailEnabled = true } = {
   const fetchStub = async (url, init) => { posts.push({ url, body: JSON.parse(init.body) }); return { ok: true, json: async () => ({}) }; };
   const toast = { success: () => {}, error: () => {} };
   const { LowCreditBanner } = new Function('h', 'useState', 'useEffect', 'window', 'BALANCE_CHANGED', 'fmtUsd', 'parseTsMs', 'fmtMinutes',
-    'toast', 'API', 'verifyReturnUrl', 'VERIFY_COOLDOWN_MS', 'fetch',
+    'toast', 'API', 'verifyReturnUrl', 'VERIFY_COOLDOWN_MS', 'fetch', 'UiAlert', 'UiButton',
     block + '; return { LowCreditBanner };')(
     React.createElement, useState, useEffect, window, event,
     (n) => Number(n).toFixed(2), (v) => (v ? Date.parse(v) : NaN), (m) => `${m} minutes`,
-    toast, '', (tab = 'billing') => `https://platinum.dev/dashboard?verified=1&tab=${tab}`, 30_000, fetchStub);
+    toast, '', (tab = 'billing') => `https://platinum.dev/dashboard?verified=1&tab=${tab}`, 30_000, fetchStub, UiAlert, UiButton);
   const node = window.document.createElement('div');
   window.document.body.append(node);
   const root = createRoot(node);

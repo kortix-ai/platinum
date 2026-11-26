@@ -57,14 +57,22 @@ export const GUEST_WS_CLOSE_LINGER_MS = 5_000;
  * is 256 MiB, so a larger one would be refused by the budget with 1013. Over
  * the cap the client is closed 1009.
  *
- * Client → guest, 16 MiB (Bun's default): Bun.serve's maxPayloadLength on the
- * edge and the control plane. Bun assembles a client message before any of our
- * code runs, so it is never charged to a budget, and a public port's client
- * needs no token: at 128 MiB about 56 sockets would fill the control plane's
- * 7G. Over it Bun drops the connection (the client sees 1006).
+ * Client → guest, 8 MiB: Bun.serve's maxPayloadLength on the edge and the
+ * control plane. Bun assembles a client message before any of our code runs,
+ * so it is never charged to a budget, a public port's client needs no token,
+ * and a message whose last bytes never come is held for as long as the socket
+ * lives. What that can cost is bounded by socket counts instead: per address
+ * and per sandbox on the control plane (proxyAdmission.ts,
+ * PROXY_WS_CLIENT_HELD_BUDGET_BYTES), per sandbox on an edge
+ * (transportAdmission.ts, EDGE_UPGRADE_CLIENT_HELD_BUDGET_BYTES), each cap ×
+ * this ≤ its budget. At Bun's default 16 MiB, with 1024 sockets a sandbox and
+ * no per-address cap, ~450 half-sent messages from one address filled the
+ * control plane's 7G. 8 MiB still carries PTXP's largest message (a 4 MiB file
+ * chunk as base64 JSON, ~5.6 MB; ptxp-link protocol.rs CHUNK). Over it Bun
+ * drops the connection (the client sees 1006).
  */
 export const PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES = 128 * 1024 * 1024;
-export const PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES = 16 * 1024 * 1024;
+export const PREVIEW_WS_CLIENT_TO_GUEST_MAX_BYTES = 8 * 1024 * 1024;
 
 /**
  * Bun.serve's backpressureLimit for preview sockets (its default, made

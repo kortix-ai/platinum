@@ -242,6 +242,46 @@ describe('tunnel claim (x-pt-tcp-claim)', () => {
   });
 });
 
+// The client leaving used to end the guest leg only once the guest had read
+// everything queued for it (drain): a guest that never reads kept its socket,
+// the kernel buffers and the bytes charged to the edge budget for good, while
+// wsProxy had already released the client's admission slot. Repeated, that
+// exhausts the process budget and every sandbox on the host gets 1013.
+test('a client that leaves a guest that never reads: the guest leg is cut after the linger and its charged bytes are released', async () => {
+  const { createWsBudget } = await import('./wsBudget');
+  const budget = createWsBudget({ maxBytes: 256 << 20, maxPerSandboxBytes: 64 << 20 });
+  // A guest that accepts and never reads, and never closes.
+  const guest = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { open(s) { s.pause(); }, data() {} } });
+  // Watch the edge's own guest socket: its close handler runs once it is gone.
+  let edgeGuestClosedAt = 0;
+  const connect = ((o: Parameters<typeof Bun.connect>[0]) => Bun.connect({
+    ...o, socket: { ...o.socket, close(s: any, e: any) { edgeGuestClosedAt ||= Date.now(); return (o.socket.close as any)?.(s, e); } },
+  } as any)) as typeof Bun.connect;
+  try {
+    const lingerMs = 300;
+    const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port },
+      { budget, sandboxKey: 'sbx_tcp_linger', log: () => {}, connect, closeLingerMs: lingerMs } as Parameters<typeof prepareTcpTunnel>[1]);
+    const ws: any = { data: {}, send() { return 1; }, close() {} };
+    prepared.attach(ws);
+    const chunk = new Uint8Array(1 << 20);
+    for (let i = 0; i < 48 && budget.diagnostics().heldBytes === 0; i++) { ws.data.upstream.send(chunk); await Bun.sleep(1); }
+    expect(budget.diagnostics().heldBytes).toBeGreaterThan(0);   // the guest's kernel buffers are full; the rest is queued
+    const leftAt = Date.now();
+    prepared.close();   // the client left (wsProxy close)
+    // Whether the guest leg is still open inside the window depends on the
+    // platform (an empty edge queue ends it at once; Linux then closes sooner
+    // than macOS); the tail a reading guest still takes is the slow-guest test
+    // above. What this pins: it is gone by the linger, and its charge with it.
+    for (let i = 0; i < 100 && !(edgeGuestClosedAt && budget.diagnostics().heldBytes === 0); i++) await Bun.sleep(20);
+    expect(budget.diagnostics().heldBytes).toBe(0);
+    expect(edgeGuestClosedAt).toBeGreaterThan(0);
+    expect(edgeGuestClosedAt - leftAt).toBeLessThan(lingerMs + 1_000);
+    // In production the window is guestWebSocket.ts's GUEST_WS_CLOSE_LINGER_MS.
+    const { TCP_TUNNEL_CLOSE_LINGER_MS } = await import('./tcpTunnel');
+    expect(TCP_TUNNEL_CLOSE_LINGER_MS).toBe(5_000);
+  } finally { guest.stop(true); }
+});
+
 test('bytes queued for a guest that is not reading are charged to the sandbox budget: past it the tunnel closes 1013, and the charge is released', async () => {
   const { createWsBudget } = await import('./wsBudget');
   const budget = createWsBudget({ maxBytes: 64 << 20, maxPerSandboxBytes: 1 << 20 });

@@ -17,6 +17,7 @@
 //        redelivering it from the App's settings runs it again. GitHub does
 //        not redeliver on its own, so a 5xx is never a retry storm.
 
+import { createHash } from 'node:crypto';
 import type { Context } from 'hono';
 import { runnersOn } from '../config';
 import { webhookSignatureValid } from '../github/client';
@@ -47,10 +48,12 @@ export async function runnersWebhookHandler(c: Context): Promise<Response> {
   try { payload = JSON.parse(read.payload.toString('utf8')); }
   catch { return c.json({ error: 'body is not JSON', code: 'bad_request' }, 400); }
 
+  // Neither header is signed: the body's hash is what identifies the delivery (webhooks.ts).
   const event = c.req.header('x-github-event') ?? '';
   const id = c.req.header('x-github-delivery') || null;
+  const bodySha256 = createHash('sha256').update(read.payload).digest('hex');
   try {
-    return c.json(await handleDelivery({ id, event, payload }), 200);
+    return c.json(await handleDelivery({ id, event, payload, bodySha256 }), 200);
   } catch (e: any) {
     console.error(`[runners] webhook ${event} ${id ?? '-'} failed: ${e?.message ?? e}`);
     return c.json({ error: 'the delivery could not be applied: redeliver it', code: 'webhook_failed' }, 500);

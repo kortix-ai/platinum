@@ -341,7 +341,7 @@ var volStreamFullFiles int64 = 100_000
 func (x volIndexer) buildStreamed(ctx context.Context, r vold.IndexReq, fs *volimg.Volfs, sfs volimg.StatFS) (vold.IndexResult, error) {
 	t0 := time.Now()
 	adopt := newVolAdopter(r.Adopt, nil)
-	var files []vold.FileExtents
+	files := volStreamFiles{ctx: ctx, seen: map[uint64]bool{}}
 	n := 0
 	w := volimg.NewSortedIndexWriter(ctx, x.st, r.Org)
 	err := volimg.StreamFullIndex(ctx, fs, volimg.VidOf(r.CommitID), func(e *volimg.Entry) error {
@@ -350,13 +350,10 @@ func (x volIndexer) buildStreamed(ctx context.Context, r vold.IndexReq, fs *voli
 			return nil
 		}
 		adopt.op(volimg.EntryOp{Entry: e})
-		// Every link of a file: the planner takes each inode once.
-		if r.Files && e.Type == volimg.TypeFile && len(e.Extents) > 0 {
-			fe := vold.FileExtents{Ino: e.Ino, Extents: make([]vold.FileExtent, len(e.Extents))}
-			for i, x := range e.Extents {
-				fe.Extents[i] = vold.FileExtent{FileOff: int64(x.FileOff), ImageOff: int64(x.ImageOff), Len: int64(x.Len)}
+		if r.Files {
+			if err := files.add(e); err != nil {
+				return err
 			}
-			files = append(files, fe)
 		}
 		return w.Add(e)
 	})
@@ -382,7 +379,7 @@ func (x volIndexer) buildStreamed(ctx context.Context, r vold.IndexReq, fs *voli
 	adopted = append(adopted, settled...)
 	_, lfErr := fs.Stat(volimg.LostFound)
 	res := vold.IndexResult{Adopted: adopted, Removed: removed, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
-		ChangedPaths: n, Files: files}
+		ChangedPaths: n, Files: files.files}
 	if r.NoUpload {
 		return res, nil
 	}
@@ -391,6 +388,38 @@ func (x volIndexer) buildStreamed(ctx context.Context, r vold.IndexReq, fs *voli
 	}
 	res.RootStored = true
 	return res, nil
+}
+
+// volStreamFiles keeps the regular files a streamed full index hands its
+// commit to chunk, each inode once: the planner takes each inode once anyway,
+// and a copy of the extent list per link let 65k links of a 25k-extent file
+// hold 39 GB in vold. What it keeps is charged to the walk's hold as it is
+// kept (volKeptBytes' count; the commit's hold takes it over after the build).
+type volStreamFiles struct {
+	ctx   context.Context
+	seen  map[uint64]bool // inodes kept that another path may name again (volimg.ManyLinksOrExtents)
+	files []vold.FileExtents
+}
+
+func (s *volStreamFiles) add(e *volimg.Entry) error {
+	if e.Type != volimg.TypeFile || len(e.Extents) == 0 {
+		return nil
+	}
+	if volimg.ManyLinksOrExtents(e) {
+		if s.seen[e.Ino] {
+			return nil
+		}
+		s.seen[e.Ino] = true
+	}
+	if err := volimg.ChargeHeld(s.ctx, 48+24*int64(len(e.Extents))); err != nil {
+		return err
+	}
+	fe := vold.FileExtents{Ino: e.Ino, Extents: make([]vold.FileExtent, len(e.Extents))}
+	for i, x := range e.Extents {
+		fe.Extents[i] = vold.FileExtent{FileOff: int64(x.FileOff), ImageOff: int64(x.ImageOff), Len: int64(x.Len)}
+	}
+	s.files = append(s.files, fe)
+	return nil
 }
 
 // volKeptBytes is about what an index result holds past its build: the

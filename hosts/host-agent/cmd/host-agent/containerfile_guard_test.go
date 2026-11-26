@@ -107,7 +107,6 @@ func TestContainerfileGuardTriesEveryValueAVariableCanHold(t *testing.T) {
 	for name, c := range map[string]struct {
 		df, want string
 	}{
-		"a later ARG in another stage": {"FROM alpine AS a\nARG ID=pip\nRUN --mount=type=cache,id=$ID,target=/c true\nFROM alpine\nARG ID=../x\n", `id "../x"`},
 		"an ENV value":                 {"FROM alpine\nENV CACHE=../../x\nRUN --mount=type=cache,id=${CACHE},target=/c true\n", `(with CACHE="../../x")`},
 		"old-form ENV":                 {"FROM alpine\nENV CACHE ../../x\nRUN --mount=type=cache,id=$CACHE,target=/c true\n", `id "../../x"`},
 		"two values that make ..":      {"FROM alpine\nARG D=.\nRUN --mount=type=cache,id=$D$D/x,target=/c true\n", `id "../x"`},
@@ -130,6 +129,66 @@ func TestContainerfileGuardTriesEveryValueAVariableCanHold(t *testing.T) {
 				t.Errorf("reason %q does not name %q", r.reason, c.want)
 			}
 		})
+	}
+}
+
+// A RUN flag or COPY --from reads its stage's own ARGs (declared on an earlier
+// line of that stage) and ENV (the stage's, or the stage it is FROM). An ARG or
+// ENV in another stage, or further down, does not reach it: at build time the
+// name is unset there, so the base image's ENV is what sets it. The image here
+// is an attacker's, whose ENV says X=../../../.. (or ONBUILD-free; the point is
+// that the file alone does not set X where the RUN reads it).
+func TestContainerfileGuardDoesNotLetAnotherStageSetAMountVariable(t *testing.T) {
+	const notHere = "is not set by an ARG or ENV of its build stage before this line"
+	for name, c := range map[string]struct{ df, want string }{
+		"ENV in an earlier stage": {"FROM docker.io/library/busybox:1.36 AS a\nENV X=pip\nFROM docker.io/attacker/e:1\n" +
+			"RUN --mount=type=cache,id=$X,target=/h ls /h\n", "variable X in a --mount option " + notHere},
+		"ARG after the RUN": {"FROM docker.io/attacker/e:1\nRUN --mount=type=cache,id=$X,target=/h ls /h\nARG X=pip\n",
+			"variable X in a --mount option " + notHere},
+		"ENV after the RUN": {"FROM docker.io/attacker/e:1\nRUN --mount=type=cache,id=$X,target=/h ls /h\nENV X=pip\n",
+			"variable X in a --mount option " + notHere},
+		"ARG in a later stage": {"FROM docker.io/attacker/e:1\nRUN --mount=type=cache,id=$X,target=/h ls /h\nFROM alpine\nARG X=pip\n",
+			"variable X in a --mount option " + notHere},
+		"ARG of an earlier stage this one is FROM": {"FROM alpine AS a\nARG X=pip\nFROM a\nRUN --mount=type=cache,id=$X,target=/h ls /h\n",
+			"variable X in a --mount option " + notHere},
+		"global ARG not declared again in the stage": {"ARG X=pip\nFROM docker.io/attacker/e:1\nRUN --mount=type=cache,id=$X,target=/h ls /h\n",
+			"variable X in a --mount option " + notHere},
+		"a value read from another stage's ENV": {"FROM alpine AS a\nENV Y=pip\nFROM docker.io/attacker/e:1\nENV X=$Y\n" +
+			"RUN --mount=type=cache,id=$X,target=/h ls /h\n", "Y is not set before it in its build stage, so it can come from the base image"},
+		"COPY --from an earlier stage's ENV": {"FROM alpine AS a\nENV IMG=python:3.12\nFROM docker.io/attacker/e:1\nCOPY --from=$IMG /a /b\n",
+			"variable IMG in COPY --from " + notHere},
+		// A bare FROM still starts a stage: the ENV is in that one.
+		"after a bare FROM": {"FROM alpine AS a\nFROM\nENV X=pip\nFROM docker.io/attacker/e:1\nRUN --mount=type=cache,id=$X,target=/h true\n",
+			"variable X in a --mount option " + notHere},
+		// The stage that names the value is not the one the RUN is in.
+		"ENV of a stage the RUN is not FROM": {"FROM alpine AS a\nENV X=pip\nFROM alpine AS b\nFROM b\nRUN --mount=type=cache,id=$X,target=/h true\n",
+			"variable X in a --mount option " + notHere},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if r := refusalOf(t, checkContainerfileText(c.df)); !strings.Contains(r.reason, c.want) {
+				t.Errorf("reason %q does not name %q", r.reason, c.want)
+			}
+		})
+	}
+	// What does reach the RUN is what it checks, and no more.
+	for name, df := range map[string]string{
+		"an ARG of another stage never reaches it":   "FROM alpine AS a\nARG ID=pip\nRUN --mount=type=cache,id=$ID,target=/c true\nFROM alpine\nARG ID=../x\n",
+		"ENV of the stage it is FROM":                "FROM alpine AS base\nENV X=pip\nFROM base AS build\nRUN --mount=type=cache,id=$X,target=/c true\n",
+		"ENV two stages up":                          "FROM alpine AS a\nENV X=pip\nFROM a AS b\nFROM b\nRUN --mount=type=cache,id=$X,target=/c true\n",
+		"global ARG declared again in the stage":     "ARG X=pip\nFROM alpine\nARG X\nRUN --mount=type=cache,id=$X,target=/c true\n",
+		"the stage's later ENV replaces its earlier": "FROM alpine\nENV X=../..\nENV X=pip\nRUN --mount=type=cache,id=$X,target=/c true\n",
+		"stage named through a global ARG":           "ARG V=a\nFROM alpine AS build-a\nENV X=pip\nFROM build-${V}\nRUN --mount=type=cache,id=$X,target=/c true\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := checkContainerfileText(df); err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+		})
+	}
+	// An ENV that does reach the RUN is checked with the value it has there.
+	r := refusalOf(t, checkContainerfileText("FROM alpine AS a\nENV X=pip\nFROM a\nENV X=../../..\nRUN --mount=type=cache,id=$X,target=/c true\n"))
+	if !strings.Contains(r.reason, `id "../../.."`) {
+		t.Fatalf("reason %q", r.reason)
 	}
 }
 
@@ -178,6 +237,87 @@ func TestContainerfileGuardRefusesTheOtherWaysOut(t *testing.T) {
 				t.Errorf("reason %q does not name %q", r.reason, c.want)
 			}
 		})
+	}
+}
+
+// buildah joins a cache's effective id (its id, else its target) under the
+// cache dir and follows symlinks on the way. A RUN can leave a link inside a
+// cache it mounts, so a cache inside one an earlier RUN mounted is a way out:
+// the first file listed the build host's /var/lib/pt-builder and /var/platinum
+// on Dev. The cache dir itself and buildah's lock tree are refused outright.
+func TestContainerfileGuardRefusesNestedCacheIds(t *testing.T) {
+	const inside = "lies inside the cache at"
+	for name, c := range map[string]struct {
+		df   string
+		line int
+		want string
+	}{
+		"the Dev reproduction": {"FROM docker.io/library/busybox:1.36\n" +
+			"RUN --mount=type=cache,id=/root,target=/r ln -sfn / /r/.cache\n" +
+			"RUN --mount=type=cache,id=/root/.cache,target=/host ls /host/var/lib/pt-builder\n", 3, `the cache at "/root/.cache" ` + inside + ` "/root", which the RUN on line 2 mounts`},
+		"ids taken from the targets": {"FROM busybox\nRUN --mount=type=cache,target=/root ln -sfn / /root/.cache\n" +
+			"RUN --mount=type=cache,target=/root/.cache ls /root/.cache\n", 3, `"/root/.cache" ` + inside + ` "/root"`},
+		"an id, then a target":                 {"FROM busybox\nRUN --mount=type=cache,id=root,target=/r true\nRUN --mount=type=cache,target=/root/x true\n", 3, inside},
+		"a target, then an id":                 {"FROM busybox\nRUN --mount=type=cache,target=/srv true\nRUN --mount=type=cache,id=srv/a/b,target=/x true\n", 3, `"/srv/a/b" ` + inside + ` "/srv"`},
+		"an empty id falls back to the target": {"FROM busybox\nRUN --mount=type=cache,id=/root,target=/r true\nRUN --mount=type=cache,id=,target=/root/.cache true\n", 3, inside},
+		"a relative target under WORKDIR":      {"FROM busybox\nWORKDIR /root\nRUN --mount=type=cache,id=/root,target=/r true\nRUN --mount=type=cache,target=.cache true\n", 4, `"/root/.cache" ` + inside},
+		"WORKDIR of the stage it is FROM":      {"FROM busybox AS b\nWORKDIR /root\nRUN --mount=type=cache,id=/root,target=/r true\nFROM b\nRUN --mount=type=cache,target=.cache true\n", 5, inside},
+		"through a variable":                   {"FROM busybox\nARG D=/root\nRUN --mount=type=cache,id=$D,target=/r true\nRUN --mount=type=cache,id=$D/.cache,target=/h true\n", 4, inside},
+		"an earlier stage's RUN":               {"FROM busybox AS a\nRUN --mount=type=cache,id=/root,target=/r true\nFROM alpine\nRUN --mount=type=cache,id=/root/.cache/x,target=/h true\n", 4, inside},
+		"deeper inside":                        {"FROM busybox\nRUN --mount=type=cache,id=a,target=/a true\nRUN --mount=type=cache,id=a/b/c/d,target=/h true\n", 3, inside},
+		"the cache dir as id /":                {"FROM busybox\nRUN --mount=type=cache,id=/,target=/r true\n", 2, "the whole build cache directory"},
+		"the cache dir as id .":                {"FROM busybox\nRUN --mount=type=cache,id=.,target=/r true\n", 2, "the whole build cache directory"},
+		"the cache dir as target /":            {"FROM busybox\nRUN --mount=type=cache,target=/ true\n", 2, "the whole build cache directory"},
+		"the cache dir as target .":            {"FROM busybox\nWORKDIR /\nRUN --mount=type=cache,target=. true\n", 3, "the whole build cache directory"},
+		"buildah's lock tree":                  {"FROM busybox\nRUN --mount=type=cache,id=buildah-cache-lockfiles,target=/l true\n", 2, "keeps its cache locks"},
+		"inside buildah's lock tree":           {"FROM busybox\nRUN --mount=type=cache,id=/buildah-cache-lockfiles/root,target=/l true\n", 2, "keeps its cache locks"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := refusalOf(t, checkContainerfileText(c.df))
+			if r.line != c.line || !strings.Contains(r.reason, c.want) {
+				t.Fatalf("refused at line %d: %q; want line %d naming %q", r.line, r.reason, c.line, c.want)
+			}
+		})
+	}
+	for name, df := range map[string]string{
+		// compose and the docker CLI: the inner cache first, the outer later.
+		"inner first, outer later":    "FROM golang\nRUN --mount=type=cache,target=/root/.cache/go-build go build\nRUN --mount=type=cache,target=/root/.cache golangci-lint run\n",
+		"nested in one RUN":           "FROM golang\nRUN --mount=type=cache,target=/root/.cache --mount=type=cache,target=/root/.cache/go-build true\n",
+		"the same id again":           "FROM python\nRUN --mount=type=cache,id=/root/.cache/pip,target=/a true\nRUN --mount=type=cache,target=/root/.cache/pip true\n",
+		"siblings":                    "FROM python\nRUN --mount=type=cache,target=/root/.cache/pip true\nRUN --mount=type=cache,target=/root/.cache/uv true\n",
+		"a prefix that is not a dir":  "FROM python\nRUN --mount=type=cache,id=pip,target=/a true\nRUN --mount=type=cache,id=pip-3.12/x,target=/b true\n",
+		"one platform per build":      "FROM debian\nARG TARGETPLATFORM\nRUN --mount=type=cache,id=m-$TARGETPLATFORM,target=/a true\nRUN --mount=type=cache,id=m-$TARGETPLATFORM,target=/b true\n",
+		"an ONBUILD outer cache":      "FROM busybox\nONBUILD RUN --mount=type=cache,id=/root,target=/r true\nRUN --mount=type=cache,id=/root/.cache,target=/h true\n",
+		"a bind mount is not a cache": "FROM busybox\nRUN --mount=type=bind,target=/root true\nRUN --mount=type=cache,target=/root/.cache true\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := checkContainerfileText(df); err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+		})
+	}
+}
+
+// The scan hands the host the paths the build's caches take: every RUN's (not
+// ONBUILD's), relative to the cache dir, on every platform, each once.
+func TestContainerfileScanListsTheCacheIds(t *testing.T) {
+	scan, err := scanContainerfileText("FROM golang\nWORKDIR /src\nARG TARGETARCH\n" +
+		"RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,id=mod-$TARGETARCH,target=/go/pkg/mod " +
+		"--mount=type=bind,target=/x --mount=type=cache,target=node_modules true\n" +
+		"ONBUILD RUN --mount=type=cache,id=onbuild,target=/o true\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"mod-amd64", "mod-arm64", "root/.cache/go-build", "src/node_modules"}
+	if !scan.cacheMounts || scan.unplaced || !reflect.DeepEqual(scan.ids, want) {
+		t.Fatalf("scan %+v, want cache mounts with ids %q", scan, want)
+	}
+	if scan, err := scanContainerfileText("FROM alpine\nRUN --mount=type=bind,target=/x true\nONBUILD RUN --mount=type=cache,target=/c true\n"); err != nil || scan.cacheMounts {
+		t.Fatalf("no cache mount in this build: %+v %v", scan, err)
+	}
+	// A relative target after a WORKDIR built from a variable has no known path.
+	if scan, err := scanContainerfileText("FROM alpine\nWORKDIR $HOME\nRUN --mount=type=cache,target=c true\n"); err != nil || !scan.unplaced {
+		t.Fatalf("unplaced cache: %+v %v", scan, err)
 	}
 }
 
@@ -535,6 +675,13 @@ func TestContainerfileGuardRefusesAnotherBuildsLocalImage(t *testing.T) {
 		"oci-archive:":              {"FROM oci-archive:/var/lib/pt-builder/x.tar\n", "through the oci-archive: transport"},
 		"COPY --from dir:":          {"FROM alpine\nCOPY --from=dir:/var/lib/pt-builder /a /b\n", "through the dir: transport"},
 		"FROM an unset variable":    {"FROM ${BASE}\n", "variable BASE in FROM is not set in this Dockerfile; set it with ARG or ENV"},
+		// docker:// names a registry, yet the rest is looked up locally first.
+		"FROM docker://localhost/":  {"FROM docker://localhost/aec-build/x:T\n", "FROM docker://localhost/aec-build/x:T names another build's local image"},
+		"FROM docker://aec-build/":  {"FROM docker://aec-build/x:T\n", "FROM docker://aec-build/x:T names another build's local image"},
+		"COPY --from=docker://":     {"FROM alpine\nCOPY --from=docker://aec-build/x:T /a /b\n", "COPY --from=docker://aec-build/x:T names another build's local image"},
+		"DOCKER:// in another case": {"FROM DOCKER://Localhost/Aec-Build/x:T\n", "names another build's local image"},
+		"mount from=docker://":      {"FROM alpine\nRUN --mount=type=bind,from=docker://aec-build/x:T,target=/x true\n", "names another build's local image"},
+		"docker:// and an image ID": {"FROM docker://sha256:" + id + "\n", "names a local image by its ID"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := refusalOf(t, checkContainerfileText(c.df))
@@ -550,6 +697,24 @@ func TestContainerfileGuardRefusesAnotherBuildsLocalImage(t *testing.T) {
 	}
 }
 
+// The tag a build commits its image under is not one another build can guess:
+// 128 random bits, not the build's start time.
+func TestLocalBuildTagIsRandom(t *testing.T) {
+	re := regexp.MustCompile(`^aec-build/acme-app:[0-9a-f]{32}$`)
+	seen := map[string]bool{}
+	for i := 0; i < 1000; i++ {
+		tag := localBuildTag("acme-app")
+		if !re.MatchString(tag) || seen[tag] {
+			t.Fatalf("tag %q: want aec-build/acme-app:<32 hex>, never repeated", tag)
+		}
+		seen[tag] = true
+	}
+	// The guard refuses every one of them as a FROM.
+	if err := checkContainerfileText("FROM " + localBuildTag("acme-app") + "\n"); err == nil {
+		t.Fatal("FROM a local build tag passed")
+	}
+}
+
 func TestContainerfileGuardAllowsStagesAndRegistryImages(t *testing.T) {
 	for name, df := range map[string]string{
 		"named stage":            "FROM python:3.12 AS build\nRUN true\nFROM build AS test\nRUN --mount=type=bind,from=build,source=/a,target=/b true\nFROM alpine\nCOPY --from=build /a /b\nCOPY --from=Test /a /b\n",
@@ -560,6 +725,7 @@ func TestContainerfileGuardAllowsStagesAndRegistryImages(t *testing.T) {
 		"aec-build later":        "FROM ghcr.io/acme/aec-build/tools:1\nCOPY --from=registry.example.com/aec-build/x:1 /a /b\n",
 		"a Docker Hub aec-build": "FROM docker.io/aec-build/x:1\nFROM aec-build-tools\n",
 		"a digest":               "FROM python@sha256:3f57d9401f8d42f986df300f0c69192fc41da28ccc8d797829467780db3dd741\n",
+		"docker:// a registry":   "FROM docker://docker.io/library/python:3.12\nCOPY --from=docker://ghcr.io/acme/tools:1 /a /b\n",
 		"an ARG base":            "ARG BASE=python:3.12-slim\nFROM ${BASE} AS base\nARG GO=1.23\nFROM --platform=$BUILDPLATFORM golang:${GO}-alpine\n",
 		"an ARG without default": "ARG BASE\nFROM ${BASE:-python:3.12}\n",
 		"scratch":                "FROM scratch\nCOPY app /app\n",

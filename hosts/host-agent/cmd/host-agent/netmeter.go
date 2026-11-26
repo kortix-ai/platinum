@@ -181,6 +181,10 @@ type meterState struct {
 	chains   map[string]meterChainSpec
 	rules    map[string][]string // chain -> rule comments, in order
 	sets     map[string]bool     // set/map names present
+	// The flow sampler's sets (netflows.go): the connections recorded, and the
+	// guest addresses it no longer records.
+	flows []meterFlow
+	quiet map[string]bool
 }
 
 type meterChainSpec struct {
@@ -204,6 +208,7 @@ func parseMeterState(out []byte) (*meterState, error) {
 		chains:   map[string]meterChainSpec{},
 		rules:    map[string][]string{},
 		sets:     map[string]bool{},
+		quiet:    map[string]bool{},
 	}
 	for _, obj := range doc.Nftables {
 		if raw, ok := obj["counter"]; ok {
@@ -246,6 +251,7 @@ func parseMeterState(out []byte) (*meterState, error) {
 			}
 			if json.Unmarshal(raw, &s) == nil && s.Name != "" {
 				st.sets[s.Name] = true
+				parseFlowSet(s.Name, raw, st)
 			}
 		}
 		if raw, ok := obj["map"]; ok {
@@ -383,15 +389,26 @@ func ensureMeterTable() (*meterState, error) {
 	if err != nil && !errors.Is(err, errMeterNoTable) {
 		return nil, err
 	}
-	script := meterHealScript(st)
-	if script == "" {
-		return st, nil
+	if script := meterHealScript(st); script != "" {
+		if out, err := meterNft(script, "-f", "-"); err != nil {
+			return nil, fmt.Errorf("install %s: %w: %s", meterTable, err, bytes.TrimSpace(out))
+		}
+		log.Printf("[netmeter] table inet %s installed/repaired", meterTable)
+		if st, err = listMeterState(); err != nil {
+			return nil, err
+		}
 	}
-	if out, err := meterNft(script, "-f", "-"); err != nil {
-		return nil, fmt.Errorf("install %s: %w: %s", meterTable, err, bytes.TrimSpace(out))
+	// The flow sampler's half, in a transaction of its own: a kernel or nft
+	// that refuses it must never cost the byte meter its repair.
+	if script := flowHealScript(st); script != "" {
+		if out, err := meterNft(script, "-f", "-"); err != nil {
+			log.Printf("[netflows] WARN install: %v: %s", err, bytes.TrimSpace(out))
+			return st, nil
+		}
+		log.Printf("[netflows] sampler installed/repaired in inet %s", meterTable)
+		return listMeterState()
 	}
-	log.Printf("[netmeter] table inet %s installed/repaired", meterTable)
-	return listMeterState()
+	return st, nil
 }
 
 // ─────────────────────────── bindings ───────────────────────────
@@ -399,6 +416,12 @@ func ensureMeterTable() (*meterState, error) {
 type meterBinding struct {
 	sandboxID, epoch, counter string
 	ip4, ip6                  string
+	// boundAt is when this agent made the binding (zero when it adopted one a
+	// previous process made). quiet: the control plane said this sandbox is
+	// not a runner VM, so its addresses are in the flow sampler's skip sets
+	// (netflows.go).
+	boundAt time.Time
+	quiet   bool
 }
 
 var meter = struct {
@@ -438,7 +461,7 @@ func meterBindLocked(sandboxID, tapName, ip string, steal bool) {
 		log.Printf("[netmeter] WARN %s: id does not encode to a counter name; egress not metered", sandboxID)
 		return
 	}
-	b := &meterBinding{sandboxID: sandboxID, epoch: epoch, counter: name, ip4: ip}
+	b := &meterBinding{sandboxID: sandboxID, epoch: epoch, counter: name, ip4: ip, boundAt: time.Now()}
 	if v6, ok := l2iso.GuestIP6(ip); ok {
 		b.ip6 = v6
 	}
@@ -497,6 +520,8 @@ func meterFinalizeLocked(b *meterBinding, why string) {
 		delete(meter.owner, a.ip)
 		dels = append(dels, fmt.Sprintf("delete element inet %s %s { %s }", meterTable, a.set, a.ip))
 	}
+	// The next guest on these addresses is sampled again.
+	dels = append(dels, flowUnquietDels(b)...)
 	if len(dels) > 1 {
 		if _, err := meterNft(strings.Join(dels, "\n")+"\n", "-f", "-"); err == nil {
 			dels = nil
@@ -897,6 +922,8 @@ func meterReportOnce(now time.Time) {
 	if err != nil && !errors.Is(err, errMeterNoTable) {
 		log.Printf("[netmeter] WARN list counters: %v", err)
 	}
+	// The same listing carries the flow sampler's sets; it reports after this.
+	defer flowReportOnce(st, now)
 	var live []meterRecord
 	if st != nil {
 		live = meterLiveRecords(st, meterLastAcked, now)

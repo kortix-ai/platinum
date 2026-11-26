@@ -37,3 +37,35 @@ test('a chunked body fails past the cap with a 413-mapped error; under it the by
   expect(cappedChunkedBody(new Request('http://cp/x'), '/x', 1000)).toBeNull();
   expect(cappedChunkedBody(chunked(5000, 'PUT'), '/v1/volumes/v/files/content', 1000)).toBeNull();
 });
+
+test('on the S3 host a volume-file path is an S3 object (bucket "v1"), held to the cap like every other S3 request', async () => {
+  const path = '/v1/volumes/x/files/content';
+  const put = (host: string, headers: Record<string, string> = {}, body: ReadableStream<Uint8Array> | string = 'x') =>
+    new Request(`http://${host}${path}?partNumber=1&uploadId=u`, { method: 'PUT', headers: { host, ...headers }, body, duplex: 'half' } as RequestInit);
+  // Before: exempt by path alone, so an UploadPart into bucket "v1" streamed with no byte cap.
+  for (const host of ['s3.platinum.dev', 'S3.platinum.dev:443', 's3.localhost']) {
+    expect(declaredBodyRefusal(put(host, { 'content-length': '200000000' }), path, 1000)?.status, host).toBe(413);
+    const capped = cappedChunkedBody(put(host, {}, chunked(5000, 'PUT').body!), path, 1000);
+    expect(capped, host).not.toBeNull();
+    expect(await new Response(capped).arrayBuffer().catch((e) => e)).toBeInstanceOf(RequestBodyTooLargeError);
+  }
+  // A single PutObject is a volume file write: it streams past the cap, on the S3 host and under /v1/s3 alike.
+  // Before, a chunked one (aws-chunked with no Content-Length) failed at the cap mid-stream, and the
+  // write it fed came back 503 "the shared volume service could not be reached".
+  for (const [host, p] of [['s3.platinum.dev', '/bucket/big.bin'], ['api.platinum.dev', '/v1/s3/bucket/dir/big.bin']] as const) {
+    const req = (q: string, headers: Record<string, string> = {}, body: ReadableStream<Uint8Array> | string = 'x') =>
+      new Request(`http://${host}${p}${q}`, { method: 'PUT', headers: { host, ...headers }, body, duplex: 'half' } as RequestInit);
+    expect(bodyCapExempt('PUT', p, host), host).toBe(true);
+    expect(declaredBodyRefusal(req('', { 'content-length': '200000000' }), p, 1000), host).toBeNull();
+    expect(cappedChunkedBody(req('', {}, chunked(5000, 'PUT').body!), p, 1000), host).toBeNull();
+    // an UploadPart keeps the cap (a part's own limit); a bucket (no key) is no PutObject
+    expect(declaredBodyRefusal(req('?partNumber=1&uploadId=u', { 'content-length': '200000000' }), p, 1000)?.status, host).toBe(413);
+    expect(bodyCapExempt('PUT', p.replace(/\/[^/]+$/, '').replace(/\/dir$/, ''), host), host).toBe(false);
+    expect(bodyCapExempt('POST', p, host), host).toBe(false);
+  }
+  // The files API's own host keeps the exemption.
+  for (const host of ['api.platinum.dev', 'localhost:3000', 'files3.platinum.dev']) {
+    expect(declaredBodyRefusal(put(host, { 'content-length': '200000000' }), path, 1000), host).toBeNull();
+    expect(cappedChunkedBody(put(host, {}, chunked(5000, 'PUT').body!), path, 1000), host).toBeNull();
+  }
+});

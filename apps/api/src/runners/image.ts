@@ -15,11 +15,13 @@ import { normalizePool } from '../hostPools';
 import { RUN_JOB, runnerTemplateName } from './images/recipe';
 import { IMAGES, type Label } from './labels';
 import { poolDenyCidrs } from './blocklist';
+import { promotedTemplates } from './images/store';
+import { warmConfig, warmDiskGb, warmKey } from './images/warmConfig';
 
 /** The sandbox layer's cap on one deny_out list (api/network.ts MAX_LIST). */
 export const DENY_OUT_MAX = 64;
 
-/** The global template each x64 OS image runs from (images/recipe.ts names it; apps/api/scripts/runner-images.ts builds it). An image not here, or not built, cannot run. */
+/** The pinned recipe's global template per x64 OS image (images/recipe.ts names it): what runs until the rebuild pipeline promotes one (readyRunnerTemplates). An image not here cannot run. */
 export const RUNNER_TEMPLATES: Readonly<Record<string, string>> = Object.fromEntries(
   Object.entries(IMAGES).filter(([, i]) => i.arch === 'x64').map(([image]) => [image, runnerTemplateName(image)]),
 );
@@ -40,12 +42,14 @@ export const RUNNER_NAME_KEY = 'runner_name';
  * backstop for a controller that is gone for good. `pool` (runnerPool) is
  * asked for first, the general fleet taking the VM when it has no room.
  * `volumes` mounts the VM's sticky disk lease (runners/sticky.ts), optional.
+ * `extraDiskGb`: a warm template's store and images on top of the label's
+ * disk (warmTemplateFor), so the job keeps its free space.
  */
 export function sandboxSpec(templateId: string, l: Label, runnerName: string, repo: string, pool: string | null = null,
-  volumes: Record<string, { volume: string; required: false }> | null = null) {
+  volumes: Record<string, { volume: string; required: false }> | null = null, extraDiskGb = 0) {
   return {
     template: templateId,
-    cpu: l.size.vcpu, ram_mb: l.size.ramMb, disk_gb: l.size.diskGb,
+    cpu: l.size.vcpu, ram_mb: l.size.ramMb, disk_gb: l.size.diskGb + extraDiskGb,
     metadata: { [RUNNER_NAME_KEY]: runnerName, runner_repo: repo, runner_label: l.label },
     auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
     backup_interval_min: 0, auto_resume: false,
@@ -61,7 +65,7 @@ export function sandboxSpec(templateId: string, l: Label, runnerName: string, re
  * layer's per-sandbox deny_out applies it on the VM's TAP. Nothing resolved
  * yet: no policy. At most DENY_OUT_MAX addresses (the sandbox layer's cap),
  * the same ones every time; the guard still matches any pool address a
- * producer reports (abuseResponse.ts onEgressSample).
+ * host's flow sampler reports (egressFlows.ts, abuseResponse.ts onEgressSample).
  */
 export function runnerNetwork(): { network?: { deny_out: string[] } } {
   const deny = poolDenyCidrs().sort().slice(0, DENY_OUT_MAX);
@@ -91,16 +95,43 @@ export function jitStdin(encodedJitConfig: string, agentEnv: Record<string, stri
   return { data: encodedJitConfig + '\n' + lines.join(''), close: true };
 }
 
-/** The ready global template id per image key. */
+/**
+ * The ready global template id per image key: the promoted one
+ * (images/pipeline.ts promotes a template only once it is built and passed
+ * its boot check), else, while nothing is promoted, the pinned recipe's
+ * (RUNNER_TEMPLATES, built by hand). A promoted template that is not ready
+ * any more (deleted by hand) falls back to the pinned one too. VMs already
+ * running keep the template they booted; only new ones switch.
+ */
 export async function readyRunnerTemplates(): Promise<Map<string, string>> {
-  const names = Object.values(RUNNER_TEMPLATES);
+  const promoted = await promotedTemplates();
+  const names = [...new Set([...Object.values(RUNNER_TEMPLATES), ...[...promoted.values()].map((p) => p.template)])];
   const rows = await db.select({ id: templates.id, name: templates.name }).from(templates)
     .where(and(isNull(templates.orgId), inArray(templates.name, names), eq(templates.state, 'ready')));
   const byName = new Map(rows.map((r) => [r.name, r.id]));
   const out = new Map<string, string>();
   for (const [image, name] of Object.entries(RUNNER_TEMPLATES)) {
-    const id = byName.get(name);
+    const p = promoted.get(image);
+    const id = (p && byName.get(p.template)) ?? byName.get(name);
     if (id) out.set(image, id);
   }
   return out;
+}
+
+/**
+ * A repository's warm template for an image (images/warm.ts): the org's
+ * promoted `warm:<org>:<repository id>:<image>` template while the
+ * repository is listed in runners.caches `warm` and it is ready, and the disk
+ * a VM needs on top of its label's for the store and images. Null otherwise:
+ * the label's own template, as before.
+ */
+export async function warmTemplateFor(orgId: string, repoId: number | null, image: string): Promise<{ templateId: string; extraDiskGb: number } | null> {
+  if (repoId === null) return null;
+  const cfg = warmConfig();
+  if (!cfg.on || !cfg.repos.get(repoId)?.has(image)) return null;
+  const p = (await promotedTemplates(warmKey(orgId, repoId, image))).get(warmKey(orgId, repoId, image));
+  if (!p?.templateId) return null;
+  const [t] = await db.select({ id: templates.id }).from(templates)
+    .where(and(eq(templates.id, p.templateId), eq(templates.orgId, orgId), eq(templates.state, 'ready'))).limit(1);
+  return t ? { templateId: t.id, extraDiskGb: warmDiskGb(cfg) } : null;
 }

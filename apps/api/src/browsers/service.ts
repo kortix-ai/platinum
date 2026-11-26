@@ -12,7 +12,7 @@ import { and, count, desc, eq, inArray, isNull, like, or, sql } from 'drizzle-or
 import { db } from '../db/client';
 import { sandboxes, templates } from '../db/schema';
 import { browsers } from './schema';
-import { internalRequest } from '../compat/core/dispatch';
+import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { orgScope } from '../api/_helpers';
 import { execInvm } from '../invmAgent';
@@ -113,8 +113,8 @@ function sandboxCaller(auth: AuthCtx): AuthCtx {
   if (!Array.isArray(auth.scopes) || auth.scopes.includes('*')) return auth;
   return { ...auth, scopes: [scopeAllows(auth.scopes, 'browsers', 'write') ? 'sandboxes:write' : 'sandboxes:read'] };
 }
-const sbxCall = (auth: AuthCtx, method: string, path: string, body?: unknown, query?: Record<string, string | number>) =>
-  internalRequest<any>(sandboxCaller(auth), method, path, body, query);
+const sbxCall = (auth: AuthCtx, method: string, path: string, body?: unknown, query?: Record<string, string | number>, service?: ServiceMetadata) =>
+  internalRequest<any>(sandboxCaller(auth), method, path, body, query, service);
 
 // ── template ────────────────────────────────────────────────────────────────
 
@@ -248,15 +248,17 @@ const withCdp = (v: BrowserView, cdp: { cdp_url: string; expires_at: string }) =
 
 // ── cleanup ─────────────────────────────────────────────────────────────────
 
-// The recorded sandbox, plus any sandbox a crashed create made before it could
-// record one (they carry metadata.browser_id). Deleted only through the sandbox
-// route; one already gone is fine.
+// The recorded sandbox; while none is recorded, the one a create made before it
+// could record it (it carries metadata.browser_id, which only this service sets:
+// sandboxes.ts serviceMetadataOf). A browser has one sandbox, so once it is
+// recorded the tag is never consulted: a sandbox tagged any other way (a row
+// from before the tag was reserved) is not this browser's to delete. Deleted
+// only through the sandbox route; one already gone is fine.
 async function deleteSandboxes(auth: AuthCtx, b: Row): Promise<void> {
   // Only sandboxes still alive: a repeated DELETE must not re-delete one that is gone.
   const live = await db.select({ id: sandboxes.id }).from(sandboxes)
     .where(and(eq(sandboxes.orgId, b.orgId), isNull(sandboxes.deletedAt),
-      b.sandboxId ? or(eq(sandboxes.id, b.sandboxId), sql`${sandboxes.metadata} ->> 'browser_id' = ${b.id}`)
-        : sql`${sandboxes.metadata} ->> 'browser_id' = ${b.id}`));
+      b.sandboxId ? eq(sandboxes.id, b.sandboxId) : sql`${sandboxes.metadata} ->> 'browser_id' = ${b.id}`));
   for (const { id: sid } of live) {
     const res = await sbxCall(auth, 'DELETE', `/${sid}`);
     if (res.status >= 400 && res.status !== 404) throw passthrough(res);
@@ -322,17 +324,17 @@ async function initialize(auth: AuthCtx, id: string, template: { id: string; nam
   let sandboxId: string | null = null;
   const t0 = Date.now();
   try {
+    // The tag rides on the service channel: a caller's browser_id is stripped by the create.
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
       envVars: envFor(template.name),
-      metadata: { browser_id: id },
       expose: [{ port: BROWSER_PORT, public: false }],
       auto_stop_minutes: input.idle_timeout_minutes ?? 0,
       auto_resume: true,
       wait: true,
       ...BROWSER_SANDBOX,
       ...(input.region ? { region: input.region } : {}),
-    });
+    }, undefined, { browser_id: id });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with

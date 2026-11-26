@@ -33,12 +33,13 @@ package main
 //     through ProcessWord (quotes, escapes, $VAR, ${VAR}, ${VAR:-w}, ${VAR:+w},
 //     ${VAR:?w}) after the parser has unquoted it once, and buildah splits the
 //     mount on commas only after that. ProcessWord is emulated here, and every
-//     variable is given every value this Dockerfile can give it: each value an
-//     ARG or ENV anywhere assigns it, plus empty (an ARG without a default is
-//     empty; the API passes no build args); for TARGETARCH and the other
-//     platform args, their platform values. Every combination is checked. A
-//     variable no ARG or ENV in the file sets can come from the base image's
-//     ENV, which no Containerfile check can see, so it is refused.
+//     variable is given the value it has where the RUN reads it (cfVars.at):
+//     its stage's ENV, or the ENV of the stage it is FROM, else an ARG of its
+//     stage on an earlier line (the API passes no build args), on each
+//     platform a build host can have. An ARG or ENV in another stage, or
+//     further down, does not reach the RUN: there the name is unset and the
+//     base image's ENV, which no Containerfile check can see, sets it, so a
+//     variable no ARG or ENV sets where it is read is refused.
 //   - a variable's value adds a ",", decides an option name or its "=", or
 //     decides the mount type: that rewrites which options the mount has.
 //   - it is type=cache with from=: its source resolves through the stage.
@@ -46,12 +47,41 @@ package main
 //     (CVE-2024-9407, fixed in buildah 1.37.4: the value went straight into the
 //     mount options).
 //
+// The same join follows symlinks: buildah MkdirAll's the source and bind-mounts
+// it, and a RUN that mounts a cache can leave a link inside it. A cache whose
+// path lies inside another's is then a way out, proven on Dev with
+//
+//	RUN --mount=type=cache,id=/root,target=/r ln -sfn / /r/.cache
+//	RUN --mount=type=cache,id=/root/.cache,target=/host ls /host
+//
+// which listed the build host's /. A cache's path under the cache dir is its
+// effective id: the id, or without one (or an empty one) the target, joined to
+// the stage's WORKDIR when relative, cleaned, without its leading "/". buildah
+// also MkdirAll's buildah-cache-lockfiles/<that path> under the same dir. So on
+// every RUN (not ONBUILD) a cache mount is also refused when:
+//
+//   - its effective id is the cache dir itself ("/", ".", target=/): the RUN
+//     could put a link anywhere under it;
+//   - its effective id starts with buildah-cache-lockfiles: buildah's own lock
+//     tree, which every cache's path is mirrored into;
+//   - its effective id lies inside one that an EARLIER RUN of the file mounts:
+//     buildah runs the stages one at a time in file order (podman build's
+//     --jobs is 1), so only an earlier RUN can have left the link. Nested ids
+//     in the other order, or in one RUN, are fine and common (compose and the
+//     docker CLI mount /root/.cache/go-build, then /root/.cache).
+//
+// A link left by an earlier BUILD of the same org (the cache dir outlives it,
+// build_cache.go) is the host's to remove, not this check's:
+// sanitizeBuildCache walks every effective id of the file before podman runs,
+// and claimBuildCache keeps builds whose ids nest from running at once.
+//
 // Every image reference is refused when it would resolve to a local image
 // rather than a pull: FROM, COPY/ADD --from= and any --mount's from=, after
-// the same variable resolution (FROM also sees the ARGs before it and the
-// platform args), unless it names an earlier stage of this file. Built images
-// stay in the shared store tagged aec-build/<name>:<id> (templates.go
-// localTag), and libimage's LookupImage finds a local image before it pulls:
+// the same variable resolution (FROM, which reads the ARGs before the first
+// FROM and the platform args, is given every value an ARG or ENV before it
+// assigns), unless it names an earlier stage of this file. Built images
+// stay in the shared store tagged aec-build/<name>:<id> (localBuildTag), and
+// libimage's LookupImage finds a local image before it pulls:
 //
 //   - aec-build/... or localhost/aec-build/..., in any case: another build's
 //     image.
@@ -60,6 +90,9 @@ package main
 //   - a transport other than docker:// (containers-storage:, oci:,
 //     oci-archive:, docker-archive:, dir:, docker-daemon:, sif:, tarball:,
 //     ostree:), which reads local storage or files on the host.
+//
+// A docker:// prefix (any case) is taken off first: it names a registry, but
+// with podman's default pull policy the rest is looked up locally all the same.
 //
 // and the whole file is refused for a heredoc expandHeredocs left in place (a
 // builder that parses heredocs itself would take the following lines as the
@@ -80,13 +113,25 @@ package main
 //   - ONBUILD triggers in its config: imagebuilder splices them in front of the
 //     stage's own instructions (Builder.FromImage).
 //   - its ENV overriding an ARG or platform arg of the same name: the RUN flags
-//     are expanded against mergeEnv(args, env), and env wins.
+//     are expanded against mergeEnv(args, env), and env wins. Refusing every
+//     name only an ARG sets would refuse the multi-arch Dockerfiles that key
+//     cache ids by $TARGETARCH (testdata/containerfile-corpus), and podman
+//     image inspect cannot show ONBUILD (libimage ImageData.Config is the OCI
+//     config) nor pin the image a later stage resolves, so both wait for
+//     podman >= 5.2.5, which hashes the id.
+//   - its WorkingDir, which a relative cache target with no id is joined to: it
+//     is taken as "/" (a stage's own literal WORKDIRs are followed), and after
+//     a WORKDIR built from a variable such a target is not checked for nesting
+//     nor walked by sanitizeBuildCache.
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -134,54 +179,126 @@ func (r *containerfileRefusal) Error() string {
 
 // guardContainerfile is the guard as a build runs it: the refusal under
 // enforce (the default), nil and one journal line under observe. An error that
-// is not a refusal (the file cannot be read) is returned either way.
-func guardContainerfile(templateID, path string) error {
-	err := checkContainerfile(path)
+// is not a refusal (the file cannot be read) is returned either way. The scan
+// is what the host needs from the file before podman runs (its cache ids); it
+// is never nil when err is nil.
+func guardContainerfile(templateID, path string) (*cfScan, error) {
+	scan, err := scanContainerfile(path)
 	var r *containerfileRefusal
 	if !errors.As(err, &r) {
-		return err
+		return scan, err
 	}
 	if buildGuardObserve() {
 		log.Printf("[build-guard] would refuse %s: %s", templateID, r.detail())
-		return nil
+		return scan, nil
 	}
 	log.Printf("[build-guard] refused %s: %s", templateID, r.detail())
-	return err
+	return scan, err
 }
 
 // checkContainerfile refuses the Containerfile at path when buildah 1.33 would
 // mount something outside its cache dir for it. It reads the file as it stands
 // on disk, so it runs after expandHeredocs, just before podman.
 func checkContainerfile(path string) error {
+	_, err := scanContainerfile(path)
+	return err
+}
+
+// scanContainerfile is checkContainerfile with what the host needs from the
+// file (cfScan; nil only when the file could not be read).
+func scanContainerfile(path string) (*cfScan, error) {
 	if strings.HasSuffix(path, ".in") {
-		return &containerfileRefusal{reason: "a Containerfile whose name ends in .in is run through cpp by this builder, " +
+		return &cfScan{}, &containerfileRefusal{reason: "a Containerfile whose name ends in .in is run through cpp by this builder, " +
 			"so it is not built as written; rename it (for example to Dockerfile)"}
 	}
 	src, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("read the Containerfile to check it: %w", err)
+		return nil, fmt.Errorf("read the Containerfile to check it: %w", err)
 	}
-	return checkContainerfileText(string(src))
+	return scanContainerfileText(string(src))
 }
 
 // checkContainerfileText is checkContainerfile on the file's contents.
 func checkContainerfileText(src string) error {
+	_, err := scanContainerfileText(src)
+	return err
+}
+
+// cfScan is what the build host needs to know about a Containerfile's cache
+// mounts beyond the verdict: sanitizeBuildCache walks ids, claimBuildCache
+// keeps builds whose ids nest apart.
+type cfScan struct {
+	// cacheMounts: a RUN of this build (not an ONBUILD trigger) has a cache
+	// mount without from=.
+	cacheMounts bool
+	// ids is every effective id (containerfile_guard.go's header) those mounts
+	// can take, for every value their variables can hold: cleaned, relative to
+	// the cache dir, sorted, each once.
+	ids []string
+	// unplaced: some mount's path is not a known path below the cache dir: a
+	// relative target after a WORKDIR built from a variable, or (passed only
+	// under PT_BUILD_GUARD=observe) the cache dir itself or an id with "..".
+	unplaced bool
+}
+
+// scanContainerfileText checks every instruction and returns the first
+// refusal. It reads the whole file even past one, so that under observe the
+// scan still has every cache id of the build that goes ahead.
+func scanContainerfileText(src string) (*cfScan, error) {
 	ins, escape := containerfileInstructions(src)
 	vars := collectVars(ins, escape)
-	st := &cfStages{names: map[string]bool{}}
+	st := &cfStages{names: map[string]bool{}, idx: -1, workdirs: map[string]cfWorkdir{}, ids: map[string]bool{}}
+	var first error
 	for _, in := range ins {
-		if err := checkInstruction(in, in.text, vars, st); err != nil {
-			return err
+		if err := checkInstruction(in, in.text, vars, st, false); err != nil && first == nil {
+			first = err
 		}
 	}
-	return nil
+	scan := &cfScan{cacheMounts: st.cacheMounts, unplaced: st.unplaced}
+	for id := range st.ids {
+		scan.ids = append(scan.ids, id)
+	}
+	sort.Strings(scan.ids)
+	return scan, first
 }
 
 // cfStages is the build stages declared so far: each FROM ... AS <name>, and
-// how many FROMs there have been.
+// how many FROMs there have been; idx is the index of the stage being read
+// (cfVarOp.stage), which an ONBUILD FROM does not start; its WORKDIR; and the
+// cache mounts of the RUNs read so far.
 type cfStages struct {
 	names map[string]bool
 	count int
+	idx   int
+
+	// wd is the current stage's working directory (cfWorkdir), and workdirs
+	// each named stage's last one, which a stage FROM it starts with.
+	wd        cfWorkdir
+	stageName string // the current stage's name, lowercased ("" if unnamed)
+	workdirs  map[string]cfWorkdir
+
+	// runs is every RUN read so far with a cache mount, in file order.
+	runs        []cfCacheRun
+	cacheMounts bool
+	ids         map[string]bool
+	unplaced    bool
+}
+
+// cfWorkdir is a stage's WORKDIR as imagebuilder keeps it: an absolute path,
+// or unknown once a WORKDIR was built from a variable. A stage FROM an image
+// starts at "/" (the image's own WorkingDir is not visible here).
+type cfWorkdir struct {
+	path    string
+	unknown bool
+}
+
+// cfCacheRun is one RUN's cache mounts: every effective id they can take, on
+// each platform (cfWorlds).
+type cfCacheRun struct {
+	line     int
+	ids      []map[string]bool
+	cache    bool // it has a cache mount (without from=)
+	unplaced bool // one whose path is not known (cfScan.unplaced)
 }
 
 // isStage reports whether ref names an earlier stage: by name, or (where
@@ -205,10 +322,25 @@ var localTransports = map[string]bool{
 	"docker-daemon": true, "sif": true, "tarball": true, "ostree": true,
 }
 
+// localBuildTag is the tag a Dockerfile build commits its image under in the
+// shared store: aec-build/<name>:<128 random bits, hex>. The guard refuses any
+// reference to it; the tag is also not one another build could guess (it was
+// UnixNano % 1e9, the build's start time).
+func localBuildTag(name string) string {
+	var b [16]byte
+	rand.Read(b[:]) // never fails (crypto/rand, Go 1.24+)
+	return "aec-build/" + name + ":" + hex.EncodeToString(b[:])
+}
+
 // localImageRef says how ref would resolve to a local image or file instead of
 // a registry pull, or "" when it would be pulled.
 func localImageRef(ref string) string {
 	r := strings.ToLower(strings.TrimSpace(ref))
+	// docker:// names a registry, but libimage still looks the rest of the
+	// name up in local storage first (pull policy missing).
+	for strings.HasPrefix(r, "docker://") {
+		r = strings.TrimPrefix(r, "docker://")
+	}
 	if r == "" {
 		return ""
 	}
@@ -236,23 +368,61 @@ func withValues(names []string, a map[string]string) string {
 	return " (with " + strings.Join(parts, ", ") + ")"
 }
 
+// cfWordVars is what the variables of one word can hold, as options returns
+// it: the values to try for each, or the variable that cannot be checked.
+type cfWordVars struct {
+	opts    map[string][]string
+	names   []string
+	bad     string // the variable that cannot be checked
+	unknown string
+	unset   bool // bad is not set where the word is read
+}
+
+// fromVars is what the variables of a FROM word can hold: every value an ARG
+// or ENV before the line gives them, and the platform values.
+func fromVars(vars *cfVars, segs []swSeg, line int) []cfWordVars {
+	opts, names, bad, unknown := vars.options(segs, line)
+	return []cfWordVars{{opts: opts, names: names, bad: bad, unknown: unknown, unset: unknown != "" && vars.candidates(bad, line) == nil}}
+}
+
+// stageVars is what the variables of a word read by a RUN flag or COPY --from
+// of stage at line hold, one cfWordVars per platform (cfWorlds).
+func stageVars(vars *cfVars, segs []swSeg, stage, line int) []cfWordVars {
+	out := make([]cfWordVars, len(cfWorlds))
+	for w := range cfWorlds {
+		o := &out[w]
+		o.opts, o.names, o.bad, o.unknown, o.unset = vars.optionsAt(segs, stage, line, w)
+	}
+	return out
+}
+
 // checkImageRef refuses an image reference (label + ref reads like the
 // instruction: "FROM ", "COPY --from=") that resolves to a local image, for
-// any value its variables can take before the given line.
-func checkImageRef(in cfInstruction, label string, segs []swSeg, before int, vars *cfVars, st *cfStages, allowIndex bool) error {
+// any value its variables can take.
+func checkImageRef(in cfInstruction, label string, segs []swSeg, worlds []cfWordVars, vars *cfVars, st *cfStages, allowIndex bool) error {
 	refuse := func(format string, args ...any) error {
 		return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf(format, args...)}
 	}
 	what := strings.TrimRight(label, " =")
-	opts, names, badName, unknown := vars.options(segs, before)
-	if unknown != "" {
-		if vars.candidates(badName, before) == nil {
-			return refuse("variable %s in %s is not set in this Dockerfile; set it with ARG or ENV", badName, what)
+	for _, wv := range worlds {
+		if wv.bad != "" {
+			return refuse("%s", vars.varRefusal(wv.bad, what, wv.unknown, wv.unset))
 		}
-		return refuse("variable %s in %s cannot be checked: %s; set it with ARG or ENV", badName, what, unknown)
 	}
+	for _, wv := range worlds {
+		if err := checkImageRefValues(label, segs, wv, st, allowIndex, refuse); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkImageRefValues is checkImageRef for one set of values.
+func checkImageRefValues(label string, segs []swSeg, wv cfWordVars, st *cfStages, allowIndex bool, refuse func(string, ...any) error) error {
+	what := strings.TrimRight(label, " =")
+	names := wv.names
 	var bad error
-	if !forEachAssignment(names, opts, maxCombinations, func(a map[string]string) bool {
+	if !forEachAssignment(names, wv.opts, maxCombinations, func(a map[string]string) bool {
 		out, ok := evalShellWord(segs, func(n string) string { return a[n] })
 		if !ok {
 			return true
@@ -862,6 +1032,30 @@ type cfVars struct {
 	declared    map[string]bool
 	dynamicLine int // first ARG/ENV whose name is not written out; 0 if none
 	memo        map[string]*cfCands
+
+	// What a RUN flag or COPY --from reads (at): every ARG and ENV with its
+	// build stage, and each stage's parent stage.
+	ops    []cfVarOp
+	stages []cfStage
+	memoAt map[string]*cfCands
+}
+
+// cfVarOp is one name an ARG or ENV sets, in file order.
+type cfVarOp struct {
+	line     int
+	stage    int // the build stage's index (FROMs before it, minus one); -1 before the first FROM
+	env      bool
+	name     string
+	raw      string
+	hasValue bool // ARG NAME=..., or any ENV; a bare ARG NAME has none
+}
+
+// cfStage is one FROM: the image word as written, and per platform (cfWorlds)
+// the earlier stage it names, or -1 for an image.
+type cfStage struct {
+	name   string // AS <name>, lowercased
+	image  string
+	parent []int
 }
 
 // cfAssign is one ARG or ENV value, as written, and its line.
@@ -881,8 +1075,9 @@ type cfCands struct {
 const anyLine = int(^uint(0) >> 1)
 
 func collectVars(ins []cfInstruction, escape byte) *cfVars {
-	v := &cfVars{assigned: map[string][]cfAssign{}, declared: map[string]bool{}, memo: map[string]*cfCands{}}
-	add := func(line int, name, raw string, hasValue bool) {
+	v := &cfVars{assigned: map[string][]cfAssign{}, declared: map[string]bool{}, memo: map[string]*cfCands{}, memoAt: map[string]*cfCands{}}
+	stage := -1
+	add := func(line int, name, raw string, hasValue, env bool) {
 		// ProcessWord runs on the name too: one built from $ or quotes could
 		// be any name.
 		if name == "" || strings.ContainsAny(name, `$'"\`) {
@@ -895,10 +1090,25 @@ func collectVars(ins []cfInstruction, escape byte) *cfVars {
 		if hasValue {
 			v.assigned[name] = append(v.assigned[name], cfAssign{line, raw})
 		}
+		v.ops = append(v.ops, cfVarOp{line: line, stage: stage, env: env, name: name, raw: raw, hasValue: hasValue})
 	}
 	for _, in := range ins {
 		parts := instructionWSRe.Split(strings.TrimSpace(in.text), 2)
 		cmd := strings.ToLower(parts[0])
+		if cmd == "from" {
+			stage++
+			st := cfStage{}
+			if len(parts) == 2 {
+				rest, _ := splitBuilderFlags(parts[1])
+				words := instructionWSRe.Split(strings.TrimSpace(rest), -1)
+				st.image = words[0]
+				if len(words) == 3 && strings.EqualFold(words[1], "as") {
+					st.name = strings.ToLower(words[2])
+				}
+			}
+			v.stages = append(v.stages, st)
+			continue
+		}
 		if (cmd != "arg" && cmd != "env") || len(parts) < 2 {
 			continue
 		}
@@ -911,7 +1121,7 @@ func collectVars(ins []cfInstruction, escape byte) *cfVars {
 		if cmd == "env" && !strings.Contains(words[0], "=") {
 			// The old form, ENV NAME value with spaces (parseNameVal).
 			if kv := instructionWSRe.Split(rest, 2); len(kv) == 2 {
-				add(in.line, kv[0], kv[1], true)
+				add(in.line, kv[0], kv[1], true, true)
 			}
 			continue
 		}
@@ -920,7 +1130,21 @@ func collectVars(ins []cfInstruction, escape byte) *cfVars {
 			if cmd == "env" && !hasValue {
 				continue // buildah fails this ENV
 			}
-			add(in.line, name, raw, hasValue)
+			add(in.line, name, raw, hasValue, cmd == "env")
+		}
+	}
+	for i := range v.stages {
+		st := &v.stages[i]
+		st.parent = make([]int, len(cfWorlds))
+		for w := range cfWorlds {
+			st.parent[w] = -1
+			name := strings.ToLower(v.fromImage(st.image, w))
+			for j := i - 1; j >= 0; j-- {
+				if v.stages[j].name != "" && v.stages[j].name == name {
+					st.parent[w] = j
+					break
+				}
+			}
 		}
 	}
 	return v
@@ -1040,18 +1264,281 @@ func (v *cfVars) options(segs []swSeg, before int) (opts map[string][]string, na
 	return opts, names, "", ""
 }
 
+// ---- what a variable holds where a RUN flag or COPY --from reads it ---------
+//
+// imagebuilder expands a RUN flag, and COPY's --from, against mergeEnv(args,
+// env): the stage's environment wins over its ARGs. Both are the stage's own,
+// as they stand when the instruction runs:
+//
+//   - env: the base's ENV, then each ENV of the stage in order. A stage FROM an
+//     earlier stage starts with that stage's environment (its committed image).
+//     One FROM an image starts with the image's, which this check cannot see.
+//   - args: only the names an ARG of THIS stage declared on an earlier line. A
+//     bare ARG takes the value of the same ARG before the first FROM if there
+//     is one, a platform arg its platform value; a later ARG of the same name
+//     replaces an earlier one. An ARG in another stage, or below the
+//     instruction, is not an ARG of it (Builder.AllowedArgs is per stage).
+//
+// No build args are passed, so every name has one value per build, given the
+// build host's platform (cfWorlds, each checked). A name neither set here nor
+// a platform arg is the base image's to set, so it is refused; and the base
+// image's ENV still overrides a name only an ARG sets (the header's NOT
+// covered).
+
+// cfWorlds are the platforms a build host can have. The platform args take one
+// of these sets of values for a whole build (imagebuilder builtinBuildArgs,
+// from the host's platforms.DefaultSpec).
+var cfWorlds = []map[string]string{
+	{"TARGETPLATFORM": "linux/amd64", "TARGETOS": "linux", "TARGETARCH": "amd64", "TARGETVARIANT": "",
+		"BUILDPLATFORM": "linux/amd64", "BUILDOS": "linux", "BUILDARCH": "amd64", "BUILDVARIANT": ""},
+	{"TARGETPLATFORM": "linux/arm64/v8", "TARGETOS": "linux", "TARGETARCH": "arm64", "TARGETVARIANT": "v8",
+		"BUILDPLATFORM": "linux/arm64/v8", "BUILDOS": "linux", "BUILDARCH": "arm64", "BUILDVARIANT": "v8"},
+	{"TARGETPLATFORM": "linux/arm64", "TARGETOS": "linux", "TARGETARCH": "arm64", "TARGETVARIANT": "",
+		"BUILDPLATFORM": "linux/arm64", "BUILDOS": "linux", "BUILDARCH": "arm64", "BUILDVARIANT": ""},
+}
+
+// targetPlatformParts: ARG TARGETPLATFORM=<os/arch[/variant]> also sets these
+// (imagebuilder's arg), each to its part of the value.
+var targetPlatformParts = map[string]int{"TARGETOS": 0, "TARGETARCH": 1, "TARGETVARIANT": 2}
+
+// heading is the value an ARG before the first FROM gives name, as it stands
+// before line (imagebuilder's HeadingArgs); ok is false when none sets one.
+// Those ARGs see only each other and the platform args they declare.
+func (v *cfVars) heading(name string, line, w int) (val string, ok bool) {
+	for _, op := range v.ops {
+		if op.stage != -1 || op.line >= line {
+			break
+		}
+		if op.env || op.name != name {
+			continue
+		}
+		if op.hasValue {
+			segs, err := parseShellWord([]rune(op.raw))
+			if err != nil {
+				continue // buildah fails this ARG
+			}
+			out, _ := evalShellWord(segs, func(n string) string {
+				h, _ := v.heading(n, op.line, w)
+				return h
+			})
+			val, ok = string(runesOf(out)), true
+		} else if b, isBuiltin := cfWorlds[w][name]; isBuiltin {
+			val, ok = b, true
+		}
+	}
+	return val, ok
+}
+
+// fromImage is a FROM's image word as imagebuilder's from expands it: with the
+// ARGs before the first FROM, overridden by the platform args.
+func (v *cfVars) fromImage(word string, w int) string {
+	segs, err := parseShellWord([]rune(word))
+	if err != nil {
+		return ""
+	}
+	out, _ := evalShellWord(segs, func(n string) string {
+		if b, ok := cfWorlds[w][n]; ok {
+			return b
+		}
+		h, _ := v.heading(n, anyLine, w)
+		return h
+	})
+	return string(runesOf(out))
+}
+
+// at is what name holds for an instruction at line in stage, on platform w:
+// nil when this file does not set it there (the base image can).
+func (v *cfVars) at(name string, stage, line, w int) *cfCands {
+	if v.dynamicLine != 0 {
+		return &cfCands{unknown: fmt.Sprintf("line %d sets a variable whose name is built from a variable or quotes, so it could be %s", v.dynamicLine, name)}
+	}
+	key := fmt.Sprintf("%s@%d:%d:%d", name, stage, line, w)
+	if c, ok := v.memoAt[key]; ok {
+		return c
+	}
+	c := v.atUncached(name, stage, line, w)
+	v.memoAt[key] = c
+	return c
+}
+
+func (v *cfVars) atUncached(name string, stage, line, w int) *cfCands {
+	// The environment: the stage's last ENV of name before line, else the one
+	// the stage it is FROM ends with.
+	for s, before := stage, line; s >= 0; s, before = v.stages[s].parent[w], anyLine {
+		var last *cfVarOp
+		for i := range v.ops {
+			if op := &v.ops[i]; op.stage == s && op.line < before && op.env && op.name == name {
+				last = op
+			}
+		}
+		if last != nil {
+			return v.expandAt(last.raw, s, last.line, w)
+		}
+	}
+	// The stage's ARGs before line. A bare one takes the platform value of a
+	// platform arg, else the value before the first FROM, else keeps what an
+	// earlier ARG of the stage gave the name.
+	declared := false
+	var vals *cfCands
+	for i := range v.ops {
+		op := &v.ops[i]
+		if op.stage != stage || op.line >= line || op.env {
+			continue
+		}
+		part, isPart := targetPlatformParts[name]
+		switch {
+		case op.name == name && op.hasValue:
+			declared, vals = true, v.expandAt(op.raw, stage, op.line, w)
+		case op.name == name:
+			declared = true
+			if b, ok := cfWorlds[w][name]; ok {
+				vals = &cfCands{values: []string{b}}
+			} else if h, ok := v.heading(name, anyLine, w); ok {
+				vals = &cfCands{values: []string{h}}
+			}
+		case isPart && op.name == "TARGETPLATFORM" && op.hasValue:
+			declared = true
+			p := v.expandAt(op.raw, stage, op.line, w)
+			if p.unknown != "" {
+				vals = p
+				continue
+			}
+			set := map[string]bool{}
+			for _, x := range p.values {
+				f := strings.Split(x, "/")
+				if part < len(f) {
+					set[f[part]] = true
+				}
+				if part == 2 {
+					set[""] = true // platforms.Parse normalizes some variants away
+				}
+			}
+			vals = &cfCands{values: sortedKeys(set)}
+		}
+	}
+	if declared {
+		if vals == nil {
+			vals = &cfCands{values: []string{""}} // declared, never given a value
+		}
+		return vals
+	}
+	if b, ok := cfWorlds[w][name]; ok {
+		// Never declared, imagebuilder leaves a platform arg unset; its value
+		// is tried too.
+		return &cfCands{values: sortedKeys(map[string]bool{"": true, b: true})}
+	}
+	return nil
+}
+
+// expandAt is every result of ProcessWord on an ARG or ENV value of stage at
+// line. A value ProcessWord cannot read fails that instruction, so the build
+// never gets past it: it stands for "".
+func (v *cfVars) expandAt(raw string, stage, line, w int) *cfCands {
+	segs, err := parseShellWord([]rune(raw))
+	if err != nil {
+		return &cfCands{values: []string{""}}
+	}
+	opts, names, bad, unknown, _ := v.optionsAt(segs, stage, line, w)
+	if unknown != "" {
+		return &cfCands{unknown: unknown}
+	}
+	if bad != "" {
+		where := "in this Dockerfile"
+		if v.declared[bad] {
+			where = "before it in its build stage"
+		}
+		return &cfCands{unknown: fmt.Sprintf("%s is not set %s, so it can come from the base image", bad, where)}
+	}
+	set := map[string]bool{}
+	if !forEachAssignment(names, opts, maxCombinations, func(a map[string]string) bool {
+		if out, ok := evalShellWord(segs, func(n string) string { return a[n] }); ok {
+			set[string(runesOf(out))] = true
+		}
+		return true
+	}) {
+		return &cfCands{unknown: fmt.Sprintf("the value %q can expand in more than %d ways", raw, maxCombinations)}
+	}
+	if len(set) > maxVarValues {
+		return &cfCands{unknown: fmt.Sprintf("the value %q can take more than %d values", raw, maxVarValues)}
+	}
+	return &cfCands{values: sortedKeys(set)}
+}
+
+// optionsAt is options for a word read at line in stage on platform w. bad
+// names a variable whose value can appear in the result and that this file
+// does not set there (unset), or whose values cannot be known (unknown).
+func (v *cfVars) optionsAt(segs []swSeg, stage, line, w int) (opts map[string][]string, names []string, bad, unknown string, unset bool) {
+	value, test := map[string]bool{}, map[string]bool{}
+	shellWordNames(segs, value, test)
+	opts = map[string][]string{}
+	for _, n := range sortedKeys(value) {
+		c := v.at(n, stage, line, w)
+		if c == nil {
+			return nil, nil, n, "", true
+		}
+		if c.unknown != "" {
+			return nil, nil, n, c.unknown, false
+		}
+		opts[n] = c.values
+	}
+	for n := range test {
+		if _, done := opts[n]; done {
+			continue
+		}
+		if c := v.at(n, stage, line, w); c != nil && c.unknown == "" {
+			opts[n] = c.values
+		} else {
+			opts[n] = []string{"", "1"}
+		}
+	}
+	for n := range opts {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return opts, names, "", "", false
+}
+
+// varRefusal says why a variable in where (a --mount option, COPY --from)
+// cannot be checked.
+func (v *cfVars) varRefusal(name, where, unknown string, unset bool) string {
+	switch {
+	case unset && v.declared[name]:
+		return fmt.Sprintf("variable %s in %s is not set by an ARG or ENV of its build stage before this line "+
+			"(one in another stage or further down does not reach it), so the base image can set it; "+
+			"set it with ARG or ENV in this stage, before this line", name, where)
+	case unset:
+		return fmt.Sprintf("variable %s in %s is not set in this Dockerfile; set it with ARG or ENV", name, where)
+	}
+	return fmt.Sprintf("variable %s in %s cannot be checked: %s; set it with ARG or ENV", name, where, unknown)
+}
+
 // ---- the checks -------------------------------------------------------------
 
 // checkInstruction checks one instruction; text is in.text, or what follows
-// ONBUILD in it.
-func checkInstruction(in cfInstruction, text string, vars *cfVars, st *cfStages) error {
+// ONBUILD in it (trigger: it runs in a later build FROM this image, not in
+// this one; its variables are read as if it stood at its line).
+func checkInstruction(in cfInstruction, text string, vars *cfVars, st *cfStages, trigger bool) error {
 	parts := instructionWSRe.Split(strings.TrimSpace(text), 2)
+	cmd := strings.ToLower(parts[0])
+	if cmd == "from" {
+		// Even a bare FROM starts a stage (imagebuilder's SplitBy, and
+		// collectVars): a stage nothing uses is skipped before its FROM is
+		// read, so the file still builds, and the stages after it must be
+		// counted as buildah counts them.
+		args := ""
+		if len(parts) == 2 {
+			args = parts[1]
+		}
+		return checkFrom(in, args, vars, st, trigger)
+	}
 	if len(parts) < 2 {
 		return nil
 	}
-	cmd := strings.ToLower(parts[0])
-	if cmd == "from" {
-		return checkFrom(in, parts[1], vars, st)
+	if cmd == "workdir" {
+		if !trigger {
+			st.workdir(parts[1])
+		}
+		return nil
 	}
 	if cmd != "run" && cmd != "copy" && cmd != "add" && cmd != "onbuild" {
 		return nil
@@ -1068,7 +1555,7 @@ func checkInstruction(in cfInstruction, text string, vars *cfVars, st *cfStages)
 	case "onbuild":
 		// parseSubCommand: what follows ONBUILD's own flags is parsed as an
 		// instruction of its own, and runs in every build FROM this image.
-		return checkInstruction(in, strings.TrimSpace(rest), vars, st)
+		return checkInstruction(in, strings.TrimSpace(rest), vars, st, true)
 	case "copy", "add":
 		// --from=<image|stage>; imagebuilder runs the flag through ProcessWord.
 		label := strings.ToUpper(cmd) + " --from="
@@ -1080,17 +1567,30 @@ func checkInstruction(in cfInstruction, text string, vars *cfVars, st *cfStages)
 			case !ok:
 				return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf("the name of %s flag %q is built from a variable; write it out", strings.ToUpper(cmd), f)}
 			case hasValue && strings.EqualFold(name, "--from"):
-				if err := checkImageRef(in, label, value, anyLine, vars, st, true); err != nil {
+				if err := checkImageRef(in, label, value, stageVars(vars, value, st.idx, in.line), vars, st, true); err != nil {
 					return err
 				}
 			}
 		}
 	case "run":
+		// Every flag is read even past a refusal: under observe the build goes
+		// ahead, and the host still needs all of its cache mounts (cfScan).
+		run := &cfCacheRun{line: in.line, ids: make([]map[string]bool, len(cfWorlds))}
+		for w := range run.ids {
+			run.ids[w] = map[string]bool{}
+		}
+		var bad error
 		for _, f := range flags {
-			if err := checkRunFlag(in, f, vars, st); err != nil {
-				return err
+			if err := checkRunFlag(in, f, vars, st, run); err != nil && bad == nil {
+				bad = err
 			}
 		}
+		if !trigger {
+			if err := st.addCacheRun(in, run); err != nil && bad == nil {
+				bad = err
+			}
+		}
+		return bad
 	}
 	return nil
 }
@@ -1098,14 +1598,32 @@ func checkInstruction(in cfInstruction, text string, vars *cfVars, st *cfStages)
 // checkFrom checks FROM [--platform=...] <image> [AS <name>] and records the
 // stage. The image goes through ProcessWord with the ARGs declared before it
 // and the platform args (imagebuilder's from).
-func checkFrom(in cfInstruction, args string, vars *cfVars, st *cfStages) error {
+func checkFrom(in cfInstruction, args string, vars *cfVars, st *cfStages, trigger bool) error {
 	rest, _ := splitBuilderFlags(args)
 	words := instructionWSRe.Split(strings.TrimSpace(rest), -1)
 	defer func() {
+		name := ""
 		if len(words) == 3 && strings.EqualFold(words[1], "as") {
-			st.names[strings.ToLower(words[2])] = true
+			name = strings.ToLower(words[2])
+			st.names[name] = true
 		}
 		st.count++
+		if trigger {
+			return
+		}
+		st.idx++
+		// The stage before this one is complete: a later FROM it starts in its
+		// WORKDIR. One FROM an image starts at "/" as far as this check knows.
+		if st.stageName != "" {
+			st.workdirs[st.stageName] = st.wd
+		}
+		st.wd = cfWorkdir{path: "/"}
+		if len(words) > 0 {
+			if wd, ok := st.workdirs[strings.ToLower(words[0])]; ok {
+				st.wd = wd
+			}
+		}
+		st.stageName = name
 	}()
 	if len(words) == 0 || words[0] == "" {
 		return nil
@@ -1114,13 +1632,102 @@ func checkFrom(in cfInstruction, args string, vars *cfVars, st *cfStages) error 
 	if err != nil {
 		return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf("FROM %q cannot be read the way this builder reads it (%v)", words[0], err)}
 	}
-	return checkImageRef(in, "FROM ", segs, in.line, vars, st, false)
+	return checkImageRef(in, "FROM ", segs, fromVars(vars, segs, in.line), vars, st, false)
 }
 
 var bindPropagations = map[string]bool{"shared": true, "rshared": true, "private": true, "rprivate": true, "slave": true, "rslave": true}
 
-// checkRunFlag checks one RUN flag as the parser left it.
-func checkRunFlag(in cfInstruction, flag string, vars *cfVars, st *cfStages) error {
+// workdir follows a WORKDIR as imagebuilder does: an absolute path replaces
+// the stage's, a relative one is joined to it. ProcessWord expands it first;
+// one that uses a variable is not followed (the stage's WORKDIR is unknown
+// from there on).
+func (st *cfStages) workdir(arg string) {
+	segs, err := parseShellWord([]rune(strings.TrimSpace(arg)))
+	if err != nil {
+		return // buildah fails this WORKDIR
+	}
+	for _, s := range segs {
+		if s.isVar {
+			st.wd = cfWorkdir{unknown: true}
+			return
+		}
+	}
+	out, _ := evalShellWord(segs, nil)
+	p := string(runesOf(out))
+	switch {
+	case path.IsAbs(p):
+		st.wd = cfWorkdir{path: path.Clean(p)}
+	case !st.wd.unknown:
+		st.wd = cfWorkdir{path: path.Join("/", st.wd.path, p)}
+	}
+}
+
+// cacheIDOf is the path a cache mount takes under the cache dir (its
+// effective id): id, or target when id is empty, joined to the stage's
+// WORKDIR when relative (GetCacheMount), cleaned, without the leading "/".
+// ok is false when the target is relative and the WORKDIR unknown.
+func cacheIDOf(id, target string, wd cfWorkdir) (string, bool) {
+	p := id
+	if p == "" {
+		p = target
+		if !path.IsAbs(p) {
+			if wd.unknown {
+				return "", false
+			}
+			p = path.Join(wd.path, p)
+		}
+	}
+	// filepath.Join(cacheParent, filepath.Clean(p)); a leading ".." is kept
+	// (and refused before this is used).
+	return strings.TrimPrefix(path.Clean("/"+p), "/"), true
+}
+
+// cacheLockfileDir is buildah's lock tree in the cache dir (internal/volumes
+// BuildahCacheLockfileDir): GetCacheMount MkdirAll's <it>/<effective id> for
+// every cache mount.
+const cacheLockfileDir = "buildah-cache-lockfiles"
+
+// cacheIDInside reports whether cache id q lies strictly inside cache id p.
+func cacheIDInside(q, p string) bool {
+	return p != q && (p == "" || strings.HasPrefix(q, p+"/"))
+}
+
+// addCacheRun records a RUN's cache mounts, refusing one that lies inside a
+// cache an earlier RUN mounts: that RUN could have left a link on its path.
+func (st *cfStages) addCacheRun(in cfInstruction, run *cfCacheRun) error {
+	if !run.cache {
+		return nil
+	}
+	st.cacheMounts = true
+	st.unplaced = st.unplaced || run.unplaced
+	// Per platform: a variable has one value for the whole build.
+	for w, ids := range run.ids {
+		for _, q := range sortedKeys(ids) {
+			for _, prev := range st.runs {
+				for _, p := range sortedKeys(prev.ids[w]) {
+					if cacheIDInside(q, p) {
+						return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf(
+							"RUN --mount=type=cache: the cache at %q lies inside the cache at %q, which the RUN on line %d mounts; "+
+								"a link that RUN leaves on the way would take this mount out of the build cache directory. "+
+								"Give the caches ids that are not inside one another (for example id=%s)",
+							"/"+q, "/"+p, prev.line, strings.ReplaceAll(q, "/", "-"))}
+					}
+				}
+			}
+		}
+	}
+	st.runs = append(st.runs, *run)
+	for _, ids := range run.ids {
+		for id := range ids {
+			st.ids[id] = true
+		}
+	}
+	return nil
+}
+
+// checkRunFlag checks one RUN flag as the parser left it, and adds the cache
+// ids a cache mount in it can take to run.
+func checkRunFlag(in cfInstruction, flag string, vars *cfVars, st *cfStages, run *cfCacheRun) error {
 	refuse := func(format string, args ...any) error {
 		return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf(format, args...)}
 	}
@@ -1136,25 +1743,32 @@ func checkRunFlag(in cfInstruction, flag string, vars *cfVars, st *cfStages) err
 	if !hasValue || !strings.EqualFold(name, "--mount") {
 		return nil
 	}
-	opts, names, badName, unknown := vars.options(value, anyLine)
-	if unknown != "" {
-		if vars.candidates(badName, anyLine) == nil {
-			return refuse("variable %s in a --mount option is not set in this Dockerfile; set it with ARG or ENV", badName)
+	worlds := stageVars(vars, value, st.idx, in.line)
+	for _, wv := range worlds {
+		if wv.bad != "" {
+			// Not read any further: if it is a cache mount, its path is unknown.
+			run.cache, run.unplaced = true, true
+			return refuse("%s", vars.varRefusal(wv.bad, "a --mount option", wv.unknown, wv.unset))
 		}
-		return refuse("variable %s in a --mount option cannot be checked: %s; set it with ARG or ENV", badName, unknown)
 	}
-	var bad error
-	if !forEachAssignment(names, opts, maxCombinations, func(a map[string]string) bool {
-		out, ok := evalShellWord(value, func(n string) string { return a[n] })
-		if !ok {
-			return true // buildah fails this RUN: no mount
+	for w, wv := range worlds {
+		var bad error
+		if !forEachAssignment(wv.names, wv.opts, maxCombinations, func(a map[string]string) bool {
+			out, ok := evalShellWord(value, func(n string) string { return a[n] })
+			if !ok {
+				return true // buildah fails this RUN: no mount
+			}
+			bad = checkMount(out, a, st, run.ids[w], run, refuse)
+			return bad == nil
+		}) {
+			run.cache, run.unplaced = true, true
+			return refuse("the variables in this --mount option can take more than %d combinations of values; write the option out", maxCombinations)
 		}
-		bad = checkMount(out, a, st, refuse)
-		return bad == nil
-	}) {
-		return refuse("the variables in this --mount option can take more than %d combinations of values; write the option out", maxCombinations)
+		if bad != nil {
+			return bad
+		}
 	}
-	return bad
+	return nil
 }
 
 func sortedKeys(m map[string]bool) []string {
@@ -1167,8 +1781,9 @@ func sortedKeys(m map[string]bool) []string {
 }
 
 // checkMount checks one --mount value as buildah will split it: on commas,
-// each option on its first "=".
-func checkMount(chars []swChar, a map[string]string, st *cfStages, refuse func(string, ...any) error) error {
+// each option on its first "=". A cache mount's effective id goes into ids;
+// run notes that the RUN has one.
+func checkMount(chars []swChar, a map[string]string, st *cfStages, ids map[string]bool, run *cfCacheRun, refuse func(string, ...any) error) error {
 	with := func(n string) string {
 		if n == "" {
 			return ""
@@ -1235,6 +1850,7 @@ func checkMount(chars []swChar, a map[string]string, st *cfStages, refuse func(s
 
 	cache, from := false, false
 	var paths []option
+	var id, target option // the last of each: GetCacheMount keeps the last
 	for _, o := range opts {
 		switch key := strings.ToLower(strings.TrimSpace(o.key)); key {
 		case "type":
@@ -1244,9 +1860,14 @@ func checkMount(chars []swChar, a map[string]string, st *cfStages, refuse func(s
 			if strings.EqualFold(strings.TrimSpace(o.value), "cache") {
 				cache = true
 			}
+		case "target", "dst", "destination":
+			target = o
 		case "id", "source", "src":
 			o.key = key
 			paths = append(paths, o)
+			if key == "id" {
+				id = o
+			}
 		case "from":
 			from = true
 			// Any mount type: an image, unlike a stage, is looked up locally first.
@@ -1267,6 +1888,7 @@ func checkMount(chars []swChar, a map[string]string, st *cfStages, refuse func(s
 	for _, p := range paths {
 		for _, c := range strings.Split(p.value, "/") {
 			if c == ".." {
+				run.cache, run.unplaced = true, true
 				return refuse("RUN --mount=type=cache: %s %q has a \"..\" path component, which would put the cache "+
 					"outside the build cache directory; use a plain id (id=pip) or an absolute one (id=/root/.cache/pip)%s", p.key, p.value, with(p.from))
 			}
@@ -1276,6 +1898,29 @@ func checkMount(chars []swChar, a map[string]string, st *cfStages, refuse func(s
 		return refuse("RUN --mount=type=cache,from=...: a cache seeded from another stage is not supported on this builder; " +
 			"COPY --from that stage instead")
 	}
+	run.cache = true
+	if target.key == "" {
+		return nil // no target: buildah fails this RUN (errBadVolDest)
+	}
+	eff, ok := cacheIDOf(id.value, target.value, st.wd)
+	if !ok {
+		run.unplaced = true
+		return nil
+	}
+	why := id.from
+	if id.value == "" {
+		why = target.from
+	}
+	switch {
+	case eff == "":
+		run.unplaced = true
+		return refuse("RUN --mount=type=cache: this cache would be the whole build cache directory, where the RUN could leave "+
+			"links that later cache mounts follow out of it; give it an id (id=cache) or a target below /%s", with(why))
+	case eff == cacheLockfileDir || strings.HasPrefix(eff, cacheLockfileDir+"/"):
+		run.unplaced = true
+		return refuse("RUN --mount=type=cache: %q is where this builder keeps its cache locks; use another id%s", "/"+eff, with(why))
+	}
+	ids[eff] = true
 	return nil
 }
 

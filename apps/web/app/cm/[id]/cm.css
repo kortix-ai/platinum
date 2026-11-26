@@ -28,7 +28,7 @@
   }
   .landing-root .pt-cm-photo figcaption {
     width: 100%; max-width: 480px;
-    font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+    font-family: var(--font-mono), ui-monospace, Menlo, monospace;
     font-size: 10px; letter-spacing: .22em; text-transform: uppercase; color: var(--pt-500);
   }
 }
@@ -44,19 +44,19 @@
 .landing-root .pt-cm-act.primary { background: var(--pt-100); color: var(--pt-950); border-color: var(--pt-100); }
 .landing-root .pt-cm-act.primary:hover { background: var(--pt-50); }
 .landing-root .pt-cm-act-t {
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
   font-size: 12px; font-weight: 500; letter-spacing: .18em; text-transform: uppercase;
 }
 .landing-root .pt-cm-act-t span { margin-left: 8px; }
 .landing-root .pt-cm-act-s {
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
   font-size: 11px; letter-spacing: .06em; opacity: .68;
 }
 .landing-root .pt-cm-dash { display: inline-block; margin-top: 20px; }
 .landing-root .pt-cm-foot {
   position: relative; display: flex; align-items: center; justify-content: space-between; gap: 16px;
   padding-top: 24px; padding-bottom: 32px;
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
   font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--pt-400);
 }
 .landing-root .pt-cm-foot::before { content: ''; position: absolute; top: 0; left: 24px; right: 24px; border-top: var(--pt-hair); }

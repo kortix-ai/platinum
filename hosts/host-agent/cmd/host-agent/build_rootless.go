@@ -121,38 +121,59 @@ func buildWorkDir(pattern string) (string, error) {
 // PT_BUILD_GUARD=observe it is only logged), before anything is chowned or
 // run. The argv ends in `-f containerfile`, the file just checked: callers do
 // not pass their own -f, so podman builds nothing the guard has not read.
+//
+// A file with cache mounts then claims its scope (claimBuildCache, waiting for
+// a running build of the same org whose cache ids nest with its own) and has
+// the links on its cache paths removed (sanitizeBuildCache,
+// build_cache_guard.go); done gives the claim back, so callers must call it
+// once podman has exited, on every path.
 func podmanBuildArgv(templateID, cacheScope, ctxDir, containerfile string) (argv []string, done func(), err error) {
 	done = func() {}
-	if err := guardContainerfile(templateID, containerfile); err != nil {
+	scan, err := guardContainerfile(templateID, containerfile)
+	if err != nil {
 		return nil, done, err
 	}
 	scope := resolveBuildCacheScope(cacheScope, templateID)
 	file := []string{"-f", containerfile}
-	if !buildRootless() {
+	rootless := buildRootless()
+	if !rootless {
 		tmp, err := rootfulBuildCacheDir(scope)
 		if err != nil {
 			return nil, done, fmt.Errorf("build cache dir: %w", err)
 		}
 		argv = append([]string{"env", "TMPDIR=" + tmp, "podman", "build", "--network=host"}, podmanCgroupParentArgs()...)
-		return append(argv, file...), done, nil
+		argv = append(argv, file...)
+	} else {
+		launcher, err := rootlessLauncher()
+		if err != nil {
+			return nil, done, err
+		}
+		if err := chownForRootlessBuild(ctxDir); err != nil {
+			return nil, done, fmt.Errorf("hand the build context to %s: %w", rootlessBuildUser, err)
+		}
+		argv = []string{"bash", launcher}
+		// Same condition as podmanCgroupParentArgs: no slice, no guard to stay under.
+		if useBuildSlice() {
+			leaf := rootlessBuildCgroup()
+			argv = append(argv, "--cgroup", leaf)
+			done = func() { _ = os.Remove(leaf) }
+		}
+		// The launcher re-checks the scope and runs podman with TMPDIR=$home/tmp/s-<scope>.
+		argv = append(argv, "--cache-scope", scope)
+		argv = append(append(argv, "build", "--network=host"), file...)
 	}
-	launcher, err := rootlessLauncher()
-	if err != nil {
-		return nil, done, err
+	if !scan.cacheMounts {
+		return argv, done, nil
 	}
-	if err := chownForRootlessBuild(ctxDir); err != nil {
-		return nil, done, fmt.Errorf("hand the build context to %s: %w", rootlessBuildUser, err)
+	release := claimBuildCache(templateID, scope, scan)
+	base, rel := buildCacheScopeDir(rootless, scope)
+	if err := sanitizeBuildCache(templateID, base, rel, scan.ids); err != nil {
+		release()
+		done()
+		return nil, func() {}, fmt.Errorf("build cache: %w", err)
 	}
-	argv = []string{"bash", launcher}
-	// Same condition as podmanCgroupParentArgs: no slice, no guard to stay under.
-	if useBuildSlice() {
-		leaf := rootlessBuildCgroup()
-		argv = append(argv, "--cgroup", leaf)
-		done = func() { _ = os.Remove(leaf) }
-	}
-	// The launcher re-checks the scope and runs podman with TMPDIR=$home/tmp/s-<scope>.
-	argv = append(argv, "--cache-scope", scope)
-	return append(append(argv, "build", "--network=host"), file...), done, nil
+	leafDone := done
+	return argv, func() { leafDone(); release() }, nil
 }
 
 // builderRootlessArgs is what a template-from-docker.sh argv gains after a

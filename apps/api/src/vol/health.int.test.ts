@@ -75,6 +75,7 @@ afterAll(async () => {
   if (!DB_READY) return pg.end();
   for (const v of vols) {
     await pg`DELETE FROM volume_pending_blocks WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_pending_commits WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;

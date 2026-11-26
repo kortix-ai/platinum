@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
 // ChunkStore: content-addressed chunks on local NVMe, optionally a cache in
@@ -46,6 +47,7 @@ type ChunkStore struct {
 	fsync  bool
 	peer   string
 	client *http.Client
+	auth   func() string // the credential replica requests to the peer carry (Server.peerCred); nil = none
 	tmp    atomic.Uint64
 
 	s3         *S3
@@ -596,6 +598,7 @@ func (s *ChunkStore) putReplicatedF(sha string, data []byte, inReserve bool, fc 
 	if s.peer != "" {
 		req, _ := http.NewRequest(http.MethodPut, s.peer+"/chunk/"+sha, bytes.NewReader(data))
 		req.Header.Set("X-Sfs-Replica", "1")
+		s.setAuth(req)
 		resp, err := s.client.Do(req)
 		if err != nil {
 			s.peerFails.Add(1)
@@ -640,8 +643,22 @@ func (s *ChunkStore) getAny(sha string) ([]byte, error) {
 	return nil, ErrNotFound
 }
 
+// setAuth adds this metad's credential to a request to its peer.
+func (s *ChunkStore) setAuth(req *http.Request) {
+	if s.auth != nil {
+		if tok := s.auth(); tok != "" {
+			req.Header.Set(wire2.AccessHeader, tok)
+		}
+	}
+}
+
 func (s *ChunkStore) peerGet(sha string) ([]byte, error) {
-	resp, err := s.client.Get(s.peer + "/chunk/" + sha + "?local=1")
+	req, err := http.NewRequest(http.MethodGet, s.peer+"/chunk/"+sha+"?local=1", nil)
+	if err != nil {
+		return nil, err
+	}
+	s.setAuth(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return nil, err
 	}

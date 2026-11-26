@@ -85,8 +85,8 @@ test('preview WebSockets have a pool of their own: 1024 per sandbox by default, 
   _resetProxyWebSocketsForTests(); _resetProxyAdmissionForTests();
 });
 
-test('pool and budget knobs: defaults, clamping, per-address off unless set', () => {
-  expect(proxyWebSocketLimitsFromEnv({})).toEqual({ maxActive: 16_384, maxPerSandbox: 1024, maxPerIp: 0 });
+test('pool and budget knobs: defaults, clamping, a per-address cap by default (proxyAdmission.test.ts holds the budget invariant)', () => {
+  expect(proxyWebSocketLimitsFromEnv({})).toEqual({ maxActive: 16_384, maxPerSandbox: 1024, maxPerIp: 256 });
   expect(proxyWebSocketLimitsFromEnv({ PT_PROXY_WS_MAX_ACTIVE: '10', PT_PROXY_WS_MAX_PER_SANDBOX: '50', PT_PROXY_WS_MAX_PER_IP: '20' })).toEqual({ maxActive: 10, maxPerSandbox: 10, maxPerIp: 10 });
   expect(proxyWebSocketLimitsFromEnv({ PT_PROXY_MAX_ACTIVE_RESPONSES: '1' }).maxActive).toBe(16_384);
   expect(cpWsBudgetLimitsFromEnv({})).toEqual({ maxBytes: CP_WS_BUDGET_DEFAULT_BYTES, maxPerSandboxBytes: CP_WS_BUDGET_DEFAULT_PER_SANDBOX_BYTES });

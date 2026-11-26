@@ -1,37 +1,36 @@
-// Chrome shared by /blog and /blog/<slug>: the site header (brand menu, Docs, Contact, theme) and footer, on the
-// landing's tokens. A component, not app/blog/layout.tsx: with no post /blog renders the site 404, which brings
-// its own header, and a layout would wrap that in a second one.
+// Chrome shared by /blog and /blog/<slug>: the site's header and footer (app/_site/site-chrome.tsx) around the blog's
+// column, on the landing's tokens. A component, not app/blog/layout.tsx: with no post /blog renders the site 404,
+// which brings its own header, and a layout would wrap that in a second one.
 import '../_landing/landing.css';
 import './blog.css';
-import BrandMenu from '@/components/brand-menu';
-import ThemeToggle from '../_landing/theme-toggle';
-import { BLOG_RSS_PATH } from '@/lib/blog-routes';
+import { SiteShell } from '../_site/site-chrome';
+import { blogCoverPath } from '@/lib/blog-routes';
+import type { BlogFrontmatter } from '@/lib/blog-schema';
 import type { ReactNode } from 'react';
 
 export function BlogShell({ children }: { children: ReactNode }) {
   return (
-    <div className="landing-root pt-blog">
-      <header className="pt-blog-top">
-        <div>
-          <BrandMenu style={{ color: 'var(--pt-100)' }} />
-          <nav className="pt-blog-nav" aria-label="Site">
-            <a href="/docs">Docs</a>
-            <a href="/contact" className="pt-blog-nav-wide">Contact</a>
-            <ThemeToggle />
-          </nav>
-        </div>
-      </header>
-      <main className="pt-blog-wrap">{children}</main>
-      <footer className="pt-blog-foot">
-        <div>
-          <span>© 2026 Kortix AI Corp</span>
-          <nav aria-label="Footer">
-            <a href={BLOG_RSS_PATH}>RSS</a>
-            <a href="/privacy">Privacy</a>
-            <a href="/terms">Terms</a>
-          </nav>
-        </div>
-      </footer>
-    </div>
+    <SiteShell current="blog" className="pt-blog">
+      <div className="pt-site-wrap">{children}</div>
+    </SiteShell>
+  );
+}
+
+/**
+ * A post's cover: its own `image` when it has one,  else the generated voxel cover as a dark and
+ * a light PNG (lib/blog-covers.ts picks the piece), of which the theme shows one. The generated cover is decoration beside the title, so its alt is empty.
+ */
+/* eslint-disable @next/next/no-img-element -- site pages use plain <img> (DESIGN_SYSTEM.md section 6) */
+export function BlogCover({ post, priority = false }: {
+  post: Pick<BlogFrontmatter, 'image' | 'imageAlt' | 'cover' | 'tags'> & { slug: string };
+  priority?: boolean;
+}) {
+  const load = priority ? ({ fetchPriority: 'high' } as const) : ({ loading: 'lazy', decoding: 'async' } as const);
+  if (post.image) return <img className="pt-blog-cover-img" src={post.image} alt={post.imageAlt ?? ''} {...load} />;
+  return (
+    <>
+      <img className="pt-blog-cover-img pt-vox-dark" src={blogCoverPath(post.slug, 'dark')} alt="" width={1200} height={630} {...load} />
+      <img className="pt-blog-cover-img pt-vox-light" src={blogCoverPath(post.slug, 'light')} alt="" width={1200} height={630} loading="lazy" decoding="async" />
+    </>
   );
 }

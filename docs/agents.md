@@ -157,5 +157,6 @@ write-error, drop, and buffer counters without raw header values.
 - [Webhooks](webhooks.md) — `sandbox.created`, `sandbox.state_updated`, and `sandbox.deleted` drive your agent's state machine. Stops arrive as `sandbox.state_updated`; there is no `sandbox.stopped` event.
 - [Snapshots](snapshots.md) — fork is the agent primitive: snapshot plus clone in one call.
 - [A sandbox for reinforcement learning](/blog/rl-environments-fork) — one snapshot, a fresh clone per rollout, measured.
+- [Background agents](/blog/background-agents-infrastructure) — agents in parallel, each in its own sandbox, with work that outlives the request.
 - [Templates](templates.md) — build templates with runtimes for `run_code`.
 - [Run Claude Code in a cloud sandbox](claude-code.md) and [Run Codex in a cloud sandbox](codex.md) — one coding agent per task, each in its own microVM, with the API key held outside it.

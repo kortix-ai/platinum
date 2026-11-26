@@ -38,8 +38,12 @@ describe('codes', () => {
 
   test('8 characters of 31 is about 8.5e11 codes: enumeration is not a way to find referred users', () => {
     expect(31 ** CODE_LENGTH).toBeGreaterThan(8e11);
+    // 20,000 draws from 31^8 expect n^2/2N ~ 0.00024 duplicates (the birthday bound), so
+    // demanding zero failed about 1 run in 4,250: PR #3723's api-unit, 2026-11-23, got 19,999.
+    // A sound generator passes 'at most 2' except about once in 10^12 runs; a generator with
+    // even 30 bits of entropy (10^9 codes) expects ~200 duplicates here and still fails.
     const seen = new Set(Array.from({ length: 20_000 }, () => generateReferralCode()));
-    expect(seen.size).toBe(20_000);
+    expect(20_000 - seen.size).toBeLessThanOrEqual(2);
   });
 
   test('normalization: case-insensitive, trimmed, 6-16 of [a-z0-9]; anything else is not a code', () => {
@@ -60,6 +64,20 @@ describe('codes', () => {
     expect(refFromCookieHeader('pt_ref=%E0%A4%A')).toBeNull();
     expect(refFromCookieHeader('')).toBeNull();
     expect(refFromCookieHeader(null)).toBeNull();
+  });
+
+  test('two pt_ref cookies that disagree name nobody: a preview cannot outrank the real one with a narrower Path', () => {
+    // pt_ref is Domain=.platinum.dev, so any *.sbx.platinum.dev preview can set
+    // its own pt_ref for platinum.dev (Path=/api/auth sorts first). The browser
+    // then sends both, and the first one used to win.
+    expect(refFromCookieHeader('pt_ref=aaaaaaaa; pt_ref=bbbbbbbb')).toBeNull();
+    expect(refFromCookieHeader('pt_ref=attacker1; theme=dark; pt_ref=abcd2345')).toBeNull();
+    // A malformed copy beside a good one is a disagreement too.
+    expect(refFromCookieHeader('pt_ref=<script>; pt_ref=abcd2345')).toBeNull();
+    expect(refFromCookieHeader('pt_ref=abcd2345; pt_ref=')).toBeNull();
+    // Copies that name the same code are that code (case and encoding aside).
+    expect(refFromCookieHeader('pt_ref=abcd2345; pt_ref=ABCD2345')).toBe('abcd2345');
+    expect(refFromCookieHeader('pt_ref=abcd2345; pt_ref=abcd%32345')).toBe('abcd2345');
   });
 });
 

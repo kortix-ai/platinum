@@ -36,7 +36,7 @@ export const HOMEPAGE_MARKDOWN = `# Platinum
 
 > The sandbox cloud for AI agents.
 
-Platinum provides hardware-isolated microVM sandboxes for running agent-generated code. Sandboxes boot in about 400 ms, support stop and resume, snapshot and fork, and bill by the second.
+Platinum provides hardware-isolated microVM sandboxes for running agent-generated code. Sandboxes are running in about 0.6 s (p50, production), support stop and resume, snapshot and fork, and bill by the second.
 
 ## Start
 

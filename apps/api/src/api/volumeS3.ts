@@ -36,9 +36,10 @@ import { creditGateBlockReason } from '../billingGate';
 import { resolveVolume } from '../vol/service';
 import { isSharedfs } from '../vol/sharedfs';
 import { SINGLE_PUT_MAX_BYTES } from '../vol/limits';
-import { keyCmp, listKeys, type DirEntry, type Lister } from '../vol/s3Listing';
+import { MAX_REQUEST_BODY_BYTES } from '../limits';
+import { keyCmp, LIST_CALLS_MAX, listKeys, type DirEntry, type Lister } from '../vol/s3Listing';
 import {
-  BLOCK, MAX_PARTS, StagingUnavailable, createUpload, dropUpload, openUploads, partInfos, partStream, putPart, uploadMeta, validUploadId,
+  BLOCK, MAX_PARTS, PartTooLarge, StagingUnavailable, createUpload, dropUpload, openUploads, partInfos, partStream, putPart, uploadMeta, validUploadId,
   type PartInfo,
 } from '../vol/s3Multipart';
 
@@ -84,11 +85,19 @@ class S3Err extends Error {
 }
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+/** A character reference names a Unicode scalar value, or the document is MalformedXML (never a RangeError's 500). */
+function codePoint(ref: string): string {
+  const n = ref[1] === 'x' ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+  if (!(n <= 0x10ffff) || (n >= 0xd800 && n <= 0xdfff)) throw new S3Err(400, 'MalformedXML', `&${ref}; is not a character`);
+  return String.fromCodePoint(n);
+}
 const unesc = (s: string) => s.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, (_, e: string) =>
-  e === 'amp' ? '&' : e === 'lt' ? '<' : e === 'gt' ? '>' : e === 'quot' ? '"' : e === 'apos' ? "'"
-    : String.fromCodePoint(e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)));
+  e === 'amp' ? '&' : e === 'lt' ? '<' : e === 'gt' ? '>' : e === 'quot' ? '"' : e === 'apos' ? "'" : codePoint(e));
 const el = (tag: string, v: string | number | boolean) => `<${tag}>${esc(String(v))}</${tag}>`;
 const xmlDoc = (body: string) => `<?xml version="1.0" encoding="UTF-8"?>\n${body}`;
+const CTRL_ESC: Record<string, string> = { '\n': '\\n', '\r': '\\r', '\t': '\\t' };
+/** A value for a log line: a key is the client's, and a control character in it must not start a line (or a terminal sequence) of its own. */
+const logSafe = (v: unknown) => String(v).replace(/[\x00-\x1f\x7f-\x9f]/g, (c) => CTRL_ESC[c] ?? `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
 const iso = (ms: number) => new Date(ms > 0 ? ms : 0).toISOString();
 const httpDate = (ms: number) => new Date(ms > 0 ? ms : 0).toUTCString();
 const quoted = (etag: string) => `"${etag}"`;
@@ -136,12 +145,16 @@ async function fromApi(res: Response, what: 'key' | 'bucket' | 'upload' = 'key')
 
 type Target = { bucket: string; key: string };
 
+/** Whether `host` (a Host header, port and all) is the S3 host, s3.<domain>, where every path is /<bucket>/<key>. Pure. */
+export function isS3Host(host: string): boolean {
+  return /^s3\.[^.]/.test(host.toLowerCase().replace(/:\d+$/, ''));
+}
+
 /** The bucket and key of an S3 request, or null when the request is not one. */
 function s3Target(req: Request): Target | null {
   const url = new URL(req.url);
-  const host = (req.headers.get('host') ?? url.host).toLowerCase().replace(/:\d+$/, '');
   let path: string;
-  if (/^s3\.[^.]/.test(host)) path = url.pathname;
+  if (isS3Host(req.headers.get('host') ?? url.host)) path = url.pathname;
   else if (url.pathname === VOLUME_S3_PATH || url.pathname.startsWith(`${VOLUME_S3_PATH}/`)) path = url.pathname.slice(VOLUME_S3_PATH.length) || '/';
   else return null;
   const rest = path.replace(/^\//, '');
@@ -194,6 +207,11 @@ function objectPath(key: string): { path: string; folder: boolean } {
   return { path: `/${body}`, folder };
 }
 
+/** A bucket is never versioned: the one version a key has is `null`; any other id names nothing. */
+function versionOk(v: string | null): void {
+  if (v !== null && v !== 'null') throw new S3Err(400, 'InvalidArgument', 'Invalid version id specified');
+}
+
 function bucketOk(b: string): void {
   if (!BUCKET_RE.test(b)) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
 }
@@ -212,7 +230,10 @@ export function volumeS3Front(dispatch: Dispatch) {
   return async (c: any, next: () => Promise<void>) => {
     const t = s3Target(c.req.raw);
     if (!t) return next();
-    return serve(c.req.raw, t, dispatch, (auth) => c.set('auth', auth));
+    const res = await serve(c.req.raw, t, dispatch, (auth) => c.set('auth', auth));
+    // Errors, listings and 304s too: nothing the S3 front answers is a page.
+    for (const [k, v] of Object.entries(S3_RESPONSE_GUARD)) res.headers.set(k, v);
+    return res;
   };
 }
 
@@ -235,13 +256,16 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     seen(auth);
     for (const k of url.searchParams.keys()) if (!SUBRESOURCES_SERVED.has(k)) throw new S3Err(501, 'NotImplemented', `?${k} is not served by the volume S3 API`);
     const q = url.searchParams;
+    versionOk(q.get('versionId'));
     const fwd = new Headers();
     for (const h of FORWARDED) { const v = req.headers.get(h); if (v !== null) fwd.set(h, v); }
     const ctx: Ctx = { req, q, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key, rid, fwd };
     // One S3 call is one write against the org's mutation budget, however many
-    // files-API requests it takes (those are exempt: server.ts). A part's bytes
-    // are exempt, as a block upload's are.
-    const partUpload = req.method === 'PUT' && q.has('uploadId');
+    // files-API requests it takes (those are exempt: server.ts), but for
+    // DeleteObjects, which charges each key it deletes. A part's bytes are
+    // exempt, as a block upload's are; a copied part (UploadPartCopy) is a
+    // server-side copy and is charged.
+    const partUpload = req.method === 'PUT' && q.has('uploadId') && !req.headers.has('x-amz-copy-source');
     if (write && !partUpload) {
       const d = orgWriteDecision(auth.orgId, req.method, '/v1/volumes');
       if (!d.ok) throw new S3Err(503, 'SlowDown', `too many write requests for this org (${d.ratePerS}/s sustained); retry shortly`, { 'retry-after': String(d.retryAfterS) });
@@ -253,7 +277,8 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     if (e instanceof S3Err) return fail(e);
     if (e instanceof SigV4BodyError) return fail(new S3Err(400, e.code, e.message));
     if (e instanceof StagingUnavailable) return fail(new S3Err(503, 'ServiceUnavailable', e.message));
-    console.warn(`[volume-s3] ${req.method} ${resource.slice(0, 200)}: ${(e as any)?.message ?? e}`);
+    if (e instanceof PartTooLarge) return fail(new S3Err(400, 'EntityTooLarge', e.message));
+    console.warn(`[volume-s3] ${logSafe(req.method)} ${logSafe(resource.slice(0, 200))}: ${logSafe((e as any)?.message ?? e)}`);
     return fail(new S3Err(500, 'InternalError', 'internal error'));
   }
 }
@@ -378,15 +403,21 @@ async function createBucket(ctx: Ctx): Promise<Response> {
   return new Response(null, { status: 200, headers: { location: `/${ctx.bucket}` } });
 }
 
-/** Anything but folders anywhere in the volume (a file, a symlink): what S3 would call a non-empty bucket. */
+/**
+ * Anything but folders anywhere in the volume (a file, a symlink): what S3
+ * would call a non-empty bucket. A volume LIST_CALLS_MAX folder listings do
+ * not prove empty counts as holding something.
+ */
 async function holdsAnything(ctx: Ctx): Promise<boolean> {
   await rootPeek(ctx);
   const l = volumeLister(ctx, undefined);
   const dirs = [''];
+  let calls = 0;
   while (dirs.length) {
     const dir = dirs.pop()!;
     let after: string | undefined;
     for (;;) {
+      if (++calls > LIST_CALLS_MAX) return true;
       const page = await l.list(dir, after, 1000);
       for (const e of page.entries) {
         if (e.type !== 'dir') return true;
@@ -404,7 +435,9 @@ async function holdsAnything(ctx: Ctx): Promise<boolean> {
  * its contents. Empty folders are not S3 objects and go with the volume.
  */
 async function deleteBucket(ctx: Ctx): Promise<Response> {
-  if (await holdsAnything(ctx)) throw new S3Err(409, 'BucketNotEmpty', 'the bucket (volume) is not empty; delete its files first');
+  if (await holdsAnything(ctx)) {
+    throw new S3Err(409, 'BucketNotEmpty', `the bucket (volume) is not empty, or has more folders than ${LIST_CALLS_MAX} listings read; delete its files first, or delete the volume with DELETE /v1/volumes/:volume`);
+  }
   const vol = await resolveVolume(ctx.auth.orgId, ctx.bucket);
   const res = await api(ctx, 'DELETE', '');
   if (!res.ok) {
@@ -491,8 +524,9 @@ async function listObjects(ctx: Ctx, v2: boolean): Promise<Response> {
   if (delim) out += el('Delimiter', enc(delim));
   if (urlEnc) out += el('EncodingType', 'url');
   out += el('IsTruncated', page.truncated);
-  const last = page.items[page.items.length - 1]?.key;
-  if (page.truncated && last !== undefined) out += v2 ? el('NextContinuationToken', encodeToken(last, lister.at())) : el('NextMarker', enc(last));
+  // Where the next page starts: the last key given, or (a page that read its
+  // folder-listing bound first) the position its walk reached.
+  if (page.truncated && page.next !== undefined) out += v2 ? el('NextContinuationToken', encodeToken(page.next, lister.at())) : el('NextMarker', enc(page.next));
   for (const it of page.items) {
     if (!it.entry) continue;
     out += `<Contents>${el('Key', enc(it.key))}${el('LastModified', iso(it.entry.mtime))}${el('Size', it.entry.size)}${el('StorageClass', 'STANDARD')}</Contents>`;
@@ -556,6 +590,36 @@ function byteRange(raw: string | null, size: number): { start: number; end: numb
   return { start, end };
 }
 
+// An object is never a page. The S3 API answers on the API's own origin
+// (/v1/s3 on api.<domain>, and on the dashboard's origin through its /v1
+// rewrite), whose session cookie a browser sends with every request. A key
+// ending in .html (or a presigned URL with response-content-type=text/html)
+// was served as text/html there, so a tenant's script ran as whoever opened
+// the link: same-origin to /v1, with that user's session. Every S3 answer
+// therefore carries a CSP sandbox (no script, an opaque origin), and an
+// object whose type is not on the passive list below is an attachment
+// whatever the request asked for.
+export const S3_RESPONSE_GUARD: Readonly<Record<string, string>> = {
+  'content-security-policy': "default-src 'none'; sandbox",
+  'x-content-type-options': 'nosniff',
+};
+const PASSIVE_TYPE = /^(?:image\/(?:png|jpeg|gif|webp|avif|bmp|tiff|x-icon|vnd\.microsoft\.icon|heic|heif)|audio\/[\w.+-]+|video\/[\w.+-]+|font\/[\w.+-]+|text\/(?:plain|csv|tab-separated-values)|application\/(?:octet-stream|json|x-ndjson|pdf|zip|gzip|x-gzip|x-tar|zstd|x-bzip2|x-xz|x-7z-compressed|wasm|x-directory|vnd\.apache\.parquet))$/;
+
+/** Whether a browser would only display or download this type, never run it. Pure. */
+export function passiveContentType(t: string | undefined): boolean {
+  return PASSIVE_TYPE.test((t ?? '').split(';')[0]!.trim().toLowerCase());
+}
+
+/** The object headers with a non-passive type made an attachment. Pure; mutates and returns `h`. */
+export function guardObjectHeaders(h: Record<string, string>): Record<string, string> {
+  Object.assign(h, S3_RESPONSE_GUARD);
+  if (!passiveContentType(h['content-type'])) {
+    const asked = h['content-disposition'];
+    h['content-disposition'] = asked && /^\s*attachment\b/i.test(asked) ? asked : 'attachment';
+  }
+  return h;
+}
+
 const RESPONSE_OVERRIDES: Array<[string, string]> = [
   ['response-content-type', 'content-type'], ['response-content-disposition', 'content-disposition'],
   ['response-content-encoding', 'content-encoding'], ['response-content-language', 'content-language'],
@@ -569,6 +633,7 @@ async function getObject(ctx: Ctx, head: boolean): Promise<Response> {
     etag, 'last-modified': httpDate(o.st.mtime), 'content-type': contentType(ctx.key, o.folder), 'accept-ranges': 'bytes',
   };
   for (const [qk, hk] of RESPONSE_OVERRIDES) { const v = ctx.q.get(qk); if (v !== null) headers[hk] = v; }
+  guardObjectHeaders(headers);
   const not = preconditions(ctx.req, etag, o.st.mtime);
   if (not) return not;
   const size = o.folder ? 0 : o.st.size;
@@ -623,6 +688,33 @@ async function deleteObject(ctx: Ctx): Promise<Response> {
 const DELETE_MAX = 1000;
 const DELETES_IN_FLIGHT = 8;
 
+/**
+ * DeleteObjects and the org's write budget. Each key is a commit and an audit
+ * row, so one call used to be up to 1000 of each for a single write token
+ * (20 calls/s = 20k commits/s for one org). Now every DELETE_KEYS_PER_TOKEN
+ * keys draw one more org write (the call's own charge, in serve, covers the
+ * first block): a 1000-key delete draws 100, so a bulk `aws s3 rm --recursive`
+ * runs at ~200 keys/s sustained past the burst, 100x below the old ceiling
+ * and near its old speed. A block waits for its token rather than being
+ * refused: SDKs do not retry a per-key error inside a DeleteResult (boto3
+ * hands it back in Errors and the object stays). Blocks take their tokens in
+ * order; only keys whose block is still waiting at the deadline answer
+ * SlowDown, unattempted. The answer streams (slowXml) while it waits.
+ */
+export const DELETE_KEYS_PER_TOKEN = 10;
+let deletePaceDeadlineMs = 300_000;
+export function __setDeletePaceDeadlineForTests(ms: number): void { deletePaceDeadlineMs = ms; }
+
+async function deleteWriteToken(ctx: Ctx, deadline: number): Promise<void> {
+  for (;;) {
+    const d = orgWriteDecision(ctx.auth.orgId, 'DELETE', '/v1/volumes');
+    if (d.ok) return;
+    const step = Math.max(10, Math.ceil(1000 / Math.max(1, d.ratePerS)));
+    if (Date.now() + step > deadline) throw new S3Err(503, 'SlowDown', `too many write requests for this org (${d.ratePerS}/s sustained); retry shortly`);
+    await Bun.sleep(step);
+  }
+}
+
 async function deleteObjects(ctx: Ctx): Promise<Response> {
   const xml = await smallBody(ctx);
   if (!/<Delete[\s>]/.test(xml)) throw new S3Err(400, 'MalformedXML', 'the body is not a <Delete> document');
@@ -634,22 +726,36 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
     keys.push(unesc(k[1]!));
   }
   if (!keys.length || keys.length > DELETE_MAX) throw new S3Err(400, 'MalformedXML', `a DeleteObjects names 1 to ${DELETE_MAX} keys`);
-  const results: Array<{ key: string; err: S3Err | null }> = keys.map((key) => ({ key, err: null }));
-  let next = 0;
-  const worker = async () => {
-    for (let i = next++; i < results.length; i = next++) {
-      try { await deleteOne(ctx, results[i]!.key); } catch (e) {
-        results[i]!.err = e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error');
+  const deadline = Date.now() + deletePaceDeadlineMs;
+  const work = async (): Promise<string> => {
+    const results: Array<{ key: string; err: S3Err | null }> = keys.map((key) => ({ key, err: null }));
+    // Block b's gate resolves once blocks 1..b each drew their token, in order.
+    const gates: Promise<void>[] = [Promise.resolve()];
+    const gate = (b: number): Promise<void> => {
+      while (gates.length <= b) gates.push(gates[gates.length - 1]!.then(() => deleteWriteToken(ctx, deadline)));
+      return gates[b]!;
+    };
+    let next = 0;
+    const worker = async () => {
+      for (let i = next++; i < results.length; i = next++) {
+        try {
+          objectPath(results[i]!.key);
+          await gate(Math.floor(i / DELETE_KEYS_PER_TOKEN));
+          await deleteOne(ctx, results[i]!.key);
+        } catch (e) {
+          results[i]!.err = e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error');
+        }
       }
+    };
+    await Promise.all(Array.from({ length: Math.min(DELETES_IN_FLIGHT, keys.length) }, worker));
+    let out = `<DeleteResult xmlns="${NS}">`;
+    for (const r of results) {
+      if (r.err) out += `<Error>${el('Key', r.key)}${el('Code', r.err.code)}${el('Message', r.err.message)}</Error>`;
+      else if (!quiet) out += `<Deleted>${el('Key', r.key)}</Deleted>`;
     }
+    return `${out}</DeleteResult>`;
   };
-  await Promise.all(Array.from({ length: Math.min(DELETES_IN_FLIGHT, keys.length) }, worker));
-  let out = `<DeleteResult xmlns="${NS}">`;
-  for (const r of results) {
-    if (r.err) out += `<Error>${el('Key', r.key)}${el('Code', r.err.code)}${el('Message', r.err.message)}</Error>`;
-    else if (!quiet) out += `<Deleted>${el('Key', r.key)}</Deleted>`;
-  }
-  return xmlResponse(xmlDoc(`${out}</DeleteResult>`));
+  return slowXml(ctx, work());
 }
 
 // ── writing a whole file from a stream ──────────────────────────────────────
@@ -751,7 +857,7 @@ async function writeWhole(ctx: Ctx, bucket: string, path: string, segments: Segm
       break;
     } catch (e) {
       if (!(e instanceof PlanLost) || attempt >= PLAN_ATTEMPTS) throw e instanceof PlanLost ? e.cause : e;
-      console.warn(`[volume-s3] upload plan for ${bucket}${path} lost (${(e.cause as any)?.message ?? e.cause}); planning again`);
+      console.warn(`[volume-s3] upload plan for ${logSafe(bucket + path)} lost (${logSafe((e.cause as any)?.message ?? e.cause)}); planning again`);
     }
   }
   return (await statObject(ctx, path, bucket)).version;
@@ -856,7 +962,7 @@ async function slowXml(ctx: Ctx, work: Promise<string>): Promise<Response> {
       else {
         const e = r.e instanceof S3Err ? r.e : bodyFailure(r.e) ?? new S3Err(500, 'InternalError', 'internal error');
         // Logged whatever it was: the client only sees it inside a 200, and may retry.
-        console.warn(`[volume-s3] slow answer failed: ${e.code} ${(r.e as any)?.message ?? r.e}`);
+        console.warn(`[volume-s3] slow answer failed: ${e.code} ${logSafe((r.e as any)?.message ?? r.e)}`);
         c.enqueue(enc.encode(`<Error>${el('Code', e.code)}${el('Message', e.message)}${el('RequestId', ctx.rid)}</Error>`));
       }
       c.close();
@@ -870,7 +976,10 @@ async function slowXml(ctx: Ctx, work: Promise<string>): Promise<Response> {
 function copySource(ctx: Ctx): { bucket: string; key: string } {
   let raw = ctx.req.headers.get('x-amz-copy-source') ?? '';
   const qi = raw.indexOf('?');
-  if (qi >= 0) raw = raw.slice(0, qi);
+  if (qi >= 0) {
+    versionOk(new URLSearchParams(raw.slice(qi + 1)).get('versionId'));
+    raw = raw.slice(0, qi);
+  }
   let s: string;
   try { s = decodeURIComponent(raw).replace(/^\//, ''); } catch { throw new S3Err(400, 'InvalidArgument', 'x-amz-copy-source is not a valid /bucket/key'); }
   const i = s.indexOf('/');
@@ -901,25 +1010,46 @@ function sourceStream(ctx: Ctx, bucket: string, path: string, st: Stat, range?: 
   };
 }
 
+/**
+ * A CopyObject whose bytes go through this server (another volume, or a
+ * shared volume, which has no copy of its own) is S3's own CopyObject: a
+ * source of at most 5 GiB (larger copies are multipart, UploadPartCopy by
+ * range, which every SDK does by itself), and one of the org's server-side
+ * copy slots while it runs. Before, one write token started an unbounded
+ * copy that kept running after its client left.
+ */
+export const COPY_OBJECT_MAX_BYTES = 5 * 1024 ** 3;
+
 async function copyObject(ctx: Ctx): Promise<Response> {
   const src = copySource(ctx);
   const dst = objectPath(ctx.key);
   if (dst.folder) throw new S3Err(400, 'InvalidRequest', 'a copy must name a file key, not a folder');
   const from = await objectAt(ctx, src.key, src.bucket);
   if (from.folder) throw new S3Err(400, 'InvalidRequest', 'a copy source must be a file key, not a folder');
+  const streamed = () => {
+    if (from.st.size > COPY_OBJECT_MAX_BYTES) {
+      throw new S3Err(400, 'InvalidRequest', `The specified copy source is larger than the maximum allowable size for a copy source: ${COPY_OBJECT_MAX_BYTES}; copy it with a multipart upload (UploadPartCopy by range)`);
+    }
+    const release = takePartSlot(ctx.auth.orgId, 'copy');
+    return writeWhole(ctx, ctx.bucket, dst.path, [{ open: sourceStream(ctx, src.bucket, from.path, from.st), size: from.st.size }], null).finally(release);
+  };
+  const sameVolume = src.bucket.toLowerCase() === ctx.bucket.toLowerCase();
+  // Refused before the answer starts: a too-large or over-slot copy is a plain error, not one inside a 200.
+  if (!sameVolume) {
+    const run = streamed();
+    return slowXml(ctx, run.then((version) => `<CopyObjectResult xmlns="${NS}">${el('LastModified', iso(Date.now()))}${el('ETag', quoted(version))}</CopyObjectResult>`));
+  }
   const work = (async () => {
     let version: string;
-    if (src.bucket.toLowerCase() === ctx.bucket.toLowerCase() && from.path === dst.path) {
+    if (from.path === dst.path) {
       version = from.st.version;   // onto itself: nothing to copy (no metadata here to replace)
-    } else if (src.bucket.toLowerCase() === ctx.bucket.toLowerCase()) {
+    } else {
       // The volume's own copy (a block volume shares the blocks); a shared
       // volume has none (422) and is streamed.
       const res = await api(ctx, 'POST', '/files/copy', {}, { json: { src: from.path, dst: dst.path, overwrite: true } });
       if (res.ok) version = (await statObject(ctx, dst.path)).version;
-      else if (res.status === 422) version = await writeWhole(ctx, ctx.bucket, dst.path, [{ open: sourceStream(ctx, src.bucket, from.path, from.st), size: from.st.size }], null);
+      else if (res.status === 422) version = await streamed();
       else throw await fromApi(res);
-    } else {
-      version = await writeWhole(ctx, ctx.bucket, dst.path, [{ open: sourceStream(ctx, src.bucket, from.path, from.st), size: from.st.size }], null);
     }
     return `<CopyObjectResult xmlns="${NS}">${el('LastModified', iso(Date.now()))}${el('ETag', quoted(version))}</CopyObjectResult>`;
   })();
@@ -964,6 +1094,43 @@ async function createMultipart(ctx: Ctx): Promise<Response> {
   return xmlResponse(xmlDoc(`<InitiateMultipartUploadResult xmlns="${NS}">${el('Bucket', ctx.bucket)}${el('Key', ctx.key)}${el('UploadId', id)}</InitiateMultipartUploadResult>`));
 }
 
+/** S3's own largest part: a copied part (a whole source, or its range) past it is EntityTooLarge. */
+export const PART_COPY_MAX_BYTES = 5 * 1024 ** 3;
+
+/** The bytes an UploadPartCopy copies from a source of `size` bytes: the asked range, else the whole source. Pure. */
+export function partCopyRange(raw: string | null, size: number): { start: number; end: number } {
+  const r = (raw ? byteRange(raw, size) : null) ?? { start: 0, end: size - 1 };
+  if (r.end - r.start + 1 > PART_COPY_MAX_BYTES) {
+    throw new S3Err(400, 'EntityTooLarge', `a copied part is at most ${PART_COPY_MAX_BYTES} bytes; name a range of the source (x-amz-copy-source-range)`);
+  }
+  return r;
+}
+
+/**
+ * Part writes one org may have running on this server: a body part streams
+ * from its client; a copied part runs server-side to its end, whether or not
+ * its client still waits. Common clients run 4 to 16 parts at once.
+ */
+const PARTS_IN_FLIGHT = { upload: 64, copy: 16 } as const;
+const partsInFlight = new Map<string, number>();
+
+/** A part write's slot (call the release when it ends), or SlowDown when the org has its cap running. */
+export function takePartSlot(org: string, kind: keyof typeof PARTS_IN_FLIGHT): () => void {
+  const k = `${kind}:${org}`;
+  const n = partsInFlight.get(k) ?? 0;
+  if (n >= PARTS_IN_FLIGHT[kind]) {
+    throw new S3Err(503, 'SlowDown', `this organization has ${n} part ${kind === 'copy' ? 'copies' : 'uploads'} in flight; retry shortly`, { 'retry-after': '1' });
+  }
+  partsInFlight.set(k, n + 1);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    const m = (partsInFlight.get(k) ?? 1) - 1;
+    if (m > 0) partsInFlight.set(k, m); else partsInFlight.delete(k);
+  };
+}
+
 function partNumber(ctx: Ctx): number {
   const n = Number(ctx.q.get('partNumber'));
   if (!Number.isInteger(n) || n < 1 || n > MAX_PARTS) throw new S3Err(400, 'InvalidArgument', `partNumber must be 1 to ${MAX_PARTS}`);
@@ -978,19 +1145,24 @@ async function uploadPart(ctx: Ctx): Promise<Response> {
     const src = copySource(ctx);
     const from = await objectAt(ctx, src.key, src.bucket);
     if (from.folder) throw new S3Err(400, 'InvalidRequest', 'a copy source must be a file key');
-    const rawRange = ctx.req.headers.get('x-amz-copy-source-range');
-    const range = rawRange ? byteRange(rawRange, from.st.size) : null;
-    const work = putPart(vol.orgId, vol.id, id, n, sourceStream(ctx, src.bucket, from.path, from.st, range ?? undefined)())
-      .then((p) => `<CopyPartResult xmlns="${NS}">${el('LastModified', iso(p.at))}${el('ETag', quoted(p.etag))}</CopyPartResult>`);
+    const range = partCopyRange(ctx.req.headers.get('x-amz-copy-source-range'), from.st.size);
+    const release = takePartSlot(vol.orgId, 'copy');
+    const work = putPart(vol.orgId, vol.id, id, n, sourceStream(ctx, src.bucket, from.path, from.st, range)(), PART_COPY_MAX_BYTES)
+      .then((p) => `<CopyPartResult xmlns="${NS}">${el('LastModified', iso(p.at))}${el('ETag', quoted(p.etag))}</CopyPartResult>`)
+      .finally(release);
     return slowXml(ctx, work);
   }
   const w = watchedBody(ctx);
   if (w.length === null) throw new S3Err(411, 'MissingContentLength', 'a part needs a Content-Length');
+  const release = takePartSlot(vol.orgId, 'upload');
   let p: PartInfo;
   try {
-    p = await putPart(vol.orgId, vol.id, id, n, w.body);
+    // Counted here too: the ingress cap is the only other bound on a part's bytes.
+    p = await putPart(vol.orgId, vol.id, id, n, w.body, MAX_REQUEST_BODY_BYTES);
   } catch (e) {
     throw bodyFailure(w.failure()) ?? e;
+  } finally {
+    release();
   }
   return new Response(null, { status: 200, headers: { etag: quoted(p.etag) } });
 }
@@ -1021,7 +1193,7 @@ async function completeMultipart(ctx: Ctx): Promise<Response> {
   const blocks = aligned ? parts.flatMap((p) => p.blocks) : null;
   const work = (async () => {
     const version = await writeWhole(ctx, ctx.bucket, path, parts.map((p) => ({ open: () => partStream(vol.orgId, vol.id, id, p.n), size: p.size })), blocks);
-    await dropUpload(vol.orgId, vol.id, id).catch((e) => console.warn(`[volume-s3] upload ${id} written, its parts not deleted: ${e?.message ?? e}`));
+    await dropUpload(vol.orgId, vol.id, id).catch((e) => console.warn(`[volume-s3] upload ${id} written, its parts not deleted: ${logSafe(e?.message ?? e)}`));
     return `<CompleteMultipartUploadResult xmlns="${NS}">${el('Location', `/${ctx.bucket}/${ctx.key}`)}${el('Bucket', ctx.bucket)}${el('Key', ctx.key)}${el('ETag', quoted(version))}</CompleteMultipartUploadResult>`;
   })();
   return slowXml(ctx, work);

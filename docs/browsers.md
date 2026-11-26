@@ -204,7 +204,7 @@ Write your code to reconnect, and to sign in again when a login is gone. To keep
 
 ## Get a fresh CDP URL
 
-A CDP URL expires. Mint a new one with `cdp-url`. This works while the browser is paused.
+A CDP URL expires: after that it opens no new connection, while a connection already open with it stays open. Mint a new one with `cdp-url`. This works while the browser is paused.
 
 ```ts
 const { cdp_url, expires_at } = await client.browsers.cdpUrl(browser.id, { ttlSeconds: 600 });
@@ -356,7 +356,7 @@ List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profil
 A CDP URL gives full control of the browser, including its cookies and signed-in sessions. Treat it like a password and keep it out of logs and source control.
 
 - Mint short-lived URLs with `ttl_seconds`.
-- Rotate to cut off every URL you handed out earlier.
+- Rotate to cut off every URL you handed out earlier, and every connection already open with one (closed with code 1008).
 - Revoking an [API key](api-keys.md) stops it from minting new URLs. URLs it already minted keep working until they expire or you rotate.
 - A browser is never reachable without a valid URL.
 

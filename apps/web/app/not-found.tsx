@@ -1,37 +1,28 @@
 // 404 — the root not-found, which Next also serves for any unmatched URL.
-// Built on the landing design system (.landing-root), so it inherits the
-// platinum tokens, the mono/Inter split, sharp edges and the light/dark flip
-// for free; the hero is the voxel "404" whose zero is missing (NotFoundArt).
+// Inside the site's shared header and footer (app/_site/site-chrome.tsx), on the
+// landing design system (.landing-root), so it inherits the platinum tokens, the
+// mono/Inter split, sharp edges and the light/dark flip for free; the hero is the
+// voxel "404" whose zero is missing (NotFoundArt).
 // Minimal by design: one illustration, one line, two ways out.
 
 import './_landing/landing.css';
 import { NotFoundArt } from './_landing/feature-art';
-import ThemeToggle from './_landing/theme-toggle';
-import BrandMenu from '@/components/brand-menu';
+import { SiteShell } from './_site/site-chrome';
 
 export const metadata = { title: 'Page not found' };
 
 export default function NotFound() {
   return (
-    <div className="landing-root" style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
-      <header
-        className="pt-frame-b"
-        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', height: 60, padding: '0 28px', flexShrink: 0 }}
-      >
-        <BrandMenu style={{ color: 'var(--pt-100)' }} />
-        <ThemeToggle />
-      </header>
-
-      <main
+    <SiteShell>
+      <div
         style={{
-          flex: '1 0 auto',
           display: 'flex',
           flexDirection: 'column',
           alignItems: 'center',
           justifyContent: 'center',
           textAlign: 'center',
+          minHeight: 'calc(100svh - 60px - 120px)',
           padding: '48px 24px 88px',
-          gap: 0,
         }}
       >
         <div className="pt-nf-art" style={{ width: '100%', maxWidth: 420 }}>
@@ -52,7 +43,7 @@ export default function NotFound() {
           <a href="/" className="pt-btn-primary">Back home</a>
           <a href="/docs" className="pt-btn-secondary">Read the docs</a>
         </div>
-      </main>
-    </div>
+      </div>
+    </SiteShell>
   );
 }

@@ -307,6 +307,33 @@ suite('browser tools against a real Chromium', () => {
     expect(csp.structuredContent.result).toBe('"Strict!"');
   });
 
+  it('page-controlled sizes: the title, url, labels and an evaluate fallback value are cut inside the page', async () => {
+    await call('browser_navigate', { browser_id: id, url: `${site.origin}/huge` });
+    proxy.resetLargest();
+    const r = await call('browser_read_page', { browser_id: id });
+    expect(r.structuredContent.title.length).toBeLessThanOrEqual(4_096);
+    expect(r.structuredContent.url.length).toBeLessThanOrEqual(8_192);
+    expect(r.structuredContent.url.endsWith('…')).toBe(true);
+    // Chromium's own replies (Target.getTargets: a 20 kB URL) are the largest left.
+    expect(proxy.largest).toBeLessThan(64_000);
+    proxy.resetLargest();
+    const c = await call('browser_click', { browser_id: id, selector: 'button' });
+    expect(c.structuredContent.element.length).toBeLessThanOrEqual(300);
+    expect(proxy.largest).toBeLessThan(64_000);
+    // Top-level await sends evaluate down its fallback: an expression, then statements ending in an object.
+    proxy.resetLargest();
+    const e = await call('browser_evaluate', { browser_id: id, expression: 'await Promise.resolve("z".repeat(5000000));' });
+    expect(e.structuredContent).toMatchObject({ type: 'string', total_chars: 5_000_002, truncated: true });
+    expect(proxy.largest).toBeLessThan(64_000);
+    proxy.resetLargest();
+    const o = await call('browser_evaluate', { browser_id: id, expression: 'await 0; const rows = Array.from({ length: 300000 }, (_, i) => "row" + i); rows' });
+    expect(o.structuredContent).toMatchObject({ type: 'array', truncated: true });
+    expect(o.structuredContent.result.startsWith('["row0","row1",')).toBe(true);
+    expect(proxy.largest).toBeLessThan(64_000);
+    const n = await call('browser_evaluate', { browser_id: id, expression: 'await 0; const el = document.querySelector("p"); el' });
+    expect(n.structuredContent).toMatchObject({ type: 'object', result: '"<p>"' });
+  });
+
   it('browser_wait_for: a selector that appears later, text that never does (not an error), url_contains, bad args', async () => {
     await call('browser_navigate', { browser_id: id, url: `${site.origin}/` });
     await call('browser_click', { browser_id: id, selector: '#later' });

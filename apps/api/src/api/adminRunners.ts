@@ -15,6 +15,13 @@
 //   GET  /runners/incidents/:id                 one incident with its updates
 //   PATCH /runners/incidents/:id {body?, status?, title?, impact?, components?}  post an update (resolve with status)
 //   POST /runners/maintenance/:task             run one background task now (runners/maintenance.ts)
+//   GET  /runners/images.json                   each runner image: what it boots, its versions, pending requests
+//   POST /runners/images/rebuild {images?, force?, by?}   ask the leader to rebuild (runners/images/pipeline.ts)
+//   POST /runners/images/promote {id}           promote a checked or retired version
+//   POST /runners/images/rollback {image}       back to the version live before the current one
+//   GET  /runners/cache-storage.json[?org=]     the shared runner cache: every org, or one (runners/sharedcache)
+//   PUT  /runners/cache-storage/:orgId/policy {retentionDays}   an org's cache retention
+//   DELETE /runners/cache-storage/:orgId/policy                back to the cache's default
 
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -26,13 +33,25 @@ import { RESOLUTIONS, adminAbuse, reviewAbuseFlag } from '../runners/abuse';
 import { AdminRunnerError, adminRunnersLive, adminRunnersOrgs, resyncRunnerJob, stopRunnerVm } from '../runners/admin';
 import { allIncidents, getIncident, InvalidInput, openIncident, updateIncident } from '../runners/ops/incidents';
 import { opsOverview } from '../runners/ops/status';
-import { isTask, runOnce } from '../runners/maintenance';
+import { isTask, LEADER_ONLY_TASKS, runOnce, TASKS } from '../runners/maintenance';
+import { BUILDABLE } from '../runners/labels';
+// Loaded when an image route is called: the pipeline reaches the whole API.
+const pipeline = () => import('../runners/images/pipeline');
+const imageStore = () => import('../runners/images/store');
+import { cacheOverview, cacheState, clearCachePolicy, InvalidRetention, setCachePolicy } from '../runners/sharedcache/policy';
 
 /** orgs.json is a polled aggregate over every org's jobs: one read per range per half minute. */
 const ORGS_TTL_MS = 30_000;
 
 const StopBody = z.object({ reason: z.string().trim().min(1).max(300) }).strict();
 const ReviewBody = z.object({ resolution: z.enum(RESOLUTIONS) }).strict();
+const PolicyBody = z.object({ retentionDays: z.number().int() }).strict();
+const RebuildBody = z.object({
+  images: z.array(z.enum(BUILDABLE as [string, ...string[]])).max(16).optional(),
+  force: z.boolean().optional(),
+  // Who asks, for the row's source: `schedule` from the scheduled workflow.
+  by: z.string().trim().min(1).max(100).optional(),
+}).strict();
 
 const notAdmin = (c: any) => c.get('auth')?.role !== 'admin';
 const jsonObject = async (c: any): Promise<Record<string, unknown>> => {
@@ -175,9 +194,92 @@ export const adminRunnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const task = c.req.param('task');
     if (!isTask(task)) {
       await audit(c, 'admin.runner.maintenance', { resourceType: 'runner_task', resourceId: task, status: 'error', metadata: { error: 'unknown task' }, sync: true });
-      return c.json({ error: `unknown task: one of stale-runs, repo-id-fill, repo-id-backfill, reconcile, retention, mining-pools`, code: 'bad_request' }, 400);
+      return c.json({ error: `unknown task: one of ${Object.keys(TASKS).join(', ')}`, code: 'bad_request' }, 400);
+    }
+    if (LEADER_ONLY_TASKS.has(task)) {
+      return c.json({ error: `${task} runs on the region leader only; ask for a rebuild with POST /internal/admin/runners/images/rebuild`, code: 'leader_only' }, 409);
     }
     const out = await runOnce(task);
     await audit(c, 'admin.runner.maintenance', { resourceType: 'runner_task', resourceId: task, status: 'ok', metadata: { result: out as Record<string, unknown> }, sync: true });
     return c.json({ task, result: out });
+  })
+
+  // Runner images (runners/images/pipeline.ts): what each image boots, its
+  // versions, and the three operator actions. A rebuild is a request the
+  // region leader's task picks up within a minute; builds run nowhere else.
+  .get('/runners/images.json', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    c.header('Cache-Control', 'no-store');
+    return c.json(await (await pipeline()).imagesOverview());
+  })
+
+  .post('/runners/images/rebuild', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    const parsed = RebuildBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: `images: some of ${BUILDABLE.join(', ')}; force: a boolean; by: who asks`, code: 'bad_request' }, 400);
+    const images = parsed.data.images?.length ? parsed.data.images : BUILDABLE;
+    const by = parsed.data.by ?? 'operator';
+    const { requestRebuild } = await imageStore();
+    for (const image of images) await requestRebuild(image, by, parsed.data.force ?? false);
+    await audit(c, 'admin.runner.images.rebuild', { resourceType: 'runner_image', metadata: { images, force: parsed.data.force ?? false, by }, sync: true });
+    return c.json({ queued: images, force: parsed.data.force ?? false }, 202);
+  })
+
+  .post('/runners/images/promote', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    const id = Number((await jsonObject(c)).id);
+    if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'id: an image version id', code: 'bad_request' }, 400);
+    try {
+      const row = await (await imageStore()).promote(id);
+      await audit(c, 'admin.runner.images.promote', { resourceType: 'runner_image', resourceId: String(id), metadata: { image: row.image, version: row.version, template: row.template }, sync: true });
+      return c.json(row);
+    } catch (e) {
+      if (e instanceof (await imageStore()).ImageError) return c.json({ error: e.message, code: 'conflict' }, 409);
+      throw e;
+    }
+  })
+
+  .post('/runners/images/rollback', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    const image = String((await jsonObject(c)).image ?? '');
+    if (!BUILDABLE.includes(image)) return c.json({ error: `image: one of ${BUILDABLE.join(', ')}`, code: 'bad_request' }, 400);
+    try {
+      const row = await (await imageStore()).rollback(image, 'rolled back by an operator');
+      await audit(c, 'admin.runner.images.rollback', { resourceType: 'runner_image', resourceId: image, metadata: { to: row.version, template: row.template }, sync: true });
+      return c.json(row);
+    } catch (e) {
+      if (e instanceof (await imageStore()).ImageError) return c.json({ error: e.message, code: 'conflict' }, 409);
+      throw e;
+    }
+  })
+
+  .get('/runners/cache-storage.json', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    c.header('Cache-Control', 'no-store');
+    const org = c.req.query('org');
+    return c.json(org ? await cacheState(org) : await cacheOverview());
+  })
+
+  .put('/runners/cache-storage/:orgId/policy', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    const orgId = c.req.param('orgId');
+    const parsed = PolicyBody.safeParse(await c.req.json().catch(() => ({})));
+    try {
+      if (!parsed.success) throw new InvalidRetention('retentionDays is a whole number of days');
+      const p = await setCachePolicy(orgId, { retentionDays: parsed.data.retentionDays });
+      await audit(c, 'admin.runner.cache.policy', { orgId, resourceType: 'runner_cache_policy', resourceId: orgId, status: 'ok', metadata: { retention_days: p.retentionDays }, sync: true });
+      return c.json(p);
+    } catch (e) {
+      if (!(e instanceof InvalidRetention)) throw e;
+      await audit(c, 'admin.runner.cache.policy', { orgId, resourceType: 'runner_cache_policy', resourceId: orgId, status: 'error', metadata: { error: e.message }, sync: true });
+      return c.json({ error: e.message, code: 'bad_request' }, 400);
+    }
+  })
+
+  .delete('/runners/cache-storage/:orgId/policy', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    const orgId = c.req.param('orgId');
+    await clearCachePolicy(orgId);
+    await audit(c, 'admin.runner.cache.policy', { orgId, resourceType: 'runner_cache_policy', resourceId: orgId, status: 'ok', metadata: { retention_days: null }, sync: true });
+    return c.json({ ok: true });
   });

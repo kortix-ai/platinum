@@ -284,6 +284,18 @@ describe('attribution at signup', () => {
     expect(await referralOf(fb.userId)).toMatchObject({ referrer_user_id: a1.userId, source: 'body' });
   });
 
+  dbTest('a second pt_ref tossed in by a preview (narrower Path, sent first) does not take the referral; the body decides', async () => {
+    const real = await signUp(mail('toss-real'));
+    const tosser = await signUp(mail('toss-tenant'));
+    const cReal = (await api('GET', '/v1/referrals', real)).j.code;
+    const cToss = (await api('GET', '/v1/referrals', tosser)).j.code;
+    const b = await signUp(mail('toss-referred'), { cookie: `pt_ref=${cToss}; pt_ref=${cReal}`, ref: cReal });
+    expect(await referralOf(b.userId)).toMatchObject({ referrer_user_id: real.userId, source: 'body' });
+    // No body: two disagreeing cookies attribute nobody.
+    const n = await signUp(mail('toss-nobody'), { cookie: `pt_ref=${cToss}; pt_ref=${cReal}` });
+    expect(await referralOf(n.userId)).toBeNull();
+  });
+
   dbTest('self-referral by mailbox stays unattributed (Gmail dots and +tags)', async () => {
     const tag = RUN.replace(/[^a-z0-9]/g, '');
     const a = await signUp(`pt.self.${tag}@gmail.com`);

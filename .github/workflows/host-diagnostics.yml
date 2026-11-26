@@ -503,6 +503,19 @@ jobs:
           journal | grep -oE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}.*\[db\.[a-z_.]+\]' \
             | sed -E 's/^([0-9-]{10}T[0-9]{2}:[0-9]{2}).*\[(db\.[a-z_.]+)\]$/\1 \2/' \
             | sort | uniq -c | tail -n 200 || true
+          # What each [db.silent] backend was doing, per minute: the line's outcome
+          # and wait event, never its statement (cut at "ms into:" or the first
+          # ": "). It tells our side from the provider's: "the server reports it
+          # active, waiting on IO/DataFileRead" or a Lock wait is a statement of
+          # ours; "the server did not answer the check" or a closed connection
+          # waiting on Client/ClientRead is the link or the server. 2026-11-23
+          # 13:38-13:39: 119 silences, and the counts alone could not say which.
+          echo "control-plane db.silent outcomes per minute (no statements)"
+          journal | grep -F '[db.silent] backend ' | sed -nE \
+              -e 's/^([0-9-]{10}T[0-9]{2}:[0-9]{2}).*\[db\.silent\] backend [0-9]+ left alone: (.*) \(quiet [0-9]+ms, checked=.*$/\1 left alone: \2/p' \
+              -e 's/^([0-9-]{10}T[0-9]{2}:[0-9]{2}).*\[db\.silent\] backend [0-9]+ is (.*), and its connection here received nothing.*$/\1 closed: \2/p' \
+            | sed -E 's/ \(Client\/ClientRead, .*$/ (Client\/ClientRead)/; s/, [0-9]+ms into.*$//; s/^([^ ]+ [^:]*: [^:]*): .*$/\1/' \
+            | sort | uniq -c | tail -n 100 || true
           REMOTE
             echo "::endgroup::"
           done

@@ -183,7 +183,7 @@ afterAll(async () => {
   if (!DB_READY) return;
   await spawnsSettled();
   await configure(false);
-  for (const t of ['runner_test_tokens', 'runner_test_settings', 'runner_sticky_leases', 'runner_sticky_disks', 'runner_spawn_failures', 'runner_vms', 'runner_jobs', 'runner_repos', 'runner_installations']) {
+  for (const t of ['runner_test_tokens', 'runner_test_settings', 'runner_sticky_leases', 'runner_sticky_disks', 'runner_spawn_failures', 'runner_vms', 'runner_jobs', 'runner_runs', 'runner_repos', 'runner_installations']) {
     await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [org]);
   }
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
@@ -484,7 +484,7 @@ dbTest('every finished pass records passed_at in region_state, and a failed one 
 // ── sticky disks and the debug hold ────────────────────────────────────────
 
 const leases = () => pg`SELECT * FROM runner_sticky_leases WHERE org_id = ${org} ORDER BY created_at`;
-const sticky = (repo = 'acme/api') => pg`UPDATE runner_repos SET sticky_disk = true, private = true WHERE org_id = ${org} AND full_name = ${repo}`;
+const sticky = (repo = 'acme/api') => pg`UPDATE runner_repos SET sticky_disk = true, private = true, default_branch = 'main' WHERE org_id = ${org} AND full_name = ${repo}`;
 const finish = (id: number, runner: string, conclusion: string) =>
   pg`UPDATE runner_jobs SET status = 'completed', conclusion = ${conclusion}, runner_name = ${runner}, completed_at = now() WHERE org_id = ${org} AND id = ${id}`;
 
@@ -503,6 +503,10 @@ dbTest('a repository with a sticky disk: its VM mounts its own fork, registers a
   // An organization's repository, but registered at the repository: no other repository's job gets this disk.
   expect([...registered.values()]).toEqual([{ name: vm.runner_name, at: 'repos/acme/api' }]);
 
+  // A push to the default branch: only such a job writes the disk (sticky.ts refusal).
+  await pg`INSERT INTO runner_runs (org_id, id, repo, workflow, status, event, head_branch, created_at)
+           VALUES (${org}, 500, 'acme/api', 'ci', 'in_progress', 'push', 'main', now()) ON CONFLICT DO NOTHING`;
+  await pg`UPDATE runner_jobs SET head_branch = 'main' WHERE org_id = ${org} AND id = ${job!}`;
   await setJob(job!, 'in_progress', vm.runner_name);
   await pass();
   await finish(job!, vm.runner_name, 'success');
@@ -662,6 +666,45 @@ dbTest('a VM gets a test upload token after its JIT config when the org collects
   } finally {
     await setTestSettings(org, { collect: true });
     await setConfig(K.RUNNERS_TESTS_UPLOAD_URL, '', 'controller.int.test');
+    await loadConfig();
+  }
+}, 30_000);
+
+dbTest('the caches runners.caches turns on reach run-job.sh after the JIT config; an organization\'s runner never gets the git mirror', async () => {
+  await setConfig(K.RUNNERS_CACHES, {
+    git: { on: true, repos: [11] }, actions: { on: true }, releases: { on: true, redirect: true },
+    eslint: { on: true, repos: { 11: 'safe' } }, dockerMirror: 'https://mirror.example',
+  }, 'controller.int.test');
+  await loadConfig();
+  try {
+    await queue();
+    await pass();
+    const [vm] = await vms();
+    const lines = String(stdin.get(vm.sandbox_id)).split('\n');
+    expect(lines[0]).toBe(`jit-for-${vm.runner_name}`);
+    expect(lines.slice(1).filter(Boolean).sort()).toEqual([
+      'CI_ACTION_CACHE=1', 'CI_DOCKER_MIRROR=https://mirror.example', 'CI_ESLINT_CACHE=safe', 'CI_GIT_MIRROR=1', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1',
+    ]);
+
+    // acme/web (12) is neither listed for git nor for ESLint.
+    await queue(1, 'acme/web');
+    await pass();
+    const web = (await vms()).find((r: any) => r.repo === 'acme/web')!;
+    expect(String(stdin.get(web.sandbox_id)).split('\n').slice(1).filter(Boolean).sort())
+      .toEqual(['CI_ACTION_CACHE=1', 'CI_DOCKER_MIRROR=https://mirror.example', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1']);
+
+    // An organization's repositories share runners: the same repository, no mirror.
+    await seedRepos('Organization');
+    stdin.clear();
+    await pg`DELETE FROM runner_vms WHERE org_id = ${org}`;
+    await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
+    await queue();
+    await pass();
+    const [orgVm] = await vms();
+    expect(String(stdin.get(orgVm.sandbox_id))).not.toContain('CI_GIT_MIRROR');
+    expect(String(stdin.get(orgVm.sandbox_id))).toContain('CI_ESLINT_CACHE=safe\n');
+  } finally {
+    await setConfig(K.RUNNERS_CACHES, {}, 'controller.int.test');
     await loadConfig();
   }
 }, 30_000);

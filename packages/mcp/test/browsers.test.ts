@@ -7,7 +7,7 @@ import { describe, expect, it } from 'bun:test';
 import { Platinum } from '@platinum-dev/sdk';
 import { connectServer, callTool, routeMock, type Route } from './helpers.js';
 import { ALL_PERMISSIONS } from '../src/server.js';
-import { BrowserPool } from '../src/browserPool.js';
+import { BrowserPool, BrowserToolError } from '../src/browserPool.js';
 import { redact } from '../src/browserTools.js';
 
 const SECRET_URL = 'wss://9222-sbx-abc.preview.example/?t=SECRET-cdp-token-123';
@@ -185,5 +185,293 @@ describe('BrowserPool nearRoute', () => {
       expect(link.conn.closed).toBe(false);
       expect(far.hosts).toEqual([`127.0.0.1:${far.port}`]);
     } finally { pool.closeAll(); far.stop(); }
+  });
+});
+
+// The hosted /mcp endpoint (apps/api/src/mcpHttp.ts) holds ONE pool for every
+// key that calls it. Its LRU was process-wide and an entry joined it before the
+// API had said the browser exists, so one key calling a page tool with 64
+// made-up browser ids evicted every other key's entry and closed their live CDP
+// sockets mid-command. And an entry evicted while its socket was still opening
+// got that socket after it had left the pool, where nothing ever closed it.
+describe('BrowserPool across callers', () => {
+  // A CDP endpoint that answers every call and counts the sockets open on it.
+  const cdpServer = (delayUpgradeMs = 0) => {
+    let open = 0;
+    const s = Bun.serve({
+      port: 0, hostname: '127.0.0.1',
+      async fetch(req, srv) {
+        if (delayUpgradeMs) await Bun.sleep(delayUpgradeMs);
+        return srv.upgrade(req) ? undefined : new Response('no', { status: 400 });
+      },
+      websocket: {
+        open() { open++; },
+        close() { open--; },
+        message(ws, m) { const { id } = JSON.parse(String(m)); ws.send(JSON.stringify({ id, result: {} })); },
+      },
+    });
+    return { url: `ws://127.0.0.1:${s.port}/devtools/browser?t=tok`, get open() { return open; }, stop: () => s.stop(true) };
+  };
+  const later = () => new Date(Date.now() + 600_000).toISOString();
+  // One API key whose org has exactly the browsers in `real` (running; a mint
+  // hands out `cdpUrl`). Any other id is a 404, as the API answers.
+  const caller = (token: string, real: string[], cdpUrl = 'ws://127.0.0.1:9/') => {
+    const has = (path: string) => real.includes(path.split('/')[3]);
+    const missing = { status: 404, json: { error: 'browser not found', code: 'not_found' } };
+    const m = routeMock([
+      { method: 'GET', path: /^\/v1\/browsers\/[^/]+$/, respond: ({ path }) => has(path) ? { json: row({ id: path.split('/')[3] }) } : missing },
+      { method: 'POST', path: /^\/v1\/browsers\/[^/]+\/cdp-url$/, respond: ({ path }) => has(path) ? { json: { cdp_url: cdpUrl, expires_at: later() } } : missing },
+    ]);
+    return new Platinum({ token, apiUrl: 'http://mock', fetch: m.fetch, retries: 0 });
+  };
+
+  it("one caller's made-up browser ids never displace another caller's live connection", async () => {
+    const cdp = cdpServer();
+    const pool = new BrowserPool({ connectTimeoutMs: 2_000, maxEntries: 4 });
+    try {
+      const a = caller('key-A', ['brw_a'], cdp.url);
+      const linkA = await pool.link(a, 'brw_a', []);
+      const b = caller('key-B', []);
+      for (let i = 0; i < 64; i++) await expect(pool.link(b, `brw_bogus${i}`, [])).rejects.toThrow(/not found/);
+      expect(linkA.conn.closed).toBe(false);
+      expect(cdp.open).toBe(1);
+      // A's next call reuses its socket: nothing was reconnected.
+      expect((await pool.link(a, 'brw_a', [])).conn).toBe(linkA.conn);
+      expect(pool.size).toBe(1);
+    } finally { pool.closeAll(); cdp.stop(); }
+  });
+
+  it("a caller at its own cap, or at the pool's, closes its own oldest browser, never another caller's", async () => {
+    const cdp = cdpServer();
+    const ids = Array.from({ length: 6 }, (_, i) => `brw_b${i}`);
+    for (const opts of [{ maxEntries: 4, maxEntriesPerCaller: 2 }, { maxEntries: 3 }]) {
+      const pool = new BrowserPool({ connectTimeoutMs: 2_000, ...opts });
+      try {
+        const a = caller('key-A', ['brw_a'], cdp.url);
+        const linkA = await pool.link(a, 'brw_a', []);
+        const b = caller('key-B', ids, cdp.url);
+        const linksB = [];
+        for (const id of ids) linksB.push(await pool.link(b, id, []));
+        expect(linkA.conn.closed).toBe(false);
+        expect(linksB.map((l) => l.conn.closed)).toEqual([true, true, true, true, false, false]);
+        expect(pool.size).toBe(3);
+      } finally { pool.closeAll(); }
+    }
+    cdp.stop();
+  });
+
+  it("a full pool makes room from entries idle past idleMs before the caller's own live ones", async () => {
+    const cdp = cdpServer();
+    const pool = new BrowserPool({ connectTimeoutMs: 2_000, maxEntries: 2, idleMs: 100 });
+    try {
+      const gone = caller('key-gone', ['brw_g'], cdp.url);   // a key that stopped calling (rotated, say)
+      await pool.link(gone, 'brw_g', []);
+      await Bun.sleep(150);
+      const b = caller('key-B', ['brw_b0', 'brw_b1'], cdp.url);
+      const b0 = await pool.link(b, 'brw_b0', []);
+      const b1 = await pool.link(b, 'brw_b1', []);
+      expect(b0.conn.closed).toBe(false);
+      expect(b1.conn.closed).toBe(false);
+      expect(pool.size).toBe(2);
+    } finally { pool.closeAll(); cdp.stop(); }
+  });
+
+  it('a socket that opens after its entry was evicted is closed, not leaked', async () => {
+    const slow = cdpServer(300);
+    const fast = cdpServer();
+    const pool = new BrowserPool({ connectTimeoutMs: 2_000, maxEntries: 1 });
+    try {
+      const a = caller('key-A', ['brw_slow', 'brw_fast']);
+      pool.remember(a, 'brw_slow', slow.url, later());
+      const pending = pool.link(a, 'brw_slow', []).then((l) => l, (e: unknown) => e);
+      await Bun.sleep(50);                                   // brw_slow's socket is opening
+      pool.remember(a, 'brw_fast', fast.url, later());       // and its entry is evicted meanwhile
+      const r = await pending;
+      for (let i = 0; i < 50 && slow.open > 0; i++) await Bun.sleep(20);
+      expect(slow.open).toBe(0);
+      expect(r).toBeInstanceOf(BrowserToolError);
+      expect(String((r as Error).message)).not.toMatch(/ws:|tok/);
+      expect(pool.size).toBe(1);
+    } finally { pool.closeAll(); slow.stop(); fast.stop(); }
+  });
+});
+
+// Page-controlled strings were returned whole: browser_read_page's title and
+// url (document.title / location.href, any size), element labels (id and class
+// names), and browser_evaluate's fallback for pages that refuse eval or code
+// with top-level await (Runtime.evaluate returnByValue on the raw value). Each
+// crossed the CDP socket into the control plane at full size, and the title
+// went on into the tool result twice (text and structured).
+describe('page-controlled sizes', () => {
+  const BIG_TITLE = 'T'.repeat(5_000_000);
+  const BIG_URL = `https://example.com/${'u'.repeat(3_000_000)}`;
+  const BIG_ID = 'i'.repeat(1_000_000);
+  type Mode = 'page' | 'raw';
+  // A fake browser behind a CDP socket. In 'page' mode it RUNS the scripts the
+  // tools send against a stub page (document, location) whose strings are huge,
+  // as Chromium would; in 'raw' mode it answers the huge strings whatever the
+  // script asked for (a page that replaced String.prototype.slice). Every reply
+  // is measured: that is what crosses into the control plane.
+  function fakeBrowser(opts: { refuseEval?: boolean; mode?: Mode } = {}) {
+    const replies: Array<{ method: string; bytes: number }> = [];
+    const held = new Map<string, unknown>();
+    const el = {
+      tagName: 'BUTTON', id: BIG_ID, className: `${'c'.repeat(500_000)} b`, name: 'n'.repeat(500_000), innerText: 'Go', value: undefined,
+      scrollIntoView() {}, focus() {}, getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }),
+      contains: () => true,
+    };
+    const stubs = {
+      document: {
+        title: BIG_TITLE, body: { innerText: 'hello' }, documentElement: { outerHTML: '<html></html>' },
+        querySelector: () => el, elementFromPoint: () => el, get activeElement() { return el; },
+      },
+      location: { href: BIG_URL },
+    };
+    const inPage = async (src: string) => {
+      const g = globalThis as Record<string, unknown>;
+      const saved = { document: g.document, location: g.location };
+      Object.assign(g, stubs);
+      try { return await (0, eval)(src); } finally { Object.assign(g, saved); }
+    };
+    const thrown = (e: unknown) => ({ exceptionDetails: { text: 'Uncaught', exception: { description: String((e as Error)?.stack ?? e) } } });
+    const answer = async (method: string, p: any): Promise<unknown> => {
+      switch (method) {
+        case 'Target.getTargets': return { targetInfos: [{ targetId: 'T1', type: 'page', url: BIG_URL, title: BIG_TITLE }] };
+        case 'Target.getTargetInfo': return { targetInfo: { targetId: 'T1', type: 'page', url: BIG_URL, title: BIG_TITLE } };
+        case 'Target.attachToTarget': return { sessionId: 'S1' };
+        case 'Runtime.evaluate': {
+          const x = String(p.expression);
+          if (opts.refuseEval && x.includes('(0, eval)(')) {
+            return thrown('EvalError: Refused to evaluate a string as JavaScript because \'unsafe-eval\' is not an allowed source of script');
+          }
+          if (opts.mode === 'raw' && x.includes('location.href')) return { result: { type: 'object', value: { url: BIG_URL, title: BIG_TITLE, total: 5, slice: 'hello' } } };
+          let v: unknown;
+          try { v = await inPage(x); } catch (e) { return thrown(e); }
+          if (!p.returnByValue && v !== null && (typeof v === 'object' || typeof v === 'function')) {
+            const objectId = `obj${held.size + 1}`;
+            held.set(objectId, v);
+            return { result: { type: typeof v, objectId } };
+          }
+          return { result: v === undefined ? { type: 'undefined' } : { type: v === null ? 'object' : typeof v, value: v } };
+        }
+        case 'Runtime.callFunctionOn': {
+          try { return { result: { value: await (0, eval)(`(${p.functionDeclaration})`).call(held.get(p.objectId)) } }; } catch (e) { return thrown(e); }
+        }
+        default: return {};
+      }
+    };
+    const s = Bun.serve({
+      port: 0, hostname: '127.0.0.1',
+      fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response('no', { status: 400 }); },
+      websocket: {
+        maxPayloadLength: 64 * 1024 * 1024,
+        async message(ws, m) {
+          const { id, method, params } = JSON.parse(String(m));
+          const out = JSON.stringify({ id, result: await answer(method, params) });
+          replies.push({ method, bytes: out.length });
+          ws.send(out);
+        },
+      },
+    });
+    return {
+      url: `ws://127.0.0.1:${s.port}/devtools/browser?t=SECRET-cdp-token-123`,
+      replies,
+      /** The largest reply to `method` since the last reset. */
+      largest: (method: string) => Math.max(0, ...replies.filter((r) => r.method === method).map((r) => r.bytes)),
+      reset: () => { replies.length = 0; },
+      stop: () => s.stop(true),
+    };
+  }
+  async function tools(fake: ReturnType<typeof fakeBrowser>) {
+    const pool = new BrowserPool({ connectTimeoutMs: 2_000 });
+    const platinum = new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: routeMock([]).fetch, retries: 0 });
+    pool.remember(platinum, 'brw_1', fake.url, new Date(Date.now() + 600_000).toISOString());
+    const c = await connectServer(platinum, { permissions: ALL_PERMISSIONS, browserPool: pool });
+    return {
+      call: async (name: string, args: Record<string, unknown>) => {
+        const r = await callTool(c.client, name, { browser_id: 'brw_1', ...args });
+        expect(JSON.stringify(r)).not.toContain('SECRET-cdp-token');
+        return r as typeof r & { structuredContent: any };
+      },
+      close: async () => { await c.close(); pool.closeAll(); fake.stop(); },
+    };
+  }
+
+  it('browser_read_page cuts the title and url inside the page, and again in the result', async () => {
+    const fake = fakeBrowser();
+    const t = await tools(fake);
+    try {
+      const r = await t.call('browser_read_page', {});
+      expect(r.isError).toBeFalsy();
+      expect(fake.largest('Runtime.evaluate')).toBeLessThan(64_000);      // the CDP reply itself is small
+      expect(r.structuredContent.title.length).toBeLessThanOrEqual(4_096);
+      expect(r.structuredContent.url.length).toBeLessThanOrEqual(8_192);
+      expect(r.structuredContent.title.endsWith('…')).toBe(true);
+      expect(r.structuredContent.content).toBe('hello');
+      expect(r.text.length).toBeLessThan(16_000);
+    } finally { await t.close(); }
+  });
+
+  it('a page that defeats the in-page cut still gets a capped result; browser-side titles and urls are capped too', async () => {
+    const fake = fakeBrowser({ mode: 'raw' });
+    const t = await tools(fake);
+    try {
+      const r = await t.call('browser_read_page', {});
+      expect(r.structuredContent.title.length).toBeLessThanOrEqual(4_096);
+      expect(r.structuredContent.url.length).toBeLessThanOrEqual(8_192);
+      expect(JSON.stringify(r).length).toBeLessThan(64_000);
+      // Target.getTargetInfo / getTargets (browser_wait_for, browser_tab_switch, browser_tab_list, …).
+      const w = await t.call('browser_wait_for', { url_contains: 'example.com', timeout_ms: 100 });
+      expect(JSON.stringify(w).length).toBeLessThan(64_000);
+      const l = await t.call('browser_tab_list', {});
+      expect(JSON.stringify(l).length).toBeLessThan(64_000);
+    } finally { await t.close(); }
+  });
+
+  it('element labels (id, class names) are cut inside the page', async () => {
+    const fake = fakeBrowser();
+    const t = await tools(fake);
+    try {
+      const r = await t.call('browser_click', { selector: '#go', timeout_ms: 200 });
+      expect(r.isError).toBeFalsy();
+      expect(fake.largest('Runtime.evaluate')).toBeLessThan(64_000);
+      expect(r.structuredContent.element.length).toBeLessThanOrEqual(300);
+      const ty = await t.call('browser_type', { selector: '#go', text: 'a', timeout_ms: 200 });
+      expect(fake.largest('Runtime.evaluate')).toBeLessThan(64_000);
+      expect(ty.structuredContent.focused.length).toBeLessThanOrEqual(200);
+    } finally { await t.close(); }
+  });
+
+  it('browser_evaluate on a page that refuses eval: the value is cut inside the page, as on any other page', async () => {
+    const fake = fakeBrowser({ refuseEval: true });
+    const t = await tools(fake);
+    try {
+      // An expression (top-level await or a CSP page): cut in the page.
+      fake.reset();
+      const s = await t.call('browser_evaluate', { expression: '"x".repeat(5000000)' });
+      expect(s.isError).toBeFalsy();
+      expect(fake.largest('Runtime.evaluate')).toBeLessThan(64_000);
+      expect(s.structuredContent).toMatchObject({ type: 'string', total_chars: 5_000_002, truncated: true });
+      expect(s.structuredContent.result.length).toBeLessThanOrEqual(20_000);
+      // Statements ending in an object: it stays in the page and is cut there.
+      fake.reset();
+      const o = await t.call('browser_evaluate', { expression: 'const rows = Array.from({ length: 300000 }, (_, i) => "row" + i); rows' });
+      expect(o.isError).toBeFalsy();
+      expect(Math.max(fake.largest('Runtime.evaluate'), fake.largest('Runtime.callFunctionOn'))).toBeLessThan(64_000);
+      expect(o.structuredContent.type).toBe('array');
+      expect(o.structuredContent.truncated).toBe(true);
+      expect(o.structuredContent.result.length).toBeLessThanOrEqual(20_000);
+      // Statements ending in a string: CDP hands a primitive over whole (no
+      // way to keep it in the page); the result is still cut.
+      const p = await t.call('browser_evaluate', { expression: 'const big = "y".repeat(5000000); big' });
+      expect(p.isError).toBeFalsy();
+      expect(p.structuredContent.result.length).toBeLessThanOrEqual(20_000);
+      expect(p.structuredContent.total_chars).toBe(5_000_002);
+      // A plain throw is reported once, not re-run.
+      const th = await t.call('browser_evaluate', { expression: 'globalThis.__runs = (globalThis.__runs || 0) + 1; throw new Error("boom")' });
+      expect(th.isError).toBe(true);
+      expect((globalThis as Record<string, unknown>).__runs).toBe(1);
+    } finally { await t.close(); delete (globalThis as Record<string, unknown>).__runs; }
   });
 });

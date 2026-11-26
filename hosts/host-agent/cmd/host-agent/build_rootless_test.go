@@ -138,11 +138,15 @@ func TestPodmanBuildArgvOnRunsTheLauncherInTheGuardCgroup(t *testing.T) {
 			if _, err := os.Stat(leaf); err != nil {
 				t.Fatalf("done removed a leaf that still holds something: %v", err)
 			}
+		} else {
+			done()
 		}
 	}
 
 	withBuildSlice(t, false)
-	if got, _, _ := podmanBuildArgv("tpl_test", testCacheScope, t.TempDir(), cf); !reflect.DeepEqual(got, []string{"bash", launcher, "--cache-scope", testCacheScope, "build", "--network=host", "-f", cf}) {
+	got, done, _ := podmanBuildArgv("tpl_test", testCacheScope, t.TempDir(), cf)
+	done()
+	if !reflect.DeepEqual(got, []string{"bash", launcher, "--cache-scope", testCacheScope, "build", "--network=host", "-f", cf}) {
 		t.Fatalf("slice off: argv %q, want no --cgroup", got)
 	}
 	if got := builderRootlessArgs(); !reflect.DeepEqual(got, []string{"--rootless"}) {
@@ -161,7 +165,8 @@ func TestPodmanBuildArgvOnWithoutLauncherRefuses(t *testing.T) {
 		t.Skip("this machine has an installed launcher")
 	}
 	chowned := recordChowns(t)
-	got, _, err := podmanBuildArgv("tpl_test", testCacheScope, t.TempDir(), plainContainerfile(t))
+	got, done, err := podmanBuildArgv("tpl_test", testCacheScope, t.TempDir(), plainContainerfile(t))
+	done()
 	if err == nil || got != nil {
 		t.Fatalf("no launcher: got %q, %v; want an error and no argv", got, err)
 	}
@@ -194,7 +199,9 @@ func TestChownForRootlessBuildNeverFollowsLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	chowned := recordChowns(t)
-	if _, _, err := podmanBuildArgv("tpl_test", testCacheScope, work, filepath.Join(work, "ctx/Dockerfile")); err != nil {
+	_, done, err := podmanBuildArgv("tpl_test", testCacheScope, work, filepath.Join(work, "ctx/Dockerfile"))
+	done()
+	if err != nil {
 		t.Fatal(err)
 	}
 	var rel []string

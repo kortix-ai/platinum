@@ -27,6 +27,10 @@ export const validUploadId = (id: string) => UPLOAD_ID_RE.test(id);
 const createdAt = (id: string) => parseInt(id.slice(0, 9), 36);
 
 export class StagingUnavailable extends Error {}
+/** A part's bytes ran past the most a part may hold. */
+export class PartTooLarge extends Error {
+  constructor(max: number) { super(`a part is at most ${max} bytes`); this.name = 'PartTooLarge'; }
+}
 
 function store() {
   const cfg = s3Cfg();
@@ -98,17 +102,19 @@ export async function uploadMeta(org: string, vol: string, id: string): Promise<
 /**
  * Store part `n` from `body`, hashing as it passes: the part's MD5 (its ETag)
  * and each 1 MiB block's SHA-256. The body must end where its signature says
- * (verifiedBody errors it otherwise), and a part that fails is not recorded.
+ * (verifiedBody errors it otherwise), and at most `maxBytes` (PartTooLarge
+ * past it); a part that fails is not recorded.
  */
-export async function putPart(org: string, vol: string, id: string, n: number, body: ReadableStream<Uint8Array>): Promise<PartInfo> {
+export async function putPart(org: string, vol: string, id: string, n: number, body: ReadableStream<Uint8Array>, maxBytes: number): Promise<PartInfo> {
   const { s3, root } = store();
   const md5 = createHash('md5');
   const blocks: string[] = [];
-  let block = createHash('sha256'), inBlock = 0, size = 0;
+  let block = createHash('sha256'), inBlock = 0, size = 0, over = false;
   const hashed = body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, ctl) {
-      md5.update(chunk);
       size += chunk.byteLength;
+      if (size > maxBytes) { over = true; throw new PartTooLarge(maxBytes); }
+      md5.update(chunk);
       for (let o = 0; o < chunk.byteLength;) {
         const take = Math.min(BLOCK - inBlock, chunk.byteLength - o);
         block.update(chunk.subarray(o, o + take));
@@ -124,7 +130,7 @@ export async function putPart(org: string, vol: string, id: string, n: number, b
   // A store that fails the write (a 5xx, a dropped connection) is the client's
   // to retry: the part is not recorded, and S3 clients resend a part on a 503.
   const failed = (e: any) => new StagingUnavailable(`the part could not be staged (${String(e?.code ?? e?.message ?? e).slice(0, 120)}); retry it`);
-  await s3.write(`${dir}${partName(n)}.bin`, new Response(hashed)).catch((e: unknown) => { throw failed(e); });
+  await s3.write(`${dir}${partName(n)}.bin`, new Response(hashed)).catch((e: unknown) => { throw over ? new PartTooLarge(maxBytes) : failed(e); });
   const info: PartInfo = { n, size, etag: md5.digest('hex'), blocks, at: Date.now() };
   await s3.write(`${dir}${partName(n)}.json`, JSON.stringify(info)).catch((e: unknown) => { throw failed(e); });
   return info;
@@ -159,20 +165,27 @@ export async function dropUpload(org: string, vol: string, id: string): Promise<
   await deleteAll(s3, keys.filter((k) => k.endsWith('/meta.json')));
 }
 
-/** Delete every upload older than UPLOAD_TTL_MS, in every org. Returns how many. */
+/**
+ * Delete every upload older than UPLOAD_TTL_MS, in every org. Returns how
+ * many. Walked org, volume, upload (folder listings): only an expired
+ * upload's own keys are listed, so no number of parts staged anywhere keeps
+ * the sweep from reaching one (a listing of every key stopped at its
+ * 1000-page bound, a million keys in).
+ */
 export async function sweepExpiredUploads(now = Date.now()): Promise<number> {
   if (!s3Cfg()) return 0;
   const { s3, root } = store();
-  const { keys } = await listAll(s3, root);
-  const stale = new Map<string, string[]>();
-  for (const k of keys) {
-    const parts = k.slice(root.length).split('/');   // org / vol / id / ...
-    const id = parts[2];
-    if (parts.length < 4 || !id || !validUploadId(id) || now - createdAt(id) <= UPLOAD_TTL_MS) continue;
-    const dir = `${root}${parts[0]}/${parts[1]}/${id}/`;
-    if (!stale.has(dir)) stale.set(dir, []);
-    stale.get(dir)!.push(k);
+  const name = (prefix: string) => prefix.slice(0, -1).split('/').pop()!;
+  let n = 0;
+  for (const org of (await listAll(s3, root, '/')).prefixes) {
+    for (const vol of (await listAll(s3, org, '/')).prefixes) {
+      for (const up of (await listAll(s3, vol, '/')).prefixes) {
+        const id = name(up);
+        if (!validUploadId(id) || now - createdAt(id) <= UPLOAD_TTL_MS) continue;
+        await dropUpload(name(org), name(vol), id);
+        n++;
+      }
+    }
   }
-  for (const ks of stale.values()) await deleteAll(s3, ks);
-  return stale.size;
+  return n;
 }

@@ -595,37 +595,41 @@ func (p *Policy) ViaUpstream(host string) bool {
 	return true
 }
 
+// exactRule returns the rule declared for exactly host.
+func (p *Policy) exactRule(host string) (Rule, bool) {
+	h := NormalizeHost(host)
+	for _, r := range p.Rules {
+		if !strings.HasPrefix(r.Host, "*.") && r.Host == h {
+			return r, true
+		}
+	}
+	return Rule{}, false
+}
+
 // ExactRuleFor returns the headers on a rule declared for exactly host, or nil.
 // Secret arming uses this stricter lookup so a wildcard transform can never be
 // mistaken for an exact credential-destination grant.
 func (p *Policy) ExactRuleFor(host string) map[string]string {
-	h := NormalizeHost(host)
-	for _, r := range p.Rules {
-		if !strings.HasPrefix(r.Host, "*.") && r.Host == h {
-			return r.Headers
-		}
-	}
-	return nil
+	r, _ := p.exactRule(host)
+	return r.Headers
 }
 
 // ExactSubstituteFor returns the placeholder-substitution header names granted
 // for exactly host, or nil. Only exact rules can carry them (Parse refuses a
 // wildcard), so there is no wildcard fallback to mirror RuleFor's.
 func (p *Policy) ExactSubstituteFor(host string) []string {
-	h := NormalizeHost(host)
-	for _, r := range p.Rules {
-		if !strings.HasPrefix(r.Host, "*.") && r.Host == h {
-			return r.Substitute
-		}
-	}
-	return nil
+	r, _ := p.exactRule(host)
+	return r.Substitute
 }
 
-// RuleFor returns the headers to inject for host, or nil. Exact rules win over
-// wildcard rules regardless of declaration order.
+// RuleFor returns the headers to inject for host, or nil. An exact rule wins
+// over wildcard rules regardless of declaration order, and whenever there is
+// one: also when it sets no header (a substitute-only grant), so a wildcard's
+// static header is never written over the header a guest put its placeholder
+// in for that host.
 func (p *Policy) RuleFor(host string) map[string]string {
-	if exact := p.ExactRuleFor(host); len(exact) > 0 {
-		return exact
+	if r, ok := p.exactRule(host); ok {
+		return r.Headers
 	}
 	h := NormalizeHost(host)
 	for _, r := range p.Rules {

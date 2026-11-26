@@ -48,7 +48,8 @@ id and type, for multipart staging and for big writes).
 SigV4: header auth, presigned URLs (up to 7 days), payload modes hex sha256,
 `UNSIGNED-PAYLOAD`, and aws-chunked (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`, which
 the aws CLI uses over HTTPS, and the signed `STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]`,
-each chunk's signature checked). Any region in the credential scope is accepted.
+each chunk's signature checked; a chunk at most 16 MiB, clients send 8 KiB to
+1 MiB). Any region in the credential scope is accepted.
 
 - **Access key id** = an org API key's public prefix (`pt_live_xxxx`).
 - **Secret** = `HMAC(credentialKey('platinum/volume-s3/v1'), prefix + "\n" + key hash)`,
@@ -68,7 +69,9 @@ each chunk's signature checked). Any region in the credential scope is accepted.
   different body never reaches the volume (`sigv4.ts checkDigests`).
 
 One S3 write is one token of the org's mutation budget (`writeLimit.ts`);
-the files-API requests it sends are exempt (`server.ts`). Part uploads are
+the files-API requests it sends are exempt (`server.ts`). DeleteObjects is one
+token per key (the call's own token covers its first): a key past the budget is
+not attempted and answers a per-key `SlowDown` in the result. Part uploads are
 exempt, as block uploads are.
 
 ## Operations
@@ -77,13 +80,13 @@ exempt, as block uploads are.
 |---|---|---|
 | ListBuckets | `GET /v1/volumes` (paged, to 10k) | non-temporary volumes; name = bucket |
 | HeadBucket, GetBucketLocation | `GET /:v/files?path=/&limit=1` | location answers empty (us-east-1) |
-| GetBucketVersioning | none | never enabled |
+| GetBucketVersioning | none | never enabled: `versionId=null` names the current object; any other `versionId` (on a request or a copy source) is `400 InvalidArgument` |
 | CreateBucket | `POST /v1/volumes {name}` | type is the create default (`createFsType`); TooManyBuckets past `max_volumes` |
-| DeleteBucket | walk, then `DELETE /:v` | BucketNotEmpty while any file or link exists; empty folders go with the volume; staged uploads dropped |
+| DeleteBucket | walk, then `DELETE /:v` | BucketNotEmpty while any file or link exists, or when 1000 folder listings do not prove it empty; empty folders go with the volume; staged uploads dropped |
 | HeadObject, GetObject | `GET /:v/files/stat`, then `GET /:v/files/content?at=` | read pinned to the stat's commit (block) or stamp (shared); Range incl. suffix; If-Match / If-None-Match / If-(Un)Modified-Since; `response-*` overrides |
 | PutObject | `PUT /:v/files/content?overwrite=true` | key ending `/` with 0 bytes = folder (`POST /:v/files/folder`); `If-None-Match: *` = create-only; `If-Match` passed through |
 | DeleteObject | `DELETE /:v/files?path=` | missing key is success; a folder key whose folder has files is success |
-| DeleteObjects | DeleteObject per key, 8 at once | up to 1000 keys, `Quiet` honoured |
+| DeleteObjects | DeleteObject per key, 8 at once | up to 1000 keys, `Quiet` honoured; one write token per key, `SlowDown` per key past the budget |
 | ListObjectsV2, ListObjects | `GET /:v/files?path=&after=&at=` per folder | see Listing |
 | CopyObject | same volume: `POST /:v/files/copy`; else stream | a shared volume (no copy, 422) and another volume are streamed read-then-write |
 | CreateMultipartUpload / UploadPart / UploadPartCopy / ListParts / AbortMultipartUpload / ListMultipartUploads | object storage staging | see Multipart |
@@ -114,6 +117,11 @@ needs whose names sort before the key are its own prefixes ending before a byte
 below `/`, each asked by one stat. `GET /:v/files` gained `after=<name>` for
 this. Only delimiter `/` is served. Folders are not keys: without a delimiter
 only files are listed; with one, every folder (empty too) is a common prefix.
+A page reads at most 1000 folder listings (`LIST_CALLS_MAX`): a tree of many
+folders with no files (each a listing that yields nothing) ends a page early,
+`IsTruncated` with fewer keys than asked (possibly none), and the continuation
+token or `NextMarker` names where the walk stopped. Every page moves past where
+it started.
 ListObjects does not return an ETag (the folder listing does not carry versions).
 
 ## Consistency
@@ -153,9 +161,14 @@ S3 does, so a multi-GiB complete survives the server's 60 s idle timeout and
 the edge's 90 s header timeout.
 
 Bounds: 100 open uploads per volume, 10,000 parts, a part at most the request
-body cap (128 MiB), 24 h life. Abort deletes the parts; an upload nobody
-completes is deleted by the hourly `s3-multipart-expiry` loop (`vol/gc.ts`).
-Staged parts are not billed to the org while they wait.
+body cap (128 MiB), a copied part (UploadPartCopy) at most 5 GiB (S3's own part
+maximum; a bigger source needs `x-amz-copy-source-range`), 24 h life. A copied
+part is one write token; a body part is none. One org may have 64 part uploads
+and 16 part copies running per control plane; past that, `SlowDown`. Abort
+deletes the parts; an upload nobody completes is deleted by the hourly
+`s3-multipart-expiry` loop (`vol/gc.ts`), which walks org, volume and upload
+folders so it lists only expired uploads' keys. Staged parts are not billed to
+the org while they wait.
 
 ## Limits
 

@@ -38,6 +38,21 @@ type lockEnt struct {
 // limit (100 kB) holds about 900 entries.
 const maxLockEnts = 512
 
+// maxLockedInodes and maxClientLockEnts bound what one client (id, epoch)
+// holds across the volume: the files it has a lock entry on, and its own
+// entries summed over them. Its renew (renewLocks, every lease interval
+// while it holds any) reads and rewrites the lock row of every such file,
+// in a transaction that shares its partition's commit group with other
+// tenants' volumes. Unbounded, a guest that flocks ten thousand files made
+// each renew run past the group's time, and every renew queued behind it
+// with it (their clients fence themselves when renews keep failing). Past
+// either bound a lock answers ENOLCK, as Linux does when its lock table is
+// full; locks on files the client already holds still change.
+const (
+	maxLockedInodes   = 1024
+	maxClientLockEnts = 4096
+)
+
 func (k *keys) lk(ino uint64) []byte                   { return cat(k.p, pack("lk", ino)) }
 func (k *keys) lkby(cid, ep string, ino uint64) []byte { return cat(k.p, pack("lkby", cid, ep, ino)) }
 func (k *keys) lkbyPrefix(cid, ep string) []byte       { return cat(k.p, pack("lkby", cid, ep)) }
@@ -102,6 +117,26 @@ func carve(ls []lockEnt, me *lockEnt) []lockEnt {
 	return out
 }
 
+// ownLocks: how many entries of ls (cid, ep) holds.
+func ownLocks(ls []lockEnt, cid, ep string) int {
+	n := 0
+	for i := range ls {
+		if ls[i].Cid == cid && ls[i].Ep == ep {
+			n++
+		}
+	}
+	return n
+}
+
+// lkbyCount: the entries a ("lkby", cid, ep, ino) row says its client holds
+// on ino (its value; a row written before it carried one counts 1).
+func lkbyCount(v []byte) int {
+	if len(v) != 8 {
+		return 1
+	}
+	return max(1, int(leInt(v)))
+}
+
 func (v *Volume) writeLocks(tx Tx, ino uint64, ls []lockEnt, me *lockEnt) {
 	if len(ls) == 0 {
 		tx.Clear(v.k.lk(ino))
@@ -109,17 +144,27 @@ func (v *Volume) writeLocks(tx Tx, ino uint64, ls []lockEnt, me *lockEnt) {
 		b, _ := json.Marshal(ls)
 		tx.Set(v.k.lk(ino), b)
 	}
-	mine := false
-	for i := range ls {
-		if ls[i].Cid == me.Cid && ls[i].Ep == me.Ep {
-			mine = true
-		}
-	}
-	if mine {
-		tx.Set(v.k.lkby(me.Cid, me.Ep, ino), nil)
+	if n := ownLocks(ls, me.Cid, me.Ep); n > 0 {
+		tx.Set(v.k.lkby(me.Cid, me.Ep, ino), leBytes(int64(n)))
 	} else {
 		tx.Clear(v.k.lkby(me.Cid, me.Ep, ino))
 	}
+}
+
+// heldElsewhere: the files other than ino (cid, ep) holds lock entries on,
+// and its entries on them, from its ("lkby") rows (a snapshot read: a
+// bound, not a fence; a lock racing another of the same client may pass
+// it by the requests in flight).
+func (v *Volume) heldElsewhere(rows []KVPair, pre []byte, ino uint64) (files, ents int) {
+	for _, kv := range rows {
+		i, _, err := decodeInt(kv.Key[len(pre):])
+		if err != nil || i == ino {
+			continue
+		}
+		files++
+		ents += lkbyCount(kv.Value)
+	}
+	return files, ents
 }
 
 func (v *Volume) lockReq(cid, ep string, r *wire2.ReqL) *lockEnt {
@@ -163,7 +208,14 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 			if (&txc{v: v, k: v.k, tx: tx, req: &r.Req}).inode(r.Ino) == nil {
 				return nil, fail(wire2.ENOENT, "ino %d", r.Ino)
 			}
-			raw := must(tx.Get(v.k.lk(r.Ino)))
+			rowF := tx.Get(v.k.lk(r.Ino))
+			pre := v.k.lkbyPrefix(cid, ep)
+			var heldF RangeFuture
+			if !r.LockTest { // read with the row: no round trip of its own
+				b, e := prefixRange(pre)
+				heldF = tx.SnapGetRange(b, e, maxLockedInodes+1)
+			}
+			raw := must(rowF)
 			ls := decLocks(raw, now)
 			for i := range ls {
 				if ls[i].conflicts(me) {
@@ -181,6 +233,13 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 			ls = append(carve(ls, me), *me)
 			if len(ls) > maxLockEnts {
 				return nil, fail(wire2.ENOLCK, "ino %d holds %d lock entries, the most one file keeps", r.Ino, maxLockEnts)
+			}
+			files, ents := v.heldElsewhere(mustRange(heldF), pre, r.Ino)
+			if files >= maxLockedInodes {
+				return nil, fail(wire2.ENOLCK, "client holds locks on %d files, the most one client keeps", files)
+			}
+			if own := ownLocks(ls, cid, ep); ents+own > maxClientLockEnts {
+				return nil, fail(wire2.ENOLCK, "client would hold %d lock entries, the most one client keeps is %d", ents+own, maxClientLockEnts)
 			}
 			v.writeLocks(tx, r.Ino, ls, me)
 			return res{out: &wire2.RespL{Expires: me.Exp}}, nil // the holder renews before then
@@ -239,31 +298,48 @@ func (v *Volume) holdsLocks(cid, ep string) bool {
 }
 
 // renewLocks extends every lock entry of (cid, ep); called from ORenew.
+// Every lock row is requested before any is used, so a store that batches
+// pending reads (Postgres: one statement) answers them in one round trip,
+// not one per locked file.
 func (v *Volume) renewLocks(tx Tx, cid, ep string, now, exp int64) int {
 	pre := v.k.lkbyPrefix(cid, ep)
 	b, e := prefixRange(pre)
-	n := 0
+	type held struct {
+		by  KVPair
+		ino uint64
+		row Future
+	}
+	var hs []held
 	for _, kv := range mustRange(tx.GetRange(b, e, 0)) {
 		ino, _, err := decodeInt(kv.Key[len(pre):])
 		if err != nil {
 			continue
 		}
-		ls := decLocks(must(tx.Get(v.k.lk(ino))), now)
-		mine := false
+		hs = append(hs, held{by: kv, ino: ino, row: tx.Get(v.k.lk(ino))})
+	}
+	n := 0
+	for _, h := range hs {
+		ls := decLocks(must(h.row), now)
+		own := 0
 		for i := range ls {
 			if ls[i].Cid == cid && ls[i].Ep == ep {
-				ls[i].Exp, mine = exp, true
-				n++
+				ls[i].Exp = exp
+				own++
 			}
 		}
-		if !mine {
-			tx.Clear(kv.Key)
+		n += own
+		switch {
+		case own == 0:
+			tx.Clear(h.by.Key)
+		case len(h.by.Value) != 8 || lkbyCount(h.by.Value) != own:
+			// some expired meanwhile, or the row predates its count
+			tx.Set(h.by.Key, leBytes(int64(own)))
 		}
 		if len(ls) == 0 {
-			tx.Clear(v.k.lk(ino))
+			tx.Clear(v.k.lk(h.ino))
 		} else {
 			bb, _ := json.Marshal(ls)
-			tx.Set(v.k.lk(ino), bb)
+			tx.Set(v.k.lk(h.ino), bb)
 		}
 	}
 	return n

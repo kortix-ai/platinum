@@ -745,6 +745,8 @@ export async function listDriveCandidates(opts: { orgs?: string[]; only?: string
            (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL AND m.state = 'mounted') AS live
       FROM volumes v
      WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND v.sync_mode = 'drive' AND v.mount_path IS DISTINCT FROM '/'
+       -- a volume cache entry stays the block volume it was saved as (volcache/service.ts)
+       AND v.kind IS DISTINCT FROM 'cache'
        AND v.fs_type = ${opts.rollback ? 'sharedfs' : 'block'}
        ${opts.rollback ? sql`AND v.head_commit_id IS NOT NULL` : sql``}
        ${orgs.length ? sql`AND v.org_id = ANY(${arr(orgs)})` : sql``}

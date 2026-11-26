@@ -378,6 +378,14 @@ try {
 
 Volume calls raise subclasses keyed on `.code`: `VolumeNotFoundError` (a `NotFoundError`), `VolumeExistsError`, `VolumeBusyError` (with `.holders` and `.mounts`), `ReadOnlyMountError` (all `ConflictError`), `QuotaExceededError` (a `ForbiddenError`, with `.limit` and `.max`), and `CommitFailedError` (a `ServerError`, always safe to retry). See [volume errors](../volumes.md#errors).
 
+## Use with agent frameworks
+
+Packages that run other frameworks' agent tools in Platinum sandboxes:
+
+| Framework | Install | Guide |
+|---|---|---|
+| Mastra | `npm install @platinum-dev/mastra @mastra/core` | [Mastra](mastra.md) |
+
 ## Use the generated types
 
 The SDK exports exact request and response shapes from the OpenAPI spec. Use them with `client.request()`:

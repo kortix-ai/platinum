@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           title="main is red"
-          open=$(gh issue list -R "$REPO" --state open --search "in:title \"$title\"" --json number,title \
+          open=$(gh issue list -R "$REPO" --state open --author "app/github-actions" --search "in:title \"$title\"" --json number,title \
                    -q "[.[] | select(.title == \"$title\")][0].number // empty")
           short=${SHA:0:9}
           if [ "$CONCLUSION" = failure ]; then

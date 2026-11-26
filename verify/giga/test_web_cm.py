@@ -327,9 +327,18 @@ class WebContactBooking(unittest.TestCase):
             self.run_check(CONTACT.replace("https://cal.com", "http://cal.com"))
 
     def test_the_form_or_email_missing_fails(self):
-        for cut in ('aria-label="Email"', 'href="mailto:hello@platinum.dev?subject=Platinum"', "Book a 20-min call"):
+        for cut in ('type="email" ', 'href="mailto:hello@platinum.dev?subject=Platinum"', "Book a 20-min call"):
             with self.subTest(cut=cut), self.assertRaises(Fail):
                 self.run_check(CONTACT.replace(cut, ""))
+
+    def test_the_site_footer_and_labelled_field_pass(self):
+        # #3725's markup, copied from next dev of 9d8916564: a visibly labelled email field, the footer's "Privacy policy".
+        page = (CONTACT.replace('<input type="email" required="" aria-label="Email"/>',
+                                '<label for="f_R_1u" class="ui-label">Work email</label><input class="ui-input" type="email" required="" '
+                                'autoComplete="email" placeholder="name@company.com" id="f_R_1u" value=""/>')
+                       .replace('<a href="/privacy">Privacy</a>', '<a href="/privacy">Privacy policy</a>'))
+        self.assertEqual(c.contact_problems(page), [])
+        self.assertTrue(c.contact_problems(page.replace('<a href="/privacy">Privacy policy</a>', '<a href="/privacy">Cookies</a>')))
 
     def test_not_200_fails_and_sso_skips(self):
         with self.assertRaises(Fail):
@@ -340,7 +349,7 @@ class WebContactBooking(unittest.TestCase):
     def test_the_page_source_carries_what_the_check_needs(self):
         root = pathlib.Path(__file__).resolve().parents[2] / "apps/web/app/contact"
         src = (root / "page.tsx").read_text() + (root / "contact-form.tsx").read_text()
-        for needle in ("Talk to us.", "Book a 20-min call", "utm_source: 'site', utm_content: 'contact'", 'aria-label="Email"',
+        for needle in ("Talk to us.", "Book a 20-min call", "utm_source: 'site', utm_content: 'contact'", 'type="email"',
                        "encodeURIComponent('Platinum')", "title: 'Contact'"):
             self.assertIn(needle, src)
 

@@ -68,7 +68,11 @@ export function referralDecision(url: URL, existingRef: string | undefined | nul
   const code = normalizeRefCode(url.searchParams.get(REF_PARAM));
   const clean = new URL(url.toString());
   clean.searchParams.delete(REF_PARAM);
-  const location = clean.pathname + (clean.searchParams.size ? `?${clean.searchParams.toString()}` : '') + clean.hash;
+  // Same-origin only: a path that starts with // or /\ (//evil.example/?r=x)
+  // would make the Location protocol-relative, an open redirect. Vercel
+  // normalizes such paths before the proxy today; this does not rely on it.
+  const path = clean.pathname.replace(/^[\/\\]+/, '/');
+  const location = path + (clean.searchParams.size ? `?${clean.searchParams.toString()}` : '') + clean.hash;
   const cookies: RefCookie[] = [];
   if (code) {
     const base = { path: '/' as const, sameSite: 'lax' as const, secure: url.protocol === 'https:', domain: refCookieDomain(url.hostname) };
@@ -100,9 +104,13 @@ export interface CaptureEnv {
  */
 export function captureReferralLanding(env: CaptureEnv): string | null {
   try {
-    const m = new RegExp(`(?:^|;\\s*)${REF_HIT_COOKIE}=([a-z0-9]{6,16})(?:;|$)`).exec(env.document.cookie);
-    if (!m) return null;
-    const code = m[1];
+    // Every pt_ref_hit the page can see. It is Domain=.platinum.dev, so a
+    // sandbox preview (*.sbx.platinum.dev, tenant code) can add its own beside
+    // ours with a narrower Path, and the first copy used to be the one kept and
+    // sent as the sign-up's `ref`. Copies that disagree are nobody's landing.
+    const values = [...env.document.cookie.matchAll(new RegExp(`(?:^|;)\\s*${REF_HIT_COOKIE}=([^;]*)`, 'g'))].map((m) => m[1].trim());
+    if (!values.length || values.some((v) => v !== values[0]) || !/^[a-z0-9]{6,16}$/.test(values[0])) return null;
+    const code = values[0];
     const now = (env.now ?? Date.now)();
     const domain = refCookieDomain(env.location.hostname);
     env.document.cookie = `${REF_HIT_COOKIE}=; Max-Age=0; Path=/${domain ? `; Domain=${domain}` : ''}`;

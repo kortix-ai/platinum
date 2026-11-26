@@ -20,7 +20,8 @@ import { HALF_LIFE_MS, ingest, type UploadMeta } from './ingest';
 import { parseGoJson, parseJUnit } from './parse';
 import { caseDetail, summary } from './queries';
 import { jobCompleted } from './service';
-import { mintUploadToken, TOKEN_GRACE_MS, verifyUploadToken } from './token';
+import { mintUploadToken, TOKEN_GRACE_MS, UPLOADS_PER_TOKEN_MAX, verifyUploadToken } from './token';
+import { REFUSED_BURST } from './upload';
 import { runOnce } from '../maintenance';
 import { collectionOff } from './settings';
 
@@ -133,6 +134,36 @@ dbTest('refused: none, garbage, another repository, collection off for the org, 
   await pg`UPDATE runner_test_tokens SET expires_at = ${Date.now() - 1} WHERE org_id = ${org}`;
   expect((await post(token, body)).status).toBe(401);
   expect((await pg`SELECT COUNT(*)::int AS n FROM runner_test_uploads WHERE org_id = ${org}`)[0]!.n).toBe(0);
+});
+
+dbTest('refused tokens are limited per address before the database; accepted uploads do not count against it', async () => {
+  const { token } = await spawnRunner();
+  const from = (ip: string) => ({ 'x-pt-peer-ip': ip });
+  const body = junit({ a: 'pass' });
+  // A host's runner VMs share its address: their own uploads never use up its budget.
+  for (let i = 0; i < REFUSED_BURST + 10; i++) {
+    expect((await post(token, junit({ [`t${i}`]: 'pass' }), '', from('198.51.100.7'))).status).toBe(200);
+  }
+  // Guessing: well-formed, unknown tokens from one address.
+  const guess = () => `ptt_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')}`;
+  for (let i = 0; i < REFUSED_BURST; i++) expect((await post(guess(), body, '', from('198.51.100.8'))).status).toBe(401);
+  const limited = await post(guess(), body, '', from('198.51.100.8'));
+  expect(limited.status).toBe(429);
+  expect(limited.headers.get('retry-after')).toBe('1');
+  // Refused before the token is even looked at; another address is unaffected.
+  expect((await post(token, junit({ late: 'pass' }), '', from('198.51.100.8'))).status).toBe(429);
+  expect((await post(token, junit({ late: 'pass' }), '', from('198.51.100.9'))).status).toBe(200);
+});
+
+dbTest('a token makes at most UPLOADS_PER_TOKEN_MAX uploads, then 429', async () => {
+  const { token } = await spawnRunner();
+  const from = { 'x-pt-peer-ip': '198.51.100.20' };
+  await pg`UPDATE runner_test_tokens SET uploads = ${UPLOADS_PER_TOKEN_MAX - 1} WHERE org_id = ${org}`;
+  expect((await post(token, junit({ last: 'pass' }), '', from)).status).toBe(200);
+  const r = await post(token, junit({ over: 'pass' }), '', from);
+  expect(r.status).toBe(429);
+  expect(await r.json()).toMatchObject({ code: 'upload_limit' });
+  expect((await pg`SELECT COUNT(*)::int AS n FROM runner_test_uploads WHERE org_id = ${org}`)[0]!.n).toBe(1);
 });
 
 dbTest('a rename the VM saw first: the same repository id is accepted under the token\'s repository; another id is refused', async () => {

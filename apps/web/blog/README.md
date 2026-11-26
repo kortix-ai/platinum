@@ -18,6 +18,7 @@ This README is the only file here that is not a post.
    tags: [snapshots, evals]                          # required, a list (may be empty: [])
    image: /blog/fork-a-sandbox-per-eval/cover.png    # optional, a file under apps/web/public
    imageAlt: What the cover image shows             # required when image is set
+   cover: fork                                       # optional, the voxel piece on the generated cover (see below)
    draft: true                                       # optional, default false
    ---
    ```
@@ -37,6 +38,14 @@ This README is the only file here that is not a post.
 
 The front matter is validated at build by `lib/blog-schema.ts`: a missing or unknown field fails the build with the
 file and the field named.
+
+## The cover
+
+Without an `image`, a post shows a generated cover: one voxel piece from the brand set and the post's topic, in the
+share-card style, dark or light with the site's theme (`/blog-cover/<slug>/<dark|light>`). The piece for each post is
+one row in `lib/blog-covers.ts`; add your post there. To pick another piece in the post itself, set `cover:` to one of
+`isolate`, `pause`, `fork`, `boot`, `scale`, `hallmark`, `coding-agents`, `code-interpreter`, `evaluations`,
+`data-analysis`, `research-agents`, `vibe-coding`. No photos and no other illustration style.
 
 ## What publishing a post does
 

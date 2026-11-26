@@ -369,7 +369,15 @@ func (volCP) WaitApplied(ctx context.Context, mountID, commit string, wait time.
 
 // MetaFlushed reports that a commit's inline metadata is in S3; the control
 // plane may drop its copy.
+// Batched with the host's other reports when the control plane takes them
+// (vol_reports.go).
 func (volCP) MetaFlushed(ctx context.Context, volumeID, commitID string) error {
+	if vold.CPTakesReports() {
+		err := volMetaReports.do(ctx, volReportMeta, map[string]any{"commitId": commitID, "volumeId": volumeID}, 0, volReportMetaLinger)
+		if !errors.Is(err, errVolReportsGone) {
+			return err
+		}
+	}
 	return volPost(ctx, volPath("commits/%s/meta-flushed", url.PathEscape(commitID)), map[string]any{"volumeId": volumeID}, nil, 15*time.Second)
 }
 
@@ -403,11 +411,44 @@ func (volCP) LookupCommit(ctx context.Context, volumeID, mountID, commitID strin
 // BlocksFlushed reports fast-acked blocks of one commit ("" for blocks
 // whose commit is not known) whose S3 copy now exists.
 func (volCP) BlocksFlushed(ctx context.Context, commitID string, shas []string) error {
+	return volPost(ctx, volPath("blocks/flushed"), flushedBody(commitID, shas), nil, 15*time.Second)
+}
+
+func flushedBody(commitID string, shas []string) map[string]any {
 	body := map[string]any{"shas": shas}
 	if commitID != "" {
 		body["commitId"] = commitID
 	}
-	return volPost(ctx, volPath("blocks/flushed"), body, nil, 15*time.Second)
+	return body
+}
+
+var _ vold.BlocksBatchCP = volCP{}
+
+// BlocksFlushedBatch reports several commits' flushed blocks in one batched
+// report (vold.BlocksBatchCP), sent with whatever else the host has queued.
+// A control plane without the batched route gets one request per commit.
+func (volCP) BlocksFlushedBatch(ctx context.Context, reports []vold.FlushedReport) ([]error, error) {
+	bodies := make([]any, len(reports))
+	shas := make([]int, len(reports))
+	for i, r := range reports {
+		bodies[i], shas[i] = flushedBody(r.CommitID, r.Shas), len(r.Shas)
+	}
+	errs, err := volReports.doMany(ctx, volReportFlushed, bodies, shas, 0)
+	if !errors.Is(err, errVolReportsGone) {
+		return errs, err
+	}
+	errs = make([]error, len(reports))
+	for i, r := range reports {
+		var he *httpStatusError
+		if errs[i] = (volCP{}).BlocksFlushed(ctx, r.CommitID, r.Shas); errs[i] != nil && !(errors.As(errs[i], &he) && (he.status == 404 || he.status == 400)) {
+			// The CP is failing: the rest are sent next tick, not now.
+			for j := i + 1; j < len(errs); j++ {
+				errs[j] = errs[i]
+			}
+			break
+		}
+	}
+	return errs, nil
 }
 
 // volMetaMaxBytes bounds one metadata object read back from the CP.

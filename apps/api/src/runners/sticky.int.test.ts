@@ -60,19 +60,23 @@ const fake: StickyVolumes = {
   },
 };
 
-async function repoRow(org: string, repo: string, opts: { sticky?: boolean; enabled?: boolean; private?: boolean } = {}) {
-  await pg`INSERT INTO runner_repos (org_id, full_name, private, enabled, sticky_disk)
-           VALUES (${org}, ${repo}, ${opts.private ?? true}, ${opts.enabled ?? true}, ${opts.sticky ?? true})
-           ON CONFLICT (org_id, full_name) DO UPDATE SET private = EXCLUDED.private, enabled = EXCLUDED.enabled, sticky_disk = EXCLUDED.sticky_disk`;
+async function repoRow(org: string, repo: string, opts: { sticky?: boolean; enabled?: boolean; private?: boolean; defaultBranch?: string | null } = {}) {
+  const def = opts.defaultBranch === undefined ? 'main' : opts.defaultBranch;
+  await pg`INSERT INTO runner_repos (org_id, full_name, private, enabled, sticky_disk, default_branch)
+           VALUES (${org}, ${repo}, ${opts.private ?? true}, ${opts.enabled ?? true}, ${opts.sticky ?? true}, ${def})
+           ON CONFLICT (org_id, full_name) DO UPDATE SET private = EXCLUDED.private, enabled = EXCLUDED.enabled, sticky_disk = EXCLUDED.sticky_disk,
+             default_branch = EXCLUDED.default_branch`;
 }
 let jobSeq = 1000;
-/** A runner VM row that ran one job of `repo`, ended (done) unless `live`. */
-async function vmWithJob(org: string, runnerName: string, repo: string, conclusion: string | null, completedAt: Date, opts: { event?: string; live?: boolean; sandboxId?: string } = {}) {
-  const job = ++jobSeq;
-  await pg`INSERT INTO runner_runs (org_id, id, repo, workflow, status, conclusion, event, created_at)
-           VALUES (${org}, ${job}, ${repo}, 'ci', 'completed', ${conclusion}, ${opts.event ?? 'push'}, now())`;
-  await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, name, label, status, conclusion, created_at, completed_at, runner_name)
-           VALUES (${org}, ${job}, ${job}, ${repo}, 'build', 'platinum-2vcpu-ubuntu-2404', 'completed', ${conclusion}, now(), ${completedAt}, ${runnerName})`;
+/** A runner VM row that ran one job of `repo` (a push to main unless told), ended (done) unless `live`. */
+async function vmWithJob(org: string, runnerName: string, repo: string, conclusion: string | null, completedAt: Date,
+  opts: { event?: string; branch?: string; runBranchOnly?: boolean; live?: boolean; sandboxId?: string } = {}) {
+  const job = ++jobSeq, branch = opts.branch ?? 'main';
+  await pg`INSERT INTO runner_runs (org_id, id, repo, workflow, status, conclusion, event, head_branch, created_at)
+           VALUES (${org}, ${job}, ${repo}, 'ci', 'completed', ${conclusion}, ${opts.event ?? 'push'}, ${branch}, now())`;
+  await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, name, label, status, conclusion, head_branch, created_at, completed_at, runner_name)
+           VALUES (${org}, ${job}, ${job}, ${repo}, 'build', 'platinum-2vcpu-ubuntu-2404', 'completed', ${conclusion},
+                   ${opts.runBranchOnly ? null : branch}, now(), ${completedAt}, ${runnerName})`;
   await pg`INSERT INTO runner_vms (sandbox_id, org_id, repo, label, runner_name, state, job_id)
            VALUES (${opts.sandboxId ?? `sbx_${runnerName}`}, ${org}, ${repo}, 'platinum-2vcpu-ubuntu-2404', ${runnerName}, ${opts.live ? 'busy' : 'done'}, ${job})`;
   return job;
@@ -174,11 +178,17 @@ dbTest('two jobs at once each fork the same version; the one that finished last 
   expect(zl.reason).toBe('a job that finished later was kept');
 });
 
-dbTest('a failed job, another repository\'s job, and a public repository\'s pull request never write the disk', async () => {
+dbTest('a failed job, another repository\'s job, a pull request, another branch\'s push never write the disk', async () => {
   const cur = (await disk(orgA)).volume_id;
+  const later = () => new Date(Date.now() + 86_400_000);
   const cases: Array<[string, () => Promise<number>, string]> = [
     ['rf', () => vmWithJob(orgA, 'rf', REPO, 'failure', new Date()), 'the job ended failure'],
     ['ro', () => vmWithJob(orgA, 'ro', 'acme/other', 'success', new Date()), 'the VM ran a job of acme/other, not acme/app'],
+    // Each finished after the current version: only the rule refuses it.
+    ['rpr', () => vmWithJob(orgA, 'rpr', REPO, 'success', later(), { event: 'pull_request', branch: 'main' }), 'a job of event pull_request may not write the disk'],
+    ['rfe', () => vmWithJob(orgA, 'rfe', REPO, 'success', later(), { branch: 'feature' }), 'a job on feature, not the default branch main'],
+    ['rfr', () => vmWithJob(orgA, 'rfr', REPO, 'success', later(), { branch: 'feature', runBranchOnly: true }), 'a job on feature, not the default branch main'],
+    ['ric', () => vmWithJob(orgA, 'ric', REPO, 'success', later(), { event: 'issue_comment' }), 'a job of event issue_comment may not write the disk'],
   ];
   for (const [runner, run, why] of cases) {
     const l = (await leaseFor(orgA, REPO, runner, fake))!;
@@ -193,9 +203,16 @@ dbTest('a failed job, another repository\'s job, and a public repository\'s pull
   const p = (await leaseFor(orgA, 'acme/public', 'rp', fake))!;
   await vmWithJob(orgA, 'rp', 'acme/public', 'success', new Date(), { event: 'pull_request' });
   await settleSticky(orgA, fake);
-  expect((await lease(p.leaseId)).reason).toBe('a pull_request job of a public repository');
+  expect((await lease(p.leaseId)).reason).toBe('a job of event pull_request may not write the disk');
   expect((await disk(orgA, 'acme/public')).volume_id).toBeNull();
   expect((await disk(orgA)).volume_id).toBe(cur);
+  // A repository whose default branch is not known: nothing is promoted.
+  await repoRow(orgA, 'acme/nodefault', { defaultBranch: null });
+  const nd = (await leaseFor(orgA, 'acme/nodefault', 'rnd', fake))!;
+  await vmWithJob(orgA, 'rnd', 'acme/nodefault', 'success', new Date());
+  await settleSticky(orgA, fake);
+  expect((await lease(nd.leaseId)).reason).toBe('the repository\'s default branch is not known');
+  expect((await disk(orgA, 'acme/nodefault')).volume_id).toBeNull();
 });
 
 dbTest('a successful job\'s copy without a fresh clean-stop marker is never promoted', async () => {
@@ -300,7 +317,7 @@ dbTest('deleting a disk discards its current version; the next job starts cold',
   expect(vols.get(l.volumeId)!.from).toBeNull();
 });
 
-dbTest('a debug shell opens on the org\'s live, running runner VM only, under the terminal\'s rules', async () => {
+dbTest('a debug shell opens on the org\'s live, running runner VM only, for an owner or admin, under the terminal\'s rules', async () => {
   const sbx = await makeSandbox(pg, { orgId: orgA, templateId: tpl }, { state: 'running' });
   await pg`INSERT INTO runner_vms (sandbox_id, org_id, repo, label, runner_name, state, hold_until)
            VALUES (${sbx}, ${orgA}, ${REPO}, 'platinum-2vcpu-ubuntu-2404', 'r-shell', 'busy', ${new Date(Date.now() + 10 * 60_000)})`;
@@ -308,8 +325,14 @@ dbTest('a debug shell opens on the org\'s live, running runner VM only, under th
   const t = await shellTarget(owner, sbx);
   expect(t).toMatchObject({ sandbox_id: sbx, runner_name: 'r-shell', repo: REPO, terminal_path: `/v1/sandboxes/${sbx}/terminal` });
   expect(typeof t.api_url).toBe('string');
-  // Any member with a shell-capable credential, as for a sandbox terminal.
-  await expect(shellTarget({ ...owner, orgRole: 'member' }, sbx)).resolves.toMatchObject({ sandbox_id: sbx });
+  // An owner or admin with a shell-capable credential; a member never (the VM's job holds its tokens and secrets).
+  await expect(shellTarget({ ...owner, orgRole: 'admin' }, sbx)).resolves.toMatchObject({ sandbox_id: sbx });
+  await expect(shellTarget({ ...owner, orgRole: 'member' }, sbx)).rejects.toMatchObject({ status: 403, code: 'forbidden' });
+  await expect(shellTarget({ ...owner, orgRole: 'member', apiKeyId: 'k', scopes: ['sandboxes:write'] }, sbx)).rejects.toMatchObject({ status: 403 });
+  await configure(true);
+  expect((await call({ orgId: orgA, orgRole: 'member' }, 'GET', `/v1/runners/vms/${sbx}/shell`)).status).toBe(403);
+  const viaRoute = await call({ orgId: orgA, orgRole: 'owner' }, 'GET', `/v1/runners/vms/${sbx}/shell`);
+  expect([viaRoute.status, viaRoute.body.sandbox_id]).toEqual([200, sbx]);
   // A read-only key, another org, a host credential: refused.
   await expect(shellTarget({ ...owner, apiKeyId: 'k', scopes: ['sandboxes:read'] }, sbx)).rejects.toMatchObject({ status: 403 });
   await expect(shellTarget({ ...owner, orgId: orgB }, sbx)).rejects.toMatchObject({ status: 404 });

@@ -80,6 +80,7 @@ export function startProxy(upstream: string) {
   const tokens = new Map<string, number>();   // token → expiry (ms)
   const sockets = new Set<any>();
   let connects = 0;
+  let largest = 0;   // the largest message Chromium sent through the proxy
   let onConnect: (() => void) | undefined;
   const server = Bun.serve({
     hostname: '127.0.0.1', port: 0,
@@ -93,13 +94,16 @@ export function startProxy(upstream: string) {
       return new Response('upgrade failed', { status: 400 });
     },
     websocket: {
-      maxPayloadLength: 16 * 1024 * 1024,   // the real preview proxy's ceiling
+      maxPayloadLength: 8 * 1024 * 1024,    // the real preview proxy's ceiling (apps/edge/src/guestWebSocket.ts)
       open(ws: any) {
         sockets.add(ws);
         const up = new WebSocket(upstream);
         ws.data.up = up;
         up.onopen = () => { for (const m of ws.data.queue) up.send(m); ws.data.queue = []; };
-        up.onmessage = (m) => { try { ws.send(m.data as string); } catch { /* client gone */ } };
+        up.onmessage = (m) => {
+          largest = Math.max(largest, typeof m.data === 'string' ? m.data.length : (m.data as ArrayBuffer).byteLength);
+          try { ws.send(m.data as string); } catch { /* client gone */ }
+        };
         up.onclose = () => { try { ws.close(); } catch { /* already */ } };
       },
       message(ws: any, msg: any) {
@@ -120,6 +124,9 @@ export function startProxy(upstream: string) {
     /** Drop every open client socket (a network cut / pause). */
     killAll() { for (const ws of sockets) { try { ws.close(1006); } catch { try { ws.terminate?.(); } catch { /* */ } } } },
     get connects() { return connects; },
+    /** The largest message Chromium sent since the last resetLargest(). */
+    get largest() { return largest; },
+    resetLargest() { largest = 0; },
     set onConnect(fn: (() => void) | undefined) { onConnect = fn; },
     get openSockets() { return sockets.size; },
     stop() { server.stop(true); },
@@ -161,6 +168,8 @@ export function startSite() {
           const c=document.getElementById('c').getContext('2d');const img=c.createImageData(1280,12000);
           for(let i=0;i<img.data.length;i++)img.data[i]=(Math.random()*256)|0;c.putImageData(img,0,0);</script>`);
         case '/csp': return html('Strict', '<p>strict page</p>', { 'content-security-policy': "script-src 'none'" });
+        case '/huge': return html('Huge', `<p>huge</p><button id="${'i'.repeat(300_000)}" class="${'c'.repeat(300_000)}">Go</button><script>
+          document.title = 't'.repeat(5000000); history.replaceState(null, '', '/huge?' + 'q'.repeat(20000));</script>`);
         case '/slow-body': {
           const stream = new ReadableStream({
             async start(ctl) {

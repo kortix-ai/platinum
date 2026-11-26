@@ -22,6 +22,7 @@ import { SITE_ORIGIN } from '../lib/site';
 import { contrast, parseLandingTokens } from '../lib/brand-kit';
 import remarkBlog from '../lib/remark-blog';
 import { siteTabs } from '../app/_landing/right-pane';
+import { footerColumns, headerLinks } from '../lib/site-nav';
 
 const WEB = resolve(import.meta.dirname, '..');
 const FIXTURES = join(WEB, 'test', 'fixtures', 'blog');
@@ -258,10 +259,20 @@ test('the site navigation links the blog only once a post is published', () => {
   assert.equal(withBlog.at(-2)?.href, '/docs', 'after Docs');
   assert.equal(siteTabs(true), siteTabs(true), 'one array, so the tab bar effect does not re-run per render');
   assert.match(src('app/page.tsx'), /<RightPane blog=\{hasPosts\}>/);
+  // Every other Site page wears the shared header and footer (app/_site/site-chrome.tsx), whose links come from
+  // lib/site-nav.ts: Blog is in the header and the footer only with a published post.
+  const ids = (links: { id: string }[]) => links.map((l) => l.id);
+  assert.ok(!ids(headerLinks(false)).includes('blog'));
+  assert.deepEqual(ids(headerLinks(true)), ['pricing', 'docs', 'blog', 'changelog', 'contact']);
+  const resources = (blog: boolean) => ids(footerColumns(blog).find((c) => c.id === 'resources')!.links);
+  assert.ok(!resources(false).includes('blog'));
+  assert.ok(resources(true).includes('blog'));
+  const chrome = src('app/_site/site-chrome.tsx');
+  assert.match(chrome, /headerLinks\(hasPosts\)/);
+  assert.match(chrome, /footerColumns\(hasPosts\)/);
   for (const f of ['app/_legal/legal-shell.tsx', 'app/contact/page.tsx', 'app/design-system/page.tsx']) {
-    const links = src(f).split('\n').filter((l) => l.includes('href="/blog"'));
-    assert.equal(links.length, 1, `${f}: one Blog link`);
-    assert.match(links[0], /\{hasPosts \? <a href="\/blog"/, `${f}: the Blog link is gated on hasPosts`);
+    assert.doesNotMatch(src(f), /href="\/blog"/, `${f}: no Blog link of its own`);
+    assert.match(src(f), /<SiteShell\b/, `${f}: the shared header`);
   }
 });
 

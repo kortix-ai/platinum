@@ -110,6 +110,14 @@ dbTest('an API key\'s S3 credential drives its org\'s shared volume: write, read
   expect(copy.status, await copy.clone().text()).toBe(200);
   expect(await (await call(s3, 'GET', `/${b}/copy.txt`)).text()).toBe('hello world');
 
+  // Never versioned: versionId=null is the current object; any other id is refused, not answered with the current bytes.
+  expect(await (await call(s3, 'GET', `/${b}/docs/a.txt?versionId=null`)).text()).toBe('hello world');
+  for (const [m, h] of [['GET', {}], ['DELETE', {}], ['PUT', { 'x-amz-copy-source': `/${b}/docs/a.txt?versionId=old` }]] as const) {
+    const r = await call(s3, m, `/${b}/${m === 'PUT' ? 'copy2.txt' : `docs/a.txt?versionId=old`}`, { headers: h });
+    expect([r.status, await code(r)]).toEqual([400, 'InvalidArgument']);
+  }
+  expect((await call(s3, 'HEAD', `/${b}/docs/a.txt?versionId=old`)).status).toBe(400);
+
   expect(await code(await call(s3, 'DELETE', `/${b}`))).toBe('BucketNotEmpty');
   const del = `<Delete>${['docs/a.txt', 'docs/a-2/x', 'docs/a/b', 'docs/z', 'copy.txt', 'never-was'].map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>`;
   const dr = await call(s3, 'POST', `/${b}?delete`, { body: del });
@@ -147,6 +155,29 @@ dbTest('a credential reaches only its own org, dies with its key, and binds the 
   const url = (await a.s3.sign(`http://api.platinum.test/v1/s3/${b}/secret.txt?X-Amz-Expires=60`, { method: 'GET', aws: { signQuery: true } })).url;
   expect(await (await app.fetch(new Request(url))).text()).toBe('org a only');
 
+  // An object is never a page on the API origin: a .html key, signed or
+  // presigned, with or without response-content-type=text/html and
+  // response-content-disposition=inline, is an attachment under a CSP sandbox.
+  // Before the guard it was text/html with no CSP, running the tenant's script
+  // with the visitor's session.
+  const page = '<script>document.title="pt"</script>';
+  expect((await call(a.s3, 'PUT', `/${b}/x.html`, { body: page })).status).toBe(200);
+  const presigned = async (q: string) => (await a.s3.sign(`http://api.platinum.test/v1/s3/${b}/x.html?X-Amz-Expires=60${q}`, { method: 'GET', aws: { signQuery: true } })).url;
+  for (const r of [
+    await call(a.s3, 'GET', `/${b}/x.html`),
+    await app.fetch(new Request(await presigned(''))),
+    await app.fetch(new Request(await presigned('&response-content-type=text%2Fhtml&response-content-disposition=inline'))),
+  ]) {
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe(page);
+    expect(r.headers.get('content-disposition')).toBe('attachment');
+    expect(r.headers.get('content-security-policy')).toContain('sandbox');
+  }
+  const passive = await call(a.s3, 'GET', `/${b}/secret.txt`);
+  expect([passive.headers.get('content-disposition'), passive.headers.get('content-security-policy')]).toEqual([null, "default-src 'none'; sandbox"]);
+  // Errors too: nothing the S3 front answers is a page.
+  expect((await call(a.s3, 'GET', `/${b}/missing.html`)).headers.get('content-security-policy')).toContain('sandbox');
+
   // Revoked: the credential stops with the key (the revoke route evicts the
   // cached row; this process holds it, so the test does what the route does).
   await pg`UPDATE api_keys SET revoked_at = now() WHERE id = ${a.keyId}`;
@@ -154,4 +185,231 @@ dbTest('a credential reaches only its own org, dies with its key, and binds the 
   __clearAuthCacheForTests();
   expect(await code(await call(a.s3, 'GET', `/${b}/secret.txt`))).toBe('SignatureDoesNotMatch');
   expect(await volumeS3Credential(a.keyId)).toBeNull();
+}, 60_000);
+
+/** Run `fn` with the org mutation budget at `rate`/s, burst `burst` (writeLimit.ts reads both per call). */
+async function withMutationBudget<T>(rate: number, burst: number, fn: () => Promise<T>): Promise<T> {
+  const was = { rate: process.env.PT_ORG_MUT_RATE, burst: process.env.PT_ORG_MUT_BURST };
+  process.env.PT_ORG_MUT_RATE = String(rate);
+  process.env.PT_ORG_MUT_BURST = String(burst);
+  try { return await fn(); } finally {
+    for (const [k, v] of [['PT_ORG_MUT_RATE', was.rate], ['PT_ORG_MUT_BURST', was.burst]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+}
+
+dbTest('DeleteObjects draws one org write per 10 keys: past the burst a block waits for its token, and every key is deleted', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3del-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const keys = Array.from({ length: 30 }, (_, i) => `k/${String(i).padStart(2, '0')}`);
+  for (const k of keys) expect((await call(s3, 'PUT', `/${b}/${k}`, { body: k })).status).toBe(200);
+  // Before: one token for the request, then 30 internal deletes the org
+  // budget never saw (1000 keys a call, so ~20k commits/s at 20 calls/s).
+  // Now: the call's token covers keys 0-9; keys 10-19 and 20-29 each wait for
+  // one more at 1/s, so at least ~1.5 s, and every key is still deleted.
+  const t0 = Date.now();
+  const x = await withMutationBudget(1, 1, async () => {
+    const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
+    expect(r.status).toBe(200);
+    return r.text();
+  });
+  const took = Date.now() - t0;
+  const deleted = [...x.matchAll(/<Deleted><Key>([^<]*)<\/Key><\/Deleted>/g)].map((m) => m[1]!);
+  expect(deleted.length, x).toBe(30);
+  expect(took).toBeGreaterThanOrEqual(1500);
+  expect((await (await call(s3, 'GET', `/${b}?list-type=2&prefix=k/`)).text())).not.toContain('<Key>k/');
+}, 60_000);
+
+dbTest('DeleteObjects: keys whose block still waits for the budget at the deadline answer SlowDown and are not deleted', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3delcap-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const keys = Array.from({ length: 30 }, (_, i) => `k/${String(i).padStart(2, '0')}`);
+  for (const k of keys) expect((await call(s3, 'PUT', `/${b}/${k}`, { body: k })).status).toBe(200);
+  const { __setDeletePaceDeadlineForTests } = await import('./volumeS3');
+  __setDeletePaceDeadlineForTests(600);
+  try {
+    const x = await withMutationBudget(1, 1, async () => {
+      const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
+      expect(r.status).toBe(200);
+      return r.text();
+    });
+    const deleted = [...x.matchAll(/<Deleted><Key>([^<]*)<\/Key><\/Deleted>/g)].map((m) => m[1]!);
+    const slow = [...x.matchAll(/<Error><Key>([^<]*)<\/Key><Code>SlowDown<\/Code>/g)].map((m) => m[1]!);
+    // The first block rides the call's own token; the next needs one more at 1/s, past a 600 ms deadline.
+    expect([deleted.length, slow.length], x).toEqual([10, 20]);
+    const left = [...(await (await call(s3, 'GET', `/${b}?list-type=2&prefix=k/`)).text()).matchAll(/<Key>([^<]*)<\/Key>/g)].map((m) => m[1]!);
+    expect(left).toEqual(slow.sort());
+  } finally {
+    __setDeletePaceDeadlineForTests(300_000);
+  }
+}, 60_000);
+
+dbTest('a CopyObject from another volume holds one of the org\'s server-side copy slots: copies, gives it back, and is SlowDown when all are taken', async () => {
+  if (!hasGo) return;
+  const { org, s3 } = await orgWithKey();
+  const a = `s3cpa-${process.pid}`, b = `s3cpb-${process.pid}`;
+  for (const v of [a, b]) expect((await call(s3, 'PUT', `/${v}`)).status).toBe(200);
+  expect((await call(s3, 'PUT', `/${a}/src.txt`, { body: 'cross volume bytes' })).status).toBe(200);
+  const copy = () => call(s3, 'PUT', `/${b}/dst.txt`, { headers: { 'x-amz-copy-source': `/${a}/src.txt` } });
+  const ok = await copy();
+  expect(ok.status, await ok.clone().text()).toBe(200);
+  expect(await (await call(s3, 'GET', `/${b}/dst.txt`)).text()).toBe('cross volume bytes');
+  // Before: a cross-volume copy took no slot, so any number ran server-side at once.
+  const { takePartSlot } = await import('./volumeS3');
+  const held: Array<() => void> = [];
+  try {
+    for (let i = 0; i < 16; i++) held.push(takePartSlot(org, 'copy'));
+    const refused = await copy();
+    expect([refused.status, await code(refused)]).toEqual([503, 'SlowDown']);
+  } finally { for (const r of held) r(); }
+  // The successful copy gave its slot back: with the 16 released, one more runs.
+  expect((await copy()).status).toBe(200);
+}, 60_000);
+
+dbTest('UploadPartCopy draws an org write (a server-side copy); a body part stays exempt', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3upc-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  expect((await call(s3, 'PUT', `/${b}/src.bin`, { body: 'source bytes' })).status).toBe(200);
+  // The budget's one token goes to a PUT; the copy right after finds none.
+  // (The upload id names no upload: a charged call is refused before it is looked up.)
+  const [put, copy, part] = await withMutationBudget(1, 1, async () => [
+    await call(s3, 'PUT', `/${b}/other.bin`, { body: 'x' }),
+    await call(s3, 'PUT', `/${b}/dst.bin?partNumber=1&uploadId=nosuch`, { headers: { 'x-amz-copy-source': `/${b}/src.bin` } }),
+    await call(s3, 'PUT', `/${b}/dst.bin?partNumber=1&uploadId=nosuch`, { body: 'part bytes' }),
+  ]);
+  expect(put.status).toBe(200);
+  expect([copy.status, await code(copy)]).toEqual([503, 'SlowDown']);
+  expect([part.status, await code(part)]).toEqual([404, 'NoSuchUpload']);
+}, 60_000);
+
+dbTest('DeleteBucket reads a bounded number of folders: one it cannot prove empty is BucketNotEmpty', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3wide-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  // 1,001 empty folders: one listing of the root, then one listing each.
+  await withMutationBudget(0, 0, async () => {
+    for (let i = 0; i < 1001; i++) expect((await call(s3, 'PUT', `/${b}/d${String(i).padStart(4, '0')}/`, { body: '' })).status).toBe(200);
+  });
+  // Before: the emptiness walk listed every folder (no bound however many) and deleted the volume.
+  const r = await call(s3, 'DELETE', `/${b}`);
+  expect([r.status, await code(r)]).toEqual([409, 'BucketNotEmpty']);
+  // A listing of it pages at the same bound, every page empty, and ends.
+  let token: string | undefined;
+  let pages = 0;
+  for (;;) {
+    pages++;
+    const x = await (await call(s3, 'GET', `/${b}?list-type=2${token ? `&continuation-token=${encodeURIComponent(token)}` : ''}`)).text();
+    expect(x).not.toContain('<Contents>');
+    token = /<NextContinuationToken>([^<]*)</.exec(x)?.[1];
+    if (!token) { expect(x).toContain('<IsTruncated>false</IsTruncated>'); break; }
+    expect(x).toContain('<IsTruncated>true</IsTruncated>');
+    expect(pages).toBeLessThan(5);
+  }
+  expect(pages).toBe(2);
+}, 120_000);
+
+dbTest('a character reference no code point has is MalformedXML, not a 500', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3xml-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  // Before: String.fromCodePoint threw a RangeError (500 InternalError) past U+10FFFF,
+  // and a lone surrogate became a key no path spells back.
+  for (const ref of ['&#x110000;', '&#1114112;', '&#99999999999999999999;', '&#xD800;', '&#57343;']) {
+    const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete><Object><Key>k${ref}</Key></Object></Delete>` });
+    expect([r.status, await code(r)], ref).toEqual([400, 'MalformedXML']);
+  }
+  const ok = await call(s3, 'POST', `/${b}?delete`, { body: '<Delete><Object><Key>k&#x10FFFF;&#233;&amp;</Key></Object></Delete>' });
+  expect(await ok.text()).toContain('<Deleted><Key>k\u{10FFFF}é&amp;</Key></Deleted>');
+}, 60_000);
+
+dbTest('a key never writes a control character into the log', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3log-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const lines: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
+  try {
+    // Staging is a placeholder store here: opening the upload fails, and the failure is logged with the key.
+    const r = await call(s3, 'POST', `/${b}/x%0A%5Bvolume-s3%5D%20forged%0D%1B%5B2J?uploads`);
+    expect(r.status).toBe(500);
+  } finally { console.warn = warn; }
+  const logged = lines.filter((l) => l.includes('[volume-s3]'));
+  expect(logged.length).toBeGreaterThan(0);
+  // Before: the decoded key went in raw, so one request wrote a second, forged log line.
+  for (const l of logged) expect(l).not.toMatch(/[\x00-\x1f\x7f]/);
+  expect(logged.join('\n')).toContain('x\\n[volume-s3] forged\\r\\x1b[2J');
+}, 60_000);
+
+// As server.ts's ingress takes a request: the body cap (here 1 MiB, in place
+// of MAX_REQUEST_BODY_BYTES), then the request on to the S3 front.
+async function ingress(req: Request, cap: number): Promise<Response> {
+  const { cappedChunkedBody, declaredBodyRefusal } = await import('../requestBodyCap');
+  const path = new URL(req.url).pathname;
+  const over = declaredBodyRefusal(req, path, cap);
+  if (over) return over;
+  const capped = cappedChunkedBody(req, path, cap);
+  return app.fetch(capped ? new Request(req, { body: capped, duplex: 'half' } as RequestInit) : req);
+}
+
+dbTest('a single PutObject past the request cap streams through (aws-chunked, no Content-Length), and reads back whole', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3big-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const CAP = 1 << 20;
+  const size = 3 * CAP + 12345;
+  const data = randomBytes(size);
+  // STREAMING-UNSIGNED-PAYLOAD-TRAILER in 64 KiB chunks with a checksum trailer, as SDKs stream a body
+  const enc = new TextEncoder();
+  const framed: Uint8Array[] = [];
+  for (let o = 0; o < size; o += 65536) {
+    const c = data.subarray(o, o + 65536);
+    framed.push(enc.encode(`${c.byteLength.toString(16)}\r\n`), c, enc.encode('\r\n'));
+  }
+  framed.push(enc.encode('0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n'));
+  const signed = await s3.sign(`${S3}/${b}/big.bin`, {
+    method: 'PUT',
+    headers: { 'x-amz-content-sha256': 'STREAMING-UNSIGNED-PAYLOAD-TRAILER', 'content-encoding': 'aws-chunked', 'x-amz-decoded-content-length': String(size), 'x-amz-trailer': 'x-amz-checksum-crc32' },
+  });
+  const body = new ReadableStream<Uint8Array>({ start(c) { for (const f of framed) c.enqueue(f); c.close(); } });
+  // Before: 503 "the shared volume service could not be reached" (the cap failed the stream the write was fed from).
+  const put = await ingress(new Request(signed.url, { method: 'PUT', headers: signed.headers, body, duplex: 'half' } as RequestInit), CAP);
+  expect(put.status, await put.clone().text()).toBe(200);
+  const got = await call(s3, 'GET', `/${b}/big.bin`);
+  expect(Buffer.from(await got.arrayBuffer()).equals(data)).toBe(true);
+  // An UploadPart is still held to the cap.
+  const part = await ingress(withLength(await s3.sign(`${S3}/${b}/big.bin?partNumber=1&uploadId=u`, { method: 'PUT', body: data }), data), CAP);
+  expect(part.status).toBe(413);
+}, 60_000);
+
+dbTest('the CRT client\'s signed content-length: 0, dropped by a proxy on a DELETE or GET, still verifies', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3crt-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  expect((await call(s3, 'PUT', `/${b}/a.txt`, { body: 'hello' })).status).toBe(200);
+  // signed with content-length: 0, delivered without it (as a Go reverse proxy forwards an empty GET or DELETE)
+  const bare = async (method: string) => {
+    const r = await s3.sign(`${S3}/${b}/a.txt`, { method, headers: { 'content-length': '0', 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD' }, aws: { allHeaders: true } });
+    expect(r.headers.get('authorization')).toContain('content-length;');
+    const h = new Headers(r.headers);
+    h.delete('content-length');
+    return app.fetch(new Request(r.url, { method, headers: h }));
+  };
+  const get = await bare('GET');
+  expect([get.status, await get.text()]).toEqual([200, 'hello']);
+  // Before: 403 AccessDenied "the request is not signed with AWS Signature Version 4".
+  expect((await bare('DELETE')).status).toBe(204);
+  expect(await code(await call(s3, 'GET', `/${b}/a.txt`))).toBe('NoSuchKey');
 }, 60_000);

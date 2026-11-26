@@ -22,10 +22,19 @@ const DefaultAllow = "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/
 // allowCred is the -allow entry that requires a credential.
 const allowCred = "cred"
 
+// allowChunkCred is the -allow entry that requires one on the chunk HTTP
+// port too (access.go chunkAccess): added once every client sends it.
+const allowChunkCred = "chunkcred"
+
 // AllowRequiresCred: the allow list carries "cred".
-func AllowRequiresCred(s string) bool {
+func AllowRequiresCred(s string) bool { return allowHas(s, allowCred) }
+
+// AllowRequiresChunkCred: the allow list carries "chunkcred".
+func AllowRequiresChunkCred(s string) bool { return allowHas(s, allowChunkCred) }
+
+func allowHas(s, entry string) bool {
 	for _, f := range strings.Split(s, ",") {
-		if strings.TrimSpace(f) == allowCred {
+		if strings.TrimSpace(f) == entry {
 			return true
 		}
 	}
@@ -33,7 +42,7 @@ func AllowRequiresCred(s string) bool {
 }
 
 // ParseAllow parses a comma-separated CIDR (or bare IP) list. "" or "any" =
-// allow all sources ("cred" is not a source and is skipped).
+// allow all sources ("cred" and "chunkcred" are not sources and are skipped).
 func ParseAllow(s string) ([]netip.Prefix, error) {
 	s = strings.TrimSpace(s)
 	if s == "" || s == "any" {
@@ -42,7 +51,7 @@ func ParseAllow(s string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	for _, f := range strings.Split(s, ",") {
 		f = strings.TrimSpace(f)
-		if f == "" || f == allowCred || f == "any" {
+		if f == "" || f == allowCred || f == allowChunkCred || f == "any" {
 			continue
 		}
 		if !strings.Contains(f, "/") {
