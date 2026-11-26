@@ -122,6 +122,29 @@ const VOICE_FAILOVER_MS = 2_500;
 
 // Listed in order of preference: a caller with no default takes the first.
 export const INFERENCE_MODELS: readonly InferenceModel[] = [
+  // Kimi K3.1 Pro (Moonshot, API 2026-10-23, open weights 2026-11-02), first:
+  // the preferred model (owner's call, 2026-11-26), so a caller with no
+  // default, and Kortix's platform default, take it. At
+  // Moonshot's list, $2 / $0.20 / $10. Zen first: it serves kimi-k3.1-pro at
+  // exactly that (usage.cost on dev, 2026-11-26: 8,504 prompt tokens $0.017008,
+  // 7,680 of them cached $0.001536), so Zen-served Kimi is margin-neutral, like
+  // GLM on Zen. Morph second as morph-kimik31, at Morph's $2.50 / $0.29 / $14
+  // (morphllm.com/kimi-k3-1-api, 2026-11-16): a Morph failover costs margin,
+  // never availability. Thinking is always on (no `none`); Moonshot's default
+  // output cap is 131,072.
+  {
+    id: 'kimi-k3.1-pro',
+    name: 'Kimi K3.1 Pro',
+    contextLength: 1_048_576,
+    maxOutputTokens: 131_072,
+    vision: true,
+    reasoningEfforts: ['low', 'high', 'max'],
+    price: price(2, 0.2, 10),
+    chain: [
+      { upstream: 'zen', cost: price(2, 0.2, 10) },
+      { upstream: 'morph', model: 'morph-kimik31', cost: price(2.5, 0.29, 14) },
+    ],
+  },
   {
     id: 'deepseek-v4.1-flash',
     name: 'DeepSeek V4.1 Flash',
@@ -175,27 +198,6 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
         // the sell price, so availability beats margin on this step.
         maxPrice: { prompt: 0.25, completion: 0.8 },
       },
-    ],
-  },
-  // Kimi K3.1 Pro (Moonshot, API 2026-10-23, open weights 2026-11-02), at
-  // Moonshot's list, $2 / $0.20 / $10. Zen first: it serves kimi-k3.1-pro at
-  // exactly that (usage.cost on dev, 2026-11-26: 8,504 prompt tokens $0.017008,
-  // 7,680 of them cached $0.001536), so Zen-served Kimi is margin-neutral, like
-  // GLM on Zen. Morph second as morph-kimik31, at Morph's $2.50 / $0.29 / $14
-  // (morphllm.com/kimi-k3-1-api, 2026-11-16): a Morph failover costs margin,
-  // never availability. Thinking is always on (no `none`); Moonshot's default
-  // output cap is 131,072.
-  {
-    id: 'kimi-k3.1-pro',
-    name: 'Kimi K3.1 Pro',
-    contextLength: 1_048_576,
-    maxOutputTokens: 131_072,
-    vision: true,
-    reasoningEfforts: ['low', 'high', 'max'],
-    price: price(2, 0.2, 10),
-    chain: [
-      { upstream: 'zen', cost: price(2, 0.2, 10) },
-      { upstream: 'morph', model: 'morph-kimik31', cost: price(2.5, 0.29, 14) },
     ],
   },
   // ── Private: granted per org (the Kortix voice), absent for everyone else ──
