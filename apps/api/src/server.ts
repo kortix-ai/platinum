@@ -107,6 +107,7 @@ import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { chunkReportsDrained } from './vol/chunks';
+import { startChunkCatalogCopy } from './vol/chunkCatalogCopy';
 import { automationIngress, automationRoute } from './automationPolicy';
 import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry';
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
@@ -3607,6 +3608,8 @@ startResidentialRefill(() => globalLeader.isLeader());
 startPromotionExpiry(() => globalLeader.isLeader());
 // Volume GC, retention and reapers: region-local data, one CP per region.
 startVolumeLoops(() => regionLeader.isLeader());
+// The legacy chunk catalog's sample, copied into the refs table (vol/chunkCatalogCopy.ts).
+startChunkCatalogCopy(() => regionLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
 // only the bucket — and nothing else says so: the sandbox is running, its
 // health check passes, and requests are served. See cellPairingWatch.ts.

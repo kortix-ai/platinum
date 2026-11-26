@@ -169,10 +169,12 @@ export function WorkersTab({ api, ui }: { api: any; ui: any }) {
     // no "+ New worker": a worker is created by deploying a project (the empty
     // state below shows the command); nothing else sits where the button would.
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
-      h('div', { className: 'flex-1 min-w-[260px]' },
-        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search workers…' }),
+      h('div', { className: 'w-full sm:w-[360px] sm:mr-auto' },
+        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search by name, script or version' }),
       ),
-      h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
+      workers && workers.length > 0 && h('span', { className: 'text-[12.5px] text-zinc-500 tabular-nums mr-1' },
+        query.trim() ? `${visible.length} of ${plural(workers.length, 'worker')}` : plural(workers.length, 'worker')),
+      h(IconBtn, { icon: 'refresh', label: refreshing ? 'Refreshing…' : 'Refresh', onClick: load, disabled: refreshing }),
     ),
 
 
@@ -181,27 +183,27 @@ export function WorkersTab({ api, ui }: { api: any; ui: any }) {
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
             h(SortTh, { sort, onSort, k: 'name',        label: 'worker' }),
-            h(SortTh, { sort, onSort, k: 'script_name', label: 'script' }),
-            h(SortTh, { sort, onSort, k: 'version',     label: 'version' }),
+            h('th', { className: 'text-left', scope: 'col' }, 'status'),
+            h(SortTh, { sort, onSort, k: 'version',     label: 'active version' }),
             h(SortTh, { sort, onSort, k: 'cells',       label: 'cells', align: 'right' }),
           ),
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           workers === null
-            ? SkelRows([{ w: 180 }, { w: 140 }, { w: 150 }, { type: 'badge', w: 56, cls: 'text-right' }], rowMemo('wrk'))
+            ? SkelRows([{ w: 180 }, { type: 'badge' }, { w: 150 }, { w: 24, cls: 'text-right' }], rowMemo('wrk'))
             : sorted.length === 0
               ? h('tr', null, h('td', { colSpan: 4, className: 'py-10 text-center' },
                   workers.length === 0
                     ? h(EmptyState, {
                         art: EaArt.radar(),
-                        title: 'No workers yet.',
+                        title: 'No workers yet',
                         // Commands are <code>, never backticks in prose: the old hint rendered
                         // the backticks literally.
                         hint: h(React.Fragment, null,
                           'Run ', code('pt worker deploy'), ' in a wrangler project. It uploads the bundle through the API and activates it.',
                           h('br'), 'A cell created with ', code('worker: <name>'), ' boots from that worker.'),
                       })
-                    : h('span', { className: 'text-zinc-500' }, 'no matches'),
+                    : h('span', { className: 'text-zinc-500 text-[13px]' }, 'No worker matches that search.'),
                 ))
               : pg.slice.map((w: any) => {
                 const cells = Number(w.cells ?? 0);
@@ -210,17 +212,18 @@ export function WorkersTab({ api, ui }: { api: any; ui: any }) {
                   onClick: () => setOpen(w.name),
                   className: 'cursor-pointer hover:bg-zinc-900/40',
                 },
-                  h('td', { className: 'text-[13px] max-w-[300px]' },
-                    h('div', { className: 'truncate text-zinc-100 font-mono', title: w.name }, w.name)),
-                  h('td', { className: 'text-zinc-400 text-[13px] font-mono max-w-[190px]' },
-                    h('div', { className: 'truncate', title: w.script_name || '' }, w.script_name || '—')),
-                  h('td', { className: 'text-zinc-300 text-[13px] font-mono whitespace-nowrap' },
-                    w.version
-                      ? h('span', { title: 'active version' }, w.version)
-                      : h(ToneBadge, { cls: stateColour('stopped'), title: 'no version has been activated yet' }, 'never activated')),
-                  h('td', { className: 'text-right whitespace-nowrap' },
-                    h(ToneBadge, { cls: (cells > 0 ? stateColour('running') : stateColour('stopped')), title: 'cells booting from this worker (any state)' },
-                      plural(cells, 'cell'))),
+                  // The script under the name only when it differs (a worker is named after its script).
+                  h('td', { className: 'text-[13px] max-w-[340px]' },
+                    h('div', { className: 'truncate text-zinc-100', title: w.name }, w.name),
+                    !w.script_name || w.script_name !== w.name
+                      ? h('div', { className: 'truncate text-zinc-500 text-[12px]', title: w.script_name || undefined }, w.script_name ? `Script ${w.script_name}` : 'No script deployed')
+                      : null),
+                  h('td', { className: 'whitespace-nowrap' },
+                    h(ToneBadge, { cls: w.version ? stateColour('running') : stateColour('stopped') }, w.version ? 'Active' : 'Not activated')),
+                  h('td', { className: 'text-zinc-300 text-[12.5px] font-mono whitespace-nowrap' },
+                    w.version || h('span', { className: 'text-zinc-600' }, '—')),
+                  // A count, not a coloured badge: it includes stopped cells, so green would claim they run.
+                  h('td', { className: 'text-right whitespace-nowrap tabular-nums text-[13px] ' + (cells > 0 ? 'text-zinc-200' : 'text-zinc-600') }, cells),
                 );
               }),
         ),
@@ -271,6 +274,8 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
   };
 
   const ordered = useMemo(() => orderVersions(versions || []), [versions]);
+  // A worker's versions normally share its script; the column shows only when one differs.
+  const mixedScripts = ordered.some((v: any) => v.script_name && v.script_name !== (detail?.script_name || name));
   const running = (cells || []).filter((c: any) => c.state === 'running').length;
   const total = cells ? cells.length : (detail?.cells || []).length;
   // Resolved against the CURRENT rows, so a deleted cell's panel goes with its row.
@@ -281,12 +286,22 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
     h('span', { className: 'text-zinc-500 shrink-0' }, label),
     h('span', { className: 'flex items-center min-w-0 justify-end ' + (opts?.mono ? 'font-mono text-zinc-300 text-[12px]' : 'text-zinc-200') },
       h('span', { className: 'truncate' }, val ?? h('span', { className: 'text-zinc-600' }, '—'))));
-  const section = (title: string | null, body: any) => h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
-    title ? h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5' }, title) : null, body);
+  // A card per section: a head row (title, count) over a table that runs edge to edge, the Runners pages' card.
+  const section = (title: string, body: any, meta?: any, bare = false) => bare
+    ? h('section', { className: 'mt-5', 'aria-label': title }, body)
+    : h(Frame, { render: h('section'), className: 'mt-5 overflow-hidden', 'aria-label': title },
+        h('div', { className: 'flex items-center gap-2 min-h-[44px] px-[14px] border-b border-zinc-900' },
+          h('h3', { className: 'text-[13px] font-medium text-zinc-200 m-0' }, title),
+          meta != null ? h('span', { className: 'text-[12px] text-zinc-500 tabular-nums' }, meta) : null),
+        body);
   const skelLine = (w: number) => h('span', { className: 'skeleton skel-line', style: { width: w + 'px' } });
-  const table = (head: any[], body: any) => h(Frame, { className: 'overflow-x-auto' },
+  const stat = (label: string, value: any, sub?: any) => h('div', { key: label, className: 'px-4 py-3 min-w-0' },
+    h('div', { className: 'text-[12px] text-zinc-500' }, label),
+    h('div', { className: 'mt-1 text-[18px] leading-7 text-zinc-100 truncate' }, value),
+    sub ? h('div', { className: 'text-[12px] text-zinc-500 truncate' }, sub) : null);
+  const table = (head: any[], body: any) => h('div', { className: 'overflow-x-auto' },
     h('table', { className: 'w-full data-table' },
-      h('thead', { className: 'bg-zinc-950 text-zinc-500' }, h('tr', null, ...head)),
+      h('thead', { className: 'text-zinc-500' }, h('tr', null, ...head)),
       h('tbody', { className: 'divide-y divide-zinc-900' }, body)));
   const th = (label: string, right = false) => h('th', { key: label || '·', className: right ? 'text-right' : 'text-left' }, label);
   const emptyRow = (cols: number, text: any) => h('tr', null, h('td', { colSpan: cols, className: 'py-8 text-center text-zinc-500 text-[12px]' }, text));
@@ -295,37 +310,36 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
     h(InlineError, { msg: err, busy: !!busy, alert: true, className: 'mb-3' }),
     detail === null
       ? h('div', { className: 'space-y-3 py-1' }, skelLine(260), skelLine(200), skelLine(180), skelLine(220))
-      : h('div', null,
-          kv('worker', name, { mono: true }),
-          kv('script', detail?.script_name, { mono: true }),
-          kv('active version', detail?.version, { mono: true }),
-          kv('folder', detail?.prefix, { mono: true }),
-          kv('cells', h('span', { className: 'inline-flex items-center gap-1' },
-            h(ToneBadge, { cls: (running > 0 ? stateColour('running') : stateColour('stopped')) }, `${running} running`),
-            h(ToneBadge, { cls: stateColour('stopped') }, `${total} total`)))),
+      : h(Frame, { className: 'grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-zinc-900' },
+          stat('Active version', detail?.version
+            ? h('span', { className: 'font-mono text-[14px]' }, detail.version)
+            : h(ToneBadge, { cls: stateColour('stopped') }, 'Not activated'),
+            detail?.script_name && detail.script_name !== name ? `Script ${detail.script_name}` : null),
+          stat('Cells', h('span', { className: 'tabular-nums' }, `${running} running`), `${total} in all`),
+          stat('Folder', detail?.prefix ? h('span', { className: 'font-mono text-[13px]', title: detail.prefix }, detail.prefix) : h('span', { className: 'text-zinc-600' }, '—'))),
 
-    section('versions', table(
-      [th('version'), th('script'), th('size'), th('uploaded'), th('', true)],
+    section('Versions', table(
+      [th('version'), ...(mixedScripts ? [th('script')] : []), th('size'), th('uploaded'), th('', true)],
       versions === null
-        ? SkelRows([{ w: 150 }, { w: 120 }, { w: 60 }, { w: 130 }, { type: 'btns', n: 1, cls: 'text-right' }], 3)
+        ? SkelRows([{ w: 150 }, { w: 60 }, { w: 130 }, { type: 'btns', n: 1, cls: 'text-right' }], 3)
         : ordered.length === 0
-          ? emptyRow(5, h(React.Fragment, null, 'nothing uploaded yet — ', code('pt worker deploy'), ' in the project uploads and activates the first version'))
+          ? emptyRow(5, h(React.Fragment, null, 'Nothing uploaded yet. Run ', code('pt worker deploy'), ' in the project to upload and activate the first version.'))
           : ordered.map((v: any) => h('tr', { key: v.version },
               h('td', { className: 'font-mono text-zinc-200 text-[13px]' }, v.version),
-              h('td', { className: 'font-mono text-zinc-400 text-[13px]' }, v.script_name || '—'),
+              mixedScripts ? h('td', { className: 'font-mono text-zinc-400 text-[13px]' }, v.script_name || '—') : null,
               h('td', { className: 'tabular-nums text-zinc-400 text-[13px] whitespace-nowrap' }, fmtBytes(v.bytes)),
               h('td', { className: 'text-zinc-400 text-[13px] whitespace-nowrap' }, v.uploaded_at ? (fmtDate ? fmtDate(v.uploaded_at) : v.uploaded_at) : h('span', { className: 'text-zinc-600' }, '—')),
               h('td', { className: 'text-right whitespace-nowrap' }, v.active
-                ? h(ToneBadge, { cls: stateColour('running') }, 'active')
-                : h(Button, { variant: 'secondary', disabled: !!busy, onClick: () => activate(v.version) },
-                    busy === `activate:${v.version}` ? 'activating…' : 'activate')))))),
+                ? h(ToneBadge, { cls: stateColour('running') }, 'Active')
+                : h(Button, { variant: 'secondary', size: 'sm', disabled: !!busy, onClick: () => activate(v.version) },
+                    busy === `activate:${v.version}` ? 'Activating…' : 'Activate'))))), versions ? ordered.length : null),
 
-    section('cells', table(
+    section('Cells', table(
       [th('cell'), th('state'), th('created'), th('actions', true)],
       cells === null
         ? SkelRows([{ w: 200 }, { type: 'badge' }, { w: 130 }, { type: 'btns', n: 3, cls: 'text-right' }], Math.max(1, Math.min(6, total || 2)))
         : cells.length === 0
-          ? emptyRow(4, h(React.Fragment, null, 'no cells — ', code(`POST /v1/sandboxes {"runtime":"cell","worker":"${name}"}`), ' boots one from the active version'))
+          ? emptyRow(4, h(React.Fragment, null, 'No cells. ', code(`POST /v1/sandboxes {"runtime":"cell","worker":"${name}"}`), ' boots one from the active version.'))
           : cells.map((c: any) => {
               const isRunning = c.state === 'running';
               const created = c.created_at || c.createdAt;
@@ -342,30 +356,30 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
                   // A labelled button, not an icon: the log read is the one thing an
                   // operator opens a cell for (a cell has no terminal), so it is named.
                   h(Button, {
-                    variant: 'secondary', className: 'mr-1', 'aria-pressed': logsFor === c.id,
-                    title: 'read this cell\'s celld and boot logs below', onClick: () => setLogsFor(logsFor === c.id ? null : c.id),
-                  }, logsFor === c.id ? 'logs ▾' : 'logs'),
+                    variant: logsFor === c.id ? 'primary' : 'secondary', size: 'sm', className: 'mr-1', 'aria-pressed': logsFor === c.id,
+                    title: 'The cell\'s celld and boot logs, below the table', onClick: () => setLogsFor(logsFor === c.id ? null : c.id),
+                  }, logsFor === c.id ? 'Hide logs' : 'Logs'),
                   isRunning
-                    ? h(IconBtn, { icon: 'pause',  label: busy === `stop:${c.id}` ? 'stopping…' : 'stop',  disabled: !!busy, onClick: () => cellAction(c, 'stop') })
-                    : h(IconBtn, { icon: 'resume', label: busy === `start:${c.id}` ? 'starting…' : (['stopped', 'archived'].includes(c.state) ? 'start' : `cannot start while ${c.state || 'in transition'}`), disabled: !!busy || !['stopped', 'archived'].includes(c.state), onClick: () => cellAction(c, 'start') }),
-                  h(IconBtn, { icon: 'trash', label: busy === `delete:${c.id}` ? 'deleting…' : 'delete', danger: true, disabled: !!busy, onClick: () => cellAction(c, 'delete') })));
-            }))),
+                    ? h(IconBtn, { icon: 'pause',  label: busy === `stop:${c.id}` ? 'Stopping…' : 'Stop cell',  disabled: !!busy, onClick: () => cellAction(c, 'stop') })
+                    : h(IconBtn, { icon: 'resume', label: busy === `start:${c.id}` ? 'Starting…' : (['stopped', 'archived'].includes(c.state) ? 'Start cell' : `Cannot start while ${c.state || 'in transition'}`), disabled: !!busy || !['stopped', 'archived'].includes(c.state), onClick: () => cellAction(c, 'start') }),
+                  h(IconBtn, { icon: 'trash', label: busy === `delete:${c.id}` ? 'Deleting…' : 'Delete cell', danger: true, disabled: !!busy, onClick: () => cellAction(c, 'delete') })));
+            })), cells ? `${running} running of ${cells.length}` : null),
 
     // One cell's logs, under the table that named it. Keyed on the cell so
     // picking another row starts the panel over (its own source and tail).
     logCell
-      ? section('logs', h(CellLogs, {
+      ? section('Logs', h(CellLogs, {
           key: logCell.id, api, ui, cell: logCell, busy,
           onStart: () => cellAction(logCell, 'start'),
           onClose: () => setLogsFor(null),
-        }))
+        }), null, true)
       : null,
 
     detail?.version && running > 0
-      ? h('div', { className: 'mt-4 text-[11px] text-zinc-600' }, 'Running cells adopt the active version within 30 s, without a restart. A cell created on a template older than celld 0.6 loads it only when it boots.')
+      ? h('div', { className: 'mt-4 text-[11px] text-zinc-600' }, 'Running cells pick up the active version within 30 s, without a restart. A cell on a template older than celld 0.6 loads it at its next boot.')
       : null,
   );
-  return h(Drawer, { title: 'Worker details', subtitle: name, onClose, width: 'min(980px, 92vw)' }, body);
+  return h(Drawer, { title: name, subtitle: detail?.version ? null : 'No active version', onClose, width: 'min(880px, 92vw)' }, body);
 }
 
 // The per-cell log panel — GET /v1/sandboxes/{id}/logs rendered the way the
@@ -453,9 +467,9 @@ export function CellLogs({ api, cell, ui, busy, onStart, onClose }: any) {
           h('div', { className: 'text-zinc-600 text-[11px] mt-1' }, 'the log files are append-only — what was written is still there once it runs'),
           canStartFrom(fail?.body?.state)
             ? h(Button, {
-                variant: 'primary', className: 'mt-3', disabled: !!busy,
+                variant: 'accent', className: 'mt-3', disabled: !!busy,
                 onClick: async () => { await onStart?.(); load(); },
-              }, busy === `start:${cell.id}` ? 'starting…' : 'start cell')
+              }, busy === `start:${cell.id}` ? 'Starting…' : 'Start cell')
             : null)
       : h(React.Fragment, null,
           fail ? h(UiAlert, { variant: 'destructive', className: 'mb-2' }, describeLogsError(fail.status, fail.body)) : null,

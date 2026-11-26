@@ -15,7 +15,7 @@ import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
 import { Button } from '@/components/ui/button';
 import { Input, Textarea } from '@/components/ui/field';
 import { X } from '@phosphor-icons/react';
-import { mergeEnvPairs, parseDotenv } from '@/lib/dotenv';
+import { envPairsFrom, mergeEnvPairs, parseDotenv } from '@/lib/dotenv';
 import React, { useState, useEffect } from 'react';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
@@ -351,16 +351,21 @@ export function SpawnSandboxModal({
   // Pasting a .env block (KEY=value lines) into any row fills the table instead of one field (lib/dotenv.ts).
   // Into a key field, any KEY=value text is read; into a value field only a multi-line paste, so pasting a single
   // value that happens to contain "=" (a URL, a base64 token) still pastes as typed.
-  const pasteEnv =(i: number, field: 'key' | 'value') => (e: React.ClipboardEvent<HTMLInputElement>) => {
-    const text = e.clipboardData.getData('text');
-    if (!text.includes('=') || (field === 'value' && !/\n/.test(text.trim()))) return;
-    const pasted = parseDotenv(text);
-    if (!pasted) return;
-    e.preventDefault();
-    const { rows, added, updated } = mergeEnvPairs(envPairs, i, pasted);
+  // `clear`: the row typed as KEY=value becomes the pairs, so it is emptied first and the first pair takes its place.
+  const spreadEnv = (i: number, pasted: { key: string; value: string }[], clear = false) => {
+    const base = clear ? envPairs.map((p, j) => (j === i ? { ...p, key: '', value: '' } : p)) : envPairs;
+    const { rows, added, updated } = mergeEnvPairs(base, i, pasted);
     setEnvPairs(rows);
     setEnvNote([added && `${added} added`, updated && `${updated} updated`].filter(Boolean).join(', '));
   };
+  const pasteEnv =(i: number, field: 'key' | 'value') => (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const pasted = envPairsFrom(e.clipboardData.getData('text'), field);
+    if (!pasted) return;
+    e.preventDefault();
+    spreadEnv(i, pasted);
+  };
+  // A key typed as KEY=value (or A=1 B=2) spreads the same way once Enter is pressed or the field is left.
+  const settleEnvKey = (i: number) => { const pasted = envPairsFrom(envPairs[i]?.key || '', 'key'); if (pasted) spreadEnv(i, pasted, true); };
   const dupKeys = (() => {
     const seen = new Set<string>(), dup = new Set<string>();
     for (const p of envPairs) { const k = p.key.trim(); if (!k) continue; if (seen.has(k)) dup.add(k); seen.add(k); }
@@ -473,14 +478,13 @@ export function SpawnSandboxModal({
     panel: true,
     footer: h(React.Fragment, null,
       h(Button, {
-        variant: 'ghost',
+        variant: 'secondary',
         onClick: onClose,
         disabled: busy,
       }, 'Cancel'),
-      // Primary = white-on-dark (the house primary), not purple. Purple stays a
-      // rare accent, never the main action.
+      // A dialog's main action is the accent button, the same in every dialog.
       h(Button, {
-        variant: 'primary',
+        variant: 'accent',
         onClick: submit,
         disabled: busy || (!managed && !tpl) || (canVolumes && !!mountPlan.error),
       }, h(BusyLabel, { busy, idle: 'Create sandbox', working: 'creating…' })),
@@ -857,7 +861,8 @@ export function SpawnSandboxModal({
                       return h('div', { key: i, className: 'flex items-center gap-2' },
                         h(Input, {
                           value: p.key, onChange: (e: any) => updatePair(i, 'key', e.target.value),
-                          onPaste: pasteEnv(i, 'key'),
+                          onPaste: pasteEnv(i, 'key'), onBlur: () => settleEnvKey(i),
+                          onKeyDown: (e: any) => { if (e.key === 'Enter') { e.preventDefault(); settleEnvKey(i); } },
                           placeholder: 'KEY', spellCheck: false, autoComplete: 'off', autoCapitalize: 'off',
                           'aria-label': `Variable ${i + 1} name`, 'aria-invalid': dup || undefined,
                           title: dup ? 'Repeated key: the last one wins' : undefined,

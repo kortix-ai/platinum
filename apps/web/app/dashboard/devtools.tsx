@@ -13,6 +13,9 @@
 import { Flask as FlaskConical, X } from '@phosphor-icons/react';
 import { useEffect, useState } from 'react';
 import { toast } from '@/lib/toast';
+import { mockApps } from './devtools-apps';
+import { mockRunners } from './devtools-runners';
+import { mockWorkerCell, mockWorkers } from './devtools-workers';
 
 export const DEVTOOLS_ON = process.env.NODE_ENV === 'development';
 
@@ -134,6 +137,11 @@ export const ROUTES: Route[] = [
   { key: 'invoices', label: 'Invoices', match: exact('/v1/billing/invoices'), mock: (l, c) => { const inv = invoices(c); return { ...(l || {}), invoices: inv, total: inv.length, has_more: false }; } },
   { key: 'inference', label: 'Inference', match: (p) => p.startsWith('/v1/inference/') },
   { key: 'members', label: 'Members', match: (p) => p.startsWith('/v1/auth/orgs/members') || p.startsWith('/v1/auth/orgs/invites') },
+  // Whole pages with many endpoints: each module answers the paths it knows and passes the rest through (undefined).
+  { key: 'runners', label: 'Runners', match: (p) => p.startsWith('/v1/runners'), mock: (l, c, url) => mockRunners(url.pathname, url, l, c.count) ?? l },
+  { key: 'apps', label: 'Apps', match: (p) => p.startsWith('/v1/apps'), mock: (l, c, url) => mockApps(url.pathname, url, l, c.count) ?? l },
+  { key: 'workers', label: 'Workers', match: (p) => p.startsWith('/v1/workers') || p.startsWith('/v1/sandboxes/sbx_cell'),
+    mock: (l, c, url) => mockWorkers(url.pathname, url, l, c.count) ?? mockWorkerCell(url.pathname, c.count) ?? l },
 ];
 
 /** Empty: the live body with every list emptied and every count zeroed, so it keeps the shape the page expects. */
@@ -169,8 +177,13 @@ export function installDevFetch() {
     if (mode === 'loading') return new Promise<Response>(() => {});   // never answers: the view stays in its loading state
     if (mode === 'error') return json({ error: `Simulated failure (dev tools: ${route.label})`, code: 'dev_tools' }, 500);
     // An upstream error passes through as is: dressing `{ error }` up as a 200 would hand a list view an object.
+    // Mock mode is the exception when the route can build the body on its own: a page whose API is switched off
+    // locally (or not migrated) still shows its sample data.
     const res = await real(input, init).catch(() => null);
-    if (res && !res.ok) return res;
+    if (res && !res.ok) {
+      const own = mode === 'mock' && route.mock ? route.mock(null, c, url) : undefined;
+      return own != null ? json(own) : res;
+    }
     const live = res ? await res.json().catch(() => null) : null;
     if (mode === 'empty') return json(emptied(live));
     return json(route.mock ? route.mock(live, c, url) : live);

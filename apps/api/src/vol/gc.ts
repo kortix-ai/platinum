@@ -1940,6 +1940,17 @@ export function runReapers(): Promise<void> {
   return runInLane(volLoopDb(), reapAll);
 }
 
+/**
+ * Run `fn` on the reapers' client (volLoopDb), for other background volume
+ * jobs that must not hold request connections (vol/chunkCatalogCopy.ts).
+ * Its statements get the same VOL_LOOP_STATEMENT_DEADLINE_MS. `fn` awaits its
+ * statements: a drizzle query returned unawaited is lazy, and runs where it is
+ * awaited, outside the lane.
+ */
+export function inVolLoopLane<T>(fn: () => Promise<T>): Promise<T> {
+  return runInLane(volLoopDb(), fn);
+}
+
 async function reapAll(): Promise<void> {
   const step = async (name: string, fn: () => Promise<unknown>) => {
     try { await fn(); } catch (e: any) { console.warn(`[vol] reaper ${name}: ${e?.message ?? e}`); }
@@ -2733,7 +2744,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
           AND h.last_heartbeat > now() - interval '5 minutes' AND e->>'fenced' = 'true') AS host_fenced,
       (SELECT COALESCE(sum(vol_overlay_bytes), 0)::bigint FROM hosts WHERE state <> 'gone') AS overlay_bytes,
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_commits WHERE meta_flushed = false) AS meta_oldest_s,
-      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_pending_blocks WHERE lost_at IS NULL) AS pending_oldest_s
+      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_pending_rows WHERE lost_at IS NULL) AS pending_oldest_s
   `) as any[];
   const [sweep, retention] = await Promise.all([readLoop(SWEEP_STATE), readLoop(RETENTION_STATE)]);
   const rpo = await rpoMetricsLines().catch((e: any) => {

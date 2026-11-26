@@ -47,8 +47,10 @@ afterAll(async () => {
   const { __setVolCopyImpl } = await import('./s3');
   __setVolCopyImpl(null);
   await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}`;
   for (const v of vols) {
     await pg`DELETE FROM volume_pending_blocks WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_pending_commits WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_meta WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${v}`;
@@ -181,7 +183,7 @@ const tables = async (v: Vol, c: string, intent: string, b: Record<string, any>)
     FROM volume_commits WHERE id = ${c}`;
   const [vol] = await pg`SELECT commit_seq::int AS seq, durable_seq::int AS durable, logical_bytes::text AS logical, file_count, head_commit_id = ${c} AS head_ok FROM volumes WHERE id = ${v.id}`;
   const [m] = await pg`SELECT base_commit_id = ${c} AS base_ok, last_commit_id = ${c} AS last_ok, last_commit_at IS NOT NULL AS at FROM volume_mounts WHERE id = ${v.mount}`;
-  const pending = await pg`SELECT sha, l2_node, host_id, org_id FROM volume_pending_blocks WHERE commit_id = ${c} ORDER BY sha`;
+  const pending = await pg`SELECT sha, l2_node, host_id, org_id FROM volume_pending_rows WHERE commit_id = ${c} ORDER BY sha`;
   const [it] = await pg`SELECT state, finished_at IS NOT NULL AS ended FROM volume_commit_intents WHERE id = ${intent}`;
   return { commit, vol, m, pending, it };
 };
@@ -313,7 +315,7 @@ dbTest('a write failing at any position of a short-way head update keeps nothing
     ['volume_commits', 'INSERT', `NEW.id = '${c}'`],
     ['volumes', 'UPDATE', `NEW.id = '${v.id}'`],
     ['volume_commit_meta', 'INSERT', `NEW.commit_id = '${c}'`],
-    ['volume_pending_blocks', 'INSERT', `NEW.commit_id = '${c}'`],
+    ['volume_pending_commits', 'INSERT', `NEW.commit_id = '${c}'`],
     ['volume_commit_intents', 'UPDATE', `NEW.id = '${intent}'`],
     ['volume_mounts', 'UPDATE', `NEW.id = '${v.mount}'`],
   ];
@@ -340,7 +342,7 @@ dbTest('a write failing at any position of a short-way head update keeps nothing
     }
     const [vol] = await pg`SELECT head_commit_id, commit_seq::int AS seq FROM volumes WHERE id = ${v.id}`;
     expect(`${table}: ${vol!.head_commit_id}/${vol!.seq}`).toBe(`${table}: ${v.head}/2`);
-    for (const t of ['volume_commits', 'volume_commit_meta', 'volume_pending_blocks'] as const) {
+    for (const t of ['volume_commits', 'volume_commit_meta', 'volume_pending_commits'] as const) {
       const col = t === 'volume_commits' ? 'id' : 'commit_id';
       expect((await pg.unsafe(`SELECT count(*)::int AS n FROM ${t} WHERE ${col} = '${c}'`))[0]!.n, `${table}: ${t}`).toBe(0);
     }

@@ -1,28 +1,23 @@
 'use client';
 
-// Organization tab — the typed, JSX home for everything org-scoped: the active
-// org header, your access level, members/roles, invites, and quota cards.
-// Switching orgs lives ONLY in the sidebar account dropdown — this page just
-// shows the active org. Deliberately a standalone strict-TS component (the surrounding
-// dashboard/page.tsx is the legacy @ts-nocheck createElement port); it reuses
-// the shared design-system CSS classes (frame / btn-* / input / modal-*) rather
-// than the untyped JS primitives, and receives api/me/toast/confirm as props so
-// it stays decoupled from that file.
+// The Organization page (/dashboard#organization): the active organization as grouped settings rows, the same
+// layout as the Account page (AccountTab.tsx SettingsGroup / SettingsRow, styles in shell.css). Groups: General
+// (name, ID, your role), Usage (the resource pool), Plan (PlanPanel.tsx), Members (people and pending invites in
+// one list), Danger zone (leave, delete). Switching organizations lives in the sidebar switcher only.
+// A strict-TS component: page.tsx is the @ts-nocheck createElement port, so api/me/toast/confirm come in as props.
 
-import { PlatinumSelect } from '@/components/platinum-select';
-import { InlineError } from '@/components/inline-error';
-import { BusyLabel } from '@/components/busy-label';
 import { AddIcon } from '@/components/add-icon';
 import { Button } from '@/components/ui/button';
-import { Frame } from '@/components/ui/data';
-import { Alert as UiAlert } from '@/components/ui/feedback';
-import { Dialog, DialogContent } from '@/components/ui/overlay';
-import { Input } from '@/components/ui/field';
+import { Alert as UiAlert, Badge } from '@/components/ui/feedback';
+import { Dialog, DialogContent, Tooltip } from '@/components/ui/overlay';
+import { Field, Input } from '@/components/ui/field';
+import { Select } from '@/components/ui/select';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Check, CopySimple as Copy, PencilSimple, Trash } from '@phosphor-icons/react';
 import { DatePicker } from '@/components/date-picker';
 import { Avatar } from './Avatar';
-import { PlanPanel } from './PlanPanel';
+import { SettingsGroup, SettingsRow } from './AccountTab';
+import { PlanPanel, tierLabel } from './PlanPanel';
 
 // ── shared shapes (mirror what page.tsx already provides) ──────────────────
 export type OrgApi = {
@@ -168,129 +163,128 @@ function saveSeenInvites(uid: string | undefined, ids: Set<string>) {
 }
 
 // ── small presentational helpers ───────────────────────────────────────────
-function OrganizationId({ id, toast }: { id: string; toast: OrgToast }) {
-  const [copied, setCopied] = useState(false);
+const roleLabel = (r: string | null | undefined) => {
+  const v = String(r ?? 'member');
+  return v.charAt(0).toUpperCase() + v.slice(1);
+};
+const shortDate = (iso?: string) => iso ? new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '';
 
+// An icon-only action: the icon is the control, the tooltip and aria-label name it.
+function IconAction({ label, onClick, danger = false, disabled = false, children }: {
+  label: string; onClick: () => void; danger?: boolean; disabled?: boolean; children: React.ReactNode;
+}) {
+  return (
+    <Tooltip content={label}>
+      <Button variant={danger ? 'danger-ghost' : 'ghost'} size="sm" icon aria-label={label} onClick={onClick} disabled={disabled}>
+        {children}
+      </Button>
+    </Tooltip>
+  );
+}
+
+// A group whose label row also carries an action (Members + "Add member").
+function GroupHead({ id, label, count, action }: { id: string; label: string; count?: number; action?: React.ReactNode }) {
+  return (
+    <div className="dx-sgroup-head">
+      <h2 className="dx-sgroup-label" id={`sg-${id}`}>
+        {label}{count ? <>{' '}<span className="dx-sgroup-count">{count}</span></> : null}
+      </h2>
+      {action}
+    </div>
+  );
+}
+
+function OrganizationIdRow({ id, toast }: { id: string; toast: OrgToast }) {
+  const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
-    const timeout = setTimeout(() => setCopied(false), 2000);
-    return () => clearTimeout(timeout);
+    const t = setTimeout(() => setCopied(false), 2000);
+    return () => clearTimeout(t);
   }, [copied]);
-
-  async function copyId() {
-    try {
-      await navigator.clipboard.writeText(id);
-      setCopied(true);
-    } catch {
-      toast.error('Could not copy organization ID. Select and copy it manually.');
-    }
-  }
-
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(id); setCopied(true); }
+    catch { toast.error('Could not copy the organization ID. Select it and copy it by hand.'); }
+  };
   return (
-    <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-zinc-400">
-      <span>Organization ID:</span>
-      <div className="flex min-w-0 max-w-full items-center gap-1">
-        <code className="min-w-0 break-all select-all">{id}</code>
-        <Button
-          variant="ghost"
-          size="sm"
-          icon
-          className="shrink-0"
-          onClick={() => void copyId()}
-          aria-label="Copy organization ID"
-          title="Copy organization ID"
-        >
-          {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-        </Button>
-        <span role="status" className="text-[11px]">{copied ? 'Copied' : ''}</span>
-      </div>
-    </div>
+    <SettingsRow title="Organization ID" description="Used by the API and the CLI">
+      <Input value={id} readOnly aria-label="Organization ID" className="dx-srow-input dx-org-id" onFocus={(e) => e.currentTarget.select()} />
+      <IconAction label={copied ? 'Copied' : 'Copy organization ID'} onClick={() => void copy()}>
+        {copied ? <Check size={16} aria-hidden /> : <Copy size={16} aria-hidden />}
+      </IconAction>
+    </SettingsRow>
   );
 }
 
-function Card({ label, right, children }: {
-  label?: string;
-  right?: React.ReactNode;
-  children: React.ReactNode;
+// Name: owners edit it in place (saves on Enter or blur, Escape restores); everyone else reads it.
+function OrganizationNameRow({ org, canEdit, api, toast, onRefreshMe }: {
+  org: OrgSummary; canEdit: boolean; api: OrgApi; toast: OrgToast; onRefreshMe?: () => void;
 }) {
+  const [name, setName] = useState(org.name);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { setName(org.name); }, [org.id, org.name]);
+  const trimmed = name.trim();
+  const submit = async () => {
+    if (busy || !trimmed || trimmed === org.name) { if (!trimmed) setName(org.name); return; }
+    setBusy(true);
+    try {
+      // The better-auth organization plugin: it carries the permission check and the reserved-metadata guard.
+      await api.post('/api/auth/organization/update', { organizationId: org.id, data: { name: trimmed } });
+      toast.success('Organization renamed');
+      onRefreshMe?.();   // the sidebar reads the name from /me
+    } catch (e: any) {
+      toast.error(String(e?.message || e));
+      setName(org.name);
+    } finally { setBusy(false); }
+  };
   return (
-    <Frame className="p-4 mb-4 bg-zinc-950/40">
-      {(label || right) && (
-        <div className="flex items-center justify-between mb-3">
-          {label && <div className="text-[11px] uppercase tracking-wider text-zinc-500">{label}</div>}
-          {right}
-        </div>
-      )}
-      {children}
-    </Frame>
+    <SettingsRow title="Name" description={org.personal ? 'Your personal organization' : undefined}>
+      {canEdit
+        ? <Input value={name} aria-label="Organization name" className="dx-srow-input" maxLength={80} disabled={busy}
+            onChange={(e) => setName(e.target.value)}
+            onBlur={() => void submit()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+              if (e.key === 'Escape') setName(org.name);
+            }} />
+        : <span className="dx-srow-value">{org.name}</span>}
+    </SettingsRow>
   );
 }
 
-// One quota cell — "used / cap" with a thin usage bar (red near the ceiling).
-// Segmented tick meter: used ticks filled (grayscale platinum; turns red only as
-// a functional over-limit warning near the ceiling), the rest a dim track. Sharp
-// corners + no decorative colour, per the design system. For small caps (≤ MAX)
-// each tick is one unit; for larger caps the ticks scale proportionally so the
-// bar never gets too dense.
-function SegmentBar({ used, cap }: { used: number; cap: number }) {
-  const MAX = 30;
-  const segs = cap > 0 ? Math.min(cap, MAX) : MAX;
-  const ratio = cap > 0 ? Math.min(1, used / cap) : 0;
-  const filled = used > 0 ? Math.max(1, Math.round(ratio * segs)) : 0;
-  const hot = ratio >= 0.9;
-  return (
-    <div className="flex gap-[3px]" aria-hidden="true">
-      {Array.from({ length: segs }).map((_, i) => (
-        <span
-          key={i}
-          className={'h-3.5 flex-1 ' + (i < filled ? (hot ? 'bg-red-400' : 'bg-zinc-300') : 'bg-zinc-800')}
-        />
-      ))}
-    </div>
-  );
-}
-
-// One RESOURCE limit row — label · used/limit bar · value. Horizontal so the three
-// pool limits (vCPU/Memory/Storage) read as a compact list. The resource pool IS the
-// only governor, so ONLY these get a bar; counts (sandboxes/templates) are plain text
-// below. cap null/0 → "unlimited" (enterprise), no bar. has=false → skeleton.
-function ResourceRow({ label, used, cap, unit, has }: {
-  label: string;
-  used: number;
-  cap: number | null;
-  unit?: string;
-  has: boolean;
+// One pool limit: a thin used/limit bar and the figure. Red only near the ceiling, as a warning.
+// cap null or 0 = no limit (enterprise): no bar, just the figure.
+function MeterRow({ label, used, cap, unit, has }: {
+  label: string; used: number; cap: number | null; unit?: string; has: boolean;
 }) {
   const capped = cap != null && cap > 0;
+  const ratio = capped ? Math.min(1, used / cap!) : 0;
   const suffix = unit ? ` ${unit}` : '';
   return (
-    <div className="flex items-center gap-3">
-      <span className="w-16 shrink-0 text-[10px] uppercase tracking-wider text-zinc-500">{label}</span>
-      <div className="flex-1 min-w-0">
-        {!has
-          ? <span className="skeleton fade-in block" style={{ height: '0.875rem' }} />
-          : capped ? <SegmentBar used={used} cap={cap!} /> : <div className="h-3.5" />}
-      </div>
-      <span className="w-28 shrink-0 text-right text-[11px] tabular-nums text-zinc-400">
-        {has ? (capped ? `${used} / ${cap}${suffix}` : `${used}${suffix} · unlimited`) : ''}
-      </span>
-    </div>
+    <SettingsRow title={label}>
+      {!has
+        ? <span className="skeleton block" style={{ width: '200px', height: '0.875rem' }} />
+        : (
+          <span className="dx-meter" data-hot={ratio >= 0.9 ? '' : undefined}>
+            {capped && (
+              <span className="dx-meter-track" role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={cap!} aria-valuenow={used}>
+                <span className="dx-meter-fill" style={{ width: `${ratio * 100}%` }} />
+              </span>
+            )}
+            <span className="dx-meter-value">{capped ? `${used} / ${cap}${suffix}` : `${used}${suffix}, no limit`}</span>
+          </span>
+        )}
+    </SettingsRow>
   );
 }
 
-// A small framed chip — neutral by default, accent for the caller's own role.
 // Inline editor for a pending invite: role and expiry, saved with one PATCH.
 // The picker is bounded to [today, today + 7d] because the server caps a new
-// expiry at the same TTL a fresh invite gets — better to make the out-of-range
-// date unpickable than to explain a 400 afterwards.
+// expiry at the same TTL a fresh invite gets.
 //
-// `iso()` is UTC-based (toISOString) ON PURPOSE here, unlike the local-time
-// formatting in lib/date-value.ts: save() sends `${date}T23:59:59.000Z`, so the
-// bound has to be measured on the same UTC axis as the payload. Formatting it
+// `iso()` is UTC-based (toISOString) ON PURPOSE: save() sends `${date}T23:59:59.000Z`,
+// so the bound is measured on the same UTC axis as the payload. Formatting it
 // locally would let a user west of UTC pick a date whose 23:59:59Z has already
-// passed, which the server rejects as a non-future expiry. <DatePicker> treats
-// min/max as opaque YYYY-MM-DD strings and compares them lexically, so passing
-// these through changes nothing.
+// passed, which the server rejects as a non-future expiry.
 function InviteEditor({ invite, busy, onSave, onCancel }: {
   invite: OrgInvite;
   busy: boolean;
@@ -306,8 +300,7 @@ function InviteEditor({ invite, busy, onSave, onCancel }: {
   const save = () => {
     const patch: { role?: string; expiresAt?: string } = {};
     if (role !== String(invite.role ?? 'member')) patch.role = role;
-    // Send end-of-day so picking "today" doesn't resolve to a midnight already
-    // in the past, which the server would reject as a non-future expiry.
+    // End of day, so picking "today" doesn't resolve to a midnight already past.
     const picked = new Date(`${date}T23:59:59.000Z`);
     if (!invite.expiresAt || picked.getTime() !== new Date(invite.expiresAt).getTime()) {
       patch.expiresAt = picked.toISOString();
@@ -317,52 +310,21 @@ function InviteEditor({ invite, busy, onSave, onCancel }: {
   };
 
   return (
-    <span className="flex items-center gap-1.5">
-      <PlatinumSelect
-        value={role}
-        onChange={(e) => setRole(e.target.value)}
-        aria-label="Invite role"
-        className="input !h-auto py-0 px-1 text-[11px]"
-      >
-        <option value="member">member</option>
-        <option value="admin">admin</option>
-      </PlatinumSelect>
-      {/* clearable={false}: an expiry is required here — save() would build
-          `new Date('T23:59:59.000Z')` from an empty value and throw on
-          .toISOString(). Nothing else in this editor offers a "no expiry". */}
-      <DatePicker
-        compact
-        clearable={false}
-        value={date}
-        min={iso(today)}
-        max={iso(maxDate)}
-        onChange={setDate}
-        aria-label="Invite expiry"
-        className="!h-auto py-0 px-1 text-[11px]"
-      />
-      <Button variant="primary" onClick={save} disabled={busy}>
-        {busy ? '…' : 'save'}
-      </Button>
-      <Button variant="ghost" size="sm" onClick={onCancel} disabled={busy}>cancel</Button>
-    </span>
+    <>
+      <Select value={role} onValueChange={setRole} aria-label="Invite role" className="dx-org-role"
+        options={[{ value: 'member', label: 'Member' }, { value: 'admin', label: 'Admin' }]} />
+      {/* clearable={false}: an expiry is required; save() cannot build a date from an empty value. */}
+      <DatePicker compact clearable={false} value={date} min={iso(today)} max={iso(maxDate)} onChange={setDate} aria-label="Invite expiry" />
+      <Button variant="accent" size="sm" onClick={save} loading={busy}>Save</Button>
+      <Button variant="ghost" size="sm" onClick={onCancel} disabled={busy}>Cancel</Button>
+    </>
   );
 }
 
-function Chip({ children, accent = false }: { children: React.ReactNode; accent?: boolean }) {
-  return (
-    <Frame render={<span />} className={
-      'px-2 py-0.5 text-[10px] uppercase tracking-wider ' +
-      (accent ? 'text-brand-400 border-brand-700' : 'text-zinc-300')
-    }>
-      {children}
-    </Frame>
-  );
-}
-
-// ── invite popup ────────────────────────────────────────────────────────────
-// Email + descriptive role picker. On success: if the server emailed the invite
-// we toast + close; otherwise we fall back to a copy-link panel (email infra is
-// optional — see apps/api/src/email/client.ts).
+// ── invite dialog ───────────────────────────────────────────────────────────
+// Email + role. On success: if the server emailed the invite we toast + close;
+// otherwise we show the link to share (email infra is optional, see
+// apps/api/src/email/client.ts).
 function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
   orgName: string;
   emailEnabled: boolean;
@@ -376,30 +338,9 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
   const [err, setErr] = useState('');
   const [result, setResult] = useState<InviteResult | null>(null);
 
-  // Right-side drawer (standardised with New-sandbox / New-template) — slides in
-  // on mount, out on close. Matches the .drawer-* transition timing (480ms).
-  // Only the EXIT is state-driven: a mounted panel is already in its open
-  // position and animates itself in (see .drawer-panel in globals.css).
-  const [closing, setClosing] = useState(false);
-  const closedRef = React.useRef(false);
-  const close = useCallback(() => {
-    if (closedRef.current) return;
-    closedRef.current = true;
-    setClosing(true);
-    setTimeout(() => onClose(), 480);
-  }, [onClose]);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
-    document.addEventListener('keydown', onKey);
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = prev; };
-  }, [close]);
-
-  // For the in-browser copy link, prefer the current origin so a teammate gets a
-  // link to the host the admin is actually on (the server's acceptUrl is built
-  // from PT_PUBLIC_APP_ORIGIN, which may be unset/prod in dev). The emailed link
-  // still uses the server value.
+  // For the copy link, prefer the current origin so a teammate gets a link to
+  // the host the admin is on (the server's acceptUrl is built from
+  // PT_PUBLIC_APP_ORIGIN, which may be unset in dev). The email uses the server value.
   const acceptUrl = (result && typeof window !== 'undefined')
     ? `${window.location.origin}/dashboard?invite=${result.id}`
     : (result?.acceptUrl ?? '');
@@ -410,96 +351,52 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
     setBusy(true); setErr('');
     try {
       const r = await onSubmit(addr, role);
-      if (r.emailed) { toast.success(`Invitation emailed to ${addr}`); close(); return; }
-      setResult(r); // email disabled / not sent → show the copy-link fallback
+      if (r.emailed) { toast.success(`Invitation emailed to ${addr}`); onClose(); return; }
+      setResult(r);
     } catch (ex: any) {
       setErr(String(ex?.message || ex));
     } finally { setBusy(false); }
   };
 
+  const copyLink = () => { navigator.clipboard?.writeText(acceptUrl); toast.success('Invite link copied'); };
+
   return (
-    <>
-      <div className={`drawer-backdrop ${closing ? 'drawer-out' : ''}`} onClick={close} />
-      <div
-        className={`drawer-panel ${closing ? 'drawer-out' : ''}`}
-        style={{ maxWidth: '440px' }}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Invite a member"
-      >
-        <div className="drawer-head">
-          <div>
-            <div className="text-zinc-100 text-[16px] font-medium">Invite a member</div>
-            <div className="text-zinc-500 text-[12px] mt-0.5">to {orgName}</div>
-          </div>
-          <button onClick={close} className="btn-ghost text-[18px]" aria-label="close">×</button>
-        </div>
-        <div className="drawer-body">
-          {result ? (
-            <div className="flex flex-col gap-2">
-              <div className="text-[12px] text-zinc-400">
-                Share this invite link with <span className="text-zinc-200">{result.email}</span>. They sign in with that address to join as {result.role}.
-              </div>
-              <code className="frame bg-black text-zinc-100 text-[12px] px-2 py-1 break-all">{acceptUrl}</code>
-              <div className="flex gap-2">
-                <button className="btn-secondary" onClick={() => { navigator.clipboard?.writeText(acceptUrl); toast.success('Invite link copied'); }}>copy link</button>
-                <button className="btn-ghost" onClick={close}>done</button>
-              </div>
-            </div>
-          ) : (
-            <div className="flex flex-col gap-4">
-              <div className="flex flex-col gap-1">
-                <span className="label">email</span>
-                <input
-                  autoFocus
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === 'Enter') submit(); }}
-                  placeholder="teammate@example.com"
-                  className="input"
-                />
-                <span className="text-[11px] text-zinc-600">
-                  {emailEnabled
-                    ? 'We’ll email them an invite link to join.'
-                    : 'You’ll get a shareable invite link.'}
-                </span>
-              </div>
-              <div className="flex flex-col gap-2">
-                <span className="label">role</span>
-                {ROLE_OPTIONS.map((o) => (
-                  <button
-                    key={o.value}
-                    type="button"
-                    onClick={() => setRole(o.value)}
-                    className={'frame text-left px-3 py-2 ' + (role === o.value ? 'border-brand-600 bg-brand-500/5' : 'frame-hover')}
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className={'inline-block w-2 h-2 ' + (role === o.value ? 'bg-brand-500' : 'bg-zinc-700')} />
-                      <span className="text-[13px] text-zinc-100">{o.title}</span>
-                    </div>
-                    <div className="text-[12px] text-zinc-500 mt-1 leading-relaxed">{o.blurb}</div>
-                  </button>
-                ))}
-              </div>
-              <InlineError msg={err} busy={busy} alert className="" />
-            </div>
-          )}
-        </div>
-        {!result && (
-          <div className="drawer-foot">
-            <button className="btn-ghost" onClick={close} disabled={busy}>Cancel</button>
-            <button className="btn-primary" onClick={submit} disabled={!email.trim() || busy}><BusyLabel busy={busy} idle="Send invite" working="…" /></button>
-          </div>
-        )}
-      </div>
-    </>
+    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
+      {result ? (
+        <DialogContent title="Share the invite link" className="max-w-[460px]"
+          description={<>Send it to {result.email}. They sign in with that address to join {orgName} as {result.role}.</>}
+          actions={<>
+            <Button variant="secondary" onClick={onClose}>Done</Button>
+            <Button variant="accent" onClick={copyLink}>Copy link</Button>
+          </>}>
+          <Input value={acceptUrl} readOnly aria-label="Invite link" className="dx-org-id" onFocus={(e) => e.currentTarget.select()} />
+        </DialogContent>
+      ) : (
+        <DialogContent title="Invite a member" description={`To ${orgName}`} className="max-w-[460px]"
+          actions={<>
+            <Button variant="secondary" onClick={onClose} disabled={busy}>Cancel</Button>
+            <Button variant="accent" onClick={submit} disabled={!email.trim()} loading={busy}>Send invite</Button>
+          </>}>
+          <form className="dx-card-fields" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+            <Field label="Email" error={err || undefined}
+              help={emailEnabled ? 'We email them a link to join.' : 'You get a link to share with them.'}>
+              <Input autoFocus type="email" value={email} placeholder="name@company.com" autoComplete="off"
+                onChange={(e) => { setEmail(e.target.value); setErr(''); }} />
+            </Field>
+            <Field label="Role" help={ROLE_OPTIONS.find((o) => o.value === role)?.blurb}>
+              <Select value={role} onValueChange={(v) => setRole(v as 'member' | 'admin')}
+                options={ROLE_OPTIONS.map((o) => ({ value: o.value, label: o.title }))} />
+            </Field>
+            <button type="submit" hidden aria-hidden tabIndex={-1} />
+          </form>
+        </DialogContent>
+      )}
+    </Dialog>
   );
 }
 
-// ── received-invites panel ──────────────────────────────────────────────────
-// Opened from the glowing banner. Lists every org the current user has been
-// invited to — who invited them, what role — with Join / Decline per row.
+// ── received-invites dialog ─────────────────────────────────────────────────
+// Lists every organization that invited the current user, with Join / Decline per row.
 function ReceivedInvitesModal({ invites, busyId, onJoin, onDecline, onClose }: {
   invites: ReceivedInvite[];
   busyId: string;
@@ -509,29 +406,25 @@ function ReceivedInvitesModal({ invites, busyId, onJoin, onDecline, onClose }: {
 }) {
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
-      <DialogContent title="Your invitations" description="Organizations that invited you to join" className="max-w-[460px]">
+      <DialogContent title="Your invitations" className="max-w-[460px]">
         {invites.length === 0 ? (
-          <div className="text-[13px] text-zinc-500 py-4 text-center">You’re all caught up — no pending invitations.</div>
+          <p className="dx-srow-desc">No pending invitations.</p>
         ) : (
-          <div className="space-y-2">
+          <div className="dx-org-invites">
             {invites.map((inv) => {
               const busy = busyId === inv.id;
               const inviter = inv.inviterName || inv.inviterEmail || 'a teammate';
               return (
-                <Frame key={inv.id} className="p-3 bg-zinc-950/40">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="text-[14px] text-zinc-100 truncate">{inv.orgName}</div>
-                      <div className="text-[12px] text-zinc-500 truncate mt-0.5">
-                        Invited by {inviter} · as {inv.role ?? 'member'}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <Button variant="ghost" size="sm" onClick={() => onDecline(inv)} disabled={busy}>Decline</Button>
-                      <Button variant="primary" size="sm" onClick={() => onJoin(inv)} disabled={busy}>{busy ? 'Joining…' : 'Join'}</Button>
-                    </div>
+                <div key={inv.id} className="dx-srow">
+                  <div className="dx-srow-text">
+                    <div className="dx-srow-title">{inv.orgName}</div>
+                    <p className="dx-srow-desc">Invited by {inviter} as {(inv.role ?? 'member')}</p>
                   </div>
-                </Frame>
+                  <div className="dx-srow-control">
+                    <Button variant="ghost" size="sm" onClick={() => onDecline(inv)} disabled={busy}>Decline</Button>
+                    <Button variant="accent" size="sm" onClick={() => onJoin(inv)} loading={busy}>Join</Button>
+                  </div>
+                </div>
               );
             })}
           </div>
@@ -542,12 +435,8 @@ function ReceivedInvitesModal({ invites, busyId, onJoin, onDecline, onClose }: {
 }
 
 export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, platformAdmin, view = 'organization' }: OrganizationTabProps) {
-  // Organization is now one consolidated page: org header + usage, members
-  // roster + invites, and create/join — all shown together. The `view` prop is
-  // vestigial (Members lost its own nav item); deep-links to #members render
-  // the same combined page.
-  const showMembers = true;
-  const showOrg = true;
+  // One page: General, Usage, Plan, Members, Danger zone. The `view` prop is vestigial (Members lost its own
+  // nav item); deep-links to #members render the same page.
   // Reconcile the identity snapshot every time this tab is opened. `me.orgs` is a
   // one-shot fetch that only otherwise refreshes on login / own org-switch, so an
   // org you were removed from by someone else lingers in "Your organizations"
@@ -769,37 +658,10 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   // Create org now lives in the sidebar org-switcher; joining is via a shared
   // invite link handled on load — so the old createOrg/joinOrg handlers are gone.
 
-  // ── rename / delete (owner only) ──────────────────────────────────────────
-  // Both go through the better-auth organization plugin rather than a /v1 route:
-  // the plugin already carries the guards we want (permission check, the
-  // reserved-metadata assertion, and the soft-delete hook that writes the
-  // tombstone instead of dropping the row).
-  const [renaming, setRenaming] = useState(false);
-  const [draftName, setDraftName] = useState('');
-  const [renameBusy, setRenameBusy] = useState(false);
+  // ── delete (owner only) ───────────────────────────────────────────────────
+  // Rename and delete go through the better-auth organization plugin rather than a /v1 route: it carries the
+  // permission check, the reserved-metadata assertion, and the soft-delete hook that writes a tombstone.
   const [deleteBusy, setDeleteBusy] = useState(false);
-
-  const startRename = useCallback(() => {
-    setDraftName(activeOrg?.name ?? '');
-    setRenaming(true);
-  }, [activeOrg?.name]);
-
-  const submitRename = useCallback(async () => {
-    const name = draftName.trim();
-    if (!activeOrg || !name || name === activeOrg.name) { setRenaming(false); return; }
-    setRenameBusy(true);
-    try {
-      await api.post('/api/auth/organization/update', {
-        organizationId: activeOrg.id,
-        data: { name },
-      });
-      setRenaming(false);
-      toast.success('Organization renamed');
-      onRefreshMe?.();          // sidebar + header read the name from /me
-    } catch (e: any) {
-      toast.error(String(e?.message || e));
-    } finally { setRenameBusy(false); }
-  }, [api, activeOrg, draftName, toast, onRefreshMe]);
 
   const deleteOrg = useCallback(async () => {
     if (!activeOrg) return;
@@ -833,292 +695,178 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
     } finally { setDeleteBusy(false); }
   }, [api, activeOrg, orgs, confirm, toast, onAuthedAtBump]);
 
+  const gb = (mb: number) => Math.round(mb / 1024);
+  const perSandboxLine = quota?.perSandbox
+    ? `${quota.perSandbox.maxCpu} vCPU, ${gb(quota.perSandbox.maxRamMb)} GB RAM, ${quota.perSandbox.maxDiskGb} GB disk`
+    : null;
+
   return (
-    <>
-      {/* Glowing invitations banner — appears whenever the current user has
-          pending invites to other orgs. Glows platinum-purple while there are
-          unseen invites; opening the panel settles it. Shown on every org view
-          (Organization + Members) so it's not missable. */}
+    <div className="dx-settings dx-org">
+      {/* Invitations addressed to you, from other organizations. "New" marks ones not opened yet. */}
       {pendingInviteCount > 0 && (
-        <button
-          type="button"
-          onClick={openInvitesPanel}
-          aria-label={`Review ${pendingInviteCount} organization invitation${pendingInviteCount === 1 ? '' : 's'}`}
-          className={'invite-banner w-full flex items-center justify-between gap-4 px-4 py-2.5 mb-4 text-left' + (hasNewInvites ? ' is-new' : '')}
-        >
-          <span className="flex items-center gap-3 min-w-0">
-            <span className="invite-pip">{pendingInviteCount}</span>
-            <span className="text-[13px] truncate">
+        <div className="dx-sgroup-card">
+          <SettingsRow
+            title={<span className="dx-org-title">
               {pendingInviteCount === 1 && received[0]
                 ? `${received[0].orgName} invited you to join`
-                : `You have ${pendingInviteCount} pending invitations`}
-            </span>
-          </span>
-          <span className="invite-cta shrink-0">Review →</span>
-        </button>
+                : `${pendingInviteCount} organizations invited you to join`}
+              {hasNewInvites && <Badge tone="info" variant="outline">New</Badge>}
+            </span>}>
+            <Button variant="secondary" size="sm" onClick={openInvitesPanel}
+              aria-label={`Review ${pendingInviteCount} organization invitation${pendingInviteCount === 1 ? '' : 's'}`}>
+              Review
+            </Button>
+          </SettingsRow>
+        </div>
       )}
 
-      {/* Suspension notice. A suspended org 403s every write, so the tenant is
-          told why and until when in-product rather than having to read it out of
-          an error body. Sits above the org card because it explains everything
-          below it. */}
-      {showOrg && quota?.suspended && (
-        <UiAlert variant="destructive" title="Organization suspended" className="mb-4">
+      {/* A suspended org 403s every write, so say why and until when. */}
+      {quota?.suspended && (
+        <UiAlert variant="destructive" title="Organization suspended">
           {quota.suspended.reason}{' '}
           No new sandboxes or changes until {new Date(quota.suspended.expiresAt).toLocaleString()}.
           Anything already running keeps running. Contact support if this looks wrong.
         </UiAlert>
       )}
 
-      {/* Header — active org + your access + quota. Switching orgs still happens
-          in the sidebar account dropdown only; renaming, leaving and deleting the
-          active org live here. */}
-      {showOrg && (
-      <Card>
-        <div className="flex flex-col items-start justify-between gap-4 sm:flex-row">
-          <div className="min-w-0 max-w-full">
-            <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">Active organization</div>
-            {renaming ? (
-              <form
-                className="flex flex-wrap items-center gap-2"
-                onSubmit={(e) => { e.preventDefault(); void submitRename(); }}
-              >
-                <Input
-                  autoFocus
-                  value={draftName}
-                  onChange={(e) => setDraftName(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === 'Escape') setRenaming(false); }}
-                  maxLength={80}
-                  aria-label="Organization name"
-                  placeholder="Acme Inc."
-                  className="max-w-[18rem]"
-                />
-                <Button variant="primary" type="submit" disabled={renameBusy || !draftName.trim()}>
-                  {renameBusy ? 'Saving…' : 'Save'}
-                </Button>
-                <Button variant="ghost" size="sm" onClick={() => setRenaming(false)}>Cancel</Button>
-              </form>
-            ) : (
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[16px] text-zinc-100 truncate max-w-full sm:max-w-[18rem]">{activeOrg?.name ?? '—'}</span>
-                {activeOrg?.personal && <span className="text-[10px] text-zinc-600 uppercase tracking-wider">personal</span>}
-                {isOwner && activeOrg && (
-                  <Button variant="ghost" size="sm" onClick={startRename}>rename</Button>
-                )}
-              </div>
+      {/* Switching organizations lives in the sidebar switcher; this page is the active one. */}
+      {activeOrg && (
+        <SettingsGroup id="general" label="General">
+          <OrganizationNameRow org={activeOrg} canEdit={isOwner} api={api} toast={toast} onRefreshMe={onRefreshMe} />
+          <OrganizationIdRow key={activeOrg.id} id={activeOrg.id} toast={toast} />
+          <SettingsRow title="Your role">
+            <span className="dx-srow-value">{roleLabel(myRole)}</span>
+          </SettingsRow>
+        </SettingsGroup>
+      )}
+
+      {/* Usage against the org's resource pool. The pool is the only limit, so only it gets a bar;
+          the sandbox count is bounded by pool ÷ per-sandbox size, not a cap of its own. */}
+      <SettingsGroup id="usage" label="Usage">
+        {quotaErr ? (
+          <SettingsRow title="Usage" error="Couldn’t load usage. Reload the page to try again." />
+        ) : (
+          <>
+            <MeterRow label="vCPU" has={!!quota?.pool} used={quota?.pool?.cpu.used ?? 0} cap={quota?.pool?.cpu.cap ?? null} />
+            <MeterRow label="Memory" has={!!quota?.pool} unit="GB"
+              used={gb(quota?.pool?.ramMb.used ?? 0)}
+              cap={quota?.pool?.ramMb.cap != null ? gb(quota.pool.ramMb.cap) : null} />
+            <MeterRow label="Storage" has={!!quota?.pool} unit="GB" used={quota?.pool?.diskGb.used ?? 0} cap={quota?.pool?.diskGb.cap ?? null} />
+            {quota && (
+              <>
+                <SettingsRow title="Sandboxes">
+                  <span className="dx-srow-value dx-num">{quota.sandboxes.used}</span>
+                </SettingsRow>
+                <MeterRow label="Templates" has used={quota.templates.used} cap={quota.templates.cap} />
+              </>
             )}
-            {activeOrg && <OrganizationId key={activeOrg.id} id={activeOrg.id} toast={toast} />}
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="text-[10px] uppercase tracking-wider text-zinc-600">your access</span>
-            <Chip accent>{myRole}</Chip>
-          </div>
-        </div>
+          </>
+        )}
+      </SettingsGroup>
 
-        {/* Quota — current usage vs this org's tier caps. This block owns USAGE
-            only. The tier itself (and its ceilings) belongs to the plan card
-            below, so the tier chip shows here only for people who don't get
-            that card: otherwise the same tier would be stated twice, three
-            lines apart. */}
-        <div className="mt-4 pt-4 border-t border-zinc-900">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-[11px] uppercase tracking-wider text-zinc-500">Usage</span>
-            {quotaErr
-              ? <span className="text-[11px] text-red-400/80">couldn’t load usage</span>
-              : canViewPlan
-                ? null
-                : quota?.tier
-                  ? <Chip>{quota.tier} tier</Chip>
-                  : !quota && <span className="skeleton skel-line" style={{ width: '64px', height: '1.1rem', display: 'inline-block', verticalAlign: 'middle' }} />}
-          </div>
-          {/* The resource POOL is the only limit — every running sandbox draws from
-              vCPU / Memory / Storage, so only these get a used/limit bar. Counts
-              (sandboxes/templates) + per-sandbox size are plain text below: a sandbox
-              count is NOT a limit (it's bounded by pool ÷ per-sandbox size). */}
-          <div className="space-y-1.5">
-            <ResourceRow label="vCPU"    has={!!quota?.pool} used={quota?.pool?.cpu.used ?? 0} cap={quota?.pool?.cpu.cap ?? null} />
-            <ResourceRow label="Memory"  has={!!quota?.pool} unit="GB"
-              used={Math.round((quota?.pool?.ramMb.used ?? 0) / 1024)}
-              cap={quota?.pool?.ramMb.cap != null ? Math.round(quota.pool.ramMb.cap / 1024) : null} />
-            <ResourceRow label="Storage" has={!!quota?.pool} unit="GB" used={quota?.pool?.diskGb.used ?? 0} cap={quota?.pool?.diskGb.cap ?? null} />
-          </div>
-          {quota && (
-            <div className="mt-3 pt-3 border-t border-zinc-900/60 space-y-1 text-[11px] text-zinc-500 tabular-nums">
-              <div>
-                <span className="text-zinc-300">{quota.sandboxes.used}</span> sandboxes
-                {' · '}<span className="text-zinc-300">{quota.templates.used}/{quota.templates.cap}</span> templates
-              </div>
-              {/* Per-sandbox ceilings are a PLAN fact, so the plan card states
-                  them for anyone who sees it. Members have no plan card, so
-                  they get the line here instead. */}
-              {quota.perSandbox && !canViewPlan && (
-                <div>up to {quota.perSandbox.maxCpu} vCPU · {Math.round(quota.perSandbox.maxRamMb / 1024)} GB · {quota.perSandbox.maxDiskGb} GB each</div>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Leave — available to everyone, because being unable to walk out of an
-            org without asking its owner is not a state anyone should be in. The
-            last owner is blocked (it would orphan the org), and that is also
-            what keeps you inside your own personal org.
-
-            Sits above Delete deliberately: leaving is the far commoner intent,
-            and the two read as a pair — leave takes you out, delete takes the
-            org out for everyone. */}
-        {activeOrg && (
-          <div className="mt-4 pt-4 border-t border-zinc-900 flex items-center justify-between gap-4">
-            <div className="min-w-0">
-              <div className="text-[11px] uppercase tracking-wider text-zinc-500">Leave organization</div>
-              <div className="text-[11px] text-zinc-600 mt-0.5">
-                {isLastOwner
-                  ? 'You are the last owner. Make someone else an owner first.'
-                  : 'You lose access to its sandboxes, and your API keys for it are revoked.'}
-              </div>
-            </div>
-            <Button
-              variant="danger"
-              size="sm"
-              onClick={leaveOrg}
-              disabled={leaveBusy || isLastOwner}
-              className="shrink-0"
-            >
-              {leaveBusy ? 'Leaving…' : 'Leave'}
-            </Button>
-          </div>
+      {/* Plan: owners and admins get the full panel (tier, ceilings, ladder). Members can't read
+          /v1/billing/tier, so they get the tier and the per-sandbox size from the quota payload. */}
+      {canViewPlan
+        ? <PlanPanel api={api} canManage={canViewPlan} authedAt={authedAt} />
+        : quota && (quota.tier || perSandboxLine) && (
+          <SettingsGroup id="plan" label="Plan">
+            {quota.tier && <SettingsRow title="Tier"><span className="dx-srow-value">{tierLabel(quota.tier)}</span></SettingsRow>}
+            {perSandboxLine && <SettingsRow title="Largest sandbox"><span className="dx-srow-value">{perSandboxLine}</span></SettingsRow>}
+          </SettingsGroup>
         )}
 
-        {/* Delete — owner only, and never the last org: archiving the one org
-            you're left in would park the session somewhere every write 410s. */}
-        {isOwner && activeOrg && (
-          <div className="mt-4 pt-4 border-t border-zinc-900 flex items-center justify-between gap-4">
-            <div className="min-w-0">
-              <div className="text-[11px] uppercase tracking-wider text-zinc-500">Delete organization</div>
-              <div className="text-[11px] text-zinc-600 mt-0.5">
-                {orgs.length <= 1
-                  ? 'You need at least one other organization before deleting this one.'
-                  : 'Deactivates it for everyone. Billing and audit records are retained.'}
-              </div>
-            </div>
-            <Button
-              variant="danger"
-              size="sm"
-              onClick={deleteOrg}
-              disabled={deleteBusy || orgs.length <= 1}
-              className="shrink-0"
-            >
-              {deleteBusy ? 'Deleting…' : 'Delete'}
-            </Button>
-          </div>
-        )}
-      </Card>
-      )}
-
-      {/* Plan — the org's tier, its ceilings, and the ladder above it. Sits
-          directly under the active-org card because both describe the same
-          thing: what this organization IS. Renders nothing for members (the
-          endpoint is owner/admin only and is never called for them). */}
-      {showOrg && <PlanPanel api={api} canManage={canViewPlan} authedAt={authedAt} />}
-
-      {/* Members roster + role management */}
-      {showMembers && (
-      <Card
-        label={`Members${members.length ? ` · ${members.length}` : ''}`}
-        right={canInvite
-          ? <Button variant="accent" onClick={() => setInviteOpen(true)}><AddIcon />Add member</Button>
-          : <span className="text-[11px] text-zinc-600">read-only</span>}
-      >
-        <Frame className="overflow-x-auto">
-          <table className="w-full data-table">
-            <thead className="bg-zinc-950 text-zinc-500">
-              <tr>
-                <th className="text-left">member</th>
-                <th className="text-right">manage</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-zinc-900">
-              {members.length === 0
-                ? <tr><td colSpan={2} className="py-8 text-center text-zinc-500">No members yet.</td></tr>
-                : members.map((m) => {
-                const self = m.userId === myUserId;
-                const canManage = isOwnerOrAdmin || self;
-                return (
-                  <tr key={m.userId}>
-                    <td>
-                      <div className="flex items-center gap-2 min-w-0">
-                        <Avatar user={m.user} size={24} className="frame" />
-                        <span className="text-zinc-100 truncate">{m.user?.name || m.user?.email || m.userId.slice(0, 12) + '…'}</span>
-                        {m.user?.name && <span className="text-[11px] text-zinc-600 truncate">{m.user.email}</span>}
-                      </div>
-                    </td>
-                    <td className="text-right">
-                      <div className="flex items-center justify-end gap-2">
-                      {isOwner && !self
-                        ? (
-                          <PlatinumSelect
-                            value={m.role}
-                            onChange={(e) => changeRole(m.userId, e.target.value)}
-                            aria-label={`Role of ${m.user?.name || m.user?.email || 'member'}`}
-                            className="input !h-auto py-0 px-1 text-[11px]"
-                          >
-                            <option value="member">member</option>
-                            <option value="admin">admin</option>
-                            <option value="owner">owner</option>
-                          </PlatinumSelect>
-                        )
-                        : <Chip accent={self}>{m.role}</Chip>}
-                      {canManage && (
-                        <Button
-                          variant="danger-ghost"
-                          size="sm"
-                          onClick={() => removeMember(m.userId, m.user?.email)}
-                        >
-                          {self ? 'leave' : 'remove'}
-                        </Button>
-                      )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-                })}
-            </tbody>
-          </table>
-        </Frame>
-      </Card>
-      )}
-
-      {/* Pending / past invites (owner & admin only) */}
-      {showMembers && isOwnerOrAdmin && invites.length > 0 && (
-        <Card label="Invites">
-          <div className="space-y-1">
-            {invites.map((i) => (
-              <div key={i.id} className="flex items-center justify-between gap-2 text-[12px] py-0.5">
-                <div className="min-w-0 flex items-center gap-2">
-                  <span className="text-zinc-300 truncate">{i.email}</span>
-                  {editingInvite === i.id
-                    ? <InviteEditor invite={i} busy={editBusy} onSave={(p) => updateInvite(i.id, p)} onCancel={() => setEditingInvite('')} />
-                    : <>
-                        <span className="text-zinc-600">{i.role ?? 'member'}</span>
-                        <span className="text-[10px] text-zinc-500 uppercase tracking-wider">{i.status || 'pending'}</span>
-                        {i.expiresAt && i.status === 'pending' && (
-                          <span className="text-[10px] text-zinc-600">expires {new Date(i.expiresAt).toLocaleDateString()}</span>
-                        )}
-                      </>}
+      {/* Members and pending invites in one list. */}
+      <section className="dx-sgroup" aria-labelledby="sg-members">
+        <GroupHead id="members" label="Members" count={members.length}
+          action={canInvite && <Button variant="accent" size="sm" onClick={() => setInviteOpen(true)}><AddIcon />Invite</Button>} />
+        <div className="dx-sgroup-card">
+          {members.length === 0 && <div className="dx-srow"><p className="dx-srow-desc">No members yet.</p></div>}
+          {members.map((m) => {
+            const self = m.userId === myUserId;
+            const display = m.user?.name || m.user?.email || m.userId.slice(0, 12) + '…';
+            return (
+              <div key={m.userId} className="dx-srow">
+                <div className="dx-person">
+                  <Avatar user={m.user} size={32} className="frame" />
+                  <div className="dx-person-text">
+                    <div className="dx-srow-title dx-org-title">
+                      <span className="dx-truncate">{display}</span>
+                      {self && <Badge variant="outline">You</Badge>}
+                    </div>
+                    {m.user?.name && <p className="dx-srow-desc dx-truncate">{m.user.email}</p>}
+                  </div>
                 </div>
-                {i.status === 'pending' && editingInvite !== i.id && (
-                  <div className="flex items-center gap-0.5 shrink-0">
-                    <Button variant="ghost" size="sm" icon title="edit invite" aria-label="edit invite" onClick={() => setEditingInvite(i.id)}><PencilSimple /></Button>
-                    <Button variant="danger-ghost" size="sm" icon title="revoke invite" aria-label="revoke invite" onClick={() => revokeInvite(i.id)}><Trash /></Button>
+                <div className="dx-srow-control">
+                  {isOwner && !self
+                    ? <Select value={m.role} onValueChange={(v) => changeRole(m.userId, v)} className="dx-org-role"
+                        aria-label={`Role of ${m.user?.name || m.user?.email || 'member'}`}
+                        options={[{ value: 'member', label: 'Member' }, { value: 'admin', label: 'Admin' }, { value: 'owner', label: 'Owner' }]} />
+                    : <span className="dx-srow-value">{roleLabel(m.role)}</span>}
+                  {isOwnerOrAdmin && !self && (
+                    <IconAction label={`Remove ${display}`} danger onClick={() => removeMember(m.userId, m.user?.email)}>
+                      <Trash size={16} aria-hidden />
+                    </IconAction>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          {isOwnerOrAdmin && invites.map((i) => {
+            const pending = (i.status || 'pending') === 'pending';
+            const editing = editingInvite === i.id;
+            return (
+              <div key={i.id} className="dx-srow">
+                <div className="dx-person">
+                  <span className="dx-person-ghost" aria-hidden>{i.email.charAt(0).toUpperCase()}</span>
+                  <div className="dx-person-text">
+                    <div className="dx-srow-title dx-org-title">
+                      <span className="dx-truncate">{i.email}</span>
+                      <Badge variant="outline">{pending ? 'Invited' : roleLabel(i.status)}</Badge>
+                    </div>
+                    {!editing && (
+                      <p className="dx-srow-desc">
+                        {roleLabel(i.role)}{pending && i.expiresAt ? `, expires ${shortDate(i.expiresAt)}` : ''}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                {pending && (
+                  <div className="dx-srow-control">
+                    {editing
+                      ? <InviteEditor invite={i} busy={editBusy} onSave={(p) => updateInvite(i.id, p)} onCancel={() => setEditingInvite('')} />
+                      : <>
+                          <IconAction label="Edit invite" onClick={() => setEditingInvite(i.id)}><PencilSimple size={16} aria-hidden /></IconAction>
+                          <IconAction label="Revoke invite" danger onClick={() => revokeInvite(i.id)}><Trash size={16} aria-hidden /></IconAction>
+                        </>}
                   </div>
                 )}
               </div>
-            ))}
-          </div>
-        </Card>
-      )}
+            );
+          })}
+        </div>
+      </section>
 
-      {/* Create org moved to the sidebar org-switcher ("+ Create organization").
-          Joining is via a shared invite link (?invite= on load) — no join UI here. */}
+      {/* Leave is for everyone: nobody should need the owner's say-so to walk out. The last owner
+          is blocked (it would orphan the org), which also keeps you in your personal org.
+          Delete is owner-only and never the last org, or the session lands where every write 410s. */}
+      {activeOrg && (
+        <SettingsGroup id="danger" label="Danger zone">
+          <SettingsRow title="Leave organization"
+            description={isLastOwner
+              ? 'You are the last owner. Make someone else an owner first.'
+              : 'You lose access to its sandboxes, and your API keys for it are revoked.'}>
+            <Button variant="danger" size="sm" onClick={leaveOrg} disabled={isLastOwner} loading={leaveBusy}>Leave</Button>
+          </SettingsRow>
+          {isOwner && (
+            <SettingsRow title="Delete organization"
+              description={orgs.length <= 1
+                ? 'You need at least one other organization before deleting this one.'
+                : 'Deactivates it for everyone. Billing and audit records are kept.'}>
+              <Button variant="danger" size="sm" onClick={deleteOrg} disabled={orgs.length <= 1} loading={deleteBusy}>Delete</Button>
+            </SettingsRow>
+          )}
+        </SettingsGroup>
+      )}
 
       {inviteOpen && (
         <InviteModal
@@ -1139,7 +887,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           onClose={() => setInvitesPanelOpen(false)}
         />
       )}
-    </>
+    </div>
   );
 }
 

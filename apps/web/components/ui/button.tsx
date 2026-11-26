@@ -6,6 +6,13 @@ import { RadioGroupPrimitive, RadioPrimitive } from '@/components/base/radio-gro
 import { SegmentedControl, SegmentedControlItem } from '@/components/base/segmented-control';
 import { cx } from './cx';
 
+// Which variant, in the product (dashboard, admin):
+//   accent     the one main action of a surface: a page's create/connect button ("New sandbox", "Add repositories"),
+//              an empty state's call to action, a dialog's or a card's confirm. One per surface, with AddIcon on creates.
+//   secondary  every other action next to it (Cancel, Sync, Refresh, Download).
+//   ghost      quiet actions inside rows and toolbars; icon-only buttons.
+//   danger*    destructive actions; a dialog that deletes uses `danger` for its confirm, not accent.
+//   primary    the sign-in screen only (its own dark-pinned styling). Never in the dashboard.
 export type ButtonVariant = 'primary' | 'accent' | 'secondary' | 'ghost' | 'text' | 'danger' | 'danger-outline' | 'danger-ghost';
 export type ButtonSize = 'sm' | 'md';
 

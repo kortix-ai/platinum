@@ -241,6 +241,128 @@ dbTest('a namespace keeps max_entries; the budget evicts least recently used, th
   expect(live).toBe(2);
 });
 
+dbTest('max_bytes is local, inclusive, per save, and refuses oversize without side effects', async () => {
+  const { patchOrgOverride } = await import('../config');
+  const org = await makeOrg(pg); orgs.push(org);
+  await patchOrgOverride(org, { set: { cacheMaxGiB: 1, volMaxCount: 50 } }, 'volcache.int');
+  const src = await sourceVolume(org, 300 * MIB);
+  const other = await save(org, 'proj:other:ws', 'only', src.id);
+  const a = await save(org, 'proj:a:ws', 'a', src.id);
+  const b = await save(org, 'proj:a:ws', 'b', src.id, { max_bytes: 600 * MIB });
+  expect(b.status).toBe(201);
+  expect(b.body.evicted).toEqual([]); // equality fits
+  // Make a the MRU while b remains newest by creation.
+  await pg`UPDATE volume_cache_entries SET last_hit_at = now() + interval '1 minute' WHERE id = ${a.body.id}`;
+  const c = await save(org, 'proj:a:ws', 'c', src.id, { max_bytes: 600 * MIB });
+  expect(c.status).toBe(201);
+  expect(c.body.evicted).toEqual([b.body.id]);
+  as(org);
+  expect((await call('GET', '/v1/caches?namespace=proj:other:ws')).body.entries.map((e: any) => e.id)).toEqual([other.body.id]);
+  const snapshot = async () => ({
+    entries: await pg`SELECT id, volume_id, evicted_at FROM volume_cache_entries WHERE org_id = ${org} ORDER BY id`,
+    volumes: await pg`SELECT id, deleted_at FROM volumes WHERE org_id = ${org} ORDER BY id`,
+  });
+  // Wait for the previous successful save's asynchronous cleanup before snapshotting.
+  const { dropEntries } = await import('./service');
+  await dropEntries(org, c.body.evicted);
+  const before = await snapshot(); const beforeCopies = copies;
+  for (const key of ['oversize', 'a']) {
+    const r = await save(org, 'proj:a:ws', key, src.id, { max_bytes: 300 * MIB - 1, max_entries: 1 });
+    expect(r.status).toBe(413);
+    expect(r.body).toMatchObject({ code: 'cache_too_large', size_bytes: 300 * MIB, max_bytes: 300 * MIB - 1 });
+  }
+  expect(await snapshot()).toEqual(before);
+  expect(copies).toBe(beforeCopies);
+  // A fitting duplicate never replaces an immutable key or evicts anything.
+  const duplicate = await save(org, 'proj:a:ws', 'a', src.id, { max_bytes: 300 * MIB });
+  expect(duplicate.status).toBe(409);
+  expect(duplicate.body.code).toBe('cache_key_exists');
+  expect(await snapshot()).toEqual(before);
+  const d = await save(org, 'proj:a:ws', 'd', src.id, { max_bytes: 600 * MIB, max_entries: 1 });
+  expect(d.status).toBe(201);
+  expect(new Set(d.body.evicted)).toEqual(new Set([a.body.id, c.body.id]));
+  // The cap is not persisted: omission preserves the old behavior on the next save.
+  const e = await save(org, 'proj:a:ws', 'e', src.id);
+  expect(e.status).toBe(201);
+  expect(e.body.evicted).toEqual([]);
+});
+
+dbTest('a capped finalization refuses un-evictable reservations without destructive eviction', async () => {
+  const src = await sourceVolume(ORG_B, 10 * MIB);
+  const { newEntryId } = await import('./service');
+  const pending = newEntryId();
+  await pg`INSERT INTO volume_cache_entries (id, org_id, namespace, key, source_volume_id, source_commit_id, size_bytes, file_count, ttl_seconds)
+    VALUES (${pending}, ${ORG_B}, 'pending-cap', 'pending', ${src.id}, ${src.head}, ${20 * MIB}, 1, 3600)`;
+  try {
+    const r = await save(ORG_B, 'pending-cap', 'new', src.id, { max_bytes: 20 * MIB });
+    expect(r.status).toBe(409);
+    expect(r.body.code).toBe('cache_save_in_progress');
+    const rows = await pg`SELECT id, evicted_at FROM volume_cache_entries WHERE org_id = ${ORG_B} AND namespace = 'pending-cap'`;
+    expect([...rows]).toEqual([expect.objectContaining({ id: pending, evicted_at: null })]);
+    const [{ n }] = await pg`SELECT count(*)::int AS n FROM volumes WHERE org_id = ${ORG_B} AND kind = 'cache' AND deleted_at IS NULL
+      AND name NOT IN (SELECT 'vcache-' || lower(substring(id from 5)) FROM volume_cache_entries WHERE org_id = ${ORG_B})`;
+    expect(n).toBe(0);
+  } finally {
+    await pg`DELETE FROM volume_cache_entries WHERE id = ${pending}`;
+  }
+});
+
+dbTest('failed finalization retains its cleanup row when volume deletion fails, then sweep retries', async () => {
+  const src = await sourceVolume(ORG_B, 10 * MIB);
+  const { newEntryId, sweepVolumeCaches } = await import('./service');
+  const pending = newEntryId();
+  await pg`INSERT INTO volume_cache_entries (id, org_id, namespace, key, source_volume_id, source_commit_id, size_bytes, file_count, ttl_seconds)
+    VALUES (${pending}, ${ORG_B}, 'cleanup-cap', 'pending', ${src.id}, ${src.head}, ${20 * MIB}, 1, 3600)`;
+  // Local fixture: reject deletion only for the new hidden volume in this namespace.
+  await pg.unsafe(`CREATE FUNCTION pdev_cache_delete_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL AND EXISTS (
+        SELECT 1 FROM volume_cache_entries WHERE volume_id = NEW.id AND namespace = 'cleanup-cap' AND key = 'new'
+      ) THEN RAISE EXCEPTION 'injected cache deletion failure'; END IF;
+      RETURN NEW;
+    END $$`);
+  await pg.unsafe('CREATE TRIGGER pdev_cache_delete_failure BEFORE UPDATE ON volumes FOR EACH ROW EXECUTE FUNCTION pdev_cache_delete_failure()');
+  let failed: any;
+  try {
+    const r = await save(ORG_B, 'cleanup-cap', 'new', src.id, { max_bytes: 20 * MIB });
+    expect(r.status).toBe(409);
+    expect(r.body.code).toBe('cache_save_in_progress');
+    [failed] = await pg`SELECT id, volume_id, evict_reason FROM volume_cache_entries WHERE org_id = ${ORG_B} AND namespace = 'cleanup-cap' AND key = 'new'`;
+    expect(failed.evict_reason).toBe('save_failed');
+    expect(failed.volume_id).toBeTruthy();
+  } finally {
+    await pg.unsafe('DROP TRIGGER pdev_cache_delete_failure ON volumes');
+    await pg.unsafe('DROP FUNCTION pdev_cache_delete_failure()');
+  }
+  await sweepVolumeCaches();
+  expect((await pg`SELECT id FROM volume_cache_entries WHERE id = ${failed.id}`).length).toBe(0);
+  const [v] = await pg`SELECT deleted_at FROM volumes WHERE id = ${failed.volume_id}`;
+  expect(v.deleted_at).not.toBeNull();
+  expect((await pg`SELECT id FROM volume_cache_entries WHERE id = ${pending} AND evicted_at IS NULL`).length).toBe(1);
+  await pg`DELETE FROM volume_cache_entries WHERE id = ${pending}`;
+});
+
+dbTest('concurrent capped saves serialize eviction and keep the namespace within its cap', async () => {
+  const src = await sourceVolume(ORG_B, 10 * MIB);
+  as(ORG_B);
+  const results = await Promise.all(['one', 'two', 'three'].map((key) =>
+    call('POST', '/v1/caches', { namespace: 'concurrent', key, volume: src.id, max_bytes: 20 * MIB })));
+  expect(results.some((r) => r.status === 201)).toBe(true);
+  for (const r of results) {
+    expect([201, 409]).toContain(r.status);
+    if (r.status === 409) expect(r.body.code).toBe('cache_save_in_progress');
+  }
+  const rows = await pg`SELECT id, size_bytes FROM volume_cache_entries WHERE org_id = ${ORG_B}
+    AND namespace = 'concurrent' AND evicted_at IS NULL`;
+  expect(rows.length).toBeGreaterThan(0);
+  expect(rows.reduce((n, r) => n + Number(r.size_bytes), 0)).toBeLessThanOrEqual(20 * MIB);
+  // Same-key races still reserve exactly one row.
+  const same = await Promise.all([1, 2].map(() => call('POST', '/v1/caches', {
+    namespace: 'same-key', key: 'one', volume: src.id, max_bytes: 10 * MIB,
+  })));
+  expect(same.map((r) => r.status).sort()).toEqual([201, 409]);
+});
+
 dbTest('another org never restores, lists or deletes an entry', async () => {
   const src = await sourceVolume(ORG_A, 5 * MIB);
   const s = await save(ORG_A, 'iso', 'secret-1', src.id);
@@ -325,6 +447,7 @@ dbTest('delete removes the entry and its volume; bad input is 400', async () => 
     { namespace: '', key: 'k', volume: src.id }, { namespace: 'a b', key: 'k', volume: src.id },
     { namespace: 'n', key: '-k', volume: src.id }, { namespace: 'n', key: 'k' }, { namespace: 'n', key: 'k', volume: src.id, ttl_seconds: 10 },
     { namespace: 'n', key: 'k', volume: src.id, max_entries: 0 },
+    ...[0, -1, 0.5, '100', true, Number.MAX_SAFE_INTEGER + 1].map((max_bytes) => ({ namespace: 'n', key: 'k', volume: src.id, max_bytes })),
   ]) {
     const r = await call('POST', '/v1/caches', body);
     expect({ body, status: r.status }).toEqual({ body, status: 400 });

@@ -60,10 +60,11 @@ import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModePa
 import { throwIfElsewhere } from '../vol/directory';
 import { volumeHealth } from '../vol/health';
 import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, limitRefusal, subPathMaxBytes, volumeLimitsOf, volumeSizeCap } from '../vol/limits';
-import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFolder, mountedFolderSizes, releasePlan } from '../vol/folderUsage';
+import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFolder, releasePlan } from '../vol/folderUsage';
+import { readVolumeView } from '../vol/volumeView';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
-import { storedBytesEstimate, orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount } from '../vol/service';
+import { orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount } from '../vol/service';
 import { admitSharedfsWriter, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
@@ -582,8 +583,16 @@ export const volumesRoute = new Hono<Env>()
   }))
 
   .get('/:v', wrap(async (c) => {
-    const vol = await loadVolume(c);
-    const [counts, stored, folders, dur, source] = await Promise.all([liveMountCounts([vol.id]), storedBytesEstimate(vol), mountedFolderSizes(vol), volumeDurabilityEffective(vol), sourceView(vol.orgId, vol.id)]);
+    // The row and everything below it but the bucket and a shared volume's
+    // live counters, in one statement (vol/volumeView.ts).
+    const auth = c.get('auth') as AuthCtx;
+    const view = await readVolumeView(auth.orgId, c.req.param('v'));
+    if (!view) {
+      await throwIfElsewhere(auth.orgId, c.req.param('v'));
+      throw new VolConflict(404, 'volume_not_found', 'volume not found');
+    }
+    const { vol, stored, folders, durability: dur } = view;
+    const source = view.sourceId ? await sourceView(vol.orgId, vol.id) : null;
     const factor = volStoredBytesFactor();
     const size = volumeSizeCap(vol);
     // A shared volume's counters from the metadata service, as they are now;
@@ -604,7 +613,7 @@ export const volumesRoute = new Hono<Env>()
       if (hc) head = { head_commit_id: hc.id, last_commit_at: hc.at };
     }
     return c.json({
-      ...serializeVolume(vol, counts.get(vol.id) ?? 0),
+      ...serializeVolume(vol, view.liveMounts),
       ...(isSharedfs(vol) ? { head_stamp: headStamp, ...(head ?? {}) } : {}),
       ...dur,
       // The connected bucket, without its keys; null when none is.
@@ -2105,15 +2114,14 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const [row] = await mountsWithNames(eq(volumeMounts.id, m.id));
       return c.json({ commit: null, mount: row, command_id: cmdId }, 202);
     }
-    if (cmd.status === 'failed') {
-      // The host's completion parks the row (onVolCommandComplete) only after the command reads
-      // failed, and not before waiters see it (hosts.ts runs it after the commit, unawaited, for an
-      // unmount). Answered at once, a caller saw 503 commit_failed beside a row still 'unmounting',
-      // and its retry raced the parking (api-int on #3089, 2026-11-08). Answer once the row has
-      // settled, bounded: past the bound the answer is the same, the row just has not caught up.
-      await rowLeft(m.id, cmdId, 'unmounting', DETACH_SETTLE_MS);
-      throw hostFailure(cmd, 'commit_failed');
-    }
+    // The host's completion ends or parks the row (onVolCommandComplete) only after the command
+    // reads done or failed, and not before waiters see it (hosts.ts runs it after the commit,
+    // unawaited, for an unmount). Answered at once, a caller saw 503 commit_failed beside a row
+    // still 'unmounting', and its retry raced the parking (api-int on #3089, 2026-11-08); a done
+    // detach answered 200 beside the same row. Answer once the row has settled, bounded: past
+    // the bound the answer is the same, the row just has not caught up.
+    await rowLeft(m.id, cmdId, 'unmounting', DETACH_SETTLE_MS);
+    if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
     const final = await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit);
     return c.json({ commit: final ?? (commit ? null : await commitLandedSince(m, since)) });
   }))

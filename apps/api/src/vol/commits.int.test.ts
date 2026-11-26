@@ -480,20 +480,23 @@ dbTest('a departing mount that turns into a merge job during the wait is still w
   await pg`UPDATE volume_merge_jobs SET state = 'done', finished_at = now() WHERE id = ${job}`;
 }, 30_000);
 
-dbTest('a lost host ends its live mounts but keeps the unflushed ones', async () => {
+dbTest('a lost host ends its live mounts but keeps the unflushed and parked ones', async () => {
   const { markHostMountsLost } = await import('./mounts');
   const v = await volume();
-  const live = newMountId(), unflushed = newMountId();
-  for (const [id, state] of [[live, 'mounted'], [unflushed, 'unflushed']] as const) {
+  const live = newMountId(), unflushed = newMountId(), parked = newMountId();
+  for (const [id, state] of [[live, 'mounted'], [unflushed, 'unflushed'], [parked, 'parked']] as const) {
     await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
              VALUES (${id}, ${v.id}, ${orgId}, ${`sbx_lost_${id}`}, ${hostId}, '/data', 1, ${v.head}, ${v.head}, ${state})`;
   }
   await markHostMountsLost(hostId);
-  const rows = await pg`SELECT id, state FROM volume_mounts WHERE id IN (${live}, ${unflushed})`;
+  const rows = await pg`SELECT id, state FROM volume_mounts WHERE id IN (${live}, ${unflushed}, ${parked})`;
   const st = new Map(rows.map((r: any) => [r.id, r.state]));
   expect(st.get(live)).toBe('lost');
   // Its overlays are durable on that host: a reboot brings them back.
   expect(st.get(unflushed)).toBe('unflushed');
+  // A stopped sandbox's mount: no VM went with the host, and nothing would
+  // ever bring a lost one back; its next start remounts it.
+  expect(st.get(parked)).toBe('parked');
 });
 
 dbTest('a deleted volume opens no upload intent', async () => {

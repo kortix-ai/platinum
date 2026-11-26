@@ -21,19 +21,20 @@
  * page, hairlines as ink at 6-8 %, tints for hover and selection, colour only for status. Dark mirrors it in white.
  * The violet accent (--ui-accent, --ui-ring: focus and selection) is unchanged.
  *
- * Light: page #fcfcfc, elevated #fff, wash #f8f8f8, ink #191919, strong #000, secondary ink 62 % (#6f6f6f, 4.9:1 on
+ * Light: page #fff, elevated #fff, wash #f8f8f8, ink #191919, strong #000, secondary ink 62 % (#6f6f6f, 4.9:1 on
  * the page; ink 56 % is 4.0:1, below AA at 14-16 px), disabled ink 40 %, tints black 6/4/2 %, borders black 8/6 %.
- * Dark: page #141414, elevated #1f1f1f, wash #282828, ink white 90 % (#e8e8e8, 15:1), secondary white 52 %
+ * Dark: page #0a0a0a, elevated #0f0f0f, wash #141414 (the accent at its deepest), ink white 90 % (#e8e8e8, 15:1), secondary white 52 %
  * (#8e8e8e, 5.6:1), the same tints and borders in white.
  * The light values sit on html AND on the app's inner .pt-light, which re-declares the legacy ramps for itself. */
 
 html.pt-dash-dark {
-  --dx-page: #141414;
-  --dx-raised: #1f1f1f;
-  --dx-wash: #282828;
+  --dx-page: #0a0a0a;   /* near-black, no grey cast: surfaces split by hairlines, not fills */   /* the accent at its deepest: violet-black */
+  --dx-raised: #0f0f0f;
+  --dx-wash: #141414;
   --dx-tint: rgb(255 255 255 / .04);
   --dx-hover: rgb(255 255 255 / .06);
   --dx-select: rgb(255 255 255 / .08);
+  --dx-current: color-mix(in srgb, #a78bfa 14%, transparent);   /* the page you are on, in the rail */
   --dx-line: rgb(255 255 255 / .08);
   --dx-line-strong: rgb(255 255 255 / .12);
   --dx-text: #e8e8e8;
@@ -54,14 +55,14 @@ html.pt-dash-dark {
   --color-zinc-400: #a3a3a3;
   --color-zinc-500: #8e8e8e;
   --color-zinc-600: #8e8e8e;
-  --color-zinc-700: #3a3a3a;
-  --color-zinc-800: #2b2b2b;
-  --color-zinc-900: #1f1f1f;
-  --color-zinc-950: #141414;
+  --color-zinc-700: #2a2a2a;
+  --color-zinc-800: #1c1c1c;
+  --color-zinc-900: #0f0f0f;
+  --color-zinc-950: #0a0a0a;
 
-  --ui-page: #141414;
-  --ui-surface: #141414;
-  --ui-raised: #1f1f1f;
+  --ui-page: #0a0a0a;
+  --ui-surface: #0a0a0a;
+  --ui-raised: #161616;
   --ui-hair: rgb(255 255 255 / .08);
   --ui-edge: rgb(255 255 255 / .12);
   --ui-head: #e8e8e8;
@@ -75,12 +76,13 @@ html.pt-dash-dark {
 
 html.pt-boot-light,
 html.pt-boot-light .pt-light {
-  --dx-page: #fcfcfc;   /* a neutral near-white; white surfaces sit on it */
+  --dx-page: #ffffff;   /* white: surfaces split by hairlines, not grey fills */
   --dx-raised: #ffffff;
   --dx-wash: #f8f8f8;
   --dx-tint: rgb(0 0 0 / .04);
   --dx-hover: rgb(0 0 0 / .06);
   --dx-select: rgb(0 0 0 / .08);
+  --dx-current: color-mix(in srgb, #6d4fd6 8%, transparent);
   --dx-line: rgb(0 0 0 / .08);
   --dx-line-strong: rgb(0 0 0 / .12);
   --dx-text: #191919;
@@ -104,7 +106,7 @@ html.pt-boot-light .pt-light {
   --color-zinc-900: #f2f2f2;
   --color-zinc-950: #f8f8f8;
 
-  --ui-page: #fcfcfc;
+  --ui-page: #ffffff;
   --ui-surface: #ffffff;
   --ui-raised: #f2f2f2;
   --ui-hair: rgb(0 0 0 / .06);
@@ -264,6 +266,36 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
   gap: 2px;
 }
 .dx-rail-foot { flex: none; padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 2px; }
+/* Rows keep their 36px when the list outgrows the rail: the nav scrolls instead of squeezing them. */
+.dx-rail-nav > *, .dx-rail-nav .dx-rail-item { flex: none; }
+
+/* A row with pages under it (Runners): the row opens the page, the caret beside it folds the list. */
+.dx-rail-group { display: flex; flex-direction: column; }
+.dx-rail-group-row { position: relative; }
+.dx-rail-group-row .dx-rail-item { padding-right: 36px; }
+.dx-rail-caret {
+  position: absolute; top: 4px; right: 4px; width: 28px; height: 28px;
+  display: inline-flex; align-items: center; justify-content: center; color: var(--dx-muted);
+}
+.dx-rail-caret svg { transition: transform 150ms cubic-bezier(.23, 1, .32, 1); transform: rotate(-90deg); }
+.dx-rail-caret[aria-expanded='true'] svg { transform: none; }
+@media (hover: hover) and (pointer: fine) { .dx-rail-caret:hover { color: var(--dx-text); background: var(--dx-hover); } }
+.dx-rail-caret:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: -2px; }
+@media (prefers-reduced-motion: reduce) { .dx-rail-caret svg { transition: none; } }
+
+/* The nested list: indented under the row's icon, a hairline on its left, quieter and shorter rows. */
+.dx-rail-sub { list-style: none; margin: 2px 0 4px 18px; padding: 0 0 0 9px; border-left: 1px solid var(--dx-line); display: flex; flex-direction: column; gap: 1px; }
+.dx-rail-subitem {
+  width: 100%; height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 10px;
+  font-size: 13px; color: var(--dx-muted); text-align: left;
+  transition: color 150ms ease, background-color 150ms ease;
+}
+@media (hover: hover) and (pointer: fine) { .dx-rail-subitem:hover { color: var(--dx-text); background: var(--dx-hover); } }
+.dx-rail-subitem[aria-current='page'] { color: var(--dx-text); background: var(--dx-current); }
+.dx-rail-subitem:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: -2px; }
+/* While a page under the row is the current one, the row keeps its text but gives up the fill: one mark per page. */
+.dx-rail-group:has(.dx-rail-sub [aria-current='page']) .dx-rail-group-row .dx-rail-item[aria-current='page'] { background: transparent; }
+.dx-rail-subnote { padding: 6px 10px 2px; font-size: 11px; color: var(--dx-muted); font-variant-numeric: tabular-nums; }
 /* The organization switcher: one row under the header, above the pages it scopes, with a hairline below. */
 .dx-rail-org { flex: none; padding: 8px 10px; border-bottom: 1px solid var(--dx-line); display: flex; flex-direction: column; }
 /* The person's picture sits in the same 18px icon slot as the tiles (it overhangs it by 1px a side). */
@@ -288,7 +320,7 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
 @media (hover: hover) and (pointer: fine) {
   .dx-rail-item:hover { color: var(--dx-text); background: var(--dx-hover); }
 }
-.dx-rail-item[aria-current='page'] { color: var(--dx-text); background: var(--dx-select); }
+.dx-rail-item[aria-current='page'] { color: var(--dx-text); background: var(--dx-current); }
 .dx-rail-item:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: -2px; }
 .dx-rail-item[data-popup-open] { color: var(--dx-text); background: var(--dx-hover); }
 .dx-rail-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -390,8 +422,10 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
   background: var(--dx-page);
 }
 @media (max-width: 767px) { .dx-top { padding: 0 16px; } }
+/* The page's docs, on the far right of the top bar. */
+.dx-top-docs { margin-left: auto; gap: 8px; }
 
-/* "Find anything…": a filled secondary field. Icon, text and key cap share one centre line. */
+/* "Find anything…": an outlined field on the page colour. Icon, text and key cap share one centre line. */
 .dx-search {
   display: inline-flex;
   align-items: center;
@@ -400,8 +434,8 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
   width: min(280px, 100%);
   min-width: 0;
   padding: 0 6px 0 10px;
-  border: 1px solid var(--dx-line);
-  background: var(--dx-tint);
+  border: 1px solid var(--dx-ctl);
+  background: transparent;
   color: var(--dx-muted);
   font-size: 13px;
   line-height: 1;
@@ -410,7 +444,7 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
 .dx-search-icon { flex: none; display: block; }
 .dx-search-text { flex: 1; min-width: 0; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 16px; }
 @media (hover: hover) and (pointer: fine) {
-  .dx-search:hover { color: var(--dx-text); border-color: var(--dx-line-strong); background: var(--dx-hover); }
+  .dx-search:hover { color: var(--dx-text); border-color: color-mix(in srgb, var(--dx-text) 28%, transparent); }
 }
 .dx-search:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: 1px; }
 @media (max-width: 767px) { .dx-search .dx-kbd { display: none; } }
@@ -688,7 +722,7 @@ html:is(.pt-dash-dark, .pt-boot-light) .b-mut { color: var(--dx-muted); }
 .dx-avatar-edit { display: block; line-height: 0; }
 .dx-avatar-edit[data-busy] { opacity: .5; }
 /* A read-only field reads as a value, not a box to type in. */
-html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly] { background: var(--dx-wash); color: var(--dx-muted); cursor: default; }
+html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly] { background: transparent; color: var(--dx-muted); cursor: default; }
 html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly]:focus { box-shadow: none; border-color: var(--dx-ctl); }
 .ui-dialog .dx-card-fields { max-width: none; margin-top: 4px; }
 
@@ -712,17 +746,16 @@ html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly]:focus { box-shad
 .dx-srow-input { width: 280px; }
 .dx-srow-select { min-width: 160px; }
 .dx-srow-value { font-size: 13px; color: var(--dx-muted); text-align: right; }
-/* Row controls are filled, not outlined: the surface already frames them, a second edge would be noise. Focus
- * still draws the accent edge. */
+/* Row controls are outlined on the surface colour, never grey-filled. Focus draws the accent edge. */
 .dx-srow-control :is(.ui-input, .ui-select-trigger, .ui-btn[data-variant='secondary']) {
-  border-color: transparent; background: var(--dx-hover); color: var(--dx-text);
+  border-color: var(--dx-ctl); background: transparent; color: var(--dx-text);
 }
-.dx-srow-control .ui-input[readonly] { color: var(--dx-text); background: var(--dx-hover); }
+.dx-srow-control .ui-input[readonly] { color: var(--dx-text); background: transparent; }
 .dx-srow-control :is(.ui-input:focus, .ui-select-trigger:focus-visible, .ui-select-trigger[data-popup-open]) { border-color: var(--ui-accent); }
-.dx-srow-control .ui-input[readonly]:focus { border-color: transparent; box-shadow: none; }
+.dx-srow-control .ui-input[readonly]:focus { border-color: var(--dx-ctl); box-shadow: none; }
 @media (hover: hover) and (pointer: fine) {
   .dx-srow-control :is(.ui-select-trigger:not([data-popup-open]), .ui-btn[data-variant='secondary']):hover:not(:disabled) {
-    border-color: transparent; background: color-mix(in srgb, var(--dx-text) 12%, transparent);
+    border-color: color-mix(in srgb, var(--dx-text) 28%, transparent); background: var(--dx-hover);
   }
 }
 .dx-srow-control .ui-btn[data-variant='danger'] {
@@ -1026,3 +1059,47 @@ html:is(.pt-dash-dark, .pt-boot-light) :is([role='tab'], [role='tablist'] > butt
 .dx-ref-terms summary::-webkit-details-marker { display: none; }
 .dx-ref-terms summary::before { content: '+'; display: inline-block; width: 10px; color: var(--ui-muted); }
 .dx-ref-terms[open] summary::before { content: '−'; }
+
+/* An app's log console (AppsTab): fills the drawer under its controls instead of a fixed share of the window. */
+.app-console { height: calc(100dvh - 300px); min-height: 240px; }
+
+/* New app: the source radio cards (AppsTab). Hairline at rest, a step darker on hover, the text colour's outline and a
+ * faint tint when chosen. The mark takes the text colour; colours and borders ease, nothing moves. */
+.na-source { border-color: var(--dx-line); color: var(--dx-text); background: transparent;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease; }
+.na-source .na-source-mark { color: var(--dx-muted); transition: color 150ms ease; }
+@media (hover: hover) and (pointer: fine) { .na-source:hover { border-color: var(--dx-line-strong); } }
+.na-source:is([aria-checked='true'], [aria-pressed='true']) { border-color: var(--ui-head); background: color-mix(in srgb, var(--ui-head) 4%, transparent); }
+.na-source:is([aria-checked='true'], [aria-pressed='true']) .na-source-mark { color: var(--ui-head); }
+.na-source:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: 2px; }
+
+/* ── organization page (OrganizationTab.tsx, PlanPanel.tsx) ─────────────────
+ * Built on the settings groups above. A group head can carry an action; member rows lead with the avatar;
+ * a pool limit is a thin bar and its figure. */
+.dx-sgroup-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 8px 2px; min-height: 32px; }
+.dx-sgroup-head .dx-sgroup-label { margin: 0; }
+.dx-sgroup-count { margin-left: 2px; color: var(--dx-muted); font-variant-numeric: tabular-nums; }
+.dx-org > .dx-sgroup-card { padding: 0 20px; }
+.dx-org-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.dx-org-id { font-family: var(--font-mono); font-size: 12px; }
+.dx-org-role { min-width: 112px; }
+.dx-num { font-variant-numeric: tabular-nums; color: var(--dx-text); }
+.dx-truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.dx-person { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.dx-person-text { min-width: 0; }
+.dx-person-ghost {
+  flex: none; display: grid; place-items: center; width: 32px; height: 32px;
+  border: 1px dashed var(--dx-line-strong); font-size: 13px; color: var(--dx-muted);
+}
+.dx-meter { display: flex; align-items: center; gap: 16px; }
+.dx-meter-track { width: 160px; height: 4px; background: var(--dx-line); overflow: hidden; }
+.dx-meter-fill { display: block; height: 100%; background: var(--dx-text); transition: width 200ms var(--dx-ease-out); }
+.dx-meter[data-hot] .dx-meter-fill { background: var(--dx-red); }
+.dx-meter-value { min-width: 96px; text-align: right; font-size: 13px; color: var(--dx-muted); font-variant-numeric: tabular-nums; }
+.dx-org-invites .dx-srow { padding-inline: 0; }
+@media (max-width: 640px) {
+  .dx-meter-track { flex: 1; width: auto; }
+  .dx-meter-value { text-align: left; }
+}
+/* A row with no second line is a fact and its value: no need for the full 72px. */
+.dx-org .dx-srow:not(:has(.dx-srow-desc)) { min-height: 56px; padding-block: 10px; }

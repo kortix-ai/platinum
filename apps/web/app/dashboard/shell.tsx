@@ -16,7 +16,7 @@
 
 import { Dialog as D } from '@base-ui/react/dialog';
 import {
-  Check, CaretUpDown as ChevronsUpDown, Command, CreditCard, Gear, SignOut as LogOut, List as MenuIcon, Moon, Plus,
+  BookOpenText, CaretDown, Check, CaretUpDown as ChevronsUpDown, Command, CreditCard, Gear, SignOut as LogOut, List as MenuIcon, Moon, Plus,
   MagnifyingGlass as Search, Sun, UserCircle, UserPlus,
 } from '@phosphor-icons/react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -31,7 +31,8 @@ import {
 import { Dialog, DialogContent, Tooltip, TooltipProvider } from '@/components/ui/overlay';
 import { usePortalContainer } from '@/components/ui/portal';
 
-export type NavItem = { key: string; label: string; icon: ReactNode };
+/** `sub`: pages nested under this row, shown while it is open (Runners). */
+export type NavItem = { key: string; label: string; icon: ReactNode; sub?: ReactNode };
 export type Org = { id: string; name: string; role?: string; personal?: boolean };
 
 const ROLE_LABEL: Record<string, string> = { owner: 'Owner', admin: 'Admin', member: 'Member', viewer: 'Viewer' };
@@ -117,7 +118,7 @@ function RailTip({ show, label, children }: { show: boolean; label: ReactNode; c
 }
 
 export function Rail({
-  items, tab, onTab, footer, drill, expanded, onToggle, mobileOpen, onMobileClose,
+  items, tab, onTab, footer, expanded, onToggle, mobileOpen, onMobileClose,
   orgs, activeOrgId, onSwitchOrg, onCreateOrg, orgCap, orgOwned, orgCapReached, user, orgRole, theme, onSetTheme, onLogout,
 }: {
   items: NavItem[];
@@ -128,7 +129,6 @@ export function Rail({
   footer?: Array<{ key: string; label: string; icon: ReactNode; href?: string; external?: boolean; meta?: string }>;
   /** A section's own navigation (Runners) that replaces the main list while that section is open. It needs its
    *  labels, so the rail shows open while it is there. */
-  drill?: ReactNode;
   expanded: boolean;
   onToggle: () => void;
   mobileOpen: boolean;
@@ -148,7 +148,7 @@ export function Rail({
   onSetTheme: (t: 'light' | 'dark') => void;
   onLogout: () => void;
 }) {
-  const open = expanded || !!drill;
+  const open = expanded;
   const collapsed = !open;
 
   // Peek: the collapsed rail shown open while hovered or focused. Pointer intent waits 100ms so passing over the rail
@@ -196,6 +196,8 @@ export function Rail({
     await onCreateOrg(n);
   };
   const toggleLabel = open ? 'Collapse sidebar' : peek ? 'Keep sidebar open' : 'Expand sidebar';
+  // Which nested lists the person folded or unfolded by hand; unset follows the open tab.
+  const [openSub, setOpenSub] = useState<Record<string, boolean>>({});
 
   return (
     <TooltipProvider>
@@ -213,7 +215,7 @@ export function Rail({
             <PtMark size={14} />
             <span className="dx-rail-wordmark"><PtWordmark size={12} /></span>
           </a>
-          {showing && !drill && (
+          {showing && (
             <Tooltip content={<TipKeys label={toggleLabel} keys="⌘B" />} side="right">
               <button type="button" className="dx-rail-toggle" aria-label={toggleLabel} aria-expanded={open} onClick={onToggle}>
                 <SidebarIcon />
@@ -268,17 +270,39 @@ export function Rail({
         </div>
 
         <nav className="dx-rail-nav">
-          {drill ?? items.map(it => (
-            <RailTip key={it.key} show={iconOnly} label={it.label}>
-              <button type="button" className="dx-rail-item"
-                aria-current={tab === it.key ? 'page' : undefined}
-                aria-label={iconOnly ? it.label : undefined}
-                onClick={() => onTab(it.key)}>
-                <span className="dx-rail-icon" aria-hidden>{it.icon}</span>
-                <span className="dx-rail-label">{it.label}</span>
-              </button>
-            </RailTip>
-          ))}
+          {items.map(it => {
+            const row = (
+              <RailTip key={it.key} show={iconOnly} label={it.label}>
+                <button type="button" className="dx-rail-item"
+                  aria-current={tab === it.key ? 'page' : undefined}
+                  aria-label={iconOnly ? it.label : undefined}
+                  onClick={() => { onTab(it.key); if (it.sub) setOpenSub(o => ({ ...o, [it.key]: true })); }}>
+                  <span className="dx-rail-icon" aria-hidden>{it.icon}</span>
+                  <span className="dx-rail-label">{it.label}</span>
+                </button>
+              </RailTip>
+            );
+            if (!it.sub) return row;
+            // A row with pages under it: the row opens the page, the caret folds the list. Folded by default, and
+            // unfolded while its tab is open, unless the person folded it. The icon-only rail shows the row alone.
+            const subOpen = showing && (openSub[it.key] ?? tab === it.key);
+            const id = `dx-sub-${it.key}`;
+            return (
+              <div key={it.key} className="dx-rail-group">
+                <div className="dx-rail-group-row">
+                  {row}
+                  {showing && (
+                    <button type="button" className="dx-rail-caret" aria-expanded={subOpen} aria-controls={id}
+                      aria-label={`${subOpen ? 'Hide' : 'Show'} ${it.label} pages`}
+                      onClick={() => setOpenSub(o => ({ ...o, [it.key]: !subOpen }))}>
+                      <CaretDown size={14} weight="bold" aria-hidden />
+                    </button>
+                  )}
+                </div>
+                {subOpen && <div id={id}>{it.sub}</div>}
+              </div>
+            );
+          })}
         </nav>
 
         <div className="dx-rail-foot">
@@ -347,7 +371,7 @@ export function Rail({
       <Dialog open={creating} onOpenChange={(o) => { setCreating(o); if (!o) setName(''); }}>
         <DialogContent title="Create organization"
           description="Sandboxes, templates, and billing are scoped per organization."
-          actions={<Button variant="primary" onClick={submit} disabled={!name.trim()} className="dx-btn-block">Create</Button>}>
+          actions={<Button variant="accent" onClick={submit} disabled={!name.trim()} className="dx-btn-block">Create</Button>}>
           <Field label="Name">
             <Input autoFocus value={name} placeholder="Acme Inc."
               onChange={(e) => setName(e.target.value)}
@@ -361,10 +385,12 @@ export function Rail({
 
 /* ── top bar ──────────────────────────────────────────────────────────────── */
 
-export function TopBar({ title, onOpenNav, onOpenCommand }: {
+export function TopBar({ title, onOpenNav, onOpenCommand, docsHref }: {
   title: string;
   onOpenNav: () => void;
   onOpenCommand: () => void;
+  /** This page's docs page; the Docs button shows only when there is one. */
+  docsHref?: string | null;
 }) {
   const isMac = useIsMac();
   return (
@@ -379,6 +405,13 @@ export function TopBar({ title, onOpenNav, onOpenCommand }: {
         <span className="dx-search-text">Find anything…</span>
         <ShortcutKeys keys="K" className="dx-kbd" />
       </button>
+      {docsHref && (
+        <Button variant="secondary" className="dx-top-docs" {...({ render: <a href={docsHref} target="_blank" rel="noopener noreferrer" /> } as object)}
+          aria-label={`${title} docs (opens in a new tab)`}>
+          <BookOpenText size={16} aria-hidden />
+          Docs
+        </Button>
+      )}
     </header>
   );
 }

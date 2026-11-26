@@ -119,6 +119,16 @@ drawn by the real class and shows the class name to copy.
 <details className="pt-faq pt-frame-b"><summary className="pt-faq-q">…</summary></details>
 ```
 
+**Product buttons (`components/ui/button.tsx`):** one rule for every page.
+
+| Variant | Use it for |
+| --- | --- |
+| `accent` | The one main action of a surface: a page's create or connect button (`New sandbox`, `Add repositories`), an empty state's call to action, a dialog's or a card's confirm. One per surface. Creates carry `AddIcon`. |
+| `secondary` | Every other action beside it: Cancel, Sync, Refresh, Download. |
+| `ghost` | Quiet actions inside rows and toolbars, and icon-only buttons. |
+| `danger`, `danger-ghost` | Destructive actions. A dialog that deletes confirms with `danger`, not `accent`. |
+| `primary` | The sign-in screen only. Never in the dashboard. |
+
 ### Hit areas (accessibility)
 
 Every click or touch target is at least 24 × 24 px (WCAG 2.5.8), and 44 px where there is room. A small control

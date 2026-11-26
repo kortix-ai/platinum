@@ -144,7 +144,7 @@ function ConnectModal({ api, ui, vol, onClose, onDone }: any) {
   };
   const footer = h(React.Fragment, null,
     h(Button, { variant: 'ghost', size: 'sm', onClick: onClose, disabled: busy }, 'Cancel'),
-    h(Button, { variant: 'primary', onClick: submit, disabled: busy || !!formErr }, busy ? 'Connecting…' : 'Connect and import'));
+    h(Button, { variant: 'accent', onClick: submit, disabled: busy || !!formErr }, busy ? 'Connecting…' : 'Connect and import'));
   return h(Modal, { title: 'Connect a bucket', subtitle: 'Its objects are copied in as files. Changed files can be copied back.', onClose: () => { if (!busy) onClose(); }, footer, wide: true },
     h('div', { className: 'flex flex-col gap-3' },
       h(BucketFields, { api, value: form, onChange: setForm, disabled: busy }),

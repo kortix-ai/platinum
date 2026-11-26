@@ -22,7 +22,7 @@ not in the public OpenAPI document. Code: `apps/api/src/volcache/`, `apps/api/sr
 
 | Call | Scope | Result |
 |---|---|---|
-| `POST /v1/caches` `{namespace, key, volume, ref?, ttl_seconds?, max_entries?}` | `caches:write` + `volumes:read` | `201` entry, with `evicted` ids |
+| `POST /v1/caches` `{namespace, key, volume, ref?, ttl_seconds?, max_entries?, max_bytes?}` | `caches:write` + `volumes:read` | `201` entry, with `evicted` ids |
 | `POST /v1/caches/restore` `{namespace, key?, restore_keys?, name, sync_mode?}` | `caches:read` + `volumes:write` | `201` `{hit, entry, volume}` |
 | `GET /v1/caches?namespace=` | `caches:read` | entries, `used_bytes`, `max_bytes`, `entry_count` |
 | `DELETE /v1/caches/{id}` | `caches:write` | `204` |
@@ -43,15 +43,30 @@ not in the public OpenAPI document. Code: `apps/api/src/volcache/`, `apps/api/sr
 | Org budget | `limits.org_overrides[org].cacheMaxGiB`; absent or 0 = off | any positive number |
 | Entry size | the org budget | at most 100 GiB |
 | `max_entries` per namespace | 3 | 1 to 20 |
+| `max_bytes` per namespace, for this save | omitted (no namespace byte cap); `null` also omits | integer 1 to 9,007,199,254,740,991 bytes |
 | Live entries per org | 100 | fixed |
 | `ttl_seconds` (idle) | 7 days | 60 s to 30 days |
 
 The budget counts each entry at the file bytes of its saved commit. A save that exceeds the namespace
 cap or the budget evicts entries in this order:
 
-1. The namespace's least recently used entries past `max_entries`.
+1. The namespace's least recently used entries past `max_entries`, then its least recently used remaining entries until its logical bytes fit `max_bytes` (when supplied).
 2. Entries that are not the newest of their namespace, least recently used first.
 3. The newest entries of other namespaces, least recently used first.
+
+`max_bytes` counts the same logical file bytes as the org budget, not unique stored bytes. Equality
+fits. The cap applies only to the namespace named by this save and is not persisted: every save that
+needs a local cap must supply it. Omitting it preserves the existing eviction behavior. Both local
+limits apply before org-wide eviction; the org budget and its eviction order are unchanged.
+
+An entry larger than the minimum of `max_bytes` (when supplied), the org budget, and 100 GiB returns
+`413 cache_too_large` before reserving a key, forking a volume, or evicting anything. Existing keys
+remain immutable (`409 cache_key_exists` for a fitting duplicate); saving never replaces an entry.
+Saves serialize their eviction decisions under the existing org lock. In-flight reservations count
+toward bytes but are never evicted; each finishing save applies its own cap. If reservations alone
+prevent fitting, finalization returns `409 cache_save_in_progress`, cleans up its own new entry and
+volume, and evicts nothing. Retry after the other saves finish. This is a per-save
+policy, not a persistent namespace quota against subsequent uncapped saves.
 
 The new entry is never evicted. The leader's volume loop (`vol/gc.ts`, every 10 minutes) expires
 idle entries, clears saves that crashed before their fork finished, and deletes evicted entries'

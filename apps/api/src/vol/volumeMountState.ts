@@ -27,8 +27,19 @@ export const BUSY_MOUNT_STATES = [...LIVE_MOUNT_STATES, 'parked'] as const satis
 export const ATTACHED_MOUNT_STATES = ['pending', 'mounted', 'pulling'] as const satisfies readonly MountState[];
 /** A device still held by the mount's last host: a second generation must never be opened next to it (root and exclusive mounts). */
 export const DEVICE_HELD_STATES = ['mounted', 'pending', 'pulling', 'unmounting'] as const satisfies readonly MountState[];
-/** What markHostMountsLost takes to lost: every live row but an unflushed one (its overlays come back with a rebooting host), and parked ones. */
-export const HOST_LOSABLE_STATES = [...LIVE_MOUNT_STATES.filter((s) => s !== 'unflushed'), 'parked'] as const satisfies readonly MountState[];
+/**
+ * What markHostMountsLost takes to lost: every live row but an unflushed one
+ * (its overlays come back with a rebooting host). Not a parked one either: a
+ * stopped sandbox's mount has no VM to lose; it is at its last commit, or its
+ * overlay waits on that host's disk exactly like an unflushed one, and its
+ * next start remounts it either way. Taken to lost, nothing ever brought it
+ * back: the host's return revives only the mounts it lists for a running
+ * sandbox, so the row stayed lost until the sandbox started or was deleted
+ * (prod 2026-11-25: 1,844 open lost rows, nearly all on archived sandboxes
+ * whose hosts were back), read as a lost device by the volume's health and as
+ * a pin to that host by the next start.
+ */
+export const HOST_LOSABLE_STATES = LIVE_MOUNT_STATES.filter((s) => s !== 'unflushed') as readonly MountState[];
 
 /**
  * The moves a writer may make. A self-move is a re-point or a refresh of the

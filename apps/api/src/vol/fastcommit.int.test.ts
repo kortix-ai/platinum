@@ -67,6 +67,7 @@ afterAll(async () => {
   __setVolCopyImpl(null);
   for (const v of vols) {
     await pg`DELETE FROM volume_pending_blocks WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_pending_commits WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_meta WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${v}`;
@@ -192,7 +193,7 @@ dbTest('a fast ack lost with both copies rewinds the head to the last durable co
   expect(head).toMatchObject({ kind: 'restore', base_id: c2, image_sha: fakeSha('6'), index_sha: fakeSha('7') });
   const [mount] = await pg`SELECT state FROM volume_mounts WHERE id = ${v.mount}`;
   expect(mount!.state).toBe('lost');
-  const [lost] = await pg`SELECT lost_at FROM volume_pending_blocks WHERE commit_id = ${c3}`;
+  const [lost] = await pg`SELECT lost_at FROM volume_pending_rows WHERE commit_id = ${c3}`;
   expect(lost!.lost_at).not.toBeNull();
 });
 
@@ -222,6 +223,7 @@ dbTest('a silent writer\'s pending blocks are copied from L2 by another host, on
   await submitCommit({ volumeId: v2.id, commitId: c9, baseCommitId: v2.head, imageSha: fakeSha('a'), indexSha: fakeSha('b'), sizeBytes: 1073741824,
     logicalBytes: 0, fileCount: 0, authorKind: 'system', hostId: writer, pendingBlocks: [blocks[0]!], l2Node: 'l2-1' });
   await pg`UPDATE volume_pending_blocks SET created_at = now() - interval '1 minute' WHERE commit_id IN (${c2}, ${c9})`;
+  await pg`UPDATE volume_pending_commits SET created_at = now() - interval '1 minute' WHERE commit_id IN (${c2}, ${c9})`;
   await pg`UPDATE hosts SET last_heartbeat = now() - interval '5 minutes', region = 'gv-test' WHERE id = ${writer}`;
   // Only hosts in the writer's L2 ring (regional cache on, same region) copy.
   await pg`UPDATE hosts SET regional_cache_enabled = true, region = 'gv-test' WHERE id IN (${hostId}, ${otherHost})`;
@@ -237,13 +239,14 @@ dbTest('a silent writer\'s pending blocks are copied from L2 by another host, on
     expect(cmds[0]!.payload.l2Node).toBe('l2-1');
     expect([...cmds[0]!.payload.blocks].sort()).toEqual([...blocks].sort());
     await onFlushL2Complete({ id: cmds[0]!.id, hostId: cmds[0]!.host_id, payload: cmds[0]!.payload }, 'done', { flushed: blocks, missing: [] });
-    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c2}`)[0]!.n).toBe(0);
-    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c9}`)[0]!.n).toBe(1);
+    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_rows WHERE commit_id = ${c2}`)[0]!.n).toBe(0);
+    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_rows WHERE commit_id = ${c9}`)[0]!.n).toBe(1);
     expect((await vrow(v.id)).durable).toBe(2);
   } finally {
     await pg`UPDATE hosts SET regional_cache_enabled = false WHERE id IN (${hostId}, ${otherHost})`;
     await pg`DELETE FROM host_commands WHERE payload->>'fromHostId' = ${writer}`;
     await pg`DELETE FROM volume_pending_blocks WHERE host_id = ${writer}`;
+    await pg`DELETE FROM volume_pending_commits WHERE host_id = ${writer}`;
     await pg`DELETE FROM hosts WHERE id = ${writer}`;
   }
 });
@@ -257,7 +260,7 @@ dbTest('a lost fast ack rewinds once: a second report of the same loss keeps the
   await submitCommit({ ...common, commitId: c2, baseCommitId: v.head, imageSha: fakeSha('6'), indexSha: fakeSha('7'), pendingBlocks: [fakeSha('a'), fakeSha('b')], l2Node: 'l2-1' });
   // The first report names one of the two blocks: every row of the commit goes.
   expect((await fastAckLost(v.id, hostId, [fakeSha('a')])).rewoundTo).toBe(v.head);
-  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(0);
+  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_rows WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(0);
   // A healthy commit on the rewound head, then the other block reported missing.
   const head = (await vrow(v.id)).head_commit_id;
   const c4 = newCommitId();
@@ -332,12 +335,13 @@ dbTest('a pending block of a chunked volume is healed by its recipe, one of a fo
   const { submitCommit } = await import('./commits');
   const { healStalePending } = await import('./fastack');
   const common = { imageSha: fakeSha('3'), indexSha: fakeSha('4'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const };
-  const pendingOf = async (id: string) => (await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE volume_id = ${id}`)[0]!.n;
+  const pendingOf = async (id: string) => (await pg`SELECT count(*)::int AS n FROM volume_pending_rows WHERE volume_id = ${id}`)[0]!.n;
   const open = async (format: number, sha: string) => {
     const v = await volume(format);
     const c = newCommitId();
     await submitCommit({ ...common, volumeId: v.id, commitId: c, baseCommitId: v.head, mountId: v.mount, hostId, pendingBlocks: [sha], l2Node: 'l2-1' });
     await pg`UPDATE volume_pending_blocks SET created_at = now() - interval '10 minutes' WHERE volume_id = ${v.id}`;
+    await pg`UPDATE volume_pending_commits SET created_at = now() - interval '10 minutes' WHERE volume_id = ${v.id}`;
     return v;
   };
   const f2 = await open(2, fakeSha('6'));
@@ -374,14 +378,14 @@ dbTest('a fast ack loss is claimed and rewound in one transaction: a rewind that
     await pg.unsafe(`DROP FUNCTION ${fn}()`);
   }
   expect(await vrow(v.id)).toMatchObject({ head_commit_id: before.head_commit_id, seq: before.seq });
-  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(1);
+  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_rows WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(1);
   expect((await pg`SELECT state FROM volume_mounts WHERE id = ${v.mount}`)[0]!.state).toBe('mounted');
   // The next report of the same loss rewinds it, once.
   expect((await fastAckLost(v.id, hostId, [fakeSha('c')])).rewoundTo).toBe(v.head);
   const after = await vrow(v.id);
   expect(after.seq).toBe(before.seq + 1);
   expect((await pg`SELECT state FROM volume_mounts WHERE id = ${v.mount}`)[0]!.state).toBe('lost');
-  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(0);
+  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_rows WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(0);
 });
 
 const rec = async (table: 'volumes' | 'volume_commits', id: string) => {
@@ -405,15 +409,17 @@ dbTest('a stale pending row is healed only for the org whose copy is in S3: the 
     for (const v of [a, b]) {
       await submitCommit({ ...common, volumeId: v.id, commitId: newCommitId(), baseCommitId: v.head, mountId: v.mount, hostId, pendingBlocks: [sha], l2Node: 'l2-1' });
       await pg`UPDATE volume_pending_blocks SET created_at = now() - interval '10 minutes' WHERE volume_id = ${v.id}`;
+      await pg`UPDATE volume_pending_commits SET created_at = now() - interval '10 minutes' WHERE volume_id = ${v.id}`;
     }
     // Only org A's copy exists.
     await healStalePending(async (key) => (key.includes(`/${orgId}/`) && key.includes('/blocks/') ? { size: 1 } : null));
-    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE volume_id = ${a.id}`)[0]!.n).toBe(0);
-    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE volume_id = ${b.id} AND lost_at IS NULL`)[0]!.n).toBe(1);
+    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_rows WHERE volume_id = ${a.id}`)[0]!.n).toBe(0);
+    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_rows WHERE volume_id = ${b.id} AND lost_at IS NULL`)[0]!.n).toBe(1);
     expect((await vrow(a.id)).durable).toBe(2);
     expect((await vrow(b.id)).durable).toBe(1);
   } finally {
     await pg`DELETE FROM volume_pending_blocks WHERE org_id = ${orgB}`;
+    await pg`DELETE FROM volume_pending_commits WHERE org_id = ${orgB}`;
     for (const v of await pg`SELECT id FROM volumes WHERE org_id = ${orgB}`) {
       await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v.id}`;
       await pg`DELETE FROM volume_mounts WHERE volume_id = ${v.id}`;
@@ -438,7 +444,7 @@ dbTest('a writer\'s report that names no commit clears only the rows of orgs who
     for (const v of [a, b]) {
       await submitCommit({ ...common, volumeId: v.id, commitId: newCommitId(), baseCommitId: v.head, mountId: v.mount, hostId, pendingBlocks: [sha], l2Node: 'l2-1' });
     }
-    const pendingOf = async (id: string) => (await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE volume_id = ${id} AND lost_at IS NULL`)[0]!.n;
+    const pendingOf = async (id: string) => (await pg`SELECT count(*)::int AS n FROM volume_pending_rows WHERE volume_id = ${id} AND lost_at IS NULL`)[0]!.n;
     // Through the host route, with S3 unreachable: nothing is confirmed, nothing goes.
     expect((await hostBlocksFlushed(hostId, { shas: [sha] })).status).toBe(200);
     expect(await pendingOf(a.id)).toBe(1);
@@ -451,6 +457,7 @@ dbTest('a writer\'s report that names no commit clears only the rows of orgs who
     expect((await vrow(b.id)).durable).toBe(1);
   } finally {
     await pg`DELETE FROM volume_pending_blocks WHERE org_id = ${orgB}`;
+    await pg`DELETE FROM volume_pending_commits WHERE org_id = ${orgB}`;
     for (const v of await pg`SELECT id FROM volumes WHERE org_id = ${orgB}`) {
       await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v.id}`;
       await pg`DELETE FROM volume_mounts WHERE volume_id = ${v.id}`;
@@ -471,6 +478,7 @@ dbTest('the heal checks each (org, sha) once, however many volumes hold it', asy
   for (const v of vs) {
     await submitCommit({ ...common, volumeId: v.id, commitId: newCommitId(), baseCommitId: v.head, mountId: v.mount, hostId, pendingBlocks: [sha], l2Node: 'l2-1' });
     await pg`UPDATE volume_pending_blocks SET created_at = now() - interval '10 minutes' WHERE volume_id = ${v.id}`;
+    await pg`UPDATE volume_pending_commits SET created_at = now() - interval '10 minutes' WHERE volume_id = ${v.id}`;
   }
   const asked: string[] = [];
   await healStalePending(async (key) => { if (key.endsWith(sha)) asked.push(key); return key.includes(`/${orgId}/`) ? { size: 1 } : null; });
@@ -530,7 +538,7 @@ dbTest('a fork of an unmerged side commit carries its base\'s pending blocks and
   try {
     const fork = await forkVolume(await rec('volumes', v.id), await rec('volume_commits', side), `side-${v.id.slice(-12).toLowerCase()}`, { kind: 'system', id: null } as any, { root: true });
     vols.push(fork.id);
-    const rows = await pg`SELECT sha FROM volume_pending_blocks WHERE volume_id = ${fork.id} ORDER BY sha`;
+    const rows = await pg`SELECT sha FROM volume_pending_rows WHERE volume_id = ${fork.id} ORDER BY sha`;
     expect(rows.map((r: any) => r.sha)).toEqual([fakeSha('a'), fakeSha('e')]);
     expect((await vrow(fork.id)).durable).toBe(0);
   } finally {
@@ -565,7 +573,7 @@ dbTest('a fork of a side commit built on another side commit carries the whole c
   const forkAt = async (name: string) => {
     const f = await forkVolume(await rec('volumes', v.id), await rec('volume_commits', s2), `${name}-${v.id.slice(-12).toLowerCase()}`, { kind: 'system', id: null } as any, { root: true });
     vols.push(f.id);
-    return (await pg`SELECT sha FROM volume_pending_blocks WHERE volume_id = ${f.id} ORDER BY sha`).map((r: any) => r.sha);
+    return (await pg`SELECT sha FROM volume_pending_rows WHERE volume_id = ${f.id} ORDER BY sha`).map((r: any) => r.sha);
   };
   // Neither merged: Ck's, S1's and S2's blocks.
   expect(await forkAt('chain')).toEqual([fakeSha('a'), fakeSha('b'), fakeSha('e')]);
@@ -611,7 +619,7 @@ dbTest('a fast ack lost under a running root disk rewinds: the writer\'s mount g
   expect(after.seq).toBe(3);
   expect((await pg`SELECT kind FROM volume_commits WHERE id = ${after.head_commit_id}`)[0]!.kind).toBe('restore');
   expect((await pg`SELECT state FROM volume_mounts WHERE id = ${v.mount}`)[0]!.state).toBe('lost');
-  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(0);
+  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_rows WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(0);
   // A user's restore under a live root disk is still refused.
   const { restoreVolume } = await import('./service');
   const m2 = newMountId();
@@ -637,7 +645,7 @@ dbTest('a fork of a head with blocks still pending is not durable until they are
   expect(Number(fork.volFormat)).toBe(2);
   const f = await vrow(fork.id);
   expect(f).toMatchObject({ seq: 1, durable: 0 });
-  const rows = await pg`SELECT sha, host_id, l2_node FROM volume_pending_blocks WHERE volume_id = ${fork.id} ORDER BY sha`;
+  const rows = await pg`SELECT sha, host_id, l2_node FROM volume_pending_rows WHERE volume_id = ${fork.id} ORDER BY sha`;
   expect(rows.map((r: any) => r.sha)).toEqual([...blocks].sort());
   expect(rows.every((r: any) => r.host_id === hostId && r.l2_node === 'l2-1')).toBe(true);
   // A fork of the fork carries them too.
@@ -660,6 +668,7 @@ dbTest('a stale heartbeat is a silent writer only once this process has seen the
   await submitCommit({ volumeId: v.id, commitId: newCommitId(), baseCommitId: v.head, imageSha: fakeSha('a'), indexSha: fakeSha('b'), sizeBytes: 1073741824,
     logicalBytes: 0, fileCount: 0, authorKind: 'system', hostId: writer, pendingBlocks: [fakeSha('9')], l2Node: 'l2-1' });
   await pg`UPDATE volume_pending_blocks SET created_at = now() - interval '1 minute' WHERE volume_id = ${v.id}`;
+  await pg`UPDATE volume_pending_commits SET created_at = now() - interval '1 minute' WHERE volume_id = ${v.id}`;
   await pg`UPDATE hosts SET last_heartbeat = now() - interval '5 minutes', region = 'gv-hb' WHERE id = ${writer}`;
   await pg`UPDATE hosts SET regional_cache_enabled = true, region = 'gv-hb', last_heartbeat = now() WHERE id IN (${hostId}, ${otherHost})`;
   const sent = async () => (await pg`SELECT count(*)::int AS n FROM host_commands WHERE op = 'volume.flush_l2' AND payload->>'volumeId' = ${v.id}`)[0]!.n;
@@ -683,6 +692,7 @@ dbTest('a stale heartbeat is a silent writer only once this process has seen the
     await pg`UPDATE hosts SET regional_cache_enabled = false WHERE id IN (${hostId}, ${otherHost})`;
     await pg`DELETE FROM host_commands WHERE payload->>'fromHostId' = ${writer}`;
     await pg`DELETE FROM volume_pending_blocks WHERE host_id = ${writer}`;
+    await pg`DELETE FROM volume_pending_commits WHERE host_id = ${writer}`;
     await pg`DELETE FROM hosts WHERE id = ${writer}`;
   }
 });
@@ -724,6 +734,7 @@ dbTest('a conversion running on a host may use the chunk catalog while the volum
     expect((await hostClaimChunks(conv, body(5))).status).toBe(403);
   } finally {
     await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
+    await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}`;
     await pg`DELETE FROM host_commands WHERE host_id = ${conv}`;
     await pg`DELETE FROM hosts WHERE id = ${conv}`;
   }
