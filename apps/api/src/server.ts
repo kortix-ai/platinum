@@ -54,6 +54,7 @@ import {
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
+import { cachesRoute } from './api/caches';
 import { volumeS3Front } from './api/volumeS3';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
@@ -2186,6 +2187,9 @@ app.use('/v1/sandboxes/:id/*', sandboxRegionRouter);
 app.route('/v1/sandboxes', sandboxVolumesRoute);
 app.route('/v1/sandboxes', sandboxesRoute);
 app.route('/v1/volumes', volumesRoute);
+// Volume caches (api/caches.ts): granted per org (limits.org_overrides[org].cacheMaxGiB);
+// every route 404s for any other org before a handler or query runs.
+app.route('/v1/caches', cachesRoute);
 // Git-repo template builds are the apps build primitive (from-git powers apps'
 // git source; nothing else uses it). Gate that single route on flags.apps_enabled
 // — same global switch as the /v1/apps namespace — so it 404s (invisible) when
@@ -3268,6 +3272,9 @@ const hiddenApiPrefixes = (): string[] => [
   // Audio inference (api/inference.ts): private models only, granted per org,
   // so never in the public spec, the docs or the SDKs.
   '/v1/inference/audio',
+  // Volume caches (api/caches.ts): experimental, granted per org
+  // (limits.org_overrides[org].cacheMaxGiB), so never in the public spec yet.
+  '/v1/caches',
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',

@@ -13,6 +13,7 @@
 // host-agent / invm-agent change needed — the app sees the true window size + SIGWINCH.
 
 import React, { useEffect, useRef, useState } from 'react';
+import { Button } from '@/components/ui/button';
 import { sandboxWsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, hasTmuxSession, capturePane, IMG_EXT, registerTerm, unregisterTerm, safeUser, tmuxAs } from './lib';
 import { getPrefs, usePrefs, xtermTheme } from './prefs';
 
@@ -25,11 +26,11 @@ import { getPrefs, usePrefs, xtermTheme } from './prefs';
 // affect selection.
 const MOUSE_MODES = new Set([9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016]);
 
-// next/font only exposes JetBrains Mono through a CSS var — xterm's renderer needs a
+// next/font only exposes Obel Mono through a CSS var — xterm's renderer needs a
 // concrete font-family list or it silently falls back to the default mono.
 function monoFamily(): string {
   let v = '';
-  try { v = getComputedStyle(document.documentElement).getPropertyValue('--font-jetbrains').trim(); } catch {}
+  try { v = getComputedStyle(document.documentElement).getPropertyValue('--font-obel').trim(); } catch {}
   return (v ? v + ', ' : '') + 'ui-monospace, Menlo, monospace';
 }
 
@@ -574,7 +575,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
         <div className="absolute inset-0 z-40 flex items-center justify-center" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
           <div className="border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-5 py-4 text-center">
             <div className="text-[12px] text-[var(--tb-fg,#e4e4e7)]">session ended on another device</div>
-            <button onClick={() => onSessionGone(session)} className="btn-secondary mt-3 h-8 px-3 text-[12px]">Close tab</button>
+            <Button variant="secondary" onClick={() => onSessionGone(session)} className="mt-3">Close tab</Button>
           </div>
         </div>
       )}
@@ -586,7 +587,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
           <div className="pointer-events-auto border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-4 py-3 text-center shadow-lg">
             <div className="text-[12px] text-[var(--tb-fg,#e4e4e7)]">sandbox isn’t running</div>
             <div className="mt-0.5 text-[11px] text-[var(--tb-mut,#6b6b72)]">the screen below is frozen — it reconnects on start</div>
-            <button onClick={onStart} className="btn-secondary mt-2 h-8 px-3 text-[12px]">▶ Start sandbox</button>
+            <Button variant="secondary" onClick={onStart} className="mt-2">▶ Start sandbox</Button>
           </div>
         </div>
       )}
@@ -612,11 +613,11 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
           <div className="flex h-9 shrink-0 items-center gap-2 border-b border-[var(--tb-border,#212126)] px-3">
             <span className="text-[10px] uppercase tracking-wider text-[var(--tb-dim,#a1a1aa)]">scrollback — select &amp; copy</span>
             <div className="flex-1" />
-            <button className="icon-btn w-auto px-2 text-[10px] uppercase tracking-wider" title="copy everything"
+            <Button variant="ghost" size="sm" className="uppercase tracking-wider" title="copy everything"
               onClick={() => { navigator.clipboard.writeText(textView).then(() => setCopied('copied ✓')).catch(() => setCopied('clipboard blocked')); setTimeout(() => setCopied(null), 1500); }}>
               {copied || '⎘ copy all'}
-            </button>
-            <button className="icon-btn" title="close (Esc)" onClick={() => { setTextView(null); termRef.current?.focus(); }}>✕</button>
+            </Button>
+            <Button variant="ghost" size="sm" icon aria-label="close (Esc)" title="close (Esc)" onClick={() => { setTextView(null); termRef.current?.focus(); }}>✕</Button>
           </div>
           <pre ref={textRef} tabIndex={0}
             className="min-h-0 flex-1 select-text overflow-auto whitespace-pre-wrap break-words px-3 py-2 font-mono text-[12px] leading-[1.35] text-[var(--tb-fg,#e4e4e7)] focus:outline-none"

@@ -14,8 +14,10 @@
 // Typed JSX like admin-card-links.tsx.
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { ChevronRight, RefreshCw } from 'lucide-react';
+import { CaretRight as ChevronRight, ArrowClockwise as RefreshCw } from '@phosphor-icons/react';
 import { InlineError } from '@/components/inline-error';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/field';
 
 type ApiFetch = (path: string, token: string, opts?: RequestInit) => Promise<Response>;
 type Confirm = (props: { title: string; subtitle?: string; body: string; confirmLabel?: string; tone?: string }) => Promise<boolean>;
@@ -130,9 +132,9 @@ function Decide({ row, kind, token, apiFetch, uiConfirm, onDone }: {
   return (
     <form onSubmit={submit} className="flex flex-wrap items-end gap-2 px-3 py-2 text-xs" aria-label={kind === 'paid' ? `mark ${row.id} paid` : `reject ${row.id}`}>
       <label className="min-w-0 flex-1"><span className="label">{kind === 'paid' ? 'payment reference' : 'reason (shown to the user)'}</span>
-        <input className="input w-full" value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} autoFocus
+        <Input className="w-full" value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} autoFocus
           placeholder={kind === 'paid' ? 'PayPal 5TY12345AB6789012' : 'PayPal account not found'} /></label>
-      <button type="submit" className={kind === 'paid' ? 'btn-primary' : 'btn-secondary'} disabled={busy}>{busy ? 'saving…' : kind === 'paid' ? 'mark paid' : 'reject'}</button>
+      <Button type="submit" variant={kind === 'paid' ? 'primary' : 'secondary'} disabled={busy}>{busy ? 'saving…' : kind === 'paid' ? 'mark paid' : 'reject'}</Button>
       <InlineError msg={err} busy={busy} className="w-full text-[11px] text-red-400" />
     </form>
   );
@@ -179,15 +181,15 @@ export default function ReferralPayoutsView({ token, apiFetch, uiConfirm }: { to
       <div className="flex flex-wrap items-center gap-3 border-b border-zinc-800 p-3">
         <div role="group" aria-label="filter by state" className="flex flex-wrap gap-1">
           {FILTERS.map((f) => (
-            <button key={f.id} type="button" aria-pressed={filter === f.id}
-              className={filter === f.id ? 'btn-primary' : 'btn-secondary'} onClick={() => { setFilter(f.id); setOpen(null); setDeciding(null); }}>
+            <Button key={f.id} aria-pressed={filter === f.id}
+              variant={filter === f.id ? 'primary' : 'secondary'} onClick={() => { setFilter(f.id); setOpen(null); setDeciding(null); }}>
               {f.label}{f.id !== 'all' && sum ? ` · ${sum[f.id as PayoutState].count}` : ''}
-            </button>
+            </Button>
           ))}
         </div>
         <div className="ml-auto flex gap-2">
-          <button type="button" className="btn-secondary" onClick={() => void reconcile()}>run sweep</button>
-          <button type="button" className="btn-secondary" onClick={reload}><RefreshCw className="h-3 w-3" strokeWidth={1.5} /> refresh</button>
+          <Button variant="secondary" onClick={() => void reconcile()}>run sweep</Button>
+          <Button variant="secondary" onClick={reload}><RefreshCw className="h-3 w-3" strokeWidth={1.5} /> refresh</Button>
         </div>
       </div>
 
@@ -243,8 +245,8 @@ export default function ReferralPayoutsView({ token, apiFetch, uiConfirm }: { to
                     <td className="whitespace-nowrap pr-2 text-right">
                       {row.state === 'requested' ? (
                         <>
-                          <button type="button" className="btn-ghost" onClick={() => setDeciding({ id: row.id, kind: 'paid' })}>mark paid</button>
-                          <button type="button" className="btn-ghost danger" onClick={() => setDeciding({ id: row.id, kind: 'reject' })}>reject</button>
+                          <Button variant="ghost" size="sm" onClick={() => setDeciding({ id: row.id, kind: 'paid' })}>mark paid</Button>
+                          <Button variant="danger-ghost" size="sm" onClick={() => setDeciding({ id: row.id, kind: 'reject' })}>reject</Button>
                         </>
                       ) : <span className="text-[10px] text-zinc-400">{row.decided_by ? `by ${row.decided_by}` : ''} {when(row.decided_at)}</span>}
                     </td>

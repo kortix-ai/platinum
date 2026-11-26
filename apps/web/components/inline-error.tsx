@@ -13,6 +13,7 @@
 // Motion lives in globals.css (.ierr) and honours prefers-reduced-motion.
 
 import { useEffect, useState, type ReactNode } from 'react';
+import { Alert } from '@/components/ui/feedback';
 
 // Matches the .ierr-out transition in globals.css.
 const CLOSE_MS = 180;
@@ -22,6 +23,7 @@ export function InlineError({
   busy = false,
   className = 'text-[12px] text-red-300',
   children,
+  alert = false,
 }: {
   /** The current error; empty or null means none. */
   msg?: string | null;
@@ -31,6 +33,9 @@ export function InlineError({
   className?: string;
   /** Trailing extras after the text, e.g. a link. */
   children?: ReactNode;
+  /** Draw it as the destructive Alert (components/ui/feedback.tsx) instead of a bare line; `className` then only
+   *  carries spacing. */
+  alert?: boolean;
 }) {
   const text = msg ? String(msg) : '';
   const [last, setLast] = useState(text);
@@ -47,10 +52,17 @@ export function InlineError({
   return (
     <div className={open ? 'ierr' : 'ierr ierr-out'}>
       <div className="ierr-clip">
-        <div role="alert" className={busy ? `${className} ierr-stale` : className}>
-          {text || last}
-          {children}
-        </div>
+        {alert ? (
+          <Alert variant="destructive" className={busy ? `${className} ierr-stale` : className}>
+            {text || last}
+            {children}
+          </Alert>
+        ) : (
+          <div role="alert" className={busy ? `${className} ierr-stale` : className}>
+            {text || last}
+            {children}
+          </div>
+        )}
       </div>
     </div>
   );

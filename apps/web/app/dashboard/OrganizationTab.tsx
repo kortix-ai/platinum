@@ -12,8 +12,14 @@
 import { PlatinumSelect } from '@/components/platinum-select';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
+import { AddIcon } from '@/components/add-icon';
+import { Button } from '@/components/ui/button';
+import { Frame } from '@/components/ui/data';
+import { Alert as UiAlert } from '@/components/ui/feedback';
+import { Dialog, DialogContent } from '@/components/ui/overlay';
+import { Input } from '@/components/ui/field';
 import React, { useCallback, useEffect, useState } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { Check, CopySimple as Copy, PencilSimple, Trash } from '@phosphor-icons/react';
 import { DatePicker } from '@/components/date-picker';
 import { Avatar } from './Avatar';
 import { PlanPanel } from './PlanPanel';
@@ -185,15 +191,17 @@ function OrganizationId({ id, toast }: { id: string; toast: OrgToast }) {
       <span>Organization ID:</span>
       <div className="flex min-w-0 max-w-full items-center gap-1">
         <code className="min-w-0 break-all select-all">{id}</code>
-        <button
-          type="button"
-          className="btn-ghost shrink-0 p-1.5"
+        <Button
+          variant="ghost"
+          size="sm"
+          icon
+          className="shrink-0"
           onClick={() => void copyId()}
           aria-label="Copy organization ID"
           title="Copy organization ID"
         >
           {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-        </button>
+        </Button>
         <span role="status" className="text-[11px]">{copied ? 'Copied' : ''}</span>
       </div>
     </div>
@@ -206,7 +214,7 @@ function Card({ label, right, children }: {
   children: React.ReactNode;
 }) {
   return (
-    <div className="frame p-4 mb-4 bg-zinc-950/40">
+    <Frame className="p-4 mb-4 bg-zinc-950/40">
       {(label || right) && (
         <div className="flex items-center justify-between mb-3">
           {label && <div className="text-[11px] uppercase tracking-wider text-zinc-500">{label}</div>}
@@ -214,7 +222,7 @@ function Card({ label, right, children }: {
         </div>
       )}
       {children}
-    </div>
+    </Frame>
   );
 }
 
@@ -332,22 +340,22 @@ function InviteEditor({ invite, busy, onSave, onCancel }: {
         aria-label="Invite expiry"
         className="!h-auto py-0 px-1 text-[11px]"
       />
-      <button onClick={save} disabled={busy} className="btn-primary text-[11px] py-0 px-1.5 disabled:opacity-40">
+      <Button variant="primary" onClick={save} disabled={busy}>
         {busy ? '…' : 'save'}
-      </button>
-      <button onClick={onCancel} disabled={busy} className="btn-ghost text-[11px] py-0 px-1">cancel</button>
+      </Button>
+      <Button variant="ghost" size="sm" onClick={onCancel} disabled={busy}>cancel</Button>
     </span>
   );
 }
 
 function Chip({ children, accent = false }: { children: React.ReactNode; accent?: boolean }) {
   return (
-    <span className={
-      'frame px-2 py-0.5 text-[10px] uppercase tracking-wider ' +
+    <Frame render={<span />} className={
+      'px-2 py-0.5 text-[10px] uppercase tracking-wider ' +
       (accent ? 'text-brand-400 border-brand-700' : 'text-zinc-300')
     }>
       {children}
-    </span>
+    </Frame>
   );
 }
 
@@ -474,7 +482,7 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
                   </button>
                 ))}
               </div>
-              <InlineError msg={err} busy={busy} className="frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2" />
+              <InlineError msg={err} busy={busy} alert className="" />
             </div>
           )}
         </div>
@@ -499,64 +507,37 @@ function ReceivedInvitesModal({ invites, busyId, onJoin, onDecline, onClose }: {
   onDecline: (inv: ReceivedInvite) => void;
   onClose: () => void;
 }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6 dlg-fade" onClick={onClose}>
-      <div className="modal-shell dlg-pop" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 460 }}>
-        <div className="modal-head">
-          <div>
-            <div className="text-zinc-100 text-[15px]">Your invitations</div>
-            <div className="text-zinc-500 text-[12px] mt-0.5">Organizations that invited you to join</div>
-          </div>
-          <button onClick={onClose} className="btn-ghost text-[18px]" aria-label="close">×</button>
-        </div>
-        <div className="modal-body">
-          {invites.length === 0 ? (
-            <div className="text-[13px] text-zinc-500 py-4 text-center">You’re all caught up — no pending invitations.</div>
-          ) : (
-            <div className="space-y-2">
-              {invites.map((inv) => {
-                const busy = busyId === inv.id;
-                const inviter = inv.inviterName || inv.inviterEmail || 'a teammate';
-                return (
-                  <div key={inv.id} className="frame p-3 bg-zinc-950/40">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-[14px] text-zinc-100 truncate">{inv.orgName}</div>
-                        <div className="text-[12px] text-zinc-500 truncate mt-0.5">
-                          Invited by {inviter} · as {inv.role ?? 'member'}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          onClick={() => onDecline(inv)}
-                          disabled={busy}
-                          className="btn-ghost text-[12px] text-zinc-400 hover:text-zinc-200"
-                        >
-                          Decline
-                        </button>
-                        <button
-                          onClick={() => onJoin(inv)}
-                          disabled={busy}
-                          className="invite-cta"
-                        >
-                          {busy ? 'Joining…' : 'Join'}
-                        </button>
+    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
+      <DialogContent title="Your invitations" description="Organizations that invited you to join" className="max-w-[460px]">
+        {invites.length === 0 ? (
+          <div className="text-[13px] text-zinc-500 py-4 text-center">You’re all caught up — no pending invitations.</div>
+        ) : (
+          <div className="space-y-2">
+            {invites.map((inv) => {
+              const busy = busyId === inv.id;
+              const inviter = inv.inviterName || inv.inviterEmail || 'a teammate';
+              return (
+                <Frame key={inv.id} className="p-3 bg-zinc-950/40">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-[14px] text-zinc-100 truncate">{inv.orgName}</div>
+                      <div className="text-[12px] text-zinc-500 truncate mt-0.5">
+                        Invited by {inviter} · as {inv.role ?? 'member'}
                       </div>
                     </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Button variant="ghost" size="sm" onClick={() => onDecline(inv)} disabled={busy}>Decline</Button>
+                      <Button variant="primary" size="sm" onClick={() => onJoin(inv)} disabled={busy}>{busy ? 'Joining…' : 'Join'}</Button>
+                    </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
+                </Frame>
+              );
+            })}
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -882,14 +863,11 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           an error body. Sits above the org card because it explains everything
           below it. */}
       {showOrg && quota?.suspended && (
-        <div className="frame border-red-900/60 bg-red-950/20 px-4 py-3 mb-4">
-          <div className="text-[11px] uppercase tracking-wider text-red-400/90 mb-1">Organization suspended</div>
-          <div className="text-[13px] text-zinc-200">{quota.suspended.reason}</div>
-          <div className="text-[11px] text-zinc-500 mt-1">
-            No new sandboxes or changes until {new Date(quota.suspended.expiresAt).toLocaleString()}.
-            Anything already running keeps running. Contact support if this looks wrong.
-          </div>
-        </div>
+        <UiAlert variant="destructive" title="Organization suspended" className="mb-4">
+          {quota.suspended.reason}{' '}
+          No new sandboxes or changes until {new Date(quota.suspended.expiresAt).toLocaleString()}.
+          Anything already running keeps running. Contact support if this looks wrong.
+        </UiAlert>
       )}
 
       {/* Header — active org + your access + quota. Switching orgs still happens
@@ -905,26 +883,27 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                 className="flex flex-wrap items-center gap-2"
                 onSubmit={(e) => { e.preventDefault(); void submitRename(); }}
               >
-                <input
+                <Input
                   autoFocus
                   value={draftName}
                   onChange={(e) => setDraftName(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Escape') setRenaming(false); }}
                   maxLength={80}
                   aria-label="Organization name"
-                  className="input text-[15px] py-0.5 max-w-[18rem]"
+                  placeholder="Acme Inc."
+                  className="max-w-[18rem]"
                 />
-                <button type="submit" disabled={renameBusy || !draftName.trim()} className="btn-primary text-[12px]">
+                <Button variant="primary" type="submit" disabled={renameBusy || !draftName.trim()}>
                   {renameBusy ? 'Saving…' : 'Save'}
-                </button>
-                <button type="button" onClick={() => setRenaming(false)} className="btn-ghost text-[12px]">Cancel</button>
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => setRenaming(false)}>Cancel</Button>
               </form>
             ) : (
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[16px] text-zinc-100 truncate max-w-full sm:max-w-[18rem]">{activeOrg?.name ?? '—'}</span>
                 {activeOrg?.personal && <span className="text-[10px] text-zinc-600 uppercase tracking-wider">personal</span>}
                 {isOwner && activeOrg && (
-                  <button onClick={startRename} className="btn-ghost text-[12px] text-zinc-400 hover:text-zinc-200">rename</button>
+                  <Button variant="ghost" size="sm" onClick={startRename}>rename</Button>
                 )}
               </div>
             )}
@@ -997,13 +976,15 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                   : 'You lose access to its sandboxes, and your API keys for it are revoked.'}
               </div>
             </div>
-            <button
+            <Button
+              variant="danger"
+              size="sm"
               onClick={leaveOrg}
               disabled={leaveBusy || isLastOwner}
-              className="btn-ghost text-[12px] text-red-400 hover:text-red-300 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="shrink-0"
             >
               {leaveBusy ? 'Leaving…' : 'Leave'}
-            </button>
+            </Button>
           </div>
         )}
 
@@ -1019,13 +1000,15 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                   : 'Deactivates it for everyone. Billing and audit records are retained.'}
               </div>
             </div>
-            <button
+            <Button
+              variant="danger"
+              size="sm"
               onClick={deleteOrg}
               disabled={deleteBusy || orgs.length <= 1}
-              className="btn-ghost text-[12px] text-red-400 hover:text-red-300 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="shrink-0"
             >
               {deleteBusy ? 'Deleting…' : 'Delete'}
-            </button>
+            </Button>
           </div>
         )}
       </Card>
@@ -1042,10 +1025,10 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
       <Card
         label={`Members${members.length ? ` · ${members.length}` : ''}`}
         right={canInvite
-          ? <button onClick={() => setInviteOpen(true)} className="btn-primary text-[12px]">+ Add member</button>
+          ? <Button variant="accent" onClick={() => setInviteOpen(true)}><AddIcon />Add member</Button>
           : <span className="text-[11px] text-zinc-600">read-only</span>}
       >
-        <div className="frame overflow-x-auto">
+        <Frame className="overflow-x-auto">
           <table className="w-full data-table">
             <thead className="bg-zinc-950 text-zinc-500">
               <tr>
@@ -1085,12 +1068,13 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                         )
                         : <Chip accent={self}>{m.role}</Chip>}
                       {canManage && (
-                        <button
+                        <Button
+                          variant="danger-ghost"
+                          size="sm"
                           onClick={() => removeMember(m.userId, m.user?.email)}
-                          className="btn-ghost text-[12px] text-red-400 hover:text-red-300"
                         >
                           {self ? 'leave' : 'remove'}
-                        </button>
+                        </Button>
                       )}
                       </div>
                     </td>
@@ -1099,7 +1083,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                 })}
             </tbody>
           </table>
-        </div>
+        </Frame>
       </Card>
       )}
 
@@ -1122,9 +1106,9 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                       </>}
                 </div>
                 {i.status === 'pending' && editingInvite !== i.id && (
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button onClick={() => setEditingInvite(i.id)} className="btn-ghost text-[12px] text-zinc-400 hover:text-zinc-200">edit</button>
-                    <button onClick={() => revokeInvite(i.id)} className="btn-ghost text-[12px] text-red-400 hover:text-red-300">revoke</button>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <Button variant="ghost" size="sm" icon title="edit invite" aria-label="edit invite" onClick={() => setEditingInvite(i.id)}><PencilSimple /></Button>
+                    <Button variant="danger-ghost" size="sm" icon title="revoke invite" aria-label="revoke invite" onClick={() => revokeInvite(i.id)}><Trash /></Button>
                   </div>
                 )}
               </div>

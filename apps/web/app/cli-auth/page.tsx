@@ -11,6 +11,7 @@
 // makes), and `pt login --org <id|slug|name>` preselects one via `?org=`.
 import { useEffect, useState } from 'react';
 import PtLogo from '@/components/pt-logo';
+import { Button } from '@/components/ui/button';
 import { activeOrgId, resolveOrg, switchOrg, type OrgRow } from './org-select';
 
 type Phase = 'loading' | 'need-login' | 'ready' | 'authorizing' | 'done' | 'error';
@@ -165,9 +166,9 @@ export default function CliAuth() {
               </p>
 
               <div className="flex gap-2.5">
-                <button onClick={authorize} disabled={phase === 'authorizing' || switching} className="btn-primary">
+                <Button variant="primary" onClick={authorize} disabled={phase === 'authorizing' || switching}>
                   {phase === 'authorizing' ? 'Authorizing…' : switching ? 'Switching org…' : 'Authorize'}
-                </button>
+                </Button>
                 <a href="/dashboard" className="btn-secondary">Cancel</a>
               </div>
             </>

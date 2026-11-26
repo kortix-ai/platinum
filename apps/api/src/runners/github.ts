@@ -73,8 +73,47 @@ async function installationToken(installationId: number): Promise<string> {
   tokenCache.set(installationId, { token: r.token, exp: new Date(r.expires_at).getTime() });
   return r.token;
 }
+// Read tokens: one repository's contents, read-only, for the host's git warm
+// cache (runners/caches.ts gitMirrorSource). Reused until 5 minutes before expiry.
+const readTokens = new Map<string, { token: string; exp: number }>();
+/** An installation token that can read `repoId`'s contents and nothing else. */
+export async function repoReadToken(installationId: number, repoId: number): Promise<string> {
+  const k = `${installationId}:${repoId}`;
+  const hit = readTokens.get(k);
+  if (hit && hit.exp > Date.now() + 5 * 60_000) return hit.token;
+  const r = await gh(`/app/installations/${installationId}/access_tokens`, jwt(), {
+    method: 'POST', body: { repository_ids: [repoId], permissions: { contents: 'read' } },
+  });
+  readTokens.set(k, { token: r.token, exp: new Date(r.expires_at).getTime() });
+  if (readTokens.size > 10_000) readTokens.delete(readTokens.keys().next().value!);
+  return r.token;
+}
+
+/**
+ * One file of a repository at `ref`, read with a read-only token for that
+ * repository alone (repoReadToken): its blob sha and, when asked, its
+ * contents (the contents API inlines up to 1 MB; a larger file comes from the
+ * blobs API). Null when absent or not a file. For warm templates
+ * (runners/images/warm.ts). Throws GitHubError for anything but a 404.
+ */
+export async function repoFile(installationId: number, repoId: number, path: string, ref: string, withContent: boolean): Promise<{ sha: string; content?: string } | null> {
+  const token = await repoReadToken(installationId, repoId);
+  let meta: { sha: string; type: string; content?: string; encoding?: string };
+  try {
+    meta = await gh(`/repositories/${repoId}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(ref)}`, token);
+  } catch (e) {
+    if (e instanceof GitHubError && e.status === 404) return null;
+    throw e;
+  }
+  if (!meta || meta.type !== 'file') return null;
+  if (!withContent) return { sha: meta.sha };
+  if (meta.encoding === 'base64' && meta.content) return { sha: meta.sha, content: Buffer.from(meta.content, 'base64').toString('utf8') };
+  const blob = await gh(`/repositories/${repoId}/git/blobs/${meta.sha}`, token) as { content: string; encoding: string };
+  return { sha: meta.sha, content: Buffer.from(blob.content, blob.encoding === 'base64' ? 'base64' : 'utf8').toString('utf8') };
+}
+
 /** Forget every cached installation token (tests, and a credential rotation). */
-export const resetRunnerTokens = () => { tokenCache.clear(); rates.clear(); groupIds.clear(); groupWarned.clear(); };
+export const resetRunnerTokens = () => { tokenCache.clear(); readTokens.clear(); rates.clear(); groupIds.clear(); groupWarned.clear(); };
 /** Forget one installation's token (suspended or uninstalled: GitHub has revoked it). */
 export const forgetRunnerToken = (installationId: number) => { tokenCache.delete(installationId); };
 

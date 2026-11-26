@@ -40,7 +40,11 @@ test('every sign-in field is named by its label', () => {
   const fld = SCREEN.slice(SCREEN.indexOf('const fld = '), SCREEN.indexOf('const pwMismatch'));
   assert.match(fld, /h\(UiField, \{ id: fieldId\(label\), label,/);
   // Field puts that id on the control and points its label at it
-  assert.match(FIELD, /<label htmlFor=\{id\} className="ui-label">/);
+  assert.match(FIELD, /<Label htmlFor=\{id\}>/);
+  // …through the base Label (components/base/label.tsx): a <label> with the .ui-label look
+  const LABEL = readFileSync(new URL('../components/base/label.tsx', import.meta.url), 'utf8');
+  assert.match(LABEL, /defaultTagName: "label"/);
+  assert.match(LABEL, /className: cn\(\s*"ui-label",/);
   assert.match(FIELD, /cloneElement\(children, \{ id, 'aria-describedby': describedBy, 'aria-invalid'/);
   // the show-password toggle is a named button
   assert.match(fld, /'aria-label': showPw \? 'Hide password' : 'Show password',/);

@@ -22,7 +22,8 @@ import { db, sql as rawSql } from '../db/client';
 // A namespace, not named imports: suites that mock db/client with a partial
 // stub would fail at load on a name their stub lacks (db/poolSize.ts).
 import * as dbClient from '../db/client';
-import { SWEEP_DB_MAX } from '../db/poolSize';
+import { SWEEP_DB_MAX, VOL_LOOP_DB_MAX } from '../db/poolSize';
+import { runInLane } from '../db/lane';
 import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
 import { cfgBool, K, platformSweepMode, retiredNumber, VOL_EAGER_EMPTY_MAX_GIB, VOL_SIZE_CLASSES_GIB } from '../config';
 import { historyPolicy, rpoPolicy } from './policy';
@@ -46,6 +47,7 @@ import { directoryPass } from './directory';
 import { PRECONVERT_KEEP_DAYS } from './convert';
 import { fencedDrops } from './fencedDrops';
 import { sharedfsReach } from './sharedfsReach';
+import { sharedfsFilesConfigured, sharedfsFilesReachable } from './sharedfsFiles';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -917,7 +919,7 @@ function sweepDb(): typeof db {
   return sweepClient;
 }
 
-type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
+type OrgSweepResult = { org: string; ran: boolean; reason?: string; kept?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
 /** What one call's walk and recipe resolve read. */
 type SweepWalkStats = { rootReads: number; mapReads: number; reachHits: number; recipeReads: number; recipeListed: number; wholeBlocks: number; cblkRecords: number; resolveMs: number; peakReachBytes: number };
 
@@ -1322,6 +1324,24 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
   }
 }
 
+/**
+ * Why this process cannot read the reach of an org's shared volumes (one
+ * live, or deleted within the trash window: the volumes the walk takes), or
+ * null when it can or the org has none: the shared volume service is not
+ * configured here (PT_SHAREDFS_FILES_URL / _TOKEN), or its file API does not
+ * answer. Read once per sweepOrg call; a service lost later in the walk still
+ * aborts the org (sharedfsReach.ts).
+ */
+async function sharedReachMissing(org: string, trashFrom: number): Promise<string | null> {
+  const [row] = await dbRetry(`${org} shared volumes`, () => db.execute(sql`
+    SELECT 1 AS x FROM volumes WHERE org_id = ${org} AND driver = 'vold' AND fs_type = 'sharedfs'
+       AND (deleted_at IS NULL OR deleted_at > ${new Date(trashFrom).toISOString()}::timestamptz) LIMIT 1`)) as any[];
+  if (!row) return null;
+  if (!sharedfsFilesConfigured()) return 'the org has shared volumes and this process is not connected to the shared volume service (PT_SHAREDFS_FILES_URL / PT_SHAREDFS_FILES_TOKEN unset)';
+  if (!(await sharedfsFilesReachable())) return 'the org has shared volumes and the shared volume service does not answer';
+  return null;
+}
+
 const reachKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.cfg, org)}${volumeId}/sweep-reach.bin`;
 const headKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.cfg, org)}${volumeId}/sweep-head.bin`;
 
@@ -1356,7 +1376,16 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       SELECT count(*)::int AS n FROM volume_commits WHERE org_id = ${org} AND meta_flushed = false
          AND created_at < ${new Date(now - META_UNFLUSHED_SWEEP_BLOCK_MS).toISOString()}::timestamptz`)) as any[];
     if (Number(stuck?.n ?? 0) > 0) throw new SweepAbort(`${stuck.n} commit(s) have held inline metadata unflushed for over an hour`);
-    const out = await sweepSharded(io, { now, trashMs, label: org, dryRun: opts.dryRun, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs, headSampleMax: opts.headSampleMax });
+    // A shared volume's chunks sit in this org's store, and only its
+    // metadata service can name them. Without it the org's block volumes are
+    // still walked and billed, and nothing is deleted (sweep.ts `keep`).
+    const keep = await sharedReachMissing(org, now - trashMs);
+    if (keep) {
+      res.kept = keep;
+      console.warn(`[vol-gc] sweep ${org}: ${keep}; billing as usual, deleting nothing this run`);
+      captureMessage('volume block sweep ran without deletes: shared volume service out of reach', 'warning', { alertKey: 'vol_sweep_shared_unreachable', org, reason: keep });
+    }
+    const out = await sweepSharded(io, { now, trashMs, label: org, dryRun: opts.dryRun, keep: !!keep, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs, headSampleMax: opts.headSampleMax });
     Object.assign(res, { live: out.live, listed: out.listed, quarantined: out.quarantined, skippedRelive: out.skippedRelive, trashDeleted: out.trashDeleted, trashRestored: out.trashRestored });
     const walk: SweepWalkStats = { rootReads: out.rootReads, mapReads: out.mapReads, reachHits: out.reachHits, recipeReads: out.recipeReads, recipeListed: out.recipeListed, wholeBlocks: out.wholeBlocks, cblkRecords: out.cblkRecords, resolveMs: out.resolveMs, peakReachBytes: out.peakReachBytes };
     res.walk = walk;
@@ -1877,7 +1906,41 @@ export function loopDue(st: LoopState, now: number, intervalMs: number, retryMs:
 export const reapDriveLog = () => compactDriveLog(10, 5000, sweepDb());
 export const reconcileLateIndexes = async () => (await import('./lateIndex')).reconcilePendingIndexes(sweepDb());
 
-export async function runReapers(): Promise<void> {
+/**
+ * How long one reaper statement may take, queue wait included, before the
+ * client cancels it (db/lane.ts withStatementDeadline). Each step's statements
+ * take tens to hundreds of milliseconds when the database is well; the slowest
+ * measured on prod was reapDeletedSandboxMounts at 1.4 s, before it read only
+ * recent deletes. A statement past 10 s is a stalled database, and the next
+ * minute's pass retries it.
+ */
+export const VOL_LOOP_STATEMENT_DEADLINE_MS = 10_000;
+
+/**
+ * The reapers' own client: VOL_LOOP_DB_MAX connections, named
+ * platinum-cp-vol-loops-<pid>, with VOL_LOOP_STATEMENT_DEADLINE_MS on each
+ * statement. runReapers runs in a lane on it (db/lane.ts), so every statement
+ * the steps send, through whichever module, lands here and never on the
+ * request pool: during a database stall on prod they held request connections
+ * for 40-48 s while user requests queued behind them.
+ */
+let volLoopClient: object | null | undefined;
+function volLoopDb(): object | null {
+  if (volLoopClient === undefined) {
+    // A test's partial stub of db/client has no makeClient: no lane, its db.
+    const make = (dbClient as { makeClient?: typeof dbClient.makeClient }).makeClient;
+    volLoopClient = typeof make === 'function' && dbClient.url
+      ? make(dbClient.url, VOL_LOOP_DB_MAX, `platinum-cp-vol-loops-${process.pid}`, { statementDeadlineMs: VOL_LOOP_STATEMENT_DEADLINE_MS }).sql
+      : null;
+  }
+  return volLoopClient;
+}
+
+export function runReapers(): Promise<void> {
+  return runInLane(volLoopDb(), reapAll);
+}
+
+async function reapAll(): Promise<void> {
   const step = async (name: string, fn: () => Promise<unknown>) => {
     try { await fn(); } catch (e: any) { console.warn(`[vol] reaper ${name}: ${e?.message ?? e}`); }
   };
@@ -1937,16 +2000,43 @@ export async function runReapers(): Promise<void> {
  * backup, or redelivered after a CP outage, finishes well past 10 minutes.
  * Waited on for an hour: a delete queued to a host that never polls again
  * must not keep the rows open for good.
+ *
+ * Each minute reads only the sandboxes deleted in the last 3 hours
+ * (sandboxes_deleted_at_idx), then their mounts: the hour's wait for a
+ * queued delete fits in that with room. Walking every open mount instead,
+ * and probing sandboxes for each, took 1.2-1.4 s every minute on prod (about
+ * 7,500 open mounts, 5,600 of them parked). Once an hour the pass reads every
+ * deleted sandbox, as it always did, for whatever the window missed: a
+ * control plane down for longer, an unflushed mount that turned lost later.
  */
-export async function reapDeletedSandboxMounts(): Promise<void> {
-  await db.execute(sql`
-    UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
-      FROM sandboxes s
-     WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
-       AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
-       AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
-                         AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')
-  `);
+const DELETED_MOUNTS_FULL_MS = 60 * 60_000;
+let deletedMountsFullAt = 0;
+export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): Promise<void> {
+  const full = opts.full ?? Date.now() - deletedMountsFullAt >= DELETED_MOUNTS_FULL_MS;
+  const pending = sql`NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
+                         AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')`;
+  if (full) {
+    await db.execute(sql`
+      UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
+        FROM sandboxes s
+       WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
+         AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+         AND ${pending}
+    `);
+  } else {
+    // Materialized, so the recent deletes are read on their own, by their
+    // deleted_at, and only their mounts are looked up.
+    await db.execute(sql`
+      WITH gone AS MATERIALIZED (
+        SELECT s.id FROM sandboxes s
+         WHERE s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes' AND s.deleted_at > now() - interval '3 hours'
+           AND ${pending})
+      UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
+        FROM gone g
+       WHERE m.sandbox_id = g.id AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+    `);
+  }
+  if (full) deletedMountsFullAt = Date.now();
 }
 
 /**
@@ -2140,6 +2230,13 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   every(60_000, 'sharedfs-meter', async () => {
     const r = await (await import('./sharedfsMeter')).meterSharedfs();
     if (r.errors || r.busy) console.log(`[vol] sharedfs meter: volumes=${r.volumes} measured=${r.measured} billed=${r.billed} busy=${r.busy} errors=${r.errors}`);
+  });
+  // Volume caches (volcache/service.ts): expired entries, saves that never
+  // finished, and the volumes of evicted entries. One small table; empty, it
+  // is three reads of nothing.
+  every(10 * 60_000, 'cache-sweep', async () => {
+    const r = await (await import('../volcache/service')).sweepVolumeCaches();
+    if (r.expired || r.abandoned || r.dropped) console.log(`[cache] sweep: expired=${r.expired} abandoned=${r.abandoned} dropped=${r.dropped}`);
   });
   // The mail at 70% and 90% of an org's stored-bytes budget (vol/storedBudgetAlerts.ts).
   every(15 * 60_000, 'stored-budget-alerts', async () => {

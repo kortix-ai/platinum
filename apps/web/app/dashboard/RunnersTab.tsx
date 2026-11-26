@@ -24,6 +24,10 @@
 // POST /v1/runners/installations/callback once, then drops them from the URL.
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { Frame } from '@/components/ui/data';
+import { Alert as UiAlert } from '@/components/ui/feedback';
+import { NativeSelect } from '@/components/ui/field';
 
 const h = React.createElement as any;
 
@@ -131,7 +135,7 @@ const td = (cls, ...kids) => h('td', { className: cls }, ...kids);
 const th = (cls, label) => h('th', { className: cls, scope: 'col' }, label);
 
 function Table({ heads, children }) {
-  return h('div', { className: 'frame overflow-x-auto' },
+  return h(Frame, { className: 'overflow-x-auto' },
     h('table', { className: 'w-full data-table' },
       h('thead', { className: 'bg-zinc-950 text-zinc-500' }, h('tr', null, ...heads.map(([label, cls], i) => h('th', { key: i, className: cls || '', scope: 'col' }, label)))),
       h('tbody', { className: 'divide-y divide-zinc-900' }, children)));
@@ -529,8 +533,8 @@ function StartPage({ api, ui, canManage, setup }) {
             h('span', { className: 'm' }, `${l.memory_gb} GB RAM`), h('span', { className: 'm' }, `$${l.price_per_minute_usd.toFixed(4)}/min`)))),
           yaml,
           h('div', { className: 'rn-row' },
-            h('button', { type: 'button', className: 'btn-primary', onClick: markCopied }, 'I added it'),
-            h('button', { type: 'button', className: 'btn-ghost', onClick: () => goRunners('migrate') }, 'Convert a whole workflow')))),
+            h(Button, { type: 'button', variant: 'primary', onClick: markCopied }, 'I added it'),
+            h(Button, { type: 'button', variant: 'ghost', size: 'sm', onClick: () => goRunners('migrate') }, 'Convert a whole workflow')))),
       Step(4, s4, h(React.Fragment, null, Ico.activity(), 'Run your first job'), null,
         h('div', { className: 'rn-wait' }, h('span', { className: 'rn-radar', 'aria-hidden': 'true' }),
           'Waiting for a job. Push a commit to a turned-on repository and it shows up here within seconds.')),
@@ -571,7 +575,7 @@ function NotSetUp({ ui }) {
 }
 
 function Failed({ err }) {
-  return h('div', { className: 'frame text-red-300 text-[13px] px-3 py-2' }, String(err?.message || err));
+  return h(Frame, { className: 'text-red-300 text-[13px] px-3 py-2' }, String(err?.message || err));
 }
 
 // ── run history ────────────────────────────────────────────────────────────
@@ -951,8 +955,8 @@ function RunHistoryPage({ api, ui }) {
   const aria = summary ? `${num(summary.total)} ${noun} in ${words}${queuedN ? `, plus ${num(queuedN)} queued (not plotted)` : ''}.${median != null ? ` Median ${dur(median)}.` : ''} ${num(counts.fail || 0)} failed.` : 'Loading chart';
   const toggleStatus = (st) => set({ status: s.status.includes(st) ? s.status.filter((x) => x !== st) : [...s.status, st] });
   const opt = (k) => (facets.data?.[k] || []).map((f) => f.value);
-  const select = (d) => h('select', {
-    key: d, className: 'input' + (s[d] ? ' on' : ''), value: s[d], 'aria-label': DIM_LABEL[d], style: { width: 'auto', minWidth: 0, maxWidth: 220 },
+  const select = (d) => h(NativeSelect, {
+    key: d, className: s[d] ? 'on' : undefined, value: s[d], 'aria-label': DIM_LABEL[d], style: { width: 'auto', minWidth: 0, maxWidth: 220 },
     onChange: (e) => set({ [d]: e.target.value }),
   }, h('option', { value: '' }, DIM_LABEL[d]), ...[...new Set([...(s[d] ? [s[d]] : []), ...opt(d)])].map((o) => h('option', { key: o, value: o }, o)));
   const applyCustom = () => {
@@ -977,15 +981,15 @@ function RunHistoryPage({ api, ui }) {
     custom && h('div', { className: 'rh-custom', role: 'group', 'aria-label': 'Custom range' },
       'From', h('input', { type: 'datetime-local', value: custom.from, onChange: (e) => setCustom({ ...custom, from: e.target.value }), 'aria-label': 'From' }),
       'to', h('input', { type: 'datetime-local', value: custom.to, onChange: (e) => setCustom({ ...custom, to: e.target.value }), 'aria-label': 'To' }),
-      h('button', { type: 'button', className: 'btn-secondary', onClick: applyCustom }, 'Apply'),
-      h('button', { type: 'button', className: 'btn-ghost', onClick: () => setCustom(null) }, 'Cancel'),
+      h(Button, { type: 'button', variant: 'secondary', onClick: applyCustom }, 'Apply'),
+      h(Button, { type: 'button', variant: 'ghost', size: 'sm', onClick: () => setCustom(null) }, 'Cancel'),
       h('span', { className: 'rn-dim' }, 'Up to 31 days. Or drag across the chart.')),
     list.data?.empty === 'never' ? h(NoRunsYet, { ui }) : h(React.Fragment, null,
       h('div', { className: 'rh-filters' },
         h(ui.SearchInput, { value: qLive, onChange: setQLive, placeholder: 'Search runs, #PR or a commit', className: 'flex-1 min-w-[180px]' }),
         dims.map(select),
-        filtered && h('button', { type: 'button', className: 'btn-ghost', onClick: clear }, 'Clear')),
-      h('section', { className: 'frame rn-chart', 'aria-label': jobs ? 'Job durations' : 'Run durations' },
+        filtered && h(Button, { type: 'button', variant: 'ghost', size: 'sm', onClick: clear }, 'Clear')),
+      h(Frame, { render: h('section'), className: 'rn-chart', 'aria-label': jobs ? 'Job durations' : 'Run durations' },
         h('div', { className: 'rc-h' },
           STATES.filter((st) => st === 'ok' || st === 'fail' || st === 'cancelled' || counts[st] || s.status.includes(st)).map((st) => h('button', {
             key: st, type: 'button', className: 'rn-chip' + (s.status.includes(st) ? ' on' : ''), 'aria-pressed': s.status.includes(st),
@@ -1009,11 +1013,11 @@ function RunHistoryPage({ api, ui }) {
           h('span', { className: 'rn-push' }, h(ui.Segmented, { ariaLabel: 'Plot style', value: style, onChange: setStyle, options: PLOT_STYLES.map(([key, label]) => ({ key, label })) })))),
       list.err ? h(Failed, { err: list.err })
         : !list.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 14 }, { w: 260 }, { w: 60 }, { w: 60 }, { w: 50, num: true }], 6))
-        : rows.length === 0 ? h('div', { className: 'frame py-10' }, h(ui.EmptyState, {
+        : rows.length === 0 ? h(Frame, { className: 'py-10' }, h(ui.EmptyState, {
             title: `No ${noun} ${list.data.empty === 'filters' ? 'match' : 'in this range'}`,
             hint: list.data.empty === 'filters' ? 'Clear a filter or widen the time range.' : 'Nothing ran in this time range: widen it.',
-            action: list.data.empty === 'filters' ? h('button', { type: 'button', className: 'btn-secondary', onClick: clear }, 'Clear filters')
-              : (s.range !== '2d' || !live) ? h('button', { type: 'button', className: 'btn-secondary', onClick: () => set({ range: '2d', from: null, to: null }) }, 'Last 2 days') : null,
+            action: list.data.empty === 'filters' ? h(Button, { type: 'button', variant: 'secondary', onClick: clear }, 'Clear filters')
+              : (s.range !== '2d' || !live) ? h(Button, { type: 'button', variant: 'secondary', onClick: () => set({ range: '2d', from: null, to: null }) }, 'Last 2 days') : null,
           }))
         : h(React.Fragment, null,
             jobs ? h(Table, { heads: [[''], ['Job'], ['Repository'], ['Label', 'rn-hide-sm'], ['Author', 'rn-hide-sm'], ['Started', 'text-right rn-hide-sm'], ['Queue', 'text-right rn-hide-sm'], ['Duration', 'text-right']] },
@@ -1032,19 +1036,19 @@ function RunHistoryPage({ api, ui }) {
                   td('', Tag(short(r.repo))), td('rn-hide-sm', r.branch ? Tag(r.branch) : '—'),
                   td('rn-dim rn-hide-sm', r.actor || '—'), td('rn-n rn-dim rn-hide-sm', ago(r.created_at)),
                   td('rn-n', h('span', { title: r.workflow_p50_ms ? `usually ${dur(r.workflow_p50_ms)}` : undefined }, dur(r.duration_ms)))))),
-            next && h('div', { className: 'flex justify-center' }, h('button', { type: 'button', className: 'btn-secondary', onClick: loadMore }, 'Show 50 more')))),
+            next && h('div', { className: 'flex justify-center' }, h(Button, { type: 'button', variant: 'secondary', onClick: loadMore }, 'Show 50 more')))),
     open && h(RunDrawer, { api, ui, runId: open, onClose: () => setOpen(null) }),
   );
 }
 
 /** No job ever ran: the one line to change, and the converter. */
 function NoRunsYet({ ui }) {
-  return h('div', { className: 'frame py-12' }, h(ui.EmptyState, {
+  return h(Frame, { className: 'py-12' }, h(ui.EmptyState, {
     art: rackArt(ui), title: 'No runs yet', hint: 'Change one line in a workflow and push.',
     action: h('div', { className: 'rh-start' },
       h('code', { className: 'rn-tag' }, 'runs-on: platinum-2vcpu-ubuntu-2404'),
       ui.CopyButton && h(ui.CopyButton, { value: 'runs-on: platinum-2vcpu-ubuntu-2404' }),
-      h('button', { type: 'button', className: 'btn-primary', onClick: () => goRunners('migrate') }, 'Migrate a repository')),
+      h(Button, { type: 'button', variant: 'primary', onClick: () => goRunners('migrate') }, 'Migrate a repository')),
   }));
 }
 
@@ -1168,7 +1172,7 @@ function JobLog({ api, ui, job }) {
   const [q, setQ] = useState('');
   const [full, setFull] = useState({});
   if (!done) return h('div', { className: 'rn-hint' }, 'GitHub publishes the log when the job finishes.');
-  if (d.err) return h('div', { className: 'frame text-[13px] px-3 py-2 text-zinc-400' }, d.err.body?.error || d.err.message);
+  if (d.err) return h(Frame, { className: 'text-[13px] px-3 py-2 text-zinc-400' }, d.err.body?.error || d.err.message);
   if (!d.data) return h('div', { className: 'rn-hint' }, 'Reading the log from GitHub…');
   const opened = open ?? new Set(steps.flatMap((s, i) => (s.failed ? [i] : [])));
   const toggle = (i, on) => setOpen(() => { const n = new Set(opened); on ? n.add(i) : n.delete(i); return n; });
@@ -1183,8 +1187,8 @@ function JobLog({ api, ui, job }) {
   const hits = needle ? steps.flatMap((s) => s.lines.filter((l) => l.text.toLowerCase().includes(needle))) : null;
   return h('div', { className: 'flex flex-col gap-2' },
     h('div', { className: 'rn-row' },
-      h(ui.SearchInput, { value: q, onChange: setQ, placeholder: 'Find in the log', className: 'flex-1 min-w-[160px]' }),
-      h('button', { type: 'button', className: 'btn-secondary', onClick: download }, 'Download'),
+      h(ui.SearchInput, { value: q, onChange: setQ, placeholder: 'Find in the log', slash: false, className: 'flex-1 min-w-[160px]' }),
+      h(Button, { type: 'button', variant: 'secondary', onClick: download }, 'Download'),
       (d.data.html_url || job.html_url) && h('a', { href: d.data.html_url || job.html_url, target: '_blank', rel: 'noopener noreferrer', className: 'link text-[12.5px]' }, 'Open on GitHub'),
     ),
     d.data.truncated && h('div', { className: 'rn-hint' }, `Showing the first ${(d.data.bytes / 1048576).toFixed(0)} MB of the log. Download it from GitHub for the rest.`),
@@ -1226,7 +1230,7 @@ function LogsPage({ api, ui }) {
     ),
     list.err ? h(Failed, { err: list.err })
       : !list.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 14 }, { w: 260 }, { w: 60 }, { w: 50, num: true }], 6))
-      : rows.length === 0 ? h('div', { className: 'frame py-10' }, h(ui.EmptyState, {
+      : rows.length === 0 ? h(Frame, { className: 'py-10' }, h(ui.EmptyState, {
           art: ui.EaArt?.layers?.(),
           title: status === 'fail' ? 'No failed jobs' : 'No jobs',
           hint: status === 'fail' ? 'Nothing failed in this time range. Show all jobs, or widen it.' : 'Nothing ran in this time range: widen it.',
@@ -1258,7 +1262,7 @@ function useWidth() {
 const nice = (m) => { const p = Math.pow(10, Math.floor(Math.log10(m || 1))); return Math.ceil((m / p) * 2) / 2 * p; };
 const H = 200, L = 52, R = 8, T = 8, B = 22;
 
-function Frame({ w, max, fmtY, children }) {
+function ChartFrame({ w, max, fmtY, children }) {
   const ih = H - T - B;
   return h('svg', { width: w, height: H, viewBox: `0 0 ${w} ${H}` },
     ...[0, 0.25, 0.5, 0.75, 1].map((f) => {
@@ -1274,7 +1278,7 @@ function Bars({ stacks, xl, fmtY }) {
   const max = nice(Math.max(1, ...stacks.map((s) => s.reduce((a, x) => a + x[0], 0))));
   const iw = w - L - R, ih = H - T - B, bw = iw / Math.max(1, stacks.length);
   const every = Math.ceil(stacks.length / Math.max(2, Math.floor(iw / 70)));
-  return h('div', { ref, className: 'rn-plot' }, h(Frame, { w, max, fmtY },
+  return h('div', { ref, className: 'rn-plot' }, h(ChartFrame, { w, max, fmtY },
     ...stacks.flatMap((s, i) => { let y = T + ih; return s.map(([v, cls], k) => { const hh = (v / max) * ih; y -= hh;
       return h('rect', { key: `${i}.${k}`, x: L + i * bw + bw * 0.15, y, width: bw * 0.7, height: Math.max(0, hh), className: cls, style: cls.startsWith('b-') ? { fill: 'currentColor' } : undefined }); }); }),
     ...stacks.map((_, i) => i % every === 0 ? h('text', { key: 'x' + i, x: L + i * bw + bw / 2, y: H - 6, textAnchor: 'middle' }, xl(i)) : null)));
@@ -1288,7 +1292,7 @@ function Lines({ series, xl, fmtY }) {
   const every = Math.ceil(n / Math.max(2, Math.floor(iw / 70)));
   // A bucket with no data breaks the line rather than drawing it down to zero.
   const paths = (v) => { const out = []; let cur = []; v.forEach((y, i) => { if (y == null) { if (cur.length) out.push(cur); cur = []; } else cur.push(`${x(i)},${T + ih - (y / max) * ih}`); }); if (cur.length) out.push(cur); return out; };
-  return h('div', { ref, className: 'rn-plot' }, h(Frame, { w, max, fmtY },
+  return h('div', { ref, className: 'rn-plot' }, h(ChartFrame, { w, max, fmtY },
     ...series.flatMap(([v, cls, dash], si) => paths(v).map((pts, k) => pts.length === 1
       ? h('circle', { key: `${si}.${k}`, cx: pts[0].split(',')[0], cy: pts[0].split(',')[1], r: 2, className: cls, style: { fill: 'currentColor' } })
       : h('polyline', { key: `${si}.${k}`, fill: 'none', className: cls, style: { stroke: 'currentColor' }, strokeWidth: 1.5, strokeDasharray: dash ? '4 3' : undefined, points: pts.join(' ') }))),
@@ -1318,7 +1322,7 @@ function ShellDrawer({ api, ui, sandboxId, onClose }) {
   const holding = v?.hold_until && !released && Date.parse(v.hold_until) > Date.now();
   return h(ui.Drawer, {
     title: 'Debug shell', subtitle: v ? `${v.runner_name} · ${v.repo}` : sandboxId, onClose, width: '760px', flush: true,
-    actions: holding ? h('button', { type: 'button', className: 'btn-secondary', onClick: release }, 'Release VM') : null,
+    actions: holding ? h(Button, { type: 'button', variant: 'secondary', onClick: release }, 'Release VM') : null,
   },
     t.err ? h('div', { className: 'p-4' }, h(Failed, { err: t.err }))
       : !v ? h('div', { className: 'rn-hint p-4' }, 'loading…')
@@ -1344,10 +1348,10 @@ function LivePage({ api, ui }) {
   const busy = live.filter((v) => v.state === 'busy').length;
   const recent = (fails.data?.failures || []).filter((f) => now - Date.parse(f.failed_at) < 86_400_000);
   return h('div', { className: 'rn-page' },
-    recent.length > 0 && h('div', { className: 'frame px-4 py-3 border-red-500/40' },
-      h('div', { className: 'rn-row' },
-        h('span', { className: 'text-red-300 text-[13px]' }, `${recent.length} job${recent.length === 1 ? '' : 's'} couldn't start a machine in the last 24 hours.`),
-        h('button', { type: 'button', className: 'rn-hint underline', 'aria-expanded': details, onClick: () => setDetails((d) => !d) }, details ? 'Hide' : 'Details')),
+    recent.length > 0 && h('div', { className: 'flex flex-col gap-2' },
+      h(UiAlert, { variant: 'destructive',
+        actions: h(Button, { variant: 'ghost', size: 'sm', 'aria-expanded': details, onClick: () => setDetails((d) => !d) }, details ? 'Hide' : 'Details') },
+        `${recent.length} job${recent.length === 1 ? '' : 's'} couldn't start a machine in the last 24 hours.`),
       details && h(Table, { heads: [['When'], ['Repository', 'rn-hide-sm'], ['Label'], ['Why']] },
         recent.slice(0, 20).map((f) => h('tr', { key: f.id },
           td('rn-dim', ago(f.failed_at)), td('rn-hide-sm', Tag(short(f.repo))), td('', Tag(labelShort(f.label))),
@@ -1355,7 +1359,7 @@ function LivePage({ api, ui }) {
     h('div', { className: 'rn-row' }, h('div', { className: 'rn-h2' }, 'Running now'),
       vms.data && h('span', { className: 'rn-hint' }, `${busy} running a job · ${live.length - busy} starting or idle`)),
     !vms.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 14 }, { w: 90 }, { w: 80 }, { w: 200 }, { w: 50, num: true }], 3))
-      : live.length === 0 ? h('div', { className: 'frame py-8' }, h(ui.EmptyState, { title: 'No runner VMs right now', hint: 'A runner VM shows here while it starts, runs a job or waits for one.' }))
+      : live.length === 0 ? h(Frame, { className: 'py-8' }, h(ui.EmptyState, { title: 'No runner VMs right now', hint: 'A runner VM shows here while it starts, runs a job or waits for one.' }))
       : h(Table, { heads: [[''], ['Label'], ['Repository', 'rn-hide-sm'], ['Runner'], ['Job', 'text-right rn-hide-sm'], ['Up', 'text-right'], ['', 'text-right']] },
           live.map((v) => h('tr', { key: v.runner_name },
             td('', Glyph(v.state)), td('', Tag(labelShort(v.label))), td('rn-hide-sm', Tag(short(v.repo))),
@@ -1422,10 +1426,10 @@ function ReposPage({ api, ui, canManage, linked }) {
   const all = repos.data?.repos || [];
   const shown = all.filter((r) => r.full_name.toLowerCase().includes(q.trim().toLowerCase()));
   const accounts = (insts.data?.installations || []);
-  const ConnectBtn = (label) => h('button', { type: 'button', className: 'btn-primary', disabled: !canManage || busy === 'connect', onClick: connect,
+  const ConnectBtn = (label) => h(Button, { type: 'button', variant: 'primary', disabled: !canManage || busy === 'connect', onClick: connect,
     title: canManage ? undefined : 'Only an org owner or admin can connect GitHub' }, busy === 'connect' ? 'Opening GitHub…' : label);
   if (repos.data && !all.length && !accounts.length) {
-    return h('div', { className: 'frame py-12' }, h(ui.EmptyState, {
+    return h(Frame, { className: 'py-12' }, h(ui.EmptyState, {
       art: ui.EaArt?.layers?.(),
       title: 'Connect GitHub to run jobs on Platinum',
       hint: 'Install the runner GitHub App on an account you administer, then choose its repositories.',
@@ -1438,11 +1442,11 @@ function ReposPage({ api, ui, canManage, linked }) {
       repos.data && h('span', { className: 'rn-hint' }, `${all.filter((r) => r.enabled).length} of ${all.length} enabled`),
       accounts.length > 0 && h('span', { className: 'rn-hint rn-hide-sm' }, '· ' + accounts.map((a) => a.account_login + (a.suspended_at ? ' (suspended)' : '')).join(', ')),
       h('div', { className: 'rn-push flex gap-2' },
-        h('button', { type: 'button', className: 'btn-secondary', disabled: !canManage || busy === 'sync', onClick: sync }, busy === 'sync' ? 'Syncing…' : 'Sync'),
+        h(Button, { type: 'button', variant: 'secondary', disabled: !canManage || busy === 'sync', onClick: sync }, busy === 'sync' ? 'Syncing…' : 'Sync'),
         ConnectBtn('Add repositories on GitHub')),
     ),
     !repos.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 200 }, { w: 50 }, { w: 40, num: true }, { w: 30, num: true }], 4))
-      : shown.length === 0 ? h('div', { className: 'frame py-8' }, h(ui.EmptyState, { title: `No repository matches “${q}”` }))
+      : shown.length === 0 ? h(Frame, { className: 'py-8' }, h(ui.EmptyState, { title: `No repository matches “${q}”` }))
       : h(Table, { heads: [['Repository'], ['Visibility', 'rn-hide-sm'], ['Jobs, 7d', 'text-right'], ['Last job', 'text-right rn-hide-sm'], ['Sticky disk', 'text-right rn-hide-sm'], ['Hold failed', 'text-right rn-hide-md'], ['Enabled', 'text-right']] },
           shown.map((r) => h('tr', { key: r.full_name, className: r.installation_id === null ? 'rn-dim' : '' },
             td('rn-grow', h('span', { className: r.installation_id === null ? '' : 'text-zinc-200' }, r.full_name),
@@ -1489,7 +1493,7 @@ function StickyPage({ api, ui, canManage }) {
     h('div', { className: 'rn-hint' }, 'Turn one on per repository in Repositories. Every job mounts its own copy at ', h('code', null, s.data?.mount_path || '/mnt/sticky'),
       '; a successful job\'s copy becomes the next version, the last to finish winning. Failed jobs and pull requests of public repositories never write it.'),
     !s.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 200 }, { w: 60 }, { w: 60, num: true }], 3))
-      : disks.length === 0 ? h('div', { className: 'frame py-8' }, h(ui.EmptyState, { title: 'No sticky disks yet', hint: 'A repository with a sticky disk gets one at its first job.' }))
+      : disks.length === 0 ? h(Frame, { className: 'py-8' }, h(ui.EmptyState, { title: 'No sticky disks yet', hint: 'A repository with a sticky disk gets one at its first job.' }))
       : h(Table, { heads: [['Repository'], ['Versions', 'text-right'], ['Last version', 'text-right rn-hide-sm'], ['Last used', 'text-right'], ['', 'text-right']] },
           disks.map((d) => h('tr', { key: d.id },
             td('rn-grow', h('span', { className: 'text-zinc-200' }, d.repo), d.key !== 'default' && h('span', { className: 'rn-dim' }, ` · ${d.key}`)),
@@ -1526,8 +1530,8 @@ function PerformancePage({ api, ui }) {
     h('div', { className: 'rn-row' },
       h(ui.Segmented, { ariaLabel: 'Range', value: range, onChange: setRange, options: ['1d', '7d', '30d'].map((r) => ({ key: r, label: r })) }),
       h('span', { className: 'rn-hint rn-push' }, `Against the previous ${range === '1d' ? 'day' : range === '7d' ? '7 days' : '30 days'}`)),
-    !d ? h('div', { className: 'frame rn-hint px-4 py-6' }, 'loading…') : h(React.Fragment, null,
-      h('div', { className: 'frame rn-stats' },
+    !d ? h(Frame, { className: 'rn-hint px-4 py-6' }, 'loading…') : h(React.Fragment, null,
+      h(Frame, { className: 'rn-stats' },
         stat('Runs', num(c.runs), change(c.runs, pv.runs)),
         stat('Success rate', rate(c) == null ? '—' : pct(rate(c)),
           rate(c) != null && rate(pv) != null ? `${(rate(c) - rate(pv)) * 100 >= 0 ? '+' : '−'}${Math.abs((rate(c) - rate(pv)) * 100).toFixed(1)} pts` : null),
@@ -1535,8 +1539,8 @@ function PerformancePage({ api, ui }) {
         stat('Queue p90', dur(c.queue_p90_ms), change(c.queue_p90_ms, pv.queue_p90_ms)),
         stat('Duration p50', dur(c.duration_p50_ms), change(c.duration_p50_ms, pv.duration_p50_ms))),
       !d.buckets.some((b) => b.ok || b.cancelled || b.failed)
-        ? h('div', { className: 'frame py-8' }, h(ui.EmptyState, { title: 'No runs in this range', hint: 'The chart fills in once jobs run on Platinum.' }))
-        : h('div', { className: 'frame rn-chart' },
+        ? h(Frame, { className: 'py-8' }, h(ui.EmptyState, { title: 'No runs in this range', hint: 'The chart fills in once jobs run on Platinum.' }))
+        : h(Frame, { className: 'rn-chart' },
         h('div', { className: 'rn-row' },
           h(ui.Segmented, { ariaLabel: 'Chart', value: mode, onChange: setMode, options: [{ key: 'runs', label: 'Runs' }, { key: 'queue', label: 'Queue' }, { key: 'duration', label: 'Duration' }] }),
           h('div', { className: 'rn-legend' }, ...(mode === 'runs'
@@ -1550,7 +1554,7 @@ function PerformancePage({ api, ui }) {
                 [d.buckets.map((b) => mode === 'queue' ? b.queue_p50_ms : b.duration_p50_ms), 'text-zinc-200']], xl, fmtY: dur,
             })),
       h('div', { className: 'rn-h2' }, 'Slowest workflows'),
-      d.workflows.length === 0 ? h('div', { className: 'frame py-8' }, h(ui.EmptyState, { title: 'No finished runs in this range' }))
+      d.workflows.length === 0 ? h(Frame, { className: 'py-8' }, h(ui.EmptyState, { title: 'No finished runs in this range' }))
         : h(Table, { heads: [['Workflow'], ['Repository'], ['Runs', 'text-right'], ['p50', 'text-right'], ['p95', 'text-right rn-hide-sm'], ['Change', 'text-right'], ['Failed', 'text-right rn-hide-sm']] },
             d.workflows.map((w) => h('tr', { key: w.repo + '\n' + w.workflow },
               td('', h('span', { className: 'text-zinc-200' }, w.workflow)), td('', Tag(short(w.repo))),
@@ -1672,7 +1676,7 @@ function SpendChart({ buckets }) {
   const line = days.filter((d) => d.t.slice(0, 10) !== today).map((d, i) => `${x(i)},${y(d.hosted_usd)}`).join(' ');
   const every = Math.ceil(days.length / Math.max(2, Math.floor(iw / 60)));
   return h('div', { ref, className: 'rn-plot', role: 'img', 'aria-label': `Spend per day: ${usd(days.reduce((s, d) => s + d.cost_usd, 0))} here, ${usd(days.reduce((s, d) => s + d.hosted_usd, 0))} on GitHub-hosted runners` },
-    h(Frame, { w, max, fmtY: (v) => (v ? '$' + (v >= 100 ? Math.round(v) : +v.toFixed(2)) : '0') },
+    h(ChartFrame, { w, max, fmtY: (v) => (v ? '$' + (v >= 100 ? Math.round(v) : +v.toFixed(2)) : '0') },
       ...days.map((d, i) => h('rect', { key: d.t, x: L + i * bw + bw * 0.2, y: y(d.cost_usd), width: bw * 0.6, height: Math.max(0, T + ih - y(d.cost_usd)), className: 'fill-zinc-300' },
         h('title', null, `${utcDay(Date.parse(d.t))}${d.t.slice(0, 10) === today ? ', so far' : ''} · ${usd(d.cost_usd)} here · ${usd(d.hosted_usd)} on GitHub · ${num(d.jobs)} jobs`))),
       line && h('polyline', { fill: 'none', className: 'text-zinc-500', style: { stroke: 'currentColor' }, strokeWidth: 1.5, strokeDasharray: '4 3', points: line }),
@@ -1703,7 +1707,7 @@ function UsagePage({ api, ui }) {
       c.jobs ? h(SpendChart, { buckets: u.data.buckets }) : h('div', { className: 'rn-hint py-8 text-center' }, current ? 'No usage this month yet.' : `No usage in ${month}.`)),
     h('div', { className: 'rn-row' }, h('div', { className: 'rn-h2' }, 'Spend by'),
       h(ui.Segmented, { ariaLabel: 'Group spend by', value: dim, onChange: setDim, options: BY.map(([k, label]) => ({ key: k, label })) })),
-    rows.length === 0 ? h('div', { className: 'frame py-8' }, h(ui.EmptyState, { title: `No usage in ${month}` }))
+    rows.length === 0 ? h(Frame, { className: 'py-8' }, h(ui.EmptyState, { title: `No usage in ${month}` }))
       : h(Table, { heads: [[dimLabel], ['Jobs', 'text-right'], ['Minutes', 'text-right rn-hide-sm'], ['Cost', 'text-right'], ['GitHub equivalent', 'text-right']] },
           rows.map((r) => h('tr', { key: r[dim] },
             td('rn-grow', dim === 'label' ? h('code', { className: 'text-[12px] text-zinc-200' }, r.label) : dim === 'repo' ? Tag(r.repo) : h('span', { className: 'text-zinc-200' }, r.workflow)),
@@ -1744,7 +1748,7 @@ function TestsPage({ api, ui, canManage }) {
     title: t.quarantined_at ? 'Count its failures again' : 'Stop counting its failures' }, t.quarantined_at ? 'Release' : 'Quarantine');
   const list = (title, rows, extra) => h(React.Fragment, null,
     h('div', { className: 'rn-h2' }, title),
-    rows.length === 0 ? h('div', { className: 'frame py-6' }, h(ui.EmptyState, { title: 'None in this window' }))
+    rows.length === 0 ? h(Frame, { className: 'py-6' }, h(ui.EmptyState, { title: 'None in this window' }))
       : h(Table, { heads: [['Test'], ['Repository', 'rn-hide-sm'], ['Last results', 'rn-hide-md'], [extra[0], 'text-right'], ['', 'text-right']] },
           rows.map((t) => h('tr', { key: t.id },
             td('rn-grow', name(t)), td('rn-hide-sm', Tag(short(t.repo))), td('rn-hide-md', Strip(t.history)),
@@ -1833,7 +1837,7 @@ function RightsizePage({ api, ui }) {
   if (r.err) return h(Failed, { err: r.err });
   if (!r.data) return h(Table, { heads: [['']] }, ui.SkelRows([{ w: 220 }, { w: 60 }, { w: 60, num: true }, { w: 80 }], 5));
   const judged = r.data.groups.filter((g) => g.hint.kind !== 'unknown');
-  if (!judged.length) return h('div', { className: 'frame py-12' }, h('style', null, RS_CSS), h(ui.EmptyState, {
+  if (!judged.length) return h(Frame, { className: 'py-12' }, h('style', null, RS_CSS), h(ui.EmptyState, {
     art: rackArt(ui), title: 'Not enough data yet',
     hint: r.data.groups.length ? 'Suggestions appear once a job has run for a couple of minutes.' : 'Suggestions appear after a job runs on Platinum. CPU and memory are read while it runs.',
   }));
@@ -1907,7 +1911,7 @@ function ResourcesPage({ api, ui, job }) {
   const running = r.data && r.data.job.status !== 'completed';
   // A running job refreshes; a finished one is final.
   useEffect(() => { if (!running) return; const t = setInterval(() => setTick((x) => x + 1), 15_000); return () => clearInterval(t); }, [running]);
-  const back = h('button', { type: 'button', className: 'btn-ghost mb-2', onClick: () => goRunners('rightsize') }, '← Rightsize');
+  const back = h(Button, { type: 'button', variant: 'ghost', size: 'sm', className: 'mb-2', onClick: () => goRunners('rightsize') }, '← Rightsize');
   if (!job) return h('div', null, back, h('div', { className: 'rn-hint' }, 'Pick a job on Rightsize.'));
   if (r.err) return h('div', null, back, h(Failed, { err: r.err }));
   if (!r.data) return h('div', null, back, h('div', { className: 'rn-hint' }, 'Loading…'));
@@ -1929,8 +1933,8 @@ function ResourcesPage({ api, ui, job }) {
       h(Kpi, { ui, icon: 'activity', k: 'Samples', v: num(points.length), s: vm ? `every ${vm.sample_ms / 1000} s, by the host` : null })),
     h('div', { className: 'rs-hint', role: 'status' }, h('b', null, HINT_TAG[hn.kind]), h('span', null, hn.message),
       hn.suggest && h('span', { className: 'rn-push' }, ui.CopyButton && h(ui.CopyButton, { value: `runs-on: ${hn.suggest}` }))),
-    !has ? h('div', { className: 'frame py-10' }, h(ui.EmptyState, { title: 'No samples for this job', hint: running ? 'Samples appear while the job runs.' : 'It ran before resources were recorded, or too briefly to sample.' }))
-      : h('div', { className: 'frame', style: { padding: 14, display: 'flex', flexDirection: 'column', gap: 20 } },
+    !has ? h(Frame, { className: 'py-10' }, h(ui.EmptyState, { title: 'No samples for this job', hint: running ? 'Samples appear while the job runs.' : 'It ran before resources were recorded, or too briefly to sample.' }))
+      : h(Frame, { style: { padding: 14, display: 'flex', flexDirection: 'column', gap: 20 } },
           h(MxChart, { title: 'CPU (vCPUs busy)', points, y: (p) => p.cpu, max: Math.max(...points.map((p) => p.cpu)), fmt: (v) => f1(v), ceiling: vcpu ? { v: vcpu, label: `${vcpu} vCPU` } : null, t0, t1, hover, onHover: setHover }),
           mems.length > 0 && h(MxChart, { title: 'Memory', points, y: (p) => p.mem, max: Math.max(...mems), fmt: gb, ceiling: vm ? { v: vm.ram_bytes, label: gb(vm.ram_bytes) } : null, t0, t1, hover, onHover: setHover }),
           disks.length > 0 && h(MxChart, { title: 'Disk in use', points, y: (p) => p.disk, max: Math.max(...disks), fmt: gb, t0, t1, hover, onHover: setHover })),

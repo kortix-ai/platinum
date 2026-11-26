@@ -11,6 +11,9 @@ const API_ORIGIN =
   process.env.NEXT_PUBLIC_API_ORIGIN ?? "https://api.platinum.dev";
 
 const nextConfig: NextConfig = {
+  // The dev-only Next.js badge sits bottom-right: bottom-left is the dashboard rail's organization switcher.
+  devIndicators: { position: 'bottom-right' },
+
   // Pin Turbopack's workspace root to this app — the repo also has a stray
   // bun.lock at /Users/vukasinkubet/dev/platinum-dev/ which makes Turbopack
   // log a "multiple lockfiles" warning and walk a much larger tree. On Vercel

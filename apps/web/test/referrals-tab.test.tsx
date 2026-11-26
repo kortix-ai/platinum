@@ -3,13 +3,13 @@
 // open payout, under the minimum, a paused program, and a load error. Plus the
 // pure decisions it renders from (money formatting, the live "how it works"
 // numbers, the payout form's reasons) and how the dashboard reaches it (the
-// account footer, not the main nav). node:test like the other web tests.
+// foot of the rail, not the main nav). node:test like the other web tests.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ReferralsTab, fmtUsd, howItWorks, payoutFormState, statTiles, type ReferralData } from '../app/dashboard/ReferralsTab';
+import { ReferralsTab, fmtUsd, offerLine, payoutFormState, payoutLine, statTiles, type ReferralData } from '../app/dashboard/ReferralsTab';
 
 const here = import.meta.dirname;
 const api = { get: async () => ({}), post: async () => ({}) };
@@ -50,19 +50,20 @@ test('money is whole cents from integer micros; negatives read as such', () => {
   assert.equal(fmtUsd(undefined), '$0.00');
 });
 
-test('"how it works" quotes the live terms, so a config change shows without a release', () => {
-  const steps = howItWorks(TERMS, 90).map((s) => s.body).join(' ');
-  assert.match(steps, /within 90 days/);
-  assert.match(steps, /10% of what they pay for 12 months, up to \$500 per account/);
-  assert.match(steps, /clear after 30 days\. From \$25/);
-  const other = howItWorks({ ...TERMS, commission_pct: 15, window_months: 1, hold_days: 1, cap_per_referral_usd: 250.5 }, 90).map((s) => s.body).join(' ');
-  assert.match(other, /15% of what they pay for 1 month, up to \$250\.50/);
-  assert.match(other, /after 1 day\./);
+test('the offer and payout lines quote the live terms, so a config change shows without a release', () => {
+  assert.equal(offerLine(TERMS, 90), 'Up to $500 per account. Anyone who signs up within 90 days of opening your link counts.');
+  assert.equal(payoutLine(fresh()), 'Earnings clear 30 days after each payment. A payout takes your whole available balance, from $25.');
+  assert.match(offerLine({ ...TERMS, cap_per_referral_usd: 250.5 }, 1), /Up to \$250\.50 per account\..* within 1 day of/);
+  assert.match(payoutLine(fresh({ terms: { ...TERMS, hold_days: 1, min_payout_usd: 10 } })), /clear 1 day after .* from \$10\./);
 });
 
-test('stat tiles: landings, signups, paying, earned, on hold, available, paid', () => {
-  assert.deepEqual(statTiles(busy().stats).map((t) => t.label), ['Landings · 30 d', 'Signups', 'Paying accounts', 'Earned', 'On hold', 'Available', 'Paid out']);
-  assert.equal(statTiles(busy().stats)[6].hint, '$30.00 requested');
+test('stat tiles: four in one row, the secondary numbers as hints under the tile they belong to', () => {
+  const tiles = statTiles(busy().stats);
+  assert.deepEqual(tiles.map((t) => t.label), ['Signups', 'Paying accounts', 'Earned', 'Available']);
+  assert.equal(tiles[0].hint, '41 visits in 30 days');
+  assert.equal(tiles[2].hint, '$12.50 on hold');
+  assert.equal(tiles[3].hint, '$30.00 requested');
+  assert.equal(statTiles({ ...busy().stats, in_payout_micros: 0 })[3].hint, '$20.00 paid out');
 });
 
 test('the payout form says why it cannot be sent: open request, nothing, under the minimum, missing email or org', () => {
@@ -88,6 +89,8 @@ test('loading: skeletons at every section, marked busy, no numbers invented', ()
 
 test('a new user: both links with copy buttons, live terms, zero stats, empty states for accounts and payouts', () => {
   const t = text(render({ initialData: fresh() }));
+  assert.match(t, /within 90 days of opening your link/);
+  assert.match(t, /Earnings clear 30 days after each payment/);
   assert.match(t, /Your referral link/);
   assert.match(t, /https:\/\/platinum\.dev\/r\/abcd2345/);
   assert.match(t, /https:\/\/platinum\.dev\/\?r=abcd2345/);
@@ -141,13 +144,15 @@ test('a load error is shown, not an empty page', () => {
   assert.doesNotMatch(t, /Your referral link/);
 });
 
-test('the dashboard reaches it from the account footer, not the main nav, and renders it on #referrals', () => {
+test('the dashboard reaches it from the foot of the rail, not the main nav, and renders it on #referrals', () => {
   const page = readFileSync(resolve(here, '../app/dashboard/page.tsx'), 'utf8');
-  const nav = page.slice(page.indexOf('const groups = ['), page.indexOf('const orgs = me?.orgs ?? [];'));
+  const nav = page.slice(page.indexOf('const groups = ['), page.indexOf('return groups;'));
   assert.doesNotMatch(nav, /referrals/);
-  const footer = page.slice(page.indexOf('// Account footer'), page.indexOf("'Sign out',"));
-  assert.match(footer, /onClick: \(\) => onTab\('referrals'\)/);
-  assert.match(footer, /'aria-current': tab === 'referrals' \? 'page' : undefined/);
+  // Its home is the foot of the rail, with the account rows: a tab row, not an organization nav item.
+  const footer = page.slice(page.indexOf('const footer = ['), page.indexOf('return h(Rail, {'));
+  assert.match(footer, /\{ key: 'referrals', label: 'Referrals', icon: Ico\.gift\?\.\(\), meta: 'Earn' \}/);
+  const shell = readFileSync(resolve(here, '../app/dashboard/shell.tsx'), 'utf8');
+  assert.match(shell, /aria-current=\{tab === f\.key \? 'page' : undefined\} onClick=\{\(\) => onTab\(f\.key\)\}/);
   assert.match(page, /else if \(tab === 'referrals'\) body = h\(ReferralsTab, /);
   assert.match(page, /referrals: {4}\['Referrals', /);
   const cfg = readFileSync(resolve(here, '../next.config.ts'), 'utf8');

@@ -2,9 +2,16 @@
 
 // Table pieces, pagination, breadcrumb, kbd, separator, card, empty state, code block.
 
-import { ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronLeft, ChevronRight, Copy } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowsDownUp as ArrowUpDown, Check, CaretLeft as ChevronLeft, CaretRight as ChevronRight, CopySimple as Copy } from '@phosphor-icons/react';
 import { Fragment, useEffect, useRef, useState, type ReactNode, type ThHTMLAttributes } from 'react';
+import { Breadcrumb as BaseBreadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from '@/components/base/breadcrumb';
+import { Card as BaseCard, CardAction, CardDescription, CardFooter, CardHeader, CardPanel, CardTitle } from '@/components/base/card';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/base/empty';
+import { Kbd as BaseKbd, KbdGroup } from '@/components/base/kbd';
+import { Pagination as BasePagination, PaginationContent, PaginationItem } from '@/components/base/pagination';
+import { Separator as BaseSeparator } from '@/components/base/separator';
 import { Button } from './button';
+export { Frame } from '@/components/base/frame';
 import { cx } from './cx';
 
 /* ── table ────────────────────────────────────────────────────────────────── */
@@ -50,31 +57,32 @@ export function Pagination({
   const from = total === 0 ? 0 : (page - 1) * pageSize + 1;
   const to = Math.min(total, page * pageSize);
   return (
-    <nav aria-label="Pagination" className="ui-pagination">
+    <BasePagination aria-label="Pagination" className="ui-pagination">
       <span className="tabular-nums" aria-live="polite">{from}–{to} of {total} {noun}</span>
-      <ul className="ui-pages">
-        <li>
+      <PaginationContent className="ui-pages">
+        <PaginationItem>
           <Button size="sm" icon variant="ghost" aria-label="Previous page" disabled={page <= 1} onClick={() => onPage(page - 1)}>
             <ChevronLeft strokeWidth={1.5} />
           </Button>
-        </li>
+        </PaginationItem>
         {pageWindow(page, pages).map((p, i) => p === 'gap'
-          ? <li key={`g${i}`} className="ui-page-gap" aria-hidden>…</li>
+          ? <PaginationItem key={`g${i}`} aria-hidden className="ui-page-gap w-[24px] text-center text-muted-foreground">…</PaginationItem>
           : (
-            <li key={p} className="max-sm:hidden">
-              <Button size="sm" variant="secondary" className="ui-page" style={{ minWidth: 32, padding: '0 8px' }}
+            <PaginationItem key={p} className="max-sm:hidden">
+              <Button size="sm" variant="secondary"
+                className="ui-page min-w-[32px] px-[8px] aria-[current=page]:border-(--ui-accent) aria-[current=page]:bg-transparent aria-[current=page]:text-primary"
                 aria-current={p === page ? 'page' : undefined} aria-label={`Page ${p}`} onClick={() => onPage(p)}>
                 {p}
               </Button>
-            </li>
+            </PaginationItem>
           ))}
-        <li>
+        <PaginationItem>
           <Button size="sm" icon variant="ghost" aria-label="Next page" disabled={page >= pages} onClick={() => onPage(page + 1)}>
             <ChevronRight strokeWidth={1.5} />
           </Button>
-        </li>
-      </ul>
-    </nav>
+        </PaginationItem>
+      </PaginationContent>
+    </BasePagination>
   );
 }
 
@@ -82,23 +90,23 @@ export function Pagination({
 
 export function Breadcrumb({ items }: { items: Array<{ label: string; href?: string }> }) {
   return (
-    <nav aria-label="Breadcrumb" className="ui-breadcrumb">
-      <ol>
+    <BaseBreadcrumb aria-label="Breadcrumb" className="ui-breadcrumb">
+      <BreadcrumbList>
         {items.map((it, i) => {
           const last = i === items.length - 1;
           return (
             <Fragment key={`${it.label}${i}`}>
-              <li>
+              <BreadcrumbItem>
                 {last || !it.href
-                  ? <span aria-current={last ? 'page' : undefined}>{it.label}</span>
-                  : <a href={it.href} className="hit-area-y-3">{it.label}</a>}
-              </li>
-              {!last && <li className="ui-crumb-sep" aria-hidden>/</li>}
+                  ? <BreadcrumbPage aria-current={last ? 'page' : undefined}>{it.label}</BreadcrumbPage>
+                  : <BreadcrumbLink href={it.href} className="hit-area-y-3">{it.label}</BreadcrumbLink>}
+              </BreadcrumbItem>
+              {!last && <BreadcrumbSeparator aria-hidden>/</BreadcrumbSeparator>}
             </Fragment>
           );
         })}
-      </ol>
-    </nav>
+      </BreadcrumbList>
+    </BaseBreadcrumb>
   );
 }
 
@@ -106,20 +114,24 @@ export function Breadcrumb({ items }: { items: Array<{ label: string; href?: str
 
 /** One key per <kbd>; a chord is several inside a combo. */
 export function Kbd({ keys, label }: { keys: string[]; label?: string }) {
-  if (keys.length === 1) return <kbd className="ui-kbd" aria-label={label}>{keys[0]}</kbd>;
+  if (keys.length === 1) return <BaseKbd className="ui-kbd" aria-label={label}>{keys[0]}</BaseKbd>;
   return (
-    <kbd className="ui-kbd-combo" aria-label={label}>
-      {keys.map(k => <kbd key={k} className="ui-kbd">{k}</kbd>)}
-    </kbd>
+    <KbdGroup className="ui-kbd-combo" aria-label={label}>
+      {keys.map(k => <BaseKbd key={k} className="ui-kbd">{k}</BaseKbd>)}
+    </KbdGroup>
   );
 }
 
 export function Separator({ orientation = 'horizontal', label, decorative = true }: { orientation?: 'horizontal' | 'vertical'; label?: string; decorative?: boolean }) {
-  if (label) return <div className="ui-sep-label" role="separator" aria-label={label}>{label}</div>;
-  return (
-    <div className="ui-sep" data-orientation={orientation}
-      role={decorative ? 'none' : 'separator'} aria-orientation={decorative ? undefined : orientation} />
-  );
+  if (label) {
+    return (
+      <div role="separator" aria-label={label}
+        className="flex items-center gap-[12px] font-[family-name:var(--ui-mono)] text-[11px] uppercase tracking-[.06em] text-muted-foreground before:h-px before:flex-1 before:bg-border before:content-[''] after:h-px after:flex-1 after:bg-border after:content-['']">
+        {label}
+      </div>
+    );
+  }
+  return <BaseSeparator orientation={orientation} role={decorative ? 'none' : undefined} aria-orientation={decorative ? undefined : orientation} />;
 }
 
 /* ── card / panel ─────────────────────────────────────────────────────────── */
@@ -137,19 +149,19 @@ export function Card({
   as?: 'section' | 'div' | 'article';
 }) {
   return (
-    <Tag className={cx('ui-card', className)}>
+    <BaseCard className={cx('ui-card', className)} render={<Tag />}>
       {(title || actions) && (
-        <header className="ui-card-head">
-          <div style={{ minWidth: 0 }}>
-            {title && <h3 className="ui-card-title">{title}</h3>}
-            {description && <p className="ui-card-desc">{description}</p>}
+        <CardHeader render={<header />}>
+          <div className="min-w-0">
+            {title && <CardTitle render={<h3 />}>{title}</CardTitle>}
+            {description && <CardDescription render={<p />}>{description}</CardDescription>}
           </div>
-          {actions && <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>{actions}</div>}
-        </header>
+          {actions && <CardAction>{actions}</CardAction>}
+        </CardHeader>
       )}
-      {children && <div className="ui-card-body">{children}</div>}
-      {footer && <footer className="ui-card-foot">{footer}</footer>}
-    </Tag>
+      {children && <CardPanel>{children}</CardPanel>}
+      {footer && <CardFooter render={<footer />}>{footer}</CardFooter>}
+    </BaseCard>
   );
 }
 
@@ -161,12 +173,14 @@ export function Card({
  */
 export function EmptyState({ art, title, children, actions }: { art?: ReactNode; title: ReactNode; children?: ReactNode; actions?: ReactNode }) {
   return (
-    <div className="ui-empty">
-      {art && <div className="ui-empty-art" aria-hidden>{art}</div>}
-      <h3 className="ui-empty-title">{title}</h3>
-      {children && <div className="ui-empty-desc">{children}</div>}
-      {actions && <div className="ui-empty-actions">{actions}</div>}
-    </div>
+    <Empty className="ui-empty">
+      <EmptyHeader>
+        {art && <EmptyMedia aria-hidden>{art}</EmptyMedia>}
+        <EmptyTitle>{title}</EmptyTitle>
+        {children && <EmptyDescription>{children}</EmptyDescription>}
+      </EmptyHeader>
+      {actions && <EmptyContent>{actions}</EmptyContent>}
+    </Empty>
   );
 }
 

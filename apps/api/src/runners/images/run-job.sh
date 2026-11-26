@@ -16,6 +16,17 @@
 #   CI_RUNNER_CACHE_URL    the cache to use instead of http://<gateway>:7470/
 #   CI_RUNNER_CACHE=0      no cache for this job
 #   CI_ARCHIVE_STEER=0     no package archive steering (run-job.archive.sh)
+# The caches beside actions/cache, each off unless turned on (in the
+# environment, or by the controller after the JIT config on stdin), and each
+# only once the runner cache answers:
+#   CI_GIT_MIRROR=1        git warm cache (run-job.git.sh)
+#   CI_ACTION_CACHE=1      action archive cache (run-job.actions.sh)
+#   CI_RELEASE_CACHE=1     Electron release downloads through the cache (run-job.actions.sh)
+#   CI_RELEASE_REDIRECT=1  and JavaScript actions' release downloads too
+#   CI_ESLINT_CACHE=mode   ESLint result cache, safe | local | all (run-job.eslint.sh)
+# And, without the runner cache:
+#   CI_DOCKER_MIRROR=url   the Docker Hub mirror a template was built with, kept
+#                          (without it the mirror comes out before dockerd starts)
 # RUN_JOB_ROOT (empty in a VM) prefixes every absolute path, so the tests
 # (run-job.test.ts and its neighbours) run this under a temporary root with stubs.
 set -euo pipefail
@@ -29,12 +40,16 @@ read -r JITCONFIG || true
 # KEY=VALUE per line until EOF: today the test analytics upload URL and token
 # (PT_TESTS_URL, PT_TESTS_TOKEN), which the post-job hook's upload.sh reads
 # from /opt/platinum/agent.env. Only those keys are kept; a credential, so
-# never argv, and the file is root's and the runner's group's only.
+# never argv, and the file is root's and the runner's group's only. The
+# cache switches above may come the same way: for this script and what it
+# sources, never the job's.
 AGENT_ENV="$ROOT/opt/platinum/agent.env"
 agent_env=
 while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in
     PT_TESTS_URL=*|PT_TESTS_TOKEN=*) agent_env="$agent_env$line"$'\n' ;;
+    CI_GIT_MIRROR=*|CI_ACTION_CACHE=*|CI_RELEASE_CACHE=*|CI_RELEASE_REDIRECT=*|CI_ESLINT_CACHE=*|CI_DOCKER_MIRROR=*)
+      if [[ "$line" =~ ^([A-Z_]+)=([A-Za-z0-9:/._-]{0,200})$ ]]; then export "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"; fi ;;
   esac
 done
 if [ -n "$agent_env" ]; then
@@ -58,6 +73,8 @@ cd "$ROOT/home/runner/actions-runner"
 # upstream actions/runner sets ACTIONS_RESULTS_URL per step itself and
 # ignores both, so with it the cache goes unused and nothing else changes.
 # Container jobs and docker actions reach the same address through the VM.
+# Once it answers, CI_CACHE_URL is its URL, for the caches sourced below.
+CI_CACHE_URL=
 ci_runner_cache() {
   [ "${CI_RUNNER_CACHE:-1}" != 0 ] || return 0
   command -v curl >/dev/null 2>&1 || return 0
@@ -77,9 +94,28 @@ ci_runner_cache() {
     return 0
   fi
   printf '%s\n' "CUSTOM_ACTIONS_RESULTS_URL=$url" "ACTIONS_RESULTS_URL=$url" >> .env
+  # shellcheck disable=SC2034 # read by the scripts sourced below
+  CI_CACHE_URL="$url"
   echo "run-job: runner cache at $url" >&2
 }
 ci_runner_cache || echo "run-job: warn: runner cache setup failed; continuing without it" >&2
+
+# Git warm cache (run-job.git.sh): the repository's mirror from the runner
+# cache in the background, and the runner's git template pointing at it.
+# Before archive steering, which chains its job-started hook. Never fatal.
+if [ -f "$ROOT/opt/ci/run-job.git.sh" ]; then
+  # shellcheck source=/dev/null
+  . "$ROOT/opt/ci/run-job.git.sh"
+fi
+
+# Action archive cache (run-job.actions.sh): this repository's recent action
+# tarballs from the runner cache into ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE, in
+# the background, and what the runner resolves reported back; release
+# downloads through the cache. Never fatal.
+if [ -f "$ROOT/opt/ci/run-job.actions.sh" ]; then
+  # shellcheck source=/dev/null
+  . "$ROOT/opt/ci/run-job.actions.sh"
+fi
 
 # Package archive steering (run-job.archive.sh): in the background, plain
 # HTTP for the Ubuntu archive addresses that are nearly dead from this host
@@ -164,6 +200,41 @@ if [ -z "$ROOT" ]; then
   mount -o remount,barrier=0,commit=60 / 2>/dev/null || echo "run-job: warn: root disk remount failed" >&2
 fi
 
+# Docker Hub mirror. A template built with PT_DOCKER_MIRROR bakes it into
+# daemon.json and BuildKit's default config (recipe.ts), but it answers only
+# where it runs: anywhere else every pull first waits ~30 s on a connect to
+# nowhere. So without CI_DOCKER_MIRROR the mirror comes out of both files
+# before dockerd starts; with it, a template that has a daemon.json gets that
+# value as its mirror. Idempotent, never fatal.
+ci_docker_mirror() {
+  local dj="$ROOT/etc/docker/daemon.json" bk="$ROOT/home/runner/.docker/buildx/buildkitd.default.toml"
+  local mirror="${CI_DOCKER_MIRROR:-}" changed=0 out
+  mirror="${mirror%/}"
+  if [ -s "$dj" ]; then
+    command -v jq >/dev/null 2>&1 || { echo "run-job: warn: no jq; daemon.json mirror left as built" >&2; return 0; }
+    if [ -n "$mirror" ]; then
+      out="$(jq --arg m "$mirror" 'if ."registry-mirrors" == [$m] then empty else ."registry-mirrors" = [$m] end' "$dj")" || return 1
+    else
+      out="$(jq 'if has("registry-mirrors") then del(."registry-mirrors") else empty end' "$dj")" || return 1
+    fi
+    # Rewritten in place, so the file keeps its owner and mode.
+    if [ -n "$out" ]; then printf '%s\n' "$out" > "$dj"; changed=1; fi
+  fi
+  # BuildKit's mirror (a docker-container builder reads this file when buildx
+  # creates it): kept when offered, since the build put the host and its CA there.
+  if [ -z "$mirror" ] && [ -f "$bk" ] && grep -qE '^[[:space:]]*mirrors[[:space:]]*=' "$bk"; then
+    out="$(grep -vE '^[[:space:]]*mirrors[[:space:]]*=' "$bk" || true)"
+    printf '%s\n' "$out" > "$bk"
+  fi
+  # A dockerd that is already up reloads registry-mirrors on SIGHUP.
+  if [ "$changed" = 1 ] && [ -z "$ROOT" ] && pgrep -x dockerd >/dev/null 2>&1; then
+    pkill -HUP -x dockerd || true
+  fi
+  return 0
+}
+ci_docker_mirror || echo "run-job: warn: docker mirror setup failed; continuing" >&2
+unset CI_DOCKER_MIRROR
+
 # Warm template images: OCI archives a warm template carries under
 # /opt/ci/warm/images (no Docker daemon runs in a template build). Each one
 # is loaded into this job's daemon, in file name order, then deleted, so the
@@ -233,6 +304,14 @@ mv .env.new .env
 WARM_STORE=/opt/ci/warm/pnpm-store
 if [ -d "$ROOT$WARM_STORE" ] && ! grep -q '^npm_config_store_dir=' .env; then
   echo "npm_config_store_dir=$WARM_STORE" >> .env
+fi
+
+# ESLint result cache (run-job.eslint.sh): the preload in the job's
+# NODE_OPTIONS, after the base environment so it adds to the image's own.
+# Never fatal.
+if [ -f "$ROOT/opt/ci/run-job.eslint.sh" ]; then
+  # shellcheck source=/dev/null
+  . "$ROOT/opt/ci/run-job.eslint.sh"
 fi
 
 # ACTIONS_RUNNER_HOOK_JOB_STARTED, first in the chain: waits (bounded) for

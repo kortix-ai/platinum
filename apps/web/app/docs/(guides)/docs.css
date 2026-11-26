@@ -65,7 +65,7 @@
 
 /* ── chassis ── */
 .pt-docs-root {
-  font-family: var(--font-plex, ui-sans-serif), system-ui, sans-serif;
+  font-family: var(--font-inter, ui-sans-serif), system-ui, sans-serif;
   background: var(--color-fd-background);
   color: var(--color-fd-foreground);
   min-height: 100vh;
@@ -80,13 +80,13 @@
   border-radius: 0 !important;
 }
 
-/* headings + chrome speak mono; body reads in Plex */
+/* headings + chrome speak mono; body reads in Inter */
 .pt-docs-root :is(h1, h2, h3, h4) {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   letter-spacing: 0.01em;
 }
 .pt-docs-root #nd-sidebar {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-size: 0.8125rem;
 }
 /* engraved section folders in the sidebar */
@@ -139,7 +139,7 @@
 }
 
 .pt-index-eyebrow {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-size: 0.6875rem;
   letter-spacing: 0.22em;
   text-transform: uppercase;
@@ -155,7 +155,7 @@
   vertical-align: 6%;
 }
 .pt-index-title {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-size: clamp(1.6rem, 3.4vw, 2.4rem);
   line-height: 1.22;
   font-weight: 600;
@@ -185,7 +185,7 @@
   display: flex;
   align-items: center;
   gap: 1rem;
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-size: 0.6875rem;
   letter-spacing: 0.22em;
   text-transform: uppercase;
@@ -244,14 +244,14 @@
 .pt-card::after { bottom: 5px; right: 5px; border-bottom-width: 1px; border-right-width: 1px; }
 
 .pt-card-k {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-size: 0.6875rem;
   letter-spacing: 0.18em;
   color: var(--pt-accent);
   margin-bottom: 0.35rem;
 }
 .pt-card-title {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-weight: 600;
   font-size: 0.925rem;
 }
@@ -263,7 +263,7 @@
 .pt-card-arrow {
   position: absolute;
   right: 1rem; top: 1rem;
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   color: var(--color-fd-muted-foreground);
   transition: transform 150ms ease-out, color 150ms ease-out;
 }
@@ -275,7 +275,7 @@
   line-height: 1.7;
 }
 .pt-docs-root .prose code {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-size: 0.85em;
 }
 /* fenced code blocks — read at body size in the mono face, not Fumadocs'
@@ -283,7 +283,7 @@
 .pt-docs-root .prose pre,
 .pt-docs-root figure[data-rehype-pretty-code-figure] pre,
 .pt-docs-root pre.shiki {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
 }
 .pt-docs-root .prose pre code,
 .pt-docs-root figure[data-rehype-pretty-code-figure] pre code,
@@ -315,14 +315,14 @@
 
 /* playground: the send button carries the accent */
 .pt-docs-root button[type='submit'] {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
 
 /* ── API index: operation rows + method chips ── */
 .pt-api-count {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   color: var(--color-fd-muted-foreground);
 }
 .pt-api-list {
@@ -344,10 +344,10 @@
 }
 .pt-api-row:last-child { border-bottom: 0; }
 .pt-api-row:hover { background: color-mix(in oklab, var(--pt-accent) 5%, var(--color-fd-card)); }
-.pt-api-title { font-family: var(--font-jetbrains, ui-monospace), monospace; }
+.pt-api-title { font-family: var(--font-obel, ui-monospace), monospace; }
 
 .pt-method {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-size: 0.625rem;
   font-weight: 600;
   letter-spacing: 0.1em;
@@ -384,11 +384,11 @@
 .pt-docs-root ::-webkit-scrollbar-track { background: transparent; }
 
 /* ── "Last updated <date>" under a guide's title (components/last-updated.tsx) ──
-   The engraved mono label of the docs index (.pt-index-label): JetBrains 11px, tracked uppercase, muted, in both
+   The engraved mono label of the docs index (.pt-index-label): Obel Mono 11px, tracked uppercase, muted, in both
    finishes (muted-foreground is 5.3:1 on showroom paper, 6.2:1 on night shift). Plain inline text that wraps,
    so a 320 px screen never scrolls sideways. */
 .pt-updated {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-size: 0.6875rem;
   line-height: 1.6;
   letter-spacing: 0.22em;
@@ -407,7 +407,7 @@
   margin: 0.25rem 0 1.5rem;
 }
 .pt-action-btn {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-size: 0.72rem;
   letter-spacing: 0.04em;
   padding: 0.36rem 0.7rem;
@@ -452,7 +452,7 @@
 /* Hide fumadocs' native rail AND its active thumb: the per-item rail svgs,
    the absolutely-positioned clip-path thumb svg, and the primary-coloured dot
    (near-white in dark mode). Our purple ::before rail replaces all of it. The
-   header's lucide icon is position:static, so `svg.absolute` leaves it alone. */
+   header's icon is position:static, so `svg.absolute` leaves it alone. */
 .pt-docs-root #nd-toc svg.absolute,
 .pt-docs-root #nd-toc [class*='bg-fd-primary'] {
   display: none !important;
@@ -488,7 +488,7 @@
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-size: 0.78rem;
   letter-spacing: 0.06em;
   padding: 0.6rem 0.95rem;
@@ -539,7 +539,7 @@
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-size: 0.8rem;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -581,7 +581,7 @@
 }
 .pt-ai-input input:focus { outline: none; border-color: var(--pt-accent); }
 .pt-ai-input button {
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-family: var(--font-obel, ui-monospace), monospace;
   font-size: 0.75rem;
   padding: 0 0.9rem;
   border: 1px solid var(--pt-accent);

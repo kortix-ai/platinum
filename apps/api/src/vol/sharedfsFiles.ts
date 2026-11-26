@@ -58,6 +58,19 @@ function conf(): Conf | null {
 
 export function sharedfsFilesConfigured(): boolean { return conf() !== null; }
 
+/** Whether the file API answers its health check within `ms` (false when not configured). */
+export async function sharedfsFilesReachable(ms = 10_000): Promise<boolean> {
+  const c = conf();
+  if (!c) return false;
+  try {
+    const res = await fetch(`${c.url}/healthz`, { signal: AbortSignal.timeout(ms) });
+    await res.body?.cancel().catch(() => {});
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 /** Codes the file API answers with that are the caller's to see; anything else is a public word only. */
 const PASS = new Set([
   'path_not_found', 'not_a_directory', 'is_a_directory', 'is_a_symlink', 'path_exists', 'not_empty', 'precondition_failed',

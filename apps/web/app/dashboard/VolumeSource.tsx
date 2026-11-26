@@ -5,15 +5,17 @@
 // (sync in either direction, disconnect). Same primitives and tokens as
 // VolumesTab; flat, keylines only.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CircleAlert, CircleCheck, Cloud, CloudDownload, CloudUpload, Database, Folder, Globe, KeyRound, Link2, LoaderCircle, Lock, Plug, Unplug } from 'lucide-react';
+import { WarningCircle as CircleAlert, CheckCircle as CircleCheck, Cloud, CloudArrowDown as CloudDownload, CloudArrowUp as CloudUpload, Database, Folder, Globe, Key as KeyRound, LinkSimple as Link2, CircleNotch as LoaderCircle, Lock, Plug, Plugs as Unplug } from '@phosphor-icons/react';
 import { ProviderLogo } from '@/components/provider-logos';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/field';
 import {
   SOURCE_PROVIDERS, emptySourceForm, runSummary, sourceBody, sourceFormError, sourceLabel, sourceProviderLabel, volErrorText, volPath, withProvider,
   type SourceForm, type SourceProviderId,
 } from '@/lib/volumes';
 const h = React.createElement as any;
 
-const fieldCls = 'input w-full';
+const fieldCls = 'w-full';
 /** A field label with a small muted leading icon. */
 export const iconLabelCls = 'flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5';
 export const labelIcon = (Icon: any) => h(Icon, { size: 12, strokeWidth: 1.75, className: 'shrink-0 text-zinc-600', 'aria-hidden': true });
@@ -40,10 +42,11 @@ export function ProviderPicker({ value, onPick, disabled }: { value: SourceProvi
         ref: (el: HTMLButtonElement | null) => { refs.current[p.id] = el; },
         onClick: () => onPick(p.id),
         className: 'group relative flex flex-col items-center justify-center gap-2.5 h-[92px] px-2 border text-center transition-colors '
-          + 'focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-1 focus-visible:outline-zinc-300 disabled:opacity-50 '
-          + (on ? 'border-zinc-300 bg-zinc-900/60 text-zinc-100' : 'border-zinc-800 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'),
+          + 'disabled:opacity-50 '
+          // Picked: the accent edge, a faint accent wash and an accent check, like the other choice cards.
+          + (on ? 'dx-pick-on text-zinc-100' : 'border-zinc-800 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'),
       },
-        on && h(CircleCheck, { size: 13, strokeWidth: 2, className: 'absolute top-2 right-2 text-zinc-200', 'aria-hidden': true }),
+        on && h(CircleCheck, { size: 13, strokeWidth: 2, className: 'absolute top-2 right-2 dx-pick-check', 'aria-hidden': true }),
         h('span', { className: 'flex h-7 items-center justify-center transition-[filter,opacity] ' + (on ? '' : 'grayscale opacity-70 group-hover:grayscale-0 group-hover:opacity-100') },
           h(ProviderLogo, { id: p.id, size: 26 })),
         h('span', { className: 'text-[11.5px] leading-tight' }, p.label));
@@ -72,8 +75,8 @@ export function BucketFields({ api, value, onChange, disabled, onTest }: {
   };
   // Keep browsers and password managers out: Chrome filled a saved email into the access key.
   const noFill = { 'data-1p-ignore': 'true', 'data-lpignore': 'true', 'data-bwignore': 'true' };
-  const input = (id: string, k: keyof SourceForm, props: any = {}) => h('input', {
-    id, value: value[k], onChange: set(k), disabled, spellCheck: false, autoComplete: 'off', className: fieldCls + ' font-mono', ...props,
+  const input = (id: string, k: keyof SourceForm, props: any = {}) => h(Input, {
+    id, value: value[k], onChange: set(k), disabled, spellCheck: false, autoComplete: 'off', className: fieldCls, ...props,
   });
   const label = (htmlFor: string, Icon: any, text: string) => h('label', { className: iconLabelCls, htmlFor }, labelIcon(Icon), text);
   const testing = test.state === 'testing';
@@ -89,12 +92,12 @@ export function BucketFields({ api, value, onChange, disabled, onTest }: {
           h('div', null, label('src-region', Globe, 'Region'), input('src-region', 'region', { placeholder: p.region })),
           p.endpoint === '' && h('div', null, label('src-endpoint', Link2, 'Endpoint'), input('src-endpoint', 'endpoint', { placeholder: p.endpointHint })))
       : h('div', null, label('src-endpoint', Link2, 'Endpoint'),
-          input('src-endpoint', 'endpoint', p.endpoint === '' ? { placeholder: p.endpointHint } : { readOnly: true, className: fieldCls + ' font-mono text-zinc-500' })),
+          input('src-endpoint', 'endpoint', p.endpoint === '' ? { placeholder: p.endpointHint } : { readOnly: true, className: fieldCls })),
     h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-3' },
-      h('div', null, label('src-key', KeyRound, 'Access key'), input('src-key', 'accessKeyId', noFill)),
-      h('div', null, label('src-secret', Lock, 'Secret'), input('src-secret', 'secretAccessKey', { type: 'password', autoComplete: 'new-password', ...noFill }))),
+      h('div', null, label('src-key', KeyRound, 'Access key'), input('src-key', 'accessKeyId', { placeholder: 'AKIA…', ...noFill })),
+      h('div', null, label('src-secret', Lock, 'Secret'), input('src-secret', 'secretAccessKey', { type: 'password', placeholder: 'Secret access key', autoComplete: 'new-password', ...noFill }))),
     h('div', { className: 'flex items-center gap-3 min-h-[32px]' },
-      h('button', { type: 'button', className: 'btn-secondary text-[12px] shrink-0 inline-flex items-center gap-1.5', onClick: run, disabled: disabled || testing },
+      h(Button, { variant: 'secondary', className: 'shrink-0', onClick: run, disabled: disabled || testing },
         testing
           ? h(LoaderCircle, { size: 13, strokeWidth: 1.75, className: 'animate-spin motion-reduce:animate-none', 'aria-hidden': true })
           : h(Plug, { size: 13, strokeWidth: 1.75, 'aria-hidden': true }),
@@ -140,8 +143,8 @@ function ConnectModal({ api, ui, vol, onClose, onDone }: any) {
     catch (e: any) { setErr(volErrorText(e)); setBusy(false); }
   };
   const footer = h(React.Fragment, null,
-    h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
-    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !!formErr }, busy ? 'Connecting…' : 'Connect and import'));
+    h(Button, { variant: 'ghost', size: 'sm', onClick: onClose, disabled: busy }, 'Cancel'),
+    h(Button, { variant: 'primary', onClick: submit, disabled: busy || !!formErr }, busy ? 'Connecting…' : 'Connect and import'));
   return h(Modal, { title: 'Connect a bucket', subtitle: 'Its objects are copied in as files. Changed files can be copied back.', onClose: () => { if (!busy) onClose(); }, footer, wide: true },
     h('div', { className: 'flex flex-col gap-3' },
       h(BucketFields, { api, value: form, onChange: setForm, disabled: busy }),
@@ -205,15 +208,15 @@ export function SourceSection({ api, ui, vol, initial, onChanged }: any) {
       h('p', { className: 'text-[12.5px] text-zinc-500 leading-relaxed' }, 'Keep this volume in sync with a bucket you already have.'),
       h('div', { className: 'flex items-center gap-3 mt-3', 'aria-hidden': true },
         ...SOURCE_PROVIDERS.map((p) => h(ProviderLogo, { key: p.id, id: p.id, size: 16 }))),
-      h('button', { className: 'btn-secondary text-[12px] mt-3 inline-flex items-center gap-1.5', onClick: () => setConnecting(true) },
+      h(Button, { variant: 'secondary', className: 'mt-3', onClick: () => setConnecting(true) },
         h(Plug, { size: 13, strokeWidth: 1.75, 'aria-hidden': true }), 'Connect'),
       connecting && h(ConnectModal, { api, ui, vol, onClose: () => setConnecting(false), onDone: (v: any) => { setConnecting(false); setS(v); toast.success('Connected; importing'); } }));
   }
   const running = busyState(s);
   const last = s.last_run;
   const lastAt = [s.last_import_at, s.last_export_at].filter(Boolean).sort().pop();
-  const act = (Icon: any, label: string, fn: () => void, off: boolean, cls = '') => h('button', {
-    className: 'btn-ghost text-[12px] inline-flex items-center gap-1.5 ' + cls, onClick: fn, disabled: off,
+  const act = (Icon: any, label: string, fn: () => void, off: boolean, danger = false, cls = '') => h(Button, {
+    variant: danger ? 'danger' : 'ghost', size: 'sm', className: cls || undefined, onClick: fn, disabled: off,
   }, h(Icon, { size: 13, strokeWidth: 1.75, 'aria-hidden': true }), label);
   return h(RailSection, { icon: Cloud, title: 'Bucket' },
     h('div', { className: 'flex items-center gap-3 min-w-0' },
@@ -232,5 +235,5 @@ export function SourceSection({ api, ui, vol, initial, onChanged }: any) {
     h('div', { className: 'flex flex-wrap items-center gap-1 mt-2 -ml-2' },
       act(CloudDownload, busy === 'import' ? 'Starting…' : 'Import', () => sync('import'), running || !!busy),
       act(CloudUpload, busy === 'export' ? 'Starting…' : 'Export', () => sync('export'), running || !!busy),
-      act(Unplug, 'Disconnect', disconnect, running, 'danger ml-auto')));
+      act(Unplug, 'Disconnect', disconnect, running, true, 'ml-auto')));
 }

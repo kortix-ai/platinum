@@ -8,7 +8,12 @@
 // serving the worker with their state and actions. Nothing here asks anyone
 // to type a version.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ToneBadge } from '@/components/tone-badge';
+import { reportPageError } from '@/lib/page-error';
+import { Alert as UiAlert } from '@/components/ui/feedback';
 import { InlineError } from '@/components/inline-error';
+import { Button } from '@/components/ui/button';
+import { Frame } from '@/components/ui/data';
 const h = React.createElement as any;
 
 /** Newest first; the active version wins a tie so it is never buried. */
@@ -154,7 +159,7 @@ export function WorkersTab({ api, ui }: { api: any; ui: any }) {
   const load = useCallback(async () => {
     setRefreshing(true);
     try { setWorkers((await api.get('/v1/workers'))?.workers || []); setErr(''); }
-    catch (e: any) { setErr(String(e?.message || e)); setWorkers((w) => w ?? []); }
+    catch (e: any) { setErr(reportPageError(e, String(e?.message || e))); setWorkers((w) => w ?? []); }
     finally { setRefreshing(false); }
   }, [api]);
   useEffect(() => { load(); }, [load]);
@@ -165,14 +170,13 @@ export function WorkersTab({ api, ui }: { api: any; ui: any }) {
     // state below shows the command); nothing else sits where the button would.
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
       h('div', { className: 'flex-1 min-w-[260px]' },
-        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search workers…' }),
+        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search workers…' }),
       ),
       h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
     ),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
-    h('div', { className: 'frame overflow-x-auto' },
+    h(Frame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
@@ -213,9 +217,9 @@ export function WorkersTab({ api, ui }: { api: any; ui: any }) {
                   h('td', { className: 'text-zinc-300 text-[13px] font-mono whitespace-nowrap' },
                     w.version
                       ? h('span', { title: 'active version' }, w.version)
-                      : h('span', { className: 'badge ' + stateColour('stopped'), title: 'no version has been activated yet' }, 'never activated')),
+                      : h(ToneBadge, { cls: stateColour('stopped'), title: 'no version has been activated yet' }, 'never activated')),
                   h('td', { className: 'text-right whitespace-nowrap' },
-                    h('span', { className: 'badge ' + (cells > 0 ? stateColour('running') : stateColour('stopped')), title: 'cells booting from this worker (any state)' },
+                    h(ToneBadge, { cls: (cells > 0 ? stateColour('running') : stateColour('stopped')), title: 'cells booting from this worker (any state)' },
                       plural(cells, 'cell'))),
                 );
               }),
@@ -280,7 +284,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
   const section = (title: string | null, body: any) => h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
     title ? h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5' }, title) : null, body);
   const skelLine = (w: number) => h('span', { className: 'skeleton skel-line', style: { width: w + 'px' } });
-  const table = (head: any[], body: any) => h('div', { className: 'frame overflow-x-auto' },
+  const table = (head: any[], body: any) => h(Frame, { className: 'overflow-x-auto' },
     h('table', { className: 'w-full data-table' },
       h('thead', { className: 'bg-zinc-950 text-zinc-500' }, h('tr', null, ...head)),
       h('tbody', { className: 'divide-y divide-zinc-900' }, body)));
@@ -288,7 +292,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
   const emptyRow = (cols: number, text: any) => h('tr', null, h('td', { colSpan: cols, className: 'py-8 text-center text-zinc-500 text-[12px]' }, text));
 
   const body = h('div', null,
-    h(InlineError, { msg: err, busy: !!busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }),
+    h(InlineError, { msg: err, busy: !!busy, alert: true, className: 'mb-3' }),
     detail === null
       ? h('div', { className: 'space-y-3 py-1' }, skelLine(260), skelLine(200), skelLine(180), skelLine(220))
       : h('div', null,
@@ -297,8 +301,8 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
           kv('active version', detail?.version, { mono: true }),
           kv('folder', detail?.prefix, { mono: true }),
           kv('cells', h('span', { className: 'inline-flex items-center gap-1' },
-            h('span', { className: 'badge ' + (running > 0 ? stateColour('running') : stateColour('stopped')) }, `${running} running`),
-            h('span', { className: 'badge ' + stateColour('stopped') }, `${total} total`)))),
+            h(ToneBadge, { cls: (running > 0 ? stateColour('running') : stateColour('stopped')) }, `${running} running`),
+            h(ToneBadge, { cls: stateColour('stopped') }, `${total} total`)))),
 
     section('versions', table(
       [th('version'), th('script'), th('size'), th('uploaded'), th('', true)],
@@ -312,8 +316,8 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
               h('td', { className: 'tabular-nums text-zinc-400 text-[13px] whitespace-nowrap' }, fmtBytes(v.bytes)),
               h('td', { className: 'text-zinc-400 text-[13px] whitespace-nowrap' }, v.uploaded_at ? (fmtDate ? fmtDate(v.uploaded_at) : v.uploaded_at) : h('span', { className: 'text-zinc-600' }, '—')),
               h('td', { className: 'text-right whitespace-nowrap' }, v.active
-                ? h('span', { className: 'badge ' + stateColour('running') }, 'active')
-                : h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: () => activate(v.version) },
+                ? h(ToneBadge, { cls: stateColour('running') }, 'active')
+                : h(Button, { variant: 'secondary', disabled: !!busy, onClick: () => activate(v.version) },
                     busy === `activate:${v.version}` ? 'activating…' : 'activate')))))),
 
     section('cells', table(
@@ -328,7 +332,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
               return h('tr', { key: c.id, className: logsFor === c.id ? 'bg-zinc-900/40' : undefined },
                 h('td', { className: 'text-[13px] max-w-[300px]' },
                   h('div', { title: (c.name ? c.name + '  ·  ' : '') + c.id, className: 'truncate ' + (c.name ? 'text-zinc-100' : 'text-zinc-400 font-mono text-[12px]') }, c.name || c.id)),
-                h('td', null, h('span', { className: 'badge ' + stateColour(c.state) }, c.state || '?')),
+                h('td', null, h(ToneBadge, { cls: stateColour(c.state) }, c.state || '?')),
                 h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, created ? (fmtDate ? fmtDate(created) : created) : h('span', { className: 'text-zinc-600' }, '—')),
                 // Logs, then the start/stop toggle, on EVERY row so the column never
                 // shifts, then delete — the Sandboxes list's action column, with the
@@ -337,8 +341,8 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
                 h('td', { className: 'text-right whitespace-nowrap' },
                   // A labelled button, not an icon: the log read is the one thing an
                   // operator opens a cell for (a cell has no terminal), so it is named.
-                  h('button', {
-                    type: 'button', className: 'btn-secondary text-[12px] mr-1', 'aria-pressed': logsFor === c.id,
+                  h(Button, {
+                    variant: 'secondary', className: 'mr-1', 'aria-pressed': logsFor === c.id,
                     title: 'read this cell\'s celld and boot logs below', onClick: () => setLogsFor(logsFor === c.id ? null : c.id),
                   }, logsFor === c.id ? 'logs ▾' : 'logs'),
                   isRunning
@@ -430,13 +434,13 @@ export function CellLogs({ api, cell, ui, busy, onStart, onClose }: any) {
   return h('div', { ref: rootRef },
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-2' },
       h('span', { className: 'font-mono text-[12px] text-zinc-300 truncate max-w-[240px]', title: cell.id }, cell.name || cell.id),
-      res?.source ? h('span', { className: 'badge b-arch' }, res.source) : null,
+      res?.source ? h(ToneBadge, { cls: 'b-arch' }, res.source) : null,
       h('span', { className: 'flex-1' }),
       h(Segmented, { ariaLabel: 'log file', options: sources.map((s) => ({ key: s, label: s })), value: source ?? res?.source ?? sources[0], onChange: setSource }),
       h(Segmented, { ariaLabel: 'lines', options: LOG_TAILS.map((n) => ({ key: n, label: String(n) })), value: tail, onChange: setTail }),
       h('button', {
         type: 'button', 'aria-pressed': auto, onClick: () => setAuto(!auto), title: auto ? 'auto-refresh is on — every 5 s' : 'refresh every 5 s while on',
-        className: segBtn + (auto ? 'seg-on font-medium' : 'text-zinc-400 hover:text-zinc-100'),
+        className: segBtn + (auto ? 'seg-on' : 'text-zinc-400 hover:text-zinc-100'),
       }, auto ? 'auto · 5 s' : 'auto'),
       h(IconBtn, { icon: 'refresh', label: loading ? 'refreshing…' : 'refresh', onClick: load, disabled: loading }),
       h(IconBtn, { icon: 'close', label: 'close logs', onClick: onClose }),
@@ -444,28 +448,28 @@ export function CellLogs({ api, cell, ui, busy, onStart, onClose }: any) {
 
     stopped
       // Not an error: the files are append-only, so the history is there once it runs again.
-      ? h('div', { className: 'frame bg-black px-4 py-6 text-center' },
+      ? h(Frame, { className: 'bg-black px-4 py-6 text-center' },
           h('div', { className: 'text-zinc-300 text-[13px]' }, describeLogsError(409, fail?.body)),
           h('div', { className: 'text-zinc-600 text-[11px] mt-1' }, 'the log files are append-only — what was written is still there once it runs'),
           canStartFrom(fail?.body?.state)
-            ? h('button', {
-                className: 'btn-primary text-[12px] mt-3', disabled: !!busy,
+            ? h(Button, {
+                variant: 'primary', className: 'mt-3', disabled: !!busy,
                 onClick: async () => { await onStart?.(); load(); },
               }, busy === `start:${cell.id}` ? 'starting…' : 'start cell')
             : null)
       : h(React.Fragment, null,
-          fail ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-2' }, describeLogsError(fail.status, fail.body)) : null,
+          fail ? h(UiAlert, { variant: 'destructive', className: 'mb-2' }, describeLogsError(fail.status, fail.body)) : null,
           res === null
-            ? (fail ? null : h('div', { className: 'frame bg-black px-3 py-3 space-y-3' }, skelLine(320, 0), skelLine(260, 1), skelLine(410, 2), skelLine(180, 3)))
+            ? (fail ? null : h(Frame, { className: 'bg-black px-3 py-3 space-y-3' }, skelLine(320, 0), skelLine(260, 1), skelLine(410, 2), skelLine(180, 3)))
             : h(React.Fragment, null,
                 h('div', { className: 'flex items-center justify-between gap-3 text-[11px] text-zinc-500 font-mono mb-1' },
                   h('span', { className: 'truncate' }, logsTitle(res)),
                   res.truncated
                     ? h('span', { className: 'text-zinc-600 shrink-0' }, tail < LOG_TAIL_MAX ? 'older lines cut — raise the tail to see more' : `older lines cut — ${LOG_TAIL_MAX} is the most one read returns`)
                     : null),
-                h('pre', {
-                  ref: preRef, onScroll,
-                  className: 'frame bg-black font-mono text-[12px] leading-5 text-zinc-200 px-3 py-2 overflow-auto whitespace-pre',
+                h(Frame, {
+                  render: h('pre', { ref: preRef }), onScroll,
+                  className: 'bg-black font-mono text-[12px] leading-5 text-zinc-200 px-3 py-2 overflow-auto whitespace-pre',
                   style: { maxHeight: 380, minHeight: 120 },
                 },
                   res.exists === false

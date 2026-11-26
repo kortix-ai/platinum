@@ -17,6 +17,11 @@
 //            and repositories are always read in full (one row each).
 // --batch N  rows per page (default 1000). Memory is one page plus the
 //            installation ids per org.
+// --repo-id  one GitHub repository id: only that repository's rows (its
+//            installation, its repos rows under every name it had, and the
+//            runs, jobs, VMs and spawn failures recorded under those names or
+//            that id). The cutover (scripts/runners-cutover.ts) moves one
+//            repository at a time this way.
 // --json     print the summary as JSON instead of a table.
 //
 // Zero downtime: run it with --execute while the source keeps serving, then
@@ -37,7 +42,9 @@
 //     the source's org_settings and sticky_repos: repoSettingsReader), always disabled: a repository is served by one
 //     system at a time and is switched on in Platinum one by one at cutover.
 //     The summary lists the ones the source has enabled. A re-run never
-//     changes an existing row's enabled state. A parked rename row
+//     changes an existing row's enabled state, nor replaces the installation
+//     Platinum already has for it. A row whose repository id Platinum holds
+//     under another name (renamed since) is skipped. A parked rename row
 //     (`name~<id>`) is skipped. A repository whose installation did not land
 //     in the same Platinum org keeps no installation.
 //   runs      -> runner_runs, as recorded.
@@ -88,6 +95,7 @@ type Target = {
   key: string[];
   cols: string[];              // every column the importer inserts
   update: string[];            // the columns an existing row takes from the source
+  keepDest?: string[];         // of those, the ones whose existing non-null value is kept
   globalKey?: boolean;         // the key has no org in it: a row of another org is a conflict
   newerBy?: string;            // only a strictly newer source row overwrites
 };
@@ -105,6 +113,8 @@ const TARGETS = {
       'sticky_disk', 'debug_hold_minutes'],
     // Not `enabled` nor the settings: Platinum owns them once the row exists.
     update: ['repo_id', 'owner_id', 'owner_type', 'private', 'default_branch', 'installation_id'],
+    // The installation Platinum links (through its runner App) is Platinum's once set.
+    keepDest: ['installation_id'],
   },
   runs: {
     table: 'runner_runs', key: ['org_id', 'id'], newerBy: 'updated_at',
@@ -138,6 +148,8 @@ const TARGETS = {
 const ms = (v: unknown): string | null => (v == null ? null : new Date(Number(v)).toISOString());
 const q = (c: string) => `"${c}"`;
 const tuple = (alias: string, cols: string[]) => `(${cols.map((c) => `${alias}.${q(c)}`).join(', ')})`;
+/** Parameter `$n`, a JSON array of strings, as a Postgres text[] (the caller casts it further). */
+const arr = (n: number) => `ARRAY(SELECT jsonb_array_elements_text($${n}::text::jsonb))`;
 
 function newStats(): TableStats {
   return { read: 0, insert: 0, update: 0, unchanged: 0, newer: 0, skip: {}, notes: {} };
@@ -158,7 +170,11 @@ async function writeBatch(dst: Sql, t: Target, rows: Row[], s: TableStats, execu
   const src = `jsonb_populate_recordset(null::${t.table}, $1::text::jsonb)`;
   const on = t.key.map((k) => `d.${q(k)} = i.${q(k)}`).join(' AND ');
   const newer = (a: string, b: string) => (t.newerBy ? `${a}.${q(t.newerBy)} > ${b}.${q(t.newerBy)}` : 'true');
-  const differs = (a: string, b: string) => `${tuple(a, t.update)} IS DISTINCT FROM ${tuple(b, t.update)}`;
+  const keep = new Set(t.keepDest ?? []);
+  // What the row would hold after the update: the source's columns, except a kept column's existing value.
+  const incoming = (src: string, cur: string) =>
+    `(${t.update.map((c) => (keep.has(c) ? `COALESCE(${cur}.${q(c)}, ${src}.${q(c)})` : `${src}.${q(c)}`)).join(', ')})`;
+  const differs = (cur: string, src: string) => `${tuple(cur, t.update)} IS DISTINCT FROM ${incoming(src, cur)}`;
   const k0 = q(t.key[0]!);
   const run = async (tx: Sql) => {
     const [c] = await tx.unsafe(`
@@ -177,7 +193,8 @@ async function writeBatch(dst: Sql, t: Target, rows: Row[], s: TableStats, execu
     await tx.unsafe(`
       INSERT INTO ${t.table} (${t.cols.map(q).join(', ')})
       SELECT ${t.cols.map(q).join(', ')} FROM ${src}
-      ON CONFLICT (${t.key.map(q).join(', ')}) DO UPDATE SET ${t.update.map((c) => `${q(c)} = excluded.${q(c)}`).join(', ')}
+      ON CONFLICT (${t.key.map(q).join(', ')}) DO UPDATE SET ${t.update.map((c) =>
+        `${q(c)} = ${keep.has(c) ? `COALESCE(${target}.${q(c)}, excluded.${q(c)})` : `excluded.${q(c)}`}`).join(', ')}
       WHERE ${target}.org_id = excluded.org_id AND ${differs(target, 'excluded')} AND ${newer('excluded', target)}`, [payload]);
   };
   if (execute) await dst.begin((tx) => run(tx as unknown as Sql));
@@ -202,6 +219,8 @@ async function* pages(src: Sql, from: string, key: string, where: string, params
 export type Options = {
   sourceUrl: string; destUrl: string; orgMap: Record<string, string>;
   execute: boolean; since: Date | null; batch: number; log?: (line: string) => void;
+  /** Only this GitHub repository id's rows (--repo-id). */
+  repoId?: string | null;
 };
 
 /** The source's default hold, and Platinum's ceiling on one (runners/debugShell.ts MAX_HOLD_MINUTES). */
@@ -250,6 +269,30 @@ export async function repoSettingsReader(src: Sql, cols: Map<string, Set<string>
   };
 }
 
+/**
+ * One repository as the source records it: the names its rows have (parked
+ * ones included: history recorded under a name stays under it) plus the names
+ * a rename retired (repo_aliases, where the source has it), the orgs those
+ * rows are in, and the installations that serve them.
+ */
+export async function repoScope(src: Sql, cols: Map<string, Set<string>>, repoId: string) {
+  const rows = await src<{ full_name: string; org_id: string; installation_id: string | null }[]>`
+    SELECT full_name, org_id::text, installation_id::text FROM repos WHERE repo_id = ${repoId}::bigint ORDER BY full_name`;
+  const names = new Set(rows.map((r) => r.full_name));
+  const orgs = new Set(rows.map((r) => r.org_id));
+  if (['full_name', 'org_id', 'repo_id'].every((c) => cols.get('repo_aliases')?.has(c))) {
+    for (const a of await src<{ full_name: string; org_id: string }[]>`
+      SELECT full_name, org_id::text FROM repo_aliases WHERE repo_id = ${repoId}::bigint`) {
+      names.add(a.full_name);
+      orgs.add(a.org_id);
+    }
+  }
+  return {
+    names: [...names], orgs: [...orgs],
+    installations: [...new Set(rows.flatMap((r) => (r.installation_id ? [r.installation_id] : [])))],
+  };
+}
+
 export async function runImport(o: Options): Promise<Summary> {
   const log = o.log ?? (() => {});
   const startedAt = new Date();
@@ -272,6 +315,20 @@ export async function runImport(o: Options): Promise<Summary> {
     const missing = Object.entries(SOURCE_COLUMNS).flatMap(([t, cs]) => cs.filter((c) => !cols.get(t)?.has(c)).map((c) => `${t}.${c}`));
     if (missing.length) throw new Error(`the source database lacks columns this importer reads: ${missing.join(', ')}`);
     const links = LINK_COLUMNS.every((c) => cols.get('installation_links')?.has(c));
+
+    // One repository (--repo-id): every name it was recorded under (its rows,
+    // and the names a rename retired), their orgs and installations.
+    const scope = o.repoId ? await repoScope(src, cols, o.repoId) : null;
+    /** The history tables' filter: the base WHERE, narrowed to the repository when scoped. */
+    const scoped = (table: string, base: string, params: unknown[]): [string, unknown[]] => {
+      if (!scope) return [base, params];
+      const n = params.length;
+      const byName = `x.repo = ANY(${arr(n + 2)})`;
+      const byId = cols.get(table)?.has('repo_id') ? ` OR x.repo_id = $${n + 3}::bigint` : '';
+      return [`(${base}) AND x.org_id = ANY(${arr(n + 1)}::bigint[]) AND (${byName}${byId})`,
+        [...params, JSON.stringify(scope.orgs), JSON.stringify(scope.names), ...(byId ? [o.repoId] : [])]];
+    };
+    if (scope) log(`repository ${o.repoId}: ${scope.names.length ? scope.names.join(', ') : 'not in the source'}`);
 
     // The mapping: every source org named must exist, and every Platinum org too.
     const srcOrgs = new Map((await src<{ id: string; slug: string; name: string }[]>`SELECT id::text, slug, name FROM orgs ORDER BY id`)
@@ -302,7 +359,8 @@ export async function runImport(o: Options): Promise<Summary> {
         : `x.id, x.org_id, x.account_login, x.account_id, x.account_type, x.created_at, x.suspended_at,
            NULL::text AS repository_selection, NULL::bigint AS linked_at, NULL::text[] AS suspended_repos`;
       const from = links ? 'installations x LEFT JOIN installation_links l ON l.installation_id = x.id' : 'installations x';
-      for await (const page of pages(src, from, 'id', 'true', [], o.batch, sel)) {
+      const [where, params] = scope ? [`x.id = ANY(${arr(1)}::bigint[])`, [JSON.stringify(scope.installations)]] : ['true', []];
+      for await (const page of pages(src, from, 'id', where, params, o.batch, sel)) {
         s.read += page.length;
         const out: Row[] = [];
         for (const r of page) {
@@ -335,13 +393,20 @@ export async function runImport(o: Options): Promise<Summary> {
     {
       const s = (tables.runner_repos = { ...newStats(), enabledInSource: [] });
       const sel = 'x.full_name, x.org_id, x.private, x.installation_id, x.owner_type, x.enabled, x.added_at, x.repo_id, x.owner_id, x.default_branch';
-      for await (const page of pages(src, 'repos x', 'full_name', 'true', [], o.batch, sel)) {
+      const [where, params] = scope ? ['x.repo_id = $1::bigint', [o.repoId]] : ['true', []];
+      for await (const page of pages(src, 'repos x', 'full_name', where, params, o.batch, sel)) {
         s.read += page.length;
         const out: Row[] = [];
+        // Repository ids Platinum already has a row for, by (org, id): one under another name is a rename since.
+        const ids = page.filter((r) => r.repo_id != null).map((r) => String(r.repo_id));
+        const held = new Map((await dst<{ k: string; full_name: string }[]>`
+          SELECT org_id || ' ' || repo_id AS k, full_name FROM runner_repos WHERE repo_id = ANY(${ids}::bigint[])`).map((r) => [r.k, r.full_name]));
         for (const r of page) {
           const org = orgOf(s, r.org_id);
           if (!org) continue;
           if (PARKED.test(String(r.full_name))) { skip(s, 'parked rename row (name~id)'); continue; }
+          const other = r.repo_id == null ? undefined : held.get(`${org} ${r.repo_id}`);
+          if (other !== undefined && other !== r.full_name) { skip(s, 'Platinum has this repository id under another name'); continue; }
           let inst = r.installation_id == null ? null : String(r.installation_id);
           if (inst && instOrg.get(inst) !== org) {
             bump(s.notes, 'its installation is not in the same Platinum org: imported unlinked');
@@ -369,7 +434,8 @@ export async function runImport(o: Options): Promise<Summary> {
     {
       const s = (tables.runner_runs = newStats());
       const sel = SOURCE_COLUMNS.runs!.map((c) => `x.${c}`).join(', ');
-      for await (const page of pages(src, 'runs x', 'id', '$1::bigint IS NULL OR x.updated_at >= $1::bigint', [since], o.batch, sel)) {
+      const [where, params] = scoped('runs', '$1::bigint IS NULL OR x.updated_at >= $1::bigint', [since]);
+      for await (const page of pages(src, 'runs x', 'id', where, params, o.batch, sel)) {
         s.read += page.length;
         const out: Row[] = [];
         for (const r of page) {
@@ -387,7 +453,8 @@ export async function runImport(o: Options): Promise<Summary> {
     {
       const s = (tables.runner_jobs = newStats());
       const sel = SOURCE_COLUMNS.jobs!.map((c) => `x.${c}`).join(', ');
-      for await (const page of pages(src, 'jobs x', 'id', '$1::bigint IS NULL OR x.updated_at >= $1::bigint', [since], o.batch, sel)) {
+      const [where, params] = scoped('jobs', '$1::bigint IS NULL OR x.updated_at >= $1::bigint', [since]);
+      for await (const page of pages(src, 'jobs x', 'id', where, params, o.batch, sel)) {
         s.read += page.length;
         const out: Row[] = [];
         for (const r of page) {
@@ -405,8 +472,8 @@ export async function runImport(o: Options): Promise<Summary> {
     {
       const s = (tables.runner_vms = newStats());
       const sel = SOURCE_COLUMNS.runners!.map((c) => `x.${c}`).join(', ');
-      const where = '$1::bigint IS NULL OR COALESCE(x.finished_at, x.created_at) >= $1::bigint';
-      for await (const page of pages(src, 'runners x', 'sandbox_id', where, [since], o.batch, sel)) {
+      const [where, params] = scoped('runners', '$1::bigint IS NULL OR COALESCE(x.finished_at, x.created_at) >= $1::bigint', [since]);
+      for await (const page of pages(src, 'runners x', 'sandbox_id', where, params, o.batch, sel)) {
         s.read += page.length;
         const out: Row[] = [];
         for (const r of page) {
@@ -429,7 +496,8 @@ export async function runImport(o: Options): Promise<Summary> {
     {
       const s = (tables.runner_spawn_failures = newStats());
       const sel = SOURCE_COLUMNS.spawn_failures!.map((c) => `x.${c}`).join(', ');
-      for await (const page of pages(src, 'spawn_failures x', 'id', '$1::bigint IS NULL OR x.t >= $1::bigint', [since], o.batch, sel)) {
+      const [where, params] = scoped('spawn_failures', '$1::bigint IS NULL OR x.t >= $1::bigint', [since]);
+      for await (const page of pages(src, 'spawn_failures x', 'id', where, params, o.batch, sel)) {
         s.read += page.length;
         const out: Row[] = [];
         for (const r of page) {
@@ -494,8 +562,10 @@ if (import.meta.main) {
     if (Object.keys(orgMap).length === 0) die('--orgs: the mapping is empty');
     const batch = Number(val('batch') ?? 1000);
     if (!Number.isInteger(batch) || batch < 1 || batch > 10_000) die('--batch: 1..10000');
+    const repoId = val('repo-id') ?? null;
+    if (repoId !== null && !/^[1-9]\d{0,18}$/.test(repoId)) die('--repo-id: a GitHub repository id (digits)');
     const s = await runImport({
-      sourceUrl, destUrl, orgMap, execute: flag('execute'), since: val('since') ? parseSince(val('since')!) : null, batch,
+      sourceUrl, destUrl, orgMap, execute: flag('execute'), since: val('since') ? parseSince(val('since')!) : null, batch, repoId,
       log: (l) => console.error(l),
     });
     console.log(flag('json') ? JSON.stringify(s) : render(s));

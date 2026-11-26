@@ -2,7 +2,8 @@
 
 // Square avatars: a square crop, or a square initials tile when there is no picture or it fails to load.
 
-import { useState } from 'react';
+import type { CSSProperties } from 'react';
+import { Avatar as BaseAvatar, AvatarFallback, AvatarGroup, AvatarImage } from '@/components/base/avatar';
 import { cx } from './cx';
 
 export type AvatarSize = 24 | 32 | 40 | 56;
@@ -17,16 +18,12 @@ export function initials(name?: string | null) {
 }
 
 export function Avatar({ name, src, size = 32, className }: { name: string; src?: string | null; size?: AvatarSize; className?: string }) {
-  const [failed, setFailed] = useState<string | null>(null);
-  const show = !!src && failed !== src;
   return (
-    <span className={cx('ui-avatar', className)} role="img" aria-label={name} title={name}
-      style={{ width: size, height: size, fontSize: Math.round(size * 0.36) }}>
-      {show
-        // eslint-disable-next-line @next/next/no-img-element
-        ? <img src={src!} alt="" width={size} height={size} referrerPolicy="no-referrer" onError={() => setFailed(src!)} />
-        : <span aria-hidden>{initials(name)}</span>}
-    </span>
+    <BaseAvatar className={cx('ui-avatar', className)} role="img" aria-label={name} title={name}
+      style={{ '--avatar-size': `${size}px`, fontSize: Math.round(size * 0.36) } as CSSProperties}>
+      {src && <AvatarImage src={src} alt="" width={size} height={size} referrerPolicy="no-referrer" />}
+      <AvatarFallback aria-hidden>{initials(name)}</AvatarFallback>
+    </BaseAvatar>
   );
 }
 
@@ -35,14 +32,15 @@ export function AvatarStack({ people, max = 4, size = 32 }: { people: Array<{ na
   const shown = people.slice(0, max);
   const rest = people.slice(max);
   return (
-    <span className="ui-avatar-stack" role="group" aria-label={`${people.length} members`}>
+    <AvatarGroup className="ui-avatar-stack" role="group" aria-label={`${people.length} members`}>
       {shown.map(p => <Avatar key={p.name} name={p.name} src={p.src} size={size} />)}
       {rest.length > 0 && (
-        <span className="ui-avatar" data-more="" role="img" aria-label={`and ${rest.length} more: ${rest.map(p => p.name).join(', ')}`}
-          style={{ width: size, height: size, fontSize: Math.round(size * 0.34) }}>
+        <BaseAvatar className="ui-avatar text-muted-foreground tabular-nums" data-more="" role="img"
+          aria-label={`and ${rest.length} more: ${rest.map(p => p.name).join(', ')}`}
+          style={{ '--avatar-size': `${size}px`, fontSize: Math.round(size * 0.34) } as CSSProperties}>
           <span aria-hidden>+{rest.length}</span>
-        </span>
+        </BaseAvatar>
       )}
-    </span>
+    </AvatarGroup>
   );
 }

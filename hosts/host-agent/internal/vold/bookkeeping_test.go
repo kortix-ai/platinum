@@ -356,7 +356,7 @@ func TestFirstWriteAfterIdleBookkeepingIsNotOld(t *testing.T) {
 	}
 	// Taken for a commit that has not landed: in flight, not "none tried".
 	takeEpoch(t, m).cut = time.Now().Add(-90 * time.Second).UnixNano()
-	if s := m.lastErrText(); !strings.Contains(s, "a commit is in flight (uploading for 1m30s)") {
+	if s := m.lastErrText(); !strings.Contains(s, "commit in flight for 1m30s") {
 		t.Fatalf("a commit in flight reads as %q", s)
 	}
 }

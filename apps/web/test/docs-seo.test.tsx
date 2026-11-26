@@ -249,7 +249,7 @@ test('the visible date reads "Last updated Mon D, YYYY" with the machine date be
   // Styled as the docs' muted mono label in both themes (docs.css tokens, no hex).
   const css = src('app/docs/(guides)/docs.css');
   const rule = css.slice(css.indexOf('.pt-updated {'), css.indexOf('}', css.indexOf('.pt-updated {')));
-  assert.match(rule, /font-family: var\(--font-jetbrains/);
+  assert.match(rule, /font-family: var\(--font-obel/);
   assert.match(rule, /color: var\(--color-fd-muted-foreground\)/);
   assert.match(rule, /text-transform: uppercase/);
   assert.doesNotMatch(rule, /#[0-9a-f]{3,6}\b|white-space: nowrap/i);

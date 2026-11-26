@@ -1,30 +1,37 @@
 'use client';
 
-// Dropdown menu on Radix (roving focus, typeahead, submenus, Escape, focus return to the trigger).
+// Dropdown menu (roving focus, typeahead, submenus, Escape, focus return to the trigger).
 
-import * as M from '@radix-ui/react-dropdown-menu';
-import { Check, ChevronDown, ChevronRight } from 'lucide-react';
-import type { ComponentProps, ReactNode } from 'react';
+import { CaretDown as ChevronDown } from '@phosphor-icons/react';
+import type { ComponentProps, MouseEvent, ReactElement, ReactNode } from 'react';
+import {
+  Menu as BaseMenu, MenuCheckboxItem as BaseMenuCheckboxItem, MenuGroup as BaseMenuGroup, MenuItem as BaseMenuItem,
+  MenuPopup, MenuRadioGroup as BaseMenuRadioGroup, MenuRadioItem as BaseMenuRadioItem, MenuSeparator as BaseMenuSeparator,
+  MenuSub as BaseMenuSub, MenuSubPopup, MenuSubTrigger as BaseMenuSubTrigger, MenuTrigger as BaseMenuTrigger,
+} from '@/components/base/menu';
 import { Button, type ButtonProps } from './button';
 import { cx } from './cx';
 import { Kbd } from './data';
 import { usePortalContainer } from './portal';
 
-export const Menu = M.Root;
-export const MenuTrigger = M.Trigger;
-export const MenuGroup = M.Group;
-export const MenuRadioGroup = M.RadioGroup;
-export const MenuSub = M.Sub;
+export const Menu = BaseMenu;
+export const MenuGroup = BaseMenuGroup;
+export const MenuRadioGroup = BaseMenuRadioGroup;
+export const MenuSub = BaseMenuSub;
 
-export function MenuContent({ className, children, align = 'start', sideOffset = 4, ...rest }: ComponentProps<typeof M.Content>) {
+/** `asChild`: the child element becomes the trigger. */
+export function MenuTrigger({ asChild, children, ...rest }: ComponentProps<typeof BaseMenuTrigger> & { asChild?: boolean }) {
+  return asChild ? <BaseMenuTrigger render={children as ReactElement} {...rest} /> : <BaseMenuTrigger {...rest}>{children}</BaseMenuTrigger>;
+}
+
+type ContentProps = Omit<ComponentProps<typeof MenuPopup>, 'className'> & { className?: string };
+
+export function MenuContent({ className, children, align = 'start', sideOffset = 4, ...rest }: ContentProps) {
   const container = usePortalContainer();
   return (
-    <M.Portal container={container}>
-      <M.Content align={align} sideOffset={sideOffset} collisionPadding={8} loop
-        className={cx('ui-layer ui-menu ui-motion', className)} {...rest}>
-        {children}
-      </M.Content>
-    </M.Portal>
+    <MenuPopup align={align} sideOffset={sideOffset} portalProps={{ container }} className={cx('ui-menu', className)} {...rest}>
+      {children}
+    </MenuPopup>
   );
 }
 
@@ -32,67 +39,72 @@ export function MenuContent({ className, children, align = 'start', sideOffset =
 type Shortcut = string | string[];
 const keysOf = (s: Shortcut) => (Array.isArray(s) ? s : s.split(/\s+|\+/).filter(Boolean));
 function ShortcutKeys({ shortcut }: { shortcut: Shortcut }) {
-  return <span className="ui-menu-shortcut" aria-hidden><Kbd keys={keysOf(shortcut)} /></span>;
+  return (
+    <span className="ui-menu-shortcut ms-auto inline-flex items-center ps-[16px] text-[12px] tracking-[.04em] text-muted-foreground" aria-hidden>
+      <Kbd keys={keysOf(shortcut)} />
+    </span>
+  );
 }
 
-type ItemProps = ComponentProps<typeof M.Item> & { shortcut?: Shortcut; danger?: boolean; icon?: ReactNode };
+const DANGER = 'text-destructive data-highlighted:bg-[color-mix(in_srgb,var(--ui-danger)_12%,var(--ui-surface))] data-highlighted:text-destructive';
 
-export function MenuItem({ className, children, shortcut, danger, icon, ...rest }: ItemProps) {
+/** onSelect runs when the item is chosen (click, Enter or Space). */
+type ItemProps = Omit<ComponentProps<typeof BaseMenuItem>, 'className'> & {
+  className?: string; shortcut?: Shortcut; danger?: boolean; icon?: ReactNode; onSelect?: (e: MouseEvent<HTMLElement>) => void;
+};
+
+export function MenuItem({ className, children, shortcut, danger, icon, onSelect, onClick, ...rest }: ItemProps) {
   return (
-    <M.Item className={cx('ui-menu-item', className)} data-danger={danger ? '' : undefined} {...rest}>
+    <BaseMenuItem className={cx('ui-menu-item', danger && DANGER, className)} data-danger={danger ? '' : undefined}
+      onClick={(e: MouseEvent<HTMLElement>) => { onClick?.(e as never); onSelect?.(e); }} {...rest}>
       {icon}
       <span>{children}</span>
       {shortcut && <ShortcutKeys shortcut={shortcut} />}
-    </M.Item>
+    </BaseMenuItem>
   );
 }
 
-export function MenuCheckboxItem({ className, children, shortcut, ...rest }: ComponentProps<typeof M.CheckboxItem> & { shortcut?: Shortcut }) {
+export function MenuCheckboxItem({ className, children, shortcut, ...rest }: Omit<ComponentProps<typeof BaseMenuCheckboxItem>, 'className'> & { className?: string; shortcut?: Shortcut }) {
   return (
-    <M.CheckboxItem className={cx('ui-menu-item', className)} data-inset="" {...rest}>
-      <M.ItemIndicator className="ui-option-check"><Check strokeWidth={2} /></M.ItemIndicator>
+    <BaseMenuCheckboxItem className={cx('ui-menu-item', className)} {...rest}>
       <span>{children}</span>
       {shortcut && <ShortcutKeys shortcut={shortcut} />}
-    </M.CheckboxItem>
+    </BaseMenuCheckboxItem>
   );
 }
 
-export function MenuRadioItem({ className, children, ...rest }: ComponentProps<typeof M.RadioItem>) {
+export function MenuRadioItem({ className, children, ...rest }: Omit<ComponentProps<typeof BaseMenuRadioItem>, 'className'> & { className?: string }) {
   return (
-    <M.RadioItem className={cx('ui-menu-item', className)} data-inset="" {...rest}>
-      <M.ItemIndicator className="ui-option-check"><Check strokeWidth={2} /></M.ItemIndicator>
+    <BaseMenuRadioItem className={cx('ui-menu-item', className)} {...rest}>
       <span>{children}</span>
-    </M.RadioItem>
+    </BaseMenuRadioItem>
   );
 }
 
-export function MenuSubTrigger({ className, children, icon, ...rest }: ComponentProps<typeof M.SubTrigger> & { icon?: ReactNode }) {
+export function MenuSubTrigger({ className, children, icon, ...rest }: Omit<ComponentProps<typeof BaseMenuSubTrigger>, 'className'> & { className?: string; icon?: ReactNode }) {
   return (
-    <M.SubTrigger className={cx('ui-menu-item', className)} {...rest}>
+    <BaseMenuSubTrigger className={cx('ui-menu-item', className)} {...rest}>
       {icon}
       <span>{children}</span>
-      <ChevronRight className="ui-menu-shortcut" style={{ paddingLeft: 0 }} strokeWidth={1.5} aria-hidden />
-    </M.SubTrigger>
+    </BaseMenuSubTrigger>
   );
 }
 
-export function MenuSubContent({ className, children, ...rest }: ComponentProps<typeof M.SubContent>) {
+export function MenuSubContent({ className, children, ...rest }: Omit<ComponentProps<typeof MenuSubPopup>, 'className'> & { className?: string }) {
   const container = usePortalContainer();
   return (
-    <M.Portal container={container}>
-      <M.SubContent sideOffset={2} alignOffset={-5} collisionPadding={8} loop
-        className={cx('ui-layer ui-menu ui-motion', className)} {...rest}>
-        {children}
-      </M.SubContent>
-    </M.Portal>
+    <MenuSubPopup sideOffset={2} portalProps={{ container }} className={cx('ui-menu', className)} {...rest}>
+      {children}
+    </MenuSubPopup>
   );
 }
 
-export const MenuLabel = ({ className, ...rest }: ComponentProps<typeof M.Label>) =>
-  <M.Label className={cx('ui-menu-label', className)} {...rest} />;
+/** A heading row inside a menu: not focusable, not an item. */
+export const MenuLabel = ({ className, ...rest }: ComponentProps<'div'>) =>
+  <div className={cx('ui-menu-label px-[10px] pt-[8px] pb-[4px] text-[11px] uppercase tracking-[.06em] text-muted-foreground', className)} {...rest} />;
 
-export const MenuSeparator = ({ className, ...rest }: ComponentProps<typeof M.Separator>) =>
-  <M.Separator className={cx('ui-menu-sep', className)} {...rest} />;
+export const MenuSeparator = ({ className, ...rest }: Omit<ComponentProps<typeof BaseMenuSeparator>, 'className'> & { className?: string }) =>
+  <BaseMenuSeparator className={cx('ui-menu-sep', className)} {...rest} />;
 
 /** The main action plus a menu of related ones. The chevron is its own button with its own name. */
 export function SplitButton({

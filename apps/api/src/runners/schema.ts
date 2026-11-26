@@ -11,7 +11,7 @@
 // Re-exported from db/schema.ts so drizzle-kit and the migrator see it.
 
 import {
-  pgTable, text, bigint, boolean, integer, real, timestamp, index, uniqueIndex, primaryKey, foreignKey,
+  pgTable, text, bigint, bigserial, boolean, integer, jsonb, real, timestamp, index, uniqueIndex, primaryKey, foreignKey, check,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
@@ -330,3 +330,64 @@ export const runnerMetricPoints = pgTable('runner_metric_points', {
   orgT: index('runner_metric_points_org_t_idx').on(t.orgId, t.t),
   t: index('runner_metric_points_t_idx').on(t.t),
 }));
+
+/**
+ * Runner image versions (runners/images/pipeline.ts): every template the
+ * rebuild built, how its boot check went, and which one each image key
+ * boots now. The controller resolves label -> image -> the promoted row's
+ * template (image.ts), and the pinned recipe's name while none is promoted.
+ *
+ * `image` is an image key ('2404', '2204') for the global runner images, or
+ * `warm:<org id>:<repository id>:<image>` for a repository's warm template
+ * (runners/images/warm.ts), which is that org's own template (org_id).
+ *
+ *   building     the template is being built
+ *   testing      built; a VM from it is running the boot check
+ *   promoted     what new VMs of this image boot (at most one per image)
+ *   failed       the build or the boot check failed, or rolled back from
+ *   interrupted  stopped by a restart or a leader change; retried at once
+ *   retired      was promoted, replaced since; kept for rollback until pruned
+ *                (deleted_at: its template is gone, rollback refuses it)
+ */
+export const runnerImages = pgTable('runner_images', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  image: text('image').notNull(),
+  version: text('version').notNull(),
+  // The template's name, and its id once the build was queued.
+  template: text('template').notNull(),
+  templateId: text('template_id'),
+  // null: a global template (the runner images); an org: its warm template.
+  // No foreign key: an org's removal must never wait on its image history.
+  orgId: text('org_id'),
+  status: text('status').notNull(),
+  // scheduled | manual | warm
+  source: text('source').notNull(),
+  // The recipe's name without a rebuild stamp: what changes when the spec does.
+  spec: text('spec'),
+  tools: jsonb('tools').notNull().default(sql`'{}'::jsonb`),
+  smoke: jsonb('smoke'),
+  error: text('error'),
+  createdAt: ts('created_at').defaultNow().notNull(),
+  updatedAt: ts('updated_at').defaultNow().notNull(),
+  promotedAt: ts('promoted_at'),
+  retiredAt: ts('retired_at'),
+  deletedAt: ts('deleted_at'),
+}, (t) => ({
+  version: uniqueIndex('runner_images_image_version_idx').on(t.image, t.version),
+  onePromoted: uniqueIndex('runner_images_one_promoted_idx').on(t.image).where(sql`status = 'promoted'`),
+  byImage: index('runner_images_image_created_idx').on(t.image, t.createdAt.desc()),
+  status: check('runner_images_status_check', sql`${t.status} IN ('building', 'testing', 'promoted', 'failed', 'interrupted', 'retired')`),
+}));
+
+/**
+ * "Rebuild now" for one image key: the scheduled workflow and operators
+ * record it on any instance, and the region leader's loop picks it up (builds
+ * only ever run there, one at a time). `force`: build even when the spec is
+ * unchanged (a fresh apt layer).
+ */
+export const runnerImageRequests = pgTable('runner_image_requests', {
+  image: text('image').primaryKey(),
+  requestedAt: ts('requested_at').defaultNow().notNull(),
+  requestedBy: text('requested_by').notNull(),
+  force: boolean('force').notNull().default(false),
+});

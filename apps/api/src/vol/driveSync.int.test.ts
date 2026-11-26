@@ -123,19 +123,19 @@ async function runSyncs(vol: string): Promise<void> {
   }
 }
 
-dbTest('a batch of disjoint child subtrees syncs the parent and its writers, never the other children', async () => {
+dbTest('a batch of disjoint child subtrees syncs the parent, never the children: the writers hold their own change', async () => {
   const f = await fleet(['children/a', 'children/b', 'children/c', 'children/ab']);
   const m = await merge(f.vol, [{ subPath: 'children/a', mountId: f.kids['children/a']! }, { subPath: 'children/b', mountId: f.kids['children/b']! }]);
-  expect(await syncsFor(f.vol)).toEqual(new Set([f.parent, f.kids['children/a']!, f.kids['children/b']!]));
-  // The untouched children are recorded current at the new head; mounted_commit_id
+  expect(await syncsFor(f.vol)).toEqual(new Set([f.parent]));
+  // The children are recorded current at the new head; mounted_commit_id
   // (what the device serves, what merges diff against) is left alone.
   const rows = await pg`SELECT id, mounted_commit_id, sub_current_commit_id FROM volume_mounts WHERE volume_id = ${f.vol}`;
   const by = new Map(rows.map((r: any) => [r.id, r]));
-  for (const k of ['children/c', 'children/ab']) {
+  for (const k of ['children/a', 'children/b', 'children/c', 'children/ab']) {
     expect(by.get(f.kids[k]!)!.mounted_commit_id).toBe(f.head);
     expect(by.get(f.kids[k]!)!.sub_current_commit_id).toBe(m.head);
   }
-  for (const id of [f.parent, f.kids['children/a']!, f.kids['children/b']!]) expect(by.get(id)!.sub_current_commit_id).toBeNull();
+  expect(by.get(f.parent)!.sub_current_commit_id).toBeNull();
 
   // The next disjoint merge chains on: still no sync for c.
   await runSyncs(f.vol);
@@ -143,14 +143,16 @@ dbTest('a batch of disjoint child subtrees syncs the parent and its writers, nev
   const second = await syncsFor(f.vol);
   expect(second.has(f.kids['children/c']!)).toBe(false);
   expect(second.has(f.kids['children/b']!)).toBe(false); // b synced to the last head, and a's change is not in its subtree
-  expect(second.has(f.kids['children/a']!)).toBe(true);
+  expect(second.has(f.kids['children/a']!)).toBe(false); // its own change again
+  expect(second.has(f.parent)).toBe(true);
 });
 
 dbTest('an overlapping job (the subtree, an ancestor or a descendant) or a whole-volume job still syncs', async () => {
   const f = await fleet(['children', 'children/a', 'children/a/deep', 'other']);
   await merge(f.vol, [{ subPath: 'children/a', mountId: f.kids['children/a']! }]);
   const s = await syncsFor(f.vol);
-  for (const k of ['children', 'children/a', 'children/a/deep']) expect(s.has(f.kids[k]!)).toBe(true);
+  for (const k of ['children', 'children/a/deep']) expect(s.has(f.kids[k]!)).toBe(true);
+  expect(s.has(f.kids['children/a']!)).toBe(false); // the writer: its own change
   expect(s.has(f.kids['other']!)).toBe(false);
 
   // A whole-volume job in the batch: everything may have changed.
@@ -325,4 +327,109 @@ dbTest('a mount that keeps committing is still synced each time one of its merge
   // a is sent its sync though its next commit is still queued.
   await merge(f.vol, [{ subPath: '', mountId: f.parent }, { subPath: '', mountId: a }]);
   await until(async () => (await pg`SELECT 1 FROM host_commands WHERE op = 'volume.sync' AND status = 'pending' AND payload->>'mountId' = ${a}`).length > 0);
+});
+
+/** The pending volume.sync rows of `vol`, without running a scheduler first. */
+const pendingSyncs = async (vol: string) => (await pg`SELECT c.payload->>'mountId' AS m FROM host_commands c JOIN volume_mounts vm ON vm.id = c.payload->>'mountId'
+  WHERE vm.volume_id = ${vol} AND c.op = 'volume.sync' AND c.status = 'pending'`).map((r: any) => r.m as string);
+const commitsOf = async (vol: string) => Number((await pg`SELECT count(*)::int AS n FROM volume_commits WHERE volume_id = ${vol}`)[0]!.n);
+/**
+ * The host picks up `mountId`'s sync, once the schedulers a head move started
+ * have run (two running at once can each queue one: the host coalesces them).
+ */
+async function takeSync(mountId: string) {
+  await Bun.sleep(150);
+  const rows = await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now()
+                         WHERE op = 'volume.sync' AND status = 'pending' AND payload->>'mountId' = ${mountId}
+                         RETURNING id, sandbox_id, payload`;
+  expect(rows.length).toBeGreaterThan(0);
+  // A coalesced one finishes at once on the host, applying nothing.
+  for (const r of rows.slice(1)) await pg`UPDATE host_commands SET status = 'done' WHERE id = ${r.id}`;
+  return rows[0]!;
+}
+/** What a host's commit records on the mount row (commits.ts submitCommit). */
+const committed = (mountId: string, side: string) => pg`UPDATE volume_mounts SET last_commit_id = ${side}, base_commit_id = ${side} WHERE id = ${mountId}`;
+
+dbTest('a lone drive mount that writes is current at its own merge and settles with no sync or commit', async () => {
+  const { scheduleSideCommitsSync, reconcileDriveSync } = await import('./driveSync');
+  const f = await fleet([]);
+  const m = await merge(f.vol, [{ subPath: '', mountId: f.parent }]);
+  await committed(f.parent, m.sides[0]!);
+  // Its own change is the only difference between head and what it holds.
+  await until(() => currentAt(f.vol, [f.parent], m.head));
+  await scheduleSideCommitsSync(f.vol, m.sides);
+  await reconcileDriveSync();
+  expect(await syncsFor(f.vol)).toEqual(new Set());
+  const n = await commitsOf(f.vol);
+  // Its next write merges onto the head it is current at: current again.
+  const m2 = await merge(f.vol, [{ subPath: '', mountId: f.parent }]);
+  await committed(f.parent, m2.sides[0]!);
+  await until(() => currentAt(f.vol, [f.parent], m2.head));
+  await scheduleSideCommitsSync(f.vol, m2.sides);
+  await reconcileDriveSync();
+  expect(await pendingSyncs(f.vol)).toEqual([]);
+  // Two commits, its side and the merge: nothing the control plane sent added one.
+  expect(await commitsOf(f.vol)).toBe(n + 2);
+});
+
+dbTest('a merge that made a conflict copy beside a mount\'s own write still syncs it', async () => {
+  const { completeMerge } = await import('./commits');
+  const f = await fleet([]);
+  const cmd = await makeHostCommand(pg, { hostId }, { op: 'volume.gateway.merge', status: 'in_progress' });
+  const side = newCommitId();
+  await commit(f.vol, { id: side, baseId: f.head, mountId: f.parent });
+  const job = newMergeJobId();
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state, command_id) VALUES (${job}, ${f.vol}, ${side}, '', 'running', ${cmd})`;
+  await completeMerge(hostId, { commandId: cmd, headCommitId: f.head, commitId: newCommitId(), imageSha: sha('c'), indexSha: anyIndex(),
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, jobs: [{ jobId: job, overwritten: [{ path: 'a.txt', reason: 'conflict_copy' }] }] });
+  expect(await syncsFor(f.vol)).toEqual(new Set([f.parent]));
+});
+
+dbTest('two drive mounts each get the other\'s change and a quiet volume reaches a fixed point', async () => {
+  const { scheduleSideCommitsSync, reconcileDriveSync } = await import('./driveSync');
+  const { onVolCommandComplete } = await import('./hostApi');
+  const f = await fleet([]);
+  const a = f.parent;
+  const b = await wholeMount(f.vol, f.head);
+  // a writes: b must receive it, a is not synced for its own change.
+  const m = await merge(f.vol, [{ subPath: '', mountId: a }]);
+  await committed(a, m.sides[0]!);
+  await scheduleSideCommitsSync(f.vol, m.sides);
+  expect(await syncsFor(f.vol)).toEqual(new Set([b]));
+  // b's host runs the sync: it commits what b holds (no file changed), and
+  // that commit merges while the sync still waits to read head.
+  const cmd = await takeSync(b);
+  const [h] = await pg`SELECT index_sha FROM volume_commits WHERE id = ${m.head}`;
+  const own = await merge(f.vol, [{ subPath: '', mountId: b }], h!.index_sha);
+  await committed(b, own.sides[0]!);
+  await scheduleSideCommitsSync(f.vol, own.sides);
+  // b's running sync reads head after that merge: it is sent no second one,
+  // and a, already current, none for a merge that changed no file.
+  expect(await syncsFor(f.vol)).toEqual(new Set());
+  await pg`UPDATE host_commands SET status = 'done' WHERE id = ${cmd!.id}`;
+  await onVolCommandComplete({ id: cmd!.id, op: 'volume.sync', hostId, sandboxId: cmd!.sandbox_id, payload: cmd!.payload },
+    { status: 'done', result: { mountedCommitId: own.head } }, null);
+  await reconcileDriveSync();
+  expect(await pendingSyncs(f.vol)).toEqual([]);
+  // b writes a real change: a receives it, b does not.
+  const mb = await merge(f.vol, [{ subPath: '', mountId: b }]);
+  await committed(b, mb.sides[0]!);
+  await scheduleSideCommitsSync(f.vol, mb.sides);
+  expect(await syncsFor(f.vol)).toEqual(new Set([a]));
+});
+
+dbTest('a sync that reports a head older than the current one is followed by another', async () => {
+  const { onVolCommandComplete } = await import('./hostApi');
+  const f = await fleet([]);
+  const b = await wholeMount(f.vol, f.head);
+  const m = await merge(f.vol, [{ subPath: '', mountId: f.parent }]);
+  expect(await syncsFor(f.vol)).toEqual(new Set([b]));
+  const cmd = await takeSync(b);
+  // The parent's next change lands after b's sync read head.
+  await merge(f.vol, [{ subPath: '', mountId: f.parent }]);
+  expect(await pendingSyncs(f.vol)).toEqual([]);
+  await pg`UPDATE host_commands SET status = 'done' WHERE id = ${cmd!.id}`;
+  await onVolCommandComplete({ id: cmd!.id, op: 'volume.sync', hostId, sandboxId: cmd!.sandbox_id, payload: cmd!.payload },
+    { status: 'done', result: { mountedCommitId: m.head } }, null);
+  await until(async () => (await pendingSyncs(f.vol)).includes(b));
 });
