@@ -22,8 +22,8 @@
 
 import React, { useEffect, useState } from 'react';
 import { Badge } from '@/components/ui/feedback';
-import { Check, Circle, CreditCard, Cpu, Cube, Envelope, HardDrive, Lock, Memory, Stack, Wallet } from '@phosphor-icons/react';
-import { Frame } from '@/components/ui/data';
+import { Button } from '@/components/ui/button';
+import { SettingsGroup, SettingsRow } from './AccountTab';
 import type { OrgApi } from './OrganizationTab';
 
 // ── server shapes (mirror TierStatus in apps/api/src/tierUpgrade.ts) ───────
@@ -119,10 +119,10 @@ function bundleLine(l: TierLimits | undefined, kind: 'pool' | 'box'): string | n
   const disk = fmtInt(kind === 'pool' ? l.poolDiskGb : l.maxDiskGb);
   const parts = [
     cpu != null ? cpu + ' vCPU' : null,
-    ram != null ? ram + ' GiB' : null,
-    disk != null ? disk + ' GB' : null,
+    ram != null ? ram + ' GiB RAM' : null,
+    disk != null ? disk + ' GB disk' : null,
   ].filter((p): p is string => p !== null);
-  return parts.length ? parts.join(' · ') : null;
+  return parts.length ? parts.join(', ') : null;
 }
 
 function errText(e: unknown): string {
@@ -130,13 +130,6 @@ function errText(e: unknown): string {
   const s = String(m ?? e ?? '').trim();
   return s || 'unavailable';
 }
-
-// ── icons: Phosphor, the site's one icon set. Neutral tone only: an icon here labels a number, it never carries
-// meaning by colour. `Icon.cpu(14)` keeps the old call shape.
-const ph = (C: React.ComponentType<{ size?: number; 'aria-hidden'?: boolean }>, d: number) => {
-  function PlanIcon(s = d) { return <C size={s} aria-hidden />; }
-  return PlanIcon;
-};
 
 // What a tier is called on screen. The keys are config names (limits.tiers),
 // and the bottom rung's key is 'free' — a name for its CEILINGS, not a price:
@@ -149,56 +142,8 @@ export function tierLabel(tier: string | null | undefined): string {
   return tier.charAt(0).toUpperCase() + tier.slice(1);
 }
 
-const Icon = {
-  cpu: ph(Cpu, 14),
-  ram: ph(Memory, 14),
-  disk: ph(HardDrive, 14),
-  box: ph(Cube, 14),
-  layers: ph(Stack, 14),
-  check: ph(Check, 12),
-  lock: ph(Lock, 12),
-  circle: ph(Circle, 12),
-  mail: ph(Envelope, 12),
-  card: ph(CreditCard, 12),
-  wallet: ph(Wallet, 12),
-};
-
-// ── small presentational pieces ────────────────────────────────────────────
-type Stat = { icon: React.ReactNode; value: string; unit: string };
-
-// One ceiling: icon, number, unit. Hairline only, no fill, so a row of these
-// reads as a spec strip rather than a row of buttons.
-function StatChip({ icon, value, unit }: Stat) {
-  return (
-    <Frame render={<span />} className="inline-flex items-center gap-1.5 px-2 py-1">
-      <span className="text-zinc-600">{icon}</span>
-      <span className="text-[12px] text-zinc-200 tabular-nums">{value}</span>
-      <span className="text-[11px] text-zinc-500">{unit}</span>
-    </Frame>
-  );
-}
-
-// A labelled strip of chips. The label is the whole point: "per sandbox" and
-// "org-wide" are different ceilings and must never blur into one row.
-function StatRow({ label, stats }: { label: string; stats: Stat[] }) {
-  if (!stats.length) return null;
-  return (
-    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1.5">
-      <span className="w-[76px] shrink-0 text-[10px] uppercase tracking-wider text-zinc-500">{label}</span>
-      {stats.map((s) => <StatChip key={s.unit} {...s} />)}
-    </div>
-  );
-}
-
-function PlanFrame({ children }: { children: React.ReactNode }) {
-  return <Frame className="p-4 mb-4 bg-zinc-950/40">{children}</Frame>;
-}
-
-function PlanLabel() {
-  return <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">plan</div>;
-}
-
 // ── panel ──────────────────────────────────────────────────────────────────
+// Rows on the Organization page's settings surface (AccountTab.tsx SettingsGroup / SettingsRow).
 export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
   const [status, setStatus] = useState<TierStatus | null>(null);
   const [err, setErr] = useState('');
@@ -206,7 +151,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
 
   useEffect(() => {
     // Members never reach the endpoint: the server 403s them, so asking would
-    // only log a denial and show them an error for a card they can't see.
+    // only log a denial and show them an error for a group they can't see.
     if (!canManage) { setStatus(null); setErr(''); return; }
     let cancelled = false;
     // Reset so an org switch shows the skeleton instead of the previous org's plan.
@@ -220,193 +165,71 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
   if (!canManage) return null;
 
   if (err) return (
-    <PlanFrame>
-      <PlanLabel />
-      <div className="text-[12px] text-amber-400/90">
-        Plan details unavailable right now.{' '}
-        <button type="button" onClick={() => setRetry((n) => n + 1)} className="underline text-amber-300">retry</button>
-      </div>
-    </PlanFrame>
+    <SettingsGroup id="plan" label="Plan">
+      <SettingsRow title="Tier" error="Plan details are unavailable right now.">
+        <Button variant="secondary" size="sm" onClick={() => setRetry((n) => n + 1)}>Retry</Button>
+      </SettingsRow>
+    </SettingsGroup>
   );
 
   if (!status) return (
-    <Frame className="p-4 mb-4 bg-zinc-950/40 fade-in">
-      <span className="skeleton skel-line block" style={{ width: '40px', marginBottom: '0.6rem' }} />
-      <span className="skeleton skel-value block" style={{ width: '90px', marginBottom: '0.9rem' }} />
-      <div className="space-y-1.5">
-        {[0, 1].map((row) => (
-          <div key={row} className="flex items-center gap-1.5">
-            <span className="skeleton skel-line block" style={{ width: '64px' }} />
-            {[0, 1, 2].map((i) => (
-              <span key={i} className="skeleton block" style={{ width: '84px', height: '1.75rem' }} />
-            ))}
-          </div>
-        ))}
-      </div>
-    </Frame>
+    <SettingsGroup id="plan" label="Plan">
+      {[0, 1].map((i) => (
+        <SettingsRow key={i} title={<span className="skeleton block" style={{ width: '96px', height: '0.875rem' }} />}>
+          <span className="skeleton block" style={{ width: '160px', height: '0.875rem' }} />
+        </SettingsRow>
+      ))}
+    </SettingsGroup>
   );
 
   const { enabled, managed, currentTier, limits, ladder, next, signals } = status;
   const showProgress = enabled && managed && Array.isArray(ladder);
-  const rungs: TierRung[] = Array.isArray(ladder) ? ladder : [];
-  // The per-rung bundle is a newer, optional field. Show the resource columns
-  // only when at least one rung actually carries one.
-  const showRungLimits = rungs.some((r) => !!r.limits);
+  const rungs: TierRung[] = Array.isArray(ladder) ? [...ladder].sort((a, b) => Number(a.rank) - Number(b.rank)) : [];
+  const perBox = bundleLine(limits, 'box');
+  const inflight = fmtInt(limits?.inflight);
 
-  const keep = (stats: (Stat | null)[]): Stat[] => stats.filter((s): s is Stat => s !== null);
-  const stat = (icon: React.ReactNode, value: string | null, unit: string): Stat | null =>
-    value == null ? null : { icon, value, unit };
-
-  const perBox = keep([
-    stat(Icon.cpu(), fmtInt(limits?.maxCpu), 'vCPU'),
-    stat(Icon.ram(), fmtGiB(limits?.maxRamMb), 'GiB RAM'),
-    stat(Icon.disk(), fmtInt(limits?.maxDiskGb), 'GB disk'),
-  ]);
-  const orgWide = keep([
-    stat(Icon.cpu(), fmtInt(limits?.poolCpu), 'vCPU'),
-    stat(Icon.ram(), fmtGiB(limits?.poolRamMb), 'GiB RAM'),
-    stat(Icon.disk(), fmtInt(limits?.poolDiskGb), 'GB disk'),
-    stat(Icon.box(), fmtInt(limits?.inflight), 'sandboxes in flight'),
-    stat(Icon.layers(), fmtInt(limits?.templates), 'templates'),
-  ]);
+  // Manual / enterprise orgs and deployments with automatic upgrades off: the tier does not move on its own.
+  // Say that, and show no ladder and no upgrade language.
+  const tierNote = !managed
+    ? 'Set by hand. It does not change on its own.'
+    : !enabled ? 'Automatic upgrades are off on this deployment.' : undefined;
 
   return (
-    <PlanFrame>
-      <div className="mb-3">
-        <PlanLabel />
-        <div className="flex items-center gap-2">
-          <span className="text-2xl text-zinc-100 leading-none">{tierLabel(currentTier)}</span>
-          {showProgress && <Badge>automatic</Badge>}
-        </div>
-      </div>
+    <>
+      <SettingsGroup id="plan" label="Plan">
+        <SettingsRow title={<span className="dx-org-title">{tierLabel(currentTier)}{showProgress && <Badge variant="outline">Automatic</Badge>}</span>}
+          description={tierNote} />
+        {perBox && <SettingsRow title="Largest sandbox"><span className="dx-srow-value">{perBox}</span></SettingsRow>}
+        {inflight && <SettingsRow title="Sandboxes starting at once"><span className="dx-srow-value dx-num">{inflight}</span></SettingsRow>}
+      </SettingsGroup>
 
-      {/* Ceilings, split by what they govern. One sandbox can be this big; the
-          org as a whole can run this much. Both, always labelled. */}
-      <div className="space-y-1.5">
-        <StatRow label="per sandbox" stats={perBox} />
-        <StatRow label="org-wide" stats={orgWide} />
-      </div>
-
-      {/* Manual / enterprise / internal org: the tier does not move on its own.
-          Say that, and show no ladder, no next rung, no upgrade language. */}
-      {!managed && (
-        <div className="text-[12px] text-zinc-500 mt-3 pt-3 border-t border-zinc-900">
-          This plan is managed directly and does not change automatically.
-        </div>
-      )}
-
-      {/* Automatic upgrades switched off deployment-wide: the server sends no
-          ladder at all, so the tier table below cannot render. Say so instead of
-          showing nothing, which reads as a missing feature rather than an
-          operator setting. Deliberately no upgrade language: with the flag off,
-          nothing here would ever fire. */}
-      {managed && !enabled && (
-        <div className="text-[12px] text-zinc-500 mt-3 pt-3 border-t border-zinc-900">
-          Automatic tier upgrades are switched off on this deployment, so this plan does not
-          change on its own and there is no tier ladder to show.
-        </div>
-      )}
-
-      {showProgress && (
-        <>
-          {rungs.length > 0 && (
-            <div className="mt-4 pt-4 border-t border-zinc-900">
-              <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">tiers</div>
-              <Frame className="overflow-x-auto">
-                <table className="w-full border-collapse text-left">
-                  <thead>
-                    <tr className="border-b border-zinc-900 text-[10px] uppercase tracking-wider text-zinc-600">
-                      <th scope="col" className="font-normal px-2.5 py-1.5">tier</th>
-                      {showRungLimits && <th scope="col" className="font-normal px-2.5 py-1.5">org-wide</th>}
-                      {showRungLimits && <th scope="col" className="font-normal px-2.5 py-1.5">per sandbox</th>}
-                      {/* w-full on the last column: the others then hug their
-                          content instead of the tier column eating the slack. */}
-                      <th scope="col" className="font-normal px-2.5 py-1.5 w-full">unlocks at</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-900">
-                    {[...rungs].sort((a, b) => Number(a.rank) - Number(b.rank)).map((r) => {
-                      const tone = r.current ? 'text-zinc-300' : 'text-zinc-500';
-                      return (
-                        <tr key={r.tier} className={r.current ? 'bg-brand-500/[0.06]' : undefined}>
-                          <td className="px-2.5 py-1.5 whitespace-nowrap">
-                            <span className="inline-flex items-center gap-1.5">
-                              <span className={r.met ? 'text-emerald-400' : 'text-zinc-700'} title={r.met ? 'requirements met' : 'not unlocked yet'}>
-                                {r.met ? Icon.check() : Icon.lock()}
-                              </span>
-                              <span className={'text-[12px] ' + (r.current ? 'text-zinc-100' : r.met ? 'text-zinc-400' : 'text-zinc-500')}>
-                                {tierLabel(r.tier)}
-                              </span>
-                              {r.current && (
-                                <span className="text-[9px] uppercase tracking-wider text-brand-400">current</span>
-                              )}
-                            </span>
-                          </td>
-                          {showRungLimits && (
-                            <td className={'px-2.5 py-1.5 whitespace-nowrap text-[11px] tabular-nums ' + tone}>
-                              {bundleLine(r.limits, 'pool')}
-                            </td>
-                          )}
-                          {showRungLimits && (
-                            <td className={'px-2.5 py-1.5 whitespace-nowrap text-[11px] tabular-nums ' + tone}>
-                              {bundleLine(r.limits, 'box')}
-                            </td>
-                          )}
-                          <td className="px-2.5 py-1.5 whitespace-nowrap text-[11px] text-zinc-500">
-                            {rungRequires(r)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </Frame>
-            </div>
-          )}
-
-          <div className="mt-4">
-            {next ? (
-              <>
-                <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">unlock {tierLabel(next.tier)}</div>
-                {next.missing.length ? (
-                  <div className="space-y-1">
-                    {next.missing.map((m, i) => (
-                      <div key={i} className="flex items-center gap-2 text-[12px] text-zinc-400">
-                        <span className="text-zinc-700">{Icon.circle()}</span>
-                        {m}
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-2 text-[12px] text-emerald-400">
-                    <span>{Icon.check()}</span>
-                    You qualify for {tierLabel(next.tier)}. It applies on the next sync.
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="text-[12px] text-zinc-500">You are on the highest tier.</div>
+      {showProgress && rungs.length > 0 && (
+        <SettingsGroup id="tiers" label="Tiers">
+          {rungs.map((r) => {
+            const pool = bundleLine(r.limits, 'pool');
+            return (
+              <SettingsRow key={r.tier}
+                title={<span className="dx-org-title">{tierLabel(r.tier)}{r.current && <Badge tone="info" variant="outline">Current</Badge>}</span>}
+                description={`Unlocks at ${rungRequires(r)}`}>
+                <span className="dx-srow-value">{pool ?? (r.met ? 'Unlocked' : 'Locked')}</span>
+              </SettingsRow>
+            );
+          })}
+          <SettingsRow title={next ? `Next: ${tierLabel(next.tier)}` : 'Highest tier'}
+            description={next
+              ? (next.missing.length ? `Still needed: ${next.missing.join(', ')}` : 'You qualify. It applies on the next sync.')
+              : 'You are on the highest tier.'}>
+            {signals && (
+              <span className="dx-srow-value">
+                {[signals.emailVerified ? 'Email verified' : 'Email not verified',
+                  signals.hasCard ? 'card on file' : 'no card',
+                  `${fmtUsd(signals.cashPaidUsd)} paid`].join(', ')}
+              </span>
             )}
-          </div>
-
-          {/* Signals the ladder is judged on. State is in the words, not only
-              in the colour, so one icon per item is enough. */}
-          {signals && (
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-3 text-[11px]">
-              <span className={'inline-flex items-center gap-1.5 ' + (signals.emailVerified ? 'text-emerald-400' : 'text-zinc-600')}>
-                {Icon.mail()} {signals.emailVerified ? 'email verified' : 'email not verified'}
-              </span>
-              <span className={'inline-flex items-center gap-1.5 ' + (signals.hasCard ? 'text-emerald-400' : 'text-zinc-600')}>
-                {Icon.card()} {signals.hasCard ? 'card on file' : 'no card on file'}
-              </span>
-              <span className="inline-flex items-center gap-1.5 text-zinc-500 tabular-nums">
-                {Icon.wallet()} {fmtUsd(signals.cashPaidUsd)} paid to date
-              </span>
-            </div>
-          )}
-        </>
+          </SettingsRow>
+        </SettingsGroup>
       )}
-    </PlanFrame>
+    </>
   );
 }
 

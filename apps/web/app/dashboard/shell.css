@@ -1071,3 +1071,34 @@ html:is(.pt-dash-dark, .pt-boot-light) :is([role='tab'], [role='tablist'] > butt
 .na-source:is([aria-checked='true'], [aria-pressed='true']) { border-color: var(--ui-head); background: color-mix(in srgb, var(--ui-head) 4%, transparent); }
 .na-source:is([aria-checked='true'], [aria-pressed='true']) .na-source-mark { color: var(--ui-head); }
 .na-source:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: 2px; }
+
+/* ── organization page (OrganizationTab.tsx, PlanPanel.tsx) ─────────────────
+ * Built on the settings groups above. A group head can carry an action; member rows lead with the avatar;
+ * a pool limit is a thin bar and its figure. */
+.dx-sgroup-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 8px 2px; min-height: 32px; }
+.dx-sgroup-head .dx-sgroup-label { margin: 0; }
+.dx-sgroup-count { margin-left: 2px; color: var(--dx-muted); font-variant-numeric: tabular-nums; }
+.dx-org > .dx-sgroup-card { padding: 0 20px; }
+.dx-org-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.dx-org-id { font-family: var(--font-mono); font-size: 12px; }
+.dx-org-role { min-width: 112px; }
+.dx-num { font-variant-numeric: tabular-nums; color: var(--dx-text); }
+.dx-truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.dx-person { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.dx-person-text { min-width: 0; }
+.dx-person-ghost {
+  flex: none; display: grid; place-items: center; width: 32px; height: 32px;
+  border: 1px dashed var(--dx-line-strong); font-size: 13px; color: var(--dx-muted);
+}
+.dx-meter { display: flex; align-items: center; gap: 16px; }
+.dx-meter-track { width: 160px; height: 4px; background: var(--dx-line); overflow: hidden; }
+.dx-meter-fill { display: block; height: 100%; background: var(--dx-text); transition: width 200ms var(--dx-ease-out); }
+.dx-meter[data-hot] .dx-meter-fill { background: var(--dx-red); }
+.dx-meter-value { min-width: 96px; text-align: right; font-size: 13px; color: var(--dx-muted); font-variant-numeric: tabular-nums; }
+.dx-org-invites .dx-srow { padding-inline: 0; }
+@media (max-width: 640px) {
+  .dx-meter-track { flex: 1; width: auto; }
+  .dx-meter-value { text-align: left; }
+}
+/* A row with no second line is a fact and its value: no need for the full 72px. */
+.dx-org .dx-srow:not(:has(.dx-srow-desc)) { min-height: 56px; padding-block: 10px; }
