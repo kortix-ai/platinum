@@ -2,18 +2,42 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "kimi-k31-pro",
   "pr": 3507,
-  "commit": "cf1b51a8f284f679806d51c6a0287dd7f974bddb",
-  "claim": "Kimi K3.1 Pro on /v1/inference: Morph morph-kimik31 first, Zen kimi-k3 second, 1,048,576 context, at Morph's $2.50 / $0.29 / $14 per 1M.",
+  "commit": "697707caa4559394f0bfd7b4baf36d9674623f7b",
+  "claim": "Kimi K3.1 Pro on /v1/inference: Zen kimi-k3.1-pro first, Morph morph-kimik31 second, 1,048,576 context, at Moonshot's list $2 / $0.20 / $10 per 1M.",
   "metrics": [
     {
       "name": "kimi-k3.1-pro requests the real router served from the real vendors",
       "unit": "HTTP 200s",
       "before": 0,
       "after": 3,
-      "n_before": 1,
+      "n_before": 3,
       "n_after": 3,
       "where": "local",
-      "source": "bun script mounting apps/api/src/api/inference.ts inferenceRoute (admin caller, no meter) with Production's Morph and Zen keys, POST /v1/inference/chat/completions model kimi-k3.1-pro, 2026-11-16 ~17:40 UTC: origin/main inferenceModels.ts 503 in 7 ms; this commit 200 'OK' in 1398, 2447, 1122 ms, usage.cost 0.00053-0.00078"
+      "source": "bun scratch script mounting apps/api/src/api/inference.ts inferenceRoute (admin caller, no meter) with Development's Zen and Morph keys, POST /v1/inference/chat/completions model kimi-k3.1-pro max_tokens 64 effort low, 2026-11-26: origin/main inferenceModels.ts 503 in 7, 0, 0 ms; this commit 200 'OK' from upstream=zen in 673, 482, 492 ms"
+    },
+    {
+      "name": "what the caller pays minus what Zen charged, per kimi-k3.1-pro request",
+      "unit": "µ$ margin",
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "same runs, the router's served log line: charge_micros=546/376/476, upstream_cost_micros=546/376/476"
+    },
+    {
+      "name": "Zen's kimi-k3.1-pro output price, derived from its usage.cost",
+      "unit": "USD per 1M",
+      "after": 10,
+      "n": 6,
+      "where": "dev",
+      "source": "curl POST https://opencode.ai/zen/v1/chat/completions with Development's PT_INFERENCE_ZEN_API_KEY, 2026-11-26: 93 in + 25 out = $0.000436 and 93 in + 19 out = $0.000376 (input $2, output $10); 8,504 in uncached = $0.017238 with 23 out; same prompt with 7,680 cached = $0.003444 with 26 out (cached $0.20)"
+    },
+    {
+      "name": "Zen's kimi-k3.1-pro input price, derived from its usage.cost (cached input: $0.20)",
+      "unit": "USD per 1M",
+      "after": 2,
+      "n": 6,
+      "where": "dev",
+      "source": "curl POST https://opencode.ai/zen/v1/chat/completions with Development's PT_INFERENCE_ZEN_API_KEY, 2026-11-26: 93 in + 25 out = $0.000436 and 93 in + 19 out = $0.000376 (input $2, output $10); 8,504 in uncached = $0.017238 with 23 out; same prompt with 7,680 cached = $0.003444 with 26 out (cached $0.20)"
     },
     {
       "name": "kimi-k3.1-pro listed by GET /v1/inference/models on Development, before",
@@ -32,30 +56,22 @@
       "source": "curl POST https://api.morphllm.com/v1/chat/completions with Production's PT_INFERENCE_MORPH_API_KEY, 2026-11-16 ~17:10 UTC: 0.80, 1.91, 1.75, 1.90, 1.84, 1.87 s, all 200 and answered OK"
     },
     {
-      "name": "Morph morph-kimik31 image input, a 32x32 red PNG, 'What color is this image?'",
-      "unit": "correct answers",
-      "after": 1,
-      "n": 1,
-      "where": "local",
-      "source": "curl POST https://api.morphllm.com/v1/chat/completions with an image_url data URI, reasoning_effort none, 2026-11-16: 200, content 'Red.'"
-    },
-    {
-      "name": "kimi-k3.1-pro served when Morph refuses (Morph key invalid), by Zen kimi-k3",
-      "unit": "HTTP 200s",
-      "after": 3,
-      "n": 3,
-      "where": "local",
-      "source": "same bun script with PT_INFERENCE_MORPH_API_KEY=invalid-probe: 200 'OK' in 7000, 1439, 1658 ms, model kimi-k3.1-pro"
+      "name": "Development and Staging Morph keys on a chat completion",
+      "unit": "HTTP 401s",
+      "after": 4,
+      "n": 4,
+      "where": "dev",
+      "source": "curl POST https://api.morphllm.com/v1/chat/completions with the dev and staging PT_INFERENCE_MORPH_API_KEY, models morph-dsv41flash-1017 and morph-kimik31, 2026-11-26: 401 'Invalid or disabled API key' on all 4"
     }
   ],
   "tests": [
     {
-      "id": "apps/api/src/api/inference.router.test.ts: Kimi K3.1 Pro: Morph serves it as morph-kimik31; on a Morph 5xx Zen serves Kimi K3; the caller pays Morph's price",
+      "id": "apps/api/src/api/inference.router.test.ts: Kimi K3.1 Pro: Zen serves it under its public id; on a Zen 5xx Morph serves morph-kimik31; the caller pays Moonshot's list",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/api/inference.router.test.ts src/inferenceVendorHealth.test.ts src/api/inference.private.test.ts (bun 1.4.4): 67 pass, 0 fail",
+      "command": "cd apps/api && bun test src/api/inference.router.test.ts src/inferenceVendorHealth.test.ts src/api/inference.private.test.ts src/api/inference.models.test.ts (bun 1.4.2): 70 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with origin/main's inferenceModels.ts: 30 pass, 4 fail (both Kimi tests, the public model order, Zen's vendor list)"
+      "without_change": "with origin/main's inferenceModels.ts (first three files): 63 pass, 4 fail (both Kimi tests, the public model order, Zen's vendor list)"
     },
     {
       "id": "verify/giga/checks_inference.py::inference.kimi_k31_pro_served",
@@ -66,9 +82,9 @@
       "without_change": "on Development before this change (run 20261116T172734-9860a9): FAIL kimi-k3.1-pro is not in /v1/inference/models"
     },
     {
-      "id": "apps/api inferenceWarm, inference.models, inference.breaker, inference.capacity, inference.bodycap suites; tsc",
+      "id": "apps/api every src/api/inference*.test.ts and src/inference*.test.ts outside int/live; tsc",
       "kind": "unit",
-      "command": "cd apps/api && bun test of the five named files: 41 pass, 0 fail; bunx tsc --noEmit: 0 errors; cd verify/giga && python3 -m unittest test_benchmark_catalog: 11 pass",
+      "command": "cd apps/api && bun test of those files: 115 pass, 0 fail; bunx tsc --noEmit -p .: 0 errors",
       "result": "pass",
       "fails_without_change": false
     }
@@ -76,16 +92,20 @@
   "eval": [
     {
       "kind": "bench",
-      "commit": "cf1b51a8f284f679806d51c6a0287dd7f974bddb",
+      "commit": "697707caa4559394f0bfd7b4baf36d9674623f7b",
       "result": "pass",
-      "detail": "the router, vendor-health and private-inference suites pass and tsc --noEmit is clean on this commit",
-      "source": "bun test and bunx tsc --noEmit in apps/api of worktree platinum-kimi at cf1b51a8f"
+      "detail": "the inference unit suites pass and tsc --noEmit is clean on this commit, and the real router serves kimi-k3.1-pro from Zen with Development's keys",
+      "source": "bun test and bunx tsc --noEmit in apps/api of worktree platinum-kimi; the bun scratch script above"
     }
   ],
   "not_measured": [
     {
       "what": "the giga check passing on Development after deploy",
-      "why": "Development deploys on the merge to main; the passing run is added in a follow-up commit. Development's Morph key answers 401, so that run is served by Zen's kimi-k3"
+      "why": "Development deploys on the merge to main; the passing run is added in a follow-up commit"
+    },
+    {
+      "what": "Morph serving kimi-k3.1-pro through the router on this commit",
+      "why": "Development's and Staging's Morph keys answer 401; Production's key is not used from a workstation without the owner's go-ahead. The router test covers the Zen-to-Morph failover against a fake Morph"
     },
     {
       "what": "the pre-prod gate on this head",
