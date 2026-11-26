@@ -22,7 +22,7 @@ import { recordEmptyImage, splitOverwritten } from './service';
 import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
 import { guardedMountUpdate, type MountState } from './volumeMountState';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, sha256Hex, verifyInlineMeta, type MetaKind } from './meta';
-import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
+import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX, settleFlushed } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { onShareCommandComplete, SHARE_OPS } from './sharedfs';
 import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, CLOSED_MOUNT_CATALOG_GRACE_MIN, hostConverting } from './chunks';
@@ -413,7 +413,8 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
     if (r.seq !== undefined) body.seq = r.seq;
     if (r.mergeJobId) body.mergeJobId = r.mergeJobId;
     if (r.commandsFinished?.length) body.commandsFinished = r.commandsFinished;
-    if (mountId) body.ackPolicy = volAckPolicy();
+    // reports: this control plane takes POST /vol/reports (hostReports).
+    if (mountId) body.ackPolicy = { ...volAckPolicy(), reports: true };
     return ok(body);
   } catch (e) { return fail(e); }
 }
@@ -626,7 +627,9 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
   // rows a commit's last write waits on. The figures are advisory and every
   // beat sends them again, so a row skipped now is refreshed on the next.
   // A single-writer mount this host no longer lists (closed, moved, or the
-  // flag turned off) has no unsaved age to show: never a stale one.
+  // flag turned off) has no unsaved age to show: never a stale one. It reads
+  // the host's flagged rows through volume_mounts_unsaved_host_idx
+  // (migrations/2026-11-25-volume-mounts-unsaved-host-index.sql), not the table.
   if (whole) {
     await db.execute(sql`
       WITH l AS MATERIALIZED (
@@ -752,12 +755,85 @@ export function startHostVolSave(hostId: string, raw: unknown[], complete = fals
 const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCKS_MAX), commitId: z.string().max(64).nullish() });
 
 /** POST /vol/blocks/flushed: fast-acked blocks this host wrote are in S3 now. Only its own rows go. */
-export async function hostBlocksFlushed(hostId: string, raw: unknown): Promise<HostReply> {
+export async function hostBlocksFlushed(hostId: string, raw: unknown, settle?: Set<string>): Promise<HostReply> {
   try {
     const b = BlocksFlushedBody.parse(raw);
     // A report that names no commit does not say which org's copy it stored:
     // only the rows whose org's copy is in S3 go (blocksFlushedUnscoped).
-    return ok({ deleted: b.commitId ? await blocksFlushed(hostId, b.shas, b.commitId) : await blocksFlushedUnscoped(hostId, b.shas) });
+    return ok({ deleted: b.commitId ? await blocksFlushed(hostId, b.shas, b.commitId, null, undefined, settle) : await blocksFlushedUnscoped(hostId, b.shas, undefined, settle) });
+  } catch (e) { return fail(e); }
+}
+
+/** Most items of each kind one batched report carries (the host's reporter sends at most this many). */
+export const VOL_REPORT_ITEMS_MAX = 256;
+/** Most block shas one batched report carries over all its flushed items. */
+const VOL_REPORT_SHAS_MAX = 20_000;
+/** Items of one report run at once: each is a statement or two, or a few S3 reads. */
+const VOL_REPORT_PARALLEL = 8;
+
+const ReportsBody = z.object({
+  flushed: z.array(z.unknown()).max(VOL_REPORT_ITEMS_MAX).default([]),
+  metaFlushed: z.array(z.object({ commitId: z.string().min(1).max(64) }).passthrough()).max(VOL_REPORT_ITEMS_MAX).default([]),
+  stored: z.array(z.unknown()).max(VOL_REPORT_ITEMS_MAX).default([]),
+});
+
+/** One item's answer in a batched report: its route's status and body. */
+type ItemReply = { status: number } & Record<string, unknown>;
+
+/**
+ * POST /vol/reports: the reports a host has queued since its last one, of
+ * every commit and upload on it, in one request (hosts at vol_v 17, once a
+ * commit answer said the control plane takes them, ackPolicy.reports):
+ *
+ *   flushed      [{commitId?, shas}]  as POST /vol/blocks/flushed
+ *   metaFlushed  [{commitId}]         as POST /vol/commits/:id/meta-flushed
+ *   stored       [{volumeId, upload, refs}]  as POST /vol/chunks/stored
+ *
+ * None of them is on a commit's acknowledgement path, and each item is
+ * answered as its own route would answer it ({status, ...body}, in order), so
+ * one refused or failed item never fails the others. Every guarantee is the
+ * route's: a flushed item clears only this host's rows, a meta-flushed one
+ * drops the Postgres copy only after the CP reads every object in S3, a
+ * stored item is checked against the volume's authority. The old routes stay
+ * for hosts below 17.
+ */
+export async function hostReports(hostId: string, raw: unknown): Promise<HostReply> {
+  try {
+    const b = ReportsBody.parse(raw);
+    const shas = b.flushed.reduce((n: number, f: any) => n + (Array.isArray(f?.shas) ? f.shas.length : 0), 0);
+    if (shas > VOL_REPORT_SHAS_MAX) return { status: 400, body: { error: `at most ${VOL_REPORT_SHAS_MAX} flushed blocks per report`, code: 'bad_request' } };
+    // The flushed items' volumes are settled once, after all of them
+    // (durable_seq, the merge waiting on them), not once per item.
+    const settle = new Set<string>();
+    const tasks: Array<() => Promise<HostReply>> = [
+      ...b.flushed.map((f) => () => hostBlocksFlushed(hostId, f, settle)),
+      ...b.metaFlushed.map((m) => () => hostMetaFlushed(hostId, m.commitId)),
+      ...b.stored.map((s) => () => hostChunksStored(hostId, s)),
+    ];
+    const out: ItemReply[] = new Array(tasks.length);
+    let next = 0;
+    const worker = async () => {
+      for (let i = next++; i < tasks.length; i = next++) {
+        try {
+          const r = await tasks[i]!();
+          out[i] = { status: r.status, ...r.body };
+        } catch (e: any) {
+          // An item the database or S3 failed: the host sends it again, the
+          // others keep their answers.
+          console.warn(`[vol] host ${hostId} report item: ${e?.message ?? e}`);
+          out[i] = { status: 503, error: 'the report could not be recorded; send it again', code: 'unavailable', retryable: true };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(VOL_REPORT_PARALLEL, tasks.length) }, worker));
+    const nf = b.flushed.length, nm = b.metaFlushed.length;
+    // As on the route: the rows are cleared whatever this does, and a
+    // durable_seq it failed to move moves with the volume's next report or
+    // head move (durableSeqOnAdvance).
+    try { await settleFlushed(settle); } catch (e: any) {
+      console.warn(`[vol] host ${hostId} report: settling ${[...settle].join(',')}: ${e?.message ?? e}`);
+    }
+    return ok({ flushed: out.slice(0, nf), metaFlushed: out.slice(nf, nf + nm), stored: out.slice(nf + nm) });
   } catch (e) { return fail(e); }
 }
 

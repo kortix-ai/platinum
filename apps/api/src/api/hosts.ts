@@ -74,7 +74,7 @@ import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
@@ -3298,6 +3298,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostBlocksFlushed(id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // vol_v 17: a host's flushed, meta-flushed and stored reports, batched
+  // (vol/hostApi.ts hostReports). The body may come zstd, as a commit's does.
+  .post('/:id/vol/reports', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { readCommitBody } = await import('../vol/commitBody');
+    const body = await readCommitBody(c.req.raw);
+    if (!body.ok) return c.json({ error: body.error, code: 'invalid_body' }, body.status);
+    const r = await hostReports(id, body.json);
     return c.json(r.body, r.status as any);
   })
   // Shared volumes: a credential per volume this host serves an attachment

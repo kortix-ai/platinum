@@ -139,6 +139,8 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/vol/commits/:commitId/index',
   'POST /internal/hosts/:hostId/vol/commits/:commitId/lookup',
   'POST /internal/hosts/:hostId/vol/blocks/flushed',
+  // vol_v 17: the flushed, meta-flushed and stored reports above, batched.
+  'POST /internal/hosts/:hostId/vol/reports',
   'GET /internal/hosts/:hostId/vol/meta/:kind/:sha',
   // Format 2 (vol/chunks.ts): the chunk catalog a commit claims its new
   // chunks in, and where it stored them.

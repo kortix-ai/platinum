@@ -1,8 +1,9 @@
-// Reads pasted .env text into key/value pairs, for the env-variable editors (New sandbox, template builder).
+// Reads pasted .env text into key/value pairs, for every key/value editor (New sandbox, templates, apps).
 //
 //   KEY=value            → { key: 'KEY', value: 'value' }
 //   export KEY="a b"     → { key: 'KEY', value: 'a b' }      (export prefix and matching quotes dropped)
 //   KEY='x' # note       → { key: 'KEY', value: 'x' }        (a comment after a quoted value is dropped)
+//   A=1 B=2              → two pairs (one line, every word KEY=value)
 //   # comment / blank    → skipped
 //
 // A line without `=` makes the whole paste "not .env" (null), so pasting a plain value into a field still pastes.
@@ -21,8 +22,18 @@ function closingQuote(value: string, q: string): number {
   return -1;
 }
 
+/** `A=1 B=2` on one line: split into lines only when every space-separated word is itself KEY=value (what a shell
+ *  does with that line too). A word without `=` keeps the line whole, so `NOTE=hello world` stays one pair. */
+const PAIR_WORD = /^(?:export\s+)?[A-Za-z_][A-Za-z0-9_.-]*=\S*$/;
+function spreadLine(line: string): string[] {
+  const t = line.trim();
+  if (!t || t.startsWith('#') || /["']/.test(t)) return [line];
+  const words = t.split(/\s+/);
+  return words.length > 1 && words.every((w) => PAIR_WORD.test(w)) ? words : [line];
+}
+
 export function parseDotenv(text: string): EnvPair[] | null {
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const lines = text.replace(/\r\n?/g, '\n').split('\n').flatMap(spreadLine);
   const out = new Map<string, string>();
   for (const raw of lines) {
     const line = raw.trim();
@@ -77,3 +88,21 @@ export function mergeEnvPairs(rows: EnvPair[], at: number, pasted: EnvPair[]): {
   if (!cleaned.length || cleaned[cleaned.length - 1].key.trim() || cleaned[cleaned.length - 1].value) cleaned.push({ key: '', value: '' });
   return { rows: cleaned, added, updated };
 }
+
+/**
+ * The text a key/value field should spread into rows, or null to let it paste or type as usual. Into a key field any
+ * KEY=value text counts; into a value field only several pairs (lines, or `A=1 B=2`), so one value that happens to
+ * contain `=` (a URL, a base64 token) stays as written.
+ */
+export function envPairsFrom(text: string, field: 'key' | 'value'): EnvPair[] | null {
+  if (!text || !text.includes('=')) return null;
+  const pairs = parseDotenv(text);
+  if (!pairs) return null;
+  return field === 'key' || pairs.length > 1 ? pairs : null;
+}
+
+/**
+ * A key field whose text is KEY=value (typed, then Enter or leaving the field): the pairs it holds, else null.
+ * Shares envPairsFrom's rules, so typing and pasting agree.
+ */
+export const envPairsInKey = (key: string): EnvPair[] | null => envPairsFrom(key, 'key');

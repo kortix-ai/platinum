@@ -27,10 +27,13 @@ import React, { useEffect, useState, useMemo, useCallback } from 'react';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { AddIcon } from '@/components/add-icon';
+import { envPairsFrom, mergeEnvPairs } from '@/lib/dotenv';
+import { ArrowClockwise, ArrowLeft, ArrowSquareOut, CaretRight, CopySimple, Link as LinkIcon, MagnifyingGlass, Pause, Play, RocketLaunch, Stop } from '@phosphor-icons/react';
+import { PlatinumSelect } from '@/components/platinum-select';
 import { NumberField } from '@/components/ui/number-input';
 import { Button } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
-import { Input, NativeSelect } from '@/components/ui/field';
+import { Input, InputGroup } from '@/components/ui/field';
 
 const h = React.createElement as any;
 
@@ -43,11 +46,26 @@ function EnvEditor({ ui, rows, onChange, kind }) {
   const set = (i, patch) => onChange(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
   const add = () => onChange([...rows, { key: '', value: '', secret: false, sealed: false, touched: true }]);
   const rm = (i) => onChange(rows.filter((_, j) => j !== i));
+  // KEY=value text (pasted, or typed into a key then Enter / leaving it) spreads into rows (lib/dotenv.ts).
+  // New rows are plain and touched; a row whose key already exists takes the new value.
+  // `clear`: the row typed as KEY=value becomes the pairs, so it is emptied first and the first pair takes its place.
+  const spread = (i, pairs, clear = false) => {
+    const base = clear ? rows.map((r, j) => (j === i ? { ...r, key: '', value: '' } : r)) : rows;
+    const { rows: merged } = mergeEnvPairs(base, i, pairs);
+    onChange(merged.filter((m) => m.key || m.value).map((m) => ('secret' in m ? { ...m, touched: true } : { ...m, secret: false, sealed: false, touched: true })));
+  };
+  const onPaste = (i, field) => (e) => {
+    const pairs = envPairsFrom(e.clipboardData.getData('text'), field);
+    if (pairs) { e.preventDefault(); spread(i, pairs); }
+  };
+  const settleKey = (i) => { const pairs = envPairsFrom(rows[i]?.key || '', 'key'); if (pairs) spread(i, pairs, true); };
   return h('div', { className: 'space-y-2' },
-    rows.length === 0 && h('div', { className: 'text-[12px] text-zinc-600' }, 'none — add a variable below.'),
+    rows.length === 0 && h('div', { className: 'text-[12px] text-zinc-600' }, 'No variables. Add one, or paste KEY=value lines into a field.'),
     rows.map((r, i) => h('div', { key: i, className: 'flex items-center gap-2' },
       h(Input, {
-        value: r.key, onChange: (e) => set(i, { key: e.target.value.trim() }),
+        value: r.key, onChange: (e) => set(i, { key: e.target.value.trimStart() }),
+        onPaste: onPaste(i, 'key'), onBlur: () => settleKey(i),
+        onKeyDown: (e) => { if (e.key === 'Enter') { e.preventDefault(); settleKey(i); } },
         placeholder: 'KEY', spellCheck: false,
         className: 'flex-1', style: { minWidth: 0 },
       }),
@@ -55,6 +73,7 @@ function EnvEditor({ ui, rows, onChange, kind }) {
         value: r.value,
         type: r.secret && !r.reveal ? 'password' : 'text',
         onChange: (e) => set(i, { value: e.target.value, touched: true }),
+        onPaste: onPaste(i, 'value'),
         placeholder: r.sealed && !r.touched ? '•••• (set — leave blank to keep)' : 'value',
         spellCheck: false, autoComplete: 'off',
         className: 'flex-[2]', style: { minWidth: 0 },
@@ -93,9 +112,10 @@ function envToRows(env) {
 function rowsToEnv(rows) {
   const out = {};
   for (const r of rows) {
-    if (!r.key) continue;
+    const key = (r.key || '').trim();
+    if (!key) continue;
     if (r.secret && r.sealed && !r.touched) continue;   // keep the stored secret
-    out[r.key] = { value: r.value, ...(r.secret ? { secret: true } : {}) };
+    out[key] = { value: r.value, ...(r.secret ? { secret: true } : {}) };
   }
   return out;
 }
@@ -132,6 +152,7 @@ export function AppsTab({ api, me, ui }) {
   const [showNew, setShowNew] = useState(false);
   const [openId, setOpenId]   = useState(null);
   const [openView, setOpenView] = useState('releases');   // which detail tab to open on
+  const [q, setQ] = useState('');
 
   useEffect(() => {
     let cancelled = false;
@@ -162,11 +183,16 @@ export function AppsTab({ api, me, ui }) {
     setTick((x) => x + 1);
   };
 
+  // Search: name, slug, source and URL, case-insensitive.
+  const needle = q.trim().toLowerCase();
+  const shown = !needle ? rows : rows.filter((a) =>
+    [a.slug, a.name, sourceLabel(a.source), a.url].some((v) => v && String(v).toLowerCase().includes(needle)));
+
   return h(React.Fragment, null,
     h('div', { className: 'flex items-center gap-2 mb-4' },
-      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' },
-        'Long-running services on a stable URL — build → deploy → health → live, blue-green.'),
-      h(Button, { onClick: () => setShowNew(true), variant: 'accent', className: 'whitespace-nowrap' }, h(AddIcon), 'New app'),
+      h('div', { className: 'w-full sm:w-[320px] sm:mr-auto' },
+        h(ui.SearchInput, { value: q, onChange: setQ, placeholder: 'Search apps…' })),
+      h(Button, { onClick: () => setShowNew(true), variant: 'accent', className: 'whitespace-nowrap shrink-0' }, h(AddIcon), 'New app'),
     ),
 
     h(Frame, { className: 'overflow-x-auto' },
@@ -185,15 +211,17 @@ export function AppsTab({ api, me, ui }) {
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && rows.length === 0
             ? h('tr', null, h('td', { colSpan: 7, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            : rows.length > 0 && shown.length === 0
+              ? h('tr', null, h('td', { colSpan: 7, className: 'py-10 text-center text-zinc-500 text-[13px]' }, 'No apps match that search.'))
             : rows.length === 0
               ? h('tr', null, h('td', { colSpan: 7, className: 'py-10 text-center text-zinc-500' },
                   h('div', null,
                     h('div', { className: 'text-zinc-400 mb-1' }, 'No apps yet.'),
                     h('div', { className: 'text-[12px] text-zinc-600' }, 'deploy a Docker image behind a stable URL'))))
-              : rows.map((a) => {
+              : shown.map((a) => {
                 const src = sourceLabel(a.source);
                 return h('tr', { key: a.id, className: 'cursor-pointer hover:bg-zinc-950/40', onClick: () => setOpenId(a.id) },
-                  h('td', { className: 'text-zinc-200' },
+                  h('td', { className: 'text-zinc-200 whitespace-nowrap' },
                     h('div', null, a.slug),
                     a.name && h('div', { className: 'text-[11px] text-zinc-600' }, a.name)),
                   h('td', { className: 'text-zinc-400 text-[13px] font-mono truncate', style: { maxWidth: 220 } }, src),
@@ -233,13 +261,20 @@ export function AppsTab({ api, me, ui }) {
 // framework auto-detect → build), a pinned Docker image, or a pre-uploaded
 // build context. The source picker is a row of cards; the fields below adapt.
 const SOURCES = [
-  { k: 'git',    title: 'GitHub repo',    blurb: 'Clone & build — Dockerfile or framework auto-detect', logo: ['github', 'ffffff'] },
-  { k: 'image',  title: 'Docker image',   blurb: 'Deploy a container image — popular or custom',         logo: ['docker', '2496ED'] },
-  { k: 'source', title: 'Build context',  blurb: 'Build an uploaded Dockerfile context',                 icon: 'layers' },
+  { k: 'git',    title: 'GitHub repo',    blurb: 'Clone and build a branch',             logo: ['github', 'ffffff'] },
+  { k: 'image',  title: 'Docker image',   blurb: 'Run a pinned container image',         logo: ['docker', '2496ED'] },
+  { k: 'source', title: 'Build context',  blurb: 'Build an uploaded Dockerfile context', icon: 'layers' },
 ];
 // Sensible default port per source: git/nixpacks apps usually listen on 3000
 // (Node/Next), a bare image is more often 8080. Health path stays "/".
 const DEFAULT_PORT = { git: 3000, image: 8080, source: 8080 };
+
+// A brand mark drawn in the current text colour: the Simple Icons SVG used as a mask over currentColor, so it
+// follows the theme and the selected state like the words beside it.
+const MonoLogo = (slug, sz) => h('span', { 'aria-hidden': true, style: {
+  display: 'inline-block', width: sz || 18, height: sz || 18, flexShrink: 0, backgroundColor: 'currentColor',
+  WebkitMask: `url(https://cdn.simpleicons.org/${slug}) center / contain no-repeat`, mask: `url(https://cdn.simpleicons.org/${slug}) center / contain no-repeat`,
+} });
 
 // Brand logo via the Simple Icons CDN (monochrome SVG rendered in the brand
 // hex) — no bundled assets. slug = simpleicons id, hex = 6-char colour.
@@ -389,9 +424,11 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
     finally { setBusy(false); }
   };
 
-  // ▸/▾ disclosure toggle for collapsed option groups.
-  const disclose = (open, set, label) => h('button', { type: 'button', onClick: () => set(!open),
-    className: 'text-[12px] text-zinc-500 hover:text-zinc-300' }, (open ? '▾ ' : '▸ ') + label);
+  // Disclosure for an option group: a caret that turns, and aria-expanded for screen readers.
+  const disclose = (open, set, label) => h('button', { type: 'button', onClick: () => set(!open), 'aria-expanded': open,
+    className: 'inline-flex items-center gap-1.5 text-[13px] text-zinc-400 hover:text-zinc-100' },
+    h(CaretRight, { size: 12, weight: 'bold', 'aria-hidden': true, className: 'transition-transform duration-150 ' + (open ? 'rotate-90' : '') }), label);
+  const label = (htmlFor, text) => h('label', { htmlFor, className: 'label' }, text);
 
   const stepDot = (n, label) => h('div', { className: 'flex items-center gap-1.5' },
     h(Frame, { render: h('span'), className: 'w-5 h-5 flex items-center justify-center text-[11px] ' +
@@ -409,11 +446,11 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
     // e.preventDefault() on continue is a second guard against the same submit.
     footer: step === 1
       ? h(React.Fragment, null,
-          h(Button, { key: 'cancel', type: 'button', onClick: onClose, variant: 'secondary' }, 'cancel'),
-          h(Button, { key: 'continue', type: 'button', onClick: (e) => { e.preventDefault(); goConfig(); }, disabled: !sourceValid, variant: 'primary' }, 'continue →'))
+          h(Button, { key: 'cancel', type: 'button', onClick: onClose, variant: 'secondary' }, 'Cancel'),
+          h(Button, { key: 'continue', type: 'button', onClick: (e) => { e.preventDefault(); goConfig(); }, disabled: !sourceValid, variant: 'accent' }, 'Continue'))
       : h(React.Fragment, null,
-          h(Button, { key: 'back', type: 'button', onClick: () => setStep(1), disabled: busy, variant: 'secondary' }, '← back'),
-          h(Button, { key: 'deploy', type: 'submit', form: 'new-app-form', disabled: busy, variant: 'primary' }, h(BusyLabel, { busy, idle: 'deploy', working: 'deploying…' }))),
+          h(Button, { key: 'back', type: 'button', onClick: () => setStep(1), disabled: busy, variant: 'ghost' }, h(ArrowLeft, { size: 14, 'aria-hidden': true }), 'Back'),
+          h(Button, { key: 'deploy', type: 'submit', form: 'new-app-form', disabled: busy, variant: 'accent' }, h(RocketLaunch, { size: 16, 'aria-hidden': true }), h(BusyLabel, { busy, idle: 'Deploy', working: 'Deploying…' }))),
   },
     // stepper
     h('div', { className: 'flex items-center gap-2 mb-5' },
@@ -424,17 +461,23 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
     h('form', { id: 'new-app-form', onSubmit: submit },
       // ── STEP 1 — source ──
       step === 1 && h('div', { className: 'space-y-4' },
-        h('div', { className: 'grid grid-cols-3 gap-2' },
-          SOURCES.map((s) => h(Frame, {
-            render: h('button', { type: 'button' }), interactive: kind !== s.k,
-            key: s.k, onClick: () => pickKind(s.k),
-            className: 'text-left px-3 py-2.5 transition-colors' +
-              (kind === s.k ? ' border-brand-500 bg-brand-500/10' : ''),
+        // Radio cards: one choice, arrow keys between them; the chosen one gets an outline in the text colour and a faint tint.
+        h('div', { className: 'grid grid-cols-3 gap-2', role: 'radiogroup', 'aria-label': 'Source' },
+          SOURCES.map((s) => h('button', {
+            type: 'button', key: s.k, role: 'radio', 'aria-checked': kind === s.k, tabIndex: kind === s.k ? 0 : -1,
+            onClick: () => pickKind(s.k),
+            onKeyDown: (e) => {
+              const i = SOURCES.findIndex((x) => x.k === kind), d = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+              if (!d) return; e.preventDefault(); const n = SOURCES[(i + d + SOURCES.length) % SOURCES.length].k; pickKind(n);
+              requestAnimationFrame(() => e.currentTarget.parentElement?.querySelector(`[data-k="${n}"]`)?.focus());
+            },
+            'data-k': s.k,
+            className: 'na-source text-left px-3 py-2.5 h-full flex flex-col items-start justify-start gap-1 border',
           },
-            h('div', { className: 'flex items-center gap-2 mb-1' },
-              h('span', { className: (kind === s.k ? 'text-brand-400' : 'text-zinc-400') + ' opacity-90' }, s.logo ? Logo(s.logo[0], kind === s.k ? s.logo[1] : '9ca3af', 18) : Ico[s.icon]?.()),
-              h('span', { className: 'text-[13px] font-medium ' + (kind === s.k ? 'text-brand-300' : 'text-zinc-200') }, s.title)),
-            h('div', { className: 'text-[11px] text-zinc-500 leading-snug' }, s.blurb),
+            h('span', { className: 'flex items-center gap-2' },
+              h('span', { className: 'na-source-mark inline-flex' }, s.logo ? MonoLogo(s.logo[0], 18) : Ico[s.icon]?.()),
+              h('span', { className: 'text-[13px] font-medium' }, s.title)),
+            h('span', { className: 'text-[12px] text-zinc-500 leading-snug' }, s.blurb),
           )),
         ),
 
@@ -442,113 +485,121 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
           // Saved-account switcher — ONLY rendered when connections exist, so
           // there's never a pointless single-option dropdown.
           conns.length > 0 && h('div', { className: 'flex items-center gap-2' },
-            h(NativeSelect, { value: connId, onChange: (e) => { setConnId(e.target.value); setRepo(''); }, className: 'flex-1' },
-              h('option', { value: '' }, 'Public repo (paste URL)'),
+            h(PlatinumSelect, { 'aria-label': 'GitHub account', value: connId, onChange: (e) => { setConnId(e.target.value); setRepo(''); }, className: 'input flex-1' },
+              h('option', { value: '' }, 'Public repository'),
               conns.map((c) => h('option', { key: c.id, value: c.id }, (c.account_login || c.name || 'connection') + (c.kind === 'pat' ? ' · token' : ' · app')))),
-            h(Button, { type: 'button', onClick: ghApp?.configured ? connectApp : () => setPatMode(!patMode), variant: 'secondary', className: 'whitespace-nowrap' }, h(AddIcon), ghApp?.configured ? 'Account' : 'Token')),
+            h(Button, { type: 'button', onClick: ghApp?.configured ? connectApp : () => setPatMode(!patMode), variant: 'secondary', className: 'whitespace-nowrap' }, h(AddIcon), ghApp?.configured ? 'Connect account' : 'Add token')),
 
           // repo: picker when a connection is active, else a plain URL box
           connId
             ? (reposLoading
-                ? h('div', { className: 'text-[12px] text-zinc-500 px-1' }, 'loading repositories…')
-                : h(NativeSelect, { value: repo, onChange: (e) => { setRepo(e.target.value); const r = repos.find((x) => cloneUrlOf(x) === e.target.value); if (r?.default_branch) setGitRef(r.default_branch); } },
-                    h('option', { value: '' }, repos.length ? 'select a repository…' : 'no repositories for this connection'),
+                ? h('div', { className: 'text-[12px] text-zinc-500 px-1' }, 'Loading repositories…')
+                : h(PlatinumSelect, { 'aria-label': 'Repository', className: 'input w-full', value: repo, onChange: (e) => { setRepo(e.target.value); const r = repos.find((x) => cloneUrlOf(x) === e.target.value); if (r?.default_branch) setGitRef(r.default_branch); } },
+                    h('option', { value: '' }, repos.length ? 'Select a repository' : 'No repositories on this account'),
                     repos.map((r) => h('option', { key: r.full_name, value: cloneUrlOf(r) }, r.full_name + (r.private ? ' · private' : '')))))
             : h('div', null,
-                h(Input, { value: repo, onChange: (e) => setRepo(e.target.value), placeholder: 'https://github.com/owner/repo', autoFocus: true }),
-                h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'A Dockerfile is used if present; otherwise the framework is auto-detected — Next, Node, Python, Go…')),
+                label('na-repo', 'Repository URL'),
+                h(InputGroup, { id: 'na-repo', prefix: h(LinkIcon, { size: 16, 'aria-hidden': true }), value: repo, onChange: (e) => setRepo(e.target.value), placeholder: 'https://github.com/owner/repo', autoFocus: true, spellCheck: false, inputMode: 'url' }),
+                h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' }, 'Builds with the repository\'s Dockerfile, or detects the framework (Next, Node, Python, Go…).')),
 
           // branch + subdirectory are CORE choices (monorepos especially) — shown
           // inline, not buried. Branch blank = the repo's default branch.
           h('div', { className: 'grid grid-cols-2 gap-2' },
-            h('div', null, h('div', { className: 'label' }, 'branch'),
-              h(Input, { value: gitRef, onChange: (e) => setGitRef(e.target.value), placeholder: 'main (default)' })),
-            h('div', null, h('div', { className: 'label' }, 'subdirectory'),
-              h(Input, { value: subdir, onChange: (e) => setSubdir(e.target.value), placeholder: 'repo root (monorepo? e.g. apps/web)' }))),
+            h('div', null, label('na-ref', 'Branch'),
+              h(Input, { id: 'na-ref', value: gitRef, onChange: (e) => setGitRef(e.target.value), placeholder: 'Default branch', spellCheck: false })),
+            h('div', null, label('na-subdir', 'Subdirectory'),
+              h(Input, { id: 'na-subdir', value: subdir, onChange: (e) => setSubdir(e.target.value), placeholder: 'apps/web', spellCheck: false }))),
 
           // inline PAT connect (when triggered + no App configured)
           patMode && !ghApp?.configured && h('div', { className: 'flex items-center gap-2' },
-            h(Input, { value: patInput, onChange: (e) => setPatInput(e.target.value), type: 'password', placeholder: 'github_pat_… / ghp_… (contents: read)', autoComplete: 'off', spellCheck: false, className: 'flex-1' }),
-            h(Button, { type: 'button', onClick: addPat, disabled: connBusy || !patInput.trim(), variant: 'primary', className: 'whitespace-nowrap' }, h(BusyLabel, { busy: connBusy, idle: 'connect', working: '…' }))),
+            h(Input, { 'aria-label': 'GitHub token (contents: read)', value: patInput, onChange: (e) => setPatInput(e.target.value), type: 'password', placeholder: 'github_pat_… or ghp_…', autoComplete: 'off', spellCheck: false, className: 'flex-1' }),
+            h(Button, { type: 'button', onClick: addPat, disabled: connBusy || !patInput.trim(), variant: 'secondary', className: 'whitespace-nowrap' }, h(BusyLabel, { busy: connBusy, idle: 'Connect', working: 'Connecting…' }))),
 
           // affordances: private token · dockerfile path · connect (if none saved)
           h('div', { className: 'flex gap-4 items-center flex-wrap' },
             !connId && disclose(showToken, setShowToken, 'Private repo'),
             disclose(advSource, setAdvSource, 'Dockerfile path'),
-            conns.length === 0 && h('button', { type: 'button', onClick: ghApp?.configured ? connectApp : () => setPatMode(!patMode), className: 'text-[12px] text-brand-400 hover:underline' }, ghApp?.configured ? 'Connect GitHub →' : 'Connect an account →')),
+            conns.length === 0 && h('button', { type: 'button', onClick: ghApp?.configured ? connectApp : () => setPatMode(!patMode), className: 'text-[13px] text-zinc-200 underline underline-offset-4 decoration-zinc-600 hover:decoration-zinc-200' }, ghApp?.configured ? 'Connect GitHub' : 'Connect an account')),
           showToken && !connId && h('div', null,
-            h(Input, { value: token, onChange: (e) => setToken(e.target.value), type: 'password', placeholder: 'access token (ghp_… / fine-grained)', autoComplete: 'off', spellCheck: false }),
-            h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'Encrypted at rest, used only to clone. ',
-              h('a', { href: 'https://github.com/settings/tokens?type=beta', target: '_blank', rel: 'noopener noreferrer', className: 'text-brand-400 hover:underline' }, 'Create one →'))),
+            label('na-token', 'Access token'),
+            h(Input, { id: 'na-token', value: token, onChange: (e) => setToken(e.target.value), type: 'password', placeholder: 'github_pat_… or ghp_…', autoComplete: 'off', spellCheck: false }),
+            h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' }, 'Encrypted at rest, used only to clone. ',
+              h('a', { href: 'https://github.com/settings/tokens?type=beta', target: '_blank', rel: 'noopener noreferrer', className: 'inline-flex items-center gap-1 text-zinc-200 underline underline-offset-4 decoration-zinc-600 hover:decoration-zinc-200' },
+                'Create a token', h(ArrowSquareOut, { size: 12, 'aria-hidden': true }), h('span', { className: 'sr-only' }, '(opens GitHub)')))),
           advSource && h('div', null,
-            h(Input, { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'Dockerfile (relative to the subdirectory)' }),
-            h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'Blank = ./Dockerfile if present, else the framework is auto-detected (nixpacks).')),
+            label('na-dockerfile', 'Dockerfile path'),
+            h(Input, { id: 'na-dockerfile', value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'Dockerfile', spellCheck: false }),
+            h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' }, 'Relative to the subdirectory. Blank uses ./Dockerfile if present, else detects the framework.')),
         ),
         kind === 'image' && h('div', { className: 'space-y-3' },
-          h(Input, { value: imgSearch, onChange: (e) => setImgSearch(e.target.value), placeholder: 'Search images — nginx, grafana, gitea…' }),
+          h(InputGroup, { 'aria-label': 'Search images', prefix: h(MagnifyingGlass, { size: 16, 'aria-hidden': true }), value: imgSearch, onChange: (e) => setImgSearch(e.target.value), placeholder: 'Search images' }),
           // Custom + popular catalog cards (brand logos via Simple Icons CDN)
-          h('div', { className: 'grid grid-cols-3 gap-2 max-h-[300px] overflow-y-auto pr-0.5' },
-            h(Frame, { render: h('button', { type: 'button' }), interactive: !imgCustom, onClick: () => { setImgCustom(true); setImage(''); },
-              className: 'text-left px-3 py-2.5 transition-colors' + (imgCustom ? ' border-brand-500 bg-brand-500/10' : '') },
+          h('div', { className: 'grid grid-cols-2 gap-2 max-h-[300px] overflow-y-auto pr-0.5' },
+            h('button', { type: 'button', 'aria-pressed': imgCustom, onClick: () => { setImgCustom(true); setImage(''); },
+              className: 'na-source text-left px-3 py-2.5 border' },
               h('div', { className: 'flex items-center gap-2' }, h('span', { className: 'text-zinc-400' }, Ico.box?.()), h('span', { className: 'text-[13px] font-medium text-zinc-200' }, 'Custom')),
               h('div', { className: 'text-[11px] text-zinc-500 mt-0.5' }, 'Any registry image')),
-            filteredImages.map((im) => h(Frame, { key: im.key, render: h('button', { type: 'button' }), interactive: !(!imgCustom && image === im.image), onClick: () => pickImage(im),
-              className: 'text-left px-3 py-2.5 transition-colors' + ((!imgCustom && image === im.image) ? ' border-brand-500 bg-brand-500/10' : '') },
+            filteredImages.map((im) => h('button', { key: im.key, type: 'button', 'aria-pressed': !imgCustom && image === im.image, onClick: () => pickImage(im),
+              className: 'na-source text-left px-3 py-2.5 border' },
               h('div', { className: 'flex items-center gap-2 min-w-0' }, Logo(im.iconSlug, im.hex, 18), h('span', { className: 'text-[13px] font-medium text-zinc-200 truncate' }, im.name)),
               h('div', { className: 'text-[11px] text-zinc-500 mt-0.5 font-mono truncate' }, im.image.split(':')[1] || im.blurb))),
-            filteredImages.length === 0 && !imgCustom && h('div', { className: 'col-span-3 text-[12px] text-zinc-600 px-1 py-2' }, 'No match — use Custom to paste any image.'),
+            filteredImages.length === 0 && !imgCustom && h('div', { className: 'col-span-2 text-[12px] text-zinc-500 px-1 py-2' }, 'No match. Pick Custom to paste any image.'),
           ),
           // the image field: editable when Custom, or shows/tunes the picked tag
           (imgCustom || image) && h('div', null,
-            h(Input, { value: image, onChange: (e) => { setImage(e.target.value); setImgCustom(true); }, placeholder: 'docker.io/library/nginx:1.27.3', autoFocus: imgCustom }),
-            h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, imgCustom ? 'Must be pinned (:x.y.z or @sha256:…) — floating tags are rejected.' : 'Picked — edit the tag for a different version.')),
+            label('na-image', 'Image'),
+            h(Input, { id: 'na-image', value: image, onChange: (e) => { setImage(e.target.value); setImgCustom(true); }, placeholder: 'docker.io/library/nginx:1.27.3', autoFocus: imgCustom, spellCheck: false }),
+            h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' }, imgCustom ? 'Pin a version (:1.2.3 or @sha256:…). Floating tags are rejected.' : 'Edit the tag to pick another version.')),
         ),
         kind === 'source' && h('div', { className: 'space-y-2' },
-          h(Input, { value: ctxKey, onChange: (e) => setCtxKey(e.target.value), placeholder: 'build-contexts/<key>.tar.gz', autoFocus: true }),
-          h(Input, { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'Dockerfile (optional path within context)' }),
-          h('div', { className: 'text-[11px] text-zinc-600' }, 'Upload a build context tarball first; paste its build-contexts/… key.')),
+          label('na-ctx', 'Context key'),
+          h(Input, { id: 'na-ctx', value: ctxKey, onChange: (e) => setCtxKey(e.target.value), placeholder: 'build-contexts/<key>.tar.gz', autoFocus: true, spellCheck: false }),
+          h('div', { className: 'text-[12px] text-zinc-500' }, 'Upload a build context tarball first, then paste its key.'),
+          h('div', { className: 'pt-1' }, label('na-ctx-dockerfile', 'Dockerfile path (optional)'),
+            h(Input, { id: 'na-ctx-dockerfile', value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'Dockerfile', spellCheck: false }))),
       ),
 
       // ── STEP 2 — configure ──
       step === 2 && h('div', { className: 'space-y-4' },
         // auto-derived URL, editable
-        h(Frame, { className: 'px-3 py-2.5 flex items-center gap-2' },
-          h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-600' }, 'URL'),
+        h(Frame, { className: 'px-3 py-2.5 flex items-center gap-3' },
+          h('span', { className: 'text-[12px] text-zinc-500' }, 'URL'),
           editSlug
-            ? h(Input, { value: slug, onChange: (e) => { setSlug(e.target.value); setSlugEdited(true); }, placeholder: 'my-app', pattern: '[a-z0-9][a-z0-9-]*', autoFocus: true, className: 'flex-1' })
+            ? h(Input, { 'aria-label': 'App URL name', value: slug, onChange: (e) => { setSlug(e.target.value); setSlugEdited(true); }, placeholder: 'my-app', pattern: '[a-z0-9][a-z0-9-]*', autoFocus: true, className: 'flex-1' })
             : h('span', { className: 'font-mono text-[13px] flex-1 truncate' }, h('span', { className: 'text-brand-300' }, effectiveSlug), h('span', { className: 'text-zinc-600' }, '.apps.…')),
-          h('button', { type: 'button', onClick: () => { if (!editSlug && !slugEdited) setSlug(effectiveSlug); setEditSlug(!editSlug); }, className: 'text-[12px] text-zinc-500 hover:text-zinc-300' }, editSlug ? 'done' : 'edit')),
+          h(Button, { type: 'button', variant: 'ghost', size: 'sm', onClick: () => { if (!editSlug && !slugEdited) setSlug(effectiveSlug); setEditSlug(!editSlug); } }, editSlug ? 'Done' : 'Edit')),
 
         // Resources — VISIBLE so you actually choose specs before deploying.
         h('div', { className: 'grid grid-cols-4 gap-3' },
-          h('div', null, h('div', { className: 'label' }, 'port'),
-            h(NumberField, { min: 1, max: 65535, value: port, onChange: (e) => { setPort(e.target.value); setPortDirty(true); } })),
-          h('div', null, h('div', { className: 'label' }, 'cpu'),
-            h(NumberField, { min: 1, max: 16, value: cpu, onChange: (e) => setCpu(e.target.value) })),
-          h('div', null, h('div', { className: 'label' }, 'ram (MiB)'),
-            h(NumberField, { min: 128, max: 32768, step: 128, value: ram, onChange: (e) => setRam(e.target.value) })),
-          h('div', null, h('div', { className: 'label' }, 'disk (GiB)'),
-            h(NumberField, { min: 1, max: 100, value: disk, onChange: (e) => setDisk(e.target.value) }))),
-        h('div', { className: 'text-[11px] text-zinc-600 -mt-1.5' }, 'port = where your app listens ($PORT is injected) · cpu / ram / disk = the VM size'),
+          h('div', null, label('na-port', 'Port'),
+            h(NumberField, { id: 'na-port', min: 1, max: 65535, value: port, onChange: (e) => { setPort(e.target.value); setPortDirty(true); } })),
+          h('div', null, label('na-cpu', 'CPU'),
+            h(NumberField, { id: 'na-cpu', min: 1, max: 16, value: cpu, onChange: (e) => setCpu(e.target.value) })),
+          h('div', null, label('na-ram', 'RAM (MiB)'),
+            h(NumberField, { id: 'na-ram', min: 128, max: 32768, step: 128, value: ram, onChange: (e) => setRam(e.target.value) })),
+          h('div', null, label('na-disk', 'Disk (GiB)'),
+            h(NumberField, { id: 'na-disk', min: 1, max: 100, value: disk, onChange: (e) => setDisk(e.target.value) }))),
+        h('div', { className: 'text-[12px] text-zinc-500 -mt-1.5' }, 'The app listens on this port. It is also set as $PORT.'),
 
-        h('div', null, h('div', { className: 'label' }, 'region'),
-          h(NativeSelect, { value: region, onChange: (e) => setRegion(e.target.value) },
+        h('div', null, label('na-region', 'Region'),
+          h(PlatinumSelect, { id: 'na-region', value: region, onChange: (e) => setRegion(e.target.value), className: 'input w-full' },
             h('option', { value: '' }, 'Any region'),
             regions.map((r) => h('option', { key: r.region, value: r.region }, r.label || r.region)))),
 
-        h('div', null, h('div', { className: 'label' }, 'name (optional)'),
-          h(Input, { value: name, onChange: (e) => setName(e.target.value), placeholder: effectiveSlug })),
+        h('div', null, label('na-name', 'Name (optional)'),
+          h(Input, { id: 'na-name', value: name, onChange: (e) => setName(e.target.value), placeholder: effectiveSlug })),
 
         h(Frame, { className: 'px-3 py-3' },
-          h('div', { className: 'label mb-2' }, 'environment variables'),
+          h('div', { className: 'label mb-2' }, 'Environment variables'),
           h(EnvEditor, { ui, rows: runtimeRows, onChange: setRuntimeRows, kind: 'runtime' })),
 
-        disclose(advConfig, setAdvConfig, 'Advanced — health check, build args'),
+        disclose(advConfig, setAdvConfig, 'Health check and build variables'),
         advConfig && h('div', { className: 'space-y-3' },
-          h('div', null, h('div', { className: 'label' }, 'health path (a URL that responds once the app is up)'),
-            h(Input, { value: healthPath, onChange: (e) => setHealthPath(e.target.value), placeholder: '/' })),
+          h('div', null, label('na-health', 'Health path'),
+            h(Input, { id: 'na-health', value: healthPath, onChange: (e) => setHealthPath(e.target.value), placeholder: '/', spellCheck: false }),
+            h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' }, 'Must answer once the app is up. The release goes live after it does.')),
           h(Frame, { className: 'px-3 py-3' },
-            h('div', { className: 'label mb-2' }, 'build variables'),
+            h('div', { className: 'label mb-2' }, 'Build variables'),
             h(EnvEditor, { ui, rows: buildRows, onChange: setBuildRows, kind: 'build' }))),
       ),
 
@@ -630,39 +681,49 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
     if (view === 'build' && !buildLog && deployments.length) showBuildLog(deployments[0]);
   }, [view, deployments.length]);   // eslint-disable-line
 
+  // The actions this state allows: a running app restarts or stops, a stopped one starts, anything redeploys.
+  const st = app?.state;
+  const live = st === 'running' || st === 'degraded';
+  const act = (key, label, Icon, onClick, opts = {}) => h(Button, {
+    key, variant: opts.variant || 'secondary', disabled: !!busy || opts.disabled, onClick,
+  }, h(Icon, { size: 16, weight: 'regular', 'aria-hidden': true }), h(BusyLabel, { busy: busy === key, idle: label, working: opts.working || label + '…' }));
+  const actions = !app ? [] : [
+    live && act('restart', 'Restart', ArrowClockwise, restart, { working: 'Restarting…' }),
+    live && act('stop', 'Stop', Stop, stop, { working: 'Stopping…' }),
+    st === 'stopped' && act('start', 'Start', Play, start, { working: 'Starting…' }),
+    act('deploy', app.currentDeploymentId ? 'Redeploy' : 'Deploy', RocketLaunch, deploy,
+      { working: 'Queuing…', disabled: st === 'deploying', variant: app.currentDeploymentId ? 'secondary' : 'accent' }),
+  ].filter(Boolean);
+  const host = app?.url ? app.url.replace(/^https?:\/\//, '').replace(/\/$/, '') : '';
+  const sections = [
+    { key: 'releases', label: 'Releases' }, { key: 'env', label: 'Environment' }, { key: 'logs', label: 'Logs' },
+    ...(wh ? [{ key: 'hook', label: 'Deploy hook' }] : []),
+  ];
+
   return h(Drawer, {
-    title: app ? `App · ${app.slug}` : 'App',
-    subtitle: app?.url ? app.url.replace(/^https?:\/\//, '').replace(/\/$/, '') : '',
-    onClose, width: '720px',
-    footer: h(Button, { type: 'button', onClick: onClose, variant: 'secondary' }, 'close'),
+    title: app ? app.slug : 'App',
+    subtitle: app?.name || '',
+    onClose, width: '760px',
   },
     !app
       ? h('div', { className: 'text-zinc-500 text-[13px] py-6 text-center' }, err || 'loading…')
       : h(React.Fragment, null,
-          // action bar
-          h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
+          // State, the URL (it leaves the dashboard), then what this state allows.
+          h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-2 mb-4' },
             h(ToneBadge, { cls: stateTone(app.state) }, app.state),
-            app.url && h('a', { href: app.url, target: '_blank', rel: 'noopener noreferrer', className: 'text-brand-400 hover:underline text-[13px] font-mono' },
-              app.url.replace(/^https?:\/\//, '').replace(/\/$/, '')),
+            host && h('a', { href: app.url, target: '_blank', rel: 'noopener noreferrer',
+              className: 'inline-flex items-center gap-1 text-[13px] font-mono text-zinc-300 hover:text-zinc-100 hover:underline underline-offset-4 min-w-0' },
+              h('span', { className: 'truncate' }, host), h(ArrowSquareOut, { size: 14, 'aria-hidden': true, className: 'shrink-0' }),
+              h('span', { className: 'sr-only' }, '(opens in a new tab)')),
             h('div', { className: 'flex-1' }),
-            h(Button, { variant: 'secondary', disabled: !!busy, onClick: deploy }, h(BusyLabel, { busy: busy === 'deploy', idle: 'redeploy', working: 'queuing…' })),
-            h(Button, { variant: 'secondary', disabled: !!busy, onClick: stop }, 'stop'),
-            h(Button, { variant: 'secondary', disabled: !!busy, onClick: start }, 'start'),
-            h(Button, { variant: 'secondary', disabled: !!busy, onClick: restart }, 'restart'),
+            h('div', { className: 'flex flex-wrap items-center gap-2' }, actions),
           ),
           h(InlineError, { msg: err, busy: !!busy, alert: true, className: 'mb-3' }),
 
-          // sub-nav (git apps get a "deploy hook" tab for push-to-deploy)
-          h(Frame, { className: 'inline-flex overflow-hidden mb-3' },
-            ['releases', 'environment', 'logs', ...(wh ? ['deploy hook'] : [])].map((v) => {
-              const key = v === 'environment' ? 'env' : v === 'deploy hook' ? 'hook' : v;
-              return h('button', {
-                key: v, type: 'button',
-                onClick: () => setView(key),
-                className: 'px-3 py-1 text-[12px] leading-5 ' + (view === key ? 'bg-white text-black' : 'text-zinc-400 hover:text-zinc-200'),
-              }, v);
-            }),
-          ),
+          // One control for the sections; the build log belongs to Releases.
+          h('div', { className: 'mb-4' },
+            h(ui.Segmented, { ariaLabel: 'App sections', tall: true, options: sections,
+              value: view === 'build' ? 'releases' : view, onChange: setView })),
 
           view === 'releases' && h(Frame, { className: 'overflow-x-auto' },
             h('table', { className: 'w-full data-table' },
@@ -670,7 +731,7 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
                 h('tr', null, h('th', null, '#'), h('th', null, 'status'), h('th', null, 'source'), h('th', null, 'created'), h('th', { className: 'text-right' }, 'actions'))),
               h('tbody', { className: 'divide-y divide-zinc-900' },
                 deployments.length === 0
-                  ? h('tr', null, h('td', { colSpan: 5, className: 'py-6 text-center text-zinc-500' }, 'no releases yet'))
+                  ? h('tr', null, h('td', { colSpan: 5, className: 'py-6 text-center text-zinc-500' }, 'No releases yet. Deploy to create the first one.'))
                   : deployments.map((d) => h('tr', { key: d.id },
                       h('td', { className: 'text-zinc-200 tabular-nums' }, '#' + d.seq),
                       h('td', null, h(ToneBadge, { cls: dplTone(d.status) }, d.status)),
@@ -678,11 +739,11 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
                         sourceLabel(d.source)),
                       h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(d.createdAt || d.created_at)),
                       h('td', { className: 'text-right whitespace-nowrap' },
-                        h(Button, { variant: 'secondary', className: 'mr-1', disabled: !!busy, onClick: () => showBuildLog(d) },
-                          busy === 'build:' + d.id ? '…' : 'build log'),
+                        h(Button, { variant: 'ghost', size: 'sm', className: 'mr-1', disabled: !!busy, onClick: () => showBuildLog(d) },
+                          busy === 'build:' + d.id ? 'Opening…' : 'Build log'),
                         d.templateId && d.status === 'superseded' && h(Button, {
-                          variant: 'secondary', disabled: !!busy, onClick: () => rollback(d.seq),
-                        }, 'roll back'),
+                          variant: 'secondary', size: 'sm', disabled: !!busy, onClick: () => rollback(d.seq),
+                        }, 'Roll back'),
                         d.errorMessage && h('span', { className: 'text-[11px] text-red-400 ml-1', title: d.errorMessage }, 'error'),
                       ),
                     )),
@@ -693,11 +754,10 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
           // build log for a selected release
           view === 'build' && h('div', null,
             h('div', { className: 'flex items-center gap-2 mb-2' },
-              h('span', { className: 'text-[13px] text-zinc-300' }, buildLog ? `build log · release #${buildLog.seq}` : 'build log'),
-              h('div', { className: 'flex-1' }),
-              h(Button, { variant: 'secondary', onClick: () => setView('releases') }, '← releases')),
-            h(Frame, { render: h('pre'), className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[50vh] overflow-y-auto bg-black px-3 py-2' },
-              (buildLog && buildLog.text) || 'select a release'),
+              h(Button, { variant: 'ghost', size: 'sm', onClick: () => setView('releases') }, h(ArrowLeft, { size: 14, 'aria-hidden': true }), 'Releases'),
+              h('span', { className: 'text-[13px] text-zinc-300' }, buildLog ? `Build log, release #${buildLog.seq}` : 'Build log')),
+            h(Frame, { render: h('pre'), className: 'app-console text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words overflow-y-auto bg-black px-3 py-2' },
+              (buildLog && buildLog.text) || 'Loading the build output…'),
           ),
 
           // deploy hook — GitHub push-to-deploy setup (git apps only)
@@ -708,28 +768,31 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
               h('div', null, h('div', { className: 'label mb-1' }, 'Payload URL'),
                 h('div', { className: 'flex items-center gap-2' },
                   h('code', { className: 'text-[12px] text-brand-300 font-mono break-all flex-1' }, whUrl),
-                  h(Button, { variant: 'secondary', onClick: () => { navigator.clipboard?.writeText(whUrl); toast.info('copied'); } }, 'copy'))),
+                  h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Copy payload URL', 'aria-label': 'Copy payload URL', onClick: () => { navigator.clipboard?.writeText(whUrl); toast.info('Copied'); } }, h(CopySimple, { size: 14, 'aria-hidden': true })))),
               h('div', null, h('div', { className: 'label mb-1' }, 'Secret'),
                 h('div', { className: 'flex items-center gap-2' },
                   h('code', { className: 'text-[12px] text-zinc-300 font-mono break-all flex-1' }, wh.secret),
-                  h(Button, { variant: 'secondary', onClick: () => { navigator.clipboard?.writeText(wh.secret); toast.info('copied'); } }, 'copy'))),
-              h('div', { className: 'text-[11px] text-zinc-600' }, 'Content type: application/json · Events: just the push event. Pushes to the app’s tracked branch trigger a blue-green redeploy — the URL never drops.'),
+                  h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Copy secret', 'aria-label': 'Copy secret', onClick: () => { navigator.clipboard?.writeText(wh.secret); toast.info('Copied'); } }, h(CopySimple, { size: 14, 'aria-hidden': true })))),
+              h('div', { className: 'text-[11px] text-zinc-600' }, 'Content type application/json, the push event only. A push to the tracked branch redeploys blue-green, so the URL never drops.'),
             ),
           ),
 
           view === 'env' && h(EditEnvSection, { api, ui, app, onSaved: () => { reload(); onChanged?.(); } }),
 
           view === 'logs' && h('div', null,
-            h('div', { className: 'flex items-center gap-2 mb-2' },
-              h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-600' }, 'runtime console'),
-              logsFollow && h('span', { className: 'flex items-center gap-1 text-[11px] text-brand-400' },
-                h('span', { className: 'w-1.5 h-1.5 rounded-full bg-brand-500 animate-pulse' }), 'live'),
-              h('span', { className: 'text-[11px] text-zinc-600' }, `${logs ? logs.split('\n').length : 0} lines`),
+            h('div', { className: 'flex items-center gap-3 mb-2' },
+              // Follow state, as the console does it: a square that pulses while new lines stream in.
+              h('span', { className: 'flex items-center gap-2 text-[12px] ' + (logsFollow ? 'text-zinc-200' : 'text-zinc-500'), role: 'status' },
+                h('span', { className: 'w-1.5 h-1.5 ' + (logsFollow ? 'bg-emerald-500 animate-pulse' : 'bg-zinc-500'), 'aria-hidden': true }),
+                logsFollow ? 'Following' : 'Paused'),
+              h('span', { className: 'text-[12px] text-zinc-500 tabular-nums' }, `${logs ? logs.split('\n').length : 0} lines`),
               h('div', { className: 'flex-1' }),
-              h(Button, { variant: 'secondary', onClick: () => setLogsFollow((f) => !f) }, logsFollow ? 'pause' : 'follow'),
-              h(Button, { variant: 'secondary', onClick: refreshLogs }, 'refresh')),
-            h(Frame, { ref: logsRef, render: h('pre'), className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words h-[46vh] overflow-y-auto bg-black px-3 py-2' },
-              logs || 'waiting for output…'),
+              h(Button, { variant: 'secondary', size: 'sm', onClick: () => setLogsFollow((f) => !f) },
+                logsFollow ? h(Pause, { size: 14, 'aria-hidden': true }) : h(Play, { size: 14, 'aria-hidden': true }), logsFollow ? 'Pause' : 'Follow'),
+              h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Refresh', 'aria-label': 'Refresh', onClick: refreshLogs },
+                h(ArrowClockwise, { size: 14, 'aria-hidden': true }))),
+            h(Frame, { ref: logsRef, render: h('pre'), className: 'app-console text-[12px] leading-[20px] text-zinc-300 font-mono whitespace-pre-wrap break-words overflow-y-auto bg-black px-3 py-2' },
+              logs || (st === 'stopped' || st === 'failed' ? 'The app is not running, so there is no output. Start it or redeploy to see logs.' : 'Waiting for output…')),
           ),
         ),
   );
@@ -767,7 +830,7 @@ function EditEnvSection({ api, ui, app, onSaved }) {
       h(EnvEditor, { ui, rows: runtimeRows, onChange: setRuntimeRows, kind: 'runtime' }),
       hasSealedUntouched(runtimeRows) && h('div', { className: 'text-[11px] text-zinc-600 mt-2' }, 'existing secrets are kept unless you enter a new value.')),
     h('div', { className: 'flex items-center gap-3' },
-      h(Button, { type: 'button', variant: 'primary', disabled: busy, onClick: save }, h(BusyLabel, { busy, idle: 'save + redeploy', working: 'saving…' })),
+      h(Button, { type: 'button', variant: 'accent', disabled: busy, onClick: save }, h(BusyLabel, { busy, idle: 'Save and redeploy', working: 'Saving…' })),
       msg && h('span', { className: 'text-[12px] text-brand-400' }, msg),
     ),
     h(InlineError, { msg: err, busy, alert: true, className: '' }),

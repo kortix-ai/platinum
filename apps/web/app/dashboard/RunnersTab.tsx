@@ -27,7 +27,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Alert as UiAlert } from '@/components/ui/feedback';
-import { NativeSelect } from '@/components/ui/field';
+import { ToneBadge } from '@/components/tone-badge';
+import { PlatinumSelect } from '@/components/platinum-select';
+import { Switch } from '@/components/base/switch';
+import { TimeRangePicker } from '@/components/time-range-picker';
+import { AddIcon } from '@/components/add-icon';
 
 const h = React.createElement as any;
 
@@ -37,7 +41,7 @@ const h = React.createElement as any;
 const CSS = `
 .rn-tabs { display: flex; border-bottom: 1px solid var(--color-zinc-800); overflow-x: auto; scrollbar-width: none; margin-bottom: 20px; }
 .rn-tabs::-webkit-scrollbar { display: none; }
-.rn-tab { height: 36px; padding: 0 12px; white-space: nowrap; font-size: 10.5px; letter-spacing: .16em; text-transform: uppercase; color: var(--color-zinc-500); }
+.rn-tab { height: 36px; padding: 0 12px; white-space: nowrap; font-size: 13px; color: var(--color-zinc-500); }
 .rn-tab:hover { color: var(--color-zinc-300); }
 .rn-tab.on { color: var(--color-zinc-100); box-shadow: inset 0 -1px 0 currentColor; }
 .rn-page { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
@@ -45,7 +49,7 @@ const CSS = `
 @media (max-width: 1280px) { .rn-hide-md { display: none; } }
 .rn-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .rn-row .rn-push { margin-left: auto; }
-.rn-h2 { font: 500 12px/1.4 var(--font-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--color-zinc-400); margin: 0; }
+.rn-h2 { font: 500 14px/1.4 var(--font-sans); color: var(--color-zinc-200); margin: 0; }
 .rn-hint { color: var(--color-zinc-500); font-size: 12px; }
 .rn-g { display: inline-block; width: 14px; text-align: center; font-weight: 600; }
 .rn-g.running { animation: rn-pulse 1.6s ease-in-out infinite; }
@@ -57,7 +61,7 @@ const CSS = `
 .rn-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
 .rn-stat { padding: 14px 16px; border-left: 1px solid var(--color-zinc-900); min-width: 0; }
 .rn-stat:first-child { border-left: 0; }
-.rn-stat .k { font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: var(--color-zinc-500); }
+.rn-stat .k { font-size: 12px; color: var(--color-zinc-500); }
 .rn-stat .v { font: 500 22px/1.3 var(--font-mono); font-variant-numeric: tabular-nums; margin-top: 4px; color: var(--color-zinc-100); }
 .rn-stat .d { font-size: 11px; color: var(--color-zinc-500); margin-left: 8px; font-weight: 400; }
 .rn-chart { padding: 12px 12px 6px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
@@ -67,11 +71,6 @@ const CSS = `
 .rn-plot .grid { stroke: var(--color-zinc-900); }
 .rn-legend { display: flex; gap: 14px; font-size: 11px; color: var(--color-zinc-500); flex-wrap: wrap; }
 .rn-legend i { display: inline-block; width: 8px; height: 8px; margin-right: 6px; }
-.rn-switch { width: 30px; height: 16px; border: 1px solid var(--color-zinc-700); position: relative; display: inline-block; vertical-align: middle; }
-.rn-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; background: var(--color-zinc-600); }
-.rn-switch[aria-checked="true"] { border-color: var(--color-zinc-100); }
-.rn-switch[aria-checked="true"]::after { left: 16px; background: var(--color-zinc-100); }
-.rn-switch:disabled { opacity: .4; cursor: not-allowed; }
 .rn-kv { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 6px 12px; font-size: 12.5px; margin: 0; }
 .rn-kv dt { color: var(--color-zinc-500); } .rn-kv dd { margin: 0; overflow-wrap: anywhere; color: var(--color-zinc-200); }
 .rn-bar { display: flex; height: 8px; min-width: 0; }
@@ -126,19 +125,25 @@ const G = {
   creating: ['○', 'Starting', 'b-stop'], booting: ['○', 'Booting', 'b-stop'], idle: ['○', 'Idle, waiting for a job', 'b-mut'],
   busy: ['●', 'Running a job', 'b-arch'], reaping: ['–', 'Stopping', 'b-mut'], done: ['✓', 'Done', 'b-run'], failed: ['✕', 'Failed', 'b-err'],
 };
+/** The glyph alone, for a control whose own text already names the state (the status filters). */
+const Mark = (s) => { const [g, , tone] = G[s] || ['·', '', 'b-mut']; return h('span', { className: `rn-g ${tone}`, 'aria-hidden': 'true' }, g); };
 const Glyph = (s) => {
   const [g, title, tone] = G[s] || ['·', s, 'b-mut'];
   return h('span', { className: `rn-g ${tone} ${s === 'running' || s === 'busy' ? 'running' : ''}`, title, 'aria-label': title }, g);
 };
 const Tag = (s) => h('span', { className: 'rn-tag' }, s);
+/** A run's or job's state as a word on the shared badge, the way the rest of the dashboard shows state. */
+const StateBadge = (s) => { const [, title, tone] = G[s] || ['·', s, 'b-mut']; return h(ToneBadge, { cls: tone }, title); };
+/** The quiet second line of a row: facts joined by thin separators, each kept whole. */
+const Meta = (...parts) => h('div', { className: 'rh-meta' }, ...parts.filter(Boolean).flatMap((p, i) => (i ? [h('span', { key: 's' + i, className: 'sep', 'aria-hidden': 'true' }, '/'), p] : [p])));
 const td = (cls, ...kids) => h('td', { className: cls }, ...kids);
 const th = (cls, label) => h('th', { className: cls, scope: 'col' }, label);
 
-function Table({ heads, children }) {
-  return h(Frame, { className: 'overflow-x-auto' },
-    h('table', { className: 'w-full data-table' },
-      h('thead', { className: 'bg-zinc-950 text-zinc-500' }, h('tr', null, ...heads.map(([label, cls], i) => h('th', { key: i, className: cls || '', scope: 'col' }, label)))),
-      h('tbody', { className: 'divide-y divide-zinc-900' }, children)));
+function Table({ heads, children, flush }) {
+  const table = h('table', { className: 'w-full data-table' },
+    h('thead', { className: 'text-zinc-500' }, h('tr', null, ...heads.map(([label, cls], i) => h('th', { key: i, className: cls || '', scope: 'col' }, label)))),
+    h('tbody', { className: 'divide-y divide-zinc-900' }, children));
+  return flush ? h('div', { className: 'overflow-x-auto' }, table) : h(Frame, { className: 'overflow-x-auto' }, table);
 }
 
 /** GET with cancellation, and the deployment's "not set up" answer as a value. */
@@ -158,23 +163,18 @@ function useGet(api, path, deps = []) {
 
 const unconfigured = (e) => e?.status === 503 && e?.body?.code === 'runners_unconfigured';
 
-// ── sections: the sidebar drills into Runners ──────────────────────────────
+// ── sections: Runners' pages, nested under its row in the sidebar ──────────
 //
-// Inside Runners the dashboard's sidebar swaps to this rail (RunnersNav)
-// behind a back arrow; the page body follows the selected section. Both read
-// one module store, so the sidebar and the page never disagree. Icons are the
-// dashboard's own Ico set (page.tsx), passed in.
-//
-// The rail is blocks of slots split by hairlines, then a Migrate button and
-// the pinned Settings, then a line saying how many jobs run now. A slot is a
-// link to one page, or a group of pages shown as tabs over each of them (the
-// rail links to the group's first visible tab). A tab with nothing behind it
-// yet is hidden, and a group with no visible tab is hidden with it.
+// The sidebar lists these under Runners (RunnersSubnav); the page body follows
+// the selected section. Both read one module store, so they never disagree.
+// A slot is a link to one page, or a group of pages shown as tabs over each of
+// them (the sidebar links to the group's first visible tab). A tab with nothing
+// behind it yet is hidden, and a group with no visible tab is hidden with it.
 
 const RAIL = [
   [['link', 'runs', 'Run history', 'history'], ['link', 'logs', 'Logs', 'logs']],
   [['tabs', 'analytics', 'Analytics', 'chart'], ['link', 'rightsize', 'Rightsize', 'ruler']],
-  [['tabs', 'runners', 'Runners', 'server'], ['tabs', 'cache', 'Cache', 'database']],
+  [['tabs', 'runners', 'Machines', 'server'], ['tabs', 'cache', 'Cache', 'database']],
 ];
 const TABS = {
   analytics: [['performance', 'Performance'], ['usage', 'Usage'], ['tests', 'Tests']],
@@ -182,7 +182,7 @@ const TABS = {
   cache: [['cache', 'Cache'], ['sticky', 'Sticky disks']],
   settings: [['repositories', 'Repositories'], ['billing', 'Billing']],
 };
-const GROUP_NAME = { analytics: 'Analytics', runners: 'Runners', cache: 'Cache', settings: 'Settings' };
+const GROUP_NAME = { analytics: 'Analytics', runners: 'Machines', cache: 'Cache', settings: 'Settings' };
 /** Pages with no rail entry of their own, and the rail item they light. */
 const PARENT = { resources: 'rightsize', start: null, migrate: null };
 const SECTION_KEYS = [
@@ -288,29 +288,7 @@ function useSetup(api, { poll = 0 } = {}) {
   return s;
 }
 
-const NAV_CSS = `
-@keyframes rn-slide-in { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
-.rn-nav { animation: rn-slide-in .22s cubic-bezier(.2,.7,.2,1); display: flex; flex-direction: column; min-height: 100%; }
-@media (prefers-reduced-motion: reduce) { .rn-nav { animation: none; } }
-.rn-nav-back { width: 100%; display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 16px; color: var(--color-zinc-100); font-size: 14px; font-weight: 500; }
-.rn-nav-back .arr { color: var(--color-zinc-500); transition: transform .15s, color .15s; display: inline-flex; }
-.rn-nav-back:hover .arr { color: var(--color-zinc-100); transform: translateX(-3px); }
-.rn-nav-b + .rn-nav-b { border-top: 1px solid var(--color-zinc-900); margin-top: 6px; padding-top: 6px; }
-.rn-nav-prog { margin-left: auto; font: 500 10.5px var(--font-mono); color: var(--color-zinc-500); }
-.rn-nav-pin { margin-top: auto; padding-top: 10px; }
-.rn-nav-mig { margin: 0 12px 6px; width: calc(100% - 24px); height: 32px; display: flex; align-items: center; justify-content: center; gap: 8px;
-  border: 1px solid var(--color-zinc-800); font-size: 13px; color: var(--color-zinc-300); }
-.rn-nav-mig:hover { border-color: var(--color-zinc-600); color: var(--color-zinc-100); }
-.rn-nav-mig[aria-current="page"] { border-color: var(--color-brand-500); color: var(--color-brand-400); }
-.rn-nav-live { display: flex; align-items: center; gap: 8px; padding: 10px 16px 4px; font: 500 11px var(--font-mono); color: var(--color-zinc-500); }
-.rn-nav-live i { width: 6px; height: 6px; background: var(--color-zinc-700); flex: none; }
-.rn-nav-live.on i { background: var(--color-brand-500); animation: rn-blink 1.6s ease-in-out infinite; }
-.rn-nav-live.q i { background: transparent; box-shadow: inset 0 0 0 1px #fbbf24; }
-@keyframes rn-blink { 50% { opacity: .3; } }
-@media (prefers-reduced-motion: reduce) { .rn-nav-live.on i { animation: none; } }
-`;
-
-/** "3 jobs running · 1 queued", "2 jobs queued", or "Nothing running": jobs, not machines. */
+/** The live line under the Runners pages: how many jobs run or wait now. */
 export function liveLine(running, queued) {
   if (!running && !queued) return 'Nothing running';
   const parts = [];
@@ -319,67 +297,65 @@ export function liveLine(running, queued) {
   return parts.join(' · ');
 }
 
-/** The sidebar while inside Runners: back arrow, the rail, Migrate, Settings, and what runs now. */
-export function RunnersNav({ api, Ico, onBack }) {
+/**
+ * Runners' pages, nested under the Runners row of the dashboard sidebar (shell.tsx renders it when the row is open).
+ * The same links the page body follows: one module store, so the sidebar and the page never disagree. Picking one
+ * from another tab opens Runners first (onOpen). Highlights only while Runners is the open tab (`active`).
+ */
+export function RunnersSubnav({ api, active, onOpen }) {
   const s = useSetup(api, { poll: 15_000 });
   const setup = s.setup;
   const cur = PARENT[s.section] !== undefined ? PARENT[s.section] : s.section;
   const curGroup = groupOf(cur);
-  const item = (key, label, icon, on, onClick, extra) => h('button', {
-    key, type: 'button', onClick, 'aria-current': on ? 'page' : undefined, title: label,
-    style: on ? { boxShadow: 'inset 2px 0 0 var(--color-brand-500)' } : undefined,
-    className: 'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 ' + (on ? 'bg-brand-500/10 text-brand-400' : 'text-zinc-400 hover:text-zinc-100'),
-  },
-    h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico[icon]?.()),
-    h('span', { className: 'truncate' }, label), extra);
-  const slot = ([kind, k, label, icon]) => {
-    if (kind === 'link') return item(k, label, icon, cur === k, () => goRunners(k));
+  const go = (k) => { onOpen?.(); goRunners(k); };
+  const row = (key, label, on, onClick, meta) => h('li', { key },
+    h('button', { type: 'button', className: 'dx-rail-subitem', onClick, 'aria-current': active && on ? 'page' : undefined },
+      h('span', { className: 'dx-rail-label' }, label), meta && h('span', { className: 'dx-rail-meta' }, meta)));
+  const slot = ([kind, k, label]) => {
+    if (kind === 'link') return row(k, label, cur === k, () => go(k));
     const tabs = shownTabs(k, setup);
-    if (!tabs.length) return null;
-    return item(k, label, icon, curGroup === k, () => goRunners(tabs[0][0]));
+    return tabs.length ? row(k, label, curGroup === k, () => go(tabs[0][0])) : null;
   };
   const running = setup?.running || 0, queued = setup?.queued || 0;
-  return h('div', { className: 'rn-nav' },
-    h('style', null, NAV_CSS),
-    h('button', { type: 'button', className: 'rn-nav-back', onClick: onBack, 'aria-label': 'Back to the main menu' },
-      h('span', { className: 'arr', 'aria-hidden': 'true' }, Ico.back()), 'Runners'),
-    setup && !setup.complete && h('div', { className: 'rn-nav-b' },
-      item('start', 'Get started', 'flag', s.section === 'start', () => goRunners('start'), h('span', { className: 'rn-nav-prog' }, `${setup.done}/4`))),
-    setup?.connected !== false && RAIL.map((block, i) => {
-      const slots = block.map(slot).filter(Boolean);
-      return slots.length ? h('div', { key: i, className: 'rn-nav-b' }, slots) : null;
-    }),
-    setup?.connected !== false && h('div', { className: 'rn-nav-pin' },
-      h('button', { type: 'button', className: 'rn-nav-mig', onClick: () => goRunners('migrate'), 'aria-current': s.section === 'migrate' ? 'page' : undefined },
-        h('span', { 'aria-hidden': 'true', className: 'inline-flex' }, Ico.migrate()), 'Migrate a repository'),
-      h('div', { className: 'rn-nav-b' }, item('settings', 'Settings', 'cog', curGroup === 'settings', () => goRunners('repositories'))),
-      h('div', { className: 'rn-nav-live' + (running ? ' on' : queued ? ' q' : ''), role: 'status', title: 'Jobs on Platinum runners in the last day that are running or waiting for a machine' },
-        (running || queued) ? h('i', { 'aria-hidden': 'true' }) : null, liveLine(running, queued))),
+  const connected = setup?.connected !== false;
+  return h('ul', { className: 'dx-rail-sub', 'aria-label': 'Runners' },
+    setup && !setup.complete && row('start', 'Get started', s.section === 'start', () => go('start'), `${setup.done}/4`),
+    connected && RAIL.flat().map(slot),
+    connected && row('settings', 'Settings', curGroup === 'settings', () => go('repositories')),
+    connected && row('migrate', 'Migrate a repository', s.section === 'migrate', () => go('migrate')),
+    connected && (running || queued) ? h('li', { className: 'dx-rail-subnote', role: 'status' }, liveLine(running, queued)) : null,
   );
 }
 
 // ── the tab ────────────────────────────────────────────────────────────────
 
-/** A page that is one rail link: its own title. Tab pages take their group's name, with the tabs under it. */
-const TITLES = {
-  runs: ['Run history'],
-  logs: ['Logs', 'Each finished job\'s log, read from GitHub when you open it.'],
+/** Each page's title and one line under it (only where the line says something the page does not show). */
+const PAGE = {
+  start: [''], runs: ['Run history'], migrate: ['Migrate a repository', 'Change one line per job. Paste a workflow to convert it.'],
+  logs: ['Logs'],
   rightsize: ['Rightsize', 'The machine each job should ask for, from the CPU and memory its runs used.'],
-  migrate: ['Migrate a repository', 'Change one line per job. Paste a workflow to convert it.'],
-};
-/** One line under a tab page's head, by tab. */
-const TAB_SUB = {
-  performance: null, usage: null, tests: 'Results from the JUnit, TAP and go test reports your jobs write, uploaded after each job.',
-  live: 'One fresh VM per job, deleted when the job ends.', labels: 'Every machine a job can ask for in runs-on.',
-  sticky: 'A disk per repository that its jobs find as the last successful default-branch build left it.',
-  repositories: null, billing: null,
+  resources: ['Rightsize'],
+  performance: [null], usage: [null], tests: [null],
+  live: [null, 'One fresh VM per job, deleted when the job ends.'], labels: [null, 'Every machine a job can ask for in runs-on.'],
+  cache: [null], sticky: [null, 'A disk per repository, as its last successful default-branch job left it.'],
+  repositories: [null], billing: [null],
 };
 
-/** The head of a tab page: the group's name, its visible tabs, the current one marked. */
-function TabHead({ group, page, setup }) {
-  const tabs = shownTabs(group, setup);
-  return h(React.Fragment, null,
-    h('div', { className: 'rn-head' }, h('h1', null, GROUP_NAME[group])),
+/**
+ * The head of every Runners page: the title (the group's name on a tab page) with the page's own controls on its
+ * right, one line under it, and the group's tabs. Pages render it themselves, so a range or a primary action sits
+ * on the title row instead of a toolbar of its own.
+ */
+function Head({ page, title, desc, actions }) {
+  const group = groupOf(page);
+  const tabs = group ? shownTabs(group, store.setup) : [];
+  const [t, d] = PAGE[page] || [];
+  const name = title ?? (group ? GROUP_NAME[group] : t);
+  const line = desc === undefined ? d : desc;
+  return h('header', { className: 'rn-ph' },
+    h('div', { className: 'rn-ph-row' },
+      h('div', { className: 'rn-ph-t' }, h('h1', null, name), line && h('p', null, line)),
+      actions && h('div', { className: 'rn-ph-a' }, actions)),
     tabs.length > 1 && h('nav', { className: 'rn-tabs', 'aria-label': GROUP_NAME[group], onKeyDown: (e) => {
       if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
       const i = tabs.findIndex(([k]) => k === page);
@@ -391,8 +367,7 @@ function TabHead({ group, page, setup }) {
       tabs.map(([k, label]) => h('button', {
         key: k, type: 'button', 'data-k': k, className: 'rn-tab' + (k === page ? ' on' : ''), 'aria-current': k === page ? 'page' : undefined,
         tabIndex: k === page ? 0 : -1, onClick: () => goRunners(k),
-      }, label))),
-    TAB_SUB[page] && h('p', { className: 'rn-sub' }, TAB_SUB[page]));
+      }, label))));
 }
 
 export function RunnersTab({ api, me, ui }) {
@@ -404,17 +379,13 @@ export function RunnersTab({ api, me, ui }) {
   const canManage = me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin';
   const props = { api, ui, canManage, linked, me, setup: s.setup };
   if (!page) return h('div', null, h('style', null, CSS), h(Table, { heads: [['']] }, ui.SkelRows([{ w: 200 }, { w: 80 }], 4)));
-  const group = groupOf(page);
-  const [title, sub] = TITLES[page] || [];
   const Page = {
-    start: StartPage, runs: RunHistoryPage, logs: LogsPage, rightsize: RightsizePage, resources: ResourcesPage,
+    start: StartPage, runs: RunHistoryPage, logs: LogsPage, rightsize: RightsizePage, resources: RightsizePage,
     performance: PerformancePage, usage: UsagePage, tests: TestsPage, live: LivePage, labels: LabelsPage, sticky: StickyPage,
     repositories: ReposPage, billing: BillingPage, migrate: MigratePage,
   }[page];
-  return h('div', { key: page + (s.job || ''), className: 'rn-fade' },
-    h('style', null, CSS + START_CSS + MORE_CSS + LOG_CSS + HIST_CSS),
-    group ? h(TabHead, { group, page, setup: s.setup })
-      : title && page !== 'runs' && h('div', { className: 'rn-head' }, h('h1', null, title), sub && h('p', null, sub)),
+  return h('div', { key: page + (s.job || '') },
+    h('style', null, CSS + START_CSS + MORE_CSS + LOG_CSS + HIST_CSS + PAGE_CSS),
     Page ? h(Page, { ...props, job: s.job }) : null,
   );
 }
@@ -430,9 +401,6 @@ const rackArt = (ui, maxH = 118) => {
 // ── get started: the first-day flow ────────────────────────────────────────
 
 const START_CSS = `
-.rn-fade { animation: rn-fade .18s ease-out; }
-@keyframes rn-fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
-@media (prefers-reduced-motion: reduce) { .rn-fade { animation: none; } }
 .rn-head { margin-bottom: 20px; }
 .rn-head h1 { font: 500 18px/1.3 var(--font-mono); color: var(--color-zinc-100); margin: 0; }
 .rn-head p { margin: 4px 0 0; color: var(--color-zinc-500); font-size: 13px; }
@@ -523,7 +491,7 @@ function StartPage({ api, ui, canManage, setup }) {
           h('div', { className: 'rn-hint' }, 'Turn on the repositories whose jobs should run here. Everything else keeps running where it does today.'),
           h('div', null, setup.repos.map((r) => h('div', { key: r.full_name, className: 'rn-repo-row' },
             h('span', { className: 'ic' }, Ico.repo()), r.full_name, h('span', { className: 'rn-dim' }, r.private ? 'Private' : 'Public'),
-            h('span', { className: 'rn-push' }, h('button', { type: 'button', className: 'rn-switch', role: 'switch', 'aria-checked': r.enabled, 'aria-label': `Run ${r.full_name} on Platinum`, disabled: !canManage || busy === r.full_name, onClick: () => toggle(r) }))))))),
+            h('span', { className: 'rn-push' }, h(Switch, { checked: !!r.enabled, 'aria-label': `Run ${r.full_name} on Platinum`, disabled: !canManage || busy === r.full_name, onCheckedChange: () => toggle(r) }))))))),
       Step(3, s3, h(React.Fragment, null, Ico.cpu(), 'Point a workflow at Platinum'), s3 && !setup.firstJob && labelShort(label),
         h(React.Fragment, null,
           h('div', { className: 'rn-hint' }, 'Pick a machine and set it as runs-on in a job. Billed per second.'),
@@ -533,7 +501,7 @@ function StartPage({ api, ui, canManage, setup }) {
             h('span', { className: 'm' }, `${l.memory_gb} GB RAM`), h('span', { className: 'm' }, `$${l.price_per_minute_usd.toFixed(4)}/min`)))),
           yaml,
           h('div', { className: 'rn-row' },
-            h(Button, { type: 'button', variant: 'primary', onClick: markCopied }, 'I added it'),
+            h(Button, { type: 'button', variant: 'accent', onClick: markCopied }, 'I added it'),
             h(Button, { type: 'button', variant: 'ghost', size: 'sm', onClick: () => goRunners('migrate') }, 'Convert a whole workflow')))),
       Step(4, s4, h(React.Fragment, null, Ico.activity(), 'Run your first job'), null,
         h('div', { className: 'rn-wait' }, h('span', { className: 'rn-radar', 'aria-hidden': 'true' }),
@@ -590,6 +558,11 @@ function Failed({ err }) {
 const RANGES = ['1h', '4h', '12h', '1d', '2d', '7d'];
 export const PRESETS = ['1h', '2h', '4h', '12h', '1d', '2d'];
 const PRESET_MS = { '1h': HR, '2h': 2 * HR, '4h': 4 * HR, '12h': 12 * HR, '1d': DAY, '2d': 2 * DAY };
+/** Run history's presets in the picker: the short spans, then the day ones. Custom ranges go up to 31 days. */
+const HIST_RANGES = [
+  [{ key: '1h', label: 'Last hour' }, { key: '2h', label: 'Last 2 hours' }, { key: '4h', label: 'Last 4 hours' }, { key: '12h', label: 'Last 12 hours' }],
+  [{ key: '1d', label: 'Last 24 hours' }, { key: '2d', label: 'Last 2 days' }],
+];
 const PRESET_WORDS = { '1h': 'the last hour', '2h': 'the last 2 hours', '4h': 'the last 4 hours', '12h': 'the last 12 hours', '1d': 'the last day', '2d': 'the last 2 days' };
 const STATES = ['ok', 'fail', 'cancelled', 'running', 'queued'];
 const DIM_LABEL = { repo: 'Repository', workflow: 'Workflow', branch: 'Branch', actor: 'Author', label: 'Label' };
@@ -597,20 +570,31 @@ const MAX_SPAN = 31 * DAY;
 const HIST_POLL_MS = 15_000;
 
 const HIST_CSS = `
+.rd-sum { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; padding-bottom: 14px; border-bottom: 1px solid var(--color-zinc-900); }
+.rd-big { font: 500 18px/1 var(--font-mono); color: var(--color-zinc-100); }
+.rd-sum .rn-push { margin-left: auto; }
+.rh-row td { padding-top: 10px; padding-bottom: 10px; vertical-align: middle; }
+.rh-state { width: 1%; white-space: nowrap; }
+.rh-title-line { color: var(--color-zinc-100); font-size: 13.5px; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 640px; }
+.rh-why { margin-left: 8px; font-size: 12px; color: var(--color-zinc-500); }
+.rh-why.fail { color: var(--ui-danger, #dc2626); }
+.rh-meta { display: flex; align-items: center; gap: 6px; margin-top: 2px; font-size: 12px; line-height: 18px; color: var(--color-zinc-500); min-width: 0; overflow: hidden; white-space: nowrap; }
+.rh-meta > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rh-meta .sep { color: var(--color-zinc-700); flex: none; }
+
 .rn-sub { margin: -8px 0 16px; color: var(--color-zinc-500); font-size: 13px; }
 .rh-title { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
 .rh-title h1 { font: 500 18px/1.3 var(--font-mono); color: var(--color-zinc-100); margin: 0; }
 .rh-title .rn-push { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.rh-custom { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--color-zinc-400); }
-.rh-custom input { height: 28px; background: transparent; border: 1px solid var(--color-zinc-800); color: var(--color-zinc-200); padding: 0 6px; font: 12px var(--font-mono); color-scheme: dark; }
-.pt-light .rh-custom input { color-scheme: light; }
 .rh-chip-x { margin-left: 2px; color: var(--color-zinc-500); }
 .rh-chip-x:hover { color: var(--color-zinc-100); }
 .rh-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .rh-filters select.on { border-color: var(--color-zinc-400); color: var(--color-zinc-100); }
 .rc-h { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.rc-stats { margin-left: auto; font: 12px var(--font-mono); color: var(--color-zinc-400); display: flex; gap: 8px; align-items: center; font-variant-numeric: tabular-nums; }
-.rc-stats .k { color: var(--color-zinc-500); }
+.rc-stats { margin: 0 0 0 auto; display: flex; gap: 18px; align-items: center; }
+.rc-stats > div { display: flex; align-items: baseline; gap: 6px; }
+.rc-stats dt { font-size: 12px; color: var(--color-zinc-500); }
+.rc-stats dd { margin: 0; font: 500 13px var(--font-mono); color: var(--color-zinc-100); font-variant-numeric: tabular-nums; }
 .rc-plot { position: relative; height: 220px; min-width: 0; }
 .rc-plot canvas { display: block; width: 100%; height: 100%; touch-action: pan-y; }
 .rc-brush { position: absolute; background: color-mix(in srgb, var(--color-brand-500) 14%, transparent); box-shadow: inset 1px 0 0 var(--color-brand-500), inset -1px 0 0 var(--color-brand-500); pointer-events: none; }
@@ -915,7 +899,6 @@ function RunHistoryPage({ api, ui }) {
   const [style, setStyle] = usePlotStyle();
   const [more, setMore] = useState({ rows: [], next: null });
   const [open, setOpen] = useState(null);
-  const [custom, setCustom] = useState(null);
   const [tick, setTick] = useState(0);
   const live = s.from == null;
   useEffect(() => { const t = setTimeout(() => set({ q: qLive.trim() }), 250); return () => clearTimeout(t); }, [qLive]);
@@ -955,61 +938,45 @@ function RunHistoryPage({ api, ui }) {
   const aria = summary ? `${num(summary.total)} ${noun} in ${words}${queuedN ? `, plus ${num(queuedN)} queued (not plotted)` : ''}.${median != null ? ` Median ${dur(median)}.` : ''} ${num(counts.fail || 0)} failed.` : 'Loading chart';
   const toggleStatus = (st) => set({ status: s.status.includes(st) ? s.status.filter((x) => x !== st) : [...s.status, st] });
   const opt = (k) => (facets.data?.[k] || []).map((f) => f.value);
-  const select = (d) => h(NativeSelect, {
-    key: d, className: s[d] ? 'on' : undefined, value: s[d], 'aria-label': DIM_LABEL[d], style: { width: 'auto', minWidth: 0, maxWidth: 220 },
+  const select = (d) => h(PlatinumSelect, {
+    key: d, className: 'input rn-sel' + (s[d] ? ' on' : ''), value: s[d], 'aria-label': DIM_LABEL[d],
     onChange: (e) => set({ [d]: e.target.value }),
-  }, h('option', { value: '' }, DIM_LABEL[d]), ...[...new Set([...(s[d] ? [s[d]] : []), ...opt(d)])].map((o) => h('option', { key: o, value: o }, o)));
-  const applyCustom = () => {
-    const a = Date.parse(custom.from), b = Date.parse(custom.to);
-    if (!Number.isFinite(a) || !Number.isFinite(b) || b - a < MIN) return ui.toast?.error?.('The range has to end after it starts');
-    set({ from: a, to: Math.min(b, Date.now()), ...(b - a > MAX_SPAN ? { from: b - MAX_SPAN } : {}) });
-    setCustom(null);
-  };
+  }, h('option', { value: '' }, `Any ${DIM_LABEL[d].toLowerCase()}`), ...[...new Set([...(s[d] ? [s[d]] : []), ...opt(d)])].map((o) => h('option', { key: o, value: o }, o)));
 
   return h('div', { className: 'rn-page' },
-    h('header', { className: 'rh-title' },
-      h('h1', null, 'Run history'),
-      gated && h(ui.Segmented, { ariaLabel: 'View', value: view, onChange: (v) => set({ view: v }), options: [{ key: 'workflows', label: 'Workflows' }, { key: 'jobs', label: 'Jobs' }] }),
-      h('div', { className: 'rn-push' },
-        h(ui.Segmented, { ariaLabel: 'Time range', value: live ? s.range : '', onChange: (r) => { setCustom(null); set({ range: r, from: null, to: null }); }, options: PRESETS.map((r) => ({ key: r, label: r })) }),
-        live
-          ? h('button', { type: 'button', className: 'rn-chip' + (custom ? ' on' : ''), 'aria-expanded': !!custom,
-              onClick: () => setCustom(custom ? null : { from: localInput(Date.now() - PRESET_MS[s.range]), to: localInput(Date.now()) }) }, 'Custom')
-          : h('span', { className: 'rn-chip on tabular-nums' }, `${stamp(s.from)} – ${stamp(s.to)}`,
-              h('button', { type: 'button', className: 'rh-chip-x', 'aria-label': 'Clear the custom range', title: 'Back to the last day',
-                onClick: () => set({ from: null, to: null, range: '1d' }) }, '✕')))),
-    custom && h('div', { className: 'rh-custom', role: 'group', 'aria-label': 'Custom range' },
-      'From', h('input', { type: 'datetime-local', value: custom.from, onChange: (e) => setCustom({ ...custom, from: e.target.value }), 'aria-label': 'From' }),
-      'to', h('input', { type: 'datetime-local', value: custom.to, onChange: (e) => setCustom({ ...custom, to: e.target.value }), 'aria-label': 'To' }),
-      h(Button, { type: 'button', variant: 'secondary', onClick: applyCustom }, 'Apply'),
-      h(Button, { type: 'button', variant: 'ghost', size: 'sm', onClick: () => setCustom(null) }, 'Cancel'),
-      h('span', { className: 'rn-dim' }, 'Up to 31 days. Or drag across the chart.')),
+    h(Head, { page: 'runs', actions: h(React.Fragment, null,
+        gated && h(ui.Segmented, { ariaLabel: 'View', tall: true, value: view, onChange: (v) => set({ view: v }), options: [{ key: 'workflows', label: 'Workflows' }, { key: 'jobs', label: 'Jobs' }] }),
+        gated && h('span', { className: 'rn-ph-sep', 'aria-hidden': 'true' }),
+        h(TimeRangePicker, {
+          groups: HIST_RANGES, value: live ? s.range : { from: s.from, to: s.to }, custom: true, maxDays: 31,
+          onChange: (v) => (typeof v === 'string' ? set({ range: v, from: null, to: null }) : set({ from: v.from, to: Math.min(v.to, Date.now()) })),
+        })) }),
     list.data?.empty === 'never' ? h(NoRunsYet, { ui }) : h(React.Fragment, null,
-      h('div', { className: 'rh-filters' },
-        h(ui.SearchInput, { value: qLive, onChange: setQLive, placeholder: 'Search runs, #PR or a commit', className: 'flex-1 min-w-[180px]' }),
+      h('div', { className: 'rn-tb rn-sticky' },
+        h(ui.SearchInput, { value: qLive, onChange: setQLive, placeholder: 'Search runs or #PR', className: 'flex-1 min-w-[200px]' }),
         dims.map(select),
         filtered && h(Button, { type: 'button', variant: 'ghost', size: 'sm', onClick: clear }, 'Clear')),
-      h(Frame, { render: h('section'), className: 'rn-chart', 'aria-label': jobs ? 'Job durations' : 'Run durations' },
+      h('section', { className: 'rn-card rn-chart', 'aria-label': jobs ? 'Job durations' : 'Run durations' },
         h('div', { className: 'rc-h' },
           STATES.filter((st) => st === 'ok' || st === 'fail' || st === 'cancelled' || counts[st] || s.status.includes(st)).map((st) => h('button', {
             key: st, type: 'button', className: 'rn-chip' + (s.status.includes(st) ? ' on' : ''), 'aria-pressed': s.status.includes(st),
             title: st === 'queued' && summary?.waiting?.length ? summary.waiting.map((w) => `${w.reason} (${num(w.n)})`).join(' · ') : G[st]?.[1],
             onClick: () => toggleStatus(st),
-          }, Glyph(st), h('span', { className: 'tabular-nums' }, summary ? num(counts[st] || 0) : '–'))),
-          summary && h('div', { className: 'rc-stats rn-hide-sm' },
-            h('span', null, h('span', { className: 'k' }, 'p50 '), dur(summary.p50_ms)), '·',
-            h('span', null, h('span', { className: 'k' }, 'p90 '), dur(summary.p90_ms)),
-            jobs && h(React.Fragment, null, '·', h('span', null, h('span', { className: 'k' }, 'queue p50 '), dur(summary.queue_p50_ms)))),
+          }, Mark(st), h('span', null, G[st][1]), h('span', { className: 'tabular-nums text-zinc-300' }, summary ? num(counts[st] || 0) : '–'))),
+          summary && h('dl', { className: 'rc-stats rn-hide-sm' },
+            h('div', null, h('dt', null, 'p50'), h('dd', null, dur(summary.p50_ms))),
+            h('div', null, h('dt', null, 'p90'), h('dd', null, dur(summary.p90_ms))),
+            jobs && h('div', null, h('dt', null, 'Queue p50'), h('dd', null, dur(summary.queue_p50_ms)))),
           jobs && style === 'scatter' && h(ui.Segmented, { ariaLabel: 'Chart value', value: yMode, onChange: setYMode, options: [{ key: 'duration', label: 'Duration' }, { key: 'queue', label: 'Queue' }] })),
         h(RunChart, {
           summary, from, to, preset: live ? s.range : null, queue: queueY, label: aria, emptyText, style,
           onOpen: (p) => setOpen(p[4]),
-          onBrush: (a, b) => { setCustom(null); set({ from: a, to: b }); },
+          onBrush: (a, b) => set({ from: a, to: b }),
           onReset: () => { if (!live) set({ from: null, to: null }); },
         }),
         h('div', { className: 'rc-foot' },
-          summary?.sampled && h('span', null, `Sampled · ${num(summary.points.length)} of ${num(summary.total)}`),
-          summary?.waiting?.length > 0 && h('span', null, 'Waiting: ' + summary.waiting.map((w) => `${w.reason} (${num(w.n)})`).join(' · ')),
+          summary?.sampled && h('span', null, `Showing ${num(summary.points.length)} of ${num(summary.total)}`),
+          summary?.waiting?.length > 0 && h('span', null, summary.waiting.map((w) => `${num(w.n)} waiting for ${w.reason.toLowerCase()}`).join(', ')),
           h('span', { className: 'rn-push' }, h(ui.Segmented, { ariaLabel: 'Plot style', value: style, onChange: setStyle, options: PLOT_STYLES.map(([key, label]) => ({ key, label })) })))),
       list.err ? h(Failed, { err: list.err })
         : !list.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 14 }, { w: 260 }, { w: 60 }, { w: 60 }, { w: 50, num: true }], 6))
@@ -1020,20 +987,24 @@ function RunHistoryPage({ api, ui }) {
               : (s.range !== '2d' || !live) ? h(Button, { type: 'button', variant: 'secondary', onClick: () => set({ range: '2d', from: null, to: null }) }, 'Last 2 days') : null,
           }))
         : h(React.Fragment, null,
-            jobs ? h(Table, { heads: [[''], ['Job'], ['Repository'], ['Label', 'rn-hide-sm'], ['Author', 'rn-hide-sm'], ['Started', 'text-right rn-hide-sm'], ['Queue', 'text-right rn-hide-sm'], ['Duration', 'text-right']] },
-                rows.map((r) => h('tr', { key: r.id, className: 'cursor-pointer', onClick: () => setOpen(r.run_id) },
-                  td('', Glyph(r.state)),
-                  td('rn-grow', r.workflow && h('span', { className: 'rn-dim' }, r.workflow + ' › '), h('span', { className: 'text-zinc-200' }, r.name),
-                    r.waiting && h('span', { className: 'rn-dim' }, ' · ' + r.waiting)),
-                  td('', Tag(short(r.repo))), td('rn-hide-sm', Tag(labelShort(r.label))),
+            jobs ? h(Table, { heads: [['Status'], ['Job'], ['Author', 'rn-hide-sm'], ['Started', 'text-right rn-hide-sm'], ['Queue', 'text-right rn-hide-sm'], ['Duration', 'text-right']] },
+                rows.map((r) => h('tr', { key: r.id, className: 'cursor-pointer rh-row', onClick: () => setOpen(r.run_id) },
+                  td('rh-state', StateBadge(r.state)),
+                  td('rn-grow',
+                    h('div', { className: 'rh-title-line' }, r.name, r.waiting && h('span', { className: 'rn-dim' }, ` waiting for ${r.waiting.toLowerCase()}`)),
+                    Meta(r.workflow, short(r.repo), h('span', { key: 'l', className: 'font-mono' }, labelShort(r.label)))),
                   td('rn-dim rn-hide-sm', r.actor || '—'), td('rn-n rn-dim rn-hide-sm', ago(r.created_at)),
                   td('rn-n rn-hide-sm', dur(r.queue_ms)), td('rn-n', dur(r.duration_ms)))))
-              : h(Table, { heads: [[''], ['Workflow'], ['Repository'], ['Branch', 'rn-hide-sm'], ['Author', 'rn-hide-sm'], ['Started', 'text-right rn-hide-sm'], ['Duration', 'text-right']] },
-                rows.map((r) => h('tr', { key: r.id, className: 'cursor-pointer', onClick: () => setOpen(r.id) },
-                  td('', Glyph(r.state)),
-                  td('rn-grow', h('span', { className: 'text-zinc-200' }, r.workflow), ' ',
-                    h('span', { className: 'rn-dim' }, r.failed_job ? `failed in ${r.failed_job}` : r.waiting ? `waiting · ${r.waiting}` : (r.title || ''))),
-                  td('', Tag(short(r.repo))), td('rn-hide-sm', r.branch ? Tag(r.branch) : '—'),
+              // The run's title leads (what changed); workflow, repository and branch sit under it. Failure and waiting
+              // reasons stay on the title line, where the eye lands.
+              : h(Table, { heads: [['Status'], ['Run'], ['Author', 'rn-hide-sm'], ['Started', 'text-right rn-hide-sm'], ['Duration', 'text-right']] },
+                rows.map((r) => h('tr', { key: r.id, className: 'cursor-pointer rh-row', onClick: () => setOpen(r.id) },
+                  td('rh-state', StateBadge(r.state)),
+                  td('rn-grow',
+                    h('div', { className: 'rh-title-line' }, r.title || r.workflow,
+                      r.failed_job ? h('span', { className: 'rh-why fail' }, `Failed in ${r.failed_job}`)
+                        : r.waiting ? h('span', { className: 'rh-why' }, `Waiting for ${r.waiting.toLowerCase()}`) : null),
+                    Meta(r.workflow, short(r.repo), r.branch && h('span', { key: 'b', className: 'font-mono' }, r.branch))),
                   td('rn-dim rn-hide-sm', r.actor || '—'), td('rn-n rn-dim rn-hide-sm', ago(r.created_at)),
                   td('rn-n', h('span', { title: r.workflow_p50_ms ? `usually ${dur(r.workflow_p50_ms)}` : undefined }, dur(r.duration_ms)))))),
             next && h('div', { className: 'flex justify-center' }, h(Button, { type: 'button', variant: 'secondary', onClick: loadMore }, 'Show 50 more')))),
@@ -1048,7 +1019,7 @@ function NoRunsYet({ ui }) {
     action: h('div', { className: 'rh-start' },
       h('code', { className: 'rn-tag' }, 'runs-on: platinum-2vcpu-ubuntu-2404'),
       ui.CopyButton && h(ui.CopyButton, { value: 'runs-on: platinum-2vcpu-ubuntu-2404' }),
-      h(Button, { type: 'button', variant: 'primary', onClick: () => goRunners('migrate') }, 'Migrate a repository')),
+      h(Button, { type: 'button', variant: 'accent', onClick: () => goRunners('migrate') }, 'Migrate a repository')),
   }));
 }
 
@@ -1059,31 +1030,32 @@ function RunDrawer({ api, ui, runId, onClose }) {
   const [shell, setShell] = useState(null);
   if (shell) return h(ShellDrawer, { api, ui, sandboxId: shell, onClose: () => setShell(null) });
   const r = d.data?.run;
-  const title = r ? r.workflow : d.data?.workflow || 'Run';
+  // The run's title leads, as in the table; the workflow sits under it.
+  const title = r?.title || r?.workflow || d.data?.workflow || 'Run';
   const longest = Math.max(1, ...(d.data?.jobs || []).map((j) => j.timeline.reduce((a, s) => a + s.ms, 0)));
   // The log shown under the jobs: the one picked, else the first failed job's.
   const [picked, setPicked] = useState(null);
   const logJob = (d.data?.jobs || []).find((j) => j.id === picked) || (picked == null ? (d.data?.jobs || []).find((j) => j.state === 'fail') : null);
-  return h(ui.Drawer, { title, subtitle: r?.title || d.data?.repo, onClose, width: '760px' },
-    d.err ? h(Failed, { err: d.err }) : !d.data ? h('div', { className: 'rn-hint' }, 'loading…') : h('div', { className: 'rn-page' },
+  return h(ui.Drawer, { title, subtitle: r?.title ? r.workflow : null, onClose, width: '760px' },
+    d.err ? h(Failed, { err: d.err }) : !d.data ? h('div', { className: 'rn-hint' }, 'Loading the run…') : h('div', { className: 'rn-page' },
+      // What happened, in one line: state, how long, when and who. Then where it ran, then GitHub.
+      r && h('div', { className: 'rd-sum' },
+        StateBadge(r.state),
+        h('span', { className: 'rd-big tabular-nums' }, dur(r.duration_ms)),
+        h('span', { className: 'rn-dim' }, `Started ${ago(r.created_at)}${r.actor ? ` by ${r.actor}` : ''}`),
+        h('span', { className: 'rn-push' }, GithubButton(ui, d.data.html_url))),
       h('dl', { className: 'rn-kv' },
         h('dt', null, 'Repository'), h('dd', null, d.data.repo),
-        d.data.branch && h(React.Fragment, null, h('dt', null, 'Branch'), h('dd', null, h('code', null, d.data.branch), r?.pr ? ` · #${r.pr}` : '')),
+        d.data.branch && h(React.Fragment, null, h('dt', null, 'Branch'), h('dd', null, h('code', null, d.data.branch), r?.pr ? h('span', { className: 'rn-dim' }, `  PR #${r.pr}`) : null)),
         d.data.sha && h(React.Fragment, null, h('dt', null, 'Commit'), h('dd', null, h('code', null, d.data.sha.slice(0, 12)))),
-        r?.actor && h(React.Fragment, null, h('dt', null, 'Author'), h('dd', null, r.actor)),
-        r && h(React.Fragment, null, h('dt', null, 'Status'), h('dd', null, Glyph(r.state), ' ', G[r.state]?.[1] || r.state)),
-        r && h(React.Fragment, null, h('dt', null, 'Started'), h('dd', null, ago(r.created_at))),
-        r && h(React.Fragment, null, h('dt', null, 'Duration'), h('dd', null, dur(r.duration_ms))),
-        d.data.html_url && h(React.Fragment, null, h('dt', null, 'GitHub'), h('dd', null,
-          h('a', { href: d.data.html_url, target: '_blank', rel: 'noopener noreferrer', className: 'link' }, 'Open the run'))),
       ),
-      h('div', { className: 'rn-h2' }, 'Jobs on Platinum'),
-      h(Table, { heads: [[''], ['Job'], ['Machine', 'rn-hide-sm'], ['Queue', 'text-right'], ['Duration', 'text-right'], ['', 'text-right']] },
+      h('div', { className: 'rn-h2' }, 'Jobs'),
+      h(Table, { heads: [['Status'], ['Job'], ['Machine', 'rn-hide-sm'], ['Queue', 'text-right'], ['Duration', 'text-right'], ['', 'text-right']] },
         d.data.jobs.map((j) => h('tr', {
           key: j.id, className: 'cursor-pointer' + (logJob?.id === j.id ? ' bg-zinc-900' : ''), title: 'Show this job\'s log',
           onClick: () => setPicked(logJob?.id === j.id ? -1 : j.id),
         },
-          td('', Glyph(j.state)),
+          td('rh-state', StateBadge(j.state)),
           td('rn-grow', h('span', { className: 'text-zinc-200', title: j.waiting || undefined }, j.name)),
           td('rn-hide-sm rn-dim', j.machine || j.label),
           td('rn-n rn-dim', dur(j.queue_ms)), td('rn-n', dur(j.duration_ms)),
@@ -1093,7 +1065,7 @@ function RunDrawer({ api, ui, runId, onClose }) {
             canShell(j.vm_state, j.sandbox_id) && ShellBtn(ui, () => setShell(j.sandbox_id))))))),
       d.data.jobs.some((j) => j.waiting) && h('div', { className: 'rn-hint' }, d.data.jobs.find((j) => j.waiting).waiting),
       logJob && h(React.Fragment, null,
-        h('div', { className: 'rn-h2' }, `Log · ${logJob.name}`),
+        h('div', { className: 'rn-h2' }, `${logJob.name} log`),
         h(JobLog, { key: logJob.id, api, ui, job: logJob })),
       d.data.jobs.some((j) => j.timeline.length) && h(React.Fragment, null,
         h('div', { className: 'rn-row' }, h('div', { className: 'rn-h2' }, 'Timeline'),
@@ -1146,6 +1118,8 @@ const LOG_CSS = `
 .rn-log-step > summary { display: flex; gap: 8px; align-items: center; padding: 6px 10px; cursor: pointer; color: var(--color-zinc-300); border-top: 1px solid var(--color-zinc-900); list-style: none; }
 .rn-log-step:first-child > summary { border-top: 0; }
 .rn-log-step > summary::-webkit-details-marker { display: none; }
+/* The step name fills the row (a flex row: .rn-grow's table-cell trick would collapse it to nothing). */
+.rn-log-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-zinc-200); }
 .rn-log-step > summary::before { content: '›'; width: 10px; color: var(--color-zinc-500); transition: transform .12s; }
 .rn-log-step[open] > summary::before { transform: rotate(90deg); }
 .rn-log-step.failed > summary { color: var(--color-red-300); }
@@ -1185,14 +1159,25 @@ function JobLog({ api, ui, job }) {
   const line = (l) => h('div', { key: l.n, className: `rn-log-l ${l.kind}` }, h('span', { className: 'n' }, l.n), h('span', { className: 't' }, l.text));
   const needle = q.trim().toLowerCase();
   const hits = needle ? steps.flatMap((s) => s.lines.filter((l) => l.text.toLowerCase().includes(needle))) : null;
-  return h('div', { className: 'flex flex-col gap-2' },
-    h('div', { className: 'rn-row' },
-      h(ui.SearchInput, { value: q, onChange: setQ, placeholder: 'Find in the log', slash: false, className: 'flex-1 min-w-[160px]' }),
-      h(Button, { type: 'button', variant: 'secondary', onClick: download }, 'Download'),
-      (d.data.html_url || job.html_url) && h('a', { href: d.data.html_url || job.html_url, target: '_blank', rel: 'noopener noreferrer', className: 'link text-[12.5px]' }, 'Open on GitHub'),
-    ),
+  const all = steps.flatMap((s) => s.lines);
+  const errors = all.filter((l) => l.kind === 'error').length, warnings = all.filter((l) => l.kind === 'warning').length;
+  const gh = d.data.html_url || job.html_url;
+  return h('div', { className: 'flex flex-col gap-3' },
+    // Actions above the log: find on the left, download and GitHub on the right.
+    h('div', { className: 'rn-log-tb' },
+      h(ui.SearchInput, { value: q, onChange: setQ, placeholder: 'Find in log', slash: false, className: 'flex-1 min-w-[200px]' }),
+      h(Button, { type: 'button', variant: 'secondary', onClick: download }, ui.Ico?.download?.(), 'Download'),
+      GithubButton(ui, gh)),
     d.data.truncated && h('div', { className: 'rn-hint' }, `Showing the first ${(d.data.bytes / 1048576).toFixed(0)} MB of the log. Download it from GitHub for the rest.`),
     h('div', { className: 'rn-log' },
+      // What the log holds, in one quiet row on its top edge: size first, problems as badges on the right.
+      h('div', { className: 'rn-log-h', role: 'status' },
+        h('span', { className: 'c' }, hits ? `${num(hits.length)} of ${num(all.length)} lines match` : `${num(all.length)} lines`),
+        h('span', { className: 'c' }, `${num(steps.length)} ${steps.length === 1 ? 'step' : 'steps'}`),
+        h('span', { className: 'rn-push' },
+          errors > 0 && h(ToneBadge, { cls: 'b-err' }, `${num(errors)} ${errors === 1 ? 'error' : 'errors'}`),
+          warnings > 0 && h(ToneBadge, { cls: 'b-stop' }, `${num(warnings)} ${warnings === 1 ? 'warning' : 'warnings'}`),
+          !errors && !warnings && h('span', { className: 'c' }, 'No errors or warnings'))),
       hits ? h('div', { className: 'rn-log-lines' },
         hits.length ? hits.slice(0, 500).map(line) : h('div', { className: 'rn-log-l' }, h('span'), h('span', { className: 't rn-dim' }, 'No line matches.')),
         hits.length > 500 && h('div', { className: 'rn-log-l' }, h('span'), h('span', { className: 't rn-dim' }, `${num(hits.length - 500)} more matches`)))
@@ -1201,7 +1186,7 @@ function JobLog({ api, ui, job }) {
           const isOpen = opened.has(i);
           const cut = !full[i] && s.lines.length > STEP_LINES;
           return h('details', { key: i, open: isOpen, className: 'rn-log-step' + (s.failed ? ' failed' : ''), onToggle: (e) => e.currentTarget.open !== isOpen && toggle(i, e.currentTarget.open) },
-            h('summary', null, h('span', { className: 'rn-grow' }, s.name), h('span', { className: 'rn-dim tabular-nums' }, num(s.lines.length))),
+            h('summary', null, h('span', { className: 'rn-log-name' }, s.name), h('span', { className: 'rn-dim tabular-nums' }, num(s.lines.length))),
             isOpen && h('div', { className: 'rn-log-lines' },
               cut && h('button', { type: 'button', className: 'link text-[12px] px-[76px] py-1', onClick: () => setFull((f) => ({ ...f, [i]: true })) },
                 `Show the ${num(s.lines.length - STEP_LINES)} earlier lines`),
@@ -1210,38 +1195,48 @@ function JobLog({ api, ui, job }) {
     ));
 }
 
-const LOG_FILTERS = [{ key: 'fail', label: 'Failed' }, { key: '', label: 'All' }];
+const LOG_FILTERS = [{ key: 'fail', label: 'Failed jobs' }, { key: '', label: 'All jobs' }];
+const LOG_RANGES = [
+  [{ key: '1h', label: 'Last hour' }, { key: '4h', label: 'Last 4 hours' }, { key: '12h', label: 'Last 12 hours' }],
+  [{ key: '1d', label: 'Last 24 hours' }, { key: '2d', label: 'Last 2 days' }, { key: '7d', label: 'Last 7 days' }],
+];
 
 /** Recent finished jobs; one opens with its log. */
 function LogsPage({ api, ui }) {
   const [status, setStatus] = useState('fail');
   const [range, setRange] = useState('1d');
+  const [q, setQ] = useState('');
   const [open, setOpen] = useState(null);
-  const p = new URLSearchParams({ view: 'jobs', range, limit: '50' });
+  // A preset is a range the API names; a custom range goes as its start and end.
+  const p = new URLSearchParams({ view: 'jobs', limit: '50', ...(typeof range === 'string' ? { range } : { from: String(range.from), to: String(range.to) }) });
   if (status) p.set('status', status);
   const list = useGet(api, `/v1/runners/runs?${p}`);
   if (unconfigured(list.err)) return h(NotSetUp, { ui });
-  const rows = (list.data?.rows || []).filter((r) => r.kind === 'job');
+  const needle = q.trim().toLowerCase();
+  const all = (list.data?.rows || []).filter((r) => r.kind === 'job');
+  const rows = needle ? all.filter((r) => [r.name, r.workflow, r.repo, r.branch].some((v) => (v || '').toLowerCase().includes(needle))) : all;
   return h('div', { className: 'rn-page' },
-    h('div', { className: 'rn-row' },
-      h(ui.Segmented, { ariaLabel: 'Jobs', value: status, onChange: setStatus, options: LOG_FILTERS }),
-      h('span', { className: 'rn-hint rn-hide-sm' }, 'Read from GitHub when opened, for as long as GitHub keeps them.'),
-      h('div', { className: 'rn-push' }, h(ui.Segmented, { ariaLabel: 'Range', value: range, onChange: setRange, options: RANGES.map((r) => ({ key: r, label: r })) })),
-    ),
+    h(Head, { page: 'logs' }),
+    h('div', { className: 'rn-tb rn-sticky' },
+      h(ui.SearchInput, { value: q, onChange: setQ, placeholder: 'Search jobs, repositories or branches', className: 'flex-1 min-w-[220px]' }),
+      h(PlatinumSelect, { className: 'input rn-sel', 'aria-label': 'Jobs', value: status, onChange: (e) => setStatus(e.target.value) },
+        LOG_FILTERS.map((f) => h('option', { key: f.key || 'all', value: f.key }, f.label))),
+      h(TimeRangePicker, { groups: LOG_RANGES, value: range, onChange: setRange, custom: true, maxDays: 31 })),
     list.err ? h(Failed, { err: list.err })
-      : !list.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 14 }, { w: 260 }, { w: 60 }, { w: 50, num: true }], 6))
+      : !list.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 60 }, { w: 260 }, { w: 60 }, { w: 50, num: true }], 6))
       : rows.length === 0 ? h(Frame, { className: 'py-10' }, h(ui.EmptyState, {
           art: ui.EaArt?.layers?.(),
-          title: status === 'fail' ? 'No failed jobs' : 'No jobs',
-          hint: status === 'fail' ? 'Nothing failed in this time range. Show all jobs, or widen it.' : 'Nothing ran in this time range: widen it.',
+          title: needle ? 'No job matches' : status === 'fail' ? 'No failed jobs' : 'No jobs',
+          hint: needle ? 'Try another name, repository or branch.' : status === 'fail' ? 'Nothing failed in this time range. Show all jobs, or widen it.' : 'Nothing ran in this time range. Widen it.',
+          action: status === 'fail' && !needle ? h(Button, { type: 'button', variant: 'secondary', onClick: () => setStatus('') }, 'Show all jobs') : null,
         }))
-      : h(Table, { heads: [[''], ['Job'], ['Repository'], ['Branch', 'rn-hide-sm'], ['Finished', 'text-right rn-hide-sm'], ['Duration', 'text-right']] },
-          rows.map((r) => h('tr', { key: r.id, className: 'cursor-pointer', onClick: () => setOpen(r) },
-            td('', Glyph(r.state)),
-            td('rn-grow', r.workflow && h('span', { className: 'rn-dim' }, r.workflow + ' › '), h('span', { className: 'text-zinc-200' }, r.name)),
-            td('', Tag(short(r.repo))), td('rn-hide-sm', r.branch ? Tag(r.branch) : '—'),
+      : h(Table, { heads: [['Status'], ['Job'], ['Finished', 'text-right rn-hide-sm'], ['Duration', 'text-right']] },
+          rows.map((r) => h('tr', { key: r.id, className: 'cursor-pointer rh-row', onClick: () => setOpen(r) },
+            td('rh-state', StateBadge(r.state)),
+            td('rn-grow', h('div', { className: 'rh-title-line' }, r.name),
+              Meta(r.workflow, short(r.repo), r.branch && h('span', { key: 'b', className: 'font-mono' }, r.branch))),
             td('rn-n rn-dim rn-hide-sm', ago(r.completed_at || r.created_at)), td('rn-n', dur(r.duration_ms))))),
-    open && h(ui.Drawer, { title: open.name, subtitle: `${open.repo}${open.workflow ? ` · ${open.workflow}` : ''}`, onClose: () => setOpen(null), width: '880px' },
+    open && h(ui.Drawer, { title: open.name, subtitle: [open.workflow, short(open.repo), open.branch].filter(Boolean).join(' / '), onClose: () => setOpen(null), width: '880px' },
       h(JobLog, { api, ui, job: open })),
   );
 }
@@ -1273,30 +1268,76 @@ function ChartFrame({ w, max, fmtY, children }) {
     children);
 }
 
-function Bars({ stacks, xl, fmtY }) {
-  const [ref, w] = useWidth();
-  const max = nice(Math.max(1, ...stacks.map((s) => s.reduce((a, x) => a + x[0], 0))));
-  const iw = w - L - R, ih = H - T - B, bw = iw / Math.max(1, stacks.length);
-  const every = Math.ceil(stacks.length / Math.max(2, Math.floor(iw / 70)));
-  return h('div', { ref, className: 'rn-plot' }, h(ChartFrame, { w, max, fmtY },
-    ...stacks.flatMap((s, i) => { let y = T + ih; return s.map(([v, cls], k) => { const hh = (v / max) * ih; y -= hh;
-      return h('rect', { key: `${i}.${k}`, x: L + i * bw + bw * 0.15, y, width: bw * 0.7, height: Math.max(0, hh), className: cls, style: cls.startsWith('b-') ? { fill: 'currentColor' } : undefined }); }); }),
-    ...stacks.map((_, i) => i % every === 0 ? h('text', { key: 'x' + i, x: L + i * bw + bw / 2, y: H - 6, textAnchor: 'middle' }, xl(i)) : null)));
+/**
+ * The bucket under the pointer, for a chart of `n` evenly spaced buckets drawn between L and w - R. Pointer events,
+ * so a touch shows the same tip; leaving the plot clears it.
+ */
+function useHoverBucket(n, w) {
+  const [i, setI] = useState(null);
+  const on = {
+    onPointerMove: (e) => {
+      const r = e.currentTarget.getBoundingClientRect();
+      const k = Math.floor(((e.clientX - r.left - L) / Math.max(1, w - L - R)) * n);
+      setI(k >= 0 && k < n ? k : null);
+    },
+    onPointerLeave: () => setI(null),
+  };
+  return [i, on];
 }
 
-function Lines({ series, xl, fmtY }) {
+/** The hover tip: the bucket's name, then one row per series with its swatch and value. Kept inside the plot. */
+function ChartTip({ w, cx, title, rows }) {
+  const left = Math.max(0, Math.min(cx + 12, w - 232));
+  return h('div', { className: 'rc-tip', style: { left, top: 4, width: 220 }, role: 'presentation' },
+    h('div', { className: 'm' }, title),
+    rows.map(([label, color, value, dash]) => h('div', { key: label, className: 'r' },
+      h('i', { className: 'rn-sw' + (dash ? ' dash' : ''), style: { '--sw': color } }), label, h('span', { className: 'n' }, value))));
+}
+
+/** The series' names beside the chart, each with the swatch its marks use. */
+export function Legend({ series }) {
+  return h('div', { className: 'rn-legend' }, series.map((x) => h('span', { key: x.label },
+    h('i', { className: 'rn-sw' + (x.dash ? ' dash' : ''), style: { '--sw': x.color } }), x.label)));
+}
+
+/** Stacked bars, one per bucket: `series` is [{ label, color, values }], bottom first. */
+function Bars({ series, xl, title, fmtY, fmtV = fmtY }) {
   const [ref, w] = useWidth();
-  const n = series[0]?.[0].length || 0;
-  const max = nice(Math.max(1, ...series.flatMap((s) => s[0].filter((v) => v != null))));
-  const iw = w - L - R, ih = H - T - B, x = (i) => L + ((i + 0.5) * iw) / Math.max(1, n);
+  const n = series[0]?.values.length || 0;
+  const [hi, on] = useHoverBucket(n, w);
+  const total = (i) => series.reduce((a, x) => a + (x.values[i] || 0), 0);
+  const max = nice(Math.max(1, ...Array.from({ length: n }, (_, i) => total(i))));
+  const iw = w - L - R, ih = H - T - B, bw = iw / Math.max(1, n);
   const every = Math.ceil(n / Math.max(2, Math.floor(iw / 70)));
-  // A bucket with no data breaks the line rather than drawing it down to zero.
-  const paths = (v) => { const out = []; let cur = []; v.forEach((y, i) => { if (y == null) { if (cur.length) out.push(cur); cur = []; } else cur.push(`${x(i)},${T + ih - (y / max) * ih}`); }); if (cur.length) out.push(cur); return out; };
-  return h('div', { ref, className: 'rn-plot' }, h(ChartFrame, { w, max, fmtY },
-    ...series.flatMap(([v, cls, dash], si) => paths(v).map((pts, k) => pts.length === 1
-      ? h('circle', { key: `${si}.${k}`, cx: pts[0].split(',')[0], cy: pts[0].split(',')[1], r: 2, className: cls, style: { fill: 'currentColor' } })
-      : h('polyline', { key: `${si}.${k}`, fill: 'none', className: cls, style: { stroke: 'currentColor' }, strokeWidth: 1.5, strokeDasharray: dash ? '4 3' : undefined, points: pts.join(' ') }))),
-    ...Array.from({ length: n }, (_, i) => i % every === 0 ? h('text', { key: 'x' + i, x: x(i), y: H - 6, textAnchor: 'middle' }, xl(i)) : null)));
+  return h('div', { ref, className: 'rn-plot', ...on },
+    h(ChartFrame, { w, max, fmtY },
+      hi != null && h('rect', { x: L + hi * bw, y: T, width: bw, height: ih, className: 'rn-hi' }),
+      ...Array.from({ length: n }, (_, i) => { let y = T + ih; return series.map((x, k) => { const hh = ((x.values[i] || 0) / max) * ih; y -= hh;
+        return h('rect', { key: `${i}.${k}`, x: L + i * bw + bw * 0.15, y, width: bw * 0.7, height: Math.max(0, hh), style: { fill: x.color } }); }); }),
+      ...Array.from({ length: n }, (_, i) => i % every === 0 ? h('text', { key: 'x' + i, x: L + i * bw + bw / 2, y: H - 6, textAnchor: 'middle' }, xl(i)) : null)),
+    hi != null && h(ChartTip, { w, cx: L + (hi + 0.5) * bw, title: title(hi),
+      rows: [...[...series].reverse().map((x) => [x.label, x.color, fmtV(x.values[hi] || 0)]), ['Total', 'transparent', fmtV(total(hi))]] }));
+}
+
+/** Lines over the same buckets: `series` is [{ label, color, values, dash }]; a bucket with no data breaks the line. */
+function Lines({ series, xl, title, fmtY }) {
+  const [ref, w] = useWidth();
+  const n = series[0]?.values.length || 0;
+  const [hi, on] = useHoverBucket(n, w);
+  const max = nice(Math.max(1, ...series.flatMap((x) => x.values.filter((v) => v != null))));
+  const iw = w - L - R, ih = H - T - B, x = (i) => L + ((i + 0.5) * iw) / Math.max(1, n), y = (v) => T + ih - (v / max) * ih;
+  const every = Math.ceil(n / Math.max(2, Math.floor(iw / 70)));
+  const paths = (v) => { const out = []; let cur = []; v.forEach((val, i) => { if (val == null) { if (cur.length) out.push(cur); cur = []; } else cur.push(`${x(i)},${y(val)}`); }); if (cur.length) out.push(cur); return out; };
+  return h('div', { ref, className: 'rn-plot', ...on },
+    h(ChartFrame, { w, max, fmtY },
+      hi != null && h('line', { x1: x(hi), x2: x(hi), y1: T, y2: T + ih, className: 'rn-cross' }),
+      ...series.flatMap((s, si) => paths(s.values).map((pts, k) => pts.length === 1
+        ? h('circle', { key: `${si}.${k}`, cx: pts[0].split(',')[0], cy: pts[0].split(',')[1], r: 2, style: { fill: s.color } })
+        : h('polyline', { key: `${si}.${k}`, fill: 'none', style: { stroke: s.color }, strokeWidth: 1.5, strokeDasharray: s.dash ? '4 3' : undefined, points: pts.join(' ') }))),
+      hi != null && series.map((s, si) => s.values[hi] != null && h('circle', { key: 'h' + si, cx: x(hi), cy: y(s.values[hi]), r: 3.5, style: { fill: s.color }, className: 'rn-dot' })),
+      ...Array.from({ length: n }, (_, i) => i % every === 0 ? h('text', { key: 'x' + i, x: x(i), y: H - 6, textAnchor: 'middle' }, xl(i)) : null)),
+    hi != null && h(ChartTip, { w, cx: x(hi), title: title(hi),
+      rows: series.map((s) => [s.label, s.color, s.values[hi] == null ? 'No runs' : fmtY(s.values[hi]), s.dash]) }));
 }
 
 // ── live ───────────────────────────────────────────────────────────────────
@@ -1340,40 +1381,46 @@ function LivePage({ api, ui }) {
   useEffect(() => { const t = setInterval(() => setTick((x) => x + 1), 10_000); return () => clearInterval(t); }, []);
   const vms = useGet(api, '/v1/runners/vms', [tick]);
   const fails = useGet(api, '/v1/runners/spawn-failures', [tick]);
+  const head = h(Head, { page: 'live' });
   if (unconfigured(vms.err)) return h(NotSetUp, { ui });
-  if (vms.err) return h(Failed, { err: vms.err });
+  if (vms.err) return h('div', { className: 'rn-page' }, head, h(Failed, { err: vms.err }));
   const all = vms.data?.vms || [];
   const live = all.filter((v) => LIVE.has(v.state)), past = all.filter((v) => !LIVE.has(v.state));
   const now = Date.now();
   const busy = live.filter((v) => v.state === 'busy').length;
   const recent = (fails.data?.failures || []).filter((f) => now - Date.parse(f.failed_at) < 86_400_000);
-  return h('div', { className: 'rn-page' },
+  const vmCell = (v, extra) => h('div', { className: 'rn-cell' },
+    h('span', { className: 'p mono' }, v.runner_name),
+    h('span', { className: 's' }, [sizeOf(v.label) ? `${sizeOf(v.label)} vCPU` : v.label, short(v.repo), extra].filter(Boolean).join(' / ')));
+  return h('div', { className: 'rn-page' }, head,
     recent.length > 0 && h('div', { className: 'flex flex-col gap-2' },
       h(UiAlert, { variant: 'destructive',
         actions: h(Button, { variant: 'ghost', size: 'sm', 'aria-expanded': details, onClick: () => setDetails((d) => !d) }, details ? 'Hide' : 'Details') },
         `${recent.length} job${recent.length === 1 ? '' : 's'} couldn't start a machine in the last 24 hours.`),
-      details && h(Table, { heads: [['When'], ['Repository', 'rn-hide-sm'], ['Label'], ['Why']] },
+      details && h(Table, { heads: [['When'], ['Machine'], ['Why']] },
         recent.slice(0, 20).map((f) => h('tr', { key: f.id },
-          td('rn-dim', ago(f.failed_at)), td('rn-hide-sm', Tag(short(f.repo))), td('', Tag(labelShort(f.label))),
+          td('rn-dim', ago(f.failed_at)),
+          td('', h('div', { className: 'rn-cell' }, h('span', { className: 'p' }, labelShort(f.label)), h('span', { className: 's' }, short(f.repo)))),
           td('rn-grow rn-dim', h('span', { title: f.reason }, f.reason)))))),
-    h('div', { className: 'rn-row' }, h('div', { className: 'rn-h2' }, 'Running now'),
-      vms.data && h('span', { className: 'rn-hint' }, `${busy} running a job · ${live.length - busy} starting or idle`)),
-    !vms.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 14 }, { w: 90 }, { w: 80 }, { w: 200 }, { w: 50, num: true }], 3))
-      : live.length === 0 ? h(Frame, { className: 'py-8' }, h(ui.EmptyState, { title: 'No runner VMs right now', hint: 'A runner VM shows here while it starts, runs a job or waits for one.' }))
-      : h(Table, { heads: [[''], ['Label'], ['Repository', 'rn-hide-sm'], ['Runner'], ['Job', 'text-right rn-hide-sm'], ['Up', 'text-right'], ['', 'text-right']] },
-          live.map((v) => h('tr', { key: v.runner_name },
-            td('', Glyph(v.state)), td('', Tag(labelShort(v.label))), td('rn-hide-sm', Tag(short(v.repo))),
-            td('rn-grow', h('code', { className: 'text-[12px] text-zinc-300' }, v.runner_name), ' ', h('span', { className: 'rn-dim' }, G[v.state]?.[1] || v.state),
-              v.hold_until && Date.parse(v.hold_until) > now && h('span', { className: 'rn-dim' }, ` · held for debugging until ${new Date(v.hold_until).toLocaleTimeString()}`)),
-            td('rn-n rn-dim rn-hide-sm', v.job_id ?? '—'), td('rn-n', dur(now - Date.parse(v.created_at))),
-            td('rn-n', canShell(v.state, v.sandbox_id) && ShellBtn(ui, () => setShell(v.sandbox_id)))))),
+    Kpis(
+      h(Kpi, { ui, k: 'Running a job', v: vms.data ? num(busy) : null }),
+      h(Kpi, { ui, k: 'Starting or idle', v: vms.data ? num(live.length - busy) : null }),
+      h(Kpi, { ui, k: 'Failed to start, 24h', v: fails.data ? num(recent.length) : null })),
+    h(Card, { title: 'Running now', meta: vms.data ? num(live.length) : null, flush: true },
+      !vms.data ? h(Table, { flush: true, heads: [['']] }, ui.SkelRows([{ w: 60 }, { w: 200 }, { w: 50, num: true }], 3))
+        : live.length === 0 ? h('div', { className: 'py-8' }, h(ui.EmptyState, { title: 'No runner VMs right now', hint: 'A VM shows here while it starts, runs a job or waits for one.' }))
+        : h(Table, { flush: true, heads: [['State'], ['Runner'], ['Job', 'text-right rn-hide-sm'], ['Up', 'text-right'], ['', 'text-right']] },
+            live.map((v) => h('tr', { key: v.runner_name, className: 'rh-row' },
+              td('rh-state', StateBadge(v.state)),
+              td('rn-grow', vmCell(v, v.hold_until && Date.parse(v.hold_until) > now ? `held until ${new Date(v.hold_until).toLocaleTimeString()}` : null)),
+              td('rn-n rn-dim rn-hide-sm', v.job_id ?? '—'), td('rn-n', dur(now - Date.parse(v.created_at))),
+              td('rn-n', canShell(v.state, v.sandbox_id) && ShellBtn(ui, () => setShell(v.sandbox_id))))))),
     shell && h(ShellDrawer, { api, ui, sandboxId: shell, onClose: () => setShell(null) }),
-    past.length > 0 && h(React.Fragment, null,
-      h('div', { className: 'rn-h2' }, 'Recently finished'),
-      h(Table, { heads: [[''], ['Label'], ['Repository', 'rn-hide-sm'], ['Why it ended'], ['Lasted', 'text-right'], ['Ended', 'text-right rn-hide-sm']] },
-        past.slice(0, 20).map((v) => h('tr', { key: v.runner_name },
-          td('', Glyph(v.state)), td('', Tag(labelShort(v.label))), td('rn-hide-sm', Tag(short(v.repo))),
-          td('rn-grow rn-dim', v.reason || '—'),
+    past.length > 0 && h(Card, { title: 'Recently finished', meta: num(Math.min(20, past.length)), flush: true },
+      h(Table, { flush: true, heads: [['State'], ['Runner'], ['Why it ended', 'rn-hide-sm'], ['Lasted', 'text-right'], ['Ended', 'text-right rn-hide-sm']] },
+        past.slice(0, 20).map((v) => h('tr', { key: v.runner_name, className: 'rh-row' },
+          td('rh-state', StateBadge(v.state)), td('rn-grow', vmCell(v)),
+          td('rn-dim rn-hide-sm', v.reason || '—'),
           td('rn-n', v.finished_at ? dur(Date.parse(v.finished_at) - Date.parse(v.created_at)) : '—'),
           td('rn-n rn-dim rn-hide-sm', ago(v.finished_at)))))),
   );
@@ -1386,23 +1433,23 @@ const OS = [['2404', 'Ubuntu 24.04'], ['2204', 'Ubuntu 22.04'], ['2404-arm', '24
 function LabelsPage({ api, ui }) {
   const [os, setOs] = useState('2404');
   const cat = useGet(api, '/v1/runners/labels');
-  if (cat.err) return h(Failed, { err: cat.err });
+  const head = h(Head, { page: 'labels' });
+  if (cat.err) return h('div', { className: 'rn-page' }, head, h(Failed, { err: cat.err }));
   const rows = (cat.data?.labels || []).filter((l) => l.label.endsWith(`-ubuntu-${os}`));
   const reasons = [...new Set(rows.map((l) => l.unavailable_reason).filter(Boolean))];
-  return h('div', { className: 'rn-page' },
-    h('div', { className: 'rn-row' },
-      h(ui.Segmented, { ariaLabel: 'Image', value: os, onChange: setOs, options: OS.map(([key, label]) => ({ key, label })) }),
-      h('span', { className: 'rn-hint rn-push rn-hide-sm' }, 'Use a label as the ', h('code', null, 'runs-on'), ' value of a job.')),
-    !cat.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 60 }, { w: 40 }, { w: 220 }, { w: 50, num: true }], 5))
-      : h(Table, { heads: [['Machine'], ['Memory', 'text-right rn-hide-sm'], ['Disk', 'text-right rn-hide-md'], ['Label'], ['Per minute', 'text-right'], ['vs hosted', 'text-right rn-hide-md'], ['Jobs, 7d', 'text-right rn-hide-sm'], ['Queue p50', 'text-right rn-hide-sm']] },
-          rows.map((l) => h('tr', { key: l.label, className: l.available ? '' : 'rn-dim', title: l.unavailable_reason || undefined },
-            td('', h('span', { className: l.available ? 'text-zinc-200' : '' }, `${l.vcpu} vCPU`)),
-            td('rn-n rn-hide-sm', `${l.memory_gb} GB`), td('rn-n rn-hide-md', `${l.disk_gb} GB`),
-            td('', h('span', { className: 'inline-flex items-center gap-2' }, h('code', { className: 'text-[12px]' }, l.label), ui.CopyButton && h(ui.CopyButton, { value: l.label }))),
-            td('rn-n', h('span', { title: cat.data.billing_note || undefined }, '$' + l.price_per_minute_usd.toFixed(4))),
-            td('rn-n rn-hide-md', h('span', { title: 'GitHub-hosted: $' + l.hosted_price_per_minute_usd.toFixed(3) + ' a minute' }, `${Math.round((1 - l.price_per_minute_usd / l.hosted_price_per_minute_usd) * 100)}% less`)),
-            td('rn-n rn-hide-sm', l.jobs_7d ? num(l.jobs_7d) : '—'), td('rn-n rn-hide-sm', dur(l.queue_p50_ms))))),
-    reasons.length > 0 && h('div', { className: 'rn-hint' }, 'Dimmed labels wait in the queue: ', reasons.join('; '), '.'),
+  return h('div', { className: 'rn-page' }, head,
+    h('div', { className: 'rn-tb' },
+      h(ui.Segmented, { ariaLabel: 'Image', value: os, onChange: setOs, options: OS.map(([key, label]) => ({ key, label })) })),
+    h(Card, { title: OS.find(([k]) => k === os)[1], meta: cat.data ? `${num(rows.length)} machines` : null, flush: true,
+      foot: reasons.length > 0 ? `Dimmed machines wait in the queue: ${reasons.join('; ')}.` : null },
+      !cat.data ? h(Table, { flush: true, heads: [['']] }, ui.SkelRows([{ w: 60 }, { w: 40 }, { w: 220 }, { w: 50, num: true }], 5))
+        : h(Table, { flush: true, heads: [['Machine'], ['runs-on'], ['Per minute', 'text-right'], ['vs GitHub-hosted', 'text-right rn-hide-md'], ['Jobs, 7d', 'text-right rn-hide-sm'], ['Queue p50', 'text-right rn-hide-sm']] },
+            rows.map((l) => h('tr', { key: l.label, className: 'rh-row' + (l.available ? '' : ' rn-dim'), title: l.unavailable_reason || undefined },
+              td('', h('div', { className: 'rn-cell' }, h('span', { className: 'p' }, `${l.vcpu} vCPU`), h('span', { className: 's' }, `${l.memory_gb} GB memory, ${l.disk_gb} GB disk`))),
+              td('rn-grow', h('span', { className: 'inline-flex items-center gap-2' }, h('code', { className: 'rn-mono text-zinc-200' }, l.label), ui.CopyButton && h(ui.CopyButton, { value: l.label }))),
+              td('rn-n', h('span', { title: cat.data.billing_note || undefined }, '$' + l.price_per_minute_usd.toFixed(4))),
+              td('rn-n rn-dim rn-hide-md', h('span', { title: 'GitHub-hosted: $' + l.hosted_price_per_minute_usd.toFixed(3) + ' a minute' }, `${Math.round((1 - l.price_per_minute_usd / l.hosted_price_per_minute_usd) * 100)}% less`)),
+              td('rn-n rn-hide-sm', l.jobs_7d ? num(l.jobs_7d) : '—'), td('rn-n rn-dim rn-hide-sm', dur(l.queue_p50_ms)))))),
   );
 }
 
@@ -1426,96 +1473,98 @@ function ReposPage({ api, ui, canManage, linked }) {
   const all = repos.data?.repos || [];
   const shown = all.filter((r) => r.full_name.toLowerCase().includes(q.trim().toLowerCase()));
   const accounts = (insts.data?.installations || []);
-  const ConnectBtn = (label) => h(Button, { type: 'button', variant: 'primary', disabled: !canManage || busy === 'connect', onClick: connect,
-    title: canManage ? undefined : 'Only an org owner or admin can connect GitHub' }, busy === 'connect' ? 'Opening GitHub…' : label);
+  const ConnectBtn = (label, icon) => h(Button, { type: 'button', variant: 'accent', disabled: !canManage || busy === 'connect', onClick: connect,
+    title: canManage ? undefined : 'Only an org owner or admin can connect GitHub' }, busy !== 'connect' && icon, busy === 'connect' ? 'Opening GitHub…' : label);
   if (repos.data && !all.length && !accounts.length) {
     return h(Frame, { className: 'py-12' }, h(ui.EmptyState, {
       art: ui.EaArt?.layers?.(),
       title: 'Connect GitHub to run jobs on Platinum',
       hint: 'Install the runner GitHub App on an account you administer, then choose its repositories.',
-      action: ConnectBtn('Connect GitHub'),
+      action: ConnectBtn('Connect GitHub', Ico.github?.()),
     }));
   }
+  const enabled = all.filter((r) => r.enabled).length;
+  const sw = (on, label, title, disabled, onClick) => h(Switch, { checked: !!on, 'aria-label': label, title, disabled, onCheckedChange: onClick, className: 'align-middle' });
   return h('div', { className: 'rn-page' },
-    h('div', { className: 'rn-row' },
-      h(ui.SearchInput, { value: q, onChange: setQ, placeholder: 'Filter repositories', className: 'flex-1 min-w-[180px] max-w-[320px]' }),
-      repos.data && h('span', { className: 'rn-hint' }, `${all.filter((r) => r.enabled).length} of ${all.length} enabled`),
-      accounts.length > 0 && h('span', { className: 'rn-hint rn-hide-sm' }, '· ' + accounts.map((a) => a.account_login + (a.suspended_at ? ' (suspended)' : '')).join(', ')),
-      h('div', { className: 'rn-push flex gap-2' },
-        h(Button, { type: 'button', variant: 'secondary', disabled: !canManage || busy === 'sync', onClick: sync }, busy === 'sync' ? 'Syncing…' : 'Sync'),
-        ConnectBtn('Add repositories on GitHub')),
-    ),
-    !repos.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 200 }, { w: 50 }, { w: 40, num: true }, { w: 30, num: true }], 4))
-      : shown.length === 0 ? h(Frame, { className: 'py-8' }, h(ui.EmptyState, { title: `No repository matches “${q}”` }))
-      : h(Table, { heads: [['Repository'], ['Visibility', 'rn-hide-sm'], ['Jobs, 7d', 'text-right'], ['Last job', 'text-right rn-hide-sm'], ['Sticky disk', 'text-right rn-hide-sm'], ['Hold failed', 'text-right rn-hide-md'], ['Enabled', 'text-right']] },
-          shown.map((r) => h('tr', { key: r.full_name, className: r.installation_id === null ? 'rn-dim' : '' },
-            td('rn-grow', h('span', { className: r.installation_id === null ? '' : 'text-zinc-200' }, r.full_name),
-              r.installation_id === null && h('span', { className: 'rn-dim' }, ' · no longer granted')),
-            td('rn-dim rn-hide-sm', r.private ? 'Private' : 'Public'),
-            td('rn-n' + (r.jobs_7d ? '' : ' rn-dim'), num(r.jobs_7d || 0)),
-            td('rn-n rn-dim rn-hide-sm', ago(r.last_job_at)),
-            td('rn-n rn-hide-sm', h('button', {
-              type: 'button', className: 'rn-switch', role: 'switch', 'aria-checked': !!r.sticky_disk, 'aria-label': `Sticky disk for ${r.full_name}`,
-              title: `Jobs of ${r.full_name} find /mnt/sticky as the last successful default-branch build left it`,
-              disabled: !canManage || busy === r.full_name, onClick: () => patch(r, { sticky_disk: !r.sticky_disk }),
-            })),
-            td('rn-n rn-hide-md', h('select', {
-              className: 'bg-transparent text-[12px] text-zinc-300 border border-zinc-800 h-[26px] px-1', 'aria-label': `Keep a failed job's VM of ${r.full_name} for a debug shell`,
-              value: r.debug_hold_minutes || 0, disabled: !canManage || busy === r.full_name,
-              onChange: (e) => patch(r, { debug_hold_minutes: Number(e.target.value) }),
-            }, HOLDS.map(([m, t]) => h('option', { key: m, value: m }, t)))),
-            td('rn-n', h('button', {
-              type: 'button', className: 'rn-switch', role: 'switch', 'aria-checked': r.enabled, 'aria-label': `Run ${r.full_name} on Platinum`,
-              disabled: !canManage || busy === r.full_name || (r.installation_id === null && !r.enabled), onClick: () => toggle(r),
-            }))))),
-    shown.some((r) => r.enabled && !r.jobs_7d) && h('div', { className: 'rn-hint' },
-      'An enabled repository with no jobs this week still runs elsewhere: point its jobs at a label from Labels.'),
+    h(Head, { page: 'repositories', actions: h(React.Fragment, null,
+      h(Button, { type: 'button', variant: 'secondary', disabled: !canManage || busy === 'sync', onClick: sync }, busy === 'sync' ? 'Syncing…' : 'Sync with GitHub'),
+      ConnectBtn('Add repositories', h(AddIcon))) }),
+    h('div', { className: 'rn-tb' },
+      h(ui.SearchInput, { value: q, onChange: setQ, placeholder: 'Filter repositories', className: 'flex-1 min-w-[180px] max-w-[360px]' }),
+      repos.data && h('span', { className: 'rn-count rn-push' }, `${enabled} of ${all.length} enabled`)),
+    h(Card, { title: 'Repositories', meta: accounts.length ? accounts.map((a) => a.account_login + (a.suspended_at ? ' (suspended)' : '')).join(', ') : null, flush: true,
+      foot: shown.some((r) => r.enabled && !r.jobs_7d) ? 'An enabled repository with no jobs this week still runs elsewhere. Point its jobs at a machine from Machines.' : null },
+      !repos.data ? h(Table, { flush: true, heads: [['']] }, ui.SkelRows([{ w: 200 }, { w: 50 }, { w: 40, num: true }, { w: 30, num: true }], 4))
+        : shown.length === 0 ? h('div', { className: 'py-8' }, h(ui.EmptyState, { title: `No repository matches “${q}”` }))
+        : h(Table, { flush: true, heads: [['Repository'], ['Jobs, 7d', 'text-right'], ['Last job', 'text-right rn-hide-sm'], ['Sticky disk', 'text-right rn-hide-sm'], ['Keep failed VM', 'rn-hide-md'], ['Enabled', 'text-right']] },
+            shown.map((r) => h('tr', { key: r.full_name, className: 'rh-row' + (r.installation_id === null ? ' rn-dim' : '') },
+              td('rn-grow', h('div', { className: 'rn-cell' }, h('span', { className: 'p' }, r.full_name),
+                h('span', { className: 's' }, r.installation_id === null ? 'No longer granted' : r.private ? 'Private' : 'Public'))),
+              td('rn-n' + (r.jobs_7d ? '' : ' rn-dim'), num(r.jobs_7d || 0)),
+              td('rn-n rn-dim rn-hide-sm', ago(r.last_job_at)),
+              td('rn-n rn-hide-sm', sw(r.sticky_disk, `Sticky disk for ${r.full_name}`, `Jobs find /mnt/sticky as the last successful default-branch job left it`,
+                !canManage || busy === r.full_name, () => patch(r, { sticky_disk: !r.sticky_disk }))),
+              td('rn-hide-md', h(PlatinumSelect, {
+                className: 'input', style: { width: 112, height: 30 }, 'aria-label': `Keep a failed job's VM of ${r.full_name} for a debug shell`,
+                value: String(r.debug_hold_minutes || 0), disabled: !canManage || busy === r.full_name,
+                onChange: (e) => patch(r, { debug_hold_minutes: Number(e.target.value) }),
+              }, HOLDS.map(([m, t]) => h('option', { key: m, value: String(m) }, t)))),
+              td('rn-n', sw(r.enabled, `Run ${r.full_name} on Platinum`, undefined,
+                !canManage || busy === r.full_name || (r.installation_id === null && !r.enabled), () => toggle(r))))))),
   );
 }
 
 // ── sticky disks ───────────────────────────────────────────────────────────
 
 const HOLDS = [[0, 'Off'], [15, '15 min'], [30, '30 min'], [60, '1 hour']];
-const COPY_STATE = { forking: 'forking', leased: 'in a job', current: 'current version', discarding: 'deleting', discarded: 'discarded' };
+const COPY_STATE = { forking: 'Forking', leased: 'In a job', current: 'Current version', discarding: 'Deleting', discarded: 'Discarded' };
 
 function StickyPage({ api, ui, canManage }) {
   const [tick, setTick] = useState(0);
   const s = useGet(api, '/v1/runners/sticky', [tick]);
+  const head = h(Head, { page: 'sticky', actions: h(Button, { type: 'button', variant: 'secondary', onClick: () => goRunners('repositories') }, 'Choose repositories') });
   if (unconfigured(s.err)) return h(NotSetUp, { ui });
-  if (s.err) return h(Failed, { err: s.err });
+  if (s.err) return h('div', { className: 'rn-page' }, head, h(Failed, { err: s.err }));
   const del = async (d) => {
     const go = () => api.del(`/v1/runners/sticky/disks/${d.id}`).then(() => setTick((x) => x + 1));
     if (ui.confirm) await ui.confirm({ title: `Delete the sticky disk of ${d.repo}?`, body: 'Its next job starts with an empty disk.', confirmLabel: 'Delete', danger: true, action: go });
     else await go().catch(() => {});
   };
   const disks = s.data?.disks || [], copies = s.data?.copies || [];
-  return h('div', { className: 'rn-page' },
-    h('div', { className: 'rn-hint' }, 'Turn one on per repository in Repositories. Every job mounts its own copy at ', h('code', null, s.data?.mount_path || '/mnt/sticky'),
-      '; a successful job\'s copy becomes the next version, the last to finish winning. Failed jobs and pull requests of public repositories never write it.'),
-    !s.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 200 }, { w: 60 }, { w: 60, num: true }], 3))
-      : disks.length === 0 ? h(Frame, { className: 'py-8' }, h(ui.EmptyState, { title: 'No sticky disks yet', hint: 'A repository with a sticky disk gets one at its first job.' }))
-      : h(Table, { heads: [['Repository'], ['Versions', 'text-right'], ['Last version', 'text-right rn-hide-sm'], ['Last used', 'text-right'], ['', 'text-right']] },
-          disks.map((d) => h('tr', { key: d.id },
-            td('rn-grow', h('span', { className: 'text-zinc-200' }, d.repo), d.key !== 'default' && h('span', { className: 'rn-dim' }, ` · ${d.key}`)),
-            td('rn-n', num(d.generation)), td('rn-n rn-dim rn-hide-sm', d.committed_at ? ago(d.committed_at) : 'none yet'), td('rn-n rn-dim', ago(d.last_used_at)),
-            td('rn-n', canManage && h('button', { type: 'button', className: 'rn-chip', onClick: () => del(d), title: 'Delete: the next job starts cold' }, ui.Ico?.trash?.(), 'Delete'))))),
-    copies.length > 0 && h(React.Fragment, null,
-      h('div', { className: 'rn-h2' }, 'Recent job copies'),
-      h(Table, { heads: [['Repository'], ['Runner', 'rn-hide-sm'], ['State'], ['Why', 'rn-hide-md'], ['When', 'text-right']] },
-        copies.slice(0, 20).map((c) => h('tr', { key: c.id },
-          td('', Tag(short(c.repo))), td('rn-hide-sm', h('code', { className: 'text-[12px]' }, c.runner_name)),
+  const mount = s.data?.mount_path || '/mnt/sticky';
+  return h('div', { className: 'rn-page' }, head,
+    h(Card, { title: 'Disks', meta: s.data ? num(disks.length) : null, flush: true,
+      foot: h('span', null, 'Each job mounts its own copy at ', h('code', { className: 'rn-mono' }, mount),
+        '. A successful job\'s copy becomes the next version. Failed jobs and pull requests from public repositories never write it.') },
+      !s.data ? h(Table, { flush: true, heads: [['']] }, ui.SkelRows([{ w: 200 }, { w: 60 }, { w: 60, num: true }], 3))
+        : disks.length === 0 ? h('div', { className: 'py-8' }, h(ui.EmptyState, { title: 'No sticky disks yet', hint: 'A repository with a sticky disk gets one at its first job.' }))
+        : h(Table, { flush: true, heads: [['Repository'], ['Versions', 'text-right'], ['Last version', 'text-right rn-hide-sm'], ['Last used', 'text-right'], ['', 'text-right']] },
+            disks.map((d) => h('tr', { key: d.id, className: 'rh-row' },
+              td('rn-grow', h('div', { className: 'rn-cell' }, h('span', { className: 'p' }, d.repo), d.key !== 'default' && h('span', { className: 's' }, d.key))),
+              td('rn-n', num(d.generation)), td('rn-n rn-dim rn-hide-sm', d.committed_at ? ago(d.committed_at) : 'None yet'), td('rn-n rn-dim', ago(d.last_used_at)),
+              td('rn-n', canManage && (ui.IconBtn ? h(ui.IconBtn, { icon: 'trash', label: `Delete the sticky disk of ${d.repo}`, danger: true, onClick: () => del(d) })
+                : h(Button, { type: 'button', variant: 'ghost', size: 'sm', onClick: () => del(d) }, 'Delete'))))))),
+    copies.length > 0 && h(Card, { title: 'Recent job copies', meta: num(Math.min(20, copies.length)), flush: true },
+      h(Table, { flush: true, heads: [['Runner'], ['State'], ['Why', 'rn-hide-md'], ['When', 'text-right']] },
+        copies.slice(0, 20).map((c) => h('tr', { key: c.id, className: 'rh-row' },
+          td('', h('div', { className: 'rn-cell' }, h('span', { className: 'p mono' }, c.runner_name), h('span', { className: 's' }, short(c.repo)))),
           td('', COPY_STATE[c.state] || c.state), td('rn-grow rn-dim rn-hide-md', c.reason || '—'), td('rn-n rn-dim', ago(c.created_at)))))),
   );
 }
 
 // ── performance ────────────────────────────────────────────────────────────
 
+const PERF_RANGES = [[{ key: '1d', label: 'Last 24 hours' }, { key: '7d', label: 'Last 7 days' }, { key: '30d', label: 'Last 30 days' }]];
+const RANGE_WORDS = { '1d': 'the day before', '7d': 'the 7 days before', '30d': 'the 30 days before' };
+const CHARTS = [{ key: 'runs', label: 'Runs' }, { key: 'queue', label: 'Queue time' }, { key: 'duration', label: 'Duration' }];
+
 function PerformancePage({ api, ui }) {
   const [range, setRange] = useState('7d');
   const [mode, setMode] = useState('runs');
   const p = useGet(api, `/v1/runners/performance?range=${range}`);
+  const head = h(Head, { page: 'performance', actions: h(TimeRangePicker, { groups: PERF_RANGES, value: range, onChange: setRange }) });
   if (unconfigured(p.err)) return h(NotSetUp, { ui });
-  if (p.err) return h(Failed, { err: p.err });
+  if (p.err) return h('div', { className: 'rn-page' }, head, h(Failed, { err: p.err }));
   const d = p.data;
   const xl = (i) => {
     if (!d) return '';
@@ -1523,44 +1572,53 @@ function PerformancePage({ api, ui }) {
     return range === '1d' ? t.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : t.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   };
   const rate = (t) => (t.ok + t.failed ? t.ok / (t.ok + t.failed) : null);
-  const stat = (k, v, delta) => h('div', { className: 'rn-stat' }, h('div', { className: 'k' }, k),
-    h('div', { className: 'v' }, v, delta && h('span', { className: 'd' }, delta)));
+  const vs = RANGE_WORDS[range];
+  // One delta per figure, beside it; the comparison it makes is in its title.
+  const delta = (txt) => (txt ? `${txt} vs ${vs}` : `No change vs ${vs}`);
   const c = d?.current, pv = d?.previous;
-  return h('div', { className: 'rn-page' },
-    h('div', { className: 'rn-row' },
-      h(ui.Segmented, { ariaLabel: 'Range', value: range, onChange: setRange, options: ['1d', '7d', '30d'].map((r) => ({ key: r, label: r })) }),
-      h('span', { className: 'rn-hint rn-push' }, `Against the previous ${range === '1d' ? 'day' : range === '7d' ? '7 days' : '30 days'}`)),
-    !d ? h(Frame, { className: 'rn-hint px-4 py-6' }, 'loading…') : h(React.Fragment, null,
-      h(Frame, { className: 'rn-stats' },
-        stat('Runs', num(c.runs), change(c.runs, pv.runs)),
-        stat('Success rate', rate(c) == null ? '—' : pct(rate(c)),
-          rate(c) != null && rate(pv) != null ? `${(rate(c) - rate(pv)) * 100 >= 0 ? '+' : '−'}${Math.abs((rate(c) - rate(pv)) * 100).toFixed(1)} pts` : null),
-        stat('Queue p50', dur(c.queue_p50_ms), change(c.queue_p50_ms, pv.queue_p50_ms)),
-        stat('Queue p90', dur(c.queue_p90_ms), change(c.queue_p90_ms, pv.queue_p90_ms)),
-        stat('Duration p50', dur(c.duration_p50_ms), change(c.duration_p50_ms, pv.duration_p50_ms))),
-      !d.buckets.some((b) => b.ok || b.cancelled || b.failed)
-        ? h(Frame, { className: 'py-8' }, h(ui.EmptyState, { title: 'No runs in this range', hint: 'The chart fills in once jobs run on Platinum.' }))
-        : h(Frame, { className: 'rn-chart' },
-        h('div', { className: 'rn-row' },
-          h(ui.Segmented, { ariaLabel: 'Chart', value: mode, onChange: setMode, options: [{ key: 'runs', label: 'Runs' }, { key: 'queue', label: 'Queue' }, { key: 'duration', label: 'Duration' }] }),
-          h('div', { className: 'rn-legend' }, ...(mode === 'runs'
-            ? [['Success', 'bg-zinc-400'], ['Cancelled', 'bg-zinc-700'], ['Failed', 'bg-red-400']]
-            : [['p50', 'bg-zinc-200'], ['p90', 'bg-zinc-600']]).map(([n, cls]) => h('span', { key: n }, h('i', { className: cls }), n))),
-          h('span', { className: 'rn-hint rn-push rn-hide-sm' }, range === '1d' ? 'per hour' : 'per day')),
-        mode === 'runs'
-          ? h(Bars, { stacks: d.buckets.map((b) => [[b.ok, 'fill-zinc-400'], [b.cancelled, 'fill-zinc-700'], [b.failed, 'b-err']]), xl, fmtY: num })
-          : h(Lines, {
-              series: [[d.buckets.map((b) => mode === 'queue' ? b.queue_p90_ms : b.duration_p90_ms), 'text-zinc-600', true],
-                [d.buckets.map((b) => mode === 'queue' ? b.queue_p50_ms : b.duration_p50_ms), 'text-zinc-200']], xl, fmtY: dur,
-            })),
-      h('div', { className: 'rn-h2' }, 'Slowest workflows'),
-      d.workflows.length === 0 ? h(Frame, { className: 'py-8' }, h(ui.EmptyState, { title: 'No finished runs in this range' }))
-        : h(Table, { heads: [['Workflow'], ['Repository'], ['Runs', 'text-right'], ['p50', 'text-right'], ['p95', 'text-right rn-hide-sm'], ['Change', 'text-right'], ['Failed', 'text-right rn-hide-sm']] },
-            d.workflows.map((w) => h('tr', { key: w.repo + '\n' + w.workflow },
-              td('', h('span', { className: 'text-zinc-200' }, w.workflow)), td('', Tag(short(w.repo))),
-              td('rn-n', num(w.runs)), td('rn-n', dur(w.p50_ms)), td('rn-n rn-dim rn-hide-sm', dur(w.p95_ms)),
-              td('rn-n ' + (w.change != null && w.change >= 0.2 ? 'b-stop' : 'rn-dim'), w.change == null ? '—' : (w.change >= 0.2 ? '↑ ' : '') + change(w.p50_ms, w.previous_p50_ms)),
-              td('rn-n rn-hide-sm', w.runs ? Math.round((w.failed / w.runs) * 100) + '%' : '—')))),
+  const bucket = range === '1d' ? 'per hour' : 'per day';
+  // One list of series feeds the marks, the legend and the hover tip, so their colours always agree.
+  const B = d?.buckets || [];
+  const perfSeries = mode === 'runs'
+    ? [{ label: 'Success', color: 'var(--rc-ok)', values: B.map((b) => b.ok) },
+       { label: 'Cancelled', color: 'color-mix(in srgb, var(--rc-ok) 35%, transparent)', values: B.map((b) => b.cancelled) },
+       { label: 'Failed', color: 'var(--rc-fail)', values: B.map((b) => b.failed) }]
+    : [{ label: 'p50', color: 'var(--color-zinc-200)', values: B.map((b) => (mode === 'queue' ? b.queue_p50_ms : b.duration_p50_ms)) },
+       { label: 'p90', color: 'var(--color-zinc-500)', dash: true, values: B.map((b) => (mode === 'queue' ? b.queue_p90_ms : b.duration_p90_ms)) }];
+  const tipTitle = (i) => {
+    const t = new Date(Date.parse(d.start) + i * d.bucket_ms);
+    return range === '1d'
+      ? `${t.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}, ${t.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`
+      : t.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+  };
+  return h('div', { className: 'rn-page' }, head,
+    !d ? h(Frame, { className: 'rn-hint px-4 py-6' }, 'Loading…') : h(React.Fragment, null,
+      Kpis(
+        h(Kpi, { ui, k: 'Runs', v: num(c.runs), s: delta(change(c.runs, pv.runs)) }),
+        h(Kpi, { ui, k: 'Success rate', v: rate(c) == null ? '—' : pct(rate(c)),
+          s: delta(rate(c) != null && rate(pv) != null ? `${(rate(c) - rate(pv)) * 100 >= 0 ? '+' : '−'}${Math.abs((rate(c) - rate(pv)) * 100).toFixed(1)} pts` : null) }),
+        h(Kpi, { ui, k: 'Queue p50', v: dur(c.queue_p50_ms), s: delta(change(c.queue_p50_ms, pv.queue_p50_ms)) }),
+        h(Kpi, { ui, k: 'Duration p50', v: dur(c.duration_p50_ms), s: delta(change(c.duration_p50_ms, pv.duration_p50_ms)) })),
+      h(Card, {
+        label: CHARTS.find((x) => x.key === mode).label,
+        lead: h(ui.Segmented, { ariaLabel: 'Chart', value: mode, onChange: setMode, options: CHARTS }),
+        actions: h(React.Fragment, null,
+          h(Legend, { series: perfSeries }),
+          h('span', { className: 'rn-count' }, bucket)),
+      },
+        !d.buckets.some((b) => b.ok || b.cancelled || b.failed)
+          ? h(ui.EmptyState, { title: 'No runs in this range', hint: 'The chart fills in once jobs run on Platinum.' })
+          : mode === 'runs'
+            ? h(Bars, { series: perfSeries, xl, title: tipTitle, fmtY: num })
+            : h(Lines, { series: perfSeries, xl, title: tipTitle, fmtY: dur })),
+      h(Card, { title: 'Slowest workflows', meta: d.workflows.length ? num(d.workflows.length) : null, flush: true },
+        d.workflows.length === 0 ? h('div', { className: 'py-8' }, h(ui.EmptyState, { title: 'No finished runs in this range' }))
+          : h(Table, { flush: true, heads: [['Workflow'], ['Runs', 'text-right'], ['p50', 'text-right'], ['p95', 'text-right rn-hide-sm'], ['Change', 'text-right'], ['Failed', 'text-right rn-hide-sm']] },
+              d.workflows.map((w) => h('tr', { key: w.repo + '\n' + w.workflow },
+                td('rn-grow', h('div', { className: 'rn-cell' }, h('span', { className: 'p' }, w.workflow), h('span', { className: 's' }, w.repo))),
+                td('rn-n', num(w.runs)), td('rn-n', dur(w.p50_ms)), td('rn-n rn-dim rn-hide-sm', dur(w.p95_ms)),
+                td('rn-n ' + (w.change != null && w.change >= 0.2 ? 'b-stop' : 'rn-dim'), w.change == null ? '—' : change(w.p50_ms, w.previous_p50_ms)),
+                td('rn-n rn-hide-sm', w.runs ? Math.round((w.failed / w.runs) * 100) + '%' : '—'))))),
     ),
   );
 }
@@ -1568,20 +1626,14 @@ function PerformancePage({ api, ui }) {
 // ── shared: job pages, prices, state colours ───────────────────────────────
 
 const MORE_CSS = `
-.rn-kpis { border: 1px solid var(--color-zinc-800); display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
-.rn-kpi { padding: 14px 16px 13px; border-left: 1px solid var(--color-zinc-900); min-width: 0; }
-.rn-kpi:first-child { border-left: 0; }
-.rn-kpi .k { display: flex; align-items: center; gap: 7px; font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--color-zinc-500); }
-.rn-kpi .k svg { width: 13px; height: 13px; }
-.rn-kpi .v { font: 500 24px/1.25 var(--font-mono); font-variant-numeric: tabular-nums; margin-top: 6px; color: var(--color-zinc-100); }
-.rn-kpi .v.hi { color: var(--color-brand-400); }
-.rn-kpi .s { font-size: 11.5px; color: var(--color-zinc-500); margin-top: 2px; font-variant-numeric: tabular-nums; }
-@media (max-width: 860px) { .rn-kpi { border-left: 0; border-top: 1px solid var(--color-zinc-900); } .rn-kpi:first-child { border-top: 0; } }
+.rn-kpis-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 1100px) { .rn-kpis-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 767px) { .rn-kpis-4 { grid-template-columns: 1fr; } }
 .rn-grid2 { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; }
 @media (max-width: 1100px) { .rn-grid2 { grid-template-columns: minmax(0, 1fr); } }
 .rn-card { border: 1px solid var(--color-zinc-800); min-width: 0; }
 .rn-card-h { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--color-zinc-900); }
-.rn-card-h .t { font: 500 11px var(--font-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--color-zinc-400); }
+.rn-card-h .t { font: 500 13px var(--font-sans); color: var(--color-zinc-200); }
 .rn-card-h .m { margin-left: auto; font-size: 11.5px; color: var(--color-zinc-500); }
 .rn-card-b { padding: 14px; }
 .rn-wall { display: flex; flex-wrap: wrap; gap: 3px; }
@@ -1620,6 +1672,75 @@ const MORE_CSS = `
 .rn-note .ic { color: var(--color-zinc-500); display: inline-flex; margin-top: 1px; }
 `;
 
+// One page structure for every Runners page: the head (title, a line, the page's controls, the group's tabs), a
+// toolbar, then cards. A card has a head row (title, a count, its own controls) and holds a chart or a table edge
+// to edge; numbers sit in one stat strip per page.
+const PAGE_CSS = `
+.rn-ph { margin-bottom: 4px; }
+.rn-ph-sep { width: 1px; height: 20px; background: var(--color-zinc-800); margin: 0 4px; }
+.rn-ph-row { display: flex; align-items: flex-start; gap: 12px 16px; flex-wrap: wrap; }
+.rn-ph-t { flex: 1 1 260px; min-width: 0; }
+.rn-ph-t h1 { font: 500 18px/32px var(--font-mono); color: var(--color-zinc-100); margin: 0; }
+.rn-ph-t p { margin: 0; font-size: 13px; line-height: 20px; color: var(--color-zinc-500); max-width: 620px; }
+.rn-ph-a { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 32px; }
+.rn-ph .rn-tabs { margin: 14px 0 0; }
+.rn-tb { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.rn-tb .rn-push { margin-left: auto; }
+/* Filters stay under the top bar while the list scrolls; the page colour runs to the content edges so rows never show
+   beside it. */
+.rn-sticky { position: sticky; top: var(--dx-top, 56px); z-index: 5; background: var(--dx-page, var(--ui-page)); margin: -10px -24px; padding: 10px 24px; }
+@media (max-width: 767px) { .rn-sticky { margin-inline: -16px; padding-inline: 16px; } }
+.rn-tb .rn-count { font-size: 12.5px; color: var(--color-zinc-500); font-variant-numeric: tabular-nums; }
+.rn-sel { width: 148px; min-width: 0; }
+.rn-sel.on { border-color: var(--color-zinc-400); color: var(--color-zinc-100); }
+.rn-card { background: var(--ui-surface, transparent); }
+.rn-card-h { min-height: 44px; padding: 6px 14px; flex-wrap: wrap; }
+.rn-card-h .t { font: 500 13px/20px var(--font-sans); color: var(--color-zinc-200); margin: 0; }
+.rn-card-h .m { margin-left: 0; font-size: 12px; color: var(--color-zinc-500); font-variant-numeric: tabular-nums; }
+.rn-card-h .a { margin-left: auto; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.rn-card-f { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 14px; border-top: 1px solid var(--color-zinc-900); font-size: 12px; color: var(--color-zinc-500); }
+.rn-card-f .rn-push { margin-left: auto; }
+.rn-card .data-table thead th { font-weight: 400; }
+.rn-card-h .rn-legend { margin: 0; font: 12px var(--font-sans); gap: 12px; }
+.rn-sw { display: inline-block; width: 10px; height: 10px; flex: none; background: var(--sw); }
+.rn-sw.dash { height: 0; border-top: 2px dashed var(--sw); background: none; }
+.rn-legend .rn-sw { margin-right: 6px; }
+.rc-tip .r .rn-sw { margin-right: 2px; }
+.rn-plot { position: relative; touch-action: pan-y; }
+.rn-plot .rn-hi { fill: var(--color-zinc-500); opacity: .12; }
+.rn-plot .rn-cross { stroke: var(--color-zinc-500); stroke-dasharray: 2 3; }
+.rn-plot .rn-dot { stroke: var(--dx-page, var(--ui-page)); stroke-width: 2; }
+.rn-card > .rn-plot, .rn-card .rn-card-b > .rn-plot { margin-top: 2px; }
+.rn-cell { display: flex; flex-direction: column; min-width: 0; }
+.rn-cell .p { color: var(--color-zinc-100); font-size: 13.5px; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rn-cell .p.mono { font: 12.5px/20px var(--font-mono); }
+.rn-cell .s { color: var(--color-zinc-500); font-size: 12px; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rn-mono { font-family: var(--font-mono); font-size: 12.5px; }
+.rn-sug { display: inline-flex; align-items: center; gap: 6px; font: 12.5px var(--font-mono); color: var(--color-zinc-300); white-space: nowrap; }
+.rn-sug .to { color: var(--color-zinc-100); }
+.rn-sug .ar { color: var(--color-zinc-600); }
+.rn-set { display: flex; flex-direction: column; }
+.rn-set-row { display: flex; align-items: center; gap: 16px; padding: 14px; border-top: 1px solid var(--color-zinc-900); }
+.rn-set-row:first-child { border-top: 0; }
+.rn-set-row .l { flex: 1; min-width: 0; }
+.rn-set-row .l b { display: block; font-weight: 500; font-size: 13px; color: var(--color-zinc-200); }
+.rn-set-row .l span { display: block; font-size: 12.5px; color: var(--color-zinc-500); margin-top: 2px; }
+.rn-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); border: 1px solid var(--color-zinc-800); }
+.rn-split > section + section { border-left: 1px solid var(--color-zinc-800); }
+.rn-split .rn-card-h { border-bottom: 1px solid var(--color-zinc-900); }
+.rn-split > section { display: flex; flex-direction: column; min-width: 0; }
+.rn-split .rn-code { flex: 1; resize: none; }
+@media (max-width: 1100px) { .rn-split { grid-template-columns: minmax(0, 1fr); } .rn-split > section + section { border-left: 0; border-top: 1px solid var(--color-zinc-800); } }
+.rn-log-h { display: flex; align-items: center; gap: 12px; padding: 6px 6px 6px 12px; border-bottom: 1px solid var(--color-zinc-800); font: 12px var(--font-sans); color: var(--color-zinc-500); flex-wrap: wrap; }
+.rn-log-h .c { display: inline-flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; }
+.rn-log-h .c.err { color: var(--rn-fail); } .rn-log-h .c.warn { color: var(--rn-queue); }
+.rn-log-h .rn-push { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.rn-log-h { padding: 8px 12px; background: color-mix(in srgb, var(--color-zinc-900) 40%, transparent); }
+.rn-log-tb { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rn-back { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--color-zinc-500); margin-bottom: 8px; }
+.rn-back:hover { color: var(--color-zinc-200); }
+`;
+
 const STATE_NAME = { ok: 'succeeded', fail: 'failed', running: 'running', queued: 'queued', cancelled: 'cancelled' };
 
 /** GET `path` now and every `ms` while the tab is visible; the server adds things up, the page only draws them. */
@@ -1636,16 +1757,24 @@ function usePoll(api, path, ms) {
 }
 const usd = (n) => n == null ? '—' : '$' + (n >= 100 ? Math.round(n).toLocaleString('en-US') : n.toFixed(2));
 
-function Kpi({ ui, icon, k, v, s, hi }) {
-  return h('div', { className: 'rn-kpi' },
-    h('div', { className: 'k' }, icon && ui.Ico[icon]?.(), k),
-    h('div', { className: 'v' + (hi ? ' hi' : '') }, v ?? '—'),
-    s && h('div', { className: 's' }, s));
+/** A figure tile, the Billing page's (shell.css .dx-kpi): label, the figure, one line of context. */
+function Kpi({ k, v, s }) {
+  return h('div', { className: 'dx-kpi min-w-0' },
+    h('div', { className: 'dx-kpi-label truncate' }, k),
+    v == null
+      ? h('span', { className: 'skeleton', style: { display: 'block', width: 84, height: 28, marginTop: 10 } })
+      : h('div', { className: 'dx-kpi-value tabular-nums truncate' }, v),
+    s && h('div', { className: 'dx-kpi-hint truncate' }, s));
 }
-function Card({ title, meta, children, flush }) {
-  return h('section', { className: 'rn-card' },
-    h('div', { className: 'rn-card-h' }, h('span', { className: 't' }, title), meta && h('span', { className: 'm' }, meta)),
-    flush ? children : h('div', { className: 'rn-card-b' }, children));
+/** A row of tiles, as many columns as tiles (3 or 4). */
+const Kpis = (...tiles) => { const t = tiles.filter(Boolean); return h('div', { className: 'dx-kpis' + (t.length === 4 ? ' rn-kpis-4' : '') }, ...t); };
+function Card({ title, lead, label, meta, actions, foot, children, flush, className = '' }) {
+  return h('section', { className: 'rn-card ' + className, 'aria-label': label || (typeof title === 'string' ? title : undefined) },
+    (title || lead || actions) && h('div', { className: 'rn-card-h' },
+      lead, title && h('h2', { className: 't' }, title), meta != null && h('span', { className: 'm' }, meta),
+      actions && h('div', { className: 'a' }, actions)),
+    flush ? children : h('div', { className: 'rn-card-b' }, children),
+    foot && h('div', { className: 'rn-card-f' }, foot));
 }
 
 // ── usage ──────────────────────────────────────────────────────────────────
@@ -1664,23 +1793,32 @@ const monthName = (p, long = false) => new Date(`${p}-01T00:00:00Z`).toLocaleStr
 const utcDay = (t) => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 const BY = [['workflow', 'Workflow', 'by_workflow'], ['repo', 'Repository', 'by_repo'], ['label', 'Label', 'by_label']];
 
+const SPEND = [{ label: 'Platinum', color: 'var(--color-zinc-300)' }, { label: 'GitHub-hosted', color: 'var(--color-zinc-500)', dash: true }];
+
 /** Spend per day: our cost as bars, GitHub-hosted as a dashed line; today stops the line (it is partial). */
 function SpendChart({ buckets }) {
   const [ref, w] = useWidth();
   const today = new Date().toISOString().slice(0, 10);
   const days = buckets.filter((b) => b.t.slice(0, 10) <= today);
+  const [hi, on] = useHoverBucket(days.length, w);
   const max = nice(Math.max(1e-9, ...days.map((d) => Math.max(d.cost_usd, d.t.slice(0, 10) === today ? 0 : d.hosted_usd))));
   // The axis ends today, like the month so far.
   const iw = w - L - R, ih = H - T - B, bw = iw / Math.max(1, days.length);
   const x = (i) => L + i * bw + bw / 2, y = (v) => T + ih - (v / max) * ih;
   const line = days.filter((d) => d.t.slice(0, 10) !== today).map((d, i) => `${x(i)},${y(d.hosted_usd)}`).join(' ');
   const every = Math.ceil(days.length / Math.max(2, Math.floor(iw / 60)));
-  return h('div', { ref, className: 'rn-plot', role: 'img', 'aria-label': `Spend per day: ${usd(days.reduce((s, d) => s + d.cost_usd, 0))} here, ${usd(days.reduce((s, d) => s + d.hosted_usd, 0))} on GitHub-hosted runners` },
+  const d = hi != null ? days[hi] : null;
+  const partial = d && d.t.slice(0, 10) === today;
+  return h('div', { ref, className: 'rn-plot', ...on, role: 'img', 'aria-label': `Spend per day: ${usd(days.reduce((s, d) => s + d.cost_usd, 0))} here, ${usd(days.reduce((s, d) => s + d.hosted_usd, 0))} on GitHub-hosted runners` },
     h(ChartFrame, { w, max, fmtY: (v) => (v ? '$' + (v >= 100 ? Math.round(v) : +v.toFixed(2)) : '0') },
-      ...days.map((d, i) => h('rect', { key: d.t, x: L + i * bw + bw * 0.2, y: y(d.cost_usd), width: bw * 0.6, height: Math.max(0, T + ih - y(d.cost_usd)), className: 'fill-zinc-300' },
-        h('title', null, `${utcDay(Date.parse(d.t))}${d.t.slice(0, 10) === today ? ', so far' : ''} · ${usd(d.cost_usd)} here · ${usd(d.hosted_usd)} on GitHub · ${num(d.jobs)} jobs`))),
-      line && h('polyline', { fill: 'none', className: 'text-zinc-500', style: { stroke: 'currentColor' }, strokeWidth: 1.5, strokeDasharray: '4 3', points: line }),
-      ...days.map((d, i) => (i % every === 0 ? h('text', { key: 'x' + i, x: x(i), y: H - 6, textAnchor: 'middle' }, utcDay(Date.parse(d.t))) : null))));
+      hi != null && h('rect', { x: L + hi * bw, y: T, width: bw, height: ih, className: 'rn-hi' }),
+      ...days.map((d, i) => h('rect', { key: d.t, x: L + i * bw + bw * 0.2, y: y(d.cost_usd), width: bw * 0.6, height: Math.max(0, T + ih - y(d.cost_usd)),
+        style: { fill: SPEND[0].color } })),
+      line && h('polyline', { fill: 'none', style: { stroke: SPEND[1].color }, strokeWidth: 1.5, strokeDasharray: '4 3', points: line }),
+      d && !partial && h('circle', { cx: x(hi), cy: y(d.hosted_usd), r: 3.5, style: { fill: SPEND[1].color }, className: 'rn-dot' }),
+      ...days.map((d, i) => (i % every === 0 ? h('text', { key: 'x' + i, x: x(i), y: H - 6, textAnchor: 'middle' }, utcDay(Date.parse(d.t))) : null))),
+    d && h(ChartTip, { w, cx: x(hi), title: `${utcDay(Date.parse(d.t))}${partial ? ', so far' : ''}`,
+      rows: [['Platinum', SPEND[0].color, usd(d.cost_usd)], ['GitHub-hosted', SPEND[1].color, usd(d.hosted_usd), true], ['Jobs', 'transparent', num(d.jobs)]] }));
 }
 
 function UsagePage({ api, ui }) {
@@ -1688,30 +1826,27 @@ function UsagePage({ api, ui }) {
   const [period, setPeriod] = useState(periods[0]);
   const [dim, setDim] = useState('workflow');
   const u = usePoll(api, `/v1/runners/usage?period=${period}`, 60_000);
-  const head = h('div', { className: 'rn-row' },
-    h(ui.Segmented, { ariaLabel: 'Month', value: period, onChange: setPeriod, options: periods.map((p) => ({ key: p, label: monthName(p) })) }),
-    h('span', { className: 'rn-hint rn-push' }, 'Finished job time at list price, against the GitHub-hosted runner of the same size.'));
-  if (u.err) return h(Failed, { err: u.err });
-  if (!u.data || u.data.period !== period) return h('div', { className: 'rn-page' }, head, h('div', { className: 'rn-hint' }, 'Loading…'));
+  const head = h(Head, { page: 'usage', actions: h(TimeRangePicker, { ariaLabel: 'Month', value: period, onChange: setPeriod,
+    groups: [[{ key: periods[0], label: 'This month' }], periods.slice(1).map((p) => ({ key: p, label: monthName(p, true) }))] }) });
+  if (u.err) return h('div', { className: 'rn-page' }, head, h(Failed, { err: u.err }));
+  if (!u.data || u.data.period !== period) return h('div', { className: 'rn-page' }, head, h(Frame, { className: 'rn-hint px-4 py-6' }, 'Loading…'));
   const c = u.data.total, current = u.data.current, month = monthName(period, true);
   const [, dimLabel, key] = BY.find(([k]) => k === dim);
   const rows = u.data[key] || [];
   return h('div', { className: 'rn-page' }, head,
-    h('div', { className: 'rn-kpis' },
-      h(Kpi, { ui, icon: 'receipt', k: current ? 'Spend this month' : `Spend in ${monthName(period)}`, v: usd(c.cost_usd), s: `${num(c.jobs)} jobs · ${num(c.minutes)} min` }),
-      h(Kpi, { ui, icon: 'github', k: 'GitHub-hosted equivalent', v: usd(c.hosted_usd), s: 'the same minutes at GitHub\'s list price' }),
-      h(Kpi, { ui, icon: 'wallet', k: 'Saved', v: usd(Math.max(0, c.saved_usd)), hi: true, s: c.hosted_usd > 0 && c.saved_usd > 0 ? `${Math.round((c.saved_usd / c.hosted_usd) * 100)}% less` : null })),
-    h(Card, { title: 'Spend per day', meta: h('span', { className: 'rn-legend', style: { margin: 0 } },
-      h('span', null, h('i', { className: 'rn-sq', style: { background: 'var(--color-zinc-300)' } }), 'Platinum'),
-      h('span', null, h('i', { className: 'rn-sq', style: { background: 'transparent', boxShadow: 'inset 0 -2px 0 var(--color-zinc-500)' } }), 'GitHub-hosted')) },
+    Kpis(
+      h(Kpi, { ui, k: current ? 'Spend this month' : `Spend in ${monthName(period)}`, v: usd(c.cost_usd), s: `${num(c.jobs)} jobs, ${num(c.minutes)} min` }),
+      h(Kpi, { ui, k: 'On GitHub-hosted runners', v: usd(c.hosted_usd), s: 'Same minutes, same machine size' }),
+      h(Kpi, { ui, k: 'Saved', v: usd(Math.max(0, c.saved_usd)), hi: true, s: c.hosted_usd > 0 && c.saved_usd > 0 ? `${Math.round((c.saved_usd / c.hosted_usd) * 100)}% less` : null })),
+    h(Card, { title: 'Spend per day', actions: h(Legend, { series: SPEND }) },
       c.jobs ? h(SpendChart, { buckets: u.data.buckets }) : h('div', { className: 'rn-hint py-8 text-center' }, current ? 'No usage this month yet.' : `No usage in ${month}.`)),
-    h('div', { className: 'rn-row' }, h('div', { className: 'rn-h2' }, 'Spend by'),
-      h(ui.Segmented, { ariaLabel: 'Group spend by', value: dim, onChange: setDim, options: BY.map(([k, label]) => ({ key: k, label })) })),
-    rows.length === 0 ? h(Frame, { className: 'py-8' }, h(ui.EmptyState, { title: `No usage in ${month}` }))
-      : h(Table, { heads: [[dimLabel], ['Jobs', 'text-right'], ['Minutes', 'text-right rn-hide-sm'], ['Cost', 'text-right'], ['GitHub equivalent', 'text-right']] },
-          rows.map((r) => h('tr', { key: r[dim] },
-            td('rn-grow', dim === 'label' ? h('code', { className: 'text-[12px] text-zinc-200' }, r.label) : dim === 'repo' ? Tag(r.repo) : h('span', { className: 'text-zinc-200' }, r.workflow)),
-            td('rn-n', num(r.jobs)), td('rn-n rn-dim rn-hide-sm', num(r.minutes)), td('rn-n', usd(r.cost_usd)), td('rn-n rn-dim', usd(r.hosted_usd))))),
+    h(Card, { title: 'Spend by', flush: true,
+      actions: h(ui.Segmented, { ariaLabel: 'Group spend by', value: dim, onChange: setDim, options: BY.map(([k, label]) => ({ key: k, label })) }) },
+      rows.length === 0 ? h('div', { className: 'py-8' }, h(ui.EmptyState, { title: `No usage in ${month}` }))
+        : h(Table, { flush: true, heads: [[dimLabel], ['Jobs', 'text-right'], ['Minutes', 'text-right rn-hide-sm'], ['Cost', 'text-right'], ['GitHub-hosted', 'text-right']] },
+            rows.map((r) => h('tr', { key: r[dim] },
+              td('rn-grow', dim === 'label' ? h('code', { className: 'rn-mono text-zinc-200' }, r.label) : h('span', { className: 'text-zinc-200' }, dim === 'repo' ? r.repo : r.workflow)),
+              td('rn-n', num(r.jobs)), td('rn-n rn-dim rn-hide-sm', num(r.minutes)), td('rn-n', usd(r.cost_usd)), td('rn-n rn-dim', usd(r.hosted_usd)))))),
   );
 }
 
@@ -1736,31 +1871,30 @@ function TestsPage({ api, ui, canManage }) {
   const [days, setDays] = useState(14);
   const [tick, setTick] = useState(0);
   const s = useGet(api, `/v1/runners/tests/summary?days=${days}`, [tick]);
+  const head = h(Head, { page: 'tests', actions: h(TimeRangePicker, { value: String(days), onChange: (v) => setDays(Number(v)),
+    groups: [TEST_DAYS.map(([k, label]) => ({ key: String(k), label: `Last ${label}` }))] }) });
   if (unconfigured(s.err)) return h(NotSetUp, { ui });
-  if (s.err) return h(Failed, { err: s.err });
-  const head = h('div', { className: 'rn-row' },
-    h(ui.Segmented, { ariaLabel: 'Window', value: days, onChange: setDays, options: TEST_DAYS.map(([k, label]) => ({ key: k, label })) }));
+  if (s.err) return h('div', { className: 'rn-page' }, head, h(Failed, { err: s.err }));
   if (!s.data) return h('div', { className: 'rn-page' }, head, h(Table, { heads: [['']] }, ui.SkelRows([{ w: 220 }, { w: 80 }, { w: 60, num: true }], 4)));
   const d = s.data, k = d.kpis || {};
   const quarantine = (t, on) => api.put(`/v1/runners/tests/cases/${t.id}/quarantine`, JSON.stringify({ quarantined: on }), { headers: { 'content-type': 'application/json' } }).then(() => setTick((x) => x + 1)).catch(() => {});
-  const name = (t) => h('span', { className: 'text-zinc-200', title: `${t.suite} › ${t.name}` }, t.name, h('span', { className: 'rn-dim' }, ` · ${t.suite}`));
-  const qBtn = (t) => canManage && h('button', { type: 'button', className: 'rn-chip', onClick: () => quarantine(t, !t.quarantined_at),
+  const name = (t) => h('div', { className: 'rn-cell', title: `${t.suite} › ${t.name}` }, h('span', { className: 'p' }, t.name), h('span', { className: 's' }, `${t.suite} / ${short(t.repo)}`));
+  const qBtn = (t) => canManage && h(Button, { type: 'button', variant: 'ghost', size: 'sm', onClick: () => quarantine(t, !t.quarantined_at),
     title: t.quarantined_at ? 'Count its failures again' : 'Stop counting its failures' }, t.quarantined_at ? 'Release' : 'Quarantine');
-  const list = (title, rows, extra) => h(React.Fragment, null,
-    h('div', { className: 'rn-h2' }, title),
-    rows.length === 0 ? h(Frame, { className: 'py-6' }, h(ui.EmptyState, { title: 'None in this window' }))
-      : h(Table, { heads: [['Test'], ['Repository', 'rn-hide-sm'], ['Last results', 'rn-hide-md'], [extra[0], 'text-right'], ['', 'text-right']] },
+  const list = (title, rows, extra) => h(Card, { title, meta: rows.length ? num(rows.length) : null, flush: true },
+    rows.length === 0 ? h('div', { className: 'py-6' }, h(ui.EmptyState, { title: 'None in this window' }))
+      : h(Table, { flush: true, heads: [['Test'], ['Last results', 'rn-hide-md'], [extra[0], 'text-right'], ['', 'text-right']] },
           rows.map((t) => h('tr', { key: t.id },
-            td('rn-grow', name(t)), td('rn-hide-sm', Tag(short(t.repo))), td('rn-hide-md', Strip(t.history)),
+            td('rn-grow', name(t)), td('rn-hide-md', Strip(t.history)),
             td('rn-n', extra[1](t)), td('rn-n', qBtn(t))))));
   return h('div', { className: 'rn-page' },
     h('style', null, TESTS_CSS), head,
-    h('div', { className: 'rn-kpis' },
+    Kpis(
       h(Kpi, { ui, k: 'Results', v: num(k.results || 0), s: `${num(k.tests || 0)} tests` }),
       h(Kpi, { ui, k: 'Failed', v: num(k.failed || 0), s: k.results ? pct((k.failed || 0) / k.results) : null }),
       h(Kpi, { ui, k: 'Flaky', v: num(k.flaky || 0), hi: (k.flaky || 0) > 0, s: `${num(k.quarantined || 0)} quarantined` })),
     list('Flakiest', d.flakiest || [], ['Flake score', (t) => (t.score ?? 0).toFixed(2)]),
-    list('Failing', d.failing || [], ['Failures', (t) => `${num(t.window_fails || 0)} / ${num(t.window_runs || 0)}`]),
+    list('Failing', d.failing || [], ['Failures', (t) => `${num(t.window_fails || 0)} of ${num(t.window_runs || 0)}`]),
     list('Slowest', d.slowest || [], ['p95', (t) => ms(t.p95_ms)]),
   );
 }
@@ -1774,25 +1908,24 @@ function TestsPage({ api, ui, canManage }) {
 function BillingPage({ api, ui }) {
   const period = lastPeriods(1)[0];
   const u = usePoll(api, `/v1/runners/usage?period=${period}`, 60_000);
-  if (u.err) return h(Failed, { err: u.err });
-  if (!u.data) return h('div', { className: 'rn-hint' }, 'Loading…');
-  const c = u.data.total;
   const openBilling = () => { if (typeof window !== 'undefined') window.location.hash = 'billing'; };
-  return h('div', { className: 'rn-page' },
-    h('div', { className: 'rn-kpis' },
-      h(Kpi, { ui, icon: 'receipt', k: 'Runner spend this month', v: usd(c.cost_usd), s: `${num(c.minutes)} job minutes` }),
-      h(Kpi, { ui, icon: 'github', k: 'GitHub-hosted equivalent', v: c.jobs ? usd(c.hosted_usd) : null }),
-      h(Kpi, { ui, icon: 'wallet', k: 'Saved', v: c.jobs ? usd(Math.max(0, c.saved_usd)) : null, hi: true })),
-    h(Card, { title: 'Spend by label', flush: true, meta: monthName(period, true) },
+  const head = h(Head, { page: 'billing', actions: h(Button, { type: 'button', variant: 'secondary', onClick: openBilling }, 'Open organization billing') });
+  if (u.err) return h('div', { className: 'rn-page' }, head, h(Failed, { err: u.err }));
+  if (!u.data) return h('div', { className: 'rn-page' }, head, h(Frame, { className: 'rn-hint px-4 py-6' }, 'Loading…'));
+  const c = u.data.total;
+  return h('div', { className: 'rn-page' }, head,
+    Kpis(
+      h(Kpi, { ui, k: 'Runner spend this month', v: usd(c.cost_usd), s: `${num(c.minutes)} job minutes` }),
+      h(Kpi, { ui, k: 'On GitHub-hosted runners', v: c.jobs ? usd(c.hosted_usd) : null }),
+      h(Kpi, { ui, k: 'Saved', v: c.jobs ? usd(Math.max(0, c.saved_usd)) : null, hi: true })),
+    h(Card, { title: 'Spend by label', meta: monthName(period, true), flush: true,
+      foot: 'Runner VMs are billed as sandboxes of this organization, per second, from its credits. Invoices, payments and spend limits are on the organization\'s Billing page.' },
       u.data.by_label.length === 0 ? h('div', { className: 'rn-hint px-4 py-6' }, 'No usage this month yet.')
-        : h('table', { className: 'w-full data-table' },
-            h('thead', { className: 'text-zinc-500' }, h('tr', null, th('', 'Label'), th('text-right', 'Jobs'), th('text-right rn-hide-sm', 'Minutes'), th('text-right', 'Cost'), th('text-right', 'GitHub equivalent'))),
-            h('tbody', { className: 'divide-y divide-zinc-900' }, u.data.by_label.map((l) => h('tr', { key: l.label },
-              td('rn-grow', Tag(labelShort(l.label))), td('rn-n', num(l.jobs)), td('rn-n rn-dim rn-hide-sm', num(l.minutes)),
-              td('rn-n', usd(l.cost_usd)), td('rn-n rn-dim', usd(l.hosted_usd))))))),
-    h('div', { className: 'rn-note' }, h('span', { className: 'ic' }, ui.Ico.receipt()),
-      h('div', null, 'Runner VMs are billed as sandboxes of this organization, per second they exist, from its credits. Invoices, payments and spend limits are on the organization\'s Billing page. ',
-        h('button', { type: 'button', className: 'link', onClick: openBilling }, 'Open Billing'))),
+        : h(Table, { flush: true, heads: [['Machine'], ['Jobs', 'text-right'], ['Minutes', 'text-right rn-hide-sm'], ['Cost', 'text-right'], ['GitHub-hosted', 'text-right']] },
+            u.data.by_label.map((l) => h('tr', { key: l.label },
+              td('rn-grow', h('div', { className: 'rn-cell' }, h('span', { className: 'p' }, labelShort(l.label)), h('span', { className: 's font-mono' }, l.label))),
+              td('rn-n', num(l.jobs)), td('rn-n rn-dim rn-hide-sm', num(l.minutes)),
+              td('rn-n', usd(l.cost_usd)), td('rn-n rn-dim', usd(l.hosted_usd)))))),
   );
 }
 
@@ -1823,7 +1956,7 @@ const RS_CSS = `
 .rs-hint b { color: var(--color-zinc-100); font-weight: 600; white-space: nowrap; }
 .rs-hint .rn-push { margin-left: auto; }
 .mx-chart { position: relative; }
-.mx-chart h3 { font: 500 11px var(--font-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--color-zinc-400); margin: 0 0 8px; }
+.mx-chart h3 { font: 500 13px var(--font-sans); color: var(--color-zinc-200); margin: 0 0 8px; }
 .mx-chart svg { display: block; width: 100%; overflow: visible; }
 .mx-chart text { font: 400 10px var(--font-mono); fill: var(--color-zinc-500); }
 .mx-tip { position: absolute; top: 24px; pointer-events: none; background: var(--color-zinc-950); border: 1px solid var(--color-zinc-700); padding: 5px 8px; font: 11.5px/1.5 var(--font-mono); color: var(--color-zinc-200); white-space: nowrap; z-index: 2; }
@@ -1831,39 +1964,55 @@ const RS_CSS = `
 `;
 const Bar = (v, hot) => h('span', { className: 'rs-bar' + (hot ? ' hot' : ''), 'aria-hidden': 'true' }, h('i', { style: { width: `${Math.max(0, Math.min(1, v)) * 100}%` } }));
 
-function RightsizePage({ api, ui }) {
+function RightsizePage({ api, ui, job }) {
+  const [show, setShow] = useState('change');
+  const [open, setOpen] = useState(job || null);
+  const close = () => { setOpen(null); if (job) goRunners('rightsize'); };
   const r = usePoll(api, '/v1/runners/rightsize', 120_000);
+  const head = h(Head, { page: 'rightsize' });
+  const sheet = open && h(ResourcesDrawer, { key: open, api, ui, job: open, onClose: close });
   if (unconfigured(r.err)) return h(NotSetUp, { ui });
-  if (r.err) return h(Failed, { err: r.err });
-  if (!r.data) return h(Table, { heads: [['']] }, ui.SkelRows([{ w: 220 }, { w: 60 }, { w: 60, num: true }, { w: 80 }], 5));
+  if (r.err) return h('div', { className: 'rn-page' }, sheet, head, h(Failed, { err: r.err }));
+  if (!r.data) return h('div', { className: 'rn-page' }, sheet, head, h(Table, { heads: [['']] }, ui.SkelRows([{ w: 220 }, { w: 60 }, { w: 60, num: true }, { w: 80 }], 5)));
   const judged = r.data.groups.filter((g) => g.hint.kind !== 'unknown');
-  if (!judged.length) return h(Frame, { className: 'py-12' }, h('style', null, RS_CSS), h(ui.EmptyState, {
+  if (!judged.length) return h('div', { className: 'rn-page' }, sheet, head, h(Frame, { className: 'py-12' }, h(ui.EmptyState, {
     art: rackArt(ui), title: 'Not enough data yet',
     hint: r.data.groups.length ? 'Suggestions appear once a job has run for a couple of minutes.' : 'Suggestions appear after a job runs on Platinum. CPU and memory are read while it runs.',
-  }));
-  const rows = [...judged].sort((a, b) => rank(a) - rank(b) || (b.p95_cpu ?? 0) / (cpuOf(b) || 1) - (a.p95_cpu ?? 0) / (cpuOf(a) || 1));
-  const saving = rows.reduce((s, g) => s + (g.monthly_usd != null && g.monthly_usd < 0 ? -g.monthly_usd : 0), 0);
-  return h('div', { className: 'rn-page' }, h('style', null, RS_CSS),
-    saving > 0 && h('div', { className: 'rn-hint' }, `Following every smaller-machine suggestion would save about ${usd(saving)} a month at the last ${r.data.days} days' pace.`),
-    h(Table, { heads: [['Job'], ['Current', 'rn-hide-sm'], ['CPU p95', 'text-right rn-hide-sm'], ['Memory peak', 'text-right rn-hide-sm'], ['Suggestion'], ['Monthly', 'text-right'], ['', 'text-right rn-hide-sm']] },
-      rows.map((g) => {
-        const cores = cpuOf(g);
-        const cpuFrac = g.p95_cpu != null && cores ? g.p95_cpu / cores : null;
-        const memFrac = g.peak_mem_bytes != null && g.hint.ram_bytes ? g.peak_mem_bytes / g.hint.ram_bytes : null;
-        const to = sizeOf(g.hint.suggest);
-        return h('tr', { key: `${g.repo}|${g.workflow}|${g.name}|${g.label}`, className: g.latest_job_id ? 'cursor-pointer' : '',
-          title: g.hint.message, onClick: () => g.latest_job_id && goRunners('resources', { job: g.latest_job_id }) },
-          td('rn-grow', g.workflow && h('span', { className: 'rn-dim' }, g.workflow + ' › '), h('span', { className: 'text-zinc-200' }, g.name),
-            h('span', { className: 'rn-dim' }, ' · ' + short(g.repo) + ` · ${num(g.runs)} run${g.runs === 1 ? '' : 's'}`)),
-          td('rn-hide-sm', Tag(labelShort(g.label))),
-          td('rn-n rn-hide-sm', g.p95_cpu == null ? '—' : `${f1(g.p95_cpu)} / ${cores}`, cpuFrac != null && Bar(cpuFrac, cpuFrac > 0.85)),
-          td('rn-n rn-hide-sm', gb(g.peak_mem_bytes), memFrac != null && Bar(memFrac, memFrac > 0.9)),
-          td('', h('span', { className: 'rn-tag' + (to ? ' rs-sug' : '') }, to ? `Use ${to} vCPU` : 'Right-sized')),
-          td('rn-n' + (g.monthly_usd != null && g.monthly_usd < 0 ? '' : ' rn-dim'), g.monthly_usd == null ? '—' : signedUsd(g.monthly_usd)),
-          td('rn-n rn-hide-sm', h('span', { onClick: (e) => e.stopPropagation() }, ui.CopyButton && h(ui.CopyButton, { value: `runs-on: ${g.hint.suggest || g.label}` }))));
-      })),
-    h('div', { className: 'rn-note' }, h('span', { className: 'ic' }, ui.Ico.cpu()),
-      `The smallest machine whose vCPU and memory cover the job's peak with a quarter to spare; a bigger one when the job is CPU-bound or its memory is nearly full. From the host's samples every ${Math.round(r.data.sample_ms / 1000)} s over ${r.data.days} days; memory counts the VM's page cache, so it reads high.`),
+  })));
+  const all = [...judged].sort((a, b) => rank(a) - rank(b) || (b.p95_cpu ?? 0) / (cpuOf(b) || 1) - (a.p95_cpu ?? 0) / (cpuOf(a) || 1));
+  const moves = all.filter((g) => sizeOf(g.hint.suggest));
+  const rows = show === 'change' && moves.length ? moves : all;
+  const saving = all.reduce((s, g) => s + (g.monthly_usd != null && g.monthly_usd < 0 ? -g.monthly_usd : 0), 0);
+  const down = all.filter((g) => g.hint.kind === 'downsize').length, up = all.filter((g) => g.hint.kind === 'upsize').length;
+  return h('div', { className: 'rn-page' }, sheet, h('style', null, RS_CSS), head,
+    Kpis(
+      h(Kpi, { ui, k: 'Possible savings', v: saving > 0 ? `${usd(saving)}/mo` : '$0', hi: saving > 0, s: `At the last ${r.data.days} days' pace` }),
+      h(Kpi, { ui, k: 'Too big', v: num(down) }),
+      h(Kpi, { ui, k: 'Too small', v: num(up) }),
+      h(Kpi, { ui, k: 'Right-sized', v: num(all.length - down - up) })),
+    h(Card, {
+      title: 'Jobs', meta: num(rows.length), flush: true,
+      actions: moves.length > 0 && moves.length < all.length && h(ui.Segmented, { ariaLabel: 'Show', value: show, onChange: setShow,
+        options: [{ key: 'change', label: 'Needs a change' }, { key: 'all', label: 'All jobs' }] }),
+      foot: `The smallest machine that covers the job's peak with a quarter to spare. Sampled every ${Math.round(r.data.sample_ms / 1000)} s over ${r.data.days} days; memory includes page cache, so it reads high.`,
+    },
+      h(Table, { flush: true, heads: [['Job'], ['CPU p95', 'text-right rn-hide-sm'], ['Memory peak', 'text-right rn-hide-sm'], ['Machine'], ['Monthly', 'text-right'], ['', 'text-right rn-hide-sm']] },
+        rows.map((g) => {
+          const cores = cpuOf(g);
+          const cpuFrac = g.p95_cpu != null && cores ? g.p95_cpu / cores : null;
+          const memFrac = g.peak_mem_bytes != null && g.hint.ram_bytes ? g.peak_mem_bytes / g.hint.ram_bytes : null;
+          const to = sizeOf(g.hint.suggest), from = sizeOf(g.label);
+          return h('tr', { key: `${g.repo}|${g.workflow}|${g.name}|${g.label}`, className: 'rh-row' + (g.latest_job_id ? ' cursor-pointer' : ''),
+            title: g.hint.message, onClick: () => g.latest_job_id && setOpen(g.latest_job_id) },
+            td('rn-grow', h('div', { className: 'rh-title-line' }, g.name),
+              Meta(g.workflow, short(g.repo), `${num(g.runs)} run${g.runs === 1 ? '' : 's'}`)),
+            td('rn-n rn-hide-sm', g.p95_cpu == null ? '—' : `${f1(g.p95_cpu)} of ${cores}`, cpuFrac != null && Bar(cpuFrac, cpuFrac > 0.85)),
+            td('rn-n rn-hide-sm', gb(g.peak_mem_bytes), memFrac != null && Bar(memFrac, memFrac > 0.9)),
+            td('', to ? h('span', { className: 'rn-sug' }, `${from ?? '?'} vCPU`, h('span', { className: 'ar', 'aria-label': 'to' }, '→'), h('span', { className: 'to' }, `${to} vCPU`))
+              : h('span', { className: 'rn-sug' }, `${from ?? '?'} vCPU`, h('span', { className: 'rn-dim' }, 'fits'))),
+            td('rn-n' + (g.monthly_usd != null && g.monthly_usd < 0 ? '' : ' rn-dim'), g.monthly_usd == null ? '—' : signedUsd(g.monthly_usd)),
+            td('rn-n rn-hide-sm', h('span', { onClick: (e) => e.stopPropagation() }, ui.CopyButton && h(ui.CopyButton, { value: `runs-on: ${g.hint.suggest || g.label}` }))));
+        }))),
   );
 }
 
@@ -1904,42 +2053,49 @@ function MxChart({ title, points, y, max, fmt, ceiling, t0, t1, hover, onHover }
 }
 
 /** One job's CPU, memory and disk over its run, its peaks and the machine it should ask for. */
-function ResourcesPage({ api, ui, job }) {
+/** The GitHub button every Runners sheet uses: the accent button, the real GitHub mark, a new tab. */
+const GithubButton = (ui, href) => href && h(Button, { type: 'button', variant: 'accent', onClick: () => window.open(href, '_blank', 'noopener,noreferrer') },
+  ui.Ico?.github?.(), 'Open on GitHub', h('span', { className: 'sr-only' }, '(opens in a new tab)'));
+
+/** One job's CPU, memory and disk over its run, its peaks and the machine it should ask for, in a sheet over Rightsize. */
+function ResourcesDrawer({ api, ui, job, onClose }) {
   const [hover, setHover] = useState(null);
   const [tick, setTick] = useState(0);
-  const r = useGet(api, job ? `/v1/runners/jobs/${job}/resources` : null, [tick]);
+  const r = useGet(api, `/v1/runners/jobs/${job}/resources`, [tick]);
   const running = r.data && r.data.job.status !== 'completed';
   // A running job refreshes; a finished one is final.
   useEffect(() => { if (!running) return; const t = setInterval(() => setTick((x) => x + 1), 15_000); return () => clearInterval(t); }, [running]);
-  const back = h(Button, { type: 'button', variant: 'ghost', size: 'sm', className: 'mb-2', onClick: () => goRunners('rightsize') }, '← Rightsize');
-  if (!job) return h('div', null, back, h('div', { className: 'rn-hint' }, 'Pick a job on Rightsize.'));
-  if (r.err) return h('div', null, back, h(Failed, { err: r.err }));
-  if (!r.data) return h('div', null, back, h('div', { className: 'rn-hint' }, 'Loading…'));
-  const { job: j, vm, points, hint: hn } = r.data;
+  const j = r.data?.job;
+  const drawer = (body) => h(ui.Drawer, {
+    title: j?.name || 'Job resources', subtitle: j ? [j.workflow, short(j.repo), labelShort(j.label)].filter(Boolean).join(' / ') : null,
+    onClose, width: '880px',
+  }, h('style', null, RS_CSS), body);
+  if (r.err) return drawer(h(Failed, { err: r.err }));
+  if (!r.data) return drawer(h('div', { className: 'rn-hint' }, 'Loading…'));
+  const { vm, points, hint: hn } = r.data;
   const t0 = Math.min(points[0]?.t ?? Infinity, j.started_at ? Date.parse(j.started_at) : Infinity);
   const t1 = Math.max((points.at(-1)?.t ?? 0) + (vm?.sample_ms || 0), j.completed_at ? Date.parse(j.completed_at) : 0);
   const has = points.length > 0 && Number.isFinite(t0);
   const vcpu = vm ? Math.max(vm.vcpu, vm.guest_vcpu || 0) : 0;
   const mems = points.map((p) => p.mem).filter((m) => m != null), disks = points.map((p) => p.disk).filter((m) => m != null);
-  return h('div', { className: 'rn-page' }, h('style', null, RS_CSS),
-    h('div', null, back,
-      h('div', { className: 'rn-head', style: { marginBottom: 6 } }, h('h1', null, `${j.workflow ? j.workflow + ' › ' : ''}${j.name}`)),
-      h('div', { className: 'rn-row' }, Tag(j.repo), Tag(labelShort(j.label)), Glyph(j.status === 'completed' ? (j.conclusion === 'success' ? 'ok' : 'fail') : 'running'),
-        j.html_url && h('a', { href: j.html_url, target: '_blank', rel: 'noopener noreferrer', className: 'link text-[12.5px] rn-push' }, 'View on GitHub'))),
-    h('div', { className: 'rn-kpis' },
-      h(Kpi, { ui, icon: 'cpu', k: 'Peak CPU', v: vm?.peak_cpu != null ? `${f1(vm.peak_cpu)} / ${vcpu} vCPU` : null, s: vm && vcpu > vm.vcpu ? `billed as ${vm.vcpu} vCPU` : null }),
-      h(Kpi, { ui, icon: 'database', k: 'Peak memory', v: vm?.peak_mem_bytes != null ? `${gb(vm.peak_mem_bytes)} / ${gb(vm.ram_bytes)}` : null }),
-      h(Kpi, { ui, icon: 'timer', k: 'Duration', v: j.started_at ? dur((j.completed_at ? Date.parse(j.completed_at) : Date.now()) - Date.parse(j.started_at)) : null }),
-      h(Kpi, { ui, icon: 'activity', k: 'Samples', v: num(points.length), s: vm ? `every ${vm.sample_ms / 1000} s, by the host` : null })),
+  const state = j.status === 'completed' ? (j.conclusion === 'success' ? 'ok' : 'fail') : 'running';
+  return drawer(h('div', { className: 'rn-page rn-sheet' },
+    h('div', { className: 'rd-sum' }, StateBadge(state),
+      j.started_at && h('span', { className: 'rd-big tabular-nums' }, dur((j.completed_at ? Date.parse(j.completed_at) : Date.now()) - Date.parse(j.started_at))),
+      h('span', { className: 'rn-push' }, GithubButton(ui, j.html_url))),
+    h('div', { className: 'dx-kpis' },
+      h(Kpi, { ui, k: 'Peak CPU', v: vm?.peak_cpu != null ? `${f1(vm.peak_cpu)} of ${vcpu} vCPU` : null, s: vm && vcpu > vm.vcpu ? `Billed as ${vm.vcpu} vCPU` : null }),
+      h(Kpi, { ui, k: 'Peak memory', v: vm?.peak_mem_bytes != null ? `${gb(vm.peak_mem_bytes)} of ${gb(vm.ram_bytes)}` : null }),
+      h(Kpi, { ui, k: 'Samples', v: num(points.length), s: vm ? `Every ${vm.sample_ms / 1000} s` : null })),
     h('div', { className: 'rs-hint', role: 'status' }, h('b', null, HINT_TAG[hn.kind]), h('span', null, hn.message),
       hn.suggest && h('span', { className: 'rn-push' }, ui.CopyButton && h(ui.CopyButton, { value: `runs-on: ${hn.suggest}` }))),
     !has ? h(Frame, { className: 'py-10' }, h(ui.EmptyState, { title: 'No samples for this job', hint: running ? 'Samples appear while the job runs.' : 'It ran before resources were recorded, or too briefly to sample.' }))
-      : h(Frame, { style: { padding: 14, display: 'flex', flexDirection: 'column', gap: 20 } },
+      : h(Card, { title: 'Over the job', foot: 'Memory is the VM\'s memory on the host, page cache included, so it reads higher than the job\'s own.' },
+          h('div', { className: 'flex flex-col gap-5' },
           h(MxChart, { title: 'CPU (vCPUs busy)', points, y: (p) => p.cpu, max: Math.max(...points.map((p) => p.cpu)), fmt: (v) => f1(v), ceiling: vcpu ? { v: vcpu, label: `${vcpu} vCPU` } : null, t0, t1, hover, onHover: setHover }),
           mems.length > 0 && h(MxChart, { title: 'Memory', points, y: (p) => p.mem, max: Math.max(...mems), fmt: gb, ceiling: vm ? { v: vm.ram_bytes, label: gb(vm.ram_bytes) } : null, t0, t1, hover, onHover: setHover }),
-          disks.length > 0 && h(MxChart, { title: 'Disk in use', points, y: (p) => p.disk, max: Math.max(...disks), fmt: gb, t0, t1, hover, onHover: setHover })),
-    h('div', { className: 'rn-note' }, h('span', { className: 'ic' }, ui.Ico.cpu()), 'Read from the host every 30 s while the job runs. Memory is the VM\'s memory on the host, page cache included, so it reads higher than the job\'s own.'),
-  );
+          disks.length > 0 && h(MxChart, { title: 'Disk in use', points, y: (p) => p.disk, max: Math.max(...disks), fmt: gb, t0, t1, hover, onHover: setHover }))),
+  ));
 }
 
 // ── migrate ────────────────────────────────────────────────────────────────
@@ -1999,27 +2155,34 @@ export function convertWorkflow(yaml, vcpu) {
   return { yaml: lines.join('\n'), changes, skipped };
 }
 
-function MigratePage({ ui, setup }) {
+function MigratePage({ ui }) {
   const [yaml, setYaml] = useState(SAMPLE_WORKFLOW);
   const [vcpu, setVcpu] = useState(4);
   const res = useMemo(() => convertWorkflow(yaml, vcpu), [yaml, vcpu]);
   const changed = new Set(res.changes.map((c) => c.line)), skipped = new Map(res.skipped.map((s) => [s.line, s]));
   const prompt = `In every workflow under .github/workflows, change runs-on from GitHub-hosted Ubuntu labels to Platinum runners: ubuntu-latest and ubuntu-24.04 become platinum-${vcpu}vcpu-ubuntu-2404, ubuntu-22.04 becomes platinum-${vcpu}vcpu-ubuntu-2204, ubuntu-*-arm becomes the matching -arm label, and ubuntu-latest-N-cores becomes platinum-Nvcpu-ubuntu-2404. Leave macOS and Windows jobs alone. Open one pull request.`;
+  const moved = `${res.changes.length} ${res.changes.length === 1 ? 'job moves' : 'jobs move'}`;
   return h('div', { className: 'rn-page' },
-    h('div', { className: 'rn-row' },
-      h('span', { className: 'rn-hint' }, 'Default machine'),
-      h(ui.Segmented, { ariaLabel: 'Default machine', value: String(vcpu), onChange: (v) => setVcpu(Number(v)), options: SIZES.map((s) => ({ key: String(s), label: `${s} vCPU` })) }),
-      h('span', { className: 'rn-hint rn-push' }, `${res.changes.length} job${res.changes.length === 1 ? '' : 's'} move · ${res.skipped.length} stay`)),
-    h('div', { className: 'rn-mig' },
-      h(Card, { title: 'Your workflow', flush: true, meta: 'paste .github/workflows/*.yml' },
+    h(Head, { page: 'migrate' }),
+    h('div', { className: 'rn-tb' },
+      h('span', { className: 'rn-count', id: 'rn-mig-size' }, 'Default machine'),
+      h(ui.Segmented, { ariaLabel: 'Default machine', value: String(vcpu), onChange: (v) => setVcpu(Number(v)), options: SIZES.map((s) => ({ key: String(s), label: `${s} vCPU` })) })),
+    h('div', { className: 'rn-split' },
+      h('section', { 'aria-label': 'Your workflow' },
+        h('div', { className: 'rn-card-h' }, h('h2', { className: 't' }, 'Your workflow'), h('span', { className: 'm' }, '.github/workflows/*.yml')),
         h('textarea', { className: 'rn-code', value: yaml, spellCheck: false, onChange: (e) => setYaml(e.target.value), 'aria-label': 'Workflow YAML' })),
-      h(Card, { title: 'On Platinum', flush: true, meta: ui.CopyButton && h(ui.CopyButton, { value: res.yaml, label: 'copy yaml' }) },
+      h('section', { 'aria-label': 'On Platinum' },
+        h('div', { className: 'rn-card-h' }, h('h2', { className: 't' }, 'On Platinum'),
+          h('span', { className: 'm' }, res.skipped.length ? `${moved}, ${res.skipped.length} ${res.skipped.length === 1 ? 'stays' : 'stay'}` : moved),
+          h('div', { className: 'a' }, ui.CopyButton && h(ui.CopyButton, { value: res.yaml, label: 'Copy YAML' }))),
         h('div', { className: 'rn-diff' }, res.yaml.split('\n').map((l, i) => h('div', {
           key: i, className: changed.has(i) ? 'ch' : skipped.has(i) ? 'sk' : '', title: skipped.get(i)?.why,
         }, l || ' '))))),
-    res.skipped.length > 0 && h('div', { className: 'rn-note' }, h('span', { className: 'ic' }, ui.Ico.flag()),
-      h('div', null, res.skipped.map((s) => h('div', { key: s.line }, h('code', null, s.value), ' — ', s.why)))),
-    h(Card, { title: 'Or hand it to your coding agent', meta: ui.CopyButton && h(ui.CopyButton, { value: prompt, label: 'copy prompt' }) },
+    res.skipped.length > 0 && h(Card, { title: 'Stays on GitHub', meta: num(res.skipped.length), flush: true },
+      h('div', { className: 'rn-set' }, res.skipped.map((s) => h('div', { key: s.line, className: 'rn-set-row' },
+        h('div', { className: 'l' }, h('b', { className: 'rn-mono' }, s.value), h('span', null, s.why.charAt(0).toUpperCase() + s.why.slice(1) + '.')),
+        h('span', { className: 'rn-count' }, `Line ${s.line + 1}`))))),
+    h(Card, { title: 'Or hand it to your coding agent', actions: ui.CopyButton && h(ui.CopyButton, { value: prompt, label: 'Copy prompt' }) },
       h('div', { className: 'text-[12.5px] text-zinc-400 leading-relaxed' }, prompt)),
   );
 }

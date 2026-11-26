@@ -2,7 +2,7 @@
 // lock, input rules, and how the scope gate grades /v1/caches.
 import { describe, expect, test } from 'bun:test';
 import {
-  ENTRY_MAX_BYTES, MAX_RESTORE_KEYS, ORG_MAX_ENTRIES, entryVolumeName, parseKey, parseMaxEntries, parseNamespace,
+  ENTRY_MAX_BYTES, MAX_RESTORE_KEYS, ORG_MAX_ENTRIES, entryVolumeName, parseMaxBytes, parseKey, parseMaxEntries, parseNamespace,
   parseRestoreKeys, parseTtl, planEviction,
 } from './service';
 import { requiredScope, scopeAllows, normalizeScopes, SCOPE_PRESETS } from '../scopes';
@@ -46,6 +46,35 @@ describe('planEviction', () => {
     expect(Object.fromEntries(plan)).toEqual({ old: 'budget' });
   });
 
+  test('namespace bytes evict LRU before the org budget touches another project', () => {
+    const rows = [row('other', 'proj:other:ws', 400, 0), row('a', 'n', 300, 1, 8),
+      row('b', 'n', 300, 2), row('new', 'n', 300, 9)];
+    const opts = { keep: 'new', namespace: 'n', maxEntries: 3, maxBytes: 1000 * MIB };
+    expect(Object.fromEntries(planEviction(rows, { ...opts, namespaceMaxBytes: 600 * MIB })))
+      .toEqual({ b: 'max_bytes' });
+    expect(Object.fromEntries(planEviction(rows, { ...opts, namespaceMaxBytes: 300 * MIB })))
+      .toEqual({ b: 'max_bytes', a: 'max_bytes' });
+    // Omitted cap retains the existing org-wide order.
+    expect(Object.fromEntries(planEviction(rows, opts))).toEqual({ b: 'budget' });
+  });
+
+  test('byte equality, zero-byte entries, and max_entries compose without double counting', () => {
+    const rows = [row('a', 'n', 100, 1), row('b', 'n', 200, 2), row('new', 'n', 300, 9), row('o', 'other', 100, 0)];
+    const opts = { keep: 'new', namespace: 'n', maxEntries: 2, maxBytes: 600 * MIB };
+    expect(Object.fromEntries(planEviction(rows, { ...opts, namespaceMaxBytes: 500 * MIB })))
+      .toEqual({ a: 'max_entries' });
+    expect(Object.fromEntries(planEviction(rows, { ...opts, namespaceMaxBytes: 500 * MIB - 1 })))
+      .toEqual({ a: 'max_entries', b: 'max_bytes' });
+    expect([...planEviction([row('empty', 'n', 0, 1), row('new', 'n', 0, 9)],
+      { ...opts, namespaceMaxBytes: 1 })]).toEqual([]);
+  });
+
+  test('namespace byte accounting includes reservations but never evicts them or the new entry', () => {
+    const rows = [row('inflight', 'n', 100, 1, null, false), row('old', 'n', 100, 2), row('new', 'n', 100, 9)];
+    expect(Object.fromEntries(planEviction(rows, { keep: 'new', namespace: 'n', maxEntries: 3,
+      maxBytes: 1000 * MIB, namespaceMaxBytes: 200 * MIB }))).toEqual({ old: 'max_bytes' });
+  });
+
   test('the org entry count is held too', () => {
     const rows = Array.from({ length: ORG_MAX_ENTRIES }, (_, i) => row(`e${i}`, `ns${i % 3}`, 1, i));
     rows.push(row('new', 'ns0', 1, 10_000));
@@ -63,6 +92,12 @@ describe('input rules', () => {
     for (const bad of ['', '-k', 'k/1', 'k%', 'k_' + 'x'.repeat(255), {}]) expect(() => parseKey(bad)).toThrow();
   });
   test('ttl, max_entries and restore_keys bounds', () => {
+    expect(parseMaxBytes(undefined)).toBeUndefined();
+    expect(parseMaxBytes(null)).toBeUndefined();
+    for (const n of [1, ENTRY_MAX_BYTES, Number.MAX_SAFE_INTEGER]) expect(parseMaxBytes(n)).toBe(n);
+    for (const n of [0, -1, 1.5, '100', true, {}, [], NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => parseMaxBytes(n)).toThrow();
+    }
     expect(parseTtl(undefined)).toBe(7 * 86_400);
     expect(() => parseTtl(59)).toThrow();
     expect(() => parseTtl(30 * 86_400 + 1)).toThrow();

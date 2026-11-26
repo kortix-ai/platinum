@@ -54,5 +54,21 @@ class DashboardComponents(unittest.TestCase):
         self.assertIn("do not load", str(e.exception))
 
 
+
+ROWS_CSS = ".dx-sgroup-head{display:flex}.dx-meter-track{width:160px}"
+
+
+class DashboardSettingsRows(unittest.TestCase):
+    def test_registered_light_web_check(self):
+        c = REGISTRY["web.dashboard_settings_rows"]
+        self.assertEqual((c.category, c.cost), ("web", "light"))
+
+    def test_rows_and_meter_present(self):
+        self.assertEqual(d.missing_components(ROWS_CSS, d.SETTINGS_ROWS), [])
+
+    def test_old_organization_page_fails(self):
+        self.assertEqual(d.missing_components(OLD_CSS, d.SETTINGS_ROWS), ["group head", "usage meter"])
+
+
 if __name__ == "__main__":
     unittest.main()

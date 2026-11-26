@@ -62,7 +62,7 @@ def refs_dedupe_two_volumes(ctx):
 def _refs_dedupe(ctx, va, vb, va_id, tpl):
     bad = []
     if _one(ctx, "SELECT to_regclass('volume_chunk_refs') IS NOT NULL") != "t":
-        raise Fail("the CP's database has no volume_chunk_refs: migration 0209 is not applied")
+        raise Fail("the CP's database has no volume_chunk_refs: migration 0211 is not applied")
     org = _one(ctx, f"SELECT org_id FROM volumes WHERE id = '{va_id}' OR name = '{va_id}' LIMIT 1")
     if not org:
         raise Fail(f"volume {va} not found in the CP's database")

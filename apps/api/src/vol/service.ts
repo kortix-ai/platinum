@@ -53,6 +53,14 @@ const notCacheVolume = sql`${volumes.kind} IS DISTINCT FROM ${CACHE_VOLUME_KIND}
 export const cacheVolumeCount = (orgId: string) => sql`(SELECT count(*)::int FROM volume_cache_entries ce
   JOIN volumes cv ON cv.id = ce.volume_id AND cv.deleted_at IS NULL WHERE ce.org_id = ${orgId})`;
 
+/** resolveVolume's rule, for a statement that selects from volumes itself (vol/volumeView.ts). */
+export function liveVolumeWhere(orgId: string, v: string) {
+  return and(
+    eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt), notCacheVolume,
+    VOLUME_ID_RE.test(v) ? eq(volumes.id, v) : sql`lower(${volumes.name}) = lower(${v})`,
+  );
+}
+
 /**
  * A live v1 volume of `orgId` by id or name (case-insensitive), or null.
  * Never a volume cache entry's own volume (kind 'cache', volcache/service.ts):
@@ -60,11 +68,7 @@ export const cacheVolumeCount = (orgId: string) => sql`(SELECT count(*)::int FRO
  * the volume API can change what the next restore starts from.
  */
 export async function resolveVolume(orgId: string, v: string, ex: Tx = db, forUpdate = false): Promise<VolumeRecord | null> {
-  const byId = VOLUME_ID_RE.test(v);
-  let q = ex.select().from(volumes).where(and(
-    eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt), notCacheVolume,
-    byId ? eq(volumes.id, v) : sql`lower(${volumes.name}) = lower(${v})`,
-  )).limit(1);
+  let q = ex.select().from(volumes).where(liveVolumeWhere(orgId, v)).limit(1);
   if (forUpdate) q = q.for('update');
   const [row] = await q;
   return row ?? null;
@@ -155,6 +159,13 @@ export async function liveMountCounts(volumeIds: string[]): Promise<Map<string, 
     .groupBy(volumeMounts.volumeId);
   for (const r of rows) out.set(r.volumeId, Number(r.n));
   return out;
+}
+
+/** liveMountCounts for the one volume `volumeId` names, as an int expression (vol/volumeView.ts). */
+export function liveMountCountSql(volumeId: SQL): SQL {
+  return sql`(SELECT count(*)::int FROM volume_mounts m
+               WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.retry_at IS NULL
+                 AND m.state IN (${sql.join(LIVE_MOUNT_STATES.map((st) => sql`${st}`), sql`, `)}))`;
 }
 
 /**
@@ -1286,12 +1297,19 @@ async function orgStoredBound(orgId: string, except: string | null, ex: Tx): Pro
  * since the last sweep, plus what writes and uploads have reserved.
  */
 export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promise<number> {
-  const [r] = await ex.execute(sql`
-    SELECT (SELECT v.unique_bytes FROM volumes v WHERE v.id = ${vol.id})::bigint
-             + ${growthSinceSweep(sql`v.id = ${vol.id}`)} AS b,
-           ${pendingReserved(sql`org_id = ${vol.orgId} AND volume_id = ${vol.id}`)} AS p
-  `) as any[];
-  return Number(r?.b ?? 0) + Number(r?.p ?? 0);
+  const [r] = await ex.execute(sql`SELECT ${storedBytesSql(sql`${vol.id}`, sql`${vol.orgId}`)} AS b`) as any[];
+  return Number(r?.b ?? 0);
+}
+
+/**
+ * storedBytesEstimate as one bigint expression of the volume `volumeId`
+ * names, for a statement that reads more than this (GET /v1/volumes/{v},
+ * vol/volumeView.ts). Either may be a column of an outer query.
+ */
+export function storedBytesSql(volumeId: SQL, orgId: SQL): SQL {
+  return sql`(COALESCE((SELECT v.unique_bytes FROM volumes v WHERE v.id = ${volumeId}), 0)::bigint
+             + ${growthSinceSweep(sql`v.id = ${volumeId}`)}
+             + ${pendingReserved(sql`org_id = ${orgId} AND volume_id = ${volumeId}`)})`;
 }
 
 type SweepPlan = Array<{ id: string; base: string | null; slices: Array<{ bytes: number | string; from_at: string }> | string }>;

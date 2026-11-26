@@ -1,6 +1,6 @@
 # Chunk catalog: the refs table, and retiring `volume_chunks`
 
-Code: `apps/api/src/vol/chunks.ts`, `apps/api/src/vol/chunkCatalogCopy.ts`, migration `0209_vol_chunk_refs`.
+Code: `apps/api/src/vol/chunks.ts`, `apps/api/src/vol/chunkCatalogCopy.ts`, migration `0211_vol_chunk_refs`.
 
 ## Why
 
@@ -68,7 +68,7 @@ The follow-up is a reconcile: per org, the sweep already lists every pack, so it
 
 Run each step only on Allen's go. None of it has been run on prod.
 
-1. **Migrate before deploy.** Run `bun run db:migrate`, which applies `0209_vol_chunk_refs`: two new empty tables and one index, no lock on `volume_chunks`.
+1. **Migrate before deploy.** Run `bun run db:migrate`, which applies `0211_vol_chunk_refs`: two new empty tables and one index, no lock on `volume_chunks`.
 2. **Deploy the CP.** Claims read both tables, and reports go to the refs table. Old hosts need nothing: the routes and bodies are unchanged.
 3. **Watch the copy.** Logs show `[vol] chunk catalog copy: at page N of M` every 200 batches, then `done`. The state is `SELECT next_page, copied, done_at FROM volume_chunk_copy;`.
 4. **Retire.** Do this when the copy is done and every ready host runs a host-agent with the sampled catalog (#3585: claims ask hooks and run breaks and read pack footers). Hosts older than that claim every chunk, and would lose the legacy table's non-sample hits.

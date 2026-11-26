@@ -339,6 +339,13 @@ func (c volCatalog) Claim(ctx context.Context, org, volumeID, upload string, chu
 }
 
 func (c volCatalog) Stored(ctx context.Context, org, volumeID, upload string, refs []volimg.ChunkRef) error {
+	if vold.CPTakesReports() {
+		err := c.storedBatched(ctx, volumeID, upload, refs)
+		if !errors.Is(err, errVolReportsGone) {
+			volCatalogNoteTimeout(ctx, "report", err, &volCatalogReportTimeouts)
+			return err
+		}
+	}
 	for len(refs) > 0 {
 		n := min(len(refs), volCatalogStoredMax)
 		body := struct {
@@ -356,4 +363,31 @@ func (c volCatalog) Stored(ctx context.Context, org, volumeID, upload string, re
 		refs = refs[n:]
 	}
 	return nil
+}
+
+type volStoredBody struct {
+	VolumeID string      `json:"volumeId"`
+	Upload   string      `json:"upload"`
+	Refs     []volCatRef `json:"refs"`
+}
+
+// storedBatched is Stored through the host's batched reports (vol_reports.go):
+// the refs go as items of volCatalogStoredMax, with whatever else is queued.
+func (c volCatalog) storedBatched(ctx context.Context, volumeID, upload string, refs []volimg.ChunkRef) error {
+	var bodies []any
+	var sizes []int
+	for len(refs) > 0 {
+		n := min(len(refs), volCatalogStoredMax)
+		b := volStoredBody{VolumeID: volumeID, Upload: upload, Refs: make([]volCatRef, n)}
+		for i, r := range refs[:n] {
+			b.Refs[i] = volCatRefOf(r)
+		}
+		bodies, sizes = append(bodies, b), append(sizes, 0)
+		refs = refs[n:]
+	}
+	errs, err := volReports.doMany(ctx, volReportStored, bodies, sizes, volReportStoredLinger)
+	if err != nil {
+		return err
+	}
+	return errors.Join(errs...)
 }

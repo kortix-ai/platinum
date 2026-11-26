@@ -108,7 +108,7 @@ export const MenuSeparator = ({ className, ...rest }: Omit<ComponentProps<typeof
 
 /** The main action plus a menu of related ones. The chevron is its own button with its own name. */
 export function SplitButton({
-  children, menuLabel, menu, variant = 'primary', size = 'md', ...rest
+  children, menuLabel, menu, variant = 'accent', size = 'md', ...rest
 }: ButtonProps & { menuLabel: string; menu: ReactNode }) {
   return (
     <div className="ui-split">

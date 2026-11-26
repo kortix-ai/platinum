@@ -1913,6 +1913,28 @@ export const volumePendingBlocks = pgTable('volume_pending_blocks', {
   lostIdx: index('volume_pending_blocks_lost_idx').on(t.lostAt).where(sql`${t.lostAt} is not null`),
 }));
 
+// The same records, one row per (commit, writer) instead of one per block:
+// shas[i] went to L2 node nodes[i] (l2_node when nodes is null or nodes[i]
+// is). A flush report takes its shas out of the array, and the row goes once
+// none is left, so a commit costs one insert and one delete, not one of each
+// per block across five btrees. Read through the volume_pending_rows view,
+// which also carries the legacy per-block table until it is dropped.
+export const volumePendingCommits = pgTable('volume_pending_commits', {
+  commitId: text('commit_id').notNull(),
+  hostId: text('host_id').notNull(),
+  orgId: text('org_id').notNull(),
+  volumeId: text('volume_id').notNull(),
+  l2Node: text('l2_node'),
+  shas: text('shas').array().notNull(),
+  nodes: text('nodes').array(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  lostAt: timestamp('lost_at', { withTimezone: true }),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.commitId, t.hostId] }),
+  volumeIdx: index('volume_pending_commits_volume_idx').on(t.volumeId).where(sql`${t.lostAt} is null`),
+  hostIdx: index('volume_pending_commits_host_idx').on(t.hostId).where(sql`${t.lostAt} is null`),
+}));
+
 // The format 2 chunk catalog (vol/chunks.ts): per org, the frame of a pack
 // that holds a sample of the chunks (hooks, and one anchor per pack; the
 // pack's footer names the rest), so a writer dedups a commit's chunks with

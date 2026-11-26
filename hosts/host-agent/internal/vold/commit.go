@@ -3036,6 +3036,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 // followAckPolicyLocked applies the flags a commit's answer carried, for this
 // mount's next commit. Callers hold stMu.
 func (m *Mount) followAckPolicyLocked(p *AckPolicy) {
+	NoteAckPolicy(p)
 	if p == nil || (m.st.Policy.L2 == p.L2 && m.st.Policy.FastAck == p.FastAck) {
 		return
 	}

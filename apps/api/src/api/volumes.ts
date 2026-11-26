@@ -60,10 +60,11 @@ import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModePa
 import { throwIfElsewhere } from '../vol/directory';
 import { volumeHealth } from '../vol/health';
 import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, limitRefusal, subPathMaxBytes, volumeLimitsOf, volumeSizeCap } from '../vol/limits';
-import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFolder, mountedFolderSizes, releasePlan } from '../vol/folderUsage';
+import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFolder, releasePlan } from '../vol/folderUsage';
+import { readVolumeView } from '../vol/volumeView';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
-import { storedBytesEstimate, orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount } from '../vol/service';
+import { orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount } from '../vol/service';
 import { admitSharedfsWriter, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
@@ -582,8 +583,16 @@ export const volumesRoute = new Hono<Env>()
   }))
 
   .get('/:v', wrap(async (c) => {
-    const vol = await loadVolume(c);
-    const [counts, stored, folders, dur, source] = await Promise.all([liveMountCounts([vol.id]), storedBytesEstimate(vol), mountedFolderSizes(vol), volumeDurabilityEffective(vol), sourceView(vol.orgId, vol.id)]);
+    // The row and everything below it but the bucket and a shared volume's
+    // live counters, in one statement (vol/volumeView.ts).
+    const auth = c.get('auth') as AuthCtx;
+    const view = await readVolumeView(auth.orgId, c.req.param('v'));
+    if (!view) {
+      await throwIfElsewhere(auth.orgId, c.req.param('v'));
+      throw new VolConflict(404, 'volume_not_found', 'volume not found');
+    }
+    const { vol, stored, folders, durability: dur } = view;
+    const source = view.sourceId ? await sourceView(vol.orgId, vol.id) : null;
     const factor = volStoredBytesFactor();
     const size = volumeSizeCap(vol);
     // A shared volume's counters from the metadata service, as they are now;
@@ -604,7 +613,7 @@ export const volumesRoute = new Hono<Env>()
       if (hc) head = { head_commit_id: hc.id, last_commit_at: hc.at };
     }
     return c.json({
-      ...serializeVolume(vol, counts.get(vol.id) ?? 0),
+      ...serializeVolume(vol, view.liveMounts),
       ...(isSharedfs(vol) ? { head_stamp: headStamp, ...(head ?? {}) } : {}),
       ...dur,
       // The connected bucket, without its keys; null when none is.

@@ -2744,7 +2744,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
           AND h.last_heartbeat > now() - interval '5 minutes' AND e->>'fenced' = 'true') AS host_fenced,
       (SELECT COALESCE(sum(vol_overlay_bytes), 0)::bigint FROM hosts WHERE state <> 'gone') AS overlay_bytes,
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_commits WHERE meta_flushed = false) AS meta_oldest_s,
-      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_pending_blocks WHERE lost_at IS NULL) AS pending_oldest_s
+      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_pending_rows WHERE lost_at IS NULL) AS pending_oldest_s
   `) as any[];
   const [sweep, retention] = await Promise.all([readLoop(SWEEP_STATE), readLoop(RETENTION_STATE)]);
   const rpo = await rpoMetricsLines().catch((e: any) => {

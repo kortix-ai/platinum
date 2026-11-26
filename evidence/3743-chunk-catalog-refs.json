@@ -89,5 +89,5 @@
       "why": "nothing is run on prod; the numbers come from a 1/40 model and are re-measured after the runbook's rename"
     }
   ],
-  "rollback": "git revert of the PR; migration 0209 only adds two tables, and volume_chunks is untouched until the runbook renames it"
+  "rollback": "git revert of the PR; migration 0211 only adds two tables, and volume_chunks is untouched until the runbook renames it"
 }

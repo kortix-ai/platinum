@@ -268,8 +268,8 @@ function PasswordRow({ trackCredentialChange }: { trackCredentialChange: (p: Pro
         <DialogContent title="Change password" description="Your other sessions are signed out when you save."
           actions={
             <>
-              <Button variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>
-              <Button variant="primary" onClick={submit} disabled={!canSave} loading={busy}>Update password</Button>
+              <Button variant="secondary" onClick={() => setOpen(false)}>Cancel</Button>
+              <Button variant="accent" onClick={submit} disabled={!canSave} loading={busy}>Update password</Button>
             </>
           }>
           <form className="dx-card-fields" onSubmit={(e) => { e.preventDefault(); submit(); }}>
@@ -333,7 +333,7 @@ function DeleteAccountRow({ email, onLogout }: { email: string; onLogout: () => 
           description="This permanently removes your account, API keys and organization memberships. Audit and billing records are kept. Sole owner of an organization with other members? Transfer ownership first."
           actions={
             <>
-              <Button variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>
+              <Button variant="secondary" onClick={() => setOpen(false)}>Cancel</Button>
               <Button variant="danger" onClick={submit} disabled={!canDelete} loading={busy}>Delete account</Button>
             </>
           }>
