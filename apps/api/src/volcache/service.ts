@@ -206,8 +206,9 @@ export async function saveEntry(orgId: string, author: Author, input: SaveInput)
     });
   } catch (e) {
     // Finalization rolled back before marking any victims. Remove only this save.
-    await db.delete(volumeCacheEntries).where(eq(volumeCacheEntries.id, id));
-    await deleteVolume(fork);
+    await db.update(volumeCacheEntries).set({ volumeId: fork.id, evictedAt: new Date(), evictReason: 'save_failed' })
+      .where(eq(volumeCacheEntries.id, id));
+    await dropEntries(orgId, [id]).catch((cleanupError) => console.warn(`[cache] drop failed save: ${cleanupError?.message ?? cleanupError}`));
     throw e;
   }
   if (evicted.length) void dropEntries(orgId, evicted).catch((e) => console.warn(`[cache] drop after save: ${e?.message ?? e}`));
