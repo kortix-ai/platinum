@@ -1,0 +1,205 @@
+From: Platinum <platinum@kortix.ai>
+Subject: [PATCH] vmm: a demand fault reads the 64 KiB block around its page
+
+The fault handler served each demand fault with one 4 KiB pread and one
+UFFDIO_COPY, on its one thread. Prod .122 2026-10-31, 15 min: 73% of those
+preads missed the page cache, at 64-128 us each (84 us mean, 2 us for a hit),
+and every fault queued behind the one before it. A resume's faults cluster:
+over 30 min on the same host, 225,005 of 451,774 cold preads (49.8%, 28.3 s
+of the handler's 58.0 s) fell in a 64 KiB block an earlier cold fault had
+already touched (27% for 16 KiB blocks).
+
+So a fault first tries its page out of the page cache alone (RWF_NOWAIT). A
+hit costs one 4 KiB copy, as before. A miss reads the FAULT_READ_BYTES-aligned
+block that holds the page, clipped to the range, and installs only its page:
+the rest of the block lands in the page cache for the faults that follow. A
+block that runs past the end of the file falls back to the single-page read.
+Huge-page ranges read their one page as before. The handler's buffer grows to
+the block. preadv2 joins the VMM thread's seccomp filter, which the handler
+runs under.
+---
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 0da0aed..dab9a89 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -214,6 +214,63 @@ const HOT_HEAD_THREADS: usize = 4;
+ /// is replayed by the prefault thread as before.
+ const HOT_HEAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+ 
++/// A demand fault reads the aligned block around its page, not the page alone,
++/// and installs only its page. Prod .122 2026-10-31 (15 min): 73% of the fault
++/// handler's preads missed the page cache, at 64-128 us each (84 us mean, 2 us
++/// for a hit), one at a time on its one thread, while a resume's faults cluster:
++/// 14.1k distinct pages in 7.1k distinct 64 KiB blocks (prod .126 2026-10-29).
++/// The rest of the block is then cached for the faults that follow it.
++const FAULT_READ_BYTES: u64 = 64 << 10;
++
++/// The span a demand fault on page `page_idx` of `range` reads: the
++/// FAULT_READ_BYTES-aligned block (in range coordinates) holding the page,
++/// clipped to the range but never shorter than the page. Returns its file
++/// position, its length, and the page's offset in it. A range of pages as
++/// large as the block or larger reads just the page.
++fn fault_read_span(range: &UffdRange, page_idx: u64) -> (u64, usize, usize) {
++    let block = FAULT_READ_BYTES.max(range.page_size);
++    let page_off = page_idx * range.page_size;
++    let start = page_off - page_off % block;
++    let end = (start + block).min(range.length).max(page_off + range.page_size);
++    (range.file_offset + start, (end - start) as usize, (page_off - start) as usize)
++}
++
++/// Fills `buf` from `pos` out of the page cache alone, and says whether all of
++/// it was there. RWF_NOWAIT never waits for the disk, so a false costs under a
++/// microsecond and the caller takes the blocking read. A warm fault must not pay
++/// for a whole block: 64 KiB out of the page cache is ~6 us against ~0.4 us.
++fn read_cached(file: &File, buf: &mut [u8], pos: u64) -> io::Result<bool> {
++    let iov = libc::iovec {
++        iov_base: buf.as_mut_ptr().cast(),
++        iov_len: buf.len(),
++    };
++    // SAFETY: one iovec over `buf`, which is valid for writes and outlives the call.
++    let n = unsafe { libc::preadv2(file.as_raw_fd(), &iov, 1, pos as libc::off_t, libc::RWF_NOWAIT) };
++    if n >= 0 {
++        return Ok(n as usize == buf.len());
++    }
++    let e = io::Error::last_os_error();
++    match e.raw_os_error() {
++        Some(libc::EAGAIN | libc::EINTR | libc::EOPNOTSUPP | libc::ENOSYS) => Ok(false),
++        _ => Err(e),
++    }
++}
++
++/// Reads into `buf` from `pos` until it is full or the file ends, and returns
++/// how many bytes it read.
++fn read_at_most(file: &File, buf: &mut [u8], pos: u64) -> io::Result<usize> {
++    let mut done = 0;
++    while done < buf.len() {
++        match file.read_at(&mut buf[done..], pos + done as u64) {
++            Ok(0) => break,
++            Ok(n) => done += n,
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
++            Err(e) => return Err(e),
++        }
++    }
++    Ok(done)
++}
++
+ /// The head installed before the guest runs, and the rest of the list.
+ fn split_hot_head(hot: &[u64]) -> (&[u64], &[u64]) {
+     hot.split_at(hot.len().min(HOT_HEAD_PAGES))
+@@ -1339,7 +1396,8 @@ impl MemoryManager {
+         hot_out: &Mutex<Vec<u64>>,
+     ) -> Result<(), io::Error> {
+         let uffd_raw_fd = uffd_fd.as_raw_fd();
+-        let mut page_buf = vec![0u8; page_size as usize];
++        // Big enough for a demand fault's whole read (fault_read_span).
++        let mut page_buf = vec![0u8; page_size.max(FAULT_READ_BYTES) as usize];
+ 
+         let total_pages: u64 = ranges.iter().map(UffdRange::num_pages).sum();
+         let mut pages_served: u64 = 0;
+@@ -1586,11 +1644,26 @@ impl MemoryManager {
+             };
+             let page_addr = range.page_addr(page_idx);
+             let file_pos = range.file_pos(page_idx);
++            let page_len = range.page_size as usize;
+ 
+-            snapshot_file.read_exact_at(&mut page_buf[..range.page_size as usize], file_pos)?;
++            // A cached page costs one 4 KiB copy. Only a real miss reads the block.
++            let src = if read_cached(snapshot_file, &mut page_buf[..page_len], file_pos)? {
++                0
++            } else {
++                let (span_pos, span_len, span_off) = fault_read_span(range, page_idx);
++                if read_at_most(snapshot_file, &mut page_buf[..span_len], span_pos)? >= span_off + page_len {
++                    span_off
++                } else {
++                    // The block runs past the end of the file: read the page
++                    // alone, exactly as before.
++                    snapshot_file.read_exact_at(&mut page_buf[..page_len], file_pos)?;
++                    0
++                }
++            };
++            let src = page_buf[src..src + page_len].as_ptr();
+ 
+             loop {
+-                match uffd::copy(uffd_fd, page_addr, page_buf.as_ptr(), range.page_size) {
++                match uffd::copy(uffd_fd, page_addr, src, range.page_size) {
+                     Ok(()) => {
+                         served_bitmap[range_idx].set_bit(page_idx as usize);
+                         return Ok(range.page_gpa(page_idx));
+@@ -3958,8 +4031,9 @@ mod unit_tests {
+     use std::os::unix::fs::FileExt;
+ 
+     use super::{
+-        HOT_HEAD_PAGES, HOT_MAX_PAGES, UffdRange, merge_hot_pages, next_data_extent,
+-        next_data_page, read_hot_pages, split_hot_head, write_hot_pages, write_region_sparse,
++        FAULT_READ_BYTES, HOT_HEAD_PAGES, HOT_MAX_PAGES, UffdRange, fault_read_span, merge_hot_pages,
++        next_data_extent, next_data_page, read_at_most, read_cached, read_hot_pages, split_hot_head, write_hot_pages,
++        write_region_sparse,
+     };
+ 
+     #[test]
+@@ -3991,6 +4065,53 @@ mod unit_tests {
+         assert_eq!(merged[0], 0xdead_0000, "this session's faults are never the ones capped away");
+     }
+ 
++    #[test]
++    fn a_demand_fault_reads_the_aligned_block_around_its_page() {
++        let r = uffd_range(0x10_0000, 1 << 20, 4096);
++        let block = FAULT_READ_BYTES as usize;
++        // Page 0: the block starts at the page.
++        assert_eq!(fault_read_span(&r, 0), (0x10_0000, block, 0));
++        // Page 17 (68 KiB in): the second block, the page 4 KiB into it.
++        assert_eq!(fault_read_span(&r, 17), (0x10_0000 + (64 << 10), block, 4096));
++        // The last page: the last block, clipped to the range's end.
++        let last = (1 << 20) / 4096 - 1;
++        assert_eq!(fault_read_span(&r, last), (0x10_0000 + (1 << 20) - (64 << 10), block, block - 4096));
++        // A range shorter than a block reads only the range.
++        let short = uffd_range(0, 3 * 4096, 4096);
++        assert_eq!(fault_read_span(&short, 2), (0, 3 * 4096, 2 * 4096));
++        // A range whose length ends mid-page still reads that whole page.
++        let ragged = uffd_range(0, 4096 + 100, 4096);
++        assert_eq!(fault_read_span(&ragged, 1), (0, 2 * 4096, 4096));
++        // Huge pages read their one page, as before.
++        let huge = uffd_range(0, 8 << 20, 2 << 20);
++        assert_eq!(fault_read_span(&huge, 3), (6 << 20, 2 << 20, 0));
++    }
++
++    #[test]
++    fn read_at_most_stops_at_the_end_of_the_file() {
++        let f = tempfile::tempfile().unwrap();
++        f.write_all_at(&[7u8; 10_000], 0).unwrap();
++        let mut buf = vec![0u8; 16_384];
++        assert_eq!(read_at_most(&f, &mut buf, 0).unwrap(), 10_000);
++        assert!(buf[..10_000].iter().all(|&b| b == 7));
++        assert_eq!(read_at_most(&f, &mut buf[..4096], 8192).unwrap(), 1808);
++        assert_eq!(read_at_most(&f, &mut buf[..4096], 20_000).unwrap(), 0);
++    }
++
++    #[test]
++    fn read_cached_never_reports_a_page_it_did_not_fill() {
++        let f = tempfile::tempfile().unwrap();
++        f.write_all_at(&[7u8; 8192], 0).unwrap();
++        let mut buf = vec![0u8; 4096];
++        // Just written, so cached wherever the filesystem honours RWF_NOWAIT.
++        if read_cached(&f, &mut buf, 0).unwrap() {
++            assert!(buf.iter().all(|&b| b == 7));
++        }
++        // Only 2 KiB of this page exists: a short read is not a hit.
++        assert!(!read_cached(&f, &mut buf, 6144).unwrap());
++        assert!(!read_cached(&f, &mut buf, 1 << 20).unwrap());
++    }
++
+     #[test]
+     fn hot_head_is_the_front_of_the_list() {
+         let hot: Vec<u64> = (0..(HOT_HEAD_PAGES as u64 + 5)).map(|i| i << 12).collect();
+diff --git a/vmm/src/seccomp_filters.rs b/vmm/src/seccomp_filters.rs
+index 06897f0..89ef66e 100644
+--- a/vmm/src/seccomp_filters.rs
++++ b/vmm/src/seccomp_filters.rs
+@@ -709,6 +709,7 @@ fn vmm_thread_rules(
+         (libc::SYS_prctl, vec![]),
+         (libc::SYS_pread64, vec![]),
+         (libc::SYS_preadv, vec![]),
++        (libc::SYS_preadv2, vec![]),
+         (libc::SYS_prlimit64, vec![]),
+         (libc::SYS_pwrite64, vec![]),
+         (libc::SYS_pwritev, vec![]),
