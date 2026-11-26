@@ -43,7 +43,7 @@ never take a model down.
 
 | Model | Chain |
 |---|---|
-| `kimi-k3.1-pro` | Listed first (the preferred model, Kortix's platform default). Zen → Morph (`morph-kimik31`). At Moonshot's $2 / $0.20 / $10 list, which is Zen's price (margin-neutral, like GLM on Zen). A Morph failover costs $2.50 / $0.29 / $14. |
+| `kimi-k3.1-pro` | Listed first (the preferred model, Kortix's platform default). Morph (`morph-kimik31`) → Zen. Sold at Morph's $2.50 / $0.29 / $14, not Moonshot's $2 / $0.20 / $10 list (owner's call, 2026-11-26): Morph-served is margin-neutral, a Zen failover earns about 29%. |
 | `deepseek-v4.1-flash` | Morph → Zen → OpenRouter |
 | `glm-5.3-flash` | Zen → Morph → OpenRouter (benchmark 2026-10-22: Morph's GLM reasoned through the whole budget on short tasks and slowed to 27 tok/s at 32 concurrent; Zen held 154 tok/s) |
 | `qwen3.8-27b`, `gpt-oss-20b` (voice) | Zen (`deepseek-v4.1-flash`) → Morph (`morph-dsv41flash-1017`), effort `none` on both, `failoverAfterMs` 2,500 |
