@@ -180,13 +180,28 @@ def save_restore(ctx):
 @check("volume.cache.namespace_bytes", "volume", kind="correctness", cost="light", needs=("fleet",))
 def namespace_bytes(ctx):
     """A save's namespace byte cap evicts locally, accepts equality and rejects oversize atomically."""
-    if _caches_answer(ctx) != 200:
-        raise Skip("volume caches are not granted to this target org")
     with g.VOLUME_LOCK:
-        vols = Vols(ctx)
+        grant = None
+        org = None
+        admin = _operator_key(ctx)
+        status = _caches_answer(ctx)
+        if status not in (200, 404):
+            raise Fail(f"GET /v1/caches -> {status}; refusing to change grant")
+        if status == 404:
+            if not admin:
+                raise Skip("volume caches are not granted and target has no operator credential")
+            code, me, _ = ctx.req("GET", "/v1/me")
+            org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
+            if not org:
+                raise Fail(f"GET /v1/me -> {code}: {str(me)[:160]}")
+            grant = _grant(ctx, admin, org, {"set": {"cacheMaxGiB": 1}})
+        vols = None
         ns = f"giga-cap-{uuid.uuid4().hex[:12]}"
         entries = []
         try:
+            if grant is not None:
+                g.until(lambda: _caches_answer(ctx) == 200, SETTLE_S, 2, "cache grant ready")
+            vols = Vols(ctx)
             _, src = vols.make("cachecap")
             must_put(ctx, src["id"], "/payload", b"c" * MIB)
 
@@ -222,7 +237,18 @@ def namespace_bytes(ctx):
                 raise Fail("oversized save changed the cache entries")
             ctx.metric("namespace_cap_bytes", size)
         finally:
-            for entry in entries:
-                with ctx.cleanup_phase():
-                    ctx.req("DELETE", f"/v1/caches/{entry}")
-            vols.cleanup()
+            try:
+                try:
+                    for entry in entries:
+                        with ctx.cleanup_phase():
+                            ctx.req("DELETE", f"/v1/caches/{entry}")
+                finally:
+                    if vols is not None:
+                        vols.cleanup()
+            finally:
+                if grant is not None:
+                    old = grant.get("old") if isinstance(grant.get("old"), dict) else {}
+                    previous = old.get("cacheMaxGiB")
+                    with ctx.cleanup_phase(timeout=90):
+                        _grant(ctx, admin, org, {"unset": ["cacheMaxGiB"]} if previous is None
+                               else {"set": {"cacheMaxGiB": previous}})
