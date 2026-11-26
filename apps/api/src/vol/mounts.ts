@@ -2724,6 +2724,19 @@ async function recordOpenedDurability(ex: Tx, sent: Array<VolMount | VolSharedfs
 }
 
 /**
+ * The columns volumeDurabilityEffective reads: what mountDurability looks at
+ * and the host's vol_v. Never the whole row: every GET and PATCH of a volume
+ * read all 46 volume_mounts columns of each live writable mount, the largest
+ * statement in the prod CP's [db.egress] report on 2026-11-18 once the
+ * bigger ones were cut.
+ */
+const DURABILITY_COLUMNS = {
+  mountPath: volumeMounts.mountPath, readOnly: volumeMounts.readOnly, subPath: volumeMounts.subPath,
+  exclusive: volumeMounts.exclusive, shareEffective: volumeMounts.shareEffective, hostId: volumeMounts.hostId,
+  openedDurability: volumeMounts.openedDurability, hostVolV: hosts.volV,
+};
+
+/**
  * What a volume's durability gets on its live writable mounts, for the
  * volume's own reads (GET and PATCH /v1/volumes/{v}): `fsync` when every one
  * runs `peer`; `async`, with the first such mount's reason, when any runs
@@ -2732,14 +2745,14 @@ async function recordOpenedDurability(ex: Tx, sent: Array<VolMount | VolSharedfs
  * were opened with until each restarts.
  */
 export async function volumeDurabilityEffective(vol: Pick<VolumeRecord, 'id' | 'durability' | 'syncMode'>, ex: Tx = db): Promise<{ durability_effective: 'async' | 'fsync' | null; durability_fallback_reason: DurabilityFallback | 'not_mounted' | null }> {
-  const rows = await ex.select({ m: volumeMounts, hostVolV: hosts.volV }).from(volumeMounts)
+  const rows = await ex.select(DURABILITY_COLUMNS).from(volumeMounts)
     .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
-    .where(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.readOnly, false))) as Array<{ m: MountRow; hostVolV: number | null }>;
+    .where(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.readOnly, false)));
   if (!rows.length) {
     return (vol.durability ?? 'async') === 'fsync' ? { durability_effective: null, durability_fallback_reason: 'not_mounted' } : { durability_effective: 'async', durability_fallback_reason: null };
   }
   for (const r of rows) {
-    const d = mountDurability(r.m, { durability: vol.durability, syncMode: vol.syncMode, hostVolV: r.hostVolV });
+    const d = mountDurability(r, { durability: vol.durability, syncMode: vol.syncMode, hostVolV: r.hostVolV });
     if (d.durability !== 'peer') return { durability_effective: 'async', durability_fallback_reason: d.reason };
   }
   return { durability_effective: 'fsync', durability_fallback_reason: null };

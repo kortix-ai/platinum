@@ -74,3 +74,31 @@ describe('fsync-class mounts', () => {
     expect(replay(100, null)).toEqual({ mountId: 'vm_1', generation: 99, floor: 99 - REPLAY_WALK_MAX + 1 });
   });
 });
+
+describe('volumeDurabilityEffective', () => {
+  // A stand-in for the database that keeps the projection it was asked for and answers with `rows`.
+  const fakeEx = (rows: unknown[]) => {
+    const seen: { fields?: Record<string, unknown> } = {};
+    const chain: any = { from: () => chain, leftJoin: () => chain, where: () => Promise.resolve(rows) };
+    return { seen, ex: { select: (fields: Record<string, unknown>) => { seen.fields = fields; return chain; } } as any };
+  };
+  const live = (o: Record<string, unknown>) => ({ mountPath: '/', readOnly: false, subPath: '', exclusive: false, shareEffective: null, hostId: 'h1', openedDurability: null, hostVolV: VOL_V_FSYNC, ...o });
+
+  test('reads only the columns mountDurability looks at, never the whole mount row', async () => {
+    // GET and PATCH /v1/volumes/{v} call this for every live writable mount; the whole row is 46 columns.
+    const { seen, ex } = fakeEx([live({ openedDurability: 'peer' })]);
+    // Only the projection matters here: a read that took the whole row would also want a nested row back.
+    await mountsMod.volumeDurabilityEffective({ id: 'vol_1', durability: 'fsync', syncMode: 'git' }, ex).catch(() => undefined);
+    expect(Object.keys(seen.fields ?? {}).sort()).toEqual(['exclusive', 'hostId', 'hostVolV', 'mountPath', 'openedDurability', 'readOnly', 'shareEffective', 'subPath']);
+  });
+
+  test('fsync only when every live writable mount runs peer; otherwise the first reason', async () => {
+    const eff = (rows: unknown[], durability = 'fsync') => mountsMod.volumeDurabilityEffective({ id: 'vol_1', durability, syncMode: 'git' }, fakeEx(rows).ex);
+    expect(await eff([live({ openedDurability: 'peer' })])).toEqual({ durability_effective: 'fsync', durability_fallback_reason: null });
+    expect(await eff([live({ openedDurability: 'peer' }), live({})])).toEqual({ durability_effective: 'async', durability_fallback_reason: 'restart_pending' });
+    expect(await eff([live({ mountPath: '/home/dev' })])).toEqual({ durability_effective: 'async', durability_fallback_reason: 'shared_mount' });
+    expect(await eff([live({ hostVolV: VOL_V_FSYNC - 1 })])).toEqual({ durability_effective: 'async', durability_fallback_reason: 'host_too_old' });
+    expect(await eff([])).toEqual({ durability_effective: null, durability_fallback_reason: 'not_mounted' });
+    expect(await eff([live({})], 'async')).toEqual({ durability_effective: 'async', durability_fallback_reason: null });
+  });
+});

@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-durability-read-columns",
+  "pr": 3577,
+  "commit": "8484ee8fad7d470163d65c854dc1b0be5dd7592a",
+  "claim": "GET and PATCH /v1/volumes/{v} read 8 columns per live writable mount instead of 47: 1,354 bytes become 232 for a volume with 3 live mounts.",
+  "metrics": [
+    {
+      "name": "durability_read_datarow_bytes_3_live_mounts",
+      "unit": "bytes",
+      "before": 1354,
+      "after": 232,
+      "n": 3,
+      "where": "local",
+      "source": "Throwaway Postgres 18 DB (both migration lanes), one fsync volume with 3 live writable mounts booted through volMountsForCommand; the SQL drizzle builds for the before projection (whole volume_mounts row + hosts.vol_v) and the after projection, run with postgres.js .raw(), DataRow bytes = 7 + sum(4 + column bytes): 454,450,450 before vs 80,76,76 after"
+    },
+    {
+      "name": "durability_read_columns_per_mount",
+      "unit": "columns",
+      "before": 47,
+      "after": 8,
+      "n": 3,
+      "where": "local",
+      "source": "Same run: columns per row the two statements return (46 volume_mounts columns + hosts.vol_v before; mountPath, readOnly, subPath, exclusive, shareEffective, hostId, openedDurability, hosts.vol_v after)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/fsyncPolicy.test.ts: volumeDurabilityEffective > reads only the columns mountDurability looks at, never the whole mount row",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/vol/fsyncPolicy.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "gh/main mounts.ts with the new test: 5 pass, 2 fail. The projection test: Expected [exclusive, hostId, hostVolV, mountPath, openedDurability, readOnly, shareEffective, subPath], Received [hostVolV, m]."
+    },
+    {
+      "id": "apps/api/src/vol/fsyncPolicy.test.ts: volumeDurabilityEffective > fsync only when every live writable mount runs peer; otherwise the first reason",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/vol/fsyncPolicy.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/vol/fsyncBootReplay.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55491/pt_dur bun test ./src/vol/fsyncBootReplay.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_durability.py::volume.durability_fsync_ordinary_mount_reports_effective",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.durability_fsync_ordinary_mount_reports_effective --parallel 1",
+      "result": "not_run",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "5850bb6446ca871c38a1b53fac84a296bd6f5f7d",
+      "result": "pass",
+      "detail": "Tests workflow on the PR head 5850bb64 (contains 8484ee8f): api-unit (fsyncPolicy.test.ts), api-int (every *.int.test.ts, fsyncBootReplay.int.test.ts among them) and test-guards pass.",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/44345915361"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "prod [db.egress] bytes of this statement after deploy",
+      "why": "Not deployed. Prod mount rows hold more than the test rows (error, backpressure, replica columns), so the local byte cut understates the prod one; the CP's [db.egress] report shows it after a release."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the release train promotes it; the pre-prod gate runs the giga check above on that release."
+    }
+  ],
+  "rollback": "Revert the PR; no schema change.",
+  "links": [
+    "apps/api/src/vol/mounts.ts",
+    "apps/api/src/vol/fsyncPolicy.test.ts",
+    "verify/giga/checks_volume_durability.py"
+  ]
+}
