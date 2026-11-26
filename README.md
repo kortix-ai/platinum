@@ -4,27 +4,69 @@
 
 <h1>Platinum</h1>
 
-**Micro-VM sandboxes for untrusted code, on machines you run.**
+**The self-hostable infrastructure cloud for AI. Run it on machines you own.**
+
+Sandboxes · Volumes · CI/CD Runners · Apps · Workers · Browsers · Inference
 
 [![npm](https://img.shields.io/npm/v/@platinum-dev/sdk?label=npm&color=black)](https://www.npmjs.com/package/@platinum-dev/sdk)
 [![PyPI](https://img.shields.io/pypi/v/platinum-sdk?label=pypi&color=black)](https://pypi.org/project/platinum-sdk/)
 [![License](https://img.shields.io/badge/license-ELv2-black)](LICENSE)
 
-[Docs](https://sandbox.platinum.dev) · [Self-hosting](#self-hosting) · [Security](SECURITY.md)
+[Docs](https://www.platinum.dev/docs) · [Self-hosting](#self-hosting) · [Hosted cloud](https://platinum.dev) · [Security](SECURITY.md)
 
 </div>
 
 ## What is Platinum?
 
-Platinum runs AI-generated and other untrusted code in sandboxes on hardware you control. Each sandbox is its own [Cloud Hypervisor](https://www.cloudhypervisor.org/) micro-VM on stock KVM, with its own kernel, so the isolation boundary is the hypervisor, not a kernel shared with other tenants. You drive it from the TypeScript or Python SDK, the `pt` CLI, the HTTP API, or an MCP server.
+Platinum is one cloud for every AI workload: agent sandboxes, persistent storage, CI/CD, app hosting, workers, browsers and model inference. You run it on infrastructure you own, from one server to a fleet across many regions. One control plane orchestrates every machine you enroll, so you get a full cloud without a hyperscaler underneath it.
 
-- **Sandboxes:** a full Linux machine per sandbox. Run commands, read and write files, run long-lived processes, open a terminal.
-- **State:** snapshot a sandbox's disk, fork it, or stop it and resume later, with its memory kept when the host can save it.
-- **Volumes:** named file stores that outlive any sandbox. Every change is a commit you can tag, fork or go back to, and many sandboxes can mount one volume at once.
-- **Templates:** build the starting image from a Linux container image (any image with `/bin/sh`) or a declarative spec.
-- **Networking:** signed preview URLs for ports a sandbox exposes, and per-sandbox egress rules.
-- **Secrets:** stored encrypted. The host adds them to outbound HTTPS requests for hosts you allow, so the sandbox never sees the value.
+The goal is a one-stop infrastructure cloud for AI workloads of every kind. Your agents, your code and your data stay on hardware you control. You do not stitch five vendors together, and no other company's cloud sits between you and your compute.
+
+- **Sovereign:** the control plane, host agents and clients are all in this repository. Run it in your datacenter, on rented bare metal, or in a region your compliance rules require.
+- **Orchestrated:** add a Linux machine with KVM and it becomes capacity. The control plane schedules sandboxes, runners, apps and workers across all your hosts and regions.
+- **Isolated:** every sandbox, runner job, app and browser runs in its own [Cloud Hypervisor](https://www.cloudhypervisor.org/) micro-VM with its own kernel. The boundary is the hypervisor, not a kernel shared with other tenants.
 - **Simple to run:** Postgres is the queue. No message broker, no service mesh, no Kubernetes.
+- **One API:** drive everything from the TypeScript or Python SDK, the `pt` CLI, the HTTP API or an MCP server.
+
+Do not want to run it yourself? The same platform runs as a hosted cloud at [platinum.dev](https://platinum.dev).
+
+## What you can run
+
+| Product | What it does | Status |
+|---|---|---|
+| **Sandboxes** | A full Linux machine per sandbox for agents and untrusted code. Run commands, read and write files, run long-lived processes, open a terminal. Snapshot, fork, or stop and resume with memory kept. | Available |
+| **Volumes** | Named file stores that outlive any sandbox. Every change is a commit you can tag, fork or roll back, and many sandboxes can mount one volume at once. | Available |
+| **Templates** | Build the starting disk from any Linux container image with `/bin/sh`, or from a declarative spec. | Available |
+| **Networking & secrets** | Signed preview URLs for exposed ports and egress rules per sandbox. Secrets stay encrypted, and the host adds them to outbound HTTPS requests, so the sandbox never sees the value. | Available |
+| **CI/CD Runners**\* | GitHub Actions jobs, each in a fresh single-use micro-VM, with GitHub's cache protocol served on every host. | Early access |
+| **Apps**\* | Deploy a web app from a Git repository. Each deploy is blue-green: traffic moves only after the new version passes its health check. | Early access |
+| **Workers**\* | Run Cloudflare Workers projects on your own hosts, unmodified: Durable Objects, KV, R2, D1, Queues, Workflows and cron triggers. | Early access |
+| **Browsers**\* | Headless Chromium, each in its own sandbox, driven with Playwright over CDP. Profiles keep their logins between runs. | Early access |
+| **Inference**\* | One OpenAI-compatible endpoint that routes to on-demand API providers, with failover between them and one price per model. It routes today; running models on your own GPUs is [planned](#roadmap). | Early access |
+
+\* Early-access products sit behind a config switch, so each deployment turns them on when it is ready. Set them on the admin config page (`/internal/admin/config`).
+
+| Product | Switch | Default |
+|---|---|---|
+| CI/CD Runners | `runners.enabled` | on |
+| Apps | `flags.apps_enabled` | off |
+| Workers | `flags.cell_runtime_enabled` | off |
+| Browsers | `flags.browsers_enabled` | off |
+| Inference | `flags.inference_enabled` | on |
+
+Sandboxes, volumes and templates are the foundation. Runners, apps and browsers are built on them, so they inherit the same isolation, scheduling, storage and billing.
+
+## Roadmap
+
+Platinum aims to be the entire infrastructure cloud for AI workloads, on infrastructure you own. The full list is at [platinum.dev/roadmap](https://www.platinum.dev/roadmap).
+
+- **Available:** sandboxes, volumes, templates, networking and secrets, and self-hosting across regions.
+- **Early access:** CI/CD Runners, Apps, Workers, Browsers and inference routing.
+- **Planned:**
+  - **GPU compute:** enroll GPU machines the way you enroll KVM hosts. The control plane schedules GPU workloads on them next to everything else.
+  - **Deploy your own inference:** serve open models on your own GPUs, behind the same OpenAI-compatible endpoint.
+  - **Hybrid inference:** split each model's traffic by percentage between your own GPU compute and on-demand API providers.
+  - **General availability:** Runners, Apps, Workers and Browsers leave early access and are on by default.
 
 ## Run your first sandbox
 
@@ -37,7 +79,7 @@ pip install platinum-sdk     # Python
 
 ### 2. Point it at your control plane
 
-Platinum is self-hosted: set up a control plane and a sandbox host first ([Self-hosting](#self-hosting)). Then create a key on the dashboard's **API Keys** tab:
+Set up a control plane and a sandbox host first ([Self-hosting](#self-hosting)), or use the hosted cloud at [platinum.dev](https://platinum.dev). Then create a key on the dashboard's **API Keys** tab:
 
 ```bash
 export PT_API_URL=https://api.example.com
@@ -83,10 +125,11 @@ pt mcp init claude     # or cursor / windsurf
 | **Snapshot** | A point-in-time copy of a sandbox's disk. Forks boot from one. |
 | **Volume** | A named, versioned file store that sandboxes mount and that outlives them. |
 | **Host** | A Linux machine with KVM that runs sandboxes. A control plane schedules across many. |
+| **Region** | A group of hosts in one location. A sandbox is placed in the region you select. |
 
 ## Self-hosting
 
-A deployment has two parts: a **control plane** (the API, the scheduler and Postgres) on any Linux server, and one or more **sandbox hosts**, Linux machines with KVM that run the VMs. Add hosts to add capacity; the control plane schedules across all of them.
+A deployment has two parts: a **control plane** (the API, the scheduler and Postgres) on any Linux server, and one or more **sandbox hosts**, Linux machines with KVM that run the VMs. Add hosts to add capacity, in one region or many; the control plane schedules across all of them. Sandboxes, runners, apps and browsers all run on these hosts.
 
 **1. Start the control plane.** On a fresh Ubuntu server with DNS for your API hostname pointing at it, one command installs Docker, starts the Docker Compose stack, creates your account, an API key and the storage bucket, and prints the command that enrolls a sandbox host:
 
@@ -149,6 +192,7 @@ Clients and dashboards live in [`packages/`](packages) (TypeScript and Python SD
 apps/api/          control plane: API, scheduler, migrations
 apps/web/          dashboard and docs site
 apps/edge/         edge proxy for preview URLs (runs on each host)
+apps/runner-cache/ GitHub Actions cache service for Runners (runs on each host)
 hosts/host-agent/  host agent (Go)
 hosts/invm-agent/  in-VM agent (Go, static)
 hosts/pt-ka/       guest keepalive baked into templates
@@ -188,6 +232,10 @@ Schema changes must be backward compatible and applied before the code that read
 | [Volumes](https://sandbox.platinum.dev/guides/volumes) | Mounts, sync modes, history, tags and forks. |
 | [Templates](https://sandbox.platinum.dev/guides/templates) | Building templates from images and specs. |
 | [Networking](https://sandbox.platinum.dev/guides/networking) | Preview URLs and egress rules. |
+| [Regions](https://www.platinum.dev/docs/regions) | Where sandboxes run, and how to select a region. |
+| [Browsers](https://www.platinum.dev/docs/browsers) | Headless Chromium with persistent profiles, driven over CDP. |
+| [Inference](https://www.platinum.dev/docs/inference) | The OpenAI-compatible inference router. |
+| [Runtimes and Workers](docs/runtimes.md) | Execution backends, and running Cloudflare Workers projects. |
 | [Architecture](https://sandbox.platinum.dev/architecture/) | Components, lifecycle, storage, networking and security. |
 | [Upgrades](https://sandbox.platinum.dev/deployment/upgrades) and [backups](https://sandbox.platinum.dev/deployment/backups) | Running it in production. |
 | [Limitations](docs/LIMITATIONS.md) | What is not supported yet, and measured numbers with their caveats. |

@@ -25,11 +25,12 @@ test('the root layout names no canonical and no og:url for the pages under it', 
 test('every marketing URL in the sitemap names itself as canonical', () => {
   const sitemap = src('app/sitemap.ts');
   const paths = [...sitemap.matchAll(/url: `\$\{base\}(\/[a-z-]*)`/g)].map((m) => m[1]);
-  assert.deepEqual(paths, ['/', '/contact', '/changelog', '/design-system', '/docs']);
+  assert.deepEqual(paths, ['/', '/contact', '/changelog', '/roadmap', '/design-system', '/docs']);
   const file: Record<string, string> = {
     '/': 'app/page.tsx',
     '/contact': 'app/contact/page.tsx',
     '/changelog': 'app/changelog/page.tsx',
+    '/roadmap': 'app/roadmap/page.tsx',
     '/design-system': 'app/design-system/page.tsx',
     '/docs': 'app/docs/(guides)/[[...slug]]/page.tsx',
   };

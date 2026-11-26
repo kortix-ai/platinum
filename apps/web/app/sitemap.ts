@@ -22,6 +22,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { url: `${base}/contact`, lastModified: routeLastModified(LASTMOD, '/contact'), priority: 0.6, changeFrequency: 'monthly' },
     // dated by its newest entry, which is what changes the page
     { url: `${base}/changelog`, lastModified: changelogUpdated(), priority: 0.5, changeFrequency: 'weekly' },
+    { url: `${base}/roadmap`, lastModified: routeLastModified(LASTMOD, '/roadmap'), priority: 0.5, changeFrequency: 'monthly' },
     { url: `${base}/design-system`, lastModified: routeLastModified(LASTMOD, '/design-system'), priority: 0.4, changeFrequency: 'monthly' },
     { url: `${base}/docs`, lastModified: routeLastModified(LASTMOD, '/docs'), priority: 0.9, changeFrequency: 'weekly' },
   ];

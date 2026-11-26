@@ -1,6 +1,26 @@
 # Where Platinum sits
 
-A frank look at the sandbox-cloud landscape and the cases Platinum is built for.
+Platinum is the self-hostable infrastructure cloud for AI workloads: sandboxes, volumes, CI/CD runners, apps, workers, browsers and inference on one platform. It runs on infrastructure you own, and one control plane orchestrates every host you enroll. The same platform runs hosted at platinum.dev.
+
+The goal is one stop for every AI workload. Sandboxes are where it started and where it is strongest today; the rest are in early access behind config switches, and GPU compute with your own inference is planned. The public roadmap is `apps/web/lib/roadmap.ts` (served at `/roadmap`), and the README's Roadmap section says the same in prose.
+
+## Products and status
+
+| Product | Status | Switch |
+|---|---|---|
+| Sandboxes, volumes, templates, networking, secrets, regions | Available | — |
+| CI/CD Runners | Early access | `runners.enabled` (default on) |
+| Apps | Early access | `flags.apps_enabled` (default off) |
+| Workers | Early access | `flags.cell_runtime_enabled` (default off) |
+| Browsers | Early access | `flags.browsers_enabled` (default off) |
+| Inference | Early access: routing only | `flags.inference_enabled` (default on) |
+| GPU compute, deploy your own inference, hybrid inference | Planned | — |
+
+**Inference, precisely.** Today `/v1/inference` is a router: one OpenAI-compatible endpoint in front of on-demand API providers, with failover between them (`apps/api/src/inferenceModels.ts`). It does not run models. Planned: GPU hosts as a primitive the scheduler places work on, models deployed on your own GPUs, and a per-model percentage split of traffic between your GPU compute and the API providers. Never describe the planned parts as shipped.
+
+## The sandbox landscape
+
+A frank look at the sandbox-cloud landscape, where Platinum started.
 
 ## The five-bucket map
 
@@ -31,13 +51,13 @@ Platinum is the only thing in bucket 5 you can `git clone` and run on a fresh Ub
 ## What we're optimised for
 
 1. **Agent workloads.** An LLM that needs to spawn a sandbox, run something, snapshot, fork into N branches, kill the losers, persist the winner.
-2. **Self-hosting.** Apache 2.0, single repo, one `01-bootstrap.sh`. No SaaS dependency, no per-sandbox markup, no `aws sts get-caller-identity` chains.
+2. **Self-hosting.** Elastic License 2.0 (SDKs, CLI and MCP server MIT), single repo, one `infra/compose/install.sh`. No SaaS dependency, no per-sandbox markup, no `aws sts get-caller-identity` chains.
 3. **Transparency.** Every shipped feature has a script in [`verify/`](../verify/) and every security claim is backed by a test we run ourselves. The methodology is what we publish, not just the conclusions.
 4. **Low latency.** Pool warm-claim in ~14 ms p50. The control plane is a Bun process; a sandbox lifecycle is a Postgres row flip.
 
 ## What we're not
 
-1. **A managed cloud.** No SaaS plan. You provision the hardware (Scaleway integration helps), we give you the control plane.
+1. **Only a managed cloud.** platinum.dev is the hosted option, but every product must also run on hardware you provision. Nothing ships that only works on our infrastructure.
 2. **An IDE.** Cloud dev-environment tools are solving developer ergonomics, not agent compute. We don't ship a VS Code anywhere.
 3. **A scheduler at hyperscale.** Single Postgres / single Bun process today. HA is a real roadmap item ([`LIMITATIONS.md`](LIMITATIONS.md)), not done.
 4. **A reinvention.** We use standard microVM and Linux primitives. The novelty isn't in those primitives, it's in stitching them into a familiar sandbox API surface that ships in 30 min on your own metal.
@@ -52,8 +72,7 @@ Platinum is the only thing in bucket 5 you can `git clone` and run on a fresh Ub
 
 ## Use cases we are *not* the answer for
 
-- **Stateless function compute.** You want a serverless function platform like Lambda or Cloudflare Workers.
-- **Highly available web apps.** This isn't an app platform. Run your Bun/Node app under a normal orchestrator; use Platinum for the per-tenant sandbox compute it spawns.
+- **Hyperscale serverless today.** Workers (Cloudflare Workers projects on your own hosts) and Apps (blue-green deploys from Git) are early access, not yet a replacement for a mature serverless or app platform at scale.
 - **GUI dev environments for humans.** Cloud dev-environment products are purpose-built for that, with the IDE plumbing we don't ship.
 
 ## The honest constraint list

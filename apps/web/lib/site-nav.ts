@@ -27,6 +27,7 @@ export const SIGN_IN: NavLink = { id: 'sign-in', label: 'Sign in', href: '/dashb
 export const START: NavLink = { id: 'start', label: 'Start building', href: '/dashboard#signup' };
 
 export const CHANGELOG_PATH = '/changelog';
+export const ROADMAP_PATH = '/roadmap';
 /** The live status page, served by the API through the same-origin proxy (lib/api-proxy.ts `/status`). */
 export const STATUS_PATH = '/status';
 
@@ -53,6 +54,7 @@ export function footerColumns(blog: boolean): FooterColumn[] {
         { id: 'docs', label: 'Docs', href: '/docs' },
         ...(blog ? [{ id: 'blog', label: 'Blog', href: '/blog' }] : []),
         { id: 'changelog', label: 'Changelog', href: CHANGELOG_PATH },
+        { id: 'roadmap', label: 'Roadmap', href: ROADMAP_PATH },
         { id: 'design-system', label: 'Design system', href: '/design-system' },
       ],
     },
@@ -77,4 +79,4 @@ export function footerColumns(blog: boolean): FooterColumn[] {
 }
 
 /** Which header item a page marks as current: the first path segment, so /blog/<slug> marks Blog. */
-export type SiteSection = 'blog' | 'changelog' | 'contact' | 'docs' | 'products' | 'none';
+export type SiteSection = 'blog' | 'changelog' | 'contact' | 'docs' | 'products' | 'roadmap' | 'none';

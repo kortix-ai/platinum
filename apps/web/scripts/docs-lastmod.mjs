@@ -18,6 +18,7 @@ import { isAbsolute, join } from 'node:path';
 export const ROUTE_SOURCES = {
   '/': ['apps/web/app/page.tsx', 'apps/web/app/_landing'],
   '/contact': ['apps/web/app/contact'],
+  '/roadmap': ['apps/web/app/roadmap', 'apps/web/lib/roadmap.ts'],
   '/design-system': ['apps/web/app/design-system'],
   '/docs': ['apps/web/app/docs/(guides)/index-page.tsx'],
 };

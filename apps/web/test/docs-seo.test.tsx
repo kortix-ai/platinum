@@ -106,7 +106,7 @@ function sitemapEntries(pages: typeof PAGES, lastmod: LastmodManifest) {
 
 test('app/sitemap.ts dates every marketing URL by its own route and every docs page by its source file', () => {
   const marketing = sitemapMarketing();
-  assert.deepEqual(marketing.map((m) => m.path), ['/', '/contact', '/design-system', '/docs']);
+  assert.deepEqual(marketing.map((m) => m.path), ['/', '/contact', '/roadmap', '/design-system', '/docs']);
   for (const m of marketing) assert.equal(m.route, m.path, `${m.path} is dated by its own sources`);
   assert.deepEqual(Object.keys(ROUTE_SOURCES), marketing.map((m) => m.path), 'every marketing URL has sources to date it');
   const sitemap = src('app/sitemap.ts');
