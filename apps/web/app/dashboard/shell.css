@@ -21,19 +21,20 @@
  * page, hairlines as ink at 6-8 %, tints for hover and selection, colour only for status. Dark mirrors it in white.
  * The violet accent (--ui-accent, --ui-ring: focus and selection) is unchanged.
  *
- * Light: page #fbfafe (3% accent), elevated #fff, wash #f8f8f8, ink #191919, strong #000, secondary ink 62 % (#6f6f6f, 4.9:1 on
+ * Light: page #fff, elevated #fff, wash #f8f8f8, ink #191919, strong #000, secondary ink 62 % (#6f6f6f, 4.9:1 on
  * the page; ink 56 % is 4.0:1, below AA at 14-16 px), disabled ink 40 %, tints black 6/4/2 %, borders black 8/6 %.
- * Dark: page #08070c, elevated #110f17, wash #1a1722 (the accent at its deepest), ink white 90 % (#e8e8e8, 15:1), secondary white 52 %
+ * Dark: page #0a0a0a, elevated #0f0f0f, wash #141414 (the accent at its deepest), ink white 90 % (#e8e8e8, 15:1), secondary white 52 %
  * (#8e8e8e, 5.6:1), the same tints and borders in white.
  * The light values sit on html AND on the app's inner .pt-light, which re-declares the legacy ramps for itself. */
 
 html.pt-dash-dark {
-  --dx-page: #08070c;   /* the accent at its deepest: violet-black */
-  --dx-raised: #110f17;
-  --dx-wash: #1a1722;
+  --dx-page: #0a0a0a;   /* near-black, no grey cast: surfaces split by hairlines, not fills */   /* the accent at its deepest: violet-black */
+  --dx-raised: #0f0f0f;
+  --dx-wash: #141414;
   --dx-tint: rgb(255 255 255 / .04);
   --dx-hover: rgb(255 255 255 / .06);
   --dx-select: rgb(255 255 255 / .08);
+  --dx-current: color-mix(in srgb, #a78bfa 14%, transparent);   /* the page you are on, in the rail */
   --dx-line: rgb(255 255 255 / .08);
   --dx-line-strong: rgb(255 255 255 / .12);
   --dx-text: #e8e8e8;
@@ -54,14 +55,14 @@ html.pt-dash-dark {
   --color-zinc-400: #a3a3a3;
   --color-zinc-500: #8e8e8e;
   --color-zinc-600: #8e8e8e;
-  --color-zinc-700: #302b3a;
-  --color-zinc-800: #221e2a;
-  --color-zinc-900: #110f17;
-  --color-zinc-950: #08070c;
+  --color-zinc-700: #2a2a2a;
+  --color-zinc-800: #1c1c1c;
+  --color-zinc-900: #0f0f0f;
+  --color-zinc-950: #0a0a0a;
 
-  --ui-page: #08070c;
-  --ui-surface: #08070c;
-  --ui-raised: #110f17;
+  --ui-page: #0a0a0a;
+  --ui-surface: #0a0a0a;
+  --ui-raised: #161616;
   --ui-hair: rgb(255 255 255 / .08);
   --ui-edge: rgb(255 255 255 / .12);
   --ui-head: #e8e8e8;
@@ -75,12 +76,13 @@ html.pt-dash-dark {
 
 html.pt-boot-light,
 html.pt-boot-light .pt-light {
-  --dx-page: #fbfafe;   /* white with 3% of the accent; white surfaces sit on it */
+  --dx-page: #ffffff;   /* white: surfaces split by hairlines, not grey fills */
   --dx-raised: #ffffff;
   --dx-wash: #f8f8f8;
   --dx-tint: rgb(0 0 0 / .04);
   --dx-hover: rgb(0 0 0 / .06);
   --dx-select: rgb(0 0 0 / .08);
+  --dx-current: color-mix(in srgb, #6d4fd6 8%, transparent);
   --dx-line: rgb(0 0 0 / .08);
   --dx-line-strong: rgb(0 0 0 / .12);
   --dx-text: #191919;
@@ -104,7 +106,7 @@ html.pt-boot-light .pt-light {
   --color-zinc-900: #f2f2f2;
   --color-zinc-950: #f8f8f8;
 
-  --ui-page: #fbfafe;
+  --ui-page: #ffffff;
   --ui-surface: #ffffff;
   --ui-raised: #f2f2f2;
   --ui-hair: rgb(0 0 0 / .06);
@@ -289,7 +291,7 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
   transition: color 150ms ease, background-color 150ms ease;
 }
 @media (hover: hover) and (pointer: fine) { .dx-rail-subitem:hover { color: var(--dx-text); background: var(--dx-hover); } }
-.dx-rail-subitem[aria-current='page'] { color: var(--dx-text); background: var(--dx-select); }
+.dx-rail-subitem[aria-current='page'] { color: var(--dx-text); background: var(--dx-current); }
 .dx-rail-subitem:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: -2px; }
 /* While a page under the row is the current one, the row keeps its text but gives up the fill: one mark per page. */
 .dx-rail-group:has(.dx-rail-sub [aria-current='page']) .dx-rail-group-row .dx-rail-item[aria-current='page'] { background: transparent; }
@@ -318,7 +320,7 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
 @media (hover: hover) and (pointer: fine) {
   .dx-rail-item:hover { color: var(--dx-text); background: var(--dx-hover); }
 }
-.dx-rail-item[aria-current='page'] { color: var(--dx-text); background: var(--dx-select); }
+.dx-rail-item[aria-current='page'] { color: var(--dx-text); background: var(--dx-current); }
 .dx-rail-item:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: -2px; }
 .dx-rail-item[data-popup-open] { color: var(--dx-text); background: var(--dx-hover); }
 .dx-rail-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -423,7 +425,7 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
 /* The page's docs, on the far right of the top bar. */
 .dx-top-docs { margin-left: auto; gap: 8px; }
 
-/* "Find anything…": a filled secondary field. Icon, text and key cap share one centre line. */
+/* "Find anything…": an outlined field on the page colour. Icon, text and key cap share one centre line. */
 .dx-search {
   display: inline-flex;
   align-items: center;
@@ -432,8 +434,8 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
   width: min(280px, 100%);
   min-width: 0;
   padding: 0 6px 0 10px;
-  border: 1px solid var(--dx-line);
-  background: var(--dx-tint);
+  border: 1px solid var(--dx-ctl);
+  background: transparent;
   color: var(--dx-muted);
   font-size: 13px;
   line-height: 1;
@@ -442,7 +444,7 @@ html:is(.pt-dash-dark, .pt-boot-light) .badge {
 .dx-search-icon { flex: none; display: block; }
 .dx-search-text { flex: 1; min-width: 0; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 16px; }
 @media (hover: hover) and (pointer: fine) {
-  .dx-search:hover { color: var(--dx-text); border-color: var(--dx-line-strong); background: var(--dx-hover); }
+  .dx-search:hover { color: var(--dx-text); border-color: color-mix(in srgb, var(--dx-text) 28%, transparent); }
 }
 .dx-search:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: 1px; }
 @media (max-width: 767px) { .dx-search .dx-kbd { display: none; } }
@@ -720,7 +722,7 @@ html:is(.pt-dash-dark, .pt-boot-light) .b-mut { color: var(--dx-muted); }
 .dx-avatar-edit { display: block; line-height: 0; }
 .dx-avatar-edit[data-busy] { opacity: .5; }
 /* A read-only field reads as a value, not a box to type in. */
-html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly] { background: var(--dx-wash); color: var(--dx-muted); cursor: default; }
+html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly] { background: transparent; color: var(--dx-muted); cursor: default; }
 html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly]:focus { box-shadow: none; border-color: var(--dx-ctl); }
 .ui-dialog .dx-card-fields { max-width: none; margin-top: 4px; }
 
@@ -744,17 +746,16 @@ html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly]:focus { box-shad
 .dx-srow-input { width: 280px; }
 .dx-srow-select { min-width: 160px; }
 .dx-srow-value { font-size: 13px; color: var(--dx-muted); text-align: right; }
-/* Row controls are filled, not outlined: the surface already frames them, a second edge would be noise. Focus
- * still draws the accent edge. */
+/* Row controls are outlined on the surface colour, never grey-filled. Focus draws the accent edge. */
 .dx-srow-control :is(.ui-input, .ui-select-trigger, .ui-btn[data-variant='secondary']) {
-  border-color: transparent; background: var(--dx-hover); color: var(--dx-text);
+  border-color: var(--dx-ctl); background: transparent; color: var(--dx-text);
 }
-.dx-srow-control .ui-input[readonly] { color: var(--dx-text); background: var(--dx-hover); }
+.dx-srow-control .ui-input[readonly] { color: var(--dx-text); background: transparent; }
 .dx-srow-control :is(.ui-input:focus, .ui-select-trigger:focus-visible, .ui-select-trigger[data-popup-open]) { border-color: var(--ui-accent); }
-.dx-srow-control .ui-input[readonly]:focus { border-color: transparent; box-shadow: none; }
+.dx-srow-control .ui-input[readonly]:focus { border-color: var(--dx-ctl); box-shadow: none; }
 @media (hover: hover) and (pointer: fine) {
   .dx-srow-control :is(.ui-select-trigger:not([data-popup-open]), .ui-btn[data-variant='secondary']):hover:not(:disabled) {
-    border-color: transparent; background: color-mix(in srgb, var(--dx-text) 12%, transparent);
+    border-color: color-mix(in srgb, var(--dx-text) 28%, transparent); background: var(--dx-hover);
   }
 }
 .dx-srow-control .ui-btn[data-variant='danger'] {
