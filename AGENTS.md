@@ -118,6 +118,22 @@ For a release or infrastructure change, report these states separately:
 Preserve unrelated local edits. Use a clean worktree from current `origin/main`
 for broad release, security, or infrastructure work.
 
+## Pull requests: a demo on every PR
+
+Every PR body has two sections, `## Demo video` and `## Quick verification`
+([`.github/pull_request_template.md`](.github/pull_request_template.md)). Load
+[`.agents/skills/create-pr/SKILL.md`](.agents/skills/create-pr/SKILL.md)
+before `gh pr create` or `gh pr edit`.
+
+- Show the change working. Record it with agent-browser on the local web app
+  (`bun run dev:remote` in `apps/web` signs in against Development), check the
+  frames, and attach the video with `gh pr create/edit --attach`. Before/after
+  screenshots when a static state matters.
+- No visual surface: record the terminal, or say in one sentence why a video
+  adds nothing, and show the command and its output.
+- Never commit media; it lives in the gitignored `output/pr/`. No secrets,
+  customer data or production data in any frame.
+
 ## Feature evidence (required for every new feature)
 
 A feature PR is not done until it carries `evidence/<pr>-<feature>.json` and

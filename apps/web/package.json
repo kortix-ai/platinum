@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "bun run sync:source && next dev",
     "dev:lite": "NODE_OPTIONS=\"--max-old-space-size=2560\" next dev",
+    "dev:remote": "bun scripts/dev-remote.ts",
     "build": "bun run sync:source && next build",
     "start": "next start",
     "test": "bun test test",

@@ -97,7 +97,9 @@ infra/hosts.fleet
 *.snap
 vmlinux
 initramfs.cpio*
-.claude/
+# .claude/ is local (settings, worktrees) except the skills, which link to .agents/skills.
+.claude/*
+!.claude/skills/
 dist/
 hosts/pt-ka/pt-ka
 
