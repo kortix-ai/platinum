@@ -70,7 +70,7 @@
       "id": "verify/giga/checks_volume_catalog.py::volume.catalog.refs_dedupe_two_volumes",
       "kind": "giga",
       "command": "python3 verify/giga/giga.py run --check volume.catalog.refs_dedupe_two_volumes (the PR bench lane, Benchmaxxer / dynamic, on this head)",
-      "result": "pending",
+      "result": "not_run",
       "fails_without_change": false
     }
   ],
@@ -87,10 +87,6 @@
     {
       "what": "WAL on prod",
       "why": "nothing is run on prod; the numbers come from a 1/40 model and are re-measured after the runbook's rename"
-    },
-    {
-      "what": "a dedicated giga check",
-      "why": "the effect is database write volume at prod scale; the lane's existing volume checks exercise the claim and report paths"
     }
   ],
   "rollback": "git revert of the PR; migration 0209 only adds two tables, and volume_chunks is untouched until the runbook renames it"
