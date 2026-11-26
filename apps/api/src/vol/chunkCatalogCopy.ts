@@ -23,21 +23,34 @@
 // then). A rollback to that control plane writes the legacy table again: reset
 // the cursor (the runbook says how) once this code is back.
 //
-// The pace is the filter's (vol/chunkFilter.ts): a batch reads COPY_PAGES
-// pages (8 MB) and the next waits at least COPY_PAUSE_MIN_MS, and four times as
-// long as the batch took, so the job holds a fifth of one connection at most.
-// Prod's 6.9 M pages are ~6.7 k batches: a few hours.
+// The job runs on the volume reapers' client (vol/gc.ts inVolLoopLane), never
+// on the request pool, so a stalled batch cannot hold a user request's
+// connection. That client cancels any statement unanswered after
+// VOL_LOOP_STATEMENT_DEADLINE_MS (10 s, queue wait included), so a batch is
+// small: COPY_PAGES pages (2 MB) under a COPY_STATEMENT_MS server timeout, and
+// a batch that times out halves the next ones' pages (down to
+// COPY_PAGES_MIN). The next batch waits at least COPY_PAUSE_MIN_MS, and four
+// times as long as the batch took, so the job holds a fifth of one of the
+// client's connections at most. Prod's 6.9 M pages are ~27 k batches: a few
+// hours.
 
 import { sql as dsql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { CATALOG_COPY_LOCK, LEGACY_TABLE, legacyPresent } from './chunks';
+import { inVolLoopLane, VOL_LOOP_STATEMENT_DEADLINE_MS } from './gc';
 
-/** Heap pages one batch copies (8 MB). */
-export const COPY_PAGES = 1024;
+/** Heap pages one batch copies (2 MB). */
+export const COPY_PAGES = 256;
+/** The fewest pages a batch is cut to after timeouts. */
+export const COPY_PAGES_MIN = 16;
 const COPY_PAUSE_MIN_MS = 250;
 const COPY_PAUSE_FACTOR = 4;
-/** One batch's statement_timeout: a range of 1024 pages reads in well under a second. */
-const COPY_STATEMENT_MS = 30_000;
+/**
+ * One batch's statement_timeout: a range of 256 pages reads in well under a
+ * second. Under the lane's client deadline, so the server ends a slow batch
+ * (57014, its transaction rolled back) before the client cancels it.
+ */
+export const COPY_STATEMENT_MS = Math.floor(VOL_LOOP_STATEMENT_DEADLINE_MS / 2);
 /** How long after this process starts the job begins (see the header). */
 export const COPY_START_DELAY_MS = 30 * 60_000;
 /** Between tries while the job has nothing to do (done, the legacy table gone) or is not this process's. */
@@ -95,6 +108,9 @@ export async function copyLegacyBatch(pages = COPY_PAGES): Promise<CopyBatch> {
   });
 }
 
+/** One batch on the reapers' client (vol/gc.ts inVolLoopLane): what the job runs. */
+export const copyBatchOnLane = (pages = COPY_PAGES): Promise<CopyBatch> => inVolLoopLane(() => copyLegacyBatch(pages));
+
 let started = false;
 
 /** Run the copy behind the process, on the region's leader, until it is done or the legacy table is gone. */
@@ -104,14 +120,21 @@ export function startChunkCatalogCopy(isLeader: () => boolean, opts: { startDela
   const sleep = (ms: number) => new Promise<void>((r) => { const t = setTimeout(r, ms); t.unref?.(); });
   void (async () => {
     await sleep(opts.startDelayMs ?? COPY_START_DELAY_MS);
-    let batches = 0, copied = 0;
+    let batches = 0, copied = 0, pages = COPY_PAGES;
     for (;;) {
       if (!isLeader()) { await sleep(COPY_IDLE_MS); continue; }
       const t0 = Date.now();
       let b: CopyBatch;
       try {
-        b = await copyLegacyBatch();
+        b = await copyBatchOnLane(pages);
       } catch (e: any) {
+        // A timed-out range is retried smaller; anything else waits.
+        if (e?.code === '57014' && pages > COPY_PAGES_MIN) {
+          pages = Math.max(COPY_PAGES_MIN, Math.floor(pages / 2));
+          console.warn(`[vol] chunk catalog copy: a batch timed out; ${pages} pages a batch from now`);
+          await sleep(COPY_PAUSE_MIN_MS);
+          continue;
+        }
         console.warn(`[vol] chunk catalog copy: ${e?.code ?? ''} ${e?.message ?? e}`);
         await sleep(COPY_IDLE_MS);
         continue;

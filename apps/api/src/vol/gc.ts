@@ -1940,6 +1940,17 @@ export function runReapers(): Promise<void> {
   return runInLane(volLoopDb(), reapAll);
 }
 
+/**
+ * Run `fn` on the reapers' client (volLoopDb), for other background volume
+ * jobs that must not hold request connections (vol/chunkCatalogCopy.ts).
+ * Its statements get the same VOL_LOOP_STATEMENT_DEADLINE_MS. `fn` awaits its
+ * statements: a drizzle query returned unawaited is lazy, and runs where it is
+ * awaited, outside the lane.
+ */
+export function inVolLoopLane<T>(fn: () => Promise<T>): Promise<T> {
+  return runInLane(volLoopDb(), fn);
+}
+
 async function reapAll(): Promise<void> {
   const step = async (name: string, fn: () => Promise<unknown>) => {
     try { await fn(); } catch (e: any) { console.warn(`[vol] reaper ${name}: ${e?.message ?? e}`); }

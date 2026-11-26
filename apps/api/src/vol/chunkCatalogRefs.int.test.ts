@@ -310,3 +310,19 @@ dbTest('claims, reports from two processes, the copy and forgetPacks at once: on
     await other.end();
   }
 }, 120_000);
+
+dbTest('the job copies on the reapers\' client, not the request pool', async () => {
+  const { copyBatchOnLane } = await import('./chunkCatalogCopy');
+  const { inVolLoopLane } = await import('./gc');
+  const { db } = await import('../db/client');
+  const { sql: dsql } = await import('drizzle-orm');
+  const [r] = await inVolLoopLane(async () => await db.execute(dsql`SELECT current_setting('application_name') AS a`)) as unknown as Array<{ a: string }>;
+  expect(r!.a).toStartWith('platinum-cp-vol-loops-');
+  const o = await org();
+  const p = shaOf('lane-pack', false);
+  const s = shaOf('lane-hook', true);
+  await legacyRow(o, s, p);
+  await pg`DELETE FROM volume_chunk_copy`;
+  for (;;) { const b = await copyBatchOnLane(); if (!b || b.done) break; }
+  expect((await refsOf(o)).get(s)).toBe(p);
+});
