@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "dashboard-pages-layout",
   "pr": 3751,
-  "commit": "b18ced1a528f8a649fd2d7579d18a484388181ff",
+  "commit": "501a8f6c849dcc7f3c9cc1443531292f984404d7",
   "claim": "Runners, Workers, Apps and Organization move onto shared page layouts, and 51 solid primary buttons in the dashboard become the one accent main action.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 0,
       "n": 1,
       "where": "local",
-      "source": "git grep -nE \"variant[:=] ?[\\\"']primary[\\\"']|\\? ?'primary' ?:\" $REV -- 'apps/web/app/dashboard/*.tsx' 'apps/web/app/dashboard/*.ts' 'apps/web/components/*.tsx' | grep -v pt-login-submit | grep -v \"'aria-pressed'\" | wc -l, at origin/main f8ede0eb7 (51) and b18ced1a528f (0)"
+      "source": "git grep -nE \"variant[:=] ?[\\\"']primary[\\\"']|\\? ?'primary' ?:\" $REV -- 'apps/web/app/dashboard/*.tsx' 'apps/web/app/dashboard/*.ts' 'apps/web/components/*.tsx' | grep -v pt-login-submit | grep -v \"'aria-pressed'\" | wc -l, at origin/main f8ede0eb7 (51) and 501a8f6c849d (0)"
     },
     {
       "name": "uppercase letter-spaced labels on the Organization page (OrganizationTab.tsx and PlanPanel.tsx)",
@@ -21,7 +21,7 @@
       "after": 0,
       "n": 1,
       "where": "local",
-      "source": "git grep -c \"uppercase tracking-wider\" $REV -- apps/web/app/dashboard/OrganizationTab.tsx apps/web/app/dashboard/PlanPanel.tsx, summed, at f8ede0eb7 (16) and b18ced1a528f (0)"
+      "source": "git grep -c \"uppercase tracking-wider\" $REV -- apps/web/app/dashboard/OrganizationTab.tsx apps/web/app/dashboard/PlanPanel.tsx, summed, at f8ede0eb7 (16) and 501a8f6c849d (0)"
     }
   ],
   "tests": [
@@ -51,7 +51,7 @@
     {
       "id": "apps/web web-unit suite",
       "kind": "unit",
-      "command": "cd apps/web && bun test test (583 pass, 0 fail at b18ced1a528f)",
+      "command": "cd apps/web && bun test test (583 pass, 0 fail at 501a8f6c849d)",
       "result": "pass",
       "fails_without_change": false
     }
@@ -59,7 +59,7 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "b18ced1a528f8a649fd2d7579d18a484388181ff",
+      "commit": "501a8f6c849dcc7f3c9cc1443531292f984404d7",
       "result": "pass",
       "detail": "tsc --noEmit clean, eslint 0 errors, bun test test 583/583, next build exit 0; signed in against a local API and Postgres, the Organization page, the invite dialog and Runners settings render with no error boundary",
       "source": "cd apps/web && bunx tsc --noEmit -p . && bunx eslint app components lib && bun test test && bunx next build; pages driven in a browser at localhost:3000/dashboard"
