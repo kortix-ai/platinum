@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "kimi-k31-pro",
   "pr": 3507,
-  "commit": "697707caa4559394f0bfd7b4baf36d9674623f7b",
-  "claim": "Kimi K3.1 Pro on /v1/inference: Zen kimi-k3.1-pro first, Morph morph-kimik31 second, 1,048,576 context, at Moonshot's list $2 / $0.20 / $10 per 1M.",
+  "commit": "53fa222a0bbda0605c347bbd0712645dd667c3c5",
+  "claim": "Kimi K3.1 Pro on /v1/inference, listed first (Kortix's default): Zen first, Morph morph-kimik31 second, 1,048,576 context, at Moonshot's list $2 / $0.20 / $10 per 1M.",
   "metrics": [
     {
       "name": "kimi-k3.1-pro requests the real router served from the real vendors",
@@ -62,6 +62,14 @@
       "n": 4,
       "where": "dev",
       "source": "curl POST https://api.morphllm.com/v1/chat/completions with the dev and staging PT_INFERENCE_MORPH_API_KEY, models morph-dsv41flash-1017 and morph-kimik31, 2026-11-26: 401 'Invalid or disabled API key' on all 4"
+    },
+    {
+      "name": "Zen kimi-k3.1-pro answering the vendor-health probe (max_tokens 4, 'Reply with OK.')",
+      "unit": "HTTP 200s",
+      "after": 3,
+      "n": 3,
+      "where": "dev",
+      "source": "curl POST https://opencode.ai/zen/v1/chat/completions with Development's PT_INFERENCE_ZEN_API_KEY, x-opencode-session platinum-vendor-probe, 2026-11-26: 200 in 1.56, 1.76, 1.61 s, finish length, usage.cost $0.000224 each"
     }
   ],
   "tests": [
@@ -72,6 +80,14 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with origin/main's inferenceModels.ts (first three files): 63 pass, 4 fail (both Kimi tests, the public model order, Zen's vendor list)"
+    },
+    {
+      "id": "apps/api/src/api/inference.router.test.ts: /models lists the named models with limits and USD-per-1M prices (Kimi K3.1 Pro first)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/inference.router.test.ts src/inferenceVendorHealth.test.ts: pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the previous commit's inferenceModels.ts (Kimi listed last): 31 pass, 3 fail (public model order, vendor routing order, the probe's model)"
     },
     {
       "id": "verify/giga/checks_inference.py::inference.kimi_k31_pro_served",
@@ -92,9 +108,9 @@
   "eval": [
     {
       "kind": "bench",
-      "commit": "697707caa4559394f0bfd7b4baf36d9674623f7b",
+      "commit": "53fa222a0bbda0605c347bbd0712645dd667c3c5",
       "result": "pass",
-      "detail": "the inference unit suites pass and tsc --noEmit is clean on this commit, and the real router serves kimi-k3.1-pro from Zen with Development's keys",
+      "detail": "every inference unit suite (115 pass) and tsc --noEmit are clean on this commit's catalog, and the real router serves kimi-k3.1-pro from Zen with Development's keys",
       "source": "bun test and bunx tsc --noEmit in apps/api of worktree platinum-kimi; the bun scratch script above"
     }
   ],
