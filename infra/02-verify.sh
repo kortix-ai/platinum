@@ -54,9 +54,9 @@ else
   err "cgroupsv2 not mounted"
 fi
 
-# 6. Hugepages
+# 6. Hugepages: none expected — guest RAM is a shared memfd with THP, not hugetlbfs
 HP_TOTAL=$(awk '/HugePages_Total/{print $2}' /proc/meminfo)
-[ "${HP_TOTAL:-0}" -ge 1024 ] && ok "HugePages_Total=$HP_TOTAL" || warn "HugePages_Total=$HP_TOTAL (expected ≥1024)"
+[ "${HP_TOTAL:-0}" -eq 0 ] && ok "HugePages_Total=0 (guest RAM is memfd + THP)" || warn "HugePages_Total=$HP_TOTAL: a hugetlb pool nothing uses (01-bootstrap releases it when unused)"
 
 # 7. XFS reflink
 if mountpoint -q /var/platinum/data; then
